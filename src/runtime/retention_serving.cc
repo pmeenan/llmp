@@ -234,6 +234,32 @@ bool ServingRetention::RefreshPrefix(RequestId id, std::span<const std::int32_t>
   return true;
 }
 
+std::optional<ServingRetention::PrefixOffer> ServingRetention::FindPrefix(
+    const PrefixDomain& domain, std::span<const std::int32_t> tokens,
+    RetentionClock::time_point now, bool allow_spilled) const {
+  const auto backed = [&](EntryId entry) -> bool {
+    const auto it = sources_.find(entry);
+    if (it == sources_.end()) return false;
+    const bool in_vram = it->second.own && it->second.claim != 0;
+    const bool on_store = it->second.claim == 0 && it->second.spilled != 0;
+    return in_vram || (allow_spilled && on_store);
+  };
+  const auto hit = index_.FindLongestPrefix(domain, tokens, now, backed);
+  if (!hit) return std::nullopt;
+  const auto it = sources_.find(hit->entry);
+  if (it == sources_.end()) return std::nullopt;
+  const bool in_vram = it->second.own && it->second.claim != 0;
+  const bool on_store = it->second.claim == 0 && it->second.spilled != 0;
+  const std::size_t count =
+      it->second.count != 0 ? std::min(it->second.count, hit->length) : hit->length;
+  return PrefixOffer{.entry = hit->entry,
+                     .claim = in_vram ? it->second.claim : 0,
+                     .length = std::min(hit->length, count),
+                     .count = count,
+                     .spilled = on_store ? it->second.spilled : 0,
+                     .stage_counts = it->second.stage_counts};
+}
+
 std::expected<std::optional<EntryId>, std::string> ServingRetention::PublishPrefix(
     RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
     PublishedBlocks blocks, RetentionClock::time_point now) {

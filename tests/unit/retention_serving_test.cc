@@ -1255,3 +1255,81 @@ TEST_F(ServingRetentionTest, LongerHitRefreshesShorterSpilledPrefix) {
   EXPECT_NE(std::ranges::find(touched, 202U), touched.end());
   retention->Drop(a2->id);
 }
+
+TEST_F(ServingRetentionTest, FindPrefixReturnsLongestMatchingInVramOrSpilledEntry) {
+  std::vector<std::uint64_t> touched;
+  retention->set_touch_spilled([&](std::uint64_t store_id) { touched.push_back(store_id); });
+
+  const auto short_prefix = Seq(10, 256);
+  const auto long_prefix = Seq(10, 320);
+  auto prompt = long_prefix;
+  prompt.push_back(777);
+
+  // Nothing published yet.
+  EXPECT_FALSE(retention->FindPrefix(domain, prompt, kT0).has_value());
+
+  const auto a1 = Admit(prompt, kT0);
+  auto short_id = retention->PublishPrefix(
+      a1.id, short_prefix,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {short_prefix.size()}},
+      branch0,
+      {.claim = 30, .extents = {30}, .snapshots = {}, .own = true, .count = short_prefix.size()},
+      kT0);
+  ASSERT_TRUE(short_id.has_value() && short_id->has_value());
+  auto long_id = retention->PublishPrefix(
+      a1.id, long_prefix,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {long_prefix.size()}},
+      branch0,
+      {.claim = 31, .extents = {31}, .snapshots = {}, .own = true, .count = long_prefix.size()},
+      kT0);
+  ASSERT_TRUE(long_id.has_value() && long_id->has_value());
+  retention->Drop(a1.id);
+
+  // Exact-length prompt leaves no trailing token to compute, so only the
+  // shorter prefix is reusable.
+  auto exact_hit = retention->FindPrefix(domain, long_prefix, kT0);
+  ASSERT_TRUE(exact_hit.has_value());
+  EXPECT_EQ(exact_hit->entry, **short_id);
+  EXPECT_EQ(exact_hit->claim, 30U);
+  EXPECT_EQ(exact_hit->length, short_prefix.size());
+
+  // Prompt strictly longer than long_prefix hits long_prefix in VRAM.
+  auto hit = retention->FindPrefix(domain, prompt, kT0);
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_EQ(hit->entry, **long_id);
+  EXPECT_EQ(hit->claim, 31U);
+  EXPECT_EQ(hit->length, long_prefix.size());
+  EXPECT_EQ(hit->count, long_prefix.size());
+  EXPECT_EQ(hit->spilled, 0U);
+
+  // Different domain misses.
+  rt::PrefixDomain other_domain = domain;
+  other_domain.artifact_id = "other-model";
+  EXPECT_FALSE(retention->FindPrefix(other_domain, prompt, kT0).has_value());
+
+  // Spilled entry returns store id with claim == 0 without mutating/touching
+  // the spill store, and allow_spilled=false falls back to the shorter in-VRAM
+  // entry.
+  ASSERT_TRUE(retention->Spilled(**long_id, 505));
+  auto spilled_hit = retention->FindPrefix(domain, prompt, kT0 + std::chrono::hours(100));
+  ASSERT_TRUE(spilled_hit.has_value());
+  EXPECT_EQ(spilled_hit->entry, **long_id);
+  EXPECT_EQ(spilled_hit->claim, 0U);
+  EXPECT_EQ(spilled_hit->spilled, 505U);
+  EXPECT_TRUE(touched.empty()) << "FindPrefix must remain read-only";
+
+  auto vram_fallback =
+      retention->FindPrefix(domain, prompt, kT0 + std::chrono::seconds(5), /*allow_spilled=*/false);
+  ASSERT_TRUE(vram_fallback.has_value());
+  EXPECT_EQ(vram_fallback->entry, **short_id);
+  EXPECT_EQ(vram_fallback->claim, 30U);
+  EXPECT_EQ(vram_fallback->spilled, 0U);
+
+  // Polling at kT0 + 100h must not have refreshed last_refresh (default idle
+  // is 168h).
+  EXPECT_FALSE(retention->FindPrefix(domain, prompt, kT0 + std::chrono::hours(170)).has_value());
+}

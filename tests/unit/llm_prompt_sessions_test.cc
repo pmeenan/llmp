@@ -2139,4 +2139,151 @@ TEST_F(LlmPromptSessions, TurnCheckpointCaptureDisabledSkipsStableBoundarySplitA
   CheckInjection(0, prompt);
 }
 
+TEST_F(LlmPromptSessions, NoPressureSkipsStableAndPrefixBoundarySplitsWhenNoSnapshotWanted) {
+  StartPrompts(64, 32, 2, /*drafters=*/true);
+  rt::Llm::SpillWrites no_pressure;
+  no_pressure.pressure = [] { return false; };
+  llm_->set_spill_writes(no_pressure);
+  const std::vector<std::int32_t> prompt(20, 7);
+  auto x = BranchAt(0).BeginPrompt(prompt, /*stable_boundary=*/18, false, false,
+                                   /*prefix_boundary=*/9);
+  ASSERT_TRUE(x);
+  ASSERT_TRUE((*x)->Advance());
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*x)->NextUnit()->rows, 20U);
+  ASSERT_TRUE((*x)->Advance({}, true));
+  EXPECT_TRUE((*x)->done());
+  ASSERT_TRUE((*x)->Finish());
+  EXPECT_EQ(BranchAt(0).turn_checkpoints(), 0U);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
+  EXPECT_EQ(BranchAt(0).history(), prompt);
+  CheckInjection(0, prompt);
+}
+
+TEST_F(LlmPromptSessions, PrefixEntryLeaderHooksTrackBoundaryAndLongestOffer) {
+  StartPrompts(64, 32, 2, /*drafters=*/false);
+  const std::vector<std::int32_t> prompt(24, 9);
+  bool hook_called = false;
+  llm_->set_prefix_entry([&](rt::Llm::Branch&, std::uint64_t id, std::size_t boundary) {
+    EXPECT_EQ(id, 42U);
+    EXPECT_EQ(boundary, 12U);
+    hook_called = true;
+    return false;
+  });
+  rt::Llm::SpillWrites no_pressure;
+  no_pressure.pressure = [] { return false; };
+  llm_->set_spill_writes(no_pressure);
+  llm_->WantPrefixEntry(BranchAt(0), 42, 8);
+  auto x = BranchAt(0).BeginPrompt(prompt, /*stable_boundary=*/20, false, false,
+                                   /*prefix_boundary=*/0);
+  ASSERT_TRUE(x);
+  // Dynamic prefix boundary set before Phase::kReuse settles.
+  EXPECT_EQ((*x)->SetPrefixBoundary(12), 12U);
+  EXPECT_EQ((*x)->prefix_boundary(), 12U);
+  EXPECT_TRUE((*x)->has_prefix_entry());
+  // Clamps to stable_boundary_ (20) when set past it, 0 when >= tokens_.size().
+  EXPECT_EQ((*x)->SetPrefixBoundary(22), 20U);
+  EXPECT_EQ((*x)->prefix_boundary(), 20U);
+  EXPECT_EQ((*x)->SetPrefixBoundary(24), 0U);
+  EXPECT_EQ((*x)->SetPrefixBoundary(12), 12U);
+  // OfferEntry keeps the longest offer, ignores duplicate/shorter offers, and
+  // allows replacing an equal-length offer when claim or store ID changes.
+  EXPECT_TRUE((*x)->OfferEntry(100, 8, 8));
+  EXPECT_EQ((*x)->offered_reuse(), 8U);
+  EXPECT_FALSE((*x)->OfferEntry(100, 8, 8));
+  EXPECT_FALSE((*x)->OfferEntry(101, 4, 4));
+  EXPECT_EQ((*x)->offered_reuse(), 8U);
+  EXPECT_TRUE((*x)->OfferEntry(0, 8, 8, /*spilled=*/77));
+  EXPECT_EQ((*x)->offered_reuse(), 8U);
+  EXPECT_FALSE((*x)->OfferEntry(0, 8, 8, /*spilled=*/77));
+  EXPECT_TRUE((*x)->OfferEntry(102, 12, 12));
+  EXPECT_EQ((*x)->offered_reuse(), 12U);
+  // Drop fake offer before running ReusePrompt so we exercise leader capture.
+  auto y = BranchAt(1).BeginPrompt(prompt, /*stable_boundary=*/20, false, false,
+                                   /*prefix_boundary=*/0);
+  ASSERT_TRUE(y);
+  // Cancel x cleanly.
+  (*x)->Cancel();
+  ASSERT_TRUE((*x)->Finish());
+
+  llm_->WantPrefixEntry(BranchAt(1), 42, 8);
+  (*y)->Cancel();
+  ASSERT_TRUE((*y)->Finish());
+  auto z = BranchAt(1).BeginPrompt(prompt, /*stable_boundary=*/20, false, false,
+                                   /*prefix_boundary=*/0);
+  ASSERT_TRUE(z);
+  EXPECT_EQ((*z)->SetPrefixBoundary(12), 12U);
+  ASSERT_TRUE((*z)->Advance());  // kReuse
+  ASSERT_TRUE((*z)->prefix_entry_pending());
+  ASSERT_TRUE((*z)->NextUnit().has_value());
+  EXPECT_EQ((*z)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*z)->NextUnit()->rows, 12U);  // split at prefix_boundary = 12
+  ASSERT_TRUE((*z)->Advance());  // kChunk [0, 12)
+  ASSERT_TRUE((*z)->NextUnit().has_value());
+  EXPECT_EQ((*z)->NextUnit()->phase, Phase::kCheckpoint);
+  ASSERT_TRUE((*z)->Advance());  // kCheckpoint
+  EXPECT_TRUE(hook_called);
+  EXPECT_EQ((*z)->prefix_checkpoint_attempted(), 12U);
+  EXPECT_FALSE((*z)->prefix_entry_published());
+  // No split at stable_boundary = 20 because pressure is false.
+  ASSERT_TRUE((*z)->NextUnit().has_value());
+  EXPECT_EQ((*z)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*z)->NextUnit()->rows, 12U);
+  ASSERT_TRUE((*z)->Advance());  // kChunk [12, 24)
+  EXPECT_TRUE((*z)->done());
+  ASSERT_TRUE((*z)->Finish());
+}
+
+TEST_F(LlmPromptSessions, SetPrefixBoundaryClampedToStableBoundaryCompletesWithoutAbort) {
+  StartPrompts(64, 32, 2, /*drafters=*/false);
+  const std::vector<std::int32_t> prompt(24, 5);
+  auto x = BranchAt(0).BeginPrompt(prompt, /*stable_boundary=*/16, false, false,
+                                   /*prefix_boundary=*/0);
+  ASSERT_TRUE(x);
+  // Attempting to set prefix boundary past stable_boundary_ (16) clamps to 16.
+  EXPECT_EQ((*x)->SetPrefixBoundary(23), 16U);
+  EXPECT_EQ((*x)->prefix_boundary(), 16U);
+  ASSERT_TRUE((*x)->Advance());  // kReuse
+  while (!(*x)->done()) {
+    ASSERT_TRUE((*x)->NextUnit().has_value());
+    ASSERT_TRUE((*x)->Advance());
+  }
+  ASSERT_TRUE((*x)->Finish());
+  EXPECT_EQ(BranchAt(0).history(), prompt);
+}
+
+TEST_F(LlmPromptSessions, DynamicPressureCheckSplitsLongPrefillWhenPressureRises) {
+  StartPrompts(64, 8, 2, /*drafters=*/false);
+  bool pressure = false;
+  rt::Llm::SpillWrites sw;
+  sw.pressure = [&] { return pressure; };
+  llm_->set_spill_writes(sw);
+  const std::vector<std::int32_t> prompt(28, 3);
+  auto x = BranchAt(0).BeginPrompt(prompt, /*stable_boundary=*/18, false, false,
+                                   /*prefix_boundary=*/0);
+  ASSERT_TRUE(x);
+  ASSERT_TRUE((*x)->Advance());  // kReuse while pressure == false
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->rows, 8U);
+  ASSERT_TRUE((*x)->Advance());  // [0, 8)
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->rows, 8U);
+  // Pressure rises mid-prefill before stable_boundary_ (18).
+  pressure = true;
+  ASSERT_TRUE((*x)->Advance());  // [8, 16) -> NextPhase enables stable_split_
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*x)->NextUnit()->rows, 2U);  // split at stable_boundary_ = 18
+  ASSERT_TRUE((*x)->Advance());  // [16, 18)
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->phase, Phase::kCheckpoint);
+  ASSERT_TRUE((*x)->Advance());  // kCheckpoint at 18
+  while (!(*x)->done()) {
+    ASSERT_TRUE((*x)->Advance());
+  }
+  ASSERT_TRUE((*x)->Finish());
+  EXPECT_EQ(BranchAt(0).history(), prompt);
+}
+
 }  // namespace

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -279,6 +280,18 @@ class RetentionIndex {
   std::optional<EntryId> RefreshPrefix(const PrefixDomain& domain,
                                        std::span<const std::int32_t> tokens,
                                        RetentionClock::time_point now);
+  // BP-19: read-only lookup for the longest unexpired shared-prefix entry
+  // matching `tokens` strictly below its final token under `domain`.
+  // When `accept` is provided, only entries for which it returns true qualify.
+  struct PrefixHit {
+    EntryId entry = 0;
+    StateHandle state = 0;
+    std::size_t length = 0;
+  };
+  std::optional<PrefixHit> FindLongestPrefix(const PrefixDomain& domain,
+                                             std::span<const std::int32_t> tokens,
+                                             RetentionClock::time_point now,
+                                             const std::function<bool(EntryId)>& accept = {}) const;
   std::size_t min_prefix_tokens() const noexcept { return bounds_.min_prefix_tokens; }
 
   // An entry adopted from an earlier process (startup, R5b2c): validated as

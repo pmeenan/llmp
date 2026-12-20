@@ -292,6 +292,21 @@ class ServingRetention {
   // under `id`'s ticket domain without claiming new state.
   bool RefreshPrefix(RequestId id, std::span<const std::int32_t> tokens,
                      RetentionClock::time_point now);
+  // BP-19: read-only lookup for the longest unexpired, backed shared-prefix
+  // entry matching `tokens` strictly below its final token under `domain`.
+  // Does not refresh, restamp, or touch the spill store during polling.
+  struct PrefixOffer {
+    EntryId entry = 0;
+    StateHandle claim = 0;
+    std::size_t length = 0;
+    std::size_t count = 0;
+    std::uint64_t spilled = 0;
+    std::vector<std::uint32_t> stage_counts;
+  };
+  std::optional<PrefixOffer> FindPrefix(const PrefixDomain& domain,
+                                        std::span<const std::int32_t> tokens,
+                                        RetentionClock::time_point now,
+                                        bool allow_spilled = true) const;
   // Publishes a shared-prefix entry at `tokens`' end over `blocks` under
   // `id`'s ticket. Drops `blocks.claim` when refused or when an equal
   // unexpired entry was refreshed instead (returning nullopt).

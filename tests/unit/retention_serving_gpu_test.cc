@@ -2462,6 +2462,385 @@ TEST_F(DenseDecoderRetentionGpu, SharedPrefixPublishedOverBlocksCrossesScopesAnd
   EXPECT_EQ(llm->entry_forks(), forks + 1);
 }
 
+// BP-19: cohort-level in-flight prefix leader/follower on a real 4-slot server.
+class ConcurrentSharedPrefixCohortGpu : public DenseDecoderRetentionGpu {
+ protected:
+  void Tune(cfg::ModelEntry& entry) override {
+    entry.overrides["context"] = std::int64_t{4096};
+    entry.overrides["max_slots"] = std::int64_t{4};
+  }
+
+  static std::string SharedSystem() {
+    std::string sys = "System rules:";
+    for (std::uint32_t i = 0; i < 160; ++i) {
+      sys += std::format(" rule-{}={}", i, 1000 + ((i * 3571U) % 9000U));
+    }
+    return Message("system", sys);
+  }
+
+  std::vector<std::expected<api::Completion, api::Error>> RunCohort(
+      const std::vector<api::ChatRequest>& requests, std::vector<Capture>& exchanges,
+      std::function<void(std::size_t unit,
+                         std::vector<std::unique_ptr<api::CooperativeBackend::Work>>& works)>
+          between = {}) {
+    rt::service_detail::NodeBackend backend(*server, config, memory, log);
+    std::vector<std::unique_ptr<api::CooperativeBackend::Work>> works;
+    works.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto started = backend.Start(api::CooperativeBackend::Request{.options = requests[i],
+                                                                    .literal = nullptr,
+                                                                    .resume = nullptr,
+                                                                    .prepared = nullptr,
+                                                                    .arrival = nullptr},
+                                   exchanges[i]);
+      EXPECT_TRUE(started.has_value()) << (started ? "" : started.error().message);
+      if (!started || !*started) return {};
+      works.push_back(std::move(*started));
+    }
+    std::vector<std::expected<api::Completion, api::Error>> results(works.size());
+    std::vector<bool> retired(works.size(), false);
+    for (std::size_t unit = 0; unit < 256; ++unit) {
+      if (between) between(unit, works);
+      std::vector<api::CooperativeBackend::Work*> active;
+      for (std::size_t i = 0; i < works.size(); ++i) {
+        if (retired[i]) continue;
+        if (works[i]->terminal()) {
+          auto ret = backend.Retire(*works[i]);
+          EXPECT_TRUE(ret.references_retired);
+          results[i] = std::move(ret.result);
+          retired[i] = true;
+        } else {
+          active.push_back(works[i].get());
+        }
+      }
+      if (active.empty()) break;
+      const auto next = backend.NextUnit(active);
+      if (!next) {
+        ADD_FAILURE() << next.error();
+        break;
+      }
+      const auto adv = backend.Advance(active);
+      if (!adv) {
+        ADD_FAILURE() << adv.error();
+        break;
+      }
+    }
+    for (std::size_t i = 0; i < works.size(); ++i) {
+      if (!retired[i]) {
+        works[i]->Cancel();
+        auto ret = backend.Retire(*works[i]);
+        EXPECT_TRUE(ret.references_retired);
+        results[i] = std::move(ret.result);
+        ADD_FAILURE() << "cohort request " << i << " did not finish within unit bound";
+      }
+    }
+    backend.AfterResponse();
+    return results;
+  }
+};
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, FourConcurrentRequestsReuseLeaderPrefix) {
+  const std::string sys_msg = SharedSystem();
+  const std::array<std::string_view, 4> questions = {
+      "Alpha question one.",
+      "Beta question two.",
+      "Gamma question three.",
+      "Delta question four.",
+  };
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(4);
+  for (std::size_t i = 0; i < questions.size(); ++i) {
+    auto req = Chat(sys_msg + "," + Message("user", questions[i]));
+    req.principal_scope = std::format("scope-{}", i);
+    requests.push_back(std::move(req));
+  }
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 4U);
+  std::size_t cached_count = 0;
+  std::size_t uncached_count = 0;
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+    if (results[i]->cached_tokens >= 256U) {
+      ++cached_count;
+    } else {
+      ++uncached_count;
+    }
+  }
+  EXPECT_EQ(uncached_count, 1U) << "exactly one leader prefills the shared prefix";
+  EXPECT_EQ(cached_count, 3U) << "three followers fork the leader's published prefix";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 3U);
+  EXPECT_EQ(llm->shared_prefix_checkpoints(), 0U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, LeaderCancelPromotesFollowerWithoutDeadlock) {
+  const std::string sys_msg = SharedSystem();
+  const std::array<std::string_view, 3> questions = {
+      "First cancelled question.",
+      "Second promoted question.",
+      "Third follower question.",
+  };
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(3);
+  for (std::size_t i = 0; i < questions.size(); ++i) {
+    auto req = Chat(sys_msg + "," + Message("user", questions[i]));
+    req.principal_scope = std::format("cancel-scope-{}", i);
+    requests.push_back(std::move(req));
+  }
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges, [](std::size_t unit, auto& works) {
+    // Cancel the leader after unit 0 elected it and bound followers to it,
+    // before it reaches Phase::kCheckpoint.
+    if (unit == 1) works[0]->Cancel();
+  });
+  ASSERT_EQ(results.size(), 3U);
+  ASSERT_TRUE(results[1].has_value()) << results[1].error().message;
+  ASSERT_TRUE(results[2].has_value()) << results[2].error().message;
+  EXPECT_EQ(results[1]->cached_tokens, 0U) << "second request becomes the promoted leader";
+  EXPECT_GE(results[2]->cached_tokens, 256U) << "third request forks from the promoted leader";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 1U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, LeaderPublishFailureReleasesFollowersWithoutDeadlock) {
+  const std::string sys_msg = SharedSystem();
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    auto req = Chat(sys_msg + "," + Message("user", std::format("Failure case {}.", i)));
+    req.principal_scope = std::format("fail-scope-{}", i);
+    requests.push_back(std::move(req));
+  }
+  std::uint32_t hook_calls = 0;
+  llm->set_prefix_entry([&](rt::Llm::Branch&, std::uint64_t, std::size_t) {
+    ++hook_calls;
+    return false;
+  });
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 3U);
+  for (std::size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+    EXPECT_EQ(results[i]->cached_tokens, 0U);
+  }
+  EXPECT_GE(hook_calls, 1U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, IdenticalConcurrentPromptsUnderPressureDoNotAbort) {
+  std::string body = "Repeat carefully:";
+  for (std::uint32_t i = 0; i < 200; ++i) {
+    body += std::format(" item-{}={}", i, 2000 + ((i * 6151U) % 7000U));
+  }
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    auto req = Chat(Message("user", body));
+    req.principal_scope = "same-pressure-scope";
+    requests.push_back(std::move(req));
+  }
+  // Identical user-only prompts have no declared kPrefixEnd and their raw
+  // common prefix reaches tokens.size() - 1 > stable_boundary_. Dynamic
+  // synthesis must clamp to <= stable_boundary_ rather than tripping
+  // base::Check(at < end) in PromptSession::NextUnit.
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 2U);
+  ASSERT_TRUE(results[0].has_value()) << results[0].error().message;
+  ASSERT_TRUE(results[1].has_value()) << results[1].error().message;
+  EXPECT_EQ(results[0]->cached_tokens, 0U);
+  EXPECT_GE(results[1]->cached_tokens, 256U);
+  EXPECT_EQ(llm->entry_forks() - forks_before, 1U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, WarmSlotWithLongerHistoryDoesNotReleaseFollowersEarly) {
+  // Warm slot 0 with a long unrelated conversation (> SharedSystem() length).
+  std::string long_user = "Warmup history:";
+  for (std::uint32_t i = 0; i < 320; ++i) {
+    long_user += std::format(" tok-{}={}", i, 5000 + ((i * 4099U) % 4000U));
+  }
+  Capture warm;
+  ASSERT_TRUE(Run(Chat(Message("user", long_user)), warm));
+
+  const std::string sys_msg = SharedSystem();
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(4);
+  for (std::size_t i = 0; i < 3; ++i) {
+    auto req = Chat(sys_msg + "," + Message("user", std::format("Warm slot query {}.", i)));
+    req.principal_scope = std::format("warm-scope-{}", i);
+    requests.push_back(std::move(req));
+  }
+  // A much shorter unrelated request runs first while the leader (occupying
+  // the warm slot with longer stale history) is still in Phase::kReuse.
+  auto short_req = Chat(Message("user", "Hi."));
+  short_req.principal_scope = "warm-short";
+  requests.push_back(std::move(short_req));
+
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 4U);
+  std::size_t cached = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+    if (results[i]->cached_tokens >= 256U) ++cached;
+  }
+  ASSERT_TRUE(results[3].has_value()) << results[3].error().message;
+  EXPECT_EQ(cached, 2U) << "followers must stay held while leader sits in kReuse on a warm slot";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 2U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, CrossScopeDivergingInUserTextOnlySharesDeclaredSystem) {
+  const std::string sys_msg = SharedSystem();
+  std::string shared_user = "Private shared user preamble:";
+  for (std::uint32_t i = 0; i < 120; ++i) {
+    shared_user += std::format(" priv-{}={}", i, 3000 + ((i * 2713U) % 5000U));
+  }
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(3);
+  auto r0 = Chat(sys_msg + "," + Message("user", shared_user + " ending alpha."));
+  r0.principal_scope = "xscope-a";
+  auto r1 = Chat(sys_msg + "," + Message("user", shared_user + " ending beta."));
+  r1.principal_scope = "xscope-b";
+  // Third scope shares only the declared system prompt (no user overlap).
+  auto r2 = Chat(sys_msg + "," + Message("user", "Completely different question."));
+  r2.principal_scope = "xscope-c";
+  requests.push_back(std::move(r0));
+  requests.push_back(std::move(r1));
+  requests.push_back(std::move(r2));
+
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 3U);
+  for (std::size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+  }
+  EXPECT_EQ(results[0]->cached_tokens, 0U);
+  EXPECT_GE(results[1]->cached_tokens, 256U);
+  EXPECT_EQ(results[1]->cached_tokens, results[2]->cached_tokens)
+      << "cross-scope peers must coordinate only at the declared system-prompt boundary";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 2U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, LateThirdArrivalBeforeLeaderReusePreservesBoundary) {
+  std::string part1 = "Shared prefix part one:";
+  for (std::uint32_t i = 0; i < 110; ++i) {
+    part1 += std::format(" p1-{}={}", i, 1000 + ((i * 1999U) % 8000U));
+  }
+  std::string part2 = " shared prefix part two:";
+  for (std::uint32_t i = 0; i < 90; ++i) {
+    part2 += std::format(" p2-{}={}", i, 4000 + ((i * 3109U) % 5000U));
+  }
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  std::vector<api::ChatRequest> requests(4);
+  std::vector<Capture> exchanges(4);
+  std::vector<std::unique_ptr<api::CooperativeBackend::Work>> works;
+  auto start_req = [&](std::size_t idx, const std::string& user) {
+    requests[idx] = Chat(Message("user", user));
+    requests[idx].principal_scope = "late-scope";
+    auto started = backend.Start(api::CooperativeBackend::Request{.options = requests[idx],
+                                                                  .literal = nullptr,
+                                                                  .resume = nullptr,
+                                                                  .prepared = nullptr,
+                                                                  .arrival = nullptr},
+                                 exchanges[idx]);
+    ASSERT_TRUE(started.has_value()) << (started ? "" : started.error().message);
+    works.push_back(std::move(*started));
+  };
+  start_req(0, part1 + part2 + " alpha.");
+  start_req(1, part1 + part2 + " beta.");
+  // Short unrelated request runs unit 0 so r0 stays elected in Phase::kReuse.
+  start_req(2, "Short.");
+
+  const std::uint64_t forks_before = llm->entry_forks();
+  std::vector<std::expected<api::Completion, api::Error>> results(4);
+  std::vector<bool> retired(4, false);
+  bool added_third = false;
+  for (std::size_t unit = 0; unit < 256; ++unit) {
+    if (unit == 1 && !added_third) {
+      // Late 3rd arrival shares only part1 (shorter than elected part1+part2).
+      start_req(3, part1 + " gamma divergence.");
+      added_third = true;
+    }
+    std::vector<api::CooperativeBackend::Work*> active;
+    for (std::size_t i = 0; i < works.size(); ++i) {
+      if (retired[i]) continue;
+      if (works[i]->terminal()) {
+        auto ret = backend.Retire(*works[i]);
+        EXPECT_TRUE(ret.references_retired);
+        results[i] = std::move(ret.result);
+        retired[i] = true;
+      } else {
+        active.push_back(works[i].get());
+      }
+    }
+    if (active.empty()) break;
+    ASSERT_TRUE(backend.NextUnit(active).has_value());
+    ASSERT_TRUE(backend.Advance(active).has_value());
+  }
+  backend.AfterResponse();
+  ASSERT_TRUE(added_third);
+  for (std::size_t i = 0; i < 4; ++i) {
+    ASSERT_TRUE(retired[i]);
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+  }
+  EXPECT_EQ(results[0]->cached_tokens, 0U);
+  EXPECT_GT(results[1]->cached_tokens, 400U)
+      << "late shorter peer must not overwrite leader's elected boundary";
+  EXPECT_EQ(results[3]->cached_tokens, 0U);
+  EXPECT_EQ(llm->entry_forks() - forks_before, 1U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, MixedPrefixLengthsPreserveDeclaredSystemPromptBoundary) {
+  const std::string sys_msg = SharedSystem();
+  std::string common_user = "Same-scope shared user prefix:";
+  for (std::uint32_t i = 0; i < 80; ++i) {
+    common_user += std::format(" su-{}={}", i, 7000 + ((i * 1511U) % 2000U));
+  }
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(3);
+  auto r0 = Chat(sys_msg + "," + Message("user", common_user + " one."));
+  r0.principal_scope = "mixed-scope";
+  auto r1 = Chat(sys_msg + "," + Message("user", common_user + " two."));
+  r1.principal_scope = "mixed-scope";
+  auto r2 = Chat(sys_msg + "," + Message("user", "Unrelated question three."));
+  r2.principal_scope = "mixed-scope";
+  requests.push_back(std::move(r0));
+  requests.push_back(std::move(r1));
+  requests.push_back(std::move(r2));
+
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 3U);
+  for (std::size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(results[i].has_value()) << results[i].error().message;
+  }
+  EXPECT_EQ(results[0]->cached_tokens, 0U);
+  EXPECT_GE(results[1]->cached_tokens, 256U);
+  EXPECT_EQ(results[1]->cached_tokens, results[2]->cached_tokens)
+      << "same-scope peers must share the declared system prompt instead of splitting the cohort";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 2U);
+}
+
+TEST_F(ConcurrentSharedPrefixCohortGpu, NoRetainRequestIsNotElectedAsPrefixLeader) {
+  const std::string sys_msg = SharedSystem();
+  std::vector<api::ChatRequest> requests;
+  std::vector<Capture> exchanges(2);
+  auto r0 = Chat(sys_msg + "," + Message("user", "Ephemeral first request."));
+  r0.principal_scope = "noretain-scope";
+  r0.retain = rt::RetainMode::kNoRetain;
+  auto r1 = Chat(sys_msg + "," + Message("user", "Retained second request."));
+  r1.principal_scope = "noretain-scope";
+  r1.retain = rt::RetainMode::kRetain;
+  requests.push_back(std::move(r0));
+  requests.push_back(std::move(r1));
+
+  const std::uint64_t forks_before = llm->entry_forks();
+  auto results = RunCohort(requests, exchanges);
+  ASSERT_EQ(results.size(), 2U);
+  ASSERT_TRUE(results[0].has_value()) << results[0].error().message;
+  ASSERT_TRUE(results[1].has_value()) << results[1].error().message;
+  EXPECT_EQ(results[1]->cached_tokens, 0U) << "kRetain peer should become the leader";
+  EXPECT_GE(results[0]->cached_tokens, 256U) << "kNoRetain peer may follow without leading";
+  EXPECT_EQ(llm->entry_forks() - forks_before, 1U);
+}
+
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySwapRoomGpu, ::testing::Values("qwen38-gguf"),
                          [](const auto& info) {
                            std::string name = info.param;

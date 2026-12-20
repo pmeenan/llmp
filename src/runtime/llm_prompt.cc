@@ -210,7 +210,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
     return Error("a side prompt runs fresh, with a whole number of IDs for each of its rows");
   }
   const std::uint32_t valid_prefix_boundary =
-      prefix_boundary < tokens.size() ? prefix_boundary : 0U;
+      prefix_boundary < tokens.size()
+          ? (stable_boundary != 0 ? std::min(prefix_boundary, stable_boundary) : prefix_boundary)
+          : 0U;
   if (max_rows_ == 0 || (scoring && ScoreChunkRowsFor(branch) == 0)) {
     return Error("a prompt needs an admitted positive row capacity");
   }
@@ -319,9 +321,9 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
   if (phase_ == Phase::kChunk) {
     const auto at = static_cast<std::uint32_t>(branch_.history_.size());
     auto end = static_cast<std::uint32_t>(tokens_.size());
-    if (prefix_checkpoint_pending_) {
+    if (prefix_split_ && prefix_boundary_ > at) {
       end = prefix_boundary_;
-    } else if (checkpoint_pending_) {
+    } else if (stable_split_ && stable_boundary_ > at) {
       end = stable_boundary_;
     }
     base::Check(at < end, "a prompt chunk has no rows");
@@ -354,10 +356,20 @@ std::uint32_t Llm::PromptSession::remaining_rows() const {
 
 void Llm::PromptSession::NextPhase() {
   const auto at = branch_.history_.size();
+  if (prefix_checkpoint_pending_ && (prefix_boundary_ == 0 || prefix_boundary_ < at)) {
+    prefix_checkpoint_pending_ = false;
+    prefix_entry_pending_ = false;
+  }
+  if (checkpoint_pending_ && (stable_boundary_ == 0 || stable_boundary_ < at)) {
+    checkpoint_pending_ = false;
+  }
+  const bool under_pressure = !model_.spill_writes_.pressure || model_.spill_writes_.pressure();
+  prefix_split_ = prefix_entry_pending_ || (prefix_checkpoint_pending_ && under_pressure);
+  stable_split_ = checkpoint_pending_ && under_pressure;
   if (scoring_ && !branch_.score_rows_.bytes.empty()) {
     phase_ = Phase::kScores;
-  } else if ((prefix_checkpoint_pending_ && at == prefix_boundary_) ||
-             (checkpoint_pending_ && at == stable_boundary_)) {
+  } else if ((prefix_split_ && at == prefix_boundary_) ||
+             (stable_split_ && at == stable_boundary_)) {
     phase_ = Phase::kCheckpoint;
   } else if (at < tokens_.size()) {
     phase_ = Phase::kChunk;
@@ -420,12 +432,10 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
     // Reuse is a hint until its ordinary unit actually settles. A cache
     // miss may change this geometry; CanJoin checks the resulting chunks.
     const auto end = [&] {
-      if (next->phase == Phase::kReuse && peer->prefix_checkpoint_pending_ &&
-          peer->prefix_boundary_ > at) {
+      if (next->phase == Phase::kReuse && peer->prefix_split_ && peer->prefix_boundary_ > at) {
         return peer->prefix_boundary_;
       }
-      if (next->phase == Phase::kReuse && peer->checkpoint_pending_ &&
-          peer->stable_boundary_ > at) {
+      if (next->phase == Phase::kReuse && peer->stable_split_ && peer->stable_boundary_ > at) {
         return peer->stable_boundary_;
       }
       return static_cast<std::uint32_t>(peer->tokens_.size());
@@ -442,9 +452,9 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
 PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const {
   PrefillHint hint;
   auto boundary = static_cast<std::uint32_t>(tokens_.size());
-  if (prefix_checkpoint_pending_) {
+  if (prefix_split_ && prefix_boundary_ >= current_end) {
     boundary = prefix_boundary_;
-  } else if (checkpoint_pending_) {
+  } else if (stable_split_ && stable_boundary_ >= current_end) {
     boundary = stable_boundary_;
   }
   if (scoring_) return hint;  // Paid scoring batches admit their next capacity on demand.
@@ -742,21 +752,27 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
                                    prefix_boundary_ >= prefix_entry_->min_tokens &&
                                    prefix_boundary_ >= branch_.history_.size();
     prefix_entry_pending_ = want_prefix_entry;
+    // Keep pressure-driven checkpoint intent alive so pressure rising mid-prefill
+    // can still split and capture at the boundary; NextPhase() enables the split
+    // only while pressure holds (or a block-backed prefix entry is wanted).
     prefix_checkpoint_pending_ =
         want_prefix_entry ||
         (!scoring_ && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
          prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
          !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_)));
-    checkpoint_pending_ = model_.turn_checkpoint_capture_ && stable_boundary_ != 0 &&
-                          stable_boundary_ >= branch_.history_.size();
+    checkpoint_pending_ = model_.turn_checkpoint_capture_ && model_.turn_checkpoints_ &&
+                          stable_boundary_ != 0 && stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
-    if (prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
+    if (prefix_split_ && prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
       bool handled = false;
       if (prefix_entry_pending_) {
         handled = model_.CapturePrefixEntry(branch_, prefix_entry_->request_id, prefix_boundary_);
         prefix_entry_pending_ = false;
+        prefix_checkpoint_attempted_ = prefix_boundary_;
+        prefix_entry_published_ = handled;
       }
       if (!handled && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
+          (!model_.spill_writes_.pressure || model_.spill_writes_.pressure()) &&
           !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_))) {
         auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, go_on, run_.stopped, this);
         prefix_checkpoint_pending_ = false;
@@ -770,7 +786,7 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       }
       prefix_checkpoint_pending_ = false;
     }
-    if (checkpoint_pending_ && branch_.history_.size() == stable_boundary_) {
+    if (stable_split_ && checkpoint_pending_ && branch_.history_.size() == stable_boundary_) {
       auto captured = model_.CaptureTurnCheckpoint(branch_, go_on, run_.stopped, this);
       checkpoint_pending_ = false;
       if (!captured) {

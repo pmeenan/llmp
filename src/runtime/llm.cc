@@ -796,7 +796,8 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
     return Error(std::format("{} has no chat template (D-067)", name_));
   }
   if (auto checked = CheckConversation(conversation); !checked) return Error(checked.error());
-  auto rendered = template_->Render(conversation, LocalTime(), options.cancelled);
+  const std::optional<chat::jinja::CivilTime> local_time = LocalTime();
+  auto rendered = template_->Render(conversation, local_time, options.cancelled);
   if (!rendered) {
     if (failure != nullptr && rendered.error().cancelled) {
       *failure = ChatRenderFailure::kCancelled;
@@ -885,6 +886,29 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
       options.media->push_back(static_cast<std::uint32_t>(span_tokens[special]));
     }
   }
+  const auto charge_encode_scratch = [&](std::string_view text, std::size_t specials_count,
+                                         MemoryCharge& out_charge,
+                                         std::uint64_t* needed_out = nullptr) -> bool {
+    if (options.memory == nullptr) return true;
+    const auto output =
+        std::min<std::uint64_t>(tokenizer_->OutputTokensBound(text.size()), options.max_tokens);
+    std::uint64_t need = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t span_bytes = 0;
+    if (__builtin_mul_overflow(output, std::uint64_t{2 * sizeof(tokenizer::TokenId)},
+                               &output_bytes) ||
+        __builtin_mul_overflow(static_cast<std::uint64_t>(specials_count),
+                               std::uint64_t{2 * sizeof(std::size_t)}, &span_bytes) ||
+        __builtin_add_overflow(tokenizer_->WorkingBytes(text), output_bytes, &need) ||
+        __builtin_add_overflow(need, span_bytes, &need)) {
+      need = std::numeric_limits<std::uint64_t>::max();
+    }
+    if (!out_charge.Add(*options.memory, need)) {
+      if (needed_out != nullptr) *needed_out = need;
+      return false;
+    }
+    return true;
+  };
   if (stable_boundary != nullptr) {
     for (const chat::Boundary& boundary : rendered->boundaries) {
       if (boundary.kind != chat::BoundaryKind::kGenerationPrompt) {
@@ -897,9 +921,37 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         }
       }
     }
-    if (*stable_boundary == 0 && options.memory == nullptr && !conversation.messages.empty() &&
+    if (*stable_boundary == 0 && conversation.media == nullptr && !conversation.messages.empty() &&
         conversation.messages.back().role == chat::Role::kAssistant) {
-      if (auto div = DiscoverReplyDivergenceBoundary(conversation, *template_, *tokenizer_, ids);
+      // Keep div_charge alive across both renders and both token vectors
+      // inside DiscoverReplyDivergenceBoundary.
+      MemoryCharge div_charge;
+      const BoundaryEncodeFn div_encode =
+          options.memory != nullptr
+              ? BoundaryEncodeFn([&](std::string_view text,
+                                     std::span<const tokenizer::SpecialSpan> specials,
+                                     std::vector<tokenizer::TokenId>& out) -> bool {
+                  if (!div_charge.Add(*options.memory, text.size()) ||
+                      !charge_encode_scratch(text, specials.size(), div_charge)) {
+                    return false;
+                  }
+                  if (options.cancelled != nullptr && *options.cancelled &&
+                      (*options.cancelled)()) {
+                    return false;
+                  }
+                  return tokenizer_
+                      ->EncodeMarked(text, specials,
+                                     {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
+                                      .add_bos_eos = false,
+                                      .max_bytes = text.size(),
+                                      .max_tokens = options.max_tokens},
+                                     out, nullptr)
+                      .has_value();
+                })
+              : BoundaryEncodeFn{};
+      if (auto div =
+              DiscoverReplyDivergenceBoundary(conversation, *template_, *tokenizer_, ids,
+                                              div_encode, options.cancelled, local_time);
           div && 0 < div->next_turn_stable_tokens && div->next_turn_stable_tokens < ids.size()) {
         *stable_boundary = static_cast<std::uint32_t>(div->next_turn_stable_tokens);
       }
@@ -929,25 +981,9 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         }
         std::vector<tokenizer::TokenId> prefix_ids;
         MemoryCharge prefix_charge;
-        bool charge_ok = true;
-        if (options.memory != nullptr) {
-          const auto prefix_text = rendered->text.substr(0, boundary.offset);
-          const auto output = std::min<std::uint64_t>(
-              tokenizer_->OutputTokensBound(prefix_text.size()), options.max_tokens);
-          std::uint64_t need = 0;
-          std::uint64_t output_bytes = 0;
-          std::uint64_t span_bytes = 0;
-          if (__builtin_mul_overflow(output, std::uint64_t{2 * sizeof(tokenizer::TokenId)},
-                                     &output_bytes) ||
-              __builtin_mul_overflow(static_cast<std::uint64_t>(prefix_specials.size()),
-                                     std::uint64_t{2 * sizeof(std::size_t)}, &span_bytes) ||
-              __builtin_add_overflow(tokenizer_->WorkingBytes(prefix_text), output_bytes, &need) ||
-              __builtin_add_overflow(need, span_bytes, &need)) {
-            charge_ok = false;
-          } else {
-            charge_ok = prefix_charge.Add(*options.memory, need);
-          }
-        }
+        const bool charge_ok = charge_encode_scratch(
+            std::string_view(rendered->text).substr(0, boundary.offset), prefix_specials.size(),
+            prefix_charge);
         if (charge_ok) {
           if (auto pr = tokenizer_->EncodeMarked(
                   rendered->text.substr(0, boundary.offset), prefix_specials,
@@ -973,15 +1009,19 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         break;
       }
     }
+    // DiscoverMessagePrefixBoundaries is O(M^2) and returns up to the final
+    // user message, so keep it off the live serving path (options.memory !=
+    // nullptr); serving relies on explicit kPrefixEnd markers (D-055).
     if (*options.prefix_boundary == 0 && options.memory == nullptr &&
-        conversation.messages.size() >= 2) {
+        conversation.media == nullptr && conversation.messages.size() >= 2) {
       const PrefixDomain domain{
           .artifact_id = std::string(name()),
           .plan_id = KeptLayout(),
           .conditioning = {},
       };
-      if (auto discovered =
-              DiscoverMessagePrefixBoundaries(domain, conversation, *template_, *tokenizer_, ids);
+      if (auto discovered = DiscoverMessagePrefixBoundaries(domain, conversation, *template_,
+                                                            *tokenizer_, ids, {},
+                                                            options.cancelled);
           discovered && !discovered->empty() && 0 < discovered->back().token_count &&
           discovered->back().token_count < ids.size()) {
         *options.prefix_boundary = static_cast<std::uint32_t>(discovered->back().token_count);

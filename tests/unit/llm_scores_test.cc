@@ -233,6 +233,113 @@ TEST_F(LlmRender, AChatOverFourMiBRendersWithinTheContext) {
   EXPECT_EQ(failure, rt::ChatRenderFailure::kCancelled);
 }
 
+TEST_F(LlmRender, RenderChatDiscoversMessagePrefixAndReplyDivergenceUnderMemoryCharge) {
+  en::PagedNode node(en::NodeSettings{});
+  rt::Llm model(node, entry_, Settings(false), roles_, 0, {});
+
+  // Template with no explicit kPrefixEnd / kGenerationPrompt markers so
+  // RenderChat must fall back to DiscoverMessagePrefixBoundaries and
+  // DiscoverReplyDivergenceBoundary even when options.memory is non-null.
+  ASSERT_TRUE(rt::LlmTestAccess::UseChat(
+                  model, ByteTokenizer(),
+                  "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                  "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>"
+                  "assistant\n{% endif %}")
+                  .has_value());
+
+  llmp::chat::Conversation conv;
+  conv.messages = {
+      {llmp::chat::Role::kSystem, "You are a helpful assistant.", std::nullopt, {}},
+      {llmp::chat::Role::kUser, "first question", std::nullopt, {}},
+      {llmp::chat::Role::kAssistant, "first answer", std::nullopt, {}},
+      {llmp::chat::Role::kUser, "second question", std::nullopt, {}},
+  };
+  conv.add_generation_prompt = true;
+  conv.max_render_bytes = model.render_bytes();
+
+  // Compare with options.memory == nullptr baseline.
+  std::uint32_t base_stable = 0;
+  std::uint32_t base_prefix = 0;
+  auto base_ids =
+      model.RenderChat(conv, &base_stable,
+                       {.max_tokens = model.usable_context(), .prefix_boundary = &base_prefix});
+  ASSERT_TRUE(base_ids.has_value()) << base_ids.error();
+  ASSERT_GT(base_prefix, 0U);
+  ASSERT_LT(base_prefix, base_ids->size());
+
+  // With explicit system-role kPrefixEnd emitted by the template interpreter,
+  // live serving (non-null RequestMemory) preserves the system prefix boundary.
+  rt::RequestMemory ample(std::uint64_t{64} << 20U);
+  std::uint32_t mem_stable = 0;
+  std::uint32_t mem_prefix = 0;
+  auto mem_ids = model.RenderChat(conv, &mem_stable,
+                                  {.max_tokens = model.usable_context(),
+                                   .memory = &ample,
+                                   .prefix_boundary = &mem_prefix});
+  ASSERT_TRUE(mem_ids.has_value()) << mem_ids.error();
+  EXPECT_EQ(*mem_ids, *base_ids);
+  EXPECT_EQ(mem_prefix, base_prefix);
+  EXPECT_EQ(ample.used(), 0U);
+
+  // Without a leading system/developer message, the template emits no
+  // kPrefixEnd marker: DiscoverMessagePrefixBoundaries runs only when
+  // options.memory == nullptr and is skipped in live serving so user text is
+  // never published into node-wide kPrefix.
+  llmp::chat::Conversation user_only;
+  user_only.messages = {
+      {llmp::chat::Role::kUser, "first question", std::nullopt, {}},
+      {llmp::chat::Role::kAssistant, "first answer", std::nullopt, {}},
+      {llmp::chat::Role::kUser, "second question", std::nullopt, {}},
+  };
+  user_only.add_generation_prompt = true;
+  user_only.max_render_bytes = model.render_bytes();
+
+  std::uint32_t uo_base_prefix = 0;
+  auto uo_base_ids =
+      model.RenderChat(user_only, nullptr,
+                       {.max_tokens = model.usable_context(), .prefix_boundary = &uo_base_prefix});
+  ASSERT_TRUE(uo_base_ids.has_value()) << uo_base_ids.error();
+  EXPECT_GT(uo_base_prefix, 0U);
+  EXPECT_LT(uo_base_prefix, uo_base_ids->size());
+
+  std::uint32_t uo_mem_prefix = 0;
+  auto uo_mem_ids = model.RenderChat(user_only, nullptr,
+                                     {.max_tokens = model.usable_context(),
+                                      .memory = &ample,
+                                      .prefix_boundary = &uo_mem_prefix});
+  ASSERT_TRUE(uo_mem_ids.has_value()) << uo_mem_ids.error();
+  EXPECT_EQ(*uo_mem_ids, *uo_base_ids);
+  EXPECT_EQ(uo_mem_prefix, 0U);
+  EXPECT_EQ(ample.used(), 0U);
+
+  // Completed assistant turn exercises DiscoverReplyDivergenceBoundary under
+  // non-null RequestMemory.
+  llmp::chat::Conversation assistant_end;
+  assistant_end.messages = {
+      {llmp::chat::Role::kSystem, "You are a helpful assistant.", std::nullopt, {}},
+      {llmp::chat::Role::kUser, "hello", std::nullopt, {}},
+      {llmp::chat::Role::kAssistant, "world", std::nullopt, {}},
+  };
+  assistant_end.add_generation_prompt = true;
+  assistant_end.max_render_bytes = model.render_bytes();
+
+  std::uint32_t base_div_stable = 0;
+  auto base_div_ids =
+      model.RenderChat(assistant_end, &base_div_stable, {.max_tokens = model.usable_context()});
+  ASSERT_TRUE(base_div_ids.has_value()) << base_div_ids.error();
+  ASSERT_GT(base_div_stable, 0U);
+  ASSERT_LT(base_div_stable, base_div_ids->size());
+
+  std::uint32_t mem_div_stable = 0;
+  auto mem_div_ids =
+      model.RenderChat(assistant_end, &mem_div_stable,
+                       {.max_tokens = model.usable_context(), .memory = &ample});
+  ASSERT_TRUE(mem_div_ids.has_value()) << mem_div_ids.error();
+  EXPECT_EQ(*mem_div_ids, *base_div_ids);
+  EXPECT_EQ(mem_div_stable, base_div_stable);
+  EXPECT_EQ(ample.used(), 0U);
+}
+
 TEST_F(LlmRender, ContextTextReadCannotGrowPastTheFundedFileSize) {
   // Larger than the string's inline storage, small enough to isolate the
   // actual fixed-buffer contract without a model or filesystem race.

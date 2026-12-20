@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -180,10 +181,18 @@ struct MessagePrefixBoundary {
   PrefixEndpointKey key;
 };
 
+// Optional encode/charge hook for boundary discovery so callers holding a
+// request memory budget can charge temporary encode scratch and enforce
+// token/cancellation limits without depending on intake_limits.h.
+using BoundaryEncodeFn = std::function<bool(std::string_view text,
+                                            std::span<const tokenizer::SpecialSpan> specials,
+                                            std::vector<tokenizer::TokenId>& out)>;
+
 std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePrefixBoundaries(
     const PrefixDomain& domain, const chat::Conversation& conversation,
     const chat::ChatTemplate& chat_template, const tokenizer::Tokenizer& tokenizer,
-    std::span<const std::int32_t> full_prompt_tokens);
+    std::span<const std::int32_t> full_prompt_tokens, const BoundaryEncodeFn& encode = {},
+    const std::function<bool()>* cancelled = nullptr);
 
 struct ReplyDivergenceBoundary {
   std::size_t open_turn_tokens = 0;
@@ -193,7 +202,9 @@ struct ReplyDivergenceBoundary {
 
 std::expected<ReplyDivergenceBoundary, std::string> DiscoverReplyDivergenceBoundary(
     const chat::Conversation& completed_turn, const chat::ChatTemplate& chat_template,
-    const tokenizer::Tokenizer& tokenizer, std::span<const std::int32_t> open_turn_tokens);
+    const tokenizer::Tokenizer& tokenizer, std::span<const std::int32_t> open_turn_tokens,
+    const BoundaryEncodeFn& encode = {}, const std::function<bool()>* cancelled = nullptr,
+    const std::optional<chat::jinja::CivilTime>& now = std::nullopt);
 
 }  // namespace llmp::runtime
 

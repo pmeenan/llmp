@@ -487,6 +487,41 @@ std::optional<EntryId> RetentionIndex::RefreshPrefix(const PrefixDomain& domain,
   return std::nullopt;
 }
 
+std::optional<RetentionIndex::PrefixHit> RetentionIndex::FindLongestPrefix(
+    const PrefixDomain& domain, std::span<const std::int32_t> tokens,
+    RetentionClock::time_point now, const std::function<bool(EntryId)>& accept) const {
+  const std::size_t prompt = tokens.size();
+  if (prompt <= bounds_.min_prefix_tokens) return std::nullopt;
+  const std::size_t limit = prompt - 1;
+  const base::Xxh3Digest domain_digest = ComputePrefixDomainDigest(domain);
+  const std::vector<base::Xxh3Digest> chain = ComputePrefixBlockChain(domain, tokens);
+  std::optional<PrefixHit> best;
+  RetentionClock::time_point best_refresh{};
+  for (const auto& [id, existing] : entries_) {
+    if (existing.entry_class != EntryClass::kPrefix || existing.domain_digest != domain_digest) {
+      continue;
+    }
+    const std::size_t len = existing.length();
+    if (len < bounds_.min_prefix_tokens || len > limit || Expired(existing, now) ||
+        existing.restore.Resume(len) != len) {
+      continue;
+    }
+    if (accept && !accept(id)) continue;
+    if (Common(existing, tokens, domain.conditioning, chain, true) < len) {
+      continue;
+    }
+    const bool better = !best || len > best->length ||
+                        (len == best->length &&
+                         (existing.last_refresh > best_refresh ||
+                          (existing.last_refresh == best_refresh && id > best->entry)));
+    if (better) {
+      best = PrefixHit{.entry = id, .state = existing.state, .length = len};
+      best_refresh = existing.last_refresh;
+    }
+  }
+  return best;
+}
+
 std::expected<PublishResult, std::string> RetentionIndex::Adopt(const AdoptedEntry& adopted,
                                                                 RetentionClock::time_point now) {
   const Publication publication{.tokens = adopted.tokens, .restore = adopted.restore, .state = 0};

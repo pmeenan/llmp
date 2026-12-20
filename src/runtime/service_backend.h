@@ -29,6 +29,7 @@
 #include "scheduler/cohort_schedule.h"
 namespace llmp::runtime::service_detail {
 inline constexpr std::uint32_t kMinServingSharedPrefixTokens = 64;
+inline constexpr std::uint32_t kMinInFlightPrefixTokens = 256;
 
 inline std::uint32_t ServingPrefixBoundary(std::uint32_t prefix_boundary) noexcept {
   return prefix_boundary >= kMinServingSharedPrefixTokens ? prefix_boundary : 0U;
@@ -210,6 +211,14 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     const std::uint64_t swap_bytes;
     std::uint64_t cached_prefix_hash = 0;
     std::uint32_t cached_prefix_tokens = 0;
+    // Cohort-level in-flight prefix leader/follower (BP-19): while waiting
+    // for an earlier-admitted leader to publish a shared prefix of length
+    // `prefix_wait_tokens`, this follower stays unselected in Phase::kReuse.
+    // Identified by monotonic `admitted` id (never a raw pointer).
+    std::uint64_t prefix_leader_admitted = 0;
+    std::uint32_t prefix_wait_tokens = 0;
+    base::Xxh3Digest prefix_wait_digest{};
+    std::vector<base::Xxh3Digest> failed_prefix_digests;
     ChatOutput output;
     std::shared_ptr<api::LiteralOutput> literal;
     GenerateOptions options;
@@ -482,6 +491,13 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   Status CheckCohort(std::span<api::CooperativeBackend::Work* const> work) const;
 
   Status SelectCohort();
+
+  // BP-19: coordinates in-flight shared-prefix leaders/followers inside
+  // lane_ without holding any lock across GPU/disk waits. Populates `held`
+  // with followers that stay unselected in Phase::kReuse until their leader
+  // publishes (or falls back if cancelled/failed).
+  void CoordinatePrefixLeaders(std::span<api::CooperativeBackend::Work* const> work,
+                               std::vector<bool>& held);
 
   static std::expected<std::unique_ptr<Llm::PromptSession>, std::string> WorkPrompt(
       ChatWork& frame);

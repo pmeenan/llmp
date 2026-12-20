@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cstddef>
 #include <format>
+#include <limits>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -256,10 +258,69 @@ std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
   return true;
 }
 
+std::uint32_t Llm::PromptSession::reusable_rows() const {
+  return model_.ReusableFor(branch_, tokens_, fresh_, resume_);
+}
+
+std::uint32_t Llm::PromptSession::SetPrefixBoundary(std::uint32_t boundary) {
+  base::Check(phase_ == Phase::kReuse, "prefix boundary changes only before reuse");
+  if (boundary >= tokens_.size()) {
+    prefix_boundary_ = 0U;
+  } else if (stable_boundary_ != 0 && boundary > stable_boundary_) {
+    prefix_boundary_ = stable_boundary_;
+  } else {
+    prefix_boundary_ = boundary;
+  }
+  return prefix_boundary_;
+}
+
+bool Llm::PromptSession::OfferEntry(StateHandle claim, std::size_t reuse, std::size_t sealed,
+                                    std::uint64_t spilled,
+                                    std::span<const std::uint32_t> stage_counts) {
+  base::Check(phase_ == Phase::kReuse, "an entry offer changes only before reuse");
+  if ((claim == 0) == (spilled == 0) || reuse == 0 || reuse >= tokens_.size() || reuse > sealed) {
+    return false;
+  }
+  if (entry_offer_ && (reuse < entry_offer_->reuse ||
+                       (reuse == entry_offer_->reuse && claim == entry_offer_->claim &&
+                        spilled == entry_offer_->spilled))) {
+    return false;
+  }
+  entry_offer_ =
+      Branch::EntryOffer{.claim = claim,
+                         .reuse = reuse,
+                         .sealed = sealed,
+                         .prefix = base::Xxh3_128(std::as_bytes(std::span(tokens_).first(reuse))),
+                         .spilled = spilled,
+                         .stage_counts = {stage_counts.begin(), stage_counts.end()}};
+  return true;
+}
+
 bool Llm::PrefixEntriesSupported() const {
   if (!runner_ || node_ == nullptr || !prefix_entry_) return false;
   const en::SlotLifecycle& slots = runner_->slots();
   return slots.layout(0).bytes != 0 && slots.layout(0).extent == model::kStateExtent;
+}
+
+std::size_t Llm::PrefixBlockAlignment() const {
+  std::size_t align = 1;
+  if (!runner_) return align;
+  const en::SlotLifecycle& slots = runner_->slots();
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    const auto& layout = slots.layout(s);
+    for (const auto& item : layout.items) {
+      if (item.contract.block_ratio > 1) {
+        const std::size_t ratio = item.contract.block_ratio;
+        const std::size_t step = ratio / std::gcd(align, ratio);
+        std::size_t next = 0;
+        if (__builtin_mul_overflow(align, step, &next)) {
+          return std::numeric_limits<std::size_t>::max();
+        }
+        align = next;
+      }
+    }
+  }
+  return align;
 }
 
 void Llm::WantPrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t min_tokens) {

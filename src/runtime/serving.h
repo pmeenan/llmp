@@ -1583,6 +1583,30 @@ class Llm : public Served {
     // Its reuse settled: its first unit ran.
     bool started() const;
     bool scoring() const { return scoring_; }
+    // BP-19: cohort-level in-flight prefix leader/follower hooks (only before
+    // reuse settles; OfferEntry keeps the longest offer).
+    Phase phase() const { return phase_; }
+    std::uint32_t stable_boundary() const { return stable_boundary_; }
+    std::uint32_t prefix_boundary() const { return prefix_boundary_; }
+    // Clamps to stable_boundary_ when non-zero (0 if boundary >= prompt size)
+    // and returns the actual stored boundary.
+    std::uint32_t SetPrefixBoundary(std::uint32_t boundary);
+    std::uint32_t prefix_checkpoint_attempted() const { return prefix_checkpoint_attempted_; }
+    bool prefix_entry_published() const { return prefix_entry_published_; }
+    bool prefix_entry_pending() const { return prefix_entry_pending_; }
+    bool has_prefix_entry() const {
+      return prefix_entry_.has_value() && prefix_entry_->request_id != 0;
+    }
+    bool entry_offered() const { return entry_offer_.has_value(); }
+    std::size_t offered_reuse() const { return entry_offer_ ? entry_offer_->reuse : 0; }
+    std::size_t history_size() const { return branch_.history_.size(); }
+    std::span<const std::int32_t> tokens() const { return tokens_; }
+    bool fresh() const { return fresh_; }
+    bool resume() const { return resume_; }
+    std::uint32_t reusable_rows() const;
+    // Returns true when the offer is installed or replaces an existing one.
+    bool OfferEntry(StateHandle claim, std::size_t reuse, std::size_t sealed,
+                    std::uint64_t spilled = 0, std::span<const std::uint32_t> stage_counts = {});
     // A hidden prompt's (Branch::BeginHiddenPrompt): whether it is one, and
     // the rows its completed chunks published to its port so far.
     bool hidden() const { return hidden_; }
@@ -1665,7 +1689,7 @@ class Llm : public Served {
     MemoryCharge tokens_charge_;
     std::vector<std::int32_t> tokens_;
     const std::uint32_t stable_boundary_;
-    const std::uint32_t prefix_boundary_ = 0;
+    std::uint32_t prefix_boundary_ = 0;
     // The entry its admission offered (R5b2b), taken from the branch when
     // the session began, so no other request's prompt can use it. Mutable:
     // ReusePrompt sees the session const; a capacity refusal puts it back
@@ -1733,6 +1757,10 @@ class Llm : public Served {
     bool checkpoint_pending_ = false;
     bool prefix_checkpoint_pending_ = false;
     bool prefix_entry_pending_ = false;
+    bool stable_split_ = false;
+    bool prefix_split_ = false;
+    std::uint32_t prefix_checkpoint_attempted_ = 0;
+    bool prefix_entry_published_ = false;
     bool complete_ = false;
     bool finished_ = false;
     bool advancing_ = false;
@@ -1817,6 +1845,9 @@ class Llm : public Served {
   // R5b6: whether this model supports shared-prefix entries over blocks
   // (stage 0 has state-block granularity).
   bool PrefixEntriesSupported() const;
+  // BP-19: alignment required for a shared-prefix boundary (lcm of compressor
+  // block_ratios across all stages; 1 when none exceed 1).
+  std::size_t PrefixBlockAlignment() const;
   // R5b6: marks the next prompt on `branch` as eligible to publish a
   // shared-prefix entry over blocks (`request_id == 0` clears it).
   void WantPrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t min_tokens);

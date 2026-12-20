@@ -455,12 +455,16 @@ std::size_t SharedPrefixTransfers::WaitersOn(std::uint64_t ticket_id) const noex
 std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePrefixBoundaries(
     const PrefixDomain& domain, const chat::Conversation& conversation,
     const chat::ChatTemplate& chat_template, const tokenizer::Tokenizer& tokenizer,
-    std::span<const std::int32_t> full_prompt_tokens) {
+    std::span<const std::int32_t> full_prompt_tokens, const BoundaryEncodeFn& encode,
+    const std::function<bool()>* cancelled) {
   if (conversation.messages.empty() || full_prompt_tokens.empty()) {
     return std::vector<MessagePrefixBoundary>{};
   }
   std::vector<MessagePrefixBoundary> boundaries;
   for (std::size_t m = 1; m <= conversation.messages.size(); ++m) {
+    if (cancelled != nullptr && *cancelled && (*cancelled)()) {
+      break;
+    }
     chat::Conversation prefix_conv;
     prefix_conv.messages.assign(conversation.messages.begin(),
                                 conversation.messages.begin() + static_cast<std::ptrdiff_t>(m));
@@ -474,14 +478,19 @@ std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePr
     prefix_conv.max_live_bytes = conversation.max_live_bytes;
     prefix_conv.max_projection_bytes = conversation.max_projection_bytes;
 
-    auto rendered = chat_template.Render(prefix_conv);
+    auto rendered = chat_template.Render(prefix_conv, {}, cancelled);
     if (!rendered) {
       return std::unexpected(rendered.error().ToString());
     }
 
     std::vector<tokenizer::TokenId> prefix_tokens;
-    if (auto enc = tokenizer.EncodeMarked(rendered->text, rendered->specials, {}, prefix_tokens);
-        !enc) {
+    if (encode) {
+      if (!encode(rendered->text, rendered->specials, prefix_tokens)) {
+        break;
+      }
+    } else if (auto enc =
+                   tokenizer.EncodeMarked(rendered->text, rendered->specials, {}, prefix_tokens);
+               !enc) {
       return std::unexpected(enc.error().ToString());
     }
 
@@ -502,9 +511,14 @@ std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePr
 
 std::expected<ReplyDivergenceBoundary, std::string> DiscoverReplyDivergenceBoundary(
     const chat::Conversation& completed_turn, const chat::ChatTemplate& chat_template,
-    const tokenizer::Tokenizer& tokenizer, std::span<const std::int32_t> open_turn_tokens) {
+    const tokenizer::Tokenizer& tokenizer, std::span<const std::int32_t> open_turn_tokens,
+    const BoundaryEncodeFn& encode, const std::function<bool()>* cancelled,
+    const std::optional<chat::jinja::CivilTime>& now) {
   if (completed_turn.messages.empty()) {
     return ReplyDivergenceBoundary{};
+  }
+  if (cancelled != nullptr && *cancelled && (*cancelled)()) {
+    return std::unexpected("boundary discovery cancelled");
   }
 
   chat::Conversation conv_a = completed_turn;
@@ -519,25 +533,34 @@ std::expected<ReplyDivergenceBoundary, std::string> DiscoverReplyDivergenceBound
       .content = "__llmp_diff_marker_beta__",
   });
 
-  auto rendered_a = chat_template.Render(conv_a);
+  auto rendered_a = chat_template.Render(conv_a, now, cancelled);
   if (!rendered_a) {
     return std::unexpected(rendered_a.error().ToString());
   }
-  auto rendered_b = chat_template.Render(conv_b);
+  if (cancelled != nullptr && *cancelled && (*cancelled)()) {
+    return std::unexpected("boundary discovery cancelled");
+  }
+  auto rendered_b = chat_template.Render(conv_b, now, cancelled);
   if (!rendered_b) {
     return std::unexpected(rendered_b.error().ToString());
   }
 
   std::vector<tokenizer::TokenId> tokens_a;
-  if (auto enc_a = tokenizer.EncodeMarked(rendered_a->text, rendered_a->specials, {}, tokens_a);
-      !enc_a) {
-    return std::unexpected(enc_a.error().ToString());
-  }
-
   std::vector<tokenizer::TokenId> tokens_b;
-  if (auto enc_b = tokenizer.EncodeMarked(rendered_b->text, rendered_b->specials, {}, tokens_b);
-      !enc_b) {
-    return std::unexpected(enc_b.error().ToString());
+  if (encode) {
+    if (!encode(rendered_a->text, rendered_a->specials, tokens_a) ||
+        !encode(rendered_b->text, rendered_b->specials, tokens_b)) {
+      return std::unexpected("boundary discovery encode refused");
+    }
+  } else {
+    if (auto enc_a = tokenizer.EncodeMarked(rendered_a->text, rendered_a->specials, {}, tokens_a);
+        !enc_a) {
+      return std::unexpected(enc_a.error().ToString());
+    }
+    if (auto enc_b = tokenizer.EncodeMarked(rendered_b->text, rendered_b->specials, {}, tokens_b);
+        !enc_b) {
+      return std::unexpected(enc_b.error().ToString());
+    }
   }
 
   const std::size_t diff_prefix = CommonPrefix(tokens_a, tokens_b);

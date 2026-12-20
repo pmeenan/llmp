@@ -12,6 +12,7 @@
 #include "base/work_pulse.h"
 #include "base/xxh3.h"
 #include "runtime/service_backend.h"
+#include "runtime/turn_reuse.h"
 
 namespace llmp::runtime::service_detail {
 namespace {
@@ -835,6 +836,12 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::LaneUnit(
       break;
   }
 
+  // BP-19: coordinate in-flight shared-prefix leaders/followers before
+  // selecting prompt units so 2+ concurrent requests sharing an uncached
+  // prefix prefill it once and fork zero-copy from the leader's entry.
+  std::vector<bool> held_prefix(work.size(), false);
+  CoordinatePrefixLeaders(work, held_prefix);
+
   // The schedule (cohort_schedule.h): the prompt with the fewest tokens
   // left goes next, a long one passed over for a bounded number of units,
   // and a generating member waits for at most one prompt unit.
@@ -847,10 +854,14 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::LaneUnit(
            (frame.stage == ChatWork::Stage::kPrompt || frame.stage == ChatWork::Stage::kMedia) &&
            frame.wait == CapacityWait::kNone;
   });
-  for (auto* base : work) {
+  for (std::size_t wi = 0; wi < work.size(); ++wi) {
+    auto* base = work[wi];
     auto& frame = static_cast<ChatWork&>(*base);
     if (frame.wait != CapacityWait::kNone) {
       continue;  // waits for state capacity (cohort_capacity.h)
+    }
+    if (held_prefix[wi]) {
+      continue;  // waits in Phase::kReuse for its prefix leader (BP-19)
     }
     if (frame.stage == ChatWork::Stage::kOutput) {
       paused = paused || frame.exchange.Paused();
@@ -1767,6 +1778,252 @@ std::uint64_t NodeBackend::SwapBytes(Llm& model) const {
     bytes += used(static_cast<Llm&>(*outgoing));
   }
   return bytes;
+}
+
+void NodeBackend::CoordinatePrefixLeaders(std::span<api::CooperativeBackend::Work* const> work,
+                                          std::vector<bool>& held) {
+  held.assign(work.size(), false);
+  ServingRetention* retention = server_.retention_entries();
+  if (retention == nullptr || lane_ == nullptr || lane_->model == nullptr ||
+      !lane_->model->PrefixEntriesSupported() || server_.RetainedCap() == 0) {
+    for (auto* base : work) {
+      auto& f = static_cast<ChatWork&>(*base);
+      f.prefix_leader_admitted = 0;
+      f.prefix_wait_tokens = 0;
+    }
+    return;
+  }
+  Llm& model = *lane_->model;
+  const std::size_t min_tokens =
+      std::max<std::size_t>(kMinInFlightPrefixTokens, retention->min_prefix_tokens());
+  const PrefixDomain domain = model.PrefixDomainFor();
+  const auto now = RetentionClock::now();
+
+  const auto eligible = [](const ChatWork& f) {
+    return f.stage == ChatWork::Stage::kPrompt && f.wait == CapacityWait::kNone && !f.terminal() &&
+           f.prompt_session != nullptr && !f.prompt_session->done() &&
+           !f.prompt_session->scoring() && f.literal == nullptr && f.media.empty() && !f.resume &&
+           !f.continued;
+  };
+  const auto has_failed = [](const ChatWork& f, const base::Xxh3Digest& d) {
+    return std::ranges::find(f.failed_prefix_digests, d) != f.failed_prefix_digests.end();
+  };
+  const auto raw_common_prefix = [](std::span<const std::int32_t> a,
+                                    std::span<const std::int32_t> b) -> std::size_t {
+    if (a.size() <= 1 || b.size() <= 1) return 0;
+    return std::min({CommonPrefix(a, b), a.size() - 1, b.size() - 1});
+  };
+  const auto prefix_digest = [](std::span<const std::int32_t> tokens, std::size_t len) {
+    return base::Xxh3_128(std::as_bytes(tokens.first(len)));
+  };
+  const auto effective_declared = [min_tokens](const ChatWork& w) -> std::size_t {
+    const std::size_t d = ServingPrefixBoundary(w.rendered.prefix_boundary);
+    if (d < min_tokens || d >= w.prompt_session->tokens().size()) return 0;
+    const std::size_t sb = w.prompt_session->stable_boundary();
+    if (sb != 0 && d > sb) return 0;
+    return d;
+  };
+
+  // Pass 1: offer any newly published prefix entry to Phase::kReuse sessions,
+  // keep/release followers bound to an existing leader, and track active
+  // unstarted leaders so Pass 3 never overwrites their elected boundary.
+  std::vector<bool> active_leader(work.size(), false);
+  for (std::size_t i = 0; i < work.size(); ++i) {
+    auto& f = static_cast<ChatWork&>(*work[i]);
+    if (!eligible(f) || f.prompt_session->phase() != Llm::PromptSession::Phase::kReuse) {
+      f.prefix_leader_admitted = 0;
+      f.prefix_wait_tokens = 0;
+      continue;
+    }
+    const auto f_tokens = f.prompt_session->tokens();
+    if (auto hit = retention->FindPrefix(domain, f_tokens, now, model.has_entry_store())) {
+      if (f.prompt_session->OfferEntry(hit->claim, hit->length, hit->count, hit->spilled,
+                                       hit->stage_counts) &&
+          f.retention.id) {
+        (void)retention->RefreshPrefix(*f.retention.id, f_tokens.first(hit->length), now);
+      }
+      if (f.prefix_leader_admitted != 0 && hit->length >= f.prefix_wait_tokens) {
+        f.prefix_leader_admitted = 0;
+        f.prefix_wait_tokens = 0;
+        continue;
+      }
+    }
+    if (f.prefix_leader_admitted == 0) continue;
+    std::size_t leader_idx = work.size();
+    for (std::size_t li = 0; li < work.size(); ++li) {
+      const auto& other = static_cast<const ChatWork&>(*work[li]);
+      if (other.admitted == f.prefix_leader_admitted) {
+        leader_idx = li;
+        break;
+      }
+    }
+    if (leader_idx == work.size() || !eligible(static_cast<const ChatWork&>(*work[leader_idx]))) {
+      // Leader cancelled, failed, preempted, or retired before publishing:
+      // clear without marking bypassed so a surviving peer can be promoted.
+      f.prefix_leader_admitted = 0;
+      f.prefix_wait_tokens = 0;
+      continue;
+    }
+    const auto& ls = *static_cast<const ChatWork&>(*work[leader_idx]).prompt_session;
+    // Only inspect ls.history_size() after kReuse settles; while still in
+    // Phase::kReuse it holds the previous slot occupant's history.
+    const bool past_boundary =
+        ls.prefix_checkpoint_attempted() == f.prefix_wait_tokens ||
+        (ls.phase() != Llm::PromptSession::Phase::kReuse &&
+         (ls.history_size() > f.prefix_wait_tokens || !ls.prefix_entry_pending() ||
+          ls.prefix_boundary() != f.prefix_wait_tokens));
+    if (past_boundary) {
+      if (!has_failed(f, f.prefix_wait_digest)) {
+        f.failed_prefix_digests.push_back(f.prefix_wait_digest);
+      }
+      f.prefix_leader_admitted = 0;
+      f.prefix_wait_tokens = 0;
+      continue;
+    }
+    held[i] = true;
+    if (ls.phase() == Llm::PromptSession::Phase::kReuse) {
+      active_leader[leader_idx] = true;
+    }
+  }
+
+  // Pass 2: attach newly arriving Phase::kReuse sessions to an already-active
+  // leader (started or unstarted) heading toward a matching prefix_boundary_.
+  for (std::size_t i = 0; i < work.size(); ++i) {
+    if (held[i] || active_leader[i]) continue;
+    auto& f = static_cast<ChatWork&>(*work[i]);
+    if (!eligible(f) || f.prompt_session->phase() != Llm::PromptSession::Phase::kReuse ||
+        f.prefix_leader_admitted != 0) {
+      continue;
+    }
+    const auto f_tokens = f.prompt_session->tokens();
+    const std::size_t f_reusable = f.prompt_session->reusable_rows();
+    for (std::size_t li = 0; li < work.size(); ++li) {
+      if (li == i) continue;
+      const auto& leader = static_cast<const ChatWork&>(*work[li]);
+      if (!eligible(leader) || leader.request.retain == RetainMode::kNoRetain) continue;
+      const auto& ls = *leader.prompt_session;
+      const bool started_leader =
+          (ls.phase() == Llm::PromptSession::Phase::kChunk ||
+           ls.phase() == Llm::PromptSession::Phase::kCheckpoint) &&
+          ls.prefix_entry_pending() && ls.history_size() <= ls.prefix_boundary();
+      const bool unstarted_leader =
+          active_leader[li] && ls.phase() == Llm::PromptSession::Phase::kReuse &&
+          ls.has_prefix_entry();
+      if (!started_leader && !unstarted_leader) continue;
+      const std::size_t boundary = ls.prefix_boundary();
+      if (boundary < min_tokens) continue;
+      // D-055: cross-scope coordination may only use the leader's declared
+      // template boundary, never a dynamically synthesized user-text prefix.
+      if (leader.request.principal_scope != f.request.principal_scope &&
+          boundary != effective_declared(leader)) {
+        continue;
+      }
+      if (raw_common_prefix(ls.tokens(), f_tokens) < boundary) continue;
+      if (f.prompt_session->offered_reuse() >= boundary || f_reusable >= boundary) continue;
+      const base::Xxh3Digest digest = prefix_digest(f_tokens, boundary);
+      if (has_failed(f, digest)) continue;
+      f.prefix_leader_admitted = leader.admitted;
+      f.prefix_wait_tokens = static_cast<std::uint32_t>(boundary);
+      f.prefix_wait_digest = digest;
+      held[i] = true;
+      break;
+    }
+  }
+
+  // Pass 3: elect earliest-admitted leader among remaining unheld, unelected
+  // Phase::kReuse sessions sharing an uncached common prefix >= min_tokens.
+  std::vector<std::size_t> reuse_idx;
+  for (std::size_t i = 0; i < work.size(); ++i) {
+    if (held[i] || active_leader[i]) continue;
+    const auto& f = static_cast<const ChatWork&>(*work[i]);
+    if (!eligible(f) || f.prompt_session->phase() != Llm::PromptSession::Phase::kReuse ||
+        f.prefix_leader_admitted != 0) {
+      continue;
+    }
+    reuse_idx.push_back(i);
+  }
+  if (reuse_idx.size() < 2) return;
+  std::ranges::sort(reuse_idx, [&](std::size_t a, std::size_t b) {
+    return static_cast<const ChatWork&>(*work[a]).admitted <
+           static_cast<const ChatWork&>(*work[b]).admitted;
+  });
+  std::vector<bool> claimed(work.size(), false);
+  for (const std::size_t li : reuse_idx) {
+    if (claimed[li] || held[li]) continue;
+    auto& leader = static_cast<ChatWork&>(*work[li]);
+    if (leader.request.retain == RetainMode::kNoRetain || !leader.retention.id ||
+        !retention->CanPublishPrefix(*leader.retention.id) ||
+        !leader.prompt_session->has_prefix_entry()) {
+      continue;
+    }
+    const auto l_tokens = leader.prompt_session->tokens();
+    const std::size_t l_reusable = leader.prompt_session->reusable_rows();
+    const std::size_t l_offered = leader.prompt_session->offered_reuse();
+    const std::size_t l_stable = leader.prompt_session->stable_boundary();
+    const std::size_t l_cap = l_stable != 0 ? l_stable : l_tokens.size() - 1;
+    const std::size_t l_declared = effective_declared(leader);
+
+    const auto valid_for_leader = [&](std::size_t b) -> bool {
+      if (b < min_tokens || b >= l_tokens.size() || b > l_cap) return false;
+      if (l_reusable > b || l_offered > b) return false;
+      return !has_failed(leader, prefix_digest(l_tokens, b));
+    };
+    const auto can_follow = [&](const ChatWork& follower, std::size_t b, bool is_declared) -> bool {
+      const bool same_scope = leader.request.principal_scope == follower.request.principal_scope;
+      if (!same_scope && !is_declared) return false;
+      const auto f_tokens = follower.prompt_session->tokens();
+      if (raw_common_prefix(l_tokens, f_tokens) < b) return false;
+      if (follower.prompt_session->offered_reuse() >= b) return false;
+      if (follower.prompt_session->reusable_rows() >= b) return false;
+      return !has_failed(follower, prefix_digest(f_tokens, b));
+    };
+
+    std::size_t best_len = 0;
+    // Coordinate strictly on the leader's declared template boundary (D-055:
+    // never synthesize arbitrary mid-message kPrefix boundaries that could
+    // leak private user text across scopes or overwrite a declared boundary).
+    if (l_declared != 0 && valid_for_leader(l_declared)) {
+      for (const std::size_t fi : reuse_idx) {
+        if (fi == li || claimed[fi] || held[fi]) continue;
+        const auto& follower = static_cast<const ChatWork&>(*work[fi]);
+        if (can_follow(follower, l_declared, /*is_declared=*/true)) {
+          best_len = l_declared;
+          break;
+        }
+      }
+    }
+    if (best_len < min_tokens) continue;
+    const std::uint32_t prev_boundary = leader.prompt_session->prefix_boundary();
+    const std::uint32_t actual =
+        leader.prompt_session->SetPrefixBoundary(static_cast<std::uint32_t>(best_len));
+    if (actual < min_tokens || actual != best_len || !valid_for_leader(actual)) {
+      leader.prompt_session->SetPrefixBoundary(prev_boundary);
+      continue;
+    }
+    std::vector<std::size_t> followers;
+    for (const std::size_t fi : reuse_idx) {
+      if (fi == li || claimed[fi] || held[fi]) continue;
+      const auto& follower = static_cast<const ChatWork&>(*work[fi]);
+      if (can_follow(follower, actual, /*is_declared=*/true)) {
+        followers.push_back(fi);
+      }
+    }
+    if (followers.empty()) {
+      leader.prompt_session->SetPrefixBoundary(prev_boundary);
+      continue;
+    }
+    claimed[li] = true;
+    active_leader[li] = true;
+    for (const std::size_t fi : followers) {
+      auto& follower = static_cast<ChatWork&>(*work[fi]);
+      const auto f_tokens = follower.prompt_session->tokens();
+      follower.prefix_leader_admitted = leader.admitted;
+      follower.prefix_wait_tokens = actual;
+      follower.prefix_wait_digest = prefix_digest(f_tokens, actual);
+      held[fi] = true;
+      claimed[fi] = true;
+    }
+  }
 }
 
 Status NodeBackend::CheckCohort(std::span<api::CooperativeBackend::Work* const> work) const {
