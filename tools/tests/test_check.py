@@ -9,6 +9,7 @@ import io
 import json
 import pathlib
 import sys
+import tarfile
 import tempfile
 import tomllib
 import types
@@ -49,8 +50,9 @@ class Tiers(unittest.TestCase):
 
     def test_spark_runs_the_cross_builds_on_the_named_host_only(self):
         self.assertEqual(self.names("spark", "s1"),
-                         ["cross@s1", "cross-asan@s1", "cross-tsan@s1", "pdl-audit@s1"])
-        with mock.patch.object(check, "run", return_value=0) as run:
+                         ["cross@s1", "cross-asan@s1", "cross-tsan@s1", "pdl-audit@s1", "aba-check@s1"])
+        with (mock.patch.object(check, "run", return_value=0) as run,
+              mock.patch.object(check, "aba_check", return_value=True) as aba):
             for step in check.plan("spark", None, "s1"):
                 self.assertTrue(step.run())
         builds, audit = run.call_args_list[:3], run.call_args_list[3]
@@ -62,6 +64,7 @@ class Tiers(unittest.TestCase):
         self.assertEqual(audit.args[0][:2], ["ssh", "s1"])
         self.assertIn("/src/runtime/llmp-runtime", audit.args[0][2])
         self.assertIn("pdl_audit", audit.kwargs["input"])
+        aba.assert_called_once_with("s1")
 
     def test_workstation_builds_are_locked_fresh_and_local(self):
         with mock.patch.object(check, "run", return_value=1) as run:
@@ -321,6 +324,147 @@ class ReferenceContainer(unittest.TestCase):
         self.assertEqual([c[1] for c in commands], ["build", "volume"])
         self.assertEqual(cleanup.call_args.args[0], ["docker", "volume", "rm", "-f", ref.volume])
         self.assertIn(f"could not remove the docker volume {ref.volume}", stdout.getvalue())
+
+
+class AbaCheck(unittest.TestCase):
+    def trial(self, ori, arm, outward_s, return_s, *, valid=True, status="accepted", reason="",
+              reused=5668, checks=None):
+        default_checks = {
+            "outward_zero_reuse": True,
+            "return_reused": True,
+            "cold_files_stayed_cold": True,
+            "history_caps_ok": True,
+            "outward_cap_ok": True,
+            "return_cap_ok": True,
+            "displacement_ok": True,
+            "spill_ok": True,
+        }
+        if checks:
+            default_checks.update(checks)
+        return {
+            "orientation": ori,
+            "cache": "warm",
+            "arm": arm,
+            "status": status,
+            "reason": reason,
+            "valid": valid,
+            "outward": {"first_token_s": outward_s, "reused": 0},
+            "return": {"first_token_s": return_s, "reused": reused},
+            "checks": default_checks,
+        }
+
+    def passing_report(self):
+        return {
+            "trials": [
+                self.trial("o1", "J-partial", 0.507, 0.166),
+                self.trial("o1", "J-spill", 0.434, 0.147),
+                self.trial("o2", "J-partial", 0.368, 0.343),
+                self.trial("o2", "J-spill", 0.284, 0.331),
+            ]
+        }
+
+    def test_passing_report_within_m1_thresholds(self):
+        self.assertEqual(check.aba_problems(self.passing_report()), [])
+        probe = types.SimpleNamespace(returncode=0, stdout="READY\n", stderr="")
+        smoke = types.SimpleNamespace(returncode=0, stdout=json.dumps(self.passing_report()).encode())
+        with (mock.patch.object(check.subprocess, "run", side_effect=[probe, smoke]) as run,
+              mock.patch.object(check, "log") as log):
+            self.assertTrue(check.aba_check("s1", runtime="/opt/llmp-runtime"))
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0][:5], ["ssh", "-o", "BatchMode=yes", "--", "s1"])
+        self.assertIn("m6_reference.py", run.call_args_list[1].args[0][5])
+        self.assertIsInstance(run.call_args_list[1].kwargs["input"], bytes)
+        self.assertIn(mock.call("aba-check@s1: passed"), log.call_args_list)
+
+    def test_threshold_breach_fails_even_when_smoke_exits_zero(self):
+        report = {
+            "trials": [
+                self.trial("o1", "J-partial", 1.001, 0.166),
+                self.trial("o1", "J-spill", 0.434, 0.501),
+                self.trial("o2", "J-partial", 0.801, 0.343),
+                self.trial("o2", "J-spill", 0.284, 0.701),
+            ]
+        }
+        problems = check.aba_problems(report)
+        self.assertEqual(len(problems), 4)
+        self.assertIn("o1/J-partial outward: first_token_s 1.001 s > threshold 1.000 s", problems)
+        self.assertIn("o1/J-spill return: first_token_s 0.501 s > threshold 0.500 s", problems)
+        self.assertIn("o2/J-partial outward: first_token_s 0.801 s > threshold 0.800 s", problems)
+        self.assertIn("o2/J-spill return: first_token_s 0.701 s > threshold 0.700 s", problems)
+
+        probe = types.SimpleNamespace(returncode=0, stdout="READY\n", stderr="")
+        smoke = types.SimpleNamespace(returncode=0, stdout=json.dumps(report).encode())
+        with (mock.patch.object(check.subprocess, "run", side_effect=[probe, smoke]),
+              mock.patch.object(check, "log")):
+            self.assertFalse(check.aba_check("s1", runtime="/opt/llmp-runtime"))
+
+    def test_correctness_failure_fails(self):
+        report = self.passing_report()
+        report["trials"][0] = self.trial(
+            "o1", "J-partial", 0.5, 0.16, valid=False, status="correctness_failure",
+            reason="correctness failure: return_reused, displacement_ok", reused=0,
+            checks={"return_reused": False, "displacement_ok": False})
+        report["trials"][3] = self.trial(
+            "o2", "J-spill", 0.28, 0.33, valid=True,
+            checks={"spill_ok": False})
+        problems = check.aba_problems(report)
+        self.assertTrue(any("o1/J-partial: status 'correctness_failure'" in p for p in problems))
+        self.assertTrue(any("o1/J-partial: correctness failure (return_reused, displacement_ok)" in p for p in problems))
+        self.assertTrue(any("o2/J-spill: correctness failure (spill_ok)" in p for p in problems))
+
+        probe = types.SimpleNamespace(returncode=0, stdout="READY\n", stderr="")
+        smoke = types.SimpleNamespace(returncode=1, stdout=json.dumps(report).encode())
+        with (mock.patch.object(check.subprocess, "run", side_effect=[probe, smoke]),
+              mock.patch.object(check, "log")):
+            self.assertFalse(check.aba_check("s1", runtime="/opt/llmp-runtime"))
+
+    def test_missing_duplicate_and_invalid_timing_fail(self):
+        report = {
+            "trials": [
+                self.trial("o1", "J-partial", float("nan"), True),
+                self.trial("o1", "J-partial", 0.5, 0.16),
+                self.trial("o1", "J-spill", 0.43, 0.14),
+                self.trial("o2", "J-partial", 0.36, 0.34),
+            ]
+        }
+        problems = check.aba_problems(report)
+        self.assertIn("o1/J-partial: duplicate trial", problems)
+        self.assertIn("o2/J-spill: missing trial", problems)
+        self.assertTrue(any("o1/J-partial outward: missing or invalid first_token_s" in p for p in problems))
+        self.assertTrue(any("o1/J-partial return: missing or invalid first_token_s" in p for p in problems))
+
+    def test_skips_cleanly_when_artifacts_or_trace_absent(self):
+        missing = ".local/share/llmp/m6-m0a/trace/token-arrays.json"
+        probe = types.SimpleNamespace(returncode=0, stdout=f"SKIP: {missing}\n", stderr="")
+        with (mock.patch.object(check.subprocess, "run", return_value=probe) as run,
+              mock.patch.object(check, "log") as log):
+            self.assertTrue(check.aba_check("s1", runtime="/opt/llmp-runtime"))
+        run.assert_called_once()
+        self.assertIn(mock.call(f"aba-check@s1: skipped (not staged: {missing})"), log.call_args_list)
+
+    def test_missing_runtime_or_invalid_output_fails(self):
+        missing_rt = types.SimpleNamespace(returncode=0, stdout="MISSING_RUNTIME\n", stderr="")
+        with (mock.patch.object(check.subprocess, "run", return_value=missing_rt) as run,
+              mock.patch.object(check, "log") as log):
+            self.assertFalse(check.aba_check("s1", runtime="/opt/missing"))
+        run.assert_called_once()
+        self.assertIn(mock.call("aba-check@s1: missing runtime /opt/missing"), log.call_args_list)
+
+        probe = types.SimpleNamespace(returncode=0, stdout="READY\n", stderr="")
+        bad_json = types.SimpleNamespace(returncode=0, stdout=b"not-json", stderr=b"")
+        with (mock.patch.object(check.subprocess, "run", side_effect=[probe, bad_json]),
+              mock.patch.object(check, "log")):
+            self.assertFalse(check.aba_check("s1", runtime="/opt/llmp-runtime"))
+
+    def test_bundle_contains_required_files_and_remote_command_cleans_up(self):
+        raw = check._aba_bundle_tar()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+            self.assertEqual(sorted(tar.getnames()), sorted(check.ABA_BUNDLE))
+        cmd = check.aba_remote_command(".cache/llmp/deploy/x/llmp-runtime")
+        self.assertIn("trap 'rm -rf \"$tmp\"' EXIT", cmd)
+        self.assertIn("--arms J-partial,J-spill", cmd)
+        self.assertIn("--orientations o1,o2", cmd)
+        self.assertIn("--cache warm", cmd)
 
 
 if __name__ == "__main__":

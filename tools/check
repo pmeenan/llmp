@@ -17,7 +17,9 @@ and CPU-only presets, builds the cross preset (its tests run in `spark`), then r
 copyleft-disabled (`--modules ''`, the core profile) build in the reference container, the arm64 package with
 its inventory and install test, and the confined-job proof. `spark` deploys the
 cross, cross-asan and cross-tsan builds to HOST and runs their tests there,
-GPU tests and leak detection included. Every build is --locked (tools/build),
+GPU tests and leak detection included, then runs pdl-audit and the warm-cache
+A->B->A retention regression check (aba-check, skipped when the M6 artifacts
+or trace are not staged). Every build is --locked (tools/build),
 the default modules (D-080) from locked sources only, and configured afresh, so nothing
 set in a build directory's cache carries into it. The steps never see the
 caller's compiler, CMake, test or sanitizer settings (IGNORED_ENV).
@@ -34,7 +36,9 @@ import argparse
 import concurrent.futures
 import dataclasses
 import hashlib
+import io
 import json
+import math
 import os
 import pathlib
 import platform
@@ -243,19 +247,196 @@ def tools_tests() -> bool:
     return run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools/tests"]) == 0
 
 
+# M1-derived warm-cache A->B->A regression thresholds (docs/experiments/m6-acceptance/m1-results.md).
+ABA_ARMS = ("J-partial", "J-spill")
+ABA_ORIENTATIONS = ("o1", "o2")
+ABA_CACHE = "warm"
+ABA_THRESHOLDS = {
+    "o1": {"outward": 1.0, "return": 0.5},
+    "o2": {"outward": 0.8, "return": 0.7},
+}
+ABA_REQUIRED_CHECKS = ("return_reused", "displacement_ok", "spill_ok")
+ABA_INSTALLED = ".local/share/llmp/selfart-v1-artifacts"
+ABA_TRACE_DIR = ".local/share/llmp/m6-m0a/trace"
+ABA_BUDGETS = "docs/experiments/m6-acceptance/budgets.json"
+ABA_TRACE = "docs/experiments/m6-acceptance/trace.json"
+ABA_BUNDLE = (
+    "tools/m6_reference.py",
+    "tools/m6_abba.py",
+    "tools/m6_trace.py",
+    "tools/m6_stats.py",
+    ABA_BUDGETS,
+    ABA_TRACE,
+)
+
+
+def deployed_runtime() -> str:
+    """The cross build's deployed llmp-runtime path relative to $HOME on the Spark."""
+    local = REPO / "build" / "cross"  # tools/build deploy's directory for it
+    tag = hashlib.sha256(str(local).encode()).hexdigest()[:16]
+    return f".cache/llmp/deploy/cross-{tag}/src/runtime/llmp-runtime"
+
+
 def pdl_audit(host: str) -> bool:
     """tools/pdl_audit.py on the Spark over the cross build's deployed runtime (RE-069).
 
     The runtime holds every production kernel. Its objects stay here, and
     cuobjdump, which the SDK does not pin, is the Spark's own CUDA's.
     """
-    local = REPO / "build" / "cross"  # tools/build deploy's directory for it
-    tag = hashlib.sha256(str(local).encode()).hexdigest()[:16]
-    runtime = f".cache/llmp/deploy/cross-{tag}/src/runtime/llmp-runtime"
+    runtime = deployed_runtime()
     remote = ('cd "$HOME" && c="$(command -v cuobjdump || echo /usr/local/cuda/bin/cuobjdump)" && '
               f'exec python3 - --cuobjdump "$c" {shlex.quote(runtime)}')
     script = (REPO / "tools" / "pdl_audit.py").read_text()
     return run(["ssh", host, remote], input=script, text=True) == 0
+
+
+def aba_problems(report: dict, thresholds: dict[str, dict[str, float]] = ABA_THRESHOLDS,
+                 arms: tuple[str, ...] = ABA_ARMS,
+                 orientations: tuple[str, ...] = ABA_ORIENTATIONS) -> list[str]:
+    """Correctness and M1-derived latency threshold problems in an A->B->A smoke report."""
+    problems: list[str] = []
+    seen: dict[tuple[str, str], dict] = {}
+    for trial in report.get("trials", []):
+        key = (trial.get("orientation"), trial.get("arm"))
+        if key in seen:
+            problems.append(f"{key[0]}/{key[1]}: duplicate trial")
+            continue
+        seen[key] = trial
+    for ori in orientations:
+        for arm in arms:
+            label = f"{ori}/{arm}"
+            trial = seen.get((ori, arm))
+            if trial is None:
+                problems.append(f"{label}: missing trial")
+                continue
+            status = trial.get("status")
+            if status != "accepted":
+                reason = trial.get("reason") or "no reason recorded"
+                problems.append(f"{label}: status {status!r} ({reason})")
+            checks = trial.get("checks") or {}
+            failed_checks = [k for k in ABA_REQUIRED_CHECKS if checks.get(k) is not True]
+            failed_checks += [k for k, ok in sorted(checks.items())
+                              if k not in ABA_REQUIRED_CHECKS and ok is not True]
+            if trial.get("valid") is not True or failed_checks:
+                detail = ", ".join(failed_checks) if failed_checks else "valid is not true"
+                problems.append(f"{label}: correctness failure ({detail})")
+            for direction in ("outward", "return"):
+                limit = thresholds[ori][direction]
+                phase = trial.get(direction) or {}
+                elapsed = phase.get("first_token_s")
+                if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not math.isfinite(elapsed):
+                    problems.append(f"{label} {direction}: missing or invalid first_token_s ({elapsed!r})")
+                elif elapsed > limit:
+                    problems.append(f"{label} {direction}: first_token_s {elapsed:.3f} s > threshold {limit:.3f} s")
+    return problems
+
+
+def _aba_bundle_tar() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for rel in ABA_BUNDLE:
+            tar.add(REPO / rel, arcname=rel, recursive=False)
+    return buf.getvalue()
+
+
+def aba_remote_command(runtime: str) -> str:
+    """Remote shell command that extracts _aba_bundle_tar() and runs m6_reference.py smoke."""
+    return "\n".join((
+        "set -eu",
+        'cd "$HOME"',
+        f"rt={shlex.quote(runtime)}",
+        'tmp="$(mktemp -d "${TMPDIR:-/tmp}/llmp-aba-check.XXXXXX")"',
+        'trap \'rm -rf "$tmp"\' EXIT',
+        'tar -xf - -C "$tmp"',
+        "rc=0",
+        'python3 "$tmp/tools/m6_reference.py" smoke '
+        '--work "$tmp/work" '
+        '--runtime "$rt" '
+        f'--installed "$HOME/{ABA_INSTALLED}" '
+        f'--budgets "$tmp/{ABA_BUDGETS}" '
+        f'--trace "$tmp/{ABA_TRACE}" '
+        f'--trace-dir "$HOME/{ABA_TRACE_DIR}" '
+        f'--arms {",".join(ABA_ARMS)} '
+        f'--orientations {",".join(ABA_ORIENTATIONS)} '
+        f'--cache {ABA_CACHE} '
+        '--out "$tmp/report.json" >&2 || rc=$?',
+        'if [ -f "$tmp/report.json" ]; then cat "$tmp/report.json"; fi',
+        'exit "$rc"',
+    ))
+
+
+def aba_check(host: str, runtime: str | None = None) -> bool:
+    """Fast warm-cache A->B->A retention regression check on the Spark (M2, M1 thresholds).
+
+    Runs 1 repetition of J-partial and J-spill in both orientations (o1, o2)
+    with warm cache against the staged Qwen2.5-0.5B FP16/EXL3 artifacts and
+    m6-m0a/trace. Skips cleanly when the artifacts or trace are not staged.
+    """
+    import m6_reference  # noqa: E402 (lazy: avoids ctypes.CDLL mincore at module import)
+
+    rt = runtime or deployed_runtime()
+    required = [
+        f"{ABA_INSTALLED}/{m6_reference.DEFAULT_ARTIFACTS['fp16']}",
+        f"{ABA_INSTALLED}/{m6_reference.DEFAULT_ARTIFACTS['exl3']}",
+        f"{ABA_TRACE_DIR}/token-arrays.json",
+    ]
+    probe_script = "\n".join((
+        'cd "$HOME"',
+        'missing=""',
+        f'for p in {" ".join(shlex.quote(p) for p in required)}; do',
+        '  [ -e "$p" ] || missing="$missing $p"',
+        "done",
+        'if [ -n "$missing" ]; then echo "SKIP:$missing"; exit 0; fi',
+        f'if [ ! -x {shlex.quote(rt)} ]; then echo "MISSING_RUNTIME"; exit 0; fi',
+        'echo "READY"',
+    ))
+    log(f"$ ssh -o BatchMode=yes -- {host} <aba-check probe>")
+    probe = subprocess.run(["ssh", "-o", "BatchMode=yes", "--", host, probe_script],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:
+        log(f"aba-check@{host}: probe failed (exit {probe.returncode}): {probe.stderr.strip()}")
+        return False
+    reply = probe.stdout.strip()
+    if reply.startswith("SKIP:"):
+        log(f"aba-check@{host}: skipped (not staged:{reply[5:]})")
+        return True
+    if reply == "MISSING_RUNTIME":
+        log(f"aba-check@{host}: missing runtime {rt}")
+        return False
+    if reply != "READY":
+        log(f"aba-check@{host}: unexpected probe reply: {reply!r}")
+        return False
+
+    bundle = _aba_bundle_tar()
+    log(f"$ ssh -o BatchMode=yes -- {host} <m6_reference.py smoke "
+        f"{','.join(ABA_ARMS)} {','.join(ABA_ORIENTATIONS)} {ABA_CACHE}>")
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "--", host, aba_remote_command(rt)],
+                            input=bundle, stdout=subprocess.PIPE)
+    raw = result.stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        log(f"aba-check@{host}: no report produced (exit {result.returncode})")
+        return False
+    try:
+        report = json.loads(raw)
+    except ValueError as e:
+        log(f"aba-check@{host}: invalid JSON report (exit {result.returncode}): {e}")
+        return False
+    for trial in report.get("trials", []):
+        ori, arm = trial.get("orientation"), trial.get("arm")
+        limits = ABA_THRESHOLDS.get(ori, {})
+        out_s = (trial.get("outward") or {}).get("first_token_s")
+        ret_s = (trial.get("return") or {}).get("first_token_s")
+        reused = (trial.get("return") or {}).get("reused")
+        out_txt = f"{out_s:.3f}" if isinstance(out_s, (int, float)) else str(out_s)
+        ret_txt = f"{ret_s:.3f}" if isinstance(ret_s, (int, float)) else str(ret_s)
+        log(f"aba-check@{host}: {ori}/{arm} outward={out_txt}s (<={limits.get('outward')}s) "
+            f"return={ret_txt}s (<={limits.get('return')}s) reused={reused} valid={trial.get('valid')}")
+    problems = aba_problems(report)
+    for problem in problems:
+        log(f"aba-check@{host}: {problem}")
+    ok = result.returncode == 0 and not problems
+    log(f"aba-check@{host}: " + ("passed" if ok else f"{len(problems)} problem(s), exit {result.returncode}"))
+    return ok
 
 
 def build_and_test(preset: str, host: str | None = None, ctest_args: tuple[str, ...] = ()) -> bool:
@@ -420,7 +601,9 @@ def plan(tier: str, sdk: sdklib.Sdk | None, host: str | None = None) -> list[Ste
             ("cross-asan", "ASan, UBSan and LeakSanitizer non-model tests on the Spark, GPU tests included"),
             ("cross-tsan", "ThreadSanitizer non-model tests on the Spark, GPU tests included"))] + [
             Step(f"pdl-audit@{host}", "no memory access the runtime's SASS places before a PDL wait "
-                 "(tools/pdl_audit.py, RE-069)", lambda: pdl_audit(host))]
+                 "(tools/pdl_audit.py, RE-069)", lambda: pdl_audit(host)),
+            Step(f"aba-check@{host}", "A->B->A retention regression check (J-partial, J-spill; o1, o2; warm cache) "
+                 "with M1-derived thresholds", lambda: aba_check(host))]
     steps = [
         Step("format", "clang-format --dry-run --Werror on llmpalooza's C++ and CUDA sources", lambda: check_format(sdk)),
         Step("reuse", "REUSE lint: copyright and license information for every file (D-029)",
