@@ -6278,6 +6278,60 @@ std::expected<void, KernelFailure> RunFusedL2Clip(LaunchContext& launch,
 
 namespace {
 
+__global__ void Llama4QueryScaleKernel(const float* __restrict__ q,
+                                       const std::int32_t* __restrict__ pos,
+                                       float* __restrict__ out, std::int64_t row_elems,
+                                       std::int64_t rows, float beta, std::int32_t orig_ctx) {
+  const std::int64_t r = static_cast<std::int64_t>(blockIdx.x);
+  if (r >= rows) return;
+  __shared__ float s_scale;
+  if (threadIdx.x == 0) {
+    const std::int32_t p = pos[r];
+    s_scale =
+        (beta > 0.0f && orig_ctx > 0 && p >= orig_ctx)
+            ? static_cast<float>(
+                  1.0 + (static_cast<double>(beta) *
+                         log1p(floor(static_cast<double>(p) / static_cast<double>(orig_ctx)))))
+            : 1.0f;
+  }
+  __syncthreads();
+  const float scale = s_scale;
+  const std::int64_t base = r * row_elems;
+  for (std::int64_t i = static_cast<std::int64_t>(threadIdx.x); i < row_elems;
+       i += static_cast<std::int64_t>(blockDim.x)) {
+    out[base + i] = q[base + i] * scale;
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunLlama4QueryScale(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckLlama4QueryScale(node); !checked) return checked;
+  const std::int64_t check_rows = node->src[0]->ne[2];
+  if (check_rows <= 0 || check_rows > 2147483647LL) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llama4_query_scale rows must be in [1, INT32_MAX]"});
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* q = node->src[0];
+    const ggml_tensor* pos = node->src[1];
+    const std::int64_t row_elems = q->ne[0] * q->ne[1];
+    const std::int64_t rows = q->ne[2];
+    const float beta = LlmpOpFloat(node, 0);
+    const std::int32_t orig_ctx = LlmpOpInt(node, 1);
+    const unsigned threads = row_elems <= 128 ? 128U : 256U;
+    const dim3 grid(static_cast<unsigned>(rows));
+    const auto params = ggml_cuda_kernel_launch_params(grid, dim3(threads), 0, context.stream());
+    ggml_cuda_kernel_launch(Llama4QueryScaleKernel, params,
+                            static_cast<const float*>(q->data),
+                            static_cast<const std::int32_t*>(pos->data),
+                            static_cast<float*>(node->data), row_elems, rows, beta, orig_ctx);
+  });
+}
+
+namespace {
+
 struct ShortConvHistPtrs {
   float* ptr[6];
 };

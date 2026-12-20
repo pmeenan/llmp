@@ -189,6 +189,7 @@ constinit std::array kTagDualRmsNormConcat = std::to_array("llmp.dual_rms_norm_c
 constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagDualGateProjTanhMix = std::to_array("llmp.dual_gate_proj_tanh_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
+constinit std::array kTagLlama4QueryScale = std::to_array("llmp.log_bucket_query_scale");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv");
@@ -389,6 +390,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagTanhGateMix.data(), LlmpOp::kTanhGateMix},
       {kTagDualGateProjTanhMix.data(), LlmpOp::kDualGateProjTanhMix},
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
+      {kTagLlama4QueryScale.data(), LlmpOp::kLlama4QueryScale},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagGatedShortConv.data(), LlmpOp::kGatedShortConv},
@@ -8624,6 +8626,37 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node) {
     return Rejected("packed F32 input and positive threshold / non-negative eps");
   }
   if (!Disjoint(node, x, false)) return Rejected("l2_clip output overlaps input");
+  return {};
+}
+
+ggml_tensor* Llama4QueryScale(ggml_context* context, ggml_tensor* q, ggml_tensor* pos, float beta,
+                              std::uint32_t orig_ctx) {
+  auto* node = Custom(context, GGML_TYPE_F32, {q->ne[0], q->ne[1], q->ne[2], q->ne[3]}, {q, pos},
+                      kTagLlama4QueryScale.data());
+  WithFloat(node, 0, beta);
+  return WithInt(node, 1, static_cast<std::int32_t>(orig_ctx));
+}
+
+std::expected<void, KernelFailure> CheckLlama4QueryScale(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kLlama4QueryScale, 2); !checked) return checked;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* pos = node->src[1];
+  const float beta = LlmpOpFloat(node, 0);
+  const std::int32_t orig_ctx = LlmpOpInt(node, 1);
+  if (AnyEmpty({node, q, pos}) || !AllSane({node, q, pos}) || !AllCurrent({node, q, pos})) {
+    return Rejected("empty, unmeasurable or stale llama4_query_scale");
+  }
+  if (!IsF32(q) || !IsF32(node) || pos->type != GGML_TYPE_I32 || !Packed(q) || !Packed(pos) ||
+      !Packed(node) || !Aligned(q, 4) || !Aligned(pos, 4) || !Aligned(node, 4) ||
+      q->ne[0] < 1 || q->ne[1] < 1 || q->ne[2] < 1 || q->ne[2] > INT32_MAX || q->ne[3] != 1 ||
+      pos->ne[0] != q->ne[2] || pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 ||
+      q->ne[0] != node->ne[0] || q->ne[1] != node->ne[1] || q->ne[2] != node->ne[2] ||
+      q->ne[3] != node->ne[3] || !std::isfinite(beta) || beta < 0.0F || orig_ctx <= 0) {
+    return Rejected("packed F32 q [D, H, R], I32 pos [R], finite beta >= 0, orig_ctx > 0");
+  }
+  if (!Disjoint(node, q, false) || !Disjoint(node, pos, false)) {
+    return Rejected("llama4_query_scale output overlaps an input");
+  }
   return {};
 }
 

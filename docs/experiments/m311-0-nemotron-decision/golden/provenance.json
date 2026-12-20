@@ -1,0 +1,123 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "chat_template.jinja",
+     "sha256": "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc",
+     "size": 10498
+    },
+    {
+     "path": "config.json",
+     "sha256": "5a1132b6eaa1476b613a368d2a5e2f90c0026c287b5234d119434ecc36c8404c",
+     "size": 1210
+    },
+    {
+     "path": "decision.json",
+     "sha256": "8d28caeb579e0f123a3ee482ed15ef0988d78de777a3c285e4cbdaf5166c7f2b",
+     "size": 6455
+    },
+    {
+     "path": "decision_attention.py",
+     "sha256": "29cd9c6ea3e268e20061adb806f280feab79010e0c35d6e70d9197652cc1f9b0",
+     "size": 7323
+    },
+    {
+     "path": "decision_template.jinja",
+     "sha256": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8",
+     "size": 474
+    },
+    {
+     "path": "decision_utils.py",
+     "sha256": "80d4b449df758e87c5afe056c636fa9b31b4fbac153db13b9b94dd02edeb39cc",
+     "size": 19556
+    },
+    {
+     "path": "model-00001-of-00004.safetensors",
+     "sha256": "ac1ec6b8189f867d27614747c03dbcc537b47fe6b0c0d7377e0e37b0e96d1cb7",
+     "size": 4999723728
+    },
+    {
+     "path": "model-00002-of-00004.safetensors",
+     "sha256": "165a2e1be3da6ce8e32feb0e30506bbb605f59eabb3d003e1910d5d94ac9137b",
+     "size": 4999819336
+    },
+    {
+     "path": "model-00003-of-00004.safetensors",
+     "sha256": "d79962cd5fb59efe2e18ff2b024877c270950877785af9edf55463a6506b9248",
+     "size": 4915916168
+    },
+    {
+     "path": "model-00004-of-00004.safetensors",
+     "sha256": "48624310c2c413eff054fda2bd1cdb0dc27ce65b820d31c1c554879332499c55",
+     "size": 2063684560
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "e56b1de8393a8e0da1109c92730d58c25642ec54350dd1af124a8fd24e987d21",
+     "size": 25436
+    },
+    {
+     "path": "modeling_nemotron_decision.py",
+     "sha256": "e6b78d37b500ee3568fb3aa10e4ff9ba8ab0f742845bc4aa6a21a26bb37da6ac",
+     "size": 26932
+    },
+    {
+     "path": "special_tokens_map.json",
+     "sha256": "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53",
+     "size": 420
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+     "size": 17077484
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb",
+     "size": 177328
+    }
+   ],
+   "repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+   "revision": "23d5cfcfa6df559b92b1d4be81c7d980055f829e"
+  }
+ ],
+ "command": "tools/reference/nemotron_decision_golden.sh bf16 OUT",
+ "date": "2026-12-20T23:27:09Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/nemotron_decision_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261207@sha256:816592bf9dcc3b9c9fb8a782d9755b34a4ff6369bb63b1356f00d386d60d361f",
+ "inputs": {
+  "all_questions_cases": [
+   "noul_custom_and_null",
+   "choice_2_and_5_unsorted",
+   "mixed_multi_10q",
+   "long_state_19k"
+  ],
+  "primary_layouts": [
+   "state_sees_no_questions",
+   "state_sees_own_question"
+  ],
+  "request_ids": [
+   "noul_defaults",
+   "noul_custom_and_null",
+   "choice_2_and_5_unsorted",
+   "choice_24_options",
+   "score_3_and_5",
+   "mixed_multi_10q",
+   "adversarial_control_tokens",
+   "medium_state_5k",
+   "long_state_19k"
+  ],
+  "requests_sha256": "4f5521fa046d5b78c419b7e620ac3e92cd806d949c24dc379108eba7f93ee601"
+ },
+ "outputs": {
+  "nemotron_decision_bf16_golden.json": {
+   "bytes": 291126,
+   "sha256": "c78ed160f24f65454eb1fa61a6fca85fb40ecb6bd4d6cdc3dbdd2b0ff3ddb06b"
+  }
+ },
+ "provenance_file": "provenance.json",
+ "source_pin": "upstream modeling_nemotron_decision.py of nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16@23d5cfcfa6df559b92b1d4be81c7d980055f829e; transformers==5.27.0, torch==2.15.0a0+fd23299d96.nv26.11"
+}

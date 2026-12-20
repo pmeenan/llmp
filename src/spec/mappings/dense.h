@@ -16,6 +16,7 @@ const Mapping& Qwen2Mapping();
 const Mapping& Qwen3Mapping();
 const Mapping& LlamaMapping();
 const Mapping& MistralMapping();
+const Mapping& Ministral3Mapping();
 const Mapping& Phi3Mapping();
 const Mapping& CommandRMapping();
 const Mapping& Cohere2Mapping();

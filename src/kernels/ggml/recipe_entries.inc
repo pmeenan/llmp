@@ -2540,6 +2540,13 @@ LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  ([](ConstNodes n) { return CheckL2Clip(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunL2Clip(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kLlama4QueryScaleName, llmp::ir::Fused(llmp::ir::FusedKind::kLlama4QueryScale),
+                 "per-row Ministral3/Llama4 query scaling 1 + beta*log1p(floor(pos/orig_ctx))", 1,
+                 ([](ConstNodes n) { return CheckLlama4QueryScale(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunLlama4QueryScale(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kFusedL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "L2ClipKernel: optional rms_norm + head_weight mul + l2_clip + post_scale + "
                  "row_scale in one pass with PDL; paired by lowering",

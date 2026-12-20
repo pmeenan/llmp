@@ -105,6 +105,9 @@ ir::TensorId EmitLogScale(ir::Builder& b, ir::TensorId positions, std::uint64_t 
                           float alpha);
 void L2ClipRef(std::span<double> values, std::uint64_t dim, double threshold);
 double LogScaleRef(std::int64_t position, double floor, double alpha);
+// Llama4 / Ministral3 query scaling:
+// 1.0 + beta * log(1.0 + floor(max(0, position) / orig_ctx)).
+double Llama4QueryScaleRef(std::int64_t position, double beta, std::uint64_t orig_ctx);
 
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs);
 // The orthonormal Hadamard rotation of every `n` consecutive values of `t`

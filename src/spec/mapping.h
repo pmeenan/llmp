@@ -815,6 +815,10 @@ struct Mapping {
   std::span<const std::string_view> source_architectures{};
   std::uint16_t version = 1;  // the mapping's own, for provenance
   PipelineKind pipeline = PipelineKind::kLlm;
+  // Optional boolean source key whose `false` value promotes a single-stage
+  // mapping to PipelineKind::kDecision (e.g. ministral3's NemotronForDecision
+  // with `is_causal: false`, while causal Ministral3ForCausalLM stays kLlm).
+  std::string_view decision_when_false_key{};
   // Prefix prepended to unprefixed source keys in layer_count_key,
   // context_key, softcap_key, layer_type_key, layer_flags_key,
   // SlotRule::{gate,layers_key,count_key},

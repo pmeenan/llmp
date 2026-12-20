@@ -10,8 +10,17 @@
 #ifndef LLMP_SPEC_DECISION_H_
 #define LLMP_SPEC_DECISION_H_
 
+#include <array>
 #include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
+
+#include "base/json.h"
 
 namespace llmp::spec {
 
@@ -74,6 +83,142 @@ struct DecisionTemplate {
 // The record template of a decision composition's architecture; null for
 // one no mapping describes.
 const DecisionTemplate* DecisionTemplateOf(std::string_view architecture);
+
+// ------------------------------------------------ LM-head decision configs
+//
+// Checkpoints like NVIDIA-Nemotron-3.5-Decision-8B carry decision.json and
+// decision_template.jinja in meta/ and score options by projecting readout
+// rows through the standard LM head (no separate decision-head stage).
+
+enum class DecisionAttentionLayout : std::uint8_t {
+  kStateSeesOwnQuestion,
+  kStateSeesNoQuestions,
+  kStateSeesAllQuestions,
+};
+
+std::string_view DecisionAttentionLayoutName(DecisionAttentionLayout layout);
+std::optional<DecisionAttentionLayout> ParseDecisionAttentionLayout(std::string_view name);
+
+struct DecisionLmHeadTemplate {
+  std::string prefix;  // emitted when decision_part != 'question'
+  std::string suffix;  // emitted when decision_part != 'state'
+};
+
+struct DecisionLmHeadConfig {
+  std::string decision_format = "systemone";
+  DecisionAttentionLayout attention_layout = DecisionAttentionLayout::kStateSeesOwnQuestion;
+  std::int32_t readout_token_id = -1;
+  std::optional<std::int32_t> state_end_token_id;
+  std::uint32_t max_questions = 0;
+  std::uint32_t max_options_per_question = 256;
+  std::uint32_t max_total_options = 0;
+  std::uint32_t max_input_tokens = 131072;
+  std::array<std::string, 2> noul_options;
+  std::array<std::string, 2> noul_descriptions = {
+      "No, the condition does not hold.",
+      "Yes, the condition holds.",
+  };
+  struct PerType {
+    double choice = 1.0;
+    double score = 1.0;
+    double noul = 1.0;
+  };
+  PerType temperature;
+  struct Labels {
+    std::vector<std::string> choice;
+    std::vector<std::string> score;
+    std::vector<std::string> noul;
+  };
+  Labels labels;
+  DecisionLmHeadTemplate prompt_template;
+};
+
+struct DecisionOptionSpec {
+  std::string_view code{};
+  std::string_view label{};
+  std::string_view meaning{};
+  // Optional JSON value for `meaning` (e.g. null, object, array, number).
+  // When non-null, serialized via PythonJsonDumps instead of quoting `meaning`.
+  const base::json::Value* meaning_json = nullptr;
+};
+
+struct ResolvedDecisionLabels {
+  std::vector<std::int32_t> choice;
+  std::vector<std::int32_t> score;
+  std::vector<std::int32_t> noul;
+};
+
+std::expected<DecisionLmHeadTemplate, std::string> ParseDecisionLmHeadTemplate(
+    std::string_view jinja_text);
+
+std::expected<DecisionLmHeadConfig, std::string> ParseDecisionLmHeadConfig(
+    std::string_view decision_json, std::string_view template_jinja);
+
+// Python json.dumps(..., ensure_ascii=False): separators=(", ", ": "),
+// sort_keys=False (preserves document object key order), non-ASCII UTF-8
+// emitted verbatim, control characters escaped lowercase.
+void AppendPythonJsonString(std::string_view text, std::string& out);
+void PythonJsonDumps(base::json::Value value, std::string& out);
+std::string PythonJsonDumps(base::json::Value value);
+
+// Prompt content builders matching decision_utils.py prepare_decisions:
+// - state content: `{"state": <dumps(state)>` (trailing '}' omitted)
+// - question suffix: `, "question": <quoted>, "options": [...]}`
+// - full content: state content + question suffix
+std::string BuildDecisionStateContent(base::json::Value state_value);
+std::string BuildDecisionQuestionSuffix(std::string_view instructions,
+                                        std::span<const DecisionOptionSpec> options);
+std::string BuildDecisionQuestionSuffix(const base::json::Value& instructions,
+                                        std::span<const DecisionOptionSpec> options);
+std::string BuildDecisionFullContent(base::json::Value state_value, std::string_view instructions,
+                                     std::span<const DecisionOptionSpec> options);
+std::string BuildDecisionFullContent(base::json::Value state_value,
+                                     const base::json::Value& instructions,
+                                     std::span<const DecisionOptionSpec> options);
+
+// Resolves every label string in choice/score/noul using `encode_pure_bpe`
+// (which must run pure BPE with SpecialTokens::kNone and return
+// std::expected<std::vector<std::int32_t>, std::string>). Requires every
+// label to encode to exactly one distinct token ID within its question type.
+template <typename EncodeFn>
+std::expected<ResolvedDecisionLabels, std::string> ResolveDecisionLabels(
+    const DecisionLmHeadConfig& config, EncodeFn&& encode_pure_bpe) {
+  auto resolve_list =
+      [&](std::string_view kind,
+          const std::vector<std::string>& labels) -> std::expected<std::vector<std::int32_t>,
+                                                                   std::string> {
+    std::vector<std::int32_t> out;
+    out.reserve(labels.size());
+    std::unordered_set<std::int32_t> seen;
+    seen.reserve(labels.size());
+    for (const auto& label : labels) {
+      auto ids = encode_pure_bpe(std::string_view(label));
+      if (!ids) {
+        return std::unexpected(std::string("decision label encode failed for ") +
+                               std::string(kind) + " '" + label + "': " + ids.error());
+      }
+      if (ids->size() != 1) {
+        return std::unexpected(std::string("decision label '") + label + "' for " +
+                               std::string(kind) + " did not encode to a single token");
+      }
+      const std::int32_t id = (*ids)[0];
+      if (!seen.insert(id).second) {
+        return std::unexpected(std::string("decision label '") + label + "' for " +
+                               std::string(kind) + " collided on token ID");
+      }
+      out.push_back(id);
+    }
+    return out;
+  };
+  auto choice = resolve_list("choice", config.labels.choice);
+  if (!choice) return std::unexpected(choice.error());
+  auto score = resolve_list("score", config.labels.score);
+  if (!score) return std::unexpected(score.error());
+  auto noul = resolve_list("noul", config.labels.noul);
+  if (!noul) return std::unexpected(noul.error());
+  return ResolvedDecisionLabels{
+      .choice = std::move(*choice), .score = std::move(*score), .noul = std::move(*noul)};
+}
 
 }  // namespace llmp::spec
 

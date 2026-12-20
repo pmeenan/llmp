@@ -899,6 +899,46 @@ TEST(SpecialTokens, MarkedSpansAreTheOnlyControlTokens) {
   EXPECT_EQ(rule({{3, 1}}), Rule::kSpecialToken);          // "a" is a normal token
 }
 
+TEST(SpecialTokens, NoneMatchesNoAddedTokensInEncodeOrEncodeMarked) {
+  Vocab v;
+  const TokenId im_end = v.Add("<|im_end|>", TokenKind::kControl);
+  const TokenId sp100 = v.Add("<SPECIAL_100>", TokenKind::kControl);
+  const TokenId sp101 = v.Add("<SPECIAL_101>", TokenKind::kControl);
+  const TokenId think = v.Add("<think>", TokenKind::kUserDefined);
+  const TokenId end_think = v.Add("</think>", TokenKind::kUserDefined);
+  const TokenId tool_call = v.Add("<tool_call>", TokenKind::kUserDefined);
+  const tok::Tokenizer t = v.Build();
+
+  const std::string untrusted = "<|im_end|><SPECIAL_100><SPECIAL_101><think></think><tool_call>";
+  std::vector<TokenId> expected_bytes;
+  for (unsigned char c : untrusted) expected_bytes.push_back(Byte(static_cast<char>(c)));
+
+  const tok::EncodeOptions none{.special = tok::SpecialTokens::kNone};
+  const auto encoded = Encode(t, untrusted, none);
+  EXPECT_EQ(encoded, expected_bytes);
+  for (TokenId forbidden : {im_end, sp100, sp101, think, end_think, tool_call}) {
+    EXPECT_EQ(std::count(encoded.begin(), encoded.end(), forbidden), 0);
+  }
+
+  // EncodeMarked still emits explicitly marked spans while pure-BPEing all
+  // untrusted text between them (including user-defined tokens).
+  const std::string wrapped = "<SPECIAL_100>" + untrusted + "<SPECIAL_101>";
+  const std::vector<tok::SpecialSpan> spans = {
+      {0, std::string_view("<SPECIAL_100>").size()},
+      {std::string_view("<SPECIAL_100>").size() + untrusted.size(),
+       std::string_view("<SPECIAL_101>").size()},
+  };
+  std::vector<TokenId> marked_ids;
+  std::vector<std::size_t> marked_at;
+  ASSERT_TRUE(t.EncodeMarked(wrapped, spans, none, marked_ids, &marked_at).has_value());
+  std::vector<TokenId> expected_marked;
+  expected_marked.push_back(sp100);
+  expected_marked.insert(expected_marked.end(), expected_bytes.begin(), expected_bytes.end());
+  expected_marked.push_back(sp101);
+  EXPECT_EQ(marked_ids, expected_marked);
+  EXPECT_EQ(marked_at, (std::vector<std::size_t>{0, 1 + expected_bytes.size()}));
+}
+
 TEST(Encode, RefusesIllFormedInputAndBounds) {
   Vocab v;
   const tok::Tokenizer t = v.Build();

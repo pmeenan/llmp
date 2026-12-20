@@ -130,6 +130,7 @@ inline constexpr std::size_t kEncodeBytesPerInputByte = 96;
 enum class SpecialTokens : std::uint8_t {
   kUserDefinedOnly,  // llama.cpp's parse_special = false
   kParse,            // also control tokens: llama.cpp's parse_special = true, HF's default
+  kNone,             // match no added tokens (neither control nor user-defined): pure BPE
 };
 
 struct EncodeOptions {
@@ -252,7 +253,8 @@ class Tokenizer {
                                     std::vector<TokenId>& out) const;
   // Encodes a renderer's text: the spans are control tokens wherever they
   // are (in order, not overlapping), and control tokens elsewhere stay text
-  // whatever options.special says; user-defined tokens match as always.
+  // whatever options.special says; user-defined tokens match unless
+  // options.special is SpecialTokens::kNone.
   // span_tokens, when given, receives each span's index in out.
   std::expected<void, Error> EncodeMarked(std::string_view text, std::span<const SpecialSpan> spans,
                                           const EncodeOptions& options, std::vector<TokenId>& out,

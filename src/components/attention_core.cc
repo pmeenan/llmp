@@ -216,6 +216,15 @@ double LogScaleRef(std::int64_t position, double floor, double alpha) {
   return 1.0 + (alpha * std::log(std::max((static_cast<double>(position) + 1.0) / floor, 1.0)));
 }
 
+double Llama4QueryScaleRef(std::int64_t position, double beta, std::uint64_t orig_ctx) {
+  if (!(beta > 0.0) || orig_ctx == 0 || position < static_cast<std::int64_t>(orig_ctx)) {
+    return 1.0;
+  }
+  const double bucket =
+      std::floor(static_cast<double>(position) / static_cast<double>(orig_ctx));
+  return 1.0 + (beta * std::log1p(bucket));
+}
+
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs) {
   if (outputs.size() == 1) return outputs.front();
   // lower.cc fuses a left-folded chain of up to 7 consecutive dim-1 concats

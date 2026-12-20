@@ -1,0 +1,79 @@
+{
+ "bf16_utils_source": "/ckpt_bf16/decision_utils.py",
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "chat_template.jinja",
+     "sha256": "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc",
+     "size": 10498
+    },
+    {
+     "path": "config.json",
+     "sha256": "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194",
+     "size": 35249
+    },
+    {
+     "path": "decision.json",
+     "sha256": "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc",
+     "size": 6455
+    },
+    {
+     "path": "decision_template.jinja",
+     "sha256": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8",
+     "size": 474
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443",
+     "size": 7090089840
+    },
+    {
+     "path": "special_tokens_map.json",
+     "sha256": "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53",
+     "size": 420
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+     "size": 17077484
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb",
+     "size": 177328
+    }
+   ],
+   "repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+   "revision": "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535"
+  }
+ ],
+ "command": "tools/reference/nemotron_decision_golden.sh nvfp4 OUT",
+ "date": "2026-12-20T23:36:39Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/nemotron_decision_nvfp4_forward.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261207@sha256:816592bf9dcc3b9c9fb8a782d9755b34a4ff6369bb63b1356f00d386d60d361f",
+ "inputs": {
+  "q_chunk": 512,
+  "request_ids": [
+   "noul_defaults",
+   "noul_custom_and_null",
+   "choice_2_and_5_unsorted",
+   "choice_24_options",
+   "score_3_and_5",
+   "mixed_multi_10q",
+   "adversarial_control_tokens",
+   "medium_state_5k",
+   "long_state_19k"
+  ],
+  "requests_sha256": "4f5521fa046d5b78c419b7e620ac3e92cd806d949c24dc379108eba7f93ee601"
+ },
+ "outputs": {
+  "nemotron_decision_nvfp4_golden.json": {
+   "bytes": 49522,
+   "sha256": "3254ad266e51ed64b1bbc358be93ecdc9c9f84d7f8b1f43f3b983fb581b8eb86"
+  }
+ },
+ "source_pin": "transformers.models.ministral3 (transformers==5.27.0, torch==2.15.0a0+fd23299d96.nv26.11)"
+}

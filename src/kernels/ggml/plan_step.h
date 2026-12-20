@@ -401,6 +401,7 @@ inline constexpr std::string_view kDualRmsNormConcatName = "llmp.dual_rms_norm_c
 inline constexpr std::string_view kTanhGateMixName = "llmp.tanh_gate_mix";
 inline constexpr std::string_view kDualGateProjTanhMixName = "llmp.dual_gate_proj_tanh_mix";
 inline constexpr std::string_view kL2ClipName = "llmp.l2_clip";
+inline constexpr std::string_view kLlama4QueryScaleName = "llmp.log_bucket_query_scale";
 inline constexpr std::string_view kRelu2Name = "llmp.relu2";
 inline constexpr std::string_view kShortConvName = "llmp.short_conv";
 inline constexpr std::string_view kGatedShortConvName = "llmp.gated_short_conv";

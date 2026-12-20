@@ -101,8 +101,10 @@ def archive_files(hf_root: str | Path, repo_at_revision: str, paths: list[str],
 def write_provenance(out_dir: str | Path, *, generator: str, command: str, image: str,
                      source_pin: str, checkpoints: list[dict], outputs: list[str],
                      inputs: dict | None = None, host: str | None = None,
-                     extra: dict | None = None) -> Path:
-    """Writes ``provenance.json`` for the golden files ``outputs`` in ``out_dir``."""
+                     extra: dict | None = None, filename: str = "provenance.json") -> Path:
+    """Writes provenance JSON (default ``provenance.json``) for ``outputs`` in ``out_dir``."""
+    if not filename or "/" in filename or "\\" in filename:
+        raise GoldenError(f"bad provenance filename {filename}")
     if not generator.startswith("tools/reference/"):
         raise GoldenError(f"generator {generator} is not under tools/reference/")
     if not _DIGEST.search(image):
@@ -113,7 +115,7 @@ def write_provenance(out_dir: str | Path, *, generator: str, command: str, image
     out = Path(out_dir)
     records = {}
     for name in outputs:
-        if "/" in name or name == "provenance.json":
+        if "/" in name or name == filename:
             raise GoldenError(f"bad output name {name}")
         path = out / name
         records[name] = {"bytes": path.stat().st_size, "sha256": sha256_file(path)}
@@ -136,6 +138,6 @@ def write_provenance(out_dir: str | Path, *, generator: str, command: str, image
         if overlap:
             raise GoldenError(f"extra keys {sorted(overlap)} would replace required ones")
         record.update(extra)
-    target = out / "provenance.json"
+    target = out / filename
     target.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     return target

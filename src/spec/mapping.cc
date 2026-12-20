@@ -2014,6 +2014,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Qwen3OmniMoeMapping(),
                                  &mappings::LlamaMapping(),
                                  &mappings::MistralMapping(),
+                                 &mappings::Ministral3Mapping(),
                                  &mappings::Phi3Mapping(),
                                  &mappings::CommandRMapping(),
                                  &mappings::Cohere2Mapping(),
@@ -3310,7 +3311,18 @@ std::expected<ModelSpec, std::string> Synthesize(const Mapping& mapping, const S
   }
   made->stage.name = "target";
   made->stage.role = StageRole::kTarget;
-  ModelSpec spec{.pipeline = mapping.pipeline};
+  PipelineKind pipeline = mapping.pipeline;
+  if (!mapping.decision_when_false_key.empty()) {
+    Values map;
+    for (const SourceValue& sv : values) map.emplace(sv.key, &sv.value);
+    if (const ParamValue* v = FindValue(mapping, map, mapping.decision_when_false_key);
+        v != nullptr) {
+      if (const auto* b = std::get_if<bool>(v); b != nullptr && !*b) {
+        pipeline = PipelineKind::kDecision;
+      }
+    }
+  }
+  ModelSpec spec{.pipeline = pipeline};
   spec.stages.push_back(std::move(made->stage));
   Canonicalize(spec);
   if (auto ok = Validate(spec); !ok) {

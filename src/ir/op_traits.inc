@@ -748,6 +748,10 @@ LLMP_FUSED(kDualGateProjTanhMix, "dual_gate_proj_tanh_mix", 0, 5, 5, InferFused,
 // (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
 LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
            kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
+// (q [D, H, R], pos [R]): Llama4QueryScaleParams: q[d,h,r] *= 1 + beta*log1p(floor(pos[r]/orig_ctx)).
+LLMP_FUSED(kLlama4QueryScale, "llama4_query_scale", sizeof(Llama4QueryScaleParams), 2, 2,
+           InferLlama4QueryScale, ValidateLlama4QueryScale, kFixed, kWhole, false, NoDecomposition,
+           kDirect, 0, -1, -1)
 // (x): squared ReLU, max(x, 0)^2: same shape F32.
 LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelu2,
            kDecomposition, 0, -1, -1)

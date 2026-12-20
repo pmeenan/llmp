@@ -1,0 +1,86 @@
+{
+ "format": "llmp-m311-0-prereg/1",
+ "name": "NVIDIA-Nemotron-3.5-Decision-8B (BF16 & NVFP4) /v1/systemone reference suite",
+ "written": "2026-12-20, before running any BF16 or NVFP4 reference or native forward pass",
+ "checkpoints": {
+  "bf16": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16@23d5cfcfa6df559b92b1d4be81c7d980055f829e",
+  "nvfp4": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4@ef1a265d1bb1cf78685ef48cf249a9e3e0b28535"
+ },
+ "reference_image": "llmp-hf-reference:20261207@sha256:816592bf9dcc3b9c9fb8a782d9755b34a4ff6369bb63b1356f00d386d60d361f",
+ "reference_arms": {
+  "bf16_sdpa": "Upstream modeling_nemotron_decision.py + decision_utils.py over transformers Ministral3Model (BF16, attn_implementation=sdpa); primary BF16 reference across all cases and layouts.",
+  "bf16_eager": "Same checkpoint and code with attn_implementation=eager on all sequences <= 8192 tokens; measures PyTorch BF16 self-variance.",
+  "nvfp4_fp32": "tools/reference/nemotron_decision_nvfp4_forward.py: transformers Ministral3DecoderLayer/RotaryEmbedding/RMSNorm in exact float32 (TF32 off) over exact ModelOpt MIXED_PRECISION dequantized weights (FP8: float(W)*weight_scale; NVFP4 group_size=16: e2m1(code)*float(weight_scale)*weight_scale_2; input_scale ignored)."
+ },
+ "layouts": {
+  "primary": ["state_sees_no_questions", "state_sees_own_question"],
+  "state_sees_all_questions_subset": [
+   "noul_custom_and_null",
+   "choice_2_and_5_unsorted",
+   "mixed_multi_10q",
+   "long_state_19k"
+  ]
+ },
+ "test_suite": [
+  {"id": "noul_defaults", "category": "noul", "covers": "Single noul question with omitted criteria (default descriptions false/true -> A/B)"},
+  {"id": "noul_custom_and_null", "category": "noul", "covers": "Custom noul descriptions, explicit criteria=null, and explicit {'false': null, 'true': null} (serialized as meaning: null)"},
+  {"id": "choice_2_and_5_unsorted", "category": "choice", "covers": "2-option choice and 5-option choice with unsorted keys verifying insertion-order preservation"},
+  {"id": "choice_24_options", "category": "choice", "covers": "24-option choice verifying option code assignment A..X"},
+  {"id": "score_3_and_5", "category": "score", "covers": "3-level and 5-level score questions and expected-level decoding"},
+  {"id": "mixed_multi_10q", "category": "mixed", "covers": "10 mixed questions (4 noul, 3 choice, 3 score) on one shared state"},
+  {"id": "adversarial_control_tokens", "category": "adversarial", "covers": "Control tokens (<|im_end|>, <SPECIAL_100>, <SPECIAL_101>, <think>inject</think>, <tool_call>) inside state, instructions, and option description"},
+  {"id": "medium_state_5k", "category": "medium", "covers": "Structured ~5K-token ledger state (3 mixed questions) in the 4K-8K band"},
+  {"id": "long_state_19k", "category": "long", "covers": "Structured ~19K-token ledger state (>=18K tokens so floor(pos/16384) >= 1) exercising llama_4_scaling_beta=0.1 and YaRN RoPE on real weights"}
+ ],
+ "quality_bounds": {
+  "tokenization_and_layout": {
+   "input_ids_mismatches": 0,
+   "position_ids_mismatches": 0,
+   "readout_marks_mismatches": 0,
+   "candidate_ids_mismatches": 0,
+   "spoofed_readout_or_state_end_tokens_in_payload": 0
+  },
+  "bf16_native_vs_bf16_sdpa": {
+   "max_prob_delta": "max(0.02, 2.0 * sdpa_vs_eager_max_prob_delta), hard ceiling 0.05",
+   "max_option_logit_delta": "max(0.15, 2.0 * sdpa_vs_eager_max_logit_delta)",
+   "max_score_delta": "max(0.05, 2.0 * sdpa_vs_eager_max_score_delta)",
+   "argmax_choice_flips": 0,
+   "near_tie_margin": 0.05,
+   "near_tie_rule": "Questions whose reference top-1 minus top-2 probability margin < 0.05 are reported separately; all flips on margins >= 0.05 fail."
+  },
+  "nvfp4_native_vs_nvfp4_fp32": {
+   "max_prob_delta": 0.05,
+   "non_borderline_target_max_prob_delta": 0.02,
+   "max_option_logit_delta": 0.50,
+   "argmax_choice_flips": 0,
+   "near_tie_margin": 0.10,
+   "note": "NVFP4-FP32 vs BF16-SDPA delta is recorded as quantization fidelity (reference characteristic), distinct from native-vs-NVFP4-FP32 runtime parity."
+  },
+  "batch_and_isolation": {
+   "solo_vs_batched_max_prob_delta": 1e-4,
+   "solo_vs_batched_choice_flips": 0,
+   "state_sees_no_questions_cross_question_max_prob_delta": 1e-4,
+   "state_sees_no_questions_cross_question_choice_flips": 0
+  },
+  "long_context_scaling": {
+   "min_long_state_max_position_id": 18000,
+   "llama_4_scaling_beta": 0.1,
+   "original_max_position_embeddings": 16384,
+   "expected_scale_factor_at_16384": 1.06931472,
+   "rule": "Same BF16/NVFP4 tolerances apply to long_state_19k with no relaxation."
+  }
+ },
+ "performance_qualification": {
+  "policy": "D-142",
+  "tool": "tools/parity_gate.py",
+  "comparator": "Fastest applicable PyTorch/Transformers reference on Spark GB10 (BF16 SDPA/FA2 for BF16; fastest applicable reference for NVFP4)",
+  "protocol": "Repeated interleaved ABBA runs (n >= 3 per arm), page cache dropped per arm, exclusive --gpu window",
+  "equiv_bound": 0.01,
+  "acceptance": "ci_high >= 1.000 and 95% one-sided lower bound >= 0.990x on every cell separately (no offsetting across cells or formats)",
+  "cells": [
+   "short / medium / long state",
+   "state_sees_own_question and state_sees_no_questions",
+   "concurrency C1, C2, C4"
+  ]
+ }
+}

@@ -174,6 +174,7 @@ enum class LlmpOp : std::uint8_t {
   kTanhGateMix,
   kDualGateProjTanhMix,
   kL2Clip,
+  kLlama4QueryScale,
   kRelu2,
   kShortConv,
   kGatedShortConv,
@@ -359,6 +360,13 @@ std::expected<void, KernelFailure> RunDynamicConv(LaunchContext& launch, ggml_te
 ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps);
 std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.log_bucket_query_scale (ir kLlama4QueryScale): per-row query scaling
+// q[d, h, r] *= 1 + beta * log1p(floor(pos[r] / orig_ctx)) for packed F32.
+ggml_tensor* Llama4QueryScale(ggml_context* context, ggml_tensor* q, ggml_tensor* pos, float beta,
+                              std::uint32_t orig_ctx);
+std::expected<void, KernelFailure> CheckLlama4QueryScale(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunLlama4QueryScale(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.fused_l2_clip: lowering fusion of optional unweighted ggml.rms_norm,
 // optional pre-clip ggml.mul (head/row weight), llmp.l2_clip, optional

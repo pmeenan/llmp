@@ -1701,9 +1701,15 @@ target_link_libraries(decision_head_test PRIVATE llmp_import llmp_components llm
                                                  llmp_reference_kernels llmp_ir llmp_format
                                                  llmp_base llmp_json llmp_test_golden)
 llmp_gtest(decision_head_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
-             PROPERTIES LABELS unit)
+           PROPERTIES LABELS unit)
 llmp_gtest(decision_head_test TEST_PREFIX unit.
            TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
+
+add_executable(decision_lm_head_test decision_lm_head_test.cc)
+target_link_libraries(decision_lm_head_test PRIVATE llmp_spec llmp_components
+                                                    llmp_reference_kernels llmp_ir llmp_format
+                                                    llmp_tokenizer llmp_base llmp_json)
+llmp_gtest(decision_lm_head_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The golden loader (support/golden.h): provenance, output digests and the
 # archive's revision manifests, on a synthetic experiment tree and archive.

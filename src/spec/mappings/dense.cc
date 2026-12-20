@@ -457,6 +457,76 @@ constexpr Mapping kLlamaMapping =
     DenseMapping("llama", kLlamaDialects, &kDenseServing, kLlamaPolicies);
 constexpr Mapping kMistralMapping = DenseMapping("mistral", kMistralDialects);
 
+// Ministral 3 dense decoder (`model_type: "ministral3"`): handles both
+// causal `Ministral3ForCausalLM` (`is_causal` true/absent -> PipelineKind::kLlm)
+// and non-causal `NemotronForDecision` (`is_causal: false` -> single-stage
+// PipelineKind::kDecision with stateless bidirectional attention), with YaRN
+// unit-amplitude `cos`/`sin` (`yarn_inverse_attn_scale`) when `mscale ==
+// mscale_all_dim == 1.0` and Llama 4 position query scaling
+// (`llama4_scaling_beta` / `llama4_scaling_orig_ctx`).
+constexpr std::array<std::string_view, 1> kSafetensorsOnly{"safetensors"};
+constexpr auto kMinistral3HfKeys = Concat(
+    kDenseHfKeys,
+    std::array{KeyAlias{"rope_parameters.beta_fast", "rope.scaling.yarn_beta_fast"},
+               KeyAlias{"rope_parameters.beta_slow", "rope.scaling.yarn_beta_slow"},
+               KeyAlias{"rope_parameters.mscale", "rope.scaling.mscale"},
+               KeyAlias{"rope_parameters.mscale_all_dim", "rope.scaling.mscale_all_dim"},
+               KeyAlias{"rope_parameters.llama_4_scaling_beta",
+                        "rope.scaling.llama_4_scaling_beta"},
+               KeyAlias{"is_causal", "is_causal"}});
+constexpr auto kMinistral3HfAuxiliary = Concat(
+    kGemmaHfAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"},
+        AuxiliaryNamespace{"mask_token_id", "decision readout token id (meta/decision.json)"},
+        AuxiliaryNamespace{"state_end_token_id",
+                           "decision state separator token id (meta/decision.json)"},
+        AuxiliaryNamespace{"model_max_length", "tokenizer/decision input length limit"},
+    });
+constexpr std::array<std::string_view, 4> kMinistral3HfNulls{
+    "rope_scaling", "rope_parameters", "sliding_window", "pad_token_id"};
+constexpr std::array kMinistral3Params{
+    LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
+    LLMP_DENSE_DECODER_ROPE_SCALING_PARAMS,
+    LLMP_DENSE_DECODER_OPTIONAL_QKV_BIAS,
+    When(RequireReal("rope.scaling.mscale", 1.0, false), "rope.scaling.type", "yarn"),
+    When(RequireReal("rope.scaling.mscale_all_dim", 1.0, false), "rope.scaling.type", "yarn"),
+    When(Flag("attention", "yarn_inverse_attn_scale", true), "rope.scaling.type", "yarn"),
+    FromKey("attention", "llama4_scaling_beta", "rope.scaling.llama_4_scaling_beta", kReal,
+            Transform::kNone, {}, true),
+    FromKey("attention", "llama4_scaling_orig_ctx", "rope.scaling.original_context_length", kInt,
+            Transform::kNone, {}, true),
+    FromKey("attention", "stateless", "is_causal", kBool, Transform::kNot, {}, true),
+    FromKey("attention", "bidirectional", "is_causal", kBool, Transform::kNot, {}, true),
+};
+constexpr std::array kMinistral3Dialects{
+    SourceDialect{.architecture = "ministral3",
+                  .container = "safetensors",
+                  .params = kDenseHfExtras,
+                  .parts = kHfMatrixParts,
+                  .tensor_aliases = kHfTensors,
+                  .key_aliases = kMinistral3HfKeys,
+                  .auxiliary = kMinistral3HfAuxiliary,
+                  .semantic = kHfSemantic,
+                  .ignored_tensors = kDenseHfIgnored,
+                  .null_semantics = kMinistral3HfNulls,
+                  .tensor_presence = kHfHeadPresence},
+};
+constexpr Mapping kMinistral3Mapping{
+    .architecture = "ministral3",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .decision_when_false_key = "is_causal",
+    .layer_count_key = "block_count",
+    .layer_types = "g",
+    .slots = kSlots,
+    .tensors = kDenseGgufTensors,
+    .params = kMinistral3Params,
+    .policies = kDensePolicies,
+    .containers = kSafetensorsOnly,
+    .dialects = kMinistral3Dialects,
+};
+
 constexpr std::array<std::string_view, 1> kGgufOnlyContainers{"gguf"};
 
 constexpr std::array kPhi3GgufTensors = {
@@ -763,6 +833,7 @@ const Mapping& Qwen2Mapping() { return kQwen2Mapping; }
 const Mapping& Qwen3Mapping() { return kQwen3Mapping; }
 const Mapping& LlamaMapping() { return kLlamaMapping; }
 const Mapping& MistralMapping() { return kMistralMapping; }
+const Mapping& Ministral3Mapping() { return kMinistral3Mapping; }
 const Mapping& Phi3Mapping() { return kPhi3Mapping; }
 const Mapping& CommandRMapping() { return kCommandRMapping; }
 const Mapping& Cohere2Mapping() { return kCohere2Mapping; }

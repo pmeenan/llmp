@@ -9628,6 +9628,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kDualGateProjTanhMixName;
     case FusedKind::kL2Clip:
       return Selected(id) == kL2ClipName;
+    case FusedKind::kLlama4QueryScale:
+      return Selected(id) == kLlama4QueryScaleName;
     case FusedKind::kRelu2:
       return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
@@ -11649,6 +11651,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kLlama4QueryScale: {
+      const auto p = n.Params<ir::Llama4QueryScaleParams>();
+      ggml_tensor* t = Llama4QueryScale(c_, src(0), src(1), p.beta, p.orig_ctx);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "llama4 query scale"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kRelu2: {
       ggml_tensor* t = Relu2(c_, src(0));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "relu2"); !valid) return valid;
@@ -13053,6 +13063,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kL2Clip:
             valid = CheckL2Clip(node);
             break;
+          case LlmpOp::kLlama4QueryScale:
+            valid = CheckLlama4QueryScale(node);
+            break;
           case LlmpOp::kRelu2:
             valid = CheckRelu2(node);
             break;
@@ -13177,7 +13190,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
           n.key == ir::Fused(FusedKind::kTanhGateMix) ||
           n.key == ir::Fused(FusedKind::kDualGateProjTanhMix) ||
-          n.key == ir::Fused(FusedKind::kL2Clip) || n.key == ir::Fused(FusedKind::kRelu2) ||
+          n.key == ir::Fused(FusedKind::kL2Clip) ||
+          n.key == ir::Fused(FusedKind::kLlama4QueryScale) ||
+          n.key == ir::Fused(FusedKind::kRelu2) ||
           n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kGatedShortConv) ||
           n.key == ir::Fused(FusedKind::kDynamicConv) ||

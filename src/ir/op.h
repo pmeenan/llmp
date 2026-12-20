@@ -1153,6 +1153,13 @@ struct L2ClipParams {
   float eps = 1e-6f;
 };
 
+// fused.llama4_query_scale's (op_traits.inc): Ministral3/Llama4 query scaling
+// q[d, h, r] *= 1 + beta * log(1 + floor(max(0, pos[r]) / orig_ctx)).
+struct Llama4QueryScaleParams {
+  float beta = 0.0f;
+  std::uint32_t orig_ctx = 0;
+};
+
 // fused.short_conv's (op_traits.inc): causal depthwise short convolution over
 // 1..6 equal-row owners' [C, O * n] rows with static taps [K, C], optional
 // dynamic per-head taps [K, H, O * n], optional post-scale addend [C, O * n],
@@ -1234,6 +1241,7 @@ static_assert(
     kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
     kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
     kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
+    kIsParams<Llama4QueryScaleParams> &&
     kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> && kIsParams<SsmScanParams> &&
     kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
     kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);

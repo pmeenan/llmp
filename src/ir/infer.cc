@@ -2271,6 +2271,27 @@ Checked ValidateL2Clip(const Ctx& c) {
   }
   return {};
 }
+Out InferLlama4QueryScale(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(Readable(c, 1));
+  const auto& q = *c.src(0);
+  const auto& pos = *c.src(1);
+  LLMP_TRY(Want(q.format.encoding == Encoding::kF32 && q.format.layout == format::Layout::kDense &&
+                    pos.format.encoding == Encoding::kI32 &&
+                    pos.format.layout == format::Layout::kDense && q.ne(0) > 0 && q.ne(1) > 0 &&
+                    q.ne(2) > 0 && q.ne(3) == 1 && pos.ne(0) == q.ne(2) && pos.ne(1) == 1 &&
+                    pos.ne(2) == 1 && pos.ne(3) == 1,
+                c, "llama4_query_scale requires dense F32 q [D, H, R] and I32 pos [R]"));
+  return One(Fresh(q.format.shape, Encoding::kF32), false);
+}
+Checked ValidateLlama4QueryScale(const Ctx& c) {
+  const auto p = c.params<Llama4QueryScaleParams>();
+  if (!Finite(p.beta) || p.beta < 0.0f || p.orig_ctx == 0) {
+    return Fail(GraphError::kParams, c,
+                "llama4_query_scale requires non-negative finite beta and positive orig_ctx");
+  }
+  return {};
+}
 Checked ValidateShortConv(const Ctx& c) {
   LLMP_TRY(Bool(c, 9));
   LLMP_TRY(Zero(c, 10, 2));

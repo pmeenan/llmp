@@ -194,7 +194,8 @@ struct Tokenizer::Impl {
   // or -1.
   TokenId MatchSpecial(std::string_view text, std::size_t p, SpecialTokens special,
                        std::size_t* length, unsigned phase = 0) const {
-    if (!special_first[phase][static_cast<unsigned char>(text[p])]) {
+    if (special == SpecialTokens::kNone ||
+        !special_first[phase][static_cast<unsigned char>(text[p])]) {
       return -1;
     }
     std::uint32_t node = phase;
@@ -221,6 +222,7 @@ struct Tokenizer::Impl {
   // prefix is not a cut vertex yet.
   bool OpenSpecial(std::string_view text, std::size_t at, unsigned phase,
                    SpecialTokens special) const {
+    if (special == SpecialTokens::kNone) return false;
     std::uint32_t node = phase;
     for (std::size_t p = at; p < text.size(); ++p) {
       if (p - at >= kMaxSpecialBytes) return false;
@@ -384,9 +386,11 @@ struct Tokenizer::Impl {
 
         const unsigned phase =
             pre_tokenizer == PreTokenizer::kSentencePiece && model_symbols.empty() ? 0U : 1U;
-        const auto policy = pre_tokenizer == PreTokenizer::kSentencePiece && model_symbols.empty()
-                                ? SpecialTokens::kUserDefinedOnly
-                                : special;
+        const auto policy = (special == SpecialTokens::kNone ||
+                             !(pre_tokenizer == PreTokenizer::kSentencePiece &&
+                               model_symbols.empty()))
+                                ? special
+                                : SpecialTokens::kUserDefinedOnly;
         std::size_t normal = 0;
         for (std::size_t p = 0; p < mapped.size();) {
           if (!pulse())
@@ -579,7 +583,8 @@ struct Tokenizer::Impl {
         if ((++work & 0xFFFFU) == 0 && !base::Pulse())
           return std::unexpected(Error{Rule::kCancelled, "the encoding was asked to stop", at});
         std::size_t length = 0;
-        if (MatchSpecial(text, at, SpecialTokens::kUserDefinedOnly, &length, 2) < 0) {
+        if (options.special == SpecialTokens::kNone ||
+            MatchSpecial(text, at, SpecialTokens::kUserDefinedOnly, &length, 2) < 0) {
           const auto first = static_cast<unsigned char>(text[at]);
           length = LeadByteWidth(first);
         }
@@ -634,7 +639,10 @@ struct Tokenizer::Impl {
       const auto b = static_cast<unsigned char>(bytes[at]);
       std::size_t special_length = 0;
       const auto frozen = MatchSpecial(
-          bytes, at, model_symbols.empty() ? SpecialTokens::kUserDefinedOnly : options.special,
+          bytes, at,
+          (options.special == SpecialTokens::kNone || !model_symbols.empty())
+              ? options.special
+              : SpecialTokens::kUserDefinedOnly,
           &special_length, model_symbols.empty() ? 0U : 1U);
       const std::uint32_t length =
           frozen >= 0 ? static_cast<std::uint32_t>(special_length) : LeadByteWidth(b);
@@ -1009,6 +1017,9 @@ struct Tokenizer::Impl {
   std::expected<void, Error> EncodeText(std::string_view text, const EncodeOptions& options,
                                         std::vector<TokenId>& out, std::size_t base,
                                         RegexBudget& budget) const {
+    if (options.special == SpecialTokens::kNone) {
+      return EncodeFragment(text, options, out, base, budget);
+    }
     std::size_t fragment = 0;
     std::size_t checkpoint = 65536;
     for (std::size_t p = 0; p < text.size();) {
@@ -1520,7 +1531,9 @@ std::expected<void, Error> Tokenizer::EncodeMarked(std::string_view text,
     span_tokens->reserve(span_tokens->size() + spans.size());
   }
   auto text_options = options;
-  text_options.special = SpecialTokens::kUserDefinedOnly;
+  if (options.special != SpecialTokens::kNone) {
+    text_options.special = SpecialTokens::kUserDefinedOnly;
+  }
   std::size_t at = 0;
   for (std::size_t i = 0; i < spans.size(); ++i) {
     if (i != 0 && (i & 0xFFFFU) == 0 && !base::Pulse()) {
@@ -1700,7 +1713,9 @@ std::expected<std::size_t, Error> Tokenizer::ForcedCoverBytes(
   // Whitespace lookahead can split a formerly single block into a shorter
   // prefix plus a space attached to the next word. Do not impose that cover.
   if (unicode::IsWhiteSpace(cps.back())) return 0;
-  const auto special = options.marked ? SpecialTokens::kUserDefinedOnly : options.encode.special;
+  const auto special = (options.marked && options.encode.special != SpecialTokens::kNone)
+                           ? SpecialTokens::kUserDefinedOnly
+                           : options.encode.special;
   auto blocks = impl_->TraceBlocks(forced, options.specials, special, false);
   if (!blocks) return std::unexpected(blocks.error());
   // A token for an open block alone is not a cover proof: a higher-priority
@@ -1752,7 +1767,9 @@ std::expected<Tokenizer::ForcedTrace, Error> Tokenizer::TraceForced(
     out.continuation = true;
     return out;
   }
-  const auto special = options.marked ? SpecialTokens::kUserDefinedOnly : options.encode.special;
+  const auto special = (options.marked && options.encode.special != SpecialTokens::kNone)
+                           ? SpecialTokens::kUserDefinedOnly
+                           : options.encode.special;
   const auto encode = ForcedEncoding(options, available.size());
   std::vector<TokenId> canonical;
   if (auto encoded = options.marked ? EncodeMarked(available, spans, encode, canonical)

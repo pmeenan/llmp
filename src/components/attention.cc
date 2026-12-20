@@ -378,6 +378,22 @@ constexpr auto kParams = WithCommon(std::array{
               .least = 0.0,
               .most = 1e6,
               .fallback = 1.0},
+    // YaRN unit-amplitude cos/sin (Ministral3: mscale == mscale_all_dim == 1.0).
+    Flag("yarn_inverse_attn_scale"),
+    // Llama4 / Ministral3 query scaling:
+    // Q[r] *= 1 + beta * ln(1 + floor(pos[r] / orig_ctx)) after RoPE.
+    ParamSpec{.name = "llama4_scaling_beta",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
+    ParamSpec{.name = "llama4_scaling_orig_ctx",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 10000000,
+              .fallback = 0},
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -526,9 +542,13 @@ struct Dims {
   bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
        kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
   float q_clip = 0.0F, k_clip = 0.0F, log_floor = 0.0F, log_alpha = 0.0F, kv_conv_scale = 0.0F,
-        rel_clip = 0.0F, residual_scale = 1.0F;
+        rel_clip = 0.0F, residual_scale = 1.0F, llama4_scaling_beta = 0.0F;
   std::uint32_t kv_conv = 0, rel_dim = 0, rel_extent = 0, ctx_taps = 0;
+  std::uint64_t llama4_scaling_orig_ctx = 0;
   [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
+  [[nodiscard]] bool llama4_scaling() const {
+    return llama4_scaling_beta > 0.0F && llama4_scaling_orig_ctx > 0;
+  }
   // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
   // and values (attention_core.h EmitHadamardRows): rot_k values of each
   // head at a time (the largest power of two dividing key_dim, 64 to 512;
@@ -656,10 +676,15 @@ Dims DimsOf(const Instance& in) {
           .kv_conv_scale = dense ? F32(p.Real("kv_conv_scale")) : 1.0F,
           .rel_clip = dense ? F32(p.Real("rel_clip")) : 0.0F,
           .residual_scale = dense ? F32(p.Real("residual_scale")) : 1.0F,
+          .llama4_scaling_beta = dense ? F32(p.Real("llama4_scaling_beta")) : 0.0F,
           .kv_conv = dense ? static_cast<std::uint32_t>(p.Int("kv_conv")) : 0U,
           .rel_dim = dense ? static_cast<std::uint32_t>(p.Int("rel_dim")) : 0U,
           .rel_extent = dense ? static_cast<std::uint32_t>(p.Int("rel_extent")) : 0U,
           .ctx_taps = dense ? static_cast<std::uint32_t>(p.Int("ctx_taps")) : 0U,
+          .llama4_scaling_orig_ctx =
+              dense && p.Given("llama4_scaling_orig_ctx") && p.Int("llama4_scaling_orig_ctx") > 0
+                  ? static_cast<std::uint64_t>(p.Int("llama4_scaling_orig_ctx"))
+                  : 0ULL,
           .kv_rotate = kv_enc == Encoding::kQ4_0,
           .rot_k = RotationBlock(static_cast<std::uint64_t>(p.Int("key_dim"))),
           .rot_v = 64,
@@ -685,7 +710,7 @@ Dims DimsOf(const Instance& in) {
                    .context = yarn_ctx,
                    .beta_fast = F32(p.Real("beta_fast")),
                    .beta_slow = F32(p.Real("beta_slow")),
-                   .inverse_attn_scale = false,
+                   .inverse_attn_scale = dense && p.Flag("yarn_inverse_attn_scale"),
                    .unrounded = yarn_enabled && !p.Flag("yarn_truncate")}};
 }
 
@@ -705,6 +730,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.bare && !d.stateless) return std::unexpected("bare placement requires stateless attention");
   if (d.bidirectional && (!d.stateless || d.chunked_attention)) {
     return std::unexpected("bidirectional attention requires stateless non-chunked attention");
+  }
+  if (d.llama4_scaling_beta > 0.0F && d.llama4_scaling_orig_ctx == 0) {
+    return std::unexpected("llama4_scaling_beta > 0 requires llama4_scaling_orig_ctx > 0");
   }
   if (d.shared &&
       (in.params.Flag("stateless") || d.qkv_fused || d.qkv_bias || d.padded_v || d.injected ||
@@ -1437,6 +1465,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         d.output_gate ? EmitInterleavedHeadSlice(b, q_product, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : q_product;
     ir::TensorId q = rotate(q_in, d.heads, kQNorm);
+    if (d.llama4_scaling()) {
+      const ir::TensorId row_pos =
+          axes == 1U ? b.Reshape(pos_src, Shape({rows}))
+                     : b.Cont(b.View(pos_src, Shape({rows}), {4, rows * 4, rows * 4, rows * 4}, 0));
+      q = b.Fused(ir::FusedKind::kLlama4QueryScale, std::array{q, row_pos},
+                  ir::Llama4QueryScaleParams{
+                      .beta = d.llama4_scaling_beta,
+                      .orig_ctx = static_cast<std::uint32_t>(d.llama4_scaling_orig_ctx)})
+              .ids[0];
+    }
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
     ir::TensorId v = d.padded_v
                          ? EmitInterleavedHeadSlice(b, v_product, d.vd, d.kd, d.kv_heads, rows, 0)
@@ -1695,6 +1733,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
     q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
+    if (d.llama4_scaling()) {
+      const ir::TensorId row_pos =
+          MultiSection(d)
+              ? b.Cont(b.View(positions, Shape({rows}), {4, 4 * rows, 4 * rows, 4 * rows}, 0))
+              : positions;
+      q = b.Fused(ir::FusedKind::kLlama4QueryScale, std::array{q, row_pos},
+                  ir::Llama4QueryScaleParams{
+                      .beta = d.llama4_scaling_beta,
+                      .orig_ctx = static_cast<std::uint32_t>(d.llama4_scaling_orig_ctx)})
+              .ids[0];
+    }
     if (d.q_scale) q = b.Mul(q, w(kQScale));
     q = EmitClipAndLogScale(f, d, q, d.q_clip);
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
@@ -2518,6 +2567,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
     };
     rotate_stateless(q, d.heads);
     rotate_stateless(k, d.kv_heads);
+    if (d.llama4_scaling()) {
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        const double qscale =
+            Llama4QueryScaleRef(pos_at(r), d.llama4_scaling_beta, d.llama4_scaling_orig_ctx);
+        if (qscale != 1.0) {
+          for (std::uint64_t i = 0; i < d.heads * d.kd; ++i) q[(r * d.heads * d.kd) + i] *= qscale;
+        }
+      }
+    }
     if (!d.scale_scores && d.scale != 1.0F) {
       for (double& val : q) val *= static_cast<double>(d.scale);
     }
@@ -2620,6 +2678,14 @@ std::expected<void, std::string> Reference(RefIO& io) {
           RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
                       d.kd, rope, pos, seg_freqs);
         }
+        if (d.llama4_scaling()) {
+          const double qscale =
+              Llama4QueryScaleRef(pos, d.llama4_scaling_beta, d.llama4_scaling_orig_ctx);
+          if (qscale != 1.0) {
+            auto row_q = std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd);
+            for (double& val : row_q) val *= qscale;
+          }
+        }
         apply_temp_tuning_row(r, pos);
       }
       const auto seg_k = std::span<const double>(k).subspan(first * d.kv_heads * d.kd,
@@ -2688,6 +2754,14 @@ std::expected<void, std::string> Reference(RefIO& io) {
         if (d.rope_dims > 0) {
           RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
                       pos, seg_freqs);
+        }
+        if (d.llama4_scaling()) {
+          const double qscale =
+              Llama4QueryScaleRef(pos, d.llama4_scaling_beta, d.llama4_scaling_orig_ctx);
+          if (qscale != 1.0) {
+            auto row_q = std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd);
+            for (double& val : row_q) val *= qscale;
+          }
         }
         apply_temp_tuning_row(r, pos);
         if (d.kv_rotate) {

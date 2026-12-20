@@ -808,6 +808,10 @@ constexpr std::array<Rule, 6> kDualGateProjTanhMixRules = {
 constexpr std::array<Rule, 2> kL2ClipRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kLlama4QueryScaleRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kI32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kShortConvRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -3124,6 +3128,22 @@ bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
   if (x->ne[0] == 0 || x->ne[0] > static_cast<std::uint64_t>(INT32_MAX) || x->ne != out->ne)
     return false;
   return (!x->memory || PackedOf(x, 4)) && (!out->memory || PackedOf(out, 4));
+}
+
+bool AcceptsLlama4QueryScale(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::Llama4QueryScaleParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* pos = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !query || !pos || !out || !std::isfinite(p->beta) || p->beta < 0.0F ||
+      p->orig_ctx == 0 || p->orig_ctx > static_cast<std::uint32_t>(INT32_MAX))
+    return false;
+  if (query->ne[0] == 0 || query->ne[1] == 0 || query->ne[2] == 0 || query->ne[3] != 1 ||
+      pos->ne[0] != query->ne[2] || pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 ||
+      query->ne != out->ne)
+    return false;
+  return (!query->memory || PackedOf(query, 4)) && (!pos->memory || PackedOf(pos, 4)) &&
+         (!out->memory || PackedOf(out, 4));
 }
 
 bool AcceptsRelu2(const ex::CapabilityQuery& q) {
@@ -8767,6 +8787,10 @@ const std::array kEntries = {
           "; fused sub-warp dual gate projection (forget/gain @ down) + tanh gate mix"},
     Entry{kL2ClipName, Cap(F(FusedKind::kL2Clip), kL2ClipRules, &AcceptsL2Clip, true),
           "; fused warp-per-row L2 norm clip over packed F32 tensors"},
+    Entry{kLlama4QueryScaleName,
+          Cap(F(FusedKind::kLlama4QueryScale), kLlama4QueryScaleRules, &AcceptsLlama4QueryScale,
+              true),
+          "; per-row Ministral3/Llama4 query scaling from runtime I32 positions"},
     Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
           "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),

@@ -2513,6 +2513,27 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
     case Op::kSend:
     case Op::kRecv:
     case Op::kFused: {
+      if (node.key.fused == ir::FusedKind::kLlama4QueryScale) {
+        LLMP_LOAD(q, node.src[0]);
+        const auto pos = LoadInts(node.src[1]);
+        if (!pos) return std::unexpected(pos.error());
+        const auto p = node.Params<ir::Llama4QueryScaleParams>();
+        const std::uint64_t row_elems = ne(0)[0] * ne(0)[1];
+        const std::uint64_t total_rows = ne(0)[2];
+        Vec result = q;
+        for (std::uint64_t r = 0; r < total_rows; ++r) {
+          const std::int64_t rp = (*pos)[r];
+          if (rp < static_cast<std::int64_t>(p.orig_ctx)) continue;
+          const double bucket =
+              std::floor(static_cast<double>(rp) / static_cast<double>(p.orig_ctx));
+          const double scale =
+              1.0 + (static_cast<double>(p.beta) * std::log1p(bucket));
+          for (std::uint64_t i = 0; i < row_elems; ++i) {
+            result[(r * row_elems) + i] *= scale;
+          }
+        }
+        return Store(out, result);
+      }
       if (node.key.fused == ir::FusedKind::kStatelessAttention) {
         LLMP_LOAD(q, node.src[0]);
         LLMP_LOAD(k, node.src[1]);
