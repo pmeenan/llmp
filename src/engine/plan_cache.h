@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -90,6 +91,7 @@ class BasicPlanCache final : public PlanCacheBase {
   BasicPlanCache(BasicPlanCache&&) = delete;
   BasicPlanCache& operator=(BasicPlanCache&&) = delete;
   void set_account(PlanAccount* account) { account_ = account; }
+  void set_before_charge_refuse(std::function<bool()> fn) { before_charge_refuse_ = std::move(fn); }
 
   Entry* Find(const Key& key) {
     const auto [first, last] = index_.equal_range(Hash{}(key));
@@ -169,10 +171,13 @@ class BasicPlanCache final : public PlanCacheBase {
     }
     const std::uint64_t bytes = entry.nodes * kGraphNodeHostBytes;
     if (account_ != nullptr && !account_->Charge(bytes, false)) {
-      entry.graph_backoff =
-          std::min(std::max<std::uint32_t>(1, 2 * entry.graph_backoff), kGraphRetryMost);
-      entry.graph_skip = entry.graph_backoff;
-      return false;
+      const bool freed = before_charge_refuse_ && before_charge_refuse_();
+      if (!freed || !account_->Charge(bytes, false)) {
+        entry.graph_backoff =
+            std::min(std::max<std::uint32_t>(1, 2 * entry.graph_backoff), kGraphRetryMost);
+        entry.graph_skip = entry.graph_backoff;
+        return false;
+      }
     }
     entry.graph_backoff = 0;
     entry.charged[variant] = true;
@@ -331,15 +336,24 @@ class BasicPlanCache final : public PlanCacheBase {
     }
     return bytes;
   }
+  // Erases one entry immediately (e.g. a deferred rebind that failed on next
+  // use), uncharging its host and graph bytes.
+  void EraseEntry(Entry& target) {
+    const auto at = std::ranges::find_if(
+        entries_, [&target](const std::unique_ptr<Entry>& e) { return e.get() == &target; });
+    if (at == entries_.end()) return;
+    const std::uint64_t bytes = Charged(**at) + Erase(at);
+    if (account_ != nullptr && bytes != 0) account_->Uncharge(bytes);
+  }
   // Every plan whose key `binds` names (bound to addresses that moved,
   // R3e2's branch regions), whatever the reclaim order's pins: its graphs
-  // destroyed (they hold the old addresses; its next use runs it launch by
-  // launch, as a new plan's first), and the plan rebound in place where
-  // `rebind(entry)` could (its host bytes unchanged), else destroyed. Only
-  // between the owner's own jobs, with no run of them in flight. The plans
-  // destroyed.
-  template <typename B, typename R>
-  std::size_t RebindIf(B&& binds, R&& rebind) {
+  // destroyed (or handed to `defer_graph(runs, bytes)`, which keeps those
+  // graph bytes charged until it destroys them and uncharges them), and the
+  // plan rebound in place where `rebind(entry)` could (its host bytes
+  // unchanged), else destroyed. Only between the owner's own jobs, with no
+  // run of them in flight. Returns the plans destroyed.
+  template <typename B, typename R, typename D = std::nullptr_t>
+  std::size_t RebindIf(B&& binds, R&& rebind, D&& defer_graph = nullptr) {
     Settle();
     std::uint64_t bytes = 0;
     std::size_t dropped = 0;
@@ -349,14 +363,26 @@ class BasicPlanCache final : public PlanCacheBase {
         ++i;
         continue;
       }
-      bytes += Charged(e);
+      const std::uint64_t charged = Charged(e);
+      std::uint64_t kept = 0;
       for (std::size_t v = 0; v < Variants; ++v) {
         const bool uncapturable = e.runs[v].uncapturable;  // the program's, not its addresses'
-        e.runs[v].DropGraph();
+        if constexpr (!std::is_same_v<std::decay_t<D>, std::nullptr_t>) {
+          if (e.charged[v] && e.runs[v].has_graph()) {
+            const std::uint64_t vbytes = e.nodes * kGraphNodeHostBytes;
+            defer_graph(e.runs[v], vbytes);
+            kept += vbytes;
+          } else {
+            e.runs[v].DropGraph();
+          }
+        } else {
+          e.runs[v].DropGraph();
+        }
         e.runs[v].uncapturable = uncapturable;
         e.runs[v].eager_runs = 0;
         e.charged[v] = false;
       }
+      bytes += charged - std::min(charged, kept);
       if (rebind(e)) {
         ++i;
         continue;
@@ -510,6 +536,7 @@ class BasicPlanCache final : public PlanCacheBase {
   }
 
   PlanAccount* account_ = nullptr;
+  std::function<bool()> before_charge_refuse_;
   const void* pinned_shared_owner_ = nullptr;
   std::vector<std::unique_ptr<Entry>> entries_;
   std::unordered_multimap<std::size_t, Entry*> index_;  // by the key's hash

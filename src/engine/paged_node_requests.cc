@@ -948,6 +948,12 @@ bool PagedNode::OverlappedStepDone() {
   return !state || *state == providers::FenceState::kComplete;
 }
 
+bool PagedNode::DirectStepPending() {
+  if (!meanwhile_fence_) return false;
+  const auto state = QueryStep(*meanwhile_fence_);
+  return state && *state == providers::FenceState::kPending;
+}
+
 Status PagedNode::ProveDirectStep(std::uint32_t stream, OpenRequest& open) {
   const providers::StreamId id = streams_[stream];
   const auto fence = execution_->Record(id);
@@ -1106,7 +1112,11 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
       open.overlapped = false;
       job_active_ = active;
     }
-    if (meanwhile) meanwhile();
+    if (meanwhile) {
+      const auto prev = std::exchange(meanwhile_fence_, *fence);
+      meanwhile();
+      meanwhile_fence_ = prev;
+    }
   }
   // The step's result is the next step's input, and a sleeping thread
   // wakes slowly on the Spark (RE-017): asleep through most of the step,
@@ -1122,17 +1132,22 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
     wait.reset();
   } else {
     std::uint32_t refusals = 0;
+    std::chrono::steady_clock::time_point last_query{};
+    bool need_query = true;
     while (true) {
-      const auto state = QueryStep(*fence);
-      if (state && *state == providers::FenceState::kComplete) {
-        seen = true;
-        break;
-      }
-      if (state) {
-        refusals = 0;
-      } else if (state.error().error == providers::ProviderError::kUnknown ||
-                 ++refusals >= kFenceRefusals) {
-        break;  // a device fault, or a refusal that persists: unproven
+      if (need_query) {
+        last_query = std::chrono::steady_clock::now();
+        const auto state = QueryStep(*fence);
+        if (state && *state == providers::FenceState::kComplete) {
+          seen = true;
+          break;
+        }
+        if (state) {
+          refusals = 0;
+        } else if (state.error().error == providers::ProviderError::kUnknown ||
+                   ++refusals >= kFenceRefusals) {
+          break;  // a device fault, or a refusal that persists: unproven
+        }
       }
       const auto now = std::chrono::steady_clock::now();
       switch (wait->Poll(now)) {
@@ -1150,22 +1165,28 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
       const auto next = walls.Next(now - called, kSpinPast);
       if (threads_.empty()) {
         Round();
+        need_query = true;
       } else if (next && now < called + *next - spin_ahead) {
         std::this_thread::sleep_until(std::min(called + *next - spin_ahead, now + kDirectNap));
+        need_query = true;
       } else if (walls.known() && !next) {
         std::this_thread::sleep_for(kLateSleep);  // longer than any known: late
+        need_query = true;
       } else if (!walls.known() && now >= called + kFirstSpin) {
         // The stream's first step, long: rather than query its fence back
         // to back throughout, back off.
         std::this_thread::sleep_for(nap);
         nap = std::min<std::chrono::steady_clock::duration>(nap * 2, kDirectNap);
+        need_query = true;
       } else if (next) {
         // Inside the final spin_ahead window before expected GPU completion:
         // stay on-core instead of calling sched_yield(), which can yield a full
         // scheduler slice to HTTP/client threads right as the GPU finishes.
         PauseSpin();
+        need_query = now - last_query >= kSpinQueryInterval;
       } else {
         std::this_thread::yield();  // unknown duration, early spin
+        need_query = true;
       }
     }
   }
@@ -1378,7 +1399,11 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
       if (open_ptr != nullptr) open_ptr->overlapped = false;
       job_active_ = active;
     }
-    if (meanwhile) meanwhile();
+    if (meanwhile) {
+      const auto prev = std::exchange(meanwhile_fence_, fence);
+      meanwhile();
+      meanwhile_fence_ = prev;
+    }
   }
   const auto spin_ahead = settings_.spin_ahead.value_or(kSpinAhead);
   base::Expectation& walls = walls_[stream];
@@ -1388,17 +1413,22 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
   if (has_fence) {
     Waiter wait(*this, what);
     std::uint32_t refusals = 0;
+    std::chrono::steady_clock::time_point last_query{};
+    bool need_query = true;
     while (true) {
-      const auto state = QueryStep(fence);
-      if (state && *state == providers::FenceState::kComplete) {
-        seen = true;
-        break;
-      }
-      if (state) {
-        refusals = 0;
-      } else if (state.error().error == providers::ProviderError::kUnknown ||
-                 ++refusals >= kFenceRefusals) {
-        break;
+      if (need_query) {
+        last_query = std::chrono::steady_clock::now();
+        const auto state = QueryStep(fence);
+        if (state && *state == providers::FenceState::kComplete) {
+          seen = true;
+          break;
+        }
+        if (state) {
+          refusals = 0;
+        } else if (state.error().error == providers::ProviderError::kUnknown ||
+                   ++refusals >= kFenceRefusals) {
+          break;
+        }
       }
       const auto now = std::chrono::steady_clock::now();
       switch (wait.Poll(now)) {
@@ -1414,17 +1444,23 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
       const auto next = walls.Next(now - called, kSpinPast);
       if (threads_.empty()) {
         Round();
+        need_query = true;
       } else if (next && now < called + *next - spin_ahead) {
         std::this_thread::sleep_until(std::min(called + *next - spin_ahead, now + kDirectNap));
+        need_query = true;
       } else if (walls.known() && !next) {
         std::this_thread::sleep_for(kLateSleep);
+        need_query = true;
       } else if (!walls.known() && now >= called + kFirstSpin) {
         std::this_thread::sleep_for(nap);
         nap = std::min<std::chrono::steady_clock::duration>(nap * 2, kDirectNap);
+        need_query = true;
       } else if (next) {
         PauseSpin();
+        need_query = now - last_query >= kSpinQueryInterval;
       } else {
         std::this_thread::yield();
+        need_query = true;
       }
     }
   }

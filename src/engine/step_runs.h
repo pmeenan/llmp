@@ -86,6 +86,16 @@ struct StepPlanRuns {
     copies.clear();
     routed_outputs.clear();
   }
+  // Moves the recordings out for deferred destruction (same preconditions as
+  // DropGraph), clearing the rest of the run state.
+  void TakeGraphs(std::vector<std::unique_ptr<kernels::Recorded>>& out_graphs,
+                  std::vector<std::unique_ptr<kernels::RoutedRecording>>& out_routed) {
+    if (graph) out_graphs.push_back(std::move(graph));
+    for (auto& segment : routed_graphs) {
+      if (segment) out_routed.push_back(std::move(segment));
+    }
+    DropGraph();
+  }
 };
 
 // A planned step: its program, what the plan cache counts for it, and its

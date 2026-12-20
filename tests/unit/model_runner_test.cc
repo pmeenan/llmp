@@ -1739,7 +1739,7 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToke
   ASSERT_TRUE(runner->Register());
   node.Run();
   ASSERT_TRUE(runner->Bind());
-  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0}));
+  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}));
   ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "pipelined decode test"));
 
   std::int32_t tok = 10;
@@ -1874,7 +1874,7 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeWithPagedRowTableHitsA
   ASSERT_TRUE(runner->Register());
   node.Run();
   ASSERT_TRUE(runner->Bind());
-  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0}));
+  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}));
   ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "test"));
   ASSERT_TRUE(runner->RowTablesSupportPipeline());
 
@@ -6724,6 +6724,395 @@ TEST(ComputedMaskTest, SingleRowDecodeFastPathMatchesCellPositions) {
       }
     }
   }
+}
+
+namespace {
+
+// Minimal rebindable wrapper over a FakeStepSource program for testing
+// ModelRunner's lazy RebindPlansOf / FinishRebind / CaptureAhead paths.
+class RebindableStepProgram final : public kn::StepProgram {
+ public:
+  RebindableStepProgram(std::unique_ptr<kn::StepProgram> inner, std::shared_ptr<bool> fail_rebind,
+                        std::shared_ptr<int> rebind_calls)
+      : inner_(std::move(inner)),
+        fail_rebind_(std::move(fail_rebind)),
+        rebind_calls_(std::move(rebind_calls)) {}
+  void ConstructionPaid() override { inner_->ConstructionPaid(); }
+  std::uint64_t scratch_bytes() const override { return inner_->scratch_bytes(); }
+  std::uint64_t pool_bytes() const override { return inner_->pool_bytes(); }
+  std::uint64_t private_pool_bytes() const override { return inner_->private_pool_bytes(); }
+  std::uint64_t lane_scratch_bytes() const override { return inner_->lane_scratch_bytes(); }
+  std::uint64_t host_bytes() const override { return inner_->host_bytes(); }
+  std::uint64_t launches() const override { return inner_->launches(); }
+  void ReportPlan(const kn::PlanReportSink& sink) const override { inner_->ReportPlan(sink); }
+  void StreamPlanReport(const kn::PlanReportSink& sink) const override {
+    inner_->StreamPlanReport(sink);
+  }
+  kn::PlanCoverage plan_coverage() const override { return inner_->plan_coverage(); }
+  std::span<const kn::InputSlot> inputs() const override { return inner_->inputs(); }
+  std::span<const kn::OutputSlot> outputs() const override { return inner_->outputs(); }
+  std::span<const kn::OutputSlot> retained() const override { return inner_->retained(); }
+  std::span<const kn::TensorUse> tensors() const override { return inner_->tensors(); }
+  const llmp::execution::BoundPlan* bound() const override { return inner_->bound(); }
+  bool capturable() const override { return inner_->capturable(); }
+  bool rebindable() const override { return true; }
+  std::expected<std::vector<std::uint64_t>, kn::StepFailure> RebindTable(
+      const kn::Addresses& /*addresses*/) const override {
+    return std::vector<std::uint64_t>{1U};
+  }
+  std::expected<void, kn::StepFailure> Rebind(std::span<const std::uint64_t> table) override {
+    ++*rebind_calls_;
+    if (table.size() != 1U)
+      return std::unexpected(kn::StepFailure{.detail = "wrong rebind table size"});
+    if (*fail_rebind_) return std::unexpected(kn::StepFailure{.detail = "injected rebind failure"});
+    return {};
+  }
+  std::expected<void, kn::StepFailure> Bind(kn::StepLaunch& launch) override {
+    return inner_->Bind(launch);
+  }
+  std::expected<void, kn::StepFailure> Position(std::span<const std::uint32_t> past) override {
+    return inner_->Position(past);
+  }
+  std::expected<void, kn::StepFailure> Run(kn::StepLaunch& launch,
+                                           llmp::providers::NativeStream stream) const override {
+    return inner_->Run(launch, stream);
+  }
+  bool warm() const override { return inner_->warm(); }
+  std::expected<void, kn::StepFailure> RunWarm(
+      kn::StepLaunch& launch, llmp::providers::NativeStream stream) const override {
+    return inner_->RunWarm(launch, stream);
+  }
+  std::expected<std::unique_ptr<kn::Recorded>, kn::StepFailure> Record(
+      kn::StepLaunch& launch, llmp::providers::NativeStream stream,
+      const kn::StepLaunch::Body& body) const override {
+    return inner_->Record(launch, stream, body);
+  }
+
+ private:
+  std::unique_ptr<kn::StepProgram> inner_;
+  std::shared_ptr<bool> fail_rebind_;
+  std::shared_ptr<int> rebind_calls_;
+};
+
+class RebindableStepSource final : public en::StepSource {
+ public:
+  explicit RebindableStepSource(std::unique_ptr<ts::FakeStepSource> inner)
+      : inner_(std::move(inner)) {}
+  std::expected<std::optional<llmp::base::Sha256Digest>, std::string> ExecutionIdentity()
+      const override {
+    return inner_->ExecutionIdentity();
+  }
+  en::Status CheckExecutionUse(en::NumericalUse use) const override {
+    return inner_->CheckExecutionUse(use);
+  }
+  pl::PlanKey KeyBase() const override { return inner_->KeyBase(); }
+  std::expected<std::vector<en::CommitBuffer>, std::string> CommitBuffers(
+      std::uint16_t stage, std::uint32_t rows) const override {
+    return inner_->CommitBuffers(stage, rows);
+  }
+  std::expected<std::unique_ptr<kn::StepProgram>, std::string> Build(
+      const pl::StepShape& shape, const kn::Addresses& addresses) override {
+    ++builds_;
+    auto built = inner_->Build(shape, addresses);
+    if (!built) return built;
+    return std::unique_ptr<kn::StepProgram>(
+        std::make_unique<RebindableStepProgram>(std::move(*built), fail_rebind_, rebind_calls_));
+  }
+  int builds() const { return builds_; }
+  int rebind_calls() const { return *rebind_calls_; }
+  void set_fail_rebind(bool fail) { *fail_rebind_ = fail; }
+
+ private:
+  std::unique_ptr<ts::FakeStepSource> inner_;
+  int builds_ = 0;
+  std::shared_ptr<bool> fail_rebind_ = std::make_shared<bool>(false);
+  std::shared_ptr<int> rebind_calls_ = std::make_shared<int>(0);
+};
+
+class CountingRoutedRecording final : public kn::RoutedRecording {
+ public:
+  CountingRoutedRecording(const kn::RoutedProgram* owner, int* live, std::function<void()> on_die)
+      : owner_(owner), live_(live), on_die_(std::move(on_die)) {
+    ++*live_;
+  }
+  ~CountingRoutedRecording() override {
+    --*live_;
+    if (on_die_) on_die_();
+  }
+  const kn::RoutedProgram* owner() const override { return owner_; }
+  std::size_t segment() const override { return 0; }
+  std::size_t nodes() const override { return 0; }
+  double capture_seconds() const override { return 0; }
+  double instantiate_seconds() const override { return 0; }
+  std::expected<void, kn::StepFailure> Replay(const kn::RoutedAccess&, kn::StepLaunch&,
+                                              llmp::providers::NativeStream) const override {
+    return {};
+  }
+
+ private:
+  const kn::RoutedProgram* owner_;
+  int* live_;
+  std::function<void()> on_die_;
+};
+
+}  // namespace
+
+TEST(ModelRunnerLazyRebindTest,
+     RebindPlansOfDefersEnsureSkipsCaptureAheadAndHandlesFailureAndReadOnlyReclaim) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  ASSERT_NE(scratch, nullptr);
+  std::filesystem::create_directories(scratch);
+  en::PagedNode node(
+      en::NodeSettings{.compute_streams = 1, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const auto stages = Stages();
+  ts::FakeSourceOptions src_opts;
+  src_opts.layouts.push_back(stages[0].layout);
+  src_opts.host_bytes = 4096;
+  src_opts.launches = 8;
+  auto wrapper_src =
+      std::make_unique<RebindableStepSource>(std::make_unique<ts::FakeStepSource>(src_opts));
+  RebindableStepSource* src = wrapper_src.get();
+  const pl::StepShape s0 = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const pl::StepShape s1 = Shape(pl::Phase::kDecode, {Seg(1, 0, 1, 1)});
+  std::vector<std::string> log;
+  en::RunnerConfig cfg;
+  cfg.slots = {.model = "FakeRebind",
+               .slots = kSlots,
+               .stages = stages,
+               .spec = {},
+               .read_align = 256,
+               .spill_place = {},
+               .spill_directory = scratch,
+               .invalidate = {},
+               .drop_plans = {}};
+  cfg.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, kContext - 512, 512, 512)}),
+                      Shape(pl::Phase::kDecode, {Seg(0, 0, 4, 4), Seg(1, 0, 4, 4)}, 2048)};
+  cfg.launch = [&log](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    return std::make_unique<LoggedLaunch>(&log);
+  };
+  cfg.graphs = true;
+  cfg.share_plans = true;
+  auto created = en::ModelRunner::Create(node, std::move(cfg), std::move(wrapper_src), 0, 0);
+  ASSERT_TRUE(created) << created.error();
+  auto runner = std::move(*created);
+  ASSERT_TRUE(runner->Setup());
+  ASSERT_TRUE(
+      node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(node.Start(Bytes(fixed + (64 * kExtent))));
+  ASSERT_TRUE(runner->Register());
+  node.Run();
+  ASSERT_TRUE(runner->Bind());
+  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}));
+  ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "lazy rebind test"));
+
+  const auto run_step = [&](const pl::StepShape& shape, std::uint32_t past,
+                            en::StepAhead ahead = {}) {
+    pl::StepShape sh = shape;
+    sh.segments[0].past = past;
+    sh.segments[0].read_cells = 256;
+    std::vector<std::int32_t> tok{3};
+    std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}}};
+    return runner->RunStep({.shape = sh, .work = work, .advance = true, .ahead = std::move(ahead)});
+  };
+
+  // Run twice on slot 0 to lower + capture its graph, once on slot 1 (shared).
+  ASSERT_TRUE(run_step(s0, 0));
+  ASSERT_TRUE(run_step(s0, 1));
+  ASSERT_TRUE(run_step(s1, 0));
+  ASSERT_EQ(runner->plans().size(), 2U);
+  ASSERT_EQ(runner->plans().graphs(), 1U);
+  // Capture non-plan host charges (request/runner lifetime metadata) so we can
+  // assert exact zero leakage from plans, graphs, and deferred rebinds below.
+  const std::uint64_t non_plan_host =
+      node.host_counted() - (runner->plans().host_bytes() + runner->plans().graph_bytes());
+  const int rebinds_before = src->rebind_calls();
+  const int builds_before = src->builds();
+  const std::uint64_t gbytes = 8U * en::kGraphNodeHostBytes;
+
+  // Move slot 0: must defer Ensure/BindPrepared and keep the retired graph
+  // charged as a read-only kGraph reclaim candidate with restore_seconds == 0.
+  runner->RebindPlansOf(0);
+  ASSERT_EQ(src->rebind_calls(), rebinds_before);
+  ASSERT_TRUE(runner->has_retired_graphs());
+  ASSERT_EQ(runner->plans().graphs(), 0U);
+  std::vector<llmp::memory::ReclaimCandidate> cands1, cands2;
+  runner->ReclaimCandidates(0, true, cands1);
+  runner->ReclaimCandidates(0, true, cands2);
+  EXPECT_TRUE(runner->has_retired_graphs());
+  const auto retired_of = [](const std::vector<llmp::memory::ReclaimCandidate>& cands) {
+    return std::ranges::find_if(cands, [](const llmp::memory::ReclaimCandidate& c) {
+      return c.kind == llmp::memory::ReclaimKind::kGraph && c.restore_seconds == 0.0;
+    });
+  };
+  ASSERT_NE(retired_of(cands1), cands1.end());
+  ASSERT_NE(retired_of(cands2), cands2.end());
+  EXPECT_EQ(retired_of(cands1)->bytes, gbytes);
+
+  // Lookahead from slot 1 predicting slot 0 skips CaptureAhead on needs_rebind_.
+  pl::StepShape next = s0;
+  next.segments[0].past = 2;
+  next.segments[0].read_cells = 256;
+  const std::array<std::optional<pl::StepShape>, 1> predicted{next};
+  auto ahead = en::StepAhead::Create(node, predicted, /*builds=*/1, /*capture=*/true);
+  ASSERT_TRUE(ahead) << ahead.error();
+  ASSERT_TRUE(run_step(s1, 1, std::move(*ahead)));
+  // Slot 1 captured its own second-run graph, but slot 0 stayed deferred & uncaptured.
+  runner->plans().ForEach([&](const en::ModelRunner::Plans::Entry& e) {
+    if (e.key.shape.segments[0].slot == 0) {
+      EXPECT_FALSE(e.runs[0].has_graph());
+      ASSERT_NE(e.planned->shared_wrapper, nullptr);
+      EXPECT_TRUE(e.planned->shared_wrapper->needs_rebind());
+    }
+  });
+
+  // Running slot 0 completes the lazy rebind (no rebuild needed).
+  ASSERT_TRUE(run_step(s0, 2));
+  EXPECT_EQ(src->builds(), builds_before);
+  EXPECT_GT(src->rebind_calls(), rebinds_before);
+
+  // Inject a rebind failure: FinishRebind fails, EraseEntry uncharges it,
+  // and Planned() re-lowers cleanly without leaking account bytes.
+  runner->RebindPlansOf(0);
+  src->set_fail_rebind(true);
+  ASSERT_TRUE(run_step(s0, 3));
+  EXPECT_EQ(src->builds(), builds_before + 1);
+  runner->DropPlans();
+  EXPECT_EQ(runner->plans().size(), 0U);
+  EXPECT_EQ(runner->plans().host_bytes(), 0U);
+  EXPECT_EQ(runner->plans().graph_bytes(), 0U);
+  EXPECT_FALSE(runner->has_retired_graphs());
+  EXPECT_EQ(node.host_counted(), non_plan_host);
+  EXPECT_TRUE(node.EndRequest(0));
+  std::array<en::PagedModel*, 1> models = {runner.get()};
+  ASSERT_TRUE(node.TearDown(models));
+  runner.reset();
+}
+
+TEST(ModelRunnerRetiredGraphTest,
+     MultiSegmentPartialDrainKeepsChargeUntilLastSegmentAndSatisfiesReclaim) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  ASSERT_NE(scratch, nullptr);
+  std::filesystem::create_directories(scratch);
+  std::atomic<bool> hold_steps{false};
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1,
+                                      .slots = 2,
+                                      .copy_lane = true,
+                                      .slot_bytes = kExtent,
+                                      .hold_steps = &hold_steps});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const auto stages = Stages();
+  ts::FakeSourceOptions src_opts;
+  src_opts.layouts.push_back(stages[0].layout);
+  src_opts.host_bytes = 4096;
+  src_opts.launches = 6;
+  const pl::StepShape s0 = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const pl::StepShape s1 = Shape(pl::Phase::kDecode, {Seg(1, 0, 1, 1)});
+  std::vector<std::string> log;
+  en::RunnerConfig cfg;
+  cfg.slots = {.model = "FakeMultiSeg",
+               .slots = kSlots,
+               .stages = stages,
+               .spec = {},
+               .read_align = 256,
+               .spill_place = {},
+               .spill_directory = scratch,
+               .invalidate = {},
+               .drop_plans = {}};
+  cfg.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, kContext - 512, 512, 512)}),
+                      Shape(pl::Phase::kDecode, {Seg(0, 0, 4, 4)}, 2048)};
+  cfg.launch = [&log](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    return std::make_unique<LoggedLaunch>(&log);
+  };
+  cfg.graphs = true;
+  auto created = en::ModelRunner::Create(
+      node, std::move(cfg), std::make_unique<ts::FakeStepSource>(src_opts), 0, 0);
+  ASSERT_TRUE(created) << created.error();
+  auto runner = std::move(*created);
+  ASSERT_TRUE(runner->Setup());
+  ASSERT_TRUE(
+      node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(node.Start(Bytes(fixed + (64 * kExtent))));
+  ASSERT_TRUE(runner->Register());
+  node.Run();
+  ASSERT_TRUE(runner->Bind());
+  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}));
+  ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "multiseg retired test"));
+
+  std::vector<std::int32_t> tok{3};
+  std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}}};
+  ASSERT_TRUE(runner->RunStep({.shape = s0, .work = work, .advance = true, .ahead = {}}));
+  // Keep a live plan on slot 1 to confirm reclaim spares it.
+  ASSERT_TRUE(runner->RunStep({.shape = s1, .work = work, .advance = true, .ahead = {}}));
+  ASSERT_EQ(runner->plans().size(), 2U);
+
+  // Replace slot 0 variant 0's graph with a 2-segment RoutedRecording; when the
+  // last-pushed (first-popped) segment dies, release hold_steps so
+  // DrainRetiredGraphs(true) stops with the first segment still alive.
+  int live = 0;
+  auto& plans = const_cast<en::ModelRunner::Plans&>(runner->plans());
+  en::ModelRunner::Plans::Entry* entry = nullptr;
+  plans.ForEach([&](const en::ModelRunner::Plans::Entry& e) {
+    if (e.key.shape.segments[0].slot == 0) {
+      entry = const_cast<en::ModelRunner::Plans::Entry*>(&e);
+    }
+  });
+  ASSERT_NE(entry, nullptr);
+  ASSERT_TRUE(plans.ChargeGraph(*entry, 0));
+  entry->runs[0].routed_graphs.clear();
+  entry->runs[0].routed_graphs.push_back(
+      std::make_unique<CountingRoutedRecording>(nullptr, &live, nullptr));
+  entry->runs[0].routed_graphs.push_back(
+      std::make_unique<CountingRoutedRecording>(nullptr, &live, [&] { hold_steps.store(false); }));
+  ASSERT_EQ(live, 2);
+  const std::uint64_t gbytes = 6U * en::kGraphNodeHostBytes;
+
+  // Move slot 0: variant 0's 2 segments move into retired_graphs_ under one
+  // reclaim id, with full charge attached to the first-pushed (last-popped) one.
+  runner->RebindPlansOf(0);
+  EXPECT_EQ(live, 2);
+  EXPECT_TRUE(runner->has_retired_graphs());
+
+  // Inside a pending DirectStep meanwhile: popping segment 2 drops hold_steps,
+  // stopping partial drain with segment 1 still alive and fully charged.
+  hold_steps.store(true);
+  ASSERT_TRUE(node.Job(
+      runner->slots().execution(),
+      [](llmp::providers::NativeStream) { return llmp::scheduler::JobResult::kQueued; },
+      "partial drain probe", 0,
+      [&] { runner->DrainRetiredGraphs(/*only_while_pending=*/true); }));
+  EXPECT_EQ(live, 1);
+
+  std::vector<llmp::memory::ReclaimCandidate> cands;
+  runner->ReclaimCandidates(0, true, cands);
+  const auto retired = std::ranges::find_if(cands, [](const llmp::memory::ReclaimCandidate& c) {
+    return c.kind == llmp::memory::ReclaimKind::kGraph && c.restore_seconds == 0.0;
+  });
+  ASSERT_NE(retired, cands.end());
+  EXPECT_EQ(retired->bytes, gbytes);
+
+  // Reclaim shortfall of gbytes is satisfied solely by the retired graph
+  // without evicting the live plan.
+  const auto run = llmp::memory::RunReclaim(
+      gbytes, /*partial=*/false,
+      [&](std::vector<llmp::memory::ReclaimCandidate>& out, double&) {
+        runner->ReclaimCandidates(0, true, out);
+      },
+      [&](const llmp::memory::ReclaimCandidate& c) { return runner->Reclaim(c.kind, c.id); });
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_EQ(run.freed, gbytes);
+  EXPECT_EQ(live, 0);
+  EXPECT_FALSE(runner->has_retired_graphs());
+  EXPECT_EQ(runner->plans().size(), 1U);  // live plan spared!
+  EXPECT_TRUE(node.EndRequest(0));
+  std::array<en::PagedModel*, 1> models = {runner.get()};
+  ASSERT_TRUE(node.TearDown(models));
 }
 
 }  // namespace

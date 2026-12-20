@@ -129,6 +129,11 @@ ModelRunner::ModelRunner(PagedNode& node, RunnerConfig config, std::unique_ptr<S
       programs_(node, owner, config_.graphs),
       share_plans_(config_.share_plans) {
   programs_.runs().SetRecordingObserver(config_.recording_observer);
+  plans_.set_before_charge_refuse([this] {
+    if (retired_graphs_.empty()) return false;
+    DrainRetiredGraphs(/*only_while_pending=*/false);
+    return true;
+  });
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
     frozen_.push_back(stage != 0 && model::ReadsFrozen(slots_.layout(stage)));
   }
@@ -137,7 +142,7 @@ ModelRunner::ModelRunner(PagedNode& node, RunnerConfig config, std::unique_ptr<S
   previous_tap_rows_.resize(carry_rows_.size());
 }
 
-ModelRunner::~ModelRunner() = default;
+ModelRunner::~ModelRunner() { DrainRetiredGraphs(/*only_while_pending=*/false); }
 
 std::expected<std::unique_ptr<ModelRunner>, std::string> ModelRunner::Create(
     PagedNode& node, RunnerConfig config, std::unique_ptr<StepSource> source, int owner,
@@ -2188,6 +2193,7 @@ Status ModelRunner::Release() {
     (void)SettleRowReads(*table);
   }
   // The recordings name the launch and the memory: they go first (D-090).
+  DrainRetiredGraphs(/*only_while_pending=*/false);
   DropPlans();
   programs_.ReleaseAfterDrain();
   // What used the kernels' memory goes before it.
@@ -2235,6 +2241,7 @@ void ModelRunner::DropPlans() {
   if (flights_unproven()) return;
   ForgetCompletedRouting();
   plans_.Clear();
+  DrainRetiredGraphs(/*only_while_pending=*/false);
   shared_.clear();
 }
 
@@ -2286,26 +2293,78 @@ void ModelRunner::RebindPlansOf(std::uint32_t slot) {
   // would: its table again, its tensor uses and coverage checked; the rest
   // (routed, not rebindable, another residue) are planned again.
   kn::StepLaunch* launch = programs_.launch();
-  (void)plans_.RebindIf(binds, [&](Plans::Entry& entry) {
-    SlotProgram* wrapper = entry.planned->shared_wrapper;
-    if (wrapper == nullptr || launch == nullptr) return false;
-    const pl::StepShape& shape = entry.key.shape;
-    const SharedProgram& shared = wrapper->shared();
-    if (Residues(shape) != shared.residues) return false;
-    auto table = shared.program->RebindTable(AddressesFor(shape, false));
-    if (!table) return false;
-    const std::uint64_t bytes = wrapper->wrapper_host_bytes();
-    if (!wrapper->Retable(*table) || !wrapper->Ensure(*launch) || !wrapper->TakeTensors() ||
-        wrapper->wrapper_host_bytes() != bytes) {
-      return false;
-    }
-    auto checked = programs_.BindPrepared(
-        *entry.planned,
-        [&](const kn::StepProgram& bound) -> Status { return CheckPorts(shape, bound); });
-    if (!checked) return false;
-    coverage_.tensors += checked->tensors;
-    return true;
-  });
+  (void)plans_.RebindIf(
+      binds,
+      [&](Plans::Entry& entry) {
+        SlotProgram* wrapper = entry.planned->shared_wrapper;
+        if (wrapper == nullptr || launch == nullptr) return false;
+        const pl::StepShape& shape = entry.key.shape;
+        const SharedProgram& shared = wrapper->shared();
+        if (Residues(shape) != shared.residues) return false;
+        auto table = shared.program->RebindTable(AddressesFor(shape, false));
+        if (!table) return false;
+        const std::uint64_t bytes = wrapper->wrapper_host_bytes();
+        if (!wrapper->Retable(*table) || wrapper->wrapper_host_bytes() != bytes) {
+          return false;
+        }
+        wrapper->MarkNeedsRebind();
+        return true;
+      },
+      [this](StepPlanRuns& runs, std::uint64_t bytes) {
+        std::vector<std::unique_ptr<kn::Recorded>> graphs;
+        std::vector<std::unique_ptr<kn::RoutedRecording>> routed;
+        runs.TakeGraphs(graphs, routed);
+        const std::size_t total = graphs.size() + routed.size();
+        if (total == 0) {
+          programs_.account().Uncharge(bytes);
+          return;
+        }
+        const std::uint64_t id = kRetiredGraphIdBit | next_retired_id_++;
+        std::size_t pushed = 0;
+        // LIFO drain: attach the variant's charge to the first element pushed
+        // (the last popped by DrainRetiredGraphs), so multi-segment graphs stay
+        // charged until the final segment is destroyed.
+        for (auto& g : graphs) {
+          ++pushed;
+          retired_graphs_.push_back(
+              {.graph = std::move(g), .routed = {}, .id = id, .bytes = pushed == 1 ? bytes : 0});
+        }
+        for (auto& r : routed) {
+          ++pushed;
+          retired_graphs_.push_back(
+              {.graph = {}, .routed = std::move(r), .id = id, .bytes = pushed == 1 ? bytes : 0});
+        }
+      });
+}
+
+bool ModelRunner::FinishRebind(Plans::Entry& entry) {
+  SlotProgram* wrapper = entry.planned ? entry.planned->shared_wrapper : nullptr;
+  if (wrapper == nullptr || !wrapper->needs_rebind()) return true;
+  kn::StepLaunch* launch = programs_.launch();
+  if (launch == nullptr) return false;
+  const std::uint64_t bytes = wrapper->wrapper_host_bytes();
+  if (!wrapper->Ensure(*launch) || !wrapper->TakeTensors() ||
+      wrapper->wrapper_host_bytes() != bytes) {
+    return false;
+  }
+  auto checked = programs_.BindPrepared(
+      *entry.planned,
+      [&](const kn::StepProgram& bound) -> Status { return CheckPorts(entry.key.shape, bound); });
+  if (!checked) return false;
+  wrapper->ClearNeedsRebind();
+  coverage_.tensors += checked->tensors;
+  return true;
+}
+
+void ModelRunner::DrainRetiredGraphs(bool only_while_pending) {
+  while (!retired_graphs_.empty()) {
+    if (only_while_pending && !node_.DirectStepPending()) break;
+    RetiredGraph dead = std::move(retired_graphs_.back());
+    retired_graphs_.pop_back();
+    dead.graph.reset();
+    dead.routed.reset();
+    if (dead.bytes != 0) programs_.account().Uncharge(dead.bytes);
+  }
 }
 
 void ModelRunner::set_share_plans(bool on) {
@@ -2433,6 +2492,17 @@ ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
 void ModelRunner::ReclaimCandidates(std::uint32_t owner, bool running,
                                     std::vector<memory::ReclaimCandidate>& out) {
   if (released_ || slots_.faulted() || pipelined_.has_value()) return;
+  for (const RetiredGraph& rg : retired_graphs_) {
+    if (rg.bytes == 0) continue;
+    out.push_back({.kind = memory::ReclaimKind::kGraph,
+                   .owner = owner,
+                   .id = rg.id,
+                   .bytes = rg.bytes,
+                   .last_use = 0,
+                   .restore_seconds = 0.0,
+                   .running = running,
+                   .stale = true});
+  }
   std::array<PlanCacheBase*, 1> caches{&plans_};
   CollectPlans(caches, owner, running, out);
 }
@@ -2440,6 +2510,22 @@ void ModelRunner::ReclaimCandidates(std::uint32_t owner, bool running,
 std::uint64_t ModelRunner::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
   if (released_ || slots_.faulted() || flights_unproven() || pipelined_.has_value()) {
     return 0;
+  }
+  if (kind == memory::ReclaimKind::kGraph && (id & kRetiredGraphIdBit) != 0) {
+    std::uint64_t freed = 0;
+    for (auto it = retired_graphs_.begin(); it != retired_graphs_.end();) {
+      if (it->id == id) {
+        RetiredGraph dead = std::move(*it);
+        it = retired_graphs_.erase(it);
+        dead.graph.reset();
+        dead.routed.reset();
+        freed += dead.bytes;
+      } else {
+        ++it;
+      }
+    }
+    if (freed != 0) programs_.account().Uncharge(freed);
+    return freed;
   }
   std::array<PlanCacheBase*, 1> caches{&plans_};
   ForgetCompletedRouting();
@@ -2500,7 +2586,10 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   if (auto identity = source_->ExecutionIdentity(); !identity) return Error(identity.error());
   if (auto current = CheckRoutingSource(); !current) return Error(current.error());
   if (auto filled = FillKey(shape, lookup_key_); !filled) return Error(filled.error());
-  if (Plans::Entry* found = plans_.Find(lookup_key_); found != nullptr) return found;
+  if (Plans::Entry* found = plans_.Find(lookup_key_); found != nullptr) {
+    if (FinishRebind(*found)) return found;
+    plans_.EraseEntry(*found);
+  }
   if (Plans::Entry* shared = Share(shape); shared != nullptr) return shared;
   // Its launch, closures and plans name the workspace Bind bound; one that
   // changed since (a model workspace mapped or released under this bound
@@ -2681,6 +2770,10 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
       continue;
     }
     Plans::Entry* entry = plans_.Find(lookup_key_);
+    if (entry != nullptr && !FinishRebind(*entry)) {
+      plans_.EraseEntry(*entry);
+      entry = nullptr;
+    }
     const bool lowered_now = entry == nullptr;
     if (entry == nullptr) {
       const std::uint64_t plan_need =

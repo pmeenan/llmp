@@ -2262,8 +2262,22 @@ busy; 96-97% of `cuEventQuery` runs while the GPU is busy; 85-95% of
 idle time is 8-10 `> 5 ms` stalls from `MoveOffHeld`/`RebindPlansOf` and
 plan lowering), and traced Gemma C1's 0.966x to pre-kernel host variance
 ([P4f](experiments/concurrent-cohorts/README.md#batched-setaccess-nsys-gap-attribution-and-gemma-c1-m6-p4f)).
-Deferring `cudaGraphExecDestroy` into `active_meanwhile` regressed
-Qwen2.5 C2/C4 and was reverted (RE-159).
+P4g landed three shared-pipeline host fixes: `kSpinQueryInterval = 5 µs`
+in `DirectStep`/`AwaitDirectJob` (capping queries to `<= ~200` per 1 ms
+spin window vs 5,650–10,320 `QueryStep` calls/step, 1.3–2.7 ms CPU/step
+measured on base), lazy `RebindPlansOf` (`SlotProgram::needs_rebind_`,
+avoiding eager `Ensure`+`BindPrepared` thrashing across all cached plans
+on every region move), and fence-gated deferred `cudaGraphExecDestroy`
+(`DirectStepPending()`, retired graphs offered as `restore_seconds = 0`
+`kGraph` reclaim candidates, `before_charge_refuse`, resolving P4f's
+RE-159 revert under the combined change). On GB10 ABBA `n = 12`:
+Qwen2.5 C1/C2/C4 time-sliced wall `1.011x`/`1.010x`/`1.026x` `faster`
+(`a_ttft` `1.048x`/`1.138x`), overlapped `1.008x`/`1.008x`/`1.029x`
+(`a_ttft` `1.044x`/`1.164x`); Gemma `a_ttft` `1.084x–1.144x` `faster` at
+C2/C4; warm ~2000-tok `TimingFirstModelTtft` `QUALIFIED` on Gemma (`1.005x–1.010x`
+`parity`). Overlapped lanes stay off by default pending small-model C2
+crossover (`Llama 1B C2` `1.011x` `unresolved`)
+([P4g](experiments/concurrent-cohorts/README.md#spin-interval-lazy-rebindplansof-fence-gated-graph-destroy-and-warm-a_ttft-m6-p4g)).
 
 ### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
 

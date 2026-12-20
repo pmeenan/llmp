@@ -711,6 +711,14 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // completed route and prepared commits binding it forgotten, as
   // DropPlans forgets them.
   void RebindPlansOf(std::uint32_t slot);
+  // Finishes a deferred SlotProgram rebind (Ensure + TakeTensors +
+  // BindPrepared/CheckPorts) before a cached plan is used or captured.
+  bool FinishRebind(Plans::Entry& entry);
+  // Destroys recorded graphs retired by RebindPlansOf and uncharges their
+  // bytes. When `only_while_pending` is true, destroys one at a time while
+  // the current DirectStep's GPU fence remains pending.
+  bool has_retired_graphs() const noexcept { return !retired_graphs_.empty(); }
+  void DrainRetiredGraphs(bool only_while_pending = false);
   const Plans& plans() const { return plans_; }
   const GraphStats& graph_stats() const { return graph_stats_; }
   const Coverage& coverage() const { return coverage_; }
@@ -976,6 +984,19 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   SlotLifecycle slots_;
   RunnerMemory memory_;
   ProgramLifecycle programs_;
+  // Dead recordings moved out by RebindPlansOf, kept charged in
+  // programs_.account() until drained during a pending GPU step, on charge
+  // pressure, reclaimed (offered as kGraph with restore_seconds = 0), on
+  // DropPlans/Release, or before ~ModelRunner destroys `programs_`.
+  static constexpr std::uint64_t kRetiredGraphIdBit = std::uint64_t{1} << 63U;
+  struct RetiredGraph {
+    std::unique_ptr<kernels::Recorded> graph;
+    std::unique_ptr<kernels::RoutedRecording> routed;
+    std::uint64_t id = 0;  // kRetiredGraphIdBit | group serial (shared across one variant's parts)
+    std::uint64_t bytes = 0;  // attached to the first-pushed (last-popped) part of the group
+  };
+  std::uint64_t next_retired_id_ = 1;
+  std::vector<RetiredGraph> retired_graphs_;
   // Plans across slots: each kept program by its slot-free key (SlotFree),
   // alive while a plan holds it. Declared before the plans, which outlive
   // neither.

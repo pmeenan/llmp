@@ -773,6 +773,131 @@ unresolved, C2 `1.010x` parity, C4 `1.124x` faster); Gemma wall
 `cudaGraphExecDestroy`, plan-lowering stalls, `cuEventQuery` churn,
 1%-resolving `a_ttft` metric, measured overlap crossover).
 
+## Spin interval, lazy `RebindPlansOf`, fence-gated graph destroy, and warm `a_ttft` (M6 P4g)
+
+Diagnostic probes on `6e1a21447` (`m6-p4g-diagrun-b` on `spark-b`,
+`m6-p4g-diagrun-s` on `spark`, 4 blocks per pair) isolated all three
+P4f findings:
+
+- **`DirectStep` polling churn:** 5,650–8,768 `QueryStep` calls/step
+  (`1.3–2.1 ms` CPU/step at `0.24 µs`/call) on Qwen2.5/Llama 1B and up
+  to 10,320 calls/step (`2.72 ms` CPU/step) on Gemma 26B, spinning with
+  zero delay inside `kSpinAhead = 1 ms` (`PauseSpin()` is a `yield` NOP
+  on ARM64).
+- **`RebindPlansOf`:** 80 calls / `282.85 ms` (`qwen2`: `157.2 ms`,
+  571 plans rebound; `llama1b`: `125.6 ms`, 618 plans rebound) and
+  20 calls / `91.47 ms` (`gemma`: 448 plans rebound), all with
+  `erased=0`, `recl_p=0`, `recl_g=0`. Graphs dropped `38 -> 27 -> 3`
+  (`llama1b`) and `31 -> 22 -> 4` (`qwen2`) strictly from `MoveOffHeld`.
+  `rebind_seconds` was `20–36 ms` from eagerly calling
+  `Ensure`+`TakeTensors`+`BindPrepared` on every cached plan, thrashing
+  the single `SharedProgram`.
+- **40–111 ms non-CUDA CPU stalls:** every measured model (including
+  Gemma 4 26B NVFP4) was `rebindable=1 routed=0`. The stalls were cold
+  `phase=2` (`kVerify`) plan lowerings triggered on first use inside
+  each `Restart()` block (`llama1b` `segs=4 rows=16`: `40.4 ms`;
+  `qwen2`: `80–111 ms`; `gemma`: `58–80 ms`, `+426 ms` in `c=2` and
+  `+393 ms` in `c=4`).
+
+**What landed.** Three shared-pipeline changes (no vendor types, no
+model/arch gating):
+
+1. **`kSpinQueryInterval = 5 µs`** (`paged_node_internal.h`,
+   `paged_node_requests.cc`) inside the on-core spin window of
+   `DirectStep` and `AwaitDirectJob` (capping queries to `<= ~200` per
+   1 ms spin window); iteration 0 and every wake from sleep still query
+   immediately.
+2. **Lazy `RebindPlansOf`** (`plan_share.h`, `model_runner.*`,
+   `batch_resources.cc`, `step_transaction.cc`): `RebindPlansOf` validates
+   `Residues` and calls `Retable`, marking `SlotProgram::needs_rebind_`;
+   `ModelRunner::FinishRebind` runs `Ensure` + `TakeTensors` +
+   `BindPrepared`/`CheckPorts` only when a plan is next looked up in
+   `Planned`, `Prewarm`, or `batch_resources.cc` (and `CaptureAhead`
+   skips wrappers with `needs_rebind_`). A failed deferred rebind erases
+   the entry via `PlanCache::EraseEntry` and falls back to re-lowering.
+3. **Fence-gated deferred `cudaGraphExecDestroy` (fixes RE-159)**
+   (`paged_node.{h,cc}`, `step_runs.h`, `plan_cache.h`, `model_runner.*`,
+   `step_transaction.cc`): `RebindPlansOf` moves dead recordings via
+   `StepPlanRuns::TakeGraphs` into `ModelRunner::retired_graphs_`,
+   keeping their bytes charged until destroyed. `DirectStep` exposes
+   `DirectStepPending()` during `meanwhile`, and `DrainRetiredGraphs(true)`
+   destroys **one graph at a time only while the current step's GPU fence
+   is pending** (stopping immediately on short Qwen2.5 steps instead of
+   draining 36 graphs synchronously). `PlanCache::set_before_charge_refuse`
+   drains retired graphs before refusing `ChargeGraph`; `ReclaimCandidates`
+   remains read-only and offers retired graphs as `kGraph` candidates with
+   `restore_seconds = 0` (reclaimed by `Reclaim`, which uncharges and
+   credits their freed bytes); `DropPlans`, `Release`, and member
+   destruction order (`plans_` → `retired_graphs_` → `programs_`) drain
+   them unconditionally. Multi-segment variant charges attach to the
+   first-pushed (last-popped) segment.
+
+**Bounds (written before the run, D-079, D-142, rule 11).** Paired ABBA
+(`base, cand, cand, base`, `n = 12` blocks per arm) via
+`tools/parity_gate.py --equiv-bound 0.01`, separately on `time_sliced`
+and `overlapped` for `wall_s`, `decode_tok_s`, and `a_ttft_s`. Warm
+`TimingFirstModelTtft` (~2000-token unique unshared prompt, no
+`Restart()` between repeats, `n = 12` paired repeats) with
+`--equiv-bound 0.01`.
+
+**Results — Cand vs Base (`m6-p4g-abba-b` on `spark-b`, `m6-p4g-abba-s2`
+on `spark`, `n = 12`, `equiv-bound=0.01`):**
+
+| Pair | C | Arm | Wall ratio | Status | `a_ttft` ratio | Status | `decode_tok_s` |
+| --- | ---: | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 FP16 + EXL3 | 1 | time-sliced | `1.0105x` | faster | `1.0070x` | parity | `1.0108x` faster |
+| Qwen2.5 FP16 + EXL3 | 2 | time-sliced | `1.0102x` | faster | `1.0484x` | faster | `1.0106x` faster |
+| Qwen2.5 FP16 + EXL3 | 4 | time-sliced | `1.0262x` | faster | `1.1379x` | faster | `1.0236x` faster |
+| Qwen2.5 FP16 + EXL3 | 1 | overlapped | `1.0080x` | parity | `1.0209x` | unresolved | `1.0069x` parity |
+| Qwen2.5 FP16 + EXL3 | 2 | overlapped | `1.0083x` | faster | `1.0443x` | faster | `1.0086x` faster |
+| Qwen2.5 FP16 + EXL3 | 4 | overlapped | `1.0291x` | faster | `1.1637x` | faster | `1.0256x` faster |
+| Llama 1B Q8 + Q4 | 2 | time-sliced | `1.0093x` | faster | `1.0782x` | faster | `0.9947x` unr. |
+| Llama 1B Q8 + Q4 | 4 | time-sliced | `1.0115x` | faster | `1.0932x` | faster | `0.9936x` slower* |
+| Llama 1B Q8 + Q4 | 2 | overlapped | `1.0086x` | parity | `1.0877x` | faster | `0.9926x` unr. |
+| Llama 1B Q8 + Q4 | 4 | overlapped | `1.0011x` | parity | `1.0595x` | faster | `0.9863x` slower* |
+| Command R7B + Phi-3.5 | 2 | time-sliced | `1.0037x` | faster | `1.0082x` | faster | `1.0032x` parity |
+| Command R7B + Phi-3.5 | 4 | overlapped | `1.0044x` | parity | `0.9974x` | parity | `1.0046x` faster |
+| Llama 1B + Gemma 26B | 2 | time-sliced | `0.9981x` | parity | `1.0835x` | faster | `0.9943x` unr. |
+| Llama 1B + Gemma 26B | 4 | time-sliced | `1.0044x` | parity | `1.1274x` | faster | `0.9971x` parity |
+| Llama 1B + Gemma 26B | 2 | overlapped | `1.0038x` | parity | `1.1170x` | faster | `0.9991x` parity |
+| Llama 1B + Gemma 26B | 4 | overlapped | `1.0035x` | parity | `1.1439x` | faster | `0.9949x` unr. |
+
+\* On Llama 1B C4, `a_ttft` dropped `-12.8 ms` (`time_sliced`, wall `-19.5 ms`)
+and `-10.2 ms` (`overlapped`, wall `+0.7 ms`), shifting the
+`after_first / (wall - first_output)` denominator (and on `overlapped`,
+deferred destroys moved out of `a_ttft` drain after `first_output`);
+`wall` is `1.0115x faster` (`time_sliced`) and `1.0011x parity`
+(`overlapped`).
+
+**RE-159 is resolved under the combined P4g change:** Qwen2.5 C2/C4 went
+from `-1.1%` wall / `-1.5%` decode regressions in P4f to `1.008x–1.029x`
+wall `faster`, `1.009x–1.026x` decode `faster`, and `1.044x–1.164x`
+`a_ttft` `faster` (`-32.5/-34.8 ms` wall and `-12.2/-13.6 ms` `a_ttft`
+at C4). The suspected cause of P4f's regression (burst-draining all
+retired graphs past Qwen2.5's short step) was not separately isolated
+from the other two P4g fixes in ABBA.
+
+**Warm `TimingFirstModelTtft` on Gemma 26B + Llama 1B (`m6-p4g-abba-s2`,
+`n = 12`, `equiv-bound=0.01`): `QUALIFIED`:**
+- C1: `a_ttft_long` `1.0102x [0.9954, 1.0252]` `parity` (`106.35` vs `107.00 ms`); `b_ttft_long` `1.0541x faster`.
+- C2: `a_ttft_long` `1.0049x [0.9975, 1.0124]` `parity` (`204.30` vs `205.65 ms`); `b_ttft_long` `1.0457x faster`.
+- C4: `a_ttft_long` `1.0047x [0.9965, 1.0129]` `parity` (`406.35` vs `406.45 ms`); `b_ttft_long` `1.0322x faster`.
+This confirms P4e's Gemma C1 `0.966x` was cold `first_k` host variance, not an overlap penalty.
+
+**Overlap vs Time-sliced on Cand (`n = 12`, `equiv-bound=0.01`):**
+- Command R7B + Phi-3.5: wall `1.0696x` / `1.0238x` / `1.0223x` (all `faster`, **SEP**); `b_ttft` `2.39x–2.50x`.
+- Llama 1B + Gemma 26B: wall `1.0529x` / `1.0358x` / `1.0398x` (all `faster`, **SEP**); `b_ttft` `1.31x–1.44x`.
+- Qwen2.5 FP16 + EXL3: wall `1.0273x` (**SEP**) / `1.0180x` (ovl) / `1.0376x` (**SEP**); `b_ttft` `1.72x–1.91x`.
+- Llama 1B Q8 + Q4: wall `1.0752x` (ovl) / `1.0110x` `unresolved` (ovl) / `1.0449x` (ovl); `b_ttft` `2.13x–3.18x`.
+
+**Decision:** `overlapped_lanes` stays **off by default** — Llama 1B C2
+remains `1.011x [0.985, 1.038]` `unresolved` with overlapping ranges, and
+`spark-b` `TimingFirstModelTtft` did not run before `m6-p4g-abba-b`'s
+1800 s timeout (which completed all 144 `OverlapTiming` blocks). Large
+pairs (Command R7B + Phi-3.5, Llama 1B + Gemma 26B) win cleanly at every
+C with separated ranges; the measured crossover is small-model contention
+at C2.
+
 ## The co-resident switch skip against P4a's full switch
 
 What the skip is: a time-sliced switch to a co-resident model whose whole

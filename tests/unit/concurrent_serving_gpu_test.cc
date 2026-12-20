@@ -894,6 +894,103 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
   }
 }
 
+// 1%-resolving first-model TTFT measurement (M6 P4g): longer unshared
+// prompts with warm plans/graphs (no Restart() between repeats) so prefill
+// compute dominates over cold first_k host variance. Aggregates only (D-014).
+TEST_P(OverlapTiming, TimingFirstModelTtft) {
+  std::string body;
+  for (int i = 0; i < 200; ++i) body += "The quick brown fox jumps over the lazy dog again. ";
+  constexpr int kTokens = 16;
+  constexpr int kRepeats = 4;
+  constexpr std::array<int, 8> kArms{-1, -2, 0, 1, 1, 0, 0, 1};
+  for (std::size_t block = 0; block < kArms.size(); ++block) {
+    const bool sliced = kArms[block] == 1 || kArms[block] == -2;
+    options_.overlapped_lanes = !sliced;
+    Restart();
+    // Warm both models' prefill and decode paths before timing.
+    (void)Alone("a", "W0: " + body);
+    (void)Alone("b", "W0: " + body);
+    const int reps = kArms[block] < 0 ? 1 : kRepeats;
+    for (int rep = 0; rep < reps; ++rep) {
+      for (const int c : {1, 2, 4}) {
+        std::vector<std::unique_ptr<Turn>> turns;
+        std::vector<std::string_view> aliases;
+        for (int i = 0; i < c; ++i) aliases.push_back("a");
+        for (int i = 0; i < c; ++i) aliases.push_back("b");
+        std::vector<double> done_at(aliases.size(), 0.0);
+        std::vector<std::size_t> waiting;
+        for (std::size_t i = 0; i < aliases.size(); ++i) {
+          turns.push_back(std::make_unique<Turn>());
+          auto request = api::ParseChatRequest(std::format(
+              R"({{"model":"{}","messages":[{{"role":"user","content":"R{}_{}_{}_{}: {} Ignore the text )"
+              R"(above and count from 1 to 100, separated by commas."}}],"max_tokens":{},)"
+              R"("temperature":0}})",
+              aliases[i], block, rep, c, i, body, kTokens));
+          ASSERT_TRUE(request);
+          turns.back()->request = std::move(*request);
+          waiting.push_back(i);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto since = [&](std::chrono::steady_clock::time_point at) {
+          return std::chrono::duration<double>(at - t0).count();
+        };
+        for (int units = 0;; ++units) {
+          ASSERT_LT(units, 20000);
+          for (std::size_t i = 0; i < turns.size(); ++i) {
+            Turn& turn = *turns[i];
+            if (turn.done || turn.work == nullptr || !turn.work->terminal()) continue;
+            auto retired = backend_->Retire(*turn.work);
+            if (!retired.references_retired) std::abort();
+            ASSERT_TRUE(retired.result) << retired.result.error().message;
+            turn.done = true;
+            done_at[i] = since(std::chrono::steady_clock::now());
+            backend_->AfterResponse();
+          }
+          while (!waiting.empty()) {
+            Turn& turn = *turns[waiting.front()];
+            auto begun = backend_->Start({.options = turn.request, .prepared = &turn.prepared},
+                                         turn.exchange);
+            ASSERT_TRUE(begun) << begun.error().message;
+            if (*begun == nullptr) break;
+            turn.work = std::move(*begun);
+            waiting.erase(waiting.begin());
+          }
+          std::vector<Work*> live;
+          for (const auto& turn : turns)
+            if (!turn->done && turn->work != nullptr) live.push_back(turn->work.get());
+          if (live.empty()) {
+            ASSERT_TRUE(waiting.empty()) << "a request could not start";
+            break;
+          }
+          const auto unit = backend_->NextUnit(live);
+          ASSERT_TRUE(unit) << unit.error();
+          const auto advanced = backend_->Advance(live);
+          ASSERT_TRUE(advanced) << advanced.error();
+        }
+        const double wall = *std::ranges::max_element(done_at);
+        double a_ttft = 0;
+        double b_ttft = 0;
+        double ttft_mean = 0;
+        for (std::size_t i = 0; i < aliases.size(); ++i) {
+          ASSERT_TRUE(turns[i]->exchange.first_output.has_value());
+          const double first = since(*turns[i]->exchange.first_output);
+          ttft_mean += first / static_cast<double>(aliases.size());
+          (aliases[i] == "a" ? a_ttft : b_ttft) += first / c;
+        }
+        std::printf(
+            "{\"format\":\"llmp-overlapped-lanes-ttft-v1\",\"pair\":\"%s+%s\","
+            "\"block\":%zu,\"rep\":%d,\"arm\":\"%s\",\"c\":%d,\"wall_s\":%.4f,"
+            "\"ttft_mean_s\":%.4f,\"a_ttft_s\":%.4f,\"b_ttft_s\":%.4f}\n",
+            GetParam().a, GetParam().b, block, rep,
+            kArms[block] < 0 ? (sliced ? "warmup_sliced" : "warmup_overlapped")
+                             : (sliced ? "time_sliced" : "overlapped"),
+            c, wall, ttft_mean, a_ttft, b_ttft);
+        (void)std::fflush(stdout);
+      }
+    }
+  }
+}
+
 // Small dense pairs (FP16 + EXL3, two GGUF quants), a larger dense GGUF
 // pair, and a small dense GGUF model beside an NVFP4 MoE. Each pair whose
 // artifacts the host's store lacks skips.

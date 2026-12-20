@@ -76,6 +76,10 @@ inline std::atomic<std::uint64_t> next_node_generation{0};
 // until this long after it (the device lanes' defaults, DeviceSettings).
 inline constexpr auto kSpinAhead = std::chrono::microseconds(1000);
 inline constexpr auto kSpinPast = std::chrono::microseconds(1000);
+// Inside the on-core spin window, space out fence queries (each calls
+// cuCtxSetCurrent + cuEventQuery under the provider mutex) instead of
+// hammering the driver back-to-back (M6 P4g: 5.6K-10.3K calls/step).
+inline constexpr auto kSpinQueryInterval = std::chrono::microseconds(5);
 // A direct step that has outlasted every recent one: how long the driver
 // sleeps between looks.
 inline constexpr auto kLateSleep = std::chrono::microseconds(200);

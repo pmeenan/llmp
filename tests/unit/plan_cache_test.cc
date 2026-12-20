@@ -1134,4 +1134,121 @@ TEST(PlanCacheTest, SharedPlanAliasDoesNotBypassOversizedGraphAndExhaustReclaimR
   }
 }
 
+TEST(PlanCacheTest, EraseEntryUnchargesHostAndGraphBytes) {
+  struct GraphRuns {
+    double seconds = 0;
+    std::uint64_t measured_bytes = 0;
+    bool captured = false;
+    bool has_graph() const { return captured; }
+    void DropGraph() { captured = false; }
+  };
+  Ledger ledger;
+  en::BasicPlanCache<int, int, 1, GraphRuns> cache(&ledger.account);
+  auto& e1 = cache.Add(1, Plan(1), 256, 4);
+  ASSERT_TRUE(cache.ChargeGraph(e1));
+  e1.runs[0].captured = true;
+  (void)cache.Add(2, Plan(2), 512, 0);
+  const std::uint64_t gbytes = 4 * en::kGraphNodeHostBytes;
+  EXPECT_EQ(ledger.charged, 256U + gbytes + 512U);
+  cache.EraseEntry(e1);
+  EXPECT_EQ(cache.Find(1), nullptr);
+  EXPECT_EQ(ledger.charged, 512U);
+  EXPECT_EQ(ledger.account.bytes(), 512U);
+  EXPECT_NE(cache.Find(2), nullptr);
+  cache.Clear();
+  EXPECT_EQ(ledger.charged, 0U);
+}
+
+TEST(PlanCacheTest, RebindIfDeferGraphKeepsDeferredBytesChargedUntilDrained) {
+  struct GraphRuns {
+    double seconds = 0;
+    std::uint64_t measured_bytes = 0;
+    std::uint32_t eager_runs = 0;
+    bool uncapturable = false;
+    bool captured = false;
+    int* drops = nullptr;
+    bool has_graph() const { return captured; }
+    void DropGraph() {
+      if (captured && drops != nullptr) ++*drops;
+      captured = false;
+    }
+  };
+  int sync_drops = 0;
+  std::uint64_t deferred_bytes = 0;
+  int deferred_calls = 0;
+  Ledger ledger;
+  en::BasicPlanCache<int, int, 2, GraphRuns> cache(&ledger.account);
+  auto& kept = cache.Add(1, Plan(1), 200, 3);
+  kept.runs[0].drops = &sync_drops;
+  kept.runs[1].drops = &sync_drops;
+  ASSERT_TRUE(cache.ChargeGraph(kept, 0));
+  kept.runs[0].captured = true;
+  auto& erased = cache.Add(2, Plan(2), 300, 2);
+  erased.runs[0].drops = &sync_drops;
+  ASSERT_TRUE(cache.ChargeGraph(erased, 0));
+  erased.runs[0].captured = true;
+  // Entry 3 does not match `binds`, untouched.
+  auto& untouched = cache.Add(3, Plan(3), 400, 0);
+  (void)untouched;
+  // Variant 1 on key 1 has no graph (DropGraph path runs, not deferred).
+  kept.runs[1].captured = false;
+
+  const std::uint64_t g1 = 3 * en::kGraphNodeHostBytes;
+  const std::uint64_t g2 = 2 * en::kGraphNodeHostBytes;
+  EXPECT_EQ(ledger.charged, 200U + 300U + 400U + g1 + g2);
+
+  const std::size_t dropped = cache.RebindIf(
+      [](int key) { return key == 1 || key == 2; }, [](auto& e) { return e.key == 1; },
+      [&](GraphRuns& runs, std::uint64_t bytes) {
+        ++deferred_calls;
+        deferred_bytes += bytes;
+        runs.captured = false;
+      });
+  EXPECT_EQ(dropped, 1U);
+  EXPECT_EQ(sync_drops, 0);
+  EXPECT_EQ(deferred_calls, 2);
+  EXPECT_EQ(deferred_bytes, g1 + g2);
+  // Key 2's host bytes (300) were uncharged; both deferred graph charges stay.
+  EXPECT_EQ(ledger.charged, 200U + 400U + g1 + g2);
+  ledger.account.Uncharge(deferred_bytes);
+  EXPECT_EQ(ledger.charged, 200U + 400U);
+  cache.Clear();
+  EXPECT_EQ(ledger.charged, 0U);
+}
+
+TEST(PlanCacheTest, ChargeGraphCallsBeforeChargeRefuseOnceAndRetries) {
+  Ledger ledger;
+  Cache cache(&ledger.account);
+  auto& e = cache.Add(1, Plan(1), 100, 5);
+  auto& e2 = cache.Add(2, Plan(2), 0, 5);
+  const std::uint64_t gbytes = 5 * en::kGraphNodeHostBytes;
+  // Hold deferred graph bytes equal to gbytes right at the budget ceiling.
+  ledger.budget = 100U + gbytes;
+  ASSERT_TRUE(ledger.account.Charge(gbytes, /*required=*/true));
+  std::uint64_t deferred = gbytes;
+  int hook_calls = 0;
+  cache.set_before_charge_refuse([&] {
+    ++hook_calls;
+    if (deferred == 0) return false;
+    ledger.account.Uncharge(deferred);
+    deferred = 0;
+    return true;
+  });
+  // First attempt fails (at budget), hook frees deferred bytes, retry succeeds.
+  EXPECT_TRUE(cache.ChargeGraph(e));
+  EXPECT_EQ(hook_calls, 1);
+  EXPECT_EQ(deferred, 0U);
+  EXPECT_EQ(ledger.charged, 100U + gbytes);
+  EXPECT_EQ(e.graph_backoff, 0U);
+  // With nothing left to free, hook returns false and ChargeGraph does not
+  // double-ask on the same call.
+  const std::size_t asked_before = ledger.asked.size();
+  EXPECT_FALSE(cache.ChargeGraph(e2));
+  EXPECT_EQ(hook_calls, 2);
+  EXPECT_EQ(ledger.asked.size(), asked_before + 1);
+  EXPECT_GT(e2.graph_backoff, 0U);
+  cache.Clear();
+  EXPECT_EQ(ledger.charged, 0U);
+}
+
 }  // namespace

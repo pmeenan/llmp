@@ -1800,6 +1800,9 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
     }
     return Error("an unknown input kind");
   };
+  base::Check(
+      entry.planned->shared_wrapper == nullptr || !entry.planned->shared_wrapper->needs_rebind(),
+      "a step cannot stage or queue an unrebound shared plan");
   auto& runs = entry.runs[0];
   if (!frame.preflight && !program.routed() && frame.execution.graphs() && runs.has_graph()) {
     auto reused = frame.execution.StageInto(program.inputs(), runs.copies, fill, 0);
@@ -1995,8 +1998,10 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       auto layout = runner_.programs_.runs().Layout(next.inputs(), 0);
       auto out = runner_.OutputCopies(next);
       if (upcoming->runs[0].has_graph() || upcoming->runs[0].uncapturable ||
-          upcoming->runs[0].ahead_refused || !layout || !out ||
-          !runner_.plans_.ChargeGraph(*upcoming)) {
+          upcoming->runs[0].ahead_refused ||
+          (upcoming->planned->shared_wrapper != nullptr &&
+           upcoming->planned->shared_wrapper->needs_rebind()) ||
+          !layout || !out || !runner_.plans_.ChargeGraph(*upcoming)) {
         upcoming = nullptr;
       } else {
         upcoming_copies = std::move(*layout);
@@ -2130,6 +2135,9 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   const bool verify = shape.phase == pl::Phase::kVerify;
   auto& entry = *frame.entry;
   auto& program = *entry.planned->program;
+  base::Check(
+      entry.planned->shared_wrapper == nullptr || !entry.planned->shared_wrapper->needs_rebind(),
+      "a step cannot stage or queue an unrebound shared plan");
   auto& runs = entry.runs[0];
   auto& row_reads = frame.row_reads;
   auto& outputs = frame.outputs;
@@ -2443,6 +2451,9 @@ void StepTransaction::Queue(Frame& frame) {
   const auto& shape = request.shape;
   auto& entry = *frame.entry;
   auto& program = *entry.planned->program;
+  base::Check(
+      entry.planned->shared_wrapper == nullptr || !entry.planned->shared_wrapper->needs_rebind(),
+      "a step cannot stage or queue an unrebound shared plan");
   auto& runs = entry.runs[0];
   auto& row_reads = frame.row_reads;
   auto& outputs = frame.outputs;
@@ -2632,15 +2643,17 @@ void StepTransaction::Queue(Frame& frame) {
       }
     }
   };
+  const bool has_retired_graphs = runner_.has_retired_graphs();
   std::function<void()> job_meanwhile;
-  if (has_pending_cache_insert) {
+  if (has_pending_cache_insert || has_retired_graphs) {
     job_meanwhile = [&]() {
-      drain_ple_cache_inserts();
+      if (has_pending_cache_insert) drain_ple_cache_inserts();
+      if (has_retired_graphs) runner_.DrainRetiredGraphs(/*only_while_pending=*/true);
       if (meanwhile) meanwhile();
     };
   }
   const std::function<void()>& active_meanwhile =
-      has_pending_cache_insert ? job_meanwhile : meanwhile;
+      (has_pending_cache_insert || has_retired_graphs) ? job_meanwhile : meanwhile;
   posted = runner_.node_.Job(
       runner_.slots_.execution(),
       [&](providers::NativeStream native) {

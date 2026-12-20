@@ -28,7 +28,7 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
-## RE-159: Deferring `cudaGraphExecDestroy` into `DirectStep`'s `active_meanwhile` sped up Llama 1B C4 but regressed Qwen2.5 C2/C4  (2026-12-19, status: open)
+## RE-159: Deferring `cudaGraphExecDestroy` into `DirectStep`'s `active_meanwhile` sped up Llama 1B C4 but regressed Qwen2.5 C2/C4  (2026-12-19, status: fixed)
 
 **Environment:** `spark-b` GB10, `spark-native` narrowed to sm_121; M6 P4f,
 base `dbc192985`, `OverlapTiming.TimingOverlappedAgainstTimeSliced`.
@@ -50,15 +50,22 @@ decode `0.989x`; `C=4` `+26-33 ms` wall, `+8-11 ms` `a_ttft`, decode
 (`m6-p4f-iso`) removed the regression completely (`qwen2` C1/C2
 `time_sliced` `1.010x`/`1.011x` `faster`, `overlapped` `1.004-1.005x`).
 
-**Why (suspected, not yet isolated):** holding `retired_graph_bytes_`
-charged until `active_meanwhile` may tighten `ChargeGraph` or trigger
-extra reclamation, or calling `cudaGraphExecDestroy` inside
-`active_meanwhile` contends on the CUDA context lock against Qwen2.5's
-short steps.
-
-**Impact:** deferral reverted in P4f; left for P4g to isolate and
-re-attempt safely. Links:
-[concurrent-cohorts](experiments/concurrent-cohorts/README.md#batched-setaccess-nsys-gap-attribution-and-gemma-c1-m6-p4f).
+**Why & Fix (M6 P4g):** diagnostics showed `recl_p=0, recl_g=0` on all
+three pairs (pointing away from `ChargeGraph` pressure); the suspected
+cause is that draining all ~36 retired graphs in one synchronous burst
+inside `active_meanwhile` overran Qwen2.5's short step. P4g drains
+retired graphs one at a time only while `PagedNode::DirectStepPending()`
+is true, offers retired graphs as `restore_seconds = 0` `kGraph` reclaim
+candidates (read-only `ReclaimCandidates`), adds
+`PlanCache::set_before_charge_refuse` to drain before any `ChargeGraph`
+refusal, and combines this with lazy `RebindPlansOf` (`needs_rebind_`)
+and `kSpinQueryInterval = 5 us`. Verified under the combined change on
+GB10 ABBA `n = 12` (`m6-p4g-abba-b`, `m6-p4g-abba-s2`): Qwen2.5 C1/C2/C4
+`1.011x`/`1.010x`/`1.026x` wall `faster` (`time_sliced`, `a_ttft`
+`1.048x`/`1.138x` C2/C4) and `1.008x`/`1.008x`/`1.029x` (`overlapped`,
+`a_ttft` `1.044x`/`1.164x` C2/C4), zero regressions; Gemma `a_ttft`
+`1.084x–1.144x` `faster` at C2/C4. Links:
+[concurrent-cohorts](experiments/concurrent-cohorts/README.md#spin-interval-lazy-rebindplansof-fence-gated-graph-destroy-and-warm-a_ttft-m6-p4g).
 
 ## RE-158: PipelinedServingGpu compared a run with one that reused its retained conversations  (2026-12-19, status: fixed)
 

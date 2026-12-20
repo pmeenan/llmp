@@ -1206,6 +1206,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // outside any hook, and when the fence cannot be read (the step's own wait
   // then reports it).
   bool OverlappedStepDone();
+  // Inside a DirectStep's `meanwhile` callback: whether the step that fired
+  // it is still pending on the device (queried without waiting). False
+  // outside `meanwhile` or once complete/unreadable.
+  bool DirectStepPending();
   // A step's fence state (NodeSettings::hold_steps: pending while held).
   std::expected<providers::FenceState, providers::Failure> QueryStep(providers::FenceId fence);
   // Direct steps queued inside another step's hook, beside it in flight
@@ -1613,6 +1617,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool job_active_ = false;  // no acquisition/reclaimer callback from a job's meanwhile hook
   std::function<void()> step_overlap_;
   std::vector<providers::FenceId> overlap_fences_;  // the steps whose hooks run, innermost last
+  std::optional<providers::FenceId> meanwhile_fence_;
   std::uint64_t overlapped_steps_ = 0;
   std::uint64_t concurrent_steps_ = 0;
   // By compute stream: the marks before and after its job.

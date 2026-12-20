@@ -69,6 +69,12 @@ class SlotProgram final : public kernels::StepProgram {
   // it, is rebound at its next Ensure. False, nothing changed, for a table
   // of another length.
   bool Retable(std::span<const std::uint64_t> table);
+  // Set by ModelRunner::RebindPlansOf after Retable so Ensure/TakeTensors/
+  // BindPrepared run lazily on the plan's next use instead of thrashing the
+  // shared program across every cached plan on each region move (M6 P4g).
+  bool needs_rebind() const { return needs_rebind_; }
+  void MarkNeedsRebind() { needs_rebind_ = true; }
+  void ClearNeedsRebind() { needs_rebind_ = false; }
   const SharedProgram& shared() const { return *shared_; }
   std::span<const std::uint8_t> slots() const { return slots_; }
 
@@ -121,6 +127,7 @@ class SlotProgram final : public kernels::StepProgram {
   kernels::StepLaunch* launch_ = nullptr;  // Bind's: Position's binding
   PlanShareStats* stats_;
   bool owns_shared_bytes_ = true;
+  bool needs_rebind_ = false;
 };
 
 }  // namespace llmp::engine

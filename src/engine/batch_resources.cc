@@ -268,8 +268,13 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     // A cache hit already carries the exact selected implementation/envelope.
     // Reuse its paid key buffers without allocating or recompiling the graph.
     auto& entry = data->entries[i];
-    if (runner.FillKey(shape, runner.lookup_key_, true))
+    if (runner.FillKey(shape, runner.lookup_key_, true)) {
       entry.cached = runner.plans_.Find(runner.lookup_key_);
+      if (entry.cached != nullptr && !runner.FinishRebind(*entry.cached)) {
+        runner.plans_.EraseEntry(*entry.cached);
+        entry.cached = nullptr;
+      }
+    }
     if (!entry.cached) entry.cached = runner.Share(shape);
     std::unique_ptr<kn::StepProgram> measured;
     bool built_for_shared = false;
@@ -426,6 +431,10 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
         if (auto filled = runner.FillKey(shape, runner.lookup_key_); !filled)
           return fail(kn::ResourceError::kBounds, filled.error());
         entry.cached = runner.plans_.Find(runner.lookup_key_);
+        if (entry.cached != nullptr && !runner.FinishRebind(*entry.cached)) {
+          runner.plans_.EraseEntry(*entry.cached);
+          entry.cached = nullptr;
+        }
         if (entry.cached) {
           entry.built_program.reset();
           entry.payment.Reset();
