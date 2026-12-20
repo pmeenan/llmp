@@ -136,9 +136,21 @@ class StepSource : public ShapeExecutionFacts {
   // M6 P5b4: weight extents from drafter stages (weights[1..]) that stage 0's
   // own steps read (e.g. a tap-projection drafter's embedding weights such as
   // DSpark's fc.weight). Returns nullopt if the source cannot prove the set
-  // (caller then disables drafter deferral for this model).
+  // (caller then checks TargetReadDrafterResources or disables deferral).
   virtual std::optional<std::vector<catalog::ExtentId>> TargetReadDrafterExtents(
       std::span<const PagedWeights* const> /*weights*/) const {
+    return std::nullopt;
+  }
+  struct DrafterResourceRef {
+    std::uint32_t stage = 0;
+    std::string name;
+  };
+  // Pure host-side counterpart of TargetReadDrafterExtents: returns the
+  // (stage, resource name) pairs from drafter stages (stage >= 1) read by
+  // stage 0, so host-only step sources do not pull in PagedWeights/device
+  // link dependencies. ModelRunner::Bind resolves them against weights[].
+  virtual std::optional<std::vector<DrafterResourceRef>> TargetReadDrafterResources(
+      std::size_t /*stage_count*/) const {
     return std::nullopt;
   }
   // A side-table component's row IDs from the owner's complete token

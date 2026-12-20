@@ -669,10 +669,10 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
   return buffers;
 }
 
-std::optional<std::vector<catalog::ExtentId>> ComponentStepSource::TargetReadDrafterExtents(
-    std::span<const PagedWeights* const> weights) const {
-  if (weights.size() <= 1) {
-    return std::vector<catalog::ExtentId>{};
+std::optional<std::vector<StepSource::DrafterResourceRef>>
+ComponentStepSource::TargetReadDrafterResources(std::size_t stage_count) const {
+  if (stage_count <= 1) {
+    return std::vector<DrafterResourceRef>{};
   }
   if (o_.stage != 0 || o_.spec == nullptr || o_.bindings.state == nullptr) {
     return std::nullopt;
@@ -686,8 +686,7 @@ std::optional<std::vector<catalog::ExtentId>> ComponentStepSource::TargetReadDra
   OptionalInferencePayment memo_payment(o_);
   const std::uint64_t memo_bytes = o_.compiler ? o_.compiler_memo_bytes : memo_payment.bytes();
   ir::InferenceScope inference(o_.compiler ? o_.compiler->inference_cache() : nullptr, memo_bytes);
-  std::vector<catalog::ExtentId> out;
-  std::vector<catalog::ExtentId> touched(64);
+  std::vector<DrafterResourceRef> out;
   for (const planner::Phase phase : {planner::Phase::kPrefill, planner::Phase::kDecode}) {
     planner::StepShape shape{
         .stage = 0, .phase = phase, .segments = {{.rows = 1, .read_cells = 1, .outputs = 1}}};
@@ -698,36 +697,17 @@ std::optional<std::vector<catalog::ExtentId>> ComponentStepSource::TargetReadDra
     if (!step) return std::nullopt;
     for (const components::StepWeight& w : step->weights) {
       if (w.ref.stage == 0) continue;
-      if (w.ref.stage >= weights.size() || weights[w.ref.stage] == nullptr) return std::nullopt;
-      const PagedWeights& dw = *weights[w.ref.stage];
-      const auto& art = dw.artifact();
+      if (w.ref.stage >= stage_count) return std::nullopt;
+      if (w.ref.expert_array) {
+        // Stage 0 should not touch a drafter's expert array; fail safe.
+        return std::nullopt;
+      }
       for (const auto& [name, role] : w.parts) {
         (void)role;
-        if (w.ref.expert_array) {
-          // Stage 0 should not touch a drafter's expert array; fail safe.
-          return std::nullopt;
-        }
-        const auto resource = art.FindResource(name);
-        if (!resource) return std::nullopt;
-        const auto& r = art.resources()[*resource];
-        if (r.rows && dw.group_address(r.group) == 0) return std::nullopt;
-        const std::uint64_t addr = dw.resource_address(*resource);
-        const std::uint64_t bytes = std::max(r.bytes.value(), r.readable.value());
-        if (bytes == 0) continue;
-        if (addr == 0) return std::nullopt;
-        auto count = dw.ExtentsTouching(addr, bytes, touched);
-        while (!count && touched.size() < 65536) {
-          touched.resize(touched.size() * 2);
-          count = dw.ExtentsTouching(addr, bytes, touched);
-        }
-        if (!count) return std::nullopt;
-        out.insert(out.end(), touched.begin(),
-                   touched.begin() + static_cast<std::ptrdiff_t>(*count));
+        out.push_back({.stage = w.ref.stage, .name = name});
       }
     }
   }
-  std::ranges::sort(out);
-  out.erase(std::ranges::unique(out).begin(), out.end());
   return out;
 }
 
@@ -1088,10 +1068,10 @@ std::expected<std::vector<CommitBuffer>, std::string> StagedStepSource::CommitBu
   return stages_[stage]->CommitBuffers(stage, rows);
 }
 
-std::optional<std::vector<catalog::ExtentId>> StagedStepSource::TargetReadDrafterExtents(
-    std::span<const PagedWeights* const> weights) const {
+std::optional<std::vector<StepSource::DrafterResourceRef>>
+StagedStepSource::TargetReadDrafterResources(std::size_t stage_count) const {
   if (stages_.empty() || stages_[0] == nullptr) return std::nullopt;
-  return stages_[0]->TargetReadDrafterExtents(weights);
+  return stages_[0]->TargetReadDrafterResources(stage_count);
 }
 
 namespace {

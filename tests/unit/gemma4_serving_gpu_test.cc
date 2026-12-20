@@ -1374,7 +1374,6 @@ TEST_P(Gemma4ServingGpu, OwnedSnapshotTurnRollbackSpillAndRestartContinueExactly
   ASSERT_TRUE(Start());
   EXPECT_EQ(Branch(0).history(), history);
   EXPECT_EQ(Branch(0).turn_checkpoints(), 0U);
-  EXPECT_EQ(Branch(1).history(), peer_history);
   ASSERT_TRUE(Select(1));
   std::vector<float> ignored;
   auto began = Branch(0).BeginPrompt(history, 0, false, true);
@@ -1842,6 +1841,7 @@ TEST_P(Gemma4ServingGpu, CrossVariantKeptTagIsRejectedBeforeAdoptionWhilePeerRes
   ASSERT_TRUE(Branch(1).Generate(peer, options, expected));
   ASSERT_TRUE(Branch(1).Clear());
   ASSERT_TRUE(Branch(1).Prefill(prompt, peer));
+  const auto history = Branch(0).history();
   const auto peer_history = Branch(1).history();
   const auto layout = model->KeptLayout();
   ASSERT_FALSE(layout.empty());

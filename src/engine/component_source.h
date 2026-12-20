@@ -172,8 +172,8 @@ class ComponentStepSource final : public StepSource {
                        std::span<const std::int32_t> ids) const override;
   std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
       std::uint16_t stage, std::uint32_t rows) const override;
-  std::optional<std::vector<catalog::ExtentId>> TargetReadDrafterExtents(
-      std::span<const PagedWeights* const> weights) const override;
+  std::optional<std::vector<DrafterResourceRef>> TargetReadDrafterResources(
+      std::size_t stage_count) const override;
   const planner::Policy& policy() const { return policy_; }
   std::expected<std::unique_ptr<kernels::StepProgram>, std::string> Build(
       const planner::StepShape& shape, const kernels::Addresses& addresses) override;
@@ -255,8 +255,8 @@ class StagedStepSource final : public StepSource {
                        std::span<const std::int32_t> ids) const override;
   std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
       std::uint16_t stage, std::uint32_t rows) const override;
-  std::optional<std::vector<catalog::ExtentId>> TargetReadDrafterExtents(
-      std::span<const PagedWeights* const> weights) const override;
+  std::optional<std::vector<DrafterResourceRef>> TargetReadDrafterResources(
+      std::size_t stage_count) const override;
   std::expected<std::unique_ptr<kernels::StepProgram>, std::string> Build(
       const planner::StepShape& shape, const kernels::Addresses& addresses) override;
   std::shared_ptr<const kernels::BackendOwner> ResourceBackend(std::uint16_t stage) const override {

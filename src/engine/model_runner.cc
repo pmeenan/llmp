@@ -1937,8 +1937,58 @@ Status ModelRunner::Bind() {
   for (const StageWeights& w : config_.weights) weights.push_back(w.weights.get());
   std::vector<catalog::ExtentId> target_read_drafter;
   if (weights.size() > 1) {
-    if (auto found = source_->TargetReadDrafterExtents(weights)) {
-      target_read_drafter = std::move(*found);
+    std::optional<std::vector<catalog::ExtentId>> resolved =
+        source_->TargetReadDrafterExtents(weights);
+    if (!resolved) {
+      if (auto refs = source_->TargetReadDrafterResources(weights.size())) {
+        std::vector<catalog::ExtentId> out;
+        std::vector<catalog::ExtentId> touched(64);
+        bool ok = true;
+        for (const StepSource::DrafterResourceRef& ref : *refs) {
+          if (ref.stage == 0 || ref.stage >= weights.size() || weights[ref.stage] == nullptr) {
+            ok = false;
+            break;
+          }
+          const PagedWeights& dw = *weights[ref.stage];
+          const auto& art = dw.artifact();
+          const auto resource = art.FindResource(ref.name);
+          if (!resource) {
+            ok = false;
+            break;
+          }
+          const auto& r = art.resources()[*resource];
+          if (r.rows && dw.group_address(r.group) == 0) {
+            ok = false;
+            break;
+          }
+          const std::uint64_t addr = dw.resource_address(*resource);
+          const std::uint64_t bytes = std::max(r.bytes.value(), r.readable.value());
+          if (bytes == 0) continue;
+          if (addr == 0) {
+            ok = false;
+            break;
+          }
+          auto count = dw.ExtentsTouching(addr, bytes, touched);
+          while (!count && touched.size() < 65536) {
+            touched.resize(touched.size() * 2);
+            count = dw.ExtentsTouching(addr, bytes, touched);
+          }
+          if (!count) {
+            ok = false;
+            break;
+          }
+          out.insert(out.end(), touched.begin(),
+                     touched.begin() + static_cast<std::ptrdiff_t>(*count));
+        }
+        if (ok) {
+          std::ranges::sort(out);
+          out.erase(std::ranges::unique(out).begin(), out.end());
+          resolved = std::move(out);
+        }
+      }
+    }
+    if (resolved) {
+      target_read_drafter = std::move(*resolved);
     } else {
       // Fail safe: if stage 0's cross-stage weight reads cannot be proven,
       // treat every drafter weight extent as required by the target.
