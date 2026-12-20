@@ -155,8 +155,10 @@ void Run(std::int64_t tokens, const Dumped* dumped, const char* out_path) {
   kg::TensorArena::Bind(tg, address + offsets[1]);
   kg::TensorArena::Bind(tb, address + offsets[2]);
   kg::TensorArena::Bind(ts, address + offsets[3]);
-  auto* lanes = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
-  auto* chunked = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+  auto* lanes =
+      ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+  auto* chunked =
+      ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
   kg::TensorArena::Bind(lanes, address + offsets[4]);
   kg::TensorArena::Bind(chunked, address + offsets[5]);
   const std::vector<ggml_tensor*> bound = {q, k, v};
@@ -245,9 +247,8 @@ void RunClusterAB(std::int64_t tokens, std::int64_t kHv, std::int64_t kHk) {
   const std::size_t out_bf16_bytes = (n((kS / 2) * kHv * tokens) + state.size()) * sizeof(float);
   const std::size_t out_f32_bytes = (n(kS * kHv * tokens) + state.size()) * sizeof(float);
   const std::size_t sizes[] = {
-      x16.size() * 2, history.size() * 4, weight.size() * 4, g.size() * 4,
-      beta.size() * 4, state.size() * 4, z16.size() * 2, norm_w.size() * 4,
-      out_bf16_bytes, out_f32_bytes};
+      x16.size() * 2,   history.size() * 4, weight.size() * 4, g.size() * 4,   beta.size() * 4,
+      state.size() * 4, z16.size() * 2,     norm_w.size() * 4, out_bf16_bytes, out_f32_bytes};
   std::size_t total = 0;
   std::size_t offsets[10];
   for (int i = 0; i < 10; ++i) {
@@ -288,9 +289,9 @@ void RunClusterAB(std::int64_t tokens, std::int64_t kHv, std::int64_t kHk) {
 
   const float eps = 1e-6f / static_cast<float>(kS);
   const float l2 = 1.0f / std::sqrt(static_cast<float>(kS));
-  auto* gated_bf16 = kg::GdnChunk(
-      c, tx, th, tw, tg, tb, ts, kHk, /*grouped=*/true, eps, l2,
-      kg::GdnChunkGate{.z = tz, .w = tnw, .fn = 2, .eps = 1e-6f, .out_bf16 = true});
+  auto* gated_bf16 =
+      kg::GdnChunk(c, tx, th, tw, tg, tb, ts, kHk, /*grouped=*/true, eps, l2,
+                   kg::GdnChunkGate{.z = tz, .w = tnw, .fn = 2, .eps = 1e-6f, .out_bf16 = true});
   auto* ungated = kg::GdnChunk(c, tx, th, tw, tg, tb, ts, kHk, /*grouped=*/true, eps, l2);
   kg::TensorArena::Bind(gated_bf16, address + offsets[8]);
   kg::TensorArena::Bind(ungated, address + offsets[9]);
@@ -301,9 +302,8 @@ void RunClusterAB(std::int64_t tokens, std::int64_t kHv, std::int64_t kHk) {
   Check(cudaEventCreate(&start));
   Check(cudaEventCreate(&stop));
 
-  for (const auto& [label, node] :
-       {std::pair{"gdn_chunk_bf16_gated_bf16out", gated_bf16},
-        std::pair{"gdn_chunk_bf16_ungated", ungated}}) {
+  for (const auto& [label, node] : {std::pair{"gdn_chunk_bf16_gated_bf16out", gated_bf16},
+                                    std::pair{"gdn_chunk_bf16_ungated", ungated}}) {
     for (int sample = -kWarmups; sample < kSamples; ++sample) {
       for (int arm = 0; arm < 2; ++arm) {
         const int which = (sample + arm) % 2;
@@ -319,10 +319,10 @@ void RunClusterAB(std::int64_t tokens, std::int64_t kHv, std::int64_t kHk) {
         float ms = 0;
         Check(cudaEventElapsedTime(&ms, start, stop));
         if (sample >= 0) {
-          std::println("{{\"op\":\"{}\",\"tokens\":{},\"heads\":{},\"arm\":\"{}\",\"sample\":{},"
-                       "\"ms\":{}}}",
-                       label, tokens, kHv, which == 0 ? "single_cta" : "cluster_2cta", sample,
-                       ms / kReps);
+          std::println(
+              "{{\"op\":\"{}\",\"tokens\":{},\"heads\":{},\"arm\":\"{}\",\"sample\":{},"
+              "\"ms\":{}}}",
+              label, tokens, kHv, which == 0 ? "single_cta" : "cluster_2cta", sample, ms / kReps);
         }
       }
     }

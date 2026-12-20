@@ -1138,8 +1138,8 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
           EXPECT_FALSE(has("llmp.mmvq.prepared"));
           continue;
         }
-        const bool mmvq =
-            gb10 ? MmvqBand(encoding, rows) : (encoding == Encoding::kQ8_0 && rows >= 5 && rows <= 8);
+        const bool mmvq = gb10 ? MmvqBand(encoding, rows)
+                               : (encoding == Encoding::kQ8_0 && rows >= 5 && rows <= 8);
         ASSERT_FALSE(candidates().empty());
         EXPECT_EQ(registry.at(candidates().front()).name == "llmp.mmvq.prepared", mmvq);
         if (!mmvq) EXPECT_EQ(registry.at(candidates().front()).name, "llmp.vecq.dense");
@@ -3412,22 +3412,18 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
   const ir::AttnParams params{.scale = .125F, .accumulate = ir::Accumulate::kF32};
   std::size_t tested = 0;
   for (const Case c :
-       {Case{1, 2304, 32, 2, 121, true, true, false},
-        Case{1, 8448, 32, 2, 121, true, false, true},
-        Case{2, 2304, 32, 2, 121, true, false, true},
-        Case{1, 2304, 8, 8, 121, true, true, false},
+       {Case{1, 2304, 32, 2, 121, true, true, false}, Case{1, 8448, 32, 2, 121, true, false, true},
+        Case{2, 2304, 32, 2, 121, true, false, true}, Case{1, 2304, 8, 8, 121, true, true, false},
         Case{512, 2304, 32, 2, 121, true, false, true},
         Case{1, 2304, 16, 4, 121, true, true, false},
         // Ratios of 5 (Llama 4 Scout) and 12 form no grouped tile: the vector kernel past 8,192
         // cells.
-        Case{1, 8448, 40, 8, 121, true, true, false},
-        Case{1, 8448, 96, 8, 121, true, true, false},
+        Case{1, 8448, 40, 8, 121, true, true, false}, Case{1, 8448, 96, 8, 121, true, true, false},
         // Unmasked 1-row D128 attention must stay on mma_common (vec_common requires a mask).
         Case{1, 2304, 16, 4, 121, false, false, true},
         // Ampere sm_86 (kInt8Mma without kHwFp8) inherits the same 1-row vector decode preference
         // and keeps unmasked 1-row D128 on mma_common.
-        Case{1, 2304, 16, 8, 86, true, true, false},
-        Case{1, 8448, 32, 2, 86, true, false, true},
+        Case{1, 2304, 16, 8, 86, true, true, false}, Case{1, 8448, 32, 2, 86, true, false, true},
         Case{1, 2304, 16, 8, 86, false, false, true}}) {
     if (!kg::CompiledFor(c.arch)) continue;
     ++tested;
@@ -5368,8 +5364,10 @@ TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
 
       std::vector<ir::TensorId> khists, vhists, kcaches, vcaches, store_ids;
       for (std::uint64_t o = 0; o < owners; ++o) {
-        khists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
-        vhists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
+        khists.push_back(
+            b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
+        vhists.push_back(
+            b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
         kcaches.push_back(b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, kCap}))));
         vcaches.push_back(b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, kCap}))));
         store_ids.push_back(b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kN}))));
@@ -5390,10 +5388,9 @@ TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
       const auto v_conv = b.Fused(ir::FusedKind::kShortConv, vsrcs, sp)[0];
 
       const auto v_norm = b.RmsNorm(b.Reshape(v_conv, ir::ShapeOf({kDim, kHeads, total})), 1e-6f);
-      const auto k_clip =
-          b.Fused(ir::FusedKind::kL2Clip,
-                  std::array{b.Reshape(k_conv, ir::ShapeOf({kDim, kHeads, total}))},
-                  ir::L2ClipParams{.threshold = 22.627417f, .eps = 1e-6f})[0];
+      const auto k_clip = b.Fused(ir::FusedKind::kL2Clip,
+                                  std::array{b.Reshape(k_conv, ir::ShapeOf({kDim, kHeads, total}))},
+                                  ir::L2ClipParams{.threshold = 22.627417f, .eps = 1e-6f})[0];
 
       const auto k_rows = b.Reshape(k_clip, ir::ShapeOf({kWidth, total}));
       const auto v_rows = b.Reshape(v_norm, ir::ShapeOf({kWidth, total}));
@@ -5401,10 +5398,10 @@ TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
       const auto vnb = b.tensor(v_rows).nb;
       for (std::uint64_t o = 0; o < owners; ++o) {
         const auto sshape = ir::ShapeOf({kWidth, kN});
-        const auto ks = b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * kN, knb[1] * kN},
-                               o * kN * knb[1]);
-        const auto vs = b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * kN, vnb[1] * kN},
-                               o * kN * vnb[1]);
+        const auto ks =
+            b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * kN, knb[1] * kN}, o * kN * knb[1]);
+        const auto vs =
+            b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * kN, vnb[1] * kN}, o * kN * vnb[1]);
         b.Output(b.CacheStore(kcaches[o], ks, store_ids[o]));
         b.Output(b.CacheStore(vcaches[o], vs, store_ids[o]));
       }
@@ -5423,12 +5420,10 @@ TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
       const auto sconv_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
         return s.implementation == kg::kShortConvName;
       });
-      const auto clip_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
-        return s.implementation == kg::kL2ClipName;
-      });
-      const auto norm_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
-        return s.implementation == kg::kRmsNormName;
-      });
+      const auto clip_steps = std::ranges::count_if(
+          lowered->plan.steps, [&](const auto& s) { return s.implementation == kg::kL2ClipName; });
+      const auto norm_steps = std::ranges::count_if(
+          lowered->plan.steps, [&](const auto& s) { return s.implementation == kg::kRmsNormName; });
       const auto store_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
         return s.implementation == "llmp.set_rows.grouped" ||
                s.implementation == kg::kSetRowsName || s.implementation == kg::kSetRowsExtName;
@@ -5503,10 +5498,9 @@ TEST(GgmlLowerTest, BlockMixDualRmsNormConcatFusesAndRefusesInvalidShapes) {
       const auto s = ir::ShapeOf({64, 16});
       msg = b.Cont(b.View(mix, s, {4, row_stride, row_stride * 16, row_stride * 16}, 0));
     }
-    const auto dual =
-        b.Fused(ir::FusedKind::kDualRmsNormConcat,
-                swap_inputs ? std::array{msg, x} : std::array{x, msg},
-                ir::NormParams{.eps = 1e-6f})[0];
+    const auto dual = b.Fused(ir::FusedKind::kDualRmsNormConcat,
+                              swap_inputs ? std::array{msg, x} : std::array{x, msg},
+                              ir::NormParams{.eps = 1e-6f})[0];
     const auto out = with_bf16 ? b.Convert(dual, llmp::format::Encoding::kBF16) : dual;
     b.Output(out);
     b.Output(msg);
@@ -5588,18 +5582,16 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersAndBindsWithMoeCombineAndTailVariants) 
     b.SetOwner(0);
     const auto down_in =
         b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kUsed, kRows})));
-    const auto ids =
-        b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
+    const auto ids = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
     const auto probs =
         b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kUsed, kRows})));
     const auto shared =
         b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kRows})));
     const auto shared_gate =
         b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1, kRows})));
-    const auto streams_in = b.Input(
-        ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kStreams, kRows})));
-    const auto norm_w =
-        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({hw})));
+    const auto streams_in =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kStreams, kRows})));
+    const auto norm_w = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({hw})));
     const auto inject_w =
         b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({hw, kStreams})));
     const auto logits =
@@ -5619,14 +5611,12 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersAndBindsWithMoeCombineAndTailVariants) 
 
     // Make MoE combine's `down` input a live activation whose natural lifetime ends at combine.
     const auto down_act = b.Scale(down_in, 1.0f);
-    const auto combined =
-        b.Fused(ir::FusedKind::kMoeCombine,
-                std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
+    const auto combined = b.Fused(ir::FusedKind::kMoeCombine,
+                                  std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
     const std::array prep_enc{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
                               llmp::format::Encoding::kF32};
     const auto prep_outs =
-        b.Fused(ir::FusedKind::kHcPrep,
-                std::array{streams_in, norm_w, inject_w, combined, logits},
+        b.Fused(ir::FusedKind::kHcPrep, std::array{streams_in, norm_w, inject_w, combined, logits},
                 ir::HcNormPostParams{.eps = 1e-6f, .streams = kStreams}, prep_enc);
     const auto xn = prep_outs[0];
     const auto mm_down = b.MatMul(w_down, xn);
@@ -5653,8 +5643,7 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersAndBindsWithMoeCombineAndTailVariants) 
 
     auto built = std::move(b).Finish();
     ASSERT_TRUE(built);
-    co::StepGraph step{
-        .graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
+    co::StepGraph step{.graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
     std::vector<ir::TensorId> staged;
     for (const auto input : step.graph.inputs()) {
       staged.push_back(input);
@@ -5723,8 +5712,7 @@ TEST(GgmlLowerTest, HcCorridorTiledSkipsOnOverlappingPlannerOffsets) {
   const auto down_in =
       b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kUsed, kRows})));
   const auto ids = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
-  const auto probs =
-      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kUsed, kRows})));
+  const auto probs = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kUsed, kRows})));
   const auto shared =
       b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kRows})));
   const auto shared_gate =
@@ -5750,9 +5738,8 @@ TEST(GgmlLowerTest, HcCorridorTiledSkipsOnOverlappingPlannerOffsets) {
       .tensor = w_up, .ref = up_ref, .parts = {{"w_up", llmp::format::PartRole::kData}}});
 
   const auto down_act = b.Scale(down_in, 1.0f);
-  const auto combined =
-      b.Fused(ir::FusedKind::kMoeCombine,
-              std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
+  const auto combined = b.Fused(ir::FusedKind::kMoeCombine,
+                                std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
   const std::array prep_enc{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
                             llmp::format::Encoding::kF32};
   const auto prep_outs =
@@ -5790,8 +5777,8 @@ TEST(GgmlLowerTest, HcCorridorTiledSkipsOnOverlappingPlannerOffsets) {
   const auto mm_down_tid = plan->tensors[mm_down.v];
   auto down_off = std::ranges::find_if(plan->placement.offsets,
                                        [down_tid](const auto& p) { return p.first == down_tid; });
-  auto mm_off = std::ranges::find_if(plan->placement.offsets,
-                                     [mm_down_tid](const auto& p) { return p.first == mm_down_tid; });
+  auto mm_off = std::ranges::find_if(
+      plan->placement.offsets, [mm_down_tid](const auto& p) { return p.first == mm_down_tid; });
   ASSERT_NE(down_off, plan->placement.offsets.end());
   ASSERT_NE(mm_off, plan->placement.offsets.end());
   mm_off->second = down_off->second;
@@ -5839,8 +5826,8 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersQuantizedWeightsForPrefillOnly) {
   for (const bool fused_fold : {false, true}) {
     ir::Builder b;
     b.SetOwner(0);
-    const auto streams_in = b.Input(
-        ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kStreams, kRows})));
+    const auto streams_in =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kStreams, kRows})));
     const auto norm_w = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kHw})));
     const auto inject_w =
         b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kHw, kStreams})));
@@ -5852,20 +5839,18 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersQuantizedWeightsForPrefillOnly) {
     std::vector<co::StepWeight> weights;
     const ir::WeightRef down_ref{.component = 1, .role = 0};
     ir::TensorDesc w_down_desc;
-    w_down_desc.format = llmp::format::TensorFormat{
-        .encoding = llmp::format::Encoding::kQ8_0,
-        .layout = llmp::format::Layout::kGgmlBlocks,
-        .shape = ir::ShapeOf({kHw, kRank})};
+    w_down_desc.format = llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ8_0,
+                                                    .layout = llmp::format::Layout::kGgmlBlocks,
+                                                    .shape = ir::ShapeOf({kHw, kRank})};
     const auto w_down = b.Weight(w_down_desc.format, down_ref);
     weights.push_back(co::StepWeight{
         .tensor = w_down, .ref = down_ref, .parts = {{"w_down", llmp::format::PartRole::kData}}});
 
     const ir::WeightRef up_ref{.component = 1, .role = 1};
     ir::TensorDesc w_up_desc;
-    w_up_desc.format = llmp::format::TensorFormat{
-        .encoding = llmp::format::Encoding::kQ8_0,
-        .layout = llmp::format::Layout::kGgmlBlocks,
-        .shape = ir::ShapeOf({kRank, kHw})};
+    w_up_desc.format = llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ8_0,
+                                                  .layout = llmp::format::Layout::kGgmlBlocks,
+                                                  .shape = ir::ShapeOf({kRank, kHw})};
     const auto w_up = b.Weight(w_up_desc.format, up_ref);
     weights.push_back(co::StepWeight{
         .tensor = w_up, .ref = up_ref, .parts = {{"w_up", llmp::format::PartRole::kData}}});
@@ -5873,8 +5858,7 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersQuantizedWeightsForPrefillOnly) {
     const std::array prep_enc{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
                               llmp::format::Encoding::kF32};
     const auto prep_outs =
-        b.Fused(ir::FusedKind::kHcPrep,
-                std::array{streams_in, norm_w, inject_w, out_in, logits},
+        b.Fused(ir::FusedKind::kHcPrep, std::array{streams_in, norm_w, inject_w, out_in, logits},
                 ir::HcNormPostParams{.eps = 1e-6f, .streams = kStreams}, prep_enc);
     const auto xn = prep_outs[0];
     const auto mm_down = b.MatMul(w_down, xn);
@@ -5901,8 +5885,7 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersQuantizedWeightsForPrefillOnly) {
 
     auto built = std::move(b).Finish();
     ASSERT_TRUE(built);
-    co::StepGraph step{
-        .graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
+    co::StepGraph step{.graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
     std::vector<ir::TensorId> staged;
     for (const auto input : step.graph.inputs()) {
       staged.push_back(input);
@@ -5951,15 +5934,13 @@ TEST(GgmlLowerTest, GatedShortConvVerifyLowersBothPlanes) {
     ir::Builder b;
     const auto bcx = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({192, 6})));
     const ir::WeightRef taps_ref{.component = 0, .role = 1};
-    const auto taps = b.Weight(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({3, 64})),
-                               taps_ref);
+    const auto taps =
+        b.Weight(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({3, 64})), taps_ref);
     const auto idx = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({1})));
     const ir::StateRef h0_ref{.tensor = 0, .layer = 0, .segment = 0};
     const ir::StateRef h1_ref{.tensor = 0, .layer = 0, .segment = 1};
-    const auto h0 =
-        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h0_ref);
-    const auto h1 =
-        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h1_ref);
+    const auto h0 = b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h0_ref);
+    const auto h1 = b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h1_ref);
     const auto outs = b.Fused(ir::FusedKind::kGatedShortConv, std::array{bcx, taps, idx, h0, h1},
                               ir::GatedShortConvParams{.owners = 2, .save_bx = save_bx});
     b.Output(outs[0]);
@@ -5971,7 +5952,9 @@ TEST(GgmlLowerTest, GatedShortConvVerifyLowersBothPlanes) {
         .graph = std::move(*built),
         .inputs = {{.tensor = bcx, .kind = co::InputKind::kFeatures},
                    {.tensor = idx, .kind = co::InputKind::kStoreCells}},
-        .weights = {{.tensor = taps, .ref = taps_ref, .parts = {{"taps", llmp::format::PartRole::kData}}}},
+        .weights = {{.tensor = taps,
+                     .ref = taps_ref,
+                     .parts = {{"taps", llmp::format::PartRole::kData}}}},
         .state = {{.tensor = h0, .ref = h0_ref, .read = true, .written = save_bx == 0},
                   {.tensor = h1, .ref = h1_ref, .read = true, .written = save_bx == 0}},
     };
@@ -6041,11 +6024,10 @@ TEST(GgmlLowerTest, QuantizedSingleRowMatMulUsesGuardedRowPrimitive) {
     SCOPED_TRACE(std::format("rows={} row_invariant={}", tc.rows, tc.row_invariant));
     ir::Builder b;
     const ir::WeightRef w_ref{.component = 0, .role = 0};
-    const auto w = b.Weight(
-        llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_1,
-                                   .layout = llmp::format::Layout::kGgmlBlocks,
-                                   .shape = ir::ShapeOf({5376, 1})},
-        w_ref);
+    const auto w = b.Weight(llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_1,
+                                                       .layout = llmp::format::Layout::kGgmlBlocks,
+                                                       .shape = ir::ShapeOf({5376, 1})},
+                            w_ref);
     const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({5376, tc.rows})));
     const auto y = b.MatMul(w, x);
     b.Output(y);
@@ -6055,7 +6037,9 @@ TEST(GgmlLowerTest, QuantizedSingleRowMatMulUsesGuardedRowPrimitive) {
     co::StepGraph step{
         .graph = std::move(*built),
         .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures}},
-        .weights = {{.tensor = w, .ref = w_ref, .parts = {{"conf_proj", llmp::format::PartRole::kData}}}},
+        .weights = {{.tensor = w,
+                     .ref = w_ref,
+                     .parts = {{"conf_proj", llmp::format::PartRole::kData}}}},
         .state = {},
     };
     const pl::StepShape shape{
@@ -6090,9 +6074,8 @@ TEST(GgmlLowerTest, QuantizedSingleRowMatMulUsesGuardedRowPrimitive) {
     choices.mmvq_row_footprint_ok = [](const ggml_tensor* n) {
       const auto e = EncodingOf(n->src[0]->type);
       if (!e) return false;
-      const int rpb = kg::MmvqRowsPerBlockFor(
-          *e, static_cast<std::uint64_t>(n->src[0]->ne[0]),
-          static_cast<std::uint64_t>(n->src[1]->ne[1]));
+      const int rpb = kg::MmvqRowsPerBlockFor(*e, static_cast<std::uint64_t>(n->src[0]->ne[0]),
+                                              static_cast<std::uint64_t>(n->src[1]->ne[1]));
       return kg::CheckMmvqRowFootprint(n, rpb).has_value();
     };
     auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, choices);
@@ -6206,11 +6189,11 @@ TEST(GgmlLowerTest, GluMulMatMmqLowersAndValidatesWithElidedIntermediates) {
     SCOPED_TRACE(with_add ? "ggml.glu_mul_mat_add.mmq" : "ggml.glu_mul_mat.mmq");
     ir::Builder b;
     const ir::WeightRef w_ref{.component = 0, .role = 0};
-    const auto w_down = b.Weight(
-        llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_0,
-                                   .layout = llmp::format::Layout::kGgmlBlocks,
-                                   .shape = ir::ShapeOf({kFf, kHidden})},
-        w_ref);
+    const auto w_down =
+        b.Weight(llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_0,
+                                            .layout = llmp::format::Layout::kGgmlBlocks,
+                                            .shape = ir::ShapeOf({kFf, kHidden})},
+                 w_ref);
     const auto gate = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kFf, kRows})));
     const auto up = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kFf, kRows})));
     const auto glu = b.Glu(gate, up, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
@@ -6248,8 +6231,7 @@ TEST(GgmlLowerTest, GluMulMatMmqLowersAndValidatesWithElidedIntermediates) {
     const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
     ASSERT_TRUE(plan) << plan.error().detail;
 
-    const std::string_view expected_impl =
-        with_add ? kg::kGluMulMatAddMmq : kg::kGluMulMatMmq;
+    const std::string_view expected_impl = with_add ? kg::kGluMulMatAddMmq : kg::kGluMulMatMmq;
     const auto planned = std::ranges::find_if(plan->steps, [&](const pl::Selected& s) {
       return registry.at(s.implementation).name == expected_impl;
     });
@@ -6270,9 +6252,8 @@ TEST(GgmlLowerTest, GluMulMatMmqLowersAndValidatesWithElidedIntermediates) {
       ASSERT_TRUE(lowered) << (measuring ? "[measuring] " : "[concrete] ")
                            << lowered.error().detail;
 
-      const auto fused = std::ranges::find_if(lowered->plan.steps, [&](const auto& s) {
-        return s.implementation == expected_impl;
-      });
+      const auto fused = std::ranges::find_if(
+          lowered->plan.steps, [&](const auto& s) { return s.implementation == expected_impl; });
       ASSERT_NE(fused, lowered->plan.steps.end());
       ASSERT_EQ(fused->nodes.size(), with_add ? 3U : 2U);
       // Confirm the elided intermediate aliasing that triggered the regression.

@@ -310,8 +310,8 @@ class DecodingFixture : public ::testing::Test {
     ts::FakeSourceOptions o;
     for (const auto& s : stages) o.layouts.push_back(s.layout);
     if (TargetUsesSideRows()) {
-      o.side_rows = [](std::uint16_t, std::uint16_t, std::span<const std::int32_t>,
-                       std::uint32_t, std::span<std::int32_t> out) -> en::Status {
+      o.side_rows = [](std::uint16_t, std::uint16_t, std::span<const std::int32_t>, std::uint32_t,
+                       std::span<std::int32_t> out) -> en::Status {
         std::ranges::fill(out, 0);
         return {};
       };
@@ -2812,11 +2812,8 @@ struct ChainedHarness {
     std::vector<en::DecodeWork> work;
     for (const std::uint32_t s : slot_ids) {
       proposal_meta[s].clear();
-      work.push_back({.slot = s,
-                      .history = history[s],
-                      .left = kAll,
-                      .greedy = greedy,
-                      .sample = sample});
+      work.push_back(
+          {.slot = s, .history = history[s], .left = kAll, .greedy = greedy, .sample = sample});
     }
     auto rep = dec.Step(work);
     for (std::size_t i = 0; i < work.size(); ++i) {
@@ -3250,8 +3247,9 @@ TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
     spec.features = true;
     spec.device_tokens = true;
     en::DecodingPolicy pol;
-    pol.propose = [](std::uint32_t, std::size_t, std::span<const std::byte> out, std::uint32_t want,
-                     std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    pol.propose =
+        [](std::uint32_t, std::size_t, std::span<const std::byte> out, std::uint32_t want,
+           std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       std::vector<std::int32_t> toks(want);
       std::memcpy(toks.data(), out.data(), want * sizeof(std::int32_t));
       return toks;
@@ -3281,15 +3279,19 @@ TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
       std::vector<en::SegmentWork> segs{{.tokens = std::span(hist).subspan(pos, rows)}};
       auto w = en::RunWave(*runner, *comp, p, segs, /*advance=*/true);
       ASSERT_FALSE(w.outcomes[0].refusal) << w.outcomes[0].refusal->what;
-      const en::PromptCatchUp cu{
-          .slot = 0, .first = pos, .history = std::span(hist).first(pos + rows + 1), .restart = pos == 0};
+      const en::PromptCatchUp cu{.slot = 0,
+                                 .first = pos,
+                                 .history = std::span(hist).first(pos + rows + 1),
+                                 .restart = pos == 0};
       ASSERT_TRUE(dec->CatchUpPrompt(std::span(&cu, 1)));
       pos += rows;
     }
     // Now at position 511: pass 0 (pos 511) fits in read_cells=512 (1 extent),
     // pass 1 (pos 512) needs read_cells=1024 (2nd extent) which exceeds tight VMM budget.
-    // Exhaust any remaining free extents by growing target KV? Check if budget already refuses pass 1.
-    const std::vector<en::DecodeWork> work{{.slot = 0, .history = hist, .left = kAll, .greedy = true}};
+    // Exhaust any remaining free extents by growing target KV? Check if budget already refuses
+    // pass 1.
+    const std::vector<en::DecodeWork> work{
+        {.slot = 0, .history = hist, .left = kAll, .greedy = true}};
     const auto rep = dec->Step(work);
     EXPECT_FALSE(runner->slots().faulted());
     ASSERT_EQ(rep.outcomes.size(), 1U);
@@ -3453,11 +3455,8 @@ TEST(AdaptiveDraftControllerTest, RampsUpBeyondK5OnHighAcceptance) {
 }
 
 TEST(AdaptiveDraftControllerTest, RampsDownToZeroOnLowAcceptanceAndProbesToRecover) {
-  en::AdaptiveDraftController ctrl({.max_depth = 8,
-                                    .min_depth = 0,
-                                    .initial_depth = 3,
-                                    .probe_interval = 4,
-                                    .probe_depth = 2});
+  en::AdaptiveDraftController ctrl(
+      {.max_depth = 8, .min_depth = 0, .initial_depth = 3, .probe_interval = 4, .probe_depth = 2});
   for (int step = 0; step < 4; ++step) {
     const std::uint32_t gamma = ctrl.Choose();
     if (gamma > 0) ctrl.Observe(gamma, 0, /*complete=*/true);
@@ -3636,8 +3635,8 @@ TEST(ChainedGreedyDraftTest, AdaptiveHistoryRowsLosslessAndGatesOnAcceptance) {
       std::move(hist_policy));
   ASSERT_TRUE(dec_hist.has_value()) << dec_hist.error();
 
-  auto dec_plain = en::DecodingOrchestrator::Make(
-      *plain_h.runner, *plain_h.composer, {.kind = en::DecodingMode::Kind::kPlain}, {});
+  auto dec_plain = en::DecodingOrchestrator::Make(*plain_h.runner, *plain_h.composer,
+                                                  {.kind = en::DecodingMode::Kind::kPlain}, {});
   ASSERT_TRUE(dec_plain.has_value()) << dec_plain.error();
 
   const std::array<std::uint32_t, 1> lens{16U};
@@ -3906,10 +3905,10 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
   block.draft_before_limit = true;
   bool observed_trimmed_complete = false;
   auto policy = Policy();
-  policy.propose = [this](std::uint32_t slot, std::size_t drafter,
-                          std::span<const std::byte> outputs, std::uint32_t want,
-                          std::span<const float>) -> std::expected<std::vector<std::int32_t>,
-                                                                   std::string> {
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> outputs,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     const auto rows = Rows(outputs);
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
@@ -3970,10 +3969,10 @@ TEST_F(DecodingTest, WidthZeroPlainDecodePassesPreStepPositionAndMarksAnchorComm
   bool refuse_next_judge = false;
   auto base_policy = Policy();
   auto base_judge = std::move(base_policy.judge);
-  base_policy.propose = [this](std::uint32_t slot, std::size_t drafter,
-                               std::span<const std::byte> outputs, std::uint32_t want,
-                               std::span<const float>) -> std::expected<std::vector<std::int32_t>,
-                                                                        std::string> {
+  base_policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> outputs,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     const auto rows = Rows(outputs);
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
@@ -3983,10 +3982,9 @@ TEST_F(DecodingTest, WidthZeroPlainDecodePassesPreStepPositionAndMarksAnchorComm
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
   };
-  base_policy.judge = [&](std::uint32_t slot, std::uint32_t position,
-                          std::span<const std::int32_t> verified,
-                          std::span<const std::byte> outputs) -> std::expected<en::Verdict,
-                                                                               std::string> {
+  base_policy.judge =
+      [&](std::uint32_t slot, std::uint32_t position, std::span<const std::int32_t> verified,
+          std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
     observed_judge_pos = position;
     observed_slot_pos_in_judge = runner_->slots().positions(slot);
     if (refuse_next_judge) {
@@ -4113,21 +4111,18 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4SkipsDrafterWhenPlainBeatsDraftAndRec
 TEST_F(DecodingTest, HybridModeValidationAndVerifyRowsMaxNotSum) {
   using K = en::DecodingMode::Kind;
   // verify_rows() uses max(drafter_rows, history_depth) + 1, never sum.
-  const en::DecodingMode mtp_hybrid{.kind = K::kSpeculative,
-                                    .drafters = {Mtp(3)},
-                                    .history_depth = 7};
+  const en::DecodingMode mtp_hybrid{
+      .kind = K::kSpeculative, .drafters = {Mtp(3)}, .history_depth = 7};
   EXPECT_EQ(mtp_hybrid.verify_rows(), 8U);
 
   const en::DrafterSpec assistant{
       .stage = kAssistant, .max_depth = 3, .borrows_target = true, .anchored = true};
-  const en::DecodingMode assistant_hybrid{.kind = K::kSpeculative,
-                                          .drafters = {assistant},
-                                          .history_depth = 5};
+  const en::DecodingMode assistant_hybrid{
+      .kind = K::kSpeculative, .drafters = {assistant}, .history_depth = 5};
   EXPECT_EQ(assistant_hybrid.verify_rows(), 6U);
 
-  const en::DecodingMode block_hybrid{.kind = K::kSpeculative,
-                                      .drafters = {Block(7)},
-                                      .history_depth = 7};
+  const en::DecodingMode block_hybrid{
+      .kind = K::kSpeculative, .drafters = {Block(7)}, .history_depth = 7};
   EXPECT_EQ(block_hybrid.verify_rows(), 8U);
 
   const en::DecodingMode cascade_hybrid{.kind = K::kSpeculative,
@@ -4137,8 +4132,8 @@ TEST_F(DecodingTest, HybridModeValidationAndVerifyRowsMaxNotSum) {
   EXPECT_EQ(cascade_hybrid.verify_rows(), 8U);
 
   // Missing history_propose is refused when history_depth > 0.
-  EXPECT_FALSE(en::DecodingOrchestrator::Make(*runner_, *composer_, mtp_hybrid, Policy())
-                   .has_value());
+  EXPECT_FALSE(
+      en::DecodingOrchestrator::Make(*runner_, *composer_, mtp_hybrid, Policy()).has_value());
 
   // With history_propose, all three drafter families validate cleanly (fit within max_verify=8).
   for (const en::DecodingMode& mode : {mtp_hybrid, assistant_hybrid, block_hybrid}) {
@@ -4194,7 +4189,8 @@ TEST_F(DecodingTest, HybridIsolatedEmaAccountingBetweenDrafterAndHistory) {
   const double draft_ema_before = o.ema_draft(0, 0).acceptance_ema();
   const std::uint64_t draft_steps_before = o.ema_draft(0, 0).samples();
 
-  // Phase 2: History-preempted steps (history returns canonical 7 tokens >= min 4) must NOT perturb ema_draft_.
+  // Phase 2: History-preempted steps (history returns canonical 7 tokens >= min 4) must NOT perturb
+  // ema_draft_.
   history_len = 7;
   accept_[0] = 7U;
   for (int step = 0; step < 4; ++step) {
@@ -4481,9 +4477,9 @@ TEST_F(DecodingTest4, HybridGreedyD092ParityC4) {
 
   int step_idx = 0;
   auto policy = Policy();
-  policy.propose = [&](std::uint32_t slot, std::size_t, std::span<const std::byte>,
-                       std::uint32_t want, std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [&](std::uint32_t slot, std::size_t, std::span<const std::byte>, std::uint32_t want,
+          std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     const std::uint32_t base = slots().positions(slot) + 1;
     std::vector<std::int32_t> out;
     for (std::uint32_t i = 0; i < want; ++i) {
@@ -4569,9 +4565,9 @@ TEST_F(DecodingTest4, HybridStochasticRejectionSamplingParityC4) {
 
   int step_idx = 0;
   auto policy = Policy();
-  policy.propose = [&](std::uint32_t slot, std::size_t, std::span<const std::byte>,
-                       std::uint32_t want, std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [&](std::uint32_t slot, std::size_t, std::span<const std::byte>, std::uint32_t want,
+          std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     const std::uint32_t base = slots().positions(slot) + 1;
     std::vector<std::int32_t> out;
     for (std::uint32_t i = 0; i < want; ++i) {
@@ -4759,16 +4755,16 @@ TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
   std::size_t verified_rows_seen = 0;
   std::vector<std::int32_t> chained_drafted_seen;
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     std::vector<std::int32_t> out;
     for (std::uint32_t i = 0; i < want; ++i) out.push_back(100 + static_cast<std::int32_t>(i));
     return out;
   };
-  policy.history_propose_match =
-      [&](std::uint32_t, std::span<const std::int32_t>, std::span<const std::int32_t> drafted,
-          std::size_t want, std::size_t, std::size_t) -> en::HistoryProposal {
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (drafted.empty()) return {};  // no preemption at anchor
     chained_drafted_seen.assign(drafted.begin(), drafted.end());
     const std::size_t n = std::min<std::size_t>(4U, want);
@@ -4816,9 +4812,9 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
 
   std::uint32_t accept_count = 1U;  // step 1: reject inside drafter's K=3 (1/3 accepted)
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 41);
   };
   policy.history_propose_match = [](std::uint32_t, std::span<const std::int32_t>,
@@ -4882,11 +4878,12 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
   mtp.adaptive_ema = false;
   mtp.adaptive = false;
 
-  std::size_t returned_match_len = 11U;  // below high-acceptance / uncalibrated min_chain_match_len = 12
+  std::size_t returned_match_len =
+      11U;  // below high-acceptance / uncalibrated min_chain_match_len = 12
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 12);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -4926,9 +4923,9 @@ TEST_F(DecodingTest, HybridPreemptionMatchLenAndCrossThreshold) {
   std::size_t match_len = 5U;
   auto source = llmp::execution::ProposalSource::kHistoryCopy;
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -4988,9 +4985,9 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
     std::uint32_t last_draft_base = 0;
     std::uint32_t draft_pass_offset = 0;
     auto policy = Policy();
-    policy.propose = [&](std::uint32_t slot, std::size_t, std::span<const std::byte>,
-                         std::uint32_t want, std::span<const float>)
-        -> std::expected<std::vector<std::int32_t>, std::string> {
+    policy.propose =
+        [&](std::uint32_t slot, std::size_t, std::span<const std::byte>, std::uint32_t want,
+            std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       const std::uint32_t base = slots().positions(slot) + 1;
       if (base != last_draft_base) {
         last_draft_base = base;
@@ -5002,10 +4999,9 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
       }
       return out;
     };
-    policy.history_propose_match =
-        [&](std::uint32_t, std::span<const std::int32_t> history,
-            std::span<const std::int32_t> drafted, std::size_t want, std::size_t,
-            std::size_t) -> en::HistoryProposal {
+    policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t> history,
+                                       std::span<const std::int32_t> drafted, std::size_t want,
+                                       std::size_t, std::size_t) -> en::HistoryProposal {
       if (drafted.empty()) return {};
       const auto base = static_cast<std::uint32_t>(history.size() + drafted.size());
       const std::size_t n = std::min<std::size_t>(4U, want);
@@ -5123,9 +5119,9 @@ TEST_F(DenseVerifyDecodingTest, ColdStartBlockDrafterPreemptsAtAvail4AndGeometri
   std::size_t avail = 3U;
   std::size_t match_len = 8U;
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -5169,7 +5165,7 @@ TEST_F(DenseVerifyDecodingTest, ColdStartBlockDrafterPreemptsAtAvail4AndGeometri
   }
   o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
   o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
-  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);      // c0 = 21.0, c1 = 1.0
   o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).calibrated);
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).plain_calibrated);
@@ -5203,9 +5199,9 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter
 
   std::size_t trimmed_to = 0U;
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     std::vector<std::int32_t> out;
     out.reserve(want);
     for (std::uint32_t i = 0; i < want; ++i) {
@@ -5266,9 +5262,9 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceSkippedForHostSampledWav
   std::size_t trimmed_to = 0U;
   bool rollback_probed = false;
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     std::vector<std::int32_t> out;
     out.reserve(want);
     for (std::uint32_t i = 0; i < want; ++i) {
@@ -5385,9 +5381,9 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
   std::array<std::size_t, 2> judged_row_counts{0U, 0U};
   std::array<std::uint32_t, 2> verify_wave_rows{0U, 0U};
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 33);
   };
   policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
@@ -5418,13 +5414,13 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
   const std::array<en::DecodeWork, 2> work{
       en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true},
       en::DecodeWork{.slot = 1, .history = history_[1], .left = 200, .greedy = true}};
-  const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
-                                    std::span<const en::SegmentWork> segments,
-                                    const en::WaveReadback& readback) {
-    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                       readback);
-  });
+  const auto rep = o.Step(
+      work, [&](std::span<const en::PendingWork> pending, std::span<const en::SegmentWork> segments,
+                const en::WaveReadback& readback) {
+        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                           readback);
+      });
   ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
   ASSERT_FALSE(rep.outcomes[1].refusal) << rep.outcomes[1].refusal->what;
 
@@ -5479,13 +5475,13 @@ TEST_F(DenseVerifyDecodingTest, CanonicalHistorySnappingAndGreedyPad16) {
     judged_rows_seen = 0U;
     const std::array<en::DecodeWork, 1> work{
         en::DecodeWork{.slot = 0, .history = history_[0], .left = left, .greedy = greedy}};
-    const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
-                                      std::span<const en::SegmentWork> segments,
-                                      const en::WaveReadback& readback) {
-      verify_wave_rows = pending[0].rows;
-      return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                         readback);
-    });
+    const auto rep = o.Step(
+        work, [&](std::span<const en::PendingWork> pending,
+                  std::span<const en::SegmentWork> segments, const en::WaveReadback& readback) {
+          verify_wave_rows = pending[0].rows;
+          return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                             readback);
+        });
     EXPECT_FALSE(rep.outcomes[0].refusal);
     for (const std::int32_t tok : rep.outcomes[0].tokens) history_[0].push_back(tok);
     return rep.outcomes[0].proposed.size();
@@ -5541,9 +5537,9 @@ TEST_F(DenseVerifyDecodingTest, CostCalibratedPreemptionHysteresisAndSuffixBonus
 
   auto policy = Policy();
   policy.profile = [&](std::uint32_t, std::size_t) { return &prof; };
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -5573,8 +5569,8 @@ TEST_F(DenseVerifyDecodingTest, CostCalibratedPreemptionHysteresisAndSuffixBonus
   // within the 5% hysteresis margin -> must NOT preempt!
   o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
   o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
-  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);        // c0 = 21.0, c1 = 1.0
-  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 27.2);    // plain_ms = 20.2 (~2.9% faster)
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);      // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 27.2);  // plain_ms = 20.2 (~2.9% faster)
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).calibrated);
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).plain_calibrated);
 
@@ -5624,9 +5620,9 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
 
   auto policy = Policy();
   policy.profile = [&](std::uint32_t, std::size_t) { return &prof; };
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -5669,7 +5665,7 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
 
   o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
   o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
-  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);      // c0 = 21.0, c1 = 1.0
   o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
 
   // Uncalibrated / high-acceptance kBlock requires match_len >= 12 (11 is rejected).
@@ -5854,13 +5850,13 @@ TEST_F(DenseVerifyDecodingTest4, FillVerifyC4PadsToWaveFillWidthNotMaxVerifyRows
     work[s] = en::DecodeWork{
         .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
   }
-  const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
-                                    std::span<const en::SegmentWork> segments,
-                                    const en::WaveReadback& readback) {
-    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                       readback);
-  });
+  const auto rep = o.Step(
+      work, [&](std::span<const en::PendingWork> pending, std::span<const en::SegmentWork> segments,
+                const en::WaveReadback& readback) {
+        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                           readback);
+      });
   for (std::uint32_t s = 0; s < 4U; ++s) {
     ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
     EXPECT_EQ(verify_wave_rows[s], 4U) << "slot " << s;
@@ -5951,13 +5947,13 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
     work[s] = en::DecodeWork{
         .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
   }
-  const auto rep_short = o.Step(work, [&](std::span<const en::PendingWork> pending,
-                                          std::span<const en::SegmentWork> segments,
-                                          const en::WaveReadback& readback) {
-    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                       readback);
-  });
+  const auto rep_short = o.Step(
+      work, [&](std::span<const en::PendingWork> pending, std::span<const en::SegmentWork> segments,
+                const en::WaveReadback& readback) {
+        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                           readback);
+      });
   for (std::uint32_t s = 0; s < 4U; ++s) {
     ASSERT_FALSE(rep_short.outcomes[s].refusal) << rep_short.outcomes[s].refusal->what;
     EXPECT_EQ(verify_wave_rows[s], 1U) << "slot " << s;
@@ -5965,13 +5961,13 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
     work[s].history = history_[s];
   }
   slot0_drafts = 3U;
-  const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
-                                    std::span<const en::SegmentWork> segments,
-                                    const en::WaveReadback& readback) {
-    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                       readback);
-  });
+  const auto rep = o.Step(
+      work, [&](std::span<const en::PendingWork> pending, std::span<const en::SegmentWork> segments,
+                const en::WaveReadback& readback) {
+        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                           readback);
+      });
   for (std::uint32_t s = 0; s < 4U; ++s) {
     ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
     EXPECT_EQ(verify_wave_rows[s], 4U) << "slot " << s;
@@ -5985,10 +5981,34 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
   auto comp = en::WaveComposer::Make(caps, {{.context = 4096, .read_align = 256}});
   ASSERT_TRUE(comp.has_value()) << comp.error();
   const std::array<en::PendingWork, 4> pending_verify{
-      en::PendingWork{.slot = 0, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 32, .rows = 4, .outputs = 4, .want_head = true},
-      en::PendingWork{.slot = 1, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 300, .rows = 4, .outputs = 4, .want_head = true},
-      en::PendingWork{.slot = 2, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 700, .rows = 4, .outputs = 4, .want_head = true},
-      en::PendingWork{.slot = 3, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 1100, .rows = 4, .outputs = 4, .want_head = true},
+      en::PendingWork{.slot = 0,
+                      .stage = 0,
+                      .phase = llmp::planner::Phase::kVerify,
+                      .past = 32,
+                      .rows = 4,
+                      .outputs = 4,
+                      .want_head = true},
+      en::PendingWork{.slot = 1,
+                      .stage = 0,
+                      .phase = llmp::planner::Phase::kVerify,
+                      .past = 300,
+                      .rows = 4,
+                      .outputs = 4,
+                      .want_head = true},
+      en::PendingWork{.slot = 2,
+                      .stage = 0,
+                      .phase = llmp::planner::Phase::kVerify,
+                      .past = 700,
+                      .rows = 4,
+                      .outputs = 4,
+                      .want_head = true},
+      en::PendingWork{.slot = 3,
+                      .stage = 0,
+                      .phase = llmp::planner::Phase::kVerify,
+                      .past = 1100,
+                      .rows = 4,
+                      .outputs = 4,
+                      .want_head = true},
   };
   const auto composed = comp->Compose(pending_verify);
   ASSERT_EQ(composed.steps.size(), 1U);
@@ -6196,9 +6216,9 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsLowSurvivalAndPicksArgmaxBucket
   policy.profile = [&](std::uint32_t, std::size_t) -> const llmp::execution::AcceptanceProfile* {
     return &prof;
   };
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 17);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
@@ -6302,9 +6322,9 @@ TEST_F(TargetHistoryDecodingTest, CanonicalPaddingKeepsHistoryInSyncAndClampsJud
       slot1_segment_history_len = segments[j].history.size();
       slot1_verify_tokens.assign(segments[j].tokens.begin(), segments[j].tokens.end());
       if (segments[j].history.size() >= base_history_len_1) {
-        slot1_history_tail.assign(segments[j].history.begin() +
-                                      static_cast<std::ptrdiff_t>(base_history_len_1),
-                                  segments[j].history.end());
+        slot1_history_tail.assign(
+            segments[j].history.begin() + static_cast<std::ptrdiff_t>(base_history_len_1),
+            segments[j].history.end());
       }
     }
     return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
@@ -6341,14 +6361,14 @@ TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadles
   mtp.adaptive_verify = false;
 
   auto policy = Policy();
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-                      std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     return std::vector<std::int32_t>(want, 17);
   };
 
-  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {mtp}},
-                std::move(policy));
+  auto o =
+      Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {mtp}}, std::move(policy));
   const std::array<std::uint32_t, 2> prompts{32, 32};
   Prefill(prompts, &o);
 
@@ -6380,8 +6400,8 @@ TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadles
   for (std::size_t i = built_before; i < source_->built().size(); ++i) {
     const pl::StepShape& shape = source_->built()[i].shape;
     if (shape.stage != kMtp || shape.phase != pl::Phase::kDraft) continue;
-    const bool any_head = std::ranges::any_of(
-        shape.segments, [](const pl::Segment& seg) { return seg.want_head; });
+    const bool any_head =
+        std::ranges::any_of(shape.segments, [](const pl::Segment& seg) { return seg.want_head; });
     if (!any_head) {
       std::vector<std::pair<std::uint32_t, std::uint32_t>> wave;
       for (const pl::Segment& seg : shape.segments) {
@@ -6519,8 +6539,8 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
   };
-  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}},
-                std::move(policy));
+  auto o =
+      Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}}, std::move(policy));
   const std::array<std::uint32_t, 4> prompts{40, 40, 40, 40};
   Prefill(prompts, &o);
 
@@ -6579,8 +6599,8 @@ TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
   };
-  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}},
-                std::move(policy));
+  auto o =
+      Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}}, std::move(policy));
   const std::array<std::uint32_t, 4> prompts{40, 40, 40, 40};
   Prefill(prompts, &o);
 

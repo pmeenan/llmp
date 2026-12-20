@@ -103,13 +103,11 @@ std::string ErrorJson(const Error& error) {
                      error.code.empty() ? "null" : Quoted(error.code));
 }
 
-std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
-                                               std::string_view content,
-                                               std::optional<std::string_view> reasoning,
-                                               std::span<const chat::ToolUsePart> calls,
-                                               std::span<const std::string> images,
-                                               const std::vector<TokenLogprob>* logprobs,
-                                               std::optional<std::string_view> reasoning_signature) {
+std::optional<std::size_t> CompletionJsonBytes(
+    std::string_view id, std::string_view model, std::string_view content,
+    std::optional<std::string_view> reasoning, std::span<const chat::ToolUsePart> calls,
+    std::span<const std::string> images, const std::vector<TokenLogprob>* logprobs,
+    std::optional<std::string_view> reasoning_signature) {
   // Fixed keys, punctuation, bounded-width integer formatting and its temporary
   // usage string. The variable payload is counted with its actual escaping.
   std::size_t bytes = 1280;
@@ -270,8 +268,8 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
                         std::optional<std::string_view> reasoning,
                         std::optional<std::string_view> stop_sequence,
                         std::optional<std::string_view> reasoning_signature) {
-  const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence,
-                                      reasoning_signature);
+  const auto bound =
+      MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence, reasoning_signature);
   if (!bound) {
     base::Check(false, "message serialization exceeds addressable storage");
     return {};
@@ -467,10 +465,10 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
             prompt_scores += ',';
           }
           first = false;
-          prompt_scores += std::format(R"({}:{{"logprob":{:.17g},"rank":{},"decoded_token":{}}})",
-                                       Quoted(std::to_string(score.id)),
-                                       *clamp_logprob(score.logprob), score.rank,
-                                       Quoted(score.token));
+          prompt_scores +=
+              std::format(R"({}:{{"logprob":{:.17g},"rank":{},"decoded_token":{}}})",
+                          Quoted(std::to_string(score.id)), *clamp_logprob(score.logprob),
+                          score.rank, Quoted(score.token));
         }
         prompt_scores += '}';
       }
@@ -547,19 +545,17 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
 
 std::string CompletionChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                                 std::string_view text, std::optional<Finish> finish) {
-  return std::format(
-      R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{)"
-      R"("text":{},"index":0,"logprobs":null,"finish_reason":{}}}]}})",
-      Quoted(id), created, Quoted(model), Quoted(text),
-      finish ? Quoted(FinishName(*finish)) : std::string("null"));
+  return std::format(R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{)"
+                     R"("text":{},"index":0,"logprobs":null,"finish_reason":{}}}]}})",
+                     Quoted(id), created, Quoted(model), Quoted(text),
+                     finish ? Quoted(FinishName(*finish)) : std::string("null"));
 }
 
 std::string CompletionUsageChunkJson(std::string_view id, std::int64_t created,
                                      std::string_view model, const Usage& usage) {
-  return std::format(
-      R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[],)"
-      R"("usage":{}}})",
-      Quoted(id), created, Quoted(model), UsageJson(usage));
+  return std::format(R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[],)"
+                     R"("usage":{}}})",
+                     Quoted(id), created, Quoted(model), UsageJson(usage));
 }
 
 namespace {
@@ -639,10 +635,18 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
 
   std::vector<std::string_view> supported_params;
   if (model.chat) {
-    supported_params = {"max_tokens",          "max_completion_tokens", "temperature",
-                        "top_p",               "top_k",                 "min_p",
-                        "stop",                "seed",                  "stream",
-                        "stream_options",      "logprobs",              "top_logprobs",
+    supported_params = {"max_tokens",
+                        "max_completion_tokens",
+                        "temperature",
+                        "top_p",
+                        "top_k",
+                        "min_p",
+                        "stop",
+                        "seed",
+                        "stream",
+                        "stream_options",
+                        "logprobs",
+                        "top_logprobs",
                         "chat_template_kwargs"};
     if (model.tools) {
       supported_params.push_back("tools");
@@ -653,8 +657,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       supported_params.push_back("include_reasoning");
     }
   } else if (model.speech) {
-    supported_params = {"voice", "instructions", "response_format", "speed",
-                        "language", "seed", "temperature", "top_k", "top_p"};
+    supported_params = {"voice", "instructions", "response_format", "speed", "language",
+                        "seed",  "temperature",  "top_k",           "top_p"};
   } else if (model.embedding) {
     supported_params = {"encoding_format", "dimensions"};
   } else if (model.image) {
@@ -666,15 +670,15 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   std::string default_params_json = "{}";
   if (model.has_default_parameters || model.chat) {
     const SamplingDefaults& d = model.default_parameters;
-    default_params_json = std::format(
-        R"({{"temperature":{:.6g},"top_p":{:.6g},"top_k":{},"min_p":{:.6g}}})", d.temperature,
-        d.top_p, d.top_k, d.min_p);
+    default_params_json =
+        std::format(R"({{"temperature":{:.6g},"top_p":{:.6g},"top_k":{},"min_p":{:.6g}}})",
+                    d.temperature, d.top_p, d.top_k, d.min_p);
   }
 
-  std::string out = std::format(
-      R"({{"id":{},"object":"model","created":{},"owned_by":"llmp","display_name":{})",
-      Quoted(model.name), created,
-      Quoted(model.display_name.empty() ? model.name : model.display_name));
+  std::string out =
+      std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp","display_name":{})",
+                  Quoted(model.name), created,
+                  Quoted(model.display_name.empty() ? model.name : model.display_name));
   if (!model.description.empty()) {
     out += ",\"description\":" + Quoted(model.description);
   }
@@ -684,8 +688,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
-      tokenizer_json, instruct_json, context_json, max_comp_json,
-      JsonStringArray(supported_params), default_params_json);
+      tokenizer_json, instruct_json, context_json, max_comp_json, JsonStringArray(supported_params),
+      default_params_json);
   if (!model.hugging_face_id.empty()) {
     out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
   }
@@ -808,9 +812,8 @@ std::string OllamaShowJson(const ModelInfo& model) {
     add_kv("general.architecture", Quoted(model.architecture));
   }
   if (model.context > 0) {
-    const std::string key = model.architecture.empty()
-                                ? std::string("context_length")
-                                : (model.architecture + ".context_length");
+    const std::string key = model.architecture.empty() ? std::string("context_length")
+                                                       : (model.architecture + ".context_length");
     add_kv(key, std::to_string(model.context));
   }
   if (!model.artifact_id.empty()) {
@@ -850,8 +853,8 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
     any_decision |= m.decision;
     any_thinking |= m.thinking;
   }
-  static constexpr std::array<std::string_view, 4> kProtocols = {
-      "openai", "anthropic", "ollama_discovery", "llmp"};
+  static constexpr std::array<std::string_view, 4> kProtocols = {"openai", "anthropic",
+                                                                 "ollama_discovery", "llmp"};
   static constexpr std::array<std::string_view, 25> kRoutes = {
       "GET /",
       "HEAD /",

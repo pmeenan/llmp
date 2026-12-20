@@ -72,8 +72,7 @@ bool DenseReshape(const format::TensorFormat& a, const format::TensorFormat& b) 
   return left == right;
 }
 bool GatherEncoding(const format::TensorFormat& f) {
-  return f.layout == format::Layout::kDense ||
-         f.layout == format::Layout::kGgmlBlocks ||
+  return f.layout == format::Layout::kDense || f.layout == format::Layout::kGgmlBlocks ||
          (f.layout == format::Layout::kSplit &&
           (f.encoding == format::Encoding::kNvfp4 || f.encoding == format::Encoding::kMxfp8 ||
            f.encoding == format::Encoding::kMxfp4 || f.encoding == format::Encoding::kAffine ||
@@ -473,13 +472,13 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             if (out.format.layout == format::Layout::kPermutedSplit)
               return std::unexpected(
                   Bad("row shards of an act-order weight would need one input order; refused"));
-            valid =
-                ((out.format.encoding != format::Encoding::kFp8Scaled &&
-                  GatherEncoding(out.format)) ||
-                 (scalar_fp8 && assembly.part == format::PartRole::kCodes)) &&
-                out.format.stacked == 1 && out.format.shape.rank == 2 && t.format.shape.rank == 2 &&
-                t.format.shape.ne[0] == out.format.shape.ne[0] &&
-                assembly.part != format::PartRole::kTensorScale && Add(rows, t.format.shape.ne[1]);
+            valid = ((out.format.encoding != format::Encoding::kFp8Scaled &&
+                      GatherEncoding(out.format)) ||
+                     (scalar_fp8 && assembly.part == format::PartRole::kCodes)) &&
+                    out.format.stacked == 1 && out.format.shape.rank == 2 &&
+                    t.format.shape.rank == 2 && t.format.shape.ne[0] == out.format.shape.ne[0] &&
+                    assembly.part != format::PartRole::kTensorScale &&
+                    Add(rows, t.format.shape.ne[1]);
             break;
           case PartAssemblyKind::kMatrices: {
             const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
@@ -548,8 +547,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         const std::uint64_t matrix_rows = t.format.shape.rank == 3
                                               ? t.format.shape.ne[1] * t.format.shape.ne[2]
                                               : t.format.shape.ne[1];
-        const bool stacked_atoms = relaid && atoms && out.format.stacked == 2 &&
-                                   matrix_rows % format::kScaleAtomRows != 0;
+        const bool stacked_atoms =
+            relaid && atoms && out.format.stacked == 2 && matrix_rows % format::kScaleAtomRows != 0;
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
         // A transposed or de-interleaved plane stack's block scales written
         // in scale atoms where the table is relaid into them (its codes keep

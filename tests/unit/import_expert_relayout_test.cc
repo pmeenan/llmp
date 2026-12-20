@@ -1149,8 +1149,8 @@ TEST(ImportExpertRelayoutTest, DeclaredFp4WeightsArePerLinearInputScales) {
   EXPECT_EQ(DeclaredFp4Weights(c), declared);
   Checkpoint ct;
   ct.quantization = "compressed-tensors nvfp4-pack-quantized";
-  for (const char* name : {"a.weight", "a.weight_scale", "a.input_global_scale", "b.weight",
-                           "b.weight_scale"})
+  for (const char* name :
+       {"a.weight", "a.weight_scale", "a.input_global_scale", "b.weight", "b.weight_scale"})
     ct.tensors.push_back({.name = name});
   EXPECT_EQ(DeclaredFp4Weights(ct), (std::set<std::string, std::less<>>{"a.weight"}));
   c.quantization = "modelopt W4A16_NVFP4";

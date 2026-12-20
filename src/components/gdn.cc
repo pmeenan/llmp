@@ -540,8 +540,8 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const std::size_t total = segments.size();
     b.SetJoined();
     for (std::size_t first = 0; first < total; first += ir::kGdnOwnersCommitHistMax) {
-      const auto count =
-          static_cast<std::uint32_t>(std::min<std::size_t>(ir::kGdnOwnersCommitHistMax, total - first));
+      const auto count = static_cast<std::uint32_t>(
+          std::min<std::size_t>(ir::kGdnOwnersCommitHistMax, total - first));
       std::array<ir::TensorId, 1 + (2 * ir::kGdnOwnersCommitHistMax)> srcs{};
       srcs[0] = pos;
       for (std::uint32_t o = 0; o < count; ++o) {
@@ -557,8 +557,8 @@ std::expected<void, std::string> Commit(Fragment& f) {
                                             .taps = static_cast<std::uint32_t>(hist)});
     }
     for (std::size_t first = 0; first < total; first += ir::kGdnOwnersCommitStepMax) {
-      const auto count =
-          static_cast<std::uint32_t>(std::min<std::size_t>(ir::kGdnOwnersCommitStepMax, total - first));
+      const auto count = static_cast<std::uint32_t>(
+          std::min<std::size_t>(ir::kGdnOwnersCommitStepMax, total - first));
       std::array<ir::TensorId, 1 + (4 * ir::kGdnOwnersCommitStepMax)> srcs{};
       srcs[0] = pos;
       for (std::uint32_t o = 0; o < count; ++o) {

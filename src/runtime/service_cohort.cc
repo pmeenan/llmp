@@ -1354,11 +1354,11 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
            other->exchange.Paused() || other->wait != CapacityWait::kNone;
   });
   for (ChatWork* frame : stepped) {
-    const bool defer = can_overlap && frame->literal == nullptr &&
-                       frame->request.stop == nullptr && !frame->output.has_logprobs() &&
+    const bool defer = can_overlap && frame->literal == nullptr && frame->request.stop == nullptr &&
+                       !frame->output.has_logprobs() &&
                        !(frame->rendered.tools && frame->rendered.tools->sampling) &&
-                       !frame->rendered.grammar &&
-                       !frame->exchange.Paused() && !frame->exchange.Yielding();
+                       !frame->rendered.grammar && !frame->exchange.Paused() &&
+                       !frame->exchange.Yielding();
     frame->output.SetDeferDrain(defer);
     frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr ||
                                                   cohort_blocks_pipeline);

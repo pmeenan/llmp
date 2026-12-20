@@ -340,22 +340,14 @@ constexpr std::array<std::string_view, 1> kGlm5IgnoredPrefixes{"model.visual."};
 // Quantized matrices that an EXL3 checkpoint may store as trellis parts
 // (.trellis, .suh, .svh, .mul1/.mcg).
 constexpr std::array kGlm5MatrixParts{
-    TensorPartOverride{"kda_attn", "qkv"},
-    TensorPartOverride{"kda_attn", "output"},
-    TensorPartOverride{"mla_attn", "q_a"},
-    TensorPartOverride{"mla_attn", "q_b"},
-    TensorPartOverride{"mla_attn", "kv_a"},
-    TensorPartOverride{"mla_attn", "output"},
-    TensorPartOverride{"mla_attn", "idx_q"},
-    TensorPartOverride{"dense_ffn", "gate"},
-    TensorPartOverride{"dense_ffn", "up"},
-    TensorPartOverride{"dense_ffn", "down"},
-    TensorPartOverride{"moe_ffn", "gate_experts"},
-    TensorPartOverride{"moe_ffn", "up_experts"},
-    TensorPartOverride{"moe_ffn", "down_experts"},
-    TensorPartOverride{"moe_ffn", "gate"},
-    TensorPartOverride{"moe_ffn", "up"},
-    TensorPartOverride{"moe_ffn", "down"},
+    TensorPartOverride{"kda_attn", "qkv"},         TensorPartOverride{"kda_attn", "output"},
+    TensorPartOverride{"mla_attn", "q_a"},         TensorPartOverride{"mla_attn", "q_b"},
+    TensorPartOverride{"mla_attn", "kv_a"},        TensorPartOverride{"mla_attn", "output"},
+    TensorPartOverride{"mla_attn", "idx_q"},       TensorPartOverride{"dense_ffn", "gate"},
+    TensorPartOverride{"dense_ffn", "up"},         TensorPartOverride{"dense_ffn", "down"},
+    TensorPartOverride{"moe_ffn", "gate_experts"}, TensorPartOverride{"moe_ffn", "up_experts"},
+    TensorPartOverride{"moe_ffn", "down_experts"}, TensorPartOverride{"moe_ffn", "gate"},
+    TensorPartOverride{"moe_ffn", "up"},           TensorPartOverride{"moe_ffn", "down"},
     TensorPartOverride{"output", "weight"},
 };
 
@@ -441,8 +433,8 @@ constexpr SourceDialect Glm5Dialect(std::string_view architecture, std::string_v
   return SourceDialect{
       .architecture = architecture,
       .container = container,
-      .key_prefix = architecture == "glm5_next" ? std::string_view("text_config")
-                                                : std::string_view{},
+      .key_prefix =
+          architecture == "glm5_next" ? std::string_view("text_config") : std::string_view{},
       .source_key_prefix = "text_config.",
       .layer_count_key = "block_count",
       .params = kGlm5HfExtras,

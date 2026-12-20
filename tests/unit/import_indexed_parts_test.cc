@@ -691,9 +691,8 @@ TEST(ImportIndexedPartsTest, RefusesAliasesMutationOverflowAndUnfundedConstructi
     flat.outputs.push_back(
         {.name = "norm",
          .format = Fmt(Encoding::kF32, {8192}),
-         .parts = {{.part = PartRole::kData,
-                    .kind = PartAssemblyKind::kDenseReshape,
-                    .sources = {id}}}});
+         .parts = {
+             {.part = PartRole::kData, .kind = PartAssemblyKind::kDenseReshape, .sources = {id}}}});
     auto plan = flat.Build();
     ASSERT_TRUE(plan) << plan.error().ToString();
     Payloads expected{{{0, PartRole::kData}, flat.payloads[id]}};
@@ -705,9 +704,8 @@ TEST(ImportIndexedPartsTest, RefusesAliasesMutationOverflowAndUnfundedConstructi
     bad3d.outputs.push_back(
         {.name = "bad3d",
          .format = Fmt(Encoding::kF32, {16}),
-         .parts = {{.part = PartRole::kData,
-                    .kind = PartAssemblyKind::kDenseReshape,
-                    .sources = {id}}}});
+         .parts = {
+             {.part = PartRole::kData, .kind = PartAssemblyKind::kDenseReshape, .sources = {id}}}});
     EXPECT_FALSE(bad3d.Build());
   }
   {
@@ -715,15 +713,14 @@ TEST(ImportIndexedPartsTest, RefusesAliasesMutationOverflowAndUnfundedConstructi
     const auto qfmt = Fmt(Encoding::kMxfp8, {64, 2});
     const auto codes = bad_quant.Add("q.codes", qfmt, PartRole::kCodes, 5);
     const auto scales = bad_quant.Add("q.scales", qfmt, PartRole::kBlockScales, 6);
-    bad_quant.outputs.push_back(
-        {.name = "q",
-         .format = Fmt(Encoding::kMxfp8, {128}),
-         .parts = {{.part = PartRole::kCodes,
-                    .kind = PartAssemblyKind::kDenseReshape,
-                    .sources = {codes}},
-                   {.part = PartRole::kBlockScales,
-                    .kind = PartAssemblyKind::kDenseReshape,
-                    .sources = {scales}}}});
+    bad_quant.outputs.push_back({.name = "q",
+                                 .format = Fmt(Encoding::kMxfp8, {128}),
+                                 .parts = {{.part = PartRole::kCodes,
+                                            .kind = PartAssemblyKind::kDenseReshape,
+                                            .sources = {codes}},
+                                           {.part = PartRole::kBlockScales,
+                                            .kind = PartAssemblyKind::kDenseReshape,
+                                            .sources = {scales}}}});
     EXPECT_FALSE(bad_quant.Build());
   }
   f = Dense();

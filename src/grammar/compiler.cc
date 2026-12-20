@@ -46,9 +46,7 @@ struct VocabKey {
 struct VocabKeyHash {
   std::size_t operator()(const VocabKey& k) const noexcept {
     std::size_t h = std::hash<std::string>{}(k.vocab_digest);
-    auto mix = [&](std::size_t v) {
-      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
-    };
+    auto mix = [&](std::size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U); };
     mix(k.stop_token_ids.size());
     for (std::int32_t id : k.stop_token_ids) {
       mix(static_cast<std::size_t>(static_cast<std::uint32_t>(id)));
@@ -86,9 +84,7 @@ struct CacheKey {
 struct CacheKeyHash {
   std::size_t operator()(const CacheKey& k) const noexcept {
     std::size_t h = std::hash<std::string>{}(k.vocab_digest);
-    auto mix = [&](std::size_t v) {
-      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
-    };
+    auto mix = [&](std::size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U); };
     mix(static_cast<std::size_t>(k.kind));
     mix(std::hash<std::string_view>{}(k.canonical_schema_view()));
     mix(k.strict_mode ? 1U : 0U);
@@ -113,18 +109,14 @@ std::int32_t CompiledGrammarHandle::vocab_size() const {
   return (impl_ && impl_->vocab) ? impl_->vocab->vocab_size : 0;
 }
 
-std::size_t CompiledGrammarHandle::memory_bytes() const {
-  return impl_ ? impl_->memory_bytes : 0;
-}
+std::size_t CompiledGrammarHandle::memory_bytes() const { return impl_ ? impl_->memory_bytes : 0; }
 
 std::string_view CompiledGrammarHandle::canonical_schema() const {
   return (impl_ && impl_->canonical_schema) ? std::string_view(*impl_->canonical_schema)
                                             : std::string_view{};
 }
 
-bool CompiledGrammarHandle::strict_mode() const {
-  return impl_ ? impl_->strict_mode : true;
-}
+bool CompiledGrammarHandle::strict_mode() const { return impl_ ? impl_->strict_mode : true; }
 
 // -------------------- CompileHandle --------------------
 
@@ -396,8 +388,7 @@ struct GrammarCompiler::Impl {
                                                                  mem);
     }
 
-    const std::string xg_schema =
-        PrepareSchemaForXGrammar(job.key.canonical_schema_view());
+    const std::string xg_schema = PrepareSchemaForXGrammar(job.key.canonical_schema_view());
     auto maybe_grammar = xgrammar::Grammar::TryFromJSONSchema(
         xg_schema, job.key.any_whitespace, /*indent=*/std::nullopt,
         /*separators=*/std::nullopt, job.key.strict_mode);
@@ -407,7 +398,8 @@ struct GrammarCompiler::Impl {
           .message = std::get<std::string>(std::move(maybe_grammar)),
       });
     }
-    auto compiled = xg_compiler.CompileGrammar(std::get<xgrammar::Grammar>(std::move(maybe_grammar)));
+    auto compiled =
+        xg_compiler.CompileGrammar(std::get<xgrammar::Grammar>(std::move(maybe_grammar)));
     const std::size_t mem = std::max<std::size_t>(1, compiled.MemorySizeBytes());
     return std::make_shared<const CompiledGrammarHandle::Impl>(
         std::move(compiled), job.vocab, mem, job.key.canonical_schema, job.key.strict_mode);
@@ -495,8 +487,8 @@ CompileHandle GrammarCompiler::CompileAsync(const VocabularyAdapter& vocab,
                                             const GrammarSpec& spec) {
   auto state = std::make_shared<CompileHandle::State>();
   if (!impl_) {
-    state->result = std::unexpected(
-        Error{.code = ErrorCode::kInvalidArgument, .message = "compiler is empty"});
+    state->result =
+        std::unexpected(Error{.code = ErrorCode::kInvalidArgument, .message = "compiler is empty"});
     state->ready = true;
     return CompileHandle(std::move(state));
   }

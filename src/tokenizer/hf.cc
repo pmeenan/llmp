@@ -191,8 +191,8 @@ bool Strip(json::Value value, std::string_view content, std::int64_t start, std:
   const auto s = value.find("start");
   const auto e = value.find("stop");
   return Only(value, {"type", "content", "start", "stop"}) &&
-         StringMember(value, "type") == "Strip" && StringMember(value, "content") == content &&
-         s && s->int64() == start && e && e->int64() == stop;
+         StringMember(value, "type") == "Strip" && StringMember(value, "content") == content && s &&
+         s->int64() == start && e && e->int64() == stop;
 }
 
 std::expected<void, Error> ReadRawPipeline(json::Value root, TokenizerSpec& spec) {

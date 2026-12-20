@@ -836,13 +836,13 @@ TEST(ComponentsCatalogGpuTest, Mamba2PrefillAndDecodeFusionsMatchIndependentFp64
     std::vector<std::string> implementations;
     RunCatalogTokenGpuCase(tc, false, &implementations);
     for (const std::string_view req : required_impls) {
-      EXPECT_TRUE(std::ranges::any_of(implementations,
-                                      [&](const std::string& i) { return i == req; }))
+      EXPECT_TRUE(
+          std::ranges::any_of(implementations, [&](const std::string& i) { return i == req; }))
           << "missing expected implementation: " << req;
     }
     for (const std::string_view bad : forbidden_impls) {
-      EXPECT_FALSE(std::ranges::any_of(implementations,
-                                       [&](const std::string& i) { return i == bad; }))
+      EXPECT_FALSE(
+          std::ranges::any_of(implementations, [&](const std::string& i) { return i == bad; }))
           << "unexpected unfused implementation: " << bad;
     }
   };
@@ -850,28 +850,26 @@ TEST(ComponentsCatalogGpuTest, Mamba2PrefillAndDecodeFusionsMatchIndependentFp64
   // 1. Prefill (65 tokens, grouped + conv_bias, non-zero initial state):
   //    must fuse to llmp.ssm.chunk + llmp.ssm.gate_norm.
   run_case("mamba2-prefill-grouped-bias-65", /*groups=*/2, /*conv_bias=*/true,
-           {Seg(0, 65, 0, 1, 65)}, /*random_state=*/true,
-           {"llmp.ssm.chunk", "llmp.ssm.gate_norm"}, {"llmp.ssm.scan"});
+           {Seg(0, 65, 0, 1, 65)}, /*random_state=*/true, {"llmp.ssm.chunk", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.scan"});
 
   // 2. Prefill (64 tokens, ungrouped + no conv_bias):
   //    must fuse to llmp.ssm.chunk + llmp.ssm.gate_norm.
   run_case("mamba2-prefill-ungrouped-nobias-64", /*groups=*/1, /*conv_bias=*/false,
-           {Seg(0, 64, 0, 1, 64)}, /*random_state=*/true,
-           {"llmp.ssm.chunk", "llmp.ssm.gate_norm"}, {"llmp.ssm.scan"});
+           {Seg(0, 64, 0, 1, 64)}, /*random_state=*/true, {"llmp.ssm.chunk", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.scan"});
 
   // 3. Single-owner decode (C1, grouped + conv_bias):
   //    must fuse to llmp.ssm.owners_conv_scan + llmp.ssm.gate_norm.
-  run_case("mamba2-decode-c1", /*groups=*/2, /*conv_bias=*/true,
-           {Seg(0, 1, 5, 1, 1)}, /*random_state=*/true,
-           {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
+  run_case("mamba2-decode-c1", /*groups=*/2, /*conv_bias=*/true, {Seg(0, 1, 5, 1, 1)},
+           /*random_state=*/true, {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
            {"llmp.ssm.scan"});
 
   // 4. Multi-owner decode (C4, grouped + conv_bias, distinct states per owner):
   //    must fuse all 4 owners into one owners_conv_scan + gate_norm.
   run_case("mamba2-decode-c4", /*groups=*/2, /*conv_bias=*/true,
            {Seg(0, 1, 5, 1, 1), Seg(1, 1, 7, 1, 1), Seg(2, 1, 9, 1, 1), Seg(3, 1, 11, 1, 1)},
-           /*random_state=*/true,
-           {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
+           /*random_state=*/true, {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
            {"llmp.ssm.scan"});
 }
 
@@ -966,7 +964,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
   constexpr std::uint32_t kContext = 256;
   constexpr std::uint32_t kMaxRows = 64;
   constexpr std::uint64_t kExtent = 256;
-  constexpr std::uint64_t kWidth = 256;  // >= 256 so [f_a, beta, g_a] hit llmp.mul_mat.bf16_siblings
+  constexpr std::uint64_t kWidth =
+      256;  // >= 256 so [f_a, beta, g_a] hit llmp.mul_mat.bf16_siblings
   constexpr std::uint64_t kVocab = 64;
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kHeadDim = 128;
@@ -975,7 +974,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
   constexpr std::uint64_t kGRank = 32;
   constexpr std::uint64_t kConv = 4;
 
-  const auto make_t = [](std::string name, Encoding enc, std::initializer_list<std::uint64_t> dims) {
+  const auto make_t = [](std::string name, Encoding enc,
+                         std::initializer_list<std::uint64_t> dims) {
     return co::BoundTensor{
         .name = std::move(name),
         .format = format::TensorFormat{
@@ -990,53 +990,56 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
   stage.context = kContext;
   stage.stream.width = kWidth;
   stage.folds = {"ssm.a_neg_exp"};
-  stage.embedding = sp::ComponentRef{.kind = "embedding.token",
-                                     .version = 1,
-                                     .weights = {{.role = "table", .tensor = "emb"}}};
-  stage.heads.final_norm = sp::ComponentRef{
-      .kind = "norm.rms",
-      .version = 1,
-      .params = {{.name = "eps", .value = 1e-5}},
-      .weights = {{.role = "weight", .tensor = "final_norm"}}};
+  stage.embedding = sp::ComponentRef{
+      .kind = "embedding.token", .version = 1, .weights = {{.role = "table", .tensor = "emb"}}};
+  stage.heads.final_norm =
+      sp::ComponentRef{.kind = "norm.rms",
+                       .version = 1,
+                       .params = {{.name = "eps", .value = 1e-5}},
+                       .weights = {{.role = "weight", .tensor = "final_norm"}}};
   stage.heads.output = sp::ComponentRef{
-      .kind = "head.linear",
-      .version = 1,
-      .weights = {{.role = "weight", .tensor = "lm_head"}}};
-  stage.layers.push_back(sp::Layer{
-      .components = {sp::ComponentRef{
-          .kind = "attention.kda",
-          .version = 1,
-          .params =
-              {
-                  {.name = "placement", .value = std::string("pre")},
-                  {.name = "output_gate", .value = std::string("sigmoid")},
-                  {.name = "eps", .value = 1e-5},
-                  {.name = "qk_eps", .value = 1e-6},
-                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
-                  {.name = "head_dim", .value = static_cast<std::int64_t>(kHeadDim)},
-                  {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
-                  {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
-                  {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
-                  {.name = "a_log", .value = false},
-                  {.name = "fused_qkv", .value = true},
-                  {.name = "gate_lower_bound", .value = -5.0},
-              },
-          .weights =
-              {
-                  {.role = "input_norm", .tensor = "l0.input_norm"},
-                  {.role = "qkv", .tensor = "l0.qkv"},
-                  {.role = "conv", .tensor = "l0.conv"},
-                  {.role = "f_a", .tensor = "l0.f_a"},
-                  {.role = "f_b", .tensor = "l0.f_b"},
-                  {.role = "dt_bias", .tensor = "l0.dt_bias"},
-                  {.role = "a", .tensor = "l0.a"},
-                  {.role = "beta", .tensor = "l0.beta"},
-                  {.role = "g_a", .tensor = "l0.g_a"},
-                  {.role = "g_b", .tensor = "l0.g_b"},
-                  {.role = "norm", .tensor = "l0.norm"},
-                  {.role = "output", .tensor = "l0.out"},
-              },
-      }}});
+      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "lm_head"}}};
+  stage.layers
+      .push_back(
+          sp::Layer{
+              .components =
+                  {
+                      sp::ComponentRef{
+                          .kind = "attention.kda",
+                          .version = 1,
+                          .params =
+                              {
+                                  {.name = "placement", .value = std::string("pre")},
+                                  {.name = "output_gate", .value = std::string("sigmoid")},
+                                  {.name = "eps", .value = 1e-5},
+                                  {.name = "qk_eps", .value = 1e-6},
+                                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                                  {.name = "head_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kHeadDim)},
+                                  {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
+                                  {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
+                                  {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
+                                  {.name = "a_log", .value = false},
+                                  {.name = "fused_qkv", .value = true},
+                                  {.name = "gate_lower_bound", .value = -5.0},
+                              },
+                          .weights =
+                              {
+                                  {.role = "input_norm", .tensor = "l0.input_norm"},
+                                  {.role = "qkv", .tensor = "l0.qkv"},
+                                  {.role = "conv", .tensor = "l0.conv"},
+                                  {.role = "f_a", .tensor = "l0.f_a"},
+                                  {.role = "f_b", .tensor = "l0.f_b"},
+                                  {.role = "dt_bias", .tensor = "l0.dt_bias"},
+                                  {.role = "a", .tensor = "l0.a"},
+                                  {.role = "beta", .tensor = "l0.beta"},
+                                  {.role = "g_a", .tensor = "l0.g_a"},
+                                  {.role = "g_b", .tensor = "l0.g_b"},
+                                  {.role = "norm", .tensor = "l0.norm"},
+                                  {.role = "output", .tensor = "l0.out"},
+                              },
+                      }}});
   spec.stages.push_back(std::move(stage));
 
   const std::vector<co::BoundTensor> tensors{
@@ -1121,8 +1124,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     std::memcpy(out.data(), b.data(), b.size());
     return out;
   };
-  const auto expect_close = [](std::span<const float> got, std::span<const float> want,
-                               double tol, std::string_view label) {
+  const auto expect_close = [](std::span<const float> got, std::span<const float> want, double tol,
+                               std::string_view label) {
     ASSERT_EQ(got.size(), want.size()) << label;
     double err2 = 0.0;
     double ref2 = 0.0;
@@ -1217,8 +1220,7 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     for (const co::CommitSave& s : step.saves) {
       const SaveKey key{s.layer, s.component, s.what, s.segment};
       if (!save_addrs.contains(key)) {
-        const std::size_t bytes =
-            ir::Elements(step.graph.tensor(s.tensor).shape()) * sizeof(float);
+        const std::size_t bytes = ir::Elements(step.graph.tensor(s.tensor).shape()) * sizeof(float);
         save_addrs[key] = mem.Allocate(bytes + 256);
       }
       // Executor::Values resolves view offsets/strides on per-segment views (Executor::Bytes reads
@@ -1247,21 +1249,19 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
     addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
 
-    auto measured =
-        kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
+    auto measured = kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
     ASSERT_TRUE(measured.has_value()) << measured.error().detail;
     addrs.activation_bytes = std::max<std::uint64_t>(measured->extent, 256);
     addrs.activations = mem.Allocate(addrs.activation_bytes);
-    auto lowered =
-        kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
+    auto lowered = kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
 
     std::size_t gdn_conv = 0, gdn_history = 0, kda_fused_step = 0, kda_chunk_norm_gate = 0;
     std::size_t kda_conv_chunk_norm_gate = 0, gdn_owners_conv = 0, kda_owners_step = 0;
     std::size_t gdn_norm_gate = 0, bf16_siblings = 0, recurrent_set_rows = 0;
     for (const ggml_tensor* n : lowered->nodes) {
-      if (n->op == GGML_OP_SET_ROWS &&
-          n->src[0] != nullptr && ggml_nbytes(n->src[0]) >= kHeads * kHeadDim * kHeadDim * 4) {
+      if (n->op == GGML_OP_SET_ROWS && n->src[0] != nullptr &&
+          ggml_nbytes(n->src[0]) >= kHeads * kHeadDim * kHeadDim * 4) {
         ++recurrent_set_rows;
       }
     }
@@ -1371,7 +1371,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     auto step = co::BuildStep(spec, 0, prefill, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<std::int32_t> tokens(40);
-    for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % kVocab);
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+      tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % kVocab);
     // With BF16 MMA the chunked recurrence also absorbs the convolution
     // (llmp.kda.conv_decay_chunk_norm_gate, 1f6b1ea0).
     run_step(*step, prefill, tokens,

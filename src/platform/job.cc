@@ -335,7 +335,8 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     // that may not be in its cgroup/confinement.
     (void)::kill(pid, SIGKILL);
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
     if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
@@ -347,7 +348,8 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     int child_error = 0;
     std::memcpy(&child_error, message.data() + 1, sizeof child_error);
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
     if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
@@ -432,7 +434,8 @@ std::expected<void, std::string> RemoveCgroup(const fs::path& cgroup) {
     }
     const int err = errno;
     if (err != EBUSY) {
-      return std::unexpected(std::format("cannot remove cgroup {}: {}", cgroup.string(), Errno(err)));
+      return std::unexpected(
+          std::format("cannot remove cgroup {}: {}", cgroup.string(), Errno(err)));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }

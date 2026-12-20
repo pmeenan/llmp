@@ -23,8 +23,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
-#include <functional>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <string>

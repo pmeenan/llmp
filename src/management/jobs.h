@@ -99,8 +99,8 @@ class ArtifactLeaseTracker {
   // Marks `artifact_id` as draining (blocking new leases) and waits until all
   // existing leases are released, up to `timeout`. On timeout, unmarks draining
   // and returns an error.
-  std::expected<void, std::string> BeginRemovalAndWaitQuiescence(
-      std::string_view artifact_id, std::chrono::milliseconds timeout);
+  std::expected<void, std::string> BeginRemovalAndWaitQuiescence(std::string_view artifact_id,
+                                                                 std::chrono::milliseconds timeout);
 
   // Clears the draining/removing mark after removal finishes or aborts.
   void FinishRemoval(std::string_view artifact_id);
@@ -114,8 +114,7 @@ class ArtifactLeaseTracker {
   // entries and advancing `next_generation_` past the highest stored
   // generation. Subsequent `RecordRemoval` / `RecordRemovalDurable` calls
   // atomically persist the updated map to this file.
-  std::expected<void, std::string> AttachRemovalGenerationFile(
-      const std::filesystem::path& path);
+  std::expected<void, std::string> AttachRemovalGenerationFile(const std::filesystem::path& path);
 
   struct RemovalRollback {
     std::string artifact_id;
@@ -180,10 +179,10 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     std::chrono::milliseconds quiescence_timeout = std::chrono::seconds(30));
 
 struct JobRunnerConfig {
-  std::filesystem::path state_dir;       // storage.state (jobs stored in state_dir/jobs/)
-  std::filesystem::path installed_dir;   // storage.installed
-  std::filesystem::path checkpoints_dir; // storage.checkpoints (allowed read-only source store)
-  std::optional<std::filesystem::path> long_term_dir;  // optional storage.long_term
+  std::filesystem::path state_dir;        // storage.state (jobs stored in state_dir/jobs/)
+  std::filesystem::path installed_dir;    // storage.installed
+  std::filesystem::path checkpoints_dir;  // storage.checkpoints (allowed read-only source store)
+  std::optional<std::filesystem::path> long_term_dir;     // optional storage.long_term
   std::optional<std::filesystem::path> jobs_cgroup_root;  // optional delegated cgroup root
   bool enforce_source_confinement = true;
   ArtifactLeaseTracker* leases = nullptr;  // optional shared lease tracker for publication grants
@@ -195,8 +194,8 @@ struct JobExecutionContext {
   std::function<void(const JobProgress&)> report_progress;
   // Requests the runtime's durable publication grant before renaming
   // `artifact_id` into the installed store (docs/architecture.md:1206-1217).
-  std::function<std::expected<void, std::string>(
-      std::string_view artifact_id, std::span<const std::string> referenced_artifacts)>
+  std::function<std::expected<void, std::string>(std::string_view artifact_id,
+                                                 std::span<const std::string> referenced_artifacts)>
       request_publish_grant;
 };
 
@@ -285,8 +284,7 @@ class JobManager {
 // Applies Landlock + seccomp confinement (read-only on `read_roots`, write on
 // `staging_dir`) for an in-process confined import stage (D-074).
 std::expected<void, std::string> ApplyImportConfinement(
-    const std::vector<std::filesystem::path>& read_roots,
-    const std::filesystem::path& staging_dir);
+    const std::vector<std::filesystem::path>& read_roots, const std::filesystem::path& staging_dir);
 
 // Resolves the `llmp` CLI executable for import jobs: honors `LLMP_CLI_PROGRAM`,
 // then checks sibling `llmp`, `../cli/llmp`, `../../bin/llmp`, `/usr/bin/llmp`,

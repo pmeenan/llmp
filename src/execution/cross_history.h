@@ -168,7 +168,7 @@ struct CrossHistoryKey {
 struct CrossHistoryPoolConfig {
   std::uint64_t max_total_bytes = std::uint64_t{128} << 20U;  // 128 MiB
   std::size_t ring_capacity = CrossHistoryRing::kDefaultCapacity;
-  std::size_t max_ring_capacity = std::size_t{1} << 24U;      // 16M tokens (~704 MiB)
+  std::size_t max_ring_capacity = std::size_t{1} << 24U;  // 16M tokens (~704 MiB)
   double target_lookup_us = CrossHistoryRing::kDefaultTargetLookupUs;
 };
 

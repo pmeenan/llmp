@@ -132,9 +132,8 @@ std::string SerializeJsonValue(const base::json::Value& val) {
     case base::json::Kind::kObject: {
       std::vector<std::size_t> order(val.size());
       for (std::size_t i = 0; i < val.size(); ++i) order[i] = i;
-      std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
-        return val.key(a) < val.key(b);
-      });
+      std::ranges::sort(order,
+                        [&](std::size_t a, std::size_t b) { return val.key(a) < val.key(b); });
       std::string out = "{";
       for (std::size_t idx = 0; idx < order.size(); ++idx) {
         if (idx > 0) out.push_back(',');
@@ -461,9 +460,8 @@ std::expected<import::SpaceCheckResult, std::string> CheckArchiveSpace(
     available = *free_bytes;
   }
 
-  const std::uint64_t needed = required_bytes > (UINT64_MAX - reserve_bytes)
-                                   ? UINT64_MAX
-                                   : required_bytes + reserve_bytes;
+  const std::uint64_t needed =
+      required_bytes > (UINT64_MAX - reserve_bytes) ? UINT64_MAX : required_bytes + reserve_bytes;
   import::SpaceCheckResult result{
       .available_bytes = available,
       .required_bytes = required_bytes,
@@ -517,9 +515,9 @@ std::expected<std::filesystem::path, std::string> WriteInstallCatalogEvent(
     const std::filesystem::path& archive_root, std::string_view artifact_id,
     const std::filesystem::path& store) {
   const std::string host = HostName();
-  const std::string body = std::format(
-      "{{\"artifact_id\":{},\"host\":{},\"store\":{}}}", JsonEscape(artifact_id), JsonEscape(host),
-      JsonEscape(store.string()));
+  const std::string body =
+      std::format("{{\"artifact_id\":{},\"host\":{},\"store\":{}}}", JsonEscape(artifact_id),
+                  JsonEscape(host), JsonEscape(store.string()));
   return WriteCatalogEvent(archive_root, "install", body);
 }
 
@@ -555,8 +553,7 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
     return std::unexpected(rev.error());
   }
 
-  const std::filesystem::path rev_dir =
-      req.archive_root / "hf" / (rev->repo + "@" + rev->commit);
+  const std::filesystem::path rev_dir = req.archive_root / "hf" / (rev->repo + "@" + rev->commit);
   std::filesystem::create_directories(rev_dir, ec);
   if (ec) {
     return std::unexpected(
@@ -584,9 +581,8 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
   }
 
   if (req.quant_filter && !req.quant_filter->empty()) {
-    const bool any_weight = std::ranges::any_of(selected, [](const HfFileEntry* f) {
-      return IsWeightFile(f->path);
-    });
+    const bool any_weight =
+        std::ranges::any_of(selected, [](const HfFileEntry* f) { return IsWeightFile(f->path); });
     if (!any_weight) {
       return std::unexpected(std::format("quant filter '{}' matched no weight files in '{}@{}'",
                                          *req.quant_filter, rev->repo, rev->commit));
@@ -691,8 +687,8 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
   for (const HfFileEntry* f : to_download) {
     // Re-check archive root marker before each file write (unmounted share guard).
     if (!std::filesystem::is_regular_file(root_marker, ec)) {
-      return std::unexpected(
-          std::format("archive root marker '{}' disappeared during download", root_marker.string()));
+      return std::unexpected(std::format("archive root marker '{}' disappeared during download",
+                                         root_marker.string()));
     }
     const std::filesystem::path final_path = rev_dir / f->path;
     const std::filesystem::path partial_path =
@@ -831,8 +827,8 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
        << ",\"sha256\":" << sha_val << ",\"size\":" << f.size << "}";
   }
   mj << "],\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,\"hub\":{"
-     << "\"base_models\":" << existing_base_models << ",\"gated\":"
-     << (rev->gated == "false" ? std::string("false") : JsonEscape(rev->gated))
+     << "\"base_models\":" << existing_base_models
+     << ",\"gated\":" << (rev->gated == "false" ? std::string("false") : JsonEscape(rev->gated))
      << ",\"last_modified\":"
      << (rev->last_modified.empty() ? std::string("null") : JsonEscape(rev->last_modified))
      << ",\"library_name\":"
@@ -883,10 +879,9 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
   msha.Update(manifest_text);
   const std::string manifest_sha = base::ToHex(msha.Finish());
   const std::string rel_path = "hf/" + rev->repo + "@" + rev->commit;
-  const std::string body = std::format(
-      "{{\"manifest\":{},\"manifest_sha256\":{},\"path\":{}}}",
-      manifest_text.substr(0, manifest_text.size() - 1), JsonEscape(manifest_sha),
-      JsonEscape(rel_path));
+  const std::string body = std::format("{{\"manifest\":{},\"manifest_sha256\":{},\"path\":{}}}",
+                                       manifest_text.substr(0, manifest_text.size() - 1),
+                                       JsonEscape(manifest_sha), JsonEscape(rel_path));
   if (auto ev = WriteCatalogEvent(req.archive_root, "revision", body); !ev) {
     return std::unexpected("manifest written, but catalog revision event failed: " + ev.error());
   }

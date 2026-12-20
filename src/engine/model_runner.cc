@@ -702,8 +702,7 @@ Status ModelRunner::Setup() {
     if (shape.stage == 0) {
       const std::uint64_t total_rows = shape.rows();
       const bool lane_phase = shape.phase == pl::Phase::kDecode ||
-                              shape.phase == pl::Phase::kVerify ||
-                              shape.phase == pl::Phase::kDraft;
+                              shape.phase == pl::Phase::kVerify || shape.phase == pl::Phase::kDraft;
       if (shape.row_invariant) any_row_invariant = true;
       if (lane_phase && total_rows <= 31U) {
         if (shape.row_invariant) {
@@ -808,14 +807,13 @@ Status ModelRunner::Setup() {
     const bool runtime_keep = CanBatchCommit(static_cast<std::uint16_t>(stage));
     const std::uint32_t first_keep = runtime_keep ? config_.max_verify_rows : 1;
     for (std::uint32_t keep = first_keep; keep <= config_.max_verify_rows; ++keep) {
-      pl::StepShape shape{
-          .stage = static_cast<std::uint16_t>(stage),
-          .phase = pl::Phase::kCommit,
-          .segments = {{.rows = keep,
-                        .past = runtime_keep ? 1U : 0U,
-                        .read_cells = slots_.context(stage),
-                        .want_head = false}},
-          .row_invariant = runtime_keep};
+      pl::StepShape shape{.stage = static_cast<std::uint16_t>(stage),
+                          .phase = pl::Phase::kCommit,
+                          .segments = {{.rows = keep,
+                                        .past = runtime_keep ? 1U : 0U,
+                                        .read_cells = slots_.context(stage),
+                                        .want_head = false}},
+                          .row_invariant = runtime_keep};
       auto p = source_->Build(shape, AddressesFor(shape, true, activations));
       if (!p) return Error(std::format("measuring a commit: {}", p.error()));
       ObservePlanCoverage(**p);
@@ -877,8 +875,8 @@ Status ModelRunner::Setup() {
     const std::uint64_t batched_pos_bytes =
         std::uint64_t{slots_.slots()} * config_.max_verify_rows * sizeof(std::int32_t);
     commit_staging_stride_ = Round(std::max(commit_inputs, batched_pos_bytes + 256), 256);
-    auto staging =
-        memory_.Pinned(commit_staging_stride_ * (std::size_t{slots_.slots()} + 1) * slots_.stages());
+    auto staging = memory_.Pinned(commit_staging_stride_ * (std::size_t{slots_.slots()} + 1) *
+                                  slots_.stages());
     if (!staging) return Error(staging.error());
     commit_staging_ = *staging;
   }
@@ -1530,8 +1528,7 @@ Status ModelRunner::SetupRowTables() {
     }
     const std::uint64_t table_bytes = mul_sat(config.format.shape.ne[1], row_bytes);
     const std::uint64_t slot_bytes = mul_sat(max_prefill, row_bytes);
-    const std::uint64_t landing_bytes =
-        PlePrefillLandingBytes(max_prefill, row_bytes, table_bytes);
+    const std::uint64_t landing_bytes = PlePrefillLandingBytes(max_prefill, row_bytes, table_bytes);
     const std::uint64_t prefetch_landing_bytes =
         std::min(PleLandingBound(max_decode_verify, row_bytes), landing_bytes);
     const std::uint64_t table_host_bytes =
@@ -1576,7 +1573,8 @@ Status ModelRunner::SetupRowTables() {
   std::vector<std::uint64_t> table_sizes;
   table_sizes.reserve(sizings.size());
   for (const auto& s : sizings) table_sizes.push_back(s.table_bytes);
-  const std::vector<std::uint64_t> cache_alloc = AllocatePleBlockCacheBytes(table_sizes, cache_pool);
+  const std::vector<std::uint64_t> cache_alloc =
+      AllocatePleBlockCacheBytes(table_sizes, cache_pool);
   for (std::size_t idx = 0; idx < config_.row_tables.size(); ++idx) {
     const auto& config = config_.row_tables[idx];
     const auto& sizing = sizings[idx];
@@ -1893,8 +1891,7 @@ Status ModelRunner::Register() {
   if (auto r = node_.WithScheduler(
           [&]() -> Status {
             if (auto p = node_.scheduler().PinPlaces(pinned); !p) {
-              return Error(
-                  std::format("pinning the runner's places: {}", sc::ToString(p.error())));
+              return Error(std::format("pinning the runner's places: {}", sc::ToString(p.error())));
             }
             return {};
           },
@@ -2842,11 +2839,10 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
     }
     const bool lowered_now = entry == nullptr;
     if (entry == nullptr) {
-      const std::uint64_t plan_need =
-          shape.stage < single_stage_plan_floor_bytes_.size() &&
-                  single_stage_plan_floor_bytes_[shape.stage] != 0
-              ? single_stage_plan_floor_bytes_[shape.stage]
-              : single_plan_floor_bytes_;
+      const std::uint64_t plan_need = shape.stage < single_stage_plan_floor_bytes_.size() &&
+                                              single_stage_plan_floor_bytes_[shape.stage] != 0
+                                          ? single_stage_plan_floor_bytes_[shape.stage]
+                                          : single_plan_floor_bytes_;
       if (plan_need > headroom()) {
         note_skip(std::format("plan headroom ({} > {})", plan_need, headroom()));
         continue;
@@ -2899,8 +2895,8 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
     const GraphStats before = graph_stats_;
     std::expected<bool, kn::StepFailure> captured = false;
     if (variant == 1U) {
-      captured = programs_.runs().CaptureAhead(runs, empty_inputs, program, {}, graph_stats_,
-                                               *native);
+      captured =
+          programs_.runs().CaptureAhead(runs, empty_inputs, program, {}, graph_stats_, *native);
     } else if (shape.phase == pl::Phase::kCommit) {
       const std::size_t slot_idx =
           shape.segments.size() >= 2 ? std::size_t{slots_.slots()} : shape.segments[0].slot;

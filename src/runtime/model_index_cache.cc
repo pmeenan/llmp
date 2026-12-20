@@ -270,9 +270,9 @@ std::expected<std::vector<std::string>, std::string> ScanArtifactSubdir(
       (void)::closedir(dir);
       return std::unexpected(std::format("negative file size inside artifact: {}{}", prefix, name));
     }
-    files.emplace(std::string(prefix) + std::string(name),
-                  StatEntry{.size = static_cast<std::uint64_t>(st.st_size),
-                            .mtime_ns = MtimeNs(st)});
+    files.emplace(
+        std::string(prefix) + std::string(name),
+        StatEntry{.size = static_cast<std::uint64_t>(st.st_size), .mtime_ns = MtimeNs(st)});
   }
   (void)::closedir(dir);
   return subdirs;
@@ -429,8 +429,7 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
   while (root.has_relative_path() && !root.has_filename()) {
     root = root.parent_path();
   }
-  const std::string want_id =
-      expected_id ? std::string(*expected_id) : root.filename().string();
+  const std::string want_id = expected_id ? std::string(*expected_id) : root.filename().string();
   if (!IsLowerHex64(want_id)) {
     return std::unexpected(std::format("artifact directory name '{}' is not a 64-hex ID", want_id));
   }
@@ -456,9 +455,11 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
     if (sub != "data" && sub != "meta") {
       return std::unexpected(std::format("unexpected directory '{}' in artifact", sub));
     }
-    const int sub_fd = ::openat(root_fd, sub.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int sub_fd =
+        ::openat(root_fd, sub.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sub_fd < 0) {
-      return std::unexpected(std::format("cannot open {}/ in artifact: {}", sub, std::strerror(errno)));
+      return std::unexpected(
+          std::format("cannot open {}/ in artifact: {}", sub, std::strerror(errno)));
     }
     FdGuard sub_guard{sub_fd};
     auto nested = ScanArtifactSubdir(sub_fd, sub + "/", present, budget);
@@ -618,8 +619,8 @@ ModelIndexCache::LoadResult ModelIndexCache::Load(const fs::path& state_dir) {
       return result;
     }
     result.discarded_corrupt = true;
-    result.note = std::format("discarded unreadable model index cache directory: {}",
-                              std::strerror(errno));
+    result.note =
+        std::format("discarded unreadable model index cache directory: {}", std::strerror(errno));
     return result;
   }
   auto raw = platform::ReadPrivateFile(dir_fd, std::string(kModelIndexCacheFilename).c_str(),
@@ -772,8 +773,8 @@ std::expected<void, std::string> ModelIndexCache::Save(const fs::path& state_dir
       platform::ReplacePrivateFile(*dir_fd, std::string(kModelIndexCacheFilename).c_str(), out);
   (void)::close(*dir_fd);
   if (!written) {
-    return std::unexpected(std::format("cannot write model index cache: {}",
-                                       std::strerror(written.error())));
+    return std::unexpected(
+        std::format("cannot write model index cache: {}", std::strerror(written.error())));
   }
   return {};
 }
@@ -803,10 +804,9 @@ std::size_t ModelIndexCache::Prune(const std::set<std::string>& present_artifact
   for (auto it = entries_.begin(); it != entries_.end();) {
     const auto& k = it->second.key;
     const bool present = present_artifact_ids.contains(it->first);
-    const bool env_match = k.build_id == current_env.build_id &&
-                           k.profile == current_env.profile &&
-                           k.platform_capabilities_digest ==
-                               current_env.platform_capabilities_digest;
+    const bool env_match =
+        k.build_id == current_env.build_id && k.profile == current_env.profile &&
+        k.platform_capabilities_digest == current_env.platform_capabilities_digest;
     if (!present || !env_match) {
       it = entries_.erase(it);
       ++removed;
@@ -951,8 +951,7 @@ void ModelLifecycleRegistry::Stop() {
   cv_.notify_all();
 }
 
-void ModelLifecycleRegistry::ScanInstalled(const fs::path& installed_dir,
-                                           const fs::path& state_dir,
+void ModelLifecycleRegistry::ScanInstalled(const fs::path& installed_dir, const fs::path& state_dir,
                                            const ModelIndexEnvironment& env,
                                            std::span<const ArtifactTarget> targets) {
   Stop();
@@ -1067,78 +1066,78 @@ void ModelLifecycleRegistry::StartBackgroundRegistration(RegistrarFn registrar) 
     background_running_ = true;
   }
 
-  worker_ = std::jthread([this, registrar = std::move(registrar),
-                          queue = std::move(queue)](std::stop_token stop) {
-    bool any_updated = false;
-    for (const std::string& id : queue) {
-      if (stop.stop_requested()) break;
+  worker_ = std::jthread(
+      [this, registrar = std::move(registrar), queue = std::move(queue)](std::stop_token stop) {
+        bool any_updated = false;
+        for (const std::string& id : queue) {
+          if (stop.stop_requested()) break;
 
-      std::string alias;
-      fs::path path;
-      ShallowArtifactSummary shallow;
-      ModelIndexEnvironment env;
-      {
-        std::lock_guard lock(mu_);
-        const auto it = records_.find(id);
-        if (it == records_.end() ||
-            it->second.state != ModelRegistrationState::kPendingRegistration ||
-            !it->second.shallow) {
-          continue;
-        }
-        alias = it->second.alias;
-        path = it->second.artifact_path;
-        shallow = *it->second.shallow;
-        env = env_;
-      }
+          std::string alias;
+          fs::path path;
+          ShallowArtifactSummary shallow;
+          ModelIndexEnvironment env;
+          {
+            std::lock_guard lock(mu_);
+            const auto it = records_.find(id);
+            if (it == records_.end() ||
+                it->second.state != ModelRegistrationState::kPendingRegistration ||
+                !it->second.shallow) {
+              continue;
+            }
+            alias = it->second.alias;
+            path = it->second.artifact_path;
+            shallow = *it->second.shallow;
+            env = env_;
+          }
 
-      auto result = registrar(alias, path, shallow, env);
+          auto result = registrar(alias, path, shallow, env);
 
-      {
-        std::lock_guard lock(mu_);
-        const auto it = records_.find(id);
-        if (it != records_.end()) {
-          if (!result) {
-            it->second.state = ModelRegistrationState::kFailed;
-            it->second.error = result.error();
-            ++telemetry_.background_failed;
-          } else {
-            ModelIndexEntry entry = std::move(*result);
-            entry.key.artifact_id = shallow.artifact_id;
-            entry.key.content_sha256 = shallow.content_sha256;
-            entry.key.build_id = env.build_id;
-            entry.key.profile = env.profile;
-            entry.key.platform_capabilities_digest = env.platform_capabilities_digest;
-            entry.fingerprint = shallow.fingerprint;
-            it->second.state = entry.support_status == SupportStatus::kSupported
-                                   ? ModelRegistrationState::kRegistered
-                                   : ModelRegistrationState::kUnsupported;
-            it->second.error = entry.unsupported_reason;
-            it->second.entry = entry;
-            cache_.Upsert(std::move(entry));
-            cache_dirty_ = true;
-            any_updated = true;
-            if (it->second.state == ModelRegistrationState::kRegistered) {
-              ++telemetry_.background_registered;
-            } else {
-              ++telemetry_.background_unsupported;
+          {
+            std::lock_guard lock(mu_);
+            const auto it = records_.find(id);
+            if (it != records_.end()) {
+              if (!result) {
+                it->second.state = ModelRegistrationState::kFailed;
+                it->second.error = result.error();
+                ++telemetry_.background_failed;
+              } else {
+                ModelIndexEntry entry = std::move(*result);
+                entry.key.artifact_id = shallow.artifact_id;
+                entry.key.content_sha256 = shallow.content_sha256;
+                entry.key.build_id = env.build_id;
+                entry.key.profile = env.profile;
+                entry.key.platform_capabilities_digest = env.platform_capabilities_digest;
+                entry.fingerprint = shallow.fingerprint;
+                it->second.state = entry.support_status == SupportStatus::kSupported
+                                       ? ModelRegistrationState::kRegistered
+                                       : ModelRegistrationState::kUnsupported;
+                it->second.error = entry.unsupported_reason;
+                it->second.entry = entry;
+                cache_.Upsert(std::move(entry));
+                cache_dirty_ = true;
+                any_updated = true;
+                if (it->second.state == ModelRegistrationState::kRegistered) {
+                  ++telemetry_.background_registered;
+                } else {
+                  ++telemetry_.background_unsupported;
+                }
+              }
+              std::erase(pending_queue_, id);
+              UpdateTelemetryLocked();
             }
           }
-          std::erase(pending_queue_, id);
-          UpdateTelemetryLocked();
         }
-      }
-    }
 
-    if (any_updated && !stop.stop_requested()) {
-      std::ignore = SaveCache();
-    }
+        if (any_updated && !stop.stop_requested()) {
+          std::ignore = SaveCache();
+        }
 
-    {
-      std::lock_guard lock(mu_);
-      background_running_ = false;
-      cv_.notify_all();
-    }
-  });
+        {
+          std::lock_guard lock(mu_);
+          background_running_ = false;
+          cv_.notify_all();
+        }
+      });
 }
 
 void ModelLifecycleRegistry::WaitForBackgroundRegistration() {
@@ -1405,8 +1404,8 @@ ModelLifecycleRegistry::AcquireDetail(std::string_view name_or_id, catalog::Cata
       return std::unexpected(RegistrationRefusal{
           .error = api::Error{.status = 503,
                               .type = "service_unavailable",
-                              .message = std::format("model '{}' became unavailable during detail build",
-                                                     alias),
+                              .message = std::format(
+                                  "model '{}' became unavailable during detail build", alias),
                               .param = "model",
                               .code = "model_registration_failed"},
           .retry_after_seconds = 0,

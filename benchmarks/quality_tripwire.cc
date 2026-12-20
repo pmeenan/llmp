@@ -275,7 +275,8 @@ std::expected<Options, std::string> ParseArgs(int argc, char** argv) {
   opts.store = DefaultStorePath();
   opts.v1_ids_path = DefaultV1IdsPath();
 
-  auto need_val = [&](int& i, std::string_view flag) -> std::expected<std::string_view, std::string> {
+  auto need_val = [&](int& i,
+                      std::string_view flag) -> std::expected<std::string_view, std::string> {
     if (i + 1 >= argc) return std::unexpected(std::format("missing value for {}", flag));
     return std::string_view(argv[++i]);
   };
@@ -402,8 +403,10 @@ std::expected<Options, std::string> ParseArgs(int argc, char** argv) {
   return opts;
 }
 
-std::expected<std::vector<std::int32_t>, std::string> BuildCorpusTokens(
-    const rt::Llm& model, std::string_view base_text, std::size_t needed, bool add_bos) {
+std::expected<std::vector<std::int32_t>, std::string> BuildCorpusTokens(const rt::Llm& model,
+                                                                        std::string_view base_text,
+                                                                        std::size_t needed,
+                                                                        bool add_bos) {
   std::vector<llmp::tokenizer::TokenId> tokens;
   std::string text;
   std::size_t section = 1;
@@ -419,7 +422,8 @@ std::expected<std::vector<std::int32_t>, std::string> BuildCorpusTokens(
       return std::unexpected("tokenizer produced zero tokens for corpus");
     }
   }
-  std::vector<std::int32_t> out(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(needed));
+  std::vector<std::int32_t> out(tokens.begin(),
+                                tokens.begin() + static_cast<std::ptrdiff_t>(needed));
   return out;
 }
 
@@ -514,10 +518,9 @@ int main(int argc, char** argv) {
     }
     declared_bounds = *b;
   }
-  const double benign_margin =
-      opts.has_benign_margin
-          ? opts.benign_margin
-          : (declared_bounds ? declared_bounds->benign_top1_margin : 0.0);
+  const double benign_margin = opts.has_benign_margin
+                                   ? opts.benign_margin
+                                   : (declared_bounds ? declared_bounds->benign_top1_margin : 0.0);
 
   std::string corpus_text(kDefaultCorpus);
   if (!opts.text_file.empty()) {
@@ -631,12 +634,12 @@ int main(int argc, char** argv) {
   const std::string effective_mode =
       opts.mode == "auto" ? (drafter_id.empty() ? "teacher" : "rollout") : opts.mode;
 
-  std::printf("tripwire artifact=%s (%s) drafter=%s vocab=%zu context=%u prefill_chunk=%u "
-              "mode=%s poison_on_remap=%s\n",
-              opts.artifact.c_str(), artifact_id->substr(0, 12).c_str(),
-              drafter_id.empty() ? "none" : drafter_id.substr(0, 12).c_str(), vocab, opts.context,
-              model->settings().prefill_chunk.value, effective_mode.c_str(),
-              poison_active ? "on" : "off");
+  std::printf(
+      "tripwire artifact=%s (%s) drafter=%s vocab=%zu context=%u prefill_chunk=%u "
+      "mode=%s poison_on_remap=%s\n",
+      opts.artifact.c_str(), artifact_id->substr(0, 12).c_str(),
+      drafter_id.empty() ? "none" : drafter_id.substr(0, 12).c_str(), vocab, opts.context,
+      model->settings().prefill_chunk.value, effective_mode.c_str(), poison_active ? "on" : "off");
 
   bool all_passed = true;
 
@@ -654,8 +657,8 @@ int main(int argc, char** argv) {
   if (opts.decode_tokens > 0) {
     ran_decode_check = true;
     const std::span<const std::int32_t> prompt(corpus->data(), opts.prompt_tokens);
-    const std::span<const std::int32_t> teacher_span(
-        corpus->data() + opts.prompt_tokens, opts.decode_tokens + 1);
+    const std::span<const std::int32_t> teacher_span(corpus->data() + opts.prompt_tokens,
+                                                     opts.decode_tokens + 1);
 
     auto last = PrefillPrompt(*branch, prompt);
     if (!last) {
@@ -697,9 +700,8 @@ int main(int argc, char** argv) {
     decode_steps = gen.steps;
 
     if (decode_rows.size() != opts.decode_tokens || gen.tokens.size() < opts.decode_tokens + 1) {
-      std::cerr << std::format(
-          "error: expected {} decode rows, got {} (tokens={})\n", opts.decode_tokens,
-          decode_rows.size(), gen.tokens.size());
+      std::cerr << std::format("error: expected {} decode rows, got {} (tokens={})\n",
+                               opts.decode_tokens, decode_rows.size(), gen.tokens.size());
       cleanup(false);
       return 1;
     }
@@ -784,8 +786,8 @@ int main(int argc, char** argv) {
 
     auto sum = ex::SummarizeTripwireRows(row_metrics, benign_margin);
     if (!sum) {
-      std::cerr << "error: SummarizeTripwireRows failed: "
-                << ex::SamplingErrorName(sum.error()) << '\n';
+      std::cerr << "error: SummarizeTripwireRows failed: " << ex::SamplingErrorName(sum.error())
+                << '\n';
       cleanup(false);
       return 1;
     }
@@ -815,8 +817,8 @@ int main(int argc, char** argv) {
       for (std::size_t k = 0; k < n; ++k) {
         const auto& m = row_metrics[k];
         std::printf("  k=%4zu pos=%4zu kl=%.6e top10=%.2f ref_top1=%d cand_top1=%d margin=%.4g\n",
-                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1,
-                    m.cand_top1, m.ref_top1_margin);
+                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1, m.cand_top1,
+                    m.ref_top1_margin);
       }
       std::vector<std::size_t> order(row_metrics.size());
       for (std::size_t k = 0; k < order.size(); ++k) order[k] = k;
@@ -829,8 +831,8 @@ int main(int argc, char** argv) {
         const std::size_t k = order[i];
         const auto& m = row_metrics[k];
         std::printf("  k=%4zu pos=%4zu kl=%.6e top10=%.2f ref_top1=%d cand_top1=%d margin=%.4g\n",
-                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1,
-                    m.cand_top1, m.ref_top1_margin);
+                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1, m.cand_top1,
+                    m.ref_top1_margin);
       }
     }
   }
@@ -908,8 +910,8 @@ int main(int argc, char** argv) {
         "p_value=%.6f steps=%llu drafted=%llu accepted=%llu status=%s\n",
         pit_report.samples, pit_report.out_of_support, pit_report.ks_statistic, pit_report.bound,
         opts.alpha, pit_pvalue, static_cast<unsigned long long>(pit_steps),
-        static_cast<unsigned long long>(pit_drafted),
-        static_cast<unsigned long long>(pit_accepted), pit_report.passed ? "PASS" : "FAIL");
+        static_cast<unsigned long long>(pit_drafted), static_cast<unsigned long long>(pit_accepted),
+        pit_report.passed ? "PASS" : "FAIL");
   }
 
   if (!opts.json_out_path.empty()) {
@@ -961,8 +963,8 @@ int main(int argc, char** argv) {
           << std::format("    \"temperature\": {:.6g},\n", opts.temperature)
           << "    \"top_k\": " << opts.top_k << ",\n"
           << std::format("    \"top_p\": {:.6g},\n", opts.top_p)
-          << std::format("    \"min_p\": {:.6g},\n", opts.min_p)
-          << "    \"steps\": " << pit_steps << ",\n"
+          << std::format("    \"min_p\": {:.6g},\n", opts.min_p) << "    \"steps\": " << pit_steps
+          << ",\n"
           << "    \"drafted\": " << pit_drafted << ",\n"
           << "    \"accepted\": " << pit_accepted << ",\n"
           << "    \"passed\": " << (pit_report.passed ? "true" : "false") << "\n"

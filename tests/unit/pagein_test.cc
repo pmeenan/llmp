@@ -5127,8 +5127,7 @@ TEST_P(PageInTest, SwapProgramSkipsAlreadyCommittedGroupsAfterCommit) {
   Closure full;
   full.extents = {state_closure.extents[0], weight_closure.extents[0]};
   std::ranges::sort(full.extents);
-  const auto groups =
-      llmp::scheduler::BuildSwapGroups(full, std::vector<ExtentId>{state}, {}, {});
+  const auto groups = llmp::scheduler::BuildSwapGroups(full, std::vector<ExtentId>{state}, {}, {});
   ASSERT_EQ(groups.size(), 2U);
   auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, /*commit_after=*/1);
 

@@ -603,9 +603,9 @@ TEST(McpMedia, Unsigned64BitSeedsAboveInt64MaxPreserved) {
   // 1. generate_image preserves 2^63 + 1
   {
     std::string captured_body;
-    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
-                                     std::string_view body)
-        -> std::expected<std::pair<int, std::string>, std::string> {
+    llmp::cli::HttpPostFn mock =
+        [&](std::string_view, std::string_view, std::string_view,
+            std::string_view body) -> std::expected<std::pair<int, std::string>, std::string> {
       captured_body = std::string(body);
       return std::pair{200, std::string(R"({"data":[{"b64_json":"AA=="}]})")};
     };
@@ -621,9 +621,9 @@ TEST(McpMedia, Unsigned64BitSeedsAboveInt64MaxPreserved) {
   // 2. edit_image preserves UINT64_MAX
   {
     std::string captured_body;
-    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
-                                     std::string_view body)
-        -> std::expected<std::pair<int, std::string>, std::string> {
+    llmp::cli::HttpPostFn mock =
+        [&](std::string_view, std::string_view, std::string_view,
+            std::string_view body) -> std::expected<std::pair<int, std::string>, std::string> {
       captured_body = std::string(body);
       return std::pair{200, std::string(R"({"data":[{"b64_json":"BB=="}]})")};
     };
@@ -639,9 +639,9 @@ TEST(McpMedia, Unsigned64BitSeedsAboveInt64MaxPreserved) {
   // 3. generate_video preserves 2^63 + 1
   {
     std::string captured_body;
-    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
-                                     std::string_view body)
-        -> std::expected<std::pair<int, std::string>, std::string> {
+    llmp::cli::HttpPostFn mock =
+        [&](std::string_view, std::string_view, std::string_view,
+            std::string_view body) -> std::expected<std::pair<int, std::string>, std::string> {
       captured_body = std::string(body);
       return std::pair{200, std::string(R"({"id":"video_1","status":"queued"})")};
     };
@@ -656,9 +656,9 @@ TEST(McpMedia, Unsigned64BitSeedsAboveInt64MaxPreserved) {
 
   // 4. Negative seed is rejected with an error instead of silently turning into 0
   {
-    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
-                                     std::string_view)
-        -> std::expected<std::pair<int, std::string>, std::string> {
+    llmp::cli::HttpPostFn mock =
+        [&](std::string_view, std::string_view, std::string_view,
+            std::string_view) -> std::expected<std::pair<int, std::string>, std::string> {
       return std::pair{200, std::string(R"({"data":[{"b64_json":"AA=="}]})")};
     };
     const std::string req =

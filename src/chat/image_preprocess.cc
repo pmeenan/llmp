@@ -430,7 +430,8 @@ std::expected<TilePlan, std::string> PlanTiles(std::uint32_t width, std::uint32_
   if (width == 0 || height == 0) return std::unexpected("an empty image cannot be tiled");
   if (width > 65536 || height > 65536) return std::unexpected("an image side past 65536");
   if (spec.max_tiles_per_side <= 1 || spec.width == 0 || spec.width != spec.height)
-    return TilePlan{.grid_x = 0, .grid_y = 0, .tile_count = 1, .refined = {spec.width, spec.height}};
+    return TilePlan{
+        .grid_x = 0, .grid_y = 0, .tile_count = 1, .refined = {spec.width, spec.height}};
   const std::uint32_t tile = spec.width;
   if (static_cast<std::uint64_t>(spec.max_tiles_per_side) * tile > 65536)
     return std::unexpected("the tiled canvas side is past 65536");

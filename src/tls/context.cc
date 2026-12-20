@@ -134,9 +134,8 @@ IoResult Session::Write(std::string_view data) {
   if (data.empty()) {
     return {.status = IoStatus::kOk, .bytes = 0, .error = {}};
   }
-  const int want = static_cast<int>(
-      std::min<std::size_t>(data.size(),
-                            static_cast<std::size_t>(std::numeric_limits<int>::max())));
+  const int want = static_cast<int>(std::min<std::size_t>(
+      data.size(), static_cast<std::size_t>(std::numeric_limits<int>::max())));
   ERR_clear_error();
   const int ret = SSL_write(ssl_, data.data(), want);
   if (ret > 0) {

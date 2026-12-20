@@ -110,9 +110,9 @@ and D-055 acceptance across both Sparks.
 
 ## Carried-forward open items (non-blocking for M6 exit)
 
-- **F36 (tree-wide `clang-format` / `clang-tidy` debt):** pre-existing
-  mechanical lint debt across ~432 units; schedule in a dedicated quiet-window
-  cleanup pass.
+- **F36 (tree-wide `clang-tidy` debt):** `clang-format` is now clean across all
+  1,689 C++/CUDA sources (`tools/check`'s `format` step passes); pre-existing
+  `clang-tidy` debt across ~432 units remains for a dedicated cleanup pass.
 - **F75 / F78:** intermittent pre-existing issues waiting on next occurrence.
 - **W2 remainder (M3.11):** conversation-state warming and CLI `llmp warm`.
 - **P5c2 / P5b4 / P4g default-off arms (M7 / follow-up):** routed-MoE and dense

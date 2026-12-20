@@ -33,8 +33,8 @@
 #include "artifact_writer.h"
 #include "image_family.h"
 #include "image_published.h"
-#include "spec/image_spatial.h"
 #include "model/image_pipeline.h"
+#include "spec/image_spatial.h"
 
 namespace {
 
@@ -389,10 +389,8 @@ TEST(QwenImage, BindsV1Artifact) {
 TEST(QwenImage, EditDimensionsPositionsMaskMRoPEAndSpecs) {
   // 1. CalculateQwenImageDimensions
   EXPECT_EQ(md::CalculateQwenImageDimensions(512ULL * 512, 256, 256), (std::pair{512U, 512U}));
-  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1920, 1080),
-            (std::pair{1376U, 768U}));
-  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1080, 1920),
-            (std::pair{768U, 1376U}));
+  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1920, 1080), (std::pair{1376U, 768U}));
+  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1080, 1920), (std::pair{768U, 1376U}));
 
   // 2. Edit positions & block-causal mask: 0 conds == T2I
   const auto t2i_pos = md::ImageDenoiserEditPositions(5, {}, 4, 4);
@@ -402,11 +400,13 @@ TEST(QwenImage, EditDimensionsPositionsMaskMRoPEAndSpecs) {
   }
 
   // 3. Edit positions & block-causal mask with 2 adjacent condition images:
-  //    text_rows = 6: [text0 (2), img1_pad (1 -> 2x2=4 latents), img2_pad (1 -> 2x2=4 latents), text1 (2)]
-  //    plus target 2x2 = 4 latents -> joint = 2 + 4 + 4 + 2 + 4 = 16.
+  //    text_rows = 6: [text0 (2), img1_pad (1 -> 2x2=4 latents), img2_pad (1 -> 2x2=4 latents),
+  //    text1 (2)] plus target 2x2 = 4 latents -> joint = 2 + 4 + 4 + 2 + 4 = 16.
   const std::array<md::ConditionImageLayout, 2> conds{
-      md::ConditionImageLayout{.text_slot_start = 2, .merged_tokens = 1, .latent_height = 2, .latent_width = 2},
-      md::ConditionImageLayout{.text_slot_start = 3, .merged_tokens = 1, .latent_height = 2, .latent_width = 2}};
+      md::ConditionImageLayout{
+          .text_slot_start = 2, .merged_tokens = 1, .latent_height = 2, .latent_width = 2},
+      md::ConditionImageLayout{
+          .text_slot_start = 3, .merged_tokens = 1, .latent_height = 2, .latent_width = 2}};
   const auto edit_pos = md::ImageDenoiserEditPositions(6, conds, 2, 2);
   ASSERT_EQ(edit_pos.size(), 16U);
   // Text0 at 0, 1: (0,0,0), (1,1,1)
@@ -435,8 +435,8 @@ TEST(QwenImage, EditDimensionsPositionsMaskMRoPEAndSpecs) {
   EXPECT_EQ(mask[12 * 16 + 0], 0.0f);
 
   // 4. Qwen3-VL 4-section M-RoPE positions
-  const std::array<md::ConditionImageLayout, 1> pre_cond{
-      md::ConditionImageLayout{.text_slot_start = 2, .merged_tokens = 4, .latent_height = 4, .latent_width = 4}};
+  const std::array<md::ConditionImageLayout, 1> pre_cond{md::ConditionImageLayout{
+      .text_slot_start = 2, .merged_tokens = 4, .latent_height = 4, .latent_width = 4}};
   const auto mrope = md::ImageTextEditMRoPEPositions(8, pre_cond);
   ASSERT_EQ(mrope.size(), 8U);
   EXPECT_EQ(mrope[1], (std::array<std::int32_t, 4>{1, 1, 1, 0}));
@@ -463,8 +463,7 @@ TEST(QwenImage, EditDimensionsPositionsMaskMRoPEAndSpecs) {
   EXPECT_EQ(vis_spec->exports.size(), 4U);  // [vis_embeds, ds0, ds1, ds2]
 
   const auto& family = llmp::test_support::QwenImage();
-  const auto text_tensors =
-      md::TextEncoderTensors(family.profile.text, family.mapping->names.text);
+  const auto text_tensors = md::TextEncoderTensors(family.profile.text, family.mapping->names.text);
   const auto text_edit_spec =
       llmp::spec::ImageTextEditSpec(family.profile.text, 10, 2, text_tensors, pre_cond);
   ASSERT_TRUE(text_edit_spec.has_value()) << text_edit_spec.error();

@@ -480,15 +480,15 @@ TEST(Regex, HanScriptPropertyMatchesCjkIdeographsAndInverts) {
 
   // Direct unicode::IsHan checks for boundaries (including unassigned gap between Ext G and Ext H).
   EXPECT_TRUE(tok::unicode::IsHan(U'\u4E00'));
-  EXPECT_TRUE(tok::unicode::IsHan(U'\U00030000'));  // Extension G start
-  EXPECT_TRUE(tok::unicode::IsHan(U'\U0003134A'));  // Extension G end
-  EXPECT_FALSE(tok::unicode::IsHan(U'\U0003134B')); // Unassigned gap
-  EXPECT_TRUE(tok::unicode::IsHan(U'\U00031350'));  // Extension H start
-  EXPECT_TRUE(tok::unicode::IsHan(U'\U000323AF'));  // Extension H end
-  EXPECT_FALSE(tok::unicode::IsHan(U'\U000323B0')); // After Extension H
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U00030000'));   // Extension G start
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U0003134A'));   // Extension G end
+  EXPECT_FALSE(tok::unicode::IsHan(U'\U0003134B'));  // Unassigned gap
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U00031350'));   // Extension H start
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U000323AF'));   // Extension H end
+  EXPECT_FALSE(tok::unicode::IsHan(U'\U000323B0'));  // After Extension H
   EXPECT_FALSE(tok::unicode::IsHan(U'A'));
-  EXPECT_FALSE(tok::unicode::IsHan(U'\u3042'));     // Hiragana
-  EXPECT_FALSE(tok::unicode::IsHan(U'\uAC00'));     // Hangul
+  EXPECT_FALSE(tok::unicode::IsHan(U'\u3042'));  // Hiragana
+  EXPECT_FALSE(tok::unicode::IsHan(U'\uAC00'));  // Hangul
 }
 
 TEST(Regex, DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups) {

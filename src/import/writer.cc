@@ -144,9 +144,8 @@ constexpr std::string_view kRetiredBackupPrefix = "retired-backup-";
 
 bool IsHexId64(std::string_view sv) {
   if (sv.size() != 64U) return false;
-  return std::ranges::all_of(sv, [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
+  return std::ranges::all_of(
+      sv, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 std::optional<std::string> ParseReplaceBackupId(std::string_view name) {
@@ -155,8 +154,7 @@ std::optional<std::string> ParseReplaceBackupId(std::string_view name) {
   if (rest.size() == 64U) {
     return IsHexId64(rest) ? std::optional<std::string>(std::string(rest)) : std::nullopt;
   }
-  if (rest.size() > 64U && (rest[64] == '-' || rest[64] == '.') &&
-      IsHexId64(rest.substr(0, 64U))) {
+  if (rest.size() > 64U && (rest[64] == '-' || rest[64] == '.') && IsHexId64(rest.substr(0, 64U))) {
     return std::string(rest.substr(0, 64U));
   }
   return std::nullopt;
@@ -235,8 +233,8 @@ void SweepOrphanedStagingJobs(const fs::path& store, const fs::path& staging) {
     std::error_code kind_error;
     const auto st = fs::symlink_status(entry->path(), kind_error);
     if (kind_error || fs::is_symlink(st) || !fs::is_directory(st)) continue;
-    if (name.starts_with("job-") || name.starts_with("replaced-") ||
-        name.starts_with("removed-") || name.starts_with(kRetiredBackupPrefix)) {
+    if (name.starts_with("job-") || name.starts_with("replaced-") || name.starts_with("removed-") ||
+        name.starts_with(kRetiredBackupPrefix)) {
       candidates.push_back(entry->path());
     } else if (auto id = ParseReplaceBackupId(name); id) {
       // Only remove a replacement backup when the published destination
@@ -328,10 +326,9 @@ std::expected<void, Error> RequestEnvPublishGrant(std::string_view id,
     if (ch != '\r') reply.push_back(ch);
   }
   if (reply == "OK") return {};
-  return std::unexpected(
-      Error{.rule = Rule::kIo,
-            .reason = "publication grant denied",
-            .detail = reply.empty() ? ErrorDetail{} : ErrorDetail(reply)});
+  return std::unexpected(Error{.rule = Rule::kIo,
+                               .reason = "publication grant denied",
+                               .detail = reply.empty() ? ErrorDetail{} : ErrorDetail(reply)});
 }
 
 // Publishes the verified staged `job` as `store/id` (D-138), under the held
@@ -409,8 +406,7 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     // backup path in staging and sync parent directories before renaming the
     // new one in. If the process is killed between the two renames, the next
     // `StoreLock::Acquire` restores `backup` back to `destination`.
-    const fs::path backup =
-        staging / (std::string(kReplaceBackupPrefix) + id + "-" + job_name);
+    const fs::path backup = staging / (std::string(kReplaceBackupPrefix) + id + "-" + job_name);
     if (!platform::RenameNoReplace(destination, backup))
       return Bad(std::format("cannot move the previous {} aside", what));
     (void)Sync(staging);
@@ -427,8 +423,7 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     // the backup name before checking open readers or deleting so a later
     // removal of `store/<id>` can never resurrect the previous version.
     (void)Sync(store);
-    const fs::path retired =
-        staging / (std::string(kRetiredBackupPrefix) + id + "-" + job_name);
+    const fs::path retired = staging / (std::string(kRetiredBackupPrefix) + id + "-" + job_name);
     if (platform::RenameNoReplace(backup, retired)) {
       (void)Sync(staging);
       moved_aside = retired;

@@ -44,15 +44,29 @@ chat::TokenFacts FactsFor(std::string_view name) {
   if (name.starts_with("deepseek")) {
     f.bos = "<｜begin▁of▁sentence｜>";
     f.eos = "<｜end▁of▁sentence｜>";
-    f.control = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"};
+    f.control = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>",
+                 "<｜Assistant｜>"};
   } else if (name.starts_with("gemma")) {
     f.bos = "<bos>";
     f.eos = "<eos>";
-    f.control = {"<pad>",         "<eos>",       "<bos>",          "<|tool>",
-                 "<tool|>",       "<|tool_call>", "<tool_call|>",  "<|tool_response>",
-                 "<tool_response|>", R"(<|"|>)", "<|think|>",      "<|channel>",
-                 "<channel|>",    "<|turn>",     "<turn|>",        "<|image|>",
-                 "<start_of_turn>", "<end_of_turn>"};
+    f.control = {"<pad>",
+                 "<eos>",
+                 "<bos>",
+                 "<|tool>",
+                 "<tool|>",
+                 "<|tool_call>",
+                 "<tool_call|>",
+                 "<|tool_response>",
+                 "<tool_response|>",
+                 R"(<|"|>)",
+                 "<|think|>",
+                 "<|channel>",
+                 "<channel|>",
+                 "<|turn>",
+                 "<turn|>",
+                 "<|image|>",
+                 "<start_of_turn>",
+                 "<end_of_turn>"};
   } else if (name.starts_with("muse")) {
     f.bos = "<|begin_of_text|>";
     f.eos = "<|end_of_text|>";
@@ -95,10 +109,12 @@ TEST(ChatKwargsGolden, EveryTemplateRendersAsTransformersDoes) {
     ASSERT_TRUE(spec.has_value()) << name << ": " << spec.error().ToString();
     auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
     ASSERT_TRUE(tokenizer.has_value()) << name << ": " << tokenizer.error().ToString();
-    by_name.emplace(name, Rendering{std::move(*made), std::make_unique<tok::Tokenizer>(std::move(*tokenizer))});
+    by_name.emplace(
+        name, Rendering{std::move(*made), std::make_unique<tok::Tokenizer>(std::move(*tokenizer))});
   }
   const json::Value cases = Get(root, "cases");
-  std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> counts;  // rendered, refused
+  std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>>
+      counts;  // rendered, refused
   for (std::size_t i = 0; i < cases.size(); ++i) {
     const json::Value c = cases.at(i);
     const std::string name(Get(c, "name").string());

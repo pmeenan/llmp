@@ -1305,11 +1305,11 @@ Status VerifyChecks(const spec::StageRecipe& recipe, std::span<const MetaEntry> 
       }
       case spec::RecipeCheck::Kind::kReal: {
         if (const auto* r = std::get_if<double>(&it->value)) {
-          ok = std::isfinite(*r) &&
-               std::abs(*r - c.real) <= 1e-12 * std::max(1.0, std::abs(c.real));
+          ok =
+              std::isfinite(*r) && std::abs(*r - c.real) <= 1e-12 * std::max(1.0, std::abs(c.real));
         } else if (const auto* i = std::get_if<std::int64_t>(&it->value)) {
-          ok = std::abs(static_cast<double>(*i) - c.real) <=
-               1e-12 * std::max(1.0, std::abs(c.real));
+          ok =
+              std::abs(static_cast<double>(*i) - c.real) <= 1e-12 * std::max(1.0, std::abs(c.real));
         }
         break;
       }

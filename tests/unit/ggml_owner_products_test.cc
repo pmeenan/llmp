@@ -1251,7 +1251,8 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
   ir::ProductParams params{};
   constexpr std::uint64_t kHeads = 32;
 
-  // Mistral-Small-4 MLA attn_k_b [64, 256, 32] with Permute(q_nope, {0, 2, 1, 3}) where nb[1] > nb[2].
+  // Mistral-Small-4 MLA attn_k_b [64, 256, 32] with Permute(q_nope, {0, 2, 1, 3}) where nb[1] >
+  // nb[2].
   for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL, 8ULL}) {
     const std::uint64_t x_nb2 = 64ULL * 4ULL;
     const std::uint64_t x_nb1 = kHeads * x_nb2;
@@ -1261,17 +1262,15 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
             .encoding = Encoding::kBF16,
             .ne = {64, 256, kHeads, 1},
             .memory = ex::OperandMemory{{2, 128, 128 * 256, 128 * 256 * kHeads}, 0, 256}},
-        ex::OperandFormat{
-            .operand = 1,
-            .encoding = Encoding::kF32,
-            .ne = {64, rows, kHeads, 1},
-            .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
-        ex::OperandFormat{
-            .operand = ex::kOutputOperand,
-            .encoding = Encoding::kF32,
-            .ne = {256, rows, kHeads, 1},
-            .memory = ex::OperandMemory{
-                {4, 256 * 4, 256 * 4 * rows, 256 * 4 * rows * kHeads}, 0, 256}}};
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .ne = {64, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .ne = {256, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{
+                              {4, 256 * 4, 256 * 4 * rows, 256 * 4 * rows * kHeads}, 0, 256}}};
     const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
                                     .operands = operands,
                                     .rows = rows,
@@ -1294,17 +1293,15 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
             .encoding = Encoding::kBF16,
             .ne = {128, 256, kHeads, 1},
             .memory = ex::OperandMemory{{2, 256, 256 * 256, 256 * 256 * kHeads}, 0, 256}},
-        ex::OperandFormat{
-            .operand = 1,
-            .encoding = Encoding::kF32,
-            .ne = {128, rows, kHeads, 1},
-            .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
-        ex::OperandFormat{
-            .operand = ex::kOutputOperand,
-            .encoding = Encoding::kF32,
-            .ne = {256, rows, kHeads, 1},
-            .memory = ex::OperandMemory{
-                {4, 256 * 4, 256 * 4 * rows, 256 * 4 * rows * kHeads}, 0, 256}}};
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .ne = {128, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .ne = {256, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{
+                              {4, 256 * 4, 256 * 4 * rows, 256 * 4 * rows * kHeads}, 0, 256}}};
     const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
                                     .operands = operands,
                                     .rows = rows,
@@ -1324,22 +1321,19 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
     const std::uint64_t x_nb2 = 256ULL * 4ULL;
     const std::uint64_t x_nb1 = kHeads * x_nb2;
     std::array operands{
-        ex::OperandFormat{
-            .operand = 0,
-            .encoding = Encoding::kBF16,
-            .ne = {256, 128, kHeads, 1},
-            .memory = ex::OperandMemory{{2, w_nb1, w_nb2, w_nb2 * kHeads}, 0, 256}},
-        ex::OperandFormat{
-            .operand = 1,
-            .encoding = Encoding::kF32,
-            .ne = {256, rows, kHeads, 1},
-            .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
-        ex::OperandFormat{
-            .operand = ex::kOutputOperand,
-            .encoding = Encoding::kF32,
-            .ne = {128, rows, kHeads, 1},
-            .memory = ex::OperandMemory{
-                {4, 128 * 4, 128 * 4 * rows, 128 * 4 * rows * kHeads}, 0, 256}}};
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kBF16,
+                          .ne = {256, 128, kHeads, 1},
+                          .memory = ex::OperandMemory{{2, w_nb1, w_nb2, w_nb2 * kHeads}, 0, 256}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .ne = {256, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .ne = {128, rows, kHeads, 1},
+                          .memory = ex::OperandMemory{
+                              {4, 128 * 4, 128 * 4 * rows, 128 * 4 * rows * kHeads}, 0, 256}}};
     const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
                                     .operands = operands,
                                     .rows = rows,
@@ -1355,21 +1349,20 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
   // Reject 3D with K < 64, K % 16 != 0, or unaligned nb[2].
   {
     std::array small_k_ops{
-        ex::OperandFormat{.operand = 0,
-                          .encoding = Encoding::kBF16,
-                          .ne = {48, 128, kHeads, 1},
-                          .memory = ex::OperandMemory{{2, 96, 96 * 128, 96 * 128 * kHeads},
-                                                      0, 256}},
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = Encoding::kBF16,
+            .ne = {48, 128, kHeads, 1},
+            .memory = ex::OperandMemory{{2, 96, 96 * 128, 96 * 128 * kHeads}, 0, 256}},
         ex::OperandFormat{.operand = 1,
                           .encoding = Encoding::kF32,
                           .ne = {48, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 192, 192 * 4, 192 * 4 * kHeads},
-                                                      0, 256}},
-        ex::OperandFormat{.operand = ex::kOutputOperand,
-                          .encoding = Encoding::kF32,
-                          .ne = {128, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads},
-                                                      0, 256}}};
+                          .memory = ex::OperandMemory{{4, 192, 192 * 4, 192 * 4 * kHeads}, 0, 256}},
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = Encoding::kF32,
+            .ne = {128, 4, kHeads, 1},
+            .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads}, 0, 256}}};
     const ex::CapabilityQuery small_k{.op = ir::Primitive(ir::Op::kMatMul),
                                       .operands = small_k_ops,
                                       .rows = 4,
@@ -1382,21 +1375,20 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
     EXPECT_FALSE(capability->accepts(small_k));
 
     std::array bad_k_ops{
-        ex::OperandFormat{.operand = 0,
-                          .encoding = Encoding::kBF16,
-                          .ne = {136, 128, kHeads, 1},
-                          .memory = ex::OperandMemory{{2, 272, 272 * 128, 272 * 128 * kHeads},
-                                                      0, 256}},
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = Encoding::kBF16,
+            .ne = {136, 128, kHeads, 1},
+            .memory = ex::OperandMemory{{2, 272, 272 * 128, 272 * 128 * kHeads}, 0, 256}},
         ex::OperandFormat{.operand = 1,
                           .encoding = Encoding::kF32,
                           .ne = {136, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 544, 544 * 4, 544 * 4 * kHeads},
-                                                      0, 256}},
-        ex::OperandFormat{.operand = ex::kOutputOperand,
-                          .encoding = Encoding::kF32,
-                          .ne = {128, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads},
-                                                      0, 256}}};
+                          .memory = ex::OperandMemory{{4, 544, 544 * 4, 544 * 4 * kHeads}, 0, 256}},
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = Encoding::kF32,
+            .ne = {128, 4, kHeads, 1},
+            .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads}, 0, 256}}};
     const ex::CapabilityQuery bad_k{.op = ir::Primitive(ir::Op::kMatMul),
                                     .operands = bad_k_ops,
                                     .rows = 4,
@@ -1409,22 +1401,20 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
     EXPECT_FALSE(capability->accepts(bad_k));
 
     std::array bad_align_ops{
-        ex::OperandFormat{.operand = 0,
-                          .encoding = Encoding::kBF16,
-                          .ne = {128, 128, kHeads, 1},
-                          .memory = ex::OperandMemory{{2, 256, 256 * 128 + 8,
-                                                       (256 * 128 + 8) * kHeads},
-                                                      0, 256}},
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = Encoding::kBF16,
+            .ne = {128, 128, kHeads, 1},
+            .memory = ex::OperandMemory{{2, 256, 256 * 128 + 8, (256 * 128 + 8) * kHeads}, 0, 256}},
         ex::OperandFormat{.operand = 1,
                           .encoding = Encoding::kF32,
                           .ne = {128, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads},
-                                                      0, 256}},
-        ex::OperandFormat{.operand = ex::kOutputOperand,
-                          .encoding = Encoding::kF32,
-                          .ne = {128, 4, kHeads, 1},
-                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads},
-                                                      0, 256}}};
+                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads}, 0, 256}},
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = Encoding::kF32,
+            .ne = {128, 4, kHeads, 1},
+            .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads}, 0, 256}}};
     const ex::CapabilityQuery bad_align{.op = ir::Primitive(ir::Op::kMatMul),
                                         .operands = bad_align_ops,
                                         .rows = 4,

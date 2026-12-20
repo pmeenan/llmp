@@ -54,7 +54,8 @@ std::expected<LiLiCorrConfig, std::string> ReadConfig(const Instance& in) {
     return std::unexpected("lilicorr_hidden must be a positive multiple of lilicorr_heads");
   }
   if (mlp_hidden == 0 || factor_dim == 0 || block_size < 2) {
-    return std::unexpected("lilicorr requires positive mlp_hidden, factor_dim, and block_size >= 2");
+    return std::unexpected(
+        "lilicorr requires positive mlp_hidden, factor_dim, and block_size >= 2");
   }
   const float eps = F32(in.params.Real("lilicorr_eps"));
   const float vector_eps = F32(in.params.Real("lilicorr_vector_eps"));
@@ -118,21 +119,22 @@ ir::TensorId BuildRelativeAttnBias(ir::Builder& b, ir::TensorId rel_w, ir::Tenso
   // slot_bias is [nh, ks, qs]; permute to [ks, qs, nh] (ggml axes: old d -> new axes[d]).
   ir::TensorId sb = b.Cont(b.Permute(slot_bias, {2, 0, 1, 3}));
   if (k == 1) return sb;
-  // Repeat each key slot k times: [1, n_slots, n_slots, nh] -> [k, n_slots, n_slots, nh] -> [L, n_slots, nh]
-  sb = b.Reshape(b.Repeat(b.Reshape(sb, Shape({1, n_slots, n_slots, nh})),
-                          Shape({k, n_slots, n_slots, nh})),
-                 Shape({L, n_slots, nh}));
-  // Permute to [n_slots (qs), L (ks), nh], repeat each query slot k times, permute back to [L (ks), L (qs), nh].
+  // Repeat each key slot k times: [1, n_slots, n_slots, nh] -> [k, n_slots, n_slots, nh] -> [L,
+  // n_slots, nh]
+  sb = b.Reshape(
+      b.Repeat(b.Reshape(sb, Shape({1, n_slots, n_slots, nh})), Shape({k, n_slots, n_slots, nh})),
+      Shape({L, n_slots, nh}));
+  // Permute to [n_slots (qs), L (ks), nh], repeat each query slot k times, permute back to [L (ks),
+  // L (qs), nh].
   sb = b.Cont(b.Permute(sb, {1, 0, 2, 3}));
-  sb = b.Reshape(b.Repeat(b.Reshape(sb, Shape({1, n_slots, L, nh})),
-                          Shape({k, n_slots, L, nh})),
+  sb = b.Reshape(b.Repeat(b.Reshape(sb, Shape({1, n_slots, L, nh})), Shape({k, n_slots, L, nh})),
                  Shape({L, L, nh}));
   return b.Cont(b.Permute(sb, {1, 0, 2, 3}));
 }
 
-void LinearBiasRef(std::span<const float> w, std::span<const float> bias,
-                   std::span<const double> x, std::uint64_t in_dim, std::uint64_t out_dim,
-                   std::uint64_t cols, std::vector<double>& out) {
+void LinearBiasRef(std::span<const float> w, std::span<const float> bias, std::span<const double> x,
+                   std::uint64_t in_dim, std::uint64_t out_dim, std::uint64_t cols,
+                   std::vector<double>& out) {
   out.assign(cols * out_dim, 0.0);
   for (std::uint64_t c = 0; c < cols; ++c) {
     for (std::uint64_t o = 0; o < out_dim; ++o) {
@@ -168,7 +170,9 @@ std::expected<void, std::string> LiLiCorrShapes(const Instance& in, std::uint16_
                                                 std::vector<RoleShape>& out) {
   auto cfg = ReadConfig(in);
   if (!cfg) return std::unexpected(cfg.error());
-  const auto r = [&](LiLiCorrRoleOffset off) { return static_cast<std::uint16_t>(base_role + off); };
+  const auto r = [&](LiLiCorrRoleOffset off) {
+    return static_cast<std::uint16_t>(base_role + off);
+  };
   const std::uint64_t w = cfg->width;
   const std::uint64_t h = cfg->hidden;
   const std::uint64_t mlp = cfg->mlp_hidden;
@@ -201,18 +205,18 @@ std::expected<void, std::string> LiLiCorrShapes(const Instance& in, std::uint16_
   out.push_back(Role(r(kLcCtxBias), {h}));
 
   for (std::uint16_t layer = 0; layer < 2; ++layer) {
-    const auto base = static_cast<std::uint16_t>(
-        base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
-    out.push_back(Role(base + 0, {h}));            // attn_norm
-    out.push_back(Role(base + 1, {h, 3 * h}));     // in_proj_w
-    out.push_back(Role(base + 2, {3 * h}));        // in_proj_b
-    out.push_back(Role(base + 3, {h, h}));         // out_proj_w
-    out.push_back(Role(base + 4, {h}));            // out_proj_b
-    out.push_back(Role(base + 5, {h}));            // mlp_norm
-    out.push_back(Role(base + 6, {h, mlp}));       // mlp_up_w
-    out.push_back(Role(base + 7, {mlp}));          // mlp_up_b
-    out.push_back(Role(base + 8, {mlp, h}));       // mlp_down_w
-    out.push_back(Role(base + 9, {h}));            // mlp_down_b
+    const auto base =
+        static_cast<std::uint16_t>(base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
+    out.push_back(Role(base + 0, {h}));         // attn_norm
+    out.push_back(Role(base + 1, {h, 3 * h}));  // in_proj_w
+    out.push_back(Role(base + 2, {3 * h}));     // in_proj_b
+    out.push_back(Role(base + 3, {h, h}));      // out_proj_w
+    out.push_back(Role(base + 4, {h}));         // out_proj_b
+    out.push_back(Role(base + 5, {h}));         // mlp_norm
+    out.push_back(Role(base + 6, {h, mlp}));    // mlp_up_w
+    out.push_back(Role(base + 7, {mlp}));       // mlp_up_b
+    out.push_back(Role(base + 8, {mlp, h}));    // mlp_down_w
+    out.push_back(Role(base + 9, {h}));         // mlp_down_b
   }
 
   out.push_back(Role(r(kLcOutNorm), {h}));
@@ -265,21 +269,22 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
   //    unmasked vocab-wide SoftMax (whose row exceeds shared memory at 131K+):
   //    log_softmax(z)[c] = (z[c] - z[top1]) - log(sum_v exp(z[v] - z[top1])).
   const ir::TensorId raw_candidates = b.Cont(b.TopK(logits, static_cast<std::uint32_t>(k)));
-  const ir::TensorId raw_top_logits = b.Reshape(
-      b.GetRows(b.Reshape(logits, Shape({1, vocab, outputs})), raw_candidates), Shape({k, outputs}));
+  const ir::TensorId raw_top_logits =
+      b.Reshape(b.GetRows(b.Reshape(logits, Shape({1, vocab, outputs})), raw_candidates),
+                Shape({k, outputs}));
   ir::TensorId candidates = raw_candidates;
   ir::TensorId top_logits = raw_top_logits;
   if (k > 1) {
     // llmp.top_k.stable emits indices in ascending token-ID order; descending
     // argsort puts rank 0 = top1 by descending logit.
     const ir::TensorId order = b.Argsort(raw_top_logits, /*descending=*/true);
-    candidates = b.Reshape(
-        b.GetRows(b.Reshape(raw_candidates, Shape({1, k, outputs})), order), Shape({k, outputs}));
-    top_logits = b.Reshape(
-        b.GetRows(b.Reshape(raw_top_logits, Shape({1, k, outputs})), order), Shape({k, outputs}));
+    candidates = b.Reshape(b.GetRows(b.Reshape(raw_candidates, Shape({1, k, outputs})), order),
+                           Shape({k, outputs}));
+    top_logits = b.Reshape(b.GetRows(b.Reshape(raw_top_logits, Shape({1, k, outputs})), order),
+                           Shape({k, outputs}));
   }
-  const ir::TensorId top1_logit = b.Cont(b.View(top_logits, Shape({1, outputs}),
-                                                {4, k * 4, 4 * k * outputs, 4 * k * outputs}, 0));
+  const ir::TensorId top1_logit = b.Cont(
+      b.View(top_logits, Shape({1, outputs}), {4, k * 4, 4 * k * outputs, 4 * k * outputs}, 0));
   const ir::TensorId shifted = b.Sub(logits, top1_logit);
   const ir::TensorId sum_exp = b.SumRows(b.Unary(shifted, ir::UnaryFn::kExp));
   const ir::TensorId lse_delta = b.Unary(sum_exp, ir::UnaryFn::kLog);
@@ -302,7 +307,8 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
 
   const std::uint64_t total_cand = k * outputs;
   const format::Shape feat_row = Shape({1, total_cand});
-  ir::TensorId features = b.Concat(b.Reshape(log_probs, feat_row), b.Reshape(cand_probs, feat_row), 0);
+  ir::TensorId features =
+      b.Concat(b.Reshape(log_probs, feat_row), b.Reshape(cand_probs, feat_row), 0);
   features = b.Concat(features, b.Reshape(delta_logits, feat_row), 0);
   features = b.Concat(features, b.Reshape(rank_frac, feat_row), 0);
   features = b.Concat(features, b.Reshape(is_top1, feat_row), 0);
@@ -316,8 +322,7 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
   const ir::TensorId feat_states = LinearBias(b, W(kLcFeatDownW), W(kLcFeatDownB), f_up);
 
   // 3. Token embeddings + pass hidden projections across all output rows.
-  const ir::TensorId tok_emb =
-      b.GetRows(W(kLcTable), b.Reshape(candidates, Shape({total_cand})));
+  const ir::TensorId tok_emb = b.GetRows(W(kLcTable), b.Reshape(candidates, Shape({total_cand})));
   const ir::TensorId tok_states = LinearBias(b, W(kLcTokenProj), W(kLcTokenBias), tok_emb);
   const ir::TensorId pass_states = LinearBias(b, W(kLcPassProj), W(kLcPassBias), rows);
   const ir::TensorId pass_rep = b.Reshape(
@@ -349,8 +354,8 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
 
     // Slice segment's candidate states [h_dim, L], add slot_embedding & rank_embedding.
     const format::Shape seg_sh = Shape({h_dim, L});
-    ir::TensorId h = b.Cont(b.View(base_states, seg_sh, ViewStrides(bsd.nb[0], bsd.nb[1], 0, seg_sh),
-                                   col * k * bsd.nb[1]));
+    ir::TensorId h = b.Cont(b.View(
+        base_states, seg_sh, ViewStrides(bsd.nb[0], bsd.nb[1], 0, seg_sh), col * k * bsd.nb[1]));
     const format::Shape slot_sh = Shape({h_dim, n_slots});
     const ir::TensorId slot_slice =
         b.Cont(b.View(slot_emb_f32, slot_sh, ViewStrides(sed.nb[0], sed.nb[1], 0, slot_sh), 0));
@@ -364,9 +369,9 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
 
     // Anchor context projection: [width, 1] -> [h_dim, 1].
     const format::Shape anchor_sh = Shape({cfg.width, 1});
-    const ir::TensorId anchor_h = b.View(f_rnn, anchor_sh,
-                                         ViewStrides(frd.nb[0], frd.nb[1], 0, anchor_sh),
-                                         static_cast<std::uint64_t>(s) * frd.nb[1]);
+    const ir::TensorId anchor_h =
+        b.View(f_rnn, anchor_sh, ViewStrides(frd.nb[0], frd.nb[1], 0, anchor_sh),
+               static_cast<std::uint64_t>(s) * frd.nb[1]);
     const ir::TensorId anchor_state = LinearBias(b, W(kLcCtxProj), W(kLcCtxBias), anchor_h);
 
     // Attention bias [L (key), L (query), nh].
@@ -375,8 +380,8 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
       const ir::TensorId ab_f32 = NormScale(b, W(kLcAttnBias));
       const ir::TensorDesc abd = Desc(b, ab_f32);
       const format::Shape ab_sh = Shape({L, L, nh});
-      attn_bias = b.Cont(b.View(ab_f32, ab_sh, ViewStrides(abd.nb[0], abd.nb[1], abd.nb[2], ab_sh),
-                                0));
+      attn_bias =
+          b.Cont(b.View(ab_f32, ab_sh, ViewStrides(abd.nb[0], abd.nb[1], abd.nb[2], ab_sh), 0));
     } else {
       attn_bias = BuildRelativeAttnBias(b, W(kLcRelBias), W(kLcSameBias), cfg, n_slots);
     }
@@ -384,23 +389,23 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
     // 2 Lattice transformer layers.
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(hd));
     for (std::uint16_t layer = 0; layer < 2; ++layer) {
-      const auto lb = static_cast<std::uint16_t>(
-          base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
+      const auto lb =
+          static_cast<std::uint16_t>(base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
       const ir::TensorId x_norm = b.Mul(b.RmsNorm(h, cfg.eps), NormScale(b, f.Weight(lb + 0)));
       const ir::TensorId qkv = LinearBias(b, f.Weight(lb + 1), f.Weight(lb + 2), x_norm);
       const ir::TensorDesc qkvd = Desc(b, qkv);
       const auto qkv_strides = ViewStrides(qkvd.nb[0], qkvd.nb[1], 0, seg_sh);
-      const ir::TensorId q = b.Cont(b.Permute(
-          b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, 0)), Shape({hd, nh, L})),
-          {0, 2, 1, 3}));
-      const ir::TensorId k_t = b.Cont(b.Permute(
-          b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, h_dim * qkvd.nb[0])),
-                    Shape({hd, nh, L})),
-          {0, 2, 1, 3}));
-      const ir::TensorId v = b.Cont(b.Permute(
-          b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, 2 * h_dim * qkvd.nb[0])),
-                    Shape({hd, nh, L})),
-          {0, 2, 1, 3}));
+      const ir::TensorId q = b.Cont(
+          b.Permute(b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, 0)), Shape({hd, nh, L})),
+                    {0, 2, 1, 3}));
+      const ir::TensorId k_t =
+          b.Cont(b.Permute(b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, h_dim * qkvd.nb[0])),
+                                     Shape({hd, nh, L})),
+                           {0, 2, 1, 3}));
+      const ir::TensorId v = b.Cont(
+          b.Permute(b.Reshape(b.Cont(b.View(qkv, seg_sh, qkv_strides, 2 * h_dim * qkvd.nb[0])),
+                              Shape({hd, nh, L})),
+                    {0, 2, 1, 3}));
       const ir::TensorId scores = b.MatMul(k_t, q);  // [L_k, L_q, nh]
       const ir::TensorId attn_w =
           b.SoftMax(scores, attn_bias, {}, ir::SoftMaxParams{.scale = attn_scale});
@@ -556,8 +561,9 @@ std::expected<void, std::string> LiLiCorrReference(RefIO& io, std::span<const do
     LinearBiasRef(W(kLcTokenProj), W(kLcTokenBias), tok_emb, cfg.width, h_dim, L, tok_states);
 
     std::vector<double> pass_states;
-    LinearBiasRef(W(kLcPassProj), W(kLcPassBias), rows_all.subspan(col * cfg.width, n_slots * cfg.width),
-                  cfg.width, h_dim, n_slots, pass_states);
+    LinearBiasRef(W(kLcPassProj), W(kLcPassBias),
+                  rows_all.subspan(col * cfg.width, n_slots * cfg.width), cfg.width, h_dim, n_slots,
+                  pass_states);
 
     const std::span<const float> slot_emb = W(kLcSlotEmb);
     const std::span<const float> rank_emb = W(kLcRankEmb);
@@ -566,8 +572,7 @@ std::expected<void, std::string> LiLiCorrReference(RefIO& io, std::span<const do
       for (std::uint64_t j = 0; j < k; ++j) {
         const std::uint64_t idx = (i * k) + j;
         for (std::uint64_t d = 0; d < h_dim; ++d) {
-          h[(idx * h_dim) + d] = tok_states[(idx * h_dim) + d] +
-                                 pass_states[(i * h_dim) + d] +
+          h[(idx * h_dim) + d] = tok_states[(idx * h_dim) + d] + pass_states[(i * h_dim) + d] +
                                  feat_states[(idx * h_dim) + d] +
                                  static_cast<double>(slot_emb[(i * h_dim) + d]) +
                                  static_cast<double>(rank_emb[(j * h_dim) + d]);
@@ -577,8 +582,9 @@ std::expected<void, std::string> LiLiCorrReference(RefIO& io, std::span<const do
 
     // Anchor context projection.
     std::vector<double> anchor_state;
-    LinearBiasRef(W(kLcCtxProj), W(kLcCtxBias), std::span(io.side).subspan(s * cfg.width, cfg.width),
-                  cfg.width, h_dim, 1, anchor_state);
+    LinearBiasRef(W(kLcCtxProj), W(kLcCtxBias),
+                  std::span(io.side).subspan(s * cfg.width, cfg.width), cfg.width, h_dim, 1,
+                  anchor_state);
 
     // Attention bias [nh, L_q, L_k].
     std::vector<double> bias(nh * L * L, 0.0);
@@ -616,8 +622,8 @@ std::expected<void, std::string> LiLiCorrReference(RefIO& io, std::span<const do
     // 2 Lattice transformer layers.
     const double attn_scale = 1.0 / std::sqrt(static_cast<double>(hd));
     for (std::uint16_t layer = 0; layer < 2; ++layer) {
-      const auto lb = static_cast<std::size_t>(
-          base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
+      const auto lb =
+          static_cast<std::size_t>(base_role + (layer == 0 ? kLcL0AttnNorm : kLcL1AttnNorm));
       std::vector<double> x_norm = h;
       RmsRows(x_norm, h_dim, cfg.eps, io.weights.at(lb + 0));
       std::vector<double> qkv;
@@ -699,9 +705,9 @@ std::expected<void, std::string> LiLiCorrReference(RefIO& io, std::span<const do
     // Greedy candidate walk across slots 0..n_slots-1.
     std::uint64_t prev_idx = 0;
     for (std::uint64_t i = 0; i < n_slots; ++i) {
-      const std::span<const double> pred =
-          i == 0 ? std::span<const double>(anchor_out)
-                 : std::span<const double>(out_vec).subspan((((i - 1) * k) + prev_idx) * fdim, fdim);
+      const std::span<const double> pred = i == 0 ? std::span<const double>(anchor_out)
+                                                  : std::span<const double>(out_vec).subspan(
+                                                        (((i - 1) * k) + prev_idx) * fdim, fdim);
       double best = -std::numeric_limits<double>::infinity();
       std::uint64_t best_j = 0;
       for (std::uint64_t j = 0; j < k; ++j) {

@@ -552,11 +552,11 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
   // A typed-only speech pipeline (Whisper encoder-decoder, slice WH; Kokoro-82M
   // multi-stage TTS, slice P6c): typed encoder stages driven directly by request
   // edges, with no autoregressive LLM token stage.
-  const bool speech_typed_only =
-      spec.pipeline == PipelineKind::kSpeech && !out.token && !out.typed.empty() &&
-      std::ranges::all_of(out.typed, [&](std::uint16_t idx) {
-        return spec.stages[idx].role == StageRole::kEncoder;
-      });
+  const bool speech_typed_only = spec.pipeline == PipelineKind::kSpeech && !out.token &&
+                                 !out.typed.empty() &&
+                                 std::ranges::all_of(out.typed, [&](std::uint16_t idx) {
+                                   return spec.stages[idx].role == StageRole::kEncoder;
+                                 });
   const bool needs_token = spec.pipeline != PipelineKind::kVideo && !speech_typed_only;
   if (needs_token && (!out.token || *out.token != 0))
     return Refuse(kWhere, std::format("a {} pipeline's one token stage must come first",

@@ -203,8 +203,7 @@ class RewriteSelectionView {
     return view_.IncumbentArithmetic(graph, node);
   }
   std::optional<NumericalQualification> Qualification(NumericalChange change,
-                                                      const ir::Graph& graph,
-                                                      const ir::Node& node,
+                                                      const ir::Graph& graph, const ir::Node& node,
                                                       std::uint8_t weight_operand = 0) const {
     return view_.Qualification(change, graph, node, weight_operand);
   }

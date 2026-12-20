@@ -4368,8 +4368,9 @@ TEST_F(ImportSafetensorsFilesTest, MistralDualHfAndConsolidatedLayoutPrefersHf) 
   })");
   Write(model_dir / "model-00001-of-00001.safetensors",
         Shard({E("model.embed_tokens.weight", "F16", {16, 32})}));
-  Write(model_dir / "model.safetensors.index.json",
-        R"({"metadata":{}, "weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}})");
+  Write(
+      model_dir / "model.safetensors.index.json",
+      R"({"metadata":{}, "weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}})");
   // Sibling Mistral consolidated layout must not cause ambiguity when config.json + model* exist.
   Write(model_dir / "params.json", R"({"dim": 32, "n_layers": 1, "n_heads": 4, "n_kv_heads": 2})");
   Write(model_dir / "consolidated.safetensors",

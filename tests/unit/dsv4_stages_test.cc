@@ -1016,9 +1016,12 @@ TEST_F(Dsv4StagesTest, DenseQ8PairsShareOneQuantizationExactly) {
        {std::pair{GGML_TYPE_MXFP4,
                   std::vector<ggml_prec>{GGML_PREC_UNDEFINED, GGML_PREC_F8, GGML_PREC_Q4}},
         std::pair{GGML_TYPE_NVFP4, std::vector<ggml_prec>{GGML_PREC_UNDEFINED, GGML_PREC_Q4}}}) {
-    auto* w1 = Place(ggml_new_tensor_2d(c(), type, kWidth, 512), quantized_fp4(type, kWidth, 512, 424));
-    auto* w2 = Place(ggml_new_tensor_2d(c(), type, kWidth, 1024), quantized_fp4(type, kWidth, 1024, 425));
-    auto* xf = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 64), Normal(426, N(kWidth * 64)));
+    auto* w1 =
+        Place(ggml_new_tensor_2d(c(), type, kWidth, 512), quantized_fp4(type, kWidth, 512, 424));
+    auto* w2 =
+        Place(ggml_new_tensor_2d(c(), type, kWidth, 1024), quantized_fp4(type, kWidth, 1024, 425));
+    auto* xf =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 64), Normal(426, N(kWidth * 64)));
     for (const ggml_prec prec : precs) {
       const std::string what =
           std::format("{} prec={} 64 rows", ggml_type_name(type), static_cast<int>(prec));
@@ -1356,8 +1359,8 @@ TEST_F(Dsv4StagesTest, Mxfp4AndNvfp4ExpertPairAndGluWriteBackMatchSeparateProduc
                          quantized_fp4(GGML_TYPE_NVFP4, 512, 256 * 32, 461));
     auto* up_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_NVFP4, 512, 256, 32),
                        quantized_fp4(GGML_TYPE_NVFP4, 512, 256 * 32, 462));
-    auto* x_small = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 512, 1, 128),
-                          Normal(463, N(512 * 128)));
+    auto* x_small =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 512, 1, 128), Normal(463, N(512 * 128)));
     std::vector<std::int32_t> small_ids(128 * 2);
     for (std::size_t i = 0; i < small_ids.size(); ++i) {
       small_ids[i] = static_cast<std::int32_t>((i * 7U) % 32U);
@@ -1441,18 +1444,15 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& tc = cases[ci];
     const auto seed = static_cast<std::uint32_t>(700 + (ci * 10));
-    auto* gate_w =
-        Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
-              make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed, tc.up_scale_a,
-                          tc.up_scale_b, 1.0f / 1024));
-    auto* up_w =
-        Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
-              make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed + 1, tc.up_scale_a,
-                          tc.up_scale_b, 1.0f / 1024));
-    auto* down_w =
-        Place(ggml_new_tensor_3d(c(), tc.down_type, tc.n_mid, tc.k_in, tc.experts),
-              make_blocks(tc.down_type, tc.n_mid, tc.k_in * tc.experts, seed + 2, tc.down_scale_a,
-                          tc.down_scale_b, 1.0f / 2048));
+    auto* gate_w = Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
+                         make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed,
+                                     tc.up_scale_a, tc.up_scale_b, 1.0f / 1024));
+    auto* up_w = Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
+                       make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed + 1,
+                                   tc.up_scale_a, tc.up_scale_b, 1.0f / 1024));
+    auto* down_w = Place(ggml_new_tensor_3d(c(), tc.down_type, tc.n_mid, tc.k_in, tc.experts),
+                         make_blocks(tc.down_type, tc.n_mid, tc.k_in * tc.experts, seed + 2,
+                                     tc.down_scale_a, tc.down_scale_b, 1.0f / 2048));
     auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k_in, 1, kTokens),
                     Normal(seed + 3, N(tc.k_in * kTokens)));
     std::vector<std::int32_t> ids;

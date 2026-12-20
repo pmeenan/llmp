@@ -1233,13 +1233,15 @@ TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16UniformAccuracy) {
     // Prepare the exact same E4M3 codes/scales to build an independent FP64 reference.
     const std::uint64_t prep_bytes = ir::Fp8PreparedBytes(cs.k, cs.rows);
     void* prep = reinterpret_cast<void*>(Allocate(prep_bytes));
-    ASSERT_TRUE(decode::RunFp8Prepare(dx, cs.rows, cs.k, cs.k, prep, prep_bytes, nullptr).has_value());
+    ASSERT_TRUE(
+        decode::RunFp8Prepare(dx, cs.rows, cs.k, cs.k, prep, prep_bytes, nullptr).has_value());
     const std::uint64_t codes_padded = (cs.rows * cs.k + 255) / 256 * 256;
     const auto a_codes = Get<std::uint8_t>(prep, cs.rows * cs.k);
-    const auto a_scales =
-        Get<float>(static_cast<const std::byte*>(prep) + codes_padded, (cs.k / fp8::kGroup) * cs.rows);
+    const auto a_scales = Get<float>(static_cast<const std::byte*>(prep) + codes_padded,
+                                     (cs.k / fp8::kGroup) * cs.rows);
 
-    // Verify full output on smaller N, or representative slices including the N % 128 tail on 10304.
+    // Verify full output on smaller N, or representative slices including the N % 128 tail on
+    // 10304.
     std::vector<std::uint64_t> check_cols;
     if (cs.n <= 256) {
       for (std::uint64_t j = 0; j < cs.n; ++j) check_cols.push_back(j);
@@ -1261,7 +1263,8 @@ TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16UniformAccuracy) {
         }
         const float got = y_got[(r * cs.n) + j];
         ASSERT_TRUE(std::isfinite(got)) << "non-finite at r=" << r << " j=" << j;
-        const double rel = std::fabs(static_cast<double>(got) - acc) / std::max(1.0, std::fabs(acc));
+        const double rel =
+            std::fabs(static_cast<double>(got) - acc) / std::max(1.0, std::fabs(acc));
         max_rel = std::max(max_rel, rel);
       }
     }
@@ -1315,9 +1318,8 @@ TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16UniformAccuracy) {
       double max_bf16_rel = 0.0;
       for (std::size_t i = 0; i < yn; ++i) {
         const float got_f = from_bf16(y_bf16[i]);
-        const double rel =
-            std::fabs(static_cast<double>(got_f) - static_cast<double>(y_got[i])) /
-            std::max(1.0, std::fabs(static_cast<double>(y_got[i])));
+        const double rel = std::fabs(static_cast<double>(got_f) - static_cast<double>(y_got[i])) /
+                           std::max(1.0, std::fabs(static_cast<double>(y_got[i])));
         max_bf16_rel = std::max(max_bf16_rel, rel);
       }
       EXPECT_LT(max_bf16_rel, 1e-2);

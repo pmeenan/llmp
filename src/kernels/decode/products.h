@@ -143,7 +143,8 @@ struct Product {
   std::uint64_t x_head_stride = 0;
   ir::GluParams glu{};
   const float* c = nullptr;
-  const void* c_bf16 = nullptr;  // RunFp4Gemm: BF16 residual rows (16-byte aligned, outputs/stride % 8 == 0)
+  const void* c_bf16 =
+      nullptr;  // RunFp4Gemm: BF16 residual rows (16-byte aligned, outputs/stride % 8 == 0)
   std::uint64_t c_stride = 0;
   // RunFp8Gemm only (XM1): x's rows already quantized (RunFp8Prepare's
   // payload, ir::Fp8PreparedBytes), its codes and scales; the GEMM reads

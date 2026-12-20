@@ -140,12 +140,11 @@ CudaDeviceFacts ProbeDevice(int ordinal) {
   const auto clock_khz = Attribute(device, CU_DEVICE_ATTRIBUTE_CLOCK_RATE);
   const auto mem_clock_khz = Attribute(device, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE);
   const auto bus_width = Attribute(device, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH);
-  facts.peak_bw_gbps = EstimatePeakBandwidthGbps(
-      facts.major, facts.minor, mem_clock_khz.value_or(0), bus_width.value_or(0),
-      facts.integrated.value_or(false));
-  const PeakTops tops =
-      EstimatePeakTops(facts.major, facts.minor, facts.multiprocessors.value_or(0),
-                       clock_khz.value_or(0));
+  facts.peak_bw_gbps =
+      EstimatePeakBandwidthGbps(facts.major, facts.minor, mem_clock_khz.value_or(0),
+                                bus_width.value_or(0), facts.integrated.value_or(false));
+  const PeakTops tops = EstimatePeakTops(facts.major, facts.minor,
+                                         facts.multiprocessors.value_or(0), clock_khz.value_or(0));
   facts.peak_bf16_tops = tops.bf16;
   facts.peak_fp8_tops = tops.fp8;
   facts.peak_int8_tops = tops.int8;

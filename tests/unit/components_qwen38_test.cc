@@ -3313,7 +3313,8 @@ TEST(ComponentsQwen38Test, QsaAttentionSpeculativeVerifyRollbackMatchesSingleRow
       // Ground truth: 1-row-at-a-time decode for 12 tokens [start_past..start_past+12).
       std::vector<std::vector<double>> ref_outs;
       for (std::uint32_t i = 0; i < 12; ++i) {
-        ref_outs.push_back(run_ref(ref_state, start_past + i, std::span(&true_rows[start_past + i], 1)));
+        ref_outs.push_back(
+            run_ref(ref_state, start_past + i, std::span(&true_rows[start_past + i], 1)));
       }
 
       // Speculative verify B=8 (K=7): first `keep` rows match true_rows, remaining 8-keep are bad.
@@ -3329,13 +3330,15 @@ TEST(ComponentsQwen38Test, QsaAttentionSpeculativeVerifyRollbackMatchesSingleRow
         }
       }
       // Partial rejection (truncate rollback): past advances by `keep`, rejected indexer_k and
-      // indexer_blocks remain dirty until overwritten; continue decoding true_rows[start_past+keep..].
+      // indexer_blocks remain dirty until overwritten; continue decoding
+      // true_rows[start_past+keep..].
       std::uint32_t cur = start_past + keep;
       while (cur < start_past + 12) {
         const std::uint32_t idx = cur - start_past;
         const auto got = run_ref(spec_state, cur, std::span(&true_rows[cur], 1));
         for (std::uint64_t j = 0; j < kWidth; ++j) {
-          EXPECT_NEAR(got[j], ref_outs[idx][j], 1e-6) << "post-rollback row " << idx << " col " << j;
+          EXPECT_NEAR(got[j], ref_outs[idx][j], 1e-6)
+              << "post-rollback row " << idx << " col " << j;
         }
         ++cur;
       }
@@ -3354,16 +3357,16 @@ TEST(ComponentsQwen38Test, QsaAttentionSpeculativeVerifyRollbackMatchesSingleRow
 TEST(ComponentsQwen38Test, MtpJoinedEmbeddingAndFusedHcInjectMatchReference) {
   // 1. embedding.mtp with joined=true on a 4-stream HC stage (Qwen4 GGUF MTP eh_proj).
   {
-    ComponentRef ref = C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("streams")),
-                                           P("joined", B(true))});
+    ComponentRef ref =
+        C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("streams")), P("joined", B(true))});
     auto in = MakeInstance(ref, kHcFacts, Site::kEmbedding, 0, 1);
     ASSERT_TRUE(in.has_value()) << in.error();
     const std::vector<format::TensorFormat> fmts{
-        Matrix(Encoding::kF32, kHcWidth, 40),          // table
-        Vector(kHcWidth),                              // norm_embd
-        Vector(1),                                     // fc_embd (unused)
-        Vector(kHcWidth * kStreams),                   // norm_hidden
-        Vector(1),                                     // fc_hidden (unused)
+        Matrix(Encoding::kF32, kHcWidth, 40),            // table
+        Vector(kHcWidth),                                // norm_embd
+        Vector(1),                                       // fc_embd (unused)
+        Vector(kHcWidth * kStreams),                     // norm_hidden
+        Vector(1),                                       // fc_hidden (unused)
         Matrix(Encoding::kF32, 2 * kHcWidth, kHcWidth),  // fc (joined eh_proj)
     };
     const std::array<std::uint64_t, 1> cells{9};
@@ -3505,8 +3508,8 @@ TEST(ComponentsQwen38Test, GgufMtpFoldClosureContainsOnlyNormPlusOne) {
   ASSERT_TRUE(target) << target.error();
   auto mtp_values = fam::Qwen38MtpValues(fam::Qwen38Flash(), 0);
   ASSERT_TRUE(mtp_values) << mtp_values.error();
-  auto composed =
-      spec::ComposeDrafter(*target, spec::mappings::Qwen38Mapping(), mtp, Sources().mtp, *mtp_values);
+  auto composed = spec::ComposeDrafter(*target, spec::mappings::Qwen38Mapping(), mtp, Sources().mtp,
+                                       *mtp_values);
   ASSERT_TRUE(composed) << composed.error();
   auto norm_closure = components::FoldTensors(*composed, 1, "norm.plus_one");
   ASSERT_TRUE(norm_closure) << norm_closure.error();
@@ -3523,10 +3526,10 @@ TEST(ComponentsQwen38Test, SideNgramHandlesMediaRowsAndStepAcceptsInjectedRows) 
   // side.ngram maps media keys (< -1) to media_token (or EOS when absent),
   // matching llama.cpp's llm_graph_input_ple, and refuses -1.
   const auto make_ngram = [](std::optional<std::int64_t> media_token) {
-    std::vector<Param> p{P("ngram", I(3)),           P("heads_per_ngram", I(1)),
-                         P("row", I(32)),            P("eos", I(99)),
-                         P("multipliers", L({3, 5, 7})), P("offsets", L({0, 40})),
-                         P("vocab", L({40, 40}))};
+    std::vector<Param> p{
+        P("ngram", I(3)),       P("heads_per_ngram", I(1)),     P("row", I(32)),
+        P("eos", I(99)),        P("multipliers", L({3, 5, 7})), P("offsets", L({0, 40})),
+        P("vocab", L({40, 40}))};
     if (media_token) p.push_back(P("media_token", I(*media_token)));
     std::ranges::sort(p, {}, &Param::name);
     return MakeInstance(C("side.ngram", std::move(p)), kHcFacts, Site::kSide, 0, 1);
@@ -3564,13 +3567,12 @@ TEST(ComponentsQwen38Test, SideNgramHandlesMediaRowsAndStepAcceptsInjectedRows) 
   planner::Segment seg = Seg(0, 4, 0, 64, 1);
   seg.embeds = true;
   const planner::StepShape shape{.segments = {seg}};
-  const Bindings bindings{.tensors = Sources().gguf.tensors,
-                          .state = &*layout,
-                          .artifacts = artifacts};
+  const Bindings bindings{
+      .tensors = Sources().gguf.tensors, .state = &*layout, .artifacts = artifacts};
   auto step = BuildStep(*spec, 0, shape, bindings);
   ASSERT_TRUE(step) << step.error();
-  EXPECT_TRUE(std::ranges::any_of(step->inputs,
-                                  [](const StepInput& in) { return in.kind == InputKind::kEmbeds; }));
+  EXPECT_TRUE(std::ranges::any_of(
+      step->inputs, [](const StepInput& in) { return in.kind == InputKind::kEmbeds; }));
   EXPECT_TRUE(std::ranges::any_of(
       step->inputs, [](const StepInput& in) { return in.kind == InputKind::kSideRows; }));
 }
@@ -3597,9 +3599,8 @@ TEST(ComponentsQwen38Test, QsaNonPowerOfTwoRatioFinalPrefill) {
     auto layout = StageLayout(*spec, 0, context, context);
     ASSERT_TRUE(layout) << layout.error();
     const planner::StepShape shape{.segments = {Seg(0, context, 0, context, 1)}};
-    const Bindings bindings{.tensors = Sources().gguf.tensors,
-                            .state = &*layout,
-                            .artifacts = artifacts};
+    const Bindings bindings{
+        .tensors = Sources().gguf.tensors, .state = &*layout, .artifacts = artifacts};
     auto step = BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step) << step.error();
   }

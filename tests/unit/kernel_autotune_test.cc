@@ -58,12 +58,13 @@ execution::Registry MakeTestMatMulRegistry() {
       .build = "build1",
       .variant = "default",
       .version = 1,
-      .capability = execution::Capability{
-          .op = ir::Primitive(ir::Op::kMatMul),
-          .operands = kRules,
-          .rung = execution::Rung::kNative,
-          .priority = 10,
-      },
+      .capability =
+          execution::Capability{
+              .op = ir::Primitive(ir::Op::kMatMul),
+              .operands = kRules,
+              .rung = execution::Rung::kNative,
+              .priority = 10,
+          },
   });
   impls.push_back(execution::Implementation{
       .name = "test.matmul.fast_alt",
@@ -73,12 +74,13 @@ execution::Registry MakeTestMatMulRegistry() {
       .build = "build1",
       .variant = "alt",
       .version = 1,
-      .capability = execution::Capability{
-          .op = ir::Primitive(ir::Op::kMatMul),
-          .operands = kRules,
-          .rung = execution::Rung::kNative,
-          .priority = 5,
-      },
+      .capability =
+          execution::Capability{
+              .op = ir::Primitive(ir::Op::kMatMul),
+              .operands = kRules,
+              .rung = execution::Rung::kNative,
+              .priority = 5,
+          },
   });
   auto reg = execution::Registry::Create(std::move(impls));
   EXPECT_TRUE(reg.has_value());
@@ -224,7 +226,8 @@ TEST(KernelAutotuneTest, BranchOverlapSaturationGb10VsRtx3080Ti) {
   };
 
   // Small decode branches under-fill both GPUs -> overlap on both.
-  const engine::BranchOverlapMetrics small{.cta_a = 32, .cta_b = 32, .working_set_bytes = 256 << 10};
+  const engine::BranchOverlapMetrics small{
+      .cta_a = 32, .cta_b = 32, .working_set_bytes = 256 << 10};
   EXPECT_TRUE(engine::ShouldOverlapBranchRegion(gb10, small));
   EXPECT_TRUE(engine::ShouldOverlapBranchRegion(rtx3080ti, small));
 
@@ -292,11 +295,12 @@ TEST(KernelAutotuneTest, PeakRooflineEstimationAndFakeDeviceTiming) {
   auto stream = dev->execution->CreateStream();
   ASSERT_TRUE(stream.has_value());
   int launches = 0;
-  auto elapsed = TimeOnDeviceStream(*dev->execution, *stream, 1, 4,
-                                    [&](providers::NativeStream) -> std::expected<void, std::string> {
-                                      ++launches;
-                                      return {};
-                                    });
+  auto elapsed =
+      TimeOnDeviceStream(*dev->execution, *stream, 1, 4,
+                         [&](providers::NativeStream) -> std::expected<void, std::string> {
+                           ++launches;
+                           return {};
+                         });
   ASSERT_TRUE(elapsed.has_value());
   EXPECT_EQ(launches, 5);
   EXPECT_GE(*elapsed, 0.0);
@@ -487,9 +491,16 @@ TEST(KernelAutotuneTest, MultiOpDecodePrefillSelectionAndPersistence) {
   std::vector<AutotuneShapeCandidate> shapes = {
       {.op = ir::Primitive(ir::Op::kMatMul), .k = 4096, .n = 4096},
       {.op = ir::Fused(ir::FusedKind::kMatMulGlu), .k = 4096, .n = 11008},
-      {.op = ir::Primitive(ir::Op::kMatMulId), .k = 2048, .n = 1024, .experts = 8,
+      {.op = ir::Primitive(ir::Op::kMatMulId),
+       .k = 2048,
+       .n = 1024,
+       .experts = 8,
        .active_experts = 2},
-      {.op = ir::Primitive(ir::Op::kAttention), .k = 128, .n = 128, .heads = 32, .kv_heads = 8,
+      {.op = ir::Primitive(ir::Op::kAttention),
+       .k = 128,
+       .n = 128,
+       .heads = 32,
+       .kv_heads = 8,
        .kv_len = 512},
   };
 
@@ -586,10 +597,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSuppo
           .build = "build1",
           .variant = "v",
           .version = 1,
-          .capability = execution::Capability{.op = op,
-                                              .operands = rules,
-                                              .rung = execution::Rung::kNative,
-                                              .priority = prio},
+          .capability =
+              execution::Capability{
+                  .op = op, .operands = rules, .rung = execution::Rung::kNative, .priority = prio},
       });
     }
   };
@@ -673,8 +683,8 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSuppo
         // Enforce the exact ggml/lower.cc:11588 typed-ports contract,
         // ggml/lower.cc:1202 listed-weights contract, and stateless no-kState contract.
         if (!std::ranges::equal(in.io.inputs, in.plan.graph.inputs()) ||
-            !std::ranges::equal(in.io.outputs, in.plan.graph.outputs()) ||
-            in.io.inputs.empty() || in.io.outputs.empty()) {
+            !std::ranges::equal(in.io.outputs, in.plan.graph.outputs()) || in.io.inputs.empty() ||
+            in.io.outputs.empty()) {
           return std::unexpected("lowering needs the graph's exact typed ports");
         }
         for (const auto& node : in.plan.graph.nodes()) {
@@ -683,9 +693,10 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSuppo
           }
           if (node.key.op == ir::Op::kWeight) {
             const ir::TensorId tid = node.out[0];
-            const bool listed = std::ranges::any_of(in.io.weights, [&](const components::StepWeight& w) {
-              return w.tensor == tid && !w.parts.empty();
-            });
+            const bool listed =
+                std::ranges::any_of(in.io.weights, [&](const components::StepWeight& w) {
+                  return w.tensor == tid && !w.parts.empty();
+                });
             if (!listed) {
               return std::unexpected("a weight the step does not list");
             }
@@ -929,15 +940,15 @@ TEST(KernelAutotuneTest, BackendStartupAutotunePinsVmmAndBudgetOnFailedCompletio
     }
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       if (fail_record) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown, .detail = "injected Record failure"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "injected Record failure"});
       }
       return inner.Record(s);
     }
     std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
       if (fail_query) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown, .detail = "injected Query failure"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "injected Query failure"});
       }
       return inner.Query(f);
     }
@@ -983,8 +994,8 @@ TEST(KernelAutotuneTest, BackendStartupAutotunePinsVmmAndBudgetOnFailedCompletio
 }
 
 TEST(KernelAutotuneTest, CacheAndMergePreserveDistinctOpsWithIdenticalDimensions) {
-  const auto temp_dir = std::filesystem::temp_directory_path() /
-                        ("llmp-autotune-ops-" + std::to_string(::getpid()));
+  const auto temp_dir =
+      std::filesystem::temp_directory_path() / ("llmp-autotune-ops-" + std::to_string(::getpid()));
   std::filesystem::remove_all(temp_dir);
   struct Cleanup {
     std::filesystem::path dir;
@@ -1164,8 +1175,7 @@ TEST(KernelAutotuneTest, StartupCapEnforcedWhenNodeBudgetZero) {
                                                /*startup_cap=*/std::uint64_t{8} << 20U,
                                                /*occupancy=*/std::uint64_t{4} << 20U,
                                                /*host_counted=*/0, /*token_charged=*/0,
-                                               /*request_charged=*/0, bytes,
-                                               [&](std::uint64_t) {
+                                               /*request_charged=*/0, bytes, [&](std::uint64_t) {
                                                  ++try_charge_calls;
                                                  return true;
                                                });
@@ -1216,8 +1226,8 @@ TEST(KernelAutotuneTest, TransientQueryFailureRecoversOriginalFenceAndAllowsDest
     std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
       if (fail_queries_remaining > 0) {
         --fail_queries_remaining;
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown, .detail = "transient Query failure"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "transient Query failure"});
       }
       return inner.Query(f);
     }
@@ -1472,7 +1482,8 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneRecoversFromVmmCreateFailureBefor
     std::vector<providers::AllocationClass> classes;
     std::uint64_t next_base = 0x10000000ULL;
     explicit FailingCreateVmm(const providers::VmmProvider& v)
-        : providers::VmmProvider(v.Granularity()), classes(v.Classes().begin(), v.Classes().end()) {}
+        : providers::VmmProvider(v.Granularity()),
+          classes(v.Classes().begin(), v.Classes().end()) {}
     std::span<const providers::AllocationClass> Classes() const override { return classes; }
     std::expected<std::uint64_t, providers::Failure> DoReserve(base::Bytes size) override {
       const std::uint64_t base = next_base;
@@ -1608,8 +1619,7 @@ TEST(KernelAutotuneTest, QueryCandidatesForShapePopulatesNaturalStridesForAllOps
   std::vector<execution::Implementation> impls;
   impls.push_back(make_stride_checking_impl("mm.a", ir::Primitive(ir::Op::kMatMul), 100));
   impls.push_back(make_stride_checking_impl("mm.b", ir::Primitive(ir::Op::kMatMul), 90));
-  impls.push_back(
-      make_stride_checking_impl("glu.a", ir::Fused(ir::FusedKind::kMatMulGlu), 100));
+  impls.push_back(make_stride_checking_impl("glu.a", ir::Fused(ir::FusedKind::kMatMulGlu), 100));
   impls.push_back(make_stride_checking_impl("glu.b", ir::Fused(ir::FusedKind::kMatMulGlu), 90));
   impls.push_back(make_stride_checking_impl("moe.a", ir::Primitive(ir::Op::kMatMulId), 100));
   impls.push_back(make_stride_checking_impl("moe.b", ir::Primitive(ir::Op::kMatMulId), 90));
@@ -2324,9 +2334,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneMoeIdsRetainedOnlyOnFinalFenceFai
       // Calls 2 and 3: two transient failures on MoE IDs upload fence (initial + inline retry).
       // Call 4+: outer recovery succeeds.
       if (query_calls == 2 || query_calls == 3) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "transient Query failure on MoE ids upload"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "transient Query failure on MoE ids upload"});
       }
       return inner.Query(f);
     }
@@ -2472,8 +2482,10 @@ TEST(KernelAutotuneTest, CacheAndMatchPreserveDistinctGluKindsAtIdenticalShape) 
   ASSERT_EQ(loaded->size(), 2U);
 
   const auto shapes = loaded->shapes();
-  const auto swi_it = std::ranges::find(shapes, ir::GluKind::kSwiGlu, &execution::TunedShape::glu_kind);
-  const auto ge_it = std::ranges::find(shapes, ir::GluKind::kGeGluTanh, &execution::TunedShape::glu_kind);
+  const auto swi_it =
+      std::ranges::find(shapes, ir::GluKind::kSwiGlu, &execution::TunedShape::glu_kind);
+  const auto ge_it =
+      std::ranges::find(shapes, ir::GluKind::kGeGluTanh, &execution::TunedShape::glu_kind);
   ASSERT_NE(swi_it, shapes.end());
   ASSERT_NE(ge_it, shapes.end());
   EXPECT_EQ(swi_it->implementation, "ggml.matmul_glu.swiglu_winner");
@@ -2781,9 +2793,8 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneEarlyExitAfterBindWorkspacesFence
       // Call 1 is the FillAsync fence (succeeds); call 2 is the post-BindWorkspaces
       // cleanup fence (fails).
       if (record_calls >= 2) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "cleanup fence Record failed"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "cleanup fence Record failed"});
       }
       return inner.Record(s);
     }
@@ -3135,9 +3146,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneMoeHostIdsBudgetAccountingAndDeni
           providers::FenceId f) override {
         ++query_calls;
         if (query_calls >= 2) {
-          return std::unexpected(providers::Failure{
-              .error = providers::ProviderError::kUnknown,
-              .detail = "permanent Query failure on MoE ids upload"});
+          return std::unexpected(
+              providers::Failure{.error = providers::ProviderError::kUnknown,
+                                 .detail = "permanent Query failure on MoE ids upload"});
         }
         return inner.Query(f);
       }
@@ -3320,9 +3331,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneMoeCopyAsyncQueuedErrorFencesOrRe
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       ++record_calls;
       if (fail_record_from > 0 && record_calls >= fail_record_from) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "injected Record failure after queued CopyAsync"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "injected Record failure after queued CopyAsync"});
       }
       return inner.Record(s);
     }
@@ -3543,9 +3554,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneInitialFillAsyncQueuedErrorFences
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       ++record_calls;
       if (fail_record) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "injected Record failure after queued FillAsync"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "injected Record failure after queued FillAsync"});
       }
       return inner.Record(s);
     }
@@ -3661,12 +3672,13 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneTimingMarkFailurePreservesWorkspa
         .build = "build1",
         .variant = "v" + std::to_string(i),
         .version = 1,
-        .capability = execution::Capability{
-            .op = ir::Primitive(ir::Op::kMatMul),
-            .operands = kRules,
-            .rung = execution::Rung::kNative,
-            .priority = static_cast<std::uint16_t>(100 - i),
-        },
+        .capability =
+            execution::Capability{
+                .op = ir::Primitive(ir::Op::kMatMul),
+                .operands = kRules,
+                .rung = execution::Rung::kNative,
+                .priority = static_cast<std::uint16_t>(100 - i),
+            },
     });
   }
   auto reg = execution::Registry::Create(std::move(impls));
@@ -3794,9 +3806,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneTimingMarkFailurePreservesWorkspa
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       ++record_calls;
       if (fail_record_from > 0 && record_calls >= fail_record_from) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "injected Record failure on final workspace drain"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "injected Record failure on final workspace drain"});
       }
       return inner.Record(s);
     }
@@ -3929,9 +3941,9 @@ TEST(KernelAutotuneTest, TimeOnDeviceStreamRetainsInFlightTimingMarksOnFenceFail
     }
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId) override {
       ++record_calls;
-      return std::unexpected(providers::Failure{
-          .error = providers::ProviderError::kUnknown,
-          .detail = "permanent Record failure after RecordTimingMark"});
+      return std::unexpected(
+          providers::Failure{.error = providers::ProviderError::kUnknown,
+                             .detail = "permanent Record failure after RecordTimingMark"});
     }
     std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
       return inner.Query(f);
@@ -4023,9 +4035,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneRetainsInFlightProgramAndSkipsSub
       // Queue a host-to-device copy reading this StepProgram's member buffer.
       // If the StepProgram were destroyed before the stream completes, draining
       // the stream would trigger a heap-use-after-free under ASan.
-      const auto st = providers::CopyAsync(native_stream, reinterpret_cast<void*>(dst_addr),
-                                           payload.data(), payload.size(),
-                                           providers::CopyKind::kHostToDevice);
+      const auto st =
+          providers::CopyAsync(native_stream, reinterpret_cast<void*>(dst_addr), payload.data(),
+                               payload.size(), providers::CopyKind::kHostToDevice);
       if (!st.ok()) {
         return std::unexpected(kernels::StepFailure{.detail = st.text()});
       }
@@ -4111,9 +4123,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneRetainsInFlightProgramAndSkipsSub
       ++record_calls;
       // Call 1: initial FillAsync (succeeds). Call 2+: candidate 0 timed fence (fails).
       if (record_calls >= 2) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "injected Record failure on candidate 0"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "injected Record failure on candidate 0"});
       }
       return inner.Record(s);
     }
@@ -4211,16 +4223,16 @@ TEST(KernelAutotuneTest, UnfencedWorkTracksRetryAndAvoidsDuplicateFences) {
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       ++record_calls;
       if (record_calls == fail_record_call) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown, .detail = "transient Record failure"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "transient Record failure"});
       }
       return inner.Record(s);
     }
     std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
       ++query_calls;
       if (query_calls == fail_query_call) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown, .detail = "transient Query failure"});
+        return std::unexpected(providers::Failure{.error = providers::ProviderError::kUnknown,
+                                                  .detail = "transient Query failure"});
       }
       return inner.Query(f);
     }
@@ -4385,9 +4397,9 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneRecoveredFenceDestroysDeferredTim
     std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
       ++record_calls;
       if (record_calls >= fail_start && (fail_end == 0 || record_calls <= fail_end)) {
-        return std::unexpected(providers::Failure{
-            .error = providers::ProviderError::kUnknown,
-            .detail = "injected Record failure during autotune timing"});
+        return std::unexpected(
+            providers::Failure{.error = providers::ProviderError::kUnknown,
+                               .detail = "injected Record failure during autotune timing"});
       }
       return inner.Record(s);
     }

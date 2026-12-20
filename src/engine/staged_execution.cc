@@ -1528,8 +1528,8 @@ Status StagedExecution::RunLoop(
 Status StagedExecution::RunLoopMulti(
     std::size_t initial_loop_stage,
     const std::function<bool(std::size_t current_stage, std::span<const std::byte> observed,
-                             std::vector<LoopPortUpdate>& next_ports,
-                             std::size_t& next_stage)>& on_step,
+                             std::vector<LoopPortUpdate>& next_ports, std::size_t& next_stage)>&
+        on_step,
     const std::function<bool()>& should_continue) {
   if (state_ && state_->generation_complete && !state_->unproven.active() &&
       !state_->flight.held() && !state_->released) {
@@ -1539,7 +1539,8 @@ Status StagedExecution::RunLoopMulti(
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->next != 0 || initial_loop_stage >= state_->parts.stages.size() || !on_step ||
       state_->parts.request.sequence.empty() ||
-      state_->parts.request.sequence.back().stage != initial_loop_stage || node_.InRequest(stream()))
+      state_->parts.request.sequence.back().stage != initial_loop_stage ||
+      node_.InRequest(stream()))
     return Error("staged loop order or stage is invalid");
   // Phase 2 stages only port-bound inputs; refuse host-filled loop stages upfront.
   if (std::ranges::any_of(state_->parts.stages[initial_loop_stage].inputs,
@@ -1577,7 +1578,8 @@ Status StagedExecution::RunLoopMulti(
     if (!s.generation_complete) s.next = 0;
   }};
 
-  const auto closure_for_stage = [&](std::size_t st) -> std::expected<catalog::Closure, std::string> {
+  const auto closure_for_stage =
+      [&](std::size_t st) -> std::expected<catalog::Closure, std::string> {
     auto ids = s.memory.extents();
     const auto model_extents = s.model->memory.extents();
     ids.insert(ids.end(), model_extents.begin(), model_extents.end());
@@ -1836,8 +1838,7 @@ Status StagedExecution::RunLoopMulti(
     return &*stage_cache[st];
   };
 
-  const auto flush_copies = [&](const std::vector<CopyOp>& copies,
-                                const char* label) -> Status {
+  const auto flush_copies = [&](const std::vector<CopyOp>& copies, const char* label) -> Status {
     if (copies.empty()) return {};
     s.flight.Retain(hold);
     const auto flushed = node_.Job(

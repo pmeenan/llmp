@@ -4983,7 +4983,8 @@ TEST_F(EngineLlmTest, CrossHistoryTurnOneHitAndPrincipalIsolation) {
   // repetition, but its suffix matches Branch 0's published cycle tokens.
   // Verify it gets an immediate turn-1 cross-conversation hit!
   const std::vector<std::int32_t> prompt1{50, 51, 52, 53, 54, 12, 13, 10, 11, 12};
-  const auto cross_hit = rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), prompt1, {}, 4);
+  const auto cross_hit =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), prompt1, {}, 4);
   EXPECT_EQ(cross_hit.source, llmp::execution::ProposalSource::kCrossHistory);
   EXPECT_GE(cross_hit.match_len, 5U);
   ASSERT_FALSE(cross_hit.tokens.empty());
@@ -5144,8 +5145,7 @@ TEST_F(EngineLlmTest, CrossHistoryBranchReuseNeverLeaksAcrossPrincipals) {
   EXPECT_TRUE(leak_b2_to_b.tokens.empty());
 
   // Sanity: scope_b DOES see its own prompt_b!
-  const auto own_b =
-      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_b, {}, 4);
+  const auto own_b = rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_b, {}, 4);
   EXPECT_EQ(own_b.source, llmp::execution::ProposalSource::kCrossHistory);
   EXPECT_EQ(own_b.tokens, (std::vector<std::int32_t>{17, 18, 19, 20}));
 
@@ -5234,8 +5234,7 @@ TEST_F(EngineLlmTest, CrossHistoryLivePublishAfterPrefillBeforeGenerationFinishe
     if (!checked_mid_flight) {
       checked_mid_flight = true;
       const std::vector<std::int32_t> query{41, 42, 43, 44, 45, 46};
-      const auto hit =
-          rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query, {}, 4);
+      const auto hit = rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query, {}, 4);
       EXPECT_EQ(hit.source, llmp::execution::ProposalSource::kCrossHistory);
       EXPECT_EQ(hit.tokens, (std::vector<std::int32_t>{47, 48, 49, 50}));
     }

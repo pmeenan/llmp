@@ -139,9 +139,10 @@ constexpr std::array kLfm2Tensors = {
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm"},
     TensorRule{
         .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
-    TensorRule{
-        .pattern = "blk.{layer}.exp_probs_b.bias", .slot = "moe", .role = "router_bias",
-        .optional = true},
+    TensorRule{.pattern = "blk.{layer}.exp_probs_b.bias",
+               .slot = "moe",
+               .role = "router_bias",
+               .optional = true},
     TensorRule{.pattern = names::kFfnGateExps.gguf,
                .slot = "moe",
                .role = "gate_experts",
@@ -284,8 +285,7 @@ constexpr std::array kLfm2KeyAliases = {
 };
 
 constexpr auto kLfm2TensorAliases = Aliases(
-    names::kTokenEmbd,
-    TensorAlias{"model.embedding_norm.weight", "token_embd_norm.weight"},
+    names::kTokenEmbd, TensorAlias{"model.embedding_norm.weight", "token_embd_norm.weight"},
     TensorAlias{"model.norm.weight", "token_embd_norm.weight"}, names::kOutput, names::kAttnNorm,
     TensorAlias{"model.layers.{layer}.operator_norm.weight", names::kAttnNorm.gguf},
     TensorAlias{"model.layers.{layer}.conv.in_proj.weight", "blk.{layer}.shortconv.in_proj.weight"},
@@ -296,8 +296,7 @@ constexpr auto kLfm2TensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.self_attn.q_layernorm.weight", names::kAttnQNorm.gguf},
     TensorAlias{"model.layers.{layer}.self_attn.k_layernorm.weight", names::kAttnKNorm.gguf},
     names::kAttnQNorm, names::kAttnKNorm,
-    TensorAlias{"model.layers.{layer}.ffn_norm.weight", names::kFfnNorm.gguf},
-    names::kFfnNorm,
+    TensorAlias{"model.layers.{layer}.ffn_norm.weight", names::kFfnNorm.gguf}, names::kFfnNorm,
     TensorAlias{"model.layers.{layer}.feed_forward.w1.weight", names::kFfnGate.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.w3.weight", names::kFfnUp.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.w2.weight", names::kFfnDown.gguf},

@@ -1432,9 +1432,8 @@ TEST(DrafterPipelineTest, Qwen4MtpDialectsCoverFusedBf16SplitFp8AndStandaloneGgu
   EXPECT_EQ(gguf_resolved->mapping.source_layers_key, "block_count");
   EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.nextn.eh_proj.weight"));
   const auto has_tensor = [](const spec::Mapping& m, std::string_view pattern) {
-    return std::ranges::any_of(m.tensors, [&](const spec::TensorRule& t) {
-      return t.pattern == pattern;
-    });
+    return std::ranges::any_of(m.tensors,
+                               [&](const spec::TensorRule& t) { return t.pattern == pattern; });
   };
   EXPECT_TRUE(has_tensor(gguf_resolved->mapping, "blk.{layer}.hc_attn_inject.weight"));
   EXPECT_TRUE(has_tensor(gguf_resolved->mapping, "blk.{layer}.hc_ffn_inject.weight"));
@@ -1570,9 +1569,9 @@ TEST(DrafterPipelineTest, BoltGgufNormalizesAndComposesWithLiLiCorrGguf) {
   const import::NormalizeOptions opts{.component = "lilicorr"};
   auto drafter_bound = import::NormalizationBound(*drafter_cp, {.component = "lilicorr"});
   ASSERT_TRUE(drafter_bound) << drafter_bound.error().ToString();
-  auto drafter_plan = import::Normalize(
-      std::move(*drafter_cp), {drafter_bound->metadata_bytes, drafter_bound->work_units}, &target,
-      opts);
+  auto drafter_plan =
+      import::Normalize(std::move(*drafter_cp),
+                        {drafter_bound->metadata_bytes, drafter_bound->work_units}, &target, opts);
   ASSERT_TRUE(drafter_plan) << drafter_plan.error().ToString();
 
   const spec::ModelSpec& composed = drafter_plan->spec();
@@ -1588,8 +1587,8 @@ TEST(DrafterPipelineTest, BoltGgufNormalizesAndComposesWithLiLiCorrGguf) {
 
   auto t_layout = components::StageLayout(composed, 0, 4096, 1);
   ASSERT_TRUE(t_layout) << t_layout.error();
-  const components::Bindings commit_bindings{
-      .tensors = target_plan->canonical().tensors, .state = &*t_layout};
+  const components::Bindings commit_bindings{.tensors = target_plan->canonical().tensors,
+                                             .state = &*t_layout};
   const planner::StepShape kept{
       .stage = 0,
       .phase = planner::Phase::kCommit,
@@ -1623,42 +1622,42 @@ TEST(DrafterPipelineTest, BuildCommitBindsWeightsForMamba2Stage) {
   stage.name = "target";
   stage.role = spec::StageRole::kTarget;
   stage.stream.width = kWidth;
-  stage.embedding = spec::ComponentRef{
-      .kind = "embedding.token",
-      .version = 1,
-      .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
+  stage.embedding =
+      spec::ComponentRef{.kind = "embedding.token",
+                         .version = 1,
+                         .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
   spec::Layer layer;
-  layer.components.push_back(spec::ComponentRef{
-      .kind = "attention.mamba2",
-      .version = 1,
-      .params = {{"heads", std::int64_t{kHeads}},
-                 {"head_dim", std::int64_t{kHeadDim}},
-                 {"state_size", std::int64_t{kStateSize}},
-                 {"groups", std::int64_t{kGroups}},
-                 {"conv", std::int64_t{kConv}},
-                 {"eps", 1e-5},
-                 {"a_log", false},
-                 {"conv_bias", true},
-                 {"placement", std::string("pre")}},
-      .weights = {{.role = "input_norm", .tensor = "blk.0.attn_norm.weight"},
-                  {.role = "in_proj", .tensor = "blk.0.ssm_in.weight"},
-                  {.role = "conv", .tensor = "blk.0.ssm_conv1d.weight"},
-                  {.role = "conv_bias", .tensor = "blk.0.ssm_conv1d.bias"},
-                  {.role = "dt_bias", .tensor = "blk.0.ssm_dt.bias"},
-                  {.role = "a", .tensor = "blk.0.ssm_a"},
-                  {.role = "d", .tensor = "blk.0.ssm_d"},
-                  {.role = "norm", .tensor = "blk.0.ssm_norm.weight"},
-                  {.role = "output", .tensor = "blk.0.ssm_out.weight"}}});
+  layer.components.push_back(
+      spec::ComponentRef{.kind = "attention.mamba2",
+                         .version = 1,
+                         .params = {{"heads", std::int64_t{kHeads}},
+                                    {"head_dim", std::int64_t{kHeadDim}},
+                                    {"state_size", std::int64_t{kStateSize}},
+                                    {"groups", std::int64_t{kGroups}},
+                                    {"conv", std::int64_t{kConv}},
+                                    {"eps", 1e-5},
+                                    {"a_log", false},
+                                    {"conv_bias", true},
+                                    {"placement", std::string("pre")}},
+                         .weights = {{.role = "input_norm", .tensor = "blk.0.attn_norm.weight"},
+                                     {.role = "in_proj", .tensor = "blk.0.ssm_in.weight"},
+                                     {.role = "conv", .tensor = "blk.0.ssm_conv1d.weight"},
+                                     {.role = "conv_bias", .tensor = "blk.0.ssm_conv1d.bias"},
+                                     {.role = "dt_bias", .tensor = "blk.0.ssm_dt.bias"},
+                                     {.role = "a", .tensor = "blk.0.ssm_a"},
+                                     {.role = "d", .tensor = "blk.0.ssm_d"},
+                                     {.role = "norm", .tensor = "blk.0.ssm_norm.weight"},
+                                     {.role = "output", .tensor = "blk.0.ssm_out.weight"}}});
   stage.layers.push_back(std::move(layer));
-  stage.heads.final_norm = spec::ComponentRef{
-      .kind = "norm.rms",
-      .version = 1,
-      .params = {{"eps", 1e-5}},
-      .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
-  stage.heads.output = spec::ComponentRef{
-      .kind = "head.linear",
-      .version = 1,
-      .weights = {{.role = "weight", .tensor = "output.weight"}}};
+  stage.heads.final_norm =
+      spec::ComponentRef{.kind = "norm.rms",
+                         .version = 1,
+                         .params = {{"eps", 1e-5}},
+                         .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+  stage.heads.output =
+      spec::ComponentRef{.kind = "head.linear",
+                         .version = 1,
+                         .weights = {{.role = "weight", .tensor = "output.weight"}}};
   model.stages.push_back(std::move(stage));
 
   const std::vector<spec::SourceTensor> tensors{
@@ -1716,19 +1715,20 @@ TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
     spec::ComponentRef ref{
         .kind = "head.linear",
         .version = 1,
-        .params = {
-            {.name = "gather", .value = true},
-            {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
-            {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
-            {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
-            {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
-            {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
-            {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
-            {.name = "lilicorr_eps", .value = 1e-6},
-            {.name = "lilicorr_vector_eps", .value = 1e-4},
-            {.name = "lilicorr_logit_scale", .value = 8.0},
-            {.name = "lilicorr_attn_bias", .value = pre_attn_bias},
-        },
+        .params =
+            {
+                {.name = "gather", .value = true},
+                {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
+                {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
+                {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
+                {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
+                {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
+                {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
+                {.name = "lilicorr_eps", .value = 1e-6},
+                {.name = "lilicorr_vector_eps", .value = 1e-4},
+                {.name = "lilicorr_logit_scale", .value = 8.0},
+                {.name = "lilicorr_attn_bias", .value = pre_attn_bias},
+            },
     };
     const StageFacts stage{.width = kWidth, .context = 256};
     auto inst = MakeInstance(ref, stage, Site::kOutput, 0, 0);
@@ -1766,7 +1766,8 @@ TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
           def->roles[rs.role].name == "lilicorr_same_bias" ||
           def->roles[rs.role].name == "lilicorr_attn_bias") {
         for (std::size_t idx = 0; idx < weights[rs.role].size(); ++idx) {
-          weights[rs.role][idx] = weights[rs.role][idx] * 24.0F + static_cast<float>(idx % 5) - 2.0F;
+          weights[rs.role][idx] =
+              weights[rs.role][idx] * 24.0F + static_cast<float>(idx % 5) - 2.0F;
         }
       }
     }
@@ -1775,14 +1776,27 @@ TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
     // seg 2 (anchor + 2 mask outputs < block_size - 1).
     const planner::StepShape step_shape{
         .phase = planner::Phase::kDraft,
-        .segments = {
-            planner::Segment{
-                .slot = 0, .rows = 1, .past = 2, .read_cells = 64, .outputs = 0, .greedy = false},
-            planner::Segment{
-                .slot = 1, .rows = 4, .past = 5, .read_cells = 64, .outputs = 3, .greedy = true},
-            planner::Segment{
-                .slot = 2, .rows = 3, .past = 7, .read_cells = 64, .outputs = 2, .greedy = true},
-        },
+        .segments =
+            {
+                planner::Segment{.slot = 0,
+                                 .rows = 1,
+                                 .past = 2,
+                                 .read_cells = 64,
+                                 .outputs = 0,
+                                 .greedy = false},
+                planner::Segment{.slot = 1,
+                                 .rows = 4,
+                                 .past = 5,
+                                 .read_cells = 64,
+                                 .outputs = 3,
+                                 .greedy = true},
+                planner::Segment{.slot = 2,
+                                 .rows = 3,
+                                 .past = 7,
+                                 .read_cells = 64,
+                                 .outputs = 2,
+                                 .greedy = true},
+            },
     };
     const std::uint64_t total_rows = 8;
     const std::uint64_t total_outputs = 5;
@@ -1868,19 +1882,20 @@ TEST(DrafterPipelineTest, LiLiCorrHeadLargeVocabNoVocabSoftmaxAndDescendingRankO
   spec::ComponentRef ref{
       .kind = "head.linear",
       .version = 1,
-      .params = {
-          {.name = "gather", .value = true},
-          {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
-          {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
-          {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
-          {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
-          {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
-          {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
-          {.name = "lilicorr_eps", .value = 1e-6},
-          {.name = "lilicorr_vector_eps", .value = 1e-4},
-          {.name = "lilicorr_logit_scale", .value = 8.0},
-          {.name = "lilicorr_attn_bias", .value = false},
-      },
+      .params =
+          {
+              {.name = "gather", .value = true},
+              {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
+              {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
+              {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
+              {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
+              {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
+              {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
+              {.name = "lilicorr_eps", .value = 1e-6},
+              {.name = "lilicorr_vector_eps", .value = 1e-4},
+              {.name = "lilicorr_logit_scale", .value = 8.0},
+              {.name = "lilicorr_attn_bias", .value = false},
+          },
   };
   const StageFacts stage{.width = kWidth, .context = 64};
   auto inst = MakeInstance(ref, stage, Site::kOutput, 0, 0);

@@ -1512,9 +1512,8 @@ std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values&
     return {};
   }
   const auto* flags = std::get_if<std::vector<std::int64_t>>(found);
-  const bool by_visits =
-      m.schedule.count_is_visits && !visits.empty() && flags != nullptr &&
-      flags->size() == visits.size();
+  const bool by_visits = m.schedule.count_is_visits && !visits.empty() && flags != nullptr &&
+                         flags->size() == visits.size();
   if (flags == nullptr ||
       (flags->size() != layers && flags->size() != layers + trailing && !by_visits)) {
     return Refuse(m.layer_flags_key, std::format("not a flag for each of {} layers", layers));
@@ -1523,9 +1522,10 @@ std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values&
     for (std::size_t v = 0; v < visits.size(); ++v) {
       const bool typed = types.at(visits[v] % types.size()) == m.layer_flag_type;
       if (((*flags)[v] != 0) != typed) {
-        return Refuse(m.layer_flags_key,
-                      std::format("visit {} (layer {}) is not of the mapping's layer types (\"{}\")",
-                                  v, visits[v], m.layer_types));
+        return Refuse(
+            m.layer_flags_key,
+            std::format("visit {} (layer {}) is not of the mapping's layer types (\"{}\")", v,
+                        visits[v], m.layer_types));
       }
     }
     return {};
@@ -2374,8 +2374,7 @@ const Mapping* FindMapping(std::string_view architecture) {
   }
   if (result) return result;
   for (const Mapping* m : Mappings()) {
-    if (m->role != StageRole::kDrafter || !MatchesArchitecture(*m, architecture) ||
-        m->version != 1)
+    if (m->role != StageRole::kDrafter || !MatchesArchitecture(*m, architecture) || m->version != 1)
       continue;
     if (result) return nullptr;
     result = m;
@@ -2986,12 +2985,10 @@ Status ValidateMapping(const Mapping& m) {
       };
       const bool shared_unlayered =
           !Layered(t.pattern) && shared_site(prior->site) && shared_site(slot->site);
-      const bool shared_layered =
-          Layered(t.pattern) && prior->site == Site::kLayer && slot->site == Site::kLayer &&
-          !t.target;
-      if (prior != slot && (shared_unlayered || shared_layered) &&
-          prior->layer_types.empty() && slot->layer_types.empty() &&
-          t.fallback.empty() && !t.unbound)
+      const bool shared_layered = Layered(t.pattern) && prior->site == Site::kLayer &&
+                                  slot->site == Site::kLayer && !t.target;
+      if (prior != slot && (shared_unlayered || shared_layered) && prior->layer_types.empty() &&
+          slot->layer_types.empty() && t.fallback.empty() && !t.unbound)
         return true;
       if (!Exclusive(*prior, *slot)) return false;
       if (prior->site == Site::kLayer && slot->site == Site::kLayer &&
@@ -3080,9 +3077,8 @@ Status ValidateMapping(const Mapping& m) {
         static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kListSize) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
          r.transform != Transform::kPlus && r.transform != Transform::kPlusRoundUp &&
-         r.transform != Transform::kLastOfTypeBefore &&
-         r.transform != Transform::kNot && r.transform != Transform::kListSize &&
-         r.type != ValueType::kReal) ||
+         r.transform != Transform::kLastOfTypeBefore && r.transform != Transform::kNot &&
+         r.transform != Transform::kListSize && r.type != ValueType::kReal) ||
         (r.transform == Transform::kNot &&
          (r.type != ValueType::kBool || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || !r.flag_text.empty() || !r.value.text.empty())) ||
@@ -3396,8 +3392,8 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
   };
   // A scheduled target's stage layers are visits, not its pattern's layers:
   // no facts (a drafter rule reading one refuses).
-  for (const char t : target_mapping.schedule.Empty() ? target_mapping.layer_types
-                                                      : std::string_view{}) {
+  for (const char t :
+       target_mapping.schedule.Empty() ? target_mapping.layer_types : std::string_view{}) {
     const std::string key = std::format("{}{}", kTargetLastLayer, t);
     if (std::ranges::contains(facts, key, &SourceValue::key)) {
       continue;
@@ -3524,8 +3520,8 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
           if (found != values.end()) {
             const auto* flag = std::get_if<bool>(&found->value);
             if (flag == nullptr) {
-              return Refuse(
-                  where, std::format("{} must be a boolean", recipe.sample_from_anchor_key));
+              return Refuse(where,
+                            std::format("{} must be a boolean", recipe.sample_from_anchor_key));
             }
             anchor_row = !*flag;
           }
@@ -3584,9 +3580,9 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
       }
       if (r.point == TapPoint::kPostFinalNorm) {
         if (entry != count) {
-          return Refuse(
-              where, std::format("read {}: {} post-final-norm entry {} != target layers {}",
-                                 read_name, r.layers_key, entry, count));
+          return Refuse(where,
+                        std::format("read {}: {} post-final-norm entry {} != target layers {}",
+                                    read_name, r.layers_key, entry, count));
         }
         tap_layer = 0;
       } else {
@@ -3608,14 +3604,13 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
     TapPoint point = r.point;
     if (r.point == TapPoint::kLayerOut && hc_streams) {
       const Param* mix = target_stage.stream.mixing->Find("mix");
-      const bool sinkhorn_hc = mix != nullptr &&
-                               std::holds_alternative<std::string>(mix->value) &&
+      const bool sinkhorn_hc = mix != nullptr && std::holds_alternative<std::string>(mix->value) &&
                                std::get<std::string>(mix->value) == "sinkhorn";
       const std::uint32_t next_layer = tap_layer + 1;
-      const bool next_has_hc_mix =
-          !sinkhorn_hc && next_layer < target_stage.layers.size() &&
-          std::ranges::any_of(target_stage.layers[next_layer].components,
-                              [](const ComponentRef& c) { return c.kind == "hc.mix"; });
+      const bool next_has_hc_mix = !sinkhorn_hc && next_layer < target_stage.layers.size() &&
+                                   std::ranges::any_of(
+                                       target_stage.layers[next_layer].components,
+                                       [](const ComponentRef& c) { return c.kind == "hc.mix"; });
       if (next_has_hc_mix) {
         point = TapPoint::kLayerMixed;
         tap_layer = next_layer;
@@ -3644,9 +3639,9 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
       const auto* list =
           found == values.end() ? nullptr : std::get_if<std::vector<std::int64_t>>(&found->value);
       if (list == nullptr || list->empty() || list->size() > target_stage.layers.size()) {
-        return Refuse(
-            where, std::format("read {}: {} must be a non-empty layer list within target layers",
-                               r.name, r.layers_key));
+        return Refuse(where,
+                      std::format("read {}: {} must be a non-empty layer list within target layers",
+                                  r.name, r.layers_key));
       }
       for (std::uint32_t i = 0; i < list->size(); ++i) {
         if (auto ok = emit_read(r, std::format("{}_{}", r.name, i), i); !ok) {

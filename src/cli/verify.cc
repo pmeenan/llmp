@@ -113,18 +113,16 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     const auto st = std::filesystem::symlink_status(p, entry_ec);
     return !entry_ec && std::filesystem::exists(st);
   };
-  const bool single_artifact = options.open.expected_id.has_value() ||
-                               options.open.expected_content.has_value() ||
-                               has_entry(target / "manifest.json") ||
-                               has_entry(target / "content.sha256") ||
-                               has_entry(target / "index.json") ||
-                               has_entry(target / "spec.json") ||
-                               has_entry(target / "data") ||
-                               has_entry(target / "meta");
+  const bool single_artifact =
+      options.open.expected_id.has_value() || options.open.expected_content.has_value() ||
+      has_entry(target / "manifest.json") || has_entry(target / "content.sha256") ||
+      has_entry(target / "index.json") || has_entry(target / "spec.json") ||
+      has_entry(target / "data") || has_entry(target / "meta");
   if (single_artifact) {
     auto report = artifact::VerifyArtifactDeep(target, options);
     if (!report) {
-      WriteAll(err, std::format("llmp verify: {}: {}\n", target.string(), report.error().ToString()));
+      WriteAll(err,
+               std::format("llmp verify: {}: {}\n", target.string(), report.error().ToString()));
       return kExitFailure;
     }
     if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", report->id,
@@ -170,7 +168,8 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     auto report = artifact::VerifyArtifactDeep(dir, options);
     if (!report) {
       ++failed;
-      WriteAll(err, std::format("fail {}: {}\n", dir.filename().string(), report.error().ToString()));
+      WriteAll(err,
+               std::format("fail {}: {}\n", dir.filename().string(), report.error().ToString()));
     } else {
       ++passed;
       if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", report->id,

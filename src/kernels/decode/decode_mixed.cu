@@ -41,8 +41,8 @@ __global__ void Exl3RingRowsKernel(Args a) {
   const std::uint32_t stream_words = (group * k_bits) / 16U;
   const std::uint32_t words_per_group = 1U + stream_words;
   const std::uint8_t* row_ptr = a.w.data + (static_cast<std::uint64_t>(id) * a.w.row_bytes);
-  const auto* grp_words =
-      reinterpret_cast<const std::uint16_t*>(row_ptr) + (static_cast<std::uint64_t>(g) * words_per_group);
+  const auto* grp_words = reinterpret_cast<const std::uint16_t*>(row_ptr) +
+                          (static_cast<std::uint64_t>(g) * words_per_group);
 
   const float scale = __half2float(__ushort_as_half(grp_words[0]));
   const std::uint32_t bit = tid * k_bits;
@@ -61,8 +61,8 @@ __global__ void Exl3RingRowsKernel(Args a) {
   state &= 0xFFFFU;
 
   const std::uint32_t prod = state * 0x83DCD12DU;
-  const std::uint32_t bsum = (prod & 255U) + ((prod >> 8U) & 255U) + ((prod >> 16U) & 255U) +
-                             ((prod >> 24U) & 255U);
+  const std::uint32_t bsum =
+      (prod & 255U) + ((prod >> 8U) & 255U) + ((prod >> 16U) & 255U) + ((prod >> 24U) & 255U);
   const float h = static_cast<float>(1024U + bsum);
   const float k_inv = __half2float(__ushort_as_half(0x1eeeU));
   const float k_bias = __half2float(__ushort_as_half(0xc931U));
@@ -99,8 +99,7 @@ Status LaunchExl3RingRows(const Args& args, Stream stream) {
                        static_cast<cudaStream_t>(stream)>>>(args);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
-    return std::unexpected(std::string("exl3.ring rows launch failed: ") +
-                           cudaGetErrorString(err));
+    return std::unexpected(std::string("exl3.ring rows launch failed: ") + cudaGetErrorString(err));
   }
   return {};
 }

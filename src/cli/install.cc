@@ -119,10 +119,8 @@ int Install(std::span<const std::string_view> args, std::FILE* out, std::FILE* e
     return kExitFailure;
   }
 
-  const std::filesystem::path archive_root =
-      archive_override.value_or(cfg->storage.checkpoints);
-  const std::filesystem::path store_dir =
-      store_override.value_or(cfg->storage.installed);
+  const std::filesystem::path archive_root = archive_override.value_or(cfg->storage.checkpoints);
+  const std::filesystem::path store_dir = store_override.value_or(cfg->storage.installed);
 
   auto tok = install::LoadHfToken(cfg->hub.token_file, std::filesystem::path(".env"));
   if (!tok) {

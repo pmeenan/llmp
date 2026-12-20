@@ -87,8 +87,8 @@ int main(int argc, char** argv) {
     std::error_code ec;
     const std::filesystem::path resolved = std::filesystem::canonical(target, ec);
     if (ec) {
-      WriteText(stderr,
-                std::format("llmp-verify: cannot resolve '{}': {}\n", target.string(), ec.message()));
+      WriteText(stderr, std::format("llmp-verify: cannot resolve '{}': {}\n", target.string(),
+                                    ec.message()));
       return kExitFailure;
     }
     std::filesystem::path normalized = target;
@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
       options.open.expected_id = normalized.filename().string();
     }
     const std::array<std::filesystem::path, 1> read_trees = {resolved};
-    if (auto ok = llmp::platform::ConfineSelf(
-            {.read = read_trees, .write = {}, .allow_fd_reopen = true});
+    if (auto ok =
+            llmp::platform::ConfineSelf({.read = read_trees, .write = {}, .allow_fd_reopen = true});
         !ok) {
       WriteText(stderr, std::format("llmp-verify: confinement failed: {}\n", ok.error()));
       return kExitFailure;
@@ -115,9 +115,8 @@ int main(int argc, char** argv) {
     return kExitFailure;
   }
 
-  WriteText(stdout,
-            std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", result->id,
-                        result->shards_checked, result->chunks_checked, result->metadata_checked,
-                        result->bytes_checked));
+  WriteText(stdout, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", result->id,
+                                result->shards_checked, result->chunks_checked,
+                                result->metadata_checked, result->bytes_checked));
   return kExitOk;
 }

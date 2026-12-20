@@ -151,7 +151,7 @@ class MockHubServer {
     bool lfs = false;
     std::string advertised_sha256;  // override to test mismatch
     bool send_corrupt_body = false;
-    int fail_503_once = 0;  // return HTTP 503 with HTML body on first N requests
+    int fail_503_once = 0;      // return HTTP 503 with HTML body on first N requests
     bool ignore_range = false;  // return 200 OK full body even if Range sent
   };
 
@@ -201,7 +201,7 @@ class MockHubServer {
  private:
   void Serve() {
     while (!stop_.load()) {
-      struct pollfd pfd {.fd = fd_, .events = POLLIN, .revents = 0};
+      struct pollfd pfd{.fd = fd_, .events = POLLIN, .revents = 0};
       if (::poll(&pfd, 1, 50) <= 0) continue;
       const int cfd = ::accept(fd_, nullptr, nullptr);
       if (cfd < 0) continue;
@@ -307,8 +307,8 @@ class MockHubServer {
         const std::size_t eq = range_hdr.find("bytes=");
         if (eq != std::string::npos) {
           const std::size_t dash = range_hdr.find('-', eq + 6);
-          const std::size_t start = static_cast<std::size_t>(
-              std::stoull(range_hdr.substr(eq + 6, dash - (eq + 6))));
+          const std::size_t start =
+              static_cast<std::size_t>(std::stoull(range_hdr.substr(eq + 6, dash - (eq + 6))));
           if (start < payload.size()) {
             const std::string slice = payload.substr(start);
             const std::string resp = std::format(
@@ -320,9 +320,9 @@ class MockHubServer {
           }
         }
       }
-      const std::string resp = std::format(
-          "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-          payload.size(), payload);
+      const std::string resp =
+          std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                      payload.size(), payload);
       send_all(resp);
       return;
     }
@@ -498,22 +498,22 @@ TEST(QuiescenceRemovalTest, RefusesDependentWaitsForLeaseAndDeletesCleanly) {
 
   WriteFile(store / target_id / "manifest.json",
             std::format("{{\"id\":\"{}\",\"format_version\":1}}", target_id));
-  WriteFile(store / dep_id / "composition.json",
-            std::format("{{\"id\":\"{}\",\"stages\":[{{\"artifact\":\"{}\"}}]}}", dep_id,
-                        target_id));
+  WriteFile(
+      store / dep_id / "composition.json",
+      std::format("{{\"id\":\"{}\",\"stages\":[{{\"artifact\":\"{}\"}}]}}", dep_id, target_id));
 
   llmp::management::ArtifactLeaseTracker leases;
 
   // 1. Refused while another artifact references target_id.
-  auto blocked_dep =
-      llmp::management::RemoveArtifactQuiesced(store, target_id, leases, std::chrono::milliseconds(50));
+  auto blocked_dep = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                              std::chrono::milliseconds(50));
   ASSERT_FALSE(blocked_dep.has_value());
   EXPECT_NE(blocked_dep.error().find(dep_id), std::string::npos);
   EXPECT_TRUE(fs::exists(store / target_id));
 
   // Remove the dependent composition first.
-  auto rm_dep =
-      llmp::management::RemoveArtifactQuiesced(store, dep_id, leases, std::chrono::milliseconds(50));
+  auto rm_dep = llmp::management::RemoveArtifactQuiesced(store, dep_id, leases,
+                                                         std::chrono::milliseconds(50));
   ASSERT_TRUE(rm_dep.has_value()) << rm_dep.error();
   EXPECT_FALSE(fs::exists(store / dep_id));
 
@@ -531,8 +531,8 @@ TEST(QuiescenceRemovalTest, RefusesDependentWaitsForLeaseAndDeletesCleanly) {
   // 2. Active lease held longer than timeout -> refuses without deleting.
   auto lease = leases.Acquire(target_id);
   ASSERT_TRUE(lease.has_value());
-  auto timed_out = llmp::management::RemoveArtifactQuiesced(
-      store, target_id, leases, std::chrono::milliseconds(40));
+  auto timed_out = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                            std::chrono::milliseconds(40));
   ASSERT_FALSE(timed_out.has_value());
   EXPECT_TRUE(fs::exists(store / target_id));
 
@@ -541,8 +541,8 @@ TEST(QuiescenceRemovalTest, RefusesDependentWaitsForLeaseAndDeletesCleanly) {
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     lease->Release();
   });
-  auto ok = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
-                                                     std::chrono::seconds(2));
+  auto ok =
+      llmp::management::RemoveArtifactQuiesced(store, target_id, leases, std::chrono::seconds(2));
   releaser.join();
   ASSERT_TRUE(ok.has_value()) << ok.error();
   EXPECT_FALSE(fs::exists(store / target_id));
@@ -574,17 +574,16 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
         return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'c')};
       });
   llmp::management::ArtifactLeaseTracker leases;
-  llmp::management::ManagementServer server(
-      {.bind_address = "127.0.0.1",
-       .port = 0,
-       .endpoints = {},
-       .installed_dir = installed_dir,
-       .trace_dir = {},
-       .bearer_token = std::nullopt,
-       .allowed_hosts = {},
-       .quiescence_timeout = std::chrono::seconds(1),
-       .health_provider = {}},
-      jobs, leases);
+  llmp::management::ManagementServer server({.bind_address = "127.0.0.1",
+                                             .port = 0,
+                                             .endpoints = {},
+                                             .installed_dir = installed_dir,
+                                             .trace_dir = {},
+                                             .bearer_token = std::nullopt,
+                                             .allowed_hosts = {},
+                                             .quiescence_timeout = std::chrono::seconds(1),
+                                             .health_provider = {}},
+                                            jobs, leases);
   ASSERT_TRUE(server.Start().has_value());
   const std::uint16_t port = server.port();
   ASSERT_GT(port, 0);
@@ -603,16 +602,16 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
   EXPECT_EQ(origin_resp.find("Access-Control-Allow-Origin"), std::string::npos);
   // 3. Cross-site Sec-Fetch-Site rejected.
   EXPECT_EQ(ParseStatusCode(RawHttpExchange(
-                port,
-                std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                            "Sec-Fetch-Site: cross-site\r\n\r\n",
-                            port))),
+                port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Sec-Fetch-Site: cross-site\r\n\r\n",
+                                  port))),
             403);
   // 4. Mutating DELETE without Content-Type: application/json rejected (415).
-  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
-                port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-                                  art_id, port))),
-            415);
+  EXPECT_EQ(
+      ParseStatusCode(RawHttpExchange(
+          port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                            art_id, port))),
+      415);
   // 5. Adversarial browser/HTTP smuggling guards:
   //    - Bracketed IPv6 Host with trailing domain rejected
   EXPECT_EQ(ParseStatusCode(RawHttpExchange(
@@ -637,10 +636,10 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
                                   port))),
             400);
   //    - Path traversal on /llmp/v1/jobs/.. rejected with 400
-  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
-                port, std::format("GET /llmp/v1/jobs/.. HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-                                  port))),
-            400);
+  EXPECT_EQ(
+      ParseStatusCode(RawHttpExchange(
+          port, std::format("GET /llmp/v1/jobs/.. HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port))),
+      400);
 
   // Valid routes:
   const std::string health = RawHttpExchange(
@@ -812,12 +811,17 @@ TEST(HfInstallTest, DownloadResumeMismatchTokenAndSpaceCheck) {
 
   // 1. Full download + Range resume from existing partial + token sent in Authorization header.
   {
-    MockHubServer hub(
-        repo, commit,
-        {{"config.json",
-          {.content = cfg_bytes, .lfs = false, .advertised_sha256 = {}, .send_corrupt_body = false}},
-         {"demo-Q4_K_M.gguf",
-          {.content = gguf_bytes, .lfs = true, .advertised_sha256 = {}, .send_corrupt_body = false}}});
+    MockHubServer hub(repo, commit,
+                      {{"config.json",
+                        {.content = cfg_bytes,
+                         .lfs = false,
+                         .advertised_sha256 = {},
+                         .send_corrupt_body = false}},
+                       {"demo-Q4_K_M.gguf",
+                        {.content = gguf_bytes,
+                         .lfs = true,
+                         .advertised_sha256 = {},
+                         .send_corrupt_body = false}}});
     const std::uint16_t port = hub.Start();
 
     // Pre-create an orphaned partial holding the first 4096 bytes of demo-Q4_K_M.gguf.
@@ -874,13 +878,12 @@ TEST(HfInstallTest, DownloadResumeMismatchTokenAndSpaceCheck) {
   // 3. SHA-256 mismatch rejection deletes partial and never publishes final file.
   {
     const std::string bad_commit(40, 'b');
-    MockHubServer hub(
-        repo, bad_commit,
-        {{"corrupt.gguf",
-          {.content = gguf_bytes,
-           .lfs = true,
-           .advertised_sha256 = {},
-           .send_corrupt_body = true}}});
+    MockHubServer hub(repo, bad_commit,
+                      {{"corrupt.gguf",
+                        {.content = gguf_bytes,
+                         .lfs = true,
+                         .advertised_sha256 = {},
+                         .send_corrupt_body = true}}});
     const std::uint16_t port = hub.Start();
 
     llmp::install::ArchiveInstallRequest req;
@@ -903,22 +906,21 @@ TEST(HfInstallTest, DownloadResumeMismatchTokenAndSpaceCheck) {
   //    200 OK fallback on Range request truncates and restarts cleanly.
   {
     const std::string retry_commit(40, 'c');
-    MockHubServer hub(
-        repo, retry_commit,
-        {{"resume-503.gguf",
-          {.content = gguf_bytes,
-           .lfs = true,
-           .advertised_sha256 = {},
-           .send_corrupt_body = false,
-           .fail_503_once = 1,
-           .ignore_range = false}},
-         {"ignore-range.gguf",
-          {.content = gguf_bytes,
-           .lfs = true,
-           .advertised_sha256 = {},
-           .send_corrupt_body = false,
-           .fail_503_once = 0,
-           .ignore_range = true}}});
+    MockHubServer hub(repo, retry_commit,
+                      {{"resume-503.gguf",
+                        {.content = gguf_bytes,
+                         .lfs = true,
+                         .advertised_sha256 = {},
+                         .send_corrupt_body = false,
+                         .fail_503_once = 1,
+                         .ignore_range = false}},
+                       {"ignore-range.gguf",
+                        {.content = gguf_bytes,
+                         .lfs = true,
+                         .advertised_sha256 = {},
+                         .send_corrupt_body = false,
+                         .fail_503_once = 0,
+                         .ignore_range = true}}});
     const std::uint16_t port = hub.Start();
 
     const fs::path retry_rev_dir = archive_root / "hf" / (repo + "@" + retry_commit);
@@ -1610,8 +1612,8 @@ TEST(QuiescenceRemovalTest, DependencyScanSurvivesInterveningArtifactsAndRefuses
                   .has_value());
   const std::string corrupt_id(64, 'e');
   WriteFile(store / corrupt_id / "manifest.json", "{not valid json");
-  auto refused_corrupt = llmp::management::RemoveArtifactQuiesced(
-      store, target_id, leases, std::chrono::milliseconds(50));
+  auto refused_corrupt = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                                  std::chrono::milliseconds(50));
   ASSERT_FALSE(refused_corrupt.has_value());
   EXPECT_NE(refused_corrupt.error().find("corrupt"), std::string::npos);
   EXPECT_TRUE(fs::is_directory(store / target_id));
@@ -1620,12 +1622,13 @@ TEST(QuiescenceRemovalTest, DependencyScanSurvivesInterveningArtifactsAndRefuses
   // A symlinked store entry must also fail closed rather than being skipped.
   const std::string link_id(64, 'f');
   const fs::path external_comp = tmp.path / "external-comp";
-  WriteFile(external_comp / "manifest.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
-                        link_id, target_id));
+  WriteFile(
+      external_comp / "manifest.json",
+      std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                  link_id, target_id));
   fs::create_directory_symlink(external_comp, store / link_id);
-  auto refused_symlink = llmp::management::RemoveArtifactQuiesced(
-      store, target_id, leases, std::chrono::milliseconds(50));
+  auto refused_symlink = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                                  std::chrono::milliseconds(50));
   ASSERT_FALSE(refused_symlink.has_value());
   EXPECT_NE(refused_symlink.error().find("symlink"), std::string::npos);
   EXPECT_TRUE(fs::is_directory(store / target_id));
@@ -1825,8 +1828,7 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
   // 3. DELETE cannot race with an in-flight publish of the same ID, and an
   //    in-progress DELETE blocks a new publication grant for that ID.
   {
-    WriteFile(installed_dir / art_del / "manifest.json",
-              std::format("{{\"id\":\"{}\"}}", art_del));
+    WriteFile(installed_dir / art_del / "manifest.json", std::format("{{\"id\":\"{}\"}}", art_del));
     worker_at_barrier.store(false);
     release_barrier.store(false);
     auto j = mgr.SubmitImportJob(ckpt_dir / "src", "delete-race");
@@ -1835,8 +1837,8 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     // While publish is in flight after grant, DELETE must time out waiting on the publish lease.
-    auto rm_during = llmp::management::RemoveArtifactQuiesced(
-        installed_dir, art_del, leases, std::chrono::milliseconds(40));
+    auto rm_during = llmp::management::RemoveArtifactQuiesced(installed_dir, art_del, leases,
+                                                              std::chrono::milliseconds(40));
     EXPECT_FALSE(rm_during.has_value());
     release_barrier.store(true);
     mgr.WaitAll();
@@ -1929,13 +1931,12 @@ TEST(HfInstallTest, ArchiveOnlyRerunPreservesProvenanceMetadata) {
   const std::string gguf_bytes(2048, 'P');
   const std::string gguf_sha = Sha256Hex(gguf_bytes);
 
-  MockHubServer hub(
-      repo, commit,
-      {{"prov-Q4_K_M.gguf",
-        {.content = gguf_bytes,
-         .lfs = true,
-         .advertised_sha256 = gguf_sha,
-         .send_corrupt_body = false}}});
+  MockHubServer hub(repo, commit,
+                    {{"prov-Q4_K_M.gguf",
+                      {.content = gguf_bytes,
+                       .lfs = true,
+                       .advertised_sha256 = gguf_sha,
+                       .send_corrupt_body = false}}});
   const std::uint16_t port = hub.Start();
 
   // Seed archive root, downloaded file, and populated manifest with prior fetch
@@ -2034,38 +2035,41 @@ TEST(ManagementInstallTest, NonSystemdArchiveImportPassesNoArchiveEventAndPreser
   const fs::path gguf_path = rev_dir / "demo-Q4_K_M.gguf";
   const std::string gguf_bytes = "not-a-real-gguf";
   WriteFile(gguf_path, gguf_bytes);
-  WriteFile(rev_dir / "llmp-archive.json",
-            std::format("{{\"archived\":\"2026-01-01T00:00:00Z\",\"commit\":\"{}\","
-                        "\"files\":[{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"demo-Q4_K_M.gguf\","
-                        "\"present\":true,\"sha256\":\"{}\",\"size\":{}}}],"
-                        "\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,"
-                        "\"hub\":{{\"base_models\":[],\"gated\":false,\"last_modified\":null,"
-                        "\"library_name\":null,\"license\":null,\"pipeline_tag\":null,"
-                        "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
-                        "\"origin\":\"hf\",\"repo\":\"org/demo\",\"updated\":\"2026-01-01T00:00:00Z\","
-                        "\"variants\":[{{\"bytes\":{},\"files\":[\"demo-Q4_K_M.gguf\"],"
-                        "\"id\":\"demo-Q4_K_M\",\"present\":true,\"role\":\"weights\"}}]}}\n",
-                        commit, std::string(40, 'f'), Sha256Hex(gguf_bytes), gguf_bytes.size(),
-                        gguf_bytes.size()));
+  WriteFile(
+      rev_dir / "llmp-archive.json",
+      std::format("{{\"archived\":\"2026-01-01T00:00:00Z\",\"commit\":\"{}\","
+                  "\"files\":[{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"demo-Q4_K_M.gguf\","
+                  "\"present\":true,\"sha256\":\"{}\",\"size\":{}}}],"
+                  "\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,"
+                  "\"hub\":{{\"base_models\":[],\"gated\":false,\"last_modified\":null,"
+                  "\"library_name\":null,\"license\":null,\"pipeline_tag\":null,"
+                  "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
+                  "\"origin\":\"hf\",\"repo\":\"org/demo\",\"updated\":\"2026-01-01T00:00:00Z\","
+                  "\"variants\":[{{\"bytes\":{},\"files\":[\"demo-Q4_K_M.gguf\"],"
+                  "\"id\":\"demo-Q4_K_M\",\"present\":true,\"role\":\"weights\"}}]}}\n",
+                  commit, std::string(40, 'f'), Sha256Hex(gguf_bytes), gguf_bytes.size(),
+                  gguf_bytes.size()));
 
   const std::string expected_id(64, '7');
   const fs::path helper = tmp.path / "mock-llmp-archive";
   // Verify --no-archive-event is passed and request publication grant over inherited pipes.
-  WriteFile(helper,
-            std::format(
-                "#!/bin/sh\n"
-                "case \" $* \" in\n"
-                "  *\" --no-archive-event \"*) ;;\n"
-                "  *) echo \"missing --no-archive-event\" >&2; exit 2 ;;\n"
-                "esac\n"
-                "if [ -n \"$LLMP_PUBLISH_GRANT_REQ_FD\" ] && [ -n \"$LLMP_PUBLISH_GRANT_REP_FD\" ]; then\n"
-                "  printf 'GRANT {}\\n' >&\"$LLMP_PUBLISH_GRANT_REQ_FD\"\n"
-                "  IFS= read -r reply <&\"$LLMP_PUBLISH_GRANT_REP_FD\"\n"
-                "  if [ \"$reply\" != \"OK\" ]; then echo \"grant denied: $reply\" >&2; exit 3; fi\n"
-                "fi\n"
-                "echo \"published {}\"\n"
-                "exit 0\n",
-                expected_id, expected_id));
+  WriteFile(
+      helper,
+      std::format(
+          "#!/bin/sh\n"
+          "case \" $* \" in\n"
+          "  *\" --no-archive-event \"*) ;;\n"
+          "  *) echo \"missing --no-archive-event\" >&2; exit 2 ;;\n"
+          "esac\n"
+          "if [ -n \"$LLMP_PUBLISH_GRANT_REQ_FD\" ] && [ -n \"$LLMP_PUBLISH_GRANT_REP_FD\" ]; "
+          "then\n"
+          "  printf 'GRANT {}\\n' >&\"$LLMP_PUBLISH_GRANT_REQ_FD\"\n"
+          "  IFS= read -r reply <&\"$LLMP_PUBLISH_GRANT_REP_FD\"\n"
+          "  if [ \"$reply\" != \"OK\" ]; then echo \"grant denied: $reply\" >&2; exit 3; fi\n"
+          "fi\n"
+          "echo \"published {}\"\n"
+          "exit 0\n",
+          expected_id, expected_id));
   ASSERT_EQ(::chmod(helper.c_str(), 0755), 0);
 
   std::optional<std::string> prev_env;
@@ -2165,22 +2169,20 @@ TEST(JobManagerTest, MultiComponentGrantFirstInstallAndReuse) {
               .lock = nullptr,
               .build = "test",
               .architecture = "DemoPipeline",
-              .components =
-                  {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
-                   {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
+              .components = {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
+                             {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
               .files = {},
               .expected = {},
               .spec = std::nullopt,
               .variant = "",
-              .publish_grant =
-                  [&](std::string_view id, std::span<const std::string> refs)
-                      -> std::expected<void, llmp::import::Error> {
-                    if (auto g = ctx.request_publish_grant(id, refs); !g) {
-                      return std::unexpected(llmp::import::Error{
-                          .rule = llmp::import::Rule::kIo, .reason = g.error()});
-                    }
-                    return {};
-                  },
+              .publish_grant = [&](std::string_view id, std::span<const std::string> refs)
+                  -> std::expected<void, llmp::import::Error> {
+                if (auto g = ctx.request_publish_grant(id, refs); !g) {
+                  return std::unexpected(
+                      llmp::import::Error{.rule = llmp::import::Rule::kIo, .reason = g.error()});
+                }
+                return {};
+              },
           });
           if (!comp) return std::unexpected(comp.error().ToString());
           first_comp_id = comp->id;
@@ -2194,19 +2196,17 @@ TEST(JobManagerTest, MultiComponentGrantFirstInstallAndReuse) {
             .lock = nullptr,
             .build = "test",
             .architecture = "DemoPipeline",
-            .components =
-                {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
-                 {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
+            .components = {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
+                           {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
             .files = {},
             .expected = {},
             .spec = std::nullopt,
             .variant = "",
-            .publish_grant =
-                [&](std::string_view, std::span<const std::string>)
-                    -> std::expected<void, llmp::import::Error> {
-                  reuse_grant_calls.fetch_add(1);
-                  return {};
-                },
+            .publish_grant = [&](std::string_view, std::span<const std::string>)
+                -> std::expected<void, llmp::import::Error> {
+              reuse_grant_calls.fetch_add(1);
+              return {};
+            },
         });
         if (!comp) return std::unexpected(comp.error().ToString());
         EXPECT_TRUE(comp->reused);
@@ -2221,8 +2221,8 @@ TEST(JobManagerTest, MultiComponentGrantFirstInstallAndReuse) {
   // Component 1's publish lease MUST stay held until the whole job finishes,
   // blocking any concurrent DELETE while the composition is still being built.
   EXPECT_EQ(leases.ActiveLeases(comp1_id), 1U);
-  auto rm_blocked = llmp::management::RemoveArtifactQuiesced(
-      installed_dir, comp1_id, leases, std::chrono::milliseconds(40));
+  auto rm_blocked = llmp::management::RemoveArtifactQuiesced(installed_dir, comp1_id, leases,
+                                                             std::chrono::milliseconds(40));
   EXPECT_FALSE(rm_blocked.has_value());
   EXPECT_TRUE(fs::is_directory(installed_dir / comp1_id));
 
@@ -2344,8 +2344,7 @@ TEST(JobManagerTest, StaleDeleteGenerationAndMissingDependencyDenied) {
   mgr.WaitAll();
   auto j1_retry_done = mgr.GetJob(j1->id);
   ASSERT_TRUE(j1_retry_done.has_value());
-  EXPECT_EQ(j1_retry_done->status, llmp::management::JobStatus::kSucceeded)
-      << j1_retry_done->error;
+  EXPECT_EQ(j1_retry_done->status, llmp::management::JobStatus::kSucceeded) << j1_retry_done->error;
   EXPECT_TRUE(fs::is_directory(installed_dir / art_target));
 
   // (b) DELETE component completes before composition grant ->
@@ -2388,36 +2387,35 @@ TEST(HfInstallTest, DiffusersArchiveOnlyRerunPreservesSingleStarVariant) {
   const std::string tr_bytes(1024, 'M');
   const std::string vae_bytes(256, 'V');
 
-  MockHubServer hub(
-      repo, commit,
-      {{"model_index.json",
-        {.content = idx_bytes,
-         .lfs = false,
-         .advertised_sha256 = {},
-         .send_corrupt_body = false,
-         .fail_503_once = 0,
-         .ignore_range = false}},
-       {"text_encoder/model.safetensors",
-        {.content = te_bytes,
-         .lfs = true,
-         .advertised_sha256 = {},
-         .send_corrupt_body = false,
-         .fail_503_once = 0,
-         .ignore_range = false}},
-       {"transformer/model.safetensors",
-        {.content = tr_bytes,
-         .lfs = true,
-         .advertised_sha256 = {},
-         .send_corrupt_body = false,
-         .fail_503_once = 0,
-         .ignore_range = false}},
-       {"vae/model.safetensors",
-        {.content = vae_bytes,
-         .lfs = true,
-         .advertised_sha256 = {},
-         .send_corrupt_body = false,
-         .fail_503_once = 0,
-         .ignore_range = false}}});
+  MockHubServer hub(repo, commit,
+                    {{"model_index.json",
+                      {.content = idx_bytes,
+                       .lfs = false,
+                       .advertised_sha256 = {},
+                       .send_corrupt_body = false,
+                       .fail_503_once = 0,
+                       .ignore_range = false}},
+                     {"text_encoder/model.safetensors",
+                      {.content = te_bytes,
+                       .lfs = true,
+                       .advertised_sha256 = {},
+                       .send_corrupt_body = false,
+                       .fail_503_once = 0,
+                       .ignore_range = false}},
+                     {"transformer/model.safetensors",
+                      {.content = tr_bytes,
+                       .lfs = true,
+                       .advertised_sha256 = {},
+                       .send_corrupt_body = false,
+                       .fail_503_once = 0,
+                       .ignore_range = false}},
+                     {"vae/model.safetensors",
+                      {.content = vae_bytes,
+                       .lfs = true,
+                       .advertised_sha256 = {},
+                       .send_corrupt_body = false,
+                       .fail_503_once = 0,
+                       .ignore_range = false}}});
   const std::uint16_t port = hub.Start();
 
   WriteFile(archive_root / "llmp-archive-root.json",
@@ -2446,7 +2444,8 @@ TEST(HfInstallTest, DiffusersArchiveOnlyRerunPreservesSingleStarVariant) {
       "\"library_name\":\"diffusers\",\"license\":null,\"pipeline_tag\":null,"
       "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
       "\"origin\":\"hf\",\"repo\":\"{}\",\"updated\":\"2026-01-01T00:00:00Z\","
-      "\"variants\":[{{\"bytes\":{},\"detected\":{{\"arch\":\"qwen_image\",\"kind\":\"diffusers\"}},"
+      "\"variants\":[{{\"bytes\":{},\"detected\":{{\"arch\":\"qwen_image\",\"kind\":\"diffusers\"}}"
+      ","
       "\"files\":[\"text_encoder/model.safetensors\",\"transformer/model.safetensors\","
       "\"vae/model.safetensors\"],\"id\":\"*\",\"present\":true,\"role\":\"weights\"}}]}}\n",
       commit, GitBlobOidHex(idx_bytes), Sha256Hex(idx_bytes), idx_bytes.size(),
@@ -2608,10 +2607,11 @@ TEST(ManagementInstallTest, ConfinedManagedWhisperArchiveImportEndToEnd) {
             "{\"format\":\"llmp-archive-root\",\"format_version\":1}\n");
   WriteFile(rev_dir / "config.json", cfg);
   WriteFile(rev_dir / "model.safetensors", shard);
-  WriteFile(rev_dir / "llmp-archive.json",
-            std::format(
-                R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"{}","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"*","files":["model.safetensors"]}}]}})",
-                commit, cfg.size(), Sha256Hex(cfg), shard.size(), Sha256Hex(shard)));
+  WriteFile(
+      rev_dir / "llmp-archive.json",
+      std::format(
+          R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"{}","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"*","files":["model.safetensors"]}}]}})",
+          commit, cfg.size(), Sha256Hex(cfg), shard.size(), Sha256Hex(shard)));
 
   std::optional<std::string> prev_env;
   if (const char* old = std::getenv("LLMP_CLI_PROGRAM")) prev_env = old;
@@ -2730,17 +2730,16 @@ TEST(ManagementServerTest, CancelBetweenComponentGrantsDoesNotBlockHttpAndDenies
         return llmp::management::JobExecutionResult{.result_artifact_id = comp2_id};
       });
 
-  llmp::management::ManagementServer server(
-      {.bind_address = "127.0.0.1",
-       .port = 0,
-       .endpoints = {},
-       .installed_dir = installed_dir,
-       .trace_dir = {},
-       .bearer_token = std::nullopt,
-       .allowed_hosts = {},
-       .quiescence_timeout = std::chrono::seconds(1),
-       .health_provider = {}},
-      jobs, leases);
+  llmp::management::ManagementServer server({.bind_address = "127.0.0.1",
+                                             .port = 0,
+                                             .endpoints = {},
+                                             .installed_dir = installed_dir,
+                                             .trace_dir = {},
+                                             .bearer_token = std::nullopt,
+                                             .allowed_hosts = {},
+                                             .quiescence_timeout = std::chrono::seconds(1),
+                                             .health_provider = {}},
+                                            jobs, leases);
   ASSERT_TRUE(server.Start().has_value());
   const std::uint16_t port = server.port();
   ASSERT_GT(port, 0);
@@ -2754,10 +2753,9 @@ TEST(ManagementServerTest, CancelBetweenComponentGrantsDoesNotBlockHttpAndDenies
   // Send cancellation over loopback HTTP while the executor is paused after its
   // first component grant. Must return immediately without blocking the server.
   const std::string cancel_resp = RawHttpExchange(
-      port,
-      std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
-                  submitted->id, port));
+      port, std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                        submitted->id, port));
   EXPECT_EQ(ParseStatusCode(cancel_resp), 202) << cancel_resp;
   EXPECT_NE(cancel_resp.find("\"status\":\"running\""), std::string::npos) << cancel_resp;
   EXPECT_NE(cancel_resp.find("\"phase\":\"cancelling\""), std::string::npos) << cancel_resp;
@@ -2772,10 +2770,9 @@ TEST(ManagementServerTest, CancelBetweenComponentGrantsDoesNotBlockHttpAndDenies
   // Idempotent second cancel while cancelling must also return 202 and preserve
   // active publication leases until the worker exits.
   const std::string cancel_resp_2 = RawHttpExchange(
-      port,
-      std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
-                  submitted->id, port));
+      port, std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                        submitted->id, port));
   EXPECT_EQ(ParseStatusCode(cancel_resp_2), 202) << cancel_resp_2;
   EXPECT_GT(leases.ActiveLeases(comp1_id), 0U);
 
@@ -2916,9 +2913,9 @@ TEST(ManagementInstallTest, CliInstallWhisperRecordsCompositionIdOnFirstAndReuse
   auto run_install = [&]() {
     std::FILE* out = std::tmpfile();
     std::FILE* err = std::tmpfile();
-    const std::vector<std::string_view> argv = {"install",     repo,      "--store",    store_str,
-                                                "--archive",   archive_str, "--endpoint", endpoint,
-                                                "--init-root"};
+    const std::vector<std::string_view> argv = {"install",    repo,        "--store",
+                                                store_str,    "--archive", archive_str,
+                                                "--endpoint", endpoint,    "--init-root"};
     const int rc = llmp::cli::Run(argv, out, err);
     std::rewind(err);
     std::string err_text;
@@ -3008,8 +3005,7 @@ TEST(ManagementInstallTest, RecoveredRunningJobCancelSettlesOnLockReleaseAndAllo
   persisted.granted_artifact_ids = {art_id};
   persisted.publication_granted = true;
   persisted.lock_file = lock_path.string();
-  WriteFile(jobs_dir / (persisted.id + ".json"),
-            llmp::management::SerializeJobRecord(persisted));
+  WriteFile(jobs_dir / (persisted.id + ".json"), llmp::management::SerializeJobRecord(persisted));
 
   llmp::management::ArtifactLeaseTracker leases;
   std::atomic<int> retry_runs{0};
@@ -3101,18 +3097,16 @@ TEST(ManagementInstallTest, RecoveredRunningJobDestructorDoesNotHangWhileLockHel
   persisted.created_at = "2026-12-12T00:00:00Z";
   persisted.updated_at = "2026-12-12T00:00:01Z";
   persisted.lock_file = lock_path.string();
-  WriteFile(jobs_dir / (persisted.id + ".json"),
-            llmp::management::SerializeJobRecord(persisted));
+  WriteFile(jobs_dir / (persisted.id + ".json"), llmp::management::SerializeJobRecord(persisted));
 
   {
-    llmp::management::JobManager mgr(
-        {.state_dir = state_dir,
-         .installed_dir = installed_dir,
-         .checkpoints_dir = ckpt_dir,
-         .long_term_dir = std::nullopt,
-         .jobs_cgroup_root = std::nullopt,
-         .enforce_source_confinement = true,
-         .leases = nullptr});
+    llmp::management::JobManager mgr({.state_dir = state_dir,
+                                      .installed_dir = installed_dir,
+                                      .checkpoints_dir = ckpt_dir,
+                                      .long_term_dir = std::nullopt,
+                                      .jobs_cgroup_root = std::nullopt,
+                                      .enforce_source_confinement = true,
+                                      .leases = nullptr});
     auto settled = mgr.RecoverOnStartup();
     ASSERT_TRUE(settled.has_value()) << settled.error();
     EXPECT_EQ(*settled, 0U);
@@ -3209,8 +3203,7 @@ TEST(ManagementInstallTest, RecoveredImportHoldsLeasesOnReusedCompositionDepende
     auto submitted = live_mgr.SubmitImportJob(ckpt_dir / "src", "comp-grant-persist");
     ASSERT_TRUE(submitted.has_value()) << submitted.error();
     live_mgr.WaitAll();
-    auto parsed =
-        llmp::management::ParseJobRecord(ReadFile(jobs_dir / (submitted->id + ".json")));
+    auto parsed = llmp::management::ParseJobRecord(ReadFile(jobs_dir / (submitted->id + ".json")));
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_EQ(parsed->granted_artifact_ids, std::vector<std::string>{composition_id});
     EXPECT_EQ(parsed->leased_artifact_ids.size(), 2U);
@@ -3243,8 +3236,7 @@ TEST(ManagementInstallTest, RecoveredImportHoldsLeasesOnReusedCompositionDepende
   persisted.leased_artifact_ids = {composition_id, reused_comp_id};
   persisted.publication_granted = true;
   persisted.lock_file = lock_path.string();
-  WriteFile(jobs_dir / (persisted.id + ".json"),
-            llmp::management::SerializeJobRecord(persisted));
+  WriteFile(jobs_dir / (persisted.id + ".json"), llmp::management::SerializeJobRecord(persisted));
 
   llmp::management::ArtifactLeaseTracker leases;
   llmp::management::JobManager mgr({.state_dir = state_dir,
@@ -3262,8 +3254,8 @@ TEST(ManagementInstallTest, RecoveredImportHoldsLeasesOnReusedCompositionDepende
   // blocking RemoveArtifactQuiesced on the reused component.
   EXPECT_GT(leases.ActiveLeases(composition_id), 0U);
   EXPECT_GT(leases.ActiveLeases(reused_comp_id), 0U);
-  auto blocked = llmp::management::RemoveArtifactQuiesced(
-      installed_dir, reused_comp_id, leases, std::chrono::milliseconds(50));
+  auto blocked = llmp::management::RemoveArtifactQuiesced(installed_dir, reused_comp_id, leases,
+                                                          std::chrono::milliseconds(50));
   EXPECT_FALSE(blocked.has_value());
   EXPECT_TRUE(fs::is_directory(installed_dir / reused_comp_id));
 
@@ -3274,8 +3266,8 @@ TEST(ManagementInstallTest, RecoveredImportHoldsLeasesOnReusedCompositionDepende
 
   EXPECT_EQ(leases.ActiveLeases(composition_id), 0U);
   EXPECT_EQ(leases.ActiveLeases(reused_comp_id), 0U);
-  auto removed = llmp::management::RemoveArtifactQuiesced(
-      installed_dir, reused_comp_id, leases, std::chrono::milliseconds(50));
+  auto removed = llmp::management::RemoveArtifactQuiesced(installed_dir, reused_comp_id, leases,
+                                                          std::chrono::milliseconds(50));
   ASSERT_TRUE(removed.has_value()) << removed.error();
   EXPECT_FALSE(fs::exists(installed_dir / reused_comp_id));
 }
@@ -3498,9 +3490,10 @@ TEST(ManagementInstallTest, InterruptedReplacementReconciledBeforeDeleteAndBefor
   const std::string comp_a(64, 'b');
   WriteFile(installed_dir / dep_a / "manifest.json",
             std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_a));
-  WriteFile(staging / ("replace-backup-" + comp_a + "-job-r15a") / "composition.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
-                        comp_a, dep_a));
+  WriteFile(
+      staging / ("replace-backup-" + comp_a + "-job-r15a") / "composition.json",
+      std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                  comp_a, dep_a));
   ASSERT_FALSE(fs::exists(installed_dir / comp_a));
 
   llmp::management::ArtifactLeaseTracker leases;
@@ -3534,10 +3527,10 @@ TEST(ManagementInstallTest, InterruptedReplacementReconciledBeforeDeleteAndBefor
         }
         // Simulate fallback replacement crash: old composition moved into
         // `.staging/replace-backup-<comp_b>-*`, `store/<comp_b>` absent.
-        WriteFile(
-            staging / ("replace-backup-" + comp_b + "-job-r15b") / "composition.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
-                        comp_b, dep_b));
+        WriteFile(staging / ("replace-backup-" + comp_b + "-job-r15b") / "composition.json",
+                  std::format(
+                      "{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                      comp_b, dep_b));
         return std::unexpected("interrupted mid-replacement");
       });
 
@@ -3588,9 +3581,10 @@ TEST(ManagementServerTest, StartupRecoveryReconcilesInterruptedReplacementForHtt
 
   WriteFile(installed_dir / dep_id / "manifest.json",
             std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_id));
-  WriteFile(staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
-                        comp_id, dep_id));
+  WriteFile(
+      staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
+      std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                  comp_id, dep_id));
   ASSERT_FALSE(fs::exists(installed_dir / comp_id));
 
   // Seed a crashed running job whose lock is already free.
@@ -3621,42 +3615,39 @@ TEST(ManagementServerTest, StartupRecoveryReconcilesInterruptedReplacementForHtt
   EXPECT_EQ(*settled, 1U);
   EXPECT_TRUE(fs::is_directory(installed_dir / comp_id));
 
-  llmp::management::ManagementServer server(
-      {.bind_address = "127.0.0.1",
-       .port = 0,
-       .endpoints = {},
-       .installed_dir = installed_dir,
-       .trace_dir = {},
-       .bearer_token = std::nullopt,
-       .allowed_hosts = {},
-       .quiescence_timeout = std::chrono::seconds(1),
-       .health_provider = {}},
-      jobs, leases);
+  llmp::management::ManagementServer server({.bind_address = "127.0.0.1",
+                                             .port = 0,
+                                             .endpoints = {},
+                                             .installed_dir = installed_dir,
+                                             .trace_dir = {},
+                                             .bearer_token = std::nullopt,
+                                             .allowed_hosts = {},
+                                             .quiescence_timeout = std::chrono::seconds(1),
+                                             .health_provider = {}},
+                                            jobs, leases);
   ASSERT_TRUE(server.Start().has_value());
   const std::uint16_t port = server.port();
 
   // GET sees the restored composition (200, not 404).
   const std::string get_comp = RawHttpExchange(
-      port, std::format("GET /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", comp_id,
-                        port));
+      port,
+      std::format("GET /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", comp_id, port));
   EXPECT_EQ(ParseStatusCode(get_comp), 200) << get_comp;
 
   // DELETE on the referenced component is refused with 409 because the restored
   // composition depends on it.
   const std::string del_dep = RawHttpExchange(
-      port,
-      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                  dep_id, port));
+      port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                        dep_id, port));
   EXPECT_EQ(ParseStatusCode(del_dep), 409) << del_dep;
   EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
 
   // DELETE on the restored composition succeeds (200, not 404).
   const std::string del_comp = RawHttpExchange(
-      port,
-      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                  comp_id, port));
+      port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                        comp_id, port));
   EXPECT_EQ(ParseStatusCode(del_comp), 200) << del_comp;
   EXPECT_FALSE(fs::exists(installed_dir / comp_id));
 
@@ -3666,19 +3657,17 @@ TEST(ManagementServerTest, StartupRecoveryReconcilesInterruptedReplacementForHtt
             std::format("{{\"id\":\"{}\",\"format_version\":1}}", late_id));
   ASSERT_FALSE(fs::exists(installed_dir / late_id));
   const std::string del_late = RawHttpExchange(
-      port,
-      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                  late_id, port));
+      port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                        late_id, port));
   EXPECT_EQ(ParseStatusCode(del_late), 200) << del_late;
   EXPECT_FALSE(fs::exists(installed_dir / late_id));
 
   // Genuinely absent artifact still returns 404.
   const std::string del_missing = RawHttpExchange(
-      port,
-      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                  missing_id, port));
+      port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                        missing_id, port));
   EXPECT_EQ(ParseStatusCode(del_missing), 404) << del_missing;
 
   server.Stop();
@@ -3700,9 +3689,10 @@ TEST(QuiescenceRemovalTest, RefusesWhenStoreLockHeldDuringRestoration) {
   {
     auto held_lock = llmp::import::StoreLock::Acquire(installed_dir);
     ASSERT_TRUE(held_lock.has_value()) << held_lock.error().ToString();
-    WriteFile(staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
-              std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
-                          comp_id, dep_id));
+    WriteFile(
+        staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
+        std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                    comp_id, dep_id));
     ASSERT_FALSE(fs::exists(installed_dir / comp_id));
 
     llmp::management::ArtifactLeaseTracker leases;
@@ -3733,8 +3723,7 @@ TEST(QuiescenceRemovalTest, FailedRemovalGenerationPersistRollsBackMoveAndMemory
   fs::create_directories(installed_dir);
 
   const std::string art_id(64, '6');
-  const std::string manifest_body =
-      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  const std::string manifest_body = std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
   WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
 
   llmp::management::ArtifactLeaseTracker leases;
@@ -3891,9 +3880,9 @@ TEST(JobManagerTest, ReconcileStoreBeforeStartupRestoresInterruptedBackupBeforeO
   WriteFile(installed_dir / dep_id / "manifest.json",
             std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", dep_id));
   const fs::path backup_dir = staging / ("replace-backup-" + comp_id + "-interrupted");
-  WriteFile(backup_dir / "composition.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id,
-                        dep_id));
+  WriteFile(
+      backup_dir / "composition.json",
+      std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id, dep_id));
 
   ASSERT_FALSE(fs::exists(installed_dir / comp_id));
   ASSERT_TRUE(fs::is_directory(backup_dir));
@@ -3912,8 +3901,7 @@ TEST(JobManagerTest, ReconcileStoreBeforeStartupRestoresInterruptedBackupBeforeO
   model.composition = comp_id;
   std::vector<llmp::config::ModelEntry> models = {model};
   llmp::management::ArtifactLeaseTracker leases;
-  auto acquired =
-      llmp::management::AcquireConfiguredArtifactLeases(models, leases, installed_dir);
+  auto acquired = llmp::management::AcquireConfiguredArtifactLeases(models, leases, installed_dir);
   ASSERT_TRUE(acquired.has_value()) << acquired.error();
   EXPECT_EQ(leases.ActiveLeases(comp_id), 1U);
   EXPECT_EQ(leases.ActiveLeases(dep_id), 1U);
@@ -3933,9 +3921,9 @@ TEST(QuiescenceRemovalTest, FailedBackupRecoveryBlocksStoreLockAndComponentDelet
   WriteFile(installed_dir / dep_id / "manifest.json",
             std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", dep_id));
   const fs::path backup_dir = staging / ("replace-backup-" + comp_id + "-interrupted");
-  WriteFile(backup_dir / "composition.json",
-            std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id,
-                        dep_id));
+  WriteFile(
+      backup_dir / "composition.json",
+      std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id, dep_id));
 
   struct ChmodGuard {
     fs::path path;
@@ -3985,8 +3973,7 @@ TEST(QuiescenceRemovalTest, UncommittedRemovalFailureNeverMovesTargetOrLeavesTom
   fs::create_directories(staging);
 
   const std::string art_id(64, 'e');
-  const std::string manifest_body =
-      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  const std::string manifest_body = std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
   WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
 
   llmp::management::ArtifactLeaseTracker leases;
@@ -4088,8 +4075,7 @@ TEST(QuiescenceRemovalTest, FailedDeleteMoveRollsBackRemovalGenerationForQueuedR
   fs::create_directories(ckpt_dir / "src");
 
   const std::string art_id(64, 'a');
-  const std::string manifest_body =
-      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  const std::string manifest_body = std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
   WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
 
   llmp::management::ArtifactLeaseTracker leases1;
@@ -4258,17 +4244,16 @@ TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone)
                                      .jobs_cgroup_root = std::nullopt,
                                      .enforce_source_confinement = true,
                                      .leases = &leases});
-  llmp::management::ManagementServer server(
-      {.bind_address = "127.0.0.1",
-       .port = 0,
-       .endpoints = {},
-       .installed_dir = installed_dir,
-       .trace_dir = {},
-       .bearer_token = std::nullopt,
-       .allowed_hosts = {},
-       .quiescence_timeout = std::chrono::seconds(1),
-       .health_provider = {}},
-      jobs, leases);
+  llmp::management::ManagementServer server({.bind_address = "127.0.0.1",
+                                             .port = 0,
+                                             .endpoints = {},
+                                             .installed_dir = installed_dir,
+                                             .trace_dir = {},
+                                             .bearer_token = std::nullopt,
+                                             .allowed_hosts = {},
+                                             .quiescence_timeout = std::chrono::seconds(1),
+                                             .health_provider = {}},
+                                            jobs, leases);
   ASSERT_TRUE(server.Start().has_value());
   const std::uint16_t port = server.port();
 
@@ -4282,10 +4267,9 @@ TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone)
           return std::nullopt;
         });
     const std::string resp = RawHttpExchange(
-        port,
-        std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                    "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                    art_store, port));
+        port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                          art_store, port));
     EXPECT_EQ(ParseStatusCode(resp), 409) << resp;
     EXPECT_NE(resp.find("injected EIO on installed store"), std::string::npos) << resp;
     EXPECT_FALSE(fs::exists(installed_dir / art_store));
@@ -4306,10 +4290,9 @@ TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone)
           return std::nullopt;
         });
     const std::string resp = RawHttpExchange(
-        port,
-        std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                    "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
-                    art_staging, port));
+        port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                          art_staging, port));
     EXPECT_EQ(ParseStatusCode(resp), 409) << resp;
     EXPECT_NE(resp.find("injected EIO on staging dir"), std::string::npos) << resp;
     EXPECT_FALSE(fs::exists(installed_dir / art_staging));

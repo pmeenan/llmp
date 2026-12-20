@@ -735,9 +735,9 @@ TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
       offset += t.extent.bytes;
       c.tensors.push_back(std::move(t));
     };
-    add_bf16(prefix + "patch_embed.proj.weight",
-             channel_last_patch ? std::vector<std::uint64_t>{64, 2, 4, 4, 3}
-                                : std::vector<std::uint64_t>{64, 3, 2, 4, 4});
+    add_bf16(prefix + "patch_embed.proj.weight", channel_last_patch
+                                                     ? std::vector<std::uint64_t>{64, 2, 4, 4, 3}
+                                                     : std::vector<std::uint64_t>{64, 3, 2, 4, 4});
     add_bf16(prefix + "patch_embed.proj.bias", {64});
     add_bf16(prefix + "pos_embed.weight", {16, 64});
     add_bf16(prefix + "blocks.0.norm1.weight", {64});
@@ -914,10 +914,9 @@ TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
     // Missing .svh must be refused.
     auto missing_svh = valid;
     missing_svh.tensors.erase(
-        std::remove_if(missing_svh.tensors.begin(), missing_svh.tensors.end(),
-                       [](const im::Tensor& t) {
-                         return t.name == "model.visual.blocks.0.attn.q_proj.svh";
-                       }),
+        std::remove_if(
+            missing_svh.tensors.begin(), missing_svh.tensors.end(),
+            [](const im::Tensor& t) { return t.name == "model.visual.blocks.0.attn.q_proj.svh"; }),
         missing_svh.tensors.end());
     EXPECT_FALSE(im::PlanSpatialComponent(missing_svh, *exl3_mapping));
   }

@@ -807,7 +807,8 @@ TEST(ImportPipelineModelsTest, QwenImageComponentsAreTheV1Imports) {
   ASSERT_TRUE(id.has_value());
   const std::filesystem::path composition = store / *id;
   LLMP_SKIP_UNLESS_STAGED(path);
-  LLMP_SKIP_UNLESS_PUBLISHED("qwen-image", "qwen-image-text-encoder", "qwen-image-transformer", "qwen-image-vae");
+  LLMP_SKIP_UNLESS_PUBLISHED("qwen-image", "qwen-image-text-encoder", "qwen-image-transformer",
+                             "qwen-image-vae");
   if (!Exists(composition)) GTEST_FAIL() << "no published qwen-image composition " << composition;
   const auto c = ReadCheckpoint(path);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();

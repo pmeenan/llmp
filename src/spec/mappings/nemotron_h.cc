@@ -402,8 +402,8 @@ constexpr auto kNemotronHAuxiliary = [] {
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"nemotron_h.attention.layer_norm_epsilon",
                                    "duplicate layernorm epsilon beside rms epsilon"};
-  out[next++] = AuxiliaryNamespace{"nemotron_h.rope.dimension_count",
-                                   "rotary dimension for nope attention"};
+  out[next++] =
+      AuxiliaryNamespace{"nemotron_h.rope.dimension_count", "rotary dimension for nope attention"};
   out[next++] = AuxiliaryNamespace{"nemotron_h.rope.scaling.finetuned",
                                    "rotary finetuned flag for nope attention"};
   out[next++] = AuxiliaryNamespace{"nemotron_h.vocab_size",
@@ -445,7 +445,8 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"aux_loss_alpha", "training auxiliary loss weight"};
   out[next++] = AuxiliaryNamespace{"blockwise_members", "puzzle per-block field list"};
   out[next++] = AuxiliaryNamespace{"blockwise_members.", "puzzle per-block field list elements"};
-  out[next++] = AuxiliaryNamespace{"block_configs.block_type", "per-block type matching layers_block_type"};
+  out[next++] =
+      AuxiliaryNamespace{"block_configs.block_type", "per-block type matching layers_block_type"};
   out[next++] = AuxiliaryNamespace{"llm_config.model_type", "nested language model type"};
   out[next++] = AuxiliaryNamespace{"num_local_experts", "parent model expert count"};
   out[next++] = AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss weight"};
@@ -465,27 +466,24 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"projector_hidden_size", "multimodal vision projector width"};
   out[next++] = AuxiliaryNamespace{"ps_version", "multimodal pixel shuffle version"};
   out[next++] = AuxiliaryNamespace{"sound_context_token", "multimodal audio placeholder token"};
-  out[next++] = AuxiliaryNamespace{"sound_context_token_id", "multimodal audio placeholder token id"};
+  out[next++] =
+      AuxiliaryNamespace{"sound_context_token_id", "multimodal audio placeholder token id"};
   out[next++] = AuxiliaryNamespace{"template", "multimodal conversation template name"};
   out[next++] = AuxiliaryNamespace{"use_thumbnail", "multimodal vision thumbnail flag"};
   out[next++] = AuxiliaryNamespace{"video_context_token", "multimodal video placeholder token"};
-  out[next++] = AuxiliaryNamespace{"video_context_token_id", "multimodal video placeholder token id"};
+  out[next++] =
+      AuxiliaryNamespace{"video_context_token_id", "multimodal video placeholder token id"};
   out[next++] = AuxiliaryNamespace{"video_pruning_rate", "multimodal video token pruning rate"};
-  out[next++] = AuxiliaryNamespace{"video_temporal_patch_size", "multimodal video temporal patch size"};
+  out[next++] =
+      AuxiliaryNamespace{"video_temporal_patch_size", "multimodal video temporal patch size"};
   out[next++] = AuxiliaryNamespace{"vision_final_layernorm", "multimodal vision layernorm flag"};
   out[next++] = AuxiliaryNamespace{"vit_hidden_size", "multimodal vision encoder width"};
   return out;
 }();
 
 constexpr std::array<std::string_view, 8> kNemotronHNulls{
-    "moe_latent_size",
-    "sliding_window",
-    "time_step_limit",
-    "ssm.time_step_limit",
-    "sound_config",
-    "mtp_num_hidden_layers",
-    "sound_context_token_id",
-    "video_context_token_id",
+    "moe_latent_size", "sliding_window",        "time_step_limit",        "ssm.time_step_limit",
+    "sound_config",    "mtp_num_hidden_layers", "sound_context_token_id", "video_context_token_id",
 };
 
 constexpr auto kNemotronHSemantic = [] {
@@ -500,8 +498,8 @@ constexpr auto kNemotronHSemantic = [] {
 }();
 
 constexpr std::array<std::string_view, 8> kNemotronHIgnoredPrefixes{
-    "mtp.",           "model.mtp.",       "backbone.mtp.",  "language_model.mtp.",
-    "vision_model.",  "vision_projector.", "mlp1.",         "sound_encoder."};
+    "mtp.",          "model.mtp.",        "backbone.mtp.", "language_model.mtp.",
+    "vision_model.", "vision_projector.", "mlp1.",         "sound_encoder."};
 
 constexpr std::array<std::string_view, 15> kNemotronHIgnoredTensors{
     "lm_head.input_scale",

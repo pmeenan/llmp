@@ -404,15 +404,13 @@ __global__ void QuantDecodeMmaKernel(const __grid_constant__ QuantAttnArgs a) {
       for (int w = 0; w < kWarps; ++w) {
         g_m = fmaxf(g_m, smem_m[w][m_idx]);
       }
-      float g_l = (a.splits == 1 && a.sinks != nullptr && !isinf(g_m))
-                      ? expf(a.sinks[head] - g_m)
-                      : 0.0f;
+      float g_l =
+          (a.splits == 1 && a.sinks != nullptr && !isinf(g_m)) ? expf(a.sinks[head] - g_m) : 0.0f;
       float w_scale[kWarps];
 #pragma unroll
       for (int w = 0; w < kWarps; ++w) {
-        const float s = (smem_l[w][m_idx] > 0.0f && !isinf(g_m))
-                            ? expf(smem_m[w][m_idx] - g_m)
-                            : 0.0f;
+        const float s =
+            (smem_l[w][m_idx] > 0.0f && !isinf(g_m)) ? expf(smem_m[w][m_idx] - g_m) : 0.0f;
         w_scale[w] = s;
         g_l += smem_l[w][m_idx] * s;
       }
@@ -509,9 +507,9 @@ __global__ void QuantPrefillMmaKernel(const __grid_constant__ QuantAttnArgs a) {
   constexpr int kBr = 64;
   constexpr int kBc = 32;
   constexpr int kDStride = D + 8;
-  constexpr int kKSteps = D / 16;  // 4 (D64), 8 (D128)
-  constexpr int kDTiles = D / 8;   // 8 (D64), 16 (D128)
-  constexpr int kNTiles = kBc / 8; // 4
+  constexpr int kKSteps = D / 16;   // 4 (D64), 8 (D128)
+  constexpr int kDTiles = D / 8;    // 8 (D64), 16 (D128)
+  constexpr int kNTiles = kBc / 8;  // 4
 
   const std::uint32_t q_tile = blockIdx.x;
   const std::uint32_t head = blockIdx.y;
@@ -528,12 +526,10 @@ __global__ void QuantPrefillMmaKernel(const __grid_constant__ QuantAttnArgs a) {
   const std::uint32_t r1 = r0 + 8;
 
   std::uint32_t q_frag[kKSteps][4];
-  const float* q_ptr0 = (r0 < a.rows)
-                            ? reinterpret_cast<const float*>(a.q + r0 * a.q_nb1 + head * a.q_nb2)
-                            : nullptr;
-  const float* q_ptr1 = (r1 < a.rows)
-                            ? reinterpret_cast<const float*>(a.q + r1 * a.q_nb1 + head * a.q_nb2)
-                            : nullptr;
+  const float* q_ptr0 =
+      (r0 < a.rows) ? reinterpret_cast<const float*>(a.q + r0 * a.q_nb1 + head * a.q_nb2) : nullptr;
+  const float* q_ptr1 =
+      (r1 < a.rows) ? reinterpret_cast<const float*>(a.q + r1 * a.q_nb1 + head * a.q_nb2) : nullptr;
 #pragma unroll
   for (int ks = 0; ks < kKSteps; ++ks) {
     const int k0 = ks * 16 + tid_in_group * 2;
@@ -677,14 +673,22 @@ __global__ void QuantPrefillMmaKernel(const __grid_constant__ QuantAttnArgs a) {
     for (int ks = 0; ks < 2; ++ks) {
       const int nt0 = ks * 2;
       const int nt1 = nt0 + 1;
-      const float p00 = (isinf(s_acc[nt0][0]) && s_acc[nt0][0] < 0.0f) ? 0.0f : expf(s_acc[nt0][0] - m0);
-      const float p01 = (isinf(s_acc[nt0][1]) && s_acc[nt0][1] < 0.0f) ? 0.0f : expf(s_acc[nt0][1] - m0);
-      const float p02 = (isinf(s_acc[nt0][2]) && s_acc[nt0][2] < 0.0f) ? 0.0f : expf(s_acc[nt0][2] - m1);
-      const float p03 = (isinf(s_acc[nt0][3]) && s_acc[nt0][3] < 0.0f) ? 0.0f : expf(s_acc[nt0][3] - m1);
-      const float p10 = (isinf(s_acc[nt1][0]) && s_acc[nt1][0] < 0.0f) ? 0.0f : expf(s_acc[nt1][0] - m0);
-      const float p11 = (isinf(s_acc[nt1][1]) && s_acc[nt1][1] < 0.0f) ? 0.0f : expf(s_acc[nt1][1] - m0);
-      const float p12 = (isinf(s_acc[nt1][2]) && s_acc[nt1][2] < 0.0f) ? 0.0f : expf(s_acc[nt1][2] - m1);
-      const float p13 = (isinf(s_acc[nt1][3]) && s_acc[nt1][3] < 0.0f) ? 0.0f : expf(s_acc[nt1][3] - m1);
+      const float p00 =
+          (isinf(s_acc[nt0][0]) && s_acc[nt0][0] < 0.0f) ? 0.0f : expf(s_acc[nt0][0] - m0);
+      const float p01 =
+          (isinf(s_acc[nt0][1]) && s_acc[nt0][1] < 0.0f) ? 0.0f : expf(s_acc[nt0][1] - m0);
+      const float p02 =
+          (isinf(s_acc[nt0][2]) && s_acc[nt0][2] < 0.0f) ? 0.0f : expf(s_acc[nt0][2] - m1);
+      const float p03 =
+          (isinf(s_acc[nt0][3]) && s_acc[nt0][3] < 0.0f) ? 0.0f : expf(s_acc[nt0][3] - m1);
+      const float p10 =
+          (isinf(s_acc[nt1][0]) && s_acc[nt1][0] < 0.0f) ? 0.0f : expf(s_acc[nt1][0] - m0);
+      const float p11 =
+          (isinf(s_acc[nt1][1]) && s_acc[nt1][1] < 0.0f) ? 0.0f : expf(s_acc[nt1][1] - m0);
+      const float p12 =
+          (isinf(s_acc[nt1][2]) && s_acc[nt1][2] < 0.0f) ? 0.0f : expf(s_acc[nt1][2] - m1);
+      const float p13 =
+          (isinf(s_acc[nt1][3]) && s_acc[nt1][3] < 0.0f) ? 0.0f : expf(s_acc[nt1][3] - m1);
 
       row_sum0 += (p00 + p01) + (p10 + p11);
       row_sum1 += (p02 + p03) + (p12 + p13);

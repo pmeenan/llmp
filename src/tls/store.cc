@@ -87,9 +87,9 @@ std::expected<ReadFileResult, std::string> ReadCredentialFile(const std::filesys
   const uid_t euid = ::geteuid();
   if (st.st_uid != 0 && st.st_uid != euid) {
     ::close(fd);
-    return std::unexpected(
-        std::format("{} is owned by uid {} (must be root or current user {})", path.string(),
-                    static_cast<unsigned>(st.st_uid), static_cast<unsigned>(euid)));
+    return std::unexpected(std::format("{} is owned by uid {} (must be root or current user {})",
+                                       path.string(), static_cast<unsigned>(st.st_uid),
+                                       static_cast<unsigned>(euid)));
   }
 
   const mode_t mode = st.st_mode & 07777;
@@ -103,9 +103,8 @@ std::expected<ReadFileResult, std::string> ReadCredentialFile(const std::filesys
     }
     if ((mode & 0020) != 0) {
       ::close(fd);
-      return std::unexpected(
-          std::format("{} is group-writable ({:04o}; rejected by D-063/D-065)", path.string(),
-                      static_cast<unsigned>(mode)));
+      return std::unexpected(std::format("{} is group-writable ({:04o}; rejected by D-063/D-065)",
+                                         path.string(), static_cast<unsigned>(mode)));
     }
   } else {
     if ((mode & 0022) != 0) {
@@ -118,8 +117,8 @@ std::expected<ReadFileResult, std::string> ReadCredentialFile(const std::filesys
 
   if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > kMaxCredFileBytes) {
     ::close(fd);
-    return std::unexpected(std::format("{} exceeds maximum size ({} bytes)", path.string(),
-                                       kMaxCredFileBytes));
+    return std::unexpected(
+        std::format("{} exceeds maximum size ({} bytes)", path.string(), kMaxCredFileBytes));
   }
 
   std::string bytes(static_cast<std::size_t>(st.st_size), '\0');
@@ -269,8 +268,7 @@ std::expected<LoadedPair, std::string> LoadCertificatePair(
     return std::unexpected("SSL_CTX_use_PrivateKey failed: " + detail::LastOpenSslError());
   }
   if (SSL_CTX_check_private_key(ctx.get()) != 1) {
-    return std::unexpected("private key does not match certificate: " +
-                           detail::LastOpenSslError());
+    return std::unexpected("private key does not match certificate: " + detail::LastOpenSslError());
   }
 
   return LoadedPair{
@@ -309,8 +307,7 @@ bool CertificateStore::CheckExpiryWarning(const Slot& slot,
   const auto remaining = slot.not_after - now;
   const auto threshold = std::chrono::hours(24LL * static_cast<long long>(expiry_warning_days_));
   if (remaining <= threshold) {
-    const auto hours_left =
-        std::chrono::duration_cast<std::chrono::hours>(remaining).count();
+    const auto hours_left = std::chrono::duration_cast<std::chrono::hours>(remaining).count();
     const std::string primary_name =
         slot.config.names.empty() ? "<unnamed>" : slot.config.names.front();
     EmitLog(LogSeverity::kWarn,
@@ -332,9 +329,8 @@ ReloadReport CertificateStore::LoadAll() {
       ++report.failed;
       const std::string primary_name =
           slot.config.names.empty() ? "<unnamed>" : slot.config.names.front();
-      EmitLog(LogSeverity::kError,
-              std::format("failed to load TLS certificate for {}: {}", primary_name,
-                          loaded.error()));
+      EmitLog(LogSeverity::kError, std::format("failed to load TLS certificate for {}: {}",
+                                               primary_name, loaded.error()));
       continue;
     }
     slot.ssl_ctx = std::move(loaded->ssl_ctx);

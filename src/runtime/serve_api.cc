@@ -178,8 +178,7 @@ std::expected<api::Listening, std::string> ResolveManagementBind(
   return listening;
 }
 
-std::expected<std::string, std::string> ReadManagementAuthToken(
-    const std::filesystem::path& path) {
+std::expected<std::string, std::string> ReadManagementAuthToken(const std::filesystem::path& path) {
   std::ifstream tf(path);
   if (!tf) {
     return std::unexpected(
@@ -187,8 +186,7 @@ std::expected<std::string, std::string> ReadManagementAuthToken(
   }
   std::string line;
   while (std::getline(tf, line)) {
-    while (!line.empty() &&
-           (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
       line.pop_back();
     }
     std::size_t start = 0;
@@ -198,9 +196,8 @@ std::expected<std::string, std::string> ReadManagementAuthToken(
     const std::string_view trimmed = std::string_view(line).substr(start);
     if (!trimmed.empty() && trimmed.front() != '#') {
       if (trimmed.size() > config::kMaxApiKeyBytes || base::Printable(trimmed) != trimmed) {
-        return std::unexpected(
-            std::format("[management] auth_token_file {} contains an invalid token",
-                        path.string()));
+        return std::unexpected(std::format(
+            "[management] auth_token_file {} contains an invalid token", path.string()));
       }
       return std::string(trimmed);
     }
@@ -411,8 +408,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       if (started && client.api_key_file) {
         std::ifstream kf(*client.api_key_file);
         if (!kf) {
-          started = std::unexpected(
-              std::format("could not open [client] api_key_file {}", client.api_key_file->string()));
+          started = std::unexpected(std::format("could not open [client] api_key_file {}",
+                                                client.api_key_file->string()));
         } else {
           std::size_t loaded = 0;
           std::string line;
@@ -428,15 +425,15 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             const std::string_view trimmed = std::string_view(line).substr(start);
             if (!trimmed.empty() && trimmed.front() != '#') {
               if (trimmed.size() > config::kMaxApiKeyBytes || base::Printable(trimmed) != trimmed) {
-                started = std::unexpected(std::format(
-                    "[client] api_key_file {} contains an invalid key",
-                    client.api_key_file->string()));
+                started =
+                    std::unexpected(std::format("[client] api_key_file {} contains an invalid key",
+                                                client.api_key_file->string()));
                 break;
               }
               if (options.api_keys.size() >= config::kMaxApiKeys) {
-                started = std::unexpected(std::format(
-                    "[client] api_key_file {} exceeds maximum of {} API keys",
-                    client.api_key_file->string(), config::kMaxApiKeys));
+                started = std::unexpected(
+                    std::format("[client] api_key_file {} exceeds maximum of {} API keys",
+                                client.api_key_file->string(), config::kMaxApiKeys));
                 break;
               }
               options.api_keys.emplace_back(trimmed);
@@ -444,9 +441,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             }
           }
           if (started && loaded == 0) {
-            started = std::unexpected(
-                std::format("[client] api_key_file {} contains no API keys",
-                            client.api_key_file->string()));
+            started = std::unexpected(std::format("[client] api_key_file {} contains no API keys",
+                                                  client.api_key_file->string()));
           }
         }
       }
@@ -532,9 +528,9 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                                   : (sev == tls::LogSeverity::kWarn ? "TLS WARN" : "TLS");
             Say(log, std::format("{}: {}", tag, msg));
           };
-          auto tls_ctx = tls::ServerContext::Create(config.tls, config.storage.state,
-                                                    options.hosts.names(), non_loopback_ips,
-                                                    std::move(tls_log));
+          auto tls_ctx =
+              tls::ServerContext::Create(config.tls, config.storage.state, options.hosts.names(),
+                                         non_loopback_ips, std::move(tls_log));
           if (!tls_ctx) {
             started = std::unexpected(
                 std::format("front-door TLS initialization failed: {}", tls_ctx.error()));
@@ -585,11 +581,11 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         }
         mgmt_jobs.emplace(std::move(job_cfg));
         if (auto recovered = mgmt_jobs->RecoverOnStartup(); !recovered) {
-          started = std::unexpected(
-              std::format("management job recovery failed: {}", recovered.error()));
+          started =
+              std::unexpected(std::format("management job recovery failed: {}", recovered.error()));
         } else if (*recovered > 0) {
-          Say(log, std::format("management: settled {} crashed job(s) on startup recovery",
-                               *recovered));
+          Say(log,
+              std::format("management: settled {} crashed job(s) on startup recovery", *recovered));
         }
       }
       if (started && !config.management.bind.empty()) {

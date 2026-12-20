@@ -44,13 +44,13 @@
 #include "spec/mappings/dense.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
-#include "spec/mappings/lfm2.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/glm5.h"
 #include "spec/mappings/inkling.h"
+#include "spec/mappings/lfm2.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
@@ -3208,20 +3208,20 @@ TEST(MappingTest, SynthesizeLfm2MoeAndDense) {
   constexpr std::uint64_t kExpFfn = 1792;
   constexpr std::uint64_t kVocab = 128000;
   constexpr std::uint64_t kExperts = 32;
-  constexpr std::array<std::int64_t, kLayers> kKvHeads{
-      0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 8, 0, 0};
+  constexpr std::array<std::int64_t, kLayers> kKvHeads{0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0,
+                                                       0, 0, 8, 0, 0, 0, 8, 0, 0, 8, 0, 0};
 
   const auto add_t = [](Source& s, std::string name, format::Encoding enc,
                         std::initializer_list<std::uint64_t> ne, bool experts = false) {
-    const auto layout =
-        (enc == format::Encoding::kF32 || enc == format::Encoding::kF16 ||
-         enc == format::Encoding::kBF16)
-            ? format::Layout::kDense
-            : format::Layout::kGgmlBlocks;
-    s.tensors.push_back({.name = std::move(name),
-                         .format = format::TensorFormat{
-                             .encoding = enc, .layout = layout, .shape = ir::ShapeOf(ne)},
-                         .experts = experts});
+    const auto layout = (enc == format::Encoding::kF32 || enc == format::Encoding::kF16 ||
+                         enc == format::Encoding::kBF16)
+                            ? format::Layout::kDense
+                            : format::Layout::kGgmlBlocks;
+    s.tensors.push_back(
+        {.name = std::move(name),
+         .format =
+             format::TensorFormat{.encoding = enc, .layout = layout, .shape = ir::ShapeOf(ne)},
+         .experts = experts});
   };
 
   Source source{.architecture = "lfm2moe", .container = "gguf"};
@@ -3252,8 +3252,8 @@ TEST(MappingTest, SynthesizeLfm2MoeAndDense) {
       add_t(source, p + "exp_probs_b.bias", format::Encoding::kF32, {kExperts});
       add_t(source, p + "ffn_gate_exps.weight", format::Encoding::kQ4_K,
             {kWidth, kExpFfn, kExperts}, true);
-      add_t(source, p + "ffn_up_exps.weight", format::Encoding::kQ4_K,
-            {kWidth, kExpFfn, kExperts}, true);
+      add_t(source, p + "ffn_up_exps.weight", format::Encoding::kQ4_K, {kWidth, kExpFfn, kExperts},
+            true);
       add_t(source, p + "ffn_down_exps.weight", format::Encoding::kQ6_K,
             {kExpFfn, kWidth, kExperts}, true);
     }
@@ -4825,7 +4825,8 @@ TEST(SpecTest, Mistral4ConsolidatedParamsJsonAndCompressedNvfp4A16) {
   EXPECT_NEAR(std::get<double>(mla.Find("rope_factor")->value), 128.0, 1e-12);
   EXPECT_EQ(std::get<std::int64_t>(mla.Find("yarn_context")->value), 8192);
   const auto& moe = spec.stages[0].layers[0].components[1];
-  EXPECT_EQ(std::get<std::int64_t>(moe.Find("experts")->value), static_cast<std::int64_t>(kExperts));
+  EXPECT_EQ(std::get<std::int64_t>(moe.Find("experts")->value),
+            static_cast<std::int64_t>(kExperts));
   EXPECT_EQ(std::get<std::int64_t>(moe.Find("used")->value), 2);
   EXPECT_TRUE(std::get<bool>(moe.Find("gate_scale")->value));
   EXPECT_TRUE(std::get<bool>(moe.Find("up_scale")->value));
@@ -4869,7 +4870,8 @@ TEST(SpecTest, NemotronHBoltGgufLatentMoeHeterogeneousPuzzleBlocks) {
       {.key = "nemotron_h_moe.feed_forward_length",
        .value = std::vector<std::int64_t>{0, kExpHidden1, 0, kExpHidden3}},
       {.key = "nemotron_h_moe.attention.head_count", .value = std::int64_t{4}},
-      {.key = "nemotron_h_moe.attention.head_count_kv", .value = std::vector<std::int64_t>{0, 0, 2, 0}},
+      {.key = "nemotron_h_moe.attention.head_count_kv",
+       .value = std::vector<std::int64_t>{0, 0, 2, 0}},
       {.key = "nemotron_h_moe.attention.layer_norm_rms_epsilon", .value = 1e-5},
       {.key = "nemotron_h_moe.attention.layer_norm_epsilon", .value = 1e-5},
       {.key = "nemotron_h_moe.attention.key_length", .value = std::int64_t{32}},
@@ -5491,10 +5493,10 @@ TEST(SpecTest, TapPointLayerMixedValidationAndRoundTrip) {
 TEST(SpecTest, GraniteMiniCpm5MappingsSynthesizeAndValidate) {
   const auto add_tensor = [](spec::Source& source, std::string name,
                              std::initializer_list<std::uint64_t> dims, bool experts = false) {
-    source.tensors.push_back(SourceTensor{.name = std::move(name),
-                                          .format = ir::Dense(format::Encoding::kF32,
-                                                              ir::ShapeOf(dims)),
-                                          .experts = experts});
+    source.tensors.push_back(
+        SourceTensor{.name = std::move(name),
+                     .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(dims)),
+                     .experts = experts});
   };
 
   // 1. GraniteMapping (ibm-granite/granite-4.2-8b-GGUF + non-unit uP scales)
@@ -5744,8 +5746,7 @@ TEST(SpecMappingTest, Inkling2MiniGgufBothDialectsSynthesizeValidateAndTapIdenti
       add_tensor(s, n("exp_probs_b.bias"), {128}, format::Encoding::kF32);
       const bool nvfp4 = l < 20;
       const auto exp_enc = nvfp4 ? format::Encoding::kNvfp4 : format::Encoding::kBF16;
-      const auto exp_layout =
-          nvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kDense;
+      const auto exp_layout = nvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kDense;
       add_tensor(s, n("ffn_gate_up_exps.weight"), {2304, 2304, 128}, exp_enc, exp_layout, true);
       add_tensor(s, n("ffn_down_exps.weight"), {1152, 2304, 128}, exp_enc, exp_layout, true);
       if (nvfp4) {
@@ -5854,7 +5855,8 @@ TEST(SpecMappingTest, Inkling2MiniGgufBothDialectsSynthesizeValidateAndTapIdenti
   const auto unrolled_resolved =
       ResolveSourceMapping(mappings::InklingMapping(), "inkling2", "gguf");
   ASSERT_TRUE(unrolled_resolved.has_value()) << unrolled_resolved.error();
-  const auto unrolled_spec = Synthesize(unrolled_resolved->mapping, unrolled_source, unrolled_values);
+  const auto unrolled_spec =
+      Synthesize(unrolled_resolved->mapping, unrolled_source, unrolled_values);
   ASSERT_TRUE(unrolled_spec.has_value()) << unrolled_spec.error();
   ASSERT_TRUE(components::ValidateSpec(*unrolled_spec, unrolled_source.tensors,
                                        components::ValidationPurpose::kImport))
@@ -5954,8 +5956,8 @@ TEST(SpecMappingTest, Inkling2MiniGgufBothDialectsSynthesizeValidateAndTapIdenti
   }
   gguf_dspark.tensors = dspark_tensors;
 
-  const auto composed_loop = ComposeDrafter(*loop_spec, loop_resolved->mapping, gguf_dspark,
-                                            dspark_source, dspark_values);
+  const auto composed_loop =
+      ComposeDrafter(*loop_spec, loop_resolved->mapping, gguf_dspark, dspark_source, dspark_values);
   ASSERT_TRUE(composed_loop.has_value()) << composed_loop.error();
   const auto composed_unrolled = ComposeDrafter(*unrolled_spec, unrolled_resolved->mapping,
                                                 gguf_dspark, dspark_source, dspark_values);
@@ -6014,10 +6016,13 @@ TEST(MappingTest, Mistral4EagleMappingValidatesAndComposesOntoMistral4) {
                               .version = 1,
                               .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
   ts.layers.resize(2);
-  ts.heads.final_norm = ComponentRef{
-      .kind = "norm.rms", .version = 1, .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
-  ts.heads.output = ComponentRef{
-      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "output.weight"}}};
+  ts.heads.final_norm =
+      ComponentRef{.kind = "norm.rms",
+                   .version = 1,
+                   .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+  ts.heads.output = ComponentRef{.kind = "head.linear",
+                                 .version = 1,
+                                 .weights = {{.role = "weight", .tensor = "output.weight"}}};
 
   Source drafter;
   drafter.architecture = "mistral4_eagle";
@@ -6120,10 +6125,13 @@ TEST(MappingTest, LiLiCorrNativeAndGgufMappingsValidateAndResolveIdenticalTarget
                                 .version = 1,
                                 .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
     ts.layers.resize(88);
-    ts.heads.final_norm = ComponentRef{
-        .kind = "norm.rms", .version = 1, .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
-    ts.heads.output = ComponentRef{
-        .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "output.weight"}}};
+    ts.heads.final_norm =
+        ComponentRef{.kind = "norm.rms",
+                     .version = 1,
+                     .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+    ts.heads.output = ComponentRef{.kind = "head.linear",
+                                   .version = 1,
+                                   .weights = {{.role = "weight", .tensor = "output.weight"}}};
     return target;
   };
 
@@ -6404,12 +6412,11 @@ TEST(SpecTest, Glm5NextExl3MappingProducesValidSpec) {
   };
   auto add_exl3 = [&](std::string prefix, std::uint64_t k, std::uint64_t n, std::uint8_t k_bits,
                       bool half_bit) {
-    format::TensorFormat f{.encoding = format::Encoding::kExl3Trellis,
-                           .params = {.k_bits = k_bits,
-                                      .codebook = format::Codebook::kMul1,
-                                      .half_bit = half_bit},
-                           .layout = format::Layout::kExl3Tiles,
-                           .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    format::TensorFormat f{
+        .encoding = format::Encoding::kExl3Trellis,
+        .params = {.k_bits = k_bits, .codebook = format::Codebook::kMul1, .half_bit = half_bit},
+        .layout = format::Layout::kExl3Tiles,
+        .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
     const auto parts = format::PartsOf(f);
     ASSERT_TRUE(parts.has_value());
     auto push = [&](std::string suffix, std::string_view dt, std::vector<std::uint64_t> dims,
@@ -6580,8 +6587,8 @@ TEST(SpecTest, Glm5NextDflash2RealNasCheckpointComposesAndValidates) {
 
     const std::array<std::span<const SourceTensor>, 2> tables{target_plan->canonical().tensors,
                                                               composed->canonical().tensors};
-    auto validated = components::ValidateSpec(composed->spec(), tables,
-                                              components::ValidationPurpose::kImport);
+    auto validated =
+        components::ValidateSpec(composed->spec(), tables, components::ValidationPurpose::kImport);
     ASSERT_TRUE(validated.has_value()) << validated.error();
 
     ASSERT_EQ(composed->spec().stages.size(), 2U);

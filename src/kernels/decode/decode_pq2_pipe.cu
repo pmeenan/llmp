@@ -73,10 +73,9 @@ __device__ __forceinline__ std::uint32_t Pq2Decode4S8(std::uint32_t word, std::u
 
 template <bool kBf16In>
 __global__ void __launch_bounds__(256)
-    QuantizePq2Int8Kernel(const float* __restrict__ x_f32,
-                          const __nv_bfloat16* __restrict__ x_bf16, std::uint64_t x_stride,
-                          std::uint32_t rows, std::uint32_t k, std::uint32_t* __restrict__ q_out,
-                          float* __restrict__ d_out) {
+    QuantizePq2Int8Kernel(const float* __restrict__ x_f32, const __nv_bfloat16* __restrict__ x_bf16,
+                          std::uint64_t x_stride, std::uint32_t rows, std::uint32_t k,
+                          std::uint32_t* __restrict__ q_out, float* __restrict__ d_out) {
   // 8 threads per 32-element block -> 32 blocks per 256-thread CTA.
   const std::uint32_t blocks_per_row = k >> 5U;
   const std::uint64_t total_blocks = static_cast<std::uint64_t>(rows) * blocks_per_row;
@@ -120,14 +119,14 @@ __global__ void __launch_bounds__(256)
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
 
-    const auto q0 = static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v0 * inv_d))) &
-                    0xFFU;
-    const auto q1 = static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v1 * inv_d))) &
-                    0xFFU;
-    const auto q2 = static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v2 * inv_d))) &
-                    0xFFU;
-    const auto q3 = static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v3 * inv_d))) &
-                    0xFFU;
+    const auto q0 =
+        static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v0 * inv_d))) & 0xFFU;
+    const auto q1 =
+        static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v1 * inv_d))) & 0xFFU;
+    const auto q2 =
+        static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v2 * inv_d))) & 0xFFU;
+    const auto q3 =
+        static_cast<std::uint32_t>(static_cast<std::int8_t>(__float2int_rn(v3 * inv_d))) & 0xFFU;
     const std::uint32_t packed = q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
 
     // Transpose 4x4 bytes across 4 threads so thread t gets {0+t, 4+t, 8+t, 12+t}.
@@ -137,8 +136,7 @@ __global__ void __launch_bounds__(256)
     const std::uint32_t s3 = __shfl_sync(0xFFFFFFFFU, packed, group_base + 3U);
     const std::uint32_t sh = t * 8U;
     const std::uint32_t transposed = (((s0 >> sh) & 0xFFU)) | (((s1 >> sh) & 0xFFU) << 8U) |
-                                     (((s2 >> sh) & 0xFFU) << 16U) |
-                                     (((s3 >> sh) & 0xFFU) << 24U);
+                                     (((s2 >> sh) & 0xFFU) << 16U) | (((s3 >> sh) & 0xFFU) << 24U);
 
     q_out[(gblk << 3U) + (half << 2U) + t] = transposed;
     if (sub == 0U) {
@@ -153,10 +151,9 @@ constexpr std::uint32_t Pq2DenseInt8SharedBytes() {
   // B codes: kBN * 32 bytes (uint8)
   // B scales: kBN * 4 bytes (float, pre-converted from f16)
   // A scales: kBM * 4 * 4 bytes (4 block-32 floats per row)
-  return static_cast<std::uint32_t>((kStages * kBM * kPq2PipeBK) +
-                                    (kStages * kBN * kPq2CodeStride) +
-                                    (kStages * kBN * sizeof(float)) +
-                                    (kStages * kBM * kPq2ScaleBlocks * sizeof(float)));
+  return static_cast<std::uint32_t>(
+      (kStages * kBM * kPq2PipeBK) + (kStages * kBN * kPq2CodeStride) +
+      (kStages * kBN * sizeof(float)) + (kStages * kBM * kPq2ScaleBlocks * sizeof(float)));
 }
 
 std::uint32_t Pq2DensePipeL2Group(std::uint32_t grid_m, std::uint32_t bm, std::uint32_t k) {
@@ -314,8 +311,7 @@ __global__ void __launch_bounds__(kPq2PipeThreads, kMinBlocks)
                      (static_cast<std::uint32_t>(__ldg(qp + (2 * i) + 1)) << 16U);
         }
         *reinterpret_cast<uint4*>(b_dst) = make_uint4(words[0], words[1], words[2], words[3]);
-        *reinterpret_cast<uint4*>(b_dst + 16U) =
-            make_uint4(words[4], words[5], words[6], words[7]);
+        *reinterpret_cast<uint4*>(b_dst + 16U) = make_uint4(words[4], words[5], words[6], words[7]);
       } else {
         s_dst[br] = 0.0f;
         *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
@@ -476,8 +472,7 @@ Status LaunchPq2_0DensePipe(const Args& a, Stream stream) {
   if (a.rows == 0 || a.outputs == 0 || a.w.k == 0) return {};
   if (a.prepared == nullptr) return std::unexpected("pq2 dense pipe: missing scratch");
   auto* s = static_cast<cudaStream_t>(stream);
-  const std::uint64_t q_bytes =
-      ((static_cast<std::uint64_t>(a.rows) * a.w.k + 255U) / 256U) * 256U;
+  const std::uint64_t q_bytes = ((static_cast<std::uint64_t>(a.rows) * a.w.k + 255U) / 256U) * 256U;
   auto* const q_buf = static_cast<std::uint8_t*>(a.prepared);
   auto* const d_buf = reinterpret_cast<float*>(q_buf + q_bytes);
 
@@ -485,9 +480,9 @@ Status LaunchPq2_0DensePipe(const Args& a, Stream stream) {
   const auto q_grid =
       static_cast<unsigned>(std::min<std::uint64_t>((total_blocks + 31U) / 32U, 65535U));
   if (a.x_bf16 != nullptr) {
-    QuantizePq2Int8Kernel<true><<<q_grid, 256, 0, s>>>(
-        nullptr, static_cast<const __nv_bfloat16*>(a.x_bf16), a.x_stride, a.rows, a.w.k,
-        reinterpret_cast<std::uint32_t*>(q_buf), d_buf);
+    QuantizePq2Int8Kernel<true>
+        <<<q_grid, 256, 0, s>>>(nullptr, static_cast<const __nv_bfloat16*>(a.x_bf16), a.x_stride,
+                                a.rows, a.w.k, reinterpret_cast<std::uint32_t*>(q_buf), d_buf);
   } else {
     QuantizePq2Int8Kernel<false><<<q_grid, 256, 0, s>>>(
         a.x, nullptr, a.x_stride, a.rows, a.w.k, reinterpret_cast<std::uint32_t*>(q_buf), d_buf);

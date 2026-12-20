@@ -130,12 +130,12 @@ __global__ void KvDecodeF16VecKernel(const char* source, __half* out, std::uint3
       const float scale = precision::E8m0(b->e);
       const std::uint32_t q0 = b->qs[2 * k];
       const std::uint32_t q1 = b->qs[2 * k + 1];
-      const __half2 lo = __halves2half2(
-          __float2half_rn(__fmul_rn(precision::E2m1(q0 & 0x0FU), scale)),
-          __float2half_rn(__fmul_rn(precision::E2m1(q1 & 0x0FU), scale)));
-      const __half2 hi = __halves2half2(
-          __float2half_rn(__fmul_rn(precision::E2m1(q0 >> 4U), scale)),
-          __float2half_rn(__fmul_rn(precision::E2m1(q1 >> 4U), scale)));
+      const __half2 lo =
+          __halves2half2(__float2half_rn(__fmul_rn(precision::E2m1(q0 & 0x0FU), scale)),
+                         __float2half_rn(__fmul_rn(precision::E2m1(q1 & 0x0FU), scale)));
+      const __half2 hi =
+          __halves2half2(__float2half_rn(__fmul_rn(precision::E2m1(q0 >> 4U), scale)),
+                         __float2half_rn(__fmul_rn(precision::E2m1(q1 >> 4U), scale)));
       reinterpret_cast<__half2*>(y)[k] = lo;
       reinterpret_cast<__half2*>(y)[8 + k] = hi;
     } else if constexpr (kType == GGML_TYPE_Q4_0) {

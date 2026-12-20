@@ -127,8 +127,9 @@ struct WeightBindingView {
   format::TensorFormat format;
   std::span<const std::pair<std::string, format::PartRole>> parts;
   std::uint64_t rows_per_token = 0;  // row-paged role; zero: ordinary residency
-  bool optional_row_table = false;   // opportunistic row paging (embedding.token); stays resident if shared/unbacked
-  std::uint64_t head_rows = 0;       // actual output head's selected vocabulary
+  bool optional_row_table =
+      false;  // opportunistic row paging (embedding.token); stays resident if shared/unbacked
+  std::uint64_t head_rows = 0;  // actual output head's selected vocabulary
   std::uint16_t use_stage = 0;
   std::uint32_t use_component = 0;
   std::uint16_t use_role = 0;

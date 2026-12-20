@@ -168,8 +168,7 @@ double AvgPrefixSurvival(std::span<const AcceptanceProfile* const> profiles,
 }
 
 std::size_t WaveIndex(std::uint32_t wave_width) noexcept {
-  return static_cast<std::size_t>(
-             std::clamp(wave_width, 1U, VerifyWidthSelector::kMaxWaveWidth)) -
+  return static_cast<std::size_t>(std::clamp(wave_width, 1U, VerifyWidthSelector::kMaxWaveWidth)) -
          1U;
 }
 
@@ -191,8 +190,8 @@ double AvgEmpiricalExpectedTokens(std::span<const AcceptanceProfile* const> prof
       double cond = p->Conditional(ProposalSource::kLearnedDrafter, depth);
       if (seen > 0U && static_cast<double>(seen) < AcceptanceProfile::kMemory) {
         const auto n = static_cast<double>(seen);
-        cond = std::clamp(((cond * (n + 1.0)) - AcceptanceProfile::kDefaultConditional) / n, 0.0,
-                          1.0);
+        cond =
+            std::clamp(((cond * (n + 1.0)) - AcceptanceProfile::kDefaultConditional) / n, 0.0, 1.0);
       }
       product *= cond;
       expected += product;
@@ -207,8 +206,7 @@ std::uint32_t RepaymentInterval(const VerifyWidthSelector::LinearCost& cost, std
                                 std::uint32_t probe_w) noexcept {
   const double cost_base = cost.At(base_w);
   const double cost_probe = cost.At(probe_w);
-  const double overhead =
-      cost_base > 0.0 ? std::max(0.0, (cost_probe / cost_base) - 1.0) : 0.0;
+  const double overhead = cost_base > 0.0 ? std::max(0.0, (cost_probe / cost_base) - 1.0) : 0.0;
   // Cap worst-case probe overhead at ~2% via repayment-bound spacing.
   constexpr double kMaxProbeOverheadFraction = 0.02;
   const double raw_repayment = std::ceil(overhead / kMaxProbeOverheadFraction);
@@ -477,8 +475,7 @@ std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfil
 
 std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile* const> profiles,
                                               std::uint32_t wave_width, std::size_t context_band,
-                                              std::uint32_t cap,
-                                              bool allow_plain) const noexcept {
+                                              std::uint32_t cap, bool allow_plain) const noexcept {
   const LinearCost cost = CostModel(wave_width, context_band);
   const CostCell& cell = costs_[WaveIndex(wave_width)][std::min(context_band, kContextBands - 1U)];
   std::uint32_t best_w = 0;
@@ -734,9 +731,8 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   if (probe_w) {
     const LinearCost cost = CostModel(wave_width, band);
     const std::uint32_t repayment_interval = RepaymentInterval(cost, best_w, *probe_w);
-    const std::uint32_t interval =
-        std::clamp(std::max(state.backoff_interval, repayment_interval), kBaseProbeInterval,
-                   kMaxProbeInterval);
+    const std::uint32_t interval = std::clamp(std::max(state.backoff_interval, repayment_interval),
+                                              kBaseProbeInterval, kMaxProbeInterval);
     if (state.steps_since_probe >= interval) {
       return Selection{.width = *probe_w, .probing = true, .cold_start = false};
     }
@@ -819,8 +815,8 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
 void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
                                       std::uint32_t width, double duration_ms,
                                       bool steady) noexcept {
-  if (!steady || width > max_depth_ || context_band >= kContextBands || !std::isfinite(duration_ms) ||
-      duration_ms <= 1e-6) {
+  if (!steady || width > max_depth_ || context_band >= kContextBands ||
+      !std::isfinite(duration_ms) || duration_ms <= 1e-6) {
     return;
   }
   CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
@@ -1036,8 +1032,7 @@ double VerifyBucketCosts::EstimateFromCell(const Cell& cell, std::uint32_t wave_
     if (prev) {
       const double t_prev = observed_monotone(*prev);
       const double row_span = static_cast<double>(kBucketRows[*lo] - kBucketRows[*prev]);
-      const double slope =
-          row_span > 0.0 ? std::max(0.0, (t_hi - t_prev) / row_span) : 0.0;
+      const double slope = row_span > 0.0 ? std::max(0.0, (t_hi - t_prev) / row_span) : 0.0;
       return t_hi + (slope * delta_rows);
     }
     return t_hi * (1.0 + (kPriorSlopePerRow * c_d * delta_rows));
@@ -1085,8 +1080,8 @@ double VerifyBucketCosts::EstimateMs(std::uint32_t wave_width, std::size_t conte
   }
 
   // Fallback 3: analytical wave-scaled bandwidth prior.
-  return 1.0 + (kPriorSlopePerRow * static_cast<double>(c) *
-                static_cast<double>(kBucketRows[k] - 1U));
+  return 1.0 +
+         (kPriorSlopePerRow * static_cast<double>(c) * static_cast<double>(kBucketRows[k] - 1U));
 }
 
 bool VerifyBucketCosts::IsObserved(std::uint32_t wave_width, std::size_t context_band,

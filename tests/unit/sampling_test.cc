@@ -1718,8 +1718,8 @@ TEST(HistoryIndex, SentinelAndExcludedTokensActAsMatchBoundaries) {
 TEST(HistoryIndex, MinNgramAboveMaxNgramRejectsShortMatchesWithoutProposals) {
   // History contains an earlier 9-token match [101..109] -> [501, 502] and no 10-token match.
   const std::vector<std::int32_t> h9 = {
-      999, 101, 102, 103, 104, 105, 106, 107, 108, 109, 501, 502,
-      888, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+      999, 101, 102, 103, 104, 105, 106, 107, 108, 109, 501,
+      502, 888, 101, 102, 103, 104, 105, 106, 107, 108, 109,
   };
   ex::HistoryIndex index;
   index.Sync(h9);

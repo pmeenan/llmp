@@ -824,11 +824,10 @@ TEST_F(ServingRetentionTest, AQueuedRequestTrackedAtArrivalIsCoveredByACloseAndL
   auto next = Seq(1, 12);
   next.push_back(77);
   const auto arriving = [&] {
-    return rt::ArrivingRequest{
-        .scope = "k1",
-        .affinity = std::nullopt,
-        .mode = RetainMode::kRetain,
-        .context_compacted = false};
+    return rt::ArrivingRequest{.scope = "k1",
+                               .affinity = std::nullopt,
+                               .mode = RetainMode::kRetain,
+                               .context_compacted = false};
   };
   const auto admit = [&](const std::vector<std::int32_t>& tokens, const void* arrived) {
     auto admitted = retention->Admit(rt::TrackedRequest{.domain = domain,

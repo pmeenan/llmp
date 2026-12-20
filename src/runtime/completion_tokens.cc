@@ -75,13 +75,13 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
   if (request.fim_required || request.suffix.has_value()) {
     const auto fim = chat::DetectFimTokens(tokenizer);
     if (!fim) {
-      return std::unexpected(
-          Error{.status = 400,
-                .type = "invalid_request_error",
-                .message = "this model's tokenizer does not support fill-in-the-middle "
-                           "(no FIM tokens found)",
-                .param = "model",
-                .code = "unsupported_fim"});
+      return std::unexpected(Error{.status = 400,
+                                   .type = "invalid_request_error",
+                                   .message =
+                                       "this model's tokenizer does not support fill-in-the-middle "
+                                       "(no FIM tokens found)",
+                                   .param = "model",
+                                   .code = "unsupported_fim"});
     }
     auto formatted = chat::FormatFimPromptMarked(*fim, request.prompt.value_or(""),
                                                  request.suffix.value_or(""), request.extra_files);
@@ -111,10 +111,9 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
     if (auto reserved = tokenizer.ReserveOutput(*effective_prompt, encoding, prompt.tokens, 1);
         !reserved)
       return std::unexpected(BadPrompt("the literal prompt cannot be tokenized"));
-    auto encoded = use_marked_fim
-                       ? tokenizer.EncodeMarked(*effective_prompt, fim_spans, encoding,
-                                                prompt.tokens)
-                       : tokenizer.Encode(*effective_prompt, encoding, prompt.tokens);
+    auto encoded = use_marked_fim ? tokenizer.EncodeMarked(*effective_prompt, fim_spans, encoding,
+                                                           prompt.tokens)
+                                  : tokenizer.Encode(*effective_prompt, encoding, prompt.tokens);
     if (!encoded && encoded.error().rule == tokenizer::Rule::kOutputTooLarge) {
       return std::unexpected(BadPrompt(
           std::format("the prompt is longer than the model's context of {} tokens", context),

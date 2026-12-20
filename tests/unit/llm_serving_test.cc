@@ -1029,8 +1029,8 @@ TEST_F(LlmServingTest, AdaptivePrefillChunkCanGrowOrdinaryTextAlias) {
   // (4096 rows, matching component_build.cc's layout sizing).
   context_rows_ = 8192;
   chunk_rows_ = 2048;
-  auto build_with_headroom = [this](const rt::ModelSettings& settings)
-      -> std::expected<rt::LlmBuildParts, std::string> {
+  auto build_with_headroom =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
     auto base = Build(/*drafters=*/false)(settings);
     if (!base) return base;
     base->config.slots.stages[0].layout.max_rows = 4096;
@@ -1109,8 +1109,7 @@ TEST(LlmServingFp8GatingTest, AdaSm89ReceivesDeclaredFp8InputsByDefaultAndOmitsW
   cap.rung = ex::Rung::kNative;
   cap.priority = 100;
   cap.accepts = [](const ex::CapabilityQuery& q) {
-    return q.policy.options &&
-           std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs);
+    return q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs);
   };
   w8a8.capability = cap;
   impls.push_back(std::move(w8a8));

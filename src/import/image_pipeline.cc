@@ -630,12 +630,11 @@ std::expected<ComponentPlan, Error> PlanComponent(
   for (std::size_t i = 0; i < comp.tensors.size(); ++i) {
     if (comp.tensors[i].part != format::PartRole::kData && !routed[i] &&
         !IgnoredTensor(ignored, ignored_prefixes, comp.tensors[i].name))
-      return std::unexpected(
-          Error{.rule = Rule::kContainer,
-                .reason = "a quantized component tensor has an unconsumed part",
-                .file = comp.tensors[i].extent.file,
-                .kind = ItemKind::kTensor,
-                .item = i});
+      return std::unexpected(Error{.rule = Rule::kContainer,
+                                   .reason = "a quantized component tensor has an unconsumed part",
+                                   .file = comp.tensors[i].extent.file,
+                                   .kind = ItemKind::kTensor,
+                                   .item = i});
   }
   // The effective spec: the given one, or (when the importer folds a derived
   // parameter) a copy whose stage carries the fold and whose components'

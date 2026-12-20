@@ -188,8 +188,9 @@ std::expected<void, Error> ParseGenerationConfig(const json::Value& cfg, ChatReq
   return {};
 }
 
-std::expected<std::shared_ptr<const ToolOptions>, Error> ParseGeminiTools(
-    const json::Value& root, RequestMemory* memory, MemoryCharge& charge) {
+std::expected<std::shared_ptr<const ToolOptions>, Error> ParseGeminiTools(const json::Value& root,
+                                                                          RequestMemory* memory,
+                                                                          MemoryCharge& charge) {
   const auto tools_val = root.find("tools");
   const auto tool_cfg_val = FindEither(root, "toolConfig", "tool_config");
   if ((!tools_val || tools_val->is_null()) && (!tool_cfg_val || tool_cfg_val->is_null())) {
@@ -228,28 +229,25 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseGeminiTools(
         }
         const auto name = fn.find("name");
         if (!name || !name->is_string() || name->string().empty()) {
-          return Bad(
-              std::format("tools[{}].functionDeclarations[{}].name must be a nonempty string", i,
-                          j),
-              "tools");
+          return Bad(std::format(
+                         "tools[{}].functionDeclarations[{}].name must be a nonempty string", i, j),
+                     "tools");
         }
         chat::ToolDefinition def;
         def.name = std::string(name->string());
         if (const auto desc = fn.find("description"); desc && !desc->is_null()) {
           if (!desc->is_string()) {
-            return Bad(
-                std::format("tools[{}].functionDeclarations[{}].description must be a string", i,
-                            j),
-                "tools");
+            return Bad(std::format(
+                           "tools[{}].functionDeclarations[{}].description must be a string", i, j),
+                       "tools");
           }
           def.description = std::string(desc->string());
         }
         if (const auto params = fn.find("parameters"); params && !params->is_null()) {
           if (!params->is_object()) {
-            return Bad(
-                std::format("tools[{}].functionDeclarations[{}].parameters must be an object", i,
-                            j),
-                "tools");
+            return Bad(std::format(
+                           "tools[{}].functionDeclarations[{}].parameters must be an object", i, j),
+                       "tools");
           }
           def.parameters_json.clear();
           json::AppendValue(*params, def.parameters_json);
@@ -415,8 +413,8 @@ bool StartsWithAsciiCaseInsensitive(std::string_view s, std::string_view prefix)
   if (s.size() < prefix.size()) return false;
   for (std::size_t i = 0; i < prefix.size(); ++i) {
     const char a = (s[i] >= 'A' && s[i] <= 'Z') ? static_cast<char>(s[i] - 'A' + 'a') : s[i];
-    const char b =
-        (prefix[i] >= 'A' && prefix[i] <= 'Z') ? static_cast<char>(prefix[i] - 'A' + 'a') : prefix[i];
+    const char b = (prefix[i] >= 'A' && prefix[i] <= 'Z') ? static_cast<char>(prefix[i] - 'A' + 'a')
+                                                          : prefix[i];
     if (a != b) return false;
   }
   return true;
@@ -471,11 +469,11 @@ std::optional<Error> ValidateGeminiStreamQuery(std::string_view target) {
   std::string_view query = target.substr(q + 1);
   while (!query.empty()) {
     const std::size_t amp = query.find('&');
-    const std::string_view pair =
-        amp == std::string_view::npos ? query : query.substr(0, amp);
+    const std::string_view pair = amp == std::string_view::npos ? query : query.substr(0, amp);
     const std::size_t eq = pair.find('=');
     const std::string_view key = eq == std::string_view::npos ? pair : pair.substr(0, eq);
-    const std::string_view val = eq == std::string_view::npos ? std::string_view{} : pair.substr(eq + 1);
+    const std::string_view val =
+        eq == std::string_view::npos ? std::string_view{} : pair.substr(eq + 1);
     if (key == "alt" && val != "sse") {
       return Error{.status = 400,
                    .type = "invalid_request_error",
@@ -498,8 +496,9 @@ std::string GeminiErrorJson(const Error& error) {
 
 std::string GeminiModelJson(const ModelInfo& model) {
   const std::string full_name = std::format("models/{}", model.name);
-  const std::string_view display =
-      model.display_name.empty() ? std::string_view(model.name) : std::string_view(model.display_name);
+  const std::string_view display = model.display_name.empty()
+                                       ? std::string_view(model.name)
+                                       : std::string_view(model.display_name);
   const std::uint32_t input_limit = model.context;
   const std::uint32_t output_limit = model.context;
   std::string methods = "[";
@@ -565,9 +564,9 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
     auto sys_text = ExtractSystemText(*sys, "systemInstruction");
     if (!sys_text) return std::unexpected(sys_text.error());
     if (!sys_text->empty()) {
-      request.messages.push_back(
-          Message{.role = Role::kSystem, .content = chat::Content(std::move(*sys_text)),
-                  .reasoning = std::nullopt});
+      request.messages.push_back(Message{.role = Role::kSystem,
+                                         .content = chat::Content(std::move(*sys_text)),
+                                         .reasoning = std::nullopt});
     }
   }
 
@@ -598,9 +597,9 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
       } else if (rv == "function" || rv == "tool") {
         role = Role::kTool;
       } else {
-        return Bad(std::format("contents[{}].role '{}' is invalid; expected 'user' or 'model'", i,
-                               rv),
-                   "contents");
+        return Bad(
+            std::format("contents[{}].role '{}' is invalid; expected 'user' or 'model'", i, rv),
+            "contents");
       }
     }
     const auto parts = item.find("parts");
@@ -653,9 +652,9 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
         }
         const std::string mime = NormalizeMimeType(mime_v->string());
         if (!mime.starts_with("image/") && !mime.starts_with("audio/")) {
-          return Bad(std::format("{}.inlineData.mimeType '{}' is not supported", at,
-                                 mime_v->string()),
-                     "contents", "unsupported_content_type");
+          return Bad(
+              std::format("{}.inlineData.mimeType '{}' is not supported", at, mime_v->string()),
+              "contents", "unsupported_content_type");
         }
         std::string_view data = data_v->string();
         while (!data.empty() && (data.front() == ' ' || data.front() == '\t' ||
@@ -682,7 +681,8 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
           msg_parts.emplace_back(chat::AudioPart{
               .media_type = std::move(media_type),
               .source = {},
-              .bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(parsed->bytes))});
+              .bytes =
+                  std::make_shared<const std::vector<std::uint8_t>>(std::move(parsed->bytes))});
         } else {
           return Bad(std::format("{}.inlineData.mimeType '{}' is not supported", at, media_type),
                      "contents", "unsupported_content_type");
@@ -755,9 +755,8 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
           json::AppendValue(*resp, resp_json);
         }
         std::vector<chat::MessagePart> tr_parts;
-        tr_parts.emplace_back(chat::ToolResultPart{.tool_use_id = std::move(call_id),
-                                                   .text = std::move(resp_json),
-                                                   .is_error = false});
+        tr_parts.emplace_back(chat::ToolResultPart{
+            .tool_use_id = std::move(call_id), .text = std::move(resp_json), .is_error = false});
         tool_result_msgs.push_back(Message{.role = Role::kTool,
                                            .content = chat::Content(std::move(tr_parts)),
                                            .reasoning = std::nullopt});
@@ -781,10 +780,10 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
                                            .content = chat::Content(std::string{}),
                                            .reasoning = std::move(msg_reasoning)});
       } else if (msg_parts.size() == 1 && std::holds_alternative<chat::TextPart>(msg_parts[0])) {
-        request.messages.push_back(
-            Message{.role = role,
-                    .content = chat::Content(std::move(std::get<chat::TextPart>(msg_parts[0]).text)),
-                    .reasoning = std::move(msg_reasoning)});
+        request.messages.push_back(Message{
+            .role = role,
+            .content = chat::Content(std::move(std::get<chat::TextPart>(msg_parts[0]).text)),
+            .reasoning = std::move(msg_reasoning)});
       } else {
         request.messages.push_back(Message{.role = role,
                                            .content = chat::Content(std::move(msg_parts)),
@@ -869,8 +868,7 @@ std::string GeminiGenerateJson(std::string_view model, std::string_view content,
     AppendFunctionCallPart(call.name, call.input_json, out);
     first = false;
   }
-  out += std::format(R"(]}},"finishReason":{},"index":0}}],)",
-                     Quoted(GeminiFinishReason(finish)));
+  out += std::format(R"(]}},"finishReason":{},"index":0}}],)", Quoted(GeminiFinishReason(finish)));
   AppendUsageMetadata(usage, out);
   out += R"(,"modelVersion":)";
   json::AppendQuoted(model, out);

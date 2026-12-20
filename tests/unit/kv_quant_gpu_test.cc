@@ -1488,24 +1488,87 @@ TEST_F(KvQuantTest, Fp8KvStoreDecodeAndFlashAttnMatchesReference) {
     bool all_masked = false;
   };
   const std::array<Case, 10> cases = {{
-      {.d = 64, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 0.0F, .use_sinks = false},
-      {.d = 128, .heads = 8, .kv_heads = 2, .cells = 1024, .rows = 1, .softcap = 0.0F, .use_sinks = true},
-      {.d = 128, .heads = 4, .kv_heads = 2, .cells = 512, .rows = 2, .softcap = 50.0F, .use_sinks = false, .ids32 = true},
-      {.d = 256, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 30.0F, .use_sinks = false},
-      {.d = 512, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 0.0F, .use_sinks = false},
-      {.d = 128, .heads = 4, .kv_heads = 2, .cells = 512, .rows = 1, .softcap = 0.0F, .use_sinks = false, .all_masked = true},
+      {.d = 64,
+       .heads = 4,
+       .kv_heads = 2,
+       .cells = 256,
+       .rows = 1,
+       .softcap = 0.0F,
+       .use_sinks = false},
+      {.d = 128,
+       .heads = 8,
+       .kv_heads = 2,
+       .cells = 1024,
+       .rows = 1,
+       .softcap = 0.0F,
+       .use_sinks = true},
+      {.d = 128,
+       .heads = 4,
+       .kv_heads = 2,
+       .cells = 512,
+       .rows = 2,
+       .softcap = 50.0F,
+       .use_sinks = false,
+       .ids32 = true},
+      {.d = 256,
+       .heads = 4,
+       .kv_heads = 2,
+       .cells = 256,
+       .rows = 1,
+       .softcap = 30.0F,
+       .use_sinks = false},
+      {.d = 512,
+       .heads = 4,
+       .kv_heads = 2,
+       .cells = 256,
+       .rows = 1,
+       .softcap = 0.0F,
+       .use_sinks = false},
+      {.d = 128,
+       .heads = 4,
+       .kv_heads = 2,
+       .cells = 512,
+       .rows = 1,
+       .softcap = 0.0F,
+       .use_sinks = false,
+       .all_masked = true},
       // GQA-packed split-K MMA decode (cells >= 1024, gqa >= 3, D=64/128).
-      {.d = 64, .heads = 12, .kv_heads = 2, .cells = 1280, .rows = 1, .softcap = 0.0F, .use_sinks = false},
-      {.d = 128, .heads = 14, .kv_heads = 2, .cells = 1280, .rows = 3, .softcap = 30.0F, .use_sinks = true, .ids32 = true},
+      {.d = 64,
+       .heads = 12,
+       .kv_heads = 2,
+       .cells = 1280,
+       .rows = 1,
+       .softcap = 0.0F,
+       .use_sinks = false},
+      {.d = 128,
+       .heads = 14,
+       .kv_heads = 2,
+       .cells = 1280,
+       .rows = 3,
+       .softcap = 30.0F,
+       .use_sinks = true,
+       .ids32 = true},
       // On-chip dequant Tensor-Core MMA prefill (rows >= 16, D=64/128, tail rows & tail cells).
-      {.d = 64, .heads = 8, .kv_heads = 2, .cells = 173, .rows = 71, .softcap = 0.0F, .use_sinks = false},
-      {.d = 128, .heads = 8, .kv_heads = 2, .cells = 192, .rows = 80, .softcap = 50.0F, .use_sinks = true},
+      {.d = 64,
+       .heads = 8,
+       .kv_heads = 2,
+       .cells = 173,
+       .rows = 71,
+       .softcap = 0.0F,
+       .use_sinks = false},
+      {.d = 128,
+       .heads = 8,
+       .kv_heads = 2,
+       .cells = 192,
+       .rows = 80,
+       .softcap = 50.0F,
+       .use_sinks = true},
   }};
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& tc = cases[ci];
-    SCOPED_TRACE(std::format("case={} d={} cells={} rows={} softcap={} sinks={} ids32={} all_masked={}",
-                             ci, tc.d, tc.cells, tc.rows, tc.softcap, tc.use_sinks, tc.ids32,
-                             tc.all_masked));
+    SCOPED_TRACE(
+        std::format("case={} d={} cells={} rows={} softcap={} sinks={} ids32={} all_masked={}", ci,
+                    tc.d, tc.cells, tc.rows, tc.softcap, tc.use_sinks, tc.ids32, tc.all_masked));
     const std::int64_t kv_width = tc.kv_heads * tc.d;
     const auto k_src_vals = Normal(1100 + ci * 10, N(kv_width * tc.cells));
     const auto v_src_vals = Normal(1101 + ci * 10, N(kv_width * tc.cells));
@@ -1560,10 +1623,12 @@ TEST_F(KvQuantTest, Fp8KvStoreDecodeAndFlashAttnMatchesReference) {
     // Run direct FP8 vector flash attention.
     const auto q_vals = Normal(1102 + ci * 10, N(tc.d * tc.rows * tc.heads));
     auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.rows, tc.heads), q_vals);
-    auto* k_3d = ggml_view_3d(c(), k_cache, tc.d, tc.kv_heads, tc.cells, static_cast<std::size_t>(tc.d),
-                              static_cast<std::size_t>(kv_width), 0);
-    auto* v_3d = ggml_view_3d(c(), v_cache, tc.d, tc.kv_heads, tc.cells, static_cast<std::size_t>(tc.d),
-                              static_cast<std::size_t>(kv_width), 0);
+    auto* k_3d =
+        ggml_view_3d(c(), k_cache, tc.d, tc.kv_heads, tc.cells, static_cast<std::size_t>(tc.d),
+                     static_cast<std::size_t>(kv_width), 0);
+    auto* v_3d =
+        ggml_view_3d(c(), v_cache, tc.d, tc.kv_heads, tc.cells, static_cast<std::size_t>(tc.d),
+                     static_cast<std::size_t>(kv_width), 0);
     auto* k_perm = ggml_permute(c(), k_3d, 0, 2, 1, 3);
     auto* v_perm = ggml_permute(c(), v_3d, 0, 2, 1, 3);
     TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
@@ -1650,15 +1715,39 @@ TEST_F(KvQuantTest, QsaAttnFp8MatchesReference) {
   };
   const std::array<Case, 6> cases = {{
       // Legacy MMA path (d == 256, heads/kv_heads <= 16), decode t=1 with split-K shares > 1.
-      {.d = 256, .heads = 16, .kv_heads = 2, .cells = 1024, .rows = 1, .kept = 240, .row_stride = 256},
+      {.d = 256,
+       .heads = 16,
+       .kv_heads = 2,
+       .cells = 1024,
+       .rows = 1,
+       .kept = 240,
+       .row_stride = 256},
       // Legacy MMA path, multi-row t=4 with partial gather and -1 sentinels.
       {.d = 256, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 4, .kept = 73, .row_stride = 96},
       // Prefill t=96 (shares == 1, L2-grouped grid), kGroupLe8 == true, non-32-aligned row_stride.
-      {.d = 256, .heads = 16, .kv_heads = 2, .cells = 512, .rows = 96, .kept = 113, .row_stride = 144},
+      {.d = 256,
+       .heads = 16,
+       .kv_heads = 2,
+       .cells = 512,
+       .rows = 96,
+       .kept = 113,
+       .row_stride = 144},
       // Prefill t=67 (t % 4 == 3 tail CTA, sorted 4-way merge + refill), group == 4.
-      {.d = 256, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 67, .kept = 96, .row_stride = 112},
+      {.d = 256,
+       .heads = 8,
+       .kv_heads = 2,
+       .cells = 512,
+       .rows = 67,
+       .kept = 96,
+       .row_stride = 112},
       // Prefill t=96 (shares == 1, L2-grouped grid), kGroupLe8 == false (group == 12).
-      {.d = 256, .heads = 24, .kv_heads = 2, .cells = 512, .rows = 96, .kept = 105, .row_stride = 112},
+      {.d = 256,
+       .heads = 24,
+       .kv_heads = 2,
+       .cells = 512,
+       .rows = 96,
+       .kept = 105,
+       .row_stride = 112},
       // Generic path (d == 128).
       {.d = 128, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 2, .kept = 55, .row_stride = 64},
   }};
@@ -1808,9 +1897,8 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& tc = cases[ci];
     const std::int64_t kd = tc.kv_lora + tc.rope;
-    const std::int64_t cell_bytes = static_cast<std::int64_t>(
-        kg::MlaFp8CellBytes(static_cast<std::uint64_t>(tc.kv_lora),
-                            static_cast<std::uint64_t>(tc.rope)));
+    const std::int64_t cell_bytes = static_cast<std::int64_t>(kg::MlaFp8CellBytes(
+        static_cast<std::uint64_t>(tc.kv_lora), static_cast<std::uint64_t>(tc.rope)));
     std::int64_t total_rows = 0;
     for (std::int64_t r : tc.owner_rows) total_rows += r;
     SCOPED_TRACE(std::format("case={} kd={} cell_bytes={} owners={} rows={}", ci, kd, cell_bytes,
@@ -1843,8 +1931,9 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
         ids32[N(r)] = static_cast<std::int32_t>(cell);
       }
       owner_ids.push_back(ids64);
-      ggml_tensor* id_t = tc.ids_i32 ? Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, seg_rows), ids32)
-                                     : Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, seg_rows), ids64);
+      ggml_tensor* id_t = tc.ids_i32
+                              ? Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, seg_rows), ids32)
+                              : Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, seg_rows), ids64);
       pairs.push_back(cache);
       pairs.push_back(id_t);
     }
@@ -1855,7 +1944,8 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
     ASSERT_TRUE(kg::CheckMlaKvPrep(prep).has_value());
     Launched(kg::RunMlaKvPrep(launch(), prep), "RunMlaKvPrep FP8");
 
-    // Verify each owner's written cells via MlaKvDecodeFp8F16 vs CPU reference, and untouched cells.
+    // Verify each owner's written cells via MlaKvDecodeFp8F16 vs CPU reference, and untouched
+    // cells.
     std::int64_t row_cursor = 0;
     for (std::size_t o = 0; o < tc.owner_rows.size(); ++o) {
       const auto raw_bytes = Download<std::byte>(caches[o]);
@@ -2013,9 +2103,9 @@ TEST_F(KvQuantTest, FlashAttnMlaFp8MatchesReference) {
     auto* k_cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, cell_bytes, tc.cells),
                           std::vector<std::byte>(N(cell_bytes * tc.cells), std::byte{0}));
     std::array<ggml_tensor*, 2> pairs{k_cache, id_t};
-    auto* prep = Place(kg::MlaKvPrep(c(), kva, norm, pos, pairs, 1e-6F, 1000000.0F, 1.0F, 0.0F,
-                                     1.0F, 0.0F, 0.0F, false, false,
-                                     static_cast<std::int32_t>(rope)));
+    auto* prep =
+        Place(kg::MlaKvPrep(c(), kva, norm, pos, pairs, 1e-6F, 1000000.0F, 1.0F, 0.0F, 1.0F, 0.0F,
+                            0.0F, false, false, static_cast<std::int32_t>(rope)));
     ASSERT_TRUE(kg::CheckMlaKvPrep(prep).has_value());
     Launched(kg::RunMlaKvPrep(launch(), prep), "RunMlaKvPrep FP8 for Attn");
 
@@ -2181,9 +2271,9 @@ TEST_F(KvQuantTest, FlashAttnMlaDecodeKGroups4MatchesReference) {
       auto* k_cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, cell_bytes, tc.cells),
                             std::vector<std::byte>(N(cell_bytes * tc.cells), std::byte{0}));
       std::array<ggml_tensor*, 2> pairs{k_cache, id_t};
-      auto* prep = Place(kg::MlaKvPrep(c(), kva, norm, pos, pairs, 1e-6F, 1000000.0F, 1.0F, 0.0F,
-                                       1.0F, 0.0F, 0.0F, false, false,
-                                       static_cast<std::int32_t>(rope)));
+      auto* prep =
+          Place(kg::MlaKvPrep(c(), kva, norm, pos, pairs, 1e-6F, 1000000.0F, 1.0F, 0.0F, 1.0F, 0.0F,
+                              0.0F, false, false, static_cast<std::int32_t>(rope)));
       ASSERT_TRUE(kg::CheckMlaKvPrep(prep).has_value());
       Launched(kg::RunMlaKvPrep(launch(), prep), "RunMlaKvPrep FP8 kGroups=4");
       auto* k_view_2d = ggml_view_2d(c(), k_cache, tc.dk, tc.cells, k_cache->nb[1], 0);
@@ -2310,7 +2400,8 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   EXPECT_FALSE(std::ranges::contains(plain_state_view_256, kg::kMlaKvDecodeFp8F16Name));
   EXPECT_TRUE(std::ranges::contains(plain_state_view_256, kg::kKvDecodeFp8F16Name));
 
-  // State view with explicit split-precision layout identity IS accepted (and plain FP8 decode is not).
+  // State view with explicit split-precision layout identity IS accepted (and plain FP8 decode is
+  // not).
   const auto mla_state_view = run_query(kKd, kCell, ex::OperandSource::kState, true, true);
   EXPECT_TRUE(std::ranges::contains(mla_state_view, kg::kMlaKvDecodeFp8F16Name));
   EXPECT_FALSE(std::ranges::contains(mla_state_view, kg::kKvDecodeFp8F16Name));
@@ -2431,9 +2522,9 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
 
     // Also verify a tagged mla_fp8_split view starting 16 bytes into a 272-byte
     // cell is rejected by CheckMlaKvDecodeFp8F16 (physical cell boundary check).
-    auto* misaligned_buf = Place(
-        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kPaddedStride), 3),
-        std::vector<std::byte>(static_cast<std::size_t>(kPaddedStride * 3), std::byte{0}));
+    auto* misaligned_buf =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kPaddedStride), 3),
+              std::vector<std::byte>(static_cast<std::size_t>(kPaddedStride * 3), std::byte{0}));
     auto* misaligned_view = ggml_view_2d(c(), misaligned_buf, static_cast<std::int64_t>(kWidth),
                                          static_cast<std::int64_t>(kCells), kPaddedStride, 16);
     TensorArena::Bind(misaligned_view,
@@ -2449,19 +2540,20 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
     // And a tagged mla_fp8_split attention view starting 16 bytes into a 384-byte
     // D320/256 cell is rejected by CheckFlashAttnMlaFp8.
     constexpr std::uint64_t kCell320 = kg::MlaFp8CellBytes(256, 64);
-    auto* attn_buf = Place(
-        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell320), 3),
-        std::vector<std::byte>(static_cast<std::size_t>(kCell320 * 3), std::byte{0}));
+    auto* attn_buf =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell320), 3),
+              std::vector<std::byte>(static_cast<std::size_t>(kCell320 * 3), std::byte{0}));
     auto* k_mis = ggml_view_3d(c(), attn_buf, 320, static_cast<std::int64_t>(kCells), 1, kCell320,
                                kCell320 * kCells, 16);
     auto* v_mis = ggml_view_3d(c(), attn_buf, 256, static_cast<std::int64_t>(kCells), 1, kCell320,
                                kCell320 * kCells, 16);
     TensorArena::Bind(k_mis, reinterpret_cast<std::uintptr_t>(attn_buf->data) + 16U);
     TensorArena::Bind(v_mis, reinterpret_cast<std::uintptr_t>(attn_buf->data) + 16U);
-    auto* q_mis = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 320, 1, 2),
-                        std::vector<float>(320 * 2, 0.0F));
-    auto* m_mis = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kCells), 1),
-                        std::vector<ggml_fp16_t>(N(kCells), ggml_fp32_to_fp16(0)));
+    auto* q_mis =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 320, 1, 2), std::vector<float>(320 * 2, 0.0F));
+    auto* m_mis =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kCells), 1),
+              std::vector<ggml_fp16_t>(N(kCells), ggml_fp32_to_fp16(0)));
     auto* attn_mis = Place(ggml_flash_attn_ext(c(), q_mis, k_mis, v_mis, m_mis, 1.0F, 0.0F, 0.0F));
     ggml_prec_set_acc(attn_mis, GGML_PREC_F32);
     kg::SetMlaFp8Split(attn_mis);
@@ -2470,8 +2562,9 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
     // A tagged 656-byte-cell root (D576/512) must reject views claiming a different
     // split cell pitch (e.g. 256-wide / 272-byte decode view or 320/256 / 384-byte
     // attention view), so latent bytes are never misread as scale tails.
-    auto* root_656 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell), 4),
-                           std::vector<std::byte>(static_cast<std::size_t>(kCell * 4), std::byte{0}));
+    auto* root_656 =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell), 4),
+              std::vector<std::byte>(static_cast<std::size_t>(kCell * 4), std::byte{0}));
     auto* wrong_pitch_256 = ggml_view_2d(c(), root_656, static_cast<std::int64_t>(kWidth),
                                          static_cast<std::int64_t>(kCells), kPaddedStride, 0);
     TensorArena::Bind(wrong_pitch_256, reinterpret_cast<std::uintptr_t>(root_656->data));
@@ -2495,8 +2588,9 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
 
   // Runtime check rejects a 2-row padded FP8 view whose backing buffer ends right after row 1's
   // 576 values (1232 B < 2 * 656 B), preventing OOB reads into missing RoPE/scale tails.
-  auto* short_buf = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell + kKd)),
-                          std::vector<std::byte>(N(kCell + kKd), std::byte{0}));
+  auto* short_buf =
+      Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell + kKd)),
+            std::vector<std::byte>(N(kCell + kKd), std::byte{0}));
   auto* short_view = ggml_view_2d(c(), short_buf, static_cast<std::int64_t>(kKd),
                                   static_cast<std::int64_t>(kCells), kCell, 0);
   TensorArena::Bind(short_view, reinterpret_cast<std::uintptr_t>(short_buf->data));
@@ -2539,7 +2633,8 @@ TEST_F(KvQuantTest, PermutedFp8WithSingletonAxisDecodesCorrectly) {
   const auto arch = static_cast<std::uint32_t>(10 * major + minor);
 
   // Distinct exact E4M3 byte encodings (positive and negative powers/multiples).
-  // 0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0, 0x44 = 3.0, 0xB8 = -1.0, 0xBC = -1.5, 0xC0 = -2.0, 0xC4 = -3.0.
+  // 0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0, 0x44 = 3.0, 0xB8 = -1.0, 0xBC = -1.5, 0xC0 = -2.0, 0xC4 =
+  // -3.0.
   constexpr std::array<std::uint8_t, 8> kFp8Codes{0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0xC4};
   constexpr std::array<float, 8> kFp8Values{1.0F, 1.5F, 2.0F, 3.0F, -1.0F, -1.5F, -2.0F, -3.0F};
   constexpr std::uint64_t kWidth = 256;
@@ -2673,10 +2768,8 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
             .encoding = fmt::Encoding::kF8E4M3,
             .layout = fmt::Layout::kDense,
             .ne = ne,
-            .memory = ex::OperandMemory{.nb = nb,
-                                        .view_offset = 0,
-                                        .root_alignment = 16,
-                                        .is_view = 1U},
+            .memory =
+                ex::OperandMemory{.nb = nb, .view_offset = 0, .root_alignment = 16, .is_view = 1U},
         },
         ex::OperandFormat{
             .operand = ex::kOutputOperand,
@@ -2697,7 +2790,8 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
   };
 
   // Positive capability selector cases:
-  // 1) [256, 2, 2] with row pitch 272 and plane pitch 528 (occupied span of plane 0 is 256+272=528).
+  // 1) [256, 2, 2] with row pitch 272 and plane pitch 528 (occupied span of plane 0 is
+  // 256+272=528).
   EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 272, 528, 1056}));
   // 2) Packed outer-axis permutation [256, 2, 2] with nb = [1, 512, 256].
   EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 512, 256, 1024}));
@@ -2735,8 +2829,8 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
         {.ne1 = 4, .ne2 = 3, .nb1 = 512, .nb2 = 768},
     }};
     for (const auto& bc : bad_cases) {
-      SCOPED_TRACE(std::format("bad view [256,{},{}] nb1={} nb2={}", bc.ne1, bc.ne2, bc.nb1,
-                               bc.nb2));
+      SCOPED_TRACE(
+          std::format("bad view [256,{},{}] nb1={} nb2={}", bc.ne1, bc.ne2, bc.nb1, bc.nb2));
       auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, bc.ne1, bc.ne2),
                         std::vector<ggml_fp16_t>(static_cast<std::size_t>(256 * bc.ne1 * bc.ne2),
                                                  ggml_fp32_to_fp16(0.0F)));
@@ -2800,16 +2894,15 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
 
     // 1) Direct launch validation + kernel launch.
     {
-      auto* raw =
-          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(vc.raw_bytes)),
-                host_in);
+      auto* raw = Place(
+          ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(vc.raw_bytes)), host_in);
       auto* view = ggml_view_3d(c(), raw, 256, static_cast<std::int64_t>(vc.ne1),
                                 static_cast<std::int64_t>(vc.ne2), vc.nb1, vc.nb2, 0);
       TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
-      auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256,
-                                           static_cast<std::int64_t>(vc.ne1),
-                                           static_cast<std::int64_t>(vc.ne2)),
-                        std::vector<ggml_fp16_t>(total_elems, ggml_fp32_to_fp16(0.0F)));
+      auto* dst =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, static_cast<std::int64_t>(vc.ne1),
+                                   static_cast<std::int64_t>(vc.ne2)),
+                std::vector<ggml_fp16_t>(total_elems, ggml_fp32_to_fp16(0.0F)));
       auto* cpy = ggml_cpy(c(), view, dst);
       TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
       ASSERT_TRUE(kg::CheckKvDecodeFp8F16(cpy).has_value());
@@ -2826,8 +2919,8 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
       ir::Builder b;
       b.SetOwner(0);
       const auto raw_in = b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({vc.raw_bytes})));
-      const auto view = b.View(raw_in, ir::ShapeOf({256, vc.ne1, vc.ne2}),
-                               {1, vc.nb1, vc.nb2, vc.raw_bytes}, 0);
+      const auto view =
+          b.View(raw_in, ir::ShapeOf({256, vc.ne1, vc.ne2}), {1, vc.nb1, vc.nb2, vc.raw_bytes}, 0);
       const auto decoded_out = b.Convert(view, fmt::Encoding::kF16);
       b.Output(decoded_out);
       auto graph = std::move(b).Finish();
@@ -2925,10 +3018,8 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
             .encoding = fmt::Encoding::kF8E4M3,
             .layout = fmt::Layout::kDense,
             .ne = ne,
-            .memory = ex::OperandMemory{.nb = nb,
-                                        .view_offset = 0,
-                                        .root_alignment = 16,
-                                        .is_view = 1U},
+            .memory =
+                ex::OperandMemory{.nb = nb, .view_offset = 0, .root_alignment = 16, .is_view = 1U},
         },
         ex::OperandFormat{
             .operand = ex::kOutputOperand,
@@ -2969,21 +3060,23 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
         const std::size_t row_off = static_cast<std::size_t>((i2 * kS2) + (i1 * kS1));
         for (std::uint64_t i0 = 0; i0 < kW; ++i0) {
           const std::size_t code_idx = static_cast<std::size_t>((i2 * 5 + i1 * 3 + i0) % 8);
-          host_in[row_off + static_cast<std::size_t>(i0)] = static_cast<std::byte>(kFp8Codes[code_idx]);
+          host_in[row_off + static_cast<std::size_t>(i0)] =
+              static_cast<std::byte>(kFp8Codes[code_idx]);
         }
       }
     }
 
-    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)),
-                      host_in);
-    auto* view = ggml_view_3d(c(), raw, static_cast<std::int64_t>(kW), static_cast<std::int64_t>(kN1),
-                              static_cast<std::int64_t>(kN2), kS1, kS2, 0);
+    auto* raw =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)), host_in);
+    auto* view =
+        ggml_view_3d(c(), raw, static_cast<std::int64_t>(kW), static_cast<std::int64_t>(kN1),
+                     static_cast<std::int64_t>(kN2), kS1, kS2, 0);
     TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
     constexpr std::size_t kTotalElems = static_cast<std::size_t>(kW * kN1 * kN2);
-    auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
-                                         static_cast<std::int64_t>(kN1),
-                                         static_cast<std::int64_t>(kN2)),
-                      std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
+    auto* dst =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
+                                 static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2)),
+              std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
     auto* cpy = ggml_cpy(c(), view, dst);
     TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
 
@@ -3020,7 +3113,8 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
 
     // Direct CheckKvDecodeFp8F16 rejection for [64, 32769, 2] nb=[1, 256, 319].
     constexpr std::uint64_t kBadRawBytes = 64 + (32768ULL * 256) + 319;
-    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kBadRawBytes)));
+    auto* raw =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kBadRawBytes)));
     auto* view = ggml_view_3d(c(), raw, 64, 32769, 2, 256, 319, 0);
     TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
     auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 64, 32769, 2));
@@ -3079,19 +3173,19 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
       }
     }
 
-    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)),
-                      host_in);
+    auto* raw =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)), host_in);
     auto* view = ggml_view_4d(c(), raw, static_cast<std::int64_t>(kW),
                               static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
                               static_cast<std::int64_t>(kN3), kS1, kS2, kS3, 0);
     TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
     constexpr std::size_t kTotalElems = static_cast<std::size_t>(kW * kN1 * kN2 * kN3);
     static_assert(kTotalElems == 65792U);
-    auto* dst = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
-                                         static_cast<std::int64_t>(kN1),
-                                         static_cast<std::int64_t>(kN2),
-                                         static_cast<std::int64_t>(kN3)),
-                      std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
+    auto* dst =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
+                                 static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
+                                 static_cast<std::int64_t>(kN3)),
+              std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
     auto* cpy = ggml_cpy(c(), view, dst);
     TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
 
@@ -3171,17 +3265,17 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
       }
     }
 
-    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)),
-                      host_in);
+    auto* raw =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)), host_in);
     auto* view = ggml_view_4d(c(), raw, static_cast<std::int64_t>(kW),
                               static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
                               static_cast<std::int64_t>(kN3), kS1, kS2, kS3, 0);
     TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
-    auto* dst = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
-                                         static_cast<std::int64_t>(kN1),
-                                         static_cast<std::int64_t>(kN2),
-                                         static_cast<std::int64_t>(kN3)),
-                      std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
+    auto* dst =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
+                                 static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
+                                 static_cast<std::int64_t>(kN3)),
+              std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
     auto* cpy = ggml_cpy(c(), view, dst);
     TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
 
@@ -3228,11 +3322,11 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
 
     constexpr std::uint64_t kRaw33 = kW + (32ULL * kS1) + (32ULL * kS2) + (32ULL * kS3);
     auto* raw33 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRaw33)));
-    auto* bad_view2 = ggml_view_4d(c(), raw33, static_cast<std::int64_t>(kW), 33, 33, 33, kS1,
-                                   kS2, kS3, 0);
+    auto* bad_view2 =
+        ggml_view_4d(c(), raw33, static_cast<std::int64_t>(kW), 33, 33, 33, kS1, kS2, kS3, 0);
     TensorArena::Bind(bad_view2, reinterpret_cast<std::uintptr_t>(raw33->data));
-    auto* dst33 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
-                                           33, 33, 33));
+    auto* dst33 =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW), 33, 33, 33));
     auto* bad_cpy2 = ggml_cpy(c(), bad_view2, dst33);
     TensorArena::Bind(bad_cpy2, reinterpret_cast<std::uintptr_t>(dst33->data));
     EXPECT_FALSE(kg::CheckKvDecodeFp8F16(bad_cpy2).has_value());
@@ -3293,8 +3387,8 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
       const std::uint64_t s0 = w + (rng() % (w * 8 + 1));
       const std::uint64_t s1 = s0 + (rng() % (s0 * 4 + 1));
       const std::uint64_t span01 = w + ((n0 - 1) * s0) + ((n1 - 1) * s1);
-      const std::uint64_t s2 = (iter % 3 == 0) ? (span01 + (rng() % (w * 4 + 1)))
-                                               : (s1 + (rng() % (s1 * 3 + 1)));
+      const std::uint64_t s2 =
+          (iter % 3 == 0) ? (span01 + (rng() % (w * 4 + 1))) : (s1 + (rng() % (s1 * 3 + 1)));
       const bool want = brute_force_disjoint(w, n0, s0, n1, s1, n2, s2);
       const bool got = kg::Fp8KvDecodeStridesValid({w, n0, n1, n2}, {1, s0, s1, s2});
       ASSERT_EQ(got, want) << "4D iter=" << iter << " w=" << w << " n=[" << n0 << "," << n1 << ","

@@ -502,9 +502,9 @@ std::expected<void, KernelFailure> LaunchWritePointerTable(
   }
   auto* dst = reinterpret_cast<std::uint64_t*>(dst_device_ptr);
   auto cuda_stream = static_cast<cudaStream_t>(stream);
-  const cudaError_t err = LaunchWithPdl(WritePointerTableKernel, dim3(1U),
-                                        dim3(static_cast<unsigned>(words.size())), 0, cuda_stream,
-                                        dst, payload);
+  const cudaError_t err =
+      LaunchWithPdl(WritePointerTableKernel, dim3(1U), dim3(static_cast<unsigned>(words.size())), 0,
+                    cuda_stream, dst, payload);
   if (err != cudaSuccess) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kUnknown, .detail = cudaGetErrorString(err)});
@@ -552,9 +552,9 @@ std::expected<void, KernelFailure> LaunchPrepareRoutedLinear(
         KernelFailure{.error = KernelError::kRejected, .detail = "invalid routed pair count"});
   }
   auto cuda_stream = static_cast<cudaStream_t>(stream);
-  const cudaError_t err = LaunchWithPdl(PrepareRoutedLinearKernel,
-                                        dim3(static_cast<unsigned>(pairs)), dim3(256U), 0,
-                                        cuda_stream, operands);
+  const cudaError_t err =
+      LaunchWithPdl(PrepareRoutedLinearKernel, dim3(static_cast<unsigned>(pairs)), dim3(256U), 0,
+                    cuda_stream, operands);
   if (err != cudaSuccess) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kUnknown, .detail = cudaGetErrorString(err)});
@@ -577,8 +577,7 @@ std::expected<void, KernelFailure> LaunchPrepareMoeCoop(void* stream,
       {slots < static_cast<std::uint32_t>(operands.experts)
            ? slots
            : 9U * static_cast<std::uint32_t>(operands.experts),
-       (counters + 3U) / 4U,
-       (lw * static_cast<std::uint32_t>(operands.tokens) + 3U) / 4U});
+       (counters + 3U) / 4U, (lw * static_cast<std::uint32_t>(operands.tokens) + 3U) / 4U});
   const unsigned blocks = std::clamp<unsigned>((max_work + 255U) / 256U, 1U, 32U);
   auto cuda_stream = static_cast<cudaStream_t>(stream);
   const cudaError_t err = LaunchWithPdl(PrepareMoeCoopKernel, dim3(blocks), dim3(256U), 0,

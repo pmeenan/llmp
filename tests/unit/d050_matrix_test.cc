@@ -717,9 +717,9 @@ TEST_F(CapacityLossWorkloadTest, MidFlightCapacityLossFaultsCleanlyWithoutLeaksA
 
   ts::Done load1_fail;
   ts::AcquireReport report1_fail;
-  EXPECT_FALSE(Run(
-      std::make_unique<ts::AcquireProgram>(load1_fail, ModelClosure(1), domain_, report1_fail),
-      load1_fail));
+  EXPECT_FALSE(
+      Run(std::make_unique<ts::AcquireProgram>(load1_fail, ModelClosure(1), domain_, report1_fail),
+          load1_fail));
   memory_.Hook(Operation::kCreate, nullptr);
 
   // Verify clean fault state:
@@ -783,9 +783,9 @@ TEST_F(CapacityLossWorkloadTest, CapacityLossRecoversWhenPressureClearsWithoutCa
   // needed), trying to load Model 1 hits physical OOM cleanly.
   ts::Done load1_fail;
   ts::AcquireReport report1_fail;
-  EXPECT_FALSE(Run(
-      std::make_unique<ts::AcquireProgram>(load1_fail, ModelClosure(1), domain_, report1_fail),
-      load1_fail));
+  EXPECT_FALSE(
+      Run(std::make_unique<ts::AcquireProgram>(load1_fail, ModelClosure(1), domain_, report1_fail),
+          load1_fail));
   EXPECT_EQ(ResidentCount(0), kPerModel);
   EXPECT_TRUE(Loaded(0));
   EXPECT_TRUE(catalog_.CheckInvariants().has_value());

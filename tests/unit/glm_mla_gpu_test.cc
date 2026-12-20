@@ -192,15 +192,14 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
   } else {
     staged.assign(graph.inputs().begin(), graph.inputs().end());
   }
-  auto plan =
-      pl::Plan(graph.Clone(), gpu.registry(),
-               {.device_class = gpu.device_class(), .arch = gpu.arch()}, policy,
-               {.staged = staged,
-                .written = kg::WrittenBytes,
-                .within = kg::WithinRoot,
-                .shape = shape,
-                .activation_alignment = 256,
-                .alignment_staged = staged});
+  auto plan = pl::Plan(graph.Clone(), gpu.registry(),
+                       {.device_class = gpu.device_class(), .arch = gpu.arch()}, policy,
+                       {.staged = staged,
+                        .written = kg::WrittenBytes,
+                        .within = kg::WithinRoot,
+                        .shape = shape,
+                        .activation_alignment = 256,
+                        .alignment_staged = staged});
   if (!plan) return std::unexpected("plan: " + plan.error().detail);
   Ran ran;
   for (const auto& step : plan->steps)
@@ -253,8 +252,8 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
   const auto choices = kg::DeviceChoicesOf(gpu.launch());
   auto cloned_step = graph.Clone();
   if (!cloned_step) return std::unexpected("clone: " + cloned_step.error().detail);
-  components::StepGraph step_graph{std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                                   {}};
+  components::StepGraph step_graph{
+      std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   if (!step_inputs.empty()) {
     step_graph.inputs.assign(step_inputs.begin(), step_inputs.end());
   } else {
@@ -660,9 +659,9 @@ TEST(GlmMlaAttentionGpuTest, MlaSplitKvDecodeCoversPartialMasksAndR1To4) {
                                     {2, c.dv * 2, cell_bytes, cell_bytes * c.cells}, 0),
                              {0, 2, 1, 3});
     const auto m = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.cells, c.rows})), "m");
-    b.Output(b.Attention(q, k, v, m, {},
-                         {.scale = 1.0F / std::sqrt(static_cast<float>(c.dk)),
-                          .accumulate = ir::Accumulate::kF32}));
+    b.Output(b.Attention(
+        q, k, v, m, {},
+        {.scale = 1.0F / std::sqrt(static_cast<float>(c.dk)), .accumulate = ir::Accumulate::kF32}));
     auto graph = std::move(b).Finish();
     ASSERT_TRUE(graph) << graph.error().detail;
     random.seed(57640 + c.dk + c.heads + c.rows + c.cells);
@@ -734,9 +733,9 @@ TEST(GlmMlaAttentionGpuTest, MlaKvPrepMatchesDecomposedReferenceOnGpu) {
     std::vector<ir::TensorId> stores;
     std::vector<ir::TensorId> srcs{kva, norm, pos};
     for (std::uint32_t o = 0; o < c.owners; ++o) {
-      const auto cache = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kd, cache_cells})),
-                                 {.segment = static_cast<std::uint8_t>(o)},
-                                 "cache_" + std::to_string(o));
+      const auto cache =
+          b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kd, cache_cells})),
+                  {.segment = static_cast<std::uint8_t>(o)}, "cache_" + std::to_string(o));
       const auto st = b.Input(ir::Dense(format::Encoding::kI64, ir::ShapeOf({c.rows_per_owner})),
                               "store_" + std::to_string(o));
       caches.push_back(cache);
@@ -799,8 +798,8 @@ TEST(GlmMlaAttentionGpuTest, MlaKvPrepMatchesDecomposedReferenceOnGpu) {
     EXPECT_TRUE(planned->implementations.contains("llmp.mla.kv_prep"));
     EXPECT_LE(WorstGap(planned->values, want), 5e-3);
     EXPECT_LE(Nmse(planned->values, want), 1e-5);
-    std::printf("MlaKvPrep lora=%u rope=%u owners=%u: worst %.2e nmse %.2e\n", c.kv_lora, c.rope_dim,
-                c.owners, WorstGap(planned->values, want), Nmse(planned->values, want));
+    std::printf("MlaKvPrep lora=%u rope=%u owners=%u: worst %.2e nmse %.2e\n", c.kv_lora,
+                c.rope_dim, c.owners, WorstGap(planned->values, want), Nmse(planned->values, want));
   }
 }
 
@@ -853,7 +852,8 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeNumericParityToSingleOwner)
     for (std::uint64_t o = 0; o < owners; ++o) {
       const std::uint64_t cells = c.kv_cells[o];
       max_cap = std::max(max_cap, cells);
-      const std::uint32_t past = static_cast<std::uint32_t>(cells > 8 ? cells - 5 - (o % 3) : cells - 1);
+      const std::uint32_t past =
+          static_cast<std::uint32_t>(cells > 8 ? cells - 5 - (o % 3) : cells - 1);
       segs.push_back({.first_row = static_cast<std::uint32_t>(o),
                       .rows = 1,
                       .past = past,
@@ -876,8 +876,7 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeNumericParityToSingleOwner)
       const ir::TensorId held = step_ctx.HeldPositions(o, {.capacity = cells});
       mask_ids[o] = b.MaskBuild(seg_pos, held, 32, {}, format::Encoding::kF16);
       cache_ids[o] = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.kd, 1, cells, 1})),
-                             {.segment = static_cast<std::uint8_t>(o)},
-                             "kv_" + std::to_string(o));
+                             {.segment = static_cast<std::uint8_t>(o)}, "kv_" + std::to_string(o));
       b.SetJoined();
     }
 
@@ -886,19 +885,17 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeNumericParityToSingleOwner)
     for (std::uint64_t o = 0; o < owners; ++o) {
       b.SetOwner(static_cast<std::uint8_t>(o));
       const std::uint64_t cells = c.kv_cells[o];
-      const ir::TensorId q_seg = b.Permute(
-          b.View(q_all, ir::ShapeOf({c.kd, c.heads, 1, 1}),
-                 {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2]}, o * qd.nb[2]),
-          {0, 2, 1, 3});
+      const ir::TensorId q_seg =
+          b.Permute(b.View(q_all, ir::ShapeOf({c.kd, c.heads, 1, 1}),
+                           {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2]}, o * qd.nb[2]),
+                    {0, 2, 1, 3});
       const std::uint64_t cell_bytes = c.kd * 2;
-      const ir::TensorId k_seg = b.Permute(
-          b.View(cache_ids[o], ir::ShapeOf({c.kd, 1, cells, 1}),
-                 {2, c.kd * 2, cell_bytes, cell_bytes * cells}, 0),
-          {0, 2, 1, 3});
-      const ir::TensorId v_seg = b.Permute(
-          b.View(cache_ids[o], ir::ShapeOf({c.vd, 1, cells, 1}),
-                 {2, c.vd * 2, cell_bytes, cell_bytes * cells}, 0),
-          {0, 2, 1, 3});
+      const ir::TensorId k_seg = b.Permute(b.View(cache_ids[o], ir::ShapeOf({c.kd, 1, cells, 1}),
+                                                  {2, c.kd * 2, cell_bytes, cell_bytes * cells}, 0),
+                                           {0, 2, 1, 3});
+      const ir::TensorId v_seg = b.Permute(b.View(cache_ids[o], ir::ShapeOf({c.vd, 1, cells, 1}),
+                                                  {2, c.vd * 2, cell_bytes, cell_bytes * cells}, 0),
+                                           {0, 2, 1, 3});
       const ir::TensorId att = b.Attention(q_seg, k_seg, v_seg, mask_ids[o], {},
                                            {.scale = scale, .accumulate = ir::Accumulate::kF32});
       const ir::TensorId rows = b.Reshape(att, ir::ShapeOf({c.vd * c.heads, 1}));
@@ -1230,14 +1227,13 @@ std::expected<double, std::string> TimeOnGpu(const ir::Graph& graph, const Bindi
   for (const auto& [id, ints] : bind.ints)
     if (!exec->BindInts(id, ints)) return std::unexpected("bind ints");
   std::vector<ir::TensorId> staged(graph.inputs().begin(), graph.inputs().end());
-  auto plan =
-      pl::Plan(graph.Clone(), gpu.registry(),
-               {.device_class = gpu.device_class(), .arch = gpu.arch()}, {},
-               {.staged = staged,
-                .written = kg::WrittenBytes,
-                .within = kg::WithinRoot,
-                .activation_alignment = 256,
-                .alignment_staged = staged});
+  auto plan = pl::Plan(graph.Clone(), gpu.registry(),
+                       {.device_class = gpu.device_class(), .arch = gpu.arch()}, {},
+                       {.staged = staged,
+                        .written = kg::WrittenBytes,
+                        .within = kg::WithinRoot,
+                        .activation_alignment = 256,
+                        .alignment_staged = staged});
   if (!plan) return std::unexpected("plan: " + plan.error().detail);
   if (impls_out != nullptr) {
     for (const auto& step : plan->steps)
@@ -1291,8 +1287,8 @@ std::expected<double, std::string> TimeOnGpu(const ir::Graph& graph, const Bindi
   const auto choices = kg::DeviceChoicesOf(gpu.launch());
   auto cloned_step = graph.Clone();
   if (!cloned_step) return std::unexpected("clone: " + cloned_step.error().detail);
-  components::StepGraph step_graph{std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                                   {}};
+  components::StepGraph step_graph{
+      std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   for (const ir::TensorId in_id : graph.inputs()) {
     components::StepInput si{};
     si.tensor = in_id;
@@ -1392,16 +1388,14 @@ TEST(GlmMlaAttentionGpuTest, Nope512Fp16MatchesReferenceDenseAndSparse) {
         const auto m =
             b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
         const std::uint64_t cell_bytes = kD * 2;
-        const auto k = b.Permute(
-            b.View(cache, ir::ShapeOf({kD, 1, cells}), {2, kD * 2, cell_bytes, cell_bytes * cells},
-                   0),
-            {0, 2, 1, 3});
-        const auto v = b.Permute(
-            b.View(cache, ir::ShapeOf({kD, 1, cells}), {2, kD * 2, cell_bytes, cell_bytes * cells},
-                   0),
-            {0, 2, 1, 3});
-        const auto att = b.Attention(q, k, v, m, {},
-                                     {.scale = scale, .accumulate = ir::Accumulate::kF32});
+        const auto k = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, cells}),
+                                        {2, kD * 2, cell_bytes, cell_bytes * cells}, 0),
+                                 {0, 2, 1, 3});
+        const auto v = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, cells}),
+                                        {2, kD * 2, cell_bytes, cell_bytes * cells}, 0),
+                                 {0, 2, 1, 3});
+        const auto att =
+            b.Attention(q, k, v, m, {}, {.scale = scale, .accumulate = ir::Accumulate::kF32});
         b.Output(att);
         auto graph = std::move(b).Finish();
         ASSERT_TRUE(graph) << graph.error().detail;
@@ -1471,16 +1465,14 @@ TEST(GlmMlaAttentionGpuTest, Nope512Fp8MatchesReferenceDenseAndSparse) {
         const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
         const auto m =
             b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
-        const auto k = b.Permute(
-            b.View(cache, ir::ShapeOf({kD, 1, cells, 1}), {1, kD, kCellBytes, kCellBytes * cells},
-                   0),
-            {0, 2, 1, 3});
-        const auto v = b.Permute(
-            b.View(cache, ir::ShapeOf({kD, 1, cells, 1}), {1, kD, kCellBytes, kCellBytes * cells},
-                   0),
-            {0, 2, 1, 3});
-        const auto att = b.Attention(q, k, v, m, {},
-                                     {.scale = scale, .accumulate = ir::Accumulate::kF32});
+        const auto k = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, cells, 1}),
+                                        {1, kD, kCellBytes, kCellBytes * cells}, 0),
+                                 {0, 2, 1, 3});
+        const auto v = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, cells, 1}),
+                                        {1, kD, kCellBytes, kCellBytes * cells}, 0),
+                                 {0, 2, 1, 3});
+        const auto att =
+            b.Attention(q, k, v, m, {}, {.scale = scale, .accumulate = ir::Accumulate::kF32});
         b.Output(att);
         auto graph = std::move(b).Finish();
         ASSERT_TRUE(graph) << graph.error().detail;

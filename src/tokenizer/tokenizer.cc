@@ -1165,9 +1165,9 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
   const bool raw = Raw(spec.pre_tokenizer);
   if ((spm && (spec.scores.size() != n || !spec.merges.empty() ||
                spec.normalization != Normalization::kNone || spec.ignore_merges)) ||
-      (!spm && (!spec.scores.empty() || (!raw && spec.add_space_prefix) ||
-                spec.remove_extra_whitespaces || !spec.rstrip.empty() ||
-                !spec.model_symbols.empty()))) {
+      (!spm &&
+       (!spec.scores.empty() || (!raw && spec.add_space_prefix) || spec.remove_extra_whitespaces ||
+        !spec.rstrip.empty() || !spec.model_symbols.empty()))) {
     return fail(Rule::kVocabulary, "incompatible SentencePiece configuration");
   }
   if ((!spec.rstrip.empty() && spec.rstrip.size() != n) ||

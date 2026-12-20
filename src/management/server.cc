@@ -98,8 +98,8 @@ bool ConstantTimeEquals(std::string_view a, std::string_view b) {
 bool IsValidJobId(std::string_view id) {
   if (id.empty() || id.size() > 64) return false;
   return std::ranges::all_of(id, [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '-' || c == '_';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+           c == '_';
   });
 }
 
@@ -123,14 +123,11 @@ bool HasControlOrNul(std::string_view s) {
 
 bool IsValidArtifactId(std::string_view id) {
   if (id.size() != 64) return false;
-  return std::ranges::all_of(id, [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
+  return std::ranges::all_of(
+      id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
-bool IsLoopbackAddress(std::string_view addr) {
-  return addr == "127.0.0.1" || addr == "::1";
-}
+bool IsLoopbackAddress(std::string_view addr) { return addr == "127.0.0.1" || addr == "::1"; }
 
 std::string_view StatusReason(int status) {
   switch (status) {
@@ -229,7 +226,7 @@ std::expected<ParsedHttpRequest, std::pair<int, std::string>> ReadHttpRequest(in
     if (timeout_ms <= 0) {
       return std::unexpected(std::pair{400, std::string("request read timed out")});
     }
-    struct pollfd pfd {.fd = fd, .events = POLLIN, .revents = 0};
+    struct pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
     const int pr = ::poll(&pfd, 1, timeout_ms);
     if (pr <= 0) {
       return std::unexpected(std::pair{400, std::string("request read timed out")});
@@ -254,11 +251,12 @@ std::expected<ParsedHttpRequest, std::pair<int, std::string>> ReadHttpRequest(in
   const std::string_view req_line =
       line_end == std::string_view::npos ? head : head.substr(0, line_end);
   if (HasControlOrNul(req_line)) {
-    return std::unexpected(std::pair{400, std::string("invalid control character in request line")});
+    return std::unexpected(
+        std::pair{400, std::string("invalid control character in request line")});
   }
   const std::size_t sp1 = req_line.find(' ');
-  const std::size_t sp2 = sp1 == std::string_view::npos ? std::string_view::npos
-                                                        : req_line.find(' ', sp1 + 1);
+  const std::size_t sp2 =
+      sp1 == std::string_view::npos ? std::string_view::npos : req_line.find(' ', sp1 + 1);
   if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
     return std::unexpected(std::pair{400, std::string("malformed HTTP request line")});
   }
@@ -323,7 +321,7 @@ std::expected<ParsedHttpRequest, std::pair<int, std::string>> ReadHttpRequest(in
     if (timeout_ms <= 0) {
       return std::unexpected(std::pair{400, std::string("request body timed out")});
     }
-    struct pollfd pfd {.fd = fd, .events = POLLIN, .revents = 0};
+    struct pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
     const int pr = ::poll(&pfd, 1, timeout_ms);
     if (pr <= 0) {
       return std::unexpected(std::pair{400, std::string("request body timed out")});
@@ -609,9 +607,8 @@ bool ManagementServer::HandleConnection(int client_fd) {
   }
 
   // 5. Mutating methods must carry a single Content-Type: application/json (even without a body).
-  const bool is_mutating =
-      req.method == "POST" || req.method == "DELETE" || req.method == "PUT" ||
-      req.method == "PATCH";
+  const bool is_mutating = req.method == "POST" || req.method == "DELETE" || req.method == "PUT" ||
+                           req.method == "PATCH";
   if (is_mutating) {
     if (req.headers.count("content-type") != 1) {
       SendError(client_fd, 415,
@@ -759,13 +756,12 @@ bool ManagementServer::HandleConnection(int client_fd) {
         }
       }
       const auto dep = FindDependentArtifact(config_.installed_dir, id);
-      const std::string dep_json =
-          (dep && *dep) ? JsonEscape(**dep) : std::string("null");
+      const std::string dep_json = (dep && *dep) ? JsonEscape(**dep) : std::string("null");
       const std::string body = std::format(
           "{{\"active_leases\":{},\"bytes\":{},\"dependent\":{},\"id\":{},\"kind\":{},"
           "\"manifest\":{}}}\n",
-          leases_.ActiveLeases(id), bytes, dep_json,
-          JsonEscape(id), is_comp ? "\"composition\"" : "\"artifact\"", manifest_raw);
+          leases_.ActiveLeases(id), bytes, dep_json, JsonEscape(id),
+          is_comp ? "\"composition\"" : "\"artifact\"", manifest_raw);
       SendResponse(client_fd, 200, body);
       return true;
     }
@@ -809,8 +805,7 @@ bool ManagementServer::HandleConnection(int client_fd) {
   if (req.path.starts_with(kJobsPrefix)) {
     const std::string_view rest = std::string_view(req.path).substr(kJobsPrefix.size());
     const std::size_t slash = rest.find('/');
-    const std::string_view job_id =
-        slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    const std::string_view job_id = slash == std::string_view::npos ? rest : rest.substr(0, slash);
     const bool has_slash = slash != std::string_view::npos;
     const std::string_view action = has_slash ? rest.substr(slash + 1) : std::string_view{};
 
@@ -962,8 +957,8 @@ bool ManagementServer::HandleConnection(int client_fd) {
       SendError(client_fd, 405, "method not allowed");
       return true;
     }
-    const std::string_view file = std::string_view(req.path).substr(
-        file_route ? kTraceFiles.size() : req.path.size());
+    const std::string_view file =
+        std::string_view(req.path).substr(file_route ? kTraceFiles.size() : req.path.size());
     TraceReply reply;
     if (status_route) {
       reply = TraceStatus(config_.trace_dir);

@@ -412,8 +412,8 @@ TEST(InklingVisitGpu, StreamAfterEachVisitAgainstThePrsHiddenStates) {
         worst_row = r;
       }
     }
-    std::printf("%5zu | %4u | %.5f | %.5f | %zu | %.4f\n", k, rows, std::sqrt(sum_d / sum_w),
-                worst, worst_row, max_elem);
+    std::printf("%5zu | %4u | %.5f | %.5f | %zu | %.4f\n", k, rows, std::sqrt(sum_d / sum_w), worst,
+                worst_row, max_elem);
     std::fflush(stdout);
   }
 }

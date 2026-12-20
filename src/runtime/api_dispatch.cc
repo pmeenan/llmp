@@ -446,11 +446,10 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
   if (pending.route == Route::kCountTokens || pending.route == Route::kGeminiCountTokens) {
     auto tokens = backend_.CountTokens(pending.request);
     const int status = tokens ? 200 : tokens.error().status;
-    std::string body =
-        tokens ? (pending.route == Route::kGeminiCountTokens
-                      ? GeminiCountTokensJson(*tokens)
-                      : std::format(R"({{"input_tokens":{}}})", *tokens))
-               : channel.encoder.ErrorBody(tokens.error());
+    std::string body = tokens ? (pending.route == Route::kGeminiCountTokens
+                                     ? GeminiCountTokensJson(*tokens)
+                                     : std::format(R"({{"input_tokens":{}}})", *tokens))
+                              : channel.encoder.ErrorBody(tokens.error());
     Respond(pending, status, server_detail::kJson, std::move(body));
     Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s", channel.id,
                     pending.request.model, status, tokens ? *tokens : 0,
@@ -930,8 +929,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         std::erase(running_, member.channel);
         if (!member_channel.gone && !member_channel.stalled && !member_channel.ended) {
           member_channel.PutError(err);
-          if (memory_ != nullptr &&
-              member_channel.out.capacity() > member_channel.unread.bytes()) {
+          if (memory_ != nullptr && member_channel.out.capacity() > member_channel.unread.bytes()) {
             member_channel.unread.Force(
                 *memory_, member_channel.out.capacity() - member_channel.unread.bytes());
           }

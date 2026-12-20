@@ -436,13 +436,13 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
              root.find("use_vlm_directvlm_condition")) {
     c.architecture = "MingConditionMlp";
   } else if (!name && positive_int("dim") && positive_int("n_layers") &&
-             positive_int("kv_lora_rank") && positive_int("q_lora_rank") &&
-             root.find("moe") && root.find("moe")->is_object()) {
+             positive_int("kv_lora_rank") && positive_int("q_lora_rank") && root.find("moe") &&
+             root.find("moe")->is_object()) {
     c.architecture = "mistral4";
     synthesize_model_type = true;
   } else if (!name && positive_int("dim") && positive_int("n_layers") &&
-             positive_int("kv_lora_rank") && positive_int("q_lora_rank") &&
-             root.find("moe") && root.find("moe")->is_null()) {
+             positive_int("kv_lora_rank") && positive_int("q_lora_rank") && root.find("moe") &&
+             root.find("moe")->is_null()) {
     c.architecture = "mistral4_eagle";
     synthesize_model_type = true;
   } else {
@@ -759,8 +759,8 @@ std::expected<Weights, Error> OpenWeights(const std::filesystem::path& root, std
 // prefer `consolidated` over HF bases. Weights under several bases within the
 // preferred layout, or several variants and no default, are ambiguous.
 std::expected<Weights, Error> FindWeights(const std::filesystem::path& root, bool used_params) {
-  const auto find_default = [&](std::span<const std::string_view> bases)
-      -> std::expected<std::optional<Weights>, Error> {
+  const auto find_default =
+      [&](std::span<const std::string_view> bases) -> std::expected<std::optional<Weights>, Error> {
     std::optional<Weights> found;
     for (const std::string_view base : bases) {
       auto w = OpenWeights(root, base, {});
@@ -983,9 +983,8 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   const auto compat_status = std::filesystem::status(compat_dir, compat_error);
   if (compat_error && compat_error != std::errc::no_such_file_or_directory)
     return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer-compat");
-  const bool has_compat =
-      !compat_error && std::filesystem::is_directory(compat_status) &&
-      ResolvesInside(*root, compat_dir);
+  const bool has_compat = !compat_error && std::filesystem::is_directory(compat_status) &&
+                          ResolvesInside(*root, compat_dir);
   std::error_code fast_error;
   bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
   if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");

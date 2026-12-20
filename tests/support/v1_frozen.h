@@ -275,8 +275,9 @@ inline std::string AbsentPublished(std::span<const std::string> needed,
       }
     }
     if (store.empty()) {
-      out += "model absent: no published v1 store to look in (set LLMP_TEST_V1_STORE, or HOME for "
-             "the standing models directory)\n";
+      out +=
+          "model absent: no published v1 store to look in (set LLMP_TEST_V1_STORE, or HOME for "
+          "the standing models directory)\n";
       continue;
     }
     std::error_code error;
@@ -322,18 +323,16 @@ inline std::string LostReferenceInput(const std::string& path) {
 
 }  // namespace llmp::test_support
 
-
 // GTEST_SKIPs, naming each absent one, unless the published store holds every
 // named artifact. It returns from the enclosing void function: in a helper,
 // the caller checks IsSkipped().
 //
 //   LLMP_SKIP_UNLESS_PUBLISHED("gemma3", "gemma3-vision");
-#define LLMP_SKIP_UNLESS_PUBLISHED(...)                                                \
-  do {                                                                                 \
-    if (const std::string llmp_absent =                                                \
-            ::llmp::test_support::AbsentPublishedOf(__VA_ARGS__);                      \
-        !llmp_absent.empty())                                                          \
-      GTEST_SKIP() << llmp_absent;                                                     \
+#define LLMP_SKIP_UNLESS_PUBLISHED(...)                                                       \
+  do {                                                                                        \
+    if (const std::string llmp_absent = ::llmp::test_support::AbsentPublishedOf(__VA_ARGS__); \
+        !llmp_absent.empty())                                                                 \
+      GTEST_SKIP() << llmp_absent;                                                            \
   } while (false)
 
 #endif  // LLMP_TESTS_SUPPORT_V1_FROZEN_H_

@@ -273,8 +273,8 @@ TEST_F(TokenizerAssets, KeptTiktokenModelLoadsAndAppliesTheKeptConfig) {
   ASSERT_TRUE(tokenizer)
       << llmp::test_support::Failed(tokenizer, &llmp::tokenizer::Error::ToString).value_or("");
   std::vector<llmp::tokenizer::TokenId> ids;
-  ASSERT_TRUE(tokenizer->Encode("hi<|im_end|>",
-                                {.special = llmp::tokenizer::SpecialTokens::kParse}, ids));
+  ASSERT_TRUE(
+      tokenizer->Encode("hi<|im_end|>", {.special = llmp::tokenizer::SpecialTokens::kParse}, ids));
   EXPECT_EQ(ids, (std::vector<llmp::tokenizer::TokenId>{256, 257}));
 }
 

@@ -70,8 +70,8 @@ std::expected<void, std::string> WriteBlockPositions(
 // writes [start, end) for every step row, splitting packed stateless segments
 // by `packed_lengths[s]` and using the full segment range otherwise.
 std::expected<void, std::string> WriteSequenceBounds(
-    const planner::StepShape& shape,
-    std::span<const std::span<const std::uint32_t>> packed_lengths, std::span<std::byte> out);
+    const planner::StepShape& shape, std::span<const std::span<const std::uint32_t>> packed_lengths,
+    std::span<std::byte> out);
 
 }  // namespace llmp::engine::step_inputs
 

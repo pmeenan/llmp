@@ -436,9 +436,8 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
     const auto admissible_verify_rows = [&](std::uint32_t rows) -> bool {
       if (plain || continuation.row_invariant || min_verify == max_verify) return true;
       if (std::has_single_bit(rows)) return true;
-      if (continuation.drafter_verify_rows > 0 &&
-          (rows == continuation.drafter_verify_rows ||
-           rows == continuation.drafter_verify_rows - 1U)) {
+      if (continuation.drafter_verify_rows > 0 && (rows == continuation.drafter_verify_rows ||
+                                                   rows == continuation.drafter_verify_rows - 1U)) {
         return true;
       }
       return false;

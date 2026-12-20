@@ -111,8 +111,7 @@ class OutputQueue {
     if (extra_bytes == 0 || TailAvailable() >= extra_bytes) {
       return 0;
     }
-    const std::uint64_t chunk_cap =
-        std::max<std::uint64_t>(extra_bytes, kMinChunkCapacity);
+    const std::uint64_t chunk_cap = std::max<std::uint64_t>(extra_bytes, kMinChunkCapacity);
     std::uint64_t total = 0;
     constexpr std::uint64_t kPerChunkMeta =
         static_cast<std::uint64_t>(sizeof(Node)) + kChunkAllocOverhead;
@@ -491,10 +490,10 @@ struct Server::Channel {
   std::uint64_t connection = 0;  // the Connection's ID
   std::string id;                // the request's opaque ID
   std::string model;
-  std::string artifact_id;       // immutable artifact/composition ID (D-045/D-062)
-  std::string cors_origin;       // Access-Control-Allow-Origin value to emit (empty: none)
-  std::string principal_scope;   // bound into reasoning signatures
-  std::string session_id;        // optional session scope (e.g. x-claude-code-session-id)
+  std::string artifact_id;      // immutable artifact/composition ID (D-045/D-062)
+  std::string cors_origin;      // Access-Control-Allow-Origin value to emit (empty: none)
+  std::string principal_scope;  // bound into reasoning signatures
+  std::string session_id;       // optional session scope (e.g. x-claude-code-session-id)
   // The lineage handle admission returned (Exchange::Admission::continuation,
   // D-148): the `llmp-continuation` header of every head sent after it.
   std::string continuation;
@@ -513,7 +512,8 @@ struct Server::Channel {
   MemoryCharge response;  // `body`/`raw_body`'s allocation, which follows it to the socket
   std::shared_ptr<MemoryCharge> shared_response;
   MemoryCharge unread;          // `out`'s allocation, as a stream's output grows
-  MemoryCharge encoder_charge;  // `encoder`'s retained allocations (e.g. Responses active_text/completed_outputs)
+  MemoryCharge encoder_charge;  // `encoder`'s retained allocations (e.g. Responses
+                                // active_text/completed_outputs)
   Clock::time_point paused_at;  // when `paused` was last set
   bool head_sent = false;       // the head is in `out` or gone out
   bool chunked = false;         // the body is framed in chunks
@@ -923,8 +923,8 @@ struct Server::Parse {
   SpeechInflightGuard speech_inflight;
   SystemOneInflightGuard systemone_inflight;
   CoopInflightGuard coop_inflight;
-  std::uint64_t denials = 0;    // the request memory's when it began to wait
-  bool large = false;           // its body was large (the heap is trimmed after it)
+  std::uint64_t denials = 0;  // the request memory's when it began to wait
+  bool large = false;         // its body was large (the heap is trimmed after it)
   // Whether the client left (a PDF's extractor process is killed then); unset
   // for a parse that has no client to lose.
   std::function<bool()> cancelled;

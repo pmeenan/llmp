@@ -834,10 +834,9 @@ TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference)
   };
 
   // 1. InstanceNormAffine: aligned (T%4==0, gamma_bias=1.0) and tail (T%4!=0, N>1, gamma_bias=0.0).
-  for (const auto& [name, t, c, n, bias] : std::array<std::tuple<const char*, std::uint64_t,
-                                                                 std::uint64_t, std::uint64_t, float>,
-                                                      2>{{{"inorm aligned", 64, 16, 2, 1.0F},
-                                                          {"inorm tail", 37, 7, 3, 0.0F}}}) {
+  for (const auto& [name, t, c, n, bias] :
+       std::array<std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t, float>, 2>{
+           {{"inorm aligned", 64, 16, 2, 1.0F}, {"inorm tail", 37, 7, 3, 0.0F}}}) {
     ir::Builder b;
     b.SetOwner(0);
     const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({t, 1, c, n})), "x");
@@ -853,10 +852,9 @@ TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference)
   }
 
   // 2. SnakeAlpha: aligned (plane%4==0, N>1) and tail (plane%4!=0, N>1).
-  for (const auto& [name, w, h, c, n] :
-       std::array<std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t,
-                             std::uint64_t>,
-                  2>{{{"snake aligned", 64, 2, 12, 2}, {"snake tail", 37, 1, 7, 3}}}) {
+  for (const auto& [name, w, h, c, n] : std::array<
+           std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>, 2>{
+           {{"snake aligned", 64, 2, 12, 2}, {"snake tail", 37, 1, 7, 3}}}) {
     ir::Builder b;
     b.SetOwner(0);
     const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({w, h, c, n})), "x");
@@ -887,7 +885,8 @@ TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference)
     check_fused(name, b, bind, kg::kWeightNormName);
   }
 
-  // 4. LstmCoopKernel: F32 float4 path (hidden=128, fwd & rev) and odd hidden >= 64 (hidden=67, B=2).
+  // 4. LstmCoopKernel: F32 float4 path (hidden=128, fwd & rev) and odd hidden >= 64 (hidden=67,
+  // B=2).
   for (const auto& [name, hidden, steps, batch, reverse] :
        std::array<std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t, bool>, 3>{
            {{"lstm coop f32 vec4 fwd", 128, 12, 1, false},
@@ -895,14 +894,15 @@ TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference)
             {"lstm coop odd hidden", 67, 9, 2, false}}}) {
     ir::Builder b;
     b.SetOwner(0);
-    const auto xp = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({4 * hidden, steps, batch})), "xp");
+    const auto xp =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({4 * hidden, steps, batch})), "xp");
     const auto whh = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, 4 * hidden})), "whh");
     const auto h0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, batch})), "h0");
     const auto c0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, batch})), "c0");
     const std::array<ir::TensorId, 4> srcs{xp, whh, h0, c0};
-    const auto y = b.Fused(
-        ir::FusedKind::kLstm, srcs,
-        ir::LstmParams{.reverse = reverse, .hidden = static_cast<std::uint32_t>(hidden)});
+    const auto y =
+        b.Fused(ir::FusedKind::kLstm, srcs,
+                ir::LstmParams{.reverse = reverse, .hidden = static_cast<std::uint32_t>(hidden)});
     b.Output(y[0]);
     mc::Bindings bind;
     bind.values.emplace_back(xp, fill(4 * hidden * steps * batch, u));
@@ -940,7 +940,7 @@ TEST(MediaOpsGpuTest, FusedInstanceNormAffinePreservesBetaOnConstantLargeMeanCha
     bind.values.emplace_back(x, std::vector<float>(t * kChannels, 128.0F));
     std::vector<float> gb_vals(2 * kChannels, 0.0F);
     for (std::uint64_t c = 0; c < kChannels; ++c) {
-      gb_vals[c] = 1.0F;              // gamma = 1
+      gb_vals[c] = 1.0F;               // gamma = 1
       gb_vals[kChannels + c] = kBeta;  // beta = 0.001
     }
     bind.values.emplace_back(gb, std::move(gb_vals));

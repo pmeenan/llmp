@@ -126,9 +126,8 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       continue;
     }
     const auto stored_spec = sp::StoredSpec(*artifact);
-    const bool is_encoder_stage =
-        stored_spec && stored_spec->stages.size() == 1 &&
-        stored_spec->stages.front().role == sp::StageRole::kEncoder;
+    const bool is_encoder_stage = stored_spec && stored_spec->stages.size() == 1 &&
+                                  stored_spec->stages.front().role == sp::StageRole::kEncoder;
     if (is_encoder_stage &&
         rt::FindEncoderApproval(artifact->model().architecture, artifact->sources()) != nullptr) {
       // A vision or audio encoder (D-129): admitted alone, its pins the approval's.

@@ -60,7 +60,9 @@ using format::Encoding;
 constexpr std::uint64_t kWidth = 16;
 constexpr double kTol = 2e-4;
 
-sp::Param P(std::string name, sp::ParamValue v) { return {.name = std::move(name), .value = std::move(v)}; }
+sp::Param P(std::string name, sp::ParamValue v) {
+  return {.name = std::move(name), .value = std::move(v)};
+}
 sp::ParamValue I(std::int64_t v) { return v; }
 sp::ParamValue R(double v) { return v; }
 sp::ParamValue B(bool v) { return v; }
@@ -196,17 +198,21 @@ TEST(DsparkUnifiedComponentTest, MarkovGatherWithSoftcapAndConfidenceMatchesRefe
   const co::StageFacts facts{.width = kWidth, .softcap = 30.0};
 
   // Case 1: markov + gather + softcap + confidence (width + rank) + bias.
-  auto head = co::MakeInstance(
-      C("head.linear", {P("gather", B(true)), P("markov", B(true)), P("confidence", B(true)),
-                        P("confidence_bias", B(true))}),
-      facts, co::Site::kOutput, 0, 5);
+  auto head =
+      co::MakeInstance(C("head.linear", {P("gather", B(true)), P("markov", B(true)),
+                                         P("confidence", B(true)), P("confidence_bias", B(true))}),
+                       facts, co::Site::kOutput, 0, 5);
   ASSERT_TRUE(head.has_value()) << head.error();
 
-  // Roles: weight, projection(unused), ids(unused), markov_w1, markov_w2, conf_proj, conf_proj_bias.
+  // Roles: weight, projection(unused), ids(unused), markov_w1, markov_w2, conf_proj,
+  // conf_proj_bias.
   const std::vector<format::TensorFormat> fmts_with_markov{
-      Matrix(Encoding::kF32, kWidth, kVocab), Vector(1, Encoding::kI32),
-      Vector(1, Encoding::kI32),              Matrix(Encoding::kF32, kRank, kVocab),
-      Matrix(Encoding::kF32, kRank, kVocab),  Matrix(Encoding::kF32, kWidth + kRank, 1),
+      Matrix(Encoding::kF32, kWidth, kVocab),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Matrix(Encoding::kF32, kRank, kVocab),
+      Matrix(Encoding::kF32, kRank, kVocab),
+      Matrix(Encoding::kF32, kWidth + kRank, 1),
       Vector(1, Encoding::kF32),
   };
   const std::vector<TestStep> steps{
@@ -224,9 +230,12 @@ TEST(DsparkUnifiedComponentTest, MarkovGatherWithSoftcapAndConfidenceMatchesRefe
 
   // Case 2: markov + gather + confidence (width only, without markov concat) + bias.
   const std::vector<format::TensorFormat> fmts_width_only{
-      Matrix(Encoding::kF32, kWidth, kVocab), Vector(1, Encoding::kI32),
-      Vector(1, Encoding::kI32),              Matrix(Encoding::kF32, kRank, kVocab),
-      Matrix(Encoding::kF32, kRank, kVocab),  Matrix(Encoding::kF32, kWidth, 1),
+      Matrix(Encoding::kF32, kWidth, kVocab),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Matrix(Encoding::kF32, kRank, kVocab),
+      Matrix(Encoding::kF32, kRank, kVocab),
+      Matrix(Encoding::kF32, kWidth, 1),
       Vector(1, Encoding::kF32),
   };
   CompareComponent(*head, fmts_width_only, steps);
@@ -244,9 +253,12 @@ TEST(DsparkUnifiedComponentTest, ConfidenceWithoutMarkovMatchesReference) {
     ASSERT_TRUE(head.has_value()) << head.error();
 
     const std::vector<format::TensorFormat> fmts{
-        Matrix(Encoding::kF32, kWidth, kVocab), Vector(1, Encoding::kI32),
-        Vector(1, Encoding::kI32),              Vector(1, Encoding::kI32),
-        Vector(1, Encoding::kI32),              Matrix(Encoding::kF32, kWidth, 1),
+        Matrix(Encoding::kF32, kWidth, kVocab),
+        Vector(1, Encoding::kI32),
+        Vector(1, Encoding::kI32),
+        Vector(1, Encoding::kI32),
+        Vector(1, Encoding::kI32),
+        Matrix(Encoding::kF32, kWidth, 1),
         Vector(1, Encoding::kF32),
     };
     const std::vector<TestStep> steps{
@@ -272,11 +284,16 @@ TEST(DsparkUnifiedComponentTest, LogSnrConditioningAndFullContextCellsZeroMatchR
   // Roles: table, fc, norm, embed_norm(unused), mask_embed(unused), fuse_weight(unused),
   // rnn_norm(unused), log_snr_fc1, log_snr_fc1_bias, log_snr_fc2, log_snr_fc2_bias.
   const std::vector<format::TensorFormat> fmts{
-      Matrix(Encoding::kF32, kWidth, kVocab), Matrix(Encoding::kF32, 5 * kWidth, kWidth),
-      Vector(kWidth, Encoding::kF32),        Vector(1, Encoding::kI32),
-      Vector(1, Encoding::kI32),              Vector(1, Encoding::kI32),
-      Vector(1, Encoding::kI32),              Matrix(Encoding::kF32, 128, kWidth),
-      Vector(kWidth, Encoding::kF32),        Matrix(Encoding::kF32, kWidth, kWidth),
+      Matrix(Encoding::kF32, kWidth, kVocab),
+      Matrix(Encoding::kF32, 5 * kWidth, kWidth),
+      Vector(kWidth, Encoding::kF32),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Matrix(Encoding::kF32, 128, kWidth),
+      Vector(kWidth, Encoding::kF32),
+      Matrix(Encoding::kF32, kWidth, kWidth),
       Vector(kWidth, Encoding::kF32),
   };
   const std::vector<TestStep> steps{
@@ -307,8 +324,10 @@ TEST(DsparkUnifiedComponentTest, TwoDimensionalDistinctMaskEmbedMatchesReference
 
   // Roles: table, fc(unused), norm(unused), embed_norm(unused), mask_embed [kWidth, kMaskRows].
   const std::vector<format::TensorFormat> fmts{
-      Matrix(Encoding::kF32, kWidth, kVocab), Vector(1, Encoding::kI32),
-      Vector(1, Encoding::kI32),              Vector(1, Encoding::kI32),
+      Matrix(Encoding::kF32, kWidth, kVocab),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
+      Vector(1, Encoding::kI32),
       Matrix(Encoding::kF32, kWidth, kMaskRows),
   };
   const std::vector<TestStep> steps{
@@ -361,13 +380,12 @@ sp::SourceTensor ST(std::string name, std::initializer_list<std::uint64_t> dims,
   format::Shape sh{.rank = static_cast<std::uint8_t>(dims.size())};
   std::size_t i = 0;
   for (std::uint64_t d : dims) sh.ne[i++] = d;
-  return {.name = std::move(name),
-          .format = {.encoding = enc, .shape = sh},
-          .part = part};
+  return {.name = std::move(name), .format = {.encoding = enc, .shape = sh}, .part = part};
 }
 
 sp::ModelSpec MakeMinimalTarget(std::string_view arch, std::uint32_t layers, std::uint64_t width,
-                                std::uint64_t vocab, std::string_view embed_name = "token_embd.weight",
+                                std::uint64_t vocab,
+                                std::string_view embed_name = "token_embd.weight",
                                 std::string_view out_name = "output.weight",
                                 std::optional<double> softcap = std::nullopt,
                                 std::optional<std::int64_t> out_rows = std::nullopt,
@@ -404,11 +422,11 @@ sp::ModelSpec MakeMinimalTarget(std::string_view arch, std::uint32_t layers, std
   }
   for (std::uint32_t l = 0; l < layers; ++l) {
     stage.layers.push_back(
-        {.components = {sp::ComponentRef{.kind = "ffn.glu",
-                                         .version = 1,
-                                         .params = {P("placement", N("pre")), P("eps", R(1e-6)),
-                                                    P("activation", N("silu")),
-                                                    P("hidden", I(static_cast<std::int64_t>(width)))}}}});
+        {.components = {sp::ComponentRef{
+             .kind = "ffn.glu",
+             .version = 1,
+             .params = {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
+                        P("hidden", I(static_cast<std::int64_t>(width)))}}}});
   }
   (void)arch;
   (void)vocab;
@@ -423,8 +441,8 @@ sp::ModelSpec MakeMinimalTarget(std::string_view arch, std::uint32_t layers, std
 sp::Source MakeDenseDsparkGgufSource(std::uint32_t layers, std::uint64_t width, std::uint64_t ffn,
                                      std::uint64_t heads, std::uint64_t kv_heads,
                                      std::uint64_t head_dim, std::uint64_t taps,
-                                     std::uint64_t vocab, std::uint64_t markov_rank,
-                                     bool has_conf, bool has_bias) {
+                                     std::uint64_t vocab, std::uint64_t markov_rank, bool has_conf,
+                                     bool has_bias) {
   sp::Source s{.architecture = "dflash", .container = "gguf"};
   s.tensors.push_back(ST("fc.weight", {taps * width, width}));
   s.tensors.push_back(ST("enc.output_norm.weight", {width}, Encoding::kF32));
@@ -441,8 +459,10 @@ sp::Source MakeDenseDsparkGgufSource(std::uint32_t layers, std::uint64_t width, 
     s.tensors.push_back(ST(std::format("blk.{}.attn_k.weight", i), {width, kv_heads * head_dim}));
     s.tensors.push_back(ST(std::format("blk.{}.attn_v.weight", i), {width, kv_heads * head_dim}));
     s.tensors.push_back(ST(std::format("blk.{}.attn_output.weight", i), {heads * head_dim, width}));
-    s.tensors.push_back(ST(std::format("blk.{}.attn_q_norm.weight", i), {head_dim}, Encoding::kF32));
-    s.tensors.push_back(ST(std::format("blk.{}.attn_k_norm.weight", i), {head_dim}, Encoding::kF32));
+    s.tensors.push_back(
+        ST(std::format("blk.{}.attn_q_norm.weight", i), {head_dim}, Encoding::kF32));
+    s.tensors.push_back(
+        ST(std::format("blk.{}.attn_k_norm.weight", i), {head_dim}, Encoding::kF32));
     s.tensors.push_back(ST(std::format("blk.{}.ffn_norm.weight", i), {width}, Encoding::kF32));
     s.tensors.push_back(ST(std::format("blk.{}.ffn_gate.weight", i), {width, ffn}));
     s.tensors.push_back(ST(std::format("blk.{}.ffn_up.weight", i), {width, ffn}));
@@ -565,7 +585,8 @@ TEST(DsparkUnifiedMappingTest, NemotronHfDsparkComposesWithBonusAnchorCausalSwaA
   src.tensors.push_back(ST("markov_w2.weight", {512, 131072}, Encoding::kNvfp4));
   for (std::uint32_t i = 0; i < 6; ++i) {
     src.tensors.push_back(ST(std::format("blk.{}.attn_norm.weight", i), {2688}, Encoding::kBF16));
-    src.tensors.push_back(ST(std::format("blk.{}.attn_q.weight", i), {2688, 4096}, Encoding::kBF16));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.attn_q.weight", i), {2688, 4096}, Encoding::kBF16));
     src.tensors.push_back(ST(std::format("blk.{}.attn_k.weight", i), {2688, 256}, Encoding::kBF16));
     src.tensors.push_back(ST(std::format("blk.{}.attn_v.weight", i), {2688, 256}, Encoding::kBF16));
     src.tensors.push_back(
@@ -574,9 +595,12 @@ TEST(DsparkUnifiedMappingTest, NemotronHfDsparkComposesWithBonusAnchorCausalSwaA
     src.tensors.push_back(ST(std::format("blk.{}.attn_k_norm.weight", i), {128}, Encoding::kBF16));
     src.tensors.push_back(ST(std::format("blk.{}.attn_sinks.weight", i), {32}, Encoding::kF32));
     src.tensors.push_back(ST(std::format("blk.{}.ffn_norm.weight", i), {2688}, Encoding::kBF16));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_gate.weight", i), {2688, 6144}, Encoding::kNvfp4));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_up.weight", i), {2688, 6144}, Encoding::kNvfp4));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_down.weight", i), {6144, 2688}, Encoding::kNvfp4));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_gate.weight", i), {2688, 6144}, Encoding::kNvfp4));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_up.weight", i), {2688, 6144}, Encoding::kNvfp4));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_down.weight", i), {6144, 2688}, Encoding::kNvfp4));
   }
   std::vector<sp::SourceValue> vals{
       {"block_count", I(6)},
@@ -614,7 +638,8 @@ TEST(DsparkUnifiedMappingTest, NemotronHfDsparkComposesWithBonusAnchorCausalSwaA
   const auto table_it = std::ranges::find(ds.embedding->weights, "table", &sp::WeightBinding::role);
   ASSERT_NE(table_it, ds.embedding->weights.end());
   EXPECT_TRUE(table_it->stage.empty());
-  const auto head_it = std::ranges::find(ds.heads.output->weights, "weight", &sp::WeightBinding::role);
+  const auto head_it =
+      std::ranges::find(ds.heads.output->weights, "weight", &sp::WeightBinding::role);
   ASSERT_NE(head_it, ds.heads.output->weights.end());
   EXPECT_EQ(head_it->stage, "target");
 }
@@ -638,7 +663,8 @@ TEST(DsparkUnifiedMappingTest, BonsaiPrismGgufComposesWithExitingTapsAndLogSnr) 
   src.tensors.push_back(ST("conf_proj.bias", {1}, Encoding::kF32));
   for (std::uint32_t i = 0; i < 6; ++i) {
     src.tensors.push_back(ST(std::format("blk.{}.attn_norm.weight", i), {5120}, Encoding::kF32));
-    src.tensors.push_back(ST(std::format("blk.{}.attn_q.weight", i), {5120, 5120}, Encoding::kQ4_1));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.attn_q.weight", i), {5120, 5120}, Encoding::kQ4_1));
     src.tensors.push_back(ST(std::format("blk.{}.attn_k.weight", i), {5120, 512}, Encoding::kQ4_1));
     src.tensors.push_back(ST(std::format("blk.{}.attn_v.weight", i), {5120, 512}, Encoding::kQ4_1));
     src.tensors.push_back(
@@ -646,9 +672,12 @@ TEST(DsparkUnifiedMappingTest, BonsaiPrismGgufComposesWithExitingTapsAndLogSnr) 
     src.tensors.push_back(ST(std::format("blk.{}.attn_q_norm.weight", i), {128}, Encoding::kF32));
     src.tensors.push_back(ST(std::format("blk.{}.attn_k_norm.weight", i), {128}, Encoding::kF32));
     src.tensors.push_back(ST(std::format("blk.{}.ffn_norm.weight", i), {5120}, Encoding::kF32));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_gate.weight", i), {5120, 5120}, Encoding::kQ4_1));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_up.weight", i), {5120, 5120}, Encoding::kQ4_1));
-    src.tensors.push_back(ST(std::format("blk.{}.ffn_down.weight", i), {5120, 5120}, Encoding::kQ4_1));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_gate.weight", i), {5120, 5120}, Encoding::kQ4_1));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_up.weight", i), {5120, 5120}, Encoding::kQ4_1));
+    src.tensors.push_back(
+        ST(std::format("blk.{}.ffn_down.weight", i), {5120, 5120}, Encoding::kQ4_1));
   }
   std::vector<sp::SourceValue> vals{
       {"dspark.block_count", I(6)},
@@ -711,9 +740,12 @@ TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) 
     src.tensors.push_back(ST("output_norm.weight", {2304}, Encoding::kF32));
     for (std::uint32_t i = 0; i < 3; ++i) {
       src.tensors.push_back(ST(std::format("blk.{}.attn_norm.weight", i), {2304}, Encoding::kF32));
-      src.tensors.push_back(ST(std::format("blk.{}.attn_q.weight", i), {2304, 3072}, Encoding::kQ8_0));
-      src.tensors.push_back(ST(std::format("blk.{}.attn_k.weight", i), {2304, 1024}, Encoding::kQ8_0));
-      src.tensors.push_back(ST(std::format("blk.{}.attn_v.weight", i), {2304, 1024}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.attn_q.weight", i), {2304, 3072}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.attn_k.weight", i), {2304, 1024}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.attn_v.weight", i), {2304, 1024}, Encoding::kQ8_0));
       src.tensors.push_back(
           ST(std::format("blk.{}.attn_output.weight", i), {3072, 2304}, Encoding::kQ8_0));
       src.tensors.push_back(ST(std::format("blk.{}.attn_q_norm.weight", i), {128}, Encoding::kF32));
@@ -732,9 +764,12 @@ TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) 
             ST(std::format("blk.{}.dflare_norm.weight", i), {2304}, Encoding::kF32));
       }
       src.tensors.push_back(ST(std::format("blk.{}.ffn_norm.weight", i), {2304}, Encoding::kF32));
-      src.tensors.push_back(ST(std::format("blk.{}.ffn_gate.weight", i), {2304, 9216}, Encoding::kQ8_0));
-      src.tensors.push_back(ST(std::format("blk.{}.ffn_up.weight", i), {2304, 9216}, Encoding::kQ8_0));
-      src.tensors.push_back(ST(std::format("blk.{}.ffn_down.weight", i), {9216, 2304}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.ffn_gate.weight", i), {2304, 9216}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.ffn_up.weight", i), {2304, 9216}, Encoding::kQ8_0));
+      src.tensors.push_back(
+          ST(std::format("blk.{}.ffn_down.weight", i), {9216, 2304}, Encoding::kQ8_0));
     }
     std::vector<sp::SourceValue> vals{
         {"dflash.block_count", I(3)},
@@ -792,8 +827,8 @@ TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) 
     ASSERT_NE(emb_norm_it, ds.embedding->params.end());
     EXPECT_EQ(std::get<bool>(emb_norm_it->value), folded);
     for (std::size_t layer = 0; layer < ds.layers.size(); ++layer) {
-      const auto attn_it =
-          std::ranges::find(ds.layers[layer].components, "attention.dense", &sp::ComponentRef::kind);
+      const auto attn_it = std::ranges::find(ds.layers[layer].components, "attention.dense",
+                                             &sp::ComponentRef::kind);
       ASSERT_NE(attn_it, ds.layers[layer].components.end());
       const auto cells_it = find_param(attn_it->params, "cells");
       ASSERT_NE(cells_it, attn_it->params.end());
@@ -815,19 +850,32 @@ TEST(DsparkUnifiedMappingTest, RealArchivedCheckpointsBindCleanlyWhenPresent) {
     bool is_safetensors = false;
   };
   constexpr std::array<Case, 7> kCases{{
-      {"/mnt/llm/checkpoints/hf/LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5ff05a4baf2681fe5ddda6d736581ccdf/LFM2.5-8B-A1B-DSpark-F16.gguf",
+      {"/mnt/llm/checkpoints/hf/LiquidAI/"
+       "LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5ff05a4baf2681fe5ddda6d736581ccdf/"
+       "LFM2.5-8B-A1B-DSpark-F16.gguf",
        "dspark_dense", false},
-      {"/mnt/llm/checkpoints/hf/magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306afa97f19283820af3089f9306f7b2051cb/MiniCPM5-2.6B-DSpark.gguf",
+      {"/mnt/llm/checkpoints/hf/magnitudedev/"
+       "MiniCPM5-2B-DSpark-GGUF@fbc306afa97f19283820af3089f9306f7b2051cb/MiniCPM5-2.6B-DSpark.gguf",
        "dspark_dense", false},
-      {"/mnt/llm/checkpoints/hf/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871fae0a29ca526185497e6aafe15e024e99/MiniCPM5-15B-A2.5B-DSpark.gguf",
+      {"/mnt/llm/checkpoints/hf/openbmb/"
+       "MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871fae0a29ca526185497e6aafe15e024e99/"
+       "MiniCPM5-15B-A2.5B-DSpark.gguf",
        "dspark_dense", false},
-      {"/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark@8a0177116d138011e63103110f136ec0ca09ebbf",
+      {"/mnt/llm/checkpoints/hf/nvidia/"
+       "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark@"
+       "8a0177116d138011e63103110f136ec0ca09ebbf",
        "dspark", true},
-      {"/mnt/llm/checkpoints/hf/unsloth/Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/dspark-Inkling-2-Mini-Q8_0.gguf",
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+       "dspark-Inkling-2-Mini-Q8_0.gguf",
        "inkling2_dspark", false},
-      {"/mnt/llm/checkpoints/hf/unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file",
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/"
+       "dspark-Inkling-2-Mini-Q8_0.gguf_file",
        "inkling2_dspark", false},
-      {"/mnt/llm/checkpoints/hf/prism-ml/Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/Ternary-Bonsai-27B-dspark-Q4_1.gguf",
+      {"/mnt/llm/checkpoints/hf/prism-ml/"
+       "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
+       "Ternary-Bonsai-27B-dspark-Q4_1.gguf",
        "dspark", false},
   }};
   for (const Case& c : kCases) {
@@ -835,8 +883,8 @@ TEST(DsparkUnifiedMappingTest, RealArchivedCheckpointsBindCleanlyWhenPresent) {
     auto ckpt = c.is_safetensors ? import::ReadSafetensors(c.path) : import::ReadGguf(c.path);
     ASSERT_TRUE(ckpt.has_value()) << c.path << ": " << ckpt.error().ToString();
     auto bound = import::NormalizationBound(*ckpt, {.component = c.component});
-    EXPECT_TRUE(bound.has_value()) << c.path << " (" << c.component
-                                   << "): " << bound.error().ToString();
+    EXPECT_TRUE(bound.has_value())
+        << c.path << " (" << c.component << "): " << bound.error().ToString();
   }
 }
 
@@ -867,7 +915,8 @@ TEST(DsparkUnifiedMappingTest, TiedEmbeddingTargetComposesDsparkOutputHead) {
   ASSERT_TRUE(composed.has_value()) << composed.error();
   const auto& drafter_out = composed->stages.back().heads.output;
   ASSERT_TRUE(drafter_out.has_value());
-  const auto weight_it = std::ranges::find(drafter_out->weights, "weight", &sp::WeightBinding::role);
+  const auto weight_it =
+      std::ranges::find(drafter_out->weights, "weight", &sp::WeightBinding::role);
   ASSERT_NE(weight_it, drafter_out->weights.end());
   EXPECT_EQ(weight_it->tensor, "token_embd.weight");
   EXPECT_EQ(weight_it->stage, "target");
@@ -875,7 +924,8 @@ TEST(DsparkUnifiedMappingTest, TiedEmbeddingTargetComposesDsparkOutputHead) {
 
 TEST(DsparkUnifiedMappingTest, RealLfm25DsparkComposesOntoTiedTargetWhenPresent) {
   constexpr std::string_view kTargetPath =
-      "/mnt/llm/checkpoints/hf/LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434/"
+      "/mnt/llm/checkpoints/hf/LiquidAI/"
+      "LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434/"
       "LFM2.5-8B-A1B-Q8_0.gguf";
   constexpr std::string_view kDrafterPath =
       "/mnt/llm/checkpoints/hf/LiquidAI/"
@@ -888,9 +938,8 @@ TEST(DsparkUnifiedMappingTest, RealLfm25DsparkComposesOntoTiedTargetWhenPresent)
   ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
   auto target_cost = import::NormalizationBound(*target_ckpt);
   ASSERT_TRUE(target_cost.has_value()) << target_cost.error().ToString();
-  auto target_norm = import::Normalize(
-      *target_ckpt,
-      {.metadata_bytes = target_cost->metadata_bytes, .work_units = target_cost->work_units});
+  auto target_norm = import::Normalize(*target_ckpt, {.metadata_bytes = target_cost->metadata_bytes,
+                                                      .work_units = target_cost->work_units});
   ASSERT_TRUE(target_norm.has_value()) << target_norm.error().ToString();
 
   auto drafter_ckpt = import::ReadGguf(kDrafterPath);
@@ -927,14 +976,12 @@ TEST(DsparkUnifiedMappingTest, RealInkling2GgufDsparkPairsComposeWhenPresent) {
   };
   constexpr std::array<Pair, 2> kPairs{{
       {.label = "ea0c79b2_unfolded",
-       .target_path =
-           "/mnt/llm/checkpoints/hf/unsloth/"
-           "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
-           "Inkling-2-Mini-UD-Q8_K_XL.gguf",
-       .drafter_path =
-           "/mnt/llm/checkpoints/hf/unsloth/"
-           "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
-           "dspark-Inkling-2-Mini-Q8_0.gguf",
+       .target_path = "/mnt/llm/checkpoints/hf/unsloth/"
+                      "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+                      "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+       .drafter_path = "/mnt/llm/checkpoints/hf/unsloth/"
+                       "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+                       "dspark-Inkling-2-Mini-Q8_0.gguf",
        .own_embed_norm = false},
       {.label = "8078d149_folded",
        .target_path =
@@ -963,8 +1010,7 @@ TEST(DsparkUnifiedMappingTest, RealInkling2GgufDsparkPairsComposeWhenPresent) {
 
     auto drafter_ckpt = import::ReadGguf(pair.drafter_path);
     ASSERT_TRUE(drafter_ckpt.has_value()) << drafter_ckpt.error().ToString();
-    auto drafter_cost =
-        import::NormalizationBound(*drafter_ckpt, {.component = "inkling2_dspark"});
+    auto drafter_cost = import::NormalizationBound(*drafter_ckpt, {.component = "inkling2_dspark"});
     ASSERT_TRUE(drafter_cost.has_value()) << drafter_cost.error().ToString();
 
     import::NormalizationTarget norm_target{

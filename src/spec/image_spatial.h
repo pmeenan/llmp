@@ -38,7 +38,8 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
     std::span<const model::ImageTensor> tensors);
 
 // Qwen-Image-2.1 edit stages (M3.5 P7a):
-// 1. VAE encoder (AutoencoderKLQwenImage21.encode -> mode -> (z - mean) / std -> flat [1, H*W, z_dim, 1]).
+// 1. VAE encoder (AutoencoderKLQwenImage21.encode -> mode -> (z - mean) / std -> flat [1, H*W,
+// z_dim, 1]).
 std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
     const model::ImageVaeEncoderProfile& profile, std::uint32_t latent_height,
     std::uint32_t latent_width);

@@ -119,8 +119,6 @@ class Scanner {
 
 }  // namespace
 
-std::vector<std::string> Template::ReadVariables() const {
-  return Scanner().Run(program_->body);
-}
+std::vector<std::string> Template::ReadVariables() const { return Scanner().Run(program_->body); }
 
 }  // namespace llmp::chat::jinja

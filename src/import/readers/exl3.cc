@@ -163,8 +163,8 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       if (dot_shard != std::string::npos && dot_shard + 7 < module.size()) {
         const std::string_view digits(module.data() + dot_shard + 7,
                                       module.size() - (dot_shard + 7));
-        const bool all_digits = std::ranges::all_of(
-            digits, [](char c) { return c >= '0' && c <= '9'; });
+        const bool all_digits =
+            std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; });
         if (all_digits) {
           const std::string prefix = module.substr(0, dot_shard);
           const auto bias_idx = find(prefix + ".head_bias");

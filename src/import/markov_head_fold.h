@@ -47,8 +47,7 @@ std::expected<bool, Error> FoldDsparkMarkovHead(const artifact::Artifact& target
                                                 const std::filesystem::path& target_root,
                                                 const spec::ModelSpec& target_model,
                                                 const std::filesystem::path& scratch_dir,
-                                                Checkpoint& input,
-                                                FoldedMarkovHeadFile& temp_out);
+                                                Checkpoint& input, FoldedMarkovHeadFile& temp_out);
 
 }  // namespace llmp::import
 

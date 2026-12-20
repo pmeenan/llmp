@@ -88,7 +88,7 @@ std::expected<platform::OwnedDescriptor, TraceRefusal> OpenExisting(
 // Whether `name` beneath `dir` is taken (by anything: a link is not
 // followed). An error other than its absence is the write's to report.
 bool Exists(int dir, const std::string& name) {
-  struct stat st {};
+  struct stat st{};
   return ::fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
@@ -125,7 +125,7 @@ TraceReply TraceStatus(const std::filesystem::path& dir) {
   // Advanced with increment(ec): the build has no exceptions to throw.
   for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
     std::string name = it->path().filename().string();
-    struct stat st {};
+    struct stat st{};
     if (!IsTraceName(name) ||
         ::fstatat(AT_FDCWD, it->path().c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
         !S_ISREG(st.st_mode)) {
@@ -252,8 +252,8 @@ TraceReply StopTrace(const std::filesystem::path& dir) {
   base::json::AppendQuoted(name, reply);
   reply += ",\"path\":";
   base::json::AppendQuoted((dir / name).string(), reply);
-  reply += std::format(",\"bytes\":{},\"events\":{},\"dropped\":{},\"seconds\":{:.3f}}}\n",
-                       bytes, capture->events.size(), capture->dropped,
+  reply += std::format(",\"bytes\":{},\"events\":{},\"dropped\":{},\"seconds\":{:.3f}}}\n", bytes,
+                       capture->events.size(), capture->dropped,
                        Seconds(capture->stop_ns - capture->start_ns));
   return reply;
 }
@@ -292,7 +292,7 @@ TraceReply DeleteTrace(const std::filesystem::path& dir, std::string_view name) 
   const auto opened = OpenExisting(dir);
   if (!opened) return std::unexpected(opened.error());
   const std::string file(name);
-  struct stat st {};
+  struct stat st{};
   if (::fstatat(opened->get(), file.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
     if (errno == ENOENT) return std::unexpected(Refuse(404, "no such trace file"));
     // NOLINTNEXTLINE(concurrency-mt-unsafe)

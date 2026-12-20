@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/l2_prefetch.h"
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -16,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/ggml/l2_prefetch.h"
 #include "kernels/ggml/launch.h"
 #include "providers/device_runtime.h"
 
@@ -147,8 +146,8 @@ void ReleaseL2PrefetchSideStream(const LaunchContext* owner) {
   {
     const std::scoped_lock lock(RegistryMutex());
     auto& entries = RegistryEntries();
-    const auto it =
-        std::ranges::find_if(entries, [owner](const SideStreamEntry& e) { return e.owner == owner; });
+    const auto it = std::ranges::find_if(
+        entries, [owner](const SideStreamEntry& e) { return e.owner == owner; });
     if (it == entries.end()) {
       return;
     }

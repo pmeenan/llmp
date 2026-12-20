@@ -96,8 +96,9 @@ std::expected<RequestCohort::Closures, std::string> RequestCohort::Build(
   if (!fence) {
     return Error(std::format("a {} cohort closure is no longer cataloged", model_));
   }
-  const auto merge = [&](const catalog::Closure& base,
-                         const catalog::Closure& extra) -> std::expected<catalog::Closure, std::string> {
+  const auto merge =
+      [&](const catalog::Closure& base,
+          const catalog::Closure& extra) -> std::expected<catalog::Closure, std::string> {
     if (extra.extents.empty()) return base;
     catalog::Closure merged;
     merged.extents.reserve(base.extents.size() + extra.extents.size());

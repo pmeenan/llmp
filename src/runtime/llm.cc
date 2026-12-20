@@ -198,8 +198,8 @@ void Llm::PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, Memor
 }
 
 execution::CrossHistoryPool& Llm::SharedCrossHistoryPool() {
-  static auto* pool = new execution::CrossHistoryPool(
-      execution::CrossHistoryPool::ConfigForHostBytes(
+  static auto* pool =
+      new execution::CrossHistoryPool(execution::CrossHistoryPool::ConfigForHostBytes(
           platform::TotalMemoryBytes().value_or(0), platform::AvailableMemoryBytes().value_or(0)));
   return *pool;
 }
@@ -258,13 +258,34 @@ void Llm::InitCrossHistoryMetadata() {
     // IDs so `<image_pad>` and other media placeholders are never matched
     // across or proposed by HistoryIndex or CrossHistoryPool.
     static constexpr std::array<std::string_view, 28> kMediaTokenNames = {
-        "<|image_pad|>",     "<|video_pad|>",      "<|audio_pad|>",    "<|vision_pad|>",
-        "<|vision_start|>",  "<|vision_end|>",     "<|video_start|>",  "<|video_end|>",
-        "<|image|>",         "<|video|>",          "<|audio|>",        "<image>",
-        "<video>",           "<audio>",            "<image_soft_token>", "<video_soft_token>",
-        "<audio_soft_token>", "<start_of_image>",  "<end_of_image>",   "<start_of_audio>",
-        "<end_of_audio>",    "<boi>",              "<eoi>",            "<boa>",
-        "<eoa>",             "<|audio_bos|>",      "<|audio_eos|>",    "<|img_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<|audio_pad|>",
+        "<|vision_pad|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|video_start|>",
+        "<|video_end|>",
+        "<|image|>",
+        "<|video|>",
+        "<|audio|>",
+        "<image>",
+        "<video>",
+        "<audio>",
+        "<image_soft_token>",
+        "<video_soft_token>",
+        "<audio_soft_token>",
+        "<start_of_image>",
+        "<end_of_image>",
+        "<start_of_audio>",
+        "<end_of_audio>",
+        "<boi>",
+        "<eoi>",
+        "<boa>",
+        "<eoa>",
+        "<|audio_bos|>",
+        "<|audio_eos|>",
+        "<|img_pad|>",
     };
     for (const std::string_view spelling : kMediaTokenNames) {
       if (const auto id = tokenizer_->Find(spelling); id && *id >= 0) {

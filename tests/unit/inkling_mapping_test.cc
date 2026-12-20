@@ -619,8 +619,8 @@ TEST_F(InklingMappingTest, DsparkDrafterComposesAndValidates) {
   EXPECT_EQ(tgt.taps[3].point, spec::TapPoint::kPostFinalNorm);
 
   // Validate composed spec against both stages' tensor tables.
-  const std::array<std::span<const spec::SourceTensor>, 2> tables{
-      plan_->canonical().tensors, draft_plan->canonical().tensors};
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{plan_->canonical().tensors,
+                                                                  draft_plan->canonical().tensors};
   auto valid = components::ValidateSpec(composed, tables, components::ValidationPurpose::kImport);
   ASSERT_TRUE(valid) << valid.error();
 

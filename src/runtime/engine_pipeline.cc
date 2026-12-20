@@ -374,8 +374,7 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     }
     auto& names = held->names.emplace_back();
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.empty())
-        return Error("a typed stage's weight has no parts");
+      if (weight.parts.empty()) return Error("a typed stage's weight has no parts");
       if (weight.ref.stage != t && weight.ref.stage != kLentStage)
         return Error("a typed stage's weight belongs to no stage it reads");
       for (const auto& [name, part] : weight.parts) {
@@ -667,8 +666,7 @@ std::expected<std::shared_ptr<CombinedGeometryOwner>, std::string> CombinedGraph
       return Error(std::format("combined stage {} port counts differ from graph", si));
     auto& names = held->names.emplace_back();
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.empty())
-        return Error("a combined stage's weight has no parts");
+      if (weight.parts.empty()) return Error("a combined stage's weight has no parts");
       for (const auto& [name, part] : weight.parts) {
         if (!names.emplace(std::pair{weight.ref, part}, name).second)
           return Error("a combined stage's weight duplicates a part");
@@ -2332,13 +2330,15 @@ Status EnginePipeline::RunCombinedLoopMulti(
   const std::uint32_t n = batch.owners;
   using ObservedSpecs = std::vector<std::pair<std::uint64_t, format::Encoding>>;
   std::vector<std::optional<ObservedSpecs>> stage_specs(batch.stages.size());
-  const auto ensure_specs = [&](std::size_t st) -> std::expected<const ObservedSpecs*, std::string> {
+  const auto ensure_specs =
+      [&](std::size_t st) -> std::expected<const ObservedSpecs*, std::string> {
     if (st >= stage_specs.size()) return Error("combined loop stage out of range");
     if (stage_specs[st]) return &*stage_specs[st];
     auto specs = typed_->StageObservedOutputs(st);
     if (!specs) return Error(specs.error());
     if (specs->size() != n)
-      return Error("a combined loop stage must have exactly one host-observed F32 output per owner");
+      return Error(
+          "a combined loop stage must have exactly one host-observed F32 output per owner");
     for (const auto& [bytes, enc] : *specs) {
       if (enc != format::Encoding::kF32 || bytes == 0 || bytes % sizeof(float) != 0)
         return Error("a combined loop host-observed output must be non-empty F32");

@@ -1197,13 +1197,13 @@ TEST(PlanCacheTest, RebindIfDeferGraphKeepsDeferredBytesChargedUntilDrained) {
   const std::uint64_t g2 = 2 * en::kGraphNodeHostBytes;
   EXPECT_EQ(ledger.charged, 200U + 300U + 400U + g1 + g2);
 
-  const std::size_t dropped = cache.RebindIf(
-      [](int key) { return key == 1 || key == 2; }, [](auto& e) { return e.key == 1; },
-      [&](GraphRuns& runs, std::uint64_t bytes) {
-        ++deferred_calls;
-        deferred_bytes += bytes;
-        runs.captured = false;
-      });
+  const std::size_t dropped = cache.RebindIf([](int key) { return key == 1 || key == 2; },
+                                             [](auto& e) { return e.key == 1; },
+                                             [&](GraphRuns& runs, std::uint64_t bytes) {
+                                               ++deferred_calls;
+                                               deferred_bytes += bytes;
+                                               runs.captured = false;
+                                             });
   EXPECT_EQ(dropped, 1U);
   EXPECT_EQ(sync_drops, 0);
   EXPECT_EQ(deferred_calls, 2);

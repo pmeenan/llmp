@@ -120,8 +120,8 @@ class Glm53ModelsGpu : public ::testing::Test {
     target_id = TargetId();
     std::error_code ec;
     if (!fs::is_directory(store / target_id, ec)) {
-      GTEST_SKIP() << "model absent: published v1 GLM-5.3-Flash EXL3 artifact " << target_id << " absent from "
-                   << store;
+      GTEST_SKIP() << "model absent: published v1 GLM-5.3-Flash EXL3 artifact " << target_id
+                   << " absent from " << store;
     }
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();

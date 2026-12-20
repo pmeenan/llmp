@@ -94,9 +94,9 @@ __global__ void StatelessAttnFastKernel(const float* __restrict__ q, const float
   int k_hi = 0;
   VisibleKeyRange(r, total_rows, bounds, window, bidirectional, k_lo, k_hi);
 
-  const float4* __restrict__ q_ptr =
-      reinterpret_cast<const float4*>(q) + (static_cast<std::size_t>(r) * q_s2_vec) +
-      (static_cast<std::size_t>(h) * q_s1_vec);
+  const float4* __restrict__ q_ptr = reinterpret_cast<const float4*>(q) +
+                                     (static_cast<std::size_t>(r) * q_s2_vec) +
+                                     (static_cast<std::size_t>(h) * q_s1_vec);
   float4* __restrict__ o_ptr =
       reinterpret_cast<float4*>(out) +
       ((static_cast<std::size_t>(r) * heads + static_cast<std::size_t>(h)) * d_vec);
@@ -136,8 +136,8 @@ __global__ void StatelessAttnFastKernel(const float* __restrict__ q, const float
       const int idx = lane + (j * 32);
       if (idx < d_vec) {
         const float4 kv = kc[idx];
-        dot += (q_reg[j].x * kv.x) + (q_reg[j].y * kv.y) + (q_reg[j].z * kv.z) +
-               (q_reg[j].w * kv.w);
+        dot +=
+            (q_reg[j].x * kv.x) + (q_reg[j].y * kv.y) + (q_reg[j].z * kv.z) + (q_reg[j].w * kv.w);
       }
     }
     float score = WarpSum(dot) * scale;
@@ -170,23 +170,20 @@ __global__ void StatelessAttnFastKernel(const float* __restrict__ q, const float
   for (int j = 0; j < kVecs; ++j) {
     const int idx = lane + (j * 32);
     if (idx < d_vec) {
-      o_ptr[idx] = make_float4(acc[j].x * inv_l, acc[j].y * inv_l, acc[j].z * inv_l,
-                               acc[j].w * inv_l);
+      o_ptr[idx] =
+          make_float4(acc[j].x * inv_l, acc[j].y * inv_l, acc[j].z * inv_l, acc[j].w * inv_l);
     }
   }
 }
 
 // Generic warp-per-(row, head) fallback supporting arbitrary kd, vd, and
 // arbitrary element-aligned strides.
-__global__ void StatelessAttnGenericKernel(const float* __restrict__ q, const float* __restrict__ k,
-                                           const float* __restrict__ v,
-                                           const int32_t* __restrict__ bounds,
-                                           float* __restrict__ out, int kd, int vd, int heads,
-                                           int kv_heads, int total_rows, std::size_t q_s0,
-                                           std::size_t q_s1, std::size_t q_s2, std::size_t k_s0,
-                                           std::size_t k_s1, std::size_t k_s2, std::size_t v_s0,
-                                           std::size_t v_s1, std::size_t v_s2, float scale,
-                                           float softcap, int window, int bidirectional) {
+__global__ void StatelessAttnGenericKernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const int32_t* __restrict__ bounds, float* __restrict__ out, int kd, int vd, int heads,
+    int kv_heads, int total_rows, std::size_t q_s0, std::size_t q_s1, std::size_t q_s2,
+    std::size_t k_s0, std::size_t k_s1, std::size_t k_s2, std::size_t v_s0, std::size_t v_s1,
+    std::size_t v_s2, float scale, float softcap, int window, int bidirectional) {
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int pair = (blockIdx.x * kWarpsPerBlock) + warp_id;
@@ -260,17 +257,17 @@ std::expected<void, KernelFailure> RunStatelessAttn(LaunchContext& launch, ggml_
 
   const std::uint64_t total_pairs =
       static_cast<std::uint64_t>(total_rows) * static_cast<std::uint64_t>(heads);
-  const unsigned int blocks = static_cast<unsigned int>(
-      (total_pairs + static_cast<std::uint64_t>(kWarpsPerBlock) - 1U) /
-      static_cast<std::uint64_t>(kWarpsPerBlock));
+  const unsigned int blocks =
+      static_cast<unsigned int>((total_pairs + static_cast<std::uint64_t>(kWarpsPerBlock) - 1U) /
+                                static_cast<std::uint64_t>(kWarpsPerBlock));
   const unsigned int threads = static_cast<unsigned int>(kThreadsPerBlock);
 
-  const bool vec_ok =
-      kd == vd && (kd % 4) == 0 && kd <= 512 && q->nb[0] == sizeof(float) &&
-      k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) && (q->nb[1] % 16) == 0 &&
-      (q->nb[2] % 16) == 0 && (k->nb[1] % 16) == 0 && (k->nb[2] % 16) == 0 &&
-      (v->nb[1] % 16) == 0 && (v->nb[2] % 16) == 0 && PtrAligned(q, 16) && PtrAligned(k, 16) &&
-      PtrAligned(v, 16) && PtrAligned(node, 16);
+  const bool vec_ok = kd == vd && (kd % 4) == 0 && kd <= 512 && q->nb[0] == sizeof(float) &&
+                      k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
+                      (q->nb[1] % 16) == 0 && (q->nb[2] % 16) == 0 && (k->nb[1] % 16) == 0 &&
+                      (k->nb[2] % 16) == 0 && (v->nb[1] % 16) == 0 && (v->nb[2] % 16) == 0 &&
+                      PtrAligned(q, 16) && PtrAligned(k, 16) && PtrAligned(v, 16) &&
+                      PtrAligned(node, 16);
 
   return launch.Run(base::Bytes{0}, [&](ggml_backend_cuda_context& context) {
     cudaStream_t stream = context.stream();

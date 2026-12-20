@@ -208,44 +208,54 @@ TEST(KokoroG2pTest, RejectsMalformedVoicePtFailClosed) {
       MakeVoicePickle("FloatStorage", static_cast<std::uint32_t>(kFloats), 0, 510, 1, 256);
 
   // Valid synthetic voice .pt parses cleanly.
-  const std::string good_zip = MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data.pkl", good_pkl}, {"v/data/0", payload}});
+  const std::string good_zip =
+      MakeStoredZip({{"v/byteorder", "little"}, {"v/data.pkl", good_pkl}, {"v/data/0", payload}});
   auto parsed = KokoroParseVoicePt(good_zip);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
   EXPECT_EQ(parsed->size(), kFloats);
 
   // Rejects non-little-endian byteorder.
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "big"}, {"v/data.pkl", good_pkl}, {"v/data/0", payload}})).has_value());
+  EXPECT_FALSE(
+      KokoroParseVoicePt(
+          MakeStoredZip({{"v/byteorder", "big"}, {"v/data.pkl", good_pkl}, {"v/data/0", payload}}))
+          .has_value());
 
   // Rejects missing data.pkl.
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data/0", payload}})).has_value());
+  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip({{"v/byteorder", "little"}, {"v/data/0", payload}}))
+                   .has_value());
 
   // Rejects wrong dtype (HalfStorage).
   const std::string bad_dtype =
       MakeVoicePickle("HalfStorage", static_cast<std::uint32_t>(kFloats), 0, 510, 1, 256);
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data.pkl", bad_dtype}, {"v/data/0", payload}})).has_value());
+  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip({{"v/byteorder", "little"},
+                                                 {"v/data.pkl", bad_dtype},
+                                                 {"v/data/0", payload}}))
+                   .has_value());
 
   // Rejects non-zero storage_offset.
   const std::string bad_off =
       MakeVoicePickle("FloatStorage", static_cast<std::uint32_t>(kFloats), 1, 510, 1, 256);
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data.pkl", bad_off}, {"v/data/0", payload}})).has_value());
+  EXPECT_FALSE(KokoroParseVoicePt(
+                   MakeStoredZip(
+                       {{"v/byteorder", "little"}, {"v/data.pkl", bad_off}, {"v/data/0", payload}}))
+                   .has_value());
 
   // Rejects wrong shape.
   const std::string bad_shape =
       MakeVoicePickle("FloatStorage", static_cast<std::uint32_t>(kFloats), 0, 509, 1, 256);
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data.pkl", bad_shape}, {"v/data/0", payload}})).has_value());
+  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip({{"v/byteorder", "little"},
+                                                 {"v/data.pkl", bad_shape},
+                                                 {"v/data/0", payload}}))
+                   .has_value());
 
   // Rejects non-finite float values.
   std::string nan_payload = payload;
   const float nan_v = std::numeric_limits<float>::quiet_NaN();
   std::memcpy(nan_payload.data(), &nan_v, sizeof(float));
-  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip(
-      {{"v/byteorder", "little"}, {"v/data.pkl", good_pkl}, {"v/data/0", nan_payload}})).has_value());
+  EXPECT_FALSE(KokoroParseVoicePt(MakeStoredZip({{"v/byteorder", "little"},
+                                                 {"v/data.pkl", good_pkl},
+                                                 {"v/data/0", nan_payload}}))
+                   .has_value());
 }
 
 TEST(KokoroG2pTest, SineGenAndForwardStftShapesAndFiniteness) {

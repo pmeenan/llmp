@@ -1110,7 +1110,7 @@ TEST_F(LlmScores, AScoredVerifyIsOneUnitThoughItReportsEachToken) {
   rt::Generation out;
   ASSERT_TRUE(llm_->Generate(last, options, out));
   EXPECT_EQ(out.tokens, Chain(prompt, 8));
-  EXPECT_EQ(units, out.steps + 1);       // the first token, then each verify
+  EXPECT_EQ(units, out.steps + 1);        // the first token, then each verify
   EXPECT_EQ(reports, out.tokens.size());  // scored: one report a token
   EXPECT_LT(units, reports);              // a verify kept several
 }
@@ -3470,7 +3470,8 @@ TEST_F(LlmTools, MidConversationSystemPolicyRewriteAndRefuse) {
   ASSERT_TRUE(rt::LlmTestAccess::UseChat(
       *llm_, ByteTokenizer(),
       "{% if messages[0].role == 'system' %}SYS:{{ messages[0].content }}\n{% endif %}"
-      "{% for m in messages %}{% if m.role == 'user' %}U:{{ m.content }}\n{% endif %}{% endfor %}"));
+      "{% for m in messages %}{% if m.role == 'user' %}U:{{ m.content }}\n{% endif %}{% endfor "
+      "%}"));
   rt::RequestMemory memory(std::uint64_t{32} << 20U);
   ToolExchange exchange;
   exchange.serial = true;
@@ -3513,8 +3514,8 @@ TEST_F(LlmTools, MidConversationSystemPolicyRewriteAndRefuse) {
           {"role":"user","content":"hello"}]})",
       &memory);
   ASSERT_TRUE(leading_only.has_value()) << leading_only.error().message;
-  auto ok = rt::service_detail::PrepareChat(
-      *llm_, *leading_only, exchange, memory, llmp::config::MidConversationSystemPolicy::kRefuse);
+  auto ok = rt::service_detail::PrepareChat(*llm_, *leading_only, exchange, memory,
+                                            llmp::config::MidConversationSystemPolicy::kRefuse);
   ASSERT_TRUE(ok.has_value()) << ok.error().message;
 }
 
@@ -3697,7 +3698,8 @@ TEST_F(LlmTools, StrictToolBlocksSchemaInvalidArgumentsInServingPath) {
       ASSERT_EQ(exchange.calls.size(), 1U);
     }
 
-    // Top-level order 2: limit before query (alphabetical) + nested object in non-alphabetical order.
+    // Top-level order 2: limit before query (alphabetical) + nested object in non-alphabetical
+    // order.
     {
       ToolExchange exchange;
       rt::service_detail::ChatOutput output(*llm_, exchange, false, multi_prepared->tools,
@@ -3715,7 +3717,8 @@ TEST_F(LlmTools, StrictToolBlocksSchemaInvalidArgumentsInServingPath) {
       ASSERT_EQ(exchange.calls.size(), 1U);
     }
 
-    // Missing required field, wrong type, and unexpected extra field all fail with 500 tool_output_invalid.
+    // Missing required field, wrong type, and unexpected extra field all fail with 500
+    // tool_output_invalid.
     for (const std::string& bad_call : {
              std::string("<tool_call><function=search><parameter=query>Paris</parameter>"
                          "</function></tool_call>"),

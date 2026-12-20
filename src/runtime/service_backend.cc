@@ -337,7 +337,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     return !token_problem && output.Push(fresh);
   };
   std::uint32_t reused = 0;
-  bool reuse_counted = false;  // the turn's first reuse is in /metrics (a retry's is not the turn's)
+  bool reuse_counted =
+      false;  // the turn's first reuse is in /metrics (a retry's is not the turn's)
   PrefillRun prefill;
   // Each chunk is a unit the watchdog allows for its rows (watchdog.h).
   const PrefillGoOn go_on = [&exchange](std::uint32_t rows) {
@@ -432,11 +433,10 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     std::vector<float> last;
     const std::uint32_t prefix_boundary =
         service_detail::ServingPrefixBoundary(rendered.prefix_boundary);
-    auto r = media.empty()
-                 ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill,
-                                   false, resume != nullptr, prefix_boundary)
-                 : l.PrepareMediaPrompt(tokens, media, rendered.stable_boundary, last, reused,
-                                        go_on, &prefill, prefix_boundary);
+    auto r = media.empty() ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on,
+                                             &prefill, false, resume != nullptr, prefix_boundary)
+                           : l.PrepareMediaPrompt(tokens, media, rendered.stable_boundary, last,
+                                                  reused, go_on, &prefill, prefix_boundary);
     // Its reuse is known: /metrics' prefix-cache query, once a turn.
     if (resume == nullptr && !std::exchange(reuse_counted, true)) l.CountTurnReuse(prompt, reused);
     if (!r) {

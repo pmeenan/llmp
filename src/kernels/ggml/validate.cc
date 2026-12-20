@@ -318,12 +318,11 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
     return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights/activations and F32 output");
   }
   const bool is_3d = weights->ne[2] > 1;
-  const bool k_ok = is_3d ? (weights->ne[0] >= 64 && (weights->ne[0] % 16) == 0)
-                          : ((weights->ne[0] % 8) == 0);
-  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || !k_ok ||
-      weights->ne[2] < 1 || weights->ne[3] != 1 || input->ne[2] != weights->ne[2] ||
-      input->ne[3] != 1 || node->ne[2] != weights->ne[2] || node->ne[3] != 1 ||
-      !ggml_is_contiguous(node)) {
+  const bool k_ok =
+      is_3d ? (weights->ne[0] >= 64 && (weights->ne[0] % 16) == 0) : ((weights->ne[0] % 8) == 0);
+  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || !k_ok || weights->ne[2] < 1 ||
+      weights->ne[3] != 1 || input->ne[2] != weights->ne[2] || input->ne[3] != 1 ||
+      node->ne[2] != weights->ne[2] || node->ne[3] != 1 || !ggml_is_contiguous(node)) {
     return Rejected(
         "llmp.mul_mat.bf16_vec requires 2D/3D tensors with matching ne[2], contiguous output, "
         "K%8==0 (K>=64 && K%16==0 for 3D) and 1..32 rows");

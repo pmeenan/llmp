@@ -1181,12 +1181,10 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   const auto e = static_cast<std::uint64_t>(o.experts);
   const auto a = static_cast<std::uint64_t>(o.used) * t;
   const auto temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
-  const bool has_any_prompt =
-      o.prompt_xgu != 0 || o.prompt_xd != 0 || o.prompt_items != 0 ||
-      o.prompt_waves != 0 || o.prompt_counts != 0 || o.prompt_item_cap != 0;
-  const bool has_all_prompt =
-      o.prompt_xgu != 0 && o.prompt_xd != 0 && o.prompt_items != 0 &&
-      o.prompt_waves != 0 && o.prompt_counts != 0 && o.prompt_item_cap > 0;
+  const bool has_any_prompt = o.prompt_xgu != 0 || o.prompt_xd != 0 || o.prompt_items != 0 ||
+                              o.prompt_waves != 0 || o.prompt_counts != 0 || o.prompt_item_cap != 0;
+  const bool has_all_prompt = o.prompt_xgu != 0 && o.prompt_xd != 0 && o.prompt_items != 0 &&
+                              o.prompt_waves != 0 && o.prompt_counts != 0 && o.prompt_item_cap > 0;
   if (has_any_prompt && !has_all_prompt)
     return Rejected("the fused MoE's single-wave prompt scratch is partial");
   const bool prompt_capable =

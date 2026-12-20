@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/engine_image.h"
-#include "runtime/engine_video.h"
 
 #include <gtest/gtest.h>
 
@@ -29,6 +28,7 @@
 #include "model/image_pipeline.h"
 #include "plan_report.h"
 #include "providers/fake/fake_device_execution.h"
+#include "runtime/engine_video.h"
 
 namespace {
 namespace en = llmp::engine;
@@ -322,10 +322,11 @@ struct Life {
     if (image->has_paged()) entered.push_back(&image->paged());
     if (!setup) return setup;
     // A workspace of the model's own (index 0), or the shared one.
-    if (auto mapped = own_workspace ? node.MapModelWorkspace(0, image->activations_needed(),
-                                                             en::kPagedExtent, 64ULL << 20, pageable)
-                                    : node.MapWorkspace(image->activations_needed(),
-                                                        en::kPagedExtent, 64ULL << 20, pageable);
+    if (auto mapped = own_workspace
+                          ? node.MapModelWorkspace(0, image->activations_needed(), en::kPagedExtent,
+                                                   64ULL << 20, pageable)
+                          : node.MapWorkspace(image->activations_needed(), en::kPagedExtent,
+                                              64ULL << 20, pageable);
         !mapped)
       return mapped;
     if (auto started = node.Start(llmp::base::Bytes(64ULL << 20)); !started) return started;

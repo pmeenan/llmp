@@ -4049,8 +4049,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   }
   for (std::size_t s = 0; s < seg_count; ++s) {
     const std::uint32_t slot = passes[0].shape.segments[s].slot;
-    if (auto prepared = runner.slots_.PrepareOwedExcluding(slot, batched_commit_stage);
-        !prepared) {
+    if (auto prepared = runner.slots_.PrepareOwedExcluding(slot, batched_commit_stage); !prepared) {
       return std::unexpected(ChainedDraftError{
           .fallback = false,
           .refusal = {.what = prepared.error(),

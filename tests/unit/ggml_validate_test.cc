@@ -783,9 +783,8 @@ TEST_F(GgmlValidateTest, CublasQAcceptsContiguousQ1AndIq1WithExactScratchAndScal
     EXPECT_TRUE(plan_f32->f32_output);
   }
   // Codebook IQ quants (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) with FP32 output.
-  for (const ggml_type iq_type :
-       {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
-        GGML_TYPE_IQ3_S}) {
+  for (const ggml_type iq_type : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
+                                  GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
     ggml_tensor* w = Bound(ggml_new_tensor_2d(context(), iq_type, 256, 64));
     ggml_tensor* x = F32(256, 512);
     ggml_tensor* node = Bound(ggml_mul_mat(context(), w, x));

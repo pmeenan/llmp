@@ -514,8 +514,7 @@ class SwapProgram final : public EvictingProgram {
       }
     }
     if (!all_ready) {
-      return (needs_rematerialize && !waiting) ? scheduler::Step::Yield()
-                                               : scheduler::Step::Wait();
+      return (needs_rematerialize && !waiting) ? scheduler::Step::Yield() : scheduler::Step::Wait();
     }
     report_.loaded = std::chrono::steady_clock::now();
     if (progress_) {

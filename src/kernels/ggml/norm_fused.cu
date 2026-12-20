@@ -51,8 +51,8 @@ __device__ __forceinline__ void StoreQ8BlockQuarterWarp(float4 y4, block_q8_1* q
     q.z = static_cast<signed char>(roundf(y4.z / d));
     q.w = static_cast<signed char>(roundf(y4.w / d));
   }
-  int sum_q = static_cast<int>(q.x) + static_cast<int>(q.y) + static_cast<int>(q.z) +
-              static_cast<int>(q.w);
+  int sum_q =
+      static_cast<int>(q.x) + static_cast<int>(q.y) + static_cast<int>(q.z) + static_cast<int>(q.w);
 #pragma unroll
   for (int offset = 4; offset >= 1; offset >>= 1) {
     sum_q += __shfl_xor_sync(qmask, sum_q, offset, 8);

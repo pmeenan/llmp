@@ -475,8 +475,8 @@ TEST(DecisionHeadTest, RealClefOmniCheckpointNormalizesAndReadsDecisionHead) {
   auto ckpt = llmp::import::ReadCheckpoint(dir);
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
   EXPECT_EQ(ckpt->architecture, "qwen3_omni_moe");
-  auto plan = llmp::import::Normalize(
-      std::move(*ckpt), {.metadata_bytes = 4ULL << 30U, .work_units = 1ULL << 48U});
+  auto plan = llmp::import::Normalize(std::move(*ckpt),
+                                      {.metadata_bytes = 4ULL << 30U, .work_units = 1ULL << 48U});
   ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
   ASSERT_EQ(plan->spec().stages.size(), 1U);
   EXPECT_EQ(plan->spec().stages[0].layers.size(), 48U);

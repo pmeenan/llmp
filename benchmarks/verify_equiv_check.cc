@@ -260,7 +260,8 @@ std::vector<std::int32_t> BuildTokenSequence(const ar::Artifact& ta, std::uint32
   // Deterministic fallback when no tokenizer metadata is kept.
   ids.reserve(count);
   const std::uint32_t lo = vocab > 256U ? 100U : 1U;
-  const std::uint32_t span = std::max<std::uint32_t>(1U, std::min<std::uint32_t>(vocab - lo, 8192U));
+  const std::uint32_t span =
+      std::max<std::uint32_t>(1U, std::min<std::uint32_t>(vocab - lo, 8192U));
   std::uint64_t state = 0x9e3779b97f4a7c15ULL;
   for (std::uint32_t i = 0; i < count; ++i) {
     state = (state * 6364136223846793005ULL) + 1442695040888963407ULL;
@@ -337,16 +338,14 @@ en::Status AccumulateRow(std::span<const float> single, std::span<const float> m
                          std::uint32_t& argmax_matches, std::uint32_t& hard_mismatches) {
   for (std::size_t j = 0; j < single.size(); ++j) {
     if (std::isnan(single[j]) || std::isnan(multi[j])) {
-      return std::unexpected(
-          std::format("non-finite NaN logit at vocab index {} (decode={}, verify={})", j,
-                      single[j], multi[j]));
+      return std::unexpected(std::format(
+          "non-finite NaN logit at vocab index {} (decode={}, verify={})", j, single[j], multi[j]));
     }
   }
   const double lb = LogSumExp(single);
   const double la = LogSumExp(multi);
   if (!std::isfinite(lb) || !std::isfinite(la)) {
-    return std::unexpected(
-        std::format("non-finite LogSumExp (decode={}, verify={})", lb, la));
+    return std::unexpected(std::format("non-finite LogSumExp (decode={}, verify={})", lb, la));
   }
   double kl = 0.0;
   std::size_t ia = 0;
@@ -583,8 +582,9 @@ int main(int argc, char** argv) {
     }
     const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
     node.SetHostFloor(runner->host_input_bytes() + runner->plan_floor_bytes() + kHostHeadroomBytes);
-    if (auto x = node.Start(llmp::base::Bytes(fixed + (runner->weights().size() * en::kPagedExtent) +
-                                              (4 * node.StateCapacity()) + kHostHeadroomBytes));
+    if (auto x =
+            node.Start(llmp::base::Bytes(fixed + (runner->weights().size() * en::kPagedExtent) +
+                                         (4 * node.StateCapacity()) + kHostHeadroomBytes));
         !x) {
       return x;
     }
@@ -593,157 +593,23 @@ int main(int argc, char** argv) {
     if (auto x = runner->Bind(); !x) return x;
     if (auto x = runner->slots().SelectSlots(std::array<std::uint32_t, 1>{0}); !x) return x;
 
-    return node.WithRequest(0, runner->slots().execution(), "verify-equiv-check", [&]() -> en::Status {
-      const auto extract_logits = [](const en::StepReport& res,
-                                     std::vector<float>& out) -> en::Status {
-        out.clear();
-        for (const auto& bytes : res.outputs) {
-          if (bytes.size() % sizeof(float) != 0) return std::unexpected("logits are not F32");
-          const std::size_t at = out.size();
-          out.resize(at + (bytes.size() / sizeof(float)));
-          std::memcpy(out.data() + at, bytes.data(), bytes.size());
-        }
-        return {};
-      };
-
-      // 1. Baseline: teacher-forced 1-row decode over [0 .. tokens).
-      std::vector<std::vector<float>> baseline(opts.tokens);
-      for (std::uint32_t p = 0; p < opts.tokens; ++p) {
-        const std::span<const std::int32_t> tok(ids.data() + p, 1U);
-        const std::span<const std::int32_t> hist(ids.data(), p + 1U);
-        std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = hist}};
-        auto ran = runner->RunStep(
-            {.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, read_align, false),
-             .work = work,
-             .advance = true,
-             .ahead = {}});
-        if (!ran) return std::unexpected(ran.error().what);
-        if (auto ok = extract_logits(*ran, baseline[p]); !ok) return ok;
-        if (baseline[p].empty()) return std::unexpected("decode step produced empty logits");
-      }
-
-      const std::size_t row_vocab = baseline[0].size();
-      const std::size_t compare_vocab =
-          (vocab > 0U && vocab < row_vocab) ? static_cast<std::size_t>(vocab) : row_vocab;
-
-      // 2. Multi-row verify equivalence for each requested width.
-      const bool dumping = !opts.dump_path.empty();
-      std::vector<std::vector<RowScore>> dumped(dumping ? opts.widths.size() + 1U : 0U);
-      if (dumping) {
-        dumped[0].resize(opts.tokens);
-        for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos)
-          dumped[0][pos] = ScoreRow(
-              std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
-              pos + 1U < opts.tokens ? std::optional<std::int32_t>{ids[pos + 1U]} : std::nullopt);
-      }
-      for (const std::uint32_t w : opts.widths) {
-        if (dumping) dumped[1U + results.size()].resize(opts.tokens);
-        WidthResult res{};
-        res.width = w;
-        if (w > effective_max_verify) {
-          res.skipped = std::format("width {} exceeds layout verify bound {}", w,
-                                    effective_max_verify);
-          results.push_back(std::move(res));
-          continue;
-        }
-        if (w > opts.tokens) {
-          res.skipped = std::format("width {} exceeds token count {}", w, opts.tokens);
-          results.push_back(std::move(res));
-          continue;
-        }
-        if (auto cleared = runner->slots().Clear(0); !cleared) return cleared;
-
-        double kl_sum = 0.0;
-        double kl_max = 0.0;
-        double max_abs_dlogprob = 0.0;
-        double dnll_sum = 0.0;
-        std::uint32_t dnll_count = 0;
-        std::uint32_t argmax_matches = 0;
-        std::uint32_t hard_mismatches = 0;
-        std::uint32_t compared = 0;
-        std::vector<float> multi_logits;
-
-        for (std::uint32_t p = 0; p + w <= opts.tokens;) {
-          std::uint32_t step_rows = w;
-          if (opts.exact) {
-            while (step_rows > 1U &&
-                   (p + step_rows + read_align - 1U) / read_align !=
-                       (p + 1U + read_align - 1U) / read_align) {
-              --step_rows;
+    return node.WithRequest(
+        0, runner->slots().execution(), "verify-equiv-check", [&]() -> en::Status {
+          const auto extract_logits = [](const en::StepReport& res,
+                                         std::vector<float>& out) -> en::Status {
+            out.clear();
+            for (const auto& bytes : res.outputs) {
+              if (bytes.size() % sizeof(float) != 0) return std::unexpected("logits are not F32");
+              const std::size_t at = out.size();
+              out.resize(at + (bytes.size() / sizeof(float)));
+              std::memcpy(out.data() + at, bytes.data(), bytes.size());
             }
-          }
-          const std::span<const std::int32_t> toks(ids.data() + p, step_rows);
-          const std::span<const std::int32_t> hist(ids.data(), p + step_rows);
-          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
-          auto ran = runner->RunStep(
-              {.shape = MakeShape(pl::Phase::kVerify, p, step_rows, context, read_align, opts.exact),
-               .work = work,
-               .advance = false,
-               .ahead = {}});
-          if (!ran) return std::unexpected(ran.error().what);
-          if (auto acc = runner->slots().Accept(0, step_rows); !acc) return acc;
-          if (auto ok = extract_logits(*ran, multi_logits); !ok) return ok;
-          if (multi_logits.size() != static_cast<std::size_t>(step_rows) * row_vocab) {
-            return std::unexpected(std::format(
-                "verify step returned {} floats, expected {} ({} rows x {} vocab)",
-                multi_logits.size(), static_cast<std::size_t>(step_rows) * row_vocab, step_rows,
-                row_vocab));
-          }
-          for (std::uint32_t r = 0; r < step_rows; ++r) {
-            const std::uint32_t pos = p + r;
-            const std::optional<std::int32_t> target_tok =
-                (pos + 1U < opts.tokens) ? std::optional<std::int32_t>{ids[pos + 1U]}
-                                         : std::nullopt;
-            if (auto acc_ok = AccumulateRow(
-                    std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
-                    std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
-                    target_tok, kl_sum, kl_max, max_abs_dlogprob, dnll_sum, dnll_count,
-                    argmax_matches, hard_mismatches);
-                !acc_ok) {
-              return std::unexpected(
-                  std::format("width {} pos {}: {}", w, pos, acc_ok.error()));
-            }
-            if (dumping && pos >= opts.dump_from)
-              dumped[1U + results.size()][pos] = ScoreRow(
-                  std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
-                  target_tok);
-            ++compared;
-          }
-          p += step_rows;
-        }
-        res.rows_compared = compared;
-        res.kl_mean = compared > 0U ? (kl_sum / static_cast<double>(compared)) : 0.0;
-        res.kl_max = kl_max;
-        res.max_abs_dlogprob = max_abs_dlogprob;
-        res.mean_abs_dnll = dnll_count > 0U ? (dnll_sum / static_cast<double>(dnll_count)) : 0.0;
-        res.argmax_match_rate =
-            compared > 0U ? (static_cast<double>(argmax_matches) / static_cast<double>(compared))
-                          : 0.0;
-        res.hard_argmax_mismatches = hard_mismatches;
-        results.push_back(std::move(res));
-      }
+            return {};
+          };
 
-      if (dumping) {
-        std::ofstream out(opts.dump_path);
-        for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos) {
-          std::string line = std::format(R"({{"pos":{},"next":{},"decode":{})", pos,
-                                         pos + 1U < opts.tokens ? ids[pos + 1U] : -1,
-                                         ScoreJson(dumped[0][pos]));
-          for (std::size_t i = 0; i < opts.widths.size(); ++i)
-            line += std::format(R"(,"w{}":{})", opts.widths[i], ScoreJson(dumped[1U + i][pos]));
-          out << line << "}\n";
-        }
-        if (!out) return std::unexpected("--dump: the file could not be written");
-      }
-
-      // 3. Steady-state timing pass at fixed `past` to measure plain_ms, c0, c1.
-      if (opts.iters > 0U) {
-        const std::uint32_t max_rows_needed = std::max<std::uint32_t>(1U, effective_max_verify);
-        const std::uint32_t timing_past =
-            std::min<std::uint32_t>(runner->slots().positions(0), context - max_rows_needed);
-        if (runner->slots().positions(0) != timing_past) {
-          if (auto cleared = runner->slots().Clear(0); !cleared) return cleared;
-          for (std::uint32_t p = 0; p < timing_past; ++p) {
+          // 1. Baseline: teacher-forced 1-row decode over [0 .. tokens).
+          std::vector<std::vector<float>> baseline(opts.tokens);
+          for (std::uint32_t p = 0; p < opts.tokens; ++p) {
             const std::span<const std::int32_t> tok(ids.data() + p, 1U);
             const std::span<const std::int32_t> hist(ids.data(), p + 1U);
             std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = hist}};
@@ -753,73 +619,210 @@ int main(int argc, char** argv) {
                  .advance = true,
                  .ahead = {}});
             if (!ran) return std::unexpected(ran.error().what);
+            if (auto ok = extract_logits(*ran, baseline[p]); !ok) return ok;
+            if (baseline[p].empty()) return std::unexpected("decode step produced empty logits");
           }
-        }
-        const auto time_phase = [&](pl::Phase phase,
-                                    std::uint32_t rows) -> std::expected<double, std::string> {
-          const std::span<const std::int32_t> toks(ids.data() + timing_past, rows);
-          const std::span<const std::int32_t> hist(ids.data(), timing_past + rows);
-          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
-          const pl::StepShape shape =
-              MakeShape(phase, timing_past, rows, context, read_align, opts.exact);
-          const auto one = [&]() -> en::Status {
-            auto ran = runner->RunStep({.shape = shape, .work = work, .advance = false, .ahead = {}});
-            if (!ran) return std::unexpected(ran.error().what);
-            if (phase == pl::Phase::kVerify) {
-              if (auto disc = runner->slots().DiscardVerify(0); !disc) return disc;
+
+          const std::size_t row_vocab = baseline[0].size();
+          const std::size_t compare_vocab =
+              (vocab > 0U && vocab < row_vocab) ? static_cast<std::size_t>(vocab) : row_vocab;
+
+          // 2. Multi-row verify equivalence for each requested width.
+          const bool dumping = !opts.dump_path.empty();
+          std::vector<std::vector<RowScore>> dumped(dumping ? opts.widths.size() + 1U : 0U);
+          if (dumping) {
+            dumped[0].resize(opts.tokens);
+            for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos)
+              dumped[0][pos] =
+                  ScoreRow(std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
+                           pos + 1U < opts.tokens ? std::optional<std::int32_t>{ids[pos + 1U]}
+                                                  : std::nullopt);
+          }
+          for (const std::uint32_t w : opts.widths) {
+            if (dumping) dumped[1U + results.size()].resize(opts.tokens);
+            WidthResult res{};
+            res.width = w;
+            if (w > effective_max_verify) {
+              res.skipped =
+                  std::format("width {} exceeds layout verify bound {}", w, effective_max_verify);
+              results.push_back(std::move(res));
+              continue;
             }
-            return {};
-          };
-          for (std::uint32_t i = 0; i < kWarmupIters; ++i) {
-            if (auto ok = one(); !ok) return std::unexpected(ok.error());
-          }
-          const auto t0 = std::chrono::steady_clock::now();
-          for (std::uint32_t i = 0; i < opts.iters; ++i) {
-            if (auto ok = one(); !ok) return std::unexpected(ok.error());
-          }
-          const auto t1 = std::chrono::steady_clock::now();
-          const double total_ms =
-              std::chrono::duration<double, std::milli>(t1 - t0).count();
-          return total_ms / static_cast<double>(opts.iters);
-        };
+            if (w > opts.tokens) {
+              res.skipped = std::format("width {} exceeds token count {}", w, opts.tokens);
+              results.push_back(std::move(res));
+              continue;
+            }
+            if (auto cleared = runner->slots().Clear(0); !cleared) return cleared;
 
-        auto p_ms = time_phase(pl::Phase::kDecode, 1U);
-        if (!p_ms) return std::unexpected(p_ms.error());
-        plain_ms = *p_ms;
+            double kl_sum = 0.0;
+            double kl_max = 0.0;
+            double max_abs_dlogprob = 0.0;
+            double dnll_sum = 0.0;
+            std::uint32_t dnll_count = 0;
+            std::uint32_t argmax_matches = 0;
+            std::uint32_t hard_mismatches = 0;
+            std::uint32_t compared = 0;
+            std::vector<float> multi_logits;
 
-        // OLS fit over draft_width = w - 1 >= 1: ms(w) = c0 + c1 * (w - 1).
-        double sum_x = 0.0;
-        double sum_y = 0.0;
-        std::vector<std::pair<double, double>> pts;
-        for (WidthResult& r : results) {
-          if (!r.skipped.empty()) continue;
-          auto v_ms = time_phase(pl::Phase::kVerify, r.width);
-          if (!v_ms) return std::unexpected(v_ms.error());
-          r.ms_per_step = *v_ms;
-          r.ms_per_row = *v_ms / static_cast<double>(r.width);
-          const double x = static_cast<double>(r.width - 1U);
-          pts.emplace_back(x, *v_ms);
-          sum_x += x;
-          sum_y += *v_ms;
-        }
-        if (pts.size() >= 2U) {
-          const double mx = sum_x / static_cast<double>(pts.size());
-          const double my = sum_y / static_cast<double>(pts.size());
-          double s_xx = 0.0;
-          double s_xy = 0.0;
-          for (const auto& [x, y] : pts) {
-            s_xx += (x - mx) * (x - mx);
-            s_xy += (x - mx) * (y - my);
+            for (std::uint32_t p = 0; p + w <= opts.tokens;) {
+              std::uint32_t step_rows = w;
+              if (opts.exact) {
+                while (step_rows > 1U && (p + step_rows + read_align - 1U) / read_align !=
+                                             (p + 1U + read_align - 1U) / read_align) {
+                  --step_rows;
+                }
+              }
+              const std::span<const std::int32_t> toks(ids.data() + p, step_rows);
+              const std::span<const std::int32_t> hist(ids.data(), p + step_rows);
+              std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
+              auto ran = runner->RunStep({.shape = MakeShape(pl::Phase::kVerify, p, step_rows,
+                                                             context, read_align, opts.exact),
+                                          .work = work,
+                                          .advance = false,
+                                          .ahead = {}});
+              if (!ran) return std::unexpected(ran.error().what);
+              if (auto acc = runner->slots().Accept(0, step_rows); !acc) return acc;
+              if (auto ok = extract_logits(*ran, multi_logits); !ok) return ok;
+              if (multi_logits.size() != static_cast<std::size_t>(step_rows) * row_vocab) {
+                return std::unexpected(std::format(
+                    "verify step returned {} floats, expected {} ({} rows x {} vocab)",
+                    multi_logits.size(), static_cast<std::size_t>(step_rows) * row_vocab, step_rows,
+                    row_vocab));
+              }
+              for (std::uint32_t r = 0; r < step_rows; ++r) {
+                const std::uint32_t pos = p + r;
+                const std::optional<std::int32_t> target_tok =
+                    (pos + 1U < opts.tokens) ? std::optional<std::int32_t>{ids[pos + 1U]}
+                                             : std::nullopt;
+                if (auto acc_ok = AccumulateRow(
+                        std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
+                        std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
+                        target_tok, kl_sum, kl_max, max_abs_dlogprob, dnll_sum, dnll_count,
+                        argmax_matches, hard_mismatches);
+                    !acc_ok) {
+                  return std::unexpected(
+                      std::format("width {} pos {}: {}", w, pos, acc_ok.error()));
+                }
+                if (dumping && pos >= opts.dump_from)
+                  dumped[1U + results.size()][pos] = ScoreRow(
+                      std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
+                      target_tok);
+                ++compared;
+              }
+              p += step_rows;
+            }
+            res.rows_compared = compared;
+            res.kl_mean = compared > 0U ? (kl_sum / static_cast<double>(compared)) : 0.0;
+            res.kl_max = kl_max;
+            res.max_abs_dlogprob = max_abs_dlogprob;
+            res.mean_abs_dnll =
+                dnll_count > 0U ? (dnll_sum / static_cast<double>(dnll_count)) : 0.0;
+            res.argmax_match_rate =
+                compared > 0U
+                    ? (static_cast<double>(argmax_matches) / static_cast<double>(compared))
+                    : 0.0;
+            res.hard_argmax_mismatches = hard_mismatches;
+            results.push_back(std::move(res));
           }
-          if (s_xx > 1e-12) {
-            fit_c1 = std::max(0.0, s_xy / s_xx);
-            fit_c0 = my - (fit_c1 * mx);
-            ols_fitted = std::isfinite(fit_c0) && std::isfinite(fit_c1) && fit_c0 > 0.0;
+
+          if (dumping) {
+            std::ofstream out(opts.dump_path);
+            for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos) {
+              std::string line = std::format(R"({{"pos":{},"next":{},"decode":{})", pos,
+                                             pos + 1U < opts.tokens ? ids[pos + 1U] : -1,
+                                             ScoreJson(dumped[0][pos]));
+              for (std::size_t i = 0; i < opts.widths.size(); ++i)
+                line += std::format(R"(,"w{}":{})", opts.widths[i], ScoreJson(dumped[1U + i][pos]));
+              out << line << "}\n";
+            }
+            if (!out) return std::unexpected("--dump: the file could not be written");
           }
-        }
-      }
-      return {};
-    });
+
+          // 3. Steady-state timing pass at fixed `past` to measure plain_ms, c0, c1.
+          if (opts.iters > 0U) {
+            const std::uint32_t max_rows_needed = std::max<std::uint32_t>(1U, effective_max_verify);
+            const std::uint32_t timing_past =
+                std::min<std::uint32_t>(runner->slots().positions(0), context - max_rows_needed);
+            if (runner->slots().positions(0) != timing_past) {
+              if (auto cleared = runner->slots().Clear(0); !cleared) return cleared;
+              for (std::uint32_t p = 0; p < timing_past; ++p) {
+                const std::span<const std::int32_t> tok(ids.data() + p, 1U);
+                const std::span<const std::int32_t> hist(ids.data(), p + 1U);
+                std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = hist}};
+                auto ran = runner->RunStep(
+                    {.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, read_align, false),
+                     .work = work,
+                     .advance = true,
+                     .ahead = {}});
+                if (!ran) return std::unexpected(ran.error().what);
+              }
+            }
+            const auto time_phase = [&](pl::Phase phase,
+                                        std::uint32_t rows) -> std::expected<double, std::string> {
+              const std::span<const std::int32_t> toks(ids.data() + timing_past, rows);
+              const std::span<const std::int32_t> hist(ids.data(), timing_past + rows);
+              std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
+              const pl::StepShape shape =
+                  MakeShape(phase, timing_past, rows, context, read_align, opts.exact);
+              const auto one = [&]() -> en::Status {
+                auto ran =
+                    runner->RunStep({.shape = shape, .work = work, .advance = false, .ahead = {}});
+                if (!ran) return std::unexpected(ran.error().what);
+                if (phase == pl::Phase::kVerify) {
+                  if (auto disc = runner->slots().DiscardVerify(0); !disc) return disc;
+                }
+                return {};
+              };
+              for (std::uint32_t i = 0; i < kWarmupIters; ++i) {
+                if (auto ok = one(); !ok) return std::unexpected(ok.error());
+              }
+              const auto t0 = std::chrono::steady_clock::now();
+              for (std::uint32_t i = 0; i < opts.iters; ++i) {
+                if (auto ok = one(); !ok) return std::unexpected(ok.error());
+              }
+              const auto t1 = std::chrono::steady_clock::now();
+              const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+              return total_ms / static_cast<double>(opts.iters);
+            };
+
+            auto p_ms = time_phase(pl::Phase::kDecode, 1U);
+            if (!p_ms) return std::unexpected(p_ms.error());
+            plain_ms = *p_ms;
+
+            // OLS fit over draft_width = w - 1 >= 1: ms(w) = c0 + c1 * (w - 1).
+            double sum_x = 0.0;
+            double sum_y = 0.0;
+            std::vector<std::pair<double, double>> pts;
+            for (WidthResult& r : results) {
+              if (!r.skipped.empty()) continue;
+              auto v_ms = time_phase(pl::Phase::kVerify, r.width);
+              if (!v_ms) return std::unexpected(v_ms.error());
+              r.ms_per_step = *v_ms;
+              r.ms_per_row = *v_ms / static_cast<double>(r.width);
+              const double x = static_cast<double>(r.width - 1U);
+              pts.emplace_back(x, *v_ms);
+              sum_x += x;
+              sum_y += *v_ms;
+            }
+            if (pts.size() >= 2U) {
+              const double mx = sum_x / static_cast<double>(pts.size());
+              const double my = sum_y / static_cast<double>(pts.size());
+              double s_xx = 0.0;
+              double s_xy = 0.0;
+              for (const auto& [x, y] : pts) {
+                s_xx += (x - mx) * (x - mx);
+                s_xy += (x - mx) * (y - my);
+              }
+              if (s_xx > 1e-12) {
+                fit_c1 = std::max(0.0, s_xy / s_xx);
+                fit_c0 = my - (fit_c1 * mx);
+                ols_fitted = std::isfinite(fit_c0) && std::isfinite(fit_c1) && fit_c0 > 0.0;
+              }
+            }
+          }
+          return {};
+        });
   }();
 
   const auto retired = node.TearDown(entered);

@@ -88,8 +88,8 @@ struct PeakTops {
 
 // Analytical peak bandwidth (GB/s) from memory clock (kHz) and bus width (bits),
 // with fallback for unified architectures where the driver reports 0 clock.
-inline double EstimatePeakBandwidthGbps(int major, int minor, int mem_clock_khz,
-                                        int bus_width_bits, bool unified) {
+inline double EstimatePeakBandwidthGbps(int major, int minor, int mem_clock_khz, int bus_width_bits,
+                                        bool unified) {
   if (mem_clock_khz > 0 && bus_width_bits > 0) {
     // DDR/GDDR/LPDDR transfers 2x per clock cycle.
     return (2.0 * static_cast<double>(mem_clock_khz) * 1.0e3 *

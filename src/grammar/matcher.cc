@@ -43,8 +43,8 @@ void BitmaskBuffer::Resize(std::int32_t vocab_size) {
 void BitmaskBuffer::FillAllAllowed() { std::ranges::fill(words_, -1); }
 
 void ApplyBitmaskToLogits(std::span<float> logits, BitmaskView bitmask) {
-  const std::size_t limit =
-      std::min<std::size_t>(logits.size(), static_cast<std::size_t>(std::max(0, bitmask.vocab_size)));
+  const std::size_t limit = std::min<std::size_t>(
+      logits.size(), static_cast<std::size_t>(std::max(0, bitmask.vocab_size)));
   const float neg_inf = -std::numeric_limits<float>::infinity();
   const std::size_t num_words = (limit + 31U) / 32U;
   for (std::size_t w = 0; w < num_words; ++w) {
@@ -163,7 +163,8 @@ std::expected<GrammarMatcher, Error> GrammarMatcher::Create(const CompiledGramma
   xgrammar::GrammarMatcher xg_matcher(compiled.impl()->compiled, std::move(stop_override),
                                       options.terminate_without_stop_token);
   std::string trig = options.trigger_sequence.value_or(std::string{});
-  auto impl = std::make_unique<Impl>(std::move(xg_matcher), compiled.impl()->vocab, std::move(trig));
+  auto impl =
+      std::make_unique<Impl>(std::move(xg_matcher), compiled.impl()->vocab, std::move(trig));
   return GrammarMatcher(std::move(impl));
 }
 

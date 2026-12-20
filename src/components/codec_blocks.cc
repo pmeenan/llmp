@@ -773,8 +773,7 @@ const SpatialOps kScale{ScaleShape, ScaleEmit, ScaleReference, 4};
 // it to every sequence alone, so neither grows with F (slice P6a-2e).
 constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0),
                                  OptionalInt("blocks", 0, 1 << 16, 0),
-                                 OptionalFlag("bidirectional"),
-                                 OptionalFlag("block_diagonal")};
+                                 OptionalFlag("bidirectional"), OptionalFlag("block_diagonal")};
 constexpr float kHidden = -1.0e30F;
 std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
@@ -784,7 +783,8 @@ std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialSh
   if (bidirectional && blocks != 0)
     return std::unexpected("a bidirectional mask does not take blocks");
   if (block_diagonal && (bidirectional || blocks != 0 || U(in, "window") == 0))
-    return std::unexpected("a block-diagonal mask requires window > 0 without bidirectional/blocks");
+    return std::unexpected(
+        "a block-diagonal mask requires window > 0 without bidirectional/blocks");
   const bool fits = blocks == 0 ? Sequence(s, 0)
                                 : (s.width == 1 || s.height == 1) && s.images == 1 &&
                                       SpatialElements(s) && s.width * s.height % blocks == 0;
@@ -847,8 +847,7 @@ ir::TensorId BlockDiagonalRows(ir::Builder& b, std::uint64_t t, std::uint64_t wi
     ir::TensorId row = b.Fill(ir::ShapeOf({len}), 0.0F);
     if (start > 0) row = b.Concat(b.Fill(ir::ShapeOf({start}), kHidden), row, 0);
     if (after > 0) row = b.Concat(row, b.Fill(ir::ShapeOf({after}), kHidden), 0);
-    const ir::TensorId strip =
-        b.Repeat(b.Reshape(row, ir::ShapeOf({t, 1})), ir::ShapeOf({t, len}));
+    const ir::TensorId strip = b.Repeat(b.Reshape(row, ir::ShapeOf({t, 1})), ir::ShapeOf({t, len}));
     mat = idx == 0 ? strip : b.Concat(mat, strip, 1);
   }
   return mat;

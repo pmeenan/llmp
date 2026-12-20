@@ -1845,16 +1845,16 @@ TEST(PlannerPatternTest, SinkhornHcCorridorFusesPostAndMixAcrossDecodeAndPrefill
         return b.View(scale, ir::ShapeOf({1}), std::array{d.nb[0], d.nb[0], d.nb[0], d.nb[0]},
                       f * d.nb[0]);
       };
-      const TensorId post = b.Scale(
-          b.Unary(b.Add(b.Mul(run(hc), sc(1)), sl(hc, hc)), ir::UnaryFn::kSigmoid), 2.0F);
+      const TensorId post =
+          b.Scale(b.Unary(b.Add(b.Mul(run(hc), sc(1)), sl(hc, hc)), ir::UnaryFn::kSigmoid), 2.0F);
       const TensorId comb =
           b.HcMix(mm, scale, base,
                   {.mix = ir::HcMixKind::kSinkhorn, .streams = 4, .iterations = 20, .eps = 1e-6F});
       const TensorId pre = b.Scale(
           b.Unary(b.Add(b.Mul(run(0), sc(0)), sl(0, hc)), ir::UnaryFn::kSigmoid), 1.0F, 1e-6F);
-      const TensorId normed = b.Mul(
-          b.RmsNorm(b.HcPre(h_out, pre, {.fold = ir::HcFold::kWeights, .streams = 4}), 1e-5F),
-          norm);
+      const TensorId normed =
+          b.Mul(b.RmsNorm(b.HcPre(h_out, pre, {.fold = ir::HcFold::kWeights, .streams = 4}), 1e-5F),
+                norm);
       b.Output(h_out);
       b.Output(normed);
       b.Output(post);
@@ -7078,8 +7078,9 @@ TEST(PlannerPlacementTest, PostPlanFusionWindowsPreserveInputNonAliasing) {
     const auto add_out = b.Add(a, c);
     const std::array norm_srcs{add_out, w};
     const std::array norm_outs{f32_desc({64, 4})};
-    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
-                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    const auto norm_mul =
+        b.Emit(ir::Fused(FusedKind::kRmsNormMul), ir::ToBytes(ir::NormParams{.eps = 1e-5F}),
+               norm_srcs, norm_outs)[0];
     const auto f16_out = b.Convert(norm_mul, Encoding::kF16);
     b.Output(f16_out);
     const auto g = Finish(b);
@@ -7100,8 +7101,9 @@ TEST(PlannerPlacementTest, PostPlanFusionWindowsPreserveInputNonAliasing) {
     const auto w = b.Weight(F32({64}), W(0));
     const std::array norm_srcs{x, w};
     const std::array norm_outs{f32_desc({64, 4})};
-    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
-                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    const auto norm_mul =
+        b.Emit(ir::Fused(FusedKind::kRmsNormMul), ir::ToBytes(ir::NormParams{.eps = 1e-5F}),
+               norm_srcs, norm_outs)[0];
     const auto q8 = b.Prepare(norm_mul, Encoding::kQ8_1, Layout::kGgmlBlocks);
     b.Output(q8);
     const auto g = Finish(b);
@@ -7119,8 +7121,9 @@ TEST(PlannerPlacementTest, PostPlanFusionWindowsPreserveInputNonAliasing) {
     const auto cont = b.Cont(src);
     const std::array norm_srcs{cont, w};
     const std::array norm_outs{f32_desc({64, 4})};
-    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
-                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    const auto norm_mul =
+        b.Emit(ir::Fused(FusedKind::kRmsNormMul), ir::ToBytes(ir::NormParams{.eps = 1e-5F}),
+               norm_srcs, norm_outs)[0];
     b.Output(norm_mul);
     const auto g = Finish(b);
     const std::array staged{src};
@@ -10684,9 +10687,8 @@ TEST(PlannerPatternCoverageTest, GroupedDownCombineFusesRoutedDownAndRefusesInco
                                   .operands = kDownCombineRules};
   ex::Capability id_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
   ex::Capability id_tf32_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
-  id_tf32_cap.product_arithmetic = +[](const ex::CapabilityQuery&) {
-    return ir::ProductArithmetic::kTf32F32;
-  };
+  id_tf32_cap.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kTf32F32; };
   const auto registry = Registry({Fake("t.down_combine", down_combine_cap), Fake("t.id", id_cap),
                                   Fake("t.id.tf32", id_tf32_cap),
                                   Fake("t.combine", Any(ir::Fused(FusedKind::kMoeCombine))),
@@ -10754,9 +10756,8 @@ TEST(PlannerPatternCoverageTest, GroupedDownCombineFusesRoutedDownAndRefusesInco
             0);
   // Refusal: multi-consumer (down output is observed elsewhere).
   EXPECT_EQ(
-      std::ranges::count(
-          Patterns(PlanOf(graph({.down_read_elsewhere = true}), registry, Policy{})),
-          "grouped_down_combine"),
+      std::ranges::count(Patterns(PlanOf(graph({.down_read_elsewhere = true}), registry, Policy{})),
+                         "grouped_down_combine"),
       0);
 }
 
@@ -10935,10 +10936,10 @@ TEST(PlannerPatternCoverageTest, SsmScanStateFoldsPackedStateAndRefusesObserved)
     const auto v = b.Input(F32({64, 4, 4, 1}));
     const auto g = b.Input(F32({1, 4, 4, 1}));
     const auto beta = b.Input(F32({1, 4, 4, 1}));
-    const auto state_raw = b.Input(
-        format::TensorFormat{.encoding = mutation == 1 ? Encoding::kBF16 : Encoding::kF16,
-                             .layout = format::Layout::kDense,
-                             .shape = ir::ShapeOf({128, 64, 4, 1})});
+    const auto state_raw =
+        b.Input(format::TensorFormat{.encoding = mutation == 1 ? Encoding::kBF16 : Encoding::kF16,
+                                     .layout = format::Layout::kDense,
+                                     .shape = ir::ShapeOf({128, 64, 4, 1})});
     const auto widened = b.Convert(state_raw, Encoding::kF32);
     const auto ran =
         b.Fused(FusedKind::kSsmScan, std::array{q, k, v, g, beta, widened}, ir::SsmScanParams{});
@@ -10983,9 +10984,9 @@ TEST(PlannerPatternCoverageTest, SsmScanMulAFoldsGateMulAndComposesWithPackedSta
     const auto a = b.Weight(F32({4}), W(0));
     const auto a_r = b.Reshape(a, ir::ShapeOf({1, 4, 1, 1}));
     const auto gate = mutation == 1 ? b.Add(dt, a_r) : b.Mul(dt, a_r);
-    const auto state_raw = b.Input(format::TensorFormat{
-        .encoding = Encoding::kF16, .layout = format::Layout::kDense,
-        .shape = ir::ShapeOf({128, 64, 4, 1})});
+    const auto state_raw = b.Input(format::TensorFormat{.encoding = Encoding::kF16,
+                                                        .layout = format::Layout::kDense,
+                                                        .shape = ir::ShapeOf({128, 64, 4, 1})});
     const auto widened = b.Convert(state_raw, Encoding::kF32);
     const auto ran =
         b.Fused(FusedKind::kSsmScan, std::array{q, k, v, gate, dt, widened}, ir::SsmScanParams{});
@@ -11057,9 +11058,10 @@ TEST(PlannerPatternCoverageTest, SsmChunkFoldsMamba2PrefillAndRefusesObservedCon
         b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
                {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
     const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
-    const auto ran = b.Fused(
-        FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt, state},
-        ir::SsmScanParams{});
+    const auto ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt, state},
+                ir::SsmScanParams{});
     b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
     const auto with_skip =
         b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
@@ -11123,10 +11125,10 @@ TEST(PlannerPatternCoverageTest, SsmOwnersJoinClosedMamba2DecodeChains) {
       const auto dt_o = b.View(dt, ir::ShapeOf({1, kHeads, 1, 1}),
                                {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
-      const auto ran = b.Fused(
-          FusedKind::kSsmScan,
-          std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
-          ir::SsmScanParams{});
+      const auto ran =
+          b.Fused(FusedKind::kSsmScan,
+                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
+                  ir::SsmScanParams{});
       b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
       outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     }
@@ -11184,10 +11186,10 @@ TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateAndRefusesObservedDt)
         b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
                {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
     const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
-    const auto ran = b.Fused(
-        FusedKind::kSsmScan,
-        std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
-        ir::SsmScanParams{});
+    const auto ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
+                ir::SsmScanParams{});
     b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
     const auto with_skip =
         b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
@@ -11254,22 +11256,23 @@ TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateMultiSegmentJoinedPre
     const auto xbc = b.View(xbc_all, ir::ShapeOf({kCh, kSegRows, 1}),
                             {kEl, kCh * kEl, kCh * kSegRows * kEl, kCh * kSegRows * kEl},
                             s * kSegRows * kCh * kEl);
-    const auto dt_raw = b.View(dt_raw_all, ir::ShapeOf({kHeads, kSegRows, 1}),
-                               {kEl, kHeads * kEl, kHeads * kSegRows * kEl,
-                                kHeads * kSegRows * kEl},
-                               s * kSegRows * kHeads * kEl);
+    const auto dt_raw =
+        b.View(dt_raw_all, ir::ShapeOf({kHeads, kSegRows, 1}),
+               {kEl, kHeads * kEl, kHeads * kSegRows * kEl, kHeads * kSegRows * kEl},
+               s * kSegRows * kHeads * kEl);
 
-    ir::TensorId dt = b.Clamp(b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus), 0.001F, 0.1F);
+    ir::TensorId dt =
+        b.Clamp(b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus), 0.001F, 0.1F);
     const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kSegRows, 1}));
     const auto a_head = b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1}));
     const auto gate = b.Mul(dt_heads, a_head);
 
     const auto h3 = b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1}));
     const auto inp = b.Concat(h3, b.Cont(b.Transpose(xbc)), 0);
-    const auto tail = b.View(
-        inp, ir::ShapeOf({3, kCh, 1}),
-        {kEl, (3 + kSegRows) * kEl, (3 + kSegRows) * kCh * kEl, (3 + kSegRows) * kCh * kEl},
-        kSegRows * kEl);
+    const auto tail =
+        b.View(inp, ir::ShapeOf({3, kCh, 1}),
+               {kEl, (3 + kSegRows) * kEl, (3 + kSegRows) * kCh * kEl, (3 + kSegRows) * kCh * kEl},
+               kSegRows * kEl);
     b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
     const auto raw = b.Add(b.SsmConv(inp, cw), b.Reshape(cb, ir::ShapeOf({kCh, 1, 1})));
     const auto conv = b.Unary(raw, ir::UnaryFn::kSilu);
@@ -11277,14 +11280,14 @@ TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateMultiSegmentJoinedPre
                               {kEl, kHd * kEl, kCh * kEl, kCh * kSegRows * kEl}, 0);
     const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kSegRows, 1}),
                               {kEl, kSk * kEl, kCh * kEl, kCh * kSegRows * kEl}, kInner * kEl);
-    const auto c_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kSegRows, 1}),
-                              {kEl, kSk * kEl, kCh * kEl, kCh * kSegRows * kEl},
-                              (kInner + (kGroups * kSk)) * kEl);
+    const auto c_ssm =
+        b.View(conv, ir::ShapeOf({kSk, kGroups, kSegRows, 1}),
+               {kEl, kSk * kEl, kCh * kEl, kCh * kSegRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
     const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
-    const auto ran = b.Fused(
-        FusedKind::kSsmScan,
-        std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
-        ir::SsmScanParams{});
+    const auto ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
+                ir::SsmScanParams{});
     b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
     outputs.push_back(b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1})))));
   }
@@ -11372,10 +11375,10 @@ TEST(PlannerPatternCoverageTest, SsmOwnersAbsorbsFusedDtGateMultiOwner) {
       const auto dt_o = b.View(dt_heads, ir::ShapeOf({1, kHeads, 1, 1}),
                                {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
-      const auto ran = b.Fused(
-          FusedKind::kSsmScan,
-          std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
-          ir::SsmScanParams{});
+      const auto ran =
+          b.Fused(FusedKind::kSsmScan,
+                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
+                  ir::SsmScanParams{});
       b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
       outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     }
@@ -11478,10 +11481,10 @@ TEST(PlannerPatternCoverageTest, SsmOwnersMultiOwnerWithNonZeroXbcViewOffset) {
       const auto dt_o = b.View(dt_heads, ir::ShapeOf({1, kHeads, 1, 1}),
                                {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
-      const auto ran = b.Fused(
-          FusedKind::kSsmScan,
-          std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
-          ir::SsmScanParams{});
+      const auto ran =
+          b.Fused(FusedKind::kSsmScan,
+                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
+                  ir::SsmScanParams{});
       b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
       outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     }
@@ -11599,10 +11602,10 @@ TEST(PlannerPatternCoverageTest, SsmOwnersChunksCohortsPastMaxOwners) {
         const auto dt_o = b.View(dt_heads, ir::ShapeOf({1, kHeads, 1, 1}),
                                  {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
         const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
-        const auto ran = b.Fused(
-            FusedKind::kSsmScan,
-            std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
-            ir::SsmScanParams{});
+        const auto ran =
+            b.Fused(FusedKind::kSsmScan,
+                    std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
+                    ir::SsmScanParams{});
         b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
         outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
       }
@@ -11686,12 +11689,11 @@ TEST(PlannerPatternCoverageTest, SsmChunkAndOwnersFoldMamba2WithQ16_0State) {
     const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kRows, 1}));
     const auto gate = b.Mul(dt_heads, b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1})));
 
-    const auto inp = b.Concat(b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1})),
-                              b.Cont(b.Transpose(xbc)), 0);
-    const auto tail =
-        b.View(inp, ir::ShapeOf({3, kCh, 1}),
-               {kEl, (kRows + 3) * kEl, (kRows + 3) * kCh * kEl, (kRows + 3) * kCh * kEl},
-               kRows * kEl);
+    const auto inp =
+        b.Concat(b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1})), b.Cont(b.Transpose(xbc)), 0);
+    const auto tail = b.View(
+        inp, ir::ShapeOf({3, kCh, 1}),
+        {kEl, (kRows + 3) * kEl, (kRows + 3) * kCh * kEl, (kRows + 3) * kCh * kEl}, kRows * kEl);
     b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
 
     const auto conv = b.Unary(b.SsmConv(inp, cw), ir::UnaryFn::kSilu);
@@ -11704,10 +11706,10 @@ TEST(PlannerPatternCoverageTest, SsmChunkAndOwnersFoldMamba2WithQ16_0State) {
                {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
     const auto state =
         b.Convert(b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1})), Encoding::kF32);
-    const auto ran = b.Fused(
-        FusedKind::kSsmScan,
-        std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
-        ir::SsmScanParams{});
+    const auto ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
+                ir::SsmScanParams{});
     b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
     const auto out = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     b.Output(out);
@@ -11752,18 +11754,18 @@ TEST(PlannerPatternCoverageTest, SsmChunkAndOwnersFoldMamba2WithQ16_0State) {
           b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * o)});
       rec_s[o] =
           b.State(q16_state_fmt, ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * o) + 1)});
-      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}),
-                              {kEl, kCh * kEl, kCh * kEl, kCh * kEl}, o * kCh * kEl);
-      inps[o] = b.Concat(b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1})),
-                         b.Cont(b.Transpose(x_o)), 0);
+      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}), {kEl, kCh * kEl, kCh * kEl, kCh * kEl},
+                              o * kCh * kEl);
+      inps[o] =
+          b.Concat(b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1})), b.Cont(b.Transpose(x_o)), 0);
       const auto tail = b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
                                {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
       b.CacheStore(hist_s[o], b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
     }
     for (std::uint64_t o = 0; o < kOwners; ++o) {
       const auto conv = b.Unary(b.SsmConv(inps[o], cw), ir::UnaryFn::kSilu);
-      const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}),
-                                {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
+      const auto x_ssm =
+          b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}), {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
       const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
                                 {kEl, kSk * kEl, kCh * kEl, kCh * kEl}, kInner * kEl);
       const auto c_ssm =
@@ -11775,10 +11777,10 @@ TEST(PlannerPatternCoverageTest, SsmChunkAndOwnersFoldMamba2WithQ16_0State) {
                                {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto state =
           b.Convert(b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1})), Encoding::kF32);
-      const auto ran = b.Fused(
-          FusedKind::kSsmScan,
-          std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
-          ir::SsmScanParams{});
+      const auto ran =
+          b.Fused(FusedKind::kSsmScan,
+                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state},
+                  ir::SsmScanParams{});
       b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
       outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     }
@@ -13772,22 +13774,20 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     gate_req.format.layout = format::Layout::kDense;
     const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
                              std::array{w_up, lob}, std::span(&gate_req, 1))[0];
-    const auto folded =
-        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
-                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    const auto folded = b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
     b.Output(folded[1]);  // only rounded BF16 output is live
     const auto g = Finish(b);
     const auto planned = PlanOf(g.Clone(), registry);
     EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 1);
-    EXPECT_EQ(
-        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
-                           &ir::Node::key),
-        1);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
+                                 &ir::Node::key),
+              1);
     EXPECT_EQ(
         std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kHcFold), &ir::Node::key),
         0);
-    EXPECT_EQ(
-        std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kMatMul), &ir::Node::key), 0);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kMatMul), &ir::Node::key),
+              0);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
     CheckRegisteredRewrite("hc_up_fold", g, registry, true);
   }
@@ -13803,18 +13803,16 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     gate_req.format.layout = format::Layout::kDense;
     const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
                              std::array{w_up, lob}, std::span(&gate_req, 1))[0];
-    const auto folded =
-        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
-                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    const auto folded = b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
     b.Output(folded[0]);
     b.Output(folded[1]);
     const auto g = Finish(b);
     const auto planned = PlanOf(g.Clone(), registry);
     EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 1);
-    EXPECT_EQ(
-        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
-                           &ir::Node::key),
-        1);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
+                                 &ir::Node::key),
+              1);
     EXPECT_EQ(
         std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kConvert), &ir::Node::key), 1);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
@@ -13831,9 +13829,8 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     gate_req.format.layout = format::Layout::kDense;
     const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
                              std::array{w_up, lob}, std::span(&gate_req, 1))[0];
-    const auto folded =
-        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
-                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    const auto folded = b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
     b.Output(folded[1]);
     const auto g = Finish(b);
     const auto planned = PlanOf(g.Clone(), registry);
@@ -13853,9 +13850,8 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     gate_req.format.layout = format::Layout::kDense;
     const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
                              std::array{w_up, lob}, std::span(&gate_req, 1))[0];
-    const auto folded =
-        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
-                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    const auto folded = b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
     b.Output(folded[1]);
     b.Output(gate);  // second reader on gate
     const auto g = Finish(b);
@@ -14044,8 +14040,8 @@ TEST(PlannerTest, BlockMixDualRmsNormConcatExtendsLivenessForFusion) {
     const auto mix = b.Fused(FusedKind::kBlockMix, std::array{entries, query},
                              ir::BlockMixParams{.eps = 1e-6f})[0];
     const auto msg = b.Reshape(mix, ir::ShapeOf({64, 8}));
-    const auto dual = b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, msg},
-                              ir::NormParams{.eps = 1e-6f})[0];
+    const auto dual =
+        b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, msg}, ir::NormParams{.eps = 1e-6f})[0];
     const auto bf16 = b.Convert(dual, Encoding::kBF16);
     b.Output(bf16);
     b.Output(msg);
@@ -14069,8 +14065,8 @@ TEST(PlannerTest, BlockMixDualRmsNormConcatExtendsLivenessForFusion) {
     const auto y = b.Input(F32({64, 8}));
     const auto mix = b.Fused(FusedKind::kBlockMix, std::array{entries, query},
                              ir::BlockMixParams{.eps = 1e-6f})[0];
-    const auto dual = b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, y},
-                              ir::NormParams{.eps = 1e-6f})[0];
+    const auto dual =
+        b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, y}, ir::NormParams{.eps = 1e-6f})[0];
     const auto bf16 = b.Convert(dual, Encoding::kBF16);
     b.Output(mix);
     b.Output(bf16);

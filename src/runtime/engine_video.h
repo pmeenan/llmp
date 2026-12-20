@@ -121,8 +121,7 @@ inline std::uint64_t ComputeMiniMaxH3VaeHostBufferBytes(const VideoVaeDecodePlan
                                                         const model::MiniMaxH3TilePlan& y_plan,
                                                         const model::MiniMaxH3TilePlan& x_plan,
                                                         std::uint32_t out_channels,
-                                                        std::uint32_t height,
-                                                        std::uint32_t width) {
+                                                        std::uint32_t height, std::uint32_t width) {
   const std::uint64_t hw_pix = std::uint64_t{height} * width;
   const std::uint64_t rgb24_bytes = std::uint64_t{plan.total_frames} * hw_pix * 3U;
   std::uint64_t chunk_tiles_bytes = 0;

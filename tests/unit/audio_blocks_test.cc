@@ -221,8 +221,7 @@ TEST(AudioBlocks, ReluActivation) {
 TEST(AudioBlocks, AudioChunkSplitsAndPadsSpectrogram) {
   // Single chunk (frames <= chunk_len) and multi-chunk with right-padding.
   RunCase({.name = "audio.chunk",
-           .component = {.kind = "audio.chunk",
-                         .params = {{"chunk_len", std::int64_t{4}}}},
+           .component = {.kind = "audio.chunk", .params = {{"chunk_len", std::int64_t{4}}}},
            .tensors = {},
            .values = {},
            .owners = {{6, 3, 1, 1}, {6, 10, 1, 1}}});

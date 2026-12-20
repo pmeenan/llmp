@@ -27,12 +27,12 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "staged_source.h"
 #include "tokenizer/gguf.h"
 #include "tokenizer/hf.h"
 #include "tokenizer/sentencepiece.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
-#include "staged_source.h"
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
 
@@ -131,11 +131,11 @@ std::string AbsentFixture(std::string_view config) {
   return llmp::test_support::StagedSourceMissing(file) ? llmp::test_support::StageMessage(file)
                                                        : "";
 }
-#define LLMP_SKIP_UNLESS_FIXTURE(config)                                        \
-  do {                                                                          \
-    if (const std::string llmp_fixture_absent = AbsentFixture(config);          \
-        !llmp_fixture_absent.empty())                                           \
-      GTEST_SKIP() << llmp_fixture_absent;                                      \
+#define LLMP_SKIP_UNLESS_FIXTURE(config)                               \
+  do {                                                                 \
+    if (const std::string llmp_fixture_absent = AbsentFixture(config); \
+        !llmp_fixture_absent.empty())                                  \
+      GTEST_SKIP() << llmp_fixture_absent;                             \
   } while (false)
 
 // Loads a tokenizer configuration's model file, as the fixture names it.
@@ -415,7 +415,8 @@ TEST(Vocabularies, DeepSeek0731TokenizerEqualsE3aa0d6a) {
   // The superseded e3aa0d6a revision is a local reference copy, not an artifact.
   if (!before) {
     GTEST_SKIP() << llmp::test_support::StageMessage(
-        ModelsDir() + "/reference-models/D/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf");
+        ModelsDir() +
+        "/reference-models/D/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf");
   }
   if (!current) GTEST_FAIL() << "no 0731 artifact metadata " << now.path;
   const auto a = tok::ReadGgufTokenizer(std::as_bytes(std::span(*current)));

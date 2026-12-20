@@ -184,8 +184,8 @@ namespace {
 std::expected<void, KernelFailure> FlashAttnFa2Impl(LaunchContext& launch, ggml_tensor* node,
                                                     ggml_tensor* out_conv, bool q_f16_packed) {
   if (out_conv != nullptr) {
-    auto checked =
-        q_f16_packed ? CheckFlashAttnFa2F16QOut(node, out_conv) : CheckFlashAttnFa2Out(node, out_conv);
+    auto checked = q_f16_packed ? CheckFlashAttnFa2F16QOut(node, out_conv)
+                                : CheckFlashAttnFa2Out(node, out_conv);
     if (!checked) return std::unexpected(checked.error());
   } else if (q_f16_packed) {
     if (auto checked = CheckFlashAttnFa2F16Q(node); !checked) {
@@ -258,9 +258,9 @@ std::expected<void, KernelFailure> FlashAttnFa2Impl(LaunchContext& launch, ggml_
     args.k_head = static_cast<std::int64_t>(k->nb[2] / sizeof(half));
     args.v_row = static_cast<std::int64_t>(v->nb[1] / sizeof(half));
     args.v_head = static_cast<std::int64_t>(v->nb[2] / sizeof(half));
-    args.mask_row =
-        (mask != nullptr && !analytical_mask) ? static_cast<std::int64_t>(mask->nb[1] / sizeof(half))
-                                              : 0;
+    args.mask_row = (mask != nullptr && !analytical_mask)
+                        ? static_cast<std::int64_t>(mask->nb[1] / sizeof(half))
+                        : 0;
     if (out_conv != nullptr) {
       args.o_head = node->ne[0];
       args.o_row = node->ne[0] * node->ne[1];

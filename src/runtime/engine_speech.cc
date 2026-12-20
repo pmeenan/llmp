@@ -1065,8 +1065,7 @@ Status EngineSpeech::SetupWhisper() {
   if (!tok) return refuse("whisper tokenizer create: " + tok.error().ToString());
   whisper_ = std::move(ctrl);
   whisper_tokenizer_ = std::make_unique<tokenizer::Tokenizer>(std::move(*tok));
-  whisper_tokenizer_fingerprint_ =
-      base::ToHex(base::Sha256().Update(decoder_tokenizer_).Finish());
+  whisper_tokenizer_fingerprint_ = base::ToHex(base::Sha256().Update(decoder_tokenizer_).Finish());
   whisper_cross_history_ =
       std::make_unique<execution::CrossHistoryPool>(execution::CrossHistoryPoolConfig{
           .max_total_bytes = std::uint64_t{16} << 20U,
@@ -1304,9 +1303,9 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   if (window_descs.empty()) return out;
 
   // Build compact byte suppression masks once.
-  const auto allowed_mask = WhisperAllowedMask::Build(ctrl.vocab_size, ctrl.no_timestamps_token_id,
-                                                      ctrl.suppress_tokens,
-                                                      ctrl.begin_suppress_tokens);
+  const auto allowed_mask =
+      WhisperAllowedMask::Build(ctrl.vocab_size, ctrl.no_timestamps_token_id, ctrl.suppress_tokens,
+                                ctrl.begin_suppress_tokens);
 
   // Canonical decoder row counts ({1, 4, 8, 16} capped to max_target_positions):
   //   - rows = 1 keeps non-speculative 1-row decode 100% fast with CUDA graph replay;
@@ -1317,8 +1316,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   if (ctrl.max_target_positions >= 16U) canonical_rows.push_back(16U);
   const std::uint32_t max_stage_rows = canonical_rows.back();
   const std::size_t num_dec_stages = canonical_rows.size();
-  const std::uint32_t ports_per_owner =
-      static_cast<std::uint32_t>(4U + (3U * num_dec_stages));
+  const std::uint32_t ports_per_owner = static_cast<std::uint32_t>(4U + (3U * num_dec_stages));
 
   const auto fail_request = [&](std::size_t r, api::Error err) {
     if (!reqs[r].active) return;
@@ -1357,9 +1355,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   combined_ports.push_back(CombinedPortSpec{.shape = {max_frames, 1, mel.bins, 1},
                                             .encoding = format::Encoding::kF32,
                                             .persistent = true});
-  combined_ports.push_back(CombinedPortSpec{.shape = {ctrl.max_source_positions, 1, ctrl.d_model, 1},
-                                            .encoding = format::Encoding::kF32,
-                                            .persistent = true});
+  combined_ports.push_back(
+      CombinedPortSpec{.shape = {ctrl.max_source_positions, 1, ctrl.d_model, 1},
+                       .encoding = format::Encoding::kF32,
+                       .persistent = true});
   combined_ports.push_back(
       CombinedPortSpec{.shape = {ctrl.max_source_positions, 1, all_cross_ch, 1},
                        .encoding = format::Encoding::kF32,
@@ -1371,8 +1370,9 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   for (const std::uint32_t r_cnt : canonical_rows) {
     combined_ports.push_back(CombinedPortSpec{
         .shape = {1, r_cnt, 1, 1}, .encoding = format::Encoding::kI32, .persistent = false});
-    combined_ports.push_back(CombinedPortSpec{
-        .shape = {r_cnt, dec_layers, 1, 1}, .encoding = format::Encoding::kI32, .persistent = false});
+    combined_ports.push_back(CombinedPortSpec{.shape = {r_cnt, dec_layers, 1, 1},
+                                              .encoding = format::Encoding::kI32,
+                                              .persistent = false});
     combined_ports.push_back(CombinedPortSpec{.shape = {ctrl.max_target_positions, r_cnt, 1, 1},
                                               .encoding = format::Encoding::kF32,
                                               .persistent = false});
@@ -1561,8 +1561,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
         if (cw.pos < cw.pending_prefix.size()) {
           cw.step_is_prefix = true;
           const std::size_t rem = cw.pending_prefix.size() - cw.pos;
-          cw.step_active_rows =
-              static_cast<std::uint32_t>(std::min<std::size_t>(rem, std::min(max_stage_rows, avail)));
+          cw.step_active_rows = static_cast<std::uint32_t>(
+              std::min<std::size_t>(rem, std::min(max_stage_rows, avail)));
         } else {
           cw.step_is_prefix = false;
           if (reqs[r].temperature == 0.0F && max_stage_rows > 1U && avail > 1U) {
@@ -1655,7 +1655,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       }
       execution::SamplingParams sp{.temperature = reqs[r].temperature};
       const auto key = execution::SamplingKey(
-          reqs[r].seed, 0, static_cast<std::uint64_t>(cw.pending_prefix.size() + cw.generated.size()));
+          reqs[r].seed, 0,
+          static_cast<std::uint64_t>(cw.pending_prefix.size() + cw.generated.size()));
       auto drawn = execution::Sample(scratch, sp, key, candidates);
       if (!drawn) {
         return std::unexpected(std::format("whisper sampling failed: {}",
@@ -1667,8 +1668,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
     std::vector<std::span<const std::vector<std::byte>>> owner_ports(chunk.size());
     if (const auto init_variant = plan_next_step(/*clear_unused_variants=*/true)) {
       for (std::size_t k = 0; k < chunk.size(); ++k) owner_ports[k] = chunk[k].port_bytes;
-      const std::array<std::uint32_t, 3> first_seq{
-          0U, 1U, static_cast<std::uint32_t>(2U + *init_variant)};
+      const std::array<std::uint32_t, 3> first_seq{0U, 1U,
+                                                   static_cast<std::uint32_t>(2U + *init_variant)};
       const CombinedBatch init_batch{
           .owners = static_cast<std::uint32_t>(chunk.size()),
           .ports = combined_ports,
@@ -1710,8 +1711,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                   std::string best_code;
                   float best_score = -std::numeric_limits<float>::infinity();
                   for (const auto& [tag, id] : ctrl.lang_to_id) {
-                    const std::size_t idx =
-                        (static_cast<std::size_t>(id) * stage_rows) + last_row;
+                    const std::size_t idx = (static_cast<std::size_t>(id) * stage_rows) + last_row;
                     if (id >= 0 && idx < raw.size() && raw[idx] > best_score) {
                       best_score = raw[idx];
                       best_lang = id;
@@ -1756,8 +1756,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
               // Autoregressive decode step (1-row sampling or 1+w greedy verify).
               if (reqs[r].temperature > 0.0F) {
                 ++cw.pos;
-                auto picked =
-                    sample_row(r, cw, raw, stage_rows, /*row=*/0U, cw.generated.empty());
+                auto picked = sample_row(r, cw, raw, stage_rows, /*row=*/0U, cw.generated.empty());
                 if (!picked) {
                   fail_request(r, ServerError(picked.error()));
                   cw.done = true;

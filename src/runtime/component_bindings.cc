@@ -180,7 +180,8 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
       bytes = add_sat(bytes, res.bytes.value());
     }
     for (const auto& arr : art.expert_arrays()) {
-      bytes = add_sat(bytes, mul_sat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+      bytes =
+          add_sat(bytes, mul_sat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
     }
     return bytes;
   };
@@ -231,15 +232,16 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
       pageable.push_back(&group);
     }
   }
-  const std::uint64_t base_weights =
-      total_artifact_bytes >= all_row_tables_bytes ? total_artifact_bytes - all_row_tables_bytes : 0;
+  const std::uint64_t base_weights = total_artifact_bytes >= all_row_tables_bytes
+                                         ? total_artifact_bytes - all_row_tables_bytes
+                                         : 0;
 
   // Sort pageable logical tables by `lookups_per_step / table_bytes` descending.
   std::ranges::sort(pageable, [](const LogicalRowGroup* a, const LogicalRowGroup* b) {
-    const auto lhs =
-        static_cast<unsigned __int128>(a->lookups_per_step) * static_cast<unsigned __int128>(b->table_bytes);
-    const auto rhs =
-        static_cast<unsigned __int128>(b->lookups_per_step) * static_cast<unsigned __int128>(a->table_bytes);
+    const auto lhs = static_cast<unsigned __int128>(a->lookups_per_step) *
+                     static_cast<unsigned __int128>(b->table_bytes);
+    const auto rhs = static_cast<unsigned __int128>(b->lookups_per_step) *
+                     static_cast<unsigned __int128>(a->table_bytes);
     if (lhs != rhs) return lhs > rhs;
     return a->weight < b->weight;
   });

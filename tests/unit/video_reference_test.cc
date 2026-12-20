@@ -19,15 +19,15 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <functional>
-#include <span>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -99,7 +99,8 @@ void CheckSampling(const json::Value& e, std::span<const std::uint8_t> bytes, Vi
   for (std::size_t i = 0; i < idx.size(); ++i) {
     EXPECT_EQ(s->indices[i], static_cast<std::uint64_t>(*idx.at(i).int64())) << i;
     // Gemma4Processor.replace_video_token: "MM:SS <boi>..." joined by " ".
-    EXPECT_EQ(s->prefix[i], std::string(i == 0 ? "" : " ") + std::string(stamps.at(i).string()) + " ")
+    EXPECT_EQ(s->prefix[i],
+              std::string(i == 0 ? "" : " ") + std::string(stamps.at(i).string()) + " ")
         << i;
   }
   EXPECT_EQ(s->frame.width, Int(e, "frame_width"));
@@ -144,8 +145,9 @@ TEST_F(VideoReferenceModels, EveryClipSamplesAsTheProcessor) {
   ASSERT_GE(files.size(), 18u);  // golden/inputs.json: the image has no AV1 encoder
   for (std::size_t i = 0; i < files.size(); ++i) {
     const auto e = files.at(i);
-    CheckSampling(e, ReadBytes(References() / "inputs" / "video" / std::string(e.find("name")->string())),
-                  nullptr);
+    CheckSampling(
+        e, ReadBytes(References() / "inputs" / "video" / std::string(e.find("name")->string())),
+        nullptr);
   }
 }
 
@@ -180,10 +182,10 @@ TEST_F(VideoReferenceModels, FittedFramesAreAsCloseToTruthAsTheProcessors) {
     auto s = SampleVideo(kGemma4, header.width, header.height, header.frames, header.fps);
     ASSERT_TRUE(s.has_value());
     const std::size_t n = s->indices.size();
-    const auto ref = Png(References() / "golden" / (name + ".ref.png"), s->frame.width,
-                         s->frame.height, n);
-    const auto truth = Png(References() / "golden" / (name + ".truth.png"), s->frame.width,
-                           s->frame.height, n);
+    const auto ref =
+        Png(References() / "golden" / (name + ".ref.png"), s->frame.width, s->frame.height, n);
+    const auto truth =
+        Png(References() / "golden" / (name + ".truth.png"), s->frame.width, s->frame.height, n);
     ASSERT_EQ(ref.rgb.size(), truth.rgb.size());
     ASSERT_EQ(ref.rgb.size(), ref.frame_bytes * n);
     std::vector<std::uint8_t> ours;
@@ -195,8 +197,9 @@ TEST_F(VideoReferenceModels, FittedFramesAreAsCloseToTruthAsTheProcessors) {
       ours.insert(ours.end(), fitted->rgb.begin(), fitted->rgb.end());
       return {};
     };
-    auto decoded = DecodeVideoFrames(bytes, {.indices = s->indices, .width = header.width,
-                                             .height = header.height, .sink = &sink});
+    auto decoded = DecodeVideoFrames(
+        bytes,
+        {.indices = s->indices, .width = header.width, .height = header.height, .sink = &sink});
     ASSERT_TRUE(decoded.has_value()) << decoded.error();
     ASSERT_EQ(ours.size(), ref.rgb.size());
     const std::size_t fb = ref.frame_bytes;
@@ -216,8 +219,9 @@ TEST_F(VideoReferenceModels, FittedFramesAreAsCloseToTruthAsTheProcessors) {
     };
     double worst = 0, agree = 0;
     gate(ours, &worst, &agree);
-    std::printf("[ video ] %s %zu frames %ux%u: worst margin to truth %+.3f dB, vs processor %.2f dB\n",
-                name.c_str(), n, s->frame.width, s->frame.height, worst, agree);
+    std::printf(
+        "[ video ] %s %zu frames %ux%u: worst margin to truth %+.3f dB, vs processor %.2f dB\n",
+        name.c_str(), n, s->frame.width, s->frame.height, worst, agree);
     EXPECT_GE(worst, -0.5);
     EXPECT_GE(agree, 35.0);
     // Controls: every other sampled frame replaced by its neighbour, and a

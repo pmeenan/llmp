@@ -104,17 +104,18 @@ __global__ void __launch_bounds__(kMlaKvPrepThreads)
   const MlaKvPrepOwner& own = args.owners[owner_idx];
   const std::int64_t local_row = row - prev_end;
   const std::int64_t cell =
-      own.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(own.store_ids)[local_row])
-                  : static_cast<const std::int64_t*>(own.store_ids)[local_row];
+      own.ids_i32
+          ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(own.store_ids)[local_row])
+          : static_cast<const std::int64_t*>(own.store_ids)[local_row];
 
   const auto* kva_row =
       reinterpret_cast<const float*>(args.kva + static_cast<std::size_t>(row) * args.kva_row_bytes);
   char* dst_bytes = own.cache + static_cast<std::size_t>(cell) * own.cache_row_bytes;
 
   const int kv_lora = args.kv_lora_rank;
-  const bool vec4_ok =
-      (kv_lora % 4 == 0) && ((reinterpret_cast<std::uintptr_t>(kva_row) & 15U) == 0U) &&
-      ((reinterpret_cast<std::uintptr_t>(args.norm) & 15U) == 0U);
+  const bool vec4_ok = (kv_lora % 4 == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(kva_row) & 15U) == 0U) &&
+                       ((reinterpret_cast<std::uintptr_t>(args.norm) & 15U) == 0U);
 
   __shared__ float warp_sum[4];
   float sum = 0.0f;
@@ -177,10 +178,9 @@ __global__ void __launch_bounds__(kMlaKvPrepThreads)
         const float4 xv = vec4_ok ? reinterpret_cast<const float4*>(kva_row)[idx4]
                                   : make_float4(kva_row[base], kva_row[base + 1], kva_row[base + 2],
                                                 kva_row[base + 3]);
-        const float4 wv = vec4_ok
-                              ? reinterpret_cast<const float4*>(args.norm)[idx4]
-                              : make_float4(args.norm[base], args.norm[base + 1],
-                                            args.norm[base + 2], args.norm[base + 3]);
+        const float4 wv = vec4_ok ? reinterpret_cast<const float4*>(args.norm)[idx4]
+                                  : make_float4(args.norm[base], args.norm[base + 1],
+                                                args.norm[base + 2], args.norm[base + 3]);
         const float4 v = make_float4(xv.x * inv_rms * wv.x, xv.y * inv_rms * wv.y,
                                      xv.z * inv_rms * wv.z, xv.w * inv_rms * wv.w);
         const float amax =
@@ -203,8 +203,7 @@ __global__ void __launch_bounds__(kMlaKvPrepThreads)
     }
   } else {
     auto* dst_row = reinterpret_cast<half*>(dst_bytes);
-    const bool dst_vec4_ok =
-        vec4_ok && ((reinterpret_cast<std::uintptr_t>(dst_row) & 7U) == 0U);
+    const bool dst_vec4_ok = vec4_ok && ((reinterpret_cast<std::uintptr_t>(dst_row) & 7U) == 0U);
     if (single_pass && dst_vec4_ok) {
       if (tid < n4) {
         const float4 wv = reinterpret_cast<const float4*>(args.norm)[tid];
@@ -235,8 +234,8 @@ __global__ void __launch_bounds__(kMlaKvPrepThreads)
   const int rope_dim = args.qk_rope_dim;
   if (rope_dim > 0) {
     const float* k_r = kva_row + kv_lora;
-    half* dst_r =
-        kFp8 ? reinterpret_cast<half*>(dst_bytes + kv_lora) : (reinterpret_cast<half*>(dst_bytes) + kv_lora);
+    half* dst_r = kFp8 ? reinterpret_cast<half*>(dst_bytes + kv_lora)
+                       : (reinterpret_cast<half*>(dst_bytes) + kv_lora);
     const auto store_rope = [&](int idx, float val) { dst_r[idx] = ggml_cuda_cast<half>(val); };
     if (args.nope) {
       for (int c = tid; c < rope_dim; c += kMlaKvPrepThreads) {
@@ -248,15 +247,15 @@ __global__ void __launch_bounds__(kMlaKvPrepThreads)
       for (int pr = tid; pr < pairs; pr += kMlaKvPrepThreads) {
         const int idx0 = args.neox ? pr : (2 * pr);
         const int idx1 = args.neox ? (pr + pairs) : (2 * pr + 1);
-        const float freq =
-            1.0f / powf(args.rope_base, (2.0f * static_cast<float>(pr)) / static_cast<float>(rope_dim));
+        const float freq = 1.0f / powf(args.rope_base, (2.0f * static_cast<float>(pr)) /
+                                                           static_cast<float>(rope_dim));
         const float theta_extrap = pos * freq;
         const float theta_interp = args.freq_scale * theta_extrap;
         float theta = theta_interp;
         float magnitude = args.attn_factor;
         if (args.ext_factor != 0.0f) {
-          const float y = (static_cast<float>(pr) - args.corr_lo) /
-                          fmaxf(0.001f, args.corr_hi - args.corr_lo);
+          const float y =
+              (static_cast<float>(pr) - args.corr_lo) / fmaxf(0.001f, args.corr_hi - args.corr_lo);
           const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * args.ext_factor;
           theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
           magnitude *= 1.0f + 0.1f * logf(1.0f / args.freq_scale);
@@ -354,7 +353,8 @@ __global__ void __launch_bounds__(256)
   const auto* src_rope_h2 = reinterpret_cast<const half2*>(src_cell + args.kv_lora_rank);
   const auto* scales =
       reinterpret_cast<const float*>(src_cell + args.kv_lora_rank + (2 * args.qk_rope_dim));
-  half2* dst_h2 = args.dst + static_cast<std::size_t>(cell) * static_cast<std::size_t>(args.kd >> 1);
+  half2* dst_h2 =
+      args.dst + static_cast<std::size_t>(cell) * static_cast<std::size_t>(args.kd >> 1);
 
   const int lora_pairs = args.kv_lora_rank >> 1;
   const int kd_pairs = args.kd >> 1;

@@ -1654,9 +1654,9 @@ std::expected<PagedNode::PendingJob, std::string> PagedNode::SubmitDirectJob(
     return Error(std::format("{}: direct steps are unavailable while a swap is loading", what));
   }
   if (open.unproven || open.cancelled || open.done.gone.load()) {
-    auto ended = Ended(
-        stream, what,
-        open.unproven ? "a step of its request never proved its end" : "the request ended");
+    auto ended =
+        Ended(stream, what,
+              open.unproven ? "a step of its request never proved its end" : "the request ended");
     return std::unexpected(ended ? std::string("the request ended") : ended.error());
   }
   const bool same_closure = (closure.revision != 0 && closure.revision == open.closure.revision) ||
@@ -1724,9 +1724,9 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
   pending.has_fence = false;
 
   const auto found = requests_.find(stream);
-  OpenRequest* open_ptr =
-      (found != requests_.end() && found->second->request == request_id) ? found->second.get()
-                                                                         : nullptr;
+  OpenRequest* open_ptr = (found != requests_.end() && found->second->request == request_id)
+                              ? found->second.get()
+                              : nullptr;
 
   if (report) {
     report->retirement =

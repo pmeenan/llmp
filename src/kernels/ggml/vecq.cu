@@ -357,12 +357,12 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     for (int l0 = 0; l0 < 8; l0 += 2) {
       const int* grid_pos =
           reinterpret_cast<const int*>(iq2s_grid + (qs[l0 / 2] | (((qh >> l0) & 0x03) << 8)));
-      const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
-                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21),
-                                   0x00000000);
-      const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
-                                       ((signs_packed_8[l0 / 2] & 0xC0) << 17),
-                                   0x00000000);
+      const int signs0 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21),
+          0x00000000);
+      const int signs1 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17),
+          0x00000000);
       gl[l0 / 2] = __vsub4(grid_pos[0] ^ signs0, signs0);
       gh[l0 / 2] = __vsub4(grid_pos[1] ^ signs1, signs1);
     }
@@ -404,12 +404,12 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     for (int l0 = 0; l0 < 8; l0 += 2) {
       const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                       iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-      const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
-                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21),
-                                   0x00000000);
-      const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
-                                       ((signs_packed_8[l0 / 2] & 0xC0) << 17),
-                                   0x00000000);
+      const int signs0 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21),
+          0x00000000);
+      const int signs1 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17),
+          0x00000000);
       gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
       gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
     }
@@ -2817,10 +2817,7 @@ constexpr Schedule kSchedules[] = {
      .tokens_max = 1,
      .rows_multiple = 2,
      .variant = 4},
-    {.device = SchedDevice::kGb10,
-     .form = SchedForm::kGrouped,
-     .tokens_max = 1,
-     .variant = 3},
+    {.device = SchedDevice::kGb10, .form = SchedForm::kGrouped, .tokens_max = 1, .variant = 3},
     {.device = SchedDevice::kGb10,
      .form = SchedForm::kGrouped,
      .tokens_min = 2,
@@ -2908,20 +2905,20 @@ constexpr Schedule kSchedules[] = {
     {.form = SchedForm::kRouted, .tokens_max = 1, .types = Types({GGML_TYPE_Q2_K}), .variant = 3},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
-                     GGML_TYPE_IQ4_NL}) |
-              kKQuants,
+     .types =
+         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
+                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}) |
+         kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
-                     GGML_TYPE_IQ4_NL}) |
-              kKQuants,
+     .types =
+         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
+                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}) |
+         kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
@@ -2993,11 +2990,11 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
       if (*gb10 && passes > 6) {
         continue;
       }
-      const int min_rows =
-          *gb10 ? ((type == GGML_TYPE_Q6_K)
-                       ? 32768
-                       : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192))
-                : ((type == GGML_TYPE_Q6_K && d.g == nullptr) ? 32768 : 2048);
+      const int min_rows = *gb10
+                               ? ((type == GGML_TYPE_Q6_K)
+                                      ? 32768
+                                      : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192))
+                               : ((type == GGML_TYPE_Q6_K && d.g == nullptr) ? 32768 : 2048);
       const bool aligned =
           (type == GGML_TYPE_Q6_K)
               ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
@@ -3195,7 +3192,7 @@ bool LaunchVecQGluQ8(ggml_type type, const VecQDesc& d, cudaStream_t stream) {
 }
 
 std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tensor* vecq,
-                                               ggml_tensor* q8_out) {
+                                                ggml_tensor* q8_out) {
   if (auto checked = CheckVecQGluQ8(vecq, q8_out); !checked) {
     return checked;
   }
@@ -3222,10 +3219,10 @@ std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tens
     const auto type_size = static_cast<std::size_t>(ggml_type_size(w->type));
     const std::int64_t k = w->ne[0];
     const std::int64_t n = w->ne[1];
-    const std::int64_t y_row = (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
-                               MATRIX_ROW_PADDING / QK8_1;
-    const std::int64_t q8_row = (n + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
-                                MATRIX_ROW_PADDING / QK8_1;
+    const std::int64_t y_row =
+        (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING * MATRIX_ROW_PADDING / QK8_1;
+    const std::int64_t q8_row =
+        (n + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING * MATRIX_ROW_PADDING / QK8_1;
     const bool grouped = !routed && w->ne[2] > 1;
     const int used = routed ? static_cast<int>(ids->ne[0]) : static_cast<int>(w->ne[2]);
     const bool slotted = routed || grouped;
@@ -3274,9 +3271,9 @@ std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_ten
     const auto f = [](std::size_t bytes) {
       return static_cast<std::int64_t>(bytes / sizeof(float));
     };
-    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), GGML_TYPE_F32, node->data, k, f(x->nb[1]),
-                           f(x->nb[2]), f(x->nb[2]) * x->ne[2], padded, x->ne[1], x->ne[2], 1,
-                           context.stream());
+    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), GGML_TYPE_F32, node->data, k,
+                           f(x->nb[1]), f(x->nb[2]), f(x->nb[2]) * x->ne[2], padded, x->ne[1],
+                           x->ne[2], 1, context.stream());
   });
 }
 
@@ -3516,9 +3513,8 @@ __launch_bounds__(128, 1) __global__ void VecQSiblingsKernel(const VecQSiblingsD
 #pragma unroll
       for (int i = 0; i < R; ++i) {
         if (row0 + i < nrows) {
-          const std::size_t at =
-              static_cast<std::size_t>(((row0 + i) * stride_row) + kbx0) *
-              ggml_cuda_type_traits<type>::bs;
+          const std::size_t at = static_cast<std::size_t>(((row0 + i) * stride_row) + kbx0) *
+                                 ggml_cuda_type_traits<type>::bs;
           asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
         }
       }
@@ -3818,8 +3814,8 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
     const ggml_tensor* lead = nodes[0];
     const ggml_tensor* q8 = lead->src[1];
     const std::int64_t k = lead->src[0]->ne[0];
-    const std::int64_t y_row = (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
-                               MATRIX_ROW_PADDING / QK8_1;
+    const std::int64_t y_row =
+        (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING * MATRIX_ROW_PADDING / QK8_1;
     VecQSiblingsDesc d{};
     d.y = q8->data;
     d.n_sibs = static_cast<int>(nodes.size());
@@ -3850,10 +3846,9 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
     const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(total_blocks)),
                                                 dim3(32, 4), 0, context.stream());
     if (homogeneous) {
-      const bool ok =
-          d.tokens == 1
-              ? LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 1>(lead_type, d, params)
-              : LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 4>(lead_type, d, params);
+      const bool ok = d.tokens == 1
+                          ? LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 1>(lead_type, d, params)
+                          : LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 4>(lead_type, d, params);
       if (!ok) {
         ggml_cuda_error("LaunchVecQSiblings", __func__, __FILE__, __LINE__,
                         "llmp.vecq.siblings refused a weight type its check admitted");

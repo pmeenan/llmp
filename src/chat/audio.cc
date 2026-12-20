@@ -481,10 +481,9 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
       const double log_v = std::log10(std::max(mel, spec.mel_floor));
       max_val = std::max(max_val, log_v);
       const std::size_t dst_idx =
-          unpadded ? (static_cast<std::size_t>(t) * static_cast<std::size_t>(spec.bins)) +
-                         std::size_t{m}
-                   : (std::size_t{m} * static_cast<std::size_t>(frames)) +
-                         static_cast<std::size_t>(t);
+          unpadded
+              ? (static_cast<std::size_t>(t) * static_cast<std::size_t>(spec.bins)) + std::size_t{m}
+              : (std::size_t{m} * static_cast<std::size_t>(frames)) + static_cast<std::size_t>(t);
       out[dst_idx] = static_cast<float>(log_v);
     }
   }
@@ -500,8 +499,8 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
 // magnitude sqrt(|STFT|^2 + 1e-9), Slaney mel filterbank with area norm
 // 2 / (f_hi - f_lo), natural log(max(mel, mel_floor)).
 // Output layout: WHCN [frames, 1, bins, 1] (out[m * frames + t]).
-std::expected<std::vector<float>, std::string> SlaneyMagnitudeLogMel(
-    std::span<const float> samples, const MelSpec& spec) {
+std::expected<std::vector<float>, std::string> SlaneyMagnitudeLogMel(std::span<const float> samples,
+                                                                     const MelSpec& spec) {
   const std::size_t n_fft = spec.fft;
   const std::size_t n_bins = (n_fft / 2) + 1;
   if (spec.hop > n_fft) return Bad("slaney magnitude log-mel requires hop <= fft");
@@ -574,8 +573,8 @@ std::expected<std::vector<float>, std::string> SlaneyMagnitudeLogMel(
 
   std::vector<std::complex<double>> twiddle(n_fft / 2);
   for (std::size_t k = 0; k < twiddle.size(); ++k)
-    twiddle[k] = std::polar(1.0, -2.0 * std::numbers::pi * static_cast<double>(k) /
-                                     static_cast<double>(n_fft));
+    twiddle[k] = std::polar(
+        1.0, -2.0 * std::numbers::pi * static_cast<double>(k) / static_cast<double>(n_fft));
 
   std::vector<std::complex<double>> buf(n_fft);
   std::vector<double> mag(n_bins);
@@ -719,8 +718,7 @@ std::expected<std::vector<float>, std::string> Resample(std::span<const float> s
 }
 
 std::expected<void, std::string> ValidateMelSpec(const MelSpec& s) {
-  const bool is_whisper =
-      s.style == MelStyle::kWhisper || s.style == MelStyle::kWhisperUnpadded;
+  const bool is_whisper = s.style == MelStyle::kWhisper || s.style == MelStyle::kWhisperUnpadded;
   const bool pow2_ok = is_whisper || (s.fft & (s.fft - 1)) == 0;
   if (s.rate == 0 || s.bins == 0 || s.frame == 0 || s.hop == 0 || s.fft < 2 || s.fft < s.frame ||
       !pow2_ok || s.fft > (1U << 16U) || s.bins > 4096 || !(s.min_hz >= 0) ||

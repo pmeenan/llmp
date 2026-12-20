@@ -448,8 +448,9 @@ TEST_F(DeviceMemoryTest, AFailedAliasRunUndoesWhatItMapped) {
   const std::array<BackingId, 1> stale{BackingId()};
   EXPECT_EQ(FailedCode(memory.MapAliases(child, 0_MiB, stale, Access::kRead)),
             ProviderError::kInvalid);
-  EXPECT_EQ(FailedCode(memory.MapAliases(child, Bytes(std::numeric_limits<std::uint64_t>::max() - (1_MiB).value()),
-                extents, Access::kRead)),
+  EXPECT_EQ(FailedCode(memory.MapAliases(
+                child, Bytes(std::numeric_limits<std::uint64_t>::max() - (1_MiB).value()), extents,
+                Access::kRead)),
             ProviderError::kInvalid);
   unchanged();
 
@@ -588,9 +589,9 @@ TEST_F(DeviceMemoryTest, AnAliasInAQuarantinedReservationQuarantinesItsBacking) 
 // kUndetermined, so kFailed always means a clean rollback. The backings
 // stay charged; the parent's own places still unmap.
 TEST_F(DeviceMemoryTest, AFailedAliasUndoQuarantinesTheRun) {
-  for (const auto& [undo, applied] : {std::pair(ProviderError::kFailed, false),
-                                      std::pair(ProviderError::kUnknown, false),
-                                      std::pair(ProviderError::kUnknown, true)}) {
+  for (const auto& [undo, applied] :
+       {std::pair(ProviderError::kFailed, false), std::pair(ProviderError::kUnknown, false),
+        std::pair(ProviderError::kUnknown, true)}) {
     SCOPED_TRACE(std::format("undo {} applied {}", static_cast<int>(undo), applied));
     FakeDeviceMemory memory(2_MiB, 32_MiB);
     const ReservationId parent = memory.Reserve(4_MiB).value();

@@ -754,9 +754,8 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
       const model::StateTensorContract& o = found->contract;
       if (o.borrowed_from_target || o.shared_in_stage || o.kind != c.kind ||
           o.encoding != c.encoding || o.cell_bytes != c.cell_bytes || o.cells != c.cells ||
-          o.window != c.window || o.block_ratio != c.block_ratio ||
-          o.read_block != c.read_block || o.fixed_cells != c.fixed_cells ||
-          o.row_carry != c.row_carry) {
+          o.window != c.window || o.block_ratio != c.block_ratio || o.read_block != c.read_block ||
+          o.fixed_cells != c.fixed_cells || o.row_carry != c.row_carry) {
         return Refused(at + ": not the tensor of that name of the stage it reads");
       }
     }
@@ -1328,10 +1327,9 @@ ir::TensorId StepContext::EmbedRows() {
 
 ir::TensorId StepContext::LayerEmbeds(std::uint32_t index, std::uint64_t width) {
   if (const auto at = layer_embeds_.find(index); at != layer_embeds_.end()) return at->second;
-  const ir::TensorId id =
-      Input(InputKind::kLayerEmbeds, ir::kJoinedSegment,
-            ir::Dense(format::Encoding::kF32, ir::ShapeOf({width, rows_})), {}, 0,
-            std::format("layer_embeds.{}", index));
+  const ir::TensorId id = Input(InputKind::kLayerEmbeds, ir::kJoinedSegment,
+                                ir::Dense(format::Encoding::kF32, ir::ShapeOf({width, rows_})), {},
+                                0, std::format("layer_embeds.{}", index));
   inputs_.back().component = static_cast<std::uint16_t>(index);
   layer_embeds_.emplace(index, id);
   return id;

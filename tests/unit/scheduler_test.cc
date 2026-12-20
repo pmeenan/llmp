@@ -1839,7 +1839,6 @@ TEST_F(SchedulerTest, ATasksFileTransfersReportHowTheyEnded) {
   EXPECT_EQ(View(from).leases, 0U);
 }
 
-
 // A task cancelled while the lane holds its file transfer: the task ends,
 // but neither retires nor lets its memory's lease go until the lane proves
 // the transfer's end (a staging slot is reused only then, D-048).

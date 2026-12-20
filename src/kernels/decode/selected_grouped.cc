@@ -93,11 +93,11 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   const bool x_bf16 = x.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
   const bool y_bf16 = !combine_y && y.desc.format.encoding == format::Encoding::kBF16 &&
                       (bf16_pipe_dec || dec == DecoderId::kFp8ScaledSplit);
-  const bool y_shape_ok =
-      combine_y ? (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(1) &&
-                   y.desc.ne(2) == 1 && y.desc.ne(3) == 1)
-                : (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(0) &&
-                   y.desc.ne(2) == ids.desc.ne(1) && y.desc.ne(3) == 1);
+  const bool y_shape_ok = combine_y
+                              ? (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(1) &&
+                                 y.desc.ne(2) == 1 && y.desc.ne(3) == 1)
+                              : (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(0) &&
+                                 y.desc.ne(2) == ids.desc.ne(1) && y.desc.ne(3) == 1);
   if (!w.expert_weight || !w.expert_weight->expert_array || !dec || !format::Validate(f) ||
       w.desc.ne(3) != 1 || x.desc.ne(0) != f.shape.ne[0] ||
       (!y_bf16 && y.desc.format.encoding != format::Encoding::kF32) ||
@@ -111,9 +111,9 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
         ids.desc.nb[1] / sizeof(std::int32_t) > static_cast<std::uint64_t>(INT32_MAX) ||
         ids.desc.ne(0) > ids.desc.nb[1] / sizeof(std::int32_t))) ||
       ids.desc.view_offset % sizeof(std::int32_t) != 0 || ids.desc.ne(2) != 1 ||
-      ids.desc.ne(3) != 1 || x.desc.ne(3) != 1 || !y_shape_ok ||
-      x.desc.ne(2) != ids.desc.ne(1) || !x.parts.empty() || !ids.parts.empty() ||
-      !y.parts.empty() || w.parts.size() > format::PartList::kMax ||
+      ids.desc.ne(3) != 1 || x.desc.ne(3) != 1 || !y_shape_ok || x.desc.ne(2) != ids.desc.ne(1) ||
+      !x.parts.empty() || !ids.parts.empty() || !y.parts.empty() ||
+      w.parts.size() > format::PartList::kMax ||
       !GroupedRouteBound({f.shape.ne[2], ids.desc.ne(0), ids.desc.ne(1), x.desc.ne(1)}))
     return Reject("grouped input lacks exact expert, original slot or F32/BF16 geometry");
   auto one = f;
@@ -351,7 +351,7 @@ class Call final : public SelectedCall {
     }
     if (geometry_.fp8_w8a8 && geometry_.tokens > 16) {
       return Fp8GroupedW8A8ScratchBytes(geometry_.tokens * geometry_.lanes,
-                                       geometry_.format.shape.ne[0]);
+                                        geometry_.format.shape.ne[0]);
     }
     return 0;
   }
@@ -483,7 +483,7 @@ struct ResidentScratch {
   std::uint64_t work_counts = 0;
   std::uint64_t gather = 0, gather_bytes = 0;  // an act-order weight's gathered rows (D-133)
   std::uint64_t x_bf16 = 0, x_bf16_bytes = 0;  // pre-converted BF16 input for AffineGroupedPipe
-  std::uint64_t fp8_q = 0, fp8_q_bytes = 0;    // quantized E4M3 input + scales for Fp8MmaGroupedPipe
+  std::uint64_t fp8_q = 0, fp8_q_bytes = 0;  // quantized E4M3 input + scales for Fp8MmaGroupedPipe
 };
 ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   ResidentScratch s;
@@ -715,9 +715,8 @@ class ResidentRuntime final : public SelectedLaunch {
       return {};
     }
     if (!down_route.per_slot_input || x_buf == nullptr || pending_glu_->y_buf != x_buf ||
-        x_handle == nullptr || pending_glu_->y_handle != x_handle ||
-        !pending_glu_->y_id.valid() || pending_glu_->y_id != x_id ||
-        pending_glu_->down_descriptors == nullptr)
+        x_handle == nullptr || pending_glu_->y_handle != x_handle || !pending_glu_->y_id.valid() ||
+        pending_glu_->y_id != x_id || pending_glu_->down_descriptors == nullptr)
       return {};
     const auto& r = pending_glu_->route;
     if (r.ids != down_route.ids || r.ids_stride != down_route.ids_stride ||
@@ -730,8 +729,7 @@ class ResidentRuntime final : public SelectedLaunch {
     auto slot = std::move(pending_glu_->target_slot);
     pending_glu_.reset();
     *slot = target;
-    last_paired_glu_ =
-        LastPairedGlu{.y_buf = x_buf, .y_handle = x_handle, .target_slot = slot};
+    last_paired_glu_ = LastPairedGlu{.y_buf = x_buf, .y_handle = x_handle, .target_slot = slot};
     return slot;
   }
   void RegisterFp8DownConsumer(const Fp8SortedKey& key) { fp8_down_consumers_.push_back(key); }
@@ -773,8 +771,8 @@ bool RangesOverlap(const void* a, std::uint64_t a_bytes, const void* b, std::uin
 }
 bool EligibleForFp8SortedInput(const Geometry& g, const ResidentRoute& route, const void* x_buf) {
   const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x_buf) & 15U) == 0U;
-  const std::uint64_t need =
-      Fp8SortedPayloadBytes(static_cast<std::uint64_t>(route.tokens) * route.used, g.format.shape.ne[0]);
+  const std::uint64_t need = Fp8SortedPayloadBytes(
+      static_cast<std::uint64_t>(route.tokens) * route.used, g.format.shape.ne[0]);
   return route.per_slot_input && g.fp8_w8a8 && g.tokens > 16 && g.lanes == g.used && !g.x_bf16 &&
          x_buf != nullptr && aligned16 && need > 0U && g.x_bytes >= need &&
          !g.format.params.tensor_scale && (g.format.shape.ne[0] & 127U) == 0U &&
@@ -797,8 +795,8 @@ ResidentRuntime::Fp8SortedKey MakeFp8SortedKey(const void* buf, const ResidentRo
           .tile_count = route.tile_count,
           .k = k};
 }
-bool CanReuseCachedRoute(const ResidentRoute& run_route,
-                         const ResidentRuntime::CachedRoute& cached, void* stream_handle) {
+bool CanReuseCachedRoute(const ResidentRoute& run_route, const ResidentRuntime::CachedRoute& cached,
+                         void* stream_handle) {
   return run_route.per_slot_input && cached.valid && cached.stream == stream_handle &&
          cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
          cached.used == run_route.used && cached.tokens == run_route.tokens &&
@@ -872,9 +870,8 @@ class ResidentBoundCall final : public BoundSelectedCall {
     const auto& cached = runtime_.cached_route;
     const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
     const void* const x_buf = DataOf(g.x);
-    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf, this,
-                                                           runtime_.pending_fp8_sorted,
-                                                           stream.handle);
+    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(
+        g, run_route, x_buf, this, runtime_.pending_fp8_sorted, stream.handle);
     const bool use_fused_down =
         reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
     Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
@@ -884,12 +881,12 @@ class ResidentBoundCall final : public BoundSelectedCall {
     runtime_.cached_route.down_owner = nullptr;
     if (use_fp8_sorted ||
         (runtime_.pending_fp8_sorted.valid &&
-         RangesOverlap(runtime_.pending_fp8_sorted.buf,
-                       Fp8SortedPayloadBytes(
-                           static_cast<std::uint64_t>(runtime_.pending_fp8_sorted.tokens) *
-                               runtime_.pending_fp8_sorted.used,
-                           runtime_.pending_fp8_sorted.k),
-                       DataOf(g.y), g.y_bytes))) {
+         RangesOverlap(
+             runtime_.pending_fp8_sorted.buf,
+             Fp8SortedPayloadBytes(static_cast<std::uint64_t>(runtime_.pending_fp8_sorted.tokens) *
+                                       runtime_.pending_fp8_sorted.used,
+                                   runtime_.pending_fp8_sorted.k),
+             DataOf(g.y), g.y_bytes))) {
       runtime_.pending_fp8_sorted = {};
     }
     const std::int32_t* pair_out_for_run = run_route.pair_out;
@@ -1030,7 +1027,8 @@ class ResidentCall final : public SelectedCall {
                 ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
                 : nullptr,
         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
-        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
+        .active_experts =
+            reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped input is neither a row a token nor a row a slot");
     Geometry bound = g;
@@ -1043,7 +1041,8 @@ class ResidentCall final : public SelectedCall {
                    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
                    ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
                    : (scratch.fp8_q_bytes
-                          // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                          // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as
+                          // uint64_t
                           ? reinterpret_cast<void*>(workspace.base + scratch.fp8_q)
                           : nullptr));
     const std::uint64_t call_scratch_bytes =
@@ -1135,8 +1134,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         g.y_sole_consumer && paired_down_ && paired_down_->has_value() && g.fp8_w8a8 &&
         g.tokens > 16 && !g.y_bf16 && y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
         !g.format.params.tensor_scale && !geometry_.up.format.params.tensor_scale &&
-        (g.format.shape.ne[1] & 127U) == 0U &&
-        DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
+        (g.format.shape.ne[1] & 127U) == 0U && DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
         !runtime_.HasNonFp8SlotConsumer(y_buf) &&
         runtime_.HasFp8DownConsumer(MakeFp8SortedKey(y_buf, route_, g.format.shape.ne[1]));
     ResidentRoute prep_route = route_;
@@ -1145,7 +1143,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     const void* fused_down_owner = nullptr;
     if (paired_down_ && paired_down_->has_value() && down_descriptors_ != nullptr) {
       const auto& pd = **paired_down_;
-      const std::uint64_t down_desc_bytes = static_cast<std::uint64_t>(route_.groups) * sizeof(Operand);
+      const std::uint64_t down_desc_bytes =
+          static_cast<std::uint64_t>(route_.groups) * sizeof(Operand);
       const bool scratch_overlaps =
           RangesOverlap(down_descriptors_, down_desc_bytes, pd.call_scratch, pd.call_scratch_bytes);
       const void* const down_y = pd.y != nullptr ? static_cast<const void*>(pd.y) : pd.y_bf16;
@@ -1154,9 +1153,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
           (RangesOverlap(down_y, pd.y_bytes, DataOf(g.x), g.x_bytes) ||
            RangesOverlap(down_y, pd.y_bytes, y_buf, g.y_bytes) ||
            RangesOverlap(down_y, pd.y_bytes, DataOf(g.ids), g.ids_bytes) ||
-           (geometry_.up_scale &&
-            RangesOverlap(down_y, pd.y_bytes, DataOf(geometry_.up_scale),
-                          geometry_.up_scale_bytes)));
+           (geometry_.up_scale && RangesOverlap(down_y, pd.y_bytes, DataOf(geometry_.up_scale),
+                                                geometry_.up_scale_bytes)));
       if (!scratch_overlaps && !y_overlaps) {
         prep_route.third_descriptors = down_descriptors_;
         prep_route.third_first = pd.first;
@@ -1365,7 +1363,8 @@ class ResidentGluCall final : public SelectedCall {
                 ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
                 : nullptr,
         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
-        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
+        .active_experts =
+            reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;
@@ -1474,9 +1473,8 @@ std::expected<void, Failure> CheckCombineExtras(const CombineGeometry& g) {
     const auto sg = g.shared_gate.facts();
     if (!g.shared || !sg.current || !sg.extent || !sg.contiguous || !AddressOf(sg) ||
         AddressOf(sg) % 4 || sg.bytes > UINT64_MAX - AddressOf(sg) ||
-        sg.type != StorageType::kF32 || sg.ne[0] != 1 ||
-        !std::cmp_equal(sg.ne[1], g.base.tokens) || sg.ne[2] != 1 || sg.ne[3] != 1 ||
-        sg.bytes != g.shared_gate_bytes || overlaps_y(sg))
+        sg.type != StorageType::kF32 || sg.ne[0] != 1 || !std::cmp_equal(sg.ne[1], g.base.tokens) ||
+        sg.ne[2] != 1 || sg.ne[3] != 1 || sg.bytes != g.shared_gate_bytes || overlaps_y(sg))
       return Reject("grouped combine shared_gate binding changed or overlaps output");
   }
   return {};
@@ -1538,9 +1536,8 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
     const auto& cached = runtime_.cached_route;
     const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
     const void* const x_buf = DataOf(g.x);
-    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf, this,
-                                                           runtime_.pending_fp8_sorted,
-                                                           stream.handle);
+    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(
+        g, run_route, x_buf, this, runtime_.pending_fp8_sorted, stream.handle);
     const bool use_fused_down =
         reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
     Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
@@ -1549,12 +1546,12 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
     runtime_.cached_route.down_owner = nullptr;
     if (use_fp8_sorted ||
         (runtime_.pending_fp8_sorted.valid &&
-         RangesOverlap(runtime_.pending_fp8_sorted.buf,
-                       Fp8SortedPayloadBytes(
-                           static_cast<std::uint64_t>(runtime_.pending_fp8_sorted.tokens) *
-                               runtime_.pending_fp8_sorted.used,
-                           runtime_.pending_fp8_sorted.k),
-                       DataOf(g.y), g.y_bytes))) {
+         RangesOverlap(
+             runtime_.pending_fp8_sorted.buf,
+             Fp8SortedPayloadBytes(static_cast<std::uint64_t>(runtime_.pending_fp8_sorted.tokens) *
+                                       runtime_.pending_fp8_sorted.used,
+                                   runtime_.pending_fp8_sorted.k),
+             DataOf(g.y), g.y_bytes))) {
       runtime_.pending_fp8_sorted = {};
     }
     const std::int32_t* pair_out_for_run = run_route.pair_out;
@@ -1699,7 +1696,8 @@ class ResidentCombineCall final : public SelectedCall {
                 ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
                 : nullptr,
         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
-        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
+        .active_experts =
+            reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped combine input is neither a row a token nor a row a slot");
     void* const comb_scratch =
@@ -1712,9 +1710,8 @@ class ResidentCombineCall final : public SelectedCall {
                    : nullptr);
     const std::uint64_t comb_scratch_bytes =
         scratch.x_bf16_bytes ? scratch.x_bf16_bytes : scratch.fp8_q_bytes;
-    return std::make_unique<ResidentCombineBoundCall>(static_cast<ResidentRuntime&>(launch),
-                                                      geometry_, route, comb_scratch,
-                                                      comb_scratch_bytes);
+    return std::make_unique<ResidentCombineBoundCall>(
+        static_cast<ResidentRuntime&>(launch), geometry_, route, comb_scratch, comb_scratch_bytes);
   }
 
  private:
@@ -1735,8 +1732,8 @@ std::expected<CombineGeometry, Failure> CombineShape(const ir::Node& n,
   const auto& w = inputs[3];
   if (w.desc.format.encoding != format::Encoding::kF32 ||
       w.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(w.desc) ||
-      !w.parts.empty() || !w.tensor || w.desc.ne(0) != base->used ||
-      w.desc.ne(1) != base->tokens || w.desc.ne(2) != 1 || w.desc.ne(3) != 1)
+      !w.parts.empty() || !w.tensor || w.desc.ne(0) != base->used || w.desc.ne(1) != base->tokens ||
+      w.desc.ne(2) != 1 || w.desc.ne(3) != 1)
     return Reject("grouped combine weights must be contiguous F32 [U, T]");
   CombineGeometry out{};
   out.base = *base;
@@ -1859,8 +1856,8 @@ std::vector<execution::Implementation> GroupedImplementations(
     const auto bound = decode::Bind(impl);
     if (bound &&
         (bound->tmpl == Template::kGrouped ||
-         (glu && (bound->tmpl == Template::kGroupedGlu ||
-                  bound->tmpl == Template::kGroupedCombine))) &&
+         (glu &&
+          (bound->tmpl == Template::kGroupedGlu || bound->tmpl == Template::kGroupedCombine))) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding))
       matched.push_back(impl);
   }

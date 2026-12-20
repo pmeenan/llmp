@@ -1047,40 +1047,40 @@ TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
   // stateless attention.dense component: FP8 KV applies to the target's
   // stateful MLA layers while skipping injected/stateless attention.
   std::vector<Param> kda_params{
-      P("conv", I(4)),     P("eps", R(1e-6)),      P("f_rank", I(128)),
-      P("fused_qkv", B(true)), P("g_rank", I(128)), P("head_dim", I(128)),
-      P("heads", I(2)),    P("placement", N("none")), P("qk_eps", R(1e-6)),
+      P("conv", I(4)),         P("eps", R(1e-6)),         P("f_rank", I(128)),
+      P("fused_qkv", B(true)), P("g_rank", I(128)),       P("head_dim", I(128)),
+      P("heads", I(2)),        P("placement", N("none")), P("qk_eps", R(1e-6)),
   };
   std::ranges::sort(kda_params, {}, &Param::name);
 
   std::vector<Param> mla_params{
-      P("cache", N("latent")), P("eps", R(1e-6)),      P("heads", I(4)),
-      P("kv_lora_rank", I(512)), P("nope", B(true)),   P("placement", N("none")),
-      P("q_lora_rank", I(64)), P("qk_nope_dim", I(64)), P("qk_rope_dim", I(0)),
+      P("cache", N("latent")),   P("eps", R(1e-6)),       P("heads", I(4)),
+      P("kv_lora_rank", I(512)), P("nope", B(true)),      P("placement", N("none")),
+      P("q_lora_rank", I(64)),   P("qk_nope_dim", I(64)), P("qk_rope_dim", I(0)),
       P("split_kv_b", B(false)), P("v_dim", I(64)),
   };
   std::ranges::sort(mla_params, {}, &Param::name);
 
   std::vector<Param> inject_params{
-      P("cells", I(512)), P("eps", R(1e-6)),       P("tap", N("features")),
+      P("cells", I(512)), P("eps", R(1e-6)),         P("tap", N("features")),
       P("taps", I(1)),    P("target_width", I(256)), P("vocab", I(1024)),
   };
   std::ranges::sort(inject_params, {}, &Param::name);
 
   std::vector<Param> dflash2_attn_params{
-      P("cache", N("injected")), P("cells", I(512)),   P("eps", R(1e-6)),
-      P("heads", I(4)),          P("key_dim", I(64)),  P("kv_heads", I(2)),
-      P("placement", N("pre")),  P("qk_norm", B(true)), P("rope_base", R(10000.0)),
+      P("cache", N("injected")), P("cells", I(512)),      P("eps", R(1e-6)),
+      P("heads", I(4)),          P("key_dim", I(64)),     P("kv_heads", I(2)),
+      P("placement", N("pre")),  P("qk_norm", B(true)),   P("rope_base", R(10000.0)),
       P("rope_dims", I(64)),     P("rope_scale", R(1.0)), P("rotation", N("neox")),
-      P("scale", R(0.125)),      P("value_dim", I(64)), P("window", I(256)),
+      P("scale", R(0.125)),      P("value_dim", I(64)),   P("window", I(256)),
   };
   std::ranges::sort(dflash2_attn_params, {}, &Param::name);
 
   std::vector<Param> stateless_attn_params{
-      P("eps", R(1e-6)),        P("heads", I(4)),      P("key_dim", I(64)),
-      P("kv_heads", I(2)),      P("placement", N("pre")), P("rope_base", R(10000.0)),
-      P("rope_dims", I(64)),    P("rope_scale", R(1.0)), P("rotation", N("neox")),
-      P("scale", R(0.125)),     P("stateless", B(true)), P("value_dim", I(64)),
+      P("eps", R(1e-6)),     P("heads", I(4)),         P("key_dim", I(64)),
+      P("kv_heads", I(2)),   P("placement", N("pre")), P("rope_base", R(10000.0)),
+      P("rope_dims", I(64)), P("rope_scale", R(1.0)),  P("rotation", N("neox")),
+      P("scale", R(0.125)),  P("stateless", B(true)),  P("value_dim", I(64)),
       P("window", I(0)),
   };
   std::ranges::sort(stateless_attn_params, {}, &Param::name);
@@ -1117,9 +1117,9 @@ TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
                   .name = "dflash2",
                   .role = spec::StageRole::kDrafter,
                   .context = 4096,
-                  .embedding = ComponentRef{.kind = "embedding.inject",
-                                            .version = 1,
-                                            .params = inject_params},
+                  .embedding =
+                      ComponentRef{
+                          .kind = "embedding.inject", .version = 1, .params = inject_params},
                   .stream = {.streams = 1, .width = 256},
                   .layers =
                       {
@@ -1132,9 +1132,8 @@ TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
                                   },
                           },
                       },
-                  .reads = {{.stage = "glm5_next",
-                             .kind = spec::ReadKind::kTap,
-                             .name = "features"}},
+                  .reads =
+                      {{.stage = "glm5_next", .kind = spec::ReadKind::kTap, .name = "features"}},
               },
           },
   };

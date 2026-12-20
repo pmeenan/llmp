@@ -981,35 +981,31 @@ TEST(CapabilityTest, CapabilityGatedDispatchCoversUntestedArchitectures) {
 
   const ir::OpKey mm = ir::Primitive(ir::Op::kMatMul);
   const auto registry =
-      Registry::Create({
-                           Capable("hw.fp4.tma",
-                                   {.op = mm,
-                                    .device = {.needs = ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma},
-                                    .rung = ex::Rung::kNative,
-                                    .priority = 13}),
-                           Capable("sw.fp4.small_m",
-                                   {.op = mm,
-                                    .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp4},
-                                    .rung = ex::Rung::kOnChipDecode,
-                                    .priority = 4}),
-                           Capable("hw.fp8.tma",
-                                   {.op = mm,
-                                    .device = {.needs = ex::kHwFp8 | ex::kTma},
-                                    .rung = ex::Rung::kNative,
-                                    .priority = 5}),
-                           Capable("sw.fp8.dequant",
-                                   {.op = mm,
-                                    .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp8},
-                                    .rung = ex::Rung::kOnChipDecode,
-                                    .priority = 3}),
-                           Capable("fallback.bf16",
-                                   {.op = mm,
-                                    .device = {.needs = ex::kBf16Mma},
-                                    .rung = ex::Rung::kBf16Decode,
-                                    .priority = 2}),
-                           Capable("fallback.generic",
-                                   {.op = mm, .rung = ex::Rung::kPrimitive, .priority = 1}),
-                       })
+      Registry::Create(
+          {
+              Capable("hw.fp4.tma",
+                      {.op = mm,
+                       .device = {.needs = ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma},
+                       .rung = ex::Rung::kNative,
+                       .priority = 13}),
+              Capable("sw.fp4.small_m", {.op = mm,
+                                         .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp4},
+                                         .rung = ex::Rung::kOnChipDecode,
+                                         .priority = 4}),
+              Capable("hw.fp8.tma", {.op = mm,
+                                     .device = {.needs = ex::kHwFp8 | ex::kTma},
+                                     .rung = ex::Rung::kNative,
+                                     .priority = 5}),
+              Capable("sw.fp8.dequant", {.op = mm,
+                                         .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp8},
+                                         .rung = ex::Rung::kOnChipDecode,
+                                         .priority = 3}),
+              Capable("fallback.bf16", {.op = mm,
+                                        .device = {.needs = ex::kBf16Mma},
+                                        .rung = ex::Rung::kBf16Decode,
+                                        .priority = 2}),
+              Capable("fallback.generic", {.op = mm, .rung = ex::Rung::kPrimitive, .priority = 1}),
+          })
           .value();
 
   auto candidates_for = [&](std::uint32_t arch, std::uint32_t features) {
@@ -1018,10 +1014,9 @@ TEST(CapabilityTest, CapabilityGatedDispatchCoversUntestedArchitectures) {
   };
 
   // Ampere (sm_86): software FP4 and software FP8 paths active; no HW FP8/FP4 TMA.
-  EXPECT_EQ(
-      candidates_for(86, ex::FeaturesForArch(86)),
-      (std::vector<std::string>{"sw.fp4.small_m", "sw.fp8.dequant", "fallback.bf16",
-                                "fallback.generic"}));
+  EXPECT_EQ(candidates_for(86, ex::FeaturesForArch(86)),
+            (std::vector<std::string>{"sw.fp4.small_m", "sw.fp8.dequant", "fallback.bf16",
+                                      "fallback.generic"}));
   // Ada (sm_89, RTX 4090): software FP4 active; HW FP8 forbids sw.fp8.dequant, lacks TMA.
   EXPECT_EQ(candidates_for(89, ex::FeaturesForArch(89)),
             (std::vector<std::string>{"sw.fp4.small_m", "fallback.bf16", "fallback.generic"}));
@@ -1032,9 +1027,9 @@ TEST(CapabilityTest, CapabilityGatedDispatchCoversUntestedArchitectures) {
   // Blackwell and future GPUs (sm_100 B200, sm_120 RTX 5090, sm_121 GB10, sm_130):
   // inherit both HW FP4 TMA and HW FP8 TMA; software fallbacks cleanly excluded.
   for (const std::uint32_t arch : {100U, 120U, 121U, 130U}) {
-    EXPECT_EQ(candidates_for(arch, ex::FeaturesForArch(arch)),
-              (std::vector<std::string>{"hw.fp4.tma", "hw.fp8.tma", "fallback.bf16",
-                                        "fallback.generic"}))
+    EXPECT_EQ(
+        candidates_for(arch, ex::FeaturesForArch(arch)),
+        (std::vector<std::string>{"hw.fp4.tma", "hw.fp8.tma", "fallback.bf16", "fallback.generic"}))
         << "sm_" << arch;
   }
   // Portable non-CUDA device (arch == 0) with capability flags selects matching paths.

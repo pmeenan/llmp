@@ -1010,8 +1010,8 @@ TEST(DecodeSelectedGrouped, GroupedFp8W8A8RequiresPerWeightFp8Inputs) {
   glu_params.glu.kind = ir::GluKind::kSwiGlu;
   glu_params.hidden = 128;
   const auto glu_param_bytes = std::as_bytes(std::span(&glu_params, 1));
-  for (const auto [gate_fp8, up_fp8] :
-       std::array<std::pair<bool, bool>, 4>{{{false, false}, {true, false}, {false, true}, {true, true}}}) {
+  for (const auto [gate_fp8, up_fp8] : std::array<std::pair<bool, bool>, 4>{
+           {{false, false}, {true, false}, {false, true}, {true, true}}}) {
     SCOPED_TRACE(std::format("glu gate_fp8={} up_fp8={}", gate_fp8, up_fp8));
     std::array<ex::OperandFormat, 5> ops = {
         fp8_weight(128, 128, 4, gate_fp8),

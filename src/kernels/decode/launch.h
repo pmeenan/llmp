@@ -26,25 +26,25 @@ using Stream = void*;  // a cudaStream_t
 
 // The product templates (templates.cuh).
 enum class Template : std::uint8_t {
-  kVector,              // decode-shaped: rows <= 16, each weight read once
-  kVectorGlu,           // the same over a gate and an up weight, then a GLU
-  kMatrix,              // tiles decoded to shared memory, mma.sync
-  kMatrixFma,           // the same tiles, F32 FMA
-  kGrouped,             // expert tiles; MMA when supported, otherwise F32 FMA
-  kRows,                // rows gathered by index, decoded to F32
-  kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
-  kPrepareI16,          // explicit graph activation, one launch
+  kVector,                 // decode-shaped: rows <= 16, each weight read once
+  kVectorGlu,              // the same over a gate and an up weight, then a GLU
+  kMatrix,                 // tiles decoded to shared memory, mma.sync
+  kMatrixFma,              // the same tiles, F32 FMA
+  kGrouped,                // expert tiles; MMA when supported, otherwise F32 FMA
+  kRows,                   // rows gathered by index, decoded to F32
+  kVectorI16,              // explicit block32 signed16 activation recipe, caller-owned scratch
+  kPrepareI16,             // explicit graph activation, one launch
   kPreparedI16Product,     // explicit sealed product reading raw X and prepared payload
   kPreparedI16ProductGlu,  // fused gate+up+GLU over shared prepared I16 payload
-  kDequantGemm,      // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
-                     // Q35PF)
-  kDequantGemmGlu,    // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)
-  kDequantGemmHcMix,  // prefill: fused affine hc_up + 4-stream HcMixBf16 epilogue (W13B)
-  kFp8Gemm,          // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
-  kFp8GluGemm,       // the same over a GLU's output, quantized as computed (XM4)
-  kFp8GemmAdd,       // the same plus a residual in the epilogue (XM4)
-  kPrepareFp8Rows,   // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
-  kPreparedFp8Gemm,  // kFp8Gemm's GEMM over prepared rows (XM1)
+  kDequantGemm,     // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
+                    // Q35PF)
+  kDequantGemmGlu,  // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)
+  kDequantGemmHcMix,   // prefill: fused affine hc_up + 4-stream HcMixBf16 epilogue (W13B)
+  kFp8Gemm,            // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
+  kFp8GluGemm,         // the same over a GLU's output, quantized as computed (XM4)
+  kFp8GemmAdd,         // the same plus a residual in the epilogue (XM4)
+  kPrepareFp8Rows,     // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
+  kPreparedFp8Gemm,    // kFp8Gemm's GEMM over prepared rows (XM1)
   kRmsNormPrepareFp8,  // rms_norm_mul + prepare_fp8_rows in one launch (FP8-PREFILL)
   kFp4Gemm,            // declared-W4A4 NVFP4 prefill: NVFP4 input, CUTLASS FP4 MMA (NV4P)
   kFp4GluGemm,         // the same over a GLU's output, quantized as computed (NV4P)
@@ -52,11 +52,11 @@ enum class Template : std::uint8_t {
   kPrepareFp4Rows,     // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
   kPreparedFp4Gemm,    // kFp4Gemm's GEMM over prepared rows (NV4P)
   kRmsNormPrepareFp4,  // rms_norm_mul + prepare_fp4_rows in one launch (Q27-NV4-BF16)
-  kGroupedGlu,      // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
-  kGroupedCombine,  // kGrouped's pipe with weighted scatter-add combine epilogue (M3.7 W16B)
-  kVectorQ8,     // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights
-                 // (F9b-SPEED)
-  kVectorGluQ8,  // fused GLU form of kVectorQ8 (F9b-SPEED)
+  kGroupedGlu,  // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kGroupedCombine,     // kGrouped's pipe with weighted scatter-add combine epilogue (M3.7 W16B)
+  kVectorQ8,           // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights
+                       // (F9b-SPEED)
+  kVectorGluQ8,        // fused GLU form of kVectorQ8 (F9b-SPEED)
   kPrepareQ8Rows,      // kVectorQ8's Q8_1 input quantization alone (Q1_0 / PQ2_0 shared siblings)
   kPreparedQ8Product,  // kVectorQ8's Q1_0 / PQ2_0 product over prepared Q8_1 rows
   kVectorMulti,  // decode-shaped: 2-3 sibling 4-bit affine projections sharing one input (e.g. QKV)
@@ -211,7 +211,7 @@ struct Args {
   const float* c = nullptr;    // kVectorAdd: optional F32 residual added in registers (c_stride)
   std::uint64_t c_stride = 0;
   const void* hc_normed = nullptr;  // kDequantGemmHcMix: BF16 xn [4 * outputs, rows]
-  bool relu2 = false;          // kVectorRelu2: apply max(out, 0)^2 in registers before store
+  bool relu2 = false;               // kVectorRelu2: apply max(out, 0)^2 in registers before store
   // kGrouped: expert e's pairs [offsets[e], offsets[e + 1]), each reading
   // row pair_rows[p] of x into row pair_out[p] (or p) of y; pairs at or
   // past `pairs`, and rows of x or y at or past x_rows or y_rows, are
@@ -495,11 +495,11 @@ struct DecoderKernels {
 };
 
 // Each per-encoding unit's decoders (null for another unit's).
-const DecoderKernels* DenseKernels(DecoderId id);   // decode_dense.cu: BF16, F16
-const DecoderKernels* Iq1Kernels(DecoderId id);     // decode_iq1.cu: Q1_0, IQ1_M, TQ1_0, TQ2_0
-const DecoderKernels* Q8_0Kernels(DecoderId id);    // decode_q8_0.cu: Q8_0, Q8_1, Q8_K
-const DecoderKernels* Nvfp4Kernels(DecoderId id);   // decode_nvfp4.cu
-const DecoderKernels* Mxfp8Kernels(DecoderId id);   // decode_mxfp8.cu
+const DecoderKernels* DenseKernels(DecoderId id);     // decode_dense.cu: BF16, F16
+const DecoderKernels* Iq1Kernels(DecoderId id);       // decode_iq1.cu: Q1_0, IQ1_M, TQ1_0, TQ2_0
+const DecoderKernels* Q8_0Kernels(DecoderId id);      // decode_q8_0.cu: Q8_0, Q8_1, Q8_K
+const DecoderKernels* Nvfp4Kernels(DecoderId id);     // decode_nvfp4.cu
+const DecoderKernels* Mxfp8Kernels(DecoderId id);     // decode_mxfp8.cu
 const DecoderKernels* AffineKernels(DecoderId id);    // decode_affine.cu
 const DecoderKernels* Exl3RingKernels(DecoderId id);  // decode_mixed.cu: EXL3 ring-trellis rows
 // The GLU of two different decoders, where decode_mixed.cu instantiates

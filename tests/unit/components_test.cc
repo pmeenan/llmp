@@ -4582,18 +4582,18 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
   const std::array<std::string, 1> folded_a{"ssm.a_neg_exp"};
   StageFacts folded_facts = kFacts;
   folded_facts.folds = folded_a;
-  const auto kda_cfg = C("attention.kda",
-                         {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
-                          P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
-                          P("gate_lower_bound", R(-5.0))});
+  const auto kda_cfg =
+      C("attention.kda",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("f_rank", I(kFRank)), P("g_rank", I(kGRank)), P("gate_lower_bound", R(-5.0))});
   // Exclusivity guard: a_log=false without ssm.a_neg_exp fold, and a_log=true with fold, both fail.
   EXPECT_FALSE(MakeInstance(kda_cfg, kFacts, Site::kLayer, 0, 1).has_value());
   EXPECT_FALSE(
-      MakeInstance(C("attention.kda",
-                     {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
-                      P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
-                      P("gate_lower_bound", R(-5.0)), P("a_log", ParamValue(true))}),
-                   folded_facts, Site::kLayer, 0, 1)
+      MakeInstance(
+          C("attention.kda", {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+                              P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
+                              P("gate_lower_bound", R(-5.0)), P("a_log", ParamValue(true))}),
+          folded_facts, Site::kLayer, 0, 1)
           .has_value());
   auto in = MakeInstance(kda_cfg, folded_facts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
@@ -4630,9 +4630,12 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
   for (const bool fused_qkv : {false, true}) {
     SCOPED_TRACE(fused_qkv ? "fused_qkv=true" : "fused_qkv=false");
     std::vector<Param> params{
-        P("conv", I(kConv)),       P("eps", R(1e-6)),
-        P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
-        P("f_rank", I(kFRank)),    P("g_rank", I(kGRank)),
+        P("conv", I(kConv)),
+        P("eps", R(1e-6)),
+        P("head_dim", I(kHeadDim)),
+        P("heads", I(kHeads)),
+        P("f_rank", I(kFRank)),
+        P("g_rank", I(kGRank)),
         P("gate_lower_bound", R(-5.0)),
     };
     if (fused_qkv) params.push_back(P("fused_qkv", ParamValue(true)));
@@ -4751,8 +4754,7 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> kept_saves;
     for (const auto& [key, values] : saves) {
       const auto& [lone, what, seg] = key;
-      const std::uint64_t width =
-          what == "beta" ? kHeads : (what == "gate" ? kHd : 3 * kHd);
+      const std::uint64_t width = what == "beta" ? kHeads : (what == "gate" ? kHd : 3 * kHd);
       const std::uint32_t keep = kept.segments.at(seg).rows;
       kept_saves[{commit_comp, what, seg}] = std::vector<float>(
           values.begin(), values.begin() + static_cast<std::ptrdiff_t>(width * keep));
@@ -4835,8 +4837,7 @@ TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReferenc
   std::vector<std::pair<std::uint64_t, std::uint64_t>> dim2_concats;
   int softplus_nodes = 0;
   for (const auto& node : jp->step.graph.nodes()) {
-    if (node.key == ir::Primitive(ir::Op::kConcat) &&
-        node.Params<ir::ConcatParams>().dim == 2) {
+    if (node.key == ir::Primitive(ir::Op::kConcat) && node.Params<ir::ConcatParams>().dim == 2) {
       dim2_concats.emplace_back(jp->step.graph.tensor(node.src[0]).ne(2),
                                 jp->step.graph.tensor(node.src[1]).ne(2));
     }
@@ -4896,11 +4897,11 @@ TEST(ComponentsTest, Mamba2Q16_0StateContractAndOverride) {
   constexpr std::uint64_t kConv = 4;
 
   // 1. state_size == 128 defaults to Q16_0 (260 B per 128-element row).
-  auto in_default = MakeInstance(
-      C("attention.mamba2",
-        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
-         P("state_size", I(kStateSize)), P("groups", I(kGroups))}),
-      kFacts, Site::kLayer, 0, 1);
+  auto in_default =
+      MakeInstance(C("attention.mamba2", {P("conv", I(kConv)), P("eps", R(1e-6)),
+                                          P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+                                          P("state_size", I(kStateSize)), P("groups", I(kGroups))}),
+                   kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in_default.has_value()) << in_default.error();
   const auto st_default = in_default->def->state(*in_default);
   ASSERT_EQ(st_default.tensors.size(), 2U);
@@ -4908,11 +4909,11 @@ TEST(ComponentsTest, Mamba2Q16_0StateContractAndOverride) {
   EXPECT_EQ(st_default.tensors[1].cell_bytes, kHeads * kHeadDim * 260U);
 
   // 2. state_size != 128 defaults to F32 and rejects explicit q16_0.
-  auto in_small = MakeInstance(
-      C("attention.mamba2",
-        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(16)), P("heads", I(kHeads)),
-         P("state_size", I(16)), P("groups", I(kGroups))}),
-      kFacts, Site::kLayer, 0, 1);
+  auto in_small =
+      MakeInstance(C("attention.mamba2",
+                     {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(16)),
+                      P("heads", I(kHeads)), P("state_size", I(16)), P("groups", I(kGroups))}),
+                   kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in_small.has_value()) << in_small.error();
   EXPECT_EQ(in_small->def->state(*in_small).tensors[1].encoding, Encoding::kF32);
 
@@ -4970,8 +4971,7 @@ TEST(ComponentsTest, Mamba2Q16_0StateContractAndOverride) {
         C("attention.mamba2",
           {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
            P("heads", I(kHeads)), P("state_size", I(kStateSize)), P("groups", I(kGroups)),
-           P("conv_bias", ParamValue(true)),
-           P("state_encoding", ParamValue(std::string(enc)))}),
+           P("conv_bias", ParamValue(true)), P("state_encoding", ParamValue(std::string(enc)))}),
         kFacts, Site::kLayer, 0, 1);
     ASSERT_TRUE(in.has_value()) << in.error();
     Compare(*in, formats, fixed_cells, steps, 1e-3);
@@ -5802,10 +5802,8 @@ TEST(ComponentsTest, MlaPlainSoftmaxCancelsYarnRopeMagnitudeWithoutLogMultiplier
   constexpr std::uint64_t kRank = 16;
   constexpr std::uint64_t kDim = 16;
   constexpr double kRopeFactor = 128.0;
-  const float expected_attn_factor =
-      static_cast<float>(1.0 / (0.1 * std::log(kRopeFactor) + 1.0));
-  const float expected_scale =
-      static_cast<float>(1.0 / std::sqrt(static_cast<double>(2 * kDim)));
+  const float expected_attn_factor = static_cast<float>(1.0 / (0.1 * std::log(kRopeFactor) + 1.0));
+  const float expected_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(2 * kDim)));
 
   for (const bool expanded : {false, true}) {
     SCOPED_TRACE(expanded ? "expanded" : "latent");
@@ -6136,10 +6134,9 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
     const auto make_fp8_latent = [&](std::int64_t kv_lora, std::int64_t rope) {
       return MakeInstance(
           C("attention.mla",
-            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
-             P("q_lora_rank", I(16)), P("kv_lora_rank", I(kv_lora)),
-             P("qk_nope_dim", I(16)), P("qk_rope_dim", I(rope)), P("v_dim", I(16)),
-             P("cache", N("latent")), P("kv_encoding", N("fp8"))}),
+            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+             P("kv_lora_rank", I(kv_lora)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(rope)),
+             P("v_dim", I(16)), P("cache", N("latent")), P("kv_encoding", N("fp8"))}),
           kFacts, Site::kLayer, 0, 1);
     };
     for (const auto [kv_lora, rope] :
@@ -7447,9 +7444,8 @@ TEST(ComponentsTest, ResidualScaleMatchesReferenceAndIsNoOpAtOne) {
 
   // 2. ffn.glu
   {
-    const ComponentRef ffn_default =
-        C("ffn.glu", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
-                      P("hidden", I(96))});
+    const ComponentRef ffn_default = C("ffn.glu", {P("placement", N("pre")), P("eps", R(1e-6)),
+                                                   P("activation", N("silu")), P("hidden", I(96))});
     ComponentRef ffn_one = ffn_default;
     ffn_one.params.push_back(P("residual_scale", R(1.0)));
     ComponentRef ffn_scaled = ffn_default;
@@ -7568,9 +7564,9 @@ TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
         .name = "target", .role = spec::StageRole::kTarget, .artifact = 0, .context = 64};
     stage.stream.width = kEmbWidth;
     if (with_norm) {
-      stage.embedding = C("embedding.token",
-                          {P("scale", R(std::sqrt(static_cast<double>(kEmbWidth)))),
-                           P("norm_eps", R(1e-5)), P("norm_weight", ParamValue(true))});
+      stage.embedding =
+          C("embedding.token", {P("scale", R(std::sqrt(static_cast<double>(kEmbWidth)))),
+                                P("norm_eps", R(1e-5)), P("norm_weight", ParamValue(true))});
       stage.embedding->weights = {{.role = "table", .tensor = "emb.weight"},
                                   {.role = "norm", .tensor = "emb.norm"}};
     } else {
@@ -7608,11 +7604,11 @@ TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
     ASSERT_TRUE(paged_step.has_value()) << paged_step.error();
 
     // Resident uses kTokens; paged uses kSideRows(component=0) and no kTokens.
-    EXPECT_TRUE(std::ranges::any_of(resident_step->inputs,
-                                    [](const StepInput& in) { return in.kind == InputKind::kTokens; }));
-    EXPECT_TRUE(std::ranges::none_of(
-        resident_step->inputs,
-        [](const StepInput& in) { return in.kind == InputKind::kSideRows; }));
+    EXPECT_TRUE(std::ranges::any_of(
+        resident_step->inputs, [](const StepInput& in) { return in.kind == InputKind::kTokens; }));
+    EXPECT_TRUE(std::ranges::none_of(resident_step->inputs, [](const StepInput& in) {
+      return in.kind == InputKind::kSideRows;
+    }));
     EXPECT_TRUE(std::ranges::none_of(
         paged_step->inputs, [](const StepInput& in) { return in.kind == InputKind::kTokens; }));
     const auto side_it = std::ranges::find_if(paged_step->inputs, [](const StepInput& in) {
@@ -7659,8 +7655,8 @@ TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
     }
 
     // Also verify against EmbeddingReference + linear head.
-    auto emb_inst = MakeInstance(*stage.embedding,
-                                 StageFacts{.width = kEmbWidth, .context = 64}, Site::kEmbedding, 0, 0);
+    auto emb_inst = MakeInstance(*stage.embedding, StageFacts{.width = kEmbWidth, .context = 64},
+                                 Site::kEmbedding, 0, 0);
     ASSERT_TRUE(emb_inst.has_value()) << emb_inst.error();
     RefIO ref_io{.instance = &*emb_inst};
     ref_io.segments = {{.rows = static_cast<std::uint32_t>(tokens.size()),
@@ -7686,9 +7682,8 @@ TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
 TEST(ComponentsTest, FfnGluSiluClampMatchesReference) {
   constexpr std::uint64_t kHidden = 32;
   auto in = MakeInstance(
-      C("ffn.glu", {P("placement", N("bare")), P("eps", R(1e-5)),
-                    P("activation", N("silu_clamp")), P("hidden", I(kHidden)),
-                    P("limit", R(0.5))}),
+      C("ffn.glu", {P("placement", N("bare")), P("eps", R(1e-5)), P("activation", N("silu_clamp")),
+                    P("hidden", I(kHidden)), P("limit", R(0.5))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -7713,10 +7708,9 @@ TEST(ComponentsTest, KdaFusedQkvAndQkEpsMatchReference) {
   auto in = MakeInstance(
       C("attention.kda",
         {P("placement", N("none")), P("output_gate", N("sigmoid")), P("conv", I(kConv)),
-         P("eps", R(1e-5)), P("qk_eps", R(1e-6)), P("head_dim", I(kHeadDim)),
-         P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
-         P("a_log", ParamValue(true)), P("fused_qkv", ParamValue(true)),
-         P("gate_lower_bound", R(-5.0))}),
+         P("eps", R(1e-5)), P("qk_eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("f_rank", I(kFRank)), P("g_rank", I(kGRank)), P("a_log", ParamValue(true)),
+         P("fused_qkv", ParamValue(true)), P("gate_lower_bound", R(-5.0))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -7758,8 +7752,8 @@ TEST(ComponentsTest, MlaDsaKpoolIndexerShortAndLongSparseMatchReference) {
          P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
          P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(0)), P("v_dim", I(kVDim)),
          P("split_kv_b", ParamValue(false)), P("nope", ParamValue(true)), P("cache", N("latent")),
-         P("indexer", ParamValue(true)), P("index_heads", I(kIdxHeads)),
-         P("index_dim", I(kIdxDim)), P("index_topk", I(kIdxTopK)), P("index_kpool", I(kIdxKpool)),
+         P("indexer", ParamValue(true)), P("index_heads", I(kIdxHeads)), P("index_dim", I(kIdxDim)),
+         P("index_topk", I(kIdxTopK)), P("index_kpool", I(kIdxKpool)),
          P("index_select_tail", ParamValue(true))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
@@ -7972,7 +7966,7 @@ TEST(ComponentsTest, MlaSelectTailDensePrefixSplitIsInShapeParameters) {
 
 TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
   auto make_spec = [](std::int64_t head_dim, bool fused_qkv) {
-    std::vector<Param> params{P("conv", I(4)),   P("eps", R(1e-6)),   P("f_rank", I(8)),
+    std::vector<Param> params{P("conv", I(4)),   P("eps", R(1e-6)),          P("f_rank", I(8)),
                               P("g_rank", I(8)), P("head_dim", I(head_dim)), P("heads", I(4))};
     if (fused_qkv) {
       params.push_back(P("fused_qkv", ParamValue(true)));

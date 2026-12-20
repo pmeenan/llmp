@@ -126,8 +126,7 @@ ir::TensorId WriteSlots(ir::Builder& b, ir::TensorId r,
       params.slots.at(k) = static_cast<std::uint8_t>(writes[k].first);
       sources.at(1 + k) = writes[k].second;
     }
-    return b
-        .Fused(ir::FusedKind::kWriteSlots, std::span(sources).first(1 + writes.size()), params)
+    return b.Fused(ir::FusedKind::kWriteSlots, std::span(sources).first(1 + writes.size()), params)
         .ids[0];
   }
   const auto written = [&](std::uint64_t s) -> ir::TensorId {

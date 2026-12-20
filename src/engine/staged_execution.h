@@ -256,11 +256,10 @@ class StagedExecution final : public PagedModel {
     std::uint32_t port = 0;
     std::span<const std::byte> bytes;
   };
-  Status RunLoop(
-      std::size_t loop_stage,
-      const std::function<bool(std::span<const std::byte> observed,
-                               std::vector<LoopPortUpdate>& next_ports)>& on_step,
-      const std::function<bool()>& should_continue = {});
+  Status RunLoop(std::size_t loop_stage,
+                 const std::function<bool(std::span<const std::byte> observed,
+                                          std::vector<LoopPortUpdate>& next_ports)>& on_step,
+                 const std::function<bool()>& should_continue = {});
   // Multi-stage loop variant: runs the installed request's sequence once
   // (ending in `initial_loop_stage`), then repeatedly runs whichever stage
   // `on_step` selects via `next_stage` under one held request lease. Staying
@@ -271,8 +270,8 @@ class StagedExecution final : public PagedModel {
   Status RunLoopMulti(
       std::size_t initial_loop_stage,
       const std::function<bool(std::size_t current_stage, std::span<const std::byte> observed,
-                               std::vector<LoopPortUpdate>& next_ports,
-                               std::size_t& next_stage)>& on_step,
+                               std::vector<LoopPortUpdate>& next_ports, std::size_t& next_stage)>&
+          on_step,
       const std::function<bool()>& should_continue = {});
   // Returns the exact byte size and encoding of each host-observed output of
   // `stage` (in output-slot order, skipping device-port-bound outputs).

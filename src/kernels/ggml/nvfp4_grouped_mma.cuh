@@ -72,12 +72,14 @@ struct Nvfp4GroupedGemmGluQuant {
   float gate_cap = 0.0f;
   float up_cap = 0.0f;
   Nvfp4GluKind glu_kind = Nvfp4GluKind::kSwiGlu;
-  void* out_codes = nullptr;       // [slots, ffn / 2] E2M1 codes
-  void* out_scales = nullptr;      // linear [slots, ffn / 16] or swizzled (when out_sf_rows != nullptr)
-  const std::int32_t* out_sf_rows = nullptr;  // optional [groups + 1] CUTLASS scale_rows for swizzled out_scales
-  float* out_row_scales = nullptr; // [slots] F32 row scales
-  void* scratch = nullptr;         // Nvfp4GroupedGemmGluQuantScratch(groups, slots, ffn, sms, force_bm) bytes
-  int force_bm = 0;                // 0 = auto, or explicit 16 / 32 / 64
+  void* out_codes = nullptr;   // [slots, ffn / 2] E2M1 codes
+  void* out_scales = nullptr;  // linear [slots, ffn / 16] or swizzled (when out_sf_rows != nullptr)
+  const std::int32_t* out_sf_rows =
+      nullptr;  // optional [groups + 1] CUTLASS scale_rows for swizzled out_scales
+  float* out_row_scales = nullptr;  // [slots] F32 row scales
+  void* scratch =
+      nullptr;       // Nvfp4GroupedGemmGluQuantScratch(groups, slots, ffn, sms, force_bm) bytes
+  int force_bm = 0;  // 0 = auto, or explicit 16 / 32 / 64
 };
 
 // Whether Blackwell sm_120+/sm_121a NVFP4 grouped MMA is compiled in this build.

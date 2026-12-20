@@ -312,10 +312,10 @@ std::vector<ImageTensor> VisionTowerTensors(const ImageVisionTowerProfile& p) {
   std::vector<ImageTensor> out;
   const std::uint64_t merged_w = std::uint64_t{p.width} * p.spatial_merge * p.spatial_merge;
   // 5D [out, in, temporal, k, k] folded into 4D [out * in, temporal, k, k] by safetensors reader.
-  out.push_back({"model.visual.patch_embed.proj.weight",
-                 "BF16",
-                 {std::uint64_t{p.width} * p.in_channels, p.temporal_patch, p.patch_size,
-                  p.patch_size}});
+  out.push_back(
+      {"model.visual.patch_embed.proj.weight",
+       "BF16",
+       {std::uint64_t{p.width} * p.in_channels, p.temporal_patch, p.patch_size, p.patch_size}});
   out.push_back({"model.visual.patch_embed.proj.bias", "BF16", {p.width}});
   out.push_back({"model.visual.pos_embed.weight", "BF16", {p.positions, p.width}});
   for (std::uint32_t b = 0; b < p.depth; ++b) {
@@ -939,8 +939,8 @@ std::vector<std::array<std::int32_t, 3>> ImageDenoiserEditPositions(
     const auto w0 = -static_cast<std::int32_t>(w - (w / 2));
     for (std::uint32_t r = 0; r < h; ++r) {
       for (std::uint32_t c = 0; c < w; ++c) {
-        out.push_back({position, h0 + static_cast<std::int32_t>(r),
-                       w0 + static_cast<std::int32_t>(c)});
+        out.push_back(
+            {position, h0 + static_cast<std::int32_t>(r), w0 + static_cast<std::int32_t>(c)});
       }
     }
     position += static_cast<std::int32_t>(std::max(h, w));

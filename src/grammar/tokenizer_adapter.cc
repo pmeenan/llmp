@@ -65,13 +65,13 @@ std::string ComputeVocabDigest(const std::vector<std::string>& tokens, VocabEnco
   return base::ToHex(hasher.Finish());
 }
 
-std::size_t EstimateTokenizerInfoBytes(const xgrammar::TokenizerInfo& info,
-                                       std::int32_t vocab_size, const std::string& digest,
+std::size_t EstimateTokenizerInfoBytes(const xgrammar::TokenizerInfo& info, std::int32_t vocab_size,
+                                       const std::string& digest,
                                        const std::vector<std::int32_t>& stops) {
   const auto& decoded = info.GetDecodedVocab();
   const std::size_t n = std::max<std::size_t>(decoded.size(), static_cast<std::size_t>(vocab_size));
-  std::size_t bytes = sizeof(VocabularyAdapter::Impl) + digest.capacity() +
-                      stops.capacity() * sizeof(std::int32_t);
+  std::size_t bytes =
+      sizeof(VocabularyAdapter::Impl) + digest.capacity() + stops.capacity() * sizeof(std::int32_t);
   // xgrammar::TokenizerInfo::Impl retains decoded_vocab_ (vector<string>),
   // sorted_decoded_vocab_ (vector<pair<int32_t, string>>), and three
   // per-token int32 tables (trie_subtree_nodes_range_,
@@ -147,7 +147,8 @@ std::expected<VocabularyAdapter, Error> VocabularyAdapter::FromRaw(const RawVoca
   std::string digest = ComputeVocabDigest(spec.tokens, spec.encoding, vocab_size, effective_stops,
                                           spec.add_prefix_space);
 
-  const std::size_t mem_bytes = EstimateTokenizerInfoBytes(info, vocab_size, digest, effective_stops);
+  const std::size_t mem_bytes =
+      EstimateTokenizerInfoBytes(info, vocab_size, digest, effective_stops);
   auto impl = std::make_shared<const Impl>(std::move(info), vocab_size, std::move(digest),
                                            effective_stops, mem_bytes);
   return VocabularyAdapter(std::move(impl));

@@ -19,12 +19,12 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "artifact_writer.h"
 #include "catalog/catalog.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_index_cache.h"
-#include "artifact_writer.h"
 
 namespace llmp::runtime {
 namespace {
@@ -214,7 +214,8 @@ TEST(ModelIndexCacheTest, DiscardsCorruptTruncatedAndVersionMismatchedCache) {
   EXPECT_TRUE(r2.cache.empty());
 
   // 3. Tampered checksum.
-  const ModelIndexEnvironment env{.build_id = "b1", .profile = "p1", .platform_capabilities_digest = "c1"};
+  const ModelIndexEnvironment env{
+      .build_id = "b1", .profile = "p1", .platform_capabilities_digest = "c1"};
   ModelIndexCache good;
   good.Upsert(MakeSampleEntry(std::string(64, 'a'), std::string(64, '1'), env));
   ASSERT_TRUE(good.Save(state_dir).has_value());
@@ -302,8 +303,7 @@ TEST(ModelLifecycleTest, DeferredBackgroundRegistrationReturns503ThenReady) {
   std::atomic<int> registrar_calls{0};
 
   registry.StartBackgroundRegistration(
-      [&](const std::string& /*alias*/, const fs::path& path,
-          const ShallowArtifactSummary& shallow,
+      [&](const std::string& /*alias*/, const fs::path& path, const ShallowArtifactSummary& shallow,
           const ModelIndexEnvironment& e) -> std::expected<ModelIndexEntry, std::string> {
         registrar_calls.fetch_add(1);
         started.count_down();
@@ -415,8 +415,9 @@ TEST(ModelLifecycleTest, OnDemandDetailBuildsInFReservationDropsWhenIdleAndRebui
   EXPECT_FALSE(registry.HasDetail("detail-model"));
 
   std::atomic<int> build_count{0};
-  const auto builder = [&](const ModelIndexEntry& /*e*/,
-                           std::uint64_t /*f_bytes*/) -> std::expected<std::shared_ptr<void>, std::string> {
+  const auto builder =
+      [&](const ModelIndexEntry& /*e*/,
+          std::uint64_t /*f_bytes*/) -> std::expected<std::shared_ptr<void>, std::string> {
     const int n = build_count.fetch_add(1) + 1;
     return std::make_shared<int>(n);
   };
@@ -523,8 +524,7 @@ TEST(ModelLifecycleTest, Scaling50SyntheticArtifactsWarmCacheSkipsHeavyParsing) 
 
   std::atomic<std::size_t> heavy_parses{0};
   cold.StartBackgroundRegistration(
-      [&](const std::string& /*alias*/, const fs::path& path,
-          const ShallowArtifactSummary& shallow,
+      [&](const std::string& /*alias*/, const fs::path& path, const ShallowArtifactSummary& shallow,
           const ModelIndexEnvironment& e) -> std::expected<ModelIndexEntry, std::string> {
         heavy_parses.fetch_add(1);
         auto opened = artifact::Artifact::Open(path);
@@ -646,9 +646,8 @@ TEST(ModelLifecycleTest, AdversarialDetailBuilderSafetyConcurrencyAndAliases) {
   // Null payload from builder refuses cleanly and leaks zero F reservation.
   const auto null_res = registry.AcquireDetail(
       "alias-a", catalog, domain, f_cap,
-      [](const ModelIndexEntry&, std::uint64_t) -> std::expected<std::shared_ptr<void>, std::string> {
-        return std::shared_ptr<void>{};
-      });
+      [](const ModelIndexEntry&, std::uint64_t)
+          -> std::expected<std::shared_ptr<void>, std::string> { return std::shared_ptr<void>{}; });
   ASSERT_FALSE(null_res.has_value());
   EXPECT_EQ(null_res.error().error.code, "detail_build_failed");
   EXPECT_EQ(catalog.OccupancyOf(domain).Total().value(), 0U);
@@ -657,7 +656,8 @@ TEST(ModelLifecycleTest, AdversarialDetailBuilderSafetyConcurrencyAndAliases) {
   // Builder error leaks zero F reservation.
   const auto err_res = registry.AcquireDetail(
       "alias-a", catalog, domain, f_cap,
-      [](const ModelIndexEntry&, std::uint64_t) -> std::expected<std::shared_ptr<void>, std::string> {
+      [](const ModelIndexEntry&,
+         std::uint64_t) -> std::expected<std::shared_ptr<void>, std::string> {
         return std::unexpected("synthetic build error");
       });
   ASSERT_FALSE(err_res.has_value());
@@ -674,8 +674,9 @@ TEST(ModelLifecycleTest, AdversarialDetailBuilderSafetyConcurrencyAndAliases) {
   std::expected<ModelLifecycleRegistry::DetailLease, RegistrationRefusal> lease_t2 =
       std::unexpected(RegistrationRefusal{});
 
-  const auto blocking_builder = [&](const ModelIndexEntry&, std::uint64_t)
-      -> std::expected<std::shared_ptr<void>, std::string> {
+  const auto blocking_builder =
+      [&](const ModelIndexEntry&,
+          std::uint64_t) -> std::expected<std::shared_ptr<void>, std::string> {
     calls.fetch_add(1);
     // Re-entrant query while building must not deadlock.
     EXPECT_EQ(registry.StateOf("alias-a"), ModelRegistrationState::kRegistered);

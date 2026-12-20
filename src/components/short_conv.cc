@@ -119,8 +119,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
   const bool fused_ok =
-      !segments.empty() && !verify &&
-      std::ranges::all_of(segments, [&](const SegmentRows& s) {
+      !segments.empty() && !verify && std::ranges::all_of(segments, [&](const SegmentRows& s) {
         return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
       });
   if (fused_ok) {
@@ -132,9 +131,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (count < segments.size()) {
         const ir::TensorDesc xd = Desc(b, x);
         const format::Shape shape = Shape({d.width, count * seg_rows});
-        x_chunk = b.View(x, shape,
-                         ViewStrides(xd.nb[0], xd.nb[1], xd.nb[1] * count * seg_rows, shape),
-                         first * seg_rows * xd.nb[1]);
+        x_chunk =
+            b.View(x, shape, ViewStrides(xd.nb[0], xd.nb[1], xd.nb[1] * count * seg_rows, shape),
+                   first * seg_rows * xd.nb[1]);
       }
       std::vector<ir::TensorId> srcs;
       srcs.reserve(5 + count);
@@ -202,8 +201,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
   const auto segments = f.step.segments();
   const bool runtime_keep =
       f.step.row_invariant() && !segments.empty() && hist >= 1 && hist <= 16 &&
-      (d.width % 128 == 0) &&
-      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+      (d.width % 128 == 0) && std::ranges::all_of(segments, [&](const SegmentRows& seg) {
         return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
       });
   if (runtime_keep) {
@@ -425,11 +423,10 @@ std::expected<FragmentOut, std::string> GatedEmit(Fragment& f) {
     ir::TensorId bcx_chunk = bcx;
     if (first != 0 || count < segments.size()) {
       const format::Shape shape = Shape({3 * d.width, count * seg_rows});
-      bcx_chunk =
-          b.View(bcx, shape,
-                 ViewStrides(bcx_desc.nb[0], bcx_desc.nb[1], bcx_desc.nb[1] * count * seg_rows,
-                             shape),
-                 segments[first].first_row * bcx_desc.nb[1]);
+      bcx_chunk = b.View(
+          bcx, shape,
+          ViewStrides(bcx_desc.nb[0], bcx_desc.nb[1], bcx_desc.nb[1] * count * seg_rows, shape),
+          segments[first].first_row * bcx_desc.nb[1]);
     }
     std::vector<ir::TensorId> srcs;
     srcs.reserve(3 + count);
@@ -457,10 +454,10 @@ std::expected<FragmentOut, std::string> GatedEmit(Fragment& f) {
         ir::TensorId owner_bx = bx_chunk;
         if (count > 1) {
           const format::Shape shape = Shape({d.width, seg_rows});
-          owner_bx = b.Cont(b.View(
-              bx_chunk, shape,
-              ViewStrides(bx_desc.nb[0], bx_desc.nb[1], bx_desc.nb[1] * seg_rows, shape),
-              o * seg_rows * bx_desc.nb[1]));
+          owner_bx = b.Cont(
+              b.View(bx_chunk, shape,
+                     ViewStrides(bx_desc.nb[0], bx_desc.nb[1], bx_desc.nb[1] * seg_rows, shape),
+                     o * seg_rows * bx_desc.nb[1]));
         }
         f.step.Save(in, "bx", owner_bx, static_cast<std::uint8_t>(first + o));
       }
@@ -485,8 +482,7 @@ std::expected<void, std::string> GatedCommit(Fragment& f) {
   const auto segments = f.step.segments();
   const bool runtime_keep =
       f.step.row_invariant() && !segments.empty() && hist >= 1 && hist <= 16 &&
-      (d.width % 128 == 0) &&
-      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+      (d.width % 128 == 0) && std::ranges::all_of(segments, [&](const SegmentRows& seg) {
         return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
       });
   if (runtime_keep) {

@@ -8,7 +8,6 @@
 // (the standing truth's rows, tools/reference/qwen3_tts_talker_golden.py
 // forced), and each frame's trailing text.
 
-#include "chat/audio.h"
 #include "chat/speech_prompt.h"
 
 #include <gtest/gtest.h>
@@ -23,6 +22,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "chat/audio.h"
 
 #ifdef LLMP_SPEECH_PROMPT_MODELS
 #include "base/json.h"
@@ -240,8 +241,8 @@ TEST(SpeechPrompt, ClonedSpeakerSlotAndVoiceDesign) {
   c.languages = {{"english", 2050, -1}};
   c.model_type = "base";
 
-  const std::vector<std::int32_t> assistant{
-      c.im_start, c.assistant, 198, 9707, 13, c.im_end, 198, c.im_start, c.assistant, 198};
+  const std::vector<std::int32_t> assistant{c.im_start, c.assistant, 198,        9707,        13,
+                                            c.im_end,   198,         c.im_start, c.assistant, 198};
   auto cloned = chat::BuildQwen3TtsPrompt(
       c, {.assistant = assistant, .language = "english", .cloned_speaker = true});
   ASSERT_TRUE(cloned.has_value()) << cloned.error();

@@ -261,8 +261,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
       g.weight.format.params.bits == 4 &&
       g.weight.format.params.scale == format::AffineScale::kBF16 &&
-      (g.weight.format.params.group == 32 || g.weight.format.params.group == 64) &&
-      (g.k % 64) == 0;
+      (g.weight.format.params.group == 32 || g.weight.format.params.group == 64) && (g.k % 64) == 0;
   const bool bf16_x =
       ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) || hc_mix ||
        affine_bf16_vec || tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
@@ -298,10 +297,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.batches2 = strided_head_x ? 1U : x.desc.ne(2);
   g.batches3 = strided_head_x ? 1U : x.desc.ne(3);
 
-  if (tmpl == Template::kVector || tmpl == Template::kVectorAdd ||
-      tmpl == Template::kVectorRelu2 || tmpl == Template::kVectorQ8 ||
-      tmpl == Template::kPreparedQ8Product || tmpl == Template::kVectorI16 ||
-      tmpl == Template::kPreparedI16Product) {
+  if (tmpl == Template::kVector || tmpl == Template::kVectorAdd || tmpl == Template::kVectorRelu2 ||
+      tmpl == Template::kVectorQ8 || tmpl == Template::kPreparedQ8Product ||
+      tmpl == Template::kVectorI16 || tmpl == Template::kPreparedI16Product) {
     if (g.rows < 1 || g.rows > kMaxVectorRows)
       return Reject("vector product requires 1 to 16 rows");
   } else {
@@ -312,20 +310,19 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
                                tmpl == Template::kFp4GemmAdd || tmpl == Template::kFp4GluGemm ||
                                tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
                               y.desc.format.encoding == format::Encoding::kBF16;
-  const bool bf16_y_dequant =
-      (tmpl == Template::kDequantGemm || hc_mix) &&
-      y.desc.format.encoding == format::Encoding::kBF16 &&
-      !g.weight.format.params.f16_activations &&
-      (((DecoderOf(g.weight.format) == DecoderId::kAffineSplit ||
-         DecoderOf(g.weight.format) == DecoderId::kAffinePermuted) &&
-        !g.weight.format.params.tensor_scale) ||
-       DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
-       ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
-         DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
-        (g.k % 64) == 0));
-  const bool bf16_y_vector =
-      affine_bf16_vec && bf16_x && y.desc.format.encoding == format::Encoding::kBF16 &&
-      g.rows >= 1 && g.rows <= 4;
+  const bool bf16_y_dequant = (tmpl == Template::kDequantGemm || hc_mix) &&
+                              y.desc.format.encoding == format::Encoding::kBF16 &&
+                              !g.weight.format.params.f16_activations &&
+                              (((DecoderOf(g.weight.format) == DecoderId::kAffineSplit ||
+                                 DecoderOf(g.weight.format) == DecoderId::kAffinePermuted) &&
+                                !g.weight.format.params.tensor_scale) ||
+                               DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
+                               ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
+                                 DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
+                                (g.k % 64) == 0));
+  const bool bf16_y_vector = affine_bf16_vec && bf16_x &&
+                             y.desc.format.encoding == format::Encoding::kBF16 && g.rows >= 1 &&
+                             g.rows <= 4;
   if (affine_bf16_vec && bf16_x && (g.rows < 1 || g.rows > 4)) {
     return Reject("affine BF16 vector product requires 1 to 4 rows");
   }
@@ -442,8 +439,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
             (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
           return Reject("selected product BF16 residual rows must be packed BF16 multiples of 8");
       } else {
-        if (bf16_y)
-          return Reject("selected product BF16 output does not accept an F32 residual");
+        if (bf16_y) return Reject("selected product BF16 output does not accept an F32 residual");
         if (g.c.nb[0] != sizeof(float) || (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
           return Reject("selected product residual rows must be packed F32");
       }
@@ -453,7 +449,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     const auto fp = node.Params<ir::HcFoldParams>();
     if (fp.streams != 4 || fp.prepared || fp.rounded != bf16_y || !bf16_x || g.batches2 != 1 ||
         g.batches3 != 1 || g.rows < 128)
-      return Reject("selected hc_mix requires 4 streams, BF16 inputs, rows >= 128 and matching out");
+      return Reject(
+          "selected hc_mix requires 4 streams, BF16 inputs, rows >= 128 and matching out");
     const auto& xn = inputs[2];
     if (xn.desc.format.encoding != format::Encoding::kBF16 ||
         xn.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(xn.desc) ||
@@ -543,22 +540,23 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
   if (g.glu.arithmetic == ir::ProductArithmetic::kBf16F32) {
     const auto gd = DecoderOf(g.gate.format);
     const auto ud = DecoderOf(g.up.format);
-    const bool affine_bf16 =
-        gd == DecoderId::kAffineSplit && ud == DecoderId::kAffineSplit &&
-        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations &&
-        !g.gate.format.params.zero_point && !g.up.format.params.zero_point &&
-        g.gate.format.params.bits == 4 && g.up.format.params.bits == 4;
-    const bool nvfp4_dense_glu =
-        tmpl == Template::kDequantGemmGlu && gd == ud &&
-        (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
-        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
+    const bool affine_bf16 = gd == DecoderId::kAffineSplit && ud == DecoderId::kAffineSplit &&
+                             !g.gate.format.params.f16_activations &&
+                             !g.up.format.params.f16_activations &&
+                             !g.gate.format.params.zero_point && !g.up.format.params.zero_point &&
+                             g.gate.format.params.bits == 4 && g.up.format.params.bits == 4;
+    const bool nvfp4_dense_glu = tmpl == Template::kDequantGemmGlu && gd == ud &&
+                                 (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
+                                 !g.gate.format.params.f16_activations &&
+                                 !g.up.format.params.f16_activations;
     const bool fp8_dense_glu =
         tmpl == Template::kDequantGemmGlu && gd == ud && gd == DecoderId::kFp8ScaledSplit &&
         !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
     if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
         (!affine_bf16 && !nvfp4_dense_glu && !fp8_dense_glu))
       return Reject(
-          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine, NVFP4, or FP8 dense GLU");
+          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine, NVFP4, or FP8 "
+          "dense GLU");
     g.bf16_input_truncation = affine_bf16;
   } else if (prepared_i16) {
     if (g.glu.arithmetic != ir::ProductArithmetic::kBlock32I16F32)
@@ -620,8 +618,7 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
     const auto pf = g.prepared.facts();
     if (p_in.desc.format.encoding != format::Encoding::kU8 ||
         p_in.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(p_in.desc) ||
-        p_in.desc.shape().ne !=
-            ir::ShapeOf({(g.k / 32) * ir::kI16PreparedBlockBytes, g.rows}).ne ||
+        p_in.desc.shape().ne != ir::ShapeOf({(g.k / 32) * ir::kI16PreparedBlockBytes, g.rows}).ne ||
         pf.type != StorageType::kI8 || !pf.contiguous || !Matches(p_in.desc, pf) ||
         pf.bytes < g.p_bytes)
       return Reject("prepared_i16_product_glu payload physical geometry differs");
@@ -1557,9 +1554,8 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
         return Reject("GLU decoder pair and physical operand formats differ");
-      if (bound->fp8_w8a8 &&
-          ((geom->k & 127U) != 0U || !geom->gate.format.params.fp8_inputs ||
-           !geom->up.format.params.fp8_inputs))
+      if (bound->fp8_w8a8 && ((geom->k & 127U) != 0U || !geom->gate.format.params.fp8_inputs ||
+                              !geom->up.format.params.fp8_inputs))
         return Reject("dequant gemm glu w8a8: requires K % 128 == 0 and fp8_inputs");
       geom->allow_fp8_inputs = bound->fp8_w8a8;
       geom->require_fp8_inputs = bound->fp8_w8a8;
@@ -1602,11 +1598,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
          bound->tmpl == Template::kPreparedI16ProductGlu || bound->tmpl == Template::kVector ||
          bound->tmpl == Template::kVectorAdd || bound->tmpl == Template::kVectorRelu2 ||
          bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
-         bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
-         bound->tmpl == Template::kVectorMulti || bound->tmpl == Template::kMatrix ||
-         bound->tmpl == Template::kMatrixFma || bound->tmpl == Template::kDequantGemm ||
-         bound->tmpl == Template::kDequantGemmGlu || bound->tmpl == Template::kDequantGemmHcMix ||
-         GemmTemplate(bound->tmpl)) &&
+         bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
+         bound->tmpl == Template::kVectorGluQ8 || bound->tmpl == Template::kVectorMulti ||
+         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
+         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kDequantGemmGlu ||
+         bound->tmpl == Template::kDequantGemmHcMix || GemmTemplate(bound->tmpl)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

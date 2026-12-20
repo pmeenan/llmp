@@ -370,12 +370,11 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
       state.max_rows = 8;
     }
     std::array hybrid_batching{Source().batching, Source().batching};
-    const en::DecodingMode hybrid{
-        .kind = en::DecodingMode::Kind::kSpeculative,
-        .drafters = {en::DrafterSpec{.stage = 1, .max_depth = 3}},
-        .combine = en::DecodingMode::Drafters::kCascade,
-        .row_invariant = false,
-        .history_depth = 7};
+    const en::DecodingMode hybrid{.kind = en::DecodingMode::Kind::kSpeculative,
+                                  .drafters = {en::DrafterSpec{.stage = 1, .max_depth = 3}},
+                                  .combine = en::DecodingMode::Drafters::kCascade,
+                                  .row_invariant = false,
+                                  .history_depth = 7};
     EXPECT_EQ(hybrid.verify_rows(), 8U);
     const auto hybrid_shapes = rt::ComponentSetupShapes(hybrid_layouts, hybrid_batching, 4, 256,
                                                         hybrid, nullptr, {}, true);
@@ -413,14 +412,14 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
       }
       return out;
     };
-    const auto dense_shapes_c4 = rt::ComponentSetupShapes(dense_layouts, batching, 4, 256,
-                                                          dense_history, nullptr, {}, true);
+    const auto dense_shapes_c4 =
+        rt::ComponentSetupShapes(dense_layouts, batching, 4, 256, dense_history, nullptr, {}, true);
     ASSERT_TRUE(dense_shapes_c4) << dense_shapes_c4.error();
     EXPECT_EQ(collect_verify_rows(*dense_shapes_c4, 1U), (std::vector<std::uint32_t>{16U}));
     EXPECT_EQ(collect_verify_rows(*dense_shapes_c4, 4U), (std::vector<std::uint32_t>{4U}));
 
-    const auto dense_shapes_c2 = rt::ComponentSetupShapes(dense_layouts, batching, 2, 256,
-                                                          dense_history, nullptr, {}, true);
+    const auto dense_shapes_c2 =
+        rt::ComponentSetupShapes(dense_layouts, batching, 2, 256, dense_history, nullptr, {}, true);
     ASSERT_TRUE(dense_shapes_c2) << dense_shapes_c2.error();
     EXPECT_EQ(collect_verify_rows(*dense_shapes_c2, 1U), (std::vector<std::uint32_t>{16U}));
     EXPECT_EQ(collect_verify_rows(*dense_shapes_c2, 2U), (std::vector<std::uint32_t>{8U}));

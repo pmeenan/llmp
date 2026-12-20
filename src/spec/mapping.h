@@ -761,8 +761,7 @@ struct SourceDialect {
   bool unprefixed_keys = false;
   std::string_view tensor_prefix{}, source_key_prefix{};
   std::string_view layer_count_key{}, source_layers_key{}, trailing_layers_key{}, context_key{},
-      softcap_key{},
-      layer_types{};
+      softcap_key{}, layer_types{};
   std::string_view layer_type_key{}, layer_type_interval_key{}, layer_flags_key{};
   char layer_flag_type = 0;
   std::span<const LayerTypeCode> layer_type_codes{};

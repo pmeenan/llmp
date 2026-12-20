@@ -206,12 +206,11 @@ TEST(MediaDecode, StillPeakBytesSaturatesOnOverflowInsteadOfWrapping) {
   EXPECT_EQ(media::StillPeakBytes(UINT32_MAX, UINT32_MAX),
             std::numeric_limits<std::uint64_t>::max());
   // DecodeStill refuses dimensions that overflow RGB bytes or exceed bounds.
-  auto refused = media::DecodeStill(
-      {}, {.format = "heif",
-           .width = 780902972U,
-           .height = 2147483647U,
-           .max_pixels = 1U << 24U,
-           .max_decode_bytes = 1U << 30U});
+  auto refused = media::DecodeStill({}, {.format = "heif",
+                                         .width = 780902972U,
+                                         .height = 2147483647U,
+                                         .max_pixels = 1U << 24U,
+                                         .max_decode_bytes = 1U << 30U});
   ASSERT_FALSE(refused.has_value());
 }
 

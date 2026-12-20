@@ -765,7 +765,8 @@ TEST(ImportSafetensorsTest, ModelOptGgmlPackedValidationAndBlockConfigsHardening
       }
     }
   })";
-  const auto valid_shard = Shard({E("q.weight", "U8", {4, 2, 34}), E("e.weight", "U8", {8, 1, 66})});
+  const auto valid_shard =
+      Shard({E("q.weight", "U8", {4, 2, 34}), E("e.weight", "U8", {8, 1, 66})});
   const auto ok = ParseSafetensors(valid_shard, valid_cfg);
   ASSERT_TRUE(ok.has_value()) << ok.error().ToString();
   const Tensor* q = ok->FindTensor("q.weight");
@@ -811,15 +812,14 @@ TEST(ImportSafetensorsTest, ModelOptGgmlPackedValidationAndBlockConfigsHardening
   EXPECT_EQ(r_empty.error().rule, Rule::kQuantization);
 
   // block_configs empty member name refused as kConfig.
-  const auto r_empty_key = ParseSafetensors(
-      Shard({E("w", "F32", {4})}), R"({"model_type":"m","block_configs":[{"":1}]})");
+  const auto r_empty_key = ParseSafetensors(Shard({E("w", "F32", {4})}),
+                                            R"({"model_type":"m","block_configs":[{"":1}]})");
   ASSERT_FALSE(r_empty_key.has_value());
   EXPECT_EQ(r_empty_key.error().rule, Rule::kConfig);
 
   // block_configs mixed-type field refused as kConfig.
   const auto r_mixed = ParseSafetensors(
-      Shard({E("w", "F32", {4})}),
-      R"({"model_type":"m","block_configs":[{"a":1},{"a":"two"}]})");
+      Shard({E("w", "F32", {4})}), R"({"model_type":"m","block_configs":[{"a":1},{"a":"two"}]})");
   ASSERT_FALSE(r_mixed.has_value());
   EXPECT_EQ(r_mixed.error().rule, Rule::kConfig);
 

@@ -93,8 +93,10 @@ int main(int argc, char** argv) {
     if (wrapper.bitmap == nullptr) Die("cannot read " + image_paths[img_i]);
     const mtmd_bitmap* bm = wrapper.bitmap;
     const std::string prompt = mtmd_default_marker();
-    mtmd_input_text text{
-        .text = prompt.c_str(), .text_len = prompt.size(), .add_special = false, .parse_special = true};
+    mtmd_input_text text{.text = prompt.c_str(),
+                         .text_len = prompt.size(),
+                         .add_special = false,
+                         .parse_special = true};
     mtmd_input_chunks* chunks = mtmd_input_chunks_init();
     if (const int32_t r = mtmd_tokenize(mctx, chunks, &text, &bm, 1); r != 0)
       Die("mtmd_tokenize: " + std::to_string(r));

@@ -1747,8 +1747,7 @@ class Grammar {
           s.scan = {};
           s.envelope = {};
         }
-        const std::size_t json_off =
-            s.tag_name_end == std::string::npos ? 0 : s.tag_name_end;
+        const std::size_t json_off = s.tag_name_end == std::string::npos ? 0 : s.tag_name_end;
         const auto json_body = body.substr(json_off);
         if (const auto at = Outside(json_body, format_.call_end, format_.quote, s.scan))
           end = TaggedBoundary{json_off + *at, format_.call_end.size()};
@@ -2800,7 +2799,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   // Inkling 2 Mini
   // (`<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`):
   // - 53a9035f...: thinkingmachines/Inkling-2-Mini@ed40e7da (chat_template.jinja; also
-  //   unsloth/Inkling-2-Mini-GGUF@ea0c79b2, alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF@2b15984a)
+  //   unsloth/Inkling-2-Mini-GGUF@ea0c79b2,
+  //   alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF@2b15984a)
   if (sha256 == "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc")
     return &InklingToolCalls();
 

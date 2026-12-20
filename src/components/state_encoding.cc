@@ -277,9 +277,9 @@ std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& mo
                                 ? (*state_size_val == 128)
                                 : (head_dim_val == nullptr || (*head_dim_val % 128 == 0));
       if (encoding == format::Encoding::kQ16_0 && !q16_0_ok) {
-        result = std::unexpected(
-            state_size_val != nullptr ? "q16_0 state_encoding requires state_size == 128"
-                                      : "q16_0 state_encoding requires head_dim divisible by 128");
+        result = std::unexpected(state_size_val != nullptr
+                                     ? "q16_0 state_encoding requires state_size == 128"
+                                     : "q16_0 state_encoding requires head_dim divisible by 128");
         return;
       }
       const std::string_view default_name = (!q16_0_ok && param->choices.front() == "q16_0")

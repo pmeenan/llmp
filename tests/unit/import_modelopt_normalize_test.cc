@@ -241,15 +241,17 @@ TEST(ImportModelOptNormalizeTest, Qwen4MoeArchitectureAnd128ShardPleTableNormali
     constexpr std::uint64_t kRowsPerShard = 8;
     constexpr std::uint64_t kWidth = 128;
     const format::TensorFormat shard_fmt =
-        fp8_ple ? format::TensorFormat{.encoding = Encoding::kFp8Scaled,
-                                       .params = {.block_rows = kRowsPerShard, .block_cols = kWidth},
-                                       .layout = format::Layout::kSplit,
-                                       .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}}
-                : format::TensorFormat{.encoding = Encoding::kBF16,
-                                       .layout = format::Layout::kDense,
-                                       .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}};
+        fp8_ple
+            ? format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                   .params = {.block_rows = kRowsPerShard, .block_cols = kWidth},
+                                   .layout = format::Layout::kSplit,
+                                   .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}}
+            : format::TensorFormat{.encoding = Encoding::kBF16,
+                                   .layout = format::Layout::kDense,
+                                   .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}};
     std::uint64_t off = 0;
-    const std::uint64_t shard_bytes = fp8_ple ? (kRowsPerShard * kWidth) : (kRowsPerShard * kWidth * 2);
+    const std::uint64_t shard_bytes =
+        fp8_ple ? (kRowsPerShard * kWidth) : (kRowsPerShard * kWidth * 2);
     for (std::uint32_t s = 0; s < kShards; ++s) {
       source.tensors.push_back({
           .name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
@@ -323,7 +325,8 @@ TEST(ImportModelOptNormalizeTest, Qwen4MoeArchitectureAnd128ShardPleTableNormali
   gguf.metadata.push_back({"qwen4exp.attention.recurrent_layers", std::move(recurrent)});
   std::ranges::sort(gguf.metadata, {}, &MetaEntry::key);
   std::uint64_t gguf_end = 0;
-  for (const auto& t : gguf.tensors) gguf_end = std::max(gguf_end, t.extent.offset + t.extent.bytes);
+  for (const auto& t : gguf.tensors)
+    gguf_end = std::max(gguf_end, t.extent.offset + t.extent.bytes);
   gguf_end = ((gguf_end + 31U) / 32U) * 32U;
   const std::uint64_t nextn_bytes = 256ULL * 10240 * 2;
   gguf.tensors.push_back({
@@ -439,11 +442,10 @@ TEST(ImportModelOptNormalizeTest, Qwen4MoeMlx128ShardAffinePleAndRealCheckpoints
                                .source = main_plan->canonical()};
     auto mtp_bound = NormalizationBound(*cp, {.component = "mtp"});
     ASSERT_TRUE(mtp_bound) << mtp_bound.error().ToString();
-    auto mtp_plan =
-        Normalize(*cp,
-                  NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
-                                      .work_units = mtp_bound->work_units},
-                  &target, {.component = "mtp"});
+    auto mtp_plan = Normalize(*cp,
+                              NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
+                                                  .work_units = mtp_bound->work_units},
+                              &target, {.component = "mtp"});
     EXPECT_TRUE(mtp_plan) << mtp_plan.error().ToString();
   }
 
@@ -470,11 +472,10 @@ TEST(ImportModelOptNormalizeTest, Qwen4MoeMlx128ShardAffinePleAndRealCheckpoints
                                .source = main_plan->canonical()};
     auto mtp_bound = NormalizationBound(*cp, {.component = "mtp"});
     ASSERT_TRUE(mtp_bound) << mtp_bound.error().ToString();
-    auto mtp_plan =
-        Normalize(*cp,
-                  NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
-                                      .work_units = mtp_bound->work_units},
-                  &target, {.component = "mtp"});
+    auto mtp_plan = Normalize(*cp,
+                              NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
+                                                  .work_units = mtp_bound->work_units},
+                              &target, {.component = "mtp"});
     EXPECT_TRUE(mtp_plan) << mtp_plan.error().ToString();
   }
 }

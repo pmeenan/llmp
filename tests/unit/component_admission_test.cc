@@ -3180,7 +3180,8 @@ TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {
 // generalizes across unseen models/components (including qwen3.8-flash-next-mlx's
 // attention.gdn sigmoid, attention.qsa, ffn.moe, hc.mix, hc.combine, residual.ple),
 // precision-equivalent GPUs (sm_86, sm_90, sm_120, sm_121), and any owners >= 1.
-TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineGeneralizedBf16VectorInputGrantsCoverAllDeclaredSites) {
+TEST(ComponentAdmissionGgufTest,
+     Qwen4ExpAffineGeneralizedBf16VectorInputGrantsCoverAllDeclaredSites) {
   namespace co = llmp::components;
   auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
   const auto bound = llmp::import::NormalizationBound(checkpoint).value();

@@ -1807,8 +1807,7 @@ TEST(MemoryPolicy, ResolveStartupResidencyBudgetSeparatesDiscreteVramFromHostSta
   constexpr std::uint64_t kDiscreteFree = (11ULL * kGiB) + (379ULL << 20U);
   const auto bootstrap = rt::StartupBootstrapBytes(1);
   ASSERT_TRUE(bootstrap.has_value());
-  const std::uint64_t device_cap =
-      rt::StartupBudgetCap(kHostCap, /*unified=*/false, kDiscreteFree);
+  const std::uint64_t device_cap = rt::StartupBudgetCap(kHostCap, /*unified=*/false, kDiscreteFree);
   ASSERT_GT(device_cap, 10ULL * kGiB);
   ASSERT_LT(device_cap, 11ULL * kGiB);
 
@@ -1886,9 +1885,8 @@ TEST(MemoryPolicy, TwelveGiBDiscreteGpuFundsConstructionMetadataAndRefusesOversi
   ASSERT_GT(host_cap, 20ULL * kGiB);
   const auto info = pr::QueryDeviceMemory();
   ASSERT_TRUE(info.has_value());
-  const std::uint64_t device_cap =
-      rt::StartupBudgetCap(host_cap, /*unified=*/false, info->free, rt::kDeviceUncountedMargin,
-                           kExtent);
+  const std::uint64_t device_cap = rt::StartupBudgetCap(host_cap, /*unified=*/false, info->free,
+                                                        rt::kDeviceUncountedMargin, kExtent);
   ASSERT_GT(device_cap, 10ULL * kGiB);
   ASSERT_LT(device_cap, 11ULL * kGiB);
 

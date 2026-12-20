@@ -247,8 +247,8 @@ Status Llm::Setup() {
     return Error(std::format("model {}: speculation is on but its parts have no drafter", name_));
   }
   // History-copy speculation: alone (history_only_) or hybrid alongside drafters.
-  has_history_ = parts->mode.kind == en::DecodingMode::Kind::kSpeculative &&
-                 parts->mode.history_depth != 0;
+  has_history_ =
+      parts->mode.kind == en::DecodingMode::Kind::kSpeculative && parts->mode.history_depth != 0;
   history_only_ = has_history_ && parts->mode.drafters.empty();
   const bool speculate = (drafters && settings_.speculation.value) || history_only_;
   if (!speculate) {
@@ -608,8 +608,7 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     if (caps_.max_segment_rows != 0) {
       layout_max = std::min(layout_max, caps_.max_segment_rows);
     }
-    const std::uint32_t doubled =
-        max_rows_ <= layout_max / 2U ? max_rows_ * 2U : layout_max;
+    const std::uint32_t doubled = max_rows_ <= layout_max / 2U ? max_rows_ * 2U : layout_max;
     if (doubled > max_rows_) {
       add_composed(0, planner::Phase::kPrefill, 1U, doubled, 1U, device_greedy_, false, false,
                    en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
@@ -1156,7 +1155,8 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
           }
           if (lo > 2U) {
             add_composed(0, planner::Phase::kVerify, 1U, 2U, 2U, device_greedy_, false,
-                         mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
+                         mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull,
+                         past_pos);
           }
         }
         if (include_secondary && mode.history_depth != 0) {
@@ -1393,8 +1393,8 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
                                              draft_ctx > 1U ? draft_ctx - 1U : 0U);
     if (draft_cap == 0U) continue;
     if (max_rows_ > 1U) {
-      add_composed(draft.stage, planner::Phase::kDraft, 1U, std::min(max_rows_ - 1U, draft_cap),
-                   0U, false, false, false, en::ModelRunner::PrewarmItem::Capture::kNone);
+      add_composed(draft.stage, planner::Phase::kDraft, 1U, std::min(max_rows_ - 1U, draft_cap), 0U,
+                   false, false, false, en::ModelRunner::PrewarmItem::Capture::kNone);
     }
     if (prewarmed_chunk > max_rows_ && prewarmed_chunk > 1U) {
       add_composed(draft.stage, planner::Phase::kDraft, 1U,
@@ -1773,8 +1773,8 @@ en::DecodingPolicy Llm::Policy() {
                                           std::size_t min_match_cross) -> en::HistoryProposal {
       const auto branch = this->branch(slot);
       if (!branch || anchor_only_[slot]) return {};
-      auto given = HistoryProposalsMatch(**branch, history, drafted, want, min_match_own,
-                                         min_match_cross);
+      auto given =
+          HistoryProposalsMatch(**branch, history, drafted, want, min_match_own, min_match_cross);
       history_given_.at(slot) =
           static_cast<std::uint32_t>(std::min<std::size_t>(given.tokens.size(), want));
       history_source_.at(slot) = given.source;
@@ -2537,10 +2537,9 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
     if (unit.branch == nullptr || unit.session == nullptr) {
       modes.push_back({});
     } else {
-      modes.push_back(ResolveDecodeOutput(unit.branch->sampling_.has_value(), unit.step.need_logits,
-                                          unit.step.device_top, unit.step.forced,
-                                          unit.branch->tool_sampling_,
-                                          unit.branch->grammar_constraint_));
+      modes.push_back(ResolveDecodeOutput(
+          unit.branch->sampling_.has_value(), unit.step.need_logits, unit.step.device_top,
+          unit.step.forced, unit.branch->tool_sampling_, unit.branch->grammar_constraint_));
     }
   }
   const bool device = std::ranges::all_of(modes, &DecodeOutputMode::decode_greedy);
@@ -2579,9 +2578,9 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
           unit.step.device_top);
     }
     bool can_pipe = owner_device && unit.session != nullptr && !unit.session->pipeline_disabled() &&
-                    (!has_in_place_state || units.size() == 1) &&
-                    unit.step.left > 1 && std::uint64_t{unit.step.position} + 2 <= context_ &&
-                    !unit.step.forced && !unit.step.need_logits && unit.step.device_top == 0 &&
+                    (!has_in_place_state || units.size() == 1) && unit.step.left > 1 &&
+                    std::uint64_t{unit.step.position} + 2 <= context_ && !unit.step.forced &&
+                    !unit.step.need_logits && unit.step.device_top == 0 &&
                     unit.branch->tool_sampling_ == nullptr &&
                     unit.branch->grammar_constraint_ == nullptr && !PaddedHead() &&
                     unit.branch->rotary_.empty() && !speculative_ && vocab_bound != 0;
@@ -2610,15 +2609,14 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                     .pipeline_next = can_pipe,
                     .pipeline_vocab_size = vocab_bound,
                     .pipeline_stop_tokens = unit_stops[i],
-                    .pipeline_next_sample =
-                        owner_sampled ? std::span<const std::int32_t>(next_sample_rows[i])
-                                      : std::span<const std::int32_t>{}});
+                    .pipeline_next_sample = owner_sampled
+                                                ? std::span<const std::int32_t>(next_sample_rows[i])
+                                                : std::span<const std::int32_t>{}});
   }
-  const bool track_plain_bucket =
-      speculative_.has_value() && !units.empty() &&
-      std::ranges::all_of(work, [](const en::DecodeWork& w) {
-        return w.certain.empty() && w.score.empty();
-      });
+  const bool track_plain_bucket = speculative_.has_value() && !units.empty() &&
+                                  std::ranges::all_of(work, [](const en::DecodeWork& w) {
+                                    return w.certain.empty() && w.score.empty();
+                                  });
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
@@ -2830,10 +2828,9 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     if (unit.branch == nullptr || &unit.branch->model() != this) {
       modes.push_back({});
     } else {
-      modes.push_back(ResolveDecodeOutput(sampling(*unit.branch), unit.step.need_logits,
-                                          unit.step.device_top, /*forced=*/false,
-                                          unit.branch->tool_sampling_,
-                                          unit.branch->grammar_constraint_));
+      modes.push_back(ResolveDecodeOutput(
+          sampling(*unit.branch), unit.step.need_logits, unit.step.device_top, /*forced=*/false,
+          unit.branch->tool_sampling_, unit.branch->grammar_constraint_));
     }
   }
   const bool device = std::ranges::all_of(modes, &DecodeOutputMode::verify_greedy);
@@ -3673,8 +3670,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       if (!unit.session->has_continuation()) return {};
       return ResolveDecodeOutput(unit.session->continuation_sampling().value_or(true),
                                  /*need_logits=*/false, /*device_top=*/0, /*forced=*/false,
-                                 unit.branch->tool_sampling_,
-                                 unit.branch->grammar_constraint_);
+                                 unit.branch->tool_sampling_, unit.branch->grammar_constraint_);
     }();
     units.push_back(
         {.current = {.slot = Slot(*unit.branch),
@@ -3784,9 +3780,9 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
           [&](std::uint32_t owners, bool sampled) {
             // A probe never runs in a wave joined with a prompt: a new
             // composition, whose graphs are warm-up (ProbeReady).
-            const bool verify_width_managed =
-                speculative_ && speculative_->mode().drafters.size() == 1 &&
-                speculative_->mode().drafters[0].adaptive_verify;
+            const bool verify_width_managed = speculative_ &&
+                                              speculative_->mode().drafters.size() == 1 &&
+                                              speculative_->mode().drafters[0].adaptive_verify;
             return !speculate_ || drafter_pending_ || history_only_ ||
                    (wave_mode_ && !(verify_width_managed && !wave_mode_->forced(owners)) &&
                     (wave_mode_->Choose(owners, sampled) ==
@@ -4003,12 +3999,11 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       std::ranges::any_of(generations, [this](const auto& unit) { return sampling(*unit.branch); });
   const bool verify_width_managed = speculative_ && speculative_->mode().drafters.size() == 1 &&
                                     speculative_->mode().drafters[0].adaptive_verify;
-  bool plain =
-      any_speculative &&
-      ((wave_mode_ && !(verify_width_managed && !wave_mode_->forced(width)) &&
-        (wave_mode_->Choose(width, sampled) == execution::AdaptiveWaveMode::Mode::kPlain ||
-         wave_mode_->probing(width, sampled))) ||
-       (generations.size() == 1 && generations[0].step.left == 1));
+  bool plain = any_speculative &&
+               ((wave_mode_ && !(verify_width_managed && !wave_mode_->forced(width)) &&
+                 (wave_mode_->Choose(width, sampled) == execution::AdaptiveWaveMode::Mode::kPlain ||
+                  wave_mode_->probing(width, sampled))) ||
+                (generations.size() == 1 && generations[0].step.left == 1));
   bool verify_width_plain = false;
   std::array<en::DecodeWork, kMaxBranches> verify_plain_work{};
   std::size_t verify_plain_count = 0;

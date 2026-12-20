@@ -61,8 +61,8 @@ void FillWhisperDecoderPorts(std::uint32_t stage_rows, std::span<const std::int3
 // [stage_rows, 1, vocab_size, 1] logits using the exact suppression mask,
 // non-finite check, and strict `>` tie-break of 1-row Whisper decode.
 std::expected<std::int32_t, std::string> SelectWhisperGreedyRow(
-    std::span<const float> raw, std::uint32_t stage_rows, std::uint32_t row,
-    std::size_t vocab_size, std::span<const std::uint8_t> allowed);
+    std::span<const float> raw, std::uint32_t stage_rows, std::uint32_t row, std::size_t vocab_size,
+    std::span<const std::uint8_t> allowed);
 
 struct WhisperVerifyOutcome {
   std::vector<std::int32_t> emitted;

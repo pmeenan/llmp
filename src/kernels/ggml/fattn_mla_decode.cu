@@ -214,14 +214,14 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   constexpr int kHeadsPerCta = kGroups * 16;
   constexpr int kRope = kDk - kDv;
   constexpr int kFp8CellBytes = ((kDv + (2 * kRope) + (4 * (kDv / 128)) + 15) / 16) * 16;
-  constexpr int kDkPerWarp = kDk / kWarpsPerGroup;         // 144 for 576, 80 for 320
-  constexpr int kKSteps = kDkPerWarp / 16;                 // 9 for 576, 5 for 320
-  constexpr int kDvPerWarp = kDv / kWarpsPerGroup;         // 128 for 512, 64 for 256
-  constexpr int kDvTiles = kDvPerWarp / 8;                 // 16 for 512, 8 for 256
-  constexpr int kElemsPerChunk = kFp8 ? 16 : 8;            // 16 bytes per cp.async chunk
+  constexpr int kDkPerWarp = kDk / kWarpsPerGroup;  // 144 for 576, 80 for 320
+  constexpr int kKSteps = kDkPerWarp / 16;          // 9 for 576, 5 for 320
+  constexpr int kDvPerWarp = kDv / kWarpsPerGroup;  // 128 for 512, 64 for 256
+  constexpr int kDvTiles = kDvPerWarp / 8;          // 16 for 512, 8 for 256
+  constexpr int kElemsPerChunk = kFp8 ? 16 : 8;     // 16 bytes per cp.async chunk
   constexpr int kChunksPerCell = kFp8 ? (kFp8CellBytes / 16) : (kDk / 8);  // F16: 72/40, FP8: 41/25
   constexpr int kTileChunks = kTileKv * kChunksPerCell;
-  constexpr int kScaleByteOff = kDv + (2 * kRope);         // 640 for 576/512, 384 for 320/256
+  constexpr int kScaleByteOff = kDv + (2 * kRope);  // 640 for 576/512, 384 for 320/256
 
   const int split_id = static_cast<int>(blockIdx.x);
   const int cta_group = static_cast<int>(blockIdx.y);
@@ -252,10 +252,10 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     n_kv = od.n_kv;
     splits = od.splits;
     cells_per_split = od.cells_per_split;
-    partial_row_base_slot =
-        static_cast<std::size_t>(od.partial_slot_offset) +
-        static_cast<std::size_t>(local_row) * static_cast<std::size_t>(args.n_heads) *
-            static_cast<std::size_t>(splits);
+    partial_row_base_slot = static_cast<std::size_t>(od.partial_slot_offset) +
+                            static_cast<std::size_t>(local_row) *
+                                static_cast<std::size_t>(args.n_heads) *
+                                static_cast<std::size_t>(splits);
   } else {
     k_ptr = args.k;
     mask_ptr = args.mask + static_cast<std::size_t>(row) * args.mask_nb1;
@@ -264,8 +264,7 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     n_kv = args.n_kv;
     splits = args.splits;
     cells_per_split = args.cells_per_split;
-    partial_row_base_slot = static_cast<std::size_t>(row) *
-                            static_cast<std::size_t>(args.n_heads) *
+    partial_row_base_slot = static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) *
                             static_cast<std::size_t>(splits);
   }
 
@@ -766,10 +765,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     }
   } else {
     if (h0 < args.n_heads) {
-      const std::size_t slot0 =
-          partial_row_base_slot +
-          static_cast<std::size_t>(h0) * static_cast<std::size_t>(splits) +
-          static_cast<std::size_t>(split_id);
+      const std::size_t slot0 = partial_row_base_slot +
+                                static_cast<std::size_t>(h0) * static_cast<std::size_t>(splits) +
+                                static_cast<std::size_t>(split_id);
       float* po0 = args.partial_o + slot0 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
@@ -782,10 +780,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
       }
     }
     if (h1 < args.n_heads) {
-      const std::size_t slot1 =
-          partial_row_base_slot +
-          static_cast<std::size_t>(h1) * static_cast<std::size_t>(splits) +
-          static_cast<std::size_t>(split_id);
+      const std::size_t slot1 = partial_row_base_slot +
+                                static_cast<std::size_t>(h1) * static_cast<std::size_t>(splits) +
+                                static_cast<std::size_t>(split_id);
       float* po1 = args.partial_o + slot1 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {

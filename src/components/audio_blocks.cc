@@ -688,8 +688,7 @@ std::expected<SpatialShape, std::string> SinusoidShape(const Instance& in, Spati
   const std::uint64_t ch = U(in, "channels");
   if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images != 1 || s.width == 0 ||
       ch % 2 != 0 || s.channels != ch)
-    return std::unexpected(
-        "embedding.sinusoid takes [T, 1, channels, 1] with even channels");
+    return std::unexpected("embedding.sinusoid takes [T, 1, channels, 1] with even channels");
   return s;
 }
 std::expected<SpatialValue, std::string> SinusoidEmit(SpatialFragment& f) {
@@ -705,8 +704,8 @@ std::expected<SpatialValue, std::string> SinusoidEmit(SpatialFragment& f) {
   const double increment = std::log(f.instance.params.Real("timescale")) /
                            static_cast<double>(std::max<std::uint64_t>(half - 1, 1));
   const auto lanes = Iota(b, std::max(half, p));
-  const auto inv = b.Unary(b.Scale(First(b, lanes, half), static_cast<float>(-increment)),
-                           ir::UnaryFn::kExp);
+  const auto inv =
+      b.Unary(b.Scale(First(b, lanes, half), static_cast<float>(-increment)), ir::UnaryFn::kExp);
   const auto pos = First(b, lanes, p);
   const auto grid = ir::ShapeOf({p, half});
   const auto scaled = b.Mul(b.Repeat(b.Reshape(pos, ir::ShapeOf({p, 1})), grid),
@@ -715,9 +714,9 @@ std::expected<SpatialValue, std::string> SinusoidEmit(SpatialFragment& f) {
   auto table = b.Concat(b.Unary(scaled, ir::UnaryFn::kSin), b.Unary(scaled, ir::UnaryFn::kCos), 1);
   if (p < t) {
     const std::uint64_t reps = (t + p - 1) / p;
-    table = b.Reshape(b.Repeat(b.Reshape(table, ir::ShapeOf({p, 1, ch})),
-                               ir::ShapeOf({p, reps, ch})),
-                      ir::ShapeOf({p * reps, ch}));
+    table =
+        b.Reshape(b.Repeat(b.Reshape(table, ir::ShapeOf({p, 1, ch})), ir::ShapeOf({p, reps, ch})),
+                  ir::ShapeOf({p * reps, ch}));
     if (p * reps > t) {
       const std::uint64_t stride = p * reps * 4;
       table = b.Cont(b.View(table, ir::ShapeOf({t, ch}), {4, stride, stride * ch, stride * ch}, 0));

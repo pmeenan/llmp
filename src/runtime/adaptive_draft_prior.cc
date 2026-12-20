@@ -39,8 +39,8 @@ fs::path AdaptiveDraftPriorPath(const fs::path& state_dir, const AdaptiveDraftPr
   return state_dir / kPriorDir / PriorFilename(key);
 }
 
-std::optional<engine::AdaptiveDraftPrior> LoadAdaptiveDraftPrior(
-    const fs::path& state_dir, const AdaptiveDraftPriorKey& key) {
+std::optional<engine::AdaptiveDraftPrior> LoadAdaptiveDraftPrior(const fs::path& state_dir,
+                                                                 const AdaptiveDraftPriorKey& key) {
   if (state_dir.empty() || key.model_id.empty() || key.drafter_kind.empty()) return std::nullopt;
   const auto text = platform::ReadSmallFile(AdaptiveDraftPriorPath(state_dir, key), kMaxPriorBytes);
   if (!text) return std::nullopt;

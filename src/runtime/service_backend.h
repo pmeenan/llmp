@@ -258,8 +258,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     CapacityWait wait = CapacityWait::kNone;
     std::string refusal;
     bool resume = false;
-    bool continued = false;       // original cached-token usage survives a prompt pause too
-    bool reuse_counted = false;   // its turn's reuse is in /metrics (Llm::CountTurnReuse)
+    bool continued = false;      // original cached-token usage survives a prompt pause too
+    bool reuse_counted = false;  // its turn's reuse is in /metrics (Llm::CountTurnReuse)
     // Its turn's first reuse, kept when a preemption mid-prompt begins it
     // again (the new session would reuse the rows this turn ran).
     std::optional<std::uint32_t> turn_reuse;

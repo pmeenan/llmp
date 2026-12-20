@@ -114,8 +114,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     const char32_t c = input[at++];
     if (c == U's' || c == U'S') return Term{0, 0, 0, true, false, c == U'S'};
     if (c == U'd' || c == U'D')
-      return Term{0, 0, std::uint32_t{1} << static_cast<unsigned>(unicode::Category::kNd), false,
-                  false, c == U'D'};
+      return Term{0,     0,     std::uint32_t{1} << static_cast<unsigned>(unicode::Category::kNd),
+                  false, false, c == U'D'};
     if (c == U'p' || c == U'P') {
       if (caseless) return Fail(Rule::kUnsupported, "caseless Unicode category", at);
       if (at == input.size()) return error();

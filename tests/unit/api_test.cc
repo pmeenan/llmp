@@ -294,10 +294,9 @@ TEST(ChatRequest, IgnoresUnknownFieldsByName) {
       "stream_options":{"include_usage":true,"x_opt":"v"},
       "top_k":40,"min_p":0.05,"repetition_penalty":1,"user":"u","frobnicate2":1})");
   ASSERT_TRUE(r.has_value()) << r.error().message;
-  EXPECT_THAT(r->ignored,
-              ::testing::UnorderedElementsAre("frobnicate", "zeta",
-                                              "messages[].x_note", "messages[].content[].x_part",
-                                              "stream_options.x_opt", "frobnicate2"));
+  EXPECT_THAT(r->ignored, ::testing::UnorderedElementsAre("frobnicate", "zeta", "messages[].x_note",
+                                                          "messages[].content[].x_part",
+                                                          "stream_options.x_opt", "frobnicate2"));
   EXPECT_EQ(r->reasoning_effort, std::optional<std::string>("low"));
   EXPECT_EQ(r->top_k, 40U);
   EXPECT_FLOAT_EQ(static_cast<float>(r->min_p), 0.05F);
@@ -906,10 +905,10 @@ TEST(LiteralRequest, RefusesMalformedIdsAndUnimplementedSemanticFields) {
   }
   for (const std::string_view field :
        {R"("logprobs":true)", R"("logprobs":-1)", R"("prompt_logprobs":4194305)", R"("echo":1)",
-        R"("stream":true,"prompt_logprobs":1)", R"("best_of":2)", R"("suffix":123)", R"("truncate_prompt_tokens":1)",
-        R"("allowed_token_ids":[1])", R"("ignore_eos":1)", R"("use_beam_search":true)",
-        R"("min_tokens":1)", R"("skip_special_tokens":false)", R"("messages":[])",
-        R"("max_tokens":-1)", R"("max_tokens":0,"max_completion_tokens":1)"}) {
+        R"("stream":true,"prompt_logprobs":1)", R"("best_of":2)", R"("suffix":123)",
+        R"("truncate_prompt_tokens":1)", R"("allowed_token_ids":[1])", R"("ignore_eos":1)",
+        R"("use_beam_search":true)", R"("min_tokens":1)", R"("skip_special_tokens":false)",
+        R"("messages":[])", R"("max_tokens":-1)", R"("max_tokens":0,"max_completion_tokens":1)"}) {
     EXPECT_FALSE(
         api::ParseCompletionRequest(std::format(R"({{"model":"m","prompt":"x",{}}})", field))
             .has_value())
@@ -10742,9 +10741,8 @@ TEST_F(ServerTest, BlockingPdfParseDoesNotStallCountTokensOrNonPdfParse) {
       entered.store(true);
       while (!release.load()) {
         if (llmp::chat::PdfCancelRequested()) {
-          return std::unexpected(
-              llmp::chat::PdfFailure{.kind = llmp::chat::PdfFailure::Kind::kCancelled,
-                                     .message = "cancelled"});
+          return std::unexpected(llmp::chat::PdfFailure{
+              .kind = llmp::chat::PdfFailure::Kind::kCancelled, .message = "cancelled"});
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
@@ -10806,9 +10804,8 @@ TEST_F(ServerTest, PdfParseQueueFullReturns503AndRecovers) {
       entered.fetch_add(1);
       while (!release.load()) {
         if (llmp::chat::PdfCancelRequested()) {
-          return std::unexpected(
-              llmp::chat::PdfFailure{.kind = llmp::chat::PdfFailure::Kind::kCancelled,
-                                     .message = "cancelled"});
+          return std::unexpected(llmp::chat::PdfFailure{
+              .kind = llmp::chat::PdfFailure::Kind::kCancelled, .message = "cancelled"});
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
@@ -10870,8 +10867,7 @@ TEST_F(ServerTest, InferenceAuthAndCorsPreflight) {
   EXPECT_THAT(no_auth, HasSubstr("WWW-Authenticate: Bearer\r\n"));
 
   // Wrong API key -> 401.
-  const std::string bad_auth =
-      Exchange(Post(Chat("hi"), "Authorization: Bearer sk-wrong\r\n"));
+  const std::string bad_auth = Exchange(Post(Chat("hi"), "Authorization: Bearer sk-wrong\r\n"));
   EXPECT_THAT(bad_auth, StartsWith("HTTP/1.1 401 "));
 
   // Valid Bearer token -> 200.
@@ -10912,10 +10908,10 @@ TEST_F(ServerTest, InferenceAuthAndCorsPreflight) {
   EXPECT_THAT(preflight, HasSubstr("Access-Control-Max-Age: 600\r\n"));
 
   // Allowed cross-origin POST emits Access-Control-Allow-Origin and Vary: Origin.
-  const std::string cors_post = Exchange(
-      Post(Chat("cors-ok"),
-           "Authorization: Bearer sk-primary-key\r\nOrigin: https://console.example\r\n"
-           "Sec-Fetch-Site: cross-site\r\n"));
+  const std::string cors_post =
+      Exchange(Post(Chat("cors-ok"),
+                    "Authorization: Bearer sk-primary-key\r\nOrigin: https://console.example\r\n"
+                    "Sec-Fetch-Site: cross-site\r\n"));
   EXPECT_THAT(cors_post, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(cors_post, HasSubstr("Access-Control-Allow-Origin: https://console.example\r\n"));
   EXPECT_THAT(cors_post, HasSubstr("Vary: Origin\r\n"));
@@ -11120,14 +11116,14 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
 
   // Anthropic ?limit=1 pagination on GET /v1/models.
   const std::string anth_page = Exchange(
-      "GET /v1/models?limit=1 HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\n\r\n");
+      "GET /v1/models?limit=1 HTTP/1.1\r\nHost: localhost\r\nanthropic-version: "
+      "2023-06-01\r\n\r\n");
   EXPECT_THAT(anth_page, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(BodyOf(anth_page), HasSubstr(R"("has_more":true)"));
   EXPECT_THAT(BodyOf(anth_page), HasSubstr(R"("first_id":"alpha","last_id":"alpha")"));
-  EXPECT_THAT(
-      Exchange("GET /v1/models?limit=0 HTTP/1.1\r\nHost: localhost\r\n"
-               "anthropic-version: 2023-06-01\r\n\r\n"),
-      StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange("GET /v1/models?limit=0 HTTP/1.1\r\nHost: localhost\r\n"
+                       "anthropic-version: 2023-06-01\r\n\r\n"),
+              StartsWith("HTTP/1.1 400 "));
 
   // llmp-artifact-id response header on model inference.
   const std::string inf = Exchange(Post(Chat("hello")));
@@ -11135,13 +11131,13 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   EXPECT_THAT(inf, HasSubstr("llmp-artifact-id: " + m1.artifact_id + "\r\n"));
 
   // D-041 native discovery document.
-  const std::string disc =
-      Exchange("GET /llmp/v1/discovery HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  const std::string disc = Exchange("GET /llmp/v1/discovery HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_THAT(disc, StartsWith("HTTP/1.1 200 OK\r\n"));
   const std::string disc_body = BodyOf(disc);
   EXPECT_THAT(disc_body, HasSubstr(R"("object":"llmp.discovery")"));
   EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
-  EXPECT_THAT(disc_body, HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
+  EXPECT_THAT(disc_body,
+              HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
   EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
   for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz",
                             "POST /llmp/v1/continuations/close"}) {
@@ -11194,14 +11190,14 @@ TEST_F(ServerTest, AnthropicHeadersAndCompletionsStreaming) {
   EXPECT_THAT(bad_beta, StartsWith("HTTP/1.1 400 "));
 
   // Valid Claude Code headers + ?beta=true query succeed.
-  const std::string ok_claude = Exchange(PostPath(
-      "/v1/messages?beta=true", msg_body,
-      "anthropic-version: 2023-06-01\r\n"
-      "anthropic-beta: prompt-caching-2024-07-31, interleaved-thinking-2025-05-14\r\n"
-      "x-claude-code-request-class: auxiliary\r\n"
-      "x-claude-code-context-compacted: true\r\n"
-      "x-claude-code-session-id: sess-1\r\n"
-      "x-claude-code-agent-id: agent-1\r\n"));
+  const std::string ok_claude = Exchange(
+      PostPath("/v1/messages?beta=true", msg_body,
+               "anthropic-version: 2023-06-01\r\n"
+               "anthropic-beta: prompt-caching-2024-07-31, interleaved-thinking-2025-05-14\r\n"
+               "x-claude-code-request-class: auxiliary\r\n"
+               "x-claude-code-context-compacted: true\r\n"
+               "x-claude-code-session-id: sess-1\r\n"
+               "x-claude-code-agent-id: agent-1\r\n"));
   EXPECT_THAT(ok_claude, StartsWith("HTTP/1.1 200 OK\r\n"));
 
   // Context exhaustion on /v1/messages includes "prompt is too long".
@@ -11213,9 +11209,8 @@ TEST_F(ServerTest, AnthropicHeadersAndCompletionsStreaming) {
   backend_.custom_models = {tight};
   Start({});
   const std::string too_long = Exchange(PostPath(
-      "/v1/messages",
-      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":")" +
-          std::string(64, 'a') + R"("}]})"));
+      "/v1/messages", R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":")" +
+                          std::string(64, 'a') + R"("}]})"));
   EXPECT_THAT(too_long, StartsWith("HTTP/1.1 400 "));
   EXPECT_THAT(BodyOf(too_long), HasSubstr("prompt is too long"));
 
@@ -11308,11 +11303,11 @@ TEST_F(ServerTest, AdversarialFrontDoorHardening) {
                        "x-api-key: sk-secret-1\r\n"
                        "x-api-key: bogus\r\n\r\n"),
               StartsWith("HTTP/1.1 401 "));
-  const std::string dup_origin =
-      Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
-               "Authorization: Bearer sk-secret-1\r\n"
-               "Origin: https://good.example\r\n"
-               "Origin: https://evil.example\r\n\r\n");
+  const std::string dup_origin = Exchange(
+      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+      "Authorization: Bearer sk-secret-1\r\n"
+      "Origin: https://good.example\r\n"
+      "Origin: https://evil.example\r\n\r\n");
   EXPECT_THAT(dup_origin, StartsWith("HTTP/1.1 403 "));
   EXPECT_THAT(dup_origin, Not(HasSubstr("Access-Control-Allow-Origin")));
 
@@ -11323,8 +11318,8 @@ TEST_F(ServerTest, AdversarialFrontDoorHardening) {
               StartsWith("HTTP/1.1 403 "));
 
   // 4. llmp-artifact-id with CRLF is sanitized (never injected into response headers).
-  const std::string inf =
-      Exchange(PostPath("/v1/chat/completions", Chat("hi"), "Authorization: Bearer sk-secret-1\r\n"));
+  const std::string inf = Exchange(
+      PostPath("/v1/chat/completions", Chat("hi"), "Authorization: Bearer sk-secret-1\r\n"));
   EXPECT_THAT(inf, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(inf, Not(HasSubstr("X-Injected:")));
   EXPECT_THAT(inf, Not(HasSubstr("llmp-artifact-id:")));
@@ -11347,7 +11342,8 @@ TEST_F(ServerTest, AdversarialFrontDoorHardening) {
                                 "anthropic-beta: \r\n")),
               StartsWith("HTTP/1.1 400 "));
 
-  // 6. /v1/completions with stream=true explicitly rejects echo, logprobs, and return_tokens_as_token_ids.
+  // 6. /v1/completions with stream=true explicitly rejects echo, logprobs, and
+  // return_tokens_as_token_ids.
   EXPECT_THAT(Exchange(PostPath("/v1/completions",
                                 R"({"model":"alpha","prompt":"hi","stream":true,"echo":true})",
                                 "Authorization: Bearer sk-secret-1\r\n")),
@@ -11410,16 +11406,15 @@ TEST(ResponsesStreamEncoder, PeakLiveSerializationBytesStayWithinAdmittedGrant) 
     const std::uint64_t needed_out = out.size() + wire + est.output_bytes;
     const std::uint64_t old_cap = needed_out > out.capacity() ? out.capacity() : 0;
     const std::uint64_t tool_retained = (payload * 6) + id_len + 256;
-    const std::uint64_t admitted =
-        retained_before + needed_out + est.retained_delta + tool_retained + est.scratch_bytes +
-        wire + old_cap;
+    const std::uint64_t admitted = retained_before + needed_out + est.retained_delta +
+                                   tool_retained + est.scratch_bytes + wire + old_cap;
     ASSERT_LE(admitted, kGrant);
 
     std::uint64_t peak_tracked = retained_before;
     std::uint64_t peak_heap = 0;
     const auto sample = [&](std::uint64_t extra_live) {
-      peak_tracked = std::max<std::uint64_t>(
-          peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+      peak_tracked = std::max<std::uint64_t>(peak_tracked,
+                                             encoder.RetainedBytes() + out.capacity() + extra_live);
       const std::size_t now = ::mallinfo2().uordblks;
       if (now > heap_base) {
         peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
@@ -11479,8 +11474,8 @@ TEST(ResponsesStreamEncoder, PeakLiveSerializationBytesStayWithinAdmittedGrant) 
     std::uint64_t peak_heap = 0;
     std::string completed_event_json;
     const auto sample = [&](std::uint64_t extra_live) {
-      peak_tracked = std::max<std::uint64_t>(
-          peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+      peak_tracked = std::max<std::uint64_t>(peak_tracked,
+                                             encoder.RetainedBytes() + out.capacity() + extra_live);
       const std::size_t now = ::mallinfo2().uordblks;
       if (now > heap_base) {
         peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
@@ -11559,9 +11554,8 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
       const auto est = encoder.EstimateTextMemory(api::StreamText::kContent, kDelta);
       ASSERT_GT(est.output_bytes, 0U);
       const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
-      const std::uint64_t admitted =
-          encoder.RetainedBytes() + out.capacity() + out_growth +
-          est.retained_delta + est.scratch_bytes;
+      const std::uint64_t admitted = encoder.RetainedBytes() + out.capacity() + out_growth +
+                                     est.retained_delta + est.scratch_bytes;
 
       std::uint64_t peak_tracked = encoder.RetainedBytes() + out.capacity();
       std::uint64_t peak_heap = 0;
@@ -11582,7 +11576,8 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
         out.AppendChunked(event);
         sample(event.size());
       };
-      ASSERT_TRUE(encoder.Text(identity, api::StreamText::kContent, kDelta, tracked_sink).has_value());
+      ASSERT_TRUE(
+          encoder.Text(identity, api::StreamText::kContent, kDelta, tracked_sink).has_value());
       sample(0);
       ASSERT_EQ(out.capacity(), cap_after_reserve)
           << "delta " << i << " reallocated past ReserveNext";
@@ -11603,9 +11598,8 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
         ASSERT_GT(est.output_bytes, 0U);
         const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
         const std::uint64_t cap_before = out.capacity();
-        const std::uint64_t admitted =
-            encoder.RetainedBytes() + cap_before + out_growth +
-            est.retained_delta + est.scratch_bytes;
+        const std::uint64_t admitted = encoder.RetainedBytes() + cap_before + out_growth +
+                                       est.retained_delta + est.scratch_bytes;
 
         std::uint64_t peak_tracked = encoder.RetainedBytes() + cap_before;
         std::uint64_t peak_heap = 0;
@@ -11649,9 +11643,8 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
 
       const auto est = encoder.EstimateEndMemory(identity, usage);
       const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
-      const std::uint64_t admitted =
-          encoder.RetainedBytes() + queued_cap_before + out_growth +
-          est.retained_delta + est.scratch_bytes;
+      const std::uint64_t admitted = encoder.RetainedBytes() + queued_cap_before + out_growth +
+                                     est.retained_delta + est.scratch_bytes;
 
       std::uint64_t peak_tracked = encoder.RetainedBytes() + queued_cap_before;
       std::uint64_t peak_heap = 0;
@@ -11686,8 +11679,7 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
       out.Append("0\r\n\r\n");
       sample(0);
 
-      EXPECT_EQ(out.capacity(), cap_after_reserve)
-          << "finish output reallocated past ReserveNext";
+      EXPECT_EQ(out.capacity(), cap_after_reserve) << "finish output reallocated past ReserveNext";
       EXPECT_EQ(encoder.RetainedBytes(), 0U);
       EXPECT_LE(peak_tracked, admitted);
       // glibc's mallinfo2().uordblks counts freed <=1 KiB buffers retained in
@@ -11696,8 +11688,7 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
       // heap_after_reserve is freed tcache memory, not live allocations.
       const std::uint64_t tcache_freed =
           heap_after_end > heap_after_reserve ? heap_after_end - heap_after_reserve : 0;
-      const std::uint64_t live_peak_heap =
-          peak_heap > tcache_freed ? peak_heap - tcache_freed : 0;
+      const std::uint64_t live_peak_heap = peak_heap > tcache_freed ? peak_heap - tcache_freed : 0;
       EXPECT_LE(live_peak_heap, admitted);
 
       const std::string wire = out.Flatten();
@@ -12211,13 +12202,12 @@ TEST_F(ReleaseWireTest, ACloseCoversTurnsQueuedForASlot) {
 
   const int running = HoldDriver();
   const int chat = Queue(Post(Turns({"a1", "ok", "a2"}, R"(,"stream":true)")));
-  const int messages = Queue(PostMessages(
-      R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"a1"},)"
-      R"({"role":"assistant","content":"ok"},{"role":"user","content":"a3"}]})"));
+  const int messages = Queue(
+      PostMessages(R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"a1"},)"
+                   R"({"role":"assistant","content":"ok"},{"role":"user","content":"a3"}]})"));
   const int responses = Queue(PostPath(
-      "/v1/responses",
-      R"({"model":"alpha","input":[{"role":"user","content":"a1"},)"
-      R"({"role":"assistant","content":"ok"},{"role":"user","content":"a4"}]})"));
+      "/v1/responses", R"({"model":"alpha","input":[{"role":"user","content":"a1"},)"
+                       R"({"role":"assistant","content":"ok"},{"role":"user","content":"a4"}]})"));
   const int gemini = Queue(PostPath(
       "/v1beta/models/alpha:generateContent",
       R"({"contents":[{"role":"user","parts":[{"text":"a1"}]},)"

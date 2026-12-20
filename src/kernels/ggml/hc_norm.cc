@@ -450,9 +450,8 @@ bool MoeCombineHcPrepPairs(const ggml_tensor* combine, const ggml_tensor* prep) 
   return CheckMoeCombineHcPrep(combine, prep).has_value();
 }
 
-std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw,
-                                std::uint64_t w_down_bytes, std::uint64_t w_up_bytes,
-                                std::int64_t total_t, bool fused_fold) {
+std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw, std::uint64_t w_down_bytes,
+                                std::uint64_t w_up_bytes, std::int64_t total_t, bool fused_fold) {
   if (l2_bytes == 0 || hw <= 0 || total_t <= 128) {
     return total_t;
   }
@@ -533,8 +532,8 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
     if (mm_down->type != GGML_TYPE_F32 || static_cast<std::int64_t>(meta->k) != hw ||
         mm_down->ne[0] != static_cast<std::int64_t>(meta->n) || mm_down->ne[1] != t ||
         mm_down->ne[2] != 1 || mm_down->ne[3] != 1 || !detail::Packed(mm_down) ||
-        !detail::Aligned(mm_down, 16) || !is_xn_view(mm_down->src[meta->x_src]) || mm_down->src[meta->codes_src] == nullptr ||
-        mm_down->src[meta->scales_src] == nullptr ||
+        !detail::Aligned(mm_down, 16) || !is_xn_view(mm_down->src[meta->x_src]) ||
+        mm_down->src[meta->codes_src] == nullptr || mm_down->src[meta->scales_src] == nullptr ||
         (meta->has_bias != 0 && mm_down->src[meta->bias_src] == nullptr)) {
       return detail::Rejected(
           "llmp.hc.corridor.tiled affine hc_down must read HcPrep normed into F32");
@@ -581,7 +580,8 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
       if (auto checked = CheckGemmBf16HcFold(fold); !checked) return checked;
       if (fold->src[0]->type != half_type || fold->src[1] != hc_lo || !is_xn_view(fold->src[2])) {
         return detail::Rejected(
-            "llmp.hc.corridor.tiled fold must read hc_lo and HcPrep normed with matching half type");
+            "llmp.hc.corridor.tiled fold must read hc_lo and HcPrep normed with matching half "
+            "type");
       }
     }
     add_weight(fold->src[0]);
@@ -593,8 +593,8 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
       if (mm_up->type != half_type || static_cast<std::int64_t>(meta->k) != rank ||
           static_cast<std::int64_t>(meta->n) != hw || mm_up->ne[0] != hw || mm_up->ne[1] != t ||
           mm_up->ne[2] != 1 || mm_up->ne[3] != 1 || !detail::Packed(mm_up) ||
-          !detail::Aligned(mm_up, 16) || mm_up->src[meta->x_src] != hc_lo || mm_up->src[meta->codes_src] == nullptr ||
-          mm_up->src[meta->scales_src] == nullptr ||
+          !detail::Aligned(mm_up, 16) || mm_up->src[meta->x_src] != hc_lo ||
+          mm_up->src[meta->codes_src] == nullptr || mm_up->src[meta->scales_src] == nullptr ||
           (meta->has_bias != 0 && mm_up->src[meta->bias_src] == nullptr)) {
         return detail::Rejected(
             "llmp.hc.corridor.tiled affine hc_up must read hc_lo into [hw, t] half");
@@ -673,8 +673,8 @@ std::expected<std::uint64_t, KernelFailure> PlanHcCorridorTiled(
   const ggml_tensor* mm_down = nodes[base];
   const ggml_tensor* up_node = nodes[base + 2];
   const auto align256 = [](std::uint64_t b) { return (b + 255U) & ~std::uint64_t{255}; };
-  const std::uint64_t hw =
-      static_cast<std::uint64_t>(prep->src[0]->ne[0]) * static_cast<std::uint64_t>(prep->src[0]->ne[1]);
+  const std::uint64_t hw = static_cast<std::uint64_t>(prep->src[0]->ne[0]) *
+                           static_cast<std::uint64_t>(prep->src[0]->ne[1]);
   std::uint64_t rank = 0;
   std::uint64_t scratch = 0;
   if (const auto meta = TryReadHcAffineWeightMeta(mm_down)) {

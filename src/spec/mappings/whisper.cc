@@ -637,11 +637,11 @@ const RecipeNode kFc2 =
     LayerNode("dec.fc2.{block}", "projection.spatial", kFc2P, kFc2W, Link("dec.act.{block}"));
 const RecipeNode kFfnRes = Residual("dec.next.{block}", "dec.fc2.{block}", "dec.cr.{block}");
 
-const std::array kBlockSteps{Node(kSelfLn),   Node(kSelfQ),    Node(kSelfK),     Node(kSelfV),
-                             Node(kSelfKvNew), Node(kSelfKvUpdate), Node(kSelfAttn), Node(kSelfO),
-                             Node(kSelfRes),  Node(kCrossLn),  Node(kCrossQ),    Node(kCrossAttn),
-                             Node(kCrossO),   Node(kCrossRes), Node(kFfnLn),     Node(kFc1),
-                             Node(kAct),      Node(kFc2),      Node(kFfnRes)};
+const std::array kBlockSteps{
+    Node(kSelfLn),       Node(kSelfQ),     Node(kSelfK),  Node(kSelfV),    Node(kSelfKvNew),
+    Node(kSelfKvUpdate), Node(kSelfAttn),  Node(kSelfO),  Node(kSelfRes),  Node(kCrossLn),
+    Node(kCrossQ),       Node(kCrossAttn), Node(kCrossO), Node(kCrossRes), Node(kFfnLn),
+    Node(kFc1),          Node(kAct),       Node(kFc2),    Node(kFfnRes)};
 const RecipeRepeat kBlocks{.index = "block",
                            .count = kDecLayers,
                            .body = kBlockSteps,
@@ -705,9 +705,11 @@ const std::array kHostPorts{
     RecipeSpatialOperand{
         .shape = {.width = kMaxSrc, .height = kOne, .channels = kAllCrossCh, .images = kOne},
         .encoding = format::Encoding::kF32},
-    RecipeSpatialOperand{
-        .shape = {.width = kHeadDim, .height = kTotalSelfPos, .channels = kTwoHeads, .images = kOne},
-        .encoding = format::Encoding::kF32},
+    RecipeSpatialOperand{.shape = {.width = kHeadDim,
+                                   .height = kTotalSelfPos,
+                                   .channels = kTwoHeads,
+                                   .images = kOne},
+                         .encoding = format::Encoding::kF32},
 };
 const std::array kOutputs{
     RecipeSpatialShape{.width = kOne, .height = kOne, .channels = kVocab, .images = kOne},

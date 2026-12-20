@@ -124,10 +124,10 @@ __global__ void SetRowsFp8WarpVec4Kernel(const __grid_constant__ SetRowsFp8Param
     const std::int64_t dst_row = p.ids64 ? static_cast<const std::int64_t*>(p.ids)[id_off]
                                          : static_cast<const std::int32_t*>(p.ids)[id_off];
 
-    const auto* v_row = reinterpret_cast<const float4*>(
-        p.values + row * p.val_nb1 + plane * p.val_nb2 + batch * p.val_nb3);
-    auto* d_row = reinterpret_cast<std::uint32_t*>(
-        p.dst + dst_row * p.dst_nb1 + plane * p.dst_nb2 + batch * p.dst_nb3);
+    const auto* v_row = reinterpret_cast<const float4*>(p.values + row * p.val_nb1 +
+                                                        plane * p.val_nb2 + batch * p.val_nb3);
+    auto* d_row = reinterpret_cast<std::uint32_t*>(p.dst + dst_row * p.dst_nb1 + plane * p.dst_nb2 +
+                                                   batch * p.dst_nb3);
     const std::uint32_t quads = p.ne0 >> 2U;
     for (std::uint32_t q = lane; q < quads; q += 32U) {
       const float4 fv = v_row[q];
@@ -512,15 +512,13 @@ __global__ void Fp8DecodeMmaKernel(const __grid_constant__ FlashAttnFp8Args a) {
       for (int w = 0; w < kWarps; ++w) {
         g_m = fmaxf(g_m, smem_m[w][m_idx]);
       }
-      float g_l = (a.splits == 1 && a.sinks != nullptr && !isinf(g_m))
-                      ? expf(a.sinks[head] - g_m)
-                      : 0.0f;
+      float g_l =
+          (a.splits == 1 && a.sinks != nullptr && !isinf(g_m)) ? expf(a.sinks[head] - g_m) : 0.0f;
       float w_scale[kWarps];
 #pragma unroll
       for (int w = 0; w < kWarps; ++w) {
-        const float s = (smem_l[w][m_idx] > 0.0f && !isinf(g_m))
-                            ? expf(smem_m[w][m_idx] - g_m)
-                            : 0.0f;
+        const float s =
+            (smem_l[w][m_idx] > 0.0f && !isinf(g_m)) ? expf(smem_m[w][m_idx] - g_m) : 0.0f;
         w_scale[w] = s;
         g_l += smem_l[w][m_idx] * s;
       }
@@ -592,12 +590,10 @@ __global__ void Fp8PrefillMmaKernel(const __grid_constant__ FlashAttnFp8Args a) 
   const std::uint32_t r1 = r0 + 8;
 
   std::uint32_t q_frag[kKSteps][4];
-  const float* q_ptr0 = (r0 < a.rows)
-                            ? reinterpret_cast<const float*>(a.q + r0 * a.q_nb1 + head * a.q_nb2)
-                            : nullptr;
-  const float* q_ptr1 = (r1 < a.rows)
-                            ? reinterpret_cast<const float*>(a.q + r1 * a.q_nb1 + head * a.q_nb2)
-                            : nullptr;
+  const float* q_ptr0 =
+      (r0 < a.rows) ? reinterpret_cast<const float*>(a.q + r0 * a.q_nb1 + head * a.q_nb2) : nullptr;
+  const float* q_ptr1 =
+      (r1 < a.rows) ? reinterpret_cast<const float*>(a.q + r1 * a.q_nb1 + head * a.q_nb2) : nullptr;
 #pragma unroll
   for (int ks = 0; ks < kKSteps; ++ks) {
     const int k0 = ks * 16 + tid_in_group * 2;
@@ -933,9 +929,8 @@ __global__ void FlashAttnVecFp8Kernel(const __grid_constant__ FlashAttnFp8Args a
     for (int w = 0; w < kAttnWarps; ++w) {
       g_m = fmaxf(g_m, smem_m[w]);
     }
-    float g_l = (a.splits == 1 && a.sinks != nullptr && !isinf(g_m))
-                    ? expf(a.sinks[head] - g_m)
-                    : 0.0F;
+    float g_l =
+        (a.splits == 1 && a.sinks != nullptr && !isinf(g_m)) ? expf(a.sinks[head] - g_m) : 0.0F;
     float w_scale[kAttnWarps];
 #pragma unroll
     for (int w = 0; w < kAttnWarps; ++w) {
@@ -1154,14 +1149,12 @@ std::expected<void, KernelFailure> SetRowsFp8(LaunchContext& launch, ggml_tensor
       .total_rows = rows * planes * batches,
       .ids64 = ids->type == GGML_TYPE_I64,
   };
-  const bool warp_vec4 = (p.ne0 % 4U == 0U) &&
-                         (reinterpret_cast<std::uintptr_t>(p.values) % alignof(float4) == 0U) &&
-                         (values->nb[1] % sizeof(float4) == 0U) &&
-                         (values->nb[2] % sizeof(float4) == 0U) &&
-                         (values->nb[3] % sizeof(float4) == 0U) &&
-                         (reinterpret_cast<std::uintptr_t>(p.dst) % 4U == 0U) &&
-                         (node->nb[1] % 4U == 0U) && (node->nb[2] % 4U == 0U) &&
-                         (node->nb[3] % 4U == 0U);
+  const bool warp_vec4 =
+      (p.ne0 % 4U == 0U) && (reinterpret_cast<std::uintptr_t>(p.values) % alignof(float4) == 0U) &&
+      (values->nb[1] % sizeof(float4) == 0U) && (values->nb[2] % sizeof(float4) == 0U) &&
+      (values->nb[3] % sizeof(float4) == 0U) &&
+      (reinterpret_cast<std::uintptr_t>(p.dst) % 4U == 0U) && (node->nb[1] % 4U == 0U) &&
+      (node->nb[2] % 4U == 0U) && (node->nb[3] % 4U == 0U);
   return launch.Run(base::Bytes(0), [p, warp_vec4](ggml_backend_cuda_context& ctx) {
     if (warp_vec4) {
       constexpr std::uint32_t kWarpsPerCta = kStoreWarpCtaThreads / 32;
@@ -1196,34 +1189,29 @@ std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_te
   const std::uint64_t nb1 = contiguous ? 0U : src->nb[1];
   const std::uint64_t nb2 = contiguous ? 0U : src->nb[2];
   const std::uint64_t nb3 = contiguous ? 0U : src->nb[3];
-  return launch.Run(
-      base::Bytes(0), [src_raw, dst_raw, elements, contiguous, src_aligned2, vec4, pairs,
-                       pairs_per_row, ne1, ne2, nb1, nb2, nb3](ggml_backend_cuda_context& ctx) {
-        if (!contiguous || !src_aligned2) {
-          const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
-          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
-                                                  ctx.stream());
-          ggml_cuda_kernel_launch(KvDecodeFp8F16StridedKernel, lp,
-                                  static_cast<const std::uint8_t*>(src_raw),
-                                  static_cast<__half2*>(dst_raw), pairs_per_row, ne1, ne2, nb1, nb2,
-                                  nb3, pairs);
-        } else if (vec4) {
-          const std::uint32_t quads = elements / 4U;
-          const std::uint32_t blocks = (quads + kDecodeThreads - 1U) / kDecodeThreads;
-          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
-                                                  ctx.stream());
-          ggml_cuda_kernel_launch(KvDecodeFp8F16Vec4Kernel, lp,
-                                  static_cast<const std::uint32_t*>(src_raw),
-                                  static_cast<uint2*>(dst_raw), quads);
-        } else {
-          const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
-          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
-                                                  ctx.stream());
-          ggml_cuda_kernel_launch(KvDecodeFp8F16Kernel, lp,
-                                  static_cast<const std::uint16_t*>(src_raw),
-                                  static_cast<__half2*>(dst_raw), pairs);
-        }
-      });
+  return launch.Run(base::Bytes(0), [src_raw, dst_raw, elements, contiguous, src_aligned2, vec4,
+                                     pairs, pairs_per_row, ne1, ne2, nb1, nb2,
+                                     nb3](ggml_backend_cuda_context& ctx) {
+    if (!contiguous || !src_aligned2) {
+      const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
+      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0, ctx.stream());
+      ggml_cuda_kernel_launch(
+          KvDecodeFp8F16StridedKernel, lp, static_cast<const std::uint8_t*>(src_raw),
+          static_cast<__half2*>(dst_raw), pairs_per_row, ne1, ne2, nb1, nb2, nb3, pairs);
+    } else if (vec4) {
+      const std::uint32_t quads = elements / 4U;
+      const std::uint32_t blocks = (quads + kDecodeThreads - 1U) / kDecodeThreads;
+      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0, ctx.stream());
+      ggml_cuda_kernel_launch(KvDecodeFp8F16Vec4Kernel, lp,
+                              static_cast<const std::uint32_t*>(src_raw),
+                              static_cast<uint2*>(dst_raw), quads);
+    } else {
+      const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
+      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0, ctx.stream());
+      ggml_cuda_kernel_launch(KvDecodeFp8F16Kernel, lp, static_cast<const std::uint16_t*>(src_raw),
+                              static_cast<__half2*>(dst_raw), pairs);
+    }
+  });
 }
 
 std::expected<FlashAttnFp8Plan, KernelFailure> DescribeFlashAttnVecFp8(const LaunchContext& launch,
@@ -1314,48 +1302,47 @@ std::expected<void, KernelFailure> FlashAttnVecFp8(LaunchContext& launch, ggml_t
       .softcap = softcap,
   };
   const bool has_softcap = softcap > 0.0F;
-  return launch.Run(
-      base::Bytes(plan->pool_bytes),
-      [args, head, has_softcap, use_mma_prefill, use_mma_decode,
-       pool_bytes = plan->pool_bytes](ggml_backend_cuda_context& ctx) {
-        FlashAttnFp8Args run_args = args;
-        ggml_cuda_pool_alloc<float> scratch_alloc(ctx.pool(), pool_bytes / sizeof(float));
-        if (pool_bytes > 0) {
-          run_args.partial = scratch_alloc.get();
-        }
-        if (use_mma_prefill) {
-          if (head == 64) {
-            LaunchFp8PrefillMma<64>(run_args, has_softcap, ctx.stream());
-          } else {
-            LaunchFp8PrefillMma<128>(run_args, has_softcap, ctx.stream());
-          }
-          return;
-        }
-        if (use_mma_decode) {
-          if (head == 64) {
-            LaunchFp8DecodeMma<64>(run_args, has_softcap, ctx.stream());
-          } else {
-            LaunchFp8DecodeMma<128>(run_args, has_softcap, ctx.stream());
-          }
-          return;
-        }
-        switch (head) {
-          case 64:
-            LaunchAttnDim<64>(run_args, has_softcap, ctx.stream());
-            break;
-          case 128:
-            LaunchAttnDim<128>(run_args, has_softcap, ctx.stream());
-            break;
-          case 256:
-            LaunchAttnDim<256>(run_args, has_softcap, ctx.stream());
-            break;
-          case 512:
-            LaunchAttnDim<512>(run_args, has_softcap, ctx.stream());
-            break;
-          default:
-            break;
-        }
-      });
+  return launch.Run(base::Bytes(plan->pool_bytes), [args, head, has_softcap, use_mma_prefill,
+                                                    use_mma_decode, pool_bytes = plan->pool_bytes](
+                                                       ggml_backend_cuda_context& ctx) {
+    FlashAttnFp8Args run_args = args;
+    ggml_cuda_pool_alloc<float> scratch_alloc(ctx.pool(), pool_bytes / sizeof(float));
+    if (pool_bytes > 0) {
+      run_args.partial = scratch_alloc.get();
+    }
+    if (use_mma_prefill) {
+      if (head == 64) {
+        LaunchFp8PrefillMma<64>(run_args, has_softcap, ctx.stream());
+      } else {
+        LaunchFp8PrefillMma<128>(run_args, has_softcap, ctx.stream());
+      }
+      return;
+    }
+    if (use_mma_decode) {
+      if (head == 64) {
+        LaunchFp8DecodeMma<64>(run_args, has_softcap, ctx.stream());
+      } else {
+        LaunchFp8DecodeMma<128>(run_args, has_softcap, ctx.stream());
+      }
+      return;
+    }
+    switch (head) {
+      case 64:
+        LaunchAttnDim<64>(run_args, has_softcap, ctx.stream());
+        break;
+      case 128:
+        LaunchAttnDim<128>(run_args, has_softcap, ctx.stream());
+        break;
+      case 256:
+        LaunchAttnDim<256>(run_args, has_softcap, ctx.stream());
+        break;
+      case 512:
+        LaunchAttnDim<512>(run_args, has_softcap, ctx.stream());
+        break;
+      default:
+        break;
+    }
+  });
 }
 
 }  // namespace llmp::kernels::ggml

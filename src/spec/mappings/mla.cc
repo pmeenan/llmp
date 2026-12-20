@@ -713,10 +713,10 @@ constexpr std::array kMistralHfKeys = {
 
 // The Pixtral tower and projector (P3b-2, not imported yet).
 constexpr std::array<std::string_view, 8> kMistralHfIgnoredPrefixes{
-    "vision_tower.",           "multi_modal_projector.",
-    "model.vision_tower.",     "model.multi_modal_projector.",
-    "vision_encoder.",         "vision_language_adapter.",
-    "patch_merger.",           "pre_mm_projector_norm."};
+    "vision_tower.",       "multi_modal_projector.",
+    "model.vision_tower.", "model.multi_modal_projector.",
+    "vision_encoder.",     "vision_language_adapter.",
+    "patch_merger.",       "pre_mm_projector_norm."};
 
 constexpr std::array<std::string_view, 12> kMistralHfIgnoredTensors{
     "layers.{layer}.experts.{expert}.w1.input_global_scale",
@@ -767,8 +767,7 @@ constexpr std::array kMistralHfExtras{
     ParamRule{.key = "rope_interleave", .type = kBool, .value = {.flag = true}, .optional = true},
     ParamRule{
         .key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
-    ParamRule{
-        .key = "yarn.apply_scale", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "yarn.apply_scale", .type = kBool, .value = {.flag = false}, .optional = true},
 };
 constexpr auto kMistralBaseAuxiliary = [] {
   std::array<AuxiliaryNamespace, kSafetensorsAuxiliary.size()> out = kSafetensorsAuxiliary;
@@ -909,10 +908,10 @@ constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::stri
   return SourceDialect{
       .architecture = architecture,
       .container = container,
-      .key_prefix = architecture == "mistral3" ? std::string_view("text_config")
-                                               : std::string_view{},
-      .tensor_prefix = architecture == "mistral3" ? std::string_view("language_model.")
-                                                  : std::string_view{},
+      .key_prefix =
+          architecture == "mistral3" ? std::string_view("text_config") : std::string_view{},
+      .tensor_prefix =
+          architecture == "mistral3" ? std::string_view("language_model.") : std::string_view{},
       .source_key_prefix = "text_config.",
       .layer_count_key = "block_count",
       .overrides = container == "exl3" ? std::span<const ParamOverride>(kMistralTrellisOverrides)

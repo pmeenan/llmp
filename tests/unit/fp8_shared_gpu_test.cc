@@ -554,51 +554,51 @@ TEST(SharedFp8InputsGpuTest, RmsNormPrepareAndSigmoidMulAreBitIdenticalEndToEnd)
     ASSERT_TRUE(closure);
     life->closure = std::move(*closure);
     life->node.Run();
-    auto ran = life->node.WithRequest(0, life->closure, "rms_norm_prepare_fp8", [&]() -> en::Status {
-      if (auto r = UploadWeights(*life); !r) return r;
-      for (auto& arm : life->arms) {
-        const auto& program = *arm.program;
-        std::uint64_t total = 0;
-        for (const auto& o : program.outputs()) total += o.bytes;
-        auto staged = life->step_runs.Stage(
-            program.inputs(),
-            [&](std::size_t slot, std::span<std::byte> out) -> en::Status {
-              const std::vector<float>* src =
-                  slot == 0 ? &life->x : (slot == 1 ? &norm_w : &attn_gate);
-              if (out.size() != src->size() * 4) return Error("input port size");
-              std::memcpy(out.data(), src->data(), out.size());
-              return {};
-            },
-            0);
-        if (!staged) return Error(staged.error());
-        std::vector<en::RunCopy> outputs;
-        std::uint64_t offset = 0;
-        for (const auto& o : program.outputs()) {
-          outputs.push_back(
-              {en::support::Address(life->host + kOutputOffset + offset), o.device_address,
-               o.bytes});
-          offset += o.bytes;
-        }
-        std::memset(life->host + kOutputOffset, 0x5a, total);
-        en::StepQueued queued;
-        auto done = life->node.Job(
-            life->closure,
-            [&](llmp::providers::NativeStream native) {
-              queued = life->step_runs.Queue(arm.runs, *staged, {}, program, outputs,
-                                            arm.runs.CaptureDue(true), life->stats, native);
-              if (queued.result) return sc::JobResult::kQueued;
-              return queued.before || queued.result.error().error == kn::StepError::kUnknown
-                         ? sc::JobResult::kUnknown
-                         : sc::JobResult::kNotStarted;
-            },
-            "rms_norm_prepare_fp8", 0);
-        if (!done) return done;
-        if (!queued.result) return Error(queued.result.error().detail);
-        arm.output.resize(total / 4);
-        std::memcpy(arm.output.data(), life->host + kOutputOffset, total);
-      }
-      return {};
-    });
+    auto ran =
+        life->node.WithRequest(0, life->closure, "rms_norm_prepare_fp8", [&]() -> en::Status {
+          if (auto r = UploadWeights(*life); !r) return r;
+          for (auto& arm : life->arms) {
+            const auto& program = *arm.program;
+            std::uint64_t total = 0;
+            for (const auto& o : program.outputs()) total += o.bytes;
+            auto staged = life->step_runs.Stage(
+                program.inputs(),
+                [&](std::size_t slot, std::span<std::byte> out) -> en::Status {
+                  const std::vector<float>* src =
+                      slot == 0 ? &life->x : (slot == 1 ? &norm_w : &attn_gate);
+                  if (out.size() != src->size() * 4) return Error("input port size");
+                  std::memcpy(out.data(), src->data(), out.size());
+                  return {};
+                },
+                0);
+            if (!staged) return Error(staged.error());
+            std::vector<en::RunCopy> outputs;
+            std::uint64_t offset = 0;
+            for (const auto& o : program.outputs()) {
+              outputs.push_back({en::support::Address(life->host + kOutputOffset + offset),
+                                 o.device_address, o.bytes});
+              offset += o.bytes;
+            }
+            std::memset(life->host + kOutputOffset, 0x5a, total);
+            en::StepQueued queued;
+            auto done = life->node.Job(
+                life->closure,
+                [&](llmp::providers::NativeStream native) {
+                  queued = life->step_runs.Queue(arm.runs, *staged, {}, program, outputs,
+                                                 arm.runs.CaptureDue(true), life->stats, native);
+                  if (queued.result) return sc::JobResult::kQueued;
+                  return queued.before || queued.result.error().error == kn::StepError::kUnknown
+                             ? sc::JobResult::kUnknown
+                             : sc::JobResult::kNotStarted;
+                },
+                "rms_norm_prepare_fp8", 0);
+            if (!done) return done;
+            if (!queued.result) return Error(queued.result.error().detail);
+            arm.output.resize(total / 4);
+            std::memcpy(arm.output.data(), life->host + kOutputOffset, total);
+          }
+          return {};
+        });
     ASSERT_TRUE(ran) << Failed(ran).value_or("");
     const auto& a = life->arms[0].output;
     const auto& b = life->arms[1].output;
@@ -645,24 +645,22 @@ TEST(SharedFp8InputsGpuTest, DirectSelectedFp8RowsLowerBindRunAndRejectsBadShape
   ASSERT_EQ(cudaMemset(d_ref, 0x5A, kPayload), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-  kn::TensorFacts xf{
-      .type = kn::StorageType::kF32,
-      .ne = {static_cast<std::int64_t>(kK), static_cast<std::int64_t>(kRows), 1, 1},
-      .nb = {4, kK * 4, kK * kRows * 4, kK * kRows * 4},
-      .data = d_x,
-      .bytes = kK * kRows * 4,
-      .contiguous = true,
-      .current = true,
-      .extent = kK * kRows * 4};
-  kn::TensorFacts pf{
-      .type = kn::StorageType::kI8,
-      .ne = {static_cast<std::int64_t>(kPayload), 1, 1, 1},
-      .nb = {1, kPayload, kPayload, kPayload},
-      .data = d_p,
-      .bytes = kPayload,
-      .contiguous = true,
-      .current = true,
-      .extent = kPayload};
+  kn::TensorFacts xf{.type = kn::StorageType::kF32,
+                     .ne = {static_cast<std::int64_t>(kK), static_cast<std::int64_t>(kRows), 1, 1},
+                     .nb = {4, kK * 4, kK * kRows * 4, kK * kRows * 4},
+                     .data = d_x,
+                     .bytes = kK * kRows * 4,
+                     .contiguous = true,
+                     .current = true,
+                     .extent = kK * kRows * 4};
+  kn::TensorFacts pf{.type = kn::StorageType::kI8,
+                     .ne = {static_cast<std::int64_t>(kPayload), 1, 1, 1},
+                     .nb = {1, kPayload, kPayload, kPayload},
+                     .data = d_p,
+                     .bytes = kPayload,
+                     .contiguous = true,
+                     .current = true,
+                     .extent = kPayload};
   const auto read_facts = +[](const void* h) { return *static_cast<const kn::TensorFacts*>(h); };
   kn::TensorRef x_ref(&xf, read_facts);
   kn::TensorRef p_ref(&pf, read_facts);

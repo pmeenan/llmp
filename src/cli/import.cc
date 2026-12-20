@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cli/import.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -20,9 +23,7 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #include "artifact/artifact.h"
@@ -146,16 +147,16 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   // confined to `source`.
   bool has_speaker_encoder = false;
   bool is_breeze = false;
-  if (const auto cfg_path = source / "config.json";
-      import::ResolvesInside(source, cfg_path)) {
+  if (const auto cfg_path = source / "config.json"; import::ResolvesInside(source, cfg_path)) {
     std::error_code ec;
     const bool is_file = std::filesystem::is_regular_file(cfg_path, ec);
     if (!ec && is_file) {
       const auto cfg_size = std::filesystem::file_size(cfg_path, ec);
       if (!ec && cfg_size > metadata)
-        return Failure(err, {.rule = import::Rule::kUnsupported,
-                             .reason = std::format("config.json ({} bytes) exceeds --metadata-mib ({})",
-                                                   cfg_size, metadata)});
+        return Failure(err,
+                       {.rule = import::Rule::kUnsupported,
+                        .reason = std::format("config.json ({} bytes) exceeds --metadata-mib ({})",
+                                              cfg_size, metadata)});
       if (!ec) {
         std::ifstream cfg_in(cfg_path, std::ios::binary);
         std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
@@ -256,7 +257,8 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     components.push_back(
         {.role = "speaker_encoder", .artifact = parts[3].id, .architecture = architectures[3]});
   }
-  components.push_back({.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]});
+  components.push_back(
+      {.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]});
   if (is_breeze) {
     components.push_back(
         {.role = "text_encoder", .artifact = parts[3].id, .architecture = architectures[3]});
@@ -322,8 +324,8 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
     std::string_view role, component;
     std::string id;
   };
-  std::array<Part, 3> parts{
-      Part{"encoder", "encoder", {}}, Part{"cross_kv", "cross_kv", {}}, Part{"decoder", "decoder", {}}};
+  std::array<Part, 3> parts{Part{"encoder", "encoder", {}}, Part{"cross_kv", "cross_kv", {}},
+                            Part{"decoder", "decoder", {}}};
   for (auto& part : parts) {
     std::vector<std::string_view> args{source_text, "--store",     store_text,    "--metadata-mib",
                                        mib,         "--component", part.component};
@@ -379,11 +381,10 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
       .lock = nullptr,
       .build = build,
       .architecture = "WhisperForConditionalGeneration",
-      .components = {{.role = "cross_kv", .artifact = parts[1].id, .architecture = architectures[1]},
-                     {.role = "decoder", .artifact = parts[2].id, .architecture = architectures[2]},
-                     {.role = "encoder",
-                      .artifact = parts[0].id,
-                      .architecture = architectures[0]}},
+      .components =
+          {{.role = "cross_kv", .artifact = parts[1].id, .architecture = architectures[1]},
+           {.role = "decoder", .artifact = parts[2].id, .architecture = architectures[2]},
+           {.role = "encoder", .artifact = parts[0].id, .architecture = architectures[0]}},
       .files = {},
       .expected = {},
       .spec = std::move(composed),
@@ -505,8 +506,8 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
     std::vector<std::filesystem::path> voice_paths;
     std::filesystem::directory_iterator v_it(voices_dir, ec);
     if (ec) {
-      return Failure(err, {.rule = import::Rule::kIo,
-                           .reason = "cannot list kokoro voices directory"});
+      return Failure(err,
+                     {.rule = import::Rule::kIo, .reason = "cannot list kokoro voices directory"});
     }
     for (const auto& entry : v_it) {
       std::error_code item_ec;
@@ -536,10 +537,11 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
       .lock = nullptr,
       .build = build,
       .architecture = "KokoroModel",
-      .components = {{.role = "acoustic", .artifact = parts[1].id, .architecture = architectures[1]},
-                     {.role = "generator", .artifact = parts[3].id, .architecture = architectures[3]},
-                     {.role = "predictor", .artifact = parts[0].id, .architecture = architectures[0]},
-                     {.role = "source", .artifact = parts[2].id, .architecture = architectures[2]}},
+      .components =
+          {{.role = "acoustic", .artifact = parts[1].id, .architecture = architectures[1]},
+           {.role = "generator", .artifact = parts[3].id, .architecture = architectures[3]},
+           {.role = "predictor", .artifact = parts[0].id, .architecture = architectures[0]},
+           {.role = "source", .artifact = parts[2].id, .architecture = architectures[2]}},
       .files = kept_files,
       .expected = std::move(kept_expected),
       .spec = std::move(composed),
@@ -678,8 +680,8 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     }
     i += 2;
   }
-  const import::ScopedLinkPolicy link_scope(
-      strict_links ? import::LinkPolicy::kStrictNoLinks : import::LinkPolicy::kFollowRegular);
+  const import::ScopedLinkPolicy link_scope(strict_links ? import::LinkPolicy::kStrictNoLinks
+                                                         : import::LinkPolicy::kFollowRegular);
   if (!speech_codec.empty()) {
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
         !reuse.empty() || !decision_backbone.empty() || transcode.has_value())
@@ -808,8 +810,9 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (!input) return Failure(err, input.error());
   std::vector<std::optional<base::Sha256Digest>> expected;
   if (*archive) {
-    auto identities = inkling_dspark_sidecar ? import::ArchiveFileIdentities(**archive, input->files)
-                                             : import::ArchiveIdentities(**archive, *input);
+    auto identities = inkling_dspark_sidecar
+                          ? import::ArchiveFileIdentities(**archive, input->files)
+                          : import::ArchiveIdentities(**archive, *input);
     if (!identities) return Failure(err, identities.error());
     expected = std::move(*identities);
   }

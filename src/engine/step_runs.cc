@@ -280,8 +280,8 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
 std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     StepPlanRuns& runs, const Copies& inputs,
     const std::function<bool(providers::NativeStream)>& between, const kn::StepProgram& program,
-    std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
-    bool warm, const providers::ConditionalRelayParams* conditional_params_dev) const {
+    std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native, bool warm,
+    const providers::ConditionalRelayParams* conditional_params_dev) const {
   RecordingNote note = Before();
   const std::size_t free_before =
       providers::QueryDeviceMemory().value_or(providers::DeviceMemoryInfo{}).free;
@@ -426,8 +426,7 @@ StepQueued StepRuns::QueueConditional(const StepPlanRuns& runs, const Copies& in
                                       const providers::ConditionalRelayParams* params_host,
                                       std::uint64_t params_dev_addr,
                                       std::span<const RunCopy> outputs,
-                                      std::uint64_t ran_flag_dev_addr,
-                                      std::uint32_t* ran_flag_host,
+                                      std::uint64_t ran_flag_dev_addr, std::uint32_t* ran_flag_host,
                                       providers::NativeStream native) const {
   StepQueued q;
   if (launch_ == nullptr || !runs.graph || !runs.conditional || params_host == nullptr ||
@@ -443,7 +442,8 @@ StepQueued StepRuns::QueueConditional(const StepPlanRuns& runs, const Copies& in
     if (const providers::DeviceStatus copied = providers::CopyAsync(
             native, Pointer(to), staging + at, bytes, providers::CopyKind::kHostToDevice);
         !copied.ok()) {
-      q.result = std::unexpected(Unknown(std::format("a conditional input copy: {}", copied.text())));
+      q.result =
+          std::unexpected(Unknown(std::format("a conditional input copy: {}", copied.text())));
       return q;
     }
   }
@@ -466,9 +466,9 @@ StepQueued StepRuns::QueueConditional(const StepPlanRuns& runs, const Copies& in
     }
   }
   if (ran_flag_host != nullptr && ran_flag_dev_addr != 0) {
-    if (const providers::DeviceStatus copied = providers::CopyAsync(
-            native, ran_flag_host, Pointer(ran_flag_dev_addr), sizeof(std::uint32_t),
-            providers::CopyKind::kDeviceToHost);
+    if (const providers::DeviceStatus copied =
+            providers::CopyAsync(native, ran_flag_host, Pointer(ran_flag_dev_addr),
+                                 sizeof(std::uint32_t), providers::CopyKind::kDeviceToHost);
         !copied.ok()) {
       q.result =
           std::unexpected(Unknown(std::format("a conditional ran-flag copy: {}", copied.text())));

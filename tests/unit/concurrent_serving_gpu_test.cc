@@ -282,18 +282,18 @@ class ConcurrentServingGpu : public ::testing::Test {
     auto* served = server_->Find(alias);
     if (served == nullptr || !served->llm()) return "no such LLM";
     auto& model = static_cast<rt::Llm&>(*served);
-    std::string text = std::format("{} branches, capacity {}, active {}, concurrent {}:",
-                                   model.branches(), model.generation_wave_capacity(),
-                                   model.residency().active, backend_->Concurrent(alias));
+    std::string text = std::format(
+        "{} branches, capacity {}, active {}, concurrent {}:", model.branches(),
+        model.generation_wave_capacity(), model.residency().active, backend_->Concurrent(alias));
     for (std::size_t i = 0; i < model.branches(); ++i) {
       auto branch = model.branch(i);
       if (!branch) {
         text += std::format(" [{}: {}]", i, branch.error());
         continue;
       }
-      text += std::format(" [{}: held {}, retained {}, idle {}]", i,
-                          (*branch)->HeldByContinuation(), (*branch)->HasRetainedState(),
-                          model.BranchIdle(**branch));
+      text +=
+          std::format(" [{}: held {}, retained {}, idle {}]", i, (*branch)->HeldByContinuation(),
+                      (*branch)->HasRetainedState(), model.BranchIdle(**branch));
     }
     return text;
   }

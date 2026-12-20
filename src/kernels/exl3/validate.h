@@ -63,8 +63,8 @@ inline constexpr std::array<int, 10> kTileN{0,   128, 128, 256, 512,
                                             128, 128, 128, 128, 128};  // EXL3_GEMM_TILESIZE_N
 inline constexpr std::array<int, 10> kBlockDim{0,   256, 512, 512, 256,
                                                512, 512, 512, 256, 256};  // EXL3_GEMM_BLOCKDIM
-inline constexpr int kGemmSharedMemory = 90 * 1024;                 // SMEM_MAX
-inline constexpr int kGemvMaxRows = 8;                              // EXL3_GEMV_MAX_M
+inline constexpr int kGemmSharedMemory = 90 * 1024;                       // SMEM_MAX
+inline constexpr int kGemvMaxRows = 8;                                    // EXL3_GEMV_MAX_M
 // The device context's lock slots: MAX_TILES_C split-K locks, then
 // 2 * MAX_BARRIERS barrier counters and sense words, then MOE_SCHED_INTS,
 // 2 grid-barrier ints, and EXL3_SLOT_FLOATS partial-sum slots (v1.7.0).

@@ -827,9 +827,9 @@ void CompareAcceptedStates(const States& got, const States& want, const States& 
       }
       if (name.starts_with("conv.") || name.starts_with("recurrent.") || name == "ple_conv.2") {
         ASSERT_EQ(full->second.bytes.size(), blob.bytes.size()) << name;
-        EXPECT_NE(std::memcmp(found->second.bytes.data(), full->second.bytes.data(),
-                              blob.bytes.size()),
-                  0)
+        EXPECT_NE(
+            std::memcmp(found->second.bytes.data(), full->second.bytes.data(), blob.bytes.size()),
+            0)
             << "owner " << owner << " state " << name << " did not roll back unaccepted rows";
       }
       if (name.starts_with("conv.") || name.starts_with("recurrent.")) {

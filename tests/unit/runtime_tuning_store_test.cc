@@ -21,8 +21,8 @@ namespace fs = std::filesystem;
 
 fs::path MakeTempStateDir(const char* tag) {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-  const fs::path dir = fs::temp_directory_path() /
-                       ("llmp-w37f-" + std::string(tag) + "-" + std::to_string(now));
+  const fs::path dir =
+      fs::temp_directory_path() / ("llmp-w37f-" + std::string(tag) + "-" + std::to_string(now));
   fs::create_directories(dir);
   return dir;
 }

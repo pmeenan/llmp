@@ -245,19 +245,18 @@ std::expected<void, KernelFailure> CheckMulMatQAddImpl(const ggml_tensor* produc
     return checked;
   }
   const ggml_tensor* residual = add->src[0] == product ? add->src[1] : add->src[0];
-  if (!Bound(residual) || !Bound(add) || !AllSane({residual, add}) || !AllCurrent({residual, add}) ||
-      !IsF32(residual) || !IsF32(add) || !ggml_are_same_shape(product, residual) ||
-      !ggml_are_same_shape(product, add) || !Aligned(residual, sizeof(float)) ||
-      !Aligned(add, sizeof(float)) || !StridesFitInt(residual) || !StridesFitInt(add) ||
-      !ElementSpanFitsInt(residual) || !ElementSpanFitsInt(add) ||
-      residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
+  if (!Bound(residual) || !Bound(add) || !AllSane({residual, add}) ||
+      !AllCurrent({residual, add}) || !IsF32(residual) || !IsF32(add) ||
+      !ggml_are_same_shape(product, residual) || !ggml_are_same_shape(product, add) ||
+      !Aligned(residual, sizeof(float)) || !Aligned(add, sizeof(float)) ||
+      !StridesFitInt(residual) || !StridesFitInt(add) || !ElementSpanFitsInt(residual) ||
+      !ElementSpanFitsInt(add) || residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
       residual->nb[1] % sizeof(float) != 0 || residual->nb[2] % sizeof(float) != 0 ||
       residual->nb[3] % sizeof(float) != 0 || add->nb[1] % sizeof(float) != 0 ||
       add->nb[2] % sizeof(float) != 0 || add->nb[3] % sizeof(float) != 0) {
     return Rejected("MMQ residual add requires same-shape F32 residual and destination");
   }
-  if (Overlap(add, product->src[0]) ||
-      (check_input_disjoint && Overlap(add, product->src[1])) ||
+  if (Overlap(add, product->src[0]) || (check_input_disjoint && Overlap(add, product->src[1])) ||
       (Overlap(add, residual) &&
        (add->data != residual->data || !std::ranges::equal(add->nb, residual->nb)))) {
     return Rejected("MMQ residual add destination overlaps weights, input, or shifted residual");
@@ -349,8 +348,7 @@ std::expected<void, KernelFailure> CheckMulMatIdQ2D2r(const ggml_tensor* node) {
   // halves, then decodes the expert with a signed shift. Keep its high bit
   // clear. All raw strides are bounded before the launcher's arithmetic.
   if (!IsF32(node) || w->type != GGML_TYPE_Q2_K || w->ne[0] % 512 != 0 || w->ne[1] % 2 != 0 ||
-      w->ne[2] > 32768 ||
-      x->ne[1] != ids->ne[0] || !ggml_is_contiguous(node) || !assignments ||
+      w->ne[2] > 32768 || x->ne[1] != ids->ne[0] || !ggml_is_contiguous(node) || !assignments ||
       *assignments > 65535ULL * 64ULL ||
       ((*assignments + 63) / 64) + static_cast<std::uint64_t>(w->ne[2]) > 65535 ||
       w->nb[1] > UINT32_MAX || w->nb[1] % 4 != 0 || w->nb[2] % 4 != 0 ||
@@ -376,9 +374,9 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
   const ggml_tensor* a = first->src[0];
   const ggml_tensor* b = second->src[0];
   if (!IsF32(first) || !IsF32(second) || a->type != b->type ||
-      first->op_params[3] != second->op_params[3] ||
-      first->src[1] != second->src[1] || first->src[2] != second->src[2] ||
-      !std::ranges::equal(a->ne, b->ne) || !std::ranges::equal(first->ne, second->ne) ||
+      first->op_params[3] != second->op_params[3] || first->src[1] != second->src[1] ||
+      first->src[2] != second->src[2] || !std::ranges::equal(a->ne, b->ne) ||
+      !std::ranges::equal(first->ne, second->ne) ||
       first->nb[2] / first->nb[1] != second->nb[2] / second->nb[1]) {
     return Rejected("paired expert products need one type, precision, shapes, activation and ids");
   }
@@ -477,8 +475,7 @@ bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second)
   const auto* ids = first->src[2];
   const std::int64_t tokens = source->ne[2];
   const bool is_q8_pair = IsMulMatIdQPairGluQ8Type(weights->type) && first->op_params[3] == 0;
-  const bool is_mxfp4_f8 =
-      weights->type == GGML_TYPE_MXFP4 && first->op_params[3] == GGML_PREC_F8;
+  const bool is_mxfp4_f8 = weights->type == GGML_TYPE_MXFP4 && first->op_params[3] == GGML_PREC_F8;
   const std::int64_t min_experts = 16;
   return (is_q8_pair || is_mxfp4_f8) && weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 &&
          weights->ne[1] >= 128 && weights->ne[1] % 128 == 0 && weights->ne[2] >= min_experts &&
@@ -586,10 +583,9 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
     const bool q8_pair = IsMulMatIdQPairGluQ8Type(glu->src[1]->src[0]->type) &&
                          glu->src[1]->op_params[3] == 0 && down->op_params[3] == 0 &&
                          MulMatIdQCompactPrequantLayout(down->src[0]->type) >= 0;
-    const bool mxfp4_f8 = down->src[0]->type == GGML_TYPE_MXFP4 &&
-                          down->op_params[3] == GGML_PREC_F8 &&
-                          glu->src[1]->src[0]->type == GGML_TYPE_MXFP4 &&
-                          glu->src[1]->op_params[3] == GGML_PREC_F8;
+    const bool mxfp4_f8 =
+        down->src[0]->type == GGML_TYPE_MXFP4 && down->op_params[3] == GGML_PREC_F8 &&
+        glu->src[1]->src[0]->type == GGML_TYPE_MXFP4 && glu->src[1]->op_params[3] == GGML_PREC_F8;
     if (!q8_pair && !mxfp4_f8) {
       return false;
     }
@@ -772,8 +768,8 @@ std::expected<void, KernelFailure> CheckMulMatQPrequant(const ggml_tensor* produ
                                                         const ggml_tensor* add) {
   if (product == nullptr || product->op != GGML_OP_MUL_MAT || product->src[1] == nullptr ||
       MulMatQGluQ8Layout(product) < 0 || product->src[1]->ne[0] % 512 != 0 ||
-      product->src[1]->ne[2] != 1 || product->src[1]->ne[3] != 1 ||
-      product->src[0]->ne[2] != 1 || product->src[0]->ne[3] != 1 || !Packed(product->src[1])) {
+      product->src[1]->ne[2] != 1 || product->src[1]->ne[3] != 1 || product->src[0]->ne[2] != 1 ||
+      product->src[0]->ne[3] != 1 || !Packed(product->src[1])) {
     return Rejected("not a dense prequantized Q8_1 MMQ product");
   }
   constexpr std::uint64_t kBlockBytes = 144;
@@ -2110,7 +2106,8 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
   const ggml_tensor* v = node->src[2];
   const ggml_tensor* sinks = node->src[4];
   if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
-      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16 && node->type != GGML_TYPE_F16) ||
+      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16 &&
+       node->type != GGML_TYPE_F16) ||
       k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
     return Rejected("F32/F16 Q, F16 K and V, into F32/BF16/F16");
   }
@@ -2318,9 +2315,9 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node)
     return Rejected("flash attention on an empty or unmeasurable tensor");
   }
   if ((k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != v->ne[3]) ||
-      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 ||
-      (shape_512 && k->ne[2] != 1) || node->ne[0] != v->ne[0] || node->ne[1] != q->ne[2] ||
-      node->ne[2] != q->ne[1] || node->ne[3] != 1) {
+      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || (shape_512 && k->ne[2] != 1) ||
+      node->ne[0] != v->ne[0] || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] ||
+      node->ne[3] != 1) {
     return Rejected("multi-head attention whose shapes do not follow ggml_flash_attn_ext's");
   }
   if (shape_320 && (q->ne[2] / k->ne[2]) % 32 != 0) {

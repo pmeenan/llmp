@@ -78,8 +78,8 @@ TEST(KernelAutotuneGpuTest, Exl3DeviceGemvPlanRespectsTunedOverride) {
   // On sm_121 at 2 bpw rows=4, k=5120, n=12288, analytical heuristic declines
   // GEMV, while tuned_prefer_gemv=true admits it and tuned_prefer_gemv=false
   // declines it.
-  const auto analytical = kernels::exl3::DeviceGemvPlan(121, format::Codebook::kMcg, 4, 5120,
-                                                        12288, 2, 96, 96, false, std::nullopt);
+  const auto analytical = kernels::exl3::DeviceGemvPlan(121, format::Codebook::kMcg, 4, 5120, 12288,
+                                                        2, 96, 96, false, std::nullopt);
   const auto forced_on = kernels::exl3::DeviceGemvPlan(121, format::Codebook::kMcg, 4, 5120, 12288,
                                                        2, 96, 96, false, true);
   const auto forced_off = kernels::exl3::DeviceGemvPlan(121, format::Codebook::kMcg, 4, 5120, 12288,
@@ -120,9 +120,9 @@ void RaceRealStreamFills(bool bound_time) {
        .build = "b1",
        .variant = "slow",
        .version = 1,
-       .capability = execution::Capability{.op = ir::Primitive(ir::Op::kMatMul),
-                                           .operands = kRules,
-                                           .priority = 10}},
+       .capability =
+           execution::Capability{
+               .op = ir::Primitive(ir::Op::kMatMul), .operands = kRules, .priority = 10}},
       {.name = "gpu.bench.fast",
        .operation = ir::Primitive(ir::Op::kMatMul),
        .source = "bench",
@@ -130,16 +130,17 @@ void RaceRealStreamFills(bool bound_time) {
        .build = "b1",
        .variant = "fast",
        .version = 1,
-       .capability = execution::Capability{.op = ir::Primitive(ir::Op::kMatMul),
-                                           .operands = kRules,
-                                           .priority = 5}},
+       .capability =
+           execution::Capability{
+               .op = ir::Primitive(ir::Op::kMatMul), .operands = kRules, .priority = 5}},
   };
   auto reg = execution::Registry::Create(std::move(impls));
   ASSERT_TRUE(reg.has_value());
 
-  planner::DeviceFacts pfacts{.device_class = "sm_" + std::to_string(facts->architecture / 10),
-                              .arch = facts->architecture / 10,
-                              .multiprocessors = static_cast<std::uint32_t>(facts->multiprocessors)};
+  planner::DeviceFacts pfacts{
+      .device_class = "sm_" + std::to_string(facts->architecture / 10),
+      .arch = facts->architecture / 10,
+      .multiprocessors = static_cast<std::uint32_t>(facts->multiprocessors)};
   const planner::Policy policy{};
   const planner::SelectionView sel(*reg, pfacts, policy, false, false);
 
@@ -158,13 +159,12 @@ void RaceRealStreamFills(bool bound_time) {
   const CandidateTimer timer = [&](std::string_view impl, const AutotuneShapeCandidate&,
                                    std::uint64_t) -> std::expected<double, std::string> {
     const std::size_t fill_bytes = (impl == "gpu.bench.slow") ? kBytes : (kBytes / 8);
-    return TimeOnDeviceStream(
-        *dev->execution, *stream, 1, 4,
-        [&](providers::NativeStream s) -> std::expected<void, std::string> {
-          const auto st = providers::FillAsync(s, scratch, 0, fill_bytes);
-          if (!st.ok()) return std::unexpected(st.text());
-          return {};
-        });
+    return TimeOnDeviceStream(*dev->execution, *stream, 1, 4,
+                              [&](providers::NativeStream s) -> std::expected<void, std::string> {
+                                const auto st = providers::FillAsync(s, scratch, 0, fill_bytes);
+                                if (!st.ok()) return std::unexpected(st.text());
+                                return {};
+                              });
   };
 
   AutotuneOptions opts;
@@ -223,13 +223,14 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
   auto stream = dev->execution->CreateStream();
   ASSERT_TRUE(stream.has_value()) << stream.error().detail;
 
-  auto primary =
-      kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream, {});
+  auto primary = kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream, {});
   ASSERT_TRUE(primary.has_value()) << primary.error();
-  ASSERT_TRUE((*primary)->FundConstruction([](std::uint64_t) { return true; }, [](std::uint64_t) {})
+  ASSERT_TRUE((*primary)
+                  ->FundConstruction([](std::uint64_t) { return true; }, [](std::uint64_t) {})
                   .has_value());
   ASSERT_TRUE((*primary)
-                  ->Declare({}, [](std::uint64_t) { return true; }, [](std::uint64_t) {})
+                  ->Declare(
+                      {}, [](std::uint64_t) { return true; }, [](std::uint64_t) {})
                   .has_value());
 
   const planner::DeviceFacts& dev_facts = (*primary)->device();
@@ -307,8 +308,7 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
       cfg, dev_facts, registry, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
       [&]() {
         kernels::DeviceBackendOptions probe_opts{
-            .lower = {.device_masks = true, .frozen_host_masks = false},
-            .lanes = {}};
+            .lower = {.device_masks = true, .frozen_host_masks = false}, .lanes = {}};
         return kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream,
                                                   std::move(probe_opts));
       },
@@ -327,10 +327,8 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
       << "expected at least two real GGML candidates to lower and execute";
   EXPECT_GE(res->candidates_succeeded, 2U)
       << "expected at least two real GGML candidates to succeed lowering & GPU timing"
-      << " (shapes_tested=" << res->shapes_tested
-      << ", candidates_timed=" << res->candidates_timed
-      << ", winners_found=" << res->winners_found
-      << ", last_error=" << res->last_error << ")";
+      << " (shapes_tested=" << res->shapes_tested << ", candidates_timed=" << res->candidates_timed
+      << ", winners_found=" << res->winners_found << ", last_error=" << res->last_error << ")";
   EXPECT_GT(res->elapsed_ms, 0.0);
   // Every recorded winner (if any) must carry a supported op and measured_winner == true.
   for (const auto& win : res->tuned.shapes()) {
@@ -352,8 +350,7 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
         *stream,
         [&]() {
           kernels::DeviceBackendOptions probe_opts{
-              .lower = {.device_masks = true, .frozen_host_masks = false},
-              .lanes = {}};
+              .lower = {.device_masks = true, .frozen_host_masks = false}, .lanes = {}};
           return kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream,
                                                     std::move(probe_opts));
         },
@@ -361,8 +358,7 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
         [](std::uint64_t) { return true; }, [](std::uint64_t) {});
     ASSERT_TRUE(extra_res.has_value()) << extra_res.error();
     EXPECT_GE(extra_res->candidates_succeeded, 2U)
-        << "op=" << ir::OpKeyName(extra_shape.op)
-        << " shapes_tested=" << extra_res->shapes_tested
+        << "op=" << ir::OpKeyName(extra_shape.op) << " shapes_tested=" << extra_res->shapes_tested
         << " candidates_timed=" << extra_res->candidates_timed
         << " last_error=" << extra_res->last_error;
   }

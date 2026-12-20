@@ -122,7 +122,7 @@ class ExtentSuballocator {
     Bytes size;
   };
   struct SlabRecord {
-    Bytes size;  // multiple of extent_size_
+    Bytes size;               // multiple of extent_size_
     std::vector<Hole> holes;  // sorted by offset, non-overlapping, coalesced
     std::size_t live_blocks = 0;
     std::size_t pin_count = 0;

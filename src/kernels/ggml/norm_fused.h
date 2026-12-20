@@ -52,8 +52,10 @@ bool AddLayerNormAffinePairs(const ggml_tensor* res_add, const ggml_tensor* norm
 std::expected<void, KernelFailure> CheckAddLayerNormAffine(
     const ggml_tensor* res_add, const ggml_tensor* norm, const ggml_tensor* mul,
     const ggml_tensor* add, const ggml_tensor* scale_mul, const ggml_tensor* bf16_out);
-std::expected<void, KernelFailure> RunAddLayerNormAffine(
-    LaunchContext& launch, ggml_tensor* res_add, ggml_tensor* norm, ggml_tensor* mul,
-    ggml_tensor* add, ggml_tensor* scale_mul, ggml_tensor* bf16_out);
+std::expected<void, KernelFailure> RunAddLayerNormAffine(LaunchContext& launch,
+                                                         ggml_tensor* res_add, ggml_tensor* norm,
+                                                         ggml_tensor* mul, ggml_tensor* add,
+                                                         ggml_tensor* scale_mul,
+                                                         ggml_tensor* bf16_out);
 }  // namespace llmp::kernels::ggml
 #endif  // LLMP_KERNELS_GGML_NORM_FUSED_H_

@@ -1439,9 +1439,9 @@ TEST(CudaConditionalGraphTest, GuardAndRelaySemanticsOnDevice) {
     ASSERT_EQ(cudaMemcpyAsync(params_dev, &params, sizeof(params), cudaMemcpyHostToDevice, stream),
               cudaSuccess);
     ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
-    ASSERT_EQ(cudaMemcpyAsync(&out_ran, ran_flag_dev, sizeof(out_ran), cudaMemcpyDeviceToHost,
-                              stream),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(&out_ran, ran_flag_dev, sizeof(out_ran), cudaMemcpyDeviceToHost, stream),
+        cudaSuccess);
     ASSERT_EQ(cudaMemcpyAsync(&out_state, state_dst_dev, sizeof(out_state), cudaMemcpyDeviceToHost,
                               stream),
               cudaSuccess);
@@ -1625,8 +1625,8 @@ void RunPipelinedConditionalSteps(bool bound_gap) {
   auto cond_graph = llmp::providers::EndRecordingConditional(native, params_dev);
   ASSERT_TRUE(cond_graph.has_value()) << cond_graph.error().text();
 
-  auto pinned_ctrl = llmp::providers::AllocatePinned(2 * sizeof(llmp::providers::ConditionalRelayParams) +
-                                                     3 * sizeof(std::uint32_t));
+  auto pinned_ctrl = llmp::providers::AllocatePinned(
+      2 * sizeof(llmp::providers::ConditionalRelayParams) + 3 * sizeof(std::uint32_t));
   ASSERT_TRUE(pinned_ctrl.has_value());
   auto* params_host = static_cast<llmp::providers::ConditionalRelayParams*>(*pinned_ctrl);
   auto* ran_host = reinterpret_cast<std::uint32_t*>(params_host + 2);
@@ -1724,9 +1724,10 @@ void RunPipelinedConditionalSteps(bool bound_gap) {
   }
   pipe_gap_ms /= static_cast<double>(kPipeSteps - 1);
 
-  std::println("1400-node graph ({} steps): baseline gap={:.3f} ms/step (wall={:.2f} ms), "
-               "pipelined gap={:.3f} ms/step (wall={:.2f} ms)",
-               kPipeSteps, base_gap_ms, base_wall_ms, pipe_gap_ms, pipe_wall_ms);
+  std::println(
+      "1400-node graph ({} steps): baseline gap={:.3f} ms/step (wall={:.2f} ms), "
+      "pipelined gap={:.3f} ms/step (wall={:.2f} ms)",
+      kPipeSteps, base_gap_ms, base_wall_ms, pipe_gap_ms, pipe_wall_ms);
 
   if (bound_gap) {
     // Pipelining must eliminate almost the entire inter-step GPU idle gap.

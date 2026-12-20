@@ -410,10 +410,10 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
                  alone);
           }
           SCOPED_TRACE("one-column against the recorded heads");
-          Close(alone,
-                want.subspan(column * static_cast<std::size_t>(rows),
-                             static_cast<std::size_t>(rows)),
-                1e-5F);
+          Close(
+              alone,
+              want.subspan(column * static_cast<std::size_t>(rows), static_cast<std::size_t>(rows)),
+              1e-5F);
           if (alone.size() != static_cast<std::size_t>(rows) || got.size() != want.size()) continue;
           const auto best = std::max_element(alone.begin(), alone.end()) - alone.begin();
           const auto joined =

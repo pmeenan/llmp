@@ -2229,10 +2229,11 @@ TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
                                           .version = 1,
                                           .params = {{"scale", 1.0}},
                                           .weights = {{.role = "table", .tensor = "emb.weight"}}};
-  attn_stage.heads.output = sp::ComponentRef{.kind = "head.linear",
-                                             .version = 1,
-                                             .params = {{"rows", std::int64_t{64}}},
-                                             .weights = {{.role = "weight", .tensor = "out.weight"}}};
+  attn_stage.heads.output =
+      sp::ComponentRef{.kind = "head.linear",
+                       .version = 1,
+                       .params = {{"rows", std::int64_t{64}}},
+                       .weights = {{.role = "weight", .tensor = "out.weight"}}};
   {
     sp::ComponentRef attn{.kind = "attention.dense", .version = 1};
     attn.params.push_back({"placement", std::string("pre")});

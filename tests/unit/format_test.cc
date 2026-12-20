@@ -569,10 +569,9 @@ TEST(FormatTest, LosslessIsExactValueInclusion) {
 // Lossless from its own encoding: an F16 KV cache stores exactly as F16 or
 // F32, lossily as BF16 or any block; an F32 recurrent state only as F32.
 TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
-  const std::vector<Encoding> want = {Encoding::kF32,    Encoding::kF16,  Encoding::kBF16,
-                                      Encoding::kF8E4M3, Encoding::kQ4_0, Encoding::kQ4_1,
-                                      Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ8_0,
-                                      Encoding::kQ16_0};
+  const std::vector<Encoding> want = {
+      Encoding::kF32,  Encoding::kF16,  Encoding::kBF16, Encoding::kF8E4M3, Encoding::kQ4_0,
+      Encoding::kQ4_1, Encoding::kQ5_0, Encoding::kQ5_1, Encoding::kQ8_0,   Encoding::kQ16_0};
   const auto states = format::StateEncodings();
   EXPECT_EQ(std::vector<Encoding>(states.begin(), states.end()), want);
   for (const format::EncodingInfo& info : format::Encodings()) {

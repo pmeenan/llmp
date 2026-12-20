@@ -1470,8 +1470,7 @@ constexpr std::array kMiniCpm5MoeParams = {
 };
 
 constexpr std::array kMiniCpm5MoeDialects{
-    SourceDialect{
-        .architecture = "minicpm5_moe", .container = "gguf", .auxiliary = kGgufAuxiliary},
+    SourceDialect{.architecture = "minicpm5_moe", .container = "gguf", .auxiliary = kGgufAuxiliary},
 };
 
 }  // namespace

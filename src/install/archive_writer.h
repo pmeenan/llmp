@@ -71,7 +71,7 @@ struct ArchiveInstallRequest {
   std::string repo;
   std::string revision = "main";
   std::filesystem::path archive_root;
-  std::filesystem::path installed_store;  // optional, for space-check removal candidates
+  std::filesystem::path installed_store;    // optional, for space-check removal candidates
   std::optional<std::string> quant_filter;  // glob or substring filter for GGUF/variant selection
   bool init_root = false;
   HfClientOptions client_options;
@@ -96,8 +96,7 @@ struct ArchiveInstallResult {
 // Downloads missing selected files for `req.repo@req.revision` into
 // `req.archive_root/hf/<repo>@<commit>/`, writes `llmp-archive.json` atomically,
 // and emits a `revision` catalog event.
-std::expected<ArchiveInstallResult, std::string> InstallToArchive(
-    const ArchiveInstallRequest& req);
+std::expected<ArchiveInstallResult, std::string> InstallToArchive(const ArchiveInstallRequest& req);
 
 // Writes an immutable catalog event (`catalog/events/<id>.json`) atomically.
 std::expected<std::filesystem::path, std::string> WriteCatalogEvent(

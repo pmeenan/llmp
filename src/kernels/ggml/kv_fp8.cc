@@ -142,8 +142,8 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   }
   const std::int64_t max_rows = shape_512 ? 65535 : 64;
   if (q->ne[1] < 1 || q->ne[1] > max_rows || k->ne[2] != 1 || v->ne[2] != 1 || q->ne[3] != 1 ||
-      k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != k->ne[1] || q->ne[2] <= 0 ||
-      q->ne[2] > 65535 || k->ne[1] <= 0 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max ||
+      k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != k->ne[1] || q->ne[2] <= 0 || q->ne[2] > 65535 ||
+      k->ne[1] <= 0 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max ||
       node->ne[0] != v->ne[0] || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] ||
       node->ne[3] != 1) {
     return Rejected("FP8 MLA attention shapes unsupported");
@@ -158,13 +158,11 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   }
   const float scale = ParamF32(node, 0);
   if (!(scale > 0.0F) || !std::isfinite(scale) || ParamF32(node, 1) != 0.0F ||
-      ParamF32(node, 2) != 0.0F || node->op_params[3] != GGML_PREC_F32 ||
-      node->op_params[4] != 0) {
+      ParamF32(node, 2) != 0.0F || node->op_params[3] != GGML_PREC_F32 || node->op_params[4] != 0) {
     return Rejected("FP8 MLA attention requires positive finite scale, no ALiBi/softcap/sparse");
   }
-  const std::uint64_t expected_cell_bytes =
-      MlaFp8CellBytes(static_cast<std::uint64_t>(v->ne[0]),
-                      static_cast<std::uint64_t>(q->ne[0] - v->ne[0]));
+  const std::uint64_t expected_cell_bytes = MlaFp8CellBytes(
+      static_cast<std::uint64_t>(v->ne[0]), static_cast<std::uint64_t>(q->ne[0] - v->ne[0]));
   if (q->nb[0] != sizeof(float) || !Aligned(q, sizeof(float)) || q->nb[1] % sizeof(float) != 0 ||
       q->nb[2] % sizeof(float) != 0 || k->nb[0] != 1 || !Aligned(k, 16) ||
       k->nb[1] != expected_cell_bytes || !Packed(node) || !Aligned(node, 8)) {
@@ -361,8 +359,7 @@ bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
   if (nb[0] != 1) return false;
   const std::uint64_t row_bytes = ne[0];
   if (row_bytes == 0) return false;
-  constexpr auto kMaxStride =
-      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  constexpr auto kMaxStride = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   bool contiguous = true;
   std::uint64_t logical_stride = row_bytes;
   struct Axis {
@@ -495,8 +492,8 @@ bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
   for (std::size_t i = 0; i < count; ++i) {
     for (std::size_t step = 1; step < count; ++step) {
       const std::size_t j = (i + step) % count;
-      const std::uint64_t fwd = (j > i) ? (planes[j].rem - planes[i].rem)
-                                        : ((s_a - planes[i].rem) + planes[j].rem);
+      const std::uint64_t fwd =
+          (j > i) ? (planes[j].rem - planes[i].rem) : ((s_a - planes[i].rem) + planes[j].rem);
       if (fwd >= row_bytes) break;
       const std::uint64_t off_a = planes[i].off;
       const std::uint64_t off_b = planes[j].off;
@@ -546,8 +543,8 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
       node->type != GGML_TYPE_F16 || node->view_src != dst || node->view_offs != 0) {
     return Rejected("FP8 KV decode expects E4M3 (I8) source into F16 destination");
   }
-  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
-      !ggml_are_same_shape(src, dst) || src->nb[0] != 1 || !Packed(dst)) {
+  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) || !ggml_are_same_shape(src, dst) ||
+      src->nb[0] != 1 || !Packed(dst)) {
     return Rejected("FP8 KV decode requires matching source and packed F16 destination");
   }
   const std::uint64_t elements = static_cast<std::uint64_t>(ggml_nelements(src));
@@ -583,13 +580,12 @@ std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* nod
       node->type != GGML_TYPE_F16 || node->view_src != dst || node->view_offs != 0) {
     return Rejected("MLA FP8 KV decode expects split-precision E4M3 (I8) source into F16 dst");
   }
-  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
-      !ggml_are_same_shape(src, dst) || !Packed(dst) || src->ne[3] != 1) {
+  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) || !ggml_are_same_shape(src, dst) ||
+      !Packed(dst) || src->ne[3] != 1) {
     return Rejected("MLA FP8 KV decode requires matching shapes and packed F16 destination");
   }
   const std::uint64_t kd = static_cast<std::uint64_t>(src->ne[0]);
-  const bool single_3d =
-      src->ne[1] == 1 && src->ne[2] == 1 && src->nb[1] == kd && src->nb[2] > kd;
+  const bool single_3d = src->ne[1] == 1 && src->ne[2] == 1 && src->nb[1] == kd && src->nb[2] > kd;
   const bool is_2d = src->ne[2] == 1 && !single_3d;
   const bool is_3d = src->ne[1] == 1 && src->ne[2] >= 1;
   if (!is_2d && !is_3d) {
@@ -597,12 +593,12 @@ std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* nod
   }
   const std::uint64_t cell_stride = is_2d ? src->nb[1] : src->nb[2];
   const std::uint64_t cells = static_cast<std::uint64_t>(is_2d ? src->ne[1] : src->ne[2]);
-  const bool valid_geom =
-      (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
-      (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
-      (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
-      (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
-  if (!valid_geom || src->nb[0] != 1 || cells == 0 || cells > static_cast<std::uint64_t>(kInt32Max)) {
+  const bool valid_geom = (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
+                          (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
+                          (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
+                          (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
+  if (!valid_geom || src->nb[0] != 1 || cells == 0 ||
+      cells > static_cast<std::uint64_t>(kInt32Max)) {
     return Rejected("MLA FP8 KV decode unsupported cell geometry or stride");
   }
   if (src->view_src == nullptr) {

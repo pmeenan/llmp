@@ -157,8 +157,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
     case Layout::kGgmlNvfp4Blocks:
       return info.id == Encoding::kNvfp4;
     case Layout::kSplit:
-      return BlockScaled(info) || info.id == Encoding::kAffine ||
-             info.id == Encoding::kFp8Scaled || info.id == Encoding::kExl3Trellis;
+      return BlockScaled(info) || info.id == Encoding::kAffine || info.id == Encoding::kFp8Scaled ||
+             info.id == Encoding::kExl3Trellis;
     case Layout::kRowInterleaved:
     case Layout::kScaleAtoms:
       return BlockScaled(info);
@@ -500,7 +500,8 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
         if (role != PartRole::kCodes) return std::unexpected(FormatError::kLayout);
         const std::uint64_t groups = k / format.params.group;
         const std::uint64_t words_per_group =
-            1ULL + ((static_cast<std::uint64_t>(format.params.group) * format.params.k_bits) / 16ULL);
+            1ULL +
+            ((static_cast<std::uint64_t>(format.params.group) * format.params.k_bits) / 16ULL);
         return groups * words_per_group * 2ULL;
       }
       return role == PartRole::kCodes ? CodeRowBytes(k, info) : k / info.block_elements;

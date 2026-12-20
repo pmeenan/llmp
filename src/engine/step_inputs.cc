@@ -105,7 +105,8 @@ std::expected<void, std::string> WriteSpanEnds(const pl::Segment& segment,
 std::expected<void, std::string> WriteLayerEmbeds(
     const pl::StepShape& shape, std::span<const std::span<const InjectedRows>> injected,
     std::uint32_t layer_index, std::span<std::byte> out) {
-  if (injected.size() != shape.segments.size()) return Error("layer injected rows of other segments");
+  if (injected.size() != shape.segments.size())
+    return Error("layer injected rows of other segments");
   const std::uint32_t total = shape.rows();
   if (total == 0 || out.empty() || out.size() % (std::size_t{total} * sizeof(float)) != 0)
     return Error("layer injected rows' slot does not hold the step's rows");
@@ -122,8 +123,7 @@ std::expected<void, std::string> WriteLayerEmbeds(
       if (layer_index >= r.layer_count || r.layer_values[layer_index].empty()) continue;
       if (r.layer_values[layer_index].size_bytes() != std::size_t{r.rows} * row_bytes)
         return Error(std::format("{} layer-{} injected rows of {} bytes each hold {} bytes", r.rows,
-                                 layer_index, row_bytes,
-                                 r.layer_values[layer_index].size_bytes()));
+                                 layer_index, row_bytes, r.layer_values[layer_index].size_bytes()));
       std::memcpy(out.data() + (std::size_t{base + r.first} * row_bytes),
                   r.layer_values[layer_index].data(), r.layer_values[layer_index].size_bytes());
     }

@@ -143,7 +143,7 @@ TEST(GgmlLowerDsv4Test, PlanKeysFollowCompressorDimensionsAndPreserveReuse) {
   pl::StepShape a{.segments = {{.rows = 130, .past = 0, .read_cells = 512, .outputs = 1}}};
   pl::StepShape b = a;
   b.segments[0].past = 127;
-  ASSERT_EQ(a, b);  // The positional data alone remains outside shape equality.
+  ASSERT_EQ(a, b);                // The positional data alone remains outside shape equality.
   EXPECT_EQ(f.Key(a), f.Key(b));  // Position-invariant CompressorBlockParameter.
   b.segments[0].past = 1;
   EXPECT_EQ(f.Key(a), f.Key(b));
@@ -3688,32 +3688,33 @@ TEST(GgmlLowerDsv4Test, FullHcPreparationSelectedFromPrimitiveDefinition) {
       const auto x_l = b_legacy.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, rows})));
       const auto fn_l =
           b_legacy.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({width * hc, mixes})), {});
-      const auto scale_l = b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.role = 1});
+      const auto scale_l =
+          b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.role = 1});
       const auto base_l =
           b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({mixes})), {.role = 2});
       const auto norm_l =
           b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({width})), {.role = 3});
-      const auto outs_l = ir::Decompose(
-          b_legacy, ir::Fused(ir::FusedKind::kSinkhornHcPre),
-          ir::ToBytes(ir::SinkhornPreParams{
-              .streams = hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 1025}),
-          std::array{x_l, fn_l, scale_l, base_l, norm_l}, {});
+      const auto outs_l =
+          ir::Decompose(b_legacy, ir::Fused(ir::FusedKind::kSinkhornHcPre),
+                        ir::ToBytes(ir::SinkhornPreParams{
+                            .streams = hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 1025}),
+                        std::array{x_l, fn_l, scale_l, base_l, norm_l}, {});
       for (const auto output : outs_l.span()) b_legacy.Output(output);
       auto graph_l = std::move(b_legacy).Finish();
       ASSERT_TRUE(graph_l);
-      auto legacy_plan = pl::Plan(
-          std::move(*graph_l), registry, {.device_class = "sm_121", .arch = 121},
-          {.disabled = {"sinkhorn_hc_init_corridor"}},
-          {.staged = std::vector{x_l},
-           .written = kg::WrittenBytes,
-           .within = kg::WithinRoot,
-           .shape = &shape});
+      auto legacy_plan =
+          pl::Plan(std::move(*graph_l), registry, {.device_class = "sm_121", .arch = 121},
+                   {.disabled = {"sinkhorn_hc_init_corridor"}},
+                   {.staged = std::vector{x_l},
+                    .written = kg::WrittenBytes,
+                    .within = kg::WithinRoot,
+                    .shape = &shape});
       ASSERT_TRUE(legacy_plan) << legacy_plan.error().detail;
-      EXPECT_EQ(std::ranges::count_if(
-                    legacy_plan->steps,
-                    [&](const auto& step) {
-                      return registry.at(step.implementation).name == kg::kDsv4HcPrePackedName;
-                    }),
+      EXPECT_EQ(std::ranges::count_if(legacy_plan->steps,
+                                      [&](const auto& step) {
+                                        return registry.at(step.implementation).name ==
+                                               kg::kDsv4HcPrePackedName;
+                                      }),
                 1);
     }
   }

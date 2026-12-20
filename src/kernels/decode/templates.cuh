@@ -838,8 +838,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
   bool fp8_per_tensor_outer = false;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
-    fp8_per_tensor_outer =
-        (a.w.rows_per_scale == a.w.scale_row_bytes && a.w.pad >= a.w.k);
+    fp8_per_tensor_outer = (a.w.rows_per_scale == a.w.scale_row_bytes && a.w.pad >= a.w.k);
   }
 #endif
   if (fp8_per_tensor_outer) {
@@ -964,8 +963,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 8 : 6)
   const auto load_x_tile = [&](std::uint32_t tile_seg0) {
     if constexpr (kCoopX) {
       const std::uint32_t k0 = tile_seg0 * kSegment;
-      const std::uint32_t rem_vec4 =
-          (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
+      const std::uint32_t rem_vec4 = (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
       constexpr std::uint32_t kTotalVec4 = static_cast<std::uint32_t>(Cols) * kTileVec4;
       constexpr std::uint32_t kThreads = Warps * 32U;
 #pragma unroll
@@ -1128,8 +1126,7 @@ __global__ void __launch_bounds__(
   const auto load_x_tile = [&](std::uint32_t tile_seg0) {
     if constexpr (kCoopX) {
       const std::uint32_t k0 = tile_seg0 * kSegment;
-      const std::uint32_t rem_vec4 =
-          (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
+      const std::uint32_t rem_vec4 = (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
       constexpr std::uint32_t kTotalVec4 = static_cast<std::uint32_t>(Cols) * kTileVec4;
       constexpr std::uint32_t kThreads = Warps * 32U;
 #pragma unroll
@@ -2360,8 +2357,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args 
 // shared memory for Cols >= 4 (16 KiB at Cols=4/8, 32 KiB at Cols=16) and
 // keeping exact VectorGluKernel fmaf order per (o, t).
 template <int Cols, int Outs, int Warps>
-__global__ void __launch_bounds__(
-    Warps * 32, (Cols >= 16) ? 2 : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
+__global__ void __launch_bounds__(Warps * 32,
+                                  (Cols >= 16) ? 2 : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     Fp8VectorGluOutsKernel(const Args a) {
   static_assert(Outs == 2 && Cols > 1);
   static_assert(Warps == 2 || Warps == 4);

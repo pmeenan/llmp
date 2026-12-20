@@ -132,11 +132,11 @@ struct CompressedMixedGroup {
 };
 
 struct Quantization {
-  std::string method{};                          // "modelopt"
-  std::string algorithm{};                       // NVFP4, W4A16_NVFP4, MXFP8, MXFP4, W4A16_MXFP4,
-                                                 // W4A8_MXFP4_FP8 or MIXED_PRECISION
-  std::optional<QuantScheme> scheme{};           // a single algorithm's
-  std::map<std::string, QuantScheme> layers{};   // MIXED_PRECISION's modules
+  std::string method{};                         // "modelopt"
+  std::string algorithm{};                      // NVFP4, W4A16_NVFP4, MXFP8, MXFP4, W4A16_MXFP4,
+                                                // W4A8_MXFP4_FP8 or MIXED_PRECISION
+  std::optional<QuantScheme> scheme{};          // a single algorithm's
+  std::map<std::string, QuantScheme> layers{};  // MIXED_PRECISION's modules
   // Parameter-group tensors whose required_activation_quantization declares
   // NVFP4 (e.g. Inkling 2's per-token nvfp4_e2m1), recorded as fp4_inputs.
   std::set<std::string> fp4_inputs{};

@@ -840,13 +840,17 @@ TEST(GgmlLowerGemma4Test, MmqGluAndGluProductCapabilitiesMatchExpandedWeights) {
     ir::ParamBytes params{};
     std::memcpy(params.data(), &glu, sizeof(glu));
     const std::array<ex::OperandFormat, 4> ops_no_add = {{
-        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+        {.operand = 0,
+         .encoding = llmp::format::Encoding::kQ4_0,
          .layout = llmp::format::Layout::kGgmlBlocks},
-        {.operand = 1, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 1,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 2,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+        {.operand = ex::kOutputOperand,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
     }};
     const ex::CapabilityQuery q_no_add{
@@ -863,15 +867,20 @@ TEST(GgmlLowerGemma4Test, MmqGluAndGluProductCapabilitiesMatchExpandedWeights) {
     EXPECT_FALSE(contains(match_names(q_no_add), "ggml.glu_mul_mat_add.mmq"));
 
     const std::array<ex::OperandFormat, 5> ops_with_add = {{
-        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+        {.operand = 0,
+         .encoding = llmp::format::Encoding::kQ4_0,
          .layout = llmp::format::Layout::kGgmlBlocks},
-        {.operand = 1, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 1,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 2,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = 3, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 3,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+        {.operand = ex::kOutputOperand,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
     }};
     const ex::CapabilityQuery q_with_add{
@@ -891,22 +900,22 @@ TEST(GgmlLowerGemma4Test, MmqGluAndGluProductCapabilitiesMatchExpandedWeights) {
   // 2. Expanded kQuantMmqGluWeights selects fused MMQ GeGLU and SwiGLU on Ampere+
   //    for Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, and IQ4_NL.
   const std::array<llmp::format::Encoding, 7> expanded = {
-      llmp::format::Encoding::kQ4_0,  llmp::format::Encoding::kQ4_1,
-      llmp::format::Encoding::kQ5_0,  llmp::format::Encoding::kQ5_1,
-      llmp::format::Encoding::kQ2_K,  llmp::format::Encoding::kQ3_K,
+      llmp::format::Encoding::kQ4_0,   llmp::format::Encoding::kQ4_1, llmp::format::Encoding::kQ5_0,
+      llmp::format::Encoding::kQ5_1,   llmp::format::Encoding::kQ2_K, llmp::format::Encoding::kQ3_K,
       llmp::format::Encoding::kIQ4_NL,
   };
   for (const auto enc : expanded) {
     const std::array<ex::OperandFormat, 4> ops = {{
         {.operand = 0, .encoding = enc, .layout = llmp::format::Layout::kGgmlBlocks},
         {.operand = 1, .encoding = enc, .layout = llmp::format::Layout::kGgmlBlocks},
-        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 2,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+        {.operand = ex::kOutputOperand,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
     }};
-    for (const auto [kind, expected_name] :
-         std::array<std::pair<ir::GluKind, std::string_view>, 2>{
+    for (const auto [kind, expected_name] : std::array<std::pair<ir::GluKind, std::string_view>, 2>{
              {{ir::GluKind::kGeGluTanh, "ggml.mul_mat_geglu.mmq_fused"},
               {ir::GluKind::kSwiGlu, "ggml.mul_mat_glu.mmq_fused"}}}) {
       const ir::GluParams glu{.kind = kind};
@@ -932,13 +941,17 @@ TEST(GgmlLowerGemma4Test, MmqGluAndGluProductCapabilitiesMatchExpandedWeights) {
     ir::ParamBytes params{};
     std::memcpy(params.data(), &glu, sizeof(glu));
     const std::array<ex::OperandFormat, 4> ops = {{
-        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+        {.operand = 0,
+         .encoding = llmp::format::Encoding::kQ4_0,
          .layout = llmp::format::Layout::kGgmlBlocks},
-        {.operand = 1, .encoding = llmp::format::Encoding::kQ4_0,
+        {.operand = 1,
+         .encoding = llmp::format::Encoding::kQ4_0,
          .layout = llmp::format::Layout::kGgmlBlocks},
-        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+        {.operand = 2,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
-        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+        {.operand = ex::kOutputOperand,
+         .encoding = llmp::format::Encoding::kF32,
          .layout = llmp::format::Layout::kDense},
     }};
     const ex::CapabilityQuery q_turing{

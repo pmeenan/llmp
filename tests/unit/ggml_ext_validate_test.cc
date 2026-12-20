@@ -571,24 +571,21 @@ TEST_F(GgmlExtValidateTest, Iq2OccupancyTwoPairsKeepTheMeasuredGeometryAndOrigin
   // All Q8_1-activation MMQ types (IQ2_*, IQ3_*, IQ4_*, Q2_K..Q6_K, Q4_0..Q5_1,
   // Q8_0) gate/up experts write the activation too, for 16..1024 experts (the
   // occupancy-two IQ2_XXS-only IsMulMatIdQPairIq2Occ2 remains IQ2_XXS-specific).
-  for (const auto& [a, b] : {pair(GGML_TYPE_IQ2_XS, 4096, 2048, 256, 6, 2947),
-                             pair(GGML_TYPE_IQ2_S, 2560, 640, 512, 8, 512),
-                             pair(GGML_TYPE_IQ3_XXS, 4096, 2048, 512, 8, 512),
-                             pair(GGML_TYPE_IQ3_S, 2560, 640, 512, 8, 512),
-                             pair(GGML_TYPE_IQ4_XS, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_IQ4_NL, 2048, 1536, 32, 4, 512),
-                             pair(GGML_TYPE_Q2_K, 4096, 2048, 256, 6, 512),
-                             pair(GGML_TYPE_Q3_K, 2048, 1536, 128, 6, 512),
-                             pair(GGML_TYPE_Q4_0, 2048, 1536, 16, 1, 512),
-                             pair(GGML_TYPE_Q4_1, 2048, 1536, 32, 2, 512),
-                             pair(GGML_TYPE_Q4_K, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_Q5_0, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_Q5_1, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_Q5_K, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_Q6_K, 2048, 1536, 64, 4, 512),
-                             pair(GGML_TYPE_Q8_0, 4096, 2048, 256, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 32, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 16, 1, 4096)}) {
+  for (const auto& [a, b] :
+       {pair(GGML_TYPE_IQ2_XS, 4096, 2048, 256, 6, 2947),
+        pair(GGML_TYPE_IQ2_S, 2560, 640, 512, 8, 512),
+        pair(GGML_TYPE_IQ3_XXS, 4096, 2048, 512, 8, 512),
+        pair(GGML_TYPE_IQ3_S, 2560, 640, 512, 8, 512),
+        pair(GGML_TYPE_IQ4_XS, 2048, 1536, 64, 4, 512),
+        pair(GGML_TYPE_IQ4_NL, 2048, 1536, 32, 4, 512),
+        pair(GGML_TYPE_Q2_K, 4096, 2048, 256, 6, 512),
+        pair(GGML_TYPE_Q3_K, 2048, 1536, 128, 6, 512), pair(GGML_TYPE_Q4_0, 2048, 1536, 16, 1, 512),
+        pair(GGML_TYPE_Q4_1, 2048, 1536, 32, 2, 512), pair(GGML_TYPE_Q4_K, 2048, 1536, 64, 4, 512),
+        pair(GGML_TYPE_Q5_0, 2048, 1536, 64, 4, 512), pair(GGML_TYPE_Q5_1, 2048, 1536, 64, 4, 512),
+        pair(GGML_TYPE_Q5_K, 2048, 1536, 64, 4, 512), pair(GGML_TYPE_Q6_K, 2048, 1536, 64, 4, 512),
+        pair(GGML_TYPE_Q8_0, 4096, 2048, 256, 6, 4096),
+        pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 32, 6, 4096),
+        pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 16, 1, 4096)}) {
     EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
     EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(a, b));
   }
@@ -993,10 +990,11 @@ TEST_F(GgmlExtValidateTest, LinearAttentionTakesQwen38sShapes) {
       Bound(ggml_ssm_conv(c(), New(GGML_TYPE_F32, 3 + 40, 1000, 1), New(GGML_TYPE_F32, 4, 1000)))));
   // The gated delta rule: 16 query/key heads and 48 value heads of 128.
   const auto gdn = [this](std::int64_t s, std::int64_t hk) {
-    return Bound(
-        ggml_gated_delta_net_ext(c(), New(GGML_TYPE_F32, s, hk, 6, 1), New(GGML_TYPE_F32, s, hk, 6, 1),
-                             New(GGML_TYPE_F32, s, 48, 6, 1), New(GGML_TYPE_F32, 1, 48, 6, 1),
-                             New(GGML_TYPE_F32, 1, 48, 6, 1), New(GGML_TYPE_F32, s, s, 48, 1), nullptr, nullptr, nullptr, nullptr, false));
+    return Bound(ggml_gated_delta_net_ext(
+        c(), New(GGML_TYPE_F32, s, hk, 6, 1), New(GGML_TYPE_F32, s, hk, 6, 1),
+        New(GGML_TYPE_F32, s, 48, 6, 1), New(GGML_TYPE_F32, 1, 48, 6, 1),
+        New(GGML_TYPE_F32, 1, 48, 6, 1), New(GGML_TYPE_F32, s, s, 48, 1), nullptr, nullptr, nullptr,
+        nullptr, false));
   };
   Accepted(kg::CheckGatedDeltaNet(gdn(128, 16)));
   Refused(kg::CheckGatedDeltaNet(gdn(96, 16)));  // no kernel for 96
@@ -1087,8 +1085,7 @@ TEST_F(GgmlExtValidateTest, HcPrepBf16AndMoeCombineHcPrepValidation) {
   ggml_tensor* weights = New(GGML_TYPE_F32, 1, used, rows);
   ggml_tensor* shared = New(GGML_TYPE_F32, width, rows);
   ggml_tensor* gate = New(GGML_TYPE_F32, 1, rows);
-  ggml_tensor* combine =
-      Bound(kg::MoeCombine(c(), down, ids, down_scale, weights, shared, gate));
+  ggml_tensor* combine = Bound(kg::MoeCombine(c(), down, ids, down_scale, weights, shared, gate));
   ggml_tensor* prep = Bound(kg::HcPrep(c(), x, norm, inject, combine, logits_in, 1e-6f));
 
   Accepted(kg::CheckHcPrepBf16(prep, false, true));
@@ -1114,15 +1111,13 @@ TEST_F(GgmlExtValidateTest, HcPrepBf16AndMoeCombineHcPrepValidation) {
   Refused(kg::CheckMoeCombineHcPrep(combine, prep2));
 
   // Non-zero cumulative view offset on prep_out must be refused.
-  ggml_tensor* big_combine = Bound(kg::MoeCombine(c(), New(GGML_TYPE_BF16, width, used, rows + 1),
-                                                  New(GGML_TYPE_I32, used, rows + 1), down_scale,
-                                                  New(GGML_TYPE_F32, 1, used, rows + 1),
-                                                  New(GGML_TYPE_F32, width, rows + 1),
-                                                  New(GGML_TYPE_F32, 1, rows + 1)));
+  ggml_tensor* big_combine = Bound(kg::MoeCombine(
+      c(), New(GGML_TYPE_BF16, width, used, rows + 1), New(GGML_TYPE_I32, used, rows + 1),
+      down_scale, New(GGML_TYPE_F32, 1, used, rows + 1), New(GGML_TYPE_F32, width, rows + 1),
+      New(GGML_TYPE_F32, 1, rows + 1)));
   ggml_tensor* shifted_view = ggml_view_2d(c(), big_combine, width, rows, big_combine->nb[1],
                                            static_cast<std::size_t>(big_combine->nb[1]));
-  ggml_tensor* nested_view =
-      ggml_view_2d(c(), shifted_view, width, rows, shifted_view->nb[1], 0);
+  ggml_tensor* nested_view = ggml_view_2d(c(), shifted_view, width, rows, shifted_view->nb[1], 0);
   shifted_view->data = static_cast<char*>(big_combine->data) + big_combine->nb[1];
   nested_view->data = shifted_view->data;
   ggml_tensor* prep_shifted =

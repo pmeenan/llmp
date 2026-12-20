@@ -97,17 +97,24 @@ TEST(FimTokenizerTest, DetectsAllStandardFamiliesAndRefusesNonFim) {
               "<|fim_prefix|>int x = <|fim_suffix|>;\n<|fim_middle|>");
   }
   {
-    auto t = MakeTokenizer(
-        {"<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|file_separator|>"});
+    auto t =
+        MakeTokenizer({"<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|file_separator|>"});
     auto fim = chat::DetectFimTokens(t);
     ASSERT_TRUE(fim.has_value());
     EXPECT_EQ(fim->family, chat::FimFamily::kGemma);
     EXPECT_EQ(fim->file_sep, "<|file_separator|>");
   }
   {
-    auto t = MakeTokenizer({"<\xef\xbd\x9c" "fim\xe2\x96\x81" "begin\xef\xbd\x9c>",
-                            "<\xef\xbd\x9c" "fim\xe2\x96\x81" "hole\xef\xbd\x9c>",
-                            "<\xef\xbd\x9c" "fim\xe2\x96\x81" "end\xef\xbd\x9c>"});
+    auto t =
+        MakeTokenizer({"<\xef\xbd\x9c"
+                       "fim\xe2\x96\x81"
+                       "begin\xef\xbd\x9c>",
+                       "<\xef\xbd\x9c"
+                       "fim\xe2\x96\x81"
+                       "hole\xef\xbd\x9c>",
+                       "<\xef\xbd\x9c"
+                       "fim\xe2\x96\x81"
+                       "end\xef\xbd\x9c>"});
     auto fim = chat::DetectFimTokens(t);
     ASSERT_TRUE(fim.has_value());
     EXPECT_EQ(fim->family, chat::FimFamily::kDeepSeek);
@@ -217,7 +224,8 @@ TEST(GeminiUnitTest, PathParsingQueryValidationAndFunctionCallSanitization) {
   EXPECT_FALSE(api::MatchGeminiPath("/v1beta/models/:generateContent").has_value());
 
   // Bare ?alt or ?alt= must be refused; ?alt=sse and omitted alt are accepted.
-  EXPECT_FALSE(api::ValidateGeminiStreamQuery("/v1beta/models/m:streamGenerateContent").has_value());
+  EXPECT_FALSE(
+      api::ValidateGeminiStreamQuery("/v1beta/models/m:streamGenerateContent").has_value());
   EXPECT_FALSE(
       api::ValidateGeminiStreamQuery("/v1beta/models/m:streamGenerateContent?alt=sse").has_value());
   EXPECT_TRUE(
@@ -226,8 +234,7 @@ TEST(GeminiUnitTest, PathParsingQueryValidationAndFunctionCallSanitization) {
       api::ValidateGeminiStreamQuery("/v1beta/models/m:streamGenerateContent?alt=").has_value());
 
   // Multi-line or malformed functionCall args must compact to single-line valid JSON.
-  const std::string multiline =
-      api::GeminiStreamFunctionCallChunkJson("fn", "{\n  \"a\": 1\n}");
+  const std::string multiline = api::GeminiStreamFunctionCallChunkJson("fn", "{\n  \"a\": 1\n}");
   EXPECT_EQ(multiline.find('\n'), std::string::npos);
   auto mdoc = json::Parse(multiline);
   ASSERT_TRUE(mdoc.has_value()) << multiline;
@@ -328,10 +335,7 @@ class FakeGeminiFimBackend final : public api::Backend {
       const std::scoped_lock lock(mu_);
       last_image_prompt_ = request.prompt;
     }
-    if (!exchange.Admit({.prompt_tokens = 8,
-                         .max_tokens = 16,
-                         .swap_bytes = 0,
-                         .floors = {}})) {
+    if (!exchange.Admit({.prompt_tokens = 8, .max_tokens = 16, .swap_bytes = 0, .floors = {}})) {
       return std::unexpected(api::Error{.status = 499,
                                         .type = "cancelled",
                                         .message = "cancelled at admission",
@@ -652,8 +656,8 @@ TEST_F(GeminiFimServerFixture, StreamGenerateContentSseAndToolCall) {
     "contents": [{"role": "user", "parts": [{"text": "Weather in Paris?"}]}],
     "tools": [{"functionDeclarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
   })";
-  auto tool_stream = SendHttp(port_, "POST",
-                              "/v1beta/models/gemini-vlm:streamGenerateContent?alt=sse", tool_body);
+  auto tool_stream =
+      SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:streamGenerateContent?alt=sse", tool_body);
   ASSERT_EQ(tool_stream.status, 200) << tool_stream.body;
   EXPECT_THAT(tool_stream.body, HasSubstr(R"("functionCall":{"name":"get_weather")"));
   EXPECT_THAT(tool_stream.body, HasSubstr(R"("city":"Paris")"));
@@ -728,8 +732,7 @@ TEST_F(GeminiFimServerFixture, ImageInlineDataInAndOut) {
   ASSERT_EQ(img_resp.status, 200) << img_resp.body;
   auto img_doc = json::Parse(img_resp.body);
   ASSERT_TRUE(img_doc.has_value());
-  const auto part =
-      img_doc->root().find("candidates")->at(0).find("content")->find("parts")->at(0);
+  const auto part = img_doc->root().find("candidates")->at(0).find("content")->find("parts")->at(0);
   const auto inline_out = part.find("inlineData");
   ASSERT_TRUE(inline_out && inline_out->is_object());
   EXPECT_EQ(inline_out->find("mimeType")->string(), "image/png");
@@ -767,9 +770,8 @@ TEST_F(GeminiFimServerFixture, ImageInlineDataInAndOut) {
   const std::string fail_img_body = R"({
     "contents": [{"role": "user", "parts": [{"text": "FAIL_AFTER_ADMIT"}]}]
   })";
-  auto fail_stream = SendHttp(port_, "POST",
-                              "/v1beta/models/flux-img:streamGenerateContent?alt=sse",
-                              fail_img_body);
+  auto fail_stream = SendHttp(
+      port_, "POST", "/v1beta/models/flux-img:streamGenerateContent?alt=sse", fail_img_body);
   ASSERT_EQ(fail_stream.status, 200) << fail_stream.raw;
   EXPECT_TRUE(fail_stream.chunked);
   ASSERT_TRUE(fail_stream.valid_chunked) << fail_stream.raw;
@@ -824,29 +826,32 @@ TEST_F(GeminiFimServerFixture, ThoughtPartsRoundTripSeparatelyFromContent) {
   ASSERT_TRUE(captured->messages[1].content.text().has_value());
   EXPECT_EQ(*captured->messages[1].content.text(), "answer");
 
-  // User turn and systemInstruction with thought: true or non-boolean thought must be refused (400).
-  for (const std::string_view bad : {
-           R"({"contents":[{"role":"user","parts":[{"thought":true,"text":"nope"}]}]})",
-           R"({"systemInstruction":{"parts":[{"thought":true,"text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
-           R"({"systemInstruction":{"parts":[{"thought":"yes","text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
-           R"({"contents":[{"role":"model","parts":[{"thought":"yes","text":"nope"}]},{"role":"user","parts":[{"text":"hi"}]}]})",
-       }) {
+  // User turn and systemInstruction with thought: true or non-boolean thought must be refused
+  // (400).
+  for (
+      const std::string_view bad : {
+          R"({"contents":[{"role":"user","parts":[{"thought":true,"text":"nope"}]}]})",
+          R"({"systemInstruction":{"parts":[{"thought":true,"text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
+          R"({"systemInstruction":{"parts":[{"thought":"yes","text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
+          R"({"contents":[{"role":"model","parts":[{"thought":"yes","text":"nope"}]},{"role":"user","parts":[{"text":"hi"}]}]})",
+      }) {
     auto r = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", bad);
     EXPECT_EQ(r.status, 400) << bad;
   }
 }
 
 TEST_F(GeminiFimServerFixture, RefusesInvalidInputsWithGeminiErrorShape) {
-  for (const std::string_view bad_body : {
-           R"({"contents":[]})",
-           R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}})",
-           R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"responseMimeType":"application/json"}})",
-           R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}}]})",
-           R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"cachedContent":"cachedContents/1"})",
-           R"({"contents":[{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"ok":true}}}]}]})",
-           R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"f"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["missing_a","missing_b"]}}})",
-           R"({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjQ="}}]}]})",
-       }) {
+  for (
+      const std::string_view bad_body : {
+          R"({"contents":[]})",
+          R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}})",
+          R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"responseMimeType":"application/json"}})",
+          R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}}]})",
+          R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"cachedContent":"cachedContents/1"})",
+          R"({"contents":[{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"ok":true}}}]}]})",
+          R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"f"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["missing_a","missing_b"]}}})",
+          R"({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjQ="}}]}]})",
+      }) {
     auto r = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", bad_body);
     EXPECT_EQ(r.status, 400) << bad_body;
     auto doc = json::Parse(r.body);

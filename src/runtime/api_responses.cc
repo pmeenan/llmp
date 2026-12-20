@@ -494,7 +494,8 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         existing_parts->emplace_back(std::move(call));
       } else {
         std::vector<chat::MessagePart> parts;
-        if (auto* txt = conv_messages.back().content.mutable_text(); txt && *txt && !(*txt)->empty()) {
+        if (auto* txt = conv_messages.back().content.mutable_text();
+            txt && *txt && !(*txt)->empty()) {
           parts.emplace_back(chat::TextPart{.text = std::move(**txt)});
         }
         parts.emplace_back(std::move(call));
@@ -531,15 +532,17 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
       }
     } else if (key == "previous_response_id") {
       if (!v.is_null()) {
-        return Bad("previous_response_id is not supported: this runtime operates statelessly; "
-                   "send full conversation history in input",
-                   "previous_response_id", "unsupported_parameter");
+        return Bad(
+            "previous_response_id is not supported: this runtime operates statelessly; "
+            "send full conversation history in input",
+            "previous_response_id", "unsupported_parameter");
       }
     } else if (key == "conversation") {
       if (!v.is_null()) {
-        return Bad("conversation is not supported: this runtime operates statelessly; "
-                   "send full conversation history in input",
-                   "conversation", "unsupported_parameter");
+        return Bad(
+            "conversation is not supported: this runtime operates statelessly; "
+            "send full conversation history in input",
+            "conversation", "unsupported_parameter");
       }
     } else if (key == "background") {
       if (!v.is_null() && (!v.is_bool() || v.boolean())) {
@@ -664,9 +667,8 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
             pending_reasoning.reset();
             conv_messages.push_back(Message{
                 .role = Role::kTool,
-                .content = chat::Content(std::vector<chat::MessagePart>{
-                    chat::ToolResultPart{.tool_use_id = std::string(call_id->string()),
-                                         .text = std::move(out_text)}}),
+                .content = chat::Content(std::vector<chat::MessagePart>{chat::ToolResultPart{
+                    .tool_use_id = std::string(call_id->string()), .text = std::move(out_text)}}),
                 .reasoning = std::nullopt});
           } else if (itype == "reasoning") {
             std::string rtext;
@@ -758,9 +760,10 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
           if (rval.is_null()) continue;
           if (rkey == "effort") {
             if (!rval.is_string() || !chat::IsValidReasoningEffort(rval.string())) {
-              return Bad("reasoning.effort must be one of none, minimal, low, medium, high, "
-                         "xhigh, max",
-                         "reasoning.effort");
+              return Bad(
+                  "reasoning.effort must be one of none, minimal, low, medium, high, "
+                  "xhigh, max",
+                  "reasoning.effort");
             }
             request.reasoning_effort = std::string(rval.string());
           } else if (rkey == "summary") {
@@ -900,8 +903,8 @@ std::optional<std::size_t> ResponsesJsonBytes(std::string_view id, std::string_v
     if (!quoted(*reasoning_signature) || !quoted(*reasoning_signature)) return std::nullopt;
   }
   for (const auto& call : calls) {
-    if (__builtin_add_overflow(bytes, std::size_t{256}, &bytes) || !quoted(id) || !quoted(call.id) ||
-        !quoted(call.name) || !quoted(call.input_json)) {
+    if (__builtin_add_overflow(bytes, std::size_t{256}, &bytes) || !quoted(id) ||
+        !quoted(call.id) || !quoted(call.name) || !quoted(call.input_json)) {
       return std::nullopt;
     }
   }
@@ -913,8 +916,7 @@ std::string ResponsesJson(std::string_view id, std::int64_t created, std::string
                           Finish finish, const Usage& usage,
                           std::span<const chat::ToolUsePart> calls,
                           std::optional<std::string_view> reasoning_signature) {
-  const auto bound =
-      ResponsesJsonBytes(id, model, content, reasoning, calls, reasoning_signature);
+  const auto bound = ResponsesJsonBytes(id, model, content, reasoning, calls, reasoning_signature);
   if (!bound) {
     base::Check(false, "responses serialization exceeds addressable storage");
     return {};
@@ -991,12 +993,12 @@ std::string ResponsesJson(std::string_view id, std::int64_t created, std::string
   }
   const std::uint64_t total_tokens =
       std::uint64_t{usage.prompt_tokens} + std::uint64_t{usage.completion_tokens};
-  out += std::format(
-      R"(,"usage":{{"input_tokens":{},"input_tokens_details":{{"cached_tokens":{}}},)"
-      R"("output_tokens":{},"output_tokens_details":{{"reasoning_tokens":{}}},)"
-      R"("total_tokens":{}}})",
-      usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens, usage.reasoning_tokens,
-      total_tokens);
+  out +=
+      std::format(R"(,"usage":{{"input_tokens":{},"input_tokens_details":{{"cached_tokens":{}}},)"
+                  R"("output_tokens":{},"output_tokens_details":{{"reasoning_tokens":{}}},)"
+                  R"("total_tokens":{}}})",
+                  usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens,
+                  usage.reasoning_tokens, total_tokens);
   out += '}';
   AppendLlmp(out, usage.llmp);
   base::Check(out.size() <= *bound + usage.llmp.size() + 32,

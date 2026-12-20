@@ -790,8 +790,8 @@ TEST(ImportDrafterNormalizeTest, Gemma4AssistantRealArchiveE2bE4bNvfp4AndSafeten
   if (!std::filesystem::exists(archive)) {
     GTEST_SKIP() << "NAS archive not mounted at " << archive;
   }
-  const auto target_from_checkpoint = [&](const std::filesystem::path& path)
-      -> std::expected<NormalizationTarget, std::string> {
+  const auto target_from_checkpoint =
+      [&](const std::filesystem::path& path) -> std::expected<NormalizationTarget, std::string> {
     auto cp = ReadCheckpoint(path);
     if (!cp) return std::unexpected("read target " + path.string() + ": " + cp.error().ToString());
     auto bound = NormalizationBound(*cp);
@@ -807,8 +807,8 @@ TEST(ImportDrafterNormalizeTest, Gemma4AssistantRealArchiveE2bE4bNvfp4AndSafeten
         .mapping = mapping, .model = plan->spec(), .source = std::move(target_source)};
   };
   const auto check_pair = [&](const std::filesystem::path& target_path,
-                              const std::filesystem::path& drafter_path,
-                              std::int64_t expected_l, std::int64_t expected_g) {
+                              const std::filesystem::path& drafter_path, std::int64_t expected_l,
+                              std::int64_t expected_g) {
     if (!std::filesystem::exists(target_path) || !std::filesystem::exists(drafter_path)) {
       return;
     }
@@ -841,37 +841,49 @@ TEST(ImportDrafterNormalizeTest, Gemma4AssistantRealArchiveE2bE4bNvfp4AndSafeten
   };
 
   // Bug 2: E4B & E2B MTP GGUF targeting targets with shared_kv_layers.
-  check_pair(
-      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q8_0.gguf",
-      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/mtp-gemma-4-E4B-it.gguf",
-      22, 23);
-  check_pair(
-      archive / "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q8_0.gguf",
-      archive / "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/mtp-gemma-4-E2B-it.gguf",
-      13, 14);
+  check_pair(archive /
+                 "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/"
+                 "gemma-4-E4B-it-Q8_0.gguf",
+             archive /
+                 "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/"
+                 "mtp-gemma-4-E4B-it.gguf",
+             22, 23);
+  check_pair(archive /
+                 "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
+                 "gemma-4-E2B-it-Q8_0.gguf",
+             archive /
+                 "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
+                 "mtp-gemma-4-E2B-it.gguf",
+             13, 14);
   // Bug 3b: GGUF MTP targeting NVFP4 safetensors target.
-  const auto nvfp4 = archive / "nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6";
-  check_pair(
-      nvfp4,
-      archive / "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/mtp-gemma-4-26B-A4B-it.gguf",
-      28, 29);
+  const auto nvfp4 =
+      archive / "nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6";
+  check_pair(nvfp4,
+             archive /
+                 "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/"
+                 "mtp-gemma-4-26B-A4B-it.gguf",
+             28, 29);
   // Bug 3a: Official Google HF safetensors assistants (26B-A4B, 31B, 12B).
   check_pair(
       nvfp4,
-      archive / "google/gemma-4-26B-A4B-it-assistant@6e5aaaf4c42b98394530b8fda2e95cadd65c151c",
-      28, 29);
-  check_pair(
-      archive / "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-Q8_0.gguf",
-      archive / "google/gemma-4-31B-it-assistant@627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
-      58, 59);
-  check_pair(
-      archive / "unsloth/gemma-4-12b-it-GGUF@fc034cfff751157913579611efad8462ac1be606/gemma-4-12b-it-Q8_0.gguf",
-      archive / "google/gemma-4-12B-it-assistant@46d4c6f13f0ac0ad827b915669b8df9b81c64c51",
-      46, 47);
+      archive / "google/gemma-4-26B-A4B-it-assistant@6e5aaaf4c42b98394530b8fda2e95cadd65c151c", 28,
+      29);
+  check_pair(archive /
+                 "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/"
+                 "gemma-4-31B-it-Q8_0.gguf",
+             archive / "google/gemma-4-31B-it-assistant@627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
+             58, 59);
+  check_pair(archive /
+                 "unsloth/gemma-4-12b-it-GGUF@fc034cfff751157913579611efad8462ac1be606/"
+                 "gemma-4-12b-it-Q8_0.gguf",
+             archive / "google/gemma-4-12B-it-assistant@46d4c6f13f0ac0ad827b915669b8df9b81c64c51",
+             46, 47);
   // Ordered-embedding HF assistant (E4B) must be refused honestly rather than
   // silently mis-indexing the reordered vocabulary.
   const auto e4b_target_path =
-      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q8_0.gguf";
+      archive /
+      "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/"
+      "gemma-4-E4B-it-Q8_0.gguf";
   const auto e4b_hf_assistant =
       archive / "google/gemma-4-E4B-it-assistant@8d0031ea8c2109e2b1e86bb9368a4539b537f80a";
   if (std::filesystem::exists(e4b_target_path) && std::filesystem::exists(e4b_hf_assistant)) {

@@ -416,8 +416,8 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
           for (const components::Instance& in : layer) {
             if (in.def->state == nullptr || in.def->commit == nullptr) continue;
             const model::StateContract contract = in.def->state(in);
-            const bool commits = std::ranges::any_of(
-                contract.tensors, [](const model::StateTensorContract& t) {
+            const bool commits =
+                std::ranges::any_of(contract.tensors, [](const model::StateTensorContract& t) {
                   return t.rollback == model::Rollback::kCommit;
                 });
             if (!commits) continue;
@@ -1076,9 +1076,7 @@ StagedStepSource::TargetReadDrafterResources(std::size_t stage_count) const {
 
 namespace {
 
-std::uint64_t CeilDiv(std::uint64_t a, std::uint64_t b) {
-  return b == 0 ? 0 : (a + b - 1) / b;
-}
+std::uint64_t CeilDiv(std::uint64_t a, std::uint64_t b) { return b == 0 ? 0 : (a + b - 1) / b; }
 
 std::uint64_t ScaledFractionCeil(std::uint64_t total, std::uint64_t num, std::uint64_t den) {
   if (total == 0 || num == 0) return 0;

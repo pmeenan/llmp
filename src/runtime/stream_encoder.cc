@@ -141,10 +141,10 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
     ex.response_created = identity.created;
     ex.principal_scope = std::string(identity.principal_scope);
     ex.session_id = std::string(identity.session_id);
-    const std::string base_resp = std::format(
-        R"({{"id":{},"object":"response","created_at":{},"status":"in_progress",)"
-        R"("error":null,"incomplete_details":null,"model":{},"output":[]}})",
-        Quote(identity.id), identity.created, Quote(identity.model));
+    const std::string base_resp =
+        std::format(R"({{"id":{},"object":"response","created_at":{},"status":"in_progress",)"
+                    R"("error":null,"incomplete_details":null,"model":{},"output":[]}})",
+                    Quote(identity.id), identity.created, Quote(identity.model));
     Event("response.created",
           std::format(R"({{"type":"response.created","sequence_number":{},"response":{}}})",
                       ex.seq++, base_resp),
@@ -168,15 +168,14 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
       ex.session_id = std::string(identity.session_id);
     }
     Event("message_start",
-          std::format(
-              R"({{"type":"message_start","message":{{"id":{},"type":"message",)"
-              R"("role":"assistant","model":{},"content":[],"stop_reason":null,)"
-              R"("stop_sequence":null,"usage":{{"input_tokens":{},)"
-              R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-              R"("output_tokens":0}}}}}})",
-              Quote(identity.id), Quote(identity.model),
-              usage->prompt_tokens - usage->cached_tokens, usage->cache_write_tokens,
-              usage->cached_tokens),
+          std::format(R"({{"type":"message_start","message":{{"id":{},"type":"message",)"
+                      R"("role":"assistant","model":{},"content":[],"stop_reason":null,)"
+                      R"("stop_sequence":null,"usage":{{"input_tokens":{},)"
+                      R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
+                      R"("output_tokens":0}}}}}})",
+                      Quote(identity.id), Quote(identity.model),
+                      usage->prompt_tokens - usage->cached_tokens, usage->cache_write_tokens,
+                      usage->cached_tokens),
           sink);
   }
   started_ = true;
@@ -188,8 +187,9 @@ void StreamEncoder::CloseBlock(const StreamIdentity* identity, const Sink& sink)
     return;
   }
   const std::string_view model_sv =
-      identity != nullptr ? identity->model
-                          : (extra_ ? std::string_view(extra_->response_model) : std::string_view{});
+      identity != nullptr
+          ? identity->model
+          : (extra_ ? std::string_view(extra_->response_model) : std::string_view{});
   const std::string_view principal_sv =
       identity != nullptr && !identity->principal_scope.empty()
           ? identity->principal_scope
@@ -259,7 +259,8 @@ void StreamEncoder::CloseBlock(const StreamIdentity* identity, const Sink& sink)
       item_json.reserve(static_cast<std::size_t>(SatAdd(SatAdd(q_id, q_text), SatAdd(q_sig, 110))));
       item_json.append(R"({"id":)");
       base::json::AppendQuoted(ex.active_item_id, item_json);
-      item_json.append(R"(,"type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":)");
+      item_json.append(
+          R"(,"type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":)");
       base::json::AppendQuoted(ex.active_text, item_json);
       item_json.append(R"(}],"signature":)");
       base::json::AppendQuoted(sig, item_json);
@@ -450,28 +451,25 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
         ex.active_item_id = std::format("rs_{}_{}", identity.id, index_);
         ex.active_text.clear();
         Event("response.output_item.added",
-              std::format(
-                  R"({{"type":"response.output_item.added","sequence_number":{},)"
-                  R"("output_index":{},"item":{{"id":{},"type":"reasoning",)"
-                  R"("status":"in_progress","summary":[]}}}})",
-                  ex.seq++, index_, Quote(ex.active_item_id)),
+              std::format(R"({{"type":"response.output_item.added","sequence_number":{},)"
+                          R"("output_index":{},"item":{{"id":{},"type":"reasoning",)"
+                          R"("status":"in_progress","summary":[]}}}})",
+                          ex.seq++, index_, Quote(ex.active_item_id)),
               sink);
         Event("response.content_part.added",
-              std::format(
-                  R"({{"type":"response.content_part.added","sequence_number":{},)"
-                  R"("item_id":{},"output_index":{},"content_index":0,)"
-                  R"("part":{{"type":"summary_text","text":""}}}})",
-                  ex.seq++, Quote(ex.active_item_id), index_),
+              std::format(R"({{"type":"response.content_part.added","sequence_number":{},)"
+                          R"("item_id":{},"output_index":{},"content_index":0,)"
+                          R"("part":{{"type":"summary_text","text":""}}}})",
+                          ex.seq++, Quote(ex.active_item_id), index_),
               sink);
         block_ = Block::kThinking;
       }
       ex.active_text += text;
       {
         constexpr std::string_view kName = "response.reasoning_summary_text.delta";
-        std::string event = ReserveEvent(
-            kName,
-            SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
-                   150 + (2 * kMaxUIntDigits)));
+        std::string event =
+            ReserveEvent(kName, SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
+                                       150 + (2 * kMaxUIntDigits)));
         event.append(R"({"type":"response.reasoning_summary_text.delta","sequence_number":)");
         AppendUInt(ex.seq++, event);
         event.append(R"(,"item_id":)");
@@ -495,28 +493,25 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
       ex.active_item_id = std::format("msg_{}_{}", identity.id, index_);
       ex.active_text.clear();
       Event("response.output_item.added",
-            std::format(
-                R"({{"type":"response.output_item.added","sequence_number":{},)"
-                R"("output_index":{},"item":{{"id":{},"type":"message",)"
-                R"("status":"in_progress","role":"assistant","content":[]}}}})",
-                ex.seq++, index_, Quote(ex.active_item_id)),
+            std::format(R"({{"type":"response.output_item.added","sequence_number":{},)"
+                        R"("output_index":{},"item":{{"id":{},"type":"message",)"
+                        R"("status":"in_progress","role":"assistant","content":[]}}}})",
+                        ex.seq++, index_, Quote(ex.active_item_id)),
             sink);
       Event("response.content_part.added",
-            std::format(
-                R"({{"type":"response.content_part.added","sequence_number":{},)"
-                R"("item_id":{},"output_index":{},"content_index":0,)"
-                R"("part":{{"type":"output_text","text":"","annotations":[]}}}})",
-                ex.seq++, Quote(ex.active_item_id), index_),
+            std::format(R"({{"type":"response.content_part.added","sequence_number":{},)"
+                        R"("item_id":{},"output_index":{},"content_index":0,)"
+                        R"("part":{{"type":"output_text","text":"","annotations":[]}}}})",
+                        ex.seq++, Quote(ex.active_item_id), index_),
             sink);
       block_ = Block::kText;
     }
     ex.active_text += text;
     {
       constexpr std::string_view kName = "response.output_text.delta";
-      std::string event = ReserveEvent(
-          kName,
-          SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
-                 140 + (2 * kMaxUIntDigits)));
+      std::string event =
+          ReserveEvent(kName, SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
+                                     140 + (2 * kMaxUIntDigits)));
       event.append(R"({"type":"response.output_text.delta","sequence_number":)");
       AppendUInt(ex.seq++, event);
       event.append(R"(,"item_id":)");
@@ -703,10 +698,9 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
     ex.active_text += text;
     {
       constexpr std::string_view kName = "response.function_call_arguments.delta";
-      std::string event = ReserveEvent(
-          kName,
-          SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
-                 140 + (2 * kMaxUIntDigits)));
+      std::string event =
+          ReserveEvent(kName, SatAdd(SatAdd(QuotedBytes(ex.active_item_id), QuotedBytes(text)),
+                                     140 + (2 * kMaxUIntDigits)));
       event.append(R"({"type":"response.function_call_arguments.delta","sequence_number":)");
       AppendUInt(ex.seq++, event);
       event.append(R"(,"item_id":)");
@@ -801,8 +795,8 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     const Finish reason = (stop == StreamStop::kStop || stop == StreamStop::kStopSequence)
                               ? Finish::kStop
                               : Finish::kLength;
-    std::string finish = CompletionChunkJson(identity.id, identity.created, identity.model, {},
-                                             reason);
+    std::string finish =
+        CompletionChunkJson(identity.id, identity.created, identity.model, {}, reason);
     AppendLlmp(finish, usage.llmp);
     Event({}, finish, sink);
     if (include_usage) {
@@ -822,12 +816,10 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     }
     const std::uint64_t total_tokens =
         std::uint64_t{usage.prompt_tokens} + std::uint64_t{usage.completion_tokens};
-    const std::uint64_t llmp_len =
-        usage.llmp.empty() ? 0 : SatAdd(usage.llmp.size(), 12);
-    const std::uint64_t json_bound = SatAdd(
-        outputs_len,
-        SatAdd(SatAdd(QuotedBytes(identity.id), QuotedBytes(identity.model)),
-               SatAdd(llmp_len, 380 + kMaxIntDigits + (6 * kMaxUIntDigits))));
+    const std::uint64_t llmp_len = usage.llmp.empty() ? 0 : SatAdd(usage.llmp.size(), 12);
+    const std::uint64_t json_bound =
+        SatAdd(outputs_len, SatAdd(SatAdd(QuotedBytes(identity.id), QuotedBytes(identity.model)),
+                                   SatAdd(llmp_len, 380 + kMaxIntDigits + (6 * kMaxUIntDigits))));
     std::string event = ReserveEvent(event_name, json_bound);
     event.append(R"({"type":)");
     base::json::AppendQuoted(event_name, event);
@@ -874,13 +866,13 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
       return "end_turn";
     }();
     const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
-    std::string delta = std::format(
-        R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
-        R"("stop_sequence":{}}},"usage":{{"input_tokens":{},)"
-        R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-        R"("output_tokens":{}}}}})",
-        Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
-        usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens);
+    std::string delta =
+        std::format(R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
+                    R"("stop_sequence":{}}},"usage":{{"input_tokens":{},)"
+                    R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
+                    R"("output_tokens":{}}}}})",
+                    Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
+                    usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens);
     AppendLlmp(delta, usage.llmp);
     Event("message_delta", delta, sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);
@@ -997,10 +989,10 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateTextMemory(StreamText kind,
       const std::uint64_t q_id = QuotedBytes(extra_->active_item_id);
       const std::uint64_t model_scope =
           block_ == Block::kThinking ? SatAdd(extra_->response_model.size(), 192) : 0;
-      const std::uint64_t per_event =
-          SatAdd(SatAdd(q_text, q_id), (block_ == Block::kThinking ? 420 : 300) + kHttpChunkOverhead);
-      const std::uint64_t open_item =
-          SatAdd(SatAdd(q_text, q_id), (block_ == Block::kThinking ? 280 : 160) + kStringReserveSlack);
+      const std::uint64_t per_event = SatAdd(
+          SatAdd(q_text, q_id), (block_ == Block::kThinking ? 420 : 300) + kHttpChunkOverhead);
+      const std::uint64_t open_item = SatAdd(
+          SatAdd(q_text, q_id), (block_ == Block::kThinking ? 280 : 160) + kStringReserveSlack);
       const std::uint64_t vec_growth =
           extra_->completed_outputs.size() == extra_->completed_outputs.capacity()
               ? SatMul(std::max<std::size_t>(1, extra_->completed_outputs.capacity() * 2),
@@ -1022,11 +1014,9 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateTextMemory(StreamText kind,
     const std::size_t cur_size = (block_ == Block::kNone) ? 0U : extra_->active_text.size();
     const std::size_t cur_cap = extra_->active_text.capacity();
     const std::uint64_t need = SatAdd(cur_size, text.size());
-    const std::uint64_t item_id_delta =
-        (block_ == Block::kNone) ? SatAdd(resp_id_len, 32) : 0;
-    est.output_bytes = (block_ == Block::kNone)
-                           ? new_block_out
-                           : SatAdd(delta_event, kHttpChunkOverhead);
+    const std::uint64_t item_id_delta = (block_ == Block::kNone) ? SatAdd(resp_id_len, 32) : 0;
+    est.output_bytes =
+        (block_ == Block::kNone) ? new_block_out : SatAdd(delta_event, kHttpChunkOverhead);
     const std::uint64_t event_scratch =
         (block_ == Block::kNone) ? SatAdd(new_block_out, 128) : delta_event;
     if (need > cur_cap) {
@@ -1068,10 +1058,10 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateToolStartMemory(std::string
       const std::uint64_t q_id = QuotedBytes(extra_->active_item_id);
       const std::uint64_t model_scope =
           block_ == Block::kThinking ? SatAdd(extra_->response_model.size(), 192) : 0;
-      const std::uint64_t per_event =
-          SatAdd(SatAdd(q_text, q_id), (block_ == Block::kThinking ? 420 : 300) + kHttpChunkOverhead);
-      const std::uint64_t open_item =
-          SatAdd(SatAdd(q_text, q_id), (block_ == Block::kThinking ? 280 : 160) + kStringReserveSlack);
+      const std::uint64_t per_event = SatAdd(
+          SatAdd(q_text, q_id), (block_ == Block::kThinking ? 420 : 300) + kHttpChunkOverhead);
+      const std::uint64_t open_item = SatAdd(
+          SatAdd(q_text, q_id), (block_ == Block::kThinking ? 280 : 160) + kStringReserveSlack);
       // Account for up to two pushes to completed_outputs (closing the open block
       // in ToolStart plus closing the function_call block in ToolEnd).
       const std::uint64_t vec_growth =
@@ -1085,17 +1075,16 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateToolStartMemory(std::string
     } else if (!extra_) {
       est.retained_delta = sizeof(Extra);
     } else if (extra_->completed_outputs.size() == extra_->completed_outputs.capacity()) {
-      est.retained_delta =
-          SatMul(std::max<std::size_t>(1, extra_->completed_outputs.capacity() * 2),
-                 sizeof(std::string));
+      est.retained_delta = SatMul(
+          std::max<std::size_t>(1, extra_->completed_outputs.capacity() * 2), sizeof(std::string));
     }
     const std::uint64_t resp_id_len = extra_ ? extra_->response_id.size() : 64;
     const std::uint64_t q_item_id = SatAdd(SatMul(resp_id_len, 6), 32);
     const std::uint64_t added_event =
         SatAdd(SatAdd(q_item_id, SatAdd(q_call_id, q_name)), 320 + kHttpChunkOverhead);
     est.output_bytes = SatAdd(est.output_bytes, added_event);
-    est.retained_delta =
-        SatAdd(est.retained_delta, SatAdd(SatAdd(id.size(), name.size()), SatAdd(resp_id_len, 128)));
+    est.retained_delta = SatAdd(est.retained_delta,
+                                SatAdd(SatAdd(id.size(), name.size()), SatAdd(resp_id_len, 128)));
     est.scratch_bytes =
         SatAdd(std::max(max_close_event, SatAdd(added_event, kStringReserveSlack)), 128);
     return est;
@@ -1146,7 +1135,8 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateEndMemory(const StreamIdent
       } else if (block_ == Block::kTool) {
         const std::uint64_t tool_meta =
             SatAdd(QuotedBytes(extra_->active_call_id), QuotedBytes(extra_->active_tool_name));
-        open_item_bytes = SatAdd(SatAdd(SatAdd(q_text, q_id), tool_meta), 160 + kStringReserveSlack);
+        open_item_bytes =
+            SatAdd(SatAdd(SatAdd(q_text, q_id), tool_meta), 160 + kStringReserveSlack);
         const std::uint64_t per_event =
             SatAdd(SatAdd(SatAdd(q_text, q_id), tool_meta), 300 + kHttpChunkOverhead);
         max_close_event = SatAdd(per_event, kStringReserveSlack);
@@ -1159,10 +1149,9 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateEndMemory(const StreamIdent
         completed_bytes = SatAdd(completed_bytes, SatAdd(item.size(), 1));
       }
     }
-    const std::uint64_t final_event_bytes =
-        SatAdd(completed_bytes,
-               SatAdd(SatAdd(QuotedBytes(identity.id), QuotedBytes(identity.model)),
-                      SatAdd(usage.llmp.size(), 580 + kStringReserveSlack)));
+    const std::uint64_t final_event_bytes = SatAdd(
+        completed_bytes, SatAdd(SatAdd(QuotedBytes(identity.id), QuotedBytes(identity.model)),
+                                SatAdd(usage.llmp.size(), 580 + kStringReserveSlack)));
     est.retained_delta = SatAdd(open_item_bytes, vec_growth);
     // Include HTTP chunk framing for the final event plus the 5-byte "0\r\n\r\n" terminator.
     est.output_bytes =

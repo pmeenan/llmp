@@ -1264,11 +1264,11 @@ TEST_F(GgmlOpsPlanMatchTest, PrefillAndDecodeOperationsLaunchAsRecorded) {
     // float4 threads per block (1024 elements/block along ne0) and grid.y = n.
     ggml_tensor* glu = At(ggml_swiglu_split(c, At(ggml_new_tensor_2d(c, GGML_TYPE_F32, kFfn, n)),
                                             At(ggml_new_tensor_2d(c, GGML_TYPE_F32, kFfn, n))));
-    Matches(Record([&] { Launched(llmp::kernels::ggml::SwiGlu(*launch, glu), "swiglu"); }),
-            {n == 1 ? PlanLaunch(28, {U(((kFfn * n) + 255) / 256), 1, 1}, {256, 1, 1})
-                    : OwnLaunch("GluF32Vec4Kernel", {U((kFfn + 1023) / 1024), U(n), 1},
-                                {256, 1, 1})},
-            "swiglu, " + rows);
+    Matches(
+        Record([&] { Launched(llmp::kernels::ggml::SwiGlu(*launch, glu), "swiglu"); }),
+        {n == 1 ? PlanLaunch(28, {U(((kFfn * n) + 255) / 256), 1, 1}, {256, 1, 1})
+                : OwnLaunch("GluF32Vec4Kernel", {U((kFfn + 1023) / 1024), U(n), 1}, {256, 1, 1})},
+        "swiglu, " + rows);
     Finish();
   }
   EXPECT_FALSE(launch->faulted());

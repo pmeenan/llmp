@@ -318,11 +318,11 @@ std::vector<EndedEntry> ReleaseLedger::Close(RetentionIndex& index, std::string_
             entry->input_end > entry->tokens.size()) {
           continue;  // matches nothing (ReachesInputEnd)
         }
-        inputs->push_back({.domain_digest = entry->domain_digest,
-                           .conditioning = entry->conditioning,
-                           .tokens = {entry->tokens.begin(),
-                                      entry->tokens.begin() +
-                                          static_cast<std::ptrdiff_t>(entry->input_end)}});
+        inputs->push_back(
+            {.domain_digest = entry->domain_digest,
+             .conditioning = entry->conditioning,
+             .tokens = {entry->tokens.begin(),
+                        entry->tokens.begin() + static_cast<std::ptrdiff_t>(entry->input_end)}});
       }
       for (const Record* holder : holders) {
         inputs->push_back({.domain_digest = holder->domain_digest,

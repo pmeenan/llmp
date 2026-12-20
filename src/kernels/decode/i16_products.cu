@@ -156,8 +156,8 @@ __global__ __launch_bounds__(128, 1) void Dot(const DotArgs a) {
     if (kb + 64U < blocks) PrefetchWeight(a, row, kb + 64U);
     const auto* block = a.weight.data + static_cast<std::uint64_t>(row) * a.weight.row_bytes +
                         static_cast<std::uint64_t>(kb) * 34U;
-    const float dw =
-        __half2float(__ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
+    const float dw = __half2float(
+        __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
     const int2 weight_words = WeightWords(block + 2U + 4U * word);
     const int w0 = weight_words.x, w1 = weight_words.y;
 #pragma unroll
@@ -268,8 +268,8 @@ __global__ __launch_bounds__(128, 1) void MultiDot(const DotArgs a) {
               a.weight.data +
               static_cast<std::uint64_t>(a.first + n + output) * a.weight.row_bytes +
               static_cast<std::uint64_t>(kb) * 34U;
-          dw[output] =
-              __half2float(__ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
+          dw[output] = __half2float(
+              __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
           weights[output] = WeightWords(block + 2U + 4U * word);
         }
       }
@@ -361,8 +361,8 @@ __device__ __forceinline__ float ApplyGlu(std::uint8_t kind, float g, float u, f
 }
 __device__ __forceinline__ void PrefetchOperand(const Operand& w, unsigned row, unsigned kb) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  const auto* at =
-      w.data + static_cast<std::uint64_t>(row) * w.row_bytes + static_cast<std::uint64_t>(kb) * 34U + 2U;
+  const auto* at = w.data + static_cast<std::uint64_t>(row) * w.row_bytes +
+                   static_cast<std::uint64_t>(kb) * 34U + 2U;
   asm volatile("prefetch.global.L2 [%0];" : : "l"(at));
 #else
   (void)w;
@@ -411,10 +411,9 @@ __global__ __launch_bounds__(128, 1) void MultiDotGlu(const DotGluArgs a) {
           dw_g[output] = __half2float(
               __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(gb))));
           w_g[output] = WeightWords(gb + 2U + 4U * word);
-          const auto* ub =
-              a.up.data +
-              static_cast<std::uint64_t>(a.up_first + n + output) * a.up.row_bytes +
-              static_cast<std::uint64_t>(kb) * 34U;
+          const auto* ub = a.up.data +
+                           static_cast<std::uint64_t>(a.up_first + n + output) * a.up.row_bytes +
+                           static_cast<std::uint64_t>(kb) * 34U;
           dw_u[output] = __half2float(
               __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(ub))));
           w_u[output] = WeightWords(ub + 2U + 4U * word);
@@ -866,7 +865,8 @@ Status RunPreparedGlu(const GluProduct& p, const void* workspace, std::uint64_t 
                      p.glu.limit,
                      p.glu.up_limit};
   const unsigned pass = schedule.rows_per_pass != 0 ? schedule.rows_per_pass
-                                                    : (p.rows <= 1 ? 1U : p.rows <= 2 ? 2U
+                                                    : (p.rows <= 1   ? 1U
+                                                       : p.rows <= 2 ? 2U
                                                        : p.rows <= 4 ? 4U
                                                        : p.rows <= 8 ? 8U
                                                                      : 16U);

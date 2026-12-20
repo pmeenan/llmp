@@ -43,9 +43,9 @@ namespace llmp::kernels::decode {
 namespace {
 
 constexpr int kWarps = 8;
-constexpr int kOuts = 4;               // output rows a warp
-constexpr std::uint32_t kColumn = 64;  // K values a lane step: four blocks
-constexpr std::uint32_t kMaxCols = 8;  // input rows a launch (16: two launches)
+constexpr int kOuts = 4;                        // output rows a warp
+constexpr std::uint32_t kColumn = 64;           // K values a lane step: four blocks
+constexpr std::uint32_t kMaxCols = 8;           // input rows a launch (16: two launches)
 constexpr std::uint32_t kMaxQuantChunks = 16U;  // up to 16 * 256 * 16 = 65536 K per pass
 constexpr std::uint64_t kAlign = 256;
 
@@ -58,8 +58,7 @@ struct Scratch {
   uint4* row_unsafe;
 };
 
-static_assert(sizeof(uint4) == kMaxQuantChunks &&
-              (kMaxVectorRows * sizeof(float)) <= kAlign &&
+static_assert(sizeof(uint4) == kMaxQuantChunks && (kMaxVectorRows * sizeof(float)) <= kAlign &&
               (kMaxVectorRows * sizeof(uint4)) <= kAlign);
 
 Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
@@ -75,7 +74,8 @@ Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
 
 constexpr int kF32ExpBias = 127;
 constexpr std::uint32_t kW4A8SafeXsMinExp = static_cast<std::uint32_t>(kF32ExpBias) - 60U;  // 2^-60
-constexpr std::uint32_t kW4A8SafeXsMaxExp = static_cast<std::uint32_t>(kF32ExpBias) + 35U;  // < 2^36
+constexpr std::uint32_t kW4A8SafeXsMaxExp =
+    static_cast<std::uint32_t>(kF32ExpBias) + 35U;  // < 2^36
 constexpr std::uint32_t kW4A8SafeXsExpSpan = kW4A8SafeXsMaxExp - kW4A8SafeXsMinExp;
 constexpr std::uint32_t kW4A8SafeFactorExpMargin = 26U;  // [2^-26, 2^27)
 
@@ -266,7 +266,8 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
     const auto* xr =
         reinterpret_cast<const uint4*>(xq_row + (static_cast<std::uint64_t>(c) * kColumn));
     const float4 xs = *reinterpret_cast<const float4*>(xs_row + (c * 4U));
-    const auto* q = reinterpret_cast<const uint4*>(row_data + (static_cast<std::uint64_t>(c) * 32U));
+    const auto* q =
+        reinterpret_cast<const uint4*>(row_data + (static_cast<std::uint64_t>(c) * 32U));
     const uint4 r0 = cold ? LoadStream128(q) : __ldg(q);
     const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
     std::uint32_t sword = 0U;
@@ -294,7 +295,8 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
       sum = __dp4a(Fp4x4(u1 >> 16U), static_cast<int>(xv.w), sum);
       if (sum != 0) {
         const double sb_d = static_cast<double>(Ue4m3((sword >> (8 * b)) & 0xFFU));
-        const double term = (static_cast<double>(sum) * static_cast<double>(xs_b)) * (sb_d * xf_ts_d);
+        const double term =
+            (static_cast<double>(sum) * static_cast<double>(xs_b)) * (sb_d * xf_ts_d);
         d_acc += term;
       }
     }
@@ -545,8 +547,9 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
             static_cast<std::uint32_t>(t) < a.rows) {
           // Coherent loads (no __ldg) so PDL never hoists producer-written
           // quantized activations ahead of DecodePdlSync() (RE-069).
-          const auto* xr = reinterpret_cast<const uint4*>(
-              a.xq + (static_cast<std::uint64_t>(t) * k) + (static_cast<std::uint64_t>(c) * kColumn));
+          const auto* xr =
+              reinterpret_cast<const uint4*>(a.xq + (static_cast<std::uint64_t>(t) * k) +
+                                             (static_cast<std::uint64_t>(c) * kColumn));
           uint4 xv[4];
 #pragma unroll
           for (int i = 0; i < 4; ++i) xv[i] = xr[i];
@@ -670,11 +673,10 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     for (int o = 0; o < kOuts; ++o)
 #pragma unroll
       for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
-  const std::uint32_t last_o =
-      (!Atoms && Cols >= 7 && Regions == 2)
-          ? min(static_cast<std::uint32_t>(kOuts - 1),
-                a.outputs - 1U - OutputOf<false>(blockIdx.x, warp, 0))
-          : 0U;
+  const std::uint32_t last_o = (!Atoms && Cols >= 7 && Regions == 2)
+                                   ? min(static_cast<std::uint32_t>(kOuts - 1),
+                                         a.outputs - 1U - OutputOf<false>(blockIdx.x, warp, 0))
+                                   : 0U;
   // When all_unsafe, start c at columns so the FP32 K-loop executes 0
   // iterations without wrapping the loop/WarpSum epilogue in a branch.
   for (std::uint32_t c = all_unsafe ? columns : lane; c < columns; c += 32U) {

@@ -2188,10 +2188,9 @@ TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
 // keep the plain path unchanged (the route's branch is this predicate).
 TEST(ToolCalls, OnlyChannelReasoningFormatsInterpretAChatWithoutTools) {
   const std::array<const c::ToolCallFormat*, 13> formats{
-      &c::QwenToolCalls(),     &c::DsmlToolCalls(),    &c::GemmaToolCalls(),
-      &c::QwenJsonToolCalls(), &c::JsonToolCalls(),    &c::GlmToolCalls(),
-      &c::MistralToolCalls(),  &c::HarmonyToolCalls(), &c::AtemToolCalls(),
-      &c::KimiToolCalls(),     &c::InklingToolCalls(), &c::CommandRToolCalls(),
+      &c::QwenToolCalls(),  &c::DsmlToolCalls(), &c::GemmaToolCalls(),   &c::QwenJsonToolCalls(),
+      &c::JsonToolCalls(),  &c::GlmToolCalls(),  &c::MistralToolCalls(), &c::HarmonyToolCalls(),
+      &c::AtemToolCalls(),  &c::KimiToolCalls(), &c::InklingToolCalls(), &c::CommandRToolCalls(),
       &c::Llama4ToolCalls()};
   for (const auto* format : formats) {
     const bool channel = format == &c::HarmonyToolCalls() || format == &c::InklingToolCalls();
@@ -2543,9 +2542,9 @@ TEST(ToolCalls, A2UnforcedAutoExhaustionAndMalformedCallsFailExplicitly) {
 }
 
 TEST(ToolCalls, Inkling2MiniFormatStreamingAndStrayCallRescue) {
-  EXPECT_EQ(c::ToolCallsForTemplate(
-                "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
-            &c::InklingToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
+      &c::InklingToolCalls());
 
   struct Split {
     std::string reasoning, content;
@@ -2591,7 +2590,8 @@ TEST(ToolCalls, Inkling2MiniFormatStreamingAndStrayCallRescue) {
     EXPECT_EQ(out.calls[1].input_json, R"({"s":"BOS"})");
   }
 
-  // Reasoning + direct text answer (disambiguates <|message_model|> vs <|message_model|><|content_text|>).
+  // Reasoning + direct text answer (disambiguates <|message_model|> vs
+  // <|message_model|><|content_text|>).
   const std::string text_reply =
       "<|message_model|><|content_thinking|>Simple.<|end_message|>"
       "<|message_model|><|content_text|>The answer is 42.<|end_message|>"
@@ -2648,10 +2648,10 @@ TEST(ToolCalls, Inkling2MiniFormatStreamingAndStrayCallRescue) {
   {
     c::ToolInterpreter parser(c::InklingToolCalls(), *no_tools, Limits());
     Split out;
-    ASSERT_TRUE(parser.Push(
-        "<|message_model|><|content_text|>Hello<|end_message|>"
-        "<|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\"",
-        out.Sink()));
+    ASSERT_TRUE(
+        parser.Push("<|message_model|><|content_text|>Hello<|end_message|>"
+                    "<|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\"",
+                    out.Sink()));
     EXPECT_TRUE(parser.CanStop());
     ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
     EXPECT_EQ(out.content, "Hello");
@@ -2672,9 +2672,9 @@ TEST(ToolCalls, Inkling2MiniFormatStreamingAndStrayCallRescue) {
 }
 
 TEST(ToolCalls, CommandR7bFormatStreamingAndBlockScoping) {
-  EXPECT_EQ(c::ToolCallsForTemplate(
-                "3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3"),
-            &c::CommandRToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3"),
+      &c::CommandRToolCalls());
 
   struct Split {
     std::string reasoning, content;
@@ -2732,8 +2732,8 @@ TEST(ToolCalls, CommandR7bFormatStreamingAndBlockScoping) {
 
   // Constrained named choice rejects undeclared tool names.
   {
-    c::ToolInterpreter parser(c::CommandRToolCalls(), Request({c::ToolChoiceKind::kNamed, "lookup"}),
-                              Limits());
+    c::ToolInterpreter parser(c::CommandRToolCalls(),
+                              Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
     Split out;
     auto st = parser.Push(
         R"(<|START_ACTION|>[{"tool_name": "wrong", "parameters": {"s": "x"}}]<|END_ACTION|>)",
@@ -2743,11 +2743,12 @@ TEST(ToolCalls, CommandR7bFormatStreamingAndBlockScoping) {
 }
 
 TEST(ToolCalls, Llama4ScoutPythonicCallsStreamingAndProseDemotion) {
-  EXPECT_EQ(c::ToolCallsForTemplate(
-                "93c6a232af67e2b3bc9218179ec3fea5176ec88b2a4a4fb66e51feb2ef63c0bd"),
-            &c::Llama4ToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("93c6a232af67e2b3bc9218179ec3fea5176ec88b2a4a4fb66e51feb2ef63c0bd"),
+      &c::Llama4ToolCalls());
 
-  // Parallel Pythonic calls with strings (double & single quotes), numbers, bools, None, lists, dicts.
+  // Parallel Pythonic calls with strings (double & single quotes), numbers, bools, None, lists,
+  // dicts.
   const std::string reply =
       R"([lookup(s="Vancouver", n=3, flag=True, empty=None, tags=['a', "b"], meta={'k': 1.5}), )"
       R"(lookup(s='Boston'))";
@@ -2764,8 +2765,9 @@ TEST(ToolCalls, Llama4ScoutPythonicCallsStreamingAndProseDemotion) {
     EXPECT_TRUE(out.text.empty());
     ASSERT_EQ(out.calls.size(), 2U) << chunk;
     EXPECT_EQ(out.calls[0].name, "lookup");
-    EXPECT_EQ(out.calls[0].input_json,
-              R"({"s":"Vancouver","n":3,"flag":true,"empty":null,"tags":["a","b"],"meta":{"k":1.5}})");
+    EXPECT_EQ(
+        out.calls[0].input_json,
+        R"({"s":"Vancouver","n":3,"flag":true,"empty":null,"tags":["a","b"],"meta":{"k":1.5}})");
     EXPECT_EQ(out.calls[1].name, "lookup");
     EXPECT_EQ(out.calls[1].input_json, R"({"s":"Boston"})");
   }
@@ -2834,8 +2836,9 @@ TEST(ToolCalls, Llama4ScoutPythonicCallsStreamingAndProseDemotion) {
     }
     ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
     ASSERT_EQ(out.calls.size(), 1U);
-    EXPECT_EQ(out.calls[0].input_json,
-              "{\"s\":\"a\\\"b\\\\c\",\"t\":\"x'y\\\\\",\"u\":\"A\xF0\x9F\x98\x80\",\"n\":-1.25e+2}");
+    EXPECT_EQ(
+        out.calls[0].input_json,
+        "{\"s\":\"a\\\"b\\\\c\",\"t\":\"x'y\\\\\",\"u\":\"A\xF0\x9F\x98\x80\",\"n\":-1.25e+2}");
   }
 
   // Unbalanced delimiter demotes immediately in auto mode without buffering the rest of the reply.

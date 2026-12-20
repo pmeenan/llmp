@@ -673,8 +673,8 @@ TEST_P(GgmlConstructionGpu, StatelessRelu2LowersAndExecutesOnGpu) {
     if (backend.registry->at(step.implementation).name == "llmp.relu2") has_relu2 = true;
   }
   EXPECT_TRUE(has_relu2);
-  auto prog = en::BuildComponentProgram(io, backend, {}, addresses, {}, std::nullopt, {},
-                                        table.owner);
+  auto prog =
+      en::BuildComponentProgram(io, backend, {}, addresses, {}, std::nullopt, {}, table.owner);
   ASSERT_TRUE(prog) << prog.error();
 }
 

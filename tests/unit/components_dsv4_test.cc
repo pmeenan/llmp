@@ -395,16 +395,15 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
   }
   // Unweighted mean head (GLM-5.3-Flash: no fn/base/scale, mean across streams -> post_norm).
   {
-    auto mean_head = MakeInstance(
-        C("hc.mix", {P("mix", N("sinkhorn")), P("eps", R(1e-5)), P("inject", B(false)),
-                     P("head_mean", B(true)), P("gather", B(true))}),
-        kHcFacts, Site::kFinalNorm, 0, 3);
+    auto mean_head =
+        MakeInstance(C("hc.mix", {P("mix", N("sinkhorn")), P("eps", R(1e-5)), P("inject", B(false)),
+                                  P("head_mean", B(true)), P("gather", B(true))}),
+                     kHcFacts, Site::kFinalNorm, 0, 3);
     ASSERT_TRUE(mean_head.has_value()) << mean_head.error();
     const auto shapes = mean_head->def->shapes(*mean_head);
     ASSERT_TRUE(shapes.has_value()) << shapes.error();
     EXPECT_EQ(shapes->size(), 1U);
-    Compare(*mean_head, hf, {}, RowSteps(), kTolerance, kTolerance,
-            {.inputs = {.residual = true}});
+    Compare(*mean_head, hf, {}, RowSteps(), kTolerance, kTolerance, {.inputs = {.residual = true}});
   }
   // The combine, from the mix's carries.
   auto combine =
@@ -822,10 +821,10 @@ TEST(ComponentsDsv4Test, AMarkovHeadAndAnInjectedEmbeddingMatchTheirReferences) 
 TEST(ComponentsDsv4Test, MarkovConfidenceHeadMatchesItsReference) {
   constexpr std::uint64_t kVocab = 40;
   // confidence_bias requires confidence = true.
-  EXPECT_FALSE(MakeInstance(
-      C("head.linear", {P("gather", B(false)), P("confidence", B(false)),
-                        P("confidence_bias", B(true)), P("markov", B(false))}),
-      kFacts, Site::kOutput, 0, 5));
+  EXPECT_FALSE(
+      MakeInstance(C("head.linear", {P("gather", B(false)), P("confidence", B(false)),
+                                     P("confidence_bias", B(true)), P("markov", B(false))}),
+                   kFacts, Site::kOutput, 0, 5));
 
   auto head = MakeInstance(
       C("head.linear", {P("gather", B(false)), P("markov", B(true)), P("confidence", B(true))}),

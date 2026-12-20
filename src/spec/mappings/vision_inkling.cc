@@ -103,33 +103,40 @@ constexpr auto kDefaultSide = E(K::kMultiply, kAlign, kDefaultCells);
 constexpr auto kMinPixels = E(K::kMultiply, kAlign, kAlign);
 constexpr auto kMaxPixels = E(K::kMultiply, kMinPixels, kMaxCells);
 constexpr auto kPositions = E(K::kMultiply, kPosGrid, kPosGrid);
-constexpr auto kMlpHidden =
-    ex::TensorDim("model.visual.backbone.layers.0.mlp.c_fc.weight", 0);
+constexpr auto kMlpHidden = ex::TensorDim("model.visual.backbone.layers.0.mlp.c_fc.weight", 0);
 constexpr auto kMergeSq = E(K::kMultiply, kMerge, kMerge);
 constexpr auto kMergedWidth = E(K::kMultiply, kWidth, kMergeSq);
 
 // ------------------------------------------------------------ input & patch embed
 const RecipeValue kBeginText{.literal = Utf8("<|content_image|>")};
 const RecipeValue kEndText{.literal = Utf8("<|end_message|>")};
-const std::array kInputP{P("width", kDefaultSide),   P("height", kDefaultSide),
-                         P("mean_r", R(0.5)),        P("mean_g", R(0.5)),
-                         P("mean_b", R(0.5)),        P("std_r", R(0.5)),
-                         P("std_g", R(0.5)),         P("std_b", R(0.5)),
-                         P("filter", S("bicubic")),  P("pad", S("none")),
-                         P("pad_r", I(0)),           P("pad_g", I(0)),
-                         P("pad_b", I(0)),           P("media_begin", kBeginText),
-                         P("media_end", kEndText),   P("align", kAlign),
+const std::array kInputP{P("width", kDefaultSide),
+                         P("height", kDefaultSide),
+                         P("mean_r", R(0.5)),
+                         P("mean_g", R(0.5)),
+                         P("mean_b", R(0.5)),
+                         P("std_r", R(0.5)),
+                         P("std_g", R(0.5)),
+                         P("std_b", R(0.5)),
+                         P("filter", S("bicubic")),
+                         P("pad", S("none")),
+                         P("pad_r", I(0)),
+                         P("pad_g", I(0)),
+                         P("pad_b", I(0)),
+                         P("media_begin", kBeginText),
+                         P("media_end", kEndText),
+                         P("align", kAlign),
                          P("min_pixels", kMinPixels),
-                         P("max_pixels", kMaxPixels), P("span_layers", S("none"))};
+                         P("max_pixels", kMaxPixels),
+                         P("span_layers", S("none"))};
 const RecipeNode kInput{
     .name = "input", .component_kind = "image.input", .params = kInputP, .input = Input()};
 
-const std::array kPatchP{P("in_channels", kThree), P("out_channels", kWidth),
-                         P("kernel", kPatch),      P("stride", kPatch),
-                         P("padding", I(0)),       P("flat_kernel", B(true)),
+const std::array kPatchP{P("in_channels", kThree),  P("out_channels", kWidth),
+                         P("kernel", kPatch),       P("stride", kPatch),
+                         P("padding", I(0)),        P("flat_kernel", B(true)),
                          P("channel_last", B(true))};
-const std::array kPatchW{
-    W("kernel", "model.visual.backbone.embeddings.patch_embedding.weight")};
+const std::array kPatchW{W("kernel", "model.visual.backbone.embeddings.patch_embedding.weight")};
 const RecipeNode kPatches{.name = "patches",
                           .component_kind = "conv.spatial",
                           .params = kPatchP,
@@ -147,9 +154,8 @@ const RecipeNode kPosition{.name = "positioned",
 
 const std::array kClsP{P("channels", kWidth), P("mode", S("prepend")), P("count", kOne),
                        P("with_position", B(true))};
-const std::array kClsW{
-    W("token", "model.visual.backbone.embeddings.class_embedding"),
-    W("position", "model.visual.backbone.embeddings.cls_position_embedding")};
+const std::array kClsW{W("token", "model.visual.backbone.embeddings.class_embedding"),
+                       W("position", "model.visual.backbone.embeddings.cls_position_embedding")};
 const RecipeNode kCls{.name = "with_cls",
                       .component_kind = "token.spatial",
                       .params = kClsP,
@@ -264,10 +270,10 @@ const RecipeNode kRes2{.name = "next.{block}",
                        .auxiliary = Link("res1.{block}"),
                        .has_auxiliary = true};
 
-const std::array kBlockSteps{Node(kLn1), Node(kQ),      Node(kK),   Node(kV),    Node(kQk),
-                             Node(kQkv), Node(kRope),   Node(kAttend), Node(kO), Node(kLs1),
-                             Node(kRes1), Node(kLn2),   Node(kFc1), Node(kGelu), Node(kFc2),
-                             Node(kLs2), Node(kRes2)};
+const std::array kBlockSteps{Node(kLn1),  Node(kQ),    Node(kK),      Node(kV),    Node(kQk),
+                             Node(kQkv),  Node(kRope), Node(kAttend), Node(kO),    Node(kLs1),
+                             Node(kRes1), Node(kLn2),  Node(kFc1),    Node(kGelu), Node(kFc2),
+                             Node(kLs2),  Node(kRes2)};
 const RecipeRepeat kBlocksRepeat{.index = "block",
                                  .count = kBlocks,
                                  .body = kBlockSteps,
@@ -317,18 +323,12 @@ const RecipeNode kProjOut{.name = "embeddings",
                           .input = Link("proj_act")};
 
 const std::array kSteps{
-    Node(kInput),
-    Node(kPatches),
-    Node(kPosition),
-    Node(kCls),
-    Node(kLnPre),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kBlocksRepeat},
-    Node(kDropCls),
-    Node(kGrid),
-    Node(kMerged),
-    Node(kProjIn),
-    Node(kProjAct),
-    Node(kProjOut),
+    Node(kInput),    Node(kPatches),
+    Node(kPosition), Node(kCls),
+    Node(kLnPre),    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kBlocksRepeat},
+    Node(kDropCls),  Node(kGrid),
+    Node(kMerged),   Node(kProjIn),
+    Node(kProjAct),  Node(kProjOut),
 };
 
 const RecipeSpatialOperand kPrimary{
@@ -351,7 +351,8 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"mtp_config.", "the DFlare drafter is another stage"},
     AuxiliaryNamespace{"quantization_config.", "checkpoint quantization metadata (text model's)"},
     AuxiliaryNamespace{"quantization.", "checkpoint quantization metadata (text model's)"},
-    AuxiliaryNamespace{"vision_config.model_type", "vision encoder family identifier (inkling2_vision)"},
+    AuxiliaryNamespace{"vision_config.model_type",
+                       "vision encoder family identifier (inkling2_vision)"},
     AuxiliaryNamespace{"vision_config.mlp_ratio", "c_fc.weight states exact MLP hidden width"},
     AuxiliaryNamespace{"vision_config.projector_bias", "false; bias-free merger bound by recipe"},
     AuxiliaryNamespace{"vision_config.temporal_patch_size",

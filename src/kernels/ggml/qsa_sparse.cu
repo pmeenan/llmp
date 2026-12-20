@@ -189,10 +189,9 @@ __global__ void __launch_bounds__(32)
       v[j] = (v[j] * s) * weight[(32 * j) + lane];
     }
   }
-  const int rot_pos =
-      block_positions[(static_cast<std::int64_t>(ImropeSection(lane, sections)) *
-                       block_pos_stride) +
-                      pos_idx];
+  const int rot_pos = block_positions[(static_cast<std::int64_t>(ImropeSection(lane, sections)) *
+                                       block_pos_stride) +
+                                      pos_idx];
   const float theta = static_cast<float>(rot_pos) * powf(theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
@@ -298,7 +297,8 @@ __global__ void __launch_bounds__(32)
           .block_positions[(static_cast<std::int64_t>(ImropeSection(lane, args.sections)) *
                             block_pos_stride) +
                            pos_idx];
-  const float theta = static_cast<float>(rot_pos) * powf(args.theta_scale, static_cast<float>(lane));
+  const float theta =
+      static_cast<float>(rot_pos) * powf(args.theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
   const float inverse = 1.0f / static_cast<float>(ratio);
@@ -1713,10 +1713,22 @@ __global__ void __launch_bounds__(128, 4)
           block4_ok = false;
         }
         if (block4_ok) {
-          if (mask & 1U) { p0 += 4; c0 = idx_cache[0][p0]; }
-          if (mask & 2U) { p1 += 4; c1 = idx_cache[1][p1]; }
-          if (mask & 4U) { p2 += 4; c2 = idx_cache[2][p2]; }
-          if (mask & 8U) { p3 += 4; c3 = idx_cache[3][p3]; }
+          if (mask & 1U) {
+            p0 += 4;
+            c0 = idx_cache[0][p0];
+          }
+          if (mask & 2U) {
+            p1 += 4;
+            c1 = idx_cache[1][p1];
+          }
+          if (mask & 4U) {
+            p2 += 4;
+            c2 = idx_cache[2][p2];
+          }
+          if (mask & 8U) {
+            p3 += 4;
+            c3 = idx_cache[3][p3];
+          }
           u_cell[bidx][i + 0] = mn;
           u_cell[bidx][i + 1] = mn + 1;
           u_cell[bidx][i + 2] = mn + 2;
@@ -1728,10 +1740,22 @@ __global__ void __launch_bounds__(128, 4)
           i += 4;
           cnt += 4;
         } else {
-          if (mask & 1U) { ++p0; c0 = idx_cache[0][p0]; }
-          if (mask & 2U) { ++p1; c1 = idx_cache[1][p1]; }
-          if (mask & 4U) { ++p2; c2 = idx_cache[2][p2]; }
-          if (mask & 8U) { ++p3; c3 = idx_cache[3][p3]; }
+          if (mask & 1U) {
+            ++p0;
+            c0 = idx_cache[0][p0];
+          }
+          if (mask & 2U) {
+            ++p1;
+            c1 = idx_cache[1][p1];
+          }
+          if (mask & 4U) {
+            ++p2;
+            c2 = idx_cache[2][p2];
+          }
+          if (mask & 8U) {
+            ++p3;
+            c3 = idx_cache[3][p3];
+          }
           u_cell[bidx][i] = mn;
           u_mask[bidx][i] = mask;
           ++i;
@@ -2090,7 +2114,8 @@ __global__ void __launch_bounds__(kUnionThreads)
       ++out_at;
     }
   }
-  const int padded = static_cast<int>((total + (kGather - 1U)) & ~static_cast<std::uint32_t>(kGather - 1));
+  const int padded =
+      static_cast<int>((total + (kGather - 1U)) & ~static_cast<std::uint32_t>(kGather - 1));
   for (int i = static_cast<int>(total) + tid; i < padded; i += kUnionThreads) {
     union_cells[i] = -1;
     union_mask[i] = 0U;
@@ -2189,8 +2214,7 @@ __global__ void __launch_bounds__(kT * kAttnWarps * 32)
     gather(c0, vbuf, v);
   }
   for (int c = c0; c < c1; ++c) {
-    const int mine_mask =
-        lane < kGather ? static_cast<int>(union_mask[(c * kGather) + lane]) : 0;
+    const int mine_mask = lane < kGather ? static_cast<int>(union_mask[(c * kGather) + lane]) : 0;
     const bool more = c + 1 < c1;
     CopyWait<1>();  // this gather's K (its V may still be in flight)
     __syncthreads();
@@ -2325,8 +2349,7 @@ __global__ void __launch_bounds__(kT * kAttnWarps * 32)
     }
     return;
   }
-  const std::int64_t part_item =
-      ((static_cast<std::int64_t>(r) * kv_heads) + kh) * shares + share;
+  const std::int64_t part_item = ((static_cast<std::int64_t>(r) * kv_heads) + kh) * shares + share;
   float* part = partial + (part_item * group * (2 + kHead));
   if (hw == 0 && tig == 0) {
     if (g < group) {
@@ -2448,9 +2471,9 @@ __global__ void __launch_bounds__(32)
                           (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
           k_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
         } else if constexpr (kMode == QsaKvMode::kFp8) {
-          const auto raw = static_cast<std::uint8_t>(
-              k[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
-                (static_cast<std::int64_t>(kh) * d) + col]);
+          const auto raw =
+              static_cast<std::uint8_t>(k[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
+                                          (static_cast<std::int64_t>(kh) * d) + col]);
           const __half_raw hr = __nv_cvt_fp8_to_halfraw(raw, __NV_E4M3);
           k_val = __half2float(*reinterpret_cast<const __half*>(&hr));
         } else {
@@ -2478,9 +2501,9 @@ __global__ void __launch_bounds__(32)
                           (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
           v_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
         } else if constexpr (kMode == QsaKvMode::kFp8) {
-          const auto raw = static_cast<std::uint8_t>(
-              v[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
-                (static_cast<std::int64_t>(kh) * d) + col]);
+          const auto raw =
+              static_cast<std::uint8_t>(v[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
+                                          (static_cast<std::int64_t>(kh) * d) + col]);
           const __half_raw hr = __nv_cvt_fp8_to_halfraw(raw, __NV_E4M3);
           v_val = __half2float(*reinterpret_cast<const __half*>(&hr));
         } else {
@@ -2605,15 +2628,14 @@ std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor
     const auto sections = static_cast<std::uint32_t>(LlmpOpInt(node, 5));
     const ggml_cuda_kernel_launch_params params(
         dim3(static_cast<unsigned>((t + ratio - 1) / ratio)), dim3(32), 0, context.stream());
-    ggml_cuda_kernel_launch(QsaPoolKernel, params, static_cast<const float*>(raw->data),
-                            static_cast<std::int64_t>(raw->nb[1] / sizeof(float)),
-                            static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
-                            static_cast<int>(blocks->ne[1]),
-                            static_cast<const float*>(node->src[2]->data),
-                            static_cast<const std::int32_t*>(node->src[3]->data),
-                            static_cast<const std::int32_t*>(node->src[4]->data), block_pos_stride,
-                            block_pos_windowed, t, d, ratio, LlmpOpFloat(node, 3),
-                            LlmpOpFloat(node, 4), sections);
+    ggml_cuda_kernel_launch(
+        QsaPoolKernel, params, static_cast<const float*>(raw->data),
+        static_cast<std::int64_t>(raw->nb[1] / sizeof(float)), static_cast<int>(raw->ne[1]),
+        static_cast<__nv_bfloat16*>(blocks->data), static_cast<int>(blocks->ne[1]),
+        static_cast<const float*>(node->src[2]->data),
+        static_cast<const std::int32_t*>(node->src[3]->data),
+        static_cast<const std::int32_t*>(node->src[4]->data), block_pos_stride, block_pos_windowed,
+        t, d, ratio, LlmpOpFloat(node, 3), LlmpOpFloat(node, 4), sections);
   });
 }
 
@@ -2732,8 +2754,8 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
         const int per =
             static_cast<int>(Blocks(Blocks(t, static_cast<int>(groups)), kScoreTokens)) *
             kScoreTokens;
-        const ggml_cuda_kernel_launch_params mma_params(
-            dim3(columns, Blocks(t, per)), dim3(128), kScoreShared, stream);
+        const ggml_cuda_kernel_launch_params mma_params(dim3(columns, Blocks(t, per)), dim3(128),
+                                                        kScoreShared, stream);
         ggml_cuda_kernel_launch(QsaScoreMmaKernel, mma_params, query, blocks, positions, keys,
                                 n_blocks, t, ratio, per);
       }
@@ -2780,28 +2802,28 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
     }
     auto* out = static_cast<float*>(node->data);
     if (legacy_mma) {
-      const int max_union = static_cast<int>(
-          std::min<std::int64_t>(k->ne[1], static_cast<std::int64_t>(t) * row));
+      const int max_union =
+          static_cast<int>(std::min<std::int64_t>(k->ne[1], static_cast<std::int64_t>(t) * row));
       const std::uint64_t union_cells_bytes = QsaTopKLayout::Align(
           static_cast<std::uint64_t>(max_union + kGather) * sizeof(std::int32_t));
       const std::uint64_t union_mask_bytes = QsaTopKLayout::Align(
           static_cast<std::uint64_t>(max_union + kGather) * sizeof(std::uint8_t));
       const std::uint64_t union_count_bytes = 256U;
       const std::uint64_t union_bytes = union_cells_bytes + union_mask_bytes + union_count_bytes;
-      const std::uint64_t per_share_bytes =
-          static_cast<std::uint64_t>(t) * static_cast<std::uint64_t>(kv_heads) *
-          QsaAttnPartial(heads / kv_heads, d);
-      const int max_vshares =
-          (scratch > union_bytes && per_share_bytes > 0)
-              ? static_cast<int>((scratch - union_bytes) / per_share_bytes)
-              : 0;
+      const std::uint64_t per_share_bytes = static_cast<std::uint64_t>(t) *
+                                            static_cast<std::uint64_t>(kv_heads) *
+                                            QsaAttnPartial(heads / kv_heads, d);
+      const int max_vshares = (scratch > union_bytes && per_share_bytes > 0)
+                                  ? static_cast<int>((scratch - union_bytes) / per_share_bytes)
+                                  : 0;
       const int verify_shares = std::min(std::min(shares, 24), max_vshares);
-      const bool use_verify = k->type == GGML_TYPE_F16 && t >= 2 && t <= 4 &&
-                              k->ne[1] <= kVerifyMaxCells && verify_shares >= 1 &&
-                              (verify_shares == 1
-                                   ? union_bytes <= scratch
-                                   : (union_bytes + (static_cast<std::uint64_t>(verify_shares) *
-                                                     per_share_bytes)) <= scratch);
+      const bool use_verify =
+          k->type == GGML_TYPE_F16 && t >= 2 && t <= 4 && k->ne[1] <= kVerifyMaxCells &&
+          verify_shares >= 1 &&
+          (verify_shares == 1
+               ? union_bytes <= scratch
+               : (union_bytes + (static_cast<std::uint64_t>(verify_shares) * per_share_bytes)) <=
+                     scratch);
       if (use_verify) {
         auto* scratch_bytes = reinterpret_cast<std::uint8_t*>(partial);
         auto* union_cells = reinterpret_cast<std::int32_t*>(scratch_bytes);
@@ -2815,19 +2837,18 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
           ggml_cuda_kernel_launch(QsaUnionCellsKernel<kT>, union_params,
                                   static_cast<const std::int32_t*>(node->src[3]->data), row,
                                   static_cast<int>(k->ne[1]), union_cells, union_mask, union_count);
-          const std::size_t smem = (static_cast<std::size_t>(2) * kGather * kAttnStride *
-                                    sizeof(__half)) +
-                                   (static_cast<std::size_t>(kT) * kAttnScoreBytes);
+          const std::size_t smem =
+              (static_cast<std::size_t>(2) * kGather * kAttnStride * sizeof(__half)) +
+              (static_cast<std::size_t>(kT) * kAttnScoreBytes);
           const ggml_cuda_kernel_launch_params vparams(
               dim3(static_cast<unsigned>(kv_heads * verify_shares)),
               dim3(static_cast<unsigned>(kT * kAttnWarps * 32)), smem, context.stream());
-          ggml_cuda_kernel_launch(QsaAttnVerifyKernel<kT>, vparams,
-                                  static_cast<const float*>(node->src[0]->data),
-                                  static_cast<const char*>(k->data),
-                                  static_cast<const char*>(node->src[2]->data),
-                                  static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
-                                  union_cells, union_mask, union_count, out, verify_partial, heads,
-                                  kv_heads, verify_shares, LlmpOpFloat(node, 4));
+          ggml_cuda_kernel_launch(
+              QsaAttnVerifyKernel<kT>, vparams, static_cast<const float*>(node->src[0]->data),
+              static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
+              static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]), union_cells,
+              union_mask, union_count, out, verify_partial, heads, kv_heads, verify_shares,
+              LlmpOpFloat(node, 4));
         };
         if (t == 2) {
           launch_verify.template operator()<2>();
@@ -2844,35 +2865,35 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
         }
       } else if (shares == 1 && (heads / kv_heads) <= 8 && t >= 4) {
         const dim3 grid(static_cast<unsigned>((t + 3) / 4), static_cast<unsigned>(kv_heads));
-        const ggml_cuda_kernel_launch_params pack_params(
-            grid, dim3(kPrefillPackWarps * 32), kPrefillPackShared, context.stream());
+        const ggml_cuda_kernel_launch_params pack_params(grid, dim3(kPrefillPackWarps * 32),
+                                                         kPrefillPackShared, context.stream());
         if (k->type == GGML_TYPE_Q8_0) {
           ggml_cuda_kernel_launch(
               QsaAttnPrefill4Kernel<QsaKvMode::kQ8_0>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
-              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
+              out, heads, kv_heads, t, LlmpOpFloat(node, 4));
         } else if (k->type == GGML_TYPE_I8) {
           ggml_cuda_kernel_launch(
               QsaAttnPrefill4Kernel<QsaKvMode::kFp8>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
-              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
+              out, heads, kv_heads, t, LlmpOpFloat(node, 4));
         } else {
           ggml_cuda_kernel_launch(
               QsaAttnPrefill4Kernel<QsaKvMode::kF16>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
-              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
+              out, heads, kv_heads, t, LlmpOpFloat(node, 4));
         }
       } else {
-        const dim3 grid = shares == 1
-                              ? dim3(static_cast<unsigned>(t), static_cast<unsigned>(kv_heads))
-                              : dim3(static_cast<unsigned>(static_cast<std::int64_t>(t) * kv_heads *
-                                                           shares));
+        const dim3 grid =
+            shares == 1
+                ? dim3(static_cast<unsigned>(t), static_cast<unsigned>(kv_heads))
+                : dim3(static_cast<unsigned>(static_cast<std::int64_t>(t) * kv_heads * shares));
         const bool group_le8 = (heads / kv_heads) <= 8;
         const ggml_cuda_kernel_launch_params attn_params(grid, dim3(kAttnWarps * 32), kAttnShared,
                                                          context.stream());

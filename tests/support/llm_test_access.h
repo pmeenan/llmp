@@ -127,8 +127,8 @@ struct LlmTestAccess {
   static std::size_t JudgedDrafts(const Llm& model, std::uint32_t slot, std::size_t rows) {
     return model.JudgedDrafts(slot, rows);
   }
-  static void SetHybridProposalStateForTest(Llm& model, std::uint32_t slot,
-                                            std::size_t draft_count, std::uint32_t history_given) {
+  static void SetHybridProposalStateForTest(Llm& model, std::uint32_t slot, std::size_t draft_count,
+                                            std::uint32_t history_given) {
     model.draft_proposals_.at(slot).assign(draft_count, {});
     model.history_given_.at(slot) = history_given;
   }

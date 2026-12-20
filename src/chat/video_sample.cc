@@ -86,22 +86,23 @@ std::expected<FittedSize, std::string> SmartResizeVideo(std::uint32_t num_frames
   const bool thw_overflow = __builtin_mul_overflow(h_bar, w_bar, &hw_bar) ||
                             __builtin_mul_overflow(t_bar, hw_bar, &thw_bar);
   if (max_pixels > 0 && (thw_overflow || thw_bar > max_pixels)) {
-    const double beta = std::sqrt((static_cast<double>(n) * h * w) / static_cast<double>(max_pixels));
+    const double beta =
+        std::sqrt((static_cast<double>(n) * h * w) / static_cast<double>(max_pixels));
     h_bar = std::max<std::uint64_t>(
         factor, static_cast<std::uint64_t>(std::floor(h / beta / factor)) * factor);
     w_bar = std::max<std::uint64_t>(
         factor, static_cast<std::uint64_t>(std::floor(w / beta / factor)) * factor);
   } else if (!thw_overflow && thw_bar < min_pixels) {
-    const double beta = std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(n) * h * w));
+    const double beta =
+        std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(n) * h * w));
     h_bar = static_cast<std::uint64_t>(std::ceil(h * beta / factor)) * factor;
     w_bar = static_cast<std::uint64_t>(std::ceil(w * beta / factor)) * factor;
   }
   std::uint64_t final_hw = 0;
   if (spec.max_frame_pixels > 0 &&
       (__builtin_mul_overflow(h_bar, w_bar, &final_hw) || final_hw > spec.max_frame_pixels)) {
-    const double beta =
-        std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
-                  static_cast<double>(spec.max_frame_pixels));
+    const double beta = std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
+                                  static_cast<double>(spec.max_frame_pixels));
     h_bar = std::max<std::uint64_t>(
         factor, static_cast<std::uint64_t>(std::floor(static_cast<double>(h_bar) / beta / factor)) *
                     factor);
@@ -110,7 +111,8 @@ std::expected<FittedSize, std::string> SmartResizeVideo(std::uint32_t num_frames
                     factor);
   }
   if (w_bar == 0 || h_bar == 0 || w_bar > 65536 || h_bar > 65536)
-    return std::unexpected(std::format("a {} x {} video frame does not fit the encoder", width, height));
+    return std::unexpected(
+        std::format("a {} x {} video frame does not fit the encoder", width, height));
   return FittedSize{.width = static_cast<std::uint32_t>(w_bar),
                     .height = static_cast<std::uint32_t>(h_bar)};
 }
@@ -140,7 +142,8 @@ std::expected<FittedSize, std::string> AspectPreservingCellSize(std::uint32_t wi
   if (static_cast<double>(th * tw) > target || tw == 0 || th == 0 || tw > 65536 || th > 65536)
     return std::unexpected(
         std::format("a {} x {} frame does not fit {} cells", width, height, cells));
-  return FittedSize{.width = static_cast<std::uint32_t>(tw), .height = static_cast<std::uint32_t>(th)};
+  return FittedSize{.width = static_cast<std::uint32_t>(tw),
+                    .height = static_cast<std::uint32_t>(th)};
 }
 
 std::string MmSs(std::uint64_t index, double fps) {
@@ -160,8 +163,7 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
                                                       std::uint32_t width, std::uint32_t height,
                                                       std::uint64_t total, double fps,
                                                       std::uint32_t most_frames) {
-  if (spec.frames == 0 ||
-      (spec.text != VideoText::kMmSs && spec.text != VideoText::kSeconds))
+  if (spec.frames == 0 || (spec.text != VideoText::kMmSs && spec.text != VideoText::kSeconds))
     return std::unexpected("this model takes no video");
   if (total == 0) return std::unexpected("the video holds no frames");
   if (!(fps > 0) || !std::isfinite(fps)) return std::unexpected("the video states no frame rate");
@@ -173,10 +175,11 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
     const std::uint32_t temporal = std::max<std::uint32_t>(1, spec.temporal_patch);
     const double target_fps = spec.fps > 0.0 ? spec.fps : 2.0;
     const double raw = (static_cast<double>(total) / fps) * target_fps;
-    const auto target =
-        raw >= static_cast<double>(spec.frames) ? std::uint64_t{spec.frames} : static_cast<std::uint64_t>(std::floor(raw));
-    std::uint64_t n = std::min<std::uint64_t>(std::max<std::uint64_t>(target, spec.min_frames),
-                                              spec.frames);
+    const auto target = raw >= static_cast<double>(spec.frames)
+                            ? std::uint64_t{spec.frames}
+                            : static_cast<std::uint64_t>(std::floor(raw));
+    std::uint64_t n =
+        std::min<std::uint64_t>(std::max<std::uint64_t>(target, spec.min_frames), spec.frames);
     n = std::min<std::uint64_t>(n, total);
     if (most_frames > 0) n = std::min<std::uint64_t>(n, most_frames);
     if (n == 0) return std::unexpected("the context has no room for a video frame");
@@ -198,8 +201,7 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
     }
     return out;
   }
-  const std::uint32_t n =
-      most_frames == 0 ? spec.frames : std::min(spec.frames, most_frames);
+  const std::uint32_t n = most_frames == 0 ? spec.frames : std::min(spec.frames, most_frames);
   if (n == 0) return std::unexpected("the context has no room for a video frame");
   auto size = AspectPreservingCellSize(width, height, spec.align, spec.cells);
   if (!size) return std::unexpected(size.error());

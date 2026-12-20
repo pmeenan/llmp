@@ -64,11 +64,11 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
   if (last.empty() && !resume && !chosen) {
     return Error(std::format("{} has no prefill's logits to generate from", name_));
   }
-  if (chosen && (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
-                 options.grammar_constraint ||
-                 (options.sampling && options.sampling->temperature > 0) ||
-                 !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
-                 std::cmp_greater_equal(*chosen, logit_width_)))
+  if (chosen &&
+      (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
+       options.grammar_constraint || (options.sampling && options.sampling->temperature > 0) ||
+       !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
+       std::cmp_greater_equal(*chosen, logit_width_)))
     return Error("the prompt token does not satisfy the generation output contract");
   // R5b3: an entry snapshot this turn wants is this generation's to owe,
   // a fresh one's only (a resumption's state is past its input's end).
@@ -272,9 +272,9 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
       }
     }
   }
-  const bool need_logits =
-      options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty() ||
-      static_cast<bool>(options_.grammar_constraint);
+  const bool need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits) ||
+                           !options_.teacher.empty() ||
+                           static_cast<bool>(options_.grammar_constraint);
   // Rows asked for only to be scored may be scored on the device instead
   // (T6a-3): plain steps and device-sampled verifies, with no kept rows or
   // teacher. A tool constraint may plan another token than the drawn one:

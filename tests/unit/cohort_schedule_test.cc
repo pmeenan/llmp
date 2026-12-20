@@ -504,8 +504,8 @@ TEST(CohortBatchScheduler, FinishingPromptAndAgedPeerOverBudgetNeverBothSelected
        .memory_bytes = kMemEach,
        .waited_seconds = kDefaultStarvationBoundSeconds + 5.0},
   };
-  const auto selection = SelectCompatibleCohortGroup(
-      candidates, /*max_batch_size=*/4, kBudget, kDefaultStarvationBoundSeconds);
+  const auto selection = SelectCompatibleCohortGroup(candidates, /*max_batch_size=*/4, kBudget,
+                                                     kDefaultStarvationBoundSeconds);
   ASSERT_EQ(selection.selected_indices.size(), 1U);
   EXPECT_EQ(selection.selected_indices[0], 1U);
   EXPECT_LE(selection.total_memory_bytes, kBudget);

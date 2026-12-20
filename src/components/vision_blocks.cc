@@ -1154,23 +1154,21 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   const auto apply_rope = [&](std::uint64_t ch_offset, std::uint64_t slice_heads) -> ir::TensorId {
     const std::uint64_t slice_ch = slice_heads * d;
     // The rotated channels' planes [n, slice_ch] as [d, slice_heads, n] in one copy.
-    const auto head_view =
-        b.View(input, ir::ShapeOf({n, d, slice_heads}),
-               {4, n * 4, n * d * 4, n * slice_ch * 4}, n * ch_offset * 4);
+    const auto head_view = b.View(input, ir::ShapeOf({n, d, slice_heads}),
+                                  {4, n * 4, n * d * 4, n * slice_ch * 4}, n * ch_offset * 4);
     auto x = b.Cont(b.Permute(head_view, {2, 0, 1, 3}));
     if (SequenceLayout(f.instance)) {
-      x = b.Rope(
-          x, seq_steps, {},
-          {.mode = ir::RopeMode::kNeox,
-           .llama3 = f.instance.params.Flag("llama3"),
-           .dims = static_cast<std::uint32_t>(d),
-           .offset = 0,
-           .original_context =
-               static_cast<std::uint32_t>(f.instance.params.Int("original_context")),
-           .base = base,
-           .scale = static_cast<float>(f.instance.params.Real("scale")),
-           .beta_fast = static_cast<float>(f.instance.params.Real("high_freq_factor")),
-           .beta_slow = static_cast<float>(f.instance.params.Real("low_freq_factor"))});
+      x = b.Rope(x, seq_steps, {},
+                 {.mode = ir::RopeMode::kNeox,
+                  .llama3 = f.instance.params.Flag("llama3"),
+                  .dims = static_cast<std::uint32_t>(d),
+                  .offset = 0,
+                  .original_context =
+                      static_cast<std::uint32_t>(f.instance.params.Int("original_context")),
+                  .base = base,
+                  .scale = static_cast<float>(f.instance.params.Real("scale")),
+                  .beta_fast = static_cast<float>(f.instance.params.Real("high_freq_factor")),
+                  .beta_slow = static_cast<float>(f.instance.params.Real("low_freq_factor"))});
     } else if (VisionLayout(f.instance)) {
       const auto quarter = static_cast<std::uint32_t>(d / 4);
       x = b.Rope(x, vis_positions, {},
@@ -1196,8 +1194,7 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
                   .scale = scale_b});
     } else {
       const auto half = static_cast<std::uint32_t>(d / 2);
-      x = b.Rope(x, px, {},
-                 {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
+      x = b.Rope(x, px, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
       x = b.Rope(x, py, {},
                  {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base});
     }

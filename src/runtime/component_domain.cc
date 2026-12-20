@@ -84,18 +84,16 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // diagnostic entries add exactly their separately prepaid vector capacity.
   const bool target_dense = wants_dense_qsa(0);
   const std::size_t verify_buckets = (verify == 0) ? 0U : 1U;
-  std::size_t capacity = 8 + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
-                         (hidden_prompts && injected_prompts ? 2U : 0U) +
-                         (device_sampling ? (2U + (2U * verify_buckets)) : 0U) +
-                         (side_steps ? 4U : 0U) +
-                         (target_dense
-                              ? (4U + (4U * verify_buckets) +
-                                 (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
-                              : 0U);
+  std::size_t capacity =
+      8 + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
+      (hidden_prompts && injected_prompts ? 2U : 0U) +
+      (device_sampling ? (2U + (2U * verify_buckets)) : 0U) + (side_steps ? 4U : 0U) +
+      (target_dense
+           ? (4U + (4U * verify_buckets) + (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
+           : 0U);
   for (const auto& draft : mode.drafters) {
     const bool draft_dense = wants_dense_qsa(draft.stage);
-    std::size_t extra =
-        std::size_t{4} + (draft_dense ? 4U : 0U) + (draft.catch_up ? 8U : 0U);
+    std::size_t extra = std::size_t{4} + (draft_dense ? 4U : 0U) + (draft.catch_up ? 8U : 0U);
     if (draft.catch_up && verify > 1) {
       const auto v = static_cast<std::size_t>(verify);
       const auto w2_v = std::min<std::size_t>(v, std::max<std::size_t>(max_drafter_verify, 8U));
@@ -103,7 +101,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       std::size_t catchup_shapes = 0;
       if (__builtin_mul_overflow(w2_v, w2_v, &pairs) ||
           __builtin_add_overflow(v, pairs, &catchup_shapes) ||
-          (draft_dense && __builtin_mul_overflow(catchup_shapes, std::size_t{2}, &catchup_shapes)) ||
+          (draft_dense &&
+           __builtin_mul_overflow(catchup_shapes, std::size_t{2}, &catchup_shapes)) ||
           __builtin_add_overflow(extra, catchup_shapes, &extra))
         return Error("setup shape capacity overflows");
     }
@@ -117,7 +116,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
                        std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
                        bool injected = false, bool sampled = false, bool hidden_logits = false,
-                       bool packed = false, bool dense_past = false) -> std::expected<void, std::string> {
+                       bool packed = false,
+                       bool dense_past = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -187,9 +187,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       // Packed stateless embedding wave (EMB-SPEED): >16 sequences packed into
       // one stateless target prefill segment from position 0.
       if (all_outputs && !greedy && width == 1 && layouts.front().items.empty())
-        if (auto result =
-                add(0, planner::Phase::kPrefill, 1U, chunk, chunk, false, false, false, false,
-                    false, true);
+        if (auto result = add(0, planner::Phase::kPrefill, 1U, chunk, chunk, false, false, false,
+                              false, false, true);
             !result)
           return Error(result.error());
       // A prompt chunk with injected rows and spans (I3).
@@ -212,7 +211,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
             return Error(result.error());
       // A side step's prompt chunk with injected rows (P6a-Base voice cloning:
       // speaker embedding added onto the prompt's speaker row).
-      if (side_steps && injected_prompts && !greedy && (width == 1 || batching.front().join_prefill))
+      if (side_steps && injected_prompts && !greedy &&
+          (width == 1 || batching.front().join_prefill))
         if (auto result =
                 add(0, planner::Phase::kPrefill, width, chunk, 1, false, true, true, false, true);
             !result)
@@ -247,16 +247,15 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         const auto rows =
             (width == 1U || !multi_slot_history_capped)
                 ? static_cast<std::uint32_t>(verify)
-                : ((width == 2U)
-                       ? std::min<std::uint32_t>(static_cast<std::uint32_t>(verify),
-                                                 std::max(max_drafter_verify, 8U))
-                       : std::min<std::uint32_t>(static_cast<std::uint32_t>(verify),
-                                                 std::max(max_drafter_verify, 4U)));
+                : ((width == 2U) ? std::min<std::uint32_t>(static_cast<std::uint32_t>(verify),
+                                                           std::max(max_drafter_verify, 8U))
+                                 : std::min<std::uint32_t>(static_cast<std::uint32_t>(verify),
+                                                           std::max(max_drafter_verify, 4U)));
         if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
           return Error(result.error());
         if (target_dense)
-          if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy, false,
-                                false, false, false, false, true);
+          if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy, false, false,
+                                false, false, false, true);
               !result)
             return Error(result.error());
         // A sampled verify's draws (SampSpec).
@@ -266,8 +265,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
               !result)
             return Error(result.error());
           if (target_dense)
-            if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, true, false,
-                                  false, true, false, false, true);
+            if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, true, false, false,
+                                  true, false, false, true);
                 !result)
               return Error(result.error());
         }
@@ -313,8 +312,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       if (!draft.catch_up) continue;
       const bool draft_dense = wants_dense_qsa(draft.stage);
       for (std::uint32_t r0 = 1; r0 <= max_r; ++r0) {
-        if (auto result =
-                add(draft.stage, planner::Phase::kDraft, 1U, r0, 1U, draft.device_tokens);
+        if (auto result = add(draft.stage, planner::Phase::kDraft, 1U, r0, 1U, draft.device_tokens);
             !result)
           return Error(result.error());
         if (draft_dense)
@@ -437,9 +435,8 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
       drafter_rows = std::max(drafter_rows, std::uint64_t{draft.max_depth});
     if (drafter_rows > UINT32_MAX - 1) return Error("serving verify row bound overflows");
   }
-  const std::uint64_t verify = (composed || history)
-                                   ? std::max(drafter_rows, std::uint64_t{mode.history_depth}) + 1
-                                   : 0;
+  const std::uint64_t verify =
+      (composed || history) ? std::max(drafter_rows, std::uint64_t{mode.history_depth}) + 1 : 0;
   if (verify > UINT32_MAX) return Error("serving verify row bound overflows");
   const auto verify_rows = static_cast<std::uint32_t>(verify);
   const bool mode_ok = [&] {

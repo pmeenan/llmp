@@ -303,7 +303,8 @@ TEST(InklingVisionTowerGpu, ContractAdmissionAndDynamicAspectRatiosOnGpu) {
   const fs::path published = llmp::test_support::V1Store();
   std::error_code ec;
   if (!fs::is_directory(published / env_id, ec)) {
-    GTEST_SKIP() << "model absent: published v1 artifact " << env_id << " is not in " << published.string();
+    GTEST_SKIP() << "model absent: published v1 artifact " << env_id << " is not in "
+                 << published.string();
   }
 
   auto artifact = rt::OpenInstalled(published, std::string(env_id));

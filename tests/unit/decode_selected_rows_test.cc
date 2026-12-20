@@ -1939,9 +1939,10 @@ TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
                    "llmp.decode.vector_i16.q8_0.ggml_blocks";
           }));
         }
-        pl::StepShape score_shape{.stage = 0,
-                                  .phase = pl::Phase::kScore,
-                                  .segments = {{.slot = 0, .rows = static_cast<std::uint32_t>(rows)}}};
+        pl::StepShape score_shape{
+            .stage = 0,
+            .phase = pl::Phase::kScore,
+            .segments = {{.slot = 0, .rows = static_cast<std::uint32_t>(rows)}}};
         const auto score_plan =
             pl::Plan(graph->Clone(), registry, device, policy, {.shape = &score_shape});
         ASSERT_TRUE(score_plan) << score_plan.error().detail;
@@ -2122,9 +2123,10 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
             const auto found =
                 std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
             EXPECT_EQ(found != plan->applied.end(), expected);
-            EXPECT_EQ(std::ranges::any_of(
-                          plan->steps, [&](const auto& step) { return step.implementation == i16; }),
-                      expected);
+            EXPECT_EQ(
+                std::ranges::any_of(plan->steps,
+                                    [&](const auto& step) { return step.implementation == i16; }),
+                expected);
             if (expected && !score) {
               ASSERT_NE(found, plan->applied.end());
               EXPECT_TRUE(found->numerical_candidate);
@@ -2397,12 +2399,11 @@ TEST(DecodeSelectedRows, Fp8ScalarPagedRowsLowerSuccessfully) {
                                      &llmp::execution::Implementation::name);
   ASSERT_NE(fp8, impl.end());
 
-  const fmt::TensorFormat table_fmt{
-      .encoding = fmt::Encoding::kFp8Scaled,
-      .params = {.block_rows = static_cast<std::uint32_t>(kTableRows),
-                 .block_cols = static_cast<std::uint32_t>(kWidth)},
-      .layout = fmt::Layout::kSplit,
-      .shape = ir::ShapeOf({kWidth, kTableRows})};
+  const fmt::TensorFormat table_fmt{.encoding = fmt::Encoding::kFp8Scaled,
+                                    .params = {.block_rows = static_cast<std::uint32_t>(kTableRows),
+                                               .block_cols = static_cast<std::uint32_t>(kWidth)},
+                                    .layout = fmt::Layout::kSplit,
+                                    .shape = ir::ShapeOf({kWidth, kTableRows})};
   EXPECT_TRUE(ir::RowAddressable(table_fmt));
   EXPECT_EQ(fmt::RowBytes(table_fmt, Role::kCodes), kWidth);
   EXPECT_FALSE(fmt::RowBytes(table_fmt, Role::kBlockScales).has_value());
@@ -2490,9 +2491,9 @@ TEST(DecodeSelectedRows, Exl3RingRowsLoweringPagedAndResident) {
       w.desc.format = table_fmt;
       const std::int64_t code_rows = paged ? kRows : kTableRows;
       if (paged) w.paged_weight = kWeight;
-      w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(
-                                    ctx, GGML_TYPE_I8, static_cast<std::int64_t>(*row_bytes),
-                                    code_rows))}};
+      w.parts = {{Role::kCodes,
+                  kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8,
+                                             static_cast<std::int64_t>(*row_bytes), code_rows))}};
       if (ring_signs) {
         w.parts.push_back(
             {Role::kInputSigns, kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, kWidth * 2))});
@@ -2548,9 +2549,8 @@ TEST(DecodeSelectedRows, Exl3RingRowsLoweringPagedAndResident) {
       auto graph = std::move(builder).Finish();
       ASSERT_TRUE(graph) << graph.error().detail;
 
-      co::StepWeight step_weight{.tensor = weight,
-                                 .ref = kWeight,
-                                 .parts = {{"codes", Role::kCodes}}};
+      co::StepWeight step_weight{
+          .tensor = weight, .ref = kWeight, .parts = {{"codes", Role::kCodes}}};
       if (ring_signs) step_weight.parts.emplace_back("input_signs", Role::kInputSigns);
       co::StepGraph step{
           .graph = std::move(*graph),

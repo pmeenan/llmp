@@ -1023,10 +1023,9 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                   }
                   // Explicit exclusion hook for investigated shape defects.
                   if (!evidence.excluded_weight_shapes.empty() &&
-                      std::ranges::any_of(evidence.excluded_weight_shapes,
-                                          [&](const auto& excluded) {
-                                            return excluded.k == k && excluded.n == n;
-                                          }))
+                      std::ranges::any_of(
+                          evidence.excluded_weight_shapes,
+                          [&](const auto& excluded) { return excluded.k == k && excluded.n == n; }))
                     continue;
                   // A record measured on exact shapes covers only those.
                   if (!evidence.weight_shapes.empty() &&
@@ -1561,9 +1560,9 @@ ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
   if (auto detail_bytes = StartupArtifactBytes(artifact); detail_bytes) {
     entry.estimated_detail_bytes = *detail_bytes;
   } else {
-    entry.estimated_detail_bytes =
-        (static_cast<std::uint64_t>(entry.resource_count) * 512ULL) +
-        (static_cast<std::uint64_t>(entry.group_count) * 256ULL) + (std::uint64_t{64} << 10U);
+    entry.estimated_detail_bytes = (static_cast<std::uint64_t>(entry.resource_count) * 512ULL) +
+                                   (static_cast<std::uint64_t>(entry.group_count) * 256ULL) +
+                                   (std::uint64_t{64} << 10U);
   }
 
   auto admitted = ReadComponentAdmission(artifact);
@@ -1599,9 +1598,8 @@ ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
   for (const auto& stage : admitted->model.stages) {
     entry.context_length = std::max(entry.context_length, stage.context);
     total_layers += stage.layers.size();
-    spec::EachComponent(stage, [&](const spec::ComponentRef& c, std::string_view) {
-      ops.emplace(c.kind);
-    });
+    spec::EachComponent(
+        stage, [&](const spec::ComponentRef& c, std::string_view) { ops.emplace(c.kind); });
   }
   entry.operations.assign(ops.begin(), ops.end());
   // Conservative per-layer step-plan floor estimate (64 KiB/layer, min 256 KiB).

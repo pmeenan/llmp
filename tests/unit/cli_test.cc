@@ -370,10 +370,10 @@ TEST(Doctor, WarnsOfOpenKeptState) {
   EXPECT_THAT(report.warnings, Contains(AllOf(HasSubstr("storage.state: calibration " +
                                                         (data / "state/calibration").string()),
                                               HasSubstr("mode 0750, not 0700"))));
-  EXPECT_THAT(report.warnings,
-              Contains(AllOf(
-                  HasSubstr("storage.state: trace captures " + (data / "state/traces").string()),
-                  HasSubstr("1 file with another owner, a mode other than 0600"))));
+  EXPECT_THAT(
+      report.warnings,
+      Contains(AllOf(HasSubstr("storage.state: trace captures " + (data / "state/traces").string()),
+                     HasSubstr("1 file with another owner, a mode other than 0600"))));
   EXPECT_THAT(report.warnings, Not(Contains(HasSubstr("spill/conversations:"))));
 }
 

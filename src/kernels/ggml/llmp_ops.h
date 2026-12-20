@@ -653,15 +653,15 @@ struct HcAffineWeightMeta {
   std::uint32_t tag = 0;
   std::uint32_t k = 0;
   std::uint32_t n = 0;
-  std::uint8_t bits = 0;         // 2, 3, 4, 5, 6, 8
-  std::uint8_t scale_elem = 0;   // 1 = F16, 2 = BF16, 3 = F32
-  std::uint8_t zero_point = 0;   // 0 = bias mode, 1 = zero-point mode
-  std::uint8_t has_bias = 0;     // 1 if biases/zeros part is present
-  std::uint32_t group = 0;       // group size (>= 16, k % group == 0)
-  std::uint8_t codes_src = 0;    // index in node->src[]
-  std::uint8_t scales_src = 0;   // index in node->src[]
-  std::uint8_t bias_src = 0;     // index in node->src[] (valid iff has_bias)
-  std::uint8_t x_src = 0;        // index in node->src[] for activation input
+  std::uint8_t bits = 0;        // 2, 3, 4, 5, 6, 8
+  std::uint8_t scale_elem = 0;  // 1 = F16, 2 = BF16, 3 = F32
+  std::uint8_t zero_point = 0;  // 0 = bias mode, 1 = zero-point mode
+  std::uint8_t has_bias = 0;    // 1 if biases/zeros part is present
+  std::uint32_t group = 0;      // group size (>= 16, k % group == 0)
+  std::uint8_t codes_src = 0;   // index in node->src[]
+  std::uint8_t scales_src = 0;  // index in node->src[]
+  std::uint8_t bias_src = 0;    // index in node->src[] (valid iff has_bias)
+  std::uint8_t x_src = 0;       // index in node->src[] for activation input
   std::uint32_t row_bytes = 0;
   std::uint32_t scale_row_bytes = 0;
   std::uint32_t bias_row_bytes = 0;
@@ -847,9 +847,8 @@ std::expected<void, KernelFailure> CheckMoeCombineHcPrep(const ggml_tensor* comb
 // Sub-chunk wave size B_T (multiple of 128) for L2-resident HC corridor
 // strip-mining, computed from queried device L2 cache budget. Returns total_t
 // when tiling is unnecessary or weights exceed the L2 budget.
-std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw,
-                                std::uint64_t w_down_bytes, std::uint64_t w_up_bytes,
-                                std::int64_t total_t, bool fused_fold);
+std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw, std::uint64_t w_down_bytes,
+                                std::uint64_t w_up_bytes, std::int64_t total_t, bool fused_fold);
 std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_tensor* const> nodes,
                                                         bool bf16_in, bool bf16_out);
 std::expected<std::uint64_t, KernelFailure> PlanHcCorridorTiled(
@@ -1757,7 +1756,7 @@ std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetLanes(LaunchContext& launch, ggml_tensor* node);
 enum class GdnClusterPolicy {
-  kAuto,     // 2-CTA cluster when kClusters && !gated && 2 * heads <= multiprocessors, else single-CTA
+  kAuto,  // 2-CTA cluster when kClusters && !gated && 2 * heads <= multiprocessors, else single-CTA
   kDisable,  // force single-CTA path
   kForce,    // force 2-CTA cluster path (rejected if device lacks kClusters)
 };
@@ -2801,7 +2800,7 @@ std::expected<void, KernelFailure> RunDsv4SparseMask(LaunchContext& launch, ggml
 std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tensor* vecq,
-                                               ggml_tensor* q8);
+                                                ggml_tensor* q8);
 std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
                                                    std::span<ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tensor* node);

@@ -111,8 +111,9 @@ std::optional<api::Error> ValidateStrictToolChoice(const api::ChatRequest& reque
     return api::Error{
         .status = 400,
         .type = "invalid_request_error",
-        .message = "strict: true tools require tool_choice to select a single tool "
-                   "(named tool or required with one tool)",
+        .message =
+            "strict: true tools require tool_choice to select a single tool "
+            "(named tool or required with one tool)",
         .param = "tool_choice",
         .code = "unsupported_strict_tool_choice",
     };
@@ -160,8 +161,8 @@ std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& req
     const auto& tool_req = request.tools->request;
     const auto& choice = tool_req.choice();
     const auto tools = tool_req.TemplateTools();
-    const auto extract_strict_schema =
-        [](const base::json::Value& tool_val) -> std::optional<std::pair<std::string_view, std::string>> {
+    const auto extract_strict_schema = [](const base::json::Value& tool_val)
+        -> std::optional<std::pair<std::string_view, std::string>> {
       const auto fn = tool_val.find("function");
       if (!fn || !fn->is_object()) return std::nullopt;
       const auto strict = fn->find("strict");
@@ -199,9 +200,8 @@ std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& req
 grammar::MatcherOptions BuildMatcherOptions(const api::ChatRequest& request,
                                             std::string_view reasoning_end_marker) {
   grammar::MatcherOptions opts;
-  const bool thinking_disabled =
-      (request.enable_thinking && !*request.enable_thinking) ||
-      (request.reasoning_effort && *request.reasoning_effort == "none");
+  const bool thinking_disabled = (request.enable_thinking && !*request.enable_thinking) ||
+                                 (request.reasoning_effort && *request.reasoning_effort == "none");
   if (!reasoning_end_marker.empty() && !thinking_disabled) {
     opts.trigger_sequence = std::string(reasoning_end_marker);
   }

@@ -48,9 +48,10 @@ using AnalyticalMaskKind = llmp::kernels::ggml::fa2::AnalyticalMaskKind;
 using PositionMaskMode = llmp::kernels::ggml::fa2::PositionMaskMode;
 using OutputType = llmp::kernels::ggml::fa2::OutputType;
 
-__device__ __forceinline__ bool AnalyticalMaskVisibleFromVals(
-    AnalyticalMask am, int row, int cell, int q_pos_val, int q_end_val, int c_pos_val,
-    std::int64_t start_pos) {
+__device__ __forceinline__ bool AnalyticalMaskVisibleFromVals(AnalyticalMask am, int row, int cell,
+                                                              int q_pos_val, int q_end_val,
+                                                              int c_pos_val,
+                                                              std::int64_t start_pos) {
   if (am.kind == AnalyticalMaskKind::kCausalRing) {
     const int orig_row = row + am.row_offset;
     if (orig_row >= am.rows) return false;
@@ -312,9 +313,8 @@ __global__ void __launch_bounds__(256)
     const int qp = s_qpos[r];
     const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
     const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
-    const bool vis =
-        (col0 + c < cells) &&
-        AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
+    const bool vis = (col0 + c < cells) &&
+                     AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
     finite |= static_cast<int>(vis);
     zero &= static_cast<int>(vis);
     if (vis) {
@@ -346,9 +346,8 @@ __global__ void __launch_bounds__(256)
       const int qp = s_qpos[r];
       const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
       const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
-      const bool vis =
-          (col0 + c < cells) &&
-          AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
+      const bool vis = (col0 + c < cells) &&
+                       AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
       hole |= static_cast<int>(!vis);
     }
   }

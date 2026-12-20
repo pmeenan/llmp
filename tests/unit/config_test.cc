@@ -229,10 +229,9 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
   EXPECT_EQ(Parsed("schema_version = 2\n[client]\nmid_conversation_system_policy = \"rewrite\"\n")
                 .client.mid_conversation_system_policy,
             llmp::config::MidConversationSystemPolicy::kRewrite);
-  EXPECT_THAT(
-      Failures("schema_version = 2\n[client]\nmid_conversation_system_policy = \"drop\"\n"),
-      ElementsAre(
-          HasSubstr(R"(client.mid_conversation_system_policy must be "rewrite" or "refuse")")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nmid_conversation_system_policy = \"drop\"\n"),
+              ElementsAre(HasSubstr(
+                  R"(client.mid_conversation_system_policy must be "rewrite" or "refuse")")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nmax_body_bytes = 4294967296\n"),
               ElementsAre(HasSubstr("client.max_body_bytes must be from 1024 to 4294967295")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nstream_buffer_bytes = 4095\n"),
@@ -1818,20 +1817,21 @@ TEST(NodeConfigTest, ClientAuthCorsAndWriteInactivityZero) {
 
   // Wildcard "*" without auth is refused (D-045).
   EXPECT_THAT(
-      Failures("schema_version = 2\n[client]\nbind = \"loopback\"\ncors_allowed_origins = [\"*\"]\n"),
+      Failures(
+          "schema_version = 2\n[client]\nbind = \"loopback\"\ncors_allowed_origins = [\"*\"]\n"),
       ElementsAre(HasSubstr("wildcard \"*\" is allowed only")));
 
   // Wildcard "*" on non-loopback binding (default includes tailscale) is refused (D-045).
-  EXPECT_THAT(
-      Failures("schema_version = 2\n[client]\napi_keys = [\"sk-secret\"]\n"
-               "cors_allowed_origins = [\"*\"]\n"),
-      ElementsAre(HasSubstr("wildcard \"*\" is allowed only")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\napi_keys = [\"sk-secret\"]\n"
+                       "cors_allowed_origins = [\"*\"]\n"),
+              ElementsAre(HasSubstr("wildcard \"*\" is allowed only")));
 
   // Invalid origin and empty API key are refused.
   EXPECT_THAT(Failures("schema_version = 2\n[client]\napi_keys = [\"\"]\n"),
               ElementsAre(HasSubstr("client.api_keys[0]")));
-  EXPECT_THAT(Failures("schema_version = 2\n[client]\ncors_allowed_origins = [\"ftp://a.example\"]\n"),
-              ElementsAre(HasSubstr("client.cors_allowed_origins[0]")));
+  EXPECT_THAT(
+      Failures("schema_version = 2\n[client]\ncors_allowed_origins = [\"ftp://a.example\"]\n"),
+      ElementsAre(HasSubstr("client.cors_allowed_origins[0]")));
 }
 
 }  // namespace

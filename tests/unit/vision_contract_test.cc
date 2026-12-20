@@ -273,10 +273,10 @@ TEST(VisionContract, Inkling2VisionContractDynamicGeometryAndWraps) {
   sp::ComponentRef merge{.kind = "merge.spatial",
                          .version = 1,
                          .params = {{"kernel", std::int64_t{2}}, {"order", std::string("row")}}};
-  sp::ComponentRef proj{.kind = "projection.spatial",
-                        .version = 1,
-                        .params = {{"in_channels", std::int64_t{4096}},
-                                   {"out_channels", std::int64_t{2304}}}};
+  sp::ComponentRef proj{
+      .kind = "projection.spatial",
+      .version = 1,
+      .params = {{"in_channels", std::int64_t{4096}}, {"out_channels", std::int64_t{2304}}}};
   stage.layers.push_back({.components = {input, conv, merge, proj}});
   auto contract = rt::VisionContractOf(stage, "inkling2-vision-fixture", 4096, 2304);
   ASSERT_TRUE(contract) << contract.error();
@@ -324,29 +324,28 @@ TEST(VisionContract, DeepStackEncoderGridAndAdmissionUseRowValues) {
   constexpr std::uint32_t kTotalChannels = kWidth * (1 + kDeepStack);  // 8192
   sp::Stage stage{.name = "vision", .role = sp::StageRole::kEncoder};
   stage.stream.width = 3;
-  sp::ComponentRef input{
-      .kind = "image.input",
-      .version = 1,
-      .params = {{"width", std::int64_t{448}},
-                 {"height", std::int64_t{448}},
-                 {"mean_r", 0.5},
-                 {"mean_g", 0.5},
-                 {"mean_b", 0.5},
-                 {"std_r", 0.5},
-                 {"std_g", 0.5},
-                 {"std_b", 0.5},
-                 {"filter", std::string("bicubic")},
-                 {"pad", std::string("none")},
-                 {"pad_r", std::int64_t{0}},
-                 {"pad_g", std::int64_t{0}},
-                 {"pad_b", std::int64_t{0}},
-                 {"media_begin", utf8("<|vision_start|>")},
-                 {"media_end", utf8("<|vision_end|>")},
-                 {"align", std::int64_t{32}},
-                 {"min_pixels", std::int64_t{32 * 32}},
-                 {"max_pixels", std::int64_t{2048LL * 32 * 32}},
-                 {"span_layers", std::string("none")},
-                 {"deepstack_layers", std::vector<std::int64_t>{0, 1, 2}}}};
+  sp::ComponentRef input{.kind = "image.input",
+                         .version = 1,
+                         .params = {{"width", std::int64_t{448}},
+                                    {"height", std::int64_t{448}},
+                                    {"mean_r", 0.5},
+                                    {"mean_g", 0.5},
+                                    {"mean_b", 0.5},
+                                    {"std_r", 0.5},
+                                    {"std_g", 0.5},
+                                    {"std_b", 0.5},
+                                    {"filter", std::string("bicubic")},
+                                    {"pad", std::string("none")},
+                                    {"pad_r", std::int64_t{0}},
+                                    {"pad_g", std::int64_t{0}},
+                                    {"pad_b", std::int64_t{0}},
+                                    {"media_begin", utf8("<|vision_start|>")},
+                                    {"media_end", utf8("<|vision_end|>")},
+                                    {"align", std::int64_t{32}},
+                                    {"min_pixels", std::int64_t{32 * 32}},
+                                    {"max_pixels", std::int64_t{2048LL * 32 * 32}},
+                                    {"span_layers", std::string("none")},
+                                    {"deepstack_layers", std::vector<std::int64_t>{0, 1, 2}}}};
   sp::ComponentRef conv{.kind = "conv.spatial",
                         .version = 1,
                         .params = {{"in_channels", std::int64_t{3}},

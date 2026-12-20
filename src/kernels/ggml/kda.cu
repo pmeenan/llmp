@@ -1160,9 +1160,9 @@ __global__ void __launch_bounds__(kD * 2, 2) KdaChunkKernel(const KdaStepArgs a)
       s.fast_chunk = 1;
     }
     if (tid < kC) {
-      s.beta[tid] =
-          tid < n ? __ldg(a.beta + gb_head + (static_cast<std::int64_t>(t0 + tid) * a.heads))
-                  : 0.0f;
+      s.beta[tid] = tid < n
+                        ? __ldg(a.beta + gb_head + (static_cast<std::int64_t>(t0 + tid) * a.heads))
+                        : 0.0f;
     }
     for (int i = tid; i < kGVecs; i += kThreads) {
       const int tok = i / (kD / 4);
@@ -1883,8 +1883,8 @@ std::expected<void, KernelFailure> LaunchKdaChunk(LaunchContext& launch, ggml_te
   if (!DeviceSupportsBf16Mma(device)) {
     return std::unexpected(KernelFailure{
         .error = KernelError::kRejected,
-        .detail = fused ? "llmp.kda.fused_chunk requires kBf16Mma"
-                        : "llmp.kda.chunk requires kBf16Mma",
+        .detail =
+            fused ? "llmp.kda.fused_chunk requires kBf16Mma" : "llmp.kda.chunk requires kBf16Mma",
     });
   }
   const int d = static_cast<int>(node->src[2]->ne[0]);
@@ -2001,39 +2001,37 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
   const int seqs = static_cast<int>(chunk->src[2]->ne[3]);
   KdaStepArgs args = MakeArgs(chunk, /*fused=*/true);
   PopulateNormGateArgs(args, norm_gate);
-  return launch.Run(
-      base::Bytes(0), [args, heads, seqs, dst_type, z_bf16](ggml_backend_cuda_context& context) {
-        const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
-        const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
-                                                context.stream());
-        if (dst_type == GGML_TYPE_I8) {
-          if (z_bf16) {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, __nv_bfloat16>, lp,
-                                    args);
-          } else {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, float>, lp, args);
-          }
-        } else if (dst_type == GGML_TYPE_F16) {
-          if (z_bf16) {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16>, lp, args);
-          } else {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, float>, lp, args);
-          }
-        } else if (dst_type == GGML_TYPE_BF16) {
-          if (z_bf16) {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16>, lp,
-                                    args);
-          } else {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, float>, lp, args);
-          }
-        } else {
-          if (z_bf16) {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, __nv_bfloat16>, lp, args);
-          } else {
-            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, float>, lp, args);
-          }
-        }
-      });
+  return launch.Run(base::Bytes(0), [args, heads, seqs, dst_type,
+                                     z_bf16](ggml_backend_cuda_context& context) {
+    const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
+                                            context.stream());
+    if (dst_type == GGML_TYPE_I8) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, __nv_bfloat16>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, float>, lp, args);
+      }
+    } else if (dst_type == GGML_TYPE_F16) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, float>, lp, args);
+      }
+    } else if (dst_type == GGML_TYPE_BF16) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, float>, lp, args);
+      }
+    } else {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, __nv_bfloat16>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, float>, lp, args);
+      }
+    }
+  });
 }
 
 void PopulateDecayArgs(KdaStepArgs& args, const ggml_tensor* decay) {

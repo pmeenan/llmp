@@ -53,10 +53,9 @@ bool Targeted(const CudaFacts& facts, const CudaDeviceFacts& device) {
   });
   const bool ptx_driver_ok = facts.driver_version > 0 && facts.built_version > 0 &&
                              facts.driver_version >= facts.built_version;
-  const bool ptx_ok = ptx_driver_ok && std::ranges::any_of(facts.built_ptx_architectures,
-                                                           [&](int ptx_arch) {
-                                                             return arch >= ptx_arch;
-                                                           });
+  const bool ptx_ok =
+      ptx_driver_ok && std::ranges::any_of(facts.built_ptx_architectures,
+                                           [&](int ptx_arch) { return arch >= ptx_arch; });
   return sass_ok || ptx_ok;
 }
 
@@ -108,8 +107,8 @@ std::string ArchitecturesText(const CudaFacts& facts) {
   for (const int architecture : facts.built_architectures) {
     const bool arch_specific =
         std::ranges::contains(facts.built_arch_specific_architectures, architecture);
-    text += std::format("{}sm_{}{}", text.empty() ? "" : ", ", architecture,
-                        arch_specific ? "a" : "");
+    text +=
+        std::format("{}sm_{}{}", text.empty() ? "" : ", ", architecture, arch_specific ? "a" : "");
   }
   for (const int ptx : facts.built_ptx_architectures) {
     text += std::format("{}compute_{} (PTX)", text.empty() ? "" : ", ", ptx);
@@ -348,8 +347,8 @@ void DescribeCuda(const CudaFacts& facts, base::Report& report) {
   } else if (std::ranges::none_of(facts.devices, [&](const CudaDeviceFacts& device) {
                return Targeted(facts, device);
              })) {
-    report.problems.push_back(std::format("no GPU here is one this build has code for ({})",
-                                          ArchitecturesText(facts)));
+    report.problems.push_back(
+        std::format("no GPU here is one this build has code for ({})", ArchitecturesText(facts)));
   } else if (facts.devices.front().ordinal != kUsedDevice ||
              !Targeted(facts, facts.devices.front())) {
     report.problems.push_back(

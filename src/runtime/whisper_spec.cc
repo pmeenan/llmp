@@ -103,8 +103,8 @@ void FillWhisperDecoderPorts(std::uint32_t stage_rows, std::span<const std::int3
 }
 
 std::expected<std::int32_t, std::string> SelectWhisperGreedyRow(
-    std::span<const float> raw, std::uint32_t stage_rows, std::uint32_t row,
-    std::size_t vocab_size, std::span<const std::uint8_t> allowed) {
+    std::span<const float> raw, std::uint32_t stage_rows, std::uint32_t row, std::size_t vocab_size,
+    std::span<const std::uint8_t> allowed) {
   if (stage_rows == 0 || row >= stage_rows)
     return std::unexpected("whisper decoder row index out of range");
   if (raw.size() < vocab_size * static_cast<std::size_t>(stage_rows))

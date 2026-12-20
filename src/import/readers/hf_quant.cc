@@ -508,8 +508,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
         const auto cfg_groups = object.find("config_groups");
         if (!cfg_groups || !cfg_groups->is_object() || cfg_groups->size() == 0 ||
             cfg_groups->size() > kMaxQuantizedLayers) {
-          return Refuse(Rule::kConfig,
-                        "compressed-tensors mixed-precision requires config_groups");
+          return Refuse(Rule::kConfig, "compressed-tensors mixed-precision requires config_groups");
         }
         auto exclude = Patterns(object);
         if (!exclude) return std::unexpected(exclude.error());
@@ -551,8 +550,10 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
             if (w_type != "float" || !num_bits || num_bits->int64() != 8 || strategy != "block" ||
                 !block || !block->is_array() || block->size() != 2 || !block->at(0).int64() ||
                 !block->at(1).int64() || *block->at(0).int64() <= 0 || *block->at(1).int64() <= 0 ||
-                std::cmp_greater(*block->at(0).int64(), std::numeric_limits<std::uint32_t>::max()) ||
-                std::cmp_greater(*block->at(1).int64(), std::numeric_limits<std::uint32_t>::max())) {
+                std::cmp_greater(*block->at(0).int64(),
+                                 std::numeric_limits<std::uint32_t>::max()) ||
+                std::cmp_greater(*block->at(1).int64(),
+                                 std::numeric_limits<std::uint32_t>::max())) {
               return Refuse(Rule::kUnsupported,
                             "compressed-tensors float-quantized group must be 8-bit block FP8");
             }
@@ -1283,8 +1284,8 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
   if (const auto qobj = config.find("quantization"); qobj && qobj->is_object()) {
     if (const auto qfmt = StringMember(*qobj, "qformat_weight")) {
       const auto act_val = qobj->find("qscheme_act");
-      const bool bad_act =
-          act_val && !act_val->is_null() && (!act_val->is_string() || act_val->string() != "TENSOR");
+      const bool bad_act = act_val && !act_val->is_null() &&
+                           (!act_val->is_string() || act_val->string() != "TENSOR");
       if (*qfmt != "fp8_e4m3" || bad_act) {
         return Refuse(Rule::kUnsupported, "an unsupported Mistral quantization format");
       }
@@ -1901,8 +1902,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     return {};
   };
 
-  const auto apply_compressed_nvfp4_one = [&](std::size_t i,
-                                              const std::string& module) -> std::expected<void, Error> {
+  const auto apply_compressed_nvfp4_one =
+      [&](std::size_t i, const std::string& module) -> std::expected<void, Error> {
     const auto scale_idx = find(module + ".weight_scale");
     const auto s2_idx = find(module + ".weight_global_scale");
     if (!scale_idx || !s2_idx) {
@@ -2004,7 +2005,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     std::uint64_t budget = kMatchBudget;
     std::vector<bool> described(tensors.size(), false);
     const auto match_mixed_group =
-        [&](std::string_view module, QuantScheme want) -> std::expected<const CompressedMixedGroup*, Error> {
+        [&](std::string_view module,
+            QuantScheme want) -> std::expected<const CompressedMixedGroup*, Error> {
       const auto top_excl = MatchesPatternList(q.exclude, module, budget);
       if (!top_excl) {
         return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
@@ -2019,9 +2021,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         }
         if (*grp_excl) continue;
         const bool specific =
-            !grp.targets.empty() && std::ranges::none_of(grp.targets, [](const std::string& t) {
-              return t == "Linear";
-            });
+            !grp.targets.empty() &&
+            std::ranges::none_of(grp.targets, [](const std::string& t) { return t == "Linear"; });
         if (specific) {
           const auto grp_tgt = MatchesPatternList(grp.targets, module, budget);
           if (!grp_tgt) {
@@ -2577,18 +2578,18 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       tensors[i].dims = {rows, cols};
       tensors[i].dtype = (codec == CsfCodec::kNvfp4Csf) ? "F8_E4M3" : "F8_E8M0";
     }
-    Pair pair{
-        .weight = *weight,
-        .scale = i,
-        .tensor_scale =
-            q.scheme == QuantScheme::kFp8Scaled ? std::nullopt : find(module + ".weight_scale_2"),
-        .block_rows = q.block_rows,
-        .block_cols = q.block_cols,
-        .fp8_inputs =
-            *scheme == QuantScheme::kFp8Tensor
-                ? find(module + (q.method == "mistral_fp8" ? ".qscale_act" : ".input_scale"))
-                      .has_value()
-                : q.fp8_dynamic_inputs};
+    Pair pair{.weight = *weight,
+              .scale = i,
+              .tensor_scale = q.scheme == QuantScheme::kFp8Scaled
+                                  ? std::nullopt
+                                  : find(module + ".weight_scale_2"),
+              .block_rows = q.block_rows,
+              .block_cols = q.block_cols,
+              .fp8_inputs =
+                  *scheme == QuantScheme::kFp8Tensor
+                      ? find(module + (q.method == "mistral_fp8" ? ".qscale_act" : ".input_scale"))
+                            .has_value()
+                      : q.fp8_dynamic_inputs};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }
@@ -2639,8 +2640,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       return RefuseTensor(Rule::kQuantization,
                           "a GGML-packed weight already described by another scheme", w, *wi);
     }
-    const Encoding enc =
-        scheme == QuantScheme::kGgmlQ8_0 ? Encoding::kQ8_0 : Encoding::kIQ2_XXS;
+    const Encoding enc = scheme == QuantScheme::kGgmlQ8_0 ? Encoding::kQ8_0 : Encoding::kIQ2_XXS;
     const auto info = format::Info(enc);
     if (w.dtype != "U8" || w.dims.size() != 3 || w.dims[0] == 0 || w.dims[1] == 0 ||
         w.dims[2] != info.block_bytes) {

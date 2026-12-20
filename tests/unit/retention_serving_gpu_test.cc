@@ -570,12 +570,11 @@ TEST_F(DenseDecoderRetentionGpu, ACloseCoversATurnQueuedBeforeIt) {
   const auto request_b =
       Chat(first + "," + Message("assistant", a.content) + "," + Message("user", "Thanks."));
   const auto arrival_of = [](const api::ChatRequest& request) {
-    return std::make_shared<const api::Arrival>(
-        api::Arrival{.scope = request.principal_scope,
-                     .claude_session_id = {},
-                     .claude_agent_id = {},
-                     .retain = rt::RetainMode::kRetain,
-                     .context_compacted = false});
+    return std::make_shared<const api::Arrival>(api::Arrival{.scope = request.principal_scope,
+                                                             .claude_session_id = {},
+                                                             .claude_agent_id = {},
+                                                             .retain = rt::RetainMode::kRetain,
+                                                             .context_compacted = false});
   };
   rt::service_detail::NodeBackend backend(*server, config, memory, log);
   const auto queued = arrival_of(request_b);

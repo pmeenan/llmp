@@ -58,9 +58,18 @@ std::optional<FimTokens> DetectFimTokens(const tokenizer::Tokenizer& tokenizer) 
   }
 
   // 2. DeepSeek (<｜fim▁begin｜>, <｜fim▁hole｜>, <｜fim▁end｜>).
-  constexpr std::string_view kDeepSeekPrefix = "<\xef\xbd\x9c" "fim\xe2\x96\x81" "begin\xef\xbd\x9c>";
-  constexpr std::string_view kDeepSeekSuffix = "<\xef\xbd\x9c" "fim\xe2\x96\x81" "hole\xef\xbd\x9c>";
-  constexpr std::string_view kDeepSeekMiddle = "<\xef\xbd\x9c" "fim\xe2\x96\x81" "end\xef\xbd\x9c>";
+  constexpr std::string_view kDeepSeekPrefix =
+      "<\xef\xbd\x9c"
+      "fim\xe2\x96\x81"
+      "begin\xef\xbd\x9c>";
+  constexpr std::string_view kDeepSeekSuffix =
+      "<\xef\xbd\x9c"
+      "fim\xe2\x96\x81"
+      "hole\xef\xbd\x9c>";
+  constexpr std::string_view kDeepSeekMiddle =
+      "<\xef\xbd\x9c"
+      "fim\xe2\x96\x81"
+      "end\xef\xbd\x9c>";
   if (HasToken(tokenizer, kDeepSeekPrefix) && HasToken(tokenizer, kDeepSeekSuffix) &&
       HasToken(tokenizer, kDeepSeekMiddle)) {
     return FimTokens{
@@ -134,12 +143,11 @@ std::optional<FimTokens> DetectFimTokens(const tokenizer::Tokenizer& tokenizer) 
 FormattedFimPrompt FormatFimPromptMarked(const FimTokens& tokens, std::string_view prefix,
                                          std::string_view suffix,
                                          std::span<const FimExtraFile> extra) {
-  std::size_t reserve_bytes =
-      tokens.prefix.size() + tokens.suffix.size() + tokens.middle.size() + prefix.size() +
-      suffix.size();
+  std::size_t reserve_bytes = tokens.prefix.size() + tokens.suffix.size() + tokens.middle.size() +
+                              prefix.size() + suffix.size();
   for (const auto& f : extra) {
-    reserve_bytes += (tokens.file_sep ? tokens.file_sep->size() : 4U) + f.filename.size() +
-                     f.text.size() + 4U;
+    reserve_bytes +=
+        (tokens.file_sep ? tokens.file_sep->size() : 4U) + f.filename.size() + f.text.size() + 4U;
   }
   FormattedFimPrompt result;
   result.text.reserve(reserve_bytes);

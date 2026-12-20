@@ -97,9 +97,8 @@ ex::Registry PlanningRegistry() {
 }
 
 const pl::DeviceFacts& Gb10() {
-  static const pl::DeviceFacts facts{.device_class = "sm_121",
-                                     .arch = kGb10,
-                                     .features = llmp::execution::FeaturesForArch(kGb10)};
+  static const pl::DeviceFacts facts{
+      .device_class = "sm_121", .arch = kGb10, .features = llmp::execution::FeaturesForArch(kGb10)};
   return facts;
 }
 
@@ -4974,7 +4973,8 @@ TEST(GgmlLowerQwen38Test, AssignLanesPrunesDegenerateSingleLaneRegions) {
   const pl::StepShape shape{
       .stage = 0,
       .phase = pl::Phase::kDecode,
-      .segments = {{.slot = 0, .rows = 1, .past = 16, .read_cells = 256, .outputs = 1, .want_head = true}},
+      .segments =
+          {{.slot = 0, .rows = 1, .past = 16, .read_cells = 256, .outputs = 1, .want_head = true}},
   };
   auto step = co::BuildStep(spec, 0, shape,
                             {.tensors = tables.at(0),
@@ -5038,7 +5038,8 @@ TEST(GgmlLowerQwen38Test, AssignLanesSupportsDualStreamRegionWhenExplicitlyTagge
   const pl::StepShape shape{
       .stage = 0,
       .phase = pl::Phase::kPrefill,
-      .segments = {{.slot = 0, .rows = 32, .past = 0, .read_cells = 256, .outputs = 1, .want_head = true}},
+      .segments =
+          {{.slot = 0, .rows = 32, .past = 0, .read_cells = 256, .outputs = 1, .want_head = true}},
   };
   auto step = co::BuildStep(spec, 0, shape,
                             {.tensors = tables.at(0),
@@ -5103,8 +5104,7 @@ TEST(GgmlLowerQwen38Test, QsaFp8KvLowersDenseAndSparseSteps) {
   sp::ModelSpec fp8_spec = *im.spec;
   const auto budget = co::KvCacheEncodingBytes(fp8_spec, llmp::format::Encoding::kF8E4M3);
   ASSERT_TRUE(budget.has_value()) << budget.error();
-  const auto applied =
-      co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
+  const auto applied = co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
   ASSERT_TRUE(applied.has_value()) << applied.error();
 
   // Verify -50% KV cache cell footprint on QSA layers compared to F16 default.
@@ -5129,12 +5129,10 @@ TEST(GgmlLowerQwen38Test, QsaFp8KvLowersDenseAndSparseSteps) {
   const std::vector<const md::StateLayoutDerived*> stages{&*fp8_layout};
   const auto plan_and_check = [&](const pl::StepShape& shape, bool want_vec_fp8,
                                   bool want_kv_decode, bool want_qsa_attn) {
-    auto step = co::BuildStep(fp8_spec, 0, shape,
-                              {.tensors = tables.at(0),
-                               .state = &*fp8_layout,
-                               .stages = stages,
-                               .artifacts = tables},
-                              {.narrow = !pl::Disabled(im.policy, "narrow_final")});
+    auto step = co::BuildStep(
+        fp8_spec, 0, shape,
+        {.tensors = tables.at(0), .state = &*fp8_layout, .stages = stages, .artifacts = tables},
+        {.narrow = !pl::Disabled(im.policy, "narrow_final")});
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<ir::TensorId> staged;
     for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
@@ -5215,49 +5213,56 @@ TEST(GgmlLowerQwen38Test, MlaFp8KvLowersDecodeAndPrefillSteps) {
   stage.context = kContext;
   stage.stream.width = kWidth;
   stage.embedding = sp::ComponentRef{
-      .kind = "embedding.token",
-      .version = 1,
-      .weights = {{.role = "table", .tensor = "emb"}}};
-  stage.heads.final_norm = sp::ComponentRef{
-      .kind = "norm.rms",
-      .version = 1,
-      .params = {{.name = "eps", .value = 1e-6}},
-      .weights = {{.role = "weight", .tensor = "final_norm"}}};
+      .kind = "embedding.token", .version = 1, .weights = {{.role = "table", .tensor = "emb"}}};
+  stage.heads.final_norm =
+      sp::ComponentRef{.kind = "norm.rms",
+                       .version = 1,
+                       .params = {{.name = "eps", .value = 1e-6}},
+                       .weights = {{.role = "weight", .tensor = "final_norm"}}};
   stage.heads.output = sp::ComponentRef{
-      .kind = "head.linear",
-      .version = 1,
-      .weights = {{.role = "weight", .tensor = "lm_head"}}};
-  stage.layers.push_back(sp::Layer{
-      .components = {sp::ComponentRef{
-          .kind = "attention.mla",
-          .version = 1,
-          .params =
-              {
-                  {.name = "eps", .value = 1e-6},
-                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
-                  {.name = "kv_lora_rank", .value = static_cast<std::int64_t>(kKvLora)},
-                  {.name = "placement", .value = std::string("pre")},
-                  {.name = "q_lora_rank", .value = static_cast<std::int64_t>(kQLora)},
-                  {.name = "qk_nope_dim", .value = static_cast<std::int64_t>(kNope)},
-                  {.name = "qk_rope_dim", .value = static_cast<std::int64_t>(kRope)},
-                  {.name = "rope_base", .value = 1000000.0},
-                  {.name = "rope_style", .value = std::string("norm")},
-                  {.name = "split_kv_b", .value = true},
-                  {.name = "v_dim", .value = static_cast<std::int64_t>(kVDim)},
-              },
-          .weights =
-              {
-                  {.role = "k_b", .tensor = "l0.k_b"},
-                  {.role = "kv_a", .tensor = "l0.kv_a"},
-                  {.role = "kv_a_norm", .tensor = "l0.kv_a_norm"},
-                  {.role = "norm", .tensor = "l0.norm"},
-                  {.role = "output", .tensor = "l0.out"},
-                  {.role = "q_a", .tensor = "l0.q_a"},
-                  {.role = "q_a_norm", .tensor = "l0.q_a_norm"},
-                  {.role = "q_b", .tensor = "l0.q_b"},
-                  {.role = "v_b", .tensor = "l0.v_b"},
-              },
-      }}});
+      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "lm_head"}}};
+  stage.layers
+      .push_back(
+          sp::Layer{
+              .components =
+                  {
+                      sp::ComponentRef{
+                          .kind = "attention.mla",
+                          .version = 1,
+                          .params =
+                              {
+                                  {.name = "eps", .value = 1e-6},
+                                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                                  {.name = "kv_lora_rank",
+                                   .value = static_cast<std::int64_t>(kKvLora)},
+                                  {.name = "placement", .value = std::string("pre")},
+                                  {.name = "q_lora_rank",
+                                   .value =
+                                       static_cast<std::int64_t>(kQLora)},
+                                  {.name = "qk_nope_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kNope)},
+                                  {.name = "qk_rope_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kRope)},
+                                  {.name = "rope_base", .value = 1000000.0},
+                                  {.name = "rope_style", .value = std::string("norm")},
+                                  {.name = "split_kv_b", .value = true},
+                                  {.name = "v_dim", .value = static_cast<std::int64_t>(kVDim)},
+                              },
+                          .weights =
+                              {
+                                  {.role = "k_b", .tensor = "l0.k_b"},
+                                  {.role = "kv_a", .tensor = "l0.kv_a"},
+                                  {.role = "kv_a_norm", .tensor = "l0.kv_a_norm"},
+                                  {.role = "norm", .tensor = "l0.norm"},
+                                  {.role = "output", .tensor = "l0.out"},
+                                  {.role = "q_a", .tensor = "l0.q_a"},
+                                  {.role = "q_a_norm", .tensor = "l0.q_a_norm"},
+                                  {.role = "q_b", .tensor = "l0.q_b"},
+                                  {.role = "v_b", .tensor = "l0.v_b"},
+                              },
+                      }}});
   spec.stages.push_back(std::move(stage));
 
   const auto make_t = [](std::string name, llmp::format::Encoding enc,
@@ -5282,8 +5287,7 @@ TEST(GgmlLowerQwen38Test, MlaFp8KvLowersDecodeAndPrefillSteps) {
   sp::ModelSpec fp8_spec = spec;
   const auto budget = co::KvCacheEncodingBytes(fp8_spec, llmp::format::Encoding::kF8E4M3);
   ASSERT_TRUE(budget.has_value()) << budget.error();
-  const auto applied =
-      co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
+  const auto applied = co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
   ASSERT_TRUE(applied.has_value()) << applied.error();
 
   // Verify -43.1% KV cache cell footprint (656 B vs 1,152 B for D=576/512).
@@ -5301,12 +5305,10 @@ TEST(GgmlLowerQwen38Test, MlaFp8KvLowersDecodeAndPrefillSteps) {
   const std::vector<const md::StateLayoutDerived*> stages{&*fp8_layout};
   const auto plan_and_check = [&](const pl::StepShape& shape, bool want_mla_fp8,
                                   bool want_kv_decode, bool want_mma_mla) {
-    auto step = co::BuildStep(fp8_spec, 0, shape,
-                              {.tensors = tables.at(0),
-                               .state = &*fp8_layout,
-                               .stages = stages,
-                               .artifacts = tables},
-                              {.mla_prefill = co::MlaPrefill::kMeasured, .device_arch = 121});
+    auto step = co::BuildStep(
+        fp8_spec, 0, shape,
+        {.tensors = tables.at(0), .state = &*fp8_layout, .stages = stages, .artifacts = tables},
+        {.mla_prefill = co::MlaPrefill::kMeasured, .device_arch = 121});
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<ir::TensorId> staged;
     for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
@@ -5824,7 +5826,8 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
     const std::array enc3{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
                           llmp::format::Encoding::kF32};
     const ir::HcNormPostParams hp{.eps = 1e-6F, .streams = hc};
-    const auto p0 = b.Fused(ir::FusedKind::kHcPrep, std::array{x0, norm, inject, out0, log0}, hp, enc3);
+    const auto p0 =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{x0, norm, inject, out0, log0}, hp, enc3);
     const auto p1 =
         b.Fused(ir::FusedKind::kHcPrep, std::array{p0[2], norm, inject, out1, p0[1]}, hp, enc3);
     b.Output(p1[0]);
@@ -5892,8 +5895,10 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
   // carries a qualified hc_bf16_residual Applied entry; the second must remain F32.
   {
     ir::Builder b;
-    const auto x0a = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
-    const auto x0b = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto x0a =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto x0b =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
     const auto norm = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width * hc})));
     const auto inject =
         b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({width * hc, hc})));
@@ -5903,10 +5908,12 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
     const std::array enc3{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
                           llmp::format::Encoding::kF32};
     const ir::HcNormPostParams hp{.eps = 1e-6F, .streams = hc};
-    const auto p0a = b.Fused(ir::FusedKind::kHcPrep, std::array{x0a, norm, inject, out0, log0}, hp, enc3);
+    const auto p0a =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{x0a, norm, inject, out0, log0}, hp, enc3);
     const auto p1a =
         b.Fused(ir::FusedKind::kHcPrep, std::array{p0a[2], norm, inject, out1, p0a[1]}, hp, enc3);
-    const auto p0b = b.Fused(ir::FusedKind::kHcPrep, std::array{x0b, norm, inject, out0, log0}, hp, enc3);
+    const auto p0b =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{x0b, norm, inject, out0, log0}, hp, enc3);
     const auto p1b =
         b.Fused(ir::FusedKind::kHcPrep, std::array{p0b[2], norm, inject, out1, p0b[1]}, hp, enc3);
     b.Output(p1a[0]);
@@ -5919,7 +5926,8 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
     ASSERT_TRUE(graph);
     co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
     std::vector<ir::TensorId> staged{x0a, x0b, norm, inject, out0, out1, log0};
-    for (const auto t : staged) step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+    for (const auto t : staged)
+      step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
     pl::Policy policy{};
     policy.numerical_candidates = {pl::NumericalChange::kBf16ResidualCarry};
     pl::Canonicalize(policy);
@@ -5970,18 +5978,9 @@ TEST(GgmlLowerQwen38Test, FusedQsaAcceptsLargeAndNonPowerOfTwoPoolingRatios) {
     std::uint32_t past;
     std::uint32_t read;
   };
-  for (const Case c : {Case{.ratio = 512,
-                            .budget = 1024,
-                            .context = 4096,
-                            .rows = 1,
-                            .past = 2047,
-                            .read = 4096},
-                       Case{.ratio = 384,
-                            .budget = 256,
-                            .context = 750,
-                            .rows = 750,
-                            .past = 0,
-                            .read = 750}}) {
+  for (const Case c :
+       {Case{.ratio = 512, .budget = 1024, .context = 4096, .rows = 1, .past = 2047, .read = 4096},
+        Case{.ratio = 384, .budget = 256, .context = 750, .rows = 750, .past = 0, .read = 750}}) {
     SCOPED_TRACE(std::format("ratio={} budget={} context={}", c.ratio, c.budget, c.context));
     sp::ModelSpec spec = *imp.spec;
     for (auto& layer : spec.stages[0].layers) {
@@ -5997,10 +5996,10 @@ TEST(GgmlLowerQwen38Test, FusedQsaAcceptsLargeAndNonPowerOfTwoPoolingRatios) {
     auto layout = co::StageLayout(spec, 0, c.context, c.rows);
     ASSERT_TRUE(layout) << layout.error();
     const pl::StepShape shape{
-        .segments = {{.slot = 0, .rows = c.rows, .past = c.past, .read_cells = c.read, .outputs = 1}}};
-    const co::Bindings bindings{.tensors = imp.source.tensors,
-                                .state = &*layout,
-                                .artifacts = artifacts};
+        .segments = {
+            {.slot = 0, .rows = c.rows, .past = c.past, .read_cells = c.read, .outputs = 1}}};
+    const co::Bindings bindings{
+        .tensors = imp.source.tensors, .state = &*layout, .artifacts = artifacts};
     auto step = co::BuildStep(spec, 0, shape, bindings);
     ASSERT_TRUE(step) << step.error();
     std::vector<ir::TensorId> staged;
@@ -6045,11 +6044,8 @@ TEST(GgmlLowerQwen38Test, FusedQsaBlockPositionsWindowStaysOChunkAt256KContext) 
     auto layout = co::StageLayout(*imp.spec, 0, kLongContext, c.rows);
     ASSERT_TRUE(layout) << layout.error();
     const pl::StepShape shape{
-        .segments = {{.slot = 0,
-                      .rows = c.rows,
-                      .past = c.past,
-                      .read_cells = kLongContext,
-                      .outputs = 1}}};
+        .segments = {
+            {.slot = 0, .rows = c.rows, .past = c.past, .read_cells = kLongContext, .outputs = 1}}};
     const co::Bindings bindings{
         .tensors = imp.source.tensors, .state = &*layout, .artifacts = artifacts};
     auto step = co::BuildStep(*imp.spec, 0, shape, bindings);
@@ -6132,16 +6128,14 @@ TEST(GgmlLowerQwen38Test, MixedFusedAndUnfusedQsaBlockPositionsLowersCleanly) {
   for (const co::StepInput& in : step->inputs) {
     if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
   }
-  auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), imp.policy,
-                       {.staged = staged,
-                        .written = &kg::WrittenBytes,
-                        .within = &kg::WithinRoot,
-                        .shape = &shape});
+  auto plan = pl::Plan(
+      step->graph.Clone(), registry, Gb10(), imp.policy,
+      {.staged = staged, .written = &kg::WrittenBytes, .within = &kg::WithinRoot, .shape = &shape});
   ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
   const kn::Addresses addresses{};
   auto lowered = kg::LowerStep({*plan, *step, shape, addresses}, registry, Device());
-  ASSERT_TRUE(lowered) << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail)
-                              .value_or("");
+  ASSERT_TRUE(lowered)
+      << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
 
   // Shared kBlockPositions leaf stays full [4 * total_blocks] (step_window = false).
   std::size_t bp_slots = 0;
@@ -6186,10 +6180,9 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
          enc == llmp::format::Encoding::kBF16)
             ? llmp::format::Layout::kDense
             : llmp::format::Layout::kGgmlBlocks;
-    return co::BoundTensor{
-        .name = std::move(name),
-        .format = llmp::format::TensorFormat{
-            .encoding = enc, .layout = layout, .shape = ir::ShapeOf(dims)}};
+    return co::BoundTensor{.name = std::move(name),
+                           .format = llmp::format::TensorFormat{
+                               .encoding = enc, .layout = layout, .shape = ir::ShapeOf(dims)}};
   };
 
   for (const bool fused_qkv : {true, false}) {
@@ -6202,18 +6195,15 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
     stage.context = kContext;
     stage.stream.width = kWidth;
     stage.folds = {"ssm.a_neg_exp"};
-    stage.embedding = sp::ComponentRef{.kind = "embedding.token",
-                                       .version = 1,
-                                       .weights = {{.role = "table", .tensor = "emb"}}};
-    stage.heads.final_norm = sp::ComponentRef{
-        .kind = "norm.rms",
-        .version = 1,
-        .params = {{.name = "eps", .value = 1e-5}},
-        .weights = {{.role = "weight", .tensor = "final_norm"}}};
+    stage.embedding = sp::ComponentRef{
+        .kind = "embedding.token", .version = 1, .weights = {{.role = "table", .tensor = "emb"}}};
+    stage.heads.final_norm =
+        sp::ComponentRef{.kind = "norm.rms",
+                         .version = 1,
+                         .params = {{.name = "eps", .value = 1e-5}},
+                         .weights = {{.role = "weight", .tensor = "final_norm"}}};
     stage.heads.output = sp::ComponentRef{
-        .kind = "head.linear",
-        .version = 1,
-        .weights = {{.role = "weight", .tensor = "lm_head"}}};
+        .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "lm_head"}}};
     std::vector<sp::WeightBinding> weights{
         {.role = "input_norm", .tensor = "l0.input_norm"},
         {.role = "f_a", .tensor = "l0.f_a"},
@@ -6260,27 +6250,33 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       tensors.push_back(make_t("l0.k_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
       tensors.push_back(make_t("l0.v_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
     }
-    stage.layers.push_back(sp::Layer{
-        .components = {sp::ComponentRef{
-            .kind = "attention.kda",
-            .version = 1,
-            .params =
-                {
-                    {.name = "placement", .value = std::string("pre")},
-                    {.name = "output_gate", .value = std::string("sigmoid")},
-                    {.name = "eps", .value = 1e-5},
-                    {.name = "qk_eps", .value = 1e-6},
-                    {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
-                    {.name = "head_dim", .value = static_cast<std::int64_t>(kHeadDim)},
-                    {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
-                    {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
-                    {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
-                    {.name = "a_log", .value = false},
-                    {.name = "fused_qkv", .value = fused_qkv},
-                    {.name = "gate_lower_bound", .value = -5.0},
-                },
-            .weights = std::move(weights),
-        }}});
+    stage.layers
+        .push_back(
+            sp::Layer{
+                .components =
+                    {
+                        sp::ComponentRef{
+                            .kind = "attention.kda",
+                            .version = 1,
+                            .params =
+                                {
+                                    {.name = "placement", .value = std::string("pre")},
+                                    {.name = "output_gate", .value = std::string("sigmoid")},
+                                    {.name = "eps", .value = 1e-5},
+                                    {.name = "qk_eps", .value = 1e-6},
+                                    {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                                    {.name = "head_dim",
+                                     .value =
+                                         static_cast<std::int64_t>(kHeadDim)},
+                                    {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
+                                    {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
+                                    {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
+                                    {.name = "a_log", .value = false},
+                                    {.name = "fused_qkv", .value = fused_qkv},
+                                    {.name = "gate_lower_bound", .value = -5.0},
+                                },
+                            .weights = std::move(weights),
+                        }}});
     spec.stages.push_back(std::move(stage));
 
     const auto layout = co::StageLayoutUniform(spec, 0, kContext, kMaxRows, kExtent);
@@ -6322,8 +6318,7 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().detail);
       if (!plan) return c;
       for (const auto& ps : plan->steps) {
-        if (registry.at(ps.implementation).name == kg::kMulMatBf16Siblings &&
-            !ps.nodes.empty()) {
+        if (registry.at(ps.implementation).name == kg::kMulMatBf16Siblings && !ps.nodes.empty()) {
           c.bf16_sibling_outputs += plan->graph.node(ps.nodes[0]).nout;
         }
       }
@@ -6546,9 +6541,8 @@ TEST(GgmlLowerQwen38Test, KdaFusedStepCapabilityParityRejectsGroupedAndBadStateO
     q.params = std::as_bytes(std::span(&params, 1));
     q.operands = ops;
     const auto matches = ex::Candidates(registry, q);
-    return std::ranges::any_of(matches, [&](std::size_t c) {
-      return registry.at(c).name == target;
-    });
+    return std::ranges::any_of(matches,
+                               [&](std::size_t c) { return registry.at(c).name == target; });
   };
 
   // Modulo GQA (grouped=false) and matched heads (grouped=true, qk==heads) are valid.

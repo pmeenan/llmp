@@ -81,10 +81,9 @@ std::expected<std::unique_ptr<Recorded>, StepFailure> RecordingLaunch::CaptureCo
   }
   if (!ended) {
     (void)providers::TakeLastError();
-    return std::unexpected(
-        StepFailure{.error = StepError::kRejected,
-                    .detail = std::format("ending the conditional recording: {}",
-                                          ended.error().text())});
+    return std::unexpected(StepFailure{
+        .error = StepError::kRejected,
+        .detail = std::format("ending the conditional recording: {}", ended.error().text())});
   }
   ++captures_;
   return std::make_unique<RecordedWork>(this, std::move(*ended), capture, Since(ended_at));

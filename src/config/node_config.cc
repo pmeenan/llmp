@@ -851,9 +851,8 @@ class Validator {
           break;
         }
         if (array->size() > kMaxApiKeys) {
-          out_.At(leaf,
-                  std::format("{} must hold at most {} keys, not {}", key, kMaxApiKeys,
-                              array->size()));
+          out_.At(leaf, std::format("{} must hold at most {} keys, not {}", key, kMaxApiKeys,
+                                    array->size()));
           break;
         }
         std::vector<std::string> keys;
@@ -862,8 +861,8 @@ class Validator {
         for (std::size_t i = 0; i < array->size(); ++i) {
           const auto* text = (*array)[i].as_string();
           if (text == nullptr) {
-            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
-                                      TypeName((*array)[i])));
+            out_.At(leaf,
+                    std::format("{}[{}] must be a string, not {}", key, i, TypeName((*array)[i])));
             ok = false;
             continue;
           }
@@ -902,8 +901,8 @@ class Validator {
         for (std::size_t i = 0; i < array->size(); ++i) {
           const auto* text = (*array)[i].as_string();
           if (text == nullptr) {
-            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
-                                      TypeName((*array)[i])));
+            out_.At(leaf,
+                    std::format("{}[{}] must be a string, not {}", key, i, TypeName((*array)[i])));
             ok = false;
             continue;
           }
@@ -929,9 +928,8 @@ class Validator {
                    rest.find(' ') == std::string_view::npos;
           }();
           if (!valid_origin) {
-            out_.At(leaf,
-                    std::format(R"({}[{}] must be "*" or an http(s)://host[:port] origin)", key,
-                                i));
+            out_.At(leaf, std::format(R"({}[{}] must be "*" or an http(s)://host[:port] origin)",
+                                      key, i));
             ok = false;
             continue;
           }
@@ -1067,8 +1065,8 @@ class Validator {
         for (std::size_t i = 0; i < array->size(); ++i) {
           const auto* text = (*array)[i].as_string();
           if (text == nullptr) {
-            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
-                                      TypeName((*array)[i])));
+            out_.At(leaf,
+                    std::format("{}[{}] must be a string, not {}", key, i, TypeName((*array)[i])));
             ok = false;
             continue;
           }
@@ -1145,16 +1143,16 @@ class Validator {
           const toml::node& item = (*names_arr)[n];
           const auto* text = item.as_string();
           if (text == nullptr) {
-            out_.At(leaf.file, item,
-                    std::format("{}.names[{}] must be a string, not {}", prefix, n,
-                                TypeName(item)));
+            out_.At(
+                leaf.file, item,
+                std::format("{}.names[{}] must be a string, not {}", prefix, n, TypeName(item)));
             continue;
           }
           std::string raw = text->get();
           if (raw.empty() || raw.size() > 253) {
-            out_.At(leaf.file, item,
-                    std::format("{}.names[{}] must be a non-empty DNS name or IP address", prefix,
-                                n));
+            out_.At(
+                leaf.file, item,
+                std::format("{}.names[{}] must be a non-empty DNS name or IP address", prefix, n));
             continue;
           }
           bool bad_char = false;
@@ -1166,9 +1164,9 @@ class Validator {
             }
           }
           if (bad_char) {
-            out_.At(leaf.file, item,
-                    std::format("{}.names[{}] contains whitespace or control characters", prefix,
-                                n));
+            out_.At(
+                leaf.file, item,
+                std::format("{}.names[{}] contains whitespace or control characters", prefix, n));
             continue;
           }
           std::string normalized;
@@ -1185,8 +1183,7 @@ class Validator {
           } else {
             normalized.reserve(raw.size());
             for (const char c : raw) {
-              normalized.push_back(
-                  (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+              normalized.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
             }
             if (!normalized.empty() && normalized.back() == '.') {
               normalized.pop_back();
@@ -1235,9 +1232,9 @@ class Validator {
       entry.key = parse_path("key");
 
       if (has_pem && (has_cert || has_key)) {
-        out_.At(leaf.file, elem,
-                std::format("{} cannot set both pem and cert/key; use either pem or cert+key",
-                            prefix));
+        out_.At(
+            leaf.file, elem,
+            std::format("{} cannot set both pem and cert/key; use either pem or cert+key", prefix));
       } else if (!has_pem && !has_cert && !has_key) {
         out_.At(leaf.file, elem,
                 std::format("{} must set either pem or both cert and key", prefix));
@@ -1759,7 +1756,8 @@ class Validator {
       config.memory.pressure_first_backoff_ms = {*v, true};
     }
     config.tls.local_ca = tls_local_ca_.value_or(true);
-    config.tls.expiry_warning_days = tls_expiry_warning_days_.value_or(kDefaultTlsExpiryWarningDays);
+    config.tls.expiry_warning_days =
+        tls_expiry_warning_days_.value_or(kDefaultTlsExpiryWarningDays);
     if (tls_certificates_) {
       config.tls.certificates = std::move(*tls_certificates_);
     }

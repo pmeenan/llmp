@@ -943,10 +943,9 @@ Status Server::RecoverModel(Served& m) {
 
 Status Server::ActivateFiles(const Served& m) {
   const auto index = [this](const Served* model) {
-    return static_cast<int>(std::ranges::find_if(models_, [&](const auto& owned) {
-                              return owned.get() == model;
-                            }) -
-                            models_.begin());
+    return static_cast<int>(
+        std::ranges::find_if(models_, [&](const auto& owned) { return owned.get() == model; }) -
+        models_.begin());
   };
   const int owner = index(&m);
   if (owner == static_cast<int>(models_.size())) return {};
@@ -976,8 +975,7 @@ Status Server::ActivateFiles(const Served& m) {
     closable.erase(closable.begin());
     return true;
   };
-  const std::size_t needed =
-      node_.weight_files(owner) - node_.open_weight_files(owner);
+  const std::size_t needed = node_.weight_files(owner) - node_.open_weight_files(owner);
   while (node_.open_weight_files() + needed > reserve && close_next()) {
   }
   auto opened = node_.SetActive(owner, true);
@@ -1264,8 +1262,7 @@ struct Server::Activation {
     std::vector<DisplacedWeights> by_model(server.models_.size());
     std::ignore = server.node_.Call(
         [&]() -> Status {
-          const auto gone = [&](catalog::ExtentId extent,
-                                std::optional<std::uint64_t> generation) {
+          const auto gone = [&](catalog::ExtentId extent, std::optional<std::uint64_t> generation) {
             const auto view = server.node_.catalog().Describe(extent);
             return view && (!generation || view->content_generation == *generation) &&
                    (view->state == catalog::ExtentState::kNonresident ||

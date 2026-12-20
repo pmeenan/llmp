@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <arpa/inet.h>
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -21,9 +23,6 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 
 #include "base/json.h"
 #include "base/surface_versions.h"
@@ -183,9 +182,9 @@ TEST(ResponsesApi, SerializesJsonWithDistinctItemAndCallIdsAndUsage) {
                          .cached_tokens = 5,
                          .cache_write_tokens = 15,
                          .reasoning_tokens = 4};
-  const std::string json_str = api::ResponsesJson("resp_42", 1700000000, "alpha", "Checking...",
-                                                  "checking weather", api::Finish::kToolCalls,
-                                                  usage, calls, sig);
+  const std::string json_str =
+      api::ResponsesJson("resp_42", 1700000000, "alpha", "Checking...", "checking weather",
+                         api::Finish::kToolCalls, usage, calls, sig);
   auto doc = json::Parse(json_str);
   ASSERT_TRUE(doc.has_value()) << json_str;
   const json::Value root = doc->root();
@@ -220,10 +219,8 @@ TEST(ResponsesApi, StreamsFullSseLifecycleAndFailEvent) {
   std::vector<std::string> events;
   const api::StreamEncoder::Sink sink = [&](std::string_view ev) { events.emplace_back(ev); };
   const api::StreamIdentity id{.id = "resp_stream_1", .model = "alpha", .created = 1700000001};
-  const api::Usage usage{.prompt_tokens = 10,
-                         .completion_tokens = 8,
-                         .cached_tokens = 2,
-                         .reasoning_tokens = 3};
+  const api::Usage usage{
+      .prompt_tokens = 10, .completion_tokens = 8, .cached_tokens = 2, .reasoning_tokens = 3};
 
   ASSERT_TRUE(enc.Start(id, std::nullopt, sink));
   ASSERT_TRUE(enc.Text(id, api::StreamText::kReasoning, "think ", sink));
@@ -269,12 +266,10 @@ TEST(ResponsesApi, StreamsFullSseLifecycleAndFailEvent) {
   std::string fail_out;
   const api::StreamEncoder::Sink fail_sink = [&](std::string_view ev) { fail_out += ev; };
   ASSERT_TRUE(failed.Start(id, std::nullopt, fail_sink));
-  failed.Fail(api::Error{.status = 500,
-                         .type = "server_error",
-                         .message = "boom",
-                         .param = {},
-                         .code = "boom"},
-              fail_sink);
+  failed.Fail(
+      api::Error{
+          .status = 500, .type = "server_error", .message = "boom", .param = {}, .code = "boom"},
+      fail_sink);
   EXPECT_THAT(fail_out, HasSubstr("event: response.failed\n"));
   EXPECT_THAT(fail_out, HasSubstr(R"("status":"failed")"));
 }
@@ -319,8 +314,8 @@ TEST(ResponsesApi, LongIdSerializationRespectsByteBoundAndReasoningDoesNotLeak) 
   // Long id with control characters exercises ResponsesJsonBytes quoting bound.
   const std::string long_id(600, '\x01');
   const api::Usage usage{.prompt_tokens = 1, .completion_tokens = 1};
-  const std::string json_str = api::ResponsesJson(long_id, 1700000000, "alpha", "ok",
-                                                  std::nullopt, api::Finish::kStop, usage);
+  const std::string json_str = api::ResponsesJson(long_id, 1700000000, "alpha", "ok", std::nullopt,
+                                                  api::Finish::kStop, usage);
   auto doc = json::Parse(json_str);
   ASSERT_TRUE(doc.has_value());
   EXPECT_EQ(doc->root().find("id")->string(), long_id);
@@ -398,13 +393,11 @@ TEST(ReasoningProtocol, MessagesSignedThinkingAndBudgetNotIgnored) {
   EXPECT_THAT(cross_principal.error().message, HasSubstr("bound to a different conversation"));
 
   // MessageJson emits signature and cache_creation_input_tokens
-  const api::Usage u{.prompt_tokens = 30,
-                     .completion_tokens = 10,
-                     .cached_tokens = 10,
-                     .cache_write_tokens = 20};
-  const std::string msg_json = api::MessageJson("msg_1", "claude-local", "answer",
-                                                api::Finish::kStop, u, {}, "let me think",
-                                                std::nullopt, valid_sig);
+  const api::Usage u{
+      .prompt_tokens = 30, .completion_tokens = 10, .cached_tokens = 10, .cache_write_tokens = 20};
+  const std::string msg_json =
+      api::MessageJson("msg_1", "claude-local", "answer", api::Finish::kStop, u, {}, "let me think",
+                       std::nullopt, valid_sig);
   auto doc = json::Parse(msg_json);
   ASSERT_TRUE(doc.has_value()) << msg_json;
   EXPECT_EQ(doc->root().find("content")->at(0).find("signature")->string(), valid_sig);
@@ -476,21 +469,20 @@ TEST(ReasoningProtocol, ChatReasoningRequestObjectAndDetailsPassBack) {
   EXPECT_THAT(bad.error().message, HasSubstr("bound to a different conversation"));
 
   // CompletionJson emits reasoning_details + prompt_tokens_details.cache_write_tokens
-  const api::Usage u{.prompt_tokens = 15,
-                     .completion_tokens = 5,
-                     .cached_tokens = 5,
-                     .cache_write_tokens = 10};
-  const std::string comp = api::CompletionJson("chatcmpl-1", 1700000000, "alpha", "hello",
-                                               "first thought", api::Finish::kStop, u, {}, {},
-                                               nullptr, sig);
+  const api::Usage u{
+      .prompt_tokens = 15, .completion_tokens = 5, .cached_tokens = 5, .cache_write_tokens = 10};
+  const std::string comp =
+      api::CompletionJson("chatcmpl-1", 1700000000, "alpha", "hello", "first thought",
+                          api::Finish::kStop, u, {}, {}, nullptr, sig);
   auto doc = json::Parse(comp);
   ASSERT_TRUE(doc.has_value()) << comp;
   const json::Value msg = *doc->root().find("choices")->at(0).find("message");
   EXPECT_EQ(msg.find("reasoning")->string(), "first thought");
   ASSERT_TRUE(msg.find("reasoning_details").has_value());
   EXPECT_EQ(msg.find("reasoning_details")->at(0).find("signature")->string(), sig);
-  EXPECT_EQ(doc->root().find("usage")->find("prompt_tokens_details")->find("cache_write_tokens")->int64(),
-            10);
+  EXPECT_EQ(
+      doc->root().find("usage")->find("prompt_tokens_details")->find("cache_write_tokens")->int64(),
+      10);
 }
 
 // ---------------------------------------------------------------------------
@@ -813,11 +805,10 @@ TEST(ResponsesServer, ServesJsonSseAndStatelessErrorsOverHttp) {
   });
 
   const auto post = [&](std::string_view body) {
-    return HttpExchange(
-        port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
-                          "Connection: close\r\n\r\n{}",
-                          port, body.size(), body));
+    return HttpExchange(port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                                          "Connection: close\r\n\r\n{}",
+                                          port, body.size(), body));
   };
 
   // 1. Non-streaming JSON response
@@ -968,11 +959,10 @@ TEST(ResponsesServer, StreamingEnforcesRequestMemoryGrantWithFastReader) {
 
   const auto post_stream = [&]() {
     const std::string_view body = R"({"model":"alpha","input":"hi","stream":true})";
-    return HttpExchange(
-        port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
-                          "Connection: close\r\n\r\n{}",
-                          port, body.size(), body));
+    return HttpExchange(port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                                          "Connection: close\r\n\r\n{}",
+                                          port, body.size(), body));
   };
 
   // 1. Completion peak enforcement: 16 KiB streams within the 48 KiB grant with a fast
@@ -1314,8 +1304,8 @@ TEST(GrammarConstraintTest, PrepareNextBitmaskOverlapsAndInvalidates) {
   // MaskLogits reuses the pre-filled bitmask and masks disallowed tokens (e.g. "hello").
   std::vector<float> logits(vspec.tokens.size(), 1.0F);
   EXPECT_TRUE(constraint->MaskLogits(logits));
-  EXPECT_TRUE(std::isfinite(logits[1]));     // "{" is allowed
-  EXPECT_FALSE(std::isfinite(logits[12]));   // "hello" is masked to -inf
+  EXPECT_TRUE(std::isfinite(logits[1]));    // "{" is allowed
+  EXPECT_FALSE(std::isfinite(logits[12]));  // "hello" is masked to -inf
 
   // AcceptToken invalidates the cached bitmask.
   ASSERT_TRUE(constraint->AcceptToken(1));  // "{"
@@ -1466,11 +1456,10 @@ TEST(ConstrainedOutput, RejectsStopWithStructuredOutputAcrossApisAndModes) {
   });
 
   const auto post_to = [&](std::string_view path, std::string_view body) {
-    return HttpExchange(
-        port, std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
-                          "Connection: close\r\n\r\n{}",
-                          path, port, body.size(), body));
+    return HttpExchange(port, std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                                          "Connection: close\r\n\r\n{}",
+                                          path, port, body.size(), body));
   };
 
   for (const bool stream : {false, true}) {
@@ -1663,12 +1652,13 @@ TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
 
     // Strict tool schemas with sibling constraints alongside enum or single-branch allOf
     // must be rejected at compile time (400 unsupported_schema).
-    for (const std::string_view bad_params : {
-             std::string_view(
-                 R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"enum":[3,10]}},"required":["n"],"additionalProperties":false})"),
-             std::string_view(
-                 R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"allOf":[{"enum":[3,10]}]}},"required":["n"],"additionalProperties":false})"),
-         }) {
+    for (
+        const std::string_view bad_params : {
+            std::string_view(
+                R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"enum":[3,10]}},"required":["n"],"additionalProperties":false})"),
+            std::string_view(
+                R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"allOf":[{"enum":[3,10]}]}},"required":["n"],"additionalProperties":false})"),
+        }) {
       grammar::GrammarSpec bad_tool_spec{
           .kind = grammar::GrammarKind::kStrictToolArguments,
           .schema_json = std::string(bad_params),
@@ -1692,12 +1682,13 @@ TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
     }
 
     // Strict structured responses must reject pattern+minLength and overlapping oneOf at admission.
-    for (const std::string_view bad_schema : {
-             std::string_view(
-                 R"({"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$","minLength":3}},"required":["s"],"additionalProperties":false})"),
-             std::string_view(
-                 R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":5}]}},"required":["n"],"additionalProperties":false})"),
-         }) {
+    for (
+        const std::string_view bad_schema : {
+            std::string_view(
+                R"({"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$","minLength":3}},"required":["s"],"additionalProperties":false})"),
+            std::string_view(
+                R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":5}]}},"required":["n"],"additionalProperties":false})"),
+        }) {
       const std::string body = std::format(R"({{
         "model": "alpha",
         "response_format": {{

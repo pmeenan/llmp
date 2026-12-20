@@ -14,24 +14,19 @@ static_assert(kInt8MmaMinCudaArch > 0);
 // IQ4_XS kernel: BK_X=256 (1 block_iq4_xs = 136 B, shift in {0, 8} -> 144 B
 // bank-conflict-free SMEM row, 4-byte aligned!), BK_Y=128 (144 B/col).
 // ---------------------------------------------------------------------------
-template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY,
-          int kMinBlocks, bool kIds, bool kGlu>
-__launch_bounds__(kNumThreads, kMinBlocks) __global__
-    void Iq4XsInt8MmaKernel(const char* __restrict__ x, const char* __restrict__ x_gate,
-                            const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
-                            const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
-                            float* __restrict__ dst, const float* __restrict__ add,
-                            const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
-                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, bool dst_bf16,
-                            int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
-                            int64_t stride_channel_x, int64_t stride_sample_x,
-                            int64_t total_x_bytes, int64_t ncols_y, int64_t stride_channel_y,
-                            int64_t stride_sample_y, int64_t stride_col_dst,
-                            int64_t stride_channel_dst, int64_t stride_sample_dst,
-                            int64_t stride_col_add, int64_t stride_channel_add,
-                            int64_t stride_sample_add, int nchannels_y, int channel_ratio,
-                            int sample_ratio, int m_tiles, int n_tiles, int dst_used,
-                            int dst_slots) {
+template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY, int kMinBlocks,
+          bool kIds, bool kGlu>
+__launch_bounds__(kNumThreads, kMinBlocks) __global__ void Iq4XsInt8MmaKernel(
+    const char* __restrict__ x, const char* __restrict__ x_gate, const int* __restrict__ y,
+    const int32_t* __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
+    float* __restrict__ dst, const float* __restrict__ add, const float* __restrict__ gate_f32,
+    void* __restrict__ q8_dst, int q8_dst_layout, ggml_glu_op glu_op, float glu_limit,
+    bool dst_bf16, int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+    int64_t stride_channel_x, int64_t stride_sample_x, int64_t total_x_bytes, int64_t ncols_y,
+    int64_t stride_channel_y, int64_t stride_sample_y, int64_t stride_col_dst,
+    int64_t stride_channel_dst, int64_t stride_sample_dst, int64_t stride_col_add,
+    int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y, int channel_ratio,
+    int sample_ratio, int m_tiles, int n_tiles, int dst_used, int dst_slots) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
@@ -73,8 +68,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
     col_diff = tile.col_high - tile.col_low;
     if (col_diff <= 0) return;
     if (tid < kBN) {
-      ids_dst_s[tid] = tid < col_diff ? MapIdsDstCol(ids_dst[col_low + tid], dst_used, dst_slots)
-                                      : 0;
+      ids_dst_s[tid] =
+          tid < col_diff ? MapIdsDstCol(ids_dst[col_low + tid], dst_used, dst_slots) : 0;
     }
     it = static_cast<int>(blockIdx.x);
     base_block_x = static_cast<int64_t>(tile.expert) * stride_channel_x +
@@ -144,9 +139,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   auto issue_y = [&](int y_stage, int y_buf) {
     uint4* const sy_u4 =
         reinterpret_cast<uint4*>(smem_y_base + static_cast<size_t>(y_buf) * kStageYBytes);
-    const uint4* const gy_u4 =
-        reinterpret_cast<const uint4*>(y_plane) +
-        (static_cast<int64_t>(y_stage) * ncols_y + col_low) * kColYU4;
+    const uint4* const gy_u4 = reinterpret_cast<const uint4*>(y_plane) +
+                               (static_cast<int64_t>(y_stage) * ncols_y + col_low) * kColYU4;
     constexpr int kTotalYU4 = kBN * kColYU4;
 #pragma unroll
     for (int idx = tid; idx < kTotalYU4; idx += kNumThreads) {
@@ -236,10 +230,10 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
         a2[m] = DecodeIq4Nl4((q0 >> 4) & 0x0F0F0F0FU);
         a3[m] = DecodeIq4Nl4((q8 >> 4) & 0x0F0F0F0FU);
 
-        const uint32_t ls0 = ((sc_l0[m] >> (4 * sb)) & 0xFU) |
-                             (((sc_h0[m] >> (2 * sb)) & 0x3U) << 4);
-        const uint32_t ls8 = ((sc_l8[m] >> (4 * sb)) & 0xFU) |
-                             (((sc_h8[m] >> (2 * sb)) & 0x3U) << 4);
+        const uint32_t ls0 =
+            ((sc_l0[m] >> (4 * sb)) & 0xFU) | (((sc_h0[m] >> (2 * sb)) & 0x3U) << 4);
+        const uint32_t ls8 =
+            ((sc_l8[m] >> (4 * sb)) & 0xFU) | (((sc_h8[m] >> (2 * sb)) & 0x3U) << 4);
         dA0[m] = d0[m] * (FastU8ToF32(ls0) - 32.0f);
         dA8[m] = d8[m] * (FastU8ToF32(ls8) - 32.0f);
       }
@@ -290,10 +284,10 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       CpAsyncWait<1>();
       __syncthreads();
 
-      const uint32_t* const sx =
-          reinterpret_cast<const uint32_t*>(smem_x_base + static_cast<size_t>(x_buf) * kStageXBytes);
-      const uint32_t* const sy0 =
-          reinterpret_cast<const uint32_t*>(smem_y_base + static_cast<size_t>(y_buf0) * kStageYBytes);
+      const uint32_t* const sx = reinterpret_cast<const uint32_t*>(
+          smem_x_base + static_cast<size_t>(x_buf) * kStageXBytes);
+      const uint32_t* const sy0 = reinterpret_cast<const uint32_t*>(
+          smem_y_base + static_cast<size_t>(y_buf0) * kStageYBytes);
       compute_half(sx, sy0, 0, stage_u32_off);
 
       if (has_next_x) {
@@ -306,8 +300,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       }
       __syncthreads();
 
-      const uint32_t* const sy1 =
-          reinterpret_cast<const uint32_t*>(smem_y_base + static_cast<size_t>(y_buf1) * kStageYBytes);
+      const uint32_t* const sy1 = reinterpret_cast<const uint32_t*>(
+          smem_y_base + static_cast<size_t>(y_buf1) * kStageYBytes);
       compute_half(sx, sy1, 1, stage_u32_off);
 
       if (has_next_x) {
@@ -335,8 +329,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       CpAsyncWait<1>();
       __syncthreads();
 
-      const uint32_t* const sx =
-          reinterpret_cast<const uint32_t*>(smem_x_base + static_cast<size_t>(x_buf) * kStageXBytes);
+      const uint32_t* const sx = reinterpret_cast<const uint32_t*>(
+          smem_x_base + static_cast<size_t>(x_buf) * kStageXBytes);
       const uint32_t* const sy0 = reinterpret_cast<const uint32_t*>(smem_y_base);
       compute_half(sx, sy0, 0, stage_u32_off);
 
@@ -351,8 +345,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       }
       __syncthreads();
 
-      const uint32_t* const sy1 =
-          reinterpret_cast<const uint32_t*>(smem_y_base + kStageYBytes);
+      const uint32_t* const sy1 = reinterpret_cast<const uint32_t*>(smem_y_base + kStageYBytes);
       compute_half(sx, sy1, 1, stage_u32_off);
       __syncthreads();
     }
@@ -377,22 +370,17 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 // ---------------------------------------------------------------------------
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStages, int kMinBlocks,
           bool kIds, bool kGlu>
-__launch_bounds__(kNumThreads, kMinBlocks) __global__
-    void Iq4NlInt8MmaKernel(const char* __restrict__ x, const char* __restrict__ x_gate,
-                            const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
-                            const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
-                            float* __restrict__ dst, const float* __restrict__ add,
-                            const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
-                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, bool dst_bf16,
-                            int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
-                            int64_t stride_channel_x, int64_t stride_sample_x,
-                            int64_t total_x_bytes, int64_t ncols_y, int64_t stride_channel_y,
-                            int64_t stride_sample_y, int64_t stride_col_dst,
-                            int64_t stride_channel_dst, int64_t stride_sample_dst,
-                            int64_t stride_col_add, int64_t stride_channel_add,
-                            int64_t stride_sample_add, int nchannels_y, int channel_ratio,
-                            int sample_ratio, int m_tiles, int n_tiles, int dst_used,
-                            int dst_slots) {
+__launch_bounds__(kNumThreads, kMinBlocks) __global__ void Iq4NlInt8MmaKernel(
+    const char* __restrict__ x, const char* __restrict__ x_gate, const int* __restrict__ y,
+    const int32_t* __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
+    float* __restrict__ dst, const float* __restrict__ add, const float* __restrict__ gate_f32,
+    void* __restrict__ q8_dst, int q8_dst_layout, ggml_glu_op glu_op, float glu_limit,
+    bool dst_bf16, int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+    int64_t stride_channel_x, int64_t stride_sample_x, int64_t total_x_bytes, int64_t ncols_y,
+    int64_t stride_channel_y, int64_t stride_sample_y, int64_t stride_col_dst,
+    int64_t stride_channel_dst, int64_t stride_sample_dst, int64_t stride_col_add,
+    int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y, int channel_ratio,
+    int sample_ratio, int m_tiles, int n_tiles, int dst_used, int dst_slots) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kBlocksPerBK = 4;  // 128 K-elements
@@ -433,8 +421,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
     col_diff = tile.col_high - tile.col_low;
     if (col_diff <= 0) return;
     if (tid < kBN) {
-      ids_dst_s[tid] = tid < col_diff ? MapIdsDstCol(ids_dst[col_low + tid], dst_used, dst_slots)
-                                      : 0;
+      ids_dst_s[tid] =
+          tid < col_diff ? MapIdsDstCol(ids_dst[col_low + tid], dst_used, dst_slots) : 0;
     }
     it = static_cast<int>(blockIdx.x);
     base_block_x = static_cast<int64_t>(tile.expert) * stride_channel_x +
@@ -509,9 +497,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       }
     }
 
-    const uint4* const gy_u4 =
-        reinterpret_cast<const uint4*>(y_plane) +
-        (static_cast<int64_t>(k_stage) * ncols_y + col_low) * kColYU4;
+    const uint4* const gy_u4 = reinterpret_cast<const uint4*>(y_plane) +
+                               (static_cast<int64_t>(k_stage) * ncols_y + col_low) * kColYU4;
     constexpr int kTotalYU4 = kBN * kColYU4;
 #pragma unroll
     for (int idx = tid; idx < kTotalYU4; idx += kNumThreads) {
@@ -661,19 +648,18 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 #endif
 }
 
-
-template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY,
-          int kMinBlocks, bool kIds, bool kGlu>
+template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY, int kMinBlocks,
+          bool kIds, bool kGlu>
 cudaError_t DispatchIq4Xs(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
                           float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
                           int dst_used, cudaStream_t stream) {
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
-  constexpr size_t kMainNoIds = 2 * static_cast<size_t>(kBM) * 144 +
-                                kStagesY * static_cast<size_t>(kBN) * kColYBytes;
+  constexpr size_t kMainNoIds =
+      2 * static_cast<size_t>(kBM) * 144 + kStagesY * static_cast<size_t>(kBN) * kColYBytes;
   constexpr size_t kSmemBytes = TotalSmemOf<kBM, kBN, kIds, kGlu>(kMainNoIds);
 
-  auto kernel = Iq4XsInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStagesY, kMinBlocks,
-                                   kIds, kGlu>;
+  auto kernel =
+      Iq4XsInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStagesY, kMinBlocks, kIds, kGlu>;
   if constexpr (kSmemBytes > 48 * 1024) {
     static device::PerDeviceMaxSmem smem_cache;
     cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
@@ -686,10 +672,9 @@ cudaError_t DispatchIq4Xs(const mmq_args& args, const float* gate_f32, ggml_glu_
   const int channel_ratio = static_cast<int>(args.nchannels_y / args.nchannels_x);
   const int sample_ratio = static_cast<int>(args.nsamples_y / args.nsamples_x);
   const int64_t total_x_bytes = TotalXBytes(args, blocks_per_row, kIq4XsBlockBytes);
-  const dim3 grid =
-      kIds ? dim3(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1)
-           : dim3(static_cast<unsigned>(m_tiles * n_tiles),
-                  static_cast<unsigned>(args.nchannels_y * args.nsamples_y), 1);
+  const dim3 grid = kIds ? dim3(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1)
+                         : dim3(static_cast<unsigned>(m_tiles * n_tiles),
+                                static_cast<unsigned>(args.nchannels_y * args.nsamples_y), 1);
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
@@ -713,8 +698,8 @@ cudaError_t DispatchIq4Nl(const mmq_args& args, const float* gate_f32, ggml_glu_
       kStages * (static_cast<size_t>(kBM) * 112 + static_cast<size_t>(kBN) * kColYBytes);
   constexpr size_t kSmemBytes = TotalSmemOf<kBM, kBN, kIds, kGlu>(kMainNoIds);
 
-  auto kernel = Iq4NlInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStages, kMinBlocks,
-                                   kIds, kGlu>;
+  auto kernel =
+      Iq4NlInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStages, kMinBlocks, kIds, kGlu>;
   if constexpr (kSmemBytes > 48 * 1024) {
     static device::PerDeviceMaxSmem smem_cache;
     cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
@@ -727,10 +712,9 @@ cudaError_t DispatchIq4Nl(const mmq_args& args, const float* gate_f32, ggml_glu_
   const int channel_ratio = static_cast<int>(args.nchannels_y / args.nchannels_x);
   const int sample_ratio = static_cast<int>(args.nsamples_y / args.nsamples_x);
   const int64_t total_x_bytes = TotalXBytes(args, blocks_per_row, kIq4NlBlockBytes);
-  const dim3 grid =
-      kIds ? dim3(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1)
-           : dim3(static_cast<unsigned>(m_tiles * n_tiles),
-                  static_cast<unsigned>(args.nchannels_y * args.nsamples_y), 1);
+  const dim3 grid = kIds ? dim3(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1)
+                         : dim3(static_cast<unsigned>(m_tiles * n_tiles),
+                                static_cast<unsigned>(args.nchannels_y * args.nsamples_y), 1);
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
@@ -799,7 +783,6 @@ cudaError_t LaunchIq4NlMode(const mmq_args& args, const float* gate_f32, ggml_gl
         args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, dst_used, stream);
   }
 }
-
 
 }  // namespace
 

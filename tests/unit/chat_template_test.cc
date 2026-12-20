@@ -764,14 +764,10 @@ TEST(ChatTemplates, AdjacentControlTokensEndTheTurnAtTheFirst) {
 // resistance (literal wrap tokens inside user text stay untouched).
 TEST(ChatTemplates, StructuredImageTemplateExpandsTrustedSlotsOnly) {
   chat::TokenFacts facts;
-  facts.control = {"<|message_system|>",
-                   "<|message_user|>",
-                   "<|message_model|>",
-                   "<|content_text|>",
-                   "<|content_image|>",
-                   "<|unused_200054|>",
-                   "<|end_message|>",
-                   "<|content_model_end_sampling|>"};
+  facts.control = {"<|message_system|>", "<|message_user|>",
+                   "<|message_model|>",  "<|content_text|>",
+                   "<|content_image|>",  "<|unused_200054|>",
+                   "<|end_message|>",    "<|content_model_end_sampling|>"};
   constexpr std::string_view kInklingStyleTemplate = R"(
 {%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>"} -%}
 {%- for message in messages -%}
@@ -910,11 +906,10 @@ TEST(ChatTemplates, SingleTokenStructuredImageTemplateFallsBackToExpandMedia) {
   media.end = "[IMG_END]";
   media.rows = {2};
   c.media = &media;
-  c.messages = {chat::Message{
-      .role = chat::Role::kUser,
-      .content = chat::Content(std::vector<chat::MessagePart>{
-          chat::ImagePart{"image/png", "data:image/png;base64,AA=="},
-          chat::TextPart{"Describe."}})}};
+  c.messages = {chat::Message{.role = chat::Role::kUser,
+                              .content = chat::Content(std::vector<chat::MessagePart>{
+                                  chat::ImagePart{"image/png", "data:image/png;base64,AA=="},
+                                  chat::TextPart{"Describe."}})}};
   auto rendered = t->Render(c);
   ASSERT_TRUE(rendered.has_value()) << rendered.error().reason;
   EXPECT_EQ(rendered->text, "[INST][IMG_END][IMG_END][IMG_END]Describe.[/INST]");
@@ -937,9 +932,9 @@ TEST(ChatTemplate, Qwen4TemplateToolCallsAndThinkingEffortRender) {
   // generation block, tool rendering, and stop-token detection.
   chat::TokenFacts facts;
   facts.eos = "<|im_end|>";
-  facts.control = {"<|im_start|>", "<|im_end|>",   "<think>",       "</think>",
-                   "<tool_call>",  "</tool_call>", "<|vision_start|>",
-                   "<|image_pad|>", "<|vision_end|>"};
+  facts.control = {"<|im_start|>",     "<|im_end|>",    "<think>",
+                   "</think>",         "<tool_call>",   "</tool_call>",
+                   "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"};
   constexpr std::string_view kQwen4Excerpt = R"(
 {%- macro render_content(content) -%}
   {%- if content is string -%}{{- content -}}

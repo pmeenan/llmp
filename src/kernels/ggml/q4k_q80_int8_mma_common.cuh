@@ -30,15 +30,15 @@ constexpr int kQ40BlockBytes = sizeof(block_q4_0);      // 18 B (8 blocks = 144 
 constexpr int kQ41BlockBytes = sizeof(block_q4_1);      // 20 B (8 blocks = 160 B = 10 x 16 B)
 constexpr int kQ50BlockBytes = sizeof(block_q5_0);      // 22 B (8 blocks = 176 B = 11 x 16 B)
 constexpr int kQ51BlockBytes = sizeof(block_q5_1);      // 24 B (8 blocks = 192 B = 12 x 16 B)
-constexpr int kQ2KBlockBytes = sizeof(block_q2_K);    // 84 B
-constexpr int kQ3KBlockBytes = sizeof(block_q3_K);    // 110 B
-constexpr int kQ4KBlockBytes = sizeof(block_q4_K);    // 144 B = 9 x 16 B
-constexpr int kQ5KBlockBytes = sizeof(block_q5_K);    // 176 B = 11 x 16 B
-constexpr int kQ6KBlockBytes = sizeof(block_q6_K);    // 210 B
-constexpr int kQ80BlockBytes = sizeof(block_q8_0);    // 34 B
+constexpr int kQ2KBlockBytes = sizeof(block_q2_K);      // 84 B
+constexpr int kQ3KBlockBytes = sizeof(block_q3_K);      // 110 B
+constexpr int kQ4KBlockBytes = sizeof(block_q4_K);      // 144 B = 9 x 16 B
+constexpr int kQ5KBlockBytes = sizeof(block_q5_K);      // 176 B = 11 x 16 B
+constexpr int kQ6KBlockBytes = sizeof(block_q6_K);      // 210 B
+constexpr int kQ80BlockBytes = sizeof(block_q8_0);      // 34 B
 constexpr int kIq4NlBlockBytes = sizeof(block_iq4_nl);  // 18 B
 constexpr int kIq4XsBlockBytes = sizeof(block_iq4_xs);  // 136 B
-constexpr int kColYBytes = sizeof(block_q8_1_mmq);    // 144 B = 9 x 16 B
+constexpr int kColYBytes = sizeof(block_q8_1_mmq);      // 144 B = 9 x 16 B
 
 static_assert(kQ40BlockBytes == 18);
 static_assert(kQ41BlockBytes == 20);
@@ -55,10 +55,10 @@ static_assert(kIq4XsBlockBytes == 136);
 static_assert(kColYBytes == 144);
 
 constexpr bool IsSupportedInt8MmaType(ggml_type t) {
-  return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 ||
-         t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
-         t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
-         t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
+  return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
+         t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
+         t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL ||
+         t == GGML_TYPE_IQ4_XS;
 }
 
 constexpr int BlockElementsOf(ggml_type t) {
@@ -83,12 +83,12 @@ __host__ __device__ constexpr size_t TotalSmemOf(size_t main_smem_no_ids) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-constexpr int kColYU4 = kColYBytes / 16;      // 9
-constexpr int kColYU32 = kColYBytes / 4;      // 36
-constexpr int kQ4KU4 = kQ4KBlockBytes / 16;   // 9
-constexpr int kQ4KU32 = kQ4KBlockBytes / 4;   // 36
-constexpr int kQ5KU4 = kQ5KBlockBytes / 16;   // 11
-constexpr int kQ5KU32 = kQ5KBlockBytes / 4;   // 44
+constexpr int kColYU4 = kColYBytes / 16;     // 9
+constexpr int kColYU32 = kColYBytes / 4;     // 36
+constexpr int kQ4KU4 = kQ4KBlockBytes / 16;  // 9
+constexpr int kQ4KU32 = kQ4KBlockBytes / 4;  // 36
+constexpr int kQ5KU4 = kQ5KBlockBytes / 16;  // 11
+constexpr int kQ5KU32 = kQ5KBlockBytes / 4;  // 44
 
 __device__ __forceinline__ void CpAsyncCg16(void* smem_ptr, const void* gmem_ptr) {
   const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -409,21 +409,25 @@ __device__ __forceinline__ void WriteEpilogue(
             if (j0 < col_diff) {
               if (r0 < valid_rows) {
                 const int64_t k = out_col0 * stride_col_dst + gr0;
-                dst_plane[k] = ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][0], glu_limit);
+                dst_plane[k] =
+                    ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][0], glu_limit);
               }
               if (r8 < valid_rows) {
                 const int64_t k = out_col0 * stride_col_dst + gr8;
-                dst_plane[k] = ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][2], glu_limit);
+                dst_plane[k] =
+                    ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][2], glu_limit);
               }
             }
             if (j1 < col_diff) {
               if (r0 < valid_rows) {
                 const int64_t k = out_col1 * stride_col_dst + gr0;
-                dst_plane[k] = ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][1], glu_limit);
+                dst_plane[k] =
+                    ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][1], glu_limit);
               }
               if (r8 < valid_rows) {
                 const int64_t k = out_col1 * stride_col_dst + gr8;
-                dst_plane[k] = ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][3], glu_limit);
+                dst_plane[k] =
+                    ggml_cuda_op_glu_single(glu_op, gate_f32[k], acc[m][n][3], glu_limit);
               }
             }
           }
@@ -601,10 +605,10 @@ inline int IdsDstSlotsOf(const mmq_args& args, int dst_used) {
   return 0;
 }
 
-
 inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_bytes) {
   const int64_t row_span = (args.nrows_x - 1) * args.stride_row_x + blocks_per_row;
-  const int64_t chan_span = args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
+  const int64_t chan_span =
+      args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
   const int64_t samp_span = args.nsamples_x > 1 ? (args.nsamples_x - 1) * args.stride_sample_x : 0;
   return (samp_span + chan_span + row_span) * block_bytes;
 }

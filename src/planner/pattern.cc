@@ -2409,9 +2409,8 @@ std::optional<Match> PreparedI16GluMatch(const MatchContext& c, NodeId anchor) {
   auto fused = Fusion(c, nodes, sources, glu);
   if (!fused) return std::nullopt;
   Match m = std::move(*fused);
-  const std::array<const ir::TensorDesc*, 4> src_descs{&c.tensor(sources[0]), &c.tensor(sources[1]),
-                                                       &c.tensor(sources[2]),
-                                                       &c.tensor(sources[3])};
+  const std::array<const ir::TensorDesc*, 4> src_descs{
+      &c.tensor(sources[0]), &c.tensor(sources[1]), &c.tensor(sources[2]), &c.tensor(sources[3])};
   const std::array<const ir::TensorDesc*, 1> out_descs{&c.tensor(g.out[0])};
   if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPreparedI16ProductGlu), src_descs,
                                 out_descs, m.params))

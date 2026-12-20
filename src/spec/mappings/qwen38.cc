@@ -316,30 +316,30 @@ constexpr std::array kBlockParams = {
     FromKey(kStreamSlot, "streams", "hyper_connection.count", kInt),
 };
 
-constexpr auto kParams =
-    Concat(kBlockParams, std::array{
-                             Real("embedding", "scale", 1.0),
-                             // A verify's tokens as GGML's argmax picks them (the fast form's).
-                             Flag("output", "native_argmax", true),
-                             FromKey("ngram", "ngram", "ple.ngram_size", kInt),
-                             FromKey("ngram", "heads_per_ngram", "ple.heads_per_ngram", kInt),
-                             FromKey("ngram", "row", "embedding_length_per_layer_input", kInt),
-                             FromKey("ngram", "eos", "ple.eos_token_id", kInt),
-                             FromKey("ngram", "media_token", "ple.image_token_id", kInt,
-                                     Transform::kNone, {}, true),
-                             FromKey("ngram", "multipliers", "ple.layer_multipliers", kInts),
-                             FromKey("ngram", "offsets", "ple.head_offsets", kInts),
-                             FromKey("ngram", "vocab", "ple.head_vocab_sizes", kInts),
-                             FromKey("ple", "eps", kEps, kReal),
-                             Name("ple", "input", "ngram"),
-                             FromKey("ple", "conv", "ple.conv_kernel", kInt),
-                             FromKey("ple", "dilation", "ple.ngram_size", kInt),
-                             FromKey("linear", "eps", kEps, kReal),
-                             FromKey("linear", "k_heads", "ssm.group_count", kInt),
-                             FromKey("linear", "v_heads", "ssm.time_step_rank", kInt),
-                             FromKey("linear", "head_dim", "ssm.state_size", kInt),
-                             FromKey("linear", "conv", "ssm.conv_kernel", kInt),
-                         });
+constexpr auto kParams = Concat(
+    kBlockParams,
+    std::array{
+        Real("embedding", "scale", 1.0),
+        // A verify's tokens as GGML's argmax picks them (the fast form's).
+        Flag("output", "native_argmax", true),
+        FromKey("ngram", "ngram", "ple.ngram_size", kInt),
+        FromKey("ngram", "heads_per_ngram", "ple.heads_per_ngram", kInt),
+        FromKey("ngram", "row", "embedding_length_per_layer_input", kInt),
+        FromKey("ngram", "eos", "ple.eos_token_id", kInt),
+        FromKey("ngram", "media_token", "ple.image_token_id", kInt, Transform::kNone, {}, true),
+        FromKey("ngram", "multipliers", "ple.layer_multipliers", kInts),
+        FromKey("ngram", "offsets", "ple.head_offsets", kInts),
+        FromKey("ngram", "vocab", "ple.head_vocab_sizes", kInts),
+        FromKey("ple", "eps", kEps, kReal),
+        Name("ple", "input", "ngram"),
+        FromKey("ple", "conv", "ple.conv_kernel", kInt),
+        FromKey("ple", "dilation", "ple.ngram_size", kInt),
+        FromKey("linear", "eps", kEps, kReal),
+        FromKey("linear", "k_heads", "ssm.group_count", kInt),
+        FromKey("linear", "v_heads", "ssm.time_step_rank", kInt),
+        FromKey("linear", "head_dim", "ssm.state_size", kInt),
+        FromKey("linear", "conv", "ssm.conv_kernel", kInt),
+    });
 
 // The caller's owner-row arithmetic requirement. Graph patterns default by
 // semantic/capability proof; changed rounding needs admitted numerical facts.
@@ -483,8 +483,9 @@ constexpr std::array kQwenAuxiliary{
     AuxiliaryNamespace{"qwen4exp.ssm.inner_size",
                        "linear value width stated by its output projection", "blk.0.ssm_out.weight",
                        0},
-    AuxiliaryNamespace{"qwen4exp.attention.recurrent_layers",
-                       "layer types stated by attention.compress_ratios and full_attention_interval"}};
+    AuxiliaryNamespace{
+        "qwen4exp.attention.recurrent_layers",
+        "layer types stated by attention.compress_ratios and full_attention_interval"}};
 constexpr std::array kQwenLists{
     ListRequirement{.key = "ple.layers", .size = kLayerLimit, .min_size = 1},
     ListRequirement{
@@ -1473,8 +1474,9 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .folds = (architecture == "qwen4_moe" || architecture == "qwen4_moe_text")
                        ? std::span<const FoldRule>(kQwen4MoeNativeFolds)
                        : std::span<const FoldRule>(kNativeFolds),
-          .tensor_aliases = (container == "exl3") ? std::span<const TensorAlias>(kTrellisTensorAliases)
-                                                  : std::span<const TensorAlias>(kNativeTensorAliases),
+          .tensor_aliases = (container == "exl3")
+                                ? std::span<const TensorAlias>(kTrellisTensorAliases)
+                                : std::span<const TensorAlias>(kNativeTensorAliases),
           .key_aliases = kNativeKeyAliases,
           .auxiliary = kQwen38TargetNativeAuxiliary,
           .requirements = kQwen38NativeRequirements,

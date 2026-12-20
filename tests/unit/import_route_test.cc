@@ -317,17 +317,17 @@ TEST(ImportRouteTest, ScaleAtomsStackedHalfBandsCoverWholeSpanLosslessly) {
       ASSERT_TRUE(exec);
       for (std::size_t at = 0; at < src.size(); at += chunk) {
         const auto piece = src.subspan(at, std::min(chunk, src.size() - at));
-        ASSERT_TRUE(exec->Consume(at, piece,
-                                  [&](std::uint64_t off, std::span<const std::byte> bytes)
-                                      -> std::expected<void, Error> {
-                                    EXPECT_LE(off + bytes.size(), actual.size());
-                                    for (std::size_t i = 0; i < bytes.size(); ++i) {
-                                      EXPECT_FALSE(written[off + i]);
-                                      written[off + i] = true;
-                                      actual[off + i] = bytes[i];
-                                    }
-                                    return {};
-                                  }));
+        ASSERT_TRUE(exec->Consume(
+            at, piece,
+            [&](std::uint64_t off, std::span<const std::byte> bytes) -> std::expected<void, Error> {
+              EXPECT_LE(off + bytes.size(), actual.size());
+              for (std::size_t i = 0; i < bytes.size(); ++i) {
+                EXPECT_FALSE(written[off + i]);
+                written[off + i] = true;
+                actual[off + i] = bytes[i];
+              }
+              return {};
+            }));
       }
       ASSERT_TRUE(exec->Finish());
     };

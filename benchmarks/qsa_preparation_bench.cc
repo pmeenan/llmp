@@ -97,7 +97,8 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   auto* x = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, pooled ? d : 2 * d * heads,
                                pooled ? cells : rows);
   auto* weight = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, d);
-  auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, static_cast<std::int64_t>(pos_elems));
+  auto* pos =
+      ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, static_cast<std::int64_t>(pos_elems));
   auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * step_blocks);
   kg::TensorArena::Bind(x, address);
   kg::TensorArena::Bind(weight, address + weight_offset);
@@ -109,8 +110,8 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   if (pooled) {
     output = ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, d, blocks);
     kg::TensorArena::Bind(output, address + output_offset);
-    node = kg::QsaPool(arena.context(), x, output, weight, pos, block_pos, ratio, 1e-6F,
-                       theta_scale);
+    node =
+        kg::QsaPool(arena.context(), x, output, weight, pos, block_pos, ratio, 1e-6F, theta_scale);
     kg::TensorArena::Bind(node, address + marker_offset);
   } else {
     node = kg::QsaPrep(arena.context(), x, weight, pos, d, heads, 2 * d, 1e-6F, theta_scale);

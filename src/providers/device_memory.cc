@@ -502,10 +502,10 @@ std::expected<void, Failure> VmmProvider::MapAliases(ReservationId reservation, 
     Reservation* place = reservations_.Find(reservation);
     base::Check(place != nullptr, "an alias run's reservation went away");
     Quarantine(*place);
-    return std::unexpected(Failure{
-        .error = ProviderError::kUndetermined,
-        .detail = std::format("{}; undoing it failed ({}), the reservation is undetermined",
-                              outcome.error().detail, unmapped.error().detail)});
+    return std::unexpected(
+        Failure{.error = ProviderError::kUndetermined,
+                .detail = std::format("{}; undoing it failed ({}), the reservation is undetermined",
+                                      outcome.error().detail, unmapped.error().detail)});
   }
   return outcome;
 }

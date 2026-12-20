@@ -16,7 +16,6 @@
 // prepared, giving the same state as one unchunked run.
 
 #include "engine/model_runner.h"
-#include "engine/step_transaction.h"
 
 #include <gtest/gtest.h>
 
@@ -60,6 +59,7 @@
 #include "engine/runner_owner.h"
 #include "engine/step_inputs.h"
 #include "engine/step_runs.h"
+#include "engine/step_transaction.h"
 #include "engine/support.h"
 #include "engine/wave_composer.h"
 #include "execution/registry.h"
@@ -1395,8 +1395,8 @@ class Minicpm5PlainLaneSizingTest : public ModelRunnerTest {
     return {
         Shape(pl::Phase::kPrefill, {Seg(0, 0, 32, 1)}),
         Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}),
-        Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1), Seg(2, 0, 1, 1),
-                                   Seg(3, 0, 1, 1)}),
+        Shape(pl::Phase::kDecode,
+              {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1), Seg(2, 0, 1, 1), Seg(3, 0, 1, 1)}),
     };
   }
   ts::FakeSourceOptions SourceOptions() override {
@@ -1734,7 +1734,8 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToke
   ASSERT_TRUE(created.has_value()) << created.error();
   auto runner = std::move(*created);
   ASSERT_TRUE(runner->Setup());
-  ASSERT_TRUE(node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(
+      node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
   ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + (64 * kExtent))));
   ASSERT_TRUE(runner->Register());
   node.Run();
@@ -1752,7 +1753,7 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToke
     seg.greedy = true;
     const pl::StepShape shape = Shape(pl::Phase::kDecode, {seg});
     const std::array<std::int32_t, 1> in_tok{tok};
-    const std::array<en::SegmentWork, 1> seg_work{{{ .tokens = in_tok }}};
+    const std::array<en::SegmentWork, 1> seg_work{{{.tokens = in_tok}}};
     en::StepRequest req{};
     req.shape = shape;
     req.work = seg_work;
@@ -1778,7 +1779,7 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToke
     seg.greedy = true;
     const pl::StepShape shape = Shape(pl::Phase::kDecode, {seg});
     const std::array<std::int32_t, 1> in_tok{tok};
-    const std::array<en::SegmentWork, 1> seg_work{{{ .tokens = in_tok }}};
+    const std::array<en::SegmentWork, 1> seg_work{{{.tokens = in_tok}}};
     en::StepRequest req{};
     req.shape = shape;
     req.work = seg_work;
@@ -4085,16 +4086,12 @@ TEST_F(ComponentCommitFirstCaptureTest, FirstCommitCapturesOnFirstExecution) {
 }
 
 TEST_F(ComponentCommitTest, PrewarmHotPlansLowersAndCapturesBeforeFirstRun) {
-  const pl::StepShape verify_shape =
-      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
-  const pl::StepShape commit_shape{.stage = 0,
-                                   .phase = pl::Phase::kCommit,
-                                   .segments = {{.slot = 0,
-                                                 .rows = 3,
-                                                 .past = 0,
-                                                 .read_cells = kContext,
-                                                 .want_head = false}},
-                                   .row_invariant = false};
+  const pl::StepShape verify_shape = Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape commit_shape{
+      .stage = 0,
+      .phase = pl::Phase::kCommit,
+      .segments = {{.slot = 0, .rows = 3, .past = 0, .read_cells = kContext, .want_head = false}},
+      .row_invariant = false};
   const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
   const std::array<en::ModelRunner::PrewarmItem, 3> items{{
       {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
@@ -4172,8 +4169,7 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansStopsBetweenItemsAndResumes) {
 
 TEST_F(ComponentCommitTest, PrewarmHotPlansRespectsHostFloorHeadroom) {
   node_.SetHostFloor(0);
-  const pl::StepShape verify_shape =
-      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape verify_shape = Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
   const std::array<en::ModelRunner::PrewarmItem, 1> items{{
       {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
   }};
@@ -4190,8 +4186,7 @@ class LargeBudgetComponentCommitTest : public ComponentCommitTest {
 
 TEST_F(LargeBudgetComponentCommitTest, PrewarmHotPlansUsesFreeBudgetHeadroomBeyondHostFloor) {
   node_.SetHostFloor(0);
-  const pl::StepShape verify_shape =
-      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape verify_shape = Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
   const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
   const std::array<en::ModelRunner::PrewarmItem, 2> items{{
       {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
@@ -6689,13 +6684,13 @@ TEST(ComputedMaskTest, SingleRowDecodeFastPathMatchesCellPositions) {
                                             .window = window,
                                             .mask_rows = mask_rows};
               std::vector<std::uint16_t> half(std::size_t{read} * mask_rows, 1U);
-              ASSERT_TRUE(en::step_inputs::WriteComputed(
-                  half_slot, shape, std::as_writable_bytes(std::span(half))));
+              ASSERT_TRUE(en::step_inputs::WriteComputed(half_slot, shape,
+                                                         std::as_writable_bytes(std::span(half))));
               kn::InputSlot float_slot = half_slot;
               float_slot.kind = kn::InputKind::kMaskF32;
               std::vector<float> full(std::size_t{read} * mask_rows, 1.0F);
-              ASSERT_TRUE(en::step_inputs::WriteComputed(
-                  float_slot, shape, std::as_writable_bytes(std::span(full))));
+              ASSERT_TRUE(en::step_inputs::WriteComputed(float_slot, shape,
+                                                         std::as_writable_bytes(std::span(full))));
               const std::uint64_t end = std::uint64_t{past} + 1;
               for (std::uint32_t r = 0; r < mask_rows; ++r) {
                 for (std::uint64_t c = 0; c < read; ++c) {
@@ -7068,8 +7063,8 @@ TEST(ModelRunnerRetiredGraphTest,
     return std::make_unique<LoggedLaunch>(&log);
   };
   cfg.graphs = true;
-  auto created = en::ModelRunner::Create(
-      node, std::move(cfg), std::make_unique<ts::FakeStepSource>(src_opts), 0, 0);
+  auto created = en::ModelRunner::Create(node, std::move(cfg),
+                                         std::make_unique<ts::FakeStepSource>(src_opts), 0, 0);
   ASSERT_TRUE(created) << created.error();
   auto runner = std::move(*created);
   ASSERT_TRUE(runner->Setup());
@@ -7122,8 +7117,7 @@ TEST(ModelRunnerRetiredGraphTest,
   ASSERT_TRUE(node.Job(
       runner->slots().execution(),
       [](llmp::providers::NativeStream) { return llmp::scheduler::JobResult::kQueued; },
-      "partial drain probe", 0,
-      [&] { runner->DrainRetiredGraphs(/*only_while_pending=*/true); }));
+      "partial drain probe", 0, [&] { runner->DrainRetiredGraphs(/*only_while_pending=*/true); }));
   EXPECT_EQ(live, 1);
 
   std::vector<llmp::memory::ReclaimCandidate> cands;

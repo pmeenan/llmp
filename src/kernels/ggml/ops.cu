@@ -496,9 +496,8 @@ std::expected<void, KernelFailure> RopeSetRows(LaunchContext& launch, ggml_tenso
   });
 }
 
-__global__ void SoftMaxGlobalF32Kernel(const float* src,
-                                       const float* __restrict__ sinks, float* dst,
-                                       int cols, float scale) {
+__global__ void SoftMaxGlobalF32Kernel(const float* src, const float* __restrict__ sinks,
+                                       float* dst, int cols, float scale) {
   constexpr int kThreads = 256;
   constexpr int kWarps = kThreads / 32;
   const std::int64_t row =

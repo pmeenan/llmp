@@ -501,9 +501,10 @@ TEST(Qwen3OmniAudioGpu, MatchesUpstreamPyTorchAudioTower) {
     ASSERT_EQ(got, ref.size()) << "ref float count differs from native rows=" << rows
                                << " width=" << width;
     const auto stats = au::Compare(row_major, ref, width);
-    std::printf("qwen3_omni_audio vs PyTorch (%s): rows=%llu width=%llu rel_rms=%.6f min_cos=%.6f\n",
-                wav_env, static_cast<unsigned long long>(rows),
-                static_cast<unsigned long long>(width), stats.rel_rms, stats.min_cosine);
+    std::printf(
+        "qwen3_omni_audio vs PyTorch (%s): rows=%llu width=%llu rel_rms=%.6f min_cos=%.6f\n",
+        wav_env, static_cast<unsigned long long>(rows), static_cast<unsigned long long>(width),
+        stats.rel_rms, stats.min_cosine);
     for (std::size_t r = 0; r < rows && stats.min_cosine < 0.999; ++r) {
       double dot = 0, na = 0, nb = 0;
       for (std::size_t c = 0; c < width; ++c) {

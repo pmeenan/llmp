@@ -141,8 +141,10 @@ TEST(ImportHardeningTest, SpaceCheckReportsDeficitAndRemovableCandidates) {
   const fs::path store = Scratch("space-check");
 
   // Populate store with two synthetic artifacts of distinct sizes.
-  const fs::path small_art = store / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-  const fs::path large_art = store / "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const fs::path small_art =
+      store / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const fs::path large_art =
+      store / "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
   fs::create_directories(small_art / "data");
   fs::create_directories(large_art / "data");
   WriteBytes(small_art / "manifest.json", "{}");
@@ -205,9 +207,9 @@ TEST(ImportHardeningTest, FoldDsparkMarkovHeadComputesExpectedProjectionAndClean
   const std::uint64_t unembed_off =
       sh.data_offset.value() + grp.offset.value() + placement->offset.value();
   const std::vector<std::uint16_t> lm_vals = {
-      F32ToBf16(1.0F),  F32ToBf16(2.0F),   // row 0
-      F32ToBf16(3.0F),  F32ToBf16(4.0F),   // row 1
-      F32ToBf16(-1.0F), F32ToBf16(0.5F),   // row 2
+      F32ToBf16(1.0F),  F32ToBf16(2.0F),  // row 0
+      F32ToBf16(3.0F),  F32ToBf16(4.0F),  // row 1
+      F32ToBf16(-1.0F), F32ToBf16(0.5F),  // row 2
   };
   {
     std::fstream sf(target_dir / sh.path, std::ios::in | std::ios::out | std::ios::binary);
@@ -220,8 +222,10 @@ TEST(ImportHardeningTest, FoldDsparkMarkovHeadComputesExpectedProjectionAndClean
   // Write hidden_out.weight ([rank=2, width=2]: [[2, 0], [0, 3]]) and hidden_out.bias ([1, -1]).
   const fs::path drafter_bin = dir / "drafter.bin";
   const std::vector<std::uint16_t> h_weight = {
-      F32ToBf16(2.0F), F32ToBf16(0.0F),  // k=0
-      F32ToBf16(0.0F), F32ToBf16(3.0F),  // k=1
+      F32ToBf16(2.0F),
+      F32ToBf16(0.0F),  // k=0
+      F32ToBf16(0.0F),
+      F32ToBf16(3.0F),  // k=1
   };
   const std::vector<std::uint16_t> h_bias = {F32ToBf16(1.0F), F32ToBf16(-1.0F)};
   {
@@ -254,8 +258,8 @@ TEST(ImportHardeningTest, FoldDsparkMarkovHeadComputesExpectedProjectionAndClean
   fs::path temp_path;
   {
     import::FoldedMarkovHeadFile temp_file;
-    auto folded = import::FoldDsparkMarkovHead(*target_art, target_dir, target_model, dir, ckpt,
-                                               temp_file);
+    auto folded =
+        import::FoldDsparkMarkovHead(*target_art, target_dir, target_model, dir, ckpt, temp_file);
     ASSERT_TRUE(folded.has_value()) << folded.error().ToString();
     EXPECT_TRUE(*folded);
     temp_path = temp_file.path();
@@ -312,13 +316,15 @@ TEST(ImportHardeningTest, SamplingDefaultsModelCardFallbackIsExplicitlyControlla
   ASSERT_TRUE(budget.has_value()) << budget.error().ToString();
 
   // Disabled fallback ignores README.md.
-  auto disabled = import::ReadSamplingDefaults(ckpt, *budget, {}, {.allow_model_card_fallback = false});
+  auto disabled =
+      import::ReadSamplingDefaults(ckpt, *budget, {}, {.allow_model_card_fallback = false});
   ASSERT_TRUE(disabled.has_value()) << disabled.error().ToString();
   EXPECT_FALSE(disabled->temperature.has_value());
   EXPECT_FALSE(disabled->top_p.has_value());
 
   // Enabled fallback (default) extracts README.md defaults.
-  auto enabled = import::ReadSamplingDefaults(ckpt, *budget, {}, {.allow_model_card_fallback = true});
+  auto enabled =
+      import::ReadSamplingDefaults(ckpt, *budget, {}, {.allow_model_card_fallback = true});
   ASSERT_TRUE(enabled.has_value()) << enabled.error().ToString();
   ASSERT_TRUE(enabled->temperature.has_value());
   ASSERT_TRUE(enabled->top_p.has_value());

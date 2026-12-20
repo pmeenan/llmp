@@ -69,9 +69,9 @@
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
 #include "execution/sampling.h"
+#include "memory/reclaim.h"
 #include "plain_token_serving_checks.h"
 #include "platform/crash_policy.h"
-#include "memory/reclaim.h"
 #include "runtime/memory_guard.h"
 #include "runtime/runtime.h"
 #include "runtime/serving.h"
@@ -2597,7 +2597,8 @@ TEST_P(GemmaEngineServingGpu, CoResidentWriteBacksAreAdmittedBeforeAnythingMoves
         return {};
       },
       "measuring occupancy"));
-  ASSERT_TRUE(node.SetBudget(llmp::base::Bytes((occupied + (third_bytes / 2)) / kTwoMiB * kTwoMiB)));
+  ASSERT_TRUE(
+      node.SetBudget(llmp::base::Bytes((occupied + (third_bytes / 2)) / kTwoMiB * kTwoMiB)));
   rt::SwapParts refused;
   const auto swapped = life->server->Activate(*last, refused);
   ASSERT_FALSE(swapped);

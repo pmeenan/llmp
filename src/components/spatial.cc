@@ -155,8 +155,7 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   const bool bias = ConvHasBias(in);
   if (in.params.Flag("channel_last") && !in.params.Flag("flat_kernel") &&
       !(taps != 0 && in.params.Flag("temporal_sum")))
-    return std::unexpected(
-        "channel_last spatial convolution requires flat_kernel or temporal_sum");
+    return std::unexpected("channel_last spatial convolution requires flat_kernel or temporal_sum");
   if (in.params.Flag("flat_kernel")) {
     const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
     if (bias || taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
@@ -199,7 +198,8 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   if (!bias) {
     if (in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
         in.params.Flag("reflect"))
-      return std::unexpected("asymmetric or reflect padding on spatial convolution requires a bias");
+      return std::unexpected(
+          "asymmetric or reflect padding on spatial convolution requires a bias");
     // Without a bias: a patch embedding (ConvEmit), its kernel strided and
     // unpadded, one product a channel within kConv's node budget (8 nodes a
     // channel and 4: three channels, RGB); or any other geometry as one
@@ -412,8 +412,8 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
             __builtin_mul_overflow(tap_bytes, f32_elem, &tap_bytes) ||
             __builtin_mul_overflow(tap_bytes, taps, &out_stride))
           return std::unexpected("a temporal convolution kernel's view strides overflow");
-        const std::array<std::uint64_t, format::kMaxDims> cl_strides{
-            f32_elem, ci * f32_elem, k * ci * f32_elem, out_stride};
+        const std::array<std::uint64_t, format::kMaxDims> cl_strides{f32_elem, ci * f32_elem,
+                                                                     k * ci * f32_elem, out_stride};
         for (std::uint64_t t = 0; t < taps; ++t) {
           std::uint64_t offset = 0;
           if (__builtin_mul_overflow(tap_bytes, t, &offset))
@@ -437,8 +437,8 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
           if (__builtin_mul_overflow(plane, t, &offset) ||
               __builtin_mul_overflow(offset, f32_elem, &offset))
             return std::unexpected("a temporal convolution kernel's view offset overflows");
-          ir::TensorId slice =
-              f.builder.Cont(f.builder.View(wf32, ir::ShapeOf({k, k, ci, co}), f32_strides, offset));
+          ir::TensorId slice = f.builder.Cont(
+              f.builder.View(wf32, ir::ShapeOf({k, k, ci, co}), f32_strides, offset));
           acc = t == 0 ? slice : f.builder.Add(acc, slice);
         }
       }

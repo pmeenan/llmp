@@ -35,7 +35,7 @@ bool IsSafeToken(std::string_view tok) {
 }
 
 std::string CheckModeWarning(const std::filesystem::path& path) {
-  struct stat st {};
+  struct stat st{};
   if (::stat(path.c_str(), &st) != 0) {
     return {};
   }
@@ -84,9 +84,8 @@ std::optional<std::string> ReadDotenvToken(const std::filesystem::path& path) {
       continue;
     }
     std::string_view value = Trim(trimmed.substr(9));
-    if (value.size() >= 2 &&
-        ((value.front() == '"' && value.back() == '"') ||
-         (value.front() == '\'' && value.back() == '\''))) {
+    if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') ||
+                              (value.front() == '\'' && value.back() == '\''))) {
       value = value.substr(1, value.size() - 2);
     }
     if (!value.empty()) {

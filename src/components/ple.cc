@@ -163,10 +163,9 @@ std::expected<void, std::string> NgramRows(const Instance& in,
   const auto n_gram = static_cast<std::uint32_t>(in.params.Int("ngram"));
   const auto per = static_cast<std::uint32_t>(in.params.Int("heads_per_ngram"));
   const auto eos = static_cast<std::uint64_t>(in.params.Int("eos"));
-  const auto media =
-      in.params.Given("media_token") && in.params.Int("media_token") != 0
-          ? static_cast<std::uint64_t>(in.params.Int("media_token"))
-          : eos;
+  const auto media = in.params.Given("media_token") && in.params.Int("media_token") != 0
+                         ? static_cast<std::uint64_t>(in.params.Int("media_token"))
+                         : eos;
   const auto mult = in.params.Ints("multipliers");
   const auto offsets = in.params.Ints("offsets");
   const auto vocab = in.params.Ints("vocab");

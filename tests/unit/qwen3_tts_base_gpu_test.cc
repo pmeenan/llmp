@@ -116,10 +116,9 @@ std::vector<std::uint8_t> MakeReferenceWav() {
   for (std::size_t i = 0; i < n; ++i) {
     const double t = static_cast<double>(i) / static_cast<double>(kRate);
     const double env = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * t / 1.5));
-    pcm[i] = static_cast<float>(
-        env * (0.35 * std::sin(2.0 * std::numbers::pi * 180.0 * t) +
-               0.20 * std::sin(2.0 * std::numbers::pi * 360.0 * t) +
-               0.10 * std::sin(2.0 * std::numbers::pi * 720.0 * t)));
+    pcm[i] = static_cast<float>(env * (0.35 * std::sin(2.0 * std::numbers::pi * 180.0 * t) +
+                                       0.20 * std::sin(2.0 * std::numbers::pi * 360.0 * t) +
+                                       0.10 * std::sin(2.0 * std::numbers::pi * 720.0 * t)));
   }
   auto wav = llmp::base::EncodeWavPcm16(pcm, kRate, 1);
   EXPECT_TRUE(wav.has_value());

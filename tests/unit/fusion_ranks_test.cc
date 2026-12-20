@@ -448,10 +448,8 @@ TEST(FusionRanksTest, CodebookCublasQRooflineCrossoverIsCapabilityGated) {
                           float bw_gbps, float bf16_tops, float int8_tops,
                           std::uint32_t features = ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma) {
     const std::array operands{
-        ex::OperandFormat{.operand = 0,
-                          .encoding = enc,
-                          .layout = Layout::kGgmlBlocks,
-                          .ne = {k, n, 1, 1}},
+        ex::OperandFormat{
+            .operand = 0, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {k, n, 1, 1}},
         ex::OperandFormat{.operand = 1,
                           .encoding = Encoding::kF32,
                           .layout = Layout::kDense,
@@ -493,20 +491,15 @@ TEST(FusionRanksTest, CodebookCublasQRooflineCrossoverIsCapabilityGated) {
             "ggml.mul_mat.cublas_q");
 
   // GB10 (242-273 GB/s) stays on mmq at M=512.
-  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 242.0f, 118.0f, 235.9f),
-            "ggml.mul_mat.mmq");
-  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 273.0f, 118.0f, 235.9f),
-            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 242.0f, 118.0f, 235.9f), "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 273.0f, 118.0f, 235.9f), "ggml.mul_mat.mmq");
 
   // Small M (< 64), missing kF16Mma, >512 MiB weight scratch, and linear block quants stay on mmq.
-  EXPECT_EQ(select(Encoding::kIQ2_XS, 32, 4096, 4096, 912.0f, 68.2f, 272.8f),
-            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 32, 4096, 4096, 912.0f, 68.2f, 272.8f), "ggml.mul_mat.mmq");
   EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 912.0f, 68.2f, 272.8f, 0U),
             "ggml.mul_mat.mmq");
-  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 8192, 65536, 912.0f, 68.2f, 272.8f),
-            "ggml.mul_mat.mmq");
-  EXPECT_EQ(select(Encoding::kQ4_K, 512, 4096, 4096, 912.0f, 68.2f, 272.8f),
-            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 8192, 65536, 912.0f, 68.2f, 272.8f), "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kQ4_K, 512, 4096, 4096, 912.0f, 68.2f, 272.8f), "ggml.mul_mat.mmq");
 }
 
 }  // namespace

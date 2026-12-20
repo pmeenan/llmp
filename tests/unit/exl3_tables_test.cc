@@ -91,9 +91,8 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
   // outputs, both row modes, and both configurations is non-null and distinct;
   // every uncompiled (codebook, bits, half_bit) returns nullptr.
   std::set<const void*> gemv;
-  for (const auto codebook :
-       {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
-        llmp::format::Codebook::kMul1}) {
+  for (const auto codebook : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
+                              llmp::format::Codebook::kMul1}) {
     const int upstream_cb = llmp::kernels::exl3::UpstreamCodebook(codebook);
     for (int bits = 1; bits <= 8; ++bits) {
       for (const bool half_bit : {false, true}) {

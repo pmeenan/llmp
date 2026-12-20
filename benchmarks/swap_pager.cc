@@ -34,14 +34,14 @@ int Serve(const llmp::config::NodeConfig& config, const llmp::config::RuntimeRol
   auto chosen = command;
   chosen.serving.diagnostic_budget_cap_bytes = g_budget;
   chosen.serving.lazy_handoff = g_arm != "off";
-  if (g_arm == "partial" || g_arm == "full")
-    chosen.serving.whole_model_control = g_arm == "full";
+  if (g_arm == "partial" || g_arm == "full") chosen.serving.whole_model_control = g_arm == "full";
   if (g_arm == "plain") {
     chosen.serving.zero_state = false;
     chosen.serving.handle_reserve = 0;
   }
   (void)std::fprintf(
-      log, "llmp_swap_pager: lazy_handoff=%s zero_state=%s handle_reserve=%s whole_model_control=%s\n",
+      log,
+      "llmp_swap_pager: lazy_handoff=%s zero_state=%s handle_reserve=%s whole_model_control=%s\n",
       chosen.serving.lazy_handoff ? "on" : "off", chosen.serving.zero_state ? "on" : "off",
       chosen.serving.handle_reserve.has_value() ? "none" : "default",
       chosen.serving.whole_model_control ? "on" : "off");

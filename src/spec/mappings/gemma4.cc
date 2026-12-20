@@ -1111,7 +1111,8 @@ constexpr auto kAssistantTensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.layer_scalar.weight", kLayerOutputScale});
 
 constexpr std::array kAssistantExtraAuxiliary = {
-    AuxiliaryNamespace{"num_centroids", "optional shortlist centroid count (unused when unordered)"},
+    AuxiliaryNamespace{"num_centroids",
+                       "optional shortlist centroid count (unused when unordered)"},
     AuxiliaryNamespace{"centroid_intermediate_top_k",
                        "optional shortlist top-k (unused when unordered)"},
     AuxiliaryNamespace{"attention_k_eq_v",
@@ -1141,12 +1142,11 @@ constexpr std::array kAssistantNativeNulls{
 };
 
 constexpr std::array<std::string_view, 2> kAssistantContainers{"gguf", "safetensors"};
-constexpr std::array<std::string_view, 2> kAssistantNativeSourceAliases{
-    "gemma4_assistant", "gemma4_unified_assistant"};
+constexpr std::array<std::string_view, 2> kAssistantNativeSourceAliases{"gemma4_assistant",
+                                                                        "gemma4_unified_assistant"};
 constexpr auto kAssistantAllTensors =
     WithNewIdentities<kAssistantTensors, kAssistantNativeTensors>();
-constexpr auto kAssistantAllParams =
-    WithNewIdentities<kAssistantParams, kAssistantNativeParams>();
+constexpr auto kAssistantAllParams = WithNewIdentities<kAssistantParams, kAssistantNativeParams>();
 
 constexpr SourceDialect Gemma4AssistantNativeDialect(std::string_view architecture,
                                                      std::span<const ParamRule> params) {

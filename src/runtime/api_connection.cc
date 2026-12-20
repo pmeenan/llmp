@@ -345,15 +345,14 @@ void Server::Watch(Connection& c) {
   // loop on every pass until the body is read (a reset is still an error
   // event); what it sent is read, and its close seen, once the body fits.
   std::uint32_t want = (c.input_closed || c.memory_wait) ? 0U : platform::kPeerClosed;
-  const bool want_read =
-      c.state == Connection::State::kLinger ||
-      (!c.input_closed && !c.memory_wait &&
-       (c.state != Connection::State::kBusy || !c.close_after));
+  const bool want_read = c.state == Connection::State::kLinger ||
+                         (!c.input_closed && !c.memory_wait &&
+                          (c.state != Connection::State::kBusy || !c.close_after));
   const bool want_write = c.pending_output();
   if (c.tls) {
     if (!c.tls->HandshakeDone()) {
-      want = platform::kPeerClosed |
-             (c.tls_hs_want_write ? platform::kWritable : platform::kReadable);
+      want =
+          platform::kPeerClosed | (c.tls_hs_want_write ? platform::kWritable : platform::kReadable);
     } else {
       if ((want_read && !c.tls_read_want_write) || (want_write && c.tls_write_want_read)) {
         want |= platform::kReadable;
@@ -1412,8 +1411,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
       std::size_t val = 0;
       const auto [ptr, ec] =
           std::from_chars(lim_str->data(), lim_str->data() + lim_str->size(), val);
-      if (ec != std::errc{} || ptr != lim_str->data() + lim_str->size() || val == 0 ||
-          val > 1000) {
+      if (ec != std::errc{} || ptr != lim_str->data() + lim_str->size() || val == 0 || val > 1000) {
         Refuse(c, Refusal(400, "limit must be an integer between 1 and 1000", "invalid_param"));
         return;
       }
@@ -1567,12 +1565,12 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // takes its record with it.
   if (route == Route::kChat || route == Route::kMessages || route == Route::kResponses ||
       route == Route::kGeminiGenerate || route == Route::kGeminiStreamGenerate) {
-    parse->arrival = std::make_shared<const Arrival>(
-        Arrival{.scope = parse->principal_scope,
-                .claude_session_id = parse->claude_session_id,
-                .claude_agent_id = parse->claude_agent_id,
-                .retain = parse->retain,
-                .context_compacted = parse->context_compacted});
+    parse->arrival =
+        std::make_shared<const Arrival>(Arrival{.scope = parse->principal_scope,
+                                                .claude_session_id = parse->claude_session_id,
+                                                .claude_agent_id = parse->claude_agent_id,
+                                                .retain = parse->retain,
+                                                .context_compacted = parse->context_compacted});
     const std::scoped_lock lock(mutex_);
     pending_closes_.emplace_back(std::weak_ptr<const Arrival>(parse->arrival));
   }
@@ -2053,10 +2051,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     }
   }
   if (literal && (literal->fim_required || literal->suffix.has_value()) && !model->fim) {
-    Error error =
-        Refusal(400,
-                "This model's tokenizer does not support fill-in-the-middle (no FIM tokens found)",
-                "unsupported_fim");
+    Error error = Refusal(
+        400, "This model's tokenizer does not support fill-in-the-middle (no FIM tokens found)",
+        "unsupported_fim");
     error.param = "model";
     Refuse(c, error);
     return;
@@ -2093,12 +2090,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     }();
     const std::string msg =
         (parse.route == Route::kMessages || parse.route == Route::kCountTokens)
-            ? std::format("prompt is too long: this model's maximum context length is {} tokens; "
-                          "reduce the length of the {}.",
-                          model->context, subject)
-            : std::format("This model's maximum context length is {} tokens. However, your {} "
-                          "resulted in more than {} tokens. Please reduce the length of the {}.",
-                          model->context, subject, model->context, subject);
+            ? std::format(
+                  "prompt is too long: this model's maximum context length is {} tokens; "
+                  "reduce the length of the {}.",
+                  model->context, subject)
+            : std::format(
+                  "This model's maximum context length is {} tokens. However, your {} "
+                  "resulted in more than {} tokens. Please reduce the length of the {}.",
+                  model->context, subject, model->context, subject);
     Error error = Refusal(400, msg, "context_length_exceeded");
     error.param = std::string(subject);
     Refuse(c, error);
@@ -2569,7 +2568,8 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
   std::size_t output = 0;
   for (const auto& [id, c] : connections_) {
     if (!c->dead) {
-      held += c->in.capacity() + c->wbuf.capacity() + c->wchunks.capacity() + c->raw_wbuf.capacity();
+      held +=
+          c->in.capacity() + c->wbuf.capacity() + c->wchunks.capacity() + c->raw_wbuf.capacity();
       output += c->pending_output_bytes();
       const std::scoped_lock lock(mutex_);
       if (c->channel) {

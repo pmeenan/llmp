@@ -630,13 +630,10 @@ TokenFacts TokenFacts::From(const tokenizer::Tokenizer& tokenizer) {
   return facts;
 }
 
-std::expected<Rendered, Error> RenderInterpretedImpl(const jinja::Template& program,
-                                                     const Conversation& conversation,
-                                                     const TokenFacts& tokens,
-                                                     const std::optional<jinja::CivilTime>& now,
-                                                     jinja::Budget budget,
-                                                     bool tool_association_name_only,
-                                                     bool keep_structured);
+std::expected<Rendered, Error> RenderInterpretedImpl(
+    const jinja::Template& program, const Conversation& conversation, const TokenFacts& tokens,
+    const std::optional<jinja::CivilTime>& now, jinja::Budget budget,
+    bool tool_association_name_only, bool keep_structured);
 
 // Probed trusted control tokens emitted by an interpreted template for a
 // `{"type": "image"}` part in a structured `message.content` list (e.g.
@@ -649,9 +646,9 @@ std::vector<std::string> ProbeStructuredImage(const jinja::Template& program,
   if (!b1) return {};
   constexpr std::string_view kProbe = "PROBE-IMG-TEXT";
   Conversation c_text;
-  c_text.messages = {Message{
-      .role = Role::kUser,
-      .content = Content(std::vector<MessagePart>{TextPart{std::string(kProbe)}})}};
+  c_text.messages = {
+      Message{.role = Role::kUser,
+              .content = Content(std::vector<MessagePart>{TextPart{std::string(kProbe)}})}};
   c_text.add_generation_prompt = false;
   auto r_text = RenderInterpretedImpl(program, c_text, tokens, kProbeTime, *b1, false, true);
   if (!r_text || r_text->text.find(kProbe) == std::string::npos) return {};
@@ -659,10 +656,10 @@ std::vector<std::string> ProbeStructuredImage(const jinja::Template& program,
   const auto b2 = ProbeBudget(spent);
   if (!b2) return {};
   Conversation c_img;
-  c_img.messages = {Message{.role = Role::kUser,
-                            .content = Content(std::vector<MessagePart>{
-                                ImagePart{"image/png", "data:image/png;base64,AA=="},
-                                TextPart{std::string(kProbe)}})}};
+  c_img.messages = {Message{
+      .role = Role::kUser,
+      .content = Content(std::vector<MessagePart>{
+          ImagePart{"image/png", "data:image/png;base64,AA=="}, TextPart{std::string(kProbe)}})}};
   c_img.add_generation_prompt = false;
   auto r_img = RenderInterpretedImpl(program, c_img, tokens, kProbeTime, *b2, false, true);
   if (!r_img || r_img->text.find(kProbe) == std::string::npos) return {};
@@ -680,8 +677,7 @@ std::vector<std::string> ProbeStructuredImage(const jinja::Template& program,
   }
   std::size_t sfx = 0;
   while (pfx + sfx < r_text->text.size() &&
-         r_text->text[r_text->text.size() - 1 - sfx] ==
-             r_img->text[r_img->text.size() - 1 - sfx]) {
+         r_text->text[r_text->text.size() - 1 - sfx] == r_img->text[r_img->text.size() - 1 - sfx]) {
     ++sfx;
   }
   const std::size_t diff_begin = pfx;
@@ -717,19 +713,15 @@ bool MatchesStructuredWrap(std::span<const std::string> tokens, std::string_view
   return false;
 }
 
-std::expected<Rendered, Error> RenderInterpretedImpl(const jinja::Template& program,
-                                                     const Conversation& conversation,
-                                                     const TokenFacts& tokens,
-                                                     const std::optional<jinja::CivilTime>& now,
-                                                     jinja::Budget budget,
-                                                     bool tool_association_name_only,
-                                                     bool keep_structured) {
+std::expected<Rendered, Error> RenderInterpretedImpl(
+    const jinja::Template& program, const Conversation& conversation, const TokenFacts& tokens,
+    const std::optional<jinja::CivilTime>& now, jinja::Budget budget,
+    bool tool_association_name_only, bool keep_structured) {
   // Direct interpretation preserves the pinned source template semantics.
   // Serving resolves legacy associations before reaching this boundary; only
   // structured parts need projection here unless the caller preserved them for
   // a structured-content template.
-  if (!keep_structured &&
-      std::ranges::any_of(conversation.messages, [](const auto& message) {
+  if (!keep_structured && std::ranges::any_of(conversation.messages, [](const auto& message) {
         return message.content.parts() != nullptr;
       })) {
     auto projected = ProjectContent(conversation);
@@ -1345,11 +1337,10 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
                                                     const std::function<bool()>* cancelled) const {
   const bool extract_gemma_native_calls = (tool_calls() == &GemmaToolCalls());
   if (HasStructuredContent(conversation, extract_gemma_native_calls)) {
-    auto projected = ProjectContent(conversation, native_ == nullptr || native_->supports_tools,
-                                    conversation.media != nullptr,
-                                    conversation.media != nullptr && conversation.media->audio,
-                                    conversation.media != nullptr && conversation.media->mixed,
-                                    extract_gemma_native_calls);
+    auto projected = ProjectContent(
+        conversation, native_ == nullptr || native_->supports_tools, conversation.media != nullptr,
+        conversation.media != nullptr && conversation.media->audio,
+        conversation.media != nullptr && conversation.media->mixed, extract_gemma_native_calls);
     if (!projected) {
       return std::unexpected(projected.error());
     }
@@ -1361,8 +1352,8 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
         MatchesStructuredWrap(structured_image_tokens_, conversation.media->begin,
                               conversation.media->end)) {
       bool has_structured_images = false;
-      for (std::size_t i = 0;
-           i < projected->messages.size() && i < conversation.messages.size(); ++i) {
+      for (std::size_t i = 0; i < projected->messages.size() && i < conversation.messages.size();
+           ++i) {
         const auto* orig_parts = conversation.messages[i].content.parts();
         if (orig_parts == nullptr || !projected->messages[i].tool_calls.empty()) continue;
         if (std::ranges::any_of(*orig_parts, [](const MessagePart& p) {
@@ -1374,8 +1365,8 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
       }
       if (has_structured_images) {
         Conversation structured = std::move(*projected);
-        for (std::size_t i = 0;
-             i < structured.messages.size() && i < conversation.messages.size(); ++i) {
+        for (std::size_t i = 0; i < structured.messages.size() && i < conversation.messages.size();
+             ++i) {
           const auto* orig_parts = conversation.messages[i].content.parts();
           if (orig_parts == nullptr || !structured.messages[i].tool_calls.empty()) continue;
           if (std::ranges::any_of(*orig_parts, [](const MessagePart& p) {

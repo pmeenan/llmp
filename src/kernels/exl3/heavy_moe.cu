@@ -210,10 +210,12 @@ __global__ void __launch_bounds__(kWarps * 32)
       const unsigned lane = threadIdx.x % 32U;
       const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
       const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+      for (std::uint64_t i =
+               (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
            i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
         const std::uint64_t r = i / chunks, c = i % chunks;
-        const auto t = static_cast<std::uint64_t>(token_sorted[base + static_cast<std::int64_t>(r)]);
+        const auto t =
+            static_cast<std::uint64_t>(token_sorted[base + static_cast<std::int64_t>(r)]);
         const std::uint64_t col = (c * 128U) + (4U * lane);
         float xv[4], sg[4], su[4], g[4], u[4];
         Load4(x + (t * static_cast<std::uint64_t>(width)) + col, xv);
@@ -375,7 +377,8 @@ __global__ void __launch_bounds__(kWarps * 32)
       const unsigned lane = threadIdx.x % 32U;
       const std::uint64_t chunks = static_cast<std::uint64_t>(hidden) / 128U;
       const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+      for (std::uint64_t i =
+               (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
            i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
         const std::uint64_t r = i / chunks, c = i % chunks;
         const std::uint64_t col = (c * 128U) + (4U * lane);
@@ -435,7 +438,8 @@ __global__ void __launch_bounds__(kWarps * 32)
       const unsigned lane = threadIdx.x % 32U;
       const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
       const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+      for (std::uint64_t i =
+               (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
            i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
         const std::uint64_t r = i / chunks, c = i % chunks;
         const std::uint64_t col = (c * 128U) + (4U * lane);
@@ -453,13 +457,14 @@ __global__ void __launch_bounds__(kWarps * 32)
           if (d_bias != nullptr && cj < lw) val += LoadBiasElem(d_bias, bias_f32, bias_row + cj);
           out[j] = val * wt;
         }
-        // Streaming store to F16 slots so final writes do not evict the next batch's L2 working set.
+        // Streaming store to F16 slots so final writes do not evict the next batch's L2 working
+        // set.
         uint2 raw;
         *reinterpret_cast<__half2*>(&raw.x) = __floats2half2_rn(out[0], out[1]);
         *reinterpret_cast<__half2*>(&raw.y) = __floats2half2_rn(out[2], out[3]);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
-                     :: "l"(reinterpret_cast<uint2*>(row)), "r"(raw.x), "r"(raw.y)
+        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n" ::"l"(reinterpret_cast<uint2*>(row)),
+                     "r"(raw.x), "r"(raw.y)
                      : "memory");
 #else
         *reinterpret_cast<uint2*>(row) = raw;
@@ -608,8 +613,7 @@ std::string RunPlanned(const Operands& o, int sms, GemmBlocks blocks, void* stre
   auto stream = static_cast<cudaStream_t>(stream_handle);
   const std::uint64_t assignments =
       static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
-  const bool use_m64 =
-      o.rows < 64 && assignments <= 64ULL * static_cast<std::uint64_t>(o.experts);
+  const bool use_m64 = o.rows < 64 && assignments <= 64ULL * static_cast<std::uint64_t>(o.experts);
   const auto l = ScratchLayout(o.experts, assignments, o.width, o.hidden, o.batch);
   const std::uint64_t s = o.scratch;
   auto* list = At<std::int32_t>(s, l.list);
@@ -679,12 +683,12 @@ std::string RunPlanned(const Operands& o, int sms, GemmBlocks blocks, void* stre
                                                             lds_gu, sms, blocks.gu_128, stream);
         !failed.empty())
       return failed;
-    if (cudaError_t e = LaunchWithPdl(
-            GluKernel, dim3(row_blocks(o.hidden), batch_y), dim3(kWarps * 32), 0, stream, count,
-            batch_slot, list, live, tables, o.experts, first, o.batch, o.hidden,
-            o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
-            o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
-            o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
+    if (cudaError_t e =
+            LaunchWithPdl(GluKernel, dim3(row_blocks(o.hidden), batch_y), dim3(kWarps * 32), 0,
+                          stream, count, batch_slot, list, live, tables, o.experts, first, o.batch,
+                          o.hidden, o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act,
+                          o.act_limit, o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
+                          o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
         e != cudaSuccess)
       return Error("GLU", e);
     if (cudaError_t e = ReconstructPtrs(o.reconstruct_d, w, down_packed, first, o.batch, o.hidden,
@@ -696,19 +700,18 @@ std::string RunPlanned(const Operands& o, int sms, GemmBlocks blocks, void* stre
                                       o.hidden, w, g, slots, problems_d, ptrs_d, lds_d);
         e != cudaSuccess)
       return Error("down arguments", e);
-    if (auto failed =
-            use_m64 ? RunGemm<GemmF16_64, cutlass::half_t>(problems_d, o.batch, ptrs_d, lds_d, sms,
-                                                           blocks.d_64, stream)
-                    : RunGemm<GemmF16_128, cutlass::half_t>(problems_d, o.batch, ptrs_d, lds_d, sms,
-                                                            blocks.d_128, stream);
+    if (auto failed = use_m64 ? RunGemm<GemmF16_64, cutlass::half_t>(
+                                    problems_d, o.batch, ptrs_d, lds_d, sms, blocks.d_64, stream)
+                              : RunGemm<GemmF16_128, cutlass::half_t>(
+                                    problems_d, o.batch, ptrs_d, lds_d, sms, blocks.d_128, stream);
         !failed.empty())
       return failed;
-    if (cudaError_t e = LaunchWithPdl(
-            OutKernel, dim3(row_blocks(o.width), batch_y), dim3(kWarps * 32), 0, stream, count,
-            slot_base, list, live, tables, o.experts, first, o.batch, o.width,
-            o.logical_width > 0 ? o.logical_width : o.width,
-            o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32, weight_sorted,
-            slots);
+    if (cudaError_t e =
+            LaunchWithPdl(OutKernel, dim3(row_blocks(o.width), batch_y), dim3(kWarps * 32), 0,
+                          stream, count, slot_base, list, live, tables, o.experts, first, o.batch,
+                          o.width, o.logical_width > 0 ? o.logical_width : o.width,
+                          o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32,
+                          weight_sorted, slots);
         e != cudaSuccess)
       return Error("output rotation", e);
   }

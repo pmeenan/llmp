@@ -126,11 +126,11 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
         static_cast<std::size_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ +
         static_cast<std::size_t>(j) * sizeof(block_q8_1_mmq);
     ggml_cuda_pool_alloc<char> quant(c.pool(), quant_bytes);
-    quantize_mmq_q8_1_cuda(static_cast<const float*>(x->data), GGML_TYPE_F32, src.get(), quant.get(), w->type,
-                           x->ne[0], static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
-                           static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
-                           static_cast<std::int64_t>(x->nb[3] / sizeof(float)), padded, rows, 1, 1,
-                           stream);
+    quantize_mmq_q8_1_cuda(
+        static_cast<const float*>(x->data), GGML_TYPE_F32, src.get(), quant.get(), w->type,
+        x->ne[0], static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
+        static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
+        static_cast<std::int64_t>(x->nb[3] / sizeof(float)), padded, rows, 1, 1, stream);
     CUDA_CHECK(cudaGetLastError());
     if (internal::CudaErrorPending()) return;
     const auto work_bytes = ds4_mmq_q2_K_moe_d2r_scratch_bytes(rows, static_cast<int>(w->ne[2]));

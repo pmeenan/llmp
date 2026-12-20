@@ -349,9 +349,8 @@ SuballocatorStats ExtentSuballocator::Stats() const {
 
 std::expected<void, std::string> ExtentSuballocator::CheckInvariants() const {
   if (physical_occupied_ > budget_) {
-    return std::unexpected(
-        std::format("physical_occupied ({}) exceeds budget ({})", physical_occupied_.value(),
-                    budget_.value()));
+    return std::unexpected(std::format("physical_occupied ({}) exceeds budget ({})",
+                                       physical_occupied_.value(), budget_.value()));
   }
   if (live_requested_ > live_allocated_) {
     return std::unexpected(std::format("live_requested ({}) exceeds live_allocated ({})",
@@ -376,8 +375,8 @@ std::expected<void, std::string> ExtentSuballocator::CheckInvariants() const {
       return;
     }
     if (slab.size == Bytes() || slab.size.value() % extent_size_.value() != 0) {
-      violation = std::format("slab {} has non-extent size {}", slab_id.ToString(),
-                              slab.size.value());
+      violation =
+          std::format("slab {} has non-extent size {}", slab_id.ToString(), slab.size.value());
       return;
     }
     if (slab.live_blocks == 0 && slab.pin_count == 0) {

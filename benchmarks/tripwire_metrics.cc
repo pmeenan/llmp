@@ -188,18 +188,22 @@ std::expected<TripwireBounds, std::string> ParseTripwireBoundsJson(std::string_v
     return std::unexpected("tripwire bounds JSON must be an object");
   }
   TripwireBounds bounds;
-  auto read_nonneg_double = [&](std::string_view key, double& out) -> std::expected<void, std::string> {
+  auto read_nonneg_double = [&](std::string_view key,
+                                double& out) -> std::expected<void, std::string> {
     const auto field = root.find(key);
     if (!field) return {};
     const auto val = field->float64();
     if (!val || !std::isfinite(*val) || *val < 0.0) {
-      return std::unexpected(std::format("tripwire bounds '{}' must be a finite non-negative number", key));
+      return std::unexpected(
+          std::format("tripwire bounds '{}' must be a finite non-negative number", key));
     }
     out = *val;
     return {};
   };
-  if (auto r = read_nonneg_double("max_mean_kl", bounds.max_mean_kl); !r) return std::unexpected(r.error());
-  if (auto r = read_nonneg_double("max_row_kl", bounds.max_row_kl); !r) return std::unexpected(r.error());
+  if (auto r = read_nonneg_double("max_mean_kl", bounds.max_mean_kl); !r)
+    return std::unexpected(r.error());
+  if (auto r = read_nonneg_double("max_row_kl", bounds.max_row_kl); !r)
+    return std::unexpected(r.error());
   if (auto r = read_nonneg_double("benign_top1_margin", bounds.benign_top1_margin); !r) {
     return std::unexpected(r.error());
   }
@@ -213,7 +217,8 @@ std::expected<TripwireBounds, std::string> ParseTripwireBoundsJson(std::string_v
   if (const auto field = root.find("max_non_benign_flips")) {
     const auto val = field->uint64();
     if (!val) {
-      return std::unexpected("tripwire bounds 'max_non_benign_flips' must be a non-negative integer");
+      return std::unexpected(
+          "tripwire bounds 'max_non_benign_flips' must be a non-negative integer");
     }
     bounds.max_non_benign_flips = static_cast<std::size_t>(*val);
   }

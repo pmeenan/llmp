@@ -324,8 +324,7 @@ TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
       EXPECT_EQ(c.shape.min_rows, decode::kFp4GluMinRows);
     const auto arch = static_cast<std::uint32_t>(Arch());
     const std::uint32_t features = llmp::execution::FeaturesForArch(arch);
-    EXPECT_EQ((features & c.device.needs) == c.device.needs, arch >= 100U)
-        << "admits sm_" << arch;
+    EXPECT_EQ((features & c.device.needs) == c.device.needs, arch >= 100U) << "admits sm_" << arch;
   }
 }
 
@@ -348,14 +347,13 @@ bool Accepts(std::string_view name, std::uint64_t k, std::uint64_t rows) {
   w.params.fp4_inputs = true;
   const std::array operands = {w};
   const std::array<std::string_view, 1> named{llmp::execution::kDeclaredFp4Inputs};
-  llmp::execution::CapabilityQuery q{
-      .op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-      .operands = operands,
-      .rows = rows,
-      .k = k,
-      .n = 5120,
-      .arch = 121,
-      .features = llmp::execution::FeaturesForArch(121)};
+  llmp::execution::CapabilityQuery q{.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                                     .operands = operands,
+                                     .rows = rows,
+                                     .k = k,
+                                     .n = 5120,
+                                     .arch = 121,
+                                     .features = llmp::execution::FeaturesForArch(121)};
   q.policy.options = std::span<const std::string_view>(named);
   return at->capability->accepts(q);
 }

@@ -1429,7 +1429,7 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
        {GGML_TYPE_IQ3_S, 1024},   {GGML_TYPE_IQ4_XS, 1024}}};
   constexpr float kLimit = 7.0f;
   // Each configuration's rows a block reads together (vecq.cu kVariants).
-  constexpr std::array<std::int64_t, 19> kRows = {1, 1, 2, 1, 2, 4,  1, 2, 2, 1,
+  constexpr std::array<std::int64_t, 19> kRows = {1, 1, 2, 1, 2, 4, 1,  2, 2, 1,
                                                   4, 1, 4, 4, 2, 1, 16, 1, 2};
   ASSERT_EQ(kg::VecQVariants(), static_cast<int>(kRows.size()));
   for (const Case& test : cases) {
@@ -1953,8 +1953,8 @@ TEST_F(Dsv4FastTest, RouteKernel512Handles496ExpertsTop9) {
       EXPECT_EQ(got[at], want_id) << "token " << t << " slot " << k;
       float got_w = 0.0f;
       std::memcpy(&got_w, &got[static_cast<std::size_t>(kTokens * kUsed) + at], sizeof(got_w));
-      const double want_w = prob[static_cast<std::size_t>(want_id)] /
-                            std::max<double>(sum, kClamp) * kScale;
+      const double want_w =
+          prob[static_cast<std::size_t>(want_id)] / std::max<double>(sum, kClamp) * kScale;
       EXPECT_NEAR(got_w, want_w, (1e-5 * std::abs(want_w)) + 1e-6)
           << "token " << t << " slot " << k;
     }

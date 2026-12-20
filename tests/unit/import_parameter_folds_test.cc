@@ -188,12 +188,10 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
 TEST(ImportParameterFoldsTest, SoftplusScaleFoldHonorsTheMappingsAllowedFolds) {
   const auto make = [](bool flag) {
     Case c;
-    c.stage.layers.push_back(
-        {.components = {Ref("attention.relative", {{"softplus_scale", flag}},
-                            {{"query_scale", "a.0.per_dim_scale"}})}});
-    c.stage.layers.push_back(
-        {.components = {Ref("attention.relative", {{"softplus_scale", flag}},
-                            {{"query_scale", "a.1.per_dim_scale"}})}});
+    c.stage.layers.push_back({.components = {Ref("attention.relative", {{"softplus_scale", flag}},
+                                                 {{"query_scale", "a.0.per_dim_scale"}})}});
+    c.stage.layers.push_back({.components = {Ref("attention.relative", {{"softplus_scale", flag}},
+                                                 {{"query_scale", "a.1.per_dim_scale"}})}});
     c.outputs = {Dense("a.0.per_dim_scale", 128), Dense("a.1.per_dim_scale", 128)};
     return c;
   };

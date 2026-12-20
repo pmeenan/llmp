@@ -51,16 +51,14 @@ namespace llmp::scheduler {
 // cohort pauses as a unit: one with a member at its pause cap ends its turn
 // only at the starvation bound (which wins under every setting). A pending
 // working-set release changes neither turns nor admission (the starvation
-// bound comes first, D-102): it waits at most until the quantum's end (useful work, as for another model), where the
-// node is still busy and it is answered so (Action::release_busy); a cohort
-// that ends sooner leaves the release to the executor's idle point.
-// Admission stays FIFO: an incompatible or other-model head stops refills, a
-// compatible head behind which another model waits is still admitted. The
-// primary cohort's model alternates with substitutes: when each turn ends at
-// its quantum, with n other models waiting, the primary runs every other turn
-// and each other model at least one turn in 2n, so every waiting model is
-// reached within 2n turns (Restore's rotation); under the other rules the
-// starvation bound ends a turn that would not.
+// bound comes first, D-102): it waits at most until the quantum's end (useful work, as for another
+// model), where the node is still busy and it is answered so (Action::release_busy); a cohort that
+// ends sooner leaves the release to the executor's idle point. Admission stays FIFO: an
+// incompatible or other-model head stops refills, a compatible head behind which another model
+// waits is still admitted. The primary cohort's model alternates with substitutes: when each turn
+// ends at its quantum, with n other models waiting, the primary runs every other turn and each
+// other model at least one turn in 2n, so every waiting model is reached within 2n turns (Restore's
+// rotation); under the other rules the starvation bound ends a turn that would not.
 class CohortPolicy {
  public:
   using Clock = std::chrono::steady_clock;

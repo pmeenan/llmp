@@ -531,8 +531,8 @@ Status RunVector(const Product& p, Stream stream) {
   a.bf16_input_truncation = p.bf16_input_truncation;
   const Launcher launch = LauncherFor(id, Template::kVector);
   if (launch == nullptr) {
-    return Refused(std::format("vector: decoder {} does not support vector products",
-                               DecoderName(id)));
+    return Refused(
+        std::format("vector: decoder {} does not support vector products", DecoderName(id)));
   }
   return launch(a, stream);
 }
@@ -929,8 +929,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, bf16_input ? 2U : 4U);
     const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
     if (fp8_need != 0U) {
-      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, x_ptr, x_bytes, p.y,
-                                 y_bytes);
+      if (auto ok =
+              CheckScratch(p.scratch, p.scratch_bytes, fp8_need, x_ptr, x_bytes, p.y, y_bytes);
           !ok) {
         return ok;
       }
@@ -1064,10 +1064,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
       // Every shape on the measured integrated profile; elsewhere BF16
       // mma.sync with cp.async (kBf16Mma), once the tiles fill the SMs.
-      (AffineDeviceIntegratedProfile() ||
-       (AffineDeviceHas(execution::kBf16Mma) && p.rows >= 128U &&
-        ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
-            static_cast<std::uint64_t>(AffineDeviceSms())));
+      (AffineDeviceIntegratedProfile() || (AffineDeviceHas(execution::kBf16Mma) && p.rows >= 128U &&
+                                           ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
+                                               static_cast<std::uint64_t>(AffineDeviceSms())));
   if (affine_dense_bf16) {
     const bool is_permuted = (id == DecoderId::kAffinePermuted);
     const void* pipe_x_bf16 = (!is_permuted && bf16_input) ? p.x_bf16 : nullptr;
@@ -1079,10 +1078,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     const void* x_span_check = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
     const std::uint64_t x_span_check_bytes =
         bf16_input ? x_bf16_bytes : RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
-    const bool scratch_ok =
-        p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-        Apart(p.scratch, x_bf16_bytes, x_span_check, x_span_check_bytes) &&
-        Apart(p.scratch, x_bf16_bytes, y_span, y_bytes);
+    const bool scratch_ok = p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes &&
+                            Aligned(p.scratch, 16) &&
+                            Apart(p.scratch, x_bf16_bytes, x_span_check, x_span_check_bytes) &&
+                            Apart(p.scratch, x_bf16_bytes, y_span, y_bytes);
     bool pipe_ready = !is_permuted;
     if (is_permuted) {
       if (scratch_ok) {
@@ -1154,10 +1153,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   if (id == DecoderId::kAffineSplit && f16 && !bf16_input && !bf16_output &&
       AffineDensePipeF16ZpFits(*op) &&
       // As above, for the F16 mma.sync kernel (kF16Mma).
-      (AffineDeviceIntegratedProfile() ||
-       (AffineDeviceHas(execution::kF16Mma) && p.rows >= 128U &&
-        ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
-            static_cast<std::uint64_t>(AffineDeviceSms()))) &&
+      (AffineDeviceIntegratedProfile() || (AffineDeviceHas(execution::kF16Mma) && p.rows >= 128U &&
+                                           ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
+                                               static_cast<std::uint64_t>(AffineDeviceSms()))) &&
       p.rows >= 64U && p.rows <= 1024U) {
     const std::uint64_t x_f16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
     if (p.scratch != nullptr && p.scratch_bytes >= x_f16_bytes && Aligned(p.scratch, 16) &&
@@ -1392,15 +1390,14 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     a.glu = static_cast<std::uint8_t>(p.glu.kind);
     a.limit = p.glu.limit;
     if (auto r = TryLaunchNvfp4Bf16PipeGlu(a, *gd == DecoderId::kNvfp4Atoms, stream)) return *r;
-    return Refused("dequant gemm glu: NVFP4 BF16 DensePipe GLU unsupported for this shape or image");
+    return Refused(
+        "dequant gemm glu: NVFP4 BF16 DensePipe GLU unsupported for this shape or image");
   }
-  if (p.glu.kind != ir::GluKind::kSwiGlu)
-    return Refused("dequant gemm glu: unswapped SwiGLU only");
+  if (p.glu.kind != ir::GluKind::kSwiGlu) return Refused("dequant gemm glu: unswapped SwiGLU only");
   if (*gd == DecoderId::kFp8ScaledSplit) {
     if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
       return Refused("dequant gemm glu: tensor-scaled weights unsupported");
-    if (gop->k != uop->k)
-      return Refused("dequant gemm glu: gate and up K must match");
+    if (gop->k != uop->k) return Refused("dequant gemm glu: gate and up K must match");
     if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
         p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
         p.outputs > uop->rows - p.up_first)
@@ -1483,8 +1480,7 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
                       (affine_features & execution::kF16Mma) != 0U;
   const bool bf16_bias = !permuted && !p.gate.format.params.f16_activations &&
                          !p.up.format.params.f16_activations && AffineDensePipeFits(*gop) &&
-                         AffineDensePipeFits(*uop) &&
-                         (affine_features & execution::kBf16Mma) != 0U;
+                         AffineDensePipeFits(*uop) && (affine_features & execution::kBf16Mma) != 0U;
   if (!f16_zp && !bf16_bias)
     return Refused(
         "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on MMA GPU");
@@ -2107,8 +2103,8 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
   const std::uint64_t c_elem = bf16_c ? 2U : 4U;
   void* const y_ptr = bf16_out ? p.y_bf16 : static_cast<void*>(p.y);
   const std::uint64_t y_elem = bf16_out ? 2U : 4U;
-  if (bf16_out &&
-      (p.y != nullptr || (c_ptr != nullptr && !bf16_c) || p.outputs % 8 != 0 || p.y_stride % 8 != 0))
+  if (bf16_out && (p.y != nullptr || (c_ptr != nullptr && !bf16_c) || p.outputs % 8 != 0 ||
+                   p.y_stride % 8 != 0))
     return Refused(
         "fp4 gemm: BF16 output requires y == null, no F32 residual, and outputs/stride multiples "
         "of 8");
@@ -2547,8 +2543,8 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   }
   const Launcher launch = LauncherFor(use, Template::kGrouped);
   if (launch == nullptr) {
-    return Refused(std::format("grouped: decoder {} does not support grouped products",
-                               DecoderName(use)));
+    return Refused(
+        std::format("grouped: decoder {} does not support grouped products", DecoderName(use)));
   }
   return launch(a, stream);
 }
@@ -2859,8 +2855,7 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
         (p.pair_out == nullptr ||
          Apart(p.scratch, need, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
         Apart(p.scratch, need, p.combine_weights, p.pairs * sizeof(float)) &&
-        (p.combine_shared == nullptr ||
-         Apart(p.scratch, need, p.combine_shared, y_span_bytes)) &&
+        (p.combine_shared == nullptr || Apart(p.scratch, need, p.combine_shared, y_span_bytes)) &&
         (p.combine_shared_gate == nullptr ||
          Apart(p.scratch, need, p.combine_shared_gate, p.y_rows * sizeof(float))) &&
         (p.tile_descs == nullptr ||
@@ -2934,8 +2929,8 @@ Status RunRows(const RowsGather& g, Stream stream) {
   if (!decoded) return Refused("rows: unsupported decoder");
   const Launcher launch = LauncherFor(*decoded, Template::kRows);
   if (launch == nullptr) {
-    return Refused(std::format("rows: decoder {} does not support row gather",
-                               DecoderName(*decoded)));
+    return Refused(
+        std::format("rows: decoder {} does not support row gather", DecoderName(*decoded)));
   }
   return launch(a, stream);
 }

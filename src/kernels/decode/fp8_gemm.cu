@@ -409,10 +409,10 @@ std::size_t Workspace(int m, int n, int k, bool residual, int tile_m, bool bf16_
   const bool wide = WideOf(g, dev);
   const bool n16 = (n % static_cast<int>(kGroup)) != 0;
   const std::size_t bytes =
-      n16        ? (residual   ? (wide ? WorkspaceOf<WideC16>(g, dev) : WorkspaceOf<NarrowC16>(g, dev))
-                    : bf16_out ? (wide ? WorkspaceOf<WideBf16N16>(g, dev)
-                                       : WorkspaceOf<NarrowBf16N16>(g, dev))
-                               : (wide ? WorkspaceOf<Wide16>(g, dev) : WorkspaceOf<Narrow16>(g, dev)))
+      n16 ? (residual ? (wide ? WorkspaceOf<WideC16>(g, dev) : WorkspaceOf<NarrowC16>(g, dev))
+             : bf16_out
+                 ? (wide ? WorkspaceOf<WideBf16N16>(g, dev) : WorkspaceOf<NarrowBf16N16>(g, dev))
+                 : (wide ? WorkspaceOf<Wide16>(g, dev) : WorkspaceOf<Narrow16>(g, dev)))
       : residual ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
       : bf16_out ? (wide ? WorkspaceOf<WideBf16>(g, dev) : WorkspaceOf<NarrowBf16>(g, dev))
                  : (wide ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));

@@ -38,16 +38,16 @@
 #include "planner/step_shape.h"
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
+#include "runtime/calibration.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_bindings.h"
-#include "runtime/calibration.h"
 #include "runtime/kernel_autotune.h"
-#include "runtime/runtime_tuning_store.h"
 #include "runtime/llm_policy.h"
 #include "runtime/memory_guard.h"
 #include "runtime/memory_policy.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
+#include "runtime/runtime_tuning_store.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
 #include "spec/mapping.h"
@@ -271,8 +271,8 @@ std::uint64_t AnalyticalSetupWorkspaceBound(const spec::ModelSpec& spec,
         const std::uint64_t used = ParamIntOr(comp, "used", ParamIntOr(comp, "experts_used"));
         const std::uint64_t expert_inter =
             ParamIntOr(comp, "expert_hidden", ParamIntOr(comp, "expert_intermediate"));
-        const std::uint64_t dense_w =
-            ParamIntOr(comp, "hidden", ParamIntOr(comp, "intermediate", ParamIntOr(comp, "ffn_width")));
+        const std::uint64_t dense_w = ParamIntOr(
+            comp, "hidden", ParamIntOr(comp, "intermediate", ParamIntOr(comp, "ffn_width")));
         if (experts > 1 && used > 0 && expert_inter > 0) {
           moe_inter_x_used = std::max(moe_inter_x_used, MulSat(used, expert_inter));
         }
@@ -280,8 +280,8 @@ std::uint64_t AnalyticalSetupWorkspaceBound(const spec::ModelSpec& spec,
           dense_inter = std::max(dense_inter, dense_w);
         }
         const std::uint64_t heads = ParamIntOr(comp, "heads");
-        const std::uint64_t key_dim =
-            ParamIntOr(comp, "key_dim", ParamIntOr(comp, "head_dim", ParamIntOr(comp, "qk_nope_head_dim")));
+        const std::uint64_t key_dim = ParamIntOr(
+            comp, "key_dim", ParamIntOr(comp, "head_dim", ParamIntOr(comp, "qk_nope_head_dim")));
         const std::uint64_t val_dim = ParamIntOr(comp, "value_dim", key_dim);
         const std::uint64_t kv_heads = ParamIntOr(comp, "kv_heads", heads);
         if (heads > 0 && key_dim > 0) {
@@ -298,9 +298,9 @@ std::uint64_t AnalyticalSetupWorkspaceBound(const spec::ModelSpec& spec,
     const std::uint64_t dense_bytes = MulSat(MulSat(3U, max_rows), MulSat(dense_inter, 2U));
     const std::uint64_t moe_bytes = MulSat(MulSat(4U, max_rows), MulSat(moe_inter_x_used, 2U));
     const std::uint64_t attn_bytes = MulSat(max_rows, MulSat(attn_width, 2U));
-    const std::uint64_t mask_bytes =
-        std::min<std::uint64_t>(MulSat(max_rows, MulSat(max_read_cells, 2U)),
-                                static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
+    const std::uint64_t mask_bytes = std::min<std::uint64_t>(
+        MulSat(max_rows, MulSat(max_read_cells, 2U)),
+        static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
     const std::uint64_t op_peak = std::max({dense_bytes, moe_bytes, attn_bytes});
     const std::uint64_t stage_raw = AddSat(AddSat(stream_bytes, op_peak), mask_bytes);
     const std::uint64_t with_margin = AddSat(stage_raw, stage_raw / 4U);
@@ -319,7 +319,8 @@ std::uint64_t AnalyticalWorkingSetPlanBytes(const spec::ModelSpec& spec,
   for (const planner::StepShape& shape : setup) {
     total = AddSat(total, kPlanBytesPerShape);
     if (shape.phase != planner::Phase::kPrefill && shape.stage < spec.stages.size()) {
-      const std::uint64_t layers = std::max<std::uint64_t>(1U, spec.stages[shape.stage].layers.size());
+      const std::uint64_t layers =
+          std::max<std::uint64_t>(1U, spec.stages[shape.stage].layers.size());
       const std::uint64_t graph_est =
           MulSat(MulSat(layers, kLaunchesPerLayer), engine::kGraphNodeHostBytes);
       total = AddSat(total, graph_est);
@@ -1172,8 +1173,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       const std::uint32_t candidate_chunk =
           std::max(wanted_chunk, std::min(settings.context.value, doubled));
       if (candidate_chunk > wanted_chunk) {
-        const std::uint64_t fixed_bytes =
-            node.catalog().OccupancyOf(node.domain()).Total().value();
+        const std::uint64_t fixed_bytes = node.catalog().OccupancyOf(node.domain()).Total().value();
         const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
         const bool unified = !facts || facts->unified;
         std::optional<std::uint64_t> device_free;
@@ -1197,8 +1197,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           std::uint64_t bytes = 0;
           for (const auto& res : art.resources()) bytes = AddSat(bytes, res.bytes.value());
           for (const auto& arr : art.expert_arrays()) {
-            bytes = AddSat(bytes, MulSat(static_cast<std::uint64_t>(arr.count),
-                                         arr.slice_bytes.value()));
+            bytes = AddSat(bytes,
+                           MulSat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
           }
           return bytes;
         };
@@ -1209,7 +1209,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         for (std::size_t st = 0; st < hold->spec.stages.size(); ++st) {
           if (auto lay = components::StageLayout(hold->spec, st, settings.context.value,
                                                  candidate_chunk, 0U)) {
-            committed = AddSat(committed, MulSat(static_cast<std::uint64_t>(est_slots), lay->bytes));
+            committed =
+                AddSat(committed, MulSat(static_cast<std::uint64_t>(est_slots), lay->bytes));
           }
         }
         committed = AddSat(committed, kAdaptiveSafeHeadroomBytes);
@@ -1457,11 +1458,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
             setup_caps[i].max_step_rows == 0
                 ? backend_capabilities.max_joined_rows
                 : std::min(setup_caps[i].max_step_rows, backend_capabilities.max_joined_rows);
-        setup_caps[i].max_prompt_step_rows =
-            setup_caps[i].max_prompt_step_rows == 0
-                ? backend_capabilities.max_joined_rows
-                : std::min(setup_caps[i].max_prompt_step_rows,
-                           backend_capabilities.max_joined_rows);
+        setup_caps[i].max_prompt_step_rows = setup_caps[i].max_prompt_step_rows == 0
+                                                 ? backend_capabilities.max_joined_rows
+                                                 : std::min(setup_caps[i].max_prompt_step_rows,
+                                                            backend_capabilities.max_joined_rows);
         setup_caps[i].max_segment_rows =
             setup_caps[i].max_segment_rows == 0
                 ? backend_capabilities.max_joined_rows
@@ -1514,10 +1514,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         break;
       }
     }
-    auto placed = PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr,
-                                            *stored_bindings, setup,
-                                            serving_policy->indexed_masks(), total_state_bytes,
-                                            residency.fixed_bytes, residency.budget);
+    auto placed =
+        PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr, *stored_bindings,
+                                  setup, serving_policy->indexed_masks(), total_state_bytes,
+                                  residency.fixed_bytes, residency.budget);
     if (!placed) return Error(placed.error());
     auto placements = std::move(placed->slabs);
     const auto logit_width = placed->logit_width;
@@ -1572,8 +1572,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         planner::Policy stage0_policy;
         bool policy_ok = true;
         if (!composition.text.empty() || options.target_policy || forced) {
-          auto parsed = planner::ParsePolicy(
-              options.target_policy ? *options.target_policy : composition.text);
+          auto parsed = planner::ParsePolicy(options.target_policy ? *options.target_policy
+                                                                   : composition.text);
           if (parsed) {
             stage0_policy = std::move(*parsed);
           } else {

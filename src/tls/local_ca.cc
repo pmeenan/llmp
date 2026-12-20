@@ -40,9 +40,9 @@ SslCtxHolder::~SslCtxHolder() {
 namespace {
 
 constexpr std::size_t kMaxPemBytes = std::size_t{1} << 20;
-constexpr long kCaValiditySeconds = 10L * 365L * 24L * 3600L;    // 10 years
-constexpr long kLeafValiditySeconds = 90L * 24L * 3600L;         // 90 days
-constexpr long kCaRenewMarginSeconds = 30L * 24L * 3600L;        // 30 days
+constexpr long kCaValiditySeconds = 10L * 365L * 24L * 3600L;  // 10 years
+constexpr long kLeafValiditySeconds = 90L * 24L * 3600L;       // 90 days
+constexpr long kCaRenewMarginSeconds = 30L * 24L * 3600L;      // 30 days
 
 std::string ErrnoStr(int err) { return std::strerror(err); }  // NOLINT(concurrency-mt-unsafe)
 
@@ -94,9 +94,8 @@ std::expected<std::string, std::string> ReadRegularFileNoFollow(const std::files
   }
   if (require_private_mode && (st.st_mode & 0077) != 0) {
     ::close(fd);
-    return std::unexpected(
-        std::format("{} has overly permissive mode {:04o} (expected 0600)", path.string(),
-                    static_cast<unsigned>(st.st_mode & 07777)));
+    return std::unexpected(std::format("{} has overly permissive mode {:04o} (expected 0600)",
+                                       path.string(), static_cast<unsigned>(st.st_mode & 07777)));
   }
   if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > kMaxPemBytes) {
     ::close(fd);
@@ -134,11 +133,12 @@ std::expected<void, std::string> WriteFileAtomic(const std::filesystem::path& pa
   for (const unsigned char b : rnd) {
     suffix += std::format("{:02x}", b);
   }
-  const std::filesystem::path tmp = path.parent_path() / (path.filename().string() + ".tmp." + suffix);
+  const std::filesystem::path tmp =
+      path.parent_path() / (path.filename().string() + ".tmp." + suffix);
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
   if (fd < 0) {
-    return std::unexpected(std::format("cannot create temp file {}: {}", tmp.string(),
-                                       ErrnoStr(errno)));
+    return std::unexpected(
+        std::format("cannot create temp file {}: {}", tmp.string(), ErrnoStr(errno)));
   }
   if (::fchmod(fd, mode) != 0) {
     const int err = errno;
@@ -174,8 +174,8 @@ std::expected<void, std::string> WriteFileAtomic(const std::filesystem::path& pa
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     const int err = errno;
     ::unlink(tmp.c_str());
-    return std::unexpected(std::format("cannot rename {} to {}: {}", tmp.string(), path.string(),
-                                       ErrnoStr(err)));
+    return std::unexpected(
+        std::format("cannot rename {} to {}: {}", tmp.string(), path.string(), ErrnoStr(err)));
   }
   return {};
 }
@@ -214,7 +214,8 @@ std::expected<detail::EvpPkeyPtr, std::string> GenerateEcP256Key() {
 
 std::expected<std::string, std::string> PrivateKeyToPem(EVP_PKEY* key) {
   detail::BioPtr bio(BIO_new(BIO_s_mem()));
-  if (!bio || PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
+  if (!bio ||
+      PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
     return std::unexpected("PEM_write_bio_PrivateKey failed: " + detail::LastOpenSslError());
   }
   BUF_MEM* mem = nullptr;
@@ -297,7 +298,8 @@ std::expected<void, std::string> AddCriticalNameConstraints(
     return std::unexpected("NAME_CONSTRAINTS_new failed");
   }
 
-  auto push_subtree = [](STACK_OF(GENERAL_SUBTREE)** stack, detail::GeneralSubtreePtr sub) -> bool {
+  auto push_subtree = [](STACK_OF(GENERAL_SUBTREE) * *stack,
+                         detail::GeneralSubtreePtr sub) -> bool {
     if (*stack == nullptr) {
       *stack = sk_GENERAL_SUBTREE_new_null();
       if (*stack == nullptr) {
@@ -317,8 +319,7 @@ std::expected<void, std::string> AddCriticalNameConstraints(
       return nullptr;
     }
     ASN1_IA5STRING* ia5 = ASN1_IA5STRING_new();
-    if (ia5 == nullptr ||
-        ASN1_STRING_set(ia5, dns.data(), static_cast<int>(dns.size())) != 1) {
+    if (ia5 == nullptr || ASN1_STRING_set(ia5, dns.data(), static_cast<int>(dns.size())) != 1) {
       ASN1_IA5STRING_free(ia5);
       return nullptr;
     }
@@ -572,9 +573,8 @@ std::expected<LocalCaInfo, std::string> LocalCa::Ensure(std::span<const std::str
       clean_ips.push_back(std::move(*parsed));
     }
   }
-  std::ranges::sort(clean_ips, [](const ParsedIp& a, const ParsedIp& b) {
-    return a.canonical < b.canonical;
-  });
+  std::ranges::sort(clean_ips,
+                    [](const ParsedIp& a, const ParsedIp& b) { return a.canonical < b.canonical; });
 
   if (auto dir_res = EnsureSecureDir(Dir()); !dir_res) {
     return std::unexpected(dir_res.error());
@@ -600,9 +600,9 @@ std::expected<LocalCaInfo, std::string> LocalCa::Ensure(std::span<const std::str
         const bool key_matches = X509_check_private_key(cert->get(), ca_key.get()) == 1;
         const auto not_after = detail::Asn1TimeToTimePoint(X509_get0_notAfter(cert->get()));
         const auto now = std::chrono::system_clock::now();
-        const bool valid_time =
-            X509_cmp_current_time(X509_get0_notBefore(cert->get())) < 0 && not_after.has_value() &&
-            (*not_after - now) > std::chrono::seconds(kCaRenewMarginSeconds);
+        const bool valid_time = X509_cmp_current_time(X509_get0_notBefore(cert->get())) < 0 &&
+                                not_after.has_value() &&
+                                (*not_after - now) > std::chrono::seconds(kCaRenewMarginSeconds);
         if (key_matches && valid_time && CaMatchesConstraints(cert->get(), clean_dns, clean_ips)) {
           ca_cert_pem_ = std::move(*cert_pem);
           LocalCaInfo info;

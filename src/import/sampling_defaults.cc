@@ -298,9 +298,10 @@ std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoin
   return cost;
 }
 
-std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(
-    Checkpoint& source, SamplingDefaultsCost prepaid, std::string_view nested_prefix,
-    SamplingDefaultsOptions options) {
+std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& source,
+                                                                  SamplingDefaultsCost prepaid,
+                                                                  std::string_view nested_prefix,
+                                                                  SamplingDefaultsOptions options) {
   const auto cost = SamplingDefaultsBound(source);
   if (!cost) return std::unexpected(cost.error());
   if (prepaid.metadata_bytes < cost->metadata_bytes || prepaid.work_units < cost->work_units)

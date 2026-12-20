@@ -2436,16 +2436,16 @@ __global__ void __launch_bounds__(kFlashTf32FourBlocks<kD> ? 128 : 256,
             s[nt][2] = -INFINITY;
           } else if (mask_batch) {
             if (r0 < nq) {
-              s[nt][0] +=
-                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
-                                                  static_cast<std::size_t>(kv_base + c0) * m_nb0) *
-                  kLog2e;
+              s[nt][0] += *reinterpret_cast<const float*>(
+                              mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+                          kLog2e;
             }
             if (r1 < nq) {
-              s[nt][2] +=
-                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
-                                                  static_cast<std::size_t>(kv_base + c0) * m_nb0) *
-                  kLog2e;
+              s[nt][2] += *reinterpret_cast<const float*>(
+                              mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+                          kLog2e;
             }
           }
           if (c1 >= tile_len) {
@@ -2453,16 +2453,16 @@ __global__ void __launch_bounds__(kFlashTf32FourBlocks<kD> ? 128 : 256,
             s[nt][3] = -INFINITY;
           } else if (mask_batch) {
             if (r0 < nq) {
-              s[nt][1] +=
-                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
-                                                  static_cast<std::size_t>(kv_base + c1) * m_nb0) *
-                  kLog2e;
+              s[nt][1] += *reinterpret_cast<const float*>(
+                              mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+                          kLog2e;
             }
             if (r1 < nq) {
-              s[nt][3] +=
-                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
-                                                  static_cast<std::size_t>(kv_base + c1) * m_nb0) *
-                  kLog2e;
+              s[nt][3] += *reinterpret_cast<const float*>(
+                              mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+                          kLog2e;
             }
           }
           rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));

@@ -102,16 +102,15 @@ std::string JsonEscape(std::string_view s) {
 bool IsValidJobId(std::string_view id) {
   if (id.empty() || id.size() > 64) return false;
   return std::ranges::all_of(id, [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '-' || c == '_';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+           c == '_';
   });
 }
 
 bool IsValidArtifactId(std::string_view id) {
   if (id.size() != 64) return false;
-  return std::ranges::all_of(id, [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
+  return std::ranges::all_of(
+      id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 std::atomic<bool> g_dir_sync_hook_active{false};
@@ -228,8 +227,8 @@ std::string SerializeRemovalGenerations(
 }
 
 std::expected<void, std::string> LoadRemovalGenerationsFromFile(
-    const std::filesystem::path& path,
-    std::map<std::string, std::uint64_t, std::less<>>& out, std::uint64_t& next_generation) {
+    const std::filesystem::path& path, std::map<std::string, std::uint64_t, std::less<>>& out,
+    std::uint64_t& next_generation) {
   if (path.empty()) return {};
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(path, ec);
@@ -237,8 +236,8 @@ std::expected<void, std::string> LoadRemovalGenerationsFromFile(
     return {};
   }
   if (ec) {
-    return std::unexpected(std::format("cannot inspect removal generations '{}': {}", path.string(),
-                                       ec.message()));
+    return std::unexpected(
+        std::format("cannot inspect removal generations '{}': {}", path.string(), ec.message()));
   }
   if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
     return std::unexpected(
@@ -317,8 +316,7 @@ bool JsonValueReferencesArtifact(const base::json::Value& val, std::string_view 
   return false;
 }
 
-void ExtractCompositionComponentIds(const base::json::Value& root,
-                                    std::vector<std::string>& out) {
+void ExtractCompositionComponentIds(const base::json::Value& root, std::vector<std::string>& out) {
   if (!root.is_object()) return;
   auto collect_array = [&](std::string_view key) {
     const auto arr = root.find(key);
@@ -398,17 +396,15 @@ void RecordParentArchiveImportEvent(const std::filesystem::path& source_target,
           if (auto codec_source = import::SelectArchiveSource(**archive, codec_dir); codec_source) {
             if (auto codec_ckpt = import::ReadCheckpoint(*codec_source); codec_ckpt) {
               std::error_code ec;
-              const bool in_variant =
-                  std::ranges::any_of(codec_ckpt->files, [&](const auto& f) {
-                    const auto resolved = std::filesystem::canonical(f.path, ec);
-                    if (ec) return false;
-                    const auto rel =
-                        resolved.lexically_relative((*archive)->revision).generic_string();
-                    return rel.ends_with(".safetensors") &&
-                           std::ranges::any_of((*archive)->variants, [&](const auto& v) {
-                             return std::ranges::contains(v.files, rel);
-                           });
-                  });
+              const bool in_variant = std::ranges::any_of(codec_ckpt->files, [&](const auto& f) {
+                const auto resolved = std::filesystem::canonical(f.path, ec);
+                if (ec) return false;
+                const auto rel = resolved.lexically_relative((*archive)->revision).generic_string();
+                return rel.ends_with(".safetensors") &&
+                       std::ranges::any_of((*archive)->variants, [&](const auto& v) {
+                         return std::ranges::contains(v.files, rel);
+                       });
+              });
               if (in_variant) catalog_source.components.push_back(std::move(*codec_ckpt));
             }
           }
@@ -424,11 +420,10 @@ void RecordParentArchiveImportEvent(const std::filesystem::path& source_target,
     return;
   }
   if (!recorded) {
-    std::fprintf(
-        stderr,
-        "llmp management: warning: archive catalog import event failed for '%.*s': %s\n",
-        static_cast<int>(artifact_id.size()), artifact_id.data(),
-        recorded.error().ToString().c_str());
+    std::fprintf(stderr,
+                 "llmp management: warning: archive catalog import event failed for '%.*s': %s\n",
+                 static_cast<int>(artifact_id.size()), artifact_id.data(),
+                 recorded.error().ToString().c_str());
   }
 }
 
@@ -494,8 +489,8 @@ std::string SerializeJobRecord(const JobRecord& rec) {
       << ",\"result_artifact_id\":" << JsonEscape(rec.result_artifact_id)
       << ",\"retries\":" << rec.retries << ",\"status\":" << JsonEscape(ToString(rec.status))
       << ",\"submit_generation\":" << rec.submit_generation
-      << ",\"target\":" << JsonEscape(rec.target) << ",\"updated_at\":" << JsonEscape(rec.updated_at)
-      << "}\n";
+      << ",\"target\":" << JsonEscape(rec.target)
+      << ",\"updated_at\":" << JsonEscape(rec.updated_at) << "}\n";
   return out.str();
 }
 
@@ -605,8 +600,7 @@ std::expected<ArtifactLeaseTracker::Lease, std::string> ArtifactLeaseTracker::Ac
     std::string_view artifact_id) {
   std::lock_guard<std::mutex> lock(mu_);
   if (removing_.contains(artifact_id)) {
-    return std::unexpected(
-        std::format("artifact '{}' is draining for removal", artifact_id));
+    return std::unexpected(std::format("artifact '{}' is draining for removal", artifact_id));
   }
   std::string key(artifact_id);
   ++active_[key];
@@ -640,9 +634,9 @@ std::expected<void, std::string> ArtifactLeaseTracker::BeginRemovalAndWaitQuiesc
   });
   if (!drained) {
     removing_.erase(key);
-    return std::unexpected(std::format(
-        "timed out waiting for quiescence on artifact '{}' ({} active lease(s) remain)",
-        artifact_id, active_[key]));
+    return std::unexpected(
+        std::format("timed out waiting for quiescence on artifact '{}' ({} active lease(s) remain)",
+                    artifact_id, active_[key]));
   }
   return {};
 }
@@ -785,12 +779,11 @@ std::expected<std::optional<std::string>, std::string> FindDependentArtifact(
     std::error_code entry_ec;
     const auto entry_st = std::filesystem::symlink_status(entry_path, entry_ec);
     if (entry_ec) {
-      return std::unexpected(std::format("cannot stat store entry '{}': {}", entry_path.string(),
-                                         entry_ec.message()));
+      return std::unexpected(
+          std::format("cannot stat store entry '{}': {}", entry_path.string(), entry_ec.message()));
     }
     if (std::filesystem::is_symlink(entry_st)) {
-      return std::unexpected(
-          std::format("store entry '{}' is a symlink", entry_path.string()));
+      return std::unexpected(std::format("store entry '{}' is a symlink", entry_path.string()));
     }
     if (!std::filesystem::is_directory(entry_st)) {
       continue;
@@ -809,19 +802,18 @@ std::expected<std::optional<std::string>, std::string> FindDependentArtifact(
             std::format("cannot inspect manifest '{}': {}", mp.string(), probe_ec.message()));
       }
       if (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst)) {
-        return std::unexpected(
-            std::format("manifest '{}' is not a regular file", mp.string()));
+        return std::unexpected(std::format("manifest '{}' is not a regular file", mp.string()));
       }
       found_manifest = true;
       auto text = platform::ReadSmallFile(mp, std::size_t{4} << 20U);
       if (!text) {
-        return std::unexpected(std::format("cannot read manifest '{}': {}", mp.string(),
-                                           text.error().message()));
+        return std::unexpected(
+            std::format("cannot read manifest '{}': {}", mp.string(), text.error().message()));
       }
       auto doc = base::json::Parse(*text);
       if (!doc) {
-        return std::unexpected(std::format("corrupt manifest '{}': {}", mp.string(),
-                                           doc.error().ToString()));
+        return std::unexpected(
+            std::format("corrupt manifest '{}': {}", mp.string(), doc.error().ToString()));
       }
       if (JsonValueReferencesArtifact(doc->root(), artifact_id)) {
         return std::optional<std::string>(other_id);
@@ -852,8 +844,8 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     return std::unexpected(std::format("artifact '{}' not found in store", artifact_id));
   }
   if (ec || std::filesystem::is_symlink(store_st) || !std::filesystem::is_directory(store_st)) {
-    return std::unexpected(std::format("cannot inspect installed store '{}'",
-                                       installed_store.string()));
+    return std::unexpected(
+        std::format("cannot inspect installed store '{}'", installed_store.string()));
   }
 
   const std::filesystem::path target = installed_store / artifact_id;
@@ -879,8 +871,8 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
   //    authoritatively under StoreLock below.
   auto dep1 = FindDependentArtifact(installed_store, artifact_id);
   if (!dep1) {
-    return std::unexpected(std::format("cannot verify dependents of artifact '{}': {}",
-                                       artifact_id, dep1.error()));
+    return std::unexpected(
+        std::format("cannot verify dependents of artifact '{}': {}", artifact_id, dep1.error()));
   }
   if (*dep1) {
     return std::unexpected(std::format(
@@ -924,8 +916,8 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
 
   auto dep2 = FindDependentArtifact(installed_store, artifact_id);
   if (!dep2) {
-    return std::unexpected(std::format("cannot verify dependents of artifact '{}': {}",
-                                       artifact_id, dep2.error()));
+    return std::unexpected(
+        std::format("cannot verify dependents of artifact '{}': {}", artifact_id, dep2.error()));
   }
   if (*dep2) {
     return std::unexpected(std::format(
@@ -1009,8 +1001,7 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     std::string err = std::format("cannot move artifact '{}' to staging: {}", artifact_id,
                                   moved.error().message());
     if (auto rolled_back = leases.RollbackRemovalDurable(*recorded); !rolled_back) {
-      err += std::format(" (and failed to roll back removal generation: {})",
-                         rolled_back.error());
+      err += std::format(" (and failed to roll back removal generation: {})", rolled_back.error());
     }
     return std::unexpected(std::move(err));
   }
@@ -1025,9 +1016,8 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
   }
   std::filesystem::remove_all(tomb, ec);
   if (ec) {
-    return std::unexpected(
-        std::format("artifact '{}' moved to staging, cleanup failed: {}", artifact_id,
-                    ec.message()));
+    return std::unexpected(std::format("artifact '{}' moved to staging, cleanup failed: {}",
+                                       artifact_id, ec.message()));
   }
   return {};
 }
@@ -1223,18 +1213,18 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
     return std::unexpected("import source path must not be empty");
   }
   if (!IsSourceConfined(source_path)) {
-    return std::unexpected(std::format(
-        "import source '{}' is outside configured checkpoints/long_term store",
-        source_path.string()));
+    return std::unexpected(
+        std::format("import source '{}' is outside configured checkpoints/long_term store",
+                    source_path.string()));
   }
   std::filesystem::path stored_source = source_path;
   if (config_.enforce_source_confinement) {
     std::error_code ec;
     const auto canon = std::filesystem::weakly_canonical(source_path, ec);
     if (ec || canon.empty() || !IsSourceConfined(canon)) {
-      return std::unexpected(std::format(
-          "import source '{}' is outside configured checkpoints/long_term store",
-          source_path.string()));
+      return std::unexpected(
+          std::format("import source '{}' is outside configured checkpoints/long_term store",
+                      source_path.string()));
     }
     stored_source = canon;
   }
@@ -1284,10 +1274,11 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
 }
 
 std::expected<void, std::string> JobManager::RequestPublishGrant(
-    const std::string& job_id, const std::shared_ptr<ActiveRun>& run,
-    std::string_view artifact_id, std::span<const std::string> referenced_artifacts) {
+    const std::string& job_id, const std::shared_ptr<ActiveRun>& run, std::string_view artifact_id,
+    std::span<const std::string> referenced_artifacts) {
   if (!IsValidArtifactId(artifact_id)) {
-    return std::unexpected(std::format("invalid artifact ID '{}' in publication grant", artifact_id));
+    return std::unexpected(
+        std::format("invalid artifact ID '{}' in publication grant", artifact_id));
   }
   std::set<std::string> lease_ids;
   lease_ids.emplace(artifact_id);
@@ -1328,8 +1319,8 @@ std::expected<void, std::string> JobManager::RequestPublishGrant(
   // Check stale-DELETE generation AFTER acquiring the target lease so a
   // concurrent removal that finished just before Acquire is guaranteed visible.
   if (RemovalGenerationLocked(artifact_id) > rec.submit_generation) {
-    return std::unexpected(std::format(
-        "artifact '{}' was removed after job '{}' was submitted", artifact_id, job_id));
+    return std::unexpected(
+        std::format("artifact '{}' was removed after job '{}' was submitted", artifact_id, job_id));
   }
 
   // While holding leases on every referenced artifact, verify each referenced
@@ -1340,8 +1331,8 @@ std::expected<void, std::string> JobManager::RequestPublishGrant(
       std::error_code ec;
       const auto st = std::filesystem::symlink_status(config_.installed_dir / ref, ec);
       if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) {
-        return std::unexpected(std::format(
-            "referenced artifact '{}' does not exist in installed store", ref));
+        return std::unexpected(
+            std::format("referenced artifact '{}' does not exist in installed store", ref));
       }
     }
   }
@@ -1478,8 +1469,7 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
     (void)platform::RemoveCgroup(cgroup_path);
   }
 
-  const bool should_reconcile_store =
-      !stopping && pub_granted && !config_.installed_dir.empty();
+  const bool should_reconcile_store = !stopping && pub_granted && !config_.installed_dir.empty();
   if (should_reconcile_store) {
     // Reconcile any interrupted fallback replacement (`replace-backup-*`)
     // BEFORE releasing `active_by_key_` / scheduling a queued successor and
@@ -1799,14 +1789,12 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
           if (nfds > 0) {
             const int pr = ::poll(pfds.data(), nfds, 50);
             if (pr > 0) {
-              if (grant_idx >= 0 &&
-                  (pfds[static_cast<std::size_t>(grant_idx)].revents &
-                   (POLLIN | POLLHUP | POLLERR))) {
+              if (grant_idx >= 0 && (pfds[static_cast<std::size_t>(grant_idx)].revents &
+                                     (POLLIN | POLLHUP | POLLERR))) {
                 read_grant_available();
               }
-              if (out_idx >= 0 &&
-                  (pfds[static_cast<std::size_t>(out_idx)].revents &
-                   (POLLIN | POLLHUP | POLLERR))) {
+              if (out_idx >= 0 && (pfds[static_cast<std::size_t>(out_idx)].revents &
+                                   (POLLIN | POLLHUP | POLLERR))) {
                 read_available();
               }
             }
@@ -1834,7 +1822,8 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             (void)::kill(started->pid, SIGKILL);
           }
           if (!reaped && started->pid > 0) {
-            while (::waitpid(started->pid, &wstatus, 0) < 0 && errno == EINTR) {}
+            while (::waitpid(started->pid, &wstatus, 0) < 0 && errno == EINTR) {
+            }
             reaped = true;
           }
           bool pub_granted = false;
@@ -1849,7 +1838,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             // exited cleanly before cancellation terminated it; settle as
             // succeeded with its published artifact ID.
             while (out_fd >= 0) {
-              struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
+              struct pollfd pfd{.fd = out_fd, .events = POLLIN, .revents = 0};
               const int pr = ::poll(&pfd, 1, 50);
               if (pr <= 0) break;
               read_available();
@@ -1866,7 +1855,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
         } else {
           // Drain any remaining output bytes after the child exited.
           while (out_fd >= 0) {
-            struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
+            struct pollfd pfd{.fd = out_fd, .events = POLLIN, .revents = 0};
             const int pr = ::poll(&pfd, 1, 50);
             if (pr <= 0) break;
             read_available();
@@ -1890,8 +1879,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
             outcome = JobExecutionResult{.result_artifact_id = art_id};
           } else if (reaped && WIFEXITED(wstatus)) {
-            std::string msg =
-                std::format("import job exited with status {}", WEXITSTATUS(wstatus));
+            std::string msg = std::format("import job exited with status {}", WEXITSTATUS(wstatus));
             if (!captured_output.empty()) {
               std::string_view excerpt(captured_output);
               while (!excerpt.empty() &&
@@ -2080,8 +2068,7 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
         std::format("job '{}' cannot be retried in state '{}'", job_id, ToString(rec.status)));
   }
   if (runs_.contains(rec.id)) {
-    return std::unexpected(
-        std::format("job '{}' is still stopping; retry once it exits", job_id));
+    return std::unexpected(std::format("job '{}' is still stopping; retry once it exits", job_id));
   }
   if (rec.kind == "import" && !IsSourceConfined(rec.target)) {
     return std::unexpected(std::format(
@@ -2207,8 +2194,7 @@ std::optional<std::string> ParsePublishedArtifactId(std::string_view output) {
           rest.remove_prefix(1);
         }
         const std::size_t sp = rest.find_first_of(" \t");
-        const std::string_view token =
-            sp == std::string_view::npos ? rest : rest.substr(0, sp);
+        const std::string_view token = sp == std::string_view::npos ? rest : rest.substr(0, sp);
         if (IsValidArtifactId(token)) {
           found = std::string(token);
         }

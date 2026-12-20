@@ -66,10 +66,10 @@ inline bool StagedSourceMissing(const std::filesystem::path& path) {
 
 }  // namespace llmp::test_support
 
-#define LLMP_SKIP_UNLESS_STAGED(path)                                          \
-  do {                                                                         \
-    if (::llmp::test_support::StagedSourceMissing(path))                       \
-      GTEST_SKIP() << ::llmp::test_support::StageMessage(path);                \
+#define LLMP_SKIP_UNLESS_STAGED(path)                           \
+  do {                                                          \
+    if (::llmp::test_support::StagedSourceMissing(path))        \
+      GTEST_SKIP() << ::llmp::test_support::StageMessage(path); \
   } while (false)
 
 #endif  // LLMP_TESTS_SUPPORT_STAGED_SOURCE_H_

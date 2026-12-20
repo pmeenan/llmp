@@ -675,7 +675,7 @@ class LlmFixture : public ::testing::Test {
   std::uint64_t drafter_cell_bytes_ = 256;
   // Each plan's host bytes (FakeSourceOptions::host_bytes).
   std::uint64_t plan_host_bytes_ = 4096;
-  bool extent_layouts_ = false;  // StageStates' by_extent
+  bool extent_layouts_ = false;     // StageStates' by_extent
   bool snapshot_contract_ = false;  // StageStates' snapshot (KV + fixed recurrent)
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
   fs::path root_;

@@ -831,8 +831,8 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
     if (gather && seg.outputs >= seg.rows) {
       return std::unexpected("a gathered Markov head's outputs must follow their block's anchor");
     }
-    active.push_back(ActiveSeg{
-        .seg_idx = s, .first_row = seg.first_row, .steps = steps, .col0 = col_cursor});
+    active.push_back(
+        ActiveSeg{.seg_idx = s, .first_row = seg.first_row, .steps = steps, .col0 = col_cursor});
     col_cursor += steps;
   }
   if (col_cursor != outputs || active.empty()) {
@@ -851,8 +851,7 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
     if (conf_bias) c = b.Add(c, conf_b);
     return b.Unary(c, ir::UnaryFn::kSigmoid);
   };
-  const bool uniform = active.size() > 1 &&
-                       std::ranges::all_of(active, [&](const ActiveSeg& a) {
+  const bool uniform = active.size() > 1 && std::ranges::all_of(active, [&](const ActiveSeg& a) {
                          return a.steps == active[0].steps;
                        });
   if (uniform) {
@@ -1261,8 +1260,9 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
       return std::unexpected("conf_proj width must equal stage width without markov");
     }
     const ir::TensorId conf_inp =
-        f.carry.valid() ? (gather && !f.narrowed ? b.GetRows(f.carry, f.step.OutputRows()) : f.carry)
-                        : rows;
+        f.carry.valid()
+            ? (gather && !f.narrowed ? b.GetRows(f.carry, f.step.OutputRows()) : f.carry)
+            : rows;
     const ir::TensorDesc cd = Desc(b, conf_inp);
     if (cd.ne(0) != f.instance.stage.width || cd.ne(1) != Desc(b, logits).ne(1)) {
       return std::unexpected("conf_inp shape must match stage width and step outputs");
@@ -1637,8 +1637,9 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     if (conf_proj.size() != width) {
       return std::unexpected("head reference: conf_proj size must equal width without markov");
     }
-    const double conf_b =
-        in.params.Flag("confidence_bias") ? static_cast<double>(io.weights.at(kConfProjBias).at(0)) : 0.0;
+    const double conf_b = in.params.Flag("confidence_bias")
+                              ? static_cast<double>(io.weights.at(kConfProjBias).at(0))
+                              : 0.0;
     std::vector<double> conf_inp_vec;
     std::span<const double> conf_inp{};
     if (!io.carry.empty()) {

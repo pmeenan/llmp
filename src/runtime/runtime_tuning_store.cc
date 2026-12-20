@@ -156,9 +156,8 @@ std::string FormatVerifyWidthCosts(
   return out;
 }
 
-bool ParseVerifyWidthCosts(
-    const json::Value& root,
-    std::vector<execution::VerifyWidthSelector::PersistedCostCell>& out) {
+bool ParseVerifyWidthCosts(const json::Value& root,
+                           std::vector<execution::VerifyWidthSelector::PersistedCostCell>& out) {
   const auto field = root.find("verify_width_costs");
   if (!field) return true;  // optional for backward compatibility with older tuning records
   if (!field->is_array()) return false;
@@ -189,7 +188,8 @@ bool ParseVerifyWidthCosts(
     const auto c1v = c1->float64();
     if (!wv || !bv || !pv || !c0v || !c1v) return false;
     if (*wv < 1 || *wv > static_cast<std::int64_t>(execution::VerifyWidthSelector::kMaxWaveWidth) ||
-        *bv < 0 || *bv >= static_cast<std::int64_t>(execution::VerifyWidthSelector::kContextBands)) {
+        *bv < 0 ||
+        *bv >= static_cast<std::int64_t>(execution::VerifyWidthSelector::kContextBands)) {
       return false;
     }
     if (!std::isfinite(*pv) || !std::isfinite(*c0v) || !std::isfinite(*c1v)) return false;
@@ -312,9 +312,8 @@ void RuntimeTuningTracker::Seed(const RuntimeTuningRecord& record) {
 
 bool RuntimeTuningTracker::ObservePrefill(std::uint32_t tokens, double elapsed_seconds) {
   if (tokens == 0 || !std::isfinite(elapsed_seconds) || elapsed_seconds <= 0.0) return false;
-  const double ms_per_tok =
-      std::clamp((elapsed_seconds * 1000.0) / static_cast<double>(tokens), kMinRecomputeMs,
-                 kMaxRecomputeMs);
+  const double ms_per_tok = std::clamp((elapsed_seconds * 1000.0) / static_cast<double>(tokens),
+                                       kMinRecomputeMs, kMaxRecomputeMs);
   UpdateEma(record_.recompute_ms_per_token, record_.recompute_samples, ms_per_tok, kEmaAlpha);
   dirty_ = true;
   return record_.recompute_samples >= kMinRecomputeSamples;
@@ -362,8 +361,8 @@ std::optional<double> RuntimeTuningTracker::ObservePlainWave(std::uint32_t width
   dirty_ = true;
   if (record_.plain_wave_samples[idx] >= kMinWaveSamples &&
       record_.verify_wave_samples[idx] >= kMinWaveSamples && record_.plain_wave_ms[idx] > 0.0) {
-    record_.wave_costs[idx] = std::clamp(
-        record_.verify_wave_ms[idx] / record_.plain_wave_ms[idx], kMinWaveCost, kMaxWaveCost);
+    record_.wave_costs[idx] = std::clamp(record_.verify_wave_ms[idx] / record_.plain_wave_ms[idx],
+                                         kMinWaveCost, kMaxWaveCost);
     return record_.wave_costs[idx];
   }
   return std::nullopt;
@@ -381,8 +380,8 @@ std::optional<double> RuntimeTuningTracker::ObserveVerifyWave(std::uint32_t widt
   dirty_ = true;
   if (record_.plain_wave_samples[idx] >= kMinWaveSamples &&
       record_.verify_wave_samples[idx] >= kMinWaveSamples && record_.plain_wave_ms[idx] > 0.0) {
-    record_.wave_costs[idx] = std::clamp(
-        record_.verify_wave_ms[idx] / record_.plain_wave_ms[idx], kMinWaveCost, kMaxWaveCost);
+    record_.wave_costs[idx] = std::clamp(record_.verify_wave_ms[idx] / record_.plain_wave_ms[idx],
+                                         kMinWaveCost, kMaxWaveCost);
     return record_.wave_costs[idx];
   }
   return std::nullopt;
@@ -568,7 +567,8 @@ std::expected<void, std::string> SaveRuntimeTuning(const fs::path& state_dir,
       "\"prefill_chunk\":{},\"prefill_chunk_tok_s\":{:.3f},"
       "\"prefill_chunk_samples\":{},\"prefill_chunk_probed_max\":{},"
       "\"verify_width_costs\":{},\"verify_bucket_costs\":{}}}\n",
-      kTuningFormat, std::isfinite(record.recompute_ms_per_token) ? record.recompute_ms_per_token : 0.0,
+      kTuningFormat,
+      std::isfinite(record.recompute_ms_per_token) ? record.recompute_ms_per_token : 0.0,
       record.recompute_samples,
       std::isfinite(record.restore_bytes_per_sec) ? record.restore_bytes_per_sec : 0.0,
       record.restore_samples,
@@ -600,15 +600,15 @@ void ApplyRuntimeTuning(ModelSettings& settings, const RuntimeTuningRecord& reco
   if (settings.recompute_ms_per_token.source != SettingSource::kOverride &&
       record.recompute_samples >= RuntimeTuningTracker::kMinRecomputeSamples &&
       record.recompute_ms_per_token > 0.0) {
-    settings.recompute_ms_per_token = {
-        record.recompute_ms_per_token, SettingSource::kCalibrated, "live-observed runtime tuning"};
+    settings.recompute_ms_per_token = {record.recompute_ms_per_token, SettingSource::kCalibrated,
+                                       "live-observed runtime tuning"};
   }
 
   if (settings.prefill_chunk.source != SettingSource::kOverride && record.prefill_chunk > 0 &&
       record.prefill_chunk_samples > 0) {
-    const std::uint32_t max_chunk =
-        settings.context.value > 0 ? std::min(settings.context.value, kMaxPrefillChunk)
-                                   : kMaxPrefillChunk;
+    const std::uint32_t max_chunk = settings.context.value > 0
+                                        ? std::min(settings.context.value, kMaxPrefillChunk)
+                                        : kMaxPrefillChunk;
     const std::uint32_t chosen =
         std::clamp(record.prefill_chunk, std::min(kMinPrefillChunk, max_chunk), max_chunk);
     if (chosen > 0) {
@@ -619,8 +619,8 @@ void ApplyRuntimeTuning(ModelSettings& settings, const RuntimeTuningRecord& reco
   if (settings.depth_cost_ratio.source != SettingSource::kOverride &&
       record.depth_cost_samples >= RuntimeTuningTracker::kMinWaveSamples &&
       record.depth_cost_ratio > 0.0) {
-    settings.depth_cost_ratio = {
-        record.depth_cost_ratio, SettingSource::kCalibrated, "live-observed runtime tuning"};
+    settings.depth_cost_ratio = {record.depth_cost_ratio, SettingSource::kCalibrated,
+                                 "live-observed runtime tuning"};
   }
 
   if (settings.plain_wave_ms.source != SettingSource::kOverride) {
@@ -648,11 +648,10 @@ void ApplyRuntimeTuning(ModelSettings& settings, const RuntimeTuningRecord& reco
 
   // Wave costs: preserve any user-overridden leading prefix (wave_costs_override_count),
   // and treat an explicit kOverride with override_count == 0 as all widths overridden.
-  const std::size_t wave_override_count =
-      (settings.wave_costs.source == SettingSource::kOverride &&
-       settings.wave_costs_override_count == 0)
-          ? config::kMaxWaveCostWidths
-          : settings.wave_costs_override_count;
+  const std::size_t wave_override_count = (settings.wave_costs.source == SettingSource::kOverride &&
+                                           settings.wave_costs_override_count == 0)
+                                              ? config::kMaxWaveCostWidths
+                                              : settings.wave_costs_override_count;
   std::size_t max_wave = 0;
   for (std::size_t i = wave_override_count; i < config::kMaxWaveCostWidths; ++i) {
     if (record.wave_costs[i] > 0.0 &&

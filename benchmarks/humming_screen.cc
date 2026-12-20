@@ -98,10 +98,10 @@ double MeasureGgmlMxfp4BaselineUs(int rows, int k, int n, int experts, int top_k
   cudaMemcpyAsync(d_w, h_weights.data(), h_weights.size(), cudaMemcpyHostToDevice, native_stream);
 
   // Cold-L2 working-set rotation pool (>= 64 MiB) for inputs and outputs.
-  const std::size_t x_elems =
-      static_cast<std::size_t>(k) * static_cast<std::size_t>(top_k) * static_cast<std::size_t>(rows);
-  const std::size_t dst_elems =
-      static_cast<std::size_t>(n) * static_cast<std::size_t>(top_k) * static_cast<std::size_t>(rows);
+  const std::size_t x_elems = static_cast<std::size_t>(k) * static_cast<std::size_t>(top_k) *
+                              static_cast<std::size_t>(rows);
+  const std::size_t dst_elems = static_cast<std::size_t>(n) * static_cast<std::size_t>(top_k) *
+                                static_cast<std::size_t>(rows);
   const std::size_t x_bytes = ((x_elems * sizeof(float)) + 255U) & ~std::size_t{255U};
   const std::size_t dst_bytes = ((dst_elems * sizeof(float)) + 255U) & ~std::size_t{255U};
   const std::size_t set_bytes = x_bytes + dst_bytes;
@@ -184,10 +184,10 @@ double MeasureGgmlMxfp4BaselineUs(int rows, int k, int n, int experts, int top_k
   const bool use_vec = (*path == kg::QuantMulMatPath::kVector);
 
   auto run_once = [&](std::size_t slot) -> bool {
-    kg::TensorArena::Bind(xt, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_x_pool) +
-                                                               slot * x_bytes));
-    kg::TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_dst_pool) +
-                                                                 slot * dst_bytes));
+    kg::TensorArena::Bind(
+        xt, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_x_pool) + slot * x_bytes));
+    kg::TensorArena::Bind(
+        node, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_dst_pool) + slot * dst_bytes));
     auto st = use_vec ? kg::MulMatVecQ(*launch, node) : kg::MulMatQ(*launch, node);
     if (!st) {
       std::cerr << "GGML MXFP4 baseline: launch failed: " << st.error().detail << "\n";
@@ -458,15 +458,13 @@ int main(int argc, char** argv) {
 
   std::cout << "\n## 3. D-085 Screening Conclusion\n\n";
   if (any_adopt) {
-    std::cout
-        << "**Result:** Humming met the >= 10.0% speedup threshold on at least one measured "
-           "configuration. "
-        << "Per D-085, this warrants follow-up model-level A/B qualification.\n";
+    std::cout << "**Result:** Humming met the >= 10.0% speedup threshold on at least one measured "
+                 "configuration. "
+              << "Per D-085, this warrants follow-up model-level A/B qualification.\n";
   } else if (any_unmeasured) {
-    std::cout
-        << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any measured "
-           "comparison on GB10 (`sm_121a`). Cases without an executed native baseline remain "
-           "unmeasured and open for M3.7.\n";
+    std::cout << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any measured "
+                 "comparison on GB10 (`sm_121a`). Cases without an executed native baseline remain "
+                 "unmeasured and open for M3.7.\n";
   } else {
     std::cout
         << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any screened "

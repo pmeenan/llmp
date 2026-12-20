@@ -591,15 +591,12 @@ std::expected<Placement, std::string> PlaceActivations(
       if (const auto s1 = next_real_same_lane(s, lane); s1.has_value()) {
         const ir::Node& n1 = graph.node(steps[*s1].nodes[0]);
         if (reads_output_any(n1, n0)) {
-          const bool taken_by_add_norm =
-              n1.key == ir::Primitive(ir::Op::kAdd) &&
-              [&]() {
-                const auto s2 = next_real_same_lane(*s1, lane);
-                return s2.has_value() &&
-                       graph.node(steps[*s2].nodes[0]).key ==
-                           ir::Fused(ir::FusedKind::kRmsNormMul) &&
-                       reads_output_at(graph.node(steps[*s2].nodes[0]), n1, 0);
-              }();
+          const bool taken_by_add_norm = n1.key == ir::Primitive(ir::Op::kAdd) && [&]() {
+            const auto s2 = next_real_same_lane(*s1, lane);
+            return s2.has_value() &&
+                   graph.node(steps[*s2].nodes[0]).key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
+                   reads_output_at(graph.node(steps[*s2].nodes[0]), n1, 0);
+          }();
           if ((n1.key == ir::Primitive(ir::Op::kAdd) && !taken_by_add_norm) ||
               n1.key == ir::Fused(ir::FusedKind::kHcCombine)) {
             read_all_sources(id0, static_cast<std::int64_t>(*s1));
@@ -677,7 +674,8 @@ std::expected<Placement, std::string> PlaceActivations(
         }
       }
     }
-    // 11. BlockMix -> ([Cont] -> RmsNorm | RmsNormMul -> [Convert]){1..4} -> llmp.block_mix_rms_norm*.
+    // 11. BlockMix -> ([Cont] -> RmsNorm | RmsNormMul -> [Convert]){1..4} ->
+    // llmp.block_mix_rms_norm*.
     if (n0.key == ir::Fused(ir::FusedKind::kBlockMix)) {
       std::size_t cur = s + 1;
       std::size_t last = s;

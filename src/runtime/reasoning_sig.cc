@@ -51,8 +51,7 @@ std::vector<std::uint8_t>& ConfiguredKeyStorage() {
 std::array<std::uint8_t, 64> NormalizeHmacKey(std::span<const std::uint8_t> raw_key) {
   std::array<std::uint8_t, 64> block{};
   if (raw_key.size() > 64) {
-    const base::Sha256Digest hashed =
-        base::Sha256().Update(std::as_bytes(raw_key)).Finish();
+    const base::Sha256Digest hashed = base::Sha256().Update(std::as_bytes(raw_key)).Finish();
     for (std::size_t i = 0; i < hashed.size(); ++i) {
       block[i] = hashed[i];
     }
@@ -91,14 +90,10 @@ void UpdateU32Le(base::Sha256& h, std::uint32_t v) {
 void UpdateLenPrefixed(base::Sha256& h, std::string_view s) {
   const auto len = static_cast<std::uint64_t>(s.size());
   const std::array<std::byte, 8> bytes = {
-      static_cast<std::byte>(len & 0xFFU),
-      static_cast<std::byte>((len >> 8U) & 0xFFU),
-      static_cast<std::byte>((len >> 16U) & 0xFFU),
-      static_cast<std::byte>((len >> 24U) & 0xFFU),
-      static_cast<std::byte>((len >> 32U) & 0xFFU),
-      static_cast<std::byte>((len >> 40U) & 0xFFU),
-      static_cast<std::byte>((len >> 48U) & 0xFFU),
-      static_cast<std::byte>((len >> 56U) & 0xFFU),
+      static_cast<std::byte>(len & 0xFFU),          static_cast<std::byte>((len >> 8U) & 0xFFU),
+      static_cast<std::byte>((len >> 16U) & 0xFFU), static_cast<std::byte>((len >> 24U) & 0xFFU),
+      static_cast<std::byte>((len >> 32U) & 0xFFU), static_cast<std::byte>((len >> 40U) & 0xFFU),
+      static_cast<std::byte>((len >> 48U) & 0xFFU), static_cast<std::byte>((len >> 56U) & 0xFFU),
   };
   h.Update(bytes);
   h.Update(s);
@@ -140,8 +135,8 @@ bool DecodeHexDigest(std::string_view hex, base::Sha256Digest& out) {
     const int hi = HexNibble(hex[2 * i]);
     const int lo = HexNibble(hex[(2 * i) + 1]);
     if (hi < 0 || lo < 0) return false;
-    out[i] = static_cast<std::uint8_t>((static_cast<unsigned>(hi) << 4U) |
-                                       static_cast<unsigned>(lo));
+    out[i] =
+        static_cast<std::uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
   }
   return true;
 }
@@ -205,8 +200,8 @@ std::expected<void, std::string> InitPersistentReasoningSigningKey(
   const std::string spill_str = spill_dir.string();
   auto spill_fd = platform::OpenPrivateDirectory(-1, spill_str.c_str());
   if (!spill_fd) {
-    return std::unexpected(std::format("open {}: {}", spill_str,
-                                       std::system_category().message(spill_fd.error())));
+    return std::unexpected(
+        std::format("open {}: {}", spill_str, std::system_category().message(spill_fd.error())));
   }
   const ScopedFd spill_guard(*spill_fd);
   auto conv_fd = platform::OpenPrivateDirectory(*spill_fd, "conversations");

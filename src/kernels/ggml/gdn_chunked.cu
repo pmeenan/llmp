@@ -1913,23 +1913,21 @@ std::int64_t Floats(std::size_t bytes) { return static_cast<std::int64_t>(bytes 
 
 std::size_t GatedDeltaNetChunkedSharedBytes() { return sizeof(Smem); }
 
-std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch,
-                                                           ggml_tensor* node,
+std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch, ggml_tensor* node,
                                                            GdnClusterPolicy cluster_policy) {
   if (auto checked = CheckGatedDeltaNetChunked(node); !checked) {
     return checked;
   }
   const int device = launch.device();
   const int heads = static_cast<int>(node->src[2]->ne[1]);
-  const bool want_cluster =
-      cluster_policy == GdnClusterPolicy::kForce ||
-      (cluster_policy == GdnClusterPolicy::kAuto &&
-       PreferClusterForHeads(device, heads, /*gated=*/false));
+  const bool want_cluster = cluster_policy == GdnClusterPolicy::kForce ||
+                            (cluster_policy == GdnClusterPolicy::kAuto &&
+                             PreferClusterForHeads(device, heads, /*gated=*/false));
   const bool use_cluster = want_cluster && RaisedCluster<0>(device);
   if (cluster_policy == GdnClusterPolicy::kForce && !use_cluster) {
-    return std::unexpected(KernelFailure{
-        .error = KernelError::kRejected,
-        .detail = "llmp.gated_delta_net.chunked 2-CTA cluster requires kClusters"});
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kRejected,
+                      .detail = "llmp.gated_delta_net.chunked 2-CTA cluster requires kClusters"});
   }
   if (!use_cluster && !Raised<0>(device)) return SharedRefused("llmp.gated_delta_net.chunked");
   return launch.Run(base::Bytes(0), [node, use_cluster](ggml_backend_cuda_context& context) {
@@ -1979,17 +1977,16 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
       (cluster_policy == GdnClusterPolicy::kAuto &&
        PreferClusterForHeads(device, static_cast<int>(shape.v_heads), zg != 0));
   const bool use_cluster =
-      want_cluster &&
-      (out_bf16 ? (bf16 ? (zg == 1 ? RaisedCluster<2, 1, true>(device)
-                                   : RaisedCluster<2, 2, true>(device))
-                        : (zg == 1 ? RaisedCluster<1, 1, true>(device)
-                                   : RaisedCluster<1, 2, true>(device)))
-                : (bf16 ? (zg == 0   ? RaisedCluster<2>(device)
-                           : zg == 1 ? RaisedCluster<2, 1>(device)
-                                     : RaisedCluster<2, 2>(device))
-                        : (zg == 0   ? RaisedCluster<1>(device)
-                           : zg == 1 ? RaisedCluster<1, 1>(device)
-                                     : RaisedCluster<1, 2>(device))));
+      want_cluster && (out_bf16 ? (bf16 ? (zg == 1 ? RaisedCluster<2, 1, true>(device)
+                                                   : RaisedCluster<2, 2, true>(device))
+                                        : (zg == 1 ? RaisedCluster<1, 1, true>(device)
+                                                   : RaisedCluster<1, 2, true>(device)))
+                                : (bf16 ? (zg == 0   ? RaisedCluster<2>(device)
+                                           : zg == 1 ? RaisedCluster<2, 1>(device)
+                                                     : RaisedCluster<2, 2>(device))
+                                        : (zg == 0   ? RaisedCluster<1>(device)
+                                           : zg == 1 ? RaisedCluster<1, 1>(device)
+                                                     : RaisedCluster<1, 2>(device))));
   if (cluster_policy == GdnClusterPolicy::kForce && !use_cluster) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kRejected,
@@ -2007,61 +2004,61 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
                                       : Raised<1, 2>(device)));
     if (!raised) return SharedRefused("llmp.gdn.chunk");
   }
-  return launch.Run(base::Bytes(0), [node, bf16, zg, out_bf16,
-                                     use_cluster](ggml_backend_cuda_context& context) {
-    const ggml_tensor* x = node->src[0];
-    const ggml_tensor* g = node->src[3];
-    const int channels = static_cast<int>(x->ne[0]);
-    const int tokens = static_cast<int>(x->ne[1]);
-    const GdnChunkShape shape = GdnChunkShapeOf(node);
-    auto* dst = static_cast<float*>(node->data);
-    ChunkArgs args{};
-    args.x = x->data;
-    args.history = static_cast<const float*>(node->src[1]->data);
-    args.weight = static_cast<const float*>(node->src[2]->data);
-    args.g = static_cast<const float*>(g->data);
-    args.beta = static_cast<const float*>(node->src[4]->data);
-    args.state_in = static_cast<const float*>(node->src[5]->data);
-    args.dst = dst;
-    args.state_out =
-        dst + (static_cast<std::int64_t>(out_bf16 ? (kD / 2) : kD) * shape.v_heads * tokens);
-    args.heads = static_cast<int>(shape.v_heads);
-    args.qk_heads = static_cast<int>(shape.k_heads);
-    args.grouped = shape.grouped ? 1 : 0;
-    args.tokens = tokens;
-    args.sb1 = Floats(g->nb[1]);
-    args.sb2 = Floats(g->nb[2]);
-    args.channels = channels;
-    args.qk_channels = static_cast<int>(2 * shape.k_heads * kD);
-    args.eps = shape.eps;
-    args.l2_scale = shape.l2_scale;
-    args.bias = 0.0f;
-    args.scale = 1.0f / sqrtf(static_cast<float>(kD));
-    if (zg != 0) {
-      args.z = node->src[6]->data;
-      args.norm_w = static_cast<const float*>(node->src[7]->data);
-      args.norm_eps = shape.norm_eps;
-      args.silu = shape.gate == 2 ? 1 : 0;
-    }
-    cudaStream_t stream = context.stream();
-    if (out_bf16) {
-      if (bf16) {
-        zg == 1 ? Launch<2, 1, true>(args, stream, use_cluster)
-                : Launch<2, 2, true>(args, stream, use_cluster);
-      } else {
-        zg == 1 ? Launch<1, 1, true>(args, stream, use_cluster)
-                : Launch<1, 2, true>(args, stream, use_cluster);
-      }
-    } else if (bf16) {
-      zg == 0   ? Launch<2>(args, stream, use_cluster)
-      : zg == 1 ? Launch<2, 1>(args, stream, use_cluster)
-                : Launch<2, 2>(args, stream, use_cluster);
-    } else {
-      zg == 0   ? Launch<1>(args, stream, use_cluster)
-      : zg == 1 ? Launch<1, 1>(args, stream, use_cluster)
-                : Launch<1, 2>(args, stream, use_cluster);
-    }
-  });
+  return launch.Run(
+      base::Bytes(0), [node, bf16, zg, out_bf16, use_cluster](ggml_backend_cuda_context& context) {
+        const ggml_tensor* x = node->src[0];
+        const ggml_tensor* g = node->src[3];
+        const int channels = static_cast<int>(x->ne[0]);
+        const int tokens = static_cast<int>(x->ne[1]);
+        const GdnChunkShape shape = GdnChunkShapeOf(node);
+        auto* dst = static_cast<float*>(node->data);
+        ChunkArgs args{};
+        args.x = x->data;
+        args.history = static_cast<const float*>(node->src[1]->data);
+        args.weight = static_cast<const float*>(node->src[2]->data);
+        args.g = static_cast<const float*>(g->data);
+        args.beta = static_cast<const float*>(node->src[4]->data);
+        args.state_in = static_cast<const float*>(node->src[5]->data);
+        args.dst = dst;
+        args.state_out =
+            dst + (static_cast<std::int64_t>(out_bf16 ? (kD / 2) : kD) * shape.v_heads * tokens);
+        args.heads = static_cast<int>(shape.v_heads);
+        args.qk_heads = static_cast<int>(shape.k_heads);
+        args.grouped = shape.grouped ? 1 : 0;
+        args.tokens = tokens;
+        args.sb1 = Floats(g->nb[1]);
+        args.sb2 = Floats(g->nb[2]);
+        args.channels = channels;
+        args.qk_channels = static_cast<int>(2 * shape.k_heads * kD);
+        args.eps = shape.eps;
+        args.l2_scale = shape.l2_scale;
+        args.bias = 0.0f;
+        args.scale = 1.0f / sqrtf(static_cast<float>(kD));
+        if (zg != 0) {
+          args.z = node->src[6]->data;
+          args.norm_w = static_cast<const float*>(node->src[7]->data);
+          args.norm_eps = shape.norm_eps;
+          args.silu = shape.gate == 2 ? 1 : 0;
+        }
+        cudaStream_t stream = context.stream();
+        if (out_bf16) {
+          if (bf16) {
+            zg == 1 ? Launch<2, 1, true>(args, stream, use_cluster)
+                    : Launch<2, 2, true>(args, stream, use_cluster);
+          } else {
+            zg == 1 ? Launch<1, 1, true>(args, stream, use_cluster)
+                    : Launch<1, 2, true>(args, stream, use_cluster);
+          }
+        } else if (bf16) {
+          zg == 0   ? Launch<2>(args, stream, use_cluster)
+          : zg == 1 ? Launch<2, 1>(args, stream, use_cluster)
+                    : Launch<2, 2>(args, stream, use_cluster);
+        } else {
+          zg == 0   ? Launch<1>(args, stream, use_cluster)
+          : zg == 1 ? Launch<1, 1>(args, stream, use_cluster)
+                    : Launch<1, 2>(args, stream, use_cluster);
+        }
+      });
 }
 
 std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggml_tensor* node) {

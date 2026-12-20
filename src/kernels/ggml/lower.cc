@@ -3006,9 +3006,9 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       tensor = ggml_new_tensor(c_, *ti, std::max<int>(1, di.shape().rank), nei.data());
     }
     const TensorId out_id = n.out[i];
-    const bool sole_consumer =
-        out_id.valid() && readers_.at(out_id.v).size() == 1U &&
-        !std::ranges::contains(p_.outputs(), out_id) && !std::ranges::contains(p_.keep(), out_id);
+    const bool sole_consumer = out_id.valid() && readers_.at(out_id.v).size() == 1U &&
+                               !std::ranges::contains(p_.outputs(), out_id) &&
+                               !std::ranges::contains(p_.keep(), out_id);
     outputs.push_back({.id = out_id,
                        .desc = p_.tensor(out_id),
                        .tensor = Ref(tensor),
@@ -4883,13 +4883,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         for (std::size_t k = 0; k < n && ok; ++k) {
           const ggml_tensor* st = chain[k];
           const ggml_tensor* pl = chain[n + k];
-          const int t = (pl->op == GGML_OP_CUSTOM && LlmpOpOf(pl) == LlmpOp::kQsaPool)
-                            ? LlmpOpInt(pl, 2)
-                            : 0;
-          const std::size_t id_bytes =
-              (st->src[1] != nullptr && st->src[1]->type == GGML_TYPE_I32)
-                  ? sizeof(std::int32_t)
-                  : sizeof(std::int64_t);
+          const int t =
+              (pl->op == GGML_OP_CUSTOM && LlmpOpOf(pl) == LlmpOp::kQsaPool) ? LlmpOpInt(pl, 2) : 0;
+          const std::size_t id_bytes = (st->src[1] != nullptr && st->src[1]->type == GGML_TYPE_I32)
+                                           ? sizeof(std::int32_t)
+                                           : sizeof(std::int64_t);
           if (st->op != GGML_OP_SET_ROWS || st->type != GGML_TYPE_F32 || st->src[0] == nullptr ||
               st->src[1] == nullptr || st->src[0]->type != GGML_TYPE_F32 || t < 1 || t > ratio ||
               st->src[0]->ne[0] != d || st->src[0]->ne[1] != t || st->src[0]->ne[2] != 1 ||
@@ -4926,8 +4924,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             }
           }
           for (std::size_t b = 0; b < n && ok; ++b) {
-            for (const ggml_tensor* in_t : {chain[b]->src[0], chain[b]->src[1], chain[n + b]->src[2],
-                                            chain[n + b]->src[3], chain[n + b]->src[4]}) {
+            for (const ggml_tensor* in_t :
+                 {chain[b]->src[0], chain[b]->src[1], chain[n + b]->src[2], chain[n + b]->src[3],
+                  chain[n + b]->src[4]}) {
               if (overlaps(out_raw_a, in_t, false) || overlaps(out_blk_a, in_t, false) ||
                   overlaps(out_mrk_a, in_t, false)) {
                 ok = false;
@@ -5128,8 +5127,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           const ggml_tensor* x_s = storage(want[0]->src[0]);
           const ggml_tensor* b1_s = storage(want[0]->src[1]);
           const ggml_tensor* gb_s = gelu_bf16 ? storage(wanted[*gelu_bf16][0]) : nullptr;
-          if (c_src != storage(want[0]) && c_src != storage(wanted[*g_idx][0]) &&
-              c_src != gb_s && c_dst != x_s && c_dst != b1_s && c_dst != storage(want[0]) &&
+          if (c_src != storage(want[0]) && c_src != storage(wanted[*g_idx][0]) && c_src != gb_s &&
+              c_dst != x_s && c_dst != b1_s && c_dst != storage(want[0]) &&
               c_dst != storage(wanted[*g_idx][0]) && c_dst != gb_s) {
             bias_conv = m_idx;
             m_idx = next_real(*bias_conv);
@@ -6591,8 +6590,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (const auto bf_idx = next_real(i);
           bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
           wanted[*bf_idx].size() == 1 && dead_tensor(want[0], wanted[*bf_idx][0]) &&
-          wanted[*bf_idx][0]->type == GGML_TYPE_BF16 &&
-          ggml_is_contiguous(wanted[*bf_idx][0]) &&
+          wanted[*bf_idx][0]->type == GGML_TYPE_BF16 && ggml_is_contiguous(wanted[*bf_idx][0]) &&
           ggml_nelements(wanted[*bf_idx][0]) == ggml_nelements(want[0])) {
         const ggml_tensor* b_in = wanted[*bf_idx][0]->src[0];
         while (b_in != nullptr && b_in->op == GGML_OP_RESHAPE && b_in->view_src != nullptr)
@@ -6646,8 +6644,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                   if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
                 }
                 const auto bf_idx = next_real(*la_idx);
-                if (bf_idx &&
-                    registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+                if (bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
                     wanted[*bf_idx].size() == 1 &&
                     dead_tensor(wanted[*la_idx][0], wanted[*bf_idx][0]) &&
                     AddLayerNormAffinePairs(wanted[*a_idx][0], wanted[*probe][0],
@@ -7091,12 +7088,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         ggml_tensor* norm = wanted[*n1][0];
         ggml_tensor* mul = wanted[*n1][1];
         const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-        const bool add_norm_ok = !overlaps(add, add->src[0], true) &&
-                                 !overlaps(add, add->src[1], true) &&
-                                 !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
-                                 !overlaps(mul, weight, false) &&
-                                 !overlaps(mul, add->src[0], true) &&
-                                 !overlaps(mul, add->src[1], true);
+        const bool add_norm_ok =
+            !overlaps(add, add->src[0], true) && !overlaps(add, add->src[1], true) &&
+            !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
+            !overlaps(mul, weight, false) && !overlaps(mul, add->src[0], true) &&
+            !overlaps(mul, add->src[1], true);
         if (add_norm_ok && n2 && wanted[*n2].size() == 1) {
           const auto n2_name = registry_.at(plan_.steps[*n2].implementation).name;
           if (n2_name == kBf16Name && AddRmsNormMulBf16Pairs(add, norm, mul, wanted[*n2][0])) {
@@ -7246,9 +7242,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (q8_idx < plan_.steps.size()) {
         const std::array origins{i, q8_idx};
         want.push_back(wanted[q8_idx][0]);
-        const std::string_view name = mul_dead(i, want[1], wanted[q8_idx][0])
-                                          ? kRmsNormMulQ8ElideName
-                                          : kRmsNormMulQ8Name;
+        const std::string_view name =
+            mul_dead(i, want[1], wanted[q8_idx][0]) ? kRmsNormMulQ8ElideName : kRmsNormMulQ8Name;
         if (auto e = emit(name, std::move(want), origins); !e) return e;
         continue;
       }
@@ -7272,9 +7267,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (f16_idx < plan_.steps.size()) {
         const std::array origins{i, f16_idx};
         want.push_back(wanted[f16_idx][0]);
-        const std::string_view name = mul_dead(i, want[1], wanted[f16_idx][0])
-                                          ? kRmsNormMulF16ElideName
-                                          : kRmsNormMulF16Name;
+        const std::string_view name =
+            mul_dead(i, want[1], wanted[f16_idx][0]) ? kRmsNormMulF16ElideName : kRmsNormMulF16Name;
         if (auto e = emit(name, std::move(want), origins); !e) return e;
         continue;
       }
@@ -7785,12 +7779,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           return ha.valid() && ha == hb;
         };
         const ggml_tensor* st = st_step->src[5];
-        const bool disjoint = !same_storage(ng, st_step->src[0]) &&
-                              !same_storage(ng, st_step->src[1]) &&
-                              !same_storage(ng, st_step->src[2]) &&
-                              !same_storage(ng, st_step->src[3]) &&
-                              !same_storage(ng, st_step->src[4]) && !same_storage(ng, st) &&
-                              !same_storage(st, ng->src[1]) && !same_storage(st, ng->src[2]);
+        const bool disjoint =
+            !same_storage(ng, st_step->src[0]) && !same_storage(ng, st_step->src[1]) &&
+            !same_storage(ng, st_step->src[2]) && !same_storage(ng, st_step->src[3]) &&
+            !same_storage(ng, st_step->src[4]) && !same_storage(ng, st) &&
+            !same_storage(st, ng->src[1]) && !same_storage(st, ng->src[2]);
         if (disjoint) {
           const std::array origins{i, *next};
           want.push_back(ng);
@@ -7819,8 +7812,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           ggml_tensor* dual = wanted[*dual_step][0];
           const ggml_tensor* x = dual->src[0];
           const ggml_tensor* m = dual->src[1];
-          const bool m_is_mix = (m == mix) || (m != nullptr && m->view_src == mix &&
-                                               m->view_offs == 0);
+          const bool m_is_mix =
+              (m == mix) || (m != nullptr && m->view_src == mix && m->view_offs == 0);
           if (m_is_mix && x != nullptr && m->ne[0] == w && m->ne[1] == rows && x->ne[0] == w &&
               x->ne[1] == rows && !overlaps(mix, x, false)) {
             if (const auto bf16_step = next_real(*dual_step);
@@ -8031,8 +8024,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       return true;
     };
-    const auto try_combine_epilogue = [&](ggml_tensor* combine,
-                                          std::size_t combine_step) -> std::optional<std::pair<std::string_view, std::size_t>> {
+    const auto try_combine_epilogue =
+        [&](ggml_tensor* combine,
+            std::size_t combine_step) -> std::optional<std::pair<std::string_view, std::size_t>> {
       const auto next = next_real(combine_step);
       if (!next || wanted[*next].size() != 1) return std::nullopt;
       const std::string_view next_name = registry_.at(plan_.steps[*next].implementation).name;
@@ -8106,8 +8100,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             }
           }
           for (std::size_t m = i + 1; safe && m < k; ++m) {
-            if (consumed[m] || wanted[m].empty() || std::ranges::contains(sib_origins, m))
-              continue;
+            if (consumed[m] || wanted[m].empty() || std::ranges::contains(sib_origins, m)) continue;
             for (const ggml_tensor* wt : wanted[m]) {
               if (overlaps(wt, cand, false) || overlaps(wt, cand->src[0], false)) {
                 safe = false;
@@ -8163,10 +8156,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
-    const bool protected_hc =
-        selected_hc_ && want.size() == 1 &&
-        (want[0] == made_.at(p_.node(selected_hc_->low).out[0].v) ||
-         want[0] == made_.at(p_.node(selected_hc_->high).out[0].v));
+    const bool protected_hc = selected_hc_ && want.size() == 1 &&
+                              (want[0] == made_.at(p_.node(selected_hc_->low).out[0].v) ||
+                               want[0] == made_.at(p_.node(selected_hc_->high).out[0].v));
     if (!protected_hc && (impl.name == kGemmBf16Name || impl.name == kGemvBf16InvariantName) &&
         want.size() == 1 && UsesGemvBf16Vector(want[0]) && want[0]->type == GGML_TYPE_F32) {
       if (const auto next = next_real(i);
@@ -8472,11 +8464,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (const auto nxt = next_real(i); nxt && wanted[*nxt].size() == 1) {
           const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
           ggml_tensor* conv = wanted[*nxt][0];
-          const bool half_conv =
-              (nxt_name == kBf16Name && LlmpOpOf(conv) == LlmpOp::kBf16 &&
-               conv->type == GGML_TYPE_BF16) ||
-              (nxt_name == "ggml.convert" && conv->op == GGML_OP_CPY &&
-               (conv->type == GGML_TYPE_BF16 || conv->type == GGML_TYPE_F16));
+          const bool half_conv = (nxt_name == kBf16Name && LlmpOpOf(conv) == LlmpOp::kBf16 &&
+                                  conv->type == GGML_TYPE_BF16) ||
+                                 (nxt_name == "ggml.convert" && conv->op == GGML_OP_CPY &&
+                                  (conv->type == GGML_TYPE_BF16 || conv->type == GGML_TYPE_F16));
           const auto view_offs_from_root = [](const ggml_tensor* t) {
             std::size_t off = 0;
             while (t != nullptr && t->view_src != nullptr) {
@@ -8668,9 +8659,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                   node == st.nodes[0] && k == 0) ||
                  ((st.implementation == "llmp.hc.norm" || st.implementation == "llmp.hc.mix") &&
                   st.nodes.size() == 1 && node == st.nodes[0] && k == 0 &&
-                  node->src[0] != nullptr && node->src[0]->ne[1] == 4 &&
-                  node->src[0]->ne[0] > 0 && node->src[0]->ne[0] <= 4096 &&
-                  (node->src[0]->ne[0] % 4) == 0 && node->src[0]->ne[2] <= 65535));
+                  node->src[0] != nullptr && node->src[0]->ne[1] == 4 && node->src[0]->ne[0] > 0 &&
+                  node->src[0]->ne[0] <= 4096 && (node->src[0]->ne[0] % 4) == 0 &&
+                  node->src[0]->ne[2] <= 65535));
             if (!ok_consumer) {
               it->second.valid = false;
             } else {
@@ -8695,10 +8686,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           impl_name = compact_in[si] ? (compact_out[si] ? kHcPrepBf16Name : kHcPrepBf16InName)
                                      : kHcPrepBf16OutName;
         } else if (impl_name == kMoeCombineHcPrepName) {
-          impl_name = compact_in[si]
-                          ? (compact_out[si] ? kMoeCombineHcPrepBf16Name
-                                             : kMoeCombineHcPrepBf16InName)
-                          : kMoeCombineHcPrepBf16OutName;
+          impl_name = compact_in[si] ? (compact_out[si] ? kMoeCombineHcPrepBf16Name
+                                                        : kMoeCombineHcPrepBf16InName)
+                                     : kMoeCombineHcPrepBf16OutName;
         } else if (impl_name == kMoeCombineHcName) {
           impl_name = compact_in[si]
                           ? (compact_out[si] ? kMoeCombineHcBf16Name : kMoeCombineHcBf16InName)
@@ -9034,10 +9024,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                                 .combine = LlmpOpInt(prep, 3) == 1,
                                 .inject = LlmpOpInt(prep, 4) == 1};
       const std::uint64_t xn_begin = layout.normed();
-      const std::uint64_t xn_end =
-          xn_begin + (static_cast<std::uint64_t>(layout.width) *
-                      static_cast<std::uint64_t>(layout.hc) *
-                      static_cast<std::uint64_t>(layout.t) * 2U);
+      const std::uint64_t xn_end = xn_begin + (static_cast<std::uint64_t>(layout.width) *
+                                               static_cast<std::uint64_t>(layout.hc) *
+                                               static_cast<std::uint64_t>(layout.t) * 2U);
       const auto touches_corridor_temp = [&](const ggml_tensor* t) -> bool {
         if (t == nullptr) return false;
         const ggml_tensor* root = storage(t);
@@ -9151,7 +9140,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (st.implementation == kCausalMaskName && st.nodes.size() == 1 && st.nodes[0] != nullptr) {
         const ggml_tensor* root = storage(st.nodes[0]);
         if (root == st.nodes[0] && !is_kept_root(root)) {
-          mask_edges.emplace(root, MaskEdge{.producer_step = si, .valid = true, .has_consumer = false});
+          mask_edges.emplace(root,
+                             MaskEdge{.producer_step = si, .valid = true, .has_consumer = false});
         }
       } else if (st.implementation == kRmsNormMulRopeScaledName && st.nodes.size() == 3 &&
                  st.nodes[0] != nullptr && st.nodes[2] != nullptr) {
@@ -9171,7 +9161,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (node == nullptr) continue;
           if (node->view_src != nullptr) {
             const ggml_tensor* vroot = storage(node->view_src);
-            if (auto mit = mask_edges.find(vroot); mit != mask_edges.end()) mit->second.valid = false;
+            if (auto mit = mask_edges.find(vroot); mit != mask_edges.end())
+              mit->second.valid = false;
             if (auto qit = q_edges.find(vroot); qit != q_edges.end()) qit->second.valid = false;
           }
           for (std::size_t k = 0; k < GGML_MAX_SRC; ++k) {
@@ -10339,7 +10330,8 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       if (Selected(id) == kGdnRectName || dk != d) {
         result = GatedDeltaNetRect(c_, src(0), src(1), src(2), src(3), src(4), src(5));
       } else {
-        result = ggml_gated_delta_net_ext(c_, src(0), src(1), src(2), src(3), src(4), src(5), nullptr, nullptr, nullptr, nullptr, false);
+        result = ggml_gated_delta_net_ext(c_, src(0), src(1), src(2), src(3), src(4), src(5),
+                                          nullptr, nullptr, nullptr, nullptr, false);
       }
       Node(result, id);
       ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, b, ggml_row_size(result->type, d),
@@ -10400,18 +10392,16 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto& x_desc = desc(1);
       const auto parts = format::PartsOf(original.format);
       const auto* reference = std::get_if<ir::WeightRef>(&original.binding);
-      const bool shape_ok = direct_3d
-                                ? (original.format.shape.rank == 3 && original.ne(1) == w.ne(1) &&
-                                   original.ne(2) == w.ne(2))
-                                : (original.format.shape.rank == 2 &&
-                                   original.ne(1) % w.ne(2) == 0 &&
-                                   original.ne(1) / w.ne(2) == w.ne(1));
-      const bool x_strided_ok = x_desc.format.encoding == Encoding::kF32 &&
-                                x_desc.format.layout == format::Layout::kDense &&
-                                x_desc.nb[0] == sizeof(float) &&
-                                x_desc.nb[1] % sizeof(float) == 0 &&
-                                x_desc.nb[2] % sizeof(float) == 0 &&
-                                x_desc.nb[1] >= sizeof(float) * w.ne(0);
+      const bool shape_ok =
+          direct_3d ? (original.format.shape.rank == 3 && original.ne(1) == w.ne(1) &&
+                       original.ne(2) == w.ne(2))
+                    : (original.format.shape.rank == 2 && original.ne(1) % w.ne(2) == 0 &&
+                       original.ne(1) / w.ne(2) == w.ne(1));
+      const bool x_strided_ok =
+          x_desc.format.encoding == Encoding::kF32 &&
+          x_desc.format.layout == format::Layout::kDense && x_desc.nb[0] == sizeof(float) &&
+          x_desc.nb[1] % sizeof(float) == 0 && x_desc.nb[2] % sizeof(float) == 0 &&
+          x_desc.nb[1] >= sizeof(float) * w.ne(0);
       if (!reference || reference->expert_array || leaf.key != ir::Primitive(Op::kWeight) ||
           original.is_view() || original.format.stacked != 1 ||
           original.format.layout != format::Layout::kGgmlBlocks || original.ne(0) != w.ne(0) ||
@@ -10750,8 +10740,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const bool write_f32 =
           std::ranges::contains(p_.outputs(), n.out[0]) ||
           std::ranges::contains(p_.keep(), n.out[0]) ||
-          std::ranges::any_of(readers_.at(n.out[0].v),
-                              [&](NodeId r) { return needed_.at(r.v); });
+          std::ranges::any_of(readers_.at(n.out[0].v), [&](NodeId r) { return needed_.at(r.v); });
       ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, p.prepared, p.rounded, write_f32);
       if (!both) return Refused("prepared HC fold exceeds native storage bounds");
       Node(both, id);
@@ -10769,7 +10758,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         set(out_idx++, rows);
       }
       if (p.rounded) {
-        const ggml_type rounded_type = src(0)->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+        const ggml_type rounded_type =
+            src(0)->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
         ggml_tensor* rounded = TypedView(c_, both, rounded_type, width, nt, mix.rounded());
         Node(rounded, id);
         set(out_idx++, rounded);
@@ -10778,9 +10768,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kMatMulHcFold: {
       const auto p = n.Params<ir::HcFoldParams>();
-      ggml_tensor* t =
-          GemmBf16HcFold(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.streams),
-                         p.rounded);
+      ggml_tensor* t = GemmBf16HcFold(c_, src(0), src(1), src(2),
+                                      static_cast<std::int64_t>(p.streams), p.rounded);
       if (!t) return Refused("BF16 hc_up + hc_fold exceeds native bounds");
       Node(t, id);
       set(0, t);
@@ -10906,12 +10895,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       Node(state, id);
       const std::string_view sel = Selected(id);
       const bool kda_fused = sel == kKdaFusedStepName || sel == kKdaFusedChunkName;
-      ggml_tensor* t =
-          kda_fused
-              ? KdaFusedStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write,
-                             p.state_only)
-              : GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write, p.state_only,
-                        p.grouped);
+      ggml_tensor* t = kda_fused ? KdaFusedStep(c_, src(0), src(1), src(2), src(3), src(4), state,
+                                                p.write, p.state_only)
+                                 : GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state,
+                                           p.write, p.state_only, p.grouped);
       Node(t, id);
       set(0, t);
       if (p.write) {
@@ -10960,8 +10947,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                  (2.0f * std::log(p.rope_base));
         };
         corr_lo = std::max(0.0f, std::floor(corr_dim(p.beta_fast)));
-        corr_hi =
-            std::min(static_cast<float>(p.qk_rope_dim - 1), std::ceil(corr_dim(p.beta_slow)));
+        corr_hi = std::min(static_cast<float>(p.qk_rope_dim - 1), std::ceil(corr_dim(p.beta_slow)));
       }
       ggml_tensor* t = MlaKvPrep(c_, src(0), src(1), src(2), std::span(pairs).first(2 * owners),
                                  p.eps, p.rope_base, p.rope_scale, p.ext_factor, p.attn_factor,
@@ -11015,9 +11001,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       std::array<ggml_tensor*, 2 * ir::kGdnOwnersCommitHistMax> pairs{};
       for (std::size_t i = 0; i < 2 * owners; ++i) pairs[i] = src(1 + i);
-      ggml_tensor* t =
-          GdnOwnersCommitHist(c_, src(0), std::span(pairs).first(2 * owners), p.max_rows,
-                              p.first_owner, p.taps);
+      ggml_tensor* t = GdnOwnersCommitHist(c_, src(0), std::span(pairs).first(2 * owners),
+                                           p.max_rows, p.first_owner, p.taps);
       if (!t) return Refused("gdn_owners_commit_hist node creation failed");
       Node(t, id);
       set(0, t);
@@ -11033,11 +11018,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       std::array<ggml_tensor*, 4 * ir::kGdnOwnersCommitStepMax> quads{};
       for (std::size_t i = 0; i < 4 * owners; ++i) quads[i] = src(1 + i);
       const bool kda = Selected(id) == kKdaOwnersCommitStepName;
-      ggml_tensor* t =
-          kda ? KdaOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
-                                    p.max_rows, p.first_owner, p.grouped)
-              : GdnOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
-                                    p.max_rows, p.first_owner, p.grouped);
+      ggml_tensor* t = kda ? KdaOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners),
+                                                 p.k_heads, p.max_rows, p.first_owner, p.grouped)
+                           : GdnOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners),
+                                                 p.k_heads, p.max_rows, p.first_owner, p.grouped);
       if (!t) return Refused("owners_commit_step node creation failed");
       Node(t, id);
       set(0, t);
@@ -11907,10 +11891,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         const float up_cap =
             (!p.ungated_relu2 && p.glu.kind == ir::GluKind::kSwiGluSoftcap) ? p.glu.up_limit : 0.0f;
         const MoeGluKind glu_kind =
-            p.ungated_relu2
-                ? MoeGluKind::kRelu2
-                : (p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh
-                                                         : MoeGluKind::kSwiGlu);
+            p.ungated_relu2 ? MoeGluKind::kRelu2
+                            : (p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh
+                                                                     : MoeGluKind::kSwiGlu);
         ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
         Node(x, id);
         if (nt <= kMxfp8MoeGemvMaxTokens) {
@@ -12590,8 +12573,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring)
         valid = CheckRmsNormMulRopeScaledF16(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kFlashAttnFa2OutName) {
-      if (step.nodes.size() != 2)
-        return Refused("an FA2 half-output step without its two nodes");
+      if (step.nodes.size() != 2) return Refused("an FA2 half-output step without its two nodes");
       if (!measuring) valid = CheckFlashAttnFa2Out(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kFlashAttnFa2F16QName) {
       if (step.nodes.size() != 1) return Refused("an FA2 F16-Q step without its node");
@@ -12772,8 +12754,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         valid = CheckAddRmsNormMulF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.implementation == kAddRmsNormMulQ8Name ||
                step.implementation == kAddRmsNormMulQ8ElideName) {
-      if (step.nodes.size() != 4)
-        return Refused("an add/norm/Q8_1 fusion without its four nodes");
+      if (step.nodes.size() != 4) return Refused("an add/norm/Q8_1 fusion without its four nodes");
       if (!measuring)
         valid = CheckAddRmsNormMulQ8(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.implementation == kAddSoftplusMulName) {
@@ -12800,8 +12781,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("a GDN owners step/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckGdnOwnersStepNormGate(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kGdnStepNormGateName) {
-      if (step.nodes.size() != 2)
-        return Refused("a GDN step/norm_gate pair without its two nodes");
+      if (step.nodes.size() != 2) return Refused("a GDN step/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckGdnStepNormGate(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kKdaChunkNormGateName) {
       if (step.nodes.size() != 2)
@@ -12847,8 +12827,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         }
       }
     } else if (step.implementation == kMoeCombineAddName) {
-      if (step.nodes.size() != 2)
-        return Refused("a MoE combine/add pair without its two nodes");
+      if (step.nodes.size() != 2) return Refused("a MoE combine/add pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineAdd(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kHcPrepBf16OutName ||
                step.implementation == kHcPrepBf16Name || step.implementation == kHcPrepBf16InName) {
@@ -12862,8 +12841,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
                step.implementation == kMoeCombineHcBf16OutName ||
                step.implementation == kMoeCombineHcBf16Name ||
                step.implementation == kMoeCombineHcBf16InName) {
-      if (step.nodes.size() != 2)
-        return Refused("a MoE combine/hc pair without its two nodes");
+      if (step.nodes.size() != 2) return Refused("a MoE combine/hc pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineHc(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kMoeCombineHcPrepName ||
                step.implementation == kMoeCombineHcPrepBf16OutName ||
@@ -12890,12 +12868,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 1 || step.nodes[0] == nullptr)
         return Refused("an elided HC corridor step without its node");
     } else if (step.implementation == kVecQGluQ8Name) {
-      if (step.nodes.size() != 2)
-        return Refused("a vecq GLU/Q8_1 pair without its two nodes");
+      if (step.nodes.size() != 2) return Refused("a vecq GLU/Q8_1 pair without its two nodes");
       if (!measuring) valid = CheckVecQGluQ8(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kGemvBf16HcLoName) {
-      if (step.nodes.size() != 2)
-        return Refused("a GemvBf16/hc_lo pair without its two nodes");
+      if (step.nodes.size() != 2) return Refused("a GemvBf16/hc_lo pair without its two nodes");
       if (!measuring) valid = CheckGemvBf16HcLo(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kVecQSiblingsName) {
       if (step.nodes.size() < 2 || step.nodes.size() > static_cast<std::size_t>(kVecQSiblingsMax))
@@ -12904,8 +12880,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kBlockMixDualRmsNormConcatName) {
       if (step.nodes.size() != 2)
         return Refused("a block_mix/dual_rms_norm_concat fusion without its 2 nodes");
-      if (!measuring)
-        valid = CheckBlockMixDualRmsNormConcat(step.nodes[0], step.nodes[1], nullptr);
+      if (!measuring) valid = CheckBlockMixDualRmsNormConcat(step.nodes[0], step.nodes[1], nullptr);
     } else if (step.implementation == kBlockMixDualRmsNormConcatBf16Name) {
       if (step.nodes.size() != 3)
         return Refused("a block_mix/dual_rms_norm_concat_bf16 fusion without its 3 nodes");
@@ -13193,8 +13168,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
           n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kSsmDt) ||
-          n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
-          n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kLstm) ||
+          n.key == ir::Fused(FusedKind::kSsmGateNorm) || n.key == ir::Fused(FusedKind::kSsmChunk) ||
+          n.key == ir::Fused(FusedKind::kLstm) ||
           n.key == ir::Fused(FusedKind::kInstanceNormAffine) ||
           n.key == ir::Fused(FusedKind::kSnakeAlpha) || n.key == ir::Fused(FusedKind::kSnakeBeta) ||
           n.key == ir::Fused(FusedKind::kWeightNorm) || n.key == ir::Fused(FusedKind::kBlockMix) ||
@@ -14110,9 +14085,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
         ggml_tensor* route = MoeRoute(c, ids, e);
         ggml_tensor* a1 = Mxfp8MoeQuantize(c, x3, route);
         ggml_tensor* d1 = ggml_new_tensor_2d(c, GGML_TYPE_F32, w13_rows, slots);
-        ggml_tensor* a2 = Mxfp8MoeGluQuantize(
-            c, d1, route, nullptr, 0.0f, 0.0f,
-            p.ungated_relu2 ? MoeGluKind::kRelu2 : MoeGluKind::kSwiGlu);
+        ggml_tensor* a2 =
+            Mxfp8MoeGluQuantize(c, d1, route, nullptr, 0.0f, 0.0f,
+                                p.ungated_relu2 ? MoeGluKind::kRelu2 : MoeGluKind::kSwiGlu);
         ggml_tensor* d2 = ggml_new_tensor_2d(c, GGML_TYPE_F32, width, slots);
         add(route);
         add(a1);
@@ -14144,9 +14119,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     ggml_tensor* shared =
         n.source(5).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, width, nt) : nullptr;
     ggml_tensor* gate = n.source(6).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nt) : nullptr;
-    const bool split_scales = p.ungated_relu2 &&
-                              (graph.tensor(n.src[0]).format.layout == format::Layout::kSplit ||
-                               graph.tensor(n.src[1]).format.layout == format::Layout::kSplit);
+    const bool split_scales =
+        p.ungated_relu2 && (graph.tensor(n.src[0]).format.layout == format::Layout::kSplit ||
+                            graph.tensor(n.src[1]).format.layout == format::Layout::kSplit);
     const bool use_gemv = MoeGemvEligible(nt, used, e, split_scales);
     if (use_gemv) {
       ggml_tensor* x3 = ggml_reshape_3d(c, x, width, 1, nt);
@@ -14224,8 +14199,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     } else {
       ggml_tensor* r =
           ggml_gated_delta_net_ext(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
-                               leaf(n.src[2], GGML_TYPE_F32), leaf(n.src[3], GGML_TYPE_F32),
-                               leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), nullptr, nullptr, nullptr, nullptr, false);
+                                   leaf(n.src[2], GGML_TYPE_F32), leaf(n.src[3], GGML_TYPE_F32),
+                                   leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32),
+                                   nullptr, nullptr, nullptr, nullptr, false);
       total = ggml_nbytes(r);
     }
   } else if (n.key == ir::Fused(FusedKind::kGdnChunk)) {

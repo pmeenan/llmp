@@ -83,8 +83,8 @@ ArtifactFacts::PrefillGeometry ExtractPrefillGeometry(const spec::ModelSpec& spe
       const std::uint64_t used = SpecParamInt(comp, "used", SpecParamInt(comp, "experts_used"));
       const std::uint64_t expert_inter =
           SpecParamInt(comp, "expert_hidden", SpecParamInt(comp, "expert_intermediate"));
-      const std::uint64_t dense_w =
-          SpecParamInt(comp, "hidden", SpecParamInt(comp, "intermediate", SpecParamInt(comp, "ffn_width")));
+      const std::uint64_t dense_w = SpecParamInt(
+          comp, "hidden", SpecParamInt(comp, "intermediate", SpecParamInt(comp, "ffn_width")));
       if (experts > 1 && used > 0) {
         if (g.experts == 0 || (experts * g.experts_used > g.experts * used)) {
           g.experts = experts;
@@ -123,7 +123,8 @@ std::uint64_t PrefillScratchBoundFromGeometry(const ArtifactFacts::PrefillGeomet
   const std::uint64_t moe_bytes = MulSat(MulSat(4U, rows), MulSat(g.moe_hidden_x_used, 2U));
   const std::uint64_t attn_bytes = MulSat(rows, MulSat(g.attn_width, 2U));
   const std::uint64_t mask_bytes = std::min<std::uint64_t>(
-      MulSat(rows, MulSat(std::uint64_t{context}, std::max<std::uint64_t>(1U, g.max_mask_plane_bytes))),
+      MulSat(rows,
+             MulSat(std::uint64_t{context}, std::max<std::uint64_t>(1U, g.max_mask_plane_bytes))),
       static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
   const std::uint64_t op_peak = std::max({dense_bytes, moe_bytes, attn_bytes});
   const std::uint64_t raw = AddSat(AddSat(stream_bytes, op_peak), mask_bytes);
@@ -168,7 +169,8 @@ std::uint32_t DerivePrefillChunkFromGeometry(const ArtifactFacts::PrefillGeometr
   if (ceiling == 0) return 1U;
   std::uint32_t chunk = std::bit_floor(ceiling);
   if (free_workspace_budget > 0) {
-    while (chunk > 256U && PrefillScratchBoundFromGeometry(g, context, chunk) > free_workspace_budget) {
+    while (chunk > 256U &&
+           PrefillScratchBoundFromGeometry(g, context, chunk) > free_workspace_budget) {
       chunk /= 2U;
     }
   }
@@ -1218,9 +1220,11 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const std::string prefill_reason = [&] {
     if (dynamic_chunk) {
       return l2_cache_bytes > 0U
-                 ? std::string("derived from model geometry and device L2 cache (MoE saturation, "
-                               "L2 working set, mask plane, workspace)")
-                 : std::string("derived from model geometry (MoE saturation, mask plane, workspace)");
+                 ? std::string(
+                       "derived from model geometry and device L2 cache (MoE saturation, "
+                       "L2 working set, mask plane, workspace)")
+                 : std::string(
+                       "derived from model geometry (MoE saturation, mask plane, workspace)");
     }
     if (own_rows && bounded) {
       return std::format("bounded {} runner envelope; uncalibrated", recipe.family);
@@ -1560,10 +1564,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
       default_history_rows,
-      hybrid_default
-          ? "hybrid history-copy speculation alongside drafter"
-          : (by_default ? "a qualified verify without a drafter; waves by measured cost"
-                        : "off by default"));
+      hybrid_default ? "hybrid history-copy speculation alongside drafter"
+                     : (by_default ? "a qualified verify without a drafter; waves by measured cost"
+                                   : "off by default"));
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
       facts.diagnostic_unqualified_verify) {
     s.history_rows.basis += " (diagnostic: an unqualified verify, for measurement)";

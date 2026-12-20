@@ -394,12 +394,12 @@ class ServingRetention {
  private:
   struct Source {
     EntrySource branch;
-    StateHandle claim = 0;      // 0 once dropped
-    bool own = false;           // PublishedBlocks::own
-    std::size_t count = 0;      // PublishedBlocks::count (0: the entry's length)
+    StateHandle claim = 0;                    // 0 once dropped
+    bool own = false;                         // PublishedBlocks::own
+    std::size_t count = 0;                    // PublishedBlocks::count (0: the entry's length)
     std::vector<std::uint32_t> stage_counts;  // PublishedBlocks::stage_counts
-    std::uint64_t spilled = 0;  // its entry on the entry spill store (R5b2c); 0: none
-    bool attached = true;   // still resting on `branch` (Changed)
+    std::uint64_t spilled = 0;                // its entry on the entry spill store (R5b2c); 0: none
+    bool attached = true;                     // still resting on `branch` (Changed)
     std::vector<std::uint64_t> extents;
     std::vector<SnapshotBacking> snapshots;
     memory::ReclaimStamp stamp;  // its publication or last refresh

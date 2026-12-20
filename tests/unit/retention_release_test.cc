@@ -594,7 +594,7 @@ TEST_F(ReleaseLedgerTest, ACloseCoversQueuedTurnsRenderedOnlyAtAdmission) {
 
   EXPECT_TRUE(Retire(running, a2, reply, kT0 + minutes(3)).withheld);
   const std::vector<std::int32_t> a3 = Cat(Cat(a2, reply), Seq(50'000, 10));
-  Render(next, a3);  // reaches the released entry's input end
+  Render(next, a3);   // reaches the released entry's input end
   Render(retry, a2);  // reaches the running holder's whole input
   for (const rt::RequestId id : {next, retry}) {
     const rt::Admission admitted = Admit(id, kT0 + minutes(4));
@@ -644,15 +644,14 @@ TEST_F(ReleaseLedgerTest, ACompactionAppliesAtArrival) {
   const rt::Affinity session = ledger.HashAffinity("s1", std::nullopt);
   ASSERT_FALSE(Turn(a, reply, kT0, Options().With(session)).empty());
   const rt::RequestId earlier = Arrive(kT0 + minutes(1), Options().With(session));
-  const rt::RequestId compacted =
-      ledger
-          .Arrive(index,
-                  rt::ArrivingRequest{.scope = "k1",
-                                      .affinity = session,
-                                      .mode = RetainMode::kRetain,
-                                      .context_compacted = true},
-                  kT0 + minutes(1))
-          .id;
+  const rt::RequestId compacted = ledger
+                                      .Arrive(index,
+                                              rt::ArrivingRequest{.scope = "k1",
+                                                                  .affinity = session,
+                                                                  .mode = RetainMode::kRetain,
+                                                                  .context_compacted = true},
+                                              kT0 + minutes(1))
+                                      .id;
   EXPECT_EQ(Continuations(), 0U) << "released as it arrived";
   const rt::RequestId later = Arrive(kT0 + minutes(1), Options().With(session));
   Render(earlier, a2);

@@ -99,7 +99,8 @@
 // unless the one-row step's measured winner is llmp.vecq (its fusions too),
 // which the plan then takes with each token in the one-token configuration
 // (llmp_ops.h SetVecQOneToken); a fused norm/RoPE takes the one-token
-// launch (norm_fused.h SetNormRopeOneToken). And DeepSeek's DSpark drafter chains its Markov head on
+// launch (norm_fused.h SetNormRopeOneToken). And DeepSeek's DSpark drafter chains its Markov head
+// on
 //   llmp.argmax                {custom}                RunArgmax
 // and a device-sampled head (IR kSample, kRows) on
 //   llmp.sample                {custom}                RunSampleRows

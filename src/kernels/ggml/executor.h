@@ -150,10 +150,11 @@ class BoundGraph {
   // Re-validates / re-binds only steps whose tensors appear in `changed`
   // (sorted pointers from ggml::Rebind), preserving unchanged weight/expert
   // bindings in place.
-  std::expected<void, KernelFailure> RebindSteps(
-      const GraphPlan& plan, std::span<const SelectedNode> selected, SelectedLaunch* native,
-      SelectedWorkspace scratch, std::span<const SelectedWorkspace> lane_workspaces,
-      std::span<const ggml_tensor* const> changed);
+  std::expected<void, KernelFailure> RebindSteps(const GraphPlan& plan,
+                                                 std::span<const SelectedNode> selected,
+                                                 SelectedLaunch* native, SelectedWorkspace scratch,
+                                                 std::span<const SelectedWorkspace> lane_workspaces,
+                                                 std::span<const ggml_tensor* const> changed);
   std::expected<void, KernelFailure> RunRange(LaunchContext& launch, std::size_t first,
                                               std::size_t end) const;
   // Runs contiguous steps [first, end) of a non-routed graph (M6 P5c2; shared

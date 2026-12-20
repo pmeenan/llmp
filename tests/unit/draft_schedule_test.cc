@@ -689,12 +689,48 @@ TEST(VerifyWidthSelectorTest, ExportAndSeedCostsWarmStartAndLiveOverride) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
   const std::array<VerifyWidthSelector::PersistedCostCell, 6> bad_cells{{
-      {.wave_width = 0U, .context_band = 0U, .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
-      {.wave_width = VerifyWidthSelector::kMaxWaveWidth + 1U, .context_band = 0U, .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
-      {.wave_width = 1U, .context_band = static_cast<std::uint32_t>(VerifyWidthSelector::kContextBands), .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
-      {.wave_width = 1U, .context_band = 0U, .plain_ms = nan, .c0 = inf, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
-      {.wave_width = 1U, .context_band = 0U, .plain_ms = -5.0, .c0 = 0.0, .c1 = -1.0, .calibrated = true, .plain_calibrated = true},
-      {.wave_width = 1U, .context_band = 0U, .plain_ms = 1e-9, .c0 = 10.0, .c1 = -0.1, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = 0U,
+       .context_band = 0U,
+       .plain_ms = 5.0,
+       .c0 = 6.0,
+       .c1 = 1.0,
+       .calibrated = true,
+       .plain_calibrated = true},
+      {.wave_width = VerifyWidthSelector::kMaxWaveWidth + 1U,
+       .context_band = 0U,
+       .plain_ms = 5.0,
+       .c0 = 6.0,
+       .c1 = 1.0,
+       .calibrated = true,
+       .plain_calibrated = true},
+      {.wave_width = 1U,
+       .context_band = static_cast<std::uint32_t>(VerifyWidthSelector::kContextBands),
+       .plain_ms = 5.0,
+       .c0 = 6.0,
+       .c1 = 1.0,
+       .calibrated = true,
+       .plain_calibrated = true},
+      {.wave_width = 1U,
+       .context_band = 0U,
+       .plain_ms = nan,
+       .c0 = inf,
+       .c1 = 1.0,
+       .calibrated = true,
+       .plain_calibrated = true},
+      {.wave_width = 1U,
+       .context_band = 0U,
+       .plain_ms = -5.0,
+       .c0 = 0.0,
+       .c1 = -1.0,
+       .calibrated = true,
+       .plain_calibrated = true},
+      {.wave_width = 1U,
+       .context_band = 0U,
+       .plain_ms = 1e-9,
+       .c0 = 10.0,
+       .c1 = -0.1,
+       .calibrated = true,
+       .plain_calibrated = true},
   }};
   guarded.SeedCosts(bad_cells);
   EXPECT_TRUE(guarded.ExportCosts().empty());
@@ -878,8 +914,8 @@ TEST(VerifyBucketCostsTest, ExportSeedAndProbeBackoff) {
   ASSERT_EQ(exported.size(), 1U);
   EXPECT_EQ(exported[0].wave_width, 1U);
   EXPECT_EQ(exported[0].context_band, 0U);
-  EXPECT_EQ(exported[0].observed_mask, static_cast<std::uint8_t>((1U << 0U) | (1U << 2U) |
-                                                                 (1U << 3U) | (1U << 4U)));
+  EXPECT_EQ(exported[0].observed_mask,
+            static_cast<std::uint8_t>((1U << 0U) | (1U << 2U) | (1U << 3U) | (1U << 4U)));
 
   VerifyBucketCosts dst;
   dst.SeedCosts(exported);

@@ -375,11 +375,11 @@ std::string InfillChunkJson(std::string_view content, bool stop, const Usage* us
         finish == Finish::kStopSequence || (finish == Finish::kStop && stop_sequence.has_value());
     const bool stopped_limit = finish == Finish::kLength;
     const bool stopped_eos = !stopped_word && !stopped_limit;
-    out += std::format(
-        R"(,"stopped_eos":{},"stopped_limit":{},"stopped_word":{},"stopping_word":{})",
-        stopped_eos ? "true" : "false", stopped_limit ? "true" : "false",
-        stopped_word ? "true" : "false",
-        stop_sequence ? Quoted(*stop_sequence) : std::string("\"\""));
+    out +=
+        std::format(R"(,"stopped_eos":{},"stopped_limit":{},"stopped_word":{},"stopping_word":{})",
+                    stopped_eos ? "true" : "false", stopped_limit ? "true" : "false",
+                    stopped_word ? "true" : "false",
+                    stop_sequence ? Quoted(*stop_sequence) : std::string("\"\""));
     if (usage != nullptr) {
       out += std::format(R"(,"tokens_predicted":{},"tokens_evaluated":{},"truncated":false)",
                          usage->completion_tokens, usage->prompt_tokens);

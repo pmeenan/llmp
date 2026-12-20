@@ -81,8 +81,8 @@ class HfClient {
   // to `final_path`. Returns the verified lowercase hex SHA-256 of the file.
   // On hash or size mismatch, deletes `partial_path` and returns an error.
   std::expected<std::string, std::string> DownloadFile(
-      const HfRevisionInfo& rev, const HfFileEntry& file,
-      const std::filesystem::path& partial_path, const std::filesystem::path& final_path,
+      const HfRevisionInfo& rev, const HfFileEntry& file, const std::filesystem::path& partial_path,
+      const std::filesystem::path& final_path,
       const std::function<void(std::uint64_t done, std::uint64_t total)>& progress = nullptr) const;
 
  private:

@@ -1527,9 +1527,10 @@ TEST(PleRowsTest, PlanPleDistinctRadixSortMatchesLargeMultiPartPlan) {
   std::uint32_t state = 0x12345678U;
   for (std::size_t i = 0; i < 4096; ++i) {
     state = (state * 1664525U) + 1013904223U;
-    const std::int32_t id = (i % 7 == 0 && !lookups.empty())
-                                ? lookups[i / 2]
-                                : static_cast<std::int32_t>(state % static_cast<std::uint32_t>(kRows));
+    const std::int32_t id =
+        (i % 7 == 0 && !lookups.empty())
+            ? lookups[i / 2]
+            : static_cast<std::int32_t>(state % static_cast<std::uint32_t>(kRows));
     lookups.push_back(id);
   }
 
@@ -1634,9 +1635,11 @@ TEST(PleRowsTest, ReadAheadWaitAllDrainsMultipleTablesConcurrently) {
   std::vector<std::byte> land_a(plan_a->landing_bytes + kPleBlock);
   std::vector<std::byte> land_b(plan_b->landing_bytes + kPleBlock);
   std::byte* aligned_a =
-      land_a.data() + ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_a.data()) % kPleBlock)) % kPleBlock);
+      land_a.data() +
+      ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_a.data()) % kPleBlock)) % kPleBlock);
   std::byte* aligned_b =
-      land_b.data() + ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_b.data()) % kPleBlock)) % kPleBlock);
+      land_b.data() +
+      ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_b.data()) % kPleBlock)) % kPleBlock);
 
   PleRowReadAhead ahead_a;
   PleRowReadAhead ahead_b;

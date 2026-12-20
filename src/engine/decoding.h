@@ -409,8 +409,8 @@ struct DecodeOutcome {
   // given after a wave's shared cap, none was cut at the context's end or
   // by a mask width, and the verify took all its rows (filled ones too).
   bool full = false;
-  bool history_proposed = false;    // proposals came from history_propose (not a drafter)
-  std::uint32_t history_chained = 0;  // bonus history tokens appended after drafter proposals
+  bool history_proposed = false;       // proposals came from history_propose (not a drafter)
+  std::uint32_t history_chained = 0;   // bonus history tokens appended after drafter proposals
   std::vector<std::int32_t> tokens{};  // the verdict's
   bool discarded = false;              // the judge refused: the verify undone whole
   bool anchor_committed = false;       // a width-0 plain decode step advanced state before refusal
@@ -567,10 +567,10 @@ class DecodingOrchestrator {
   const WaveComposer* composer_;
   DecodingMode mode_;
   DecodingPolicy policy_;
-  std::vector<std::uint32_t> cursor_;               // by slot, then drafter
-  std::vector<execution::DraftSchedule> adaptive_;  // by slot, then drafter
-  std::vector<AdaptiveDraftController> ema_draft_;    // by slot, then drafter
-  std::vector<AdaptiveDraftController> ema_history_;  // by slot
+  std::vector<std::uint32_t> cursor_;                          // by slot, then drafter
+  std::vector<execution::DraftSchedule> adaptive_;             // by slot, then drafter
+  std::vector<AdaptiveDraftController> ema_draft_;             // by slot, then drafter
+  std::vector<AdaptiveDraftController> ema_history_;           // by slot
   std::vector<execution::AcceptanceProfile> history_profile_;  // by slot (unserialized)
   execution::VerifyWidthSelector verify_width_;
   execution::VerifyBucketCosts verify_buckets_;

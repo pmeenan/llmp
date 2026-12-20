@@ -1307,8 +1307,8 @@ TEST(ImageGenerationGpu, ImportedQ4CompletesAndRepeatsWithoutInheritedNumerics) 
                                                     : fs::path(models) / "references" /
                                                           "qwen-image-2.1" / "native" / "ref512";
   std::error_code error;
-  if (const auto absent = llmp::test_support::AbsentPublished(std::array{composition},
-                                                              store.string());
+  if (const auto absent =
+          llmp::test_support::AbsentPublished(std::array{composition}, store.string());
       !absent.empty())
     GTEST_SKIP() << absent;
   if (!fs::is_directory(store / composition, error) ||
@@ -1696,8 +1696,8 @@ TEST(ImageGenerationGpu, ServerSwapsRetainStateAcrossImageGeometryGrowth) {
   if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   const std::string gemma = GemmaStore();
-  if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string("gemma2")},
-                                                              gemma);
+  if (const auto absent =
+          llmp::test_support::AbsentPublished(std::array{std::string("gemma2")}, gemma);
       !absent.empty())
     GTEST_SKIP() << absent;
   ASSERT_FALSE(gemma.empty());
@@ -1732,8 +1732,8 @@ TEST(ImageGenerationGpu, OrdinaryServerConsumesInstalledSourceAndRequests) {
   if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   const std::string gemma = GemmaStore();
-  if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string("gemma2")},
-                                                              gemma);
+  if (const auto absent =
+          llmp::test_support::AbsentPublished(std::array{std::string("gemma2")}, gemma);
       !absent.empty())
     GTEST_SKIP() << absent;
   ASSERT_FALSE(gemma.empty());

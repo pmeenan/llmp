@@ -22,6 +22,7 @@
 #include "components/step.h"
 #include "engine/paged_node.h"
 #include "engine/step_inputs.h"
+#include "fake_step_source.h"
 #include "ir/builder.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -33,7 +34,6 @@
 #include "spec/mapping.h"
 #include "spec/mappings/embedding_gemma2.h"
 #include "spec/spec.h"
-#include "fake_step_source.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -347,8 +347,8 @@ TEST(EmbeddingPackedWaveTest, StatelessAttentionZeroCrossSequenceContamination) 
         const auto solo_out = run_attn(
             std::span(q_data).subspan(cur * kHeadDim * kHeads, len * kHeadDim * kHeads),
             std::span(k_data).subspan(cur * kHeadDim * kKvHeads, len * kHeadDim * kKvHeads),
-            std::span(v_data).subspan(cur * kHeadDim * kKvHeads, len * kHeadDim * kKvHeads),
-            solo_b, len, params);
+            std::span(v_data).subspan(cur * kHeadDim * kKvHeads, len * kHeadDim * kKvHeads), solo_b,
+            len, params);
         for (std::uint64_t i = 0; i < solo_out.size(); ++i) {
           EXPECT_NEAR(packed_out[(cur * kHeadDim * kHeads) + i], solo_out[i], 1e-6F)
               << "solo parity mismatch in seq " << s;
@@ -461,18 +461,21 @@ TEST(EmbeddingPackedWaveTest, RefusesPackedFallbackAndUnpackedStatelessAttnAndPa
   std::vector<ir::TensorId> weights(attn_def->roles.size());
   for (std::size_t i = 0; i < attn_def->roles.size(); ++i) {
     const auto name = attn_def->roles[i].name;
-    if (name == "norm") weights[i] = w_norm;
-    else if (name == "q") weights[i] = w_q;
-    else if (name == "k") weights[i] = w_k;
-    else if (name == "v") weights[i] = w_v;
-    else if (name == "output") weights[i] = w_o;
+    if (name == "norm")
+      weights[i] = w_norm;
+    else if (name == "q")
+      weights[i] = w_q;
+    else if (name == "k")
+      weights[i] = w_k;
+    else if (name == "v")
+      weights[i] = w_v;
+    else if (name == "output")
+      weights[i] = w_o;
   }
   components::Fragment frag{
-      .b = b,
-      .instance = *inst,
-      .step = step,
-      .stream = x,
-      .weight = [&](std::uint16_t role) { return weights[role]; }};
+      .b = b, .instance = *inst, .step = step, .stream = x, .weight = [&](std::uint16_t role) {
+        return weights[role];
+      }};
   auto emitted = attn_def->emit(frag);
   ASSERT_FALSE(emitted.has_value());
   EXPECT_NE(emitted.error().find("packed stateless segments require fused stateless attention"),

@@ -694,7 +694,8 @@ TEST_F(ComponentBindingsTest, ActualStoredSourcePlansLowersAndBindsWithoutDevice
 }
 #endif
 
-TEST_F(ComponentBindingsTest, UntiedEmbeddingTokenIsRowTableCandidateWhileTiedAndLegacyStayResident) {
+TEST_F(ComponentBindingsTest,
+       UntiedEmbeddingTokenIsRowTableCandidateWhileTiedAndLegacyStayResident) {
   // 1. Untied embedding.token with exclusive kTable group (.rows = true) and
   //    optional norm in kGlobal -> admitted as row-table candidate.
   {

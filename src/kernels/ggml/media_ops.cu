@@ -138,9 +138,9 @@ template <bool kTransposed, int kTileM>
 __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
     ConvGemmKernel(WeightView w, const float* __restrict__ x, WeightView bias, bool has_bias,
                    float* __restrict__ out, ConvShape s, int groups, GemmTaps taps) {
-  constexpr int kAO_Stride = kTileM / 4;   // 16 for M=64, 32 for M=128
+  constexpr int kAO_Stride = kTileM / 4;  // 16 for M=64, 32 for M=128
   constexpr int kB_Rows = kTileM == 128 ? 4 : 8;
-  constexpr int kA1_Off = kTileM / 2;      // 32 for M=64, 64 for M=128
+  constexpr int kA1_Off = kTileM / 2;  // 32 for M=64, 64 for M=128
   // A's rows padded by 4 (16 bytes): the r-major stores hit 16 banks, not 2.
   __shared__ __align__(16) float as[2][kGemmK][kTileM + 4];
   __shared__ __align__(16) float bs[2][kGemmK][kGemmN];
@@ -194,9 +194,8 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
   const bool a_vec_valid = a_vec_og < s.ocg;
   const float* __restrict__ a_vec_row =
       a_vec4 && a_vec_valid ? (w_f32_ptr + (((g * s.ocg) + a_vec_og) * w_nb2)) : nullptr;
-  const bool b_in_bounds =
-      !kTransposed && col_valid && ((col * s.stride) - s.padding >= 0) &&
-      ((col * s.stride) + ((s.k - 1) * s.dilation) - s.padding < s.t_in);
+  const bool b_in_bounds = !kTransposed && col_valid && ((col * s.stride) - s.padding >= 0) &&
+                           ((col * s.stride) + ((s.k - 1) * s.dilation) - s.padding < s.t_in);
   const int b_base_t = (col * s.stride) - s.padding;
   int a_cur_c = a_r / step_mod;
   int a_cur_k = a_r % step_mod;
@@ -464,11 +463,9 @@ __global__ void LstmCoopKernel(const float* __restrict__ xp, std::int64_t xp_nb1
   const int lane = static_cast<int>(threadIdx.x % WARP_SIZE);
   const int warp = static_cast<int>(threadIdx.x / WARP_SIZE);
   const int warps = static_cast<int>(blockDim.x / WARP_SIZE);
-  const bool f32_vec4 = w.type == 0 && w.nb[0] == 1 && (hidden % 4) == 0 &&
-                        (w.nb[1] % 4) == 0 &&
+  const bool f32_vec4 = w.type == 0 && w.nb[0] == 1 && (hidden % 4) == 0 && (w.nb[1] % 4) == 0 &&
                         (reinterpret_cast<std::uintptr_t>(w.data) % 16U) == 0U;
-  const float4* __restrict__ w_f4 =
-      f32_vec4 ? reinterpret_cast<const float4*>(w.data) : nullptr;
+  const float4* __restrict__ w_f4 = f32_vec4 ? reinterpret_cast<const float4*>(w.data) : nullptr;
   const int h4 = hidden / 4;
   const std::int64_t w_nb1_f4 = w.nb[1] / 4;
   float* __restrict__ out_b = out + (static_cast<std::int64_t>(b) * steps * hidden);
@@ -694,9 +691,8 @@ std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* n
               sizeof(float) * static_cast<std::size_t>(hidden + (5 * chunk));
           int active_per_sm = 0;
           if (coop_smem <= static_cast<std::size_t>(max_smem) &&
-              cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_sm, LstmCoopKernel,
-                                                            kCoopThreads, coop_smem) ==
-                  cudaSuccess &&
+              cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &active_per_sm, LstmCoopKernel, kCoopThreads, coop_smem) == cudaSuccess &&
               active_per_sm * sms >= blocks_per_seq * batch) {
             const dim3 grid(static_cast<unsigned>(blocks_per_seq), static_cast<unsigned>(batch), 1);
             const dim3 block(kCoopThreads, 1, 1);
@@ -706,8 +702,8 @@ std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* n
             int bps_arg = blocks_per_seq;
             std::int64_t nb1_arg = xp_nb1;
             std::int64_t nb2_arg = xp_nb2;
-            void* args[] = {&xp_data, &nb1_arg, &nb2_arg, &w_view,  &h0,     &c0,
-                            &out_data, &h_arg,  &s_arg,   &rev_bool, &bps_arg};
+            void* args[] = {&xp_data,  &nb1_arg, &nb2_arg, &w_view,   &h0,     &c0,
+                            &out_data, &h_arg,   &s_arg,   &rev_bool, &bps_arg};
             CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(LstmCoopKernel),
                                                    grid, block, args, coop_smem, context.stream()));
             return;
@@ -756,8 +752,7 @@ __global__ void InstanceNormAffineKernel(const float* __restrict__ x, const floa
   const int lane = tid % WARP_SIZE;
   const int warp = tid / WARP_SIZE;
 
-  const bool vec4 = (t_len % 4) == 0 &&
-                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+  const bool vec4 = (t_len % 4) == 0 && (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
   const int t4 = t_len / 4;
 
@@ -841,8 +836,7 @@ __global__ void SnakeAlphaKernel(const float* __restrict__ x, const float* __res
   const float inv_a = 1.0f / a;
   const float* __restrict__ row = x + (static_cast<std::int64_t>(row_idx) * plane);
   float* __restrict__ out_row = out + (static_cast<std::int64_t>(row_idx) * plane);
-  const bool vec4 = (plane % 4) == 0 &&
-                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+  const bool vec4 = (plane % 4) == 0 && (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
   const std::int64_t idx = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (vec4) {
@@ -853,9 +847,9 @@ __global__ void SnakeAlphaKernel(const float* __restrict__ x, const float* __res
     const float s1 = sinf(v.y * a);
     const float s2 = sinf(v.z * a);
     const float s3 = sinf(v.w * a);
-    reinterpret_cast<float4*>(out_row)[idx] = make_float4(
-        fmaf(s0 * s0, inv_a, v.x), fmaf(s1 * s1, inv_a, v.y),
-        fmaf(s2 * s2, inv_a, v.z), fmaf(s3 * s3, inv_a, v.w));
+    reinterpret_cast<float4*>(out_row)[idx] =
+        make_float4(fmaf(s0 * s0, inv_a, v.x), fmaf(s1 * s1, inv_a, v.y), fmaf(s2 * s2, inv_a, v.z),
+                    fmaf(s3 * s3, inv_a, v.w));
   } else {
     if (idx >= plane) return;
     const float xv = row[idx];
@@ -907,8 +901,7 @@ __global__ void WeightNormKernel(const float* __restrict__ v, const float* __res
   const int lane = tid % WARP_SIZE;
   const int warp = tid / WARP_SIZE;
   const int warps = static_cast<int>(blockDim.x) / WARP_SIZE;
-  const bool vec4 = (inner % 4) == 0 &&
-                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+  const bool vec4 = (inner % 4) == 0 && (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
   const int i4 = inner / 4;
   float sum_sq = 0.0f;
@@ -1002,8 +995,7 @@ std::expected<void, KernelFailure> RunSnakeAlpha(LaunchContext& launch, ggml_ten
     const ggml_tensor* alpha = node->src[1];
     const std::int64_t plane = x->ne[0] * x->ne[1];
     const unsigned rows = static_cast<unsigned>(x->ne[2] * x->ne[3]);
-    const bool vec4 = (plane % 4) == 0 &&
-                      (reinterpret_cast<std::uintptr_t>(x->data) % 16U) == 0U &&
+    const bool vec4 = (plane % 4) == 0 && (reinterpret_cast<std::uintptr_t>(x->data) % 16U) == 0U &&
                       (reinterpret_cast<std::uintptr_t>(node->data) % 16U) == 0U;
     const std::int64_t items = vec4 ? (plane / 4) : plane;
     const unsigned bx = static_cast<unsigned>((items + kThreads - 1) / kThreads);

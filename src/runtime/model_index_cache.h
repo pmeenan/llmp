@@ -337,8 +337,7 @@ class ModelLifecycleRegistry {
   // immediately; cache misses enter kPendingRegistration; shallow check
   // failures enter kFailed without failing startup.
   void ScanInstalled(const std::filesystem::path& installed_dir,
-                     const std::filesystem::path& state_dir,
-                     const ModelIndexEnvironment& env,
+                     const std::filesystem::path& state_dir, const ModelIndexEnvironment& env,
                      std::span<const ArtifactTarget> targets = {});
 
   // Starts the post-readiness background registration worker for all models
@@ -372,9 +371,11 @@ class ModelLifecycleRegistry {
 
   // Acquires (or builds on first use inside an F reservation) the revocable
   // detail/plans for `name_or_id`.
-  std::expected<DetailLease, RegistrationRefusal> AcquireDetail(
-      std::string_view name_or_id, catalog::Catalog& catalog, catalog::DomainId domain,
-      std::uint64_t f_budget_cap, const DetailBuilderFn& builder);
+  std::expected<DetailLease, RegistrationRefusal> AcquireDetail(std::string_view name_or_id,
+                                                                catalog::Catalog& catalog,
+                                                                catalog::DomainId domain,
+                                                                std::uint64_t f_budget_cap,
+                                                                const DetailBuilderFn& builder);
 
   // Marks whether the model currently has resident/loading chunks (preventing
   // idle detail drop while true).

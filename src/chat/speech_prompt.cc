@@ -210,7 +210,8 @@ std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsContr
   }
   codec.push_back(controls.codec_pad);
   for (std::size_t i = 0; i < codec.size(); ++i) {
-    if (cloned_idx && i == *cloned_idx) out.speaker_row = static_cast<std::uint32_t>(out.tokens.size());
+    if (cloned_idx && i == *cloned_idx)
+      out.speaker_row = static_cast<std::uint32_t>(out.tokens.size());
     row(codec[i], i + 1 < codec.size() ? controls.tts_pad : controls.tts_bos,
         codec[i] >= 0 ? codec[i] : controls.codec_pad);
   }

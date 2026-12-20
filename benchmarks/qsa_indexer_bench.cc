@@ -65,8 +65,7 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
   void* allocation = nullptr;
   Check(cudaMalloc(&allocation, fixture_bytes));
   Check(cudaMemset(allocation, 0, fixture_bytes));
-  const std::vector<std::int32_t> positions(rows,
-                                            static_cast<std::int32_t>(blocks * ratio - 1));
+  const std::vector<std::int32_t> positions(rows, static_cast<std::int32_t>(blocks * ratio - 1));
   Check(cudaMemcpy(static_cast<char*>(allocation) + position_offset, positions.data(),
                    positions.size() * 4, cudaMemcpyHostToDevice));
   std::vector<std::int32_t> block_positions(std::size_t{4} * blocks);
@@ -145,8 +144,7 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
           return {};
         }));
     const std::size_t per_select = rows <= kg::kQsaTopKVecRows ? 2U : 3U;
-    if (graph.nodes() != kNodes * per_select)
-      Fail("capture has the wrong paid kernel count");
+    if (graph.nodes() != kNodes * per_select) Fail("capture has the wrong paid kernel count");
     // Poison output before a replay proves the captured graph writes the output.
     Check(cudaMemset(output->data, 0x7b, output_bytes));
     Check(cudaDeviceSynchronize());

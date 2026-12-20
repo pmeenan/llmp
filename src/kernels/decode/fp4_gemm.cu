@@ -231,11 +231,11 @@ std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf
                .bf16_c = bf16_c};
   const std::size_t bytes =
       residual
-          ? (bf16_c ? (bf16_out
-                           ? ResidualBf16::Op::get_workspace_size(ArgumentsOf<ResidualBf16>(g, dev))
-                           : ResidualBf16C::Op::get_workspace_size(
-                                 ArgumentsOf<ResidualBf16C>(g, dev)))
-                    : Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev)))
+          ? (bf16_c
+                 ? (bf16_out
+                        ? ResidualBf16::Op::get_workspace_size(ArgumentsOf<ResidualBf16>(g, dev))
+                        : ResidualBf16C::Op::get_workspace_size(ArgumentsOf<ResidualBf16C>(g, dev)))
+                 : Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev)))
       : bf16_out ? PlainBf16::Op::get_workspace_size(ArgumentsOf<PlainBf16>(g, dev))
                  : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
   return (bytes + 255) / 256 * 256;
@@ -252,8 +252,7 @@ int Run(const Gemm& gemm, void* stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   if (gemm.c != nullptr) {
     if (gemm.bf16_c) {
-      return gemm.bf16_out ? RunOf<ResidualBf16>(gemm, dev, s)
-                           : RunOf<ResidualBf16C>(gemm, dev, s);
+      return gemm.bf16_out ? RunOf<ResidualBf16>(gemm, dev, s) : RunOf<ResidualBf16C>(gemm, dev, s);
     }
     return RunOf<Residual>(gemm, dev, s);
   }

@@ -4220,7 +4220,8 @@ TEST_F(ImportWriterTest, ArchivedInklingDsparkSidecarImportsThroughCli) {
   add_t("norm.weight", "BF16", {16});
   add_t("unembed.weight", "BF16", {32, 16});
   for (int l = 0; l < 24; ++l) {
-    const auto at = [&](std::string_view rest, std::string dtype, std::vector<std::uint64_t> shape) {
+    const auto at = [&](std::string_view rest, std::string dtype,
+                        std::vector<std::uint64_t> shape) {
       add_t(std::format("layers.{}.{}", l, rest), std::move(dtype), std::move(shape));
     };
     at("attn.attn_sink_proj.weight", "BF16", {2, 16});
@@ -4297,19 +4298,20 @@ TEST_F(ImportWriterTest, ArchivedInklingDsparkSidecarImportsThroughCli) {
   add_m("markov_head.hidden_out.bias", {16});
   const auto mtp_bytes = fixtures::Shard(mtp_entries);
 
-  const std::vector<std::byte> cfg_bytes(reinterpret_cast<const std::byte*>(kConfig.data()),
-                                         reinterpret_cast<const std::byte*>(kConfig.data()) +
-                                             kConfig.size());
+  const std::vector<std::byte> cfg_bytes(
+      reinterpret_cast<const std::byte*>(kConfig.data()),
+      reinterpret_cast<const std::byte*>(kConfig.data()) + kConfig.size());
   Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
   Write(revision / "config.json", cfg_bytes);
   Write(revision / "model.safetensors", model_bytes);
   Write(revision / "mtp.safetensors", mtp_bytes);
-  Write(revision / "llmp-archive.json",
-        std::format(
-            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/inkling","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}},{{"path":"mtp.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"bf16","files":["model.safetensors","mtp.safetensors"]}}]}})",
-            cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
-            model_bytes.size(), base::ToHex(base::Sha256().Update(model_bytes).Finish()),
-            mtp_bytes.size(), base::ToHex(base::Sha256().Update(mtp_bytes).Finish())));
+  Write(
+      revision / "llmp-archive.json",
+      std::format(
+          R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/inkling","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}},{{"path":"mtp.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"bf16","files":["model.safetensors","mtp.safetensors"]}}]}})",
+          cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
+          model_bytes.size(), base::ToHex(base::Sha256().Update(model_bytes).Finish()),
+          mtp_bytes.size(), base::ToHex(base::Sha256().Update(mtp_bytes).Finish())));
 
   // First import the target artifact using a plain (non-archive) copy so we
   // have a valid --target ID in --store.
@@ -4440,17 +4442,18 @@ TEST_F(ImportWriterTest, ArchivedWhisperCompositionRecordsCatalogEvent) {
   add("model.decoder.layer_norm.bias", {kD});
 
   const auto shard_bytes = fixtures::Shard(entries);
-  const std::vector<std::byte> cfg_bytes(reinterpret_cast<const std::byte*>(cfg.data()),
-                                         reinterpret_cast<const std::byte*>(cfg.data()) +
-                                             cfg.size());
+  const std::vector<std::byte> cfg_bytes(
+      reinterpret_cast<const std::byte*>(cfg.data()),
+      reinterpret_cast<const std::byte*>(cfg.data()) + cfg.size());
   Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
   Write(revision / "config.json", cfg_bytes);
   Write(revision / "model.safetensors", shard_bytes);
-  Write(revision / "llmp-archive.json",
-        std::format(
-            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"f32","files":["model.safetensors"]}}]}})",
-            cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
-            shard_bytes.size(), base::ToHex(base::Sha256().Update(shard_bytes).Finish())));
+  Write(
+      revision / "llmp-archive.json",
+      std::format(
+          R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"f32","files":["model.safetensors"]}}]}})",
+          cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
+          shard_bytes.size(), base::ToHex(base::Sha256().Update(shard_bytes).Finish())));
 
   const std::string rev_s = revision.string();
   const std::string store_s = store.string();
@@ -4520,8 +4523,11 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
         ref.weights.push_back({.role = std::string(w.role), .tensor = std::string(w.tensor)});
       auto params = components::Params::Of(def->params, ref);
       ASSERT_TRUE(params.has_value()) << node->component_kind << ": " << params.error();
-      components::Instance inst{
-          .def = def, .ref = &ref, .params = *params, .stage = {}, .site = components::Site::kLayer};
+      components::Instance inst{.def = def,
+                                .ref = &ref,
+                                .params = *params,
+                                .stage = {},
+                                .site = components::Site::kLayer};
       ASSERT_NE(def->shapes, nullptr) << node->component_kind;
       auto shapes = def->shapes(inst);
       ASSERT_TRUE(shapes.has_value()) << node->component_kind << ": " << shapes.error();
@@ -4599,7 +4605,9 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
       fixtures::AppendText(pkl, "J");
       fixtures::Append(pkl, st, 4);
     }
-    fixtures::AppendText(pkl, "t\x89" "ccollections\nOrderedDict\n)RtR");
+    fixtures::AppendText(pkl,
+                         "t\x89"
+                         "ccollections\nOrderedDict\n)RtR");
   }
   fixtures::AppendText(pkl, "u.");
 
@@ -4660,8 +4668,10 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
       {"archive/data/0", storage_bytes},
   });
 
-  const std::string good_cfg = R"({"istftnet":{"gen_istft_hop_size":5},"plbert":{"hidden_size":768}})";
-  const std::string bad_cfg  = R"({"istftnet":{"gen_istft_hop_size":6},"plbert":{"hidden_size":768}})";
+  const std::string good_cfg =
+      R"({"istftnet":{"gen_istft_hop_size":5},"plbert":{"hidden_size":768}})";
+  const std::string bad_cfg =
+      R"({"istftnet":{"gen_istft_hop_size":6},"plbert":{"hidden_size":768}})";
   ASSERT_EQ(good_cfg.size(), bad_cfg.size());
 
   const auto root = dir_ / "archive";
@@ -4669,11 +4679,12 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
   const auto store = dir_ / "store";
   Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
   Write(revision / "kokoro-v1_0.pth", pth_bytes);
-  Write(revision / "llmp-archive.json",
-        std::format(
-            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/kokoro","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"kokoro-v1_0.pth","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[]}})",
-            good_cfg.size(), base::ToHex(base::Sha256().Update(good_cfg).Finish()),
-            pth_bytes.size(), base::ToHex(base::Sha256().Update(pth_bytes).Finish())));
+  Write(
+      revision / "llmp-archive.json",
+      std::format(
+          R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/kokoro","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"kokoro-v1_0.pth","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[]}})",
+          good_cfg.size(), base::ToHex(base::Sha256().Update(good_cfg).Finish()), pth_bytes.size(),
+          base::ToHex(base::Sha256().Update(pth_bytes).Finish())));
 
   // 1. Same-size corrupted config.json must be rejected by archive SHA-256 check.
   Write(revision / "config.json", bad_cfg);
@@ -4731,7 +4742,8 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
 
 TEST_F(ImportWriterTest, GgufFileArchiveVariantSelectsAndIdentifies) {
   const auto root = dir_ / "archive_gguf_file";
-  const auto revision = root / "hf/unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1";
+  const auto revision =
+      root / "hf/unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1";
   const auto bytes = Gguf(Tiny());
   Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
   const std::string rel = "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file";

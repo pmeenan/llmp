@@ -1508,7 +1508,8 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
   auto reg = llmp::execution::Registry::Create(std::move(impls));
   ASSERT_TRUE(reg.has_value()) << reg.error().detail;
 
-  const auto rows = llmp::execution::FormatCoverage(*reg, 121, llmp::execution::FeaturesForArch(121));
+  const auto rows =
+      llmp::execution::FormatCoverage(*reg, 121, llmp::execution::FeaturesForArch(121));
   EXPECT_EQ(rows.size(), 105U);
 
   for (const auto& r : rows) {
@@ -2092,8 +2093,8 @@ TEST_F(GgmlCublasTest, SmallMF32GemmKernelMatchesReferenceAndChecksAlignment) {
     ASSERT_TRUE(ran.has_value()) << ran.error().detail;
     Finish();
 
-    const std::vector<float> got = Download(reinterpret_cast<std::uintptr_t>(y->data),
-                                            static_cast<std::size_t>(tc.m * tc.n));
+    const std::vector<float> got =
+        Download(reinterpret_cast<std::uintptr_t>(y->data), static_cast<std::size_t>(tc.m * tc.n));
     for (float gv : got) {
       ASSERT_TRUE(std::isfinite(gv));
     }

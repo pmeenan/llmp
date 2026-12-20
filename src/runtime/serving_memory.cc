@@ -559,7 +559,7 @@ bool Server::DeleteSpilledPast(std::uint64_t extra, SpillView view,
   std::size_t deleted = 0;
   std::uint64_t deleted_bytes = 0;
   bool fits = false;
-  std::vector<const Llm::Branch*> tried;  // retained files released, or refused
+  std::vector<const Llm::Branch*> tried;        // retained files released, or refused
   std::vector<spill::EntryId> dropped_entries;  // the entry store's, each tried once
   std::size_t deleted_entries = 0;
   for (;;) {

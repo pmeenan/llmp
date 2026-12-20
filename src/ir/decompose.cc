@@ -1258,7 +1258,8 @@ Outputs DecomposeGatedShortConv(D& d, const ParamBytes& params) {
   const std::size_t owners = d.count() >= 3 ? d.count() - 3 : 0;
   if (!d.check(d.count() >= 3 && p.owners == owners && owners >= 1 &&
                    owners <= kGatedShortConvOwnersMax && p.save_bx <= 1,
-               GraphError::kParams, "gated_short_conv requires 1..6 owners and save_bx in {0, 1}")) {
+               GraphError::kParams,
+               "gated_short_conv requires 1..6 owners and save_bx in {0, 1}")) {
     return {};
   }
   const TensorDesc bcxt = d.t(d.s(0));
@@ -1282,10 +1283,8 @@ Outputs DecomposeGatedShortConv(D& d, const ParamBytes& params) {
   const TensorDesc bd = d.t(bcx_packed);
   const Nb slice_nb{bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]};
   const TensorId b_gate = b.Cont(b.View(bcx_packed, S(width, total), slice_nb, 0));
-  const TensorId c_gate =
-      b.Cont(b.View(bcx_packed, S(width, total), slice_nb, width * bd.nb[0]));
-  const TensorId x_in =
-      b.Cont(b.View(bcx_packed, S(width, total), slice_nb, 2 * width * bd.nb[0]));
+  const TensorId c_gate = b.Cont(b.View(bcx_packed, S(width, total), slice_nb, width * bd.nb[0]));
+  const TensorId x_in = b.Cont(b.View(bcx_packed, S(width, total), slice_nb, 2 * width * bd.nb[0]));
   const TensorId bx = b.Mul(b_gate, x_in);
   const TensorId bx3 = b.Reshape(bx, S(width, total, 1));
   const TensorId c3 = b.Reshape(c_gate, S(width, total, 1));
@@ -1297,8 +1296,7 @@ Outputs DecomposeGatedShortConv(D& d, const ParamBytes& params) {
     const TensorDesc hd = d.t(d.s(3 + o));
     if (!d.check(hd.format.encoding == format::Encoding::kF32 &&
                      hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * width,
-                 GraphError::kShape,
-                 "gated_short_conv history must be F32 of (K-1)*C elements")) {
+                 GraphError::kShape, "gated_short_conv history must be F32 of (K-1)*C elements")) {
       return {};
     }
     histories[o] = b.Reshape(d.Packed(d.s(3 + o)), S(hist, width, 1));
@@ -1306,11 +1304,10 @@ Outputs DecomposeGatedShortConv(D& d, const ParamBytes& params) {
   TensorId joined{};
   for (std::size_t o = 0; o < owners; ++o) {
     const TensorId mine_bx =
-        owners == 1
-            ? bx3
-            : b.View(bx3, S(width, n, 1),
-                     Nb{bx3d.nb[0], bx3d.nb[1], bx3d.nb[1] * n, bx3d.nb[1] * n},
-                     o * n * bx3d.nb[1]);
+        owners == 1 ? bx3
+                    : b.View(bx3, S(width, n, 1),
+                             Nb{bx3d.nb[0], bx3d.nb[1], bx3d.nb[1] * n, bx3d.nb[1] * n},
+                             o * n * bx3d.nb[1]);
     const TensorId mine_c =
         owners == 1
             ? c3
@@ -1896,10 +1893,10 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
       sd.format.encoding == format::Encoding::kQ16_0) {
     state_in = b.Convert(state_in, format::Encoding::kF32);
   }
-  const Outputs ran = b.Fused(
-      FusedKind::kSsmScan,
-      std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate_t, dt_t, state_in},
-      SsmScanParams{});
+  const Outputs ran =
+      b.Fused(FusedKind::kSsmScan,
+              std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate_t, dt_t, state_in},
+              SsmScanParams{});
   if (!b.ok()) {
     return {};
   }
@@ -2026,11 +2023,10 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
         d.t(state_leaf).format.encoding == format::Encoding::kQ16_0) {
       state = b.Convert(state, format::Encoding::kF32);
     }
-    const Outputs ran = b.Fused(
-        FusedKind::kSsmScan,
-        std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), slice_gate(gate_root, o),
-                   slice_gate(dt_root, o), state},
-        SsmScanParams{});
+    const Outputs ran = b.Fused(FusedKind::kSsmScan,
+                                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
+                                           slice_gate(gate_root, o), slice_gate(dt_root, o), state},
+                                SsmScanParams{});
     if (!b.ok()) {
       return {};
     }
@@ -4056,8 +4052,9 @@ Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
     return {};
   }
   const bool is_fp8 = cache_enc == format::Encoding::kF8E4M3;
-  if (is_fp8 && !d.check(p.kv_lora_rank % 128 == 0 && p.qk_rope_dim % 8 == 0, GraphError::kShape,
-                         "FP8 latent KV cache requires kv_lora_rank % 128 == 0 and qk_rope_dim % 8 == 0")) {
+  if (is_fp8 &&
+      !d.check(p.kv_lora_rank % 128 == 0 && p.qk_rope_dim % 8 == 0, GraphError::kShape,
+               "FP8 latent KV cache requires kv_lora_rank % 128 == 0 and qk_rope_dim % 8 == 0")) {
     return {};
   }
   const std::uint64_t expected_ne0 =
@@ -4090,9 +4087,8 @@ Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
   if (!b.ok()) return {};
   const std::uint64_t el = 4;
   const std::uint64_t kva_stride = kva_t.ne(0) * el;
-  const TensorId c_kv = b.Cont(b.View(
-      kva_packed, S(p.kv_lora_rank, rows),
-      Nb{el, kva_stride, kva_stride * rows, kva_stride * rows}, 0));
+  const TensorId c_kv = b.Cont(b.View(kva_packed, S(p.kv_lora_rank, rows),
+                                      Nb{el, kva_stride, kva_stride * rows, kva_stride * rows}, 0));
   const TensorId c_norm = b.Mul(b.RmsNorm(c_kv, p.eps), kv_a_norm);
   TensorId k_rows{};
   if (p.qk_rope_dim > 0) {
@@ -4134,9 +4130,9 @@ Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
                row_offset * k_desc.nb[1]);
     if (is_fp8) {
       const TensorDesc cache_t = d.t(cache);
-      const TensorId cache_view =
-          b.View(cache, S(kd, cache_t.ne(1)),
-                 Nb{1, expected_ne0, expected_ne0 * cache_t.ne(1), expected_ne0 * cache_t.ne(1)}, 0);
+      const TensorId cache_view = b.View(
+          cache, S(kd, cache_t.ne(1)),
+          Nb{1, expected_ne0, expected_ne0 * cache_t.ne(1), expected_ne0 * cache_t.ne(1)}, 0);
       b.CacheStore(cache_view, slice, store);
     } else {
       b.CacheStore(cache, slice, store);

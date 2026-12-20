@@ -753,24 +753,23 @@ Out InferPreparedI16ProductGlu(const Ctx& c) {
   const auto& x = *c.src(2);
   const auto& p = *c.src(3);
   const auto params = c.params<GluParams>();
-  const bool kind_ok = params.kind == GluKind::kSwiGlu || params.kind == GluKind::kGeGluErf ||
-                       params.kind == GluKind::kGeGluTanh ||
-                       (params.kind == GluKind::kSwiGluClamp && std::isfinite(params.limit) &&
-                        params.limit > 0.0F) ||
-                       (params.kind == GluKind::kSwiGluSoftcap && std::isfinite(params.limit) &&
-                        params.limit > 0.0F && std::isfinite(params.up_limit) &&
-                        params.up_limit > 0.0F);
+  const bool kind_ok =
+      params.kind == GluKind::kSwiGlu || params.kind == GluKind::kGeGluErf ||
+      params.kind == GluKind::kGeGluTanh ||
+      (params.kind == GluKind::kSwiGluClamp && std::isfinite(params.limit) &&
+       params.limit > 0.0F) ||
+      (params.kind == GluKind::kSwiGluSoftcap && std::isfinite(params.limit) &&
+       params.limit > 0.0F && std::isfinite(params.up_limit) && params.up_limit > 0.0F);
   LLMP_TRY(Want(
       params.arithmetic == ProductArithmetic::kBlock32I16F32 && !params.swapped && kind_ok &&
           g.format.encoding == Encoding::kQ8_0 && u.format.encoding == Encoding::kQ8_0 &&
           format::IsSinglePartBlockOrDense(g.format.layout) &&
-          format::IsSinglePartBlockOrDense(u.format.layout) &&
-          g.shape().ne == u.shape().ne && x.format.encoding == Encoding::kF32 &&
-          x.format.layout == format::Layout::kDense && g.ne(0) > 0 && g.ne(0) < (1ULL << 30) &&
-          g.ne(0) % 32 == 0 && g.ne(1) > 0 && g.ne(1) < (1ULL << 31) && g.ne(2) == 1 &&
-          g.ne(3) == 1 && x.ne(0) == g.ne(0) && x.ne(1) > 0 && x.ne(1) <= 16 && x.ne(2) == 1 &&
-          x.ne(3) == 1 && p.format.encoding == Encoding::kU8 &&
-          p.format.layout == format::Layout::kDense &&
+          format::IsSinglePartBlockOrDense(u.format.layout) && g.shape().ne == u.shape().ne &&
+          x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
+          g.ne(0) > 0 && g.ne(0) < (1ULL << 30) && g.ne(0) % 32 == 0 && g.ne(1) > 0 &&
+          g.ne(1) < (1ULL << 31) && g.ne(2) == 1 && g.ne(3) == 1 && x.ne(0) == g.ne(0) &&
+          x.ne(1) > 0 && x.ne(1) <= 16 && x.ne(2) == 1 && x.ne(3) == 1 &&
+          p.format.encoding == Encoding::kU8 && p.format.layout == format::Layout::kDense &&
           p.shape().ne == S((x.ne(0) / 32) * kI16PreparedBlockBytes, x.ne(1)).ne && IsContiguous(p),
       c,
       "prepared I16 GLU product requires sealed arithmetic, matching Q8_0 weights, and block72 "
@@ -1516,9 +1515,9 @@ Out InferSsmScan(const Ctx& c) {
   const std::uint64_t h = v.ne(1);
   const std::uint64_t t = v.ne(2);
   const std::uint64_t b = v.ne(3);
-  const bool g_ok = p.mul_a ? (g.shape().ne == S(1, h, 1, 1).ne)
-                            : ((g.ne(0) == 1 || g.ne(0) == sk) && g.ne(1) == h && g.ne(2) == t &&
-                               g.ne(3) == b);
+  const bool g_ok =
+      p.mul_a ? (g.shape().ne == S(1, h, 1, 1).ne)
+              : ((g.ne(0) == 1 || g.ne(0) == sk) && g.ne(1) == h && g.ne(2) == t && g.ne(3) == b);
   LLMP_TRY(Want(k.shape().ne == q.shape().ne && q.ne(2) == t && h % q.ne(1) == 0 &&
                     b % q.ne(3) == 0 && g_ok && beta.shape().ne == S(1, h, t, b).ne &&
                     state.shape().ne == S(sk, sv, h, b).ne,
@@ -2064,8 +2063,8 @@ Out InferGdnOwnersCommitStep(const Ctx& c) {
     if (conv.format.encoding != format::Encoding::kF32 ||
         gate.format.encoding != format::Encoding::kF32 ||
         beta.format.encoding != format::Encoding::kF32 || hv == 0 || hv % p.k_heads != 0 ||
-        conv.ne(0) != ((2 * std::uint64_t{p.k_heads}) + hv) * p.head ||
-        conv.ne(1) != p.max_rows || conv.ne(2) != 1 || conv.ne(3) != 1 ||
+        conv.ne(0) != ((2 * std::uint64_t{p.k_heads}) + hv) * p.head || conv.ne(1) != p.max_rows ||
+        conv.ne(2) != 1 || conv.ne(3) != 1 ||
         (gate.ne(0) != hv && gate.ne(0) != std::uint64_t{p.head} * hv) ||
         gate.ne(1) != p.max_rows || gate.ne(2) != 1 || gate.ne(3) != 1 ||
         beta.ne(1) != p.max_rows || beta.ne(2) != 1 || beta.ne(3) != 1) {

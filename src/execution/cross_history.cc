@@ -498,8 +498,8 @@ CrossHistoryPoolConfig CrossHistoryPool::ConfigForHostBytes(std::uint64_t total_
 CrossHistoryPool::CrossHistoryPool(CrossHistoryPoolConfig config)
     : config_(config), effective_max_total_bytes_(config.max_total_bytes) {
   config_.ring_capacity = CrossHistoryRing::NormalizedCapacity(config_.ring_capacity);
-  config_.max_ring_capacity =
-      std::max(config_.ring_capacity, CrossHistoryRing::NormalizedCapacity(config_.max_ring_capacity));
+  config_.max_ring_capacity = std::max(
+      config_.ring_capacity, CrossHistoryRing::NormalizedCapacity(config_.max_ring_capacity));
   if (!std::isfinite(config_.target_lookup_us) || config_.target_lookup_us <= 1.0) {
     config_.target_lookup_us = CrossHistoryRing::kDefaultTargetLookupUs;
   }
@@ -631,7 +631,8 @@ std::uint64_t CrossHistoryPool::ShrinkOrEvictTo(std::uint64_t target_bytes) {
       bool updated = false;
       {
         std::lock_guard lock(mu_);
-        if (auto it = index_.find(shrink_key); it != index_.end() && it->second->ring == to_shrink &&
+        if (auto it = index_.find(shrink_key); it != index_.end() &&
+                                               it->second->ring == to_shrink &&
                                                it->second->base_bytes != new_bytes) {
           if (it->second->base_bytes > new_bytes) {
             freed += it->second->base_bytes - new_bytes;

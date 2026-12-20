@@ -110,8 +110,8 @@ std::expected<HttpResponse, std::string> CallManagementApi(const Endpoint& ep,
       return std::unexpected(std::format("invalid IPv6 address '{}'", connect_ip));
     }
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-      return std::unexpected(std::format("cannot connect to management API [{}]:{}: {}",
-                                         connect_ip, ep.port, std::strerror(errno)));
+      return std::unexpected(std::format("cannot connect to management API [{}]:{}: {}", connect_ip,
+                                         ep.port, std::strerror(errno)));
     }
   } else {
     sockaddr_in addr{};
@@ -121,15 +121,15 @@ std::expected<HttpResponse, std::string> CallManagementApi(const Endpoint& ep,
       return std::unexpected(std::format("invalid IPv4 address '{}'", connect_ip));
     }
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-      return std::unexpected(std::format("cannot connect to management API {}:{}: {}",
-                                         connect_ip, ep.port, std::strerror(errno)));
+      return std::unexpected(std::format("cannot connect to management API {}:{}: {}", connect_ip,
+                                         ep.port, std::strerror(errno)));
     }
   }
 
   const std::string host_hdr =
       is_v6 ? std::format("[{}]:{}", ep.host, ep.port) : std::format("{}:{}", ep.host, ep.port);
-  std::string req = std::format("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", method,
-                                path, host_hdr);
+  std::string req =
+      std::format("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", method, path, host_hdr);
   if (method == "POST" || method == "DELETE" || method == "PUT" || method == "PATCH") {
     req += "Content-Type: application/json\r\n";
     req += std::format("Content-Length: {}\r\n", body.size());
@@ -237,9 +237,8 @@ int Models(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     return EmitApiResult(CallManagementApi(*ep, "GET", "/llmp/v1/models"), "models", out, err);
   }
   if (pos.size() == 1) {
-    return EmitApiResult(
-        CallManagementApi(*ep, "GET", std::format("/llmp/v1/models/{}", pos[0])), "models", out,
-        err);
+    return EmitApiResult(CallManagementApi(*ep, "GET", std::format("/llmp/v1/models/{}", pos[0])),
+                         "models", out, err);
   }
   WriteText(err, "Usage: llmp models [ARTIFACT_ID] [--management-url URL]\n");
   return kExitUsage;
@@ -261,10 +260,11 @@ int Jobs(std::span<const std::string_view> args, std::FILE* out, std::FILE* err)
   }
   if (pos.size() == 2 && (pos[0] == "cancel" || pos[0] == "retry")) {
     return EmitApiResult(
-        CallManagementApi(*ep, "POST", std::format("/llmp/v1/jobs/{}/{}", pos[1], pos[0])),
-        "jobs", out, err);
+        CallManagementApi(*ep, "POST", std::format("/llmp/v1/jobs/{}/{}", pos[1], pos[0])), "jobs",
+        out, err);
   }
-  WriteText(err, "Usage: llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n");
+  WriteText(err,
+            "Usage: llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n");
   return kExitUsage;
 }
 
@@ -279,8 +279,8 @@ int Remove(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     WriteText(err, "Usage: llmp rm <ARTIFACT_ID> [--management-url URL]\n");
     return kExitUsage;
   }
-  return EmitApiResult(
-      CallManagementApi(*ep, "DELETE", std::format("/llmp/v1/models/{}", pos[0])), "rm", out, err);
+  return EmitApiResult(CallManagementApi(*ep, "DELETE", std::format("/llmp/v1/models/{}", pos[0])),
+                       "rm", out, err);
 }
 
 }  // namespace llmp::cli

@@ -142,8 +142,7 @@ class MetricsServingGpu : public ::testing::Test {
     const auto started = server_->Start(false);
     ASSERT_TRUE(started) << (started ? "" : started.error());
     memory_ = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
-    backend_ =
-        std::make_unique<rt::service_detail::NodeBackend>(*server_, config_, memory_, log_);
+    backend_ = std::make_unique<rt::service_detail::NodeBackend>(*server_, config_, memory_, log_);
   }
   void TearDown() override {
     backend_.reset();
@@ -305,8 +304,8 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
   EXPECT_TRUE(text.contains("# TYPE vllm:generation_tokens_total counter\n"));
   EXPECT_TRUE(text.contains(std::format("vllm:generation_tokens_total{{model_name=\"a\"}} {}.0\n",
                                         a_end.generation_tokens)));
-  EXPECT_TRUE(text.contains(std::format("vllm:prompt_tokens_total{{model_name=\"a\"}} {}.0\n",
-                                        a_end.prompt_tokens)));
+  EXPECT_TRUE(text.contains(
+      std::format("vllm:prompt_tokens_total{{model_name=\"a\"}} {}.0\n", a_end.prompt_tokens)));
   EXPECT_TRUE(text.contains(std::format("llmp_swaps_total {}.0\n", end.swaps)));
   EXPECT_TRUE(text.contains(R"(llmp_model_resident{model_name="a"} 1.0)"));
   EXPECT_TRUE(text.contains(R"(llmp_model_resident{model_name="b"} 1.0)"));

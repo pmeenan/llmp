@@ -213,7 +213,8 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
     if (d != "data" && d != "meta") {
       return Fail(Rule::kFileSet, "an unexpected directory");
     }
-    FileDescriptor fd(::openat(root_fd, d.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    FileDescriptor fd(
+        ::openat(root_fd, d.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!fd.valid()) {
       return Fail(Rule::kFileType, "unreadable directory");
     }
@@ -259,8 +260,8 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
     base::Sha256 hash;
     std::uint64_t at = 0;
     while (at < f.bytes.value()) {
-      const auto want = static_cast<std::size_t>(
-          std::min<std::uint64_t>(buffer.size(), f.bytes.value() - at));
+      const auto want =
+          static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), f.bytes.value() - at));
       auto got = ReadAt(fd->get(), at, std::span(buffer).first(want), i);
       if (!got) return Pass(got);
       if (*got != want) {
@@ -306,8 +307,8 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
       return Fail(Rule::kFileSet, "shard missing from manifest or data directory", s_idx);
     }
     struct stat st{};
-    auto fd = OpenRegular(data_dir.get(), shard.path.c_str() + 5, options.reject_hardlinks, st,
-                          s_idx);
+    auto fd =
+        OpenRegular(data_dir.get(), shard.path.c_str() + 5, options.reject_hardlinks, st, s_idx);
     if (!fd) return Pass(fd);
     const std::uint64_t expected_size = shard.data_offset.value() + shard.data_bytes.value();
     if (std::cmp_not_equal(st.st_size, listed->bytes.value()) ||
@@ -354,13 +355,14 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
         base::Sha256 chunk_hash;
         std::uint64_t done = 0;
         while (done < chunk_len) {
-          const auto want = static_cast<std::size_t>(
-              std::min<std::uint64_t>(buffer.size(), chunk_len - done));
+          const auto want =
+              static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), chunk_len - done));
           auto got = ReadAt(fd->get(), chunk_file_offset + done, std::span(buffer).first(want),
                             global_chunk);
           if (!got) return Pass(got);
           if (*got != want) {
-            return Fail(Rule::kFileSize, "shard payload truncated during verification", global_chunk);
+            return Fail(Rule::kFileSize, "shard payload truncated during verification",
+                        global_chunk);
           }
           const std::span<const std::byte> piece(buffer.data(), *got);
           if (!CheckPaddingZero(piece, chunk_group_offset + done, spans, span_idx)) {

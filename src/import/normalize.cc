@@ -573,8 +573,8 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   }
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight", ".weight_bias",
-        ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases", ".zeros",
-        ".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"})
+        ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases", ".zeros", ".trellis",
+        ".suh", ".svh", ".mcg", ".mul1", ".signs"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
@@ -587,8 +587,8 @@ bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
     return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
   }
   if (source.container == "gguf") {
-    return std::ranges::any_of(
-        source.tensors, [](const Tensor& t) { return t.part != format::PartRole::kData; });
+    return std::ranges::any_of(source.tensors,
+                               [](const Tensor& t) { return t.part != format::PartRole::kData; });
   }
   return false;
 }
@@ -606,8 +606,8 @@ bool SourceDescriptor(const Tensor& tensor, bool gguf_dims = false) {
   }
   auto physical = format::EncodingOfDtype(tensor.dtype);
   if (!physical && gguf_dims) {
-    if (const auto it = std::ranges::find_if(
-            format::Encodings(), [&](const auto& e) { return e.name == tensor.dtype; });
+    if (const auto it = std::ranges::find_if(format::Encodings(),
+                                             [&](const auto& e) { return e.name == tensor.dtype; });
         it != format::Encodings().end()) {
       physical = it->id;
     }
@@ -648,8 +648,8 @@ bool SourceDescriptor(const Tensor& tensor, bool gguf_dims = false) {
     if (tensor.format.layout == format::Layout::kGgmlBlocks) {
       const auto& info = format::Info(tensor.format.encoding);
       return *physical == format::Encoding::kU8 && info.ggml && info.quantized &&
-             info.block_elements != 0 && tensor.format.shape.rank == 2 &&
-             tensor.dims.size() == 3 && tensor.dims[0] == tensor.format.shape.ne[1] &&
+             info.block_elements != 0 && tensor.format.shape.rank == 2 && tensor.dims.size() == 3 &&
+             tensor.dims[0] == tensor.format.shape.ne[1] &&
              tensor.format.shape.ne[0] % info.block_elements == 0 &&
              tensor.dims[1] == tensor.format.shape.ne[0] / info.block_elements &&
              tensor.dims[2] == info.block_bytes;
@@ -902,8 +902,8 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
     for (const auto& part : source_parts->parts()) {
       auto found = group.members.find(part.role);
       if (found == group.members.end()) return Bad("logical tensor is missing an encoded part");
-      const bool shared = group.shards &&
-                          (part.role == format::PartRole::kTensorScale ||
+      const bool shared =
+          group.shards && (part.role == format::PartRole::kTensorScale ||
                            (part.role == format::PartRole::kBlockScales && scalar_fp8));
       const std::uint64_t expected_count = shared ? 1U : std::max<std::uint64_t>(count, 1U);
       if (found->second.size() != expected_count)
@@ -2806,16 +2806,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
     if (has_any_hd) {
       static constexpr std::array<std::string_view, 11> kAllowedHadamardKeys{
-          "prism.hadamard.axis",
-          "prism.hadamard.block_size",
-          "prism.hadamard.gdn_v_grouped",
-          "prism.hadamard.inverse_weight_names",
-          "prism.hadamard.sign_mode",
-          "prism.hadamard.sign_values",
-          "prism.hadamard.sign_widths",
-          "prism.hadamard.tied_output",
-          "prism.hadamard.transform",
-          "prism.hadamard.version",
+          "prism.hadamard.axis",          "prism.hadamard.block_size",
+          "prism.hadamard.gdn_v_grouped", "prism.hadamard.inverse_weight_names",
+          "prism.hadamard.sign_mode",     "prism.hadamard.sign_values",
+          "prism.hadamard.sign_widths",   "prism.hadamard.tied_output",
+          "prism.hadamard.transform",     "prism.hadamard.version",
           "prism.hadamard.weight_names",
       };
       for (const MetaEntry& e : plan.source_.metadata) {

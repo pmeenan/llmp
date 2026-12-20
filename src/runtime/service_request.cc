@@ -1,7 +1,5 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#include "grammar/tokenizer_adapter.h"
-#include "runtime/grammar_constraint.h"
 #include "runtime/service_request.h"
 
 #include <algorithm>
@@ -29,8 +27,10 @@
 #include "chat/media_decode.h"
 #include "chat/media_intake.h"
 #include "chat/video_sample.h"
+#include "grammar/tokenizer_adapter.h"
 #include "platform/sockets.h"
 #include "runtime/engine_vision.h"
+#include "runtime/grammar_constraint.h"
 #include "tokenizer/unicode.h"
 
 namespace llmp::runtime::service_detail {
@@ -291,9 +291,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
     config::MidConversationSystemPolicy mid_conversation_system_policy) {
   if (request.structured_output.has_value() && request.stop != nullptr) {
-    return std::unexpected(
-        Failure(400, "stop cannot be combined with structured output constraints",
-                "incompatible_stop_with_structured_output", "stop"));
+    return std::unexpected(Failure(400,
+                                   "stop cannot be combined with structured output constraints",
+                                   "incompatible_stop_with_structured_output", "stop"));
   }
   if (auto strict_err = ValidateStrictToolChoice(request); strict_err) {
     return std::unexpected(std::move(*strict_err));
@@ -1389,11 +1389,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
           code == grammar::ErrorCode::kCancelled) {
         return std::unexpected(Failure(500, compiled.error().message, "grammar_error", {}));
       }
-      const std::string param = spec->kind == grammar::GrammarKind::kStrictToolArguments
-                                    ? "tools"
-                                    : "response_format";
-      return std::unexpected(
-          Failure(400, compiled.error().message, "unsupported_schema", param));
+      const std::string param =
+          spec->kind == grammar::GrammarKind::kStrictToolArguments ? "tools" : "response_format";
+      return std::unexpected(Failure(400, compiled.error().message, "unsupported_schema", param));
     }
     // kStrictToolArguments compiles a bare JSON-object grammar; when an
     // envelope-based ToolSampling mask is active, attach the compiled schema
@@ -1408,8 +1406,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
       const std::string_view marker = (result.reasoning || result.may_reason)
                                           ? model.reasoning_end_marker()
                                           : std::string_view{};
-      auto constraint =
-          GrammarConstraint::Create(*compiled, BuildMatcherOptions(request, marker));
+      auto constraint = GrammarConstraint::Create(*compiled, BuildMatcherOptions(request, marker));
       if (!constraint) {
         return std::unexpected(Failure(500, constraint.error(), "grammar_error", {}));
       }

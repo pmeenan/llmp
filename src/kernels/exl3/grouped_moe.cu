@@ -256,10 +256,9 @@ __global__ void ScatterKernel(const void* ys, const std::int32_t* slot_of, std::
         value = reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(ys) +
                                                (static_cast<std::uint64_t>(s) * n))[v];
       }
-      uint2* const dst =
-          reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(y) +
-                                   (static_cast<std::uint64_t>(p) * n)) +
-          v;
+      uint2* const dst = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(y) +
+                                                  (static_cast<std::uint64_t>(p) * n)) +
+                         v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       if (pairs >= 512U) {
         __stcs(dst, value);
@@ -276,10 +275,9 @@ __global__ void ScatterKernel(const void* ys, const std::int32_t* slot_of, std::
                                                 (static_cast<std::uint64_t>(s) * n))[v];
       }
       if constexpr (kOut == OutputType::kF32) {
-        float4* const dst =
-            reinterpret_cast<float4*>(static_cast<float*>(y) +
-                                      (static_cast<std::uint64_t>(p) * n)) +
-            v;
+        float4* const dst = reinterpret_cast<float4*>(static_cast<float*>(y) +
+                                                      (static_cast<std::uint64_t>(p) * n)) +
+                            v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if (pairs >= 512U) {
           __stcs(dst, value);
@@ -292,10 +290,9 @@ __global__ void ScatterKernel(const void* ys, const std::int32_t* slot_of, std::
       } else {
         __align__(8) __half h[4] = {__float2half_rn(value.x), __float2half_rn(value.y),
                                     __float2half_rn(value.z), __float2half_rn(value.w)};
-        uint2* const dst =
-            reinterpret_cast<uint2*>(static_cast<__half*>(y) +
-                                     (static_cast<std::uint64_t>(p) * n)) +
-            v;
+        uint2* const dst = reinterpret_cast<uint2*>(static_cast<__half*>(y) +
+                                                    (static_cast<std::uint64_t>(p) * n)) +
+                           v;
         const uint2 packed = *reinterpret_cast<const uint2*>(h);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if (pairs >= 512U) {
@@ -410,10 +407,10 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
   auto* ptrs = At<std::uint64_t>(s, l.ptrs);
   auto* lds = At<std::int64_t>(s, l.lds);
 
-  if (cudaError_t e = LaunchWithPdl(RouteKernel, dim3(1), dim3(kRouteThreads), 0, stream,
-                                    reinterpret_cast<const std::int32_t*>(o.ids), o.ids_stride,
-                                    o.used, o.tokens, o.experts, o.x_lanes != 1, offsets, slot_of,
-                                    pair_rows);
+  if (cudaError_t e =
+          LaunchWithPdl(RouteKernel, dim3(1), dim3(kRouteThreads), 0, stream,
+                        reinterpret_cast<const std::int32_t*>(o.ids), o.ids_stride, o.used,
+                        o.tokens, o.experts, o.x_lanes != 1, offsets, slot_of, pair_rows);
       e != cudaSuccess)
     return Error("route", e);
   *queued = true;
@@ -425,13 +422,12 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
     const dim3 grid(std::max(grid_blocks, 1U), 1);
     const void* x = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(o.x));
     const cudaError_t e =
-        o.x_f32
-            ? LaunchWithPdl(GatherKernel<true>, grid, dim3(256), 0, stream, x, offsets, pair_rows,
-                            o.experts, o.k, a, o.trellis, o.suh, o.svh, o.trellis_pitch,
-                            o.suh_pitch, o.svh_pitch, tables)
-            : LaunchWithPdl(GatherKernel<false>, grid, dim3(256), 0, stream, x, offsets, pair_rows,
-                            o.experts, o.k, a, o.trellis, o.suh, o.svh, o.trellis_pitch,
-                            o.suh_pitch, o.svh_pitch, tables);
+        o.x_f32 ? LaunchWithPdl(GatherKernel<true>, grid, dim3(256), 0, stream, x, offsets,
+                                pair_rows, o.experts, o.k, a, o.trellis, o.suh, o.svh,
+                                o.trellis_pitch, o.suh_pitch, o.svh_pitch, tables)
+                : LaunchWithPdl(GatherKernel<false>, grid, dim3(256), 0, stream, x, offsets,
+                                pair_rows, o.experts, o.k, a, o.trellis, o.suh, o.svh,
+                                o.trellis_pitch, o.suh_pitch, o.svh_pitch, tables);
     if (e != cudaSuccess) return Error("gather", e);
   }
   for (int first = 0; first < o.experts; first += o.batch) {
@@ -451,9 +447,9 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
                            dim3(256), args, 0, stream);
       if (e != cudaSuccess) return Error("reconstruct", e);
     }
-    if (cudaError_t e = LaunchWithPdl(ArgsKernel, dim3(1), dim3(256), 0, stream, offsets, first,
-                                      count, o.k, o.n, a, w, ys, ys_elem_bytes, problems, ptrs,
-                                      lds);
+    if (cudaError_t e =
+            LaunchWithPdl(ArgsKernel, dim3(1), dim3(256), 0, stream, offsets, first, count, o.k,
+                          o.n, a, w, ys, ys_elem_bytes, problems, ptrs, lds);
         e != cudaSuccess)
       return Error("arguments", e);
     std::string failed;
@@ -463,9 +459,9 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
                        : RunGemm<GemmBF16_128, cutlass::bfloat16_t>(problems, count, ptrs, lds, sms,
                                                                     blocks.bf16_128, stream);
     } else {
-      failed = use_m64 ? RunGemm<Gemm64, float>(problems, count, ptrs, lds, sms, blocks.m64, stream)
-                       : RunGemm<Gemm128, float>(problems, count, ptrs, lds, sms, blocks.m128,
-                                                 stream);
+      failed = use_m64
+                   ? RunGemm<Gemm64, float>(problems, count, ptrs, lds, sms, blocks.m64, stream)
+                   : RunGemm<Gemm128, float>(problems, count, ptrs, lds, sms, blocks.m128, stream);
     }
     if (!failed.empty()) return failed;
   }

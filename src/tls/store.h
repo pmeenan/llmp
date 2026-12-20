@@ -53,8 +53,7 @@ struct ReloadReport {
 
 // Loads and validates a single certificate slot (either combined `pem` or
 // separate `cert` + `key`) enforcing D-063/D-065 file safety and expiry rules.
-std::expected<LoadedPair, std::string> LoadCertificatePair(
-    const config::TlsCertificateConfig& cfg);
+std::expected<LoadedPair, std::string> LoadCertificatePair(const config::TlsCertificateConfig& cfg);
 
 class CertificateStore {
  public:

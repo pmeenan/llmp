@@ -218,8 +218,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.kv_encoding == Encoding::kQ8_0 && (d.d != 64 && d.d != 256 && d.d != 512)) {
     return std::unexpected("quantized KV requires head_dim 64, 256, or 512");
   }
-  if (d.kv_encoding == Encoding::kF8E4M3 &&
-      (d.d != 64 && d.d != 128 && d.d != 256 && d.d != 512)) {
+  if (d.kv_encoding == Encoding::kF8E4M3 && (d.d != 64 && d.d != 128 && d.d != 256 && d.d != 512)) {
     return std::unexpected("FP8 KV requires head_dim 64, 128, 256, or 512");
   }
   if (d.heads % d.kvh != 0) return std::unexpected("heads are not a multiple of kv_heads");

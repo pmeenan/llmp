@@ -539,15 +539,12 @@ void LaunchRows(const RowsArgs& a, RowsTable table, int warp_size, cudaStream_t 
 // One row per block ensures partial-row shapes never overread past nrows_x and
 // never touch output stride gaps.
 template <ggml_type type>
-__global__ void MulMatIdVecQRowsKernel(const void* vx_ptr, const void* vy_ptr,
-                                       const int32_t* ids_ptr, float* dst_ptr,
-                                       const uint32_t ncols_x, const uint32_t nrows_x,
-                                       const uint3 nchannels_y, const uint32_t stride_row_x,
-                                       const uint32_t stride_col_y, const uint32_t stride_col_dst,
-                                       const uint32_t stride_channel_x,
-                                       const uint32_t stride_channel_y,
-                                       const uint32_t stride_channel_dst,
-                                       const uint32_t ids_stride) {
+__global__ void MulMatIdVecQRowsKernel(
+    const void* vx_ptr, const void* vy_ptr, const int32_t* ids_ptr, float* dst_ptr,
+    const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+    const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+    const uint32_t stride_channel_x, const uint32_t stride_channel_y,
+    const uint32_t stride_channel_dst, const uint32_t ids_stride) {
   const void* GGML_CUDA_RESTRICT vx = vx_ptr;
   const void* GGML_CUDA_RESTRICT vy = vy_ptr;
   const int32_t* GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -940,8 +937,8 @@ std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_te
     ggml_cuda_pool_alloc<char> src1_q8_1(
         context.pool(),
         static_cast<std::size_t>(ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1);
-    quantize_row_q8_1_cuda(static_cast<const float*>(src1->data), GGML_TYPE_F32, src1_q8_1.get(), ne10,
-                           elements(src1->nb[1], src1), elements(src1->nb[2], src1),
+    quantize_row_q8_1_cuda(static_cast<const float*>(src1->data), GGML_TYPE_F32, src1_q8_1.get(),
+                           ne10, elements(src1->nb[1], src1), elements(src1->nb[2], src1),
                            elements(src1->nb[3], src1), ne10_padded, ne11, ne12, ne13, stream);
     const std::int64_t s01 = elements(src0->nb[1], src0);
     const std::int64_t s11 = ne10_padded / QK8_1;
@@ -1351,9 +1348,9 @@ __global__ void Float16Vec128OneRowKernel(const WeightT* __restrict__ weights,
   const int tid = static_cast<int>(threadIdx.x);
   const int ncols8 = k >> 3;
   const std::int64_t stride_in16 = static_cast<std::int64_t>(in_nb1 >> 4);
-  const auto* x8 = reinterpret_cast<const uint4*>(
-      reinterpret_cast<const char*>(weights) + static_cast<std::size_t>(b) * w_nb2 +
-      static_cast<std::size_t>(row) * w_nb1);
+  const auto* x8 = reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(weights) +
+                                                  static_cast<std::size_t>(b) * w_nb2 +
+                                                  static_cast<std::size_t>(row) * w_nb1);
   const char* in_batch =
       reinterpret_cast<const char*>(input) + static_cast<std::size_t>(b) * in_nb2;
   float* dst_b = dst + static_cast<std::int64_t>(b) * dst_stride_b;

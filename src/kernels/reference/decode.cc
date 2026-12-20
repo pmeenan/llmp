@@ -232,8 +232,8 @@ void AffineRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y)
 // EXL3 mul1 codebook (bit-exact with exllamav3 ngram_codec.py mul1_codebook).
 float Exl3Mul1Codebook(std::uint16_t state) {
   const std::uint32_t prod = static_cast<std::uint32_t>(state) * 0x83DCD12DU;
-  const std::uint32_t bsum = (prod & 255U) + ((prod >> 8U) & 255U) + ((prod >> 16U) & 255U) +
-                             ((prod >> 24U) & 255U);
+  const std::uint32_t bsum =
+      (prod & 255U) + ((prod >> 8U) & 255U) + ((prod >> 16U) & 255U) + ((prod >> 24U) & 255U);
   const float h = static_cast<float>(1024U + bsum);
   const float k_inv = F16ToF32(0x1eeeU);
   const float k_bias = F16ToF32(0xc931U);

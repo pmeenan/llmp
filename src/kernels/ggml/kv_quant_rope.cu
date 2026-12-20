@@ -96,8 +96,8 @@ __global__ void RopeQuantizedStore(const __grid_constant__ RopeStore s) {
       float cos_theta;
       float sin_theta;
       const float theta_base = s.pos[token] * powf(s.theta_scale, iw / 2.0f);
-      RopeYarn(theta_base / freq_factor, s.freq_scale, s.corr_dims, iw, s.ext_factor,
-               s.attn_factor, cos_theta, sin_theta);
+      RopeYarn(theta_base / freq_factor, s.freq_scale, s.corr_dims, iw, s.ext_factor, s.attn_factor,
+               cos_theta, sin_theta);
       const float x0 = x[pair];
       const float x1 = x[pair + half_dims];
       value =
@@ -145,9 +145,8 @@ std::expected<void, KernelFailure> RopeSetRowsQuant(LaunchContext& launch, ggml_
   const bool has_ff = described->has_frequency_factors;
   return launch.Run(base::Bytes(described->pool_bytes),
                     [s, blocks, threads, shared, has_ff](ggml_backend_cuda_context& context) {
-                      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(threads),
-                                                              std::size_t{shared},
-                                                              context.stream());
+                      const ggml_cuda_kernel_launch_params lp(
+                          dim3(blocks), dim3(threads), std::size_t{shared}, context.stream());
                       if (has_ff) {
                         ggml_cuda_kernel_launch(RopeQuantizedStore<true>, lp, s);
                       } else {

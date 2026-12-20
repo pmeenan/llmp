@@ -1053,11 +1053,13 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvGluMatchesReference) {
       for (std::int64_t j = 0; j < kUsed; ++j) {
         const std::int64_t slot = (t * kUsed) + j;
         const std::int32_t e = ids4[static_cast<std::size_t>(slot)];
-        const double sw = tc.weighted ? static_cast<double>(sw4[static_cast<std::size_t>(slot)]) : 1.0;
+        const double sw =
+            tc.weighted ? static_cast<double>(sw4[static_cast<std::size_t>(slot)]) : 1.0;
         const auto dot_row = [&](std::int64_t r) {
           double sum = 0.0;
           for (std::int64_t i = 0; i < kWidth; ++i) {
-            const auto code = codes[static_cast<std::size_t>((e * w_rows * kWidth) + (r * kWidth) + i)];
+            const auto code =
+                codes[static_cast<std::size_t>((e * w_rows * kWidth) + (r * kWidth) + i)];
             const auto sc = split_scales[static_cast<std::size_t>((e * w_rows * blocks) +
                                                                   (r * blocks) + (i / 32))];
             const double scale = std::ldexp(1.0, static_cast<int>(sc) - 127);
@@ -1077,16 +1079,19 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvGluMatchesReference) {
     std::vector<float> solo_split(static_cast<std::size_t>(kHidden * kUsed * 4));
     for (const bool atoms : {false, true}) {
       const std::string tag = std::format("{} atoms={}", tc.name, atoms);
-      ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * kWidth, kExperts), codes);
+      ggml_tensor* wc =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * kWidth, kExperts), codes);
       ggml_tensor* ws =
           atoms ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, atom_bytes, kExperts), atom_scales)
-                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * blocks, kExperts), split_scales);
+                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * blocks, kExperts),
+                        split_scales);
 
       // tokens = 1 per token
       std::vector<float> out_t1_all(static_cast<std::size_t>(kHidden * kUsed * 4));
       for (std::int64_t t = 0; t < 4; ++t) {
         std::vector<float> xt(x4.begin() + (t * kWidth), x4.begin() + ((t + 1) * kWidth));
-        std::vector<std::int32_t> idst(ids4.begin() + (t * kUsed), ids4.begin() + ((t + 1) * kUsed));
+        std::vector<std::int32_t> idst(ids4.begin() + (t * kUsed),
+                                       ids4.begin() + ((t + 1) * kUsed));
         std::vector<float> swt(sw4.begin() + (t * kUsed), sw4.begin() + ((t + 1) * kUsed));
         ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, 1), xt);
         ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), idst);
@@ -1101,8 +1106,8 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvGluMatchesReference) {
       if (!atoms) {
         solo_split = out_t1_all;
       } else {
-        EXPECT_EQ(std::memcmp(out_t1_all.data(), solo_split.data(), solo_split.size() * sizeof(float)),
-                  0)
+        EXPECT_EQ(
+            std::memcmp(out_t1_all.data(), solo_split.data(), solo_split.size() * sizeof(float)), 0)
             << tag << " atoms vs split";
       }
       ExpectNmse(out_t1_all, ref4, kDefaultNmse, tag + " t=1");
@@ -1139,8 +1144,7 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
     const std::int64_t blocks = k / 32;
     const auto atom_bytes = static_cast<std::int64_t>(kg::mxfp8::SwizzledScaleBytes(
         static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)));
-    std::vector<std::uint8_t> codes =
-        E4m3Codes(seed, static_cast<std::size_t>(kExperts * n * k));
+    std::vector<std::uint8_t> codes = E4m3Codes(seed, static_cast<std::size_t>(kExperts * n * k));
     std::vector<std::uint8_t> split_scales(static_cast<std::size_t>(kExperts * n * blocks));
     std::vector<std::uint8_t> atom_scales(static_cast<std::size_t>(kExperts * atom_bytes), 0);
     std::mt19937 rng(static_cast<unsigned>(seed * 13 + 7));
@@ -1157,7 +1161,8 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
         }
       }
     }
-    return std::tuple{std::move(codes), std::move(split_scales), std::move(atom_scales), atom_bytes};
+    return std::tuple{std::move(codes), std::move(split_scales), std::move(atom_scales),
+                      atom_bytes};
   };
 
   std::mt19937 rng(9001);
@@ -1180,8 +1185,7 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
 
   const auto [w13_codes, w13_split, w13_atoms, w13_atom_bytes] =
       make_mxfp8_table(kWidth, 2 * kHidden, 501);
-  const auto [w2_codes, w2_split, w2_atoms, w2_atom_bytes] =
-      make_mxfp8_table(kHidden, kWidth, 502);
+  const auto [w2_codes, w2_split, w2_atoms, w2_atom_bytes] = make_mxfp8_table(kHidden, kWidth, 502);
 
   // Reference via unfused MXFP8 decode path (Mxfp8MoeGemvGlu + Mxfp8MoeGemv + MoeCombine)
   // over chunks of 4 tokens, and compare against fused prefill (Mxfp8MoeQuantize ->
@@ -1231,9 +1235,10 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
       ggml_tensor* w13c =
           Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * kWidth, kExperts), w13_codes);
       ggml_tensor* w13s =
-          atoms ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w13_atom_bytes, kExperts), w13_atoms)
-                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * (kWidth / 32), kExperts),
-                        w13_split);
+          atoms
+              ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w13_atom_bytes, kExperts), w13_atoms)
+              : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * (kWidth / 32), kExperts),
+                      w13_split);
       ggml_tensor* w2c =
           Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth * kHidden, kExperts), w2_codes);
       ggml_tensor* w2s =
@@ -1243,7 +1248,8 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
       ggml_tensor* xd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, kTokens), x_host);
       ggml_tensor* idsd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_host);
       ggml_tensor* wd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, kTokens), w_host);
-      ggml_tensor* shd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), shared_host);
+      ggml_tensor* shd =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), shared_host);
       ggml_tensor* sgd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, kTokens), sgate_host);
 
       ggml_tensor* route = Place(kg::MoeRoute(c(), idsd, kExperts));
@@ -1251,8 +1257,8 @@ TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
       ggml_tensor* w13_sw =
           atoms ? w13s : Place(kg::Mxfp8MoeSwizzle(c(), w13s, 2 * kHidden, kWidth));
       ggml_tensor* d1 = Place(kg::Mxfp8MoeGemm(c(), a1, route, w13c, w13_sw, 2 * kHidden));
-      ggml_tensor* a2 = Place(kg::Mxfp8MoeGluQuantize(c(), d1, route, nullptr, gc, uc,
-                                                      kg::MoeGluKind::kSwiGlu));
+      ggml_tensor* a2 =
+          Place(kg::Mxfp8MoeGluQuantize(c(), d1, route, nullptr, gc, uc, kg::MoeGluKind::kSwiGlu));
       ggml_tensor* w2_sw = atoms ? w2s : Place(kg::Mxfp8MoeSwizzle(c(), w2s, kWidth, kHidden));
       ggml_tensor* d2 = Place(kg::Mxfp8MoeGemm(c(), a2, route, w2c, w2_sw, kWidth));
       ggml_tensor* out = Place(kg::Mxfp8MoeCombineSorted(c(), d2, route, wd, shd, sgd));

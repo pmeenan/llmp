@@ -540,8 +540,8 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
       std::array<std::int32_t, 4> computed_bp{};
       ASSERT_TRUE(en::step_inputs::WriteBlockPositions(
           decode_256k, shape_256k, empty_maps, std::as_writable_bytes(std::span(staged_bp))));
-      ASSERT_TRUE(en::step_inputs::WriteComputed(
-          decode_256k, shape_256k, std::as_writable_bytes(std::span(computed_bp))));
+      ASSERT_TRUE(en::step_inputs::WriteComputed(decode_256k, shape_256k,
+                                                 std::as_writable_bytes(std::span(computed_bp))));
       for (std::size_t sec = 0; sec < 4; ++sec) {
         EXPECT_EQ(staged_bp[sec], 200000);
         EXPECT_EQ(computed_bp[sec], 200000);

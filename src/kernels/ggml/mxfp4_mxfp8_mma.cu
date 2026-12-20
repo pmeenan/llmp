@@ -44,8 +44,8 @@ static_assert(sizeof(block_q8_1_mmq) == 144);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-constexpr int kColYU4 = kColYBytes / 16;   // 9
-constexpr int kColYU32 = kColYBytes / 4;   // 36
+constexpr int kColYU4 = kColYBytes / 16;  // 9
+constexpr int kColYU32 = kColYBytes / 4;  // 36
 
 __device__ __forceinline__ void CpAsyncCg16(void* smem_ptr, const void* gmem_ptr) {
   const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -71,8 +71,8 @@ __device__ __forceinline__ void CpAsyncWait() {
 }
 
 __device__ __forceinline__ void MmaE2m1E4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2,
-                                            uint32_t a3, uint32_t b0, uint32_t b1,
-                                            uint32_t a_scale, uint32_t b_scale) {
+                                            uint32_t a3, uint32_t b0, uint32_t b1, uint32_t a_scale,
+                                            uint32_t b_scale) {
   asm volatile(
       "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3."
       "f32.ue8m0 "
@@ -157,9 +157,10 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
                              static_cast<int64_t>(ch_y) * stride_channel_y;
   float* const dst_plane = dst + static_cast<int64_t>(sp_y) * stride_sample_dst +
                            static_cast<int64_t>(ch_y) * stride_channel_dst;
-  const float* const add_plane = add != nullptr ? add + static_cast<int64_t>(sp_y) * stride_sample_add +
-                                                      static_cast<int64_t>(ch_y) * stride_channel_add
-                                                : nullptr;
+  const float* const add_plane = add != nullptr
+                                     ? add + static_cast<int64_t>(sp_y) * stride_sample_add +
+                                           static_cast<int64_t>(ch_y) * stride_channel_add
+                                     : nullptr;
 
   const int row_base_global = it * kBM;
   const int valid_rows = min(kBM, nrows_x - row_base_global);
@@ -207,9 +208,8 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
       issue_x_one(sx, x_r1, x_v1, x_blk1, kb0);
     }
 
-    const uint4* const gy_u4 =
-        reinterpret_cast<const uint4*>(y_plane) +
-        (static_cast<int64_t>(k_stage) * ncols_y + col_low) * kColYU4;
+    const uint4* const gy_u4 = reinterpret_cast<const uint4*>(y_plane) +
+                               (static_cast<int64_t>(k_stage) * ncols_y + col_low) * kColYU4;
     constexpr int kTotalYU4 = kBN * kColYU4;
 #pragma unroll
     for (int idx = tid; idx < kTotalYU4; idx += kThreads) {
@@ -394,9 +394,9 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
                              int64_t ncols_y, int64_t stride_col_dst, int64_t stride_col_add) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int kBM = 128;
-  constexpr int kBlocksPerXStage = 8;  // 256 K-elements per X stage
-  constexpr int kBlocksPerYStage = 4;  // 128 K-elements per Y stage
-  constexpr int kRowXBytes = 160;      // 10 x 16B: shift (0..15) + 8*17 = 136B <= 151B
+  constexpr int kBlocksPerXStage = 8;       // 256 K-elements per X stage
+  constexpr int kBlocksPerYStage = 4;       // 128 K-elements per Y stage
+  constexpr int kRowXBytes = 160;           // 10 x 16B: shift (0..15) + 8*17 = 136B <= 151B
   constexpr int kRowXU4 = kRowXBytes / 16;  // 10
   constexpr int kStagesX = 2;
   constexpr int kStagesY = 2;
@@ -482,9 +482,8 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
   auto issue_y = [&](int y_stage, int y_buf) {
     uint4* const sy_u4 =
         reinterpret_cast<uint4*>(smem_y_base + static_cast<size_t>(y_buf) * kStageYBytes);
-    const uint4* const gy_u4 =
-        reinterpret_cast<const uint4*>(y) +
-        (static_cast<int64_t>(y_stage) * ncols_y + col_low) * kColYU4;
+    const uint4* const gy_u4 = reinterpret_cast<const uint4*>(y) +
+                               (static_cast<int64_t>(y_stage) * ncols_y + col_low) * kColYU4;
     constexpr int kTotalYU4 = kBN * kColYU4;
 #pragma unroll
     for (int idx = tid; idx < kTotalYU4; idx += kThreads) {
@@ -630,8 +629,7 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
       }
       __syncthreads();
 
-      const uint32_t* const sy1 =
-          reinterpret_cast<const uint32_t*>(smem_y_base + kStageYBytes);
+      const uint32_t* const sy1 = reinterpret_cast<const uint32_t*>(smem_y_base + kStageYBytes);
       compute_half(sx, sy1, x_stage * kBlocksPerXStage, 1, y_stage1 * kBlocksPerYStage);
       __syncthreads();
     } else {
@@ -796,7 +794,8 @@ cudaError_t DispatchDense(const mmq_args& args, cudaStream_t stream) {
   const int channel_ratio = static_cast<int>(args.nchannels_y / args.nchannels_x);
   const int sample_ratio = static_cast<int>(args.nsamples_y / args.nsamples_x);
   const int64_t row_span = (args.nrows_x - 1) * args.stride_row_x + blocks_per_row;
-  const int64_t chan_span = args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
+  const int64_t chan_span =
+      args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
   const int64_t samp_span = args.nsamples_x > 1 ? (args.nsamples_x - 1) * args.stride_sample_x : 0;
   const int64_t total_x_bytes = (samp_span + chan_span + row_span) * kBlockBytes;
   const dim3 grid(static_cast<unsigned>(m_tiles * n_tiles),
@@ -827,7 +826,8 @@ cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu
   const int blocks_per_row = static_cast<int>(args.ncols_x / QK_MXFP4);
   const int m_tiles = static_cast<int>((args.nrows_x + kBM - 1) / kBM);
   const int64_t row_span = (args.nrows_x - 1) * args.stride_row_x + blocks_per_row;
-  const int64_t chan_span = args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
+  const int64_t chan_span =
+      args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
   const int64_t total_x_bytes = (chan_span + row_span) * kBlockBytes;
   const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1);
   kernel<<<grid, kThreads, kSmemBytes, stream>>>(

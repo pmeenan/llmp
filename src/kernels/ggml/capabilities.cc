@@ -276,10 +276,9 @@ constexpr std::array<Rule, 3> kQuantStore = {
     {{.operand = 0, .encodings = kBlocks, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kIds, .layouts = kDense}}};
-constexpr std::array<Rule, 3> kFp8Store = {
-    {{.operand = 0, .encodings = kFp8, .layouts = kDense},
-     {.operand = 1, .encodings = kF32, .layouts = kDense},
-     {.operand = 2, .encodings = kIds, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kFp8Store = {{{.operand = 0, .encodings = kFp8, .layouts = kDense},
+                                            {.operand = 1, .encodings = kF32, .layouts = kDense},
+                                            {.operand = 2, .encodings = kIds, .layouts = kDense}}};
 // kRopeStore's (x, pos, cache, idx, freq?).
 constexpr std::array<Rule, 4> kF16RopeStore = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -351,10 +350,10 @@ constexpr std::array<Rule, 5> kMlaFp8Attention = {
      kFp8Attention[3],
      {.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
 // Products (w, x).
-constexpr std::array kCublasQWeights = {
-    Encoding::kQ1_0,    Encoding::kIQ1_M,   Encoding::kTQ1_0,  Encoding::kTQ2_0,
-    Encoding::kQ8_1,    Encoding::kQ8_K,    Encoding::kIQ1_S,  Encoding::kIQ2_XXS,
-    Encoding::kIQ2_XS,  Encoding::kIQ2_S,   Encoding::kIQ3_XXS, Encoding::kIQ3_S};
+constexpr std::array kCublasQWeights = {Encoding::kQ1_0,  Encoding::kIQ1_M,   Encoding::kTQ1_0,
+                                        Encoding::kTQ2_0, Encoding::kQ8_1,    Encoding::kQ8_K,
+                                        Encoding::kIQ1_S, Encoding::kIQ2_XXS, Encoding::kIQ2_XS,
+                                        Encoding::kIQ2_S, Encoding::kIQ3_XXS, Encoding::kIQ3_S};
 constexpr std::array<Rule, 3> kCublasQProduct = {
     {{.operand = 0, .encodings = kCublasQWeights, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -392,8 +391,8 @@ constexpr std::array<Rule, 3> kQuantGlu = {
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Encoding, 13> kQuantMmqGluWeights = {
-    Encoding::kQ4_0,  Encoding::kQ4_1,   Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ2_K,
-    Encoding::kQ3_K,  Encoding::kQ4_K,   Encoding::kQ5_K,   Encoding::kQ6_K, Encoding::kQ8_0,
+    Encoding::kQ4_0,   Encoding::kQ4_1,   Encoding::kQ5_0, Encoding::kQ5_1, Encoding::kQ2_K,
+    Encoding::kQ3_K,   Encoding::kQ4_K,   Encoding::kQ5_K, Encoding::kQ6_K, Encoding::kQ8_0,
     Encoding::kIQ4_NL, Encoding::kIQ4_XS, Encoding::kNvfp4};
 constexpr std::array<Rule, 4> kQuantMmqGlu = {
     {{.operand = 0, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
@@ -1122,9 +1121,9 @@ bool Routed(const ex::CapabilityQuery& q) {
 // single weight pass through 16 rows).
 bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  return !q.row_invariant && (q.features & ex::kF16Mma) != 0U &&
-         w != nullptr && w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 16 &&
-         q.n >= 32768 && (q.n % 16) == 0 && q.k <= 8192;
+  return !q.row_invariant && (q.features & ex::kF16Mma) != 0U && w != nullptr &&
+         w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 16 && q.n >= 32768 &&
+         (q.n % 16) == 0 && q.k <= 8192;
 }
 
 bool MmvqRowFootprintOk(const ex::CapabilityQuery& q) {
@@ -1139,9 +1138,7 @@ bool AcceptsMmvq(const ex::CapabilityQuery& q) {
   return Built(q) && MmvqRowFootprintOk(q) &&
          (Routed(q) || (ex::HasMeasuredWinner(q, "ggml.mul_mat.mmvq") && q.rows <= 8));
 }
-bool AcceptsMulMatIdVecQ(const ex::CapabilityQuery& q) {
-  return Built(q) && MmvqRowFootprintOk(q);
-}
+bool AcceptsMulMatIdVecQ(const ex::CapabilityQuery& q) { return Built(q) && MmvqRowFootprintOk(q); }
 // A D-092 exact verify's products (lower.cc lowers them through
 // llmp.mul_mat*.mmvq_rows and llmp.mul_mat.mmvf_rows, each column with the
 // one-column launch's arithmetic): requested by a row-invariant plan, and
@@ -1236,8 +1233,8 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   if (!Built(q) || !p || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 || q.rows > max_rows ||
       q.k < 64 || (q.k < 256 && (q.k % 16) != 0) || (q.k % 8) != 0 || q.n == 0 ||
       q.params.size() > ir::kMaxParamBytes ||
-      !std::ranges::all_of(
-          q.params.subspan(sizeof(*p)), [](std::byte value) { return value == std::byte{0}; }) ||
+      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                           [](std::byte value) { return value == std::byte{0}; }) ||
       (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
       p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
       p->reserved[0] || p->reserved[1])
@@ -1295,8 +1292,7 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
     std::uint64_t plane = 0;
     std::uint64_t bytes = 0;
     if (__builtin_mul_overflow(columns, element, &pitch) ||
-        __builtin_mul_overflow(pitch, rows, &plane) ||
-        __builtin_mul_overflow(plane, batch, &bytes))
+        __builtin_mul_overflow(pitch, rows, &plane) || __builtin_mul_overflow(plane, batch, &bytes))
       return false;
     const auto& m = *op->memory;
     const bool align_ok =
@@ -1434,8 +1430,7 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
     const auto* wi = Operand(q, static_cast<std::uint8_t>(i));
     if (!wi || wi->ne[1] == 0) return false;
     const std::uint64_t ni = wi->ne[1];
-    if (w_enc == Encoding::kBF16 &&
-        std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
+    if (w_enc == Encoding::kBF16 && std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
           return t.implementation == kMulMatVecFRows && t.rows == q.rows && t.k == q.k &&
                  t.n == ni && t.output_encoding == Encoding::kF32;
         })) {
@@ -1700,8 +1695,7 @@ std::uint64_t MmvqMmidMaxBatch(Encoding encoding, std::uint32_t arch) {
 }
 
 bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) ||
-      !MmvqRowFootprintOk(q))
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) || !MmvqRowFootprintOk(q))
     return false;
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
   if (!p || p->glu.swapped || p->scale_input || !std::isfinite(p->glu.limit)) return false;
@@ -1736,8 +1730,7 @@ bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
 }
 
 bool AcceptsMulMatIdVecQAdd(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) ||
-      !MmvqRowFootprintOk(q))
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) || !MmvqRowFootprintOk(q))
     return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
@@ -2093,8 +2086,7 @@ bool AcceptsQkAttention(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 5);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || (q.features & ex::kBf16Mma) == 0U || !p || !std::isfinite(p->eps) ||
-      p->eps < 0.0F ||
-      !std::isfinite(p->scale) || !PackedOf(qs, 2) || w == nullptr ||
+      p->eps < 0.0F || !std::isfinite(p->scale) || !PackedOf(qs, 2) || w == nullptr ||
       !PackedOf(w, w->encoding == Encoding::kF32 ? 4 : 2) || !PackedOf(k, 2) || !PackedOf(v, 2) ||
       !PackedOf(mask, 2) || !PackedOf(table, 4) || out == nullptr ||
       !PackedOf(out, out->encoding == Encoding::kF32 ? 4 : 2))
@@ -2163,9 +2155,8 @@ bool AcceptsAttentionF32(const ex::CapabilityQuery& q) {
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
   if (!Built(q) || (q.features & ex::kInt8Mma) == 0U || q.k != 128 || q.n != 128 || !p || p->tf32 ||
-      !query || !key ||
-      !value || !mask || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any ||
-      p->n_kv_max != 0)
+      !query || !key || !value || !mask || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 ||
+      p->sparse_any || p->n_kv_max != 0)
     return false;
   return query->ne[0] == 128 && key->ne[0] == 128 && value->ne == key->ne &&
          query->ne[2] == key->ne[2] && query->ne[3] == 1 && key->ne[3] == 1 &&
@@ -2206,9 +2197,8 @@ bool AcceptsAttentionTf32(const ex::CapabilityQuery& q) {
   const auto d = q.k;
   const bool supported_d = d >= 64 && d <= 128 && (d % 8) == 0;
   if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !supported_d || q.n != d || !p || !p->tf32 ||
-      !query || !key ||
-      !value || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any ||
-      p->n_kv_max != 0 || !std::isfinite(p->scale) || p->scale <= 0.0F)
+      !query || !key || !value || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 ||
+      p->sparse_any || p->n_kv_max != 0 || !std::isfinite(p->scale) || p->scale <= 0.0F)
     return false;
   return query->ne[0] == d && key->ne[0] == d && value->ne[0] == d && value->ne[1] == key->ne[1] &&
          value->ne[2] == key->ne[2] && query->ne[2] > 0 && key->ne[2] > 0 &&
@@ -2493,14 +2483,14 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  // At 576 and NoPE 512, V reads K's tile: the same storage root, cells, stride and offset, as views.
+  // At 576 and NoPE 512, V reads K's tile: the same storage root, cells, stride and offset, as
+  // views.
   const bool v_is_k_view = wide || nope512;
-  if (v_is_k_view &&
-      (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
-       key->memory->nb[1] != value->memory->nb[1] ||
-       key->memory->view_offset != value->memory->view_offset ||
-       key->memory->root_group != value->memory->root_group ||
-       (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2])))
+  if (v_is_k_view && (!key->memory || !value->memory || !key->memory->is_view ||
+                      !value->memory->is_view || key->memory->nb[1] != value->memory->nb[1] ||
+                      key->memory->view_offset != value->memory->view_offset ||
+                      key->memory->root_group != value->memory->root_group ||
+                      (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2])))
     return false;
   // Upstream selects 576/320 kernels only over cells padded to 256 (fattn.cu's gqa_opt_applies
   // requires K->ne[1] % FATTN_KQ_STRIDE == 0, and `case 576`/`case 320` are unreachable without
@@ -3668,8 +3658,7 @@ bool AcceptsCont(const ex::CapabilityQuery& q) {
 bool AcceptsRoundedIndexScore(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::RoundedIndexScoreParams>(q);
   if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !p || p->query != ir::QueryRounding::kF16 ||
-      p->reserved[0] ||
-      p->reserved[1] || p->reserved[2])
+      p->reserved[0] || p->reserved[1] || p->reserved[2])
     return false;
   constexpr std::array<std::uint8_t, 5> indexes{0, 1, 2, 3, ex::kOutputOperand};
   constexpr std::array<std::uint64_t, 5> needed{8, 16, 4, 4, 4};
@@ -3689,8 +3678,7 @@ bool AcceptsRoundedIndexScore(const ex::CapabilityQuery& q) {
 bool AcceptsDsv4LidMask(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::RoundedIndexMaskParams>(q);
   if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !p || p->top == 0 || p->top > 65536 ||
-      p->cells == 0 ||
-      p->cells > INT32_MAX / 4 || p->raw_cells == 0)
+      p->cells == 0 || p->cells > INT32_MAX / 4 || p->raw_cells == 0)
     return false;
   constexpr std::array<std::uint8_t, 6> indexes{0, 1, 2, 3, 4, ex::kOutputOperand};
   constexpr std::array<std::uint64_t, 6> alignment{8, 16, 4, 4, 2, 2};
@@ -4381,8 +4369,7 @@ bool Mxfp8GemmExtentsOk(std::uint64_t k, std::uint64_t rows) {
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
   if (!BuiltCutlass(q) ||
       (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) != (ex::kFp8Mma | ex::kBlockScaledMma) ||
-      q.rows <= 4 ||
-      !Mxfp8GemmExtentsOk(q.k, q.rows) || !Mxfp8GemmExtentsOk(q.k, q.n)) {
+      q.rows <= 4 || !Mxfp8GemmExtentsOk(q.k, q.rows) || !Mxfp8GemmExtentsOk(q.k, q.n)) {
     return false;
   }
   if (q.rows <= 16 && q.multiprocessors > 0) {
@@ -4563,8 +4550,8 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
     if (!o) return false;
     const std::uint64_t wide = width * hc;
     const bool bf16_ok = (o->encoding == Encoding::kBF16 || o->encoding == Encoding::kF16) &&
-                         o->layout == Layout::kDense &&
-                         NativePacked(*o, 2) && KnownAligned(*o, Vector ? 16 : 2);
+                         o->layout == Layout::kDense && NativePacked(*o, 2) &&
+                         KnownAligned(*o, Vector ? 16 : 2);
     const bool affine_ok =
         o->encoding == Encoding::kAffine && o->layout == Layout::kSplit &&
         !o->params.tensor_scale && (o->params.bits == 4 || o->params.bits == 8) &&
@@ -4620,8 +4607,7 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
     return false;
   // Prepared MXFP8 and rounded BF16 rows are only used past 4 columns;
   // prepared MXFP8 additionally requires whole 128-value rows (HcMixLayout).
-  if ((p->prepared || p->rounded) && rows <= 4)
-    return false;
+  if ((p->prepared || p->rounded) && rows <= 4) return false;
   if (p->prepared && width % 128 != 0) return false;
   return true;
 }
@@ -4642,8 +4628,7 @@ bool AcceptsGemmBf16HcFold(const ex::CapabilityQuery& q) {
   if ((q.features & need_mma) == 0U) {
     return false;
   }
-  if (w->layout != Layout::kDense ||
-      !NativePacked(*w, 2) || !KnownAligned(*w, 16) ||
+  if (w->layout != Layout::kDense || !NativePacked(*w, 2) || !KnownAligned(*w, 16) ||
       (w->ne[0] != 0 && ((w->ne[0] % 32) != 0 || w->ne[2] != 1 || w->ne[3] != 1)) ||
       (w->ne[1] != 0 && (w->ne[1] % 128) != 0)) {
     return false;
@@ -4952,8 +4937,7 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
 
   for (const auto* op : {x, history, weight, out}) {
     if (!op->memory) continue;
-    const auto elem =
-        (op->encoding == Encoding::kBF16 || op->encoding == Encoding::kF16) ? 2U : 4U;
+    const auto elem = (op->encoding == Encoding::kBF16 || op->encoding == Encoding::kF16) ? 2U : 4U;
     const auto& m = *op->memory;
     if (m.nb[0] != elem) return false;
     std::uint64_t stride = elem;
@@ -5201,7 +5185,8 @@ bool AcceptsOwnersStepImpl(const ex::CapabilityQuery& q, std::uint64_t g_dim, bo
       total / p->owners > static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) ||
       !ShapedOperand(q, 0, {((2 * hk) + heads) * 128, total, 1, 1}) ||
       !ShapedOperand(q, 1, {g_dim, heads, total, 1}) ||
-      !ShapedOperand(q, 2, {1, heads, total, 1}) || !ShapedOperand(q, kOut, {128, heads, total, 1}) ||
+      !ShapedOperand(q, 2, {1, heads, total, 1}) ||
+      !ShapedOperand(q, kOut, {128, heads, total, 1}) ||
       conv->ne[0] * total > static_cast<std::uint64_t>(INT32_MAX) ||
       (idx && idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64))
     return false;
@@ -5223,9 +5208,8 @@ bool AcceptsGdnOwnersCommitHist(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::GdnOwnersCommitHistParams>(q);
   const auto* pos = Operand(q, 0);
-  if (!p || !pos || p->owners == 0 || p->owners > ir::kGdnOwnersCommitHistMax ||
-      p->max_rows == 0 || p->taps == 0 || p->taps > 16 ||
-      Has(q, static_cast<std::uint8_t>(1 + (2 * p->owners))))
+  if (!p || !pos || p->owners == 0 || p->owners > ir::kGdnOwnersCommitHistMax || p->max_rows == 0 ||
+      p->taps == 0 || p->taps > 16 || Has(q, static_cast<std::uint8_t>(1 + (2 * p->owners))))
     return false;
   const auto aligned_packed = [](const ex::OperandFormat* op, std::uint64_t bytes) {
     if (!op->memory) return true;
@@ -5787,8 +5771,7 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
       !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) || p->gate > 2 ||
       Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
     return false;
-  if (Operand(q, kOut)->encoding == Encoding::kBF16 && (!has_hw_fp8 || p->gate == 0))
-    return false;
+  if (Operand(q, kOut)->encoding == Encoding::kBF16 && (!has_hw_fp8 || p->gate == 0)) return false;
   if (!has_hw_fp8 && (p->gate != 0 || x->encoding != Encoding::kF32 ||
                       x->ne[1] < static_cast<std::uint64_t>(kGdnChunkSm86Rows)))
     return false;
@@ -5873,13 +5856,12 @@ bool AcceptsKdaChunk(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  return std::ranges::all_of(std::array{q_op, k_op, v_op, g_op, s_op, out0, out1},
-                             [](const auto* op) {
-                               if (!op->memory) return true;
-                               const auto& m = *op->memory;
-                               return m.view_offset % 16 == 0 &&
-                                      (m.root_alignment == 0 || m.root_alignment % 16 == 0);
-                             });
+  return std::ranges::all_of(
+      std::array{q_op, k_op, v_op, g_op, s_op, out0, out1}, [](const auto* op) {
+        if (!op->memory) return true;
+        const auto& m = *op->memory;
+        return m.view_offset % 16 == 0 && (m.root_alignment == 0 || m.root_alignment % 16 == 0);
+      });
 }
 
 bool AcceptsKdaFusedStep(const ex::CapabilityQuery& q) {
@@ -5915,12 +5897,11 @@ bool AcceptsKdaFusedStep(const ex::CapabilityQuery& q) {
   const std::uint64_t heads = v_op->ne[1];
   if ((s != 32 && s != 64 && s != 128) || v_op->ne[0] != s || qk_heads == 0 || heads == 0 ||
       heads > 65535 || heads % qk_heads != 0 || (p->grouped && qk_heads != heads) || tokens == 0 ||
-      tokens > static_cast<std::uint64_t>(INT32_MAX) || q_op->ne[3] != 1 ||
-      v_op->ne[2] != tokens || v_op->ne[3] != 1 || k_op->ne != q_op->ne) {
+      tokens > static_cast<std::uint64_t>(INT32_MAX) || q_op->ne[3] != 1 || v_op->ne[2] != tokens ||
+      v_op->ne[3] != 1 || k_op->ne != q_op->ne) {
     return false;
   }
-  if (!ShapedOperand(q, 3, {s, heads, tokens, 1}) ||
-      !ShapedOperand(q, 4, {1, heads, tokens, 1}) ||
+  if (!ShapedOperand(q, 3, {s, heads, tokens, 1}) || !ShapedOperand(q, 4, {1, heads, tokens, 1}) ||
       !ShapedOperand(q, kOut, {s, heads, tokens, 1})) {
     return false;
   }
@@ -5979,13 +5960,12 @@ bool AcceptsKdaFusedChunk(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  return std::ranges::all_of(std::array{q_op, k_op, v_op, g_op, s_op, out0, out1},
-                             [](const auto* op) {
-                               if (!op || !op->memory) return true;
-                               const auto& m = *op->memory;
-                               return m.view_offset % 16 == 0 &&
-                                      (m.root_alignment == 0 || m.root_alignment % 16 == 0);
-                             });
+  return std::ranges::all_of(
+      std::array{q_op, k_op, v_op, g_op, s_op, out0, out1}, [](const auto* op) {
+        if (!op || !op->memory) return true;
+        const auto& m = *op->memory;
+        return m.view_offset % 16 == 0 && (m.root_alignment == 0 || m.root_alignment % 16 == 0);
+      });
 }
 
 bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state = false,
@@ -6370,9 +6350,8 @@ bool AcceptsSsmOwnersScan(const ex::CapabilityQuery& q) {
   const std::uint64_t state_elems = std::uint64_t{p->state_size} * d_inner;
   const auto* lead = Operand(q, 6);
   if (!lead) return false;
-  const bool lead_ok =
-      lead->encoding == Encoding::kF32 || lead->encoding == Encoding::kF16 ||
-      (p->state_size == 128 && lead->encoding == Encoding::kQ16_0);
+  const bool lead_ok = lead->encoding == Encoding::kF32 || lead->encoding == Encoding::kF16 ||
+                       (p->state_size == 128 && lead->encoding == Encoding::kQ16_0);
   if (!lead_ok) return false;
   const Layout want_layout =
       lead->encoding == Encoding::kQ16_0 ? Layout::kGgmlBlocks : Layout::kDense;
@@ -6558,10 +6537,9 @@ bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   if (!KnownAligned(*k_op, cache_align) || !KnownAligned(*v_op, cache_align)) return false;
   const std::uint64_t unit =
       k_op->encoding == Encoding::kQ8_0 ? 34 : (k_op->encoding == Encoding::kF8E4M3 ? 1 : 2);
-  const std::uint64_t head_bytes =
-      k_op->encoding == Encoding::kQ8_0
-          ? (d / 32) * 34
-          : (k_op->encoding == Encoding::kF8E4M3 ? d : d * 2);
+  const std::uint64_t head_bytes = k_op->encoding == Encoding::kQ8_0
+                                       ? (d / 32) * 34
+                                       : (k_op->encoding == Encoding::kF8E4M3 ? d : d * 2);
   for (const ex::OperandFormat* cache : {k_op, v_op}) {
     if (!cache->memory) continue;
     if (cache->memory->view_offset != 0 || cache->memory->nb[0] != unit ||
@@ -6731,8 +6709,7 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
     // tokens, <= 16 for split-scale layouts, or <= 64 when avg_m <= 4.0 and
     // slots <= kMoeGemvMaxSlots); denser scale-atoms waves run W4A4 grouped MMA
     // when declared_fp4_inputs is set.
-    const bool split_scales =
-        gate_up->layout == Layout::kSplit || down->layout == Layout::kSplit;
+    const bool split_scales = gate_up->layout == Layout::kSplit || down->layout == Layout::kSplit;
     const auto* x = Operand(q, 2);
     const auto* ids = Operand(q, 3);
     if (x != nullptr && ids != nullptr &&
@@ -6789,8 +6766,8 @@ bool AcceptsMxfp8MoeExperts(const ex::CapabilityQuery& q) {
   if (k == 0 || k % 32 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || f == 0 || f % 32 != 0 ||
       gate_up_rows > static_cast<std::uint64_t>(INT32_MAX) || gate_up->ne[1] != gate_up_rows ||
       gate_up->ne[3] != 1 || down->ne != std::array<std::uint64_t, 4>{f, k, experts, 1} ||
-      experts == 0 || experts > static_cast<std::uint64_t>(INT32_MAX) || used == 0 ||
-      tokens == 0 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      experts == 0 || experts > static_cast<std::uint64_t>(INT32_MAX) || used == 0 || tokens == 0 ||
+      ids->ne[2] != 1 || ids->ne[3] != 1 ||
       x->ne != std::array<std::uint64_t, 4>{k, tokens, 1, 1} ||
       weights->ne != std::array<std::uint64_t, 4>{used, tokens, 1, 1} ||
       out->ne != std::array<std::uint64_t, 4>{k, tokens, 1, 1})
@@ -6814,7 +6791,8 @@ bool AcceptsMxfp8MoeExperts(const ex::CapabilityQuery& q) {
     return used <= (tokens > 1 ? 1024ULL : 65535ULL) / tokens;
   }
   return BuiltCutlass(q) &&
-         (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) == (ex::kFp8Mma | ex::kBlockScaledMma) &&
+         (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) ==
+             (ex::kFp8Mma | ex::kBlockScaledMma) &&
          q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs) &&
          k % 128 == 0 && f % 128 == 0;
 }
@@ -6875,8 +6853,8 @@ bool AcceptsMxfp8ExpertsGemv(const ex::CapabilityQuery& q) {
       n > static_cast<std::uint64_t>(INT32_MAX) || experts == 0 ||
       experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
       tokens == 0 || tokens > static_cast<std::uint64_t>(kMxfp8MoeGemvMaxTokens) ||
-      used > (tokens > 1 ? 1024ULL : 65535ULL) / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != k ||
-      (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
+      used > (tokens > 1 ? 1024ULL : 65535ULL) / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne[0] != k || (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
       out->ne != std::array<std::uint64_t, 4>{n, used, tokens, 1})
     return false;
   if ((x->memory && (!PackedOf(x, 4) || !KnownAligned(*x, 16))) ||
@@ -7223,8 +7201,8 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
         (b->encoding != Encoding::kF32 && b->encoding != Encoding::kBF16))
       return false;
     // BF16 weights/bias run on the SM80+ implicit BF16-MMA 3x3 kernel directly.
-    if ((q.features & ex::kBf16Mma) == 0U || w->ne[2] < 16 || (w->ne[2] % 16) != 0 || x->ne[0] < 2 ||
-        (x->ne[0] % 2) != 0 || w->ne[3] == 0 || x->ne[1] == 0 || x->ne[3] == 0 ||
+    if ((q.features & ex::kBf16Mma) == 0U || w->ne[2] < 16 || (w->ne[2] % 16) != 0 ||
+        x->ne[0] < 2 || (x->ne[0] % 2) != 0 || w->ne[3] == 0 || x->ne[1] == 0 || x->ne[3] == 0 ||
         w->ne[2] > static_cast<std::uint64_t>(INT32_MAX) / 9 || w->ne[3] > INT32_MAX ||
         x->ne[0] > INT32_MAX || x->ne[1] > INT32_MAX || !KnownAligned(*x, 8) ||
         !KnownAligned(*o, 16))
@@ -7445,8 +7423,8 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
   // Large F16/BF16 dense 1D convolutions are faster via the im2col + Tensor
   // Core GEMM decomposition than the SIMT F32 ConvGemmKernel on Blackwell.
   if ((q.features & ex::kF16Mma) != 0U &&
-      (w->encoding == Encoding::kF16 || w->encoding == Encoding::kBF16) &&
-      p->groups == 1 && ocg >= 512 && field >= 256 && o->ne[0] * x->ne[2] >= 1024) {
+      (w->encoding == Encoding::kF16 || w->encoding == Encoding::kBF16) && p->groups == 1 &&
+      ocg >= 512 && field >= 256 && o->ne[0] * x->ne[2] >= 1024) {
     return false;
   }
   const auto gate_matches = [&](const ConvGemmGate& gate) {
@@ -7793,10 +7771,10 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
   const auto* mask = Operand(q, 3);
   const auto* out = Operand(q, kOut);
   if (!ko || !vo || !mask || !out || ko->params.mla_fp8_split || vo->params.mla_fp8_split ||
-      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
-      qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
-      ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || ko->ne[1] % 256 != 0 ||
-      mask->ne[0] != ko->ne[1] || mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne || qo->ne[3] != 1 ||
+      ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 || ko->ne[2] == 0 ||
+      qo->ne[2] % ko->ne[2] != 0 || ko->ne[1] % 256 != 0 || mask->ne[0] != ko->ne[1] ||
+      mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
       (qo->ne[1] >= 1024 && mask->ne[1] - qo->ne[1] < qo->ne[1] % 2) ||
       out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
       out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1})
@@ -7865,13 +7843,13 @@ bool AcceptsFp8Attention(const ex::CapabilityQuery& q) {
   const auto* mask = Operand(q, 3);
   const auto* out = Operand(q, kOut);
   if (!ko || !vo || !mask || !out || ko->params.mla_fp8_split || vo->params.mla_fp8_split ||
-      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
-      qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
-      ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || mask->ne[0] != ko->ne[1] ||
-      mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-      out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
-      out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1} ||
-      qo->ne[2] > 65535 || qo->ne[1] > 65535 || ko->ne[1] > INT32_MAX) {
+      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne || qo->ne[3] != 1 ||
+      ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 || ko->ne[2] == 0 ||
+      qo->ne[2] % ko->ne[2] != 0 || mask->ne[0] != ko->ne[1] || mask->ne[1] < qo->ne[1] ||
+      mask->ne[2] != 1 || mask->ne[3] != 1 || out->encoding != Encoding::kF32 ||
+      out->layout != Layout::kDense ||
+      out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1} || qo->ne[2] > 65535 ||
+      qo->ne[1] > 65535 || ko->ne[1] > INT32_MAX) {
     return false;
   }
   return !sinks || sinks->ne == std::array<std::uint64_t, 4>{qo->ne[2], 1, 1, 1};
@@ -7909,9 +7887,8 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
   const std::uint64_t cell_bytes = MlaFp8CellBytes(width, head - width);
   if (key->binding.source != ex::OperandSource::kState ||
       value->binding.source != ex::OperandSource::kState || !key->params.mla_fp8_split ||
-      !value->params.mla_fp8_split || !key->memory || !value->memory ||
-      !key->memory->is_view || !value->memory->is_view ||
-      key->memory->view_offset % cell_bytes != 0 ||
+      !value->params.mla_fp8_split || !key->memory || !value->memory || !key->memory->is_view ||
+      !value->memory->is_view || key->memory->view_offset % cell_bytes != 0 ||
       (key->memory->root_alignment != 0 && key->memory->root_alignment % 16 != 0) ||
       key->memory->nb[1] != value->memory->nb[1] ||
       key->memory->view_offset != value->memory->view_offset ||
@@ -8276,7 +8253,8 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
     const bool sparse_blackwell_verify =
         (q.features & ex::kHwFp4) != 0U && weight->ne[2] >= 32 && q.rows <= 32;
     const bool vector_routed =
-        sparse_blackwell_verify || (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
+        sparse_blackwell_verify ||
+        (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
     if (!vector_routed) return unknown;
   }
   const auto& info = format::Info(weight->encoding);
@@ -8464,9 +8442,10 @@ constexpr std::array<Rule, 4> kMxfp8SiblingsRules = {
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 
 constexpr ex::Capability Mxfp8SiblingsProduct() {
-  auto cap = Cap(ir::Fused(FusedKind::kMxfp8SiblingProducts), kMxfp8SiblingsRules,
-                 &AcceptsMxfp8Siblings, false, {}, 4,
-                 {.min_rows = 1, .max_rows = kMxfp8VecWaveColumns, .k_multiple = 32, .n_multiple = 1});
+  auto cap =
+      Cap(ir::Fused(FusedKind::kMxfp8SiblingProducts), kMxfp8SiblingsRules, &AcceptsMxfp8Siblings,
+          false, {}, 4,
+          {.min_rows = 1, .max_rows = kMxfp8VecWaveColumns, .k_multiple = 32, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -8540,8 +8519,8 @@ constexpr std::array<std::string_view, 7> kMoeExpertsSteps = {
     kMoeGemvName, kMoeCombineName,     kMoeRouteName,        kMoeQuantizeName,
     kMoeGemmName, kMoeGluQuantizeName, kMoeCombineSortedName};
 constexpr std::array<std::string_view, 8> kMxfp8MoeExpertsSteps = {
-    kMxfp8MoeGemvName,       kMoeCombineName,        kMoeRouteName,
-    kMxfp8MoeQuantizeName,   kMxfp8MoeSwizzleName,   kMxfp8MoeGemmName,
+    kMxfp8MoeGemvName,        kMoeCombineName,           kMoeRouteName,
+    kMxfp8MoeQuantizeName,    kMxfp8MoeSwizzleName,      kMxfp8MoeGemmName,
     kMxfp8MoeGluQuantizeName, kMxfp8MoeCombineSortedName};
 constexpr std::array<std::string_view, 1> kVecQSteps = {kVecQName};
 constexpr std::array<std::string_view, 2> kGroupedVecQSteps = {kQuantizeQ8Name, kVecQName};
@@ -8553,8 +8532,8 @@ constexpr std::array<std::string_view, 2> kDsv4LidMaskSteps = {kDsv4LidTopKName,
 constexpr std::array<std::string_view, 3> kDsv4HcPreSteps = {kDsv4HcMixName, kDsv4HcPreName,
                                                              kContName};
 constexpr std::string_view kMulMatIdNvfp4Name = "ggml.mul_mat_id.nvfp4";
-constexpr std::array<std::string_view, 4> kMulMatIdSteps = {
-    kMulMatIdVecQ, kMulMatIdQ, kMulMatIdVecQRows, kMulMatIdQCompact};
+constexpr std::array<std::string_view, 4> kMulMatIdSteps = {kMulMatIdVecQ, kMulMatIdQ,
+                                                            kMulMatIdVecQRows, kMulMatIdQCompact};
 constexpr std::string_view kAttentionGroup = "ggml.flash_attn_ext";
 constexpr std::string_view kMulMatIdGroup = "ggml.mul_mat_id";
 constexpr std::string_view kBuilt = "; selectable for the build's SASS architectures";

@@ -1310,8 +1310,7 @@ TEST(RoutedComponentGpu, OwnedBackendSealsAdapterIdentityAndRejectsLaterSubstitu
     ASSERT_EQ(selected.size(), 2U);
     std::vector<std::string> names;
     names.reserve(selected.size());
-    for (const auto id : selected)
-      names.push_back(life->kernel->kernels->registry().at(id).name);
+    for (const auto id : selected) names.push_back(life->kernel->kernels->registry().at(id).name);
     std::ranges::sort(names);
     EXPECT_EQ(names, (std::vector<std::string>{"llmp.decode.grouped.nvfp4.split",
                                                "llmp.decode.grouped.nvfp4.split.rows"}));

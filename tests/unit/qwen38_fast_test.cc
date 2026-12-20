@@ -546,9 +546,8 @@ class Qwen38FastTest : public ::testing::Test {
     for (const co::StepInput& in : step->inputs) {
       if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
     }
-    const pl::DeviceFacts device{.device_class = "sm_121",
-                                 .arch = 121,
-                                 .features = llmp::execution::FeaturesForArch(121)};
+    const pl::DeviceFacts device{
+        .device_class = "sm_121", .arch = 121, .features = llmp::execution::FeaturesForArch(121)};
     pl::Canonicalize(policy);
     auto plan = pl::Plan(step->graph.Clone(), *registry_, device, policy,
                          {.staged = staged,
@@ -660,10 +659,9 @@ class Qwen38FastTest : public ::testing::Test {
         co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
         for (const auto id : staged)
           step.inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
-        const pl::DeviceFacts device{
-            .device_class = "sm_121",
-            .arch = 121,
-            .features = llmp::execution::FeaturesForArch(121)};
+        const pl::DeviceFacts device{.device_class = "sm_121",
+                                     .arch = 121,
+                                     .features = llmp::execution::FeaturesForArch(121)};
         auto plan = pl::Plan(step.graph.Clone(), *registry_, device, policy,
                              {.staged = staged, .written = &kg::WrittenBytes});
         EXPECT_TRUE(plan) << (plan ? "" : plan.error().detail);
@@ -737,9 +735,8 @@ class Qwen38FastTest : public ::testing::Test {
       for (const ir::TensorId id : staged) {
         step.inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
       }
-      const pl::DeviceFacts device{.device_class = "sm_121",
-                                   .arch = 121,
-                                   .features = llmp::execution::FeaturesForArch(121)};
+      const pl::DeviceFacts device{
+          .device_class = "sm_121", .arch = 121, .features = llmp::execution::FeaturesForArch(121)};
       pl::Policy p = policy;
       pl::Canonicalize(p);
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, p,
@@ -947,9 +944,8 @@ TEST_F(Qwen38FastTest, Mxfp8GemmAddResidualEpilogue) {
     b.Output(out);
     auto graph = std::move(b).Finish();
     ASSERT_TRUE(graph);
-    const pl::DeviceFacts device{.device_class = "sm_121",
-                                 .arch = 121,
-                                 .features = llmp::execution::FeaturesForArch(121)};
+    const pl::DeviceFacts device{
+        .device_class = "sm_121", .arch = 121, .features = llmp::execution::FeaturesForArch(121)};
     const pl::Policy policy = FastPolicy();
     const std::vector<ir::TensorId> staged{x, res};
     auto plan = pl::Plan(graph->Clone(), *registry_, device, policy,
@@ -2370,7 +2366,8 @@ TEST_F(Qwen38FastTest, GdnStepIsTheColumnsRecurrenceInPlace) {
     ggml_tensor* state = leaf(state_h, d, d, heads);
     ggml_tensor* state_read = leaf(state_h, d, d, heads);
     ggml_tensor* state_commit = leaf(state_h, d, d, heads);
-    ggml_tensor* ref = ggml_gated_delta_net_ext(c(), q, k, v, g, beta, state_ref, nullptr, nullptr, nullptr, nullptr, false);
+    ggml_tensor* ref = ggml_gated_delta_net_ext(c(), q, k, v, g, beta, state_ref, nullptr, nullptr,
+                                                nullptr, nullptr, false);
     ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
     // A verify's: the same output, the state read and left as it was.
     ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
@@ -2713,9 +2710,8 @@ TEST_F(Qwen38FastTest, LoweredConvertReadsStridedCacheViewsWithoutChangingStorag
       ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
       const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
       const std::vector staged{cache};
-      const pl::DeviceFacts device{.device_class = "sm_121",
-                                   .arch = 121,
-                                   .features = llmp::execution::FeaturesForArch(121)};
+      const pl::DeviceFacts device{
+          .device_class = "sm_121", .arch = 121, .features = llmp::execution::FeaturesForArch(121)};
       auto plan =
           pl::Plan(graph->Clone(), *registry_, device, {},
                    {.staged = staged, .written = &kg::WrittenBytes, .within = &kg::WithinRoot});
@@ -2998,9 +2994,8 @@ TEST_F(Qwen38FastTest, QsaStreamingSelectedPlansPreserveMeansRotationAndReplay) 
       for (const auto& in : step.inputs) staged.push_back(in.tensor);
       const pl::StepShape token{
           .segments = {{.rows = rows, .past = past, .read_cells = cells, .outputs = rows}}};
-      const pl::DeviceFacts device{.device_class = "sm_121",
-                                   .arch = 121,
-                                   .features = llmp::execution::FeaturesForArch(121)};
+      const pl::DeviceFacts device{
+          .device_class = "sm_121", .arch = 121, .features = llmp::execution::FeaturesForArch(121)};
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, {},
                            {.staged = staged,
                             .written = &kg::WrittenBytes,
@@ -3490,7 +3485,7 @@ TEST_F(Qwen38FastTest, QsaPoolWritesTheBlocksAChunkCompletes) {
 TEST_F(Qwen38FastTest, QsaPoolImageRotaryPositionsAndLogicalCompletion) {
   constexpr std::int64_t d = 128;
   constexpr std::int64_t ratio = 32;
-  constexpr std::int64_t cells = 320;  // 256 image + 64 text
+  constexpr std::int64_t cells = 320;               // 256 image + 64 text
   constexpr std::int64_t n_blocks = cells / ratio;  // 10 blocks
   constexpr float base = 10000000.0f;
   const float theta_scale = std::pow(base, -2.0f / 64.0f);
@@ -3552,8 +3547,8 @@ TEST_F(Qwen38FastTest, QsaPoolImageRotaryPositionsAndLogicalCompletion) {
 
   for (const bool streaming : {false, true}) {
     for (const bool windowed : {true, false}) {
-      SCOPED_TRACE(std::format("{} {}", streaming ? "streaming" : "fast",
-                               windowed ? "windowed" : "full"));
+      SCOPED_TRACE(
+          std::format("{} {}", streaming ? "streaming" : "fast", windowed ? "windowed" : "full"));
       ggml_tensor* raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_h);
       ggml_tensor* blocks =
           Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks),
@@ -3680,9 +3675,8 @@ TEST_F(Qwen38FastTest, QsaOwnersPoolStoreMatchesUnfusedBitForBit) {
         ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 1), val_h);
         ggml_tensor* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, 1), id_h);
         ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 1), pos_h);
-        ggml_tensor* bp =
-            Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, static_cast<std::int64_t>(bp_h.size())),
-                 bp_h);
+        ggml_tensor* bp = Leaf(
+            ggml_new_tensor_1d(c(), GGML_TYPE_I32, static_cast<std::int64_t>(bp_h.size())), bp_h);
 
         // Reference: per-owner set_rows then QsaPool.
         ggml_tensor* ref_st = ggml_set_rows(c(), ref_raw[o], val, id);
@@ -3819,9 +3813,8 @@ TEST_F(Qwen38FastTest, QsaTopKKeepsTheBestCellsTiesToTheLowerCell) {
     ggml_tensor* q_t = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, t), q);
     ggml_tensor* keys_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), ToBf16(keys));
     ggml_tensor* pos_t = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t), pos);
-    ggml_tensor* bp_t =
-        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks),
-             std::vector<std::int32_t>(static_cast<std::size_t>(4 * n_blocks), 0));
+    ggml_tensor* bp_t = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks),
+                             std::vector<std::int32_t>(static_cast<std::size_t>(4 * n_blocks), 0));
     // The selection names its pool, which is not run here: the keys are the
     // test's (the pool would write the blocks the positions complete).
     ggml_tensor* raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 4),
@@ -4148,7 +4141,8 @@ TEST_F(Qwen38FastTest, QsaAttnGenericAcceptsDiverseHeadSizesAndGqa) {
       // d = 192
       {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = false},
       {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = true},
-      // d = 256, group <= 8 (kGroupLe8 fast path) for both decode (shares > 1) and prefill (shares == 1)
+      // d = 256, group <= 8 (kGroupLe8 fast path) for both decode (shares > 1) and prefill (shares
+      // == 1)
       {.d = 256, .heads = 16, .kv_heads = 2, .t = 1, .q8 = false},
       {.d = 256, .heads = 16, .kv_heads = 2, .t = 1, .q8 = true},
       {.d = 256, .heads = 16, .kv_heads = 2, .t = 96, .q8 = false},
@@ -4377,10 +4371,10 @@ TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
       v_q8.resize(row_bytes * static_cast<std::size_t>(cells));
       const std::int64_t blocks_per_row = (d * tc.kv_heads) / 32;
       for (std::int64_t cell = 0; cell < cells; ++cell) {
-        auto* b_k =
-            reinterpret_cast<Q8_0Block*>(k_q8.data() + (static_cast<std::size_t>(cell) * row_bytes));
-        auto* b_v =
-            reinterpret_cast<Q8_0Block*>(v_q8.data() + (static_cast<std::size_t>(cell) * row_bytes));
+        auto* b_k = reinterpret_cast<Q8_0Block*>(k_q8.data() +
+                                                 (static_cast<std::size_t>(cell) * row_bytes));
+        auto* b_v = reinterpret_cast<Q8_0Block*>(v_q8.data() +
+                                                 (static_cast<std::size_t>(cell) * row_bytes));
         for (std::int64_t blk = 0; blk < blocks_per_row; ++blk) {
           b_k[blk].d = ggml_fp32_to_fp16(0.0625f);
           b_v[blk].d = ggml_fp32_to_fp16(0.0625f);
@@ -4411,8 +4405,8 @@ TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
         return static_cast<double>(ggml_fp16_to_fp32(b->d)) *
                static_cast<double>(b->qs[(kh * d + col) % 32]);
       }
-      return static_cast<double>(
-          ggml_fp16_to_fp32(k_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
+      return static_cast<double>(ggml_fp16_to_fp32(
+          k_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
     };
     const auto v_val = [&](std::int64_t cell, std::int64_t kh, std::int64_t col) -> double {
       if (tc.q8) {
@@ -4423,8 +4417,8 @@ TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
         return static_cast<double>(ggml_fp16_to_fp32(b->d)) *
                static_cast<double>(b->qs[(kh * d + col) % 32]);
       }
-      return static_cast<double>(
-          ggml_fp16_to_fp32(v_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
+      return static_cast<double>(ggml_fp16_to_fp32(
+          v_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
     };
     ggml_tensor* attn = kg::QsaAttn(c(), q, k, v, cells_t, scale);
     TensorArena::Bind(attn, Allocate(ggml_nbytes(attn)));
@@ -4447,7 +4441,8 @@ TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
           const std::int32_t cell = idx[static_cast<std::size_t>((r * row) + i)];
           if (cell < 0) break;
           double s = 0.0;
-          for (std::int64_t j = 0; j < d; ++j) s += qd[static_cast<std::size_t>(j)] * k_val(cell, kh, j);
+          for (std::int64_t j = 0; j < d; ++j)
+            s += qd[static_cast<std::size_t>(j)] * k_val(cell, kh, j);
           logits.push_back(s);
           kept.push_back(cell);
         }
@@ -4461,7 +4456,8 @@ TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
           for (std::int64_t j = 0; j < d; ++j) {
             double o = 0.0;
             for (std::size_t i = 0; i < kept.size(); ++i) o += logits[i] * v_val(kept[i], kh, j);
-            want[static_cast<std::size_t>((((r * tc.heads) + h) * d) + j)] = l > 0.0 ? (o / l) : 0.0;
+            want[static_cast<std::size_t>((((r * tc.heads) + h) * d) + j)] =
+                l > 0.0 ? (o / l) : 0.0;
           }
         }
       }
@@ -4497,9 +4493,8 @@ TEST_F(Qwen38FastTest, QsaAttnVerifyMultiRowReusesKvAndMatchesReference) {
     std::vector<std::int32_t> idx(static_cast<std::size_t>(row * t), -1);
     for (std::int64_t r = 0; r < t; ++r) {
       for (std::int64_t i = 0; i < width; ++i) {
-        const std::int32_t cell =
-            i < 2040 ? static_cast<std::int32_t>((i * 4) + (i > 1900 ? r : 0))
-                     : static_cast<std::int32_t>(8160 + (i - 2040) + r);
+        const std::int32_t cell = i < 2040 ? static_cast<std::int32_t>((i * 4) + (i > 1900 ? r : 0))
+                                           : static_cast<std::int32_t>(8160 + (i - 2040) + r);
         idx[static_cast<std::size_t>((r * row) + i)] = cell;
       }
     }
@@ -4528,8 +4523,8 @@ TEST_F(Qwen38FastTest, QsaAttnVerifyMultiRowReusesKvAndMatchesReference) {
           double s = 0.0;
           for (std::int64_t j = 0; j < d; ++j) {
             s += qd[static_cast<std::size_t>(j)] *
-                 ggml_fp16_to_fp32(k_f16[static_cast<std::size_t>((cell * d * kv_heads) +
-                                                                  (kh * d) + j)]);
+                 ggml_fp16_to_fp32(
+                     k_f16[static_cast<std::size_t>((cell * d * kv_heads) + (kh * d) + j)]);
           }
           logits.push_back(s);
           kept.push_back(cell);
@@ -4544,8 +4539,8 @@ TEST_F(Qwen38FastTest, QsaAttnVerifyMultiRowReusesKvAndMatchesReference) {
           double o = 0.0;
           for (std::size_t i = 0; i < kept.size(); ++i) {
             o += logits[i] *
-                 ggml_fp16_to_fp32(v_f16[static_cast<std::size_t>((kept[i] * d * kv_heads) +
-                                                                  (kh * d) + j)]);
+                 ggml_fp16_to_fp32(
+                     v_f16[static_cast<std::size_t>((kept[i] * d * kv_heads) + (kh * d) + j)]);
           }
           want[static_cast<std::size_t>((((r * heads) + h) * d) + j)] = l > 0.0 ? (o / l) : 0.0;
         }

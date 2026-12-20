@@ -102,9 +102,9 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
   std::vector<std::uint16_t> z16(z.size());
   for (std::size_t i = 0; i < z.size(); ++i) z16[i] = Bf16(z[i]);
   const std::size_t sizes[] = {
-      rows.size() * row_bytes, history.size() * 4, weight.size() * 4, g.size() * 4,
-      beta.size() * 4,         state.size() * 4,   rows.size() * 4,   out_bytes,
-      out_bytes,               z.size() * 4,       norm_w.size() * 4, z.size() * 4};
+      rows.size() * row_bytes, history.size() * 4, weight.size() * 4, g.size() * 4, beta.size() * 4,
+      state.size() * 4,        rows.size() * 4,    out_bytes,         out_bytes,    z.size() * 4,
+      norm_w.size() * 4,       z.size() * 4};
   constexpr int kBuffers = 12;
   std::size_t total = 0;
   std::size_t offsets[kBuffers];
@@ -149,7 +149,8 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
   auto* k = ggml_view_4d(c, conv, kS, kHk, tokens, 1, head, row, row * n(tokens), head * n(kHk));
   auto* v =
       ggml_view_4d(c, conv, kS, kHv, tokens, 1, head, row, row * n(tokens), head * n(2 * kHk));
-  auto* chunked = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+  auto* chunked =
+      ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
   kg::TensorArena::Bind(chunked, address + offsets[7]);
   const std::vector<ggml_tensor*> bound = {q, k, v};
   kg::BindViews(bound);
@@ -172,10 +173,9 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
   kg::BindViews(z_views);
   auto* normed = kg::GdnNormGate(c, attn, tn, z2, kEps, GGML_TYPE_F32, 1);
   kg::TensorArena::Bind(normed, address + offsets[11]);
-  auto* fused =
-      gate ? kg::GdnChunk(c, x, th, tw, tg, tb, ts, kHk, grouped, kEps, l2,
-                          kg::GdnChunkGate{.z = tz, .w = tn, .fn = 2, .eps = kEps})
-           : kg::GdnChunk(c, x, th, tw, tg, tb, ts, kHk, grouped, kEps, l2);
+  auto* fused = gate ? kg::GdnChunk(c, x, th, tw, tg, tb, ts, kHk, grouped, kEps, l2,
+                                    kg::GdnChunkGate{.z = tz, .w = tn, .fn = 2, .eps = kEps})
+                     : kg::GdnChunk(c, x, th, tw, tg, tb, ts, kHk, grouped, kEps, l2);
   kg::TensorArena::Bind(fused, address + offsets[8]);
   auto launch = Must(
       kg::LaunchContext::Create(0, *execution, stream, {.base = 0, .size = llmp::base::Bytes(0)}));
@@ -209,8 +209,7 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
             tokens, bf16 ? "bf16" : "f32", grouped,
             gate ? (which == 0 ? "chunk+norm_gate" : "chunk_gate")
                  : (which == 0 ? "conv+chunked" : "chunk"),
-            sample,
-            ms / kReps);
+            sample, ms / kReps);
       }
     }
   }
@@ -219,8 +218,8 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
   // --gate: the gated attentions (llmp.gdn.norm_gate's and the epilogue's).
   const std::size_t compared = gate ? z.size() * 4 : out_bytes;
   std::vector<float> a(compared / 4), b(compared / 4);
-  Check(cudaMemcpy(a.data(), gate ? normed->data : chunked->data, compared,
-                   cudaMemcpyDeviceToHost));
+  Check(
+      cudaMemcpy(a.data(), gate ? normed->data : chunked->data, compared, cudaMemcpyDeviceToHost));
   Check(cudaMemcpy(b.data(), fused->data, compared, cudaMemcpyDeviceToHost));
   double e = 0, s = 0, diff = 0;
   for (std::size_t i = 0; i < a.size(); ++i) {

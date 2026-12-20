@@ -155,8 +155,8 @@ const RecipeNode kGelu1{.name = "aut.gelu1",
                         .params = kGeluP,
                         .input = Link("aut.conv1")};
 
-const std::array kConv2P{P("in_channels", kConvCh), P("out_channels", kConvCh),
-                         P("kernel", kThree), P("stride", kTwo), P("padding", kOne)};
+const std::array kConv2P{P("in_channels", kConvCh), P("out_channels", kConvCh), P("kernel", kThree),
+                         P("stride", kTwo), P("padding", kOne)};
 const std::array kConv2W{W("kernel", "thinker.audio_tower.conv2d2.weight"),
                          W("bias", "thinker.audio_tower.conv2d2.bias")};
 const RecipeNode kConv2{.name = "aut.conv2",
@@ -348,11 +348,10 @@ const RecipeNode kProj2{.name = "aut.out",
                         .weights = kProj2W,
                         .input = Link("aut.proj_act")};
 
-const std::array kSteps{Node(kInput),  Node(kChunk),  Node(kConv1),   Node(kGelu1),
-                        Node(kConv2),  Node(kGelu2),  Node(kConv3),   Node(kGelu3),
-                        Node(kUnchunk), Node(kConvOut), Node(kSinPos), Node(kMask),
-                        Repeat(kBlocks), Node(kLnPost), Node(kProj1), Node(kProjAct),
-                        Node(kProj2)};
+const std::array kSteps{
+    Node(kInput),    Node(kChunk),  Node(kConv1),   Node(kGelu1),   Node(kConv2),  Node(kGelu2),
+    Node(kConv3),    Node(kGelu3),  Node(kUnchunk), Node(kConvOut), Node(kSinPos), Node(kMask),
+    Repeat(kBlocks), Node(kLnPost), Node(kProj1),   Node(kProjAct), Node(kProj2)};
 
 const RecipeIf kTopIf{.condition = kRecipeCondition,
                       .then_steps = kSteps,

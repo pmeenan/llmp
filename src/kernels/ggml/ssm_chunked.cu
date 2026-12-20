@@ -149,16 +149,14 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
       const int kk = (8 * nt) + (2 * ti);
-      const float2 lo =
-          (vb0 + vw + gi < a.sv)
-              ? *reinterpret_cast<const float2*>(
-                    s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk)
-              : make_float2(0.f, 0.f);
-      const float2 hi =
-          (vb0 + vw + gi + 8 < a.sv)
-              ? *reinterpret_cast<const float2*>(
-                    s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk)
-              : make_float2(0.f, 0.f);
+      const float2 lo = (vb0 + vw + gi < a.sv)
+                            ? *reinterpret_cast<const float2*>(
+                                  s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk)
+                            : make_float2(0.f, 0.f);
+      const float2 hi = (vb0 + vw + gi + 8 < a.sv)
+                            ? *reinterpret_cast<const float2*>(
+                                  s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk)
+                            : make_float2(0.f, 0.f);
       hs[nt][0] = lo.x;
       hs[nt][1] = lo.y;
       hs[nt][2] = hi.x;
@@ -562,9 +560,7 @@ __device__ __forceinline__ std::uint32_t LoadU32EvictFirstPolicy(const std::uint
                                                                  std::uint64_t policy) {
   std::uint32_t v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("ld.global.cs.L2::cache_hint.u32 %0, [%1], %2;\n"
-               : "=r"(v)
-               : "l"(p), "l"(policy));
+  asm volatile("ld.global.cs.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(v) : "l"(p), "l"(policy));
 #else
   (void)policy;
   v = __ldcs(p);
@@ -575,9 +571,7 @@ __device__ __forceinline__ std::uint32_t LoadU32EvictFirstPolicy(const std::uint
 __device__ __forceinline__ void StoreU32StreamingPolicy(std::uint32_t* p, std::uint32_t v,
                                                         std::uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("st.global.cs.L2::cache_hint.u32 [%0], %1, %2;\n"
-               :
-               : "l"(p), "r"(v), "l"(policy));
+  asm volatile("st.global.cs.L2::cache_hint.u32 [%0], %1, %2;\n" : : "l"(p), "r"(v), "l"(policy));
 #else
   (void)policy;
   __stcs(p, v);
@@ -587,9 +581,7 @@ __device__ __forceinline__ void StoreU32StreamingPolicy(std::uint32_t* p, std::u
 __device__ __forceinline__ float LoadF32EvictFirstPolicy(const float* p, std::uint64_t policy) {
   float v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("ld.global.cs.L2::cache_hint.f32 %0, [%1], %2;\n"
-               : "=f"(v)
-               : "l"(p), "l"(policy));
+  asm volatile("ld.global.cs.L2::cache_hint.f32 %0, [%1], %2;\n" : "=f"(v) : "l"(p), "l"(policy));
 #else
   (void)policy;
   v = __ldcs(p);
@@ -599,9 +591,7 @@ __device__ __forceinline__ float LoadF32EvictFirstPolicy(const float* p, std::ui
 
 __device__ __forceinline__ void StoreF32StreamingPolicy(float* p, float v, std::uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("st.global.cs.L2::cache_hint.f32 [%0], %1, %2;\n"
-               :
-               : "l"(p), "f"(v), "l"(policy));
+  asm volatile("st.global.cs.L2::cache_hint.f32 [%0], %1, %2;\n" : : "l"(p), "f"(v), "l"(policy));
 #else
   (void)policy;
   __stcs(p, v);
@@ -1617,8 +1607,8 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
       }
       StoreQ16_0Lane4(blk, st, lane, evict_policy);
     } else if constexpr (std::is_same_v<TState, __half>) {
-      __half* state_ptr =
-          static_cast<__half*>(a.states[o]) + (((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk);
+      __half* state_ptr = static_cast<__half*>(a.states[o]) +
+                          (((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk);
       if (a.sk == 128) {
         const std::uint64_t evict_policy = CreateEvictFirstPolicy();
         float4 st = LoadF16Lane4(state_ptr + (lane * 4), evict_policy);
@@ -1711,7 +1701,8 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
           static_cast<float*>(a.states[o]) + (((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk);
 
       if (a.sk == 128 && (a.d_inner % 4) == 0 &&
-          ((reinterpret_cast<std::uintptr_t>(a.conv) | reinterpret_cast<std::uintptr_t>(state_ptr)) %
+          ((reinterpret_cast<std::uintptr_t>(a.conv) |
+            reinterpret_cast<std::uintptr_t>(state_ptr)) %
            16) == 0) {
         float4 st = LoadStateV4EvictFirst(state_ptr + (lane * 4));
         for (int t = 0; t < a.rows_per_owner; ++t) {

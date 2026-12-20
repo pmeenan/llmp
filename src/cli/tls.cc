@@ -18,8 +18,7 @@
 namespace llmp::cli {
 namespace {
 
-constexpr std::string_view kTlsUsage =
-    "Usage: llmp tls export-ca [--config FILE] [--out FILE]\n";
+constexpr std::string_view kTlsUsage = "Usage: llmp tls export-ca [--config FILE] [--out FILE]\n";
 
 bool WriteAll(std::FILE* stream, std::string_view text) {
   return std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
@@ -57,8 +56,8 @@ int Tls(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
       WriteAll(out, kTlsUsage);
       return kExitOk;
     } else {
-      WriteAll(err, std::format("llmp tls export-ca: unexpected argument '{}'\n{}", args[i],
-                                kTlsUsage));
+      WriteAll(err,
+               std::format("llmp tls export-ca: unexpected argument '{}'\n{}", args[i], kTlsUsage));
       return kExitUsage;
     }
   }
@@ -88,8 +87,8 @@ int Tls(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   if (out_path) {
     std::FILE* fp = std::fopen(out_path->c_str(), "wb");
     if (fp == nullptr) {
-      WriteAll(err, std::format("llmp tls export-ca: cannot open {} for writing\n",
-                                out_path->string()));
+      WriteAll(err,
+               std::format("llmp tls export-ca: cannot open {} for writing\n", out_path->string()));
       return kExitFailure;
     }
     const bool ok = WriteAll(fp, *pem);

@@ -46,8 +46,8 @@ chat::TokenFacts MuseFacts() {
   chat::TokenFacts f;
   f.bos = "<|begin_of_text|>";
   f.eos = "<|end_of_text|>";
-  f.control = {"<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eot|>",
-               "<|eom|>",           "<|patch|>",       "<|video|>"};
+  f.control = {"<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
+               "<|eot|>",           "<|eom|>",         "<|patch|>", "<|video|>"};
   return f;
 }
 
@@ -95,7 +95,8 @@ TEST(ChatKwargs, ReadVariablesFollowTheTemplatesScopes) {
   // read in its own `set` before the binding is a read.
   EXPECT_EQ(Reads("{% if p %}{% set a = 1 %}{% endif %}{{ a }}"),
             (std::vector<std::string>{"a", "p"}));
-  EXPECT_EQ(Reads("{% set a = a if a is defined else 2 %}{{ a }}"), (std::vector<std::string>{"a"}));
+  EXPECT_EQ(Reads("{% set a = a if a is defined else 2 %}{{ a }}"),
+            (std::vector<std::string>{"a"}));
   EXPECT_EQ(Reads("{% set ns = namespace(n=0) %}{% set ns.n = ns.n + k %}{{ range(3) }}{{ "
                   "raise_exception('x') }}"),
             (std::vector<std::string>{"k"}));
@@ -112,8 +113,8 @@ TEST(ChatKwargs, PinnedTemplatesReadTheirVariables) {
   EXPECT_FALSE(Has(deepseek, "preserve_thinking"));
   for (const char* file : {"muse-glimmer", "muse-glimmer-gguf"}) {
     const auto muse = Reads(Template(file));
-    for (const char* name : {"reasoning_strength", "knowledge_cutoff", "current_date",
-                             "tool_namespace_descriptions"})
+    for (const char* name :
+         {"reasoning_strength", "knowledge_cutoff", "current_date", "tool_namespace_descriptions"})
       EXPECT_TRUE(Has(muse, name)) << file << " " << name;
     EXPECT_FALSE(Has(muse, "enable_thinking")) << file;
   }
@@ -126,8 +127,8 @@ TEST(ChatKwargs, TypesAndReservedNamesAreRefused) {
   for (const std::string_view bad :
        {R"({"enable_thinking":"yes"})", R"({"thinking":1})", R"({"preserve_thinking":null})",
         R"({"reasoning_effort":3})", R"({"reasoning_effort":"extreme"})", R"({"messages":[]})",
-        R"({"tools":[]})", R"({"add_generation_prompt":false})", R"({"bos_token":"x"})",
-        R"([1])", R"("x")", R"({"a":)"}) {
+        R"({"tools":[]})", R"({"add_generation_prompt":false})", R"({"bos_token":"x"})", R"([1])",
+        R"("x")", R"({"a":)"}) {
     EXPECT_FALSE(chat::ParseTemplateKwargs(bad, 64).has_value()) << bad;
   }
   auto bad = chat::ParseTemplateKwargs(R"({"enable_thinking":"yes"})", 64);
@@ -152,8 +153,8 @@ TEST(ChatKwargs, UnreadNamesAreRefusedNeverIgnored) {
   auto deepseek = chat::ChatTemplate::ForText(Template("deepseek-v4-0731"), DeepSeekFacts());
   ASSERT_TRUE(deepseek.has_value()) << deepseek.error();
   chat::Conversation c = OneUser();
-  const auto r =
-      chat::ApplyTemplateKwargs(*deepseek, "", Kwargs(R"({"preserve_thinking":true})"), AnyEffort, 64, c);
+  const auto r = chat::ApplyTemplateKwargs(*deepseek, "", Kwargs(R"({"preserve_thinking":true})"),
+                                           AnyEffort, 64, c);
   ASSERT_FALSE(r.has_value());
   EXPECT_EQ(r.error().name, "preserve_thinking");
   // thinking and enable_thinking are one option; given different values a template that
@@ -164,8 +165,8 @@ TEST(ChatKwargs, UnreadNamesAreRefusedNeverIgnored) {
   ASSERT_TRUE(clash.has_value()) << clash.error().message;
   EXPECT_EQ(both.enable_thinking, true);  // `thinking` wins
   chat::Conversation thinking_on = OneUser();
-  ASSERT_TRUE(chat::ApplyTemplateKwargs(*deepseek, "", Kwargs(R"({"thinking":true})"), AnyEffort, 64,
-                                        thinking_on)
+  ASSERT_TRUE(chat::ApplyTemplateKwargs(*deepseek, "", Kwargs(R"({"thinking":true})"), AnyEffort,
+                                        64, thinking_on)
                   .has_value());
   const auto a = deepseek->Render(both), b = deepseek->Render(thinking_on);
   ASSERT_TRUE(a.has_value() && b.has_value());
@@ -179,8 +180,8 @@ TEST(ChatKwargs, UnreadNamesAreRefusedNeverIgnored) {
   // An effort the model's probe refuses.
   chat::Conversation effort = OneUser();
   const auto no_effort = chat::ApplyTemplateKwargs(
-      *deepseek, "", Kwargs(R"({"reasoning_effort":"low"})"), [](std::string_view) { return false; },
-      64, effort);
+      *deepseek, "", Kwargs(R"({"reasoning_effort":"low"})"),
+      [](std::string_view) { return false; }, 64, effort);
   ASSERT_FALSE(no_effort.has_value());
   EXPECT_EQ(no_effort.error().name, "reasoning_effort");
   EXPECT_FALSE(effort.reasoning_effort.has_value());
@@ -203,8 +204,9 @@ TEST(ChatKwargs, RequestEntriesOverrideConfiguredDefaultsByName) {
     };
     const std::string date = R"("current_date":"2026-11-04")";
     EXPECT_NE(render("{" + date + "}", "").find("Reasoning strength: high."), std::string::npos);
-    EXPECT_NE(render("{" + date + R"(,"reasoning_strength":"low"})", "").find("Reasoning strength: low."),
-              std::string::npos);
+    EXPECT_NE(
+        render("{" + date + R"(,"reasoning_strength":"low"})", "").find("Reasoning strength: low."),
+        std::string::npos);
     const std::string over = render("{" + date + R"(,"reasoning_strength":"low"})",
                                     R"({"reasoning_strength":"medium"})");
     EXPECT_NE(over.find("Reasoning strength: medium."), std::string::npos);
@@ -224,9 +226,9 @@ TEST(ChatKwargs, AConfiguredDefaultTheTemplateDoesNotReadIsInternal) {
   EXPECT_EQ(r.error().name, "reasoning_strength");
   // The request's entry of that name wins, and then it is the client's to get right.
   chat::Conversation again = OneUser();
-  const auto client = chat::ApplyTemplateKwargs(*qwen, R"({"enable_thinking":true})",
-                                                Kwargs(R"({"enable_thinking":false})"), AnyEffort,
-                                                64, again);
+  const auto client =
+      chat::ApplyTemplateKwargs(*qwen, R"({"enable_thinking":true})",
+                                Kwargs(R"({"enable_thinking":false})"), AnyEffort, 64, again);
   ASSERT_TRUE(client.has_value());
   EXPECT_EQ(again.enable_thinking, false);
 }
@@ -236,7 +238,8 @@ TEST(ChatKwargs, AnInvalidConfiguredDefaultIsInternal) {
   auto muse = chat::ChatTemplate::ForText(Template("muse-glimmer"), MuseFacts());
   ASSERT_TRUE(muse.has_value()) << muse.error();
   chat::Conversation c = OneUser();
-  const auto r = chat::ApplyTemplateKwargs(*muse, R"({"enable_thinking":3})", nullptr, AnyEffort, 64, c);
+  const auto r =
+      chat::ApplyTemplateKwargs(*muse, R"({"enable_thinking":3})", nullptr, AnyEffort, 64, c);
   ASSERT_FALSE(r.has_value());
   EXPECT_TRUE(r.error().internal);
 }

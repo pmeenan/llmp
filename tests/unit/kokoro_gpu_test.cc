@@ -40,8 +40,7 @@ namespace golden = llmp::test_support::golden;
 constexpr std::uint64_t kResultBytes = 64ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
 constexpr std::uint64_t kExecutionCap = 8ULL << 30U;
-constexpr std::string_view kKokoro =
-    "hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987";
+constexpr std::string_view kKokoro = "hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987";
 
 struct CloseFile {
   void operator()(std::FILE* file) const {
@@ -251,8 +250,8 @@ TEST_F(KokoroGpuTest, ColdStartSynthesisVoiceSpeedAndErrorIsolation) {
   MidCancelExchange ex_mid_cancel(4);
   const std::array<const rt::api::AudioSpeechRequest*, 5> batch{
       &req_gb, &req_bad_lang, &req_bad_voice, &req_bad_speed, &req_mid_cancel};
-  const std::array<rt::api::Exchange*, 5> exs{
-      &ex_gb, &ex_bad_lang, &ex_bad_voice, &ex_bad_speed, &ex_mid_cancel};
+  const std::array<rt::api::Exchange*, 5> exs{&ex_gb, &ex_bad_lang, &ex_bad_voice, &ex_bad_speed,
+                                              &ex_mid_cancel};
   auto results = backend.SynthesizeSpeechBatch(batch, exs);
   ASSERT_EQ(results.size(), 5U);
   ASSERT_TRUE(results[0].has_value()) << results[0].error().message;

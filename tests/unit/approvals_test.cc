@@ -308,7 +308,8 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
   ASSERT_NE(glm53_dflash2, nullptr);
   EXPECT_EQ(glm53_dflash2->performance, rt::PerformanceStatus::kUnmeasured);
 
-  const rt::Approval* lightning_plain = rt::FindApprovalNamed("nemotron-3.5-lightning-30b-a3b-nvfp4");
+  const rt::Approval* lightning_plain =
+      rt::FindApprovalNamed("nemotron-3.5-lightning-30b-a3b-nvfp4");
   ASSERT_NE(lightning_plain, nullptr);
   EXPECT_EQ(lightning_plain->performance, rt::PerformanceStatus::kQualified);
 

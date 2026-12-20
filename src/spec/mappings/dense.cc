@@ -104,8 +104,7 @@ constexpr auto kQwen2HfKeys = Concat(
     std::array{keys::kRopeParametersTheta, KeyAlias{"use_sliding_window", "use_sliding_window"}});
 constexpr auto kDenseHfKeysNoSliding = Concat(
     kDecoderKeys,
-    std::array{keys::kAttentionBias,
-               KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    std::array{keys::kAttentionBias, KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
                KeyAlias{"rope_scaling.type", "rope.scaling.type"},
                KeyAlias{"rope_scaling.factor", "rope.scaling.factor"},
                KeyAlias{"rope_scaling.original_max_position_embeddings",
@@ -331,8 +330,8 @@ constexpr std::array kQwen3GgufAuxiliary{
     kGgufAuxiliary[0], kGgufAuxiliary[1], kGgufAuxiliary[2],
     AuxiliaryNamespace{"qwen3.vocab_size", "the vocabulary the token table states",
                        names::kTokenEmbd.gguf, 1}};
-constexpr auto kQwen3HfKeys = Concat(
-    kDenseHfKeysNoSliding, std::array{KeyAlias{"use_sliding_window", "use_sliding_window"}});
+constexpr auto kQwen3HfKeys =
+    Concat(kDenseHfKeysNoSliding, std::array{KeyAlias{"use_sliding_window", "use_sliding_window"}});
 constexpr std::array kQwen3Params{
     LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
     Flag("attention", "qk_norm", true),

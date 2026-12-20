@@ -220,8 +220,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId mask_col = med.ne(1) > 1 ? ir::TensorId{} : b.Reshape(me, Shape({w, 1}));
     const ir::TensorId embed_norm = norm_w ? NormScale(b, f.Weight(kEmbedNorm)) : ir::TensorId{};
     for (const SegmentRows& seg : f.step.segments()) {
-      const ir::TensorId tok0 = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
-                                       std::uint64_t{seg.first_row} * 4);
+      const ir::TensorId tok0 =
+          b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
       ir::TensorId anchor = b.GetRows(f.Weight(kTable), tok0);
       if (norm_w) anchor = b.Mul(b.RmsNorm(anchor, eps), embed_norm);
       if (scale != 1.0F) anchor = b.Scale(anchor, scale);
@@ -373,9 +373,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
             cells == 0 ? seg.rows : std::min<std::uint64_t>(seg.rows, cells);
         const std::uint64_t kept = std::min<std::uint64_t>(seg_in, kRnnFeatureCells);
         const format::Shape shape = Shape({nd.ne(0), kept});
-        const ir::TensorId one =
-            b.View(normed, shape, ViewStrides(nd.nb[0], nd.nb[1], 0, shape),
-                   (col + seg_in - kept) * nd.nb[1]);
+        const ir::TensorId one = b.View(normed, shape, ViewStrides(nd.nb[0], nd.nb[1], 0, shape),
+                                        (col + seg_in - kept) * nd.nb[1]);
         anchor_out = anchor_out.valid() ? b.Concat(anchor_out, one, 1) : one;
         col += seg_in;
       }
@@ -389,18 +388,16 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     const ir::TensorId fuse = NormScale(b, f.Weight(kFuseWeight));
     const ir::TensorDesc fsd = Desc(b, fuse);
     const std::uint64_t n_taps = taps.size();
-    const ir::TensorId alpha =
-        in.params.Flag("fuse_normalized")
-            ? fuse
-            : b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorId alpha = in.params.Flag("fuse_normalized")
+                                   ? fuse
+                                   : b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
     const ir::TensorDesc ad = Desc(b, alpha);
     const std::uint64_t last_row = fsd.ne(1) - 1;
     ir::TensorId mixed{};
     for (std::uint64_t t = 0; t < n_taps; ++t) {
       ir::TensorId tap_kept{};
-      if (std::ranges::all_of(segments, [](const SegmentRows& seg) {
-            return seg.rows <= kRnnFeatureCells;
-          })) {
+      if (std::ranges::all_of(
+              segments, [](const SegmentRows& seg) { return seg.rows <= kRnnFeatureCells; })) {
         tap_kept = tap_tensors[t];
       } else {
         const ir::TensorDesc td = Desc(b, tap_tensors[t]);
@@ -432,8 +429,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const double scale = F32(in.params.Real("scale"));
   const bool norm_w = in.params.Flag("norm_weight");
   const bool use_mask = in.params.Flag("mask_embed");
-  const std::span<const float> embed_norm = norm_w ? io.weights.at(kEmbedNorm) : std::span<const float>{};
-  const std::span<const float> mask_embed = use_mask ? io.weights.at(kMaskEmbed) : std::span<const float>{};
+  const std::span<const float> embed_norm =
+      norm_w ? io.weights.at(kEmbedNorm) : std::span<const float>{};
+  const std::span<const float> mask_embed =
+      use_mask ? io.weights.at(kMaskEmbed) : std::span<const float>{};
   const std::uint64_t mask_rows = use_mask ? mask_embed.size() / w : 0;
   if (use_mask && (mask_rows == 0 || mask_embed.size() != w * mask_rows)) {
     return std::unexpected("inject embedding reference: mask_embed shape");

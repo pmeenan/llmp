@@ -1341,9 +1341,8 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   cudaFree(d_layout);
 
   // Measure native GGML MXFP4 W4A8 baseline (GGML_PREC_F8 / MMVQ on GB10).
-  const double baseline_us =
-      MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/false, warmup_iters,
-                                 bench_iters);
+  const double baseline_us = MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/false,
+                                                        warmup_iters, bench_iters);
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   if (baseline_us > 0.0) {
@@ -1463,9 +1462,8 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
   cudaFree(d_layout);
 
   // Measure native GGML MXFP4 W4A4 baseline (GGML_PREC_Q4 / MMVQ on GB10).
-  const double baseline_us =
-      MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/true, warmup_iters,
-                                 bench_iters);
+  const double baseline_us = MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/true,
+                                                        warmup_iters, bench_iters);
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   if (baseline_us > 0.0) {
@@ -1568,10 +1566,10 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   bool operands_ok = true;
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
     const std::array<kernels::decode::DevicePart, 2> parts = {
-        {{format::PartRole::kCodes,
-          static_cast<const char*>(d_weights) + e * expert_codes_bytes, expert_codes_bytes},
-         {format::PartRole::kBlockScales,
-          static_cast<const char*>(d_bs) + e * expert_scales_bytes, expert_scales_bytes}}};
+        {{format::PartRole::kCodes, static_cast<const char*>(d_weights) + e * expert_codes_bytes,
+          expert_codes_bytes},
+         {format::PartRole::kBlockScales, static_cast<const char*>(d_bs) + e * expert_scales_bytes,
+          expert_scales_bytes}}};
     auto op = kernels::decode::OperandOf({.format = nvfp4_format, .parts = parts});
     if (!op) {
       std::cerr << "Case 3 baseline: OperandOf failed: " << op.error() << "\n";
@@ -1593,15 +1591,17 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   const std::size_t x_f32_size = total_m * static_cast<std::size_t>(kK) * sizeof(float);
   const std::size_t y_f32_size = total_m * static_cast<std::size_t>(kN) * sizeof(float);
   const int f32_slots = std::max(
-      2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(x_f32_size + y_f32_size, 1024U)));
+      2,
+      static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(x_f32_size + y_f32_size, 1024U)));
   float* d_x_f32_pool = nullptr;
   float* d_y_f32_pool = nullptr;
   cudaMalloc(&d_x_f32_pool, static_cast<std::size_t>(f32_slots) * x_f32_size);
   cudaMalloc(&d_y_f32_pool, static_cast<std::size_t>(f32_slots) * y_f32_size);
   std::vector<float> h_x_f32_ones(total_m * static_cast<std::size_t>(kK), 1.0f);
   for (int s = 0; s < f32_slots; ++s) {
-    cudaMemcpyAsync(reinterpret_cast<char*>(d_x_f32_pool) + static_cast<std::size_t>(s) * x_f32_size,
-                    h_x_f32_ones.data(), x_f32_size, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(
+        reinterpret_cast<char*>(d_x_f32_pool) + static_cast<std::size_t>(s) * x_f32_size,
+        h_x_f32_ones.data(), x_f32_size, cudaMemcpyHostToDevice, stream);
   }
   cudaMemsetAsync(d_y_f32_pool, 0, static_cast<std::size_t>(f32_slots) * y_f32_size, stream);
 

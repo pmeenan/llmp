@@ -98,8 +98,8 @@ std::string SampleConstrained(const VocabularyAdapter& vocab, GrammarMatcher& ma
 
     // Argmax over masked logits.
     auto best_it = std::ranges::max_element(logits);
-    EXPECT_TRUE(std::isfinite(*best_it)) << "all tokens masked out at step " << step
-                                         << " after '" << produced << "'";
+    EXPECT_TRUE(std::isfinite(*best_it))
+        << "all tokens masked out at step " << step << " after '" << produced << "'";
     const auto best_id = static_cast<std::int32_t>(std::distance(logits.begin(), best_it));
 
     // Garbage must never win once masked.
@@ -252,8 +252,8 @@ TEST(GrammarSchemaValidatorTest, RefusesUnsupportedAndAdversarialSchemasWithoutC
   EXPECT_EQ(big_res.error().code, ErrorCode::kSchemaTooLarge);
 
   // $ref pointing into unvalidated metadata ("default", "const") must still be validated.
-  auto ref_default = ValidateJsonSchema(
-      R"({"default":{"not":{"type":"null"}},"$ref":"#/default"})");
+  auto ref_default =
+      ValidateJsonSchema(R"({"default":{"not":{"type":"null"}},"$ref":"#/default"})");
   ASSERT_FALSE(ref_default.has_value());
   EXPECT_EQ(ref_default.error().code, ErrorCode::kUnsupportedSchema);
 
@@ -263,7 +263,8 @@ TEST(GrammarSchemaValidatorTest, RefusesUnsupportedAndAdversarialSchemasWithoutC
   EXPECT_EQ(ref_default_bad_regex.error().code, ErrorCode::kInvalidSchema);
 
   // Non-printable-ASCII regex pattern must be refused (prevents fallback to RegexToEBNF).
-  auto non_ascii_pat = ValidateJsonSchema(R"json({"type":"string","pattern":"caf\u00e9(?i:a)"})json");
+  auto non_ascii_pat =
+      ValidateJsonSchema(R"json({"type":"string","pattern":"caf\u00e9(?i:a)"})json");
   ASSERT_FALSE(non_ascii_pat.has_value());
   EXPECT_EQ(non_ascii_pat.error().code, ErrorCode::kUnsupportedSchema);
 
@@ -692,10 +693,9 @@ TEST(GrammarEngineTest, SharedVocabularyReuseAndMemoryBudgetAccounting) {
     auto fresh_vocab = make_large_vocab("va");
     GrammarSpec spec;
     spec.kind = GrammarKind::kJsonSchema;
-    spec.schema_json =
-        R"({"type":"object","properties":{"k)" + std::to_string(i) +
-        R"(":{"type":"integer"}},"required":["k)" + std::to_string(i) +
-        R"("],"additionalProperties":false})";
+    spec.schema_json = R"({"type":"object","properties":{"k)" + std::to_string(i) +
+                       R"(":{"type":"integer"}},"required":["k)" + std::to_string(i) +
+                       R"("],"additionalProperties":false})";
     auto compiled = compiler.Compile(fresh_vocab, spec);
     ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
   }
@@ -777,7 +777,8 @@ TEST(GrammarEngineTest, RejectsUnsupportedAllOfAndMultipleOfConstraints) {
     EXPECT_EQ(validated.error().code, ErrorCode::kInvalidSchema) << schema;
   }
 
-  // Single-branch allOf (used by Pydantic $ref wrappers) remains supported and enforces constraints.
+  // Single-branch allOf (used by Pydantic $ref wrappers) remains supported and enforces
+  // constraints.
   {
     GrammarSpec spec;
     spec.kind = GrammarKind::kJsonSchema;
@@ -850,7 +851,8 @@ TEST(GrammarEngineTest, RejectsSiblingConstraintsAlongsideEnumConstCombinatorsAn
       R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer"},{"type":"number"}]}},"required":["n"],"additionalProperties":false})",
       R"({"type":"object","properties":{"n":{"oneOf":[{"const":1},{"const":1.0}]}},"required":["n"],"additionalProperties":false})",
       R"({"type":"object","properties":{"o":{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"integer"}}}]}},"required":["o"],"additionalProperties":false})",
-      // Typeless value-constraining keywords (xgrammar falls back to AnySpec or drops mismatched keywords).
+      // Typeless value-constraining keywords (xgrammar falls back to AnySpec or drops mismatched
+      // keywords).
       R"({"type":"object","properties":{"s":{"minLength":2}},"required":["s"],"additionalProperties":false})",
       R"({"type":"object","properties":{"n":{"minimum":1}},"required":["n"],"additionalProperties":false})",
       R"({"type":"object","properties":{"x":{"properties":{"a":{"type":"string"}},"items":{"type":"integer"}}},"required":["x"],"additionalProperties":false})",
@@ -877,9 +879,10 @@ TEST(GrammarEngineTest, RejectsSiblingConstraintsAlongsideEnumConstCombinatorsAn
   }
 
   // Compatible type + enum / type + const remain accepted.
-  EXPECT_TRUE(ValidateJsonSchema(
-                  R"({"type":"object","properties":{"role":{"type":"string","enum":["a","b"]},"v":{"type":"integer","const":1}}})")
-                  .has_value());
+  EXPECT_TRUE(
+      ValidateJsonSchema(
+          R"({"type":"object","properties":{"role":{"type":"string","enum":["a","b"]},"v":{"type":"integer","const":1}}})")
+          .has_value());
 
   // Semantic value validator enforces the true intersection even if called directly.
   const std::string enum_mult =
@@ -933,30 +936,31 @@ TEST(GrammarSchemaValidatorTest, SemanticValueValidatorIsOrderIndependentAndEnfo
   EXPECT_TRUE(ValidateJsonValueAgainstSchema(
                   R"({"filter":{"max":10,"min":0},"limit":1,"query":"Paris"})", schema)
                   .has_value());
-  EXPECT_TRUE(ValidateJsonValueAgainstSchema(
-                  R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a",2],"choice":"auto"})",
-                  schema)
-                  .has_value());
+  EXPECT_TRUE(
+      ValidateJsonValueAgainstSchema(
+          R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a",2],"choice":"auto"})",
+          schema)
+          .has_value());
 
   // Missing required property, wrong type, unexpected property, pattern mismatch, bounds.
   EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"query":"Paris"})", schema).has_value());
   EXPECT_FALSE(ValidateJsonValueAgainstSchema(
                    R"({"query":"Paris","limit":"one","filter":{"min":0,"max":10}})", schema)
                    .has_value());
-  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
-                   R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"extra":true})",
-                   schema)
-                   .has_value());
+  EXPECT_FALSE(
+      ValidateJsonValueAgainstSchema(
+          R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"extra":true})", schema)
+          .has_value());
   EXPECT_FALSE(ValidateJsonValueAgainstSchema(
                    R"({"query":"Paris123","limit":1,"filter":{"min":0,"max":10}})", schema)
                    .has_value());
   EXPECT_FALSE(ValidateJsonValueAgainstSchema(
                    R"({"query":"Paris","limit":1,"filter":{"min":-1,"max":10}})", schema)
                    .has_value());
-  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
-                   R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a","bad"]})",
-                   schema)
-                   .has_value());
+  EXPECT_FALSE(
+      ValidateJsonValueAgainstSchema(
+          R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a","bad"]})", schema)
+          .has_value());
   EXPECT_FALSE(ValidateJsonValueAgainstSchema(
                    R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"choice":5})", schema)
                    .has_value());
@@ -981,12 +985,11 @@ TEST(GrammarSchemaValidatorTest, SemanticValueValidatorIsOrderIndependentAndEnfo
   // Exact JSON Schema numeric equality and int64-vs-double comparison above 2^53.
   EXPECT_TRUE(ValidateJsonValueAgainstSchema("1.0", R"({"const":1})").has_value());
   EXPECT_FALSE(ValidateJsonValueAgainstSchema("true", R"({"const":1})").has_value());
-  EXPECT_FALSE(
-      ValidateJsonValueAgainstSchema("9007199254740993", R"({"const":9007199254740992.0})")
-          .has_value());
-  EXPECT_TRUE(
-      ValidateJsonValueAgainstSchema("9007199254740993", R"({"exclusiveMinimum":9007199254740992.0})")
-          .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema("9007199254740993", R"({"const":9007199254740992.0})")
+                   .has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema("9007199254740993",
+                                             R"({"exclusiveMinimum":9007199254740992.0})")
+                  .has_value());
 
   // Recursive $ref deeper than max_ref_depth (16) remains valid while within max_depth.
   const std::string rec_schema = R"({
@@ -1003,7 +1006,8 @@ TEST(GrammarSchemaValidatorTest, SemanticValueValidatorIsOrderIndependentAndEnfo
   for (int i = 0; i < 20; ++i) {
     deep_val = R"({"next":)" + deep_val + "}";
   }
-  EXPECT_TRUE(ValidateJsonValueAgainstSchema(deep_val, rec_schema, /*strict_mode=*/true).has_value());
+  EXPECT_TRUE(
+      ValidateJsonValueAgainstSchema(deep_val, rec_schema, /*strict_mode=*/true).has_value());
 }
 
 TEST(GrammarEngineTest, DisjointOneOfCompilesMasksAndAcceptsEos) {
@@ -1182,8 +1186,9 @@ TEST(GrammarSchemaValidatorTest, PatternEnforcesJsonSchemaAnchorAndSubstringSema
   };
 
   for (const auto& tc : cases) {
-    const std::string schema = R"({"type":"object","properties":{"s":{"type":"string","pattern":")" +
-                               tc.pattern + R"("}},"required":["s"],"additionalProperties":false})";
+    const std::string schema =
+        R"({"type":"object","properties":{"s":{"type":"string","pattern":")" + tc.pattern +
+        R"("}},"required":["s"],"additionalProperties":false})";
     ASSERT_TRUE(ValidateJsonSchema(schema).has_value()) << tc.pattern;
 
     GrammarSpec spec;
@@ -1248,9 +1253,8 @@ TEST(GrammarSchemaValidatorTest, PatternEnforcesJsonSchemaAnchorAndSubstringSema
     EXPECT_TRUE(m->AcceptString(ok_doc));
     EXPECT_TRUE(m->AcceptToken(0));
     EXPECT_TRUE(m->IsTerminated());
-    EXPECT_FALSE(
-        ValidateJsonValueAgainstSchema(R"({"pattern":"nope","cls":"x1$ay"})", schema, true)
-            .has_value());
+    EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"pattern":"nope","cls":"x1$ay"})", schema, true)
+                     .has_value());
   }
 }
 
@@ -1265,12 +1269,13 @@ TEST(GrammarSchemaValidatorTest, OneOfInvalidBranchReportsInvalidSchemaBeforeDis
   }
 
   // Subtle overlapping oneOf cases must be rejected as unsupported.
-  for (const std::string_view overlapping : {
-           std::string_view(R"({"oneOf":[{"enum":[1]},{"const":1.0}]})"),
-           std::string_view(R"({"oneOf":[{"type":["string","integer"]},{"type":"number"}]})"),
-           std::string_view(
-               R"({"oneOf":[{"type":"object","required":["k"],"properties":{"k":{"const":"a"}}},{"properties":{"k":{"const":"b"}},"required":["k"]}]})"),
-       }) {
+  for (
+      const std::string_view overlapping : {
+          std::string_view(R"({"oneOf":[{"enum":[1]},{"const":1.0}]})"),
+          std::string_view(R"({"oneOf":[{"type":["string","integer"]},{"type":"number"}]})"),
+          std::string_view(
+              R"({"oneOf":[{"type":"object","required":["k"],"properties":{"k":{"const":"a"}}},{"properties":{"k":{"const":"b"}},"required":["k"]}]})"),
+      }) {
     auto res = ValidateJsonSchema(overlapping);
     ASSERT_FALSE(res.has_value()) << overlapping;
     EXPECT_EQ(res.error().code, ErrorCode::kUnsupportedSchema) << overlapping;
@@ -1368,7 +1373,8 @@ TEST(GrammarEngineTest, BoundedStringForbidsRawControlBytesAndAllowsValidJsonEsc
   for (const std::string& invalid_json : {
            std::string("\"foo\tbar\""),
            std::string("\"foo\nbar\""),
-           std::string("\"foo\x01" "bar\""),
+           std::string("\"foo\x01"
+                       "bar\""),
            std::string("\"\""),
            std::string("\"") + std::string(33, 'a') + "\"",
            std::string("\"") + std::string(32, 'a') + R"(\t")",
@@ -1391,7 +1397,8 @@ TEST(GrammarEngineTest, BoundedStringForbidsRawControlBytesAndAllowsValidJsonEsc
        }) {
     EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, valid_json))
         << "should accept valid escaped bounded string: " << valid_json;
-    EXPECT_TRUE(ValidateJsonValueAgainstSchema(valid_json, schema, /*strict_mode=*/true).has_value())
+    EXPECT_TRUE(
+        ValidateJsonValueAgainstSchema(valid_json, schema, /*strict_mode=*/true).has_value())
         << "semantic validator rejected: " << valid_json;
   }
 }
@@ -1401,11 +1408,13 @@ TEST(GrammarEngineTest, RequiredPropertiesMissingFromPropertiesAreEnforcedOrReje
   GrammarCompiler compiler;
 
   // Unsatisfiable: required name absent from properties with additionalProperties: false.
-  for (const std::string_view unsat_schema : {
-           std::string_view(R"({"type":"object","required":["status"],"additionalProperties":false})"),
-           std::string_view(
-               R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"],"additionalProperties":false})"),
-       }) {
+  for (
+      const std::string_view unsat_schema : {
+          std::string_view(
+              R"({"type":"object","required":["status"],"additionalProperties":false})"),
+          std::string_view(
+              R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"],"additionalProperties":false})"),
+      }) {
     auto res = ValidateJsonSchema(unsat_schema);
     ASSERT_FALSE(res.has_value()) << unsat_schema;
     EXPECT_EQ(res.error().code, ErrorCode::kInvalidSchema) << unsat_schema;
@@ -1557,8 +1566,7 @@ TEST(GrammarEngineTest, LargeRegexRepetitionsPropagateJsonStringEscaping) {
   for (const int upper : {128, 129, 255}) {
     const std::string no_newline_schema =
         R"({"type":"object","properties":{"code":{"type":"string","pattern":"^[^\\n\\r]{1,)" +
-        std::to_string(upper) +
-        R"(}$"}},"required":["code"],"additionalProperties":false})";
+        std::to_string(upper) + R"(}$"}},"required":["code"],"additionalProperties":false})";
     ASSERT_TRUE(ValidateJsonSchema(no_newline_schema).has_value()) << no_newline_schema;
 
     for (const GrammarKind kind : {GrammarKind::kJsonSchema, GrammarKind::kStrictToolArguments}) {
@@ -1572,9 +1580,8 @@ TEST(GrammarEngineTest, LargeRegexRepetitionsPropagateJsonStringEscaping) {
       const std::string ok_doc = R"({"code":"foo \"bar\" baz"})";
       EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, ok_doc))
           << "upper=" << upper << " rejected valid doc: " << ok_doc;
-      EXPECT_TRUE(
-          ValidateJsonValueAgainstSchema(ok_doc, no_newline_schema, /*strict_mode=*/true)
-              .has_value())
+      EXPECT_TRUE(ValidateJsonValueAgainstSchema(ok_doc, no_newline_schema, /*strict_mode=*/true)
+                      .has_value())
           << "upper=" << upper << " validator rejected valid doc: " << ok_doc;
 
       // Escaped newline, raw newline, and raw quote breaking out to extra property must be
@@ -1596,8 +1603,7 @@ TEST(GrammarEngineTest, LargeRegexRepetitionsPropagateJsonStringEscaping) {
 
     const std::string dot_schema =
         R"({"type":"object","properties":{"code":{"type":"string","pattern":"^.{1,)" +
-        std::to_string(upper) +
-        R"(}$"}},"required":["code"],"additionalProperties":false})";
+        std::to_string(upper) + R"(}$"}},"required":["code"],"additionalProperties":false})";
     ASSERT_TRUE(ValidateJsonSchema(dot_schema).has_value()) << dot_schema;
 
     for (const GrammarKind kind : {GrammarKind::kJsonSchema, GrammarKind::kStrictToolArguments}) {
@@ -1754,12 +1760,13 @@ TEST(GrammarEngineTest, BoundedStringCountsSurrogatePairsAsOneCharAndRejectsLone
   // Unbounded strings (plain {"type":"string"} and {"type":"string","minLength":0}) use
   // kBasicEscape and must likewise reject isolated surrogates and accept valid surrogate pairs
   // and non-surrogate BMP escapes.
-  for (const std::string& unbounded_schema : {
-           std::string(
-               R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s"],"additionalProperties":false})"),
-           std::string(
-               R"({"type":"object","properties":{"s":{"type":"string","minLength":0}},"required":["s"],"additionalProperties":false})"),
-       }) {
+  for (
+      const std::string& unbounded_schema : {
+          std::string(
+              R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s"],"additionalProperties":false})"),
+          std::string(
+              R"({"type":"object","properties":{"s":{"type":"string","minLength":0}},"required":["s"],"additionalProperties":false})"),
+      }) {
     const auto compiled_unbounded = compile_strict(unbounded_schema);
     for (const std::string& lone_doc : {
              std::string(R"({"s":"\uD83D"})"),

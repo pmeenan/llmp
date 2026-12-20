@@ -33,9 +33,8 @@ inline constexpr std::array<std::string_view, 1> kGgufContainers{"gguf"};
 // decode up to 16 rows with the shared runner's default lookahead and graph
 // capture, paired MMQ dense products, and solo prompt chunks.
 inline constexpr std::array kDensePolicies = {
-    PolicyRule{.text = "max_decode_rows 16\nvector_rows 16\n",
-               .prompts_alone = true,
-               .common_read = true},
+    PolicyRule{
+        .text = "max_decode_rows 16\nvector_rows 16\n", .prompts_alone = true, .common_read = true},
 };
 
 // The arrays `parts`, one after another.

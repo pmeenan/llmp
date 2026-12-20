@@ -517,8 +517,7 @@ TEST(WhisperTest, TinyEncoderDecoderMappingAndCausalInvariance) {
   for (const float v : enc_out) EXPECT_TRUE(std::isfinite(v));
 
   spec::ModelSpec ckv_model{.pipeline = spec::PipelineKind::kImage, .stages = {ckv_exp->stage}};
-  const std::array ckv_owners{
-      components::SpatialOwner{.owner = 0, .shape = {kMaxSrc, 1, kD, 1}}};
+  const std::array ckv_owners{components::SpatialOwner{.owner = 0, .shape = {kMaxSrc, 1, kD, 1}}};
   auto ckv_sg = components::BuildSpatialStep(ckv_model, enc_tables, ckv_owners, UnlimitedPayment(),
                                              {.links = ckv_exp->stage.links});
   ASSERT_TRUE(ckv_sg.has_value()) << ckv_sg.error();
@@ -613,7 +612,8 @@ TEST(WhisperTest, TinyEncoderDecoderMappingAndCausalInvariance) {
   constexpr std::size_t kMaxTgtU = static_cast<std::size_t>(kMaxTgt);
   std::vector<std::int32_t> pos3(3 * kDecLU);
   for (std::size_t l = 0; l < kDecLU; ++l)
-    for (std::size_t t = 0; t < 3; ++t) pos3[(l * 3) + t] = static_cast<std::int32_t>((l * kMaxTgtU) + t);
+    for (std::size_t t = 0; t < 3; ++t)
+      pos3[(l * 3) + t] = static_cast<std::int32_t>((l * kMaxTgtU) + t);
   std::vector<float> mask3(kMaxTgtU * 3, -1.0e30F);
   for (std::size_t q = 0; q < 3; ++q)
     for (std::size_t k = 0; k <= q; ++k) mask3[(q * kMaxTgtU) + k] = 0.0F;
@@ -896,7 +896,8 @@ TEST(WhisperTest, MultiRowCausalMaskAndLayerPosLayout) {
     EXPECT_EQ(m1_cached, m1_full) << "cached mask mismatch at pos=" << p;
   }
 
-  // Verify FillWhisperDecoderPorts clamps layer_pos safely when cur_pos + rows > max_target_positions.
+  // Verify FillWhisperDecoderPorts clamps layer_pos safely when cur_pos + rows >
+  // max_target_positions.
   {
     std::vector<std::byte> tc, pc, mc;
     const std::array<std::int32_t, 2> tail_toks{11, 12};
@@ -998,9 +999,9 @@ TEST(WhisperTest, BatchedPrefixPrefillMatchesOneRow) {
   add_t("model.decoder.layer_norm.bias", {kD});
 
   const spec::ModelSpec empty_family{.pipeline = spec::PipelineKind::kImage};
-  auto dec_exp = import::ExpandStageRecipe(*spec::mappings::WhisperDecoderMapping().stage_recipe,
-                                           empty_family, std::uint64_t{64} << 20U, meta,
-                                           src_tensors, "safetensors");
+  auto dec_exp =
+      import::ExpandStageRecipe(*spec::mappings::WhisperDecoderMapping().stage_recipe, empty_family,
+                                std::uint64_t{64} << 20U, meta, src_tensors, "safetensors");
   ASSERT_TRUE(dec_exp.has_value()) << dec_exp.error();
   spec::ModelSpec dec_model{.pipeline = spec::PipelineKind::kImage, .stages = {dec_exp->stage}};
   const std::array tables{std::span<const components::BoundTensor>(bound_tensors)};
@@ -1039,9 +1040,9 @@ TEST(WhisperTest, BatchedPrefixPrefillMatchesOneRow) {
       const auto it =
           std::ranges::find(bound_tensors, sw.parts[0].first, &components::BoundTensor::name);
       EXPECT_NE(it, bound_tensors.end());
-      const std::size_t elems = static_cast<std::size_t>(
-          it->format.shape.ne[0] * it->format.shape.ne[1] * it->format.shape.ne[2] *
-          it->format.shape.ne[3]);
+      const std::size_t elems =
+          static_cast<std::size_t>(it->format.shape.ne[0] * it->format.shape.ne[1] *
+                                   it->format.shape.ne[2] * it->format.shape.ne[3]);
       std::vector<float> vals(elems);
       for (std::size_t i = 0; i < elems; ++i)
         vals[i] = 0.03F * static_cast<float>(static_cast<int>((i + wi) % 11) - 5);
@@ -1147,8 +1148,8 @@ TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
   constexpr std::uint32_t kMaxTgt = 256;
   const std::array<std::int32_t, 2> suppress{1, 2};
   const std::array<std::int32_t, 1> begin_suppress{3};
-  const auto mask = runtime::WhisperAllowedMask::Build(kVocab, kNoTimestamps, suppress,
-                                                       begin_suppress);
+  const auto mask =
+      runtime::WhisperAllowedMask::Build(kVocab, kNoTimestamps, suppress, begin_suppress);
   const std::array<std::uint32_t, 3> canonical{1U, 4U, 8U};
 
   // Oracle producing WHCN [stage_rows, 1, kVocab, 1] logits for a target token
@@ -1187,16 +1188,14 @@ TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
     std::uint32_t final_draft_depth = 0;
   };
 
-  auto run_speculative = [&](std::span<const std::int32_t> truth,
-                             std::span<const std::int32_t> seed_history,
-                             execution::CrossHistoryPool* cross_pool,
-                             const execution::CrossHistoryKey* cross_key,
-                             std::uint64_t conv_id) -> RunStats {
+  auto run_speculative =
+      [&](std::span<const std::int32_t> truth, std::span<const std::int32_t> seed_history,
+          execution::CrossHistoryPool* cross_pool, const execution::CrossHistoryKey* cross_key,
+          std::uint64_t conv_id) -> RunStats {
     RunStats stats;
     std::vector<std::int32_t> local_history(seed_history.begin(), seed_history.end());
     execution::HistoryIndex index;
-    engine::AdaptiveDraftController ctrl(
-        {.max_depth = 7U, .min_depth = 0U, .initial_depth = 3U});
+    engine::AdaptiveDraftController ctrl({.max_depth = 7U, .min_depth = 0U, .initial_depth = 3U});
     std::uint32_t pos = 4U;  // after 4-token header
     std::int32_t next_tok = 99;
     bool done = false;
@@ -1210,8 +1209,8 @@ TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
           ctrl.TickPaused();
         } else {
           const std::uint32_t max_d = std::min<std::uint32_t>(gamma, std::min(8U, avail) - 1U);
-          proposed = runtime::ProposeWhisperHistoryDrafts(
-              local_history, index, cross_pool, cross_key, conv_id, max_d, mask.normal);
+          proposed = runtime::ProposeWhisperHistoryDrafts(local_history, index, cross_pool,
+                                                          cross_key, conv_id, max_d, mask.normal);
         }
       }
       const std::uint32_t desired = 1U + static_cast<std::uint32_t>(proposed.size());
@@ -1225,8 +1224,8 @@ TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
 
       const auto logits =
           make_logits(truth, static_cast<std::uint32_t>(stats.generated.size()), stage_rows, fed);
-      auto verified = runtime::VerifyWhisperGreedyRows(
-          logits, stage_rows, pos, kMaxTgt, kEos, stats.generated.empty(), proposed, mask);
+      auto verified = runtime::VerifyWhisperGreedyRows(logits, stage_rows, pos, kMaxTgt, kEos,
+                                                       stats.generated.empty(), proposed, mask);
       EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.error());
       ++stats.steps;
       pos += verified->pos_advance;
@@ -1453,8 +1452,8 @@ TEST(WhisperTest, ProposeWhisperHistoryDraftsLongestSuffixTieBreakAndPrincipalIs
   {
     execution::HistoryIndex local_idx;
     // Own history has a 4-token match [14..17] -> [601, 602], ending with [10..17].
-    const std::vector<std::int32_t> local_hist{14, 15, 16, 17, 601, 602, kSep,
-                                               10, 11, 12, 13, 14,  15,  16,  17};
+    const std::vector<std::int32_t> local_hist{14, 15, 16, 17, 601, 602, kSep, 10,
+                                               11, 12, 13, 14, 15,  16,  17};
     const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
                                                              /*conv_id=*/2U, 4U, allowed);
     EXPECT_EQ(drafts, (std::vector<std::int32_t>{501, 502, 503}));
@@ -1470,7 +1469,7 @@ TEST(WhisperTest, ProposeWhisperHistoryDraftsLongestSuffixTieBreakAndPrincipalIs
   // 2. Own wins when unambiguous and own.match_len >= cross.match_len (8 == 8).
   {
     execution::HistoryIndex local_idx;
-    const std::vector<std::int32_t> local_hist{10, 11, 12, 13, 14, 15, 16, 17, 701, 702,
+    const std::vector<std::int32_t> local_hist{10,   11, 12, 13, 14, 15, 16, 17, 701, 702,
                                                kSep, 10, 11, 12, 13, 14, 15, 16, 17};
     const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
                                                              /*conv_id=*/2U, 4U, allowed);
@@ -1480,8 +1479,8 @@ TEST(WhisperTest, ProposeWhisperHistoryDraftsLongestSuffixTieBreakAndPrincipalIs
   // 3. Unambiguous cross wins when own is AMBIGUOUS at a shorter match_len (8 > 4).
   {
     execution::HistoryIndex local_idx;
-    const std::vector<std::int32_t> local_hist{14, 15, 16, 17, 801, kSep, 14, 15, 16, 17, 802,
-                                               kSep, 10, 11, 12, 13, 14, 15, 16, 17};
+    const std::vector<std::int32_t> local_hist{14,  15,   16, 17, 801, kSep, 14, 15, 16, 17,
+                                               802, kSep, 10, 11, 12,  13,   14, 15, 16, 17};
     const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
                                                              /*conv_id=*/2U, 4U, allowed);
     EXPECT_EQ(drafts, (std::vector<std::int32_t>{501, 502, 503}));
@@ -1490,9 +1489,9 @@ TEST(WhisperTest, ProposeWhisperHistoryDraftsLongestSuffixTieBreakAndPrincipalIs
   // 4. Own ambiguous at the SAME match_len as cross (8 == 8) suppresses proposal.
   {
     execution::HistoryIndex local_idx;
-    const std::vector<std::int32_t> local_hist{
-        10, 11, 12, 13, 14, 15, 16, 17, 801, kSep, 10, 11, 12, 13, 14, 15, 16, 17, 802,
-        kSep, 10, 11, 12, 13, 14, 15, 16, 17};
+    const std::vector<std::int32_t> local_hist{10, 11, 12, 13, 14, 15, 16, 17, 801, kSep,
+                                               10, 11, 12, 13, 14, 15, 16, 17, 802, kSep,
+                                               10, 11, 12, 13, 14, 15, 16, 17};
     const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
                                                              /*conv_id=*/2U, 4U, allowed);
     EXPECT_TRUE(drafts.empty());

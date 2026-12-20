@@ -154,8 +154,8 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
         }
         const int i = i0 + n * tile_C::I + tile_C::get_i(l);
         const int k = ids_dst_shared[j] * stride_col_dst + i;
-        const float a = ggml_cuda_op_glu_single(
-            glu_op, gate[k], sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
+        const float a = ggml_cuda_op_glu_single(glu_op, gate[k],
+                                                sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
         if constexpr (kQ8) {
           stage[(j * ld) + i] = a;
         } else {
@@ -532,14 +532,17 @@ cudaError_t LaunchRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, 
 }
 
 template <bool kMxfp8>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(GGML_TYPE_MXFP4, 64, kFallback, GGML_PREC_F8), 2)
-    __global__ void Mxfp4PairGluUpKernel(
-        const char* __restrict__ x, const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
-        const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec, float* __restrict__ dst,
-        const float* __restrict__ gate, const ggml_glu_op glu_op, const float limit,
-        const uint3 blocks_per_ne00, const int nrows_x, const int stride_row_x, const int ncols_y,
-        const int stride_col_dst, const uint3 channel_ratio, const int stride_channel_x,
-        void* __restrict__ mxfp8, const int mxfp8_ncols) {
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(GGML_TYPE_MXFP4, 64, kFallback, GGML_PREC_F8),
+                  2) __global__
+    void Mxfp4PairGluUpKernel(const char* __restrict__ x, const int* __restrict__ y,
+                              const int32_t* __restrict__ ids_dst,
+                              const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
+                              float* __restrict__ dst, const float* __restrict__ gate,
+                              const ggml_glu_op glu_op, const float limit,
+                              const uint3 blocks_per_ne00, const int nrows_x,
+                              const int stride_row_x, const int ncols_y, const int stride_col_dst,
+                              const uint3 channel_ratio, const int stride_channel_x,
+                              void* __restrict__ mxfp8, const int mxfp8_ncols) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   constexpr ggml_type kType = GGML_TYPE_MXFP4;
   constexpr int kJ = 64;
@@ -644,8 +647,8 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(GGML_TYPE_MXFP4, 64, kFallback, GGM
         }
         const int i = i0 + n * tile_C::I + tile_C::get_i(l);
         const int k = ids_dst_shared[j] * stride_col_dst + i;
-        const float a = ggml_cuda_op_glu_single(
-            glu_op, gate[k], sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
+        const float a = ggml_cuda_op_glu_single(glu_op, gate[k],
+                                                sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
         if constexpr (kMxfp8) {
           stage[(j * ld) + i] = a;
         } else {
@@ -756,8 +759,7 @@ cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& a
                                const float* gate, ggml_glu_op glu_op, float limit, void* q8,
                                int q8_layout, cudaStream_t stream) {
   const int cc = ggml_cuda_info().devices[ctx.device].cc;
-  if (gate != nullptr &&
-      (glu_op == GGML_GLU_OP_SWIGLU || glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
+  if (gate != nullptr && (glu_op == GGML_GLU_OP_SWIGLU || glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
       (q8 == nullptr || (q8_layout >= 0 && q8_layout <= 2 && (args.nrows_x % QK8_1_MMQ) == 0)) &&
       CanUseQ4KQ80Int8Mma(cc, args)) {
     // Translate PairGluQ8Layout (0=D2S6, 1=D4, 2=DS4) to mmq_q8_1_ds_layout.
@@ -817,9 +819,8 @@ cudaError_t LaunchMxfp4PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args&
   if (args.type_x != GGML_TYPE_MXFP4) {
     return cudaErrorInvalidValue;
   }
-  return mxfp8 != nullptr
-             ? LaunchMxfp4Glu<true>(ctx, args, gate, glu_op, limit, mxfp8, stream)
-             : LaunchMxfp4Glu<false>(ctx, args, gate, glu_op, limit, mxfp8, stream);
+  return mxfp8 != nullptr ? LaunchMxfp4Glu<true>(ctx, args, gate, glu_op, limit, mxfp8, stream)
+                          : LaunchMxfp4Glu<false>(ctx, args, gate, glu_op, limit, mxfp8, stream);
 }
 
 cudaError_t LaunchIq2CompactRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, void* q8,

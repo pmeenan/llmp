@@ -285,8 +285,7 @@ std::string_view Reason(int status) {
 }
 
 std::string Head(const HeadOptions& options) {
-  std::string head =
-      std::format("HTTP/1.1 {} {}\r\n", options.status, Reason(options.status));
+  std::string head = std::format("HTTP/1.1 {} {}\r\n", options.status, Reason(options.status));
   if (!options.content_type.empty()) {
     head += std::format("Content-Type: {}\r\n", options.content_type);
   }

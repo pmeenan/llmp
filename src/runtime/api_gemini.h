@@ -68,8 +68,7 @@ std::optional<std::size_t> GeminiGenerateJsonBytes(
 
 // Formats a non-streaming Gemini `GenerateContentResponse` for text/tool turns.
 std::string GeminiGenerateJson(std::string_view model, std::string_view content, Finish finish,
-                               const Usage& usage,
-                               std::span<const chat::ToolUsePart> calls = {},
+                               const Usage& usage, std::span<const chat::ToolUsePart> calls = {},
                                std::optional<std::string_view> reasoning = std::nullopt);
 
 // Formats a Gemini `GenerateContentResponse` carrying `inlineData` PNG image parts.

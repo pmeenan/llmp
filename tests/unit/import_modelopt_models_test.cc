@@ -314,8 +314,8 @@ constexpr std::array<PublicationPin, 6> kExtraPins{{
      8952ULL},
     // Processor configurations travel by role (self-contained artifacts,
     // owner 2026-11-16).
-    {"preprocessor_config.json",
-     "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    {"preprocessor_config.json", "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+     390ULL},
     {"video_preprocessor_config.json",
      "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
 }};

@@ -273,21 +273,21 @@ bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
     }
   }
   return t.implementation == implementation &&
-         (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k &&
-         t.n == q.n && (!t.weight_codebook || format::IsValidCodebook(*t.weight_codebook)) &&
-         std::ranges::all_of(
-             q.operands,
-             [&](const auto& o) {
-               return o.operand != 0 ||
-                      (format::CodebookOf(o.encoding, o.params) ==
-                           t.weight_codebook.value_or(format::Codebook::kNone) &&
-                       (t.weight_bits == 0 || o.params.k_bits == t.weight_bits) &&
-                       (!t.weight_encoding || o.encoding == *t.weight_encoding));
-             }) &&
+         (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k && t.n == q.n &&
+         (!t.weight_codebook || format::IsValidCodebook(*t.weight_codebook)) &&
+         std::ranges::all_of(q.operands,
+                             [&](const auto& o) {
+                               return o.operand != 0 ||
+                                      (format::CodebookOf(o.encoding, o.params) ==
+                                           t.weight_codebook.value_or(format::Codebook::kNone) &&
+                                       (t.weight_bits == 0 || o.params.k_bits == t.weight_bits) &&
+                                       (!t.weight_encoding || o.encoding == *t.weight_encoding));
+                             }) &&
          ((!t.weight_codebook && t.weight_bits == 0 && !t.weight_encoding) ||
           std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == 0; })) &&
          (!t.output_encoding ||
-          (std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == kOutputOperand; }) &&
+          (std::ranges::any_of(q.operands,
+                               [](const auto& o) { return o.operand == kOutputOperand; }) &&
            std::ranges::all_of(q.operands, [&](const auto& o) {
              return o.operand != kOutputOperand || o.encoding == *t.output_encoding;
            })));
@@ -415,10 +415,11 @@ std::expected<Registry, PlanRejection> Registry::Create(std::vector<Implementati
         static_cast<std::size_t>(rank.layout) >= format::Layouts().size())
       return Rejected(PlanError::kInvalid, 0, "malformed or unbound backend rank record");
   }
-  const auto sm_bounds = [](const DeviceMeasuredRank& r) -> std::pair<std::uint32_t, std::uint32_t> {
+  const auto sm_bounds =
+      [](const DeviceMeasuredRank& r) -> std::pair<std::uint32_t, std::uint32_t> {
     if (r.multiprocessors != 0) return {r.multiprocessors, r.multiprocessors};
-    return {r.min_multiprocessors,
-            r.max_multiprocessors == 0 ? std::numeric_limits<std::uint32_t>::max()
+    return {r.min_multiprocessors, r.max_multiprocessors == 0
+                                       ? std::numeric_limits<std::uint32_t>::max()
                                        : r.max_multiprocessors};
   };
   for (std::size_t i = 0; i < ranks.records.size(); ++i) {

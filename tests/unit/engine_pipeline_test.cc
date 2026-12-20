@@ -807,12 +807,11 @@ TEST(EnginePipelineTypedTest, MultiPartQuantizedWeightsResolveAllParts) {
           {.role = "weight", .tensor = "blk.0.proj.svh", .part = fm::PartRole::kOutputSigns},
           {.role = "weight", .tensor = "blk.0.proj.mul1", .part = fm::PartRole::kCodebookMarker},
       }};
-  llmp::spec::ModelSpec stage{
-      .pipeline = llmp::spec::PipelineKind::kImage,
-      .stages = {{.name = "encoder",
-                  .role = llmp::spec::StageRole::kEncoder,
-                  .stream = {.width = kDim},
-                  .layers = {{.components = {proj}}}}}};
+  llmp::spec::ModelSpec stage{.pipeline = llmp::spec::PipelineKind::kImage,
+                              .stages = {{.name = "encoder",
+                                          .role = llmp::spec::StageRole::kEncoder,
+                                          .stream = {.width = kDim},
+                                          .layers = {{.components = {proj}}}}}};
 
   auto source = std::make_shared<rt::PipelineTypedSource>();
   source->first = {.from = 0, .to = 0, .kind = llmp::spec::PipelineEdgeKind::kRequest};

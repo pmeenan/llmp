@@ -387,15 +387,21 @@ constexpr std::array kMistral4EagleSlots = {
 constexpr std::array kMistral4EagleTensors = {
     TensorRule{
         .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
-    TensorRule{
-        .pattern = "eagle_linear.weight", .slot = "embedding", .role = "eagle_linear", .any_part = true},
+    TensorRule{.pattern = "eagle_linear.weight",
+               .slot = "embedding",
+               .role = "eagle_linear",
+               .any_part = true},
     TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
-    TensorRule{
-        .pattern = "blk.{layer}.attn_q_a.weight", .slot = "attention", .role = "q_a", .any_part = true},
+    TensorRule{.pattern = "blk.{layer}.attn_q_a.weight",
+               .slot = "attention",
+               .role = "q_a",
+               .any_part = true},
     TensorRule{
         .pattern = "blk.{layer}.attn_q_a_norm.weight", .slot = "attention", .role = "q_a_norm"},
-    TensorRule{
-        .pattern = "blk.{layer}.attn_q_b.weight", .slot = "attention", .role = "q_b", .any_part = true},
+    TensorRule{.pattern = "blk.{layer}.attn_q_b.weight",
+               .slot = "attention",
+               .role = "q_b",
+               .any_part = true},
     TensorRule{.pattern = "blk.{layer}.attn_kv_a_mqa.weight",
                .slot = "attention",
                .role = "kv_a",
@@ -467,7 +473,8 @@ constexpr std::array kMistral4EagleParams = {
     Flag("final_norm", "features", true),
     Flag("final_norm", "pre_norm_features", false),
     Flag("output", "gather", true),
-    ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "yarn.apply_scale", .type = kBool, .value = {.flag = false}, .optional = true},
 };
 
@@ -528,7 +535,8 @@ constexpr std::array kMistral4EagleAuxiliary = {
     AuxiliaryNamespace{"model_type", "synthesized params.json architecture tag"},
     AuxiliaryNamespace{"vocab_size", "target vocabulary size (borrowed table and output head)"},
     AuxiliaryNamespace{"head_dim", "nominal head dimension (qk_nope_head_dim + qk_rope_head_dim)"},
-    AuxiliaryNamespace{"n_kv_heads", "nominal MLA KV head count (kv_lora_rank states latent width)"},
+    AuxiliaryNamespace{"n_kv_heads",
+                       "nominal MLA KV head count (kv_lora_rank states latent width)"},
 };
 
 constexpr std::array<std::string_view, 2> kMistral4EagleNulls{"moe", "vision_encoder"};
@@ -681,13 +689,13 @@ constexpr std::array kDflash2BaseParams = {
     Flag("output", "gather", true),
     FromKey("output", "selector_top_k", "selector_top_k", kInt),
 };
-constexpr auto kDflash2Params = Concat(
-    kDflash2BaseParams,
-    std::array{
-        // Non-causal block attention (llama.cpp's llama_set_causal_attn(false),
-        // vLLM's is_causal false); every layer windowed (the layer types).
-        ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
-    });
+constexpr auto kDflash2Params =
+    Concat(kDflash2BaseParams,
+           std::array{
+               // Non-causal block attention (llama.cpp's llama_set_causal_attn(false),
+               // vLLM's is_causal false); every layer windowed (the layer types).
+               ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+           });
 
 // The streams entering the target layers it names (llama.cpp's
 // llama_get_embeddings_layer_inp of each).
@@ -834,40 +842,33 @@ constexpr std::array kDflash2HfKeys = {
 };
 constexpr std::array kDflash2HfParams = Concat(
     kDflash2BaseParams,
-    std::array{FromKey("attention", "injected_causal", "attention.causal", kBool, Transform::kNone,
-                       {}, true),
-               Require("rope.scaling.type", "default", false),
-               ParamRule{.key = "rope.partial_rotary_factor",
-                         .type = kReal,
-                         .value = {.real = 1.0},
-                         .optional = true},
-               ParamRule{.key = "rope.use_fope",
-                         .type = kBool,
-                         .value = {.flag = false},
-                         .optional = true},
-               ParamRule{.key = "rope.is_neox_style",
-                         .type = kBool,
-                         .value = {.flag = true},
-                         .optional = true},
-               ParamRule{.key = "use_gemma_norm",
-                         .type = kBool,
-                         .value = {.flag = false},
-                         .optional = true},
-               FromTensor("attention", "sinks", "blk.{layer}.attn_sinks.weight"),
-               Flag("attention", "sinks", false),
-               ParamRule{.key = "has_embed_tokens",
-                         .type = kBool,
-                         .value = {.flag = false},
-                         .optional = true},
-               Require("dflash.attention_mode", "gqa", true),
-               ParamRule{.key = "dflash.output_multiplier",
-                         .type = kReal,
-                         .value = {.real = 1.0},
-                         .optional = true},
-               ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
-               ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
-               ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
-               Require("hidden_act", "silu", false)});
+    std::array{
+        FromKey("attention", "injected_causal", "attention.causal", kBool, Transform::kNone, {},
+                true),
+        Require("rope.scaling.type", "default", false),
+        ParamRule{.key = "rope.partial_rotary_factor",
+                  .type = kReal,
+                  .value = {.real = 1.0},
+                  .optional = true},
+        ParamRule{
+            .key = "rope.use_fope", .type = kBool, .value = {.flag = false}, .optional = true},
+        ParamRule{
+            .key = "rope.is_neox_style", .type = kBool, .value = {.flag = true}, .optional = true},
+        ParamRule{
+            .key = "use_gemma_norm", .type = kBool, .value = {.flag = false}, .optional = true},
+        FromTensor("attention", "sinks", "blk.{layer}.attn_sinks.weight"),
+        Flag("attention", "sinks", false),
+        ParamRule{
+            .key = "has_embed_tokens", .type = kBool, .value = {.flag = false}, .optional = true},
+        Require("dflash.attention_mode", "gqa", true),
+        ParamRule{.key = "dflash.output_multiplier",
+                  .type = kReal,
+                  .value = {.real = 1.0},
+                  .optional = true},
+        ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
+        ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
+        ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
+        Require("hidden_act", "silu", false)});
 constexpr ReadRule Dflash2HfRead(std::string_view name, std::uint32_t index) {
   ReadRule r = Dflash2Read(name, index);
   r.entering = false;
@@ -1002,8 +1003,10 @@ constexpr std::array kDsparkDenseTensors = {
     TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
     TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
     TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
-    TensorRule{
-        .pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output", .any_part = true},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
     TensorRule{.pattern = "blk.{layer}.attn_q_norm.weight", .slot = "attention", .role = "q_norm"},
     TensorRule{.pattern = "blk.{layer}.attn_k_norm.weight", .slot = "attention", .role = "k_norm"},
     TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
@@ -1035,10 +1038,8 @@ constexpr std::array kDsparkDenseTensors = {
                .role = "conf_proj",
                .optional = true,
                .any_part = true},
-    TensorRule{.pattern = "conf_proj.bias",
-               .slot = "output",
-               .role = "conf_proj_bias",
-               .optional = true},
+    TensorRule{
+        .pattern = "conf_proj.bias", .slot = "output", .role = "conf_proj_bias", .optional = true},
 };
 
 constexpr ParamRule DsparkOptionalRing(std::string_view slot) {
@@ -1222,10 +1223,8 @@ constexpr std::array kDsparkHfKeys = {
 constexpr auto kDsparkHfParams = Concat(
     kDsparkDenseBaseParams,
     std::array{
-        ParamRule{.key = "attention_bias",
-                  .type = kBool,
-                  .value = {.flag = false},
-                  .optional = true},
+        ParamRule{
+            .key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
         Require("hidden_act", "silu", true),
     });
 constexpr std::array kDsparkHfRequirements = {
@@ -1270,18 +1269,12 @@ constexpr std::array kDsparkHfAuxiliary = {
     AuxiliaryNamespace{"dflash_config.num_target_layers", "target layer count provenance"},
 };
 constexpr std::array<std::string_view, 9> kDsparkHfNulls{
-    "draft_vocab_size",
-    "rope_parameters",
-    "rope_scaling",
-    "sliding_window",
-    "bos_token_id",
-    "eos_token_id",
-    "pad_token_id",
-    "num_target_layers",
-    "dflash_config.num_target_layers",
+    "draft_vocab_size", "rope_parameters",   "rope_scaling",
+    "sliding_window",   "bos_token_id",      "eos_token_id",
+    "pad_token_id",     "num_target_layers", "dflash_config.num_target_layers",
 };
-constexpr std::array<std::string_view, 5> kDsparkHfExtraTargets{
-    "qwen35", "qwen4exp", "llama", "minicpm5_moe", "lfm2moe"};
+constexpr std::array<std::string_view, 5> kDsparkHfExtraTargets{"qwen35", "qwen4exp", "llama",
+                                                                "minicpm5_moe", "lfm2moe"};
 constexpr DraftRecipe kDsparkHfDraft{
     .shape = DraftRecipe::Shape::kBlock,
     .depth_key = "dflash.block_size",
@@ -1421,27 +1414,20 @@ constexpr std::array kInklingDsparkTensors = {
     TensorRule{.pattern = "fuse_weight", .slot = "embedding", .role = "fuse_weight"},
     TensorRule{
         .pattern = "markov_head.dflare_norm.weight", .slot = "embedding", .role = "rnn_norm"},
-    TensorRule{.pattern = "layers.{layer}.input_layernorm.weight",
-               .slot = "attention",
-               .role = "norm"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.q_proj.weight",
-               .slot = "attention",
-               .role = "q"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.k_proj.weight",
-               .slot = "attention",
-               .role = "k"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.v_proj.weight",
-               .slot = "attention",
-               .role = "v"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.o_proj.weight",
-               .slot = "attention",
-               .role = "output"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.q_norm.weight",
-               .slot = "attention",
-               .role = "q_norm"},
-    TensorRule{.pattern = "layers.{layer}.self_attn.k_norm.weight",
-               .slot = "attention",
-               .role = "k_norm"},
+    TensorRule{
+        .pattern = "layers.{layer}.input_layernorm.weight", .slot = "attention", .role = "norm"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.q_proj.weight", .slot = "attention", .role = "q"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.k_proj.weight", .slot = "attention", .role = "k"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.v_proj.weight", .slot = "attention", .role = "v"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.o_proj.weight", .slot = "attention", .role = "output"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.q_norm.weight", .slot = "attention", .role = "q_norm"},
+    TensorRule{
+        .pattern = "layers.{layer}.self_attn.k_norm.weight", .slot = "attention", .role = "k_norm"},
     TensorRule{.pattern = "layers.{layer}.self_attn.k_proj_ctx.weight",
                .slot = "attention",
                .role = "k_ctx"},
@@ -1451,20 +1437,17 @@ constexpr std::array kInklingDsparkTensors = {
     TensorRule{.pattern = "layers.{layer}.self_attn.k_norm_ctx.weight",
                .slot = "attention",
                .role = "k_norm_ctx"},
-    TensorRule{.pattern = "layers.{layer}.dflare_norm.weight",
-               .slot = "attention",
-               .role = "ctx_norm"},
+    TensorRule{
+        .pattern = "layers.{layer}.dflare_norm.weight", .slot = "attention", .role = "ctx_norm"},
     TensorRule{.pattern = "fuse_weight", .slot = "attention", .role = "ctx_fuse"},
-    TensorRule{.pattern = "layers.{layer}.post_attention_layernorm.weight",
-               .slot = "ffn",
-               .role = "norm"},
+    TensorRule{
+        .pattern = "layers.{layer}.post_attention_layernorm.weight", .slot = "ffn", .role = "norm"},
     TensorRule{.pattern = "layers.{layer}.mlp.gate_proj.weight", .slot = "ffn", .role = "gate"},
     TensorRule{.pattern = "layers.{layer}.mlp.up_proj.weight", .slot = "ffn", .role = "up"},
     TensorRule{.pattern = "layers.{layer}.mlp.down_proj.weight", .slot = "ffn", .role = "down"},
     TensorRule{.pattern = "norm.weight", .slot = "final_norm", .role = "weight"},
     TensorRule{.pattern = "unembed.weight", .slot = "output", .role = "weight", .target = true},
-    TensorRule{
-        .pattern = "markov_head.markov_w1.weight", .slot = "output", .role = "markov_w1"},
+    TensorRule{.pattern = "markov_head.markov_w1.weight", .slot = "output", .role = "markov_w1"},
     TensorRule{.pattern = "markov_head.rnn_proj.weight", .slot = "output", .role = "rnn_proj"},
     TensorRule{.pattern = "markov_head.rnn_proj.bias", .slot = "output", .role = "rnn_bias"},
     TensorRule{.pattern = "markov_head.hidden_out.weight",
@@ -1596,8 +1579,7 @@ constexpr DraftRecipe kInklingDsparkDraft{.shape = DraftRecipe::Shape::kBlock,
 constexpr std::array<std::int64_t, 2> kInklingDsparkLocalLayers{0, 2};
 constexpr std::array kInklingDsparkLists = {
     ListRequirement{.key = "target_layers", .size = 4},
-    ListRequirement{
-        .key = "local_layer_ids", .size = 2, .exact = kInklingDsparkLocalLayers},
+    ListRequirement{.key = "local_layer_ids", .size = 2, .exact = kInklingDsparkLocalLayers},
 };
 constexpr std::array kInklingDsparkRequirements{
     ScalarRequirement{.key = "dspark.block_size", .positive = true},
@@ -1760,8 +1742,7 @@ constexpr std::array kInklingDsparkGgufParams = {
         .key = "sample_from_anchor", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{
         .key = "has_confidence_head", .type = kBool, .value = {.flag = false}, .optional = true},
-    ParamRule{
-        .key = "attention.causal", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}, .optional = true},
 };
 
 constexpr std::array kInklingDsparkGgufCodes = {
@@ -1848,7 +1829,8 @@ constexpr std::array kLiLiCorrSlots = {
 constexpr TensorRule LiLiCorrTensor(std::string_view pattern, std::string_view slot,
                                     std::string_view role, bool any_part = false,
                                     bool optional = false) {
-  return {.pattern = pattern, .slot = slot, .role = role, .optional = optional, .any_part = any_part};
+  return {
+      .pattern = pattern, .slot = slot, .role = role, .optional = optional, .any_part = any_part};
 }
 
 constexpr std::array kLiLiCorrTensors = {
@@ -1897,7 +1879,8 @@ constexpr std::array kLiLiCorrTensors = {
     LiLiCorrTensor("lilicorr.context_proj.weight", "output", "lilicorr_ctx_proj", true),
     LiLiCorrTensor("lilicorr.context_proj.bias", "output", "lilicorr_ctx_bias"),
     LiLiCorrTensor("lilicorr.layers.0.attn_norm.weight", "output", "lilicorr_l0_attn_norm"),
-    LiLiCorrTensor("lilicorr.layers.0.attn.in_proj.weight", "output", "lilicorr_l0_in_proj_w", true),
+    LiLiCorrTensor("lilicorr.layers.0.attn.in_proj.weight", "output", "lilicorr_l0_in_proj_w",
+                   true),
     LiLiCorrTensor("lilicorr.layers.0.attn.in_proj.bias", "output", "lilicorr_l0_in_proj_b"),
     LiLiCorrTensor("lilicorr.layers.0.attn.out_proj.weight", "output", "lilicorr_l0_out_proj_w",
                    true),
@@ -1909,7 +1892,8 @@ constexpr std::array kLiLiCorrTensors = {
                    true),
     LiLiCorrTensor("lilicorr.layers.0.mlp.down_proj.bias", "output", "lilicorr_l0_mlp_down_b"),
     LiLiCorrTensor("lilicorr.layers.1.attn_norm.weight", "output", "lilicorr_l1_attn_norm"),
-    LiLiCorrTensor("lilicorr.layers.1.attn.in_proj.weight", "output", "lilicorr_l1_in_proj_w", true),
+    LiLiCorrTensor("lilicorr.layers.1.attn.in_proj.weight", "output", "lilicorr_l1_in_proj_w",
+                   true),
     LiLiCorrTensor("lilicorr.layers.1.attn.in_proj.bias", "output", "lilicorr_l1_in_proj_b"),
     LiLiCorrTensor("lilicorr.layers.1.attn.out_proj.weight", "output", "lilicorr_l1_out_proj_w",
                    true),
@@ -1981,13 +1965,13 @@ constexpr std::array kLiLiCorrBaseParams = {
     RequireInt("lilicorr_num_layers", 2, false),
 };
 
-constexpr auto kLiLiCorrGgufParams = Concat(
-    kLiLiCorrBaseParams,
-    std::array{
-        ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
-        RequireInt("selector_rank", 0, true),
-        RequireInt("selector_top_k", 0, true),
-    });
+constexpr auto kLiLiCorrGgufParams =
+    Concat(kLiLiCorrBaseParams,
+           std::array{
+               ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+               RequireInt("selector_rank", 0, true),
+               RequireInt("selector_top_k", 0, true),
+           });
 
 constexpr std::array kLiLiCorrGgufReads = {
     Dflash2Read("features_0", 0), Dflash2Read("features_1", 1), Dflash2Read("features_2", 2),
@@ -2007,11 +1991,11 @@ constexpr std::array kLiLiCorrGgufRequirements{
     ScalarRequirement{.key = "block_size", .positive = true},
     ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
 };
-constexpr auto kLiLiCorrGgufAuxiliary = Concat(
-    kGgufAuxiliary,
-    std::array{AuxiliaryNamespace{"lilicorr.mlp_hidden_size",
-                                  "corrector MLP width, stated by blk.5.ffn_up.bias",
-                                  "lilicorr.layers.0.mlp.up_proj.bias", 0}});
+constexpr auto kLiLiCorrGgufAuxiliary =
+    Concat(kGgufAuxiliary,
+           std::array{AuxiliaryNamespace{"lilicorr.mlp_hidden_size",
+                                         "corrector MLP width, stated by blk.5.ffn_up.bias",
+                                         "lilicorr.layers.0.mlp.up_proj.bias", 0}});
 
 constexpr std::array kLiLiCorrGgufKeys = {
     KeyAlias{"lilicorr.hidden_size", "lilicorr_hidden_size"},
@@ -2123,8 +2107,7 @@ constexpr auto kLiLiCorrHfParams = Concat(
         ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
         ParamRule{.key = "attention_sink_bias", .type = kBool, .value = {.flag = true}},
         ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
-        ParamRule{
-            .key = "use_swa", .type = kBool, .value = {.flag = true}, .optional = true},
+        ParamRule{.key = "use_swa", .type = kBool, .value = {.flag = true}, .optional = true},
         ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
         ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
         Require("hidden_act", "silu", false),

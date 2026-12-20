@@ -35,17 +35,17 @@ enum class VideoText : std::uint8_t {
 
 // A model's video recipe (VisionContract::video).
 struct VideoFrameSpec {
-  std::uint32_t frames = 0;          // uniform count (fps == 0) or max_frames (fps > 0); 0: none
-  std::uint32_t cells = 0;           // per-frame max cells (Gemma 4: 70; Qwen3-VL: max_video_tokens 768)
-  std::uint32_t align = 0;           // a cell's side in pixels (patch x pool)
+  std::uint32_t frames = 0;  // uniform count (fps == 0) or max_frames (fps > 0); 0: none
+  std::uint32_t cells = 0;   // per-frame max cells (Gemma 4: 70; Qwen3-VL: max_video_tokens 768)
+  std::uint32_t align = 0;   // a cell's side in pixels (patch x pool)
   VideoText text = VideoText::kNone;
   // Rate-based sampling (Qwen3-VL: fps = 2.0, min_frames = 4, temporal_patch = 2).
   // When fps == 0, uniform sampling of `frames` frames is used (Gemma 4).
   double fps = 0.0;
   std::uint32_t min_frames = 0;
-  std::uint32_t temporal_patch = 1;  // frames collapsed per encoder span (1 or 2)
-  std::uint64_t min_pixels = 0;      // smart_resize shortest_edge (0: unused)
-  std::uint64_t max_pixels = 0;      // smart_resize longest_edge (0: unused)
+  std::uint32_t temporal_patch = 1;    // frames collapsed per encoder span (1 or 2)
+  std::uint64_t min_pixels = 0;        // smart_resize shortest_edge (0: unused)
+  std::uint64_t max_pixels = 0;        // smart_resize longest_edge (0: unused)
   std::uint64_t max_frame_pixels = 0;  // per-frame encoder pixel cap (0: unbounded)
   // Extra begin/end wrap around the whole video's timestamped spans
   // (Qwen3VLProcessor's chat_template + replace_video_token).

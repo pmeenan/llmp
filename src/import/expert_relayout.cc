@@ -220,10 +220,9 @@ namespace {
 // where each of its gate and up takes whole atoms (so its atoms are the
 // two matrices' own, as a gate stacked with its up gives).
 bool RelaysOutAs(const format::TensorFormat& t, ExpertProjection projection) {
-  return RelaysOut(t) &&
-         (projection != ExpertProjection::kGateUp ||
-          ((t.encoding == Encoding::kNvfp4 || t.encoding == Encoding::kMxfp8) &&
-           t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
+  return RelaysOut(t) && (projection != ExpertProjection::kGateUp ||
+                          ((t.encoding == Encoding::kNvfp4 || t.encoding == Encoding::kMxfp8) &&
+                           t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
 }
 
 // Whether a gate/up half can relay out once stacked with its partner: its

@@ -798,11 +798,10 @@ const RecipeNode kPixGlu{.name = "glu.{block}",
                          .has_auxiliary = true};
 const RecipeNode kPixDown =
     LayerNode("down.{block}", "projection.spatial", kPixDownP, kG4DownW, Link("glu.{block}"));
-const std::array kPixBlockSteps{Node(kPixLn1),    Node(kPixQ),    Node(kPixQRope), Node(kPixK),
-                                Node(kPixKRope),  Node(kPixV),    Node(kG4Qk),     Node(kPixQkv),
-                                Node(kPixAttend), Node(kPixO),    Node(kRes1),     Node(kPixLn2),
-                                Node(kPixGate),   Node(kPixUp),   Node(kPixGlu),   Node(kPixDown),
-                                Node(kRes2)};
+const std::array kPixBlockSteps{
+    Node(kPixLn1),  Node(kPixQ),   Node(kPixQRope),  Node(kPixK),    Node(kPixKRope), Node(kPixV),
+    Node(kG4Qk),    Node(kPixQkv), Node(kPixAttend), Node(kPixO),    Node(kRes1),     Node(kPixLn2),
+    Node(kPixGate), Node(kPixUp),  Node(kPixGlu),    Node(kPixDown), Node(kRes2)};
 const RecipeRepeat kPixBlocksRepeat{.index = "block",
                                     .count = kBlocks,
                                     .body = kPixBlockSteps,
@@ -853,10 +852,11 @@ const RecipeNode kPixBreak{.name = "embeddings",
                            .weights = kPixBreakW,
                            .input = Link("fc2")};
 const std::array kPixtralSteps{
-    Node(kPixInput), Node(kPixPatches), Node(kPixPreLn),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kPixBlocksRepeat},
-    Node(kPixMmNorm), Node(kPixMerged), Node(kPixMerger), Node(kPixFc1), Node(kPixFc2),
-    Node(kPixBreak)};
+    Node(kPixInput),  Node(kPixPatches),
+    Node(kPixPreLn),  RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kPixBlocksRepeat},
+    Node(kPixMmNorm), Node(kPixMerged),
+    Node(kPixMerger), Node(kPixFc1),
+    Node(kPixFc2),    Node(kPixBreak)};
 
 // ------------------------------------------------------------ llama4
 // Llama 4 Scout vision tower (llama.cpp tools/mtmd/models/llama4.cpp):
@@ -921,8 +921,8 @@ const RecipeNode kL4PreLn{.name = "pre_ln",
                           .params = kLayerNormP,
                           .weights = kL4PreLnW,
                           .input = Link("positioned")};
-const std::array kL4RopeP{P("heads", kHeads), P("base", R(10000.0)),
-                          P("layout", S("axes_normal")), P("cls_grid", kSide)};
+const std::array kL4RopeP{P("heads", kHeads), P("base", R(10000.0)), P("layout", S("axes_normal")),
+                          P("cls_grid", kSide)};
 const RecipeNode kL4QRope =
     LayerNode("qr.{block}", "rope.spatial", kL4RopeP, kNoWeights, Link("q.{block}"));
 const RecipeNode kL4KRope =
@@ -933,10 +933,10 @@ const RecipeNode kL4Qkv{.name = "qkv.{block}",
                         .input = Link("qk.{block}"),
                         .auxiliary = Link("v.{block}"),
                         .has_auxiliary = true};
-const std::array kL4BlockSteps{Node(kLn1),  Node(kQ),       Node(kL4QRope), Node(kK),
+const std::array kL4BlockSteps{Node(kLn1),     Node(kQ),    Node(kL4QRope), Node(kK),
                                Node(kL4KRope), Node(kV),    Node(kG4Qk),    Node(kL4Qkv),
                                Node(kAttend),  Node(kO),    Node(kRes1),    Node(kLn2),
-                               Node(kUp),   Node(kDown),    Node(kRes2)};
+                               Node(kUp),      Node(kDown), Node(kRes2)};
 const RecipeRepeat kL4BlocksRepeat{.index = "block",
                                    .count = kBlocks,
                                    .body = kL4BlockSteps,
@@ -983,11 +983,12 @@ const RecipeNode kL4Proj{.name = "embeddings",
                          .weights = kL4ProjW,
                          .input = Link("mlp2")};
 const std::array kLlama4Steps{
-    Node(kL4Input),    Node(kL4Patches), Node(kL4Cls),
-    Node(kL4Position), Node(kL4PreLn),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kL4BlocksRepeat},
-    Node(kPost),       Node(kL4DropCls), Node(kL4Grid),
-    Node(kL4Shuffle),  Node(kL4Mlp1),    Node(kL4Mlp2),
+    Node(kL4Input), Node(kL4Patches),
+    Node(kL4Cls),   Node(kL4Position),
+    Node(kL4PreLn), RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kL4BlocksRepeat},
+    Node(kPost),    Node(kL4DropCls),
+    Node(kL4Grid),  Node(kL4Shuffle),
+    Node(kL4Mlp1),  Node(kL4Mlp2),
     Node(kL4Proj)};
 
 const RecipeIf kByLlama4{.condition = kIsLlama4,
@@ -998,8 +999,7 @@ const RecipeIf kByLlama4{.condition = kIsLlama4,
                          .else_yield = "embeddings",
                          .yield = "llama4_or_g4",
                          .input_name = "l4_g4_image"};
-const std::array kLlama4OrG4Steps{
-    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByLlama4}};
+const std::array kLlama4OrG4Steps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByLlama4}};
 const RecipeIf kByPixtral{.condition = kIsPixtral,
                           .then_steps = kPixtralSteps,
                           .else_steps = kLlama4OrG4Steps,
@@ -1008,8 +1008,7 @@ const RecipeIf kByPixtral{.condition = kIsPixtral,
                           .else_yield = "llama4_or_g4",
                           .yield = "pix_or_rest",
                           .input_name = "pix_image"};
-const std::array kPixOrRestSteps{
-    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByPixtral}};
+const std::array kPixOrRestSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByPixtral}};
 const RecipeIf kByOtherProjector{.condition = kIsQwen3vl,
                                  .then_steps = kQwen3vlSteps,
                                  .else_steps = kPixOrRestSteps,
@@ -1295,12 +1294,14 @@ const RecipeNode kSfMergerFc2{.name = "embeddings",
                               .params = kNMergerFc2P,
                               .weights = kSfMergerFc2W,
                               .input = Link("fc1_act")};
-const std::array kSfSteps{
-    Node(kSfPatches),  Node(kSfPosition),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSfBlocksRepeat},
-    Node(kSfMergerLn), Node(kNMerged),
-    Node(kSfMergerFc1), Node(kNMergerAct),
-    Node(kSfMergerFc2)};
+const std::array kSfSteps{Node(kSfPatches),
+                          Node(kSfPosition),
+                          RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSfBlocksRepeat},
+                          Node(kSfMergerLn),
+                          Node(kNMerged),
+                          Node(kSfMergerFc1),
+                          Node(kNMergerAct),
+                          Node(kSfMergerFc2)};
 
 // Shared `vision_tower.*` MLX branch (channels-last 5D patch conv).
 const std::array kMlxPatchW{W("kernel", "vision_tower.patch_embed.proj.weight"),
@@ -1347,7 +1348,7 @@ const RecipeNode kMlxFc1 =
     LayerNode("up.{block}", "projection.spatial", kNFc1P, kMlxFc1W, Link("ln2.{block}"));
 const RecipeNode kMlxFc2 =
     LayerNode("down.{block}", "projection.spatial", kNFc2P, kMlxFc2W, Link("up.{block}"));
-const std::array kMlxBlockSteps{Node(kMlxLn1),  Node(kMlxQkv), Node(kNRope), Node(kNAttend),
+const std::array kMlxBlockSteps{Node(kMlxLn1),  Node(kMlxQkv), Node(kNRope),  Node(kNAttend),
                                 Node(kMlxProj), Node(kRes1),   Node(kMlxLn2), Node(kMlxFc1),
                                 Node(kMlxFc2),  Node(kRes2)};
 const RecipeRepeat kMlxBlocksRepeat{.index = "block",
@@ -1373,10 +1374,13 @@ const RecipeNode kMlxMergerFc2{.name = "embeddings",
                                .weights = kMlxMergerFc2W,
                                .input = Link("fc1_act")};
 const std::array kMlxSteps{
-    Node(kMlxPatches),  Node(kMlxPosition),
+    Node(kMlxPatches),
+    Node(kMlxPosition),
     RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kMlxBlocksRepeat},
-    Node(kMlxMergerLn), Node(kNMerged),
-    Node(kMlxMergerFc1), Node(kNMergerAct),
+    Node(kMlxMergerLn),
+    Node(kNMerged),
+    Node(kMlxMergerFc1),
+    Node(kNMergerAct),
     Node(kMlxMergerFc2)};
 
 constexpr Expr kIsMlxVisionTower{.kind = K::kTensorPresent,
@@ -1421,8 +1425,8 @@ const RecipeNode kTrellisK =
     LayerNode("k.{block}", "projection.spatial", kNSquareP, kTrellisKW, Link("ln1.{block}"));
 const RecipeNode kTrellisV =
     LayerNode("v.{block}", "projection.spatial", kNSquareP, kTrellisVW, Link("ln1.{block}"));
-const RecipeNode kTrellisProj =
-    LayerNode("o.{block}", "projection.spatial", kNSquareP, kTrellisProjW, Link("attended.{block}"));
+const RecipeNode kTrellisProj = LayerNode("o.{block}", "projection.spatial", kNSquareP,
+                                          kTrellisProjW, Link("attended.{block}"));
 constexpr auto kTrellisHidden = ex::TensorDim("model.visual.blocks.0.mlp.linear_fc1.bias", 0);
 const std::array kTrellisFc1P{P("in_channels", kNWidth), P("out_channels", kTrellisHidden),
                               P("bias", B(true)), P("gelu", B(true))};
@@ -1432,11 +1436,10 @@ const RecipeNode kTrellisFc1 =
     LayerNode("up.{block}", "projection.spatial", kTrellisFc1P, kTrellisFc1W, Link("ln2.{block}"));
 const RecipeNode kTrellisFc2 =
     LayerNode("down.{block}", "projection.spatial", kTrellisFc2P, kTrellisFc2W, Link("up.{block}"));
-const std::array kTrellisBlockSteps{Node(kSfLn1),      Node(kTrellisQ),   Node(kTrellisK),
-                                    Node(kTrellisV),   Node(kQk),         Node(kQkv),
-                                    Node(kNRope),      Node(kNAttend),    Node(kTrellisProj),
-                                    Node(kRes1),       Node(kSfLn2),      Node(kTrellisFc1),
-                                    Node(kTrellisFc2), Node(kRes2)};
+const std::array kTrellisBlockSteps{
+    Node(kSfLn1), Node(kTrellisQ),   Node(kTrellisK),   Node(kTrellisV),    Node(kQk),
+    Node(kQkv),   Node(kNRope),      Node(kNAttend),    Node(kTrellisProj), Node(kRes1),
+    Node(kSfLn2), Node(kTrellisFc1), Node(kTrellisFc2), Node(kRes2)};
 const RecipeRepeat kTrellisBlocksRepeat{.index = "block",
                                         .count = kNBlocks,
                                         .body = kTrellisBlockSteps,
@@ -1455,10 +1458,14 @@ const RecipeNode kTrellisMergerFc2{.name = "embeddings",
                                    .weights = kTrellisMergerFc2W,
                                    .input = Link("fc1_act")};
 const std::array kTrellisQwen3VlSteps{
-    Node(kNInput),        Node(kTrellisPatches),
-    Node(kSfPosition),    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kTrellisBlocksRepeat},
-    Node(kSfMergerLn),    Node(kNMerged),
-    Node(kTrellisMergerFc1), Node(kNMergerAct),
+    Node(kNInput),
+    Node(kTrellisPatches),
+    Node(kSfPosition),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kTrellisBlocksRepeat},
+    Node(kSfMergerLn),
+    Node(kNMerged),
+    Node(kTrellisMergerFc1),
+    Node(kNMergerAct),
     Node(kTrellisMergerFc2)};
 
 const RecipeSpatialOperand kNPrimary{
@@ -1541,8 +1548,7 @@ constexpr std::array kTrellisQwen3VlAuxiliary{
 constexpr std::array<std::string_view, 4> kNativeQwen3VlIgnoredPrefixes{
     "lm_head.", "language_model.", "model.language_model.", "mtp."};
 constexpr std::array<std::string_view, 2> kTrellisQwen3VlIgnoredTensors{
-    "model.visual.blocks.{layer}.attn.qkv.weight",
-    "model.visual.blocks.{layer}.attn.qkv.bias"};
+    "model.visual.blocks.{layer}.attn.qkv.weight", "model.visual.blocks.{layer}.attn.qkv.bias"};
 
 const Mapping kNativeQwen3VlMapping{.architecture = "qwen3vl_merger",
                                     .source_architectures = kQwen3VlSourceArchitectures,

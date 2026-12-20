@@ -148,8 +148,8 @@ Status QuantizeNvfp4W4A8Fp4(const float* x, std::uint64_t x_stride, std::uint64_
     config.stream = s;
     config.attrs = &attr;
     config.numAttrs = 1;
-    const cudaError_t launched = cudaLaunchKernelEx(&config, QuantizeFp4, x, x_stride, ki, xq, xs,
-                                                    xf, row_unsafe_v);
+    const cudaError_t launched =
+        cudaLaunchKernelEx(&config, QuantizeFp4, x, x_stride, ki, xq, xs, xf, row_unsafe_v);
     if (launched != cudaSuccess) {
       return std::unexpected(
           std::format("nvfp4 w4a8 fp4 quantization launch: {}", cudaGetErrorString(launched)));

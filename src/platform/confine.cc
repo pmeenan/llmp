@@ -183,8 +183,7 @@ std::expected<Fd, std::string> BuildRuleset(const Confinement& confinement,
 }  // namespace
 
 PreparedConfinement::PreparedConfinement(PreparedConfinement&& other) noexcept
-    : ruleset_fd_(std::exchange(other.ruleset_fd_, -1)),
-      allow_fd_reopen_(other.allow_fd_reopen_) {}
+    : ruleset_fd_(std::exchange(other.ruleset_fd_, -1)), allow_fd_reopen_(other.allow_fd_reopen_) {}
 
 PreparedConfinement& PreparedConfinement::operator=(PreparedConfinement&& other) noexcept {
   if (this != &other) {

@@ -1341,7 +1341,8 @@ TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
   };
 
   // 1. Decode GEMV path (t = 1, 2, 4, 8 covering T=1, pair_tokens, small_match, kMaxMatched).
-  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{8}}) {
+  for (const std::int64_t t :
+       {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{8}}) {
     SCOPED_TRACE(std::format("relu2_gemv t={}", t));
     const std::vector<float> x_h = Normal(100 + t, static_cast<std::size_t>(t * kWidth), 0.25f);
     const std::vector<std::int32_t> routes = Routes(t, 200 + t);

@@ -5,8 +5,6 @@
 // native kHwFp8 Tensor-Core (m16n8k32.row.col.f32.e4m3.e4m3.f32) grouped
 // prefill GEMM (plain & fused GLU).
 
-#include "kernels/decode/decode_fp8_moe.h"
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -16,6 +14,7 @@
 #include <cstdint>
 #include <string>
 
+#include "kernels/decode/decode_fp8_moe.h"
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/sm86_kernels.h"
 #include "kernels/decode/templates.cuh"
@@ -89,8 +88,8 @@ __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Reg
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
   const std::uint32_t end =
       hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
-  const std::uint32_t n0 = ((blockIdx.x * kFp8MoeVecWarps) + (threadIdx.x >> 5U)) *
-                           static_cast<std::uint32_t>(Outs);
+  const std::uint32_t n0 =
+      ((blockIdx.x * kFp8MoeVecWarps) + (threadIdx.x >> 5U)) * static_cast<std::uint32_t>(Outs);
   if (begin >= end || n0 >= a.outputs) return;
 
   const Operand w0 = a.experts[e];
@@ -101,12 +100,11 @@ __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Reg
     if (w1.k != a.w2.k || w1.rows != a.w2.rows) return;
   }
 
-  const bool block128 = IsBlock128Operand(w0) &&
-                        (Regions == 1 || IsBlock128Operand(w1)) &&
+  const bool block128 = IsBlock128Operand(w0) && (Regions == 1 || IsBlock128Operand(w1)) &&
                         ((a.first & static_cast<std::uint32_t>(Outs - 1)) == 0U) &&
                         (Regions == 1 || ((a.first2 & static_cast<std::uint32_t>(Outs - 1)) == 0U));
-  const bool per_tensor = !block128 && IsPerTensorOperand(w0) &&
-                          (Regions == 1 || IsPerTensorOperand(w1));
+  const bool per_tensor =
+      !block128 && IsPerTensorOperand(w0) && (Regions == 1 || IsPerTensorOperand(w1));
 
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t segs = w0.k / kSegment;
@@ -163,7 +161,7 @@ __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Reg
         for (int t = 0; t < Cols; ++t) acc[reg][o][t] = 0.0f;
 
     if (block128 || per_tensor) {
-      auto fetch_seg = [&](std::uint32_t seg, uint4 (&raw)[Regions][Outs], float (&sc)[Regions]) {
+      auto fetch_seg = [&](std::uint32_t seg, uint4(&raw)[Regions][Outs], float (&sc)[Regions]) {
         const std::uint64_t byte_off = static_cast<std::uint64_t>(seg) * kSegment;
 #pragma unroll
         for (int reg = 0; reg < Regions; ++reg) {
@@ -391,12 +389,10 @@ __device__ __forceinline__ std::uint32_t Fp8MoePackBf16Pair(float a, float b) {
 // Indexed per-row in 4-element chunks so no thread straddles a row boundary
 // when outputs % 4 != 0.
 __global__ void __launch_bounds__(256)
-    Fp8MoeCombineInitKernel(const float* __restrict__ shared,
-                            const float* __restrict__ shared_gate, float* __restrict__ y,
-                            std::uint32_t outputs, std::uint64_t y_stride, std::uint32_t y_rows,
-                            std::uint32_t cols4) {
-  const std::uint64_t idx4 =
-      (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    Fp8MoeCombineInitKernel(const float* __restrict__ shared, const float* __restrict__ shared_gate,
+                            float* __restrict__ y, std::uint32_t outputs, std::uint64_t y_stride,
+                            std::uint32_t y_rows, std::uint32_t cols4) {
+  const std::uint64_t idx4 = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   const std::uint64_t total4 = static_cast<std::uint64_t>(y_rows) * cols4;
   if (idx4 >= total4) return;
   const std::uint64_t tok = idx4 / cols4;
@@ -439,7 +435,8 @@ __global__ void __launch_bounds__(256)
     const auto row = static_cast<std::uint32_t>(g / groups);
     const auto grp = static_cast<std::uint32_t>(g % groups);
     const std::uint32_t col = (grp << 7U) + (lane << 2U);
-    const float4 v = LoadFloat4(x + (static_cast<std::uint64_t>(row) * x_stride) + col, x_aligned16);
+    const float4 v =
+        LoadFloat4(x + (static_cast<std::uint64_t>(row) * x_stride) + col, x_aligned16);
     const bool bad = !(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w));
     const bool row_nan = __any_sync(0xFFFFFFFFU, bad);
     float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -453,10 +450,10 @@ __global__ void __launch_bounds__(256)
       s = nanf("");
     } else {
       const float inv_s = 1.0f / s;
-      const __nv_fp8x2_storage_t lo =
-          __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv_s, v.y * inv_s), __NV_SATFINITE, __NV_E4M3);
-      const __nv_fp8x2_storage_t hi =
-          __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv_s, v.w * inv_s), __NV_SATFINITE, __NV_E4M3);
+      const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
+          make_float2(v.x * inv_s, v.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+      const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
+          make_float2(v.z * inv_s, v.w * inv_s), __NV_SATFINITE, __NV_E4M3);
       word = static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
     }
     *reinterpret_cast<std::uint32_t*>(a_q + (static_cast<std::uint64_t>(row) * k) + col) = word;
@@ -513,9 +510,9 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
   static_assert(kOutMode != Fp8OutMode::kBf16 || !kGlu);
   static_assert(kOutMode != Fp8OutMode::kCombine || !kGlu);
 
-  constexpr int kMt = (kBM / 2) / 16;          // 2 (BM=64) or 4 (BM=128)
-  constexpr int kNt = (kFp8MoePipeBN / 4) / 8; // 4
-  constexpr int kATiles = kBM / 64;            // 1 or 2
+  constexpr int kMt = (kBM / 2) / 16;           // 2 (BM=64) or 4 (BM=128)
+  constexpr int kNt = (kFp8MoePipeBN / 4) / 8;  // 4
+  constexpr int kATiles = kBM / 64;             // 1 or 2
   constexpr std::uint32_t kOutTileN =
       (kGlu && kOutMode != Fp8OutMode::kQuantSorted) ? (kFp8MoePipeBN / 2) : kFp8MoePipeBN;
 
@@ -663,15 +660,13 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
       std::uint32_t b_scale_step = 0U;
       if (tid < kFp8MoePipeBN) {
         const bool b_up = kGlu && ((tid & 16U) != 0U);
-        const std::uint32_t bn =
-            kGlu ? (n_sub + ((tid >> 5U) * 16U) + (tid & 15U)) : (n_sub + tid);
+        const std::uint32_t bn = kGlu ? (n_sub + ((tid >> 5U) * 16U) + (tid & 15U)) : (n_sub + tid);
         if (bn < a.outputs) {
           const Operand& wb = b_up ? w2 : w;
           const std::uint32_t b_row = (b_up ? a.first2 : a.first) + bn;
           const bool per_tensor_b = b_up ? per_tensor_w2 : per_tensor_w;
           if (per_tensor_b) {
-            const std::uint32_t proj =
-                b_row < wb.rows_per_scale ? 0U : (b_row / wb.rows_per_scale);
+            const std::uint32_t proj = b_row < wb.rows_per_scale ? 0U : (b_row / wb.rows_per_scale);
             b_scale_base = reinterpret_cast<const float*>(wb.scales) + proj;
             b_scale_step = 0U;
           } else {
@@ -821,8 +816,8 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
           float asc1[kMt];
 #pragma unroll
           for (int mt = 0; mt < kMt; ++mt) {
-            const std::uint32_t r0 =
-                (wm * static_cast<std::uint32_t>(kBM / 2)) + (static_cast<std::uint32_t>(mt) * 16U) + g;
+            const std::uint32_t r0 = (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                                     (static_cast<std::uint32_t>(mt) * 16U) + g;
             asc0[mt] = asc_cur[r0];
             asc1[mt] = asc_cur[r0 + 8U];
           }
@@ -939,7 +934,8 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
 
       for (std::uint32_t r = warp_id; r < tile_rows; r += 8U) {
         const std::uint32_t m = m0 + r;
-        const float4 v = *reinterpret_cast<const float4*>(smem_f32 + (r * kStageCols) + (lane << 2U));
+        const float4 v =
+            *reinterpret_cast<const float4*>(smem_f32 + (r * kStageCols) + (lane << 2U));
         const bool bad = !(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w));
         const bool row_nan = __any_sync(0xFFFFFFFFU, bad);
         float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -959,8 +955,8 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
               make_float2(v.z * inv_s, v.w * inv_s), __NV_SATFINITE, __NV_E4M3);
           word = static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
         }
-        *reinterpret_cast<std::uint32_t*>(
-            out_q + (static_cast<std::uint64_t>(m) * a.outputs) + n0 + (lane << 2U)) = word;
+        *reinterpret_cast<std::uint32_t*>(out_q + (static_cast<std::uint64_t>(m) * a.outputs) + n0 +
+                                          (lane << 2U)) = word;
         if (lane == 0U) {
           out_sc[(static_cast<std::uint64_t>(m) * out_groups) + grp] = s;
           if (grp == 0U && a.pair_out != nullptr) {
@@ -1299,8 +1295,8 @@ Status LaunchFp8ScaledGrouped(const Args& a, Stream stream) {
   }
   // Prefill (tile_rows == 64): native kHwFp8 W8A8 Tensor-Core grouped GEMM.
   const bool have_input =
-      a.fp8_sorted_in || (a.prepared != nullptr &&
-                          a.prepared_bytes >= Fp8GroupedW8A8ScratchBytes(a.x_rows, a.w.k));
+      a.fp8_sorted_in ||
+      (a.prepared != nullptr && a.prepared_bytes >= Fp8GroupedW8A8ScratchBytes(a.x_rows, a.w.k));
   if (a.fp8_w8a8 && a.tile_rows == 64 && Fp8MmaOperandFits(a.w) && have_input &&
       Fp8MmaImageSupported()) {
     if (a.y_bf16 != nullptr) {
@@ -1314,10 +1310,9 @@ Status LaunchFp8ScaledGrouped(const Args& a, Stream stream) {
   }
   // W8A16 prefill fallback: 2-stage double-buffered BF16 MMA GroupedPipeKernel.
   if (a.tile_rows == 64 && a.tile_form != 1U) {
-    GroupedPipeKernel<Fp8ScaledSplit, false>
-        <<<dim3(Blocks(a.outputs, 128U), a.experts_count,
-                GroupedPipeSplit(a.pairs, a.experts_count)),
-           256, 0, s>>>(a);
+    GroupedPipeKernel<Fp8ScaledSplit, false><<<dim3(Blocks(a.outputs, 128U), a.experts_count,
+                                                    GroupedPipeSplit(a.pairs, a.experts_count)),
+                                               256, 0, s>>>(a);
     return Launched("llmp.decode.grouped");
   }
   return LaunchGrouped<Fp8ScaledSplit>(a, stream);
@@ -1352,10 +1347,9 @@ Status LaunchFp8ScaledGroupedGlu(const Args& a, Stream stream) {
   }
   // W8A16 prefill fallback: 2-stage double-buffered BF16 MMA GroupedPipeKernel.
   if (a.tile_rows == 64 && a.experts2 != nullptr && SupportedGroupedGlu(a.glu)) {
-    GroupedPipeKernel<Fp8ScaledSplit, true>
-        <<<dim3(Blocks(a.outputs, 64U), a.experts_count,
-                GroupedPipeSplit(a.pairs, a.experts_count)),
-           256, 0, s>>>(a);
+    GroupedPipeKernel<Fp8ScaledSplit, true><<<dim3(Blocks(a.outputs, 64U), a.experts_count,
+                                                   GroupedPipeSplit(a.pairs, a.experts_count)),
+                                              256, 0, s>>>(a);
     return Launched("llmp.decode.grouped_glu");
   }
   return LaunchGroupedGlu<Fp8ScaledSplit>(a, stream);
@@ -1363,13 +1357,12 @@ Status LaunchFp8ScaledGroupedGlu(const Args& a, Stream stream) {
 
 Status LaunchFp8ScaledGroupedCombine(const Args& a, Stream stream) {
   const bool have_input =
-      a.fp8_sorted_in || (a.prepared != nullptr &&
-                          a.prepared_bytes >= Fp8GroupedW8A8ScratchBytes(a.x_rows, a.w.k));
+      a.fp8_sorted_in ||
+      (a.prepared != nullptr && a.prepared_bytes >= Fp8GroupedW8A8ScratchBytes(a.x_rows, a.w.k));
   if (!a.fp8_w8a8 || a.tile_rows != 64 || !Fp8MmaOperandFits(a.w) || !have_input ||
       !Fp8MmaImageSupported() || a.y == nullptr || a.y_bf16 != nullptr || a.combine_used == 0 ||
       a.combine_weights == nullptr) {
-    return std::unexpected(
-        "grouped combine: requires kHwFp8 W8A8 Fp8ScaledSplit at 64-row tiles");
+    return std::unexpected("grouped combine: requires kHwFp8 W8A8 Fp8ScaledSplit at 64-row tiles");
   }
   auto* const s = static_cast<cudaStream_t>(stream);
   const std::uint64_t total_elems = static_cast<std::uint64_t>(a.y_rows) * a.outputs;

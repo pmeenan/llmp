@@ -806,10 +806,10 @@ std::expected<void, KernelFailure> BoundGraph::RebindSteps(
     if (!dirty) continue;
     if (std::holds_alternative<std::unique_ptr<BoundSelectedCall>>(step.kernel)) {
       const PlanStep& planned = plan.steps[i];
-      const auto external = planned.nodes.size() == 1
-                                ? std::ranges::find(selected, planned.nodes[0],
-                                                    &SelectedNode::tensor)
-                                : selected.end();
+      const auto external =
+          planned.nodes.size() == 1
+              ? std::ranges::find(selected, planned.nodes[0], &SelectedNode::tensor)
+              : selected.end();
       if (external == selected.end() || native == nullptr ||
           native->owner() != external->call->owner()) {
         return Rejected("rebound selected-source call lost its binding");

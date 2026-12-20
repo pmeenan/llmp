@@ -72,8 +72,7 @@ std::expected<bool, Error> FoldDsparkMarkovHead(const artifact::Artifact& target
                                                 const std::filesystem::path& target_root,
                                                 const spec::ModelSpec& target_model,
                                                 const std::filesystem::path& scratch_dir,
-                                                Checkpoint& input,
-                                                FoldedMarkovHeadFile& temp_out) {
+                                                Checkpoint& input, FoldedMarkovHeadFile& temp_out) {
   const auto find_tensor = [&](std::string_view name) -> std::optional<std::size_t> {
     for (std::size_t i = 0; i < input.tensors.size(); ++i) {
       if (input.tensors[i].name == name) return i;
@@ -149,8 +148,8 @@ std::expected<bool, Error> FoldDsparkMarkovHead(const artifact::Artifact& target
         Error{.rule = Rule::kIo, .reason = "cannot locate target unembed.weight"});
   }
   if (placement->bytes.value() < *lm_src_bytes) {
-    return std::unexpected(
-        Error{.rule = Rule::kConfig, .reason = "target unembed.weight shorter than expected shape"});
+    return std::unexpected(Error{.rule = Rule::kConfig,
+                                 .reason = "target unembed.weight shorter than expected shape"});
   }
   const artifact::Group& group = target_artifact.groups()[placement->group];
   const artifact::Shard& shard = target_artifact.shards()[group.shard];
@@ -240,12 +239,11 @@ std::expected<bool, Error> FoldDsparkMarkovHead(const artifact::Artifact& target
     return true;
   };
   const bool wrote = write_all(fold_w.data(), w_bytes) && write_all(fold_b.data(), b_bytes);
-  struct stat st {};
+  struct stat st{};
   const int stat_rc = wrote ? ::fstat(fd, &st) : -1;
   const int close_rc = ::close(fd);
   if (!wrote || stat_rc != 0 || close_rc != 0) {
-    return std::unexpected(
-        Error{.rule = Rule::kIo, .reason = "failed writing folded markov head"});
+    return std::unexpected(Error{.rule = Rule::kIo, .reason = "failed writing folded markov head"});
   }
   base::Sha256 fold_hash;
   fold_hash.Update(std::as_bytes(std::span(fold_w)));
@@ -261,24 +259,22 @@ std::expected<bool, Error> FoldDsparkMarkovHead(const artifact::Artifact& target
   std::erase_if(input.tensors, [](const Tensor& t) {
     return t.name == "markov_head.hidden_out.weight" || t.name == "markov_head.hidden_out.bias";
   });
-  input.tensors.push_back(
-      {.name = "markov_head.fold_weight",
-       .format = {.encoding = format::Encoding::kBF16,
-                  .shape = {.ne = {rank, vocab_rows, 1, 1}, .rank = 2}},
-       .part = format::PartRole::kData,
-       .experts = false,
-       .extent = {.file = file_idx, .offset = 0, .bytes = w_bytes},
-       .dtype = "BF16",
-       .dims = {vocab_rows, rank}});
-  input.tensors.push_back(
-      {.name = "markov_head.fold_bias",
-       .format = {.encoding = format::Encoding::kF32,
-                  .shape = {.ne = {vocab_rows, 1, 1, 1}, .rank = 1}},
-       .part = format::PartRole::kData,
-       .experts = false,
-       .extent = {.file = file_idx, .offset = w_bytes, .bytes = b_bytes},
-       .dtype = "F32",
-       .dims = {vocab_rows}});
+  input.tensors.push_back({.name = "markov_head.fold_weight",
+                           .format = {.encoding = format::Encoding::kBF16,
+                                      .shape = {.ne = {rank, vocab_rows, 1, 1}, .rank = 2}},
+                           .part = format::PartRole::kData,
+                           .experts = false,
+                           .extent = {.file = file_idx, .offset = 0, .bytes = w_bytes},
+                           .dtype = "BF16",
+                           .dims = {vocab_rows, rank}});
+  input.tensors.push_back({.name = "markov_head.fold_bias",
+                           .format = {.encoding = format::Encoding::kF32,
+                                      .shape = {.ne = {vocab_rows, 1, 1, 1}, .rank = 1}},
+                           .part = format::PartRole::kData,
+                           .experts = false,
+                           .extent = {.file = file_idx, .offset = w_bytes, .bytes = b_bytes},
+                           .dtype = "F32",
+                           .dims = {vocab_rows}});
   return true;
 }
 

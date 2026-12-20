@@ -899,7 +899,7 @@ __device__ __forceinline__ int Pq2Dot32Unpacked(int tw0, int tw1, int tw2, int t
 }
 
 __device__ __forceinline__ void MmaS8M16N8K32(int (&d)[4], const std::uint32_t (&a)[4],
-                                               const std::uint32_t (&b)[2]) {
+                                              const std::uint32_t (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -1024,12 +1024,16 @@ __global__ void __launch_bounds__(128)
             int d[4];
             MmaS8M16N8K32(d, af, bf);
             if (t0 < a.rows) {
-              acc[m][bt][0] = fmaf(d1_0 * d8_0, static_cast<float>((2 * d[0]) - sq0), acc[m][bt][0]);
-              acc[m][bt][2] = fmaf(d1_1 * d8_0, static_cast<float>((2 * d[2]) - sq0), acc[m][bt][2]);
+              acc[m][bt][0] =
+                  fmaf(d1_0 * d8_0, static_cast<float>((2 * d[0]) - sq0), acc[m][bt][0]);
+              acc[m][bt][2] =
+                  fmaf(d1_1 * d8_0, static_cast<float>((2 * d[2]) - sq0), acc[m][bt][2]);
             }
             if (t1 < a.rows) {
-              acc[m][bt][1] = fmaf(d1_0 * d8_1, static_cast<float>((2 * d[1]) - sq1), acc[m][bt][1]);
-              acc[m][bt][3] = fmaf(d1_1 * d8_1, static_cast<float>((2 * d[3]) - sq1), acc[m][bt][3]);
+              acc[m][bt][1] =
+                  fmaf(d1_0 * d8_1, static_cast<float>((2 * d[1]) - sq1), acc[m][bt][1]);
+              acc[m][bt][3] =
+                  fmaf(d1_1 * d8_1, static_cast<float>((2 * d[3]) - sq1), acc[m][bt][3]);
             }
           }
         }
@@ -1343,7 +1347,8 @@ __global__ void __launch_bounds__(128)
       }
 #pragma unroll
       for (int m = 0; m < kMTiles; ++m) {
-        const std::uint32_t o0 = min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g, a.outputs - 1U);
+        const std::uint32_t o0 =
+            min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g, a.outputs - 1U);
         const std::uint32_t o1 =
             min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g + 8U, a.outputs - 1U);
         const std::uint8_t* gb0 =
@@ -1906,7 +1911,8 @@ __global__ void __launch_bounds__(128)
       }
 #pragma unroll
       for (int m = 0; m < kMTiles; ++m) {
-        const std::uint32_t o0 = min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g, a.outputs - 1U);
+        const std::uint32_t o0 =
+            min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g, a.outputs - 1U);
         const std::uint32_t o1 =
             min(n0 + (static_cast<std::uint32_t>(m) * 16U) + g + 8U, a.outputs - 1U);
         const std::uint8_t* gb0 =
@@ -2191,8 +2197,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            const int dot =
-                Q1Dot32Unpacked(m0, m1, m2, m3, m4, m5, m6, m7, a0[t], a1[t], sum_q[t]);
+            const int dot = Q1Dot32Unpacked(m0, m1, m2, m3, m4, m5, m6, m7, a0[t], a1[t], sum_q[t]);
             acc[o][t] = fmaf(d1 * d8[t], static_cast<float>(dot), acc[o][t]);
           }
         }
@@ -2652,8 +2657,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              const int dot = Pq2Dot32Unpacked(tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7, a0[t], a1[t],
-                                               sum_q[t]);
+              const int dot =
+                  Pq2Dot32Unpacked(tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7, a0[t], a1[t], sum_q[t]);
               acc[o][t] = fmaf(d2 * d8[t], static_cast<float>(dot), acc[o][t]);
             }
           }
@@ -2710,8 +2715,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            const int dot = Pq2Dot32Unpacked(tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7, a0[t], a1[t],
-                                             sum_q[t]);
+            const int dot =
+                Pq2Dot32Unpacked(tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7, a0[t], a1[t], sum_q[t]);
             acc[o][t] = fmaf(d2 * d8[t], static_cast<float>(dot), acc[o][t]);
           }
         }
@@ -3191,12 +3196,12 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              g[o][t] = fmaf(dg * d8[t],
-                             static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])),
-                             g[o][t]);
-              u[o][t] = fmaf(du * d8[t],
-                             static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])),
-                             u[o][t]);
+              g[o][t] =
+                  fmaf(dg * d8[t], static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])),
+                       g[o][t]);
+              u[o][t] =
+                  fmaf(du * d8[t], static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])),
+                       u[o][t]);
             }
           }
         }
@@ -3246,12 +3251,12 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            g[o][t] = fmaf(dg * d8[t],
-                           static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])),
-                           g[o][t]);
-            u[o][t] = fmaf(du * d8[t],
-                           static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])),
-                           u[o][t]);
+            g[o][t] =
+                fmaf(dg * d8[t], static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])),
+                     g[o][t]);
+            u[o][t] =
+                fmaf(du * d8[t], static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])),
+                     u[o][t]);
           }
         }
       }
@@ -3299,11 +3304,9 @@ __global__ void __launch_bounds__(128)
       for (int t = 0; t < Cols; ++t) {
         if (static_cast<std::uint32_t>(t) < a.rows) {
           g[o][t] = fmaf(dg * d8[t],
-                         static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])),
-                         g[o][t]);
+                         static_cast<float>(Pq2Dot32(gwlo, gwhi, a0[t], a1[t], sum_q[t])), g[o][t]);
           u[o][t] = fmaf(du * d8[t],
-                         static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])),
-                         u[o][t]);
+                         static_cast<float>(Pq2Dot32(uwlo, uwhi, a0[t], a1[t], sum_q[t])), u[o][t]);
         }
       }
     }
@@ -3619,8 +3622,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
               if (static_cast<std::uint32_t>(t) < a.rows) {
-                const int gdot = Q1Dot32Unpacked(gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7, a0[t],
-                                                 a1[t], sum_q[t]);
+                const int gdot =
+                    Q1Dot32Unpacked(gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7, a0[t], a1[t], sum_q[t]);
                 g[o][t] = fmaf(dg * d8[t], static_cast<float>(gdot), g[o][t]);
               }
             }
@@ -3640,8 +3643,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
               if (static_cast<std::uint32_t>(t) < a.rows) {
-                const int udot = Q1Dot32Unpacked(um0, um1, um2, um3, um4, um5, um6, um7, a0[t],
-                                                 a1[t], sum_q[t]);
+                const int udot =
+                    Q1Dot32Unpacked(um0, um1, um2, um3, um4, um5, um6, um7, a0[t], a1[t], sum_q[t]);
                 u[o][t] = fmaf(du * d8[t], static_cast<float>(udot), u[o][t]);
               }
             }
@@ -3686,16 +3689,14 @@ __global__ void __launch_bounds__(128)
                 const uint2 meta = d8_sum_in[tc];
                 const float d8 = __uint_as_float(meta.x);
                 const int sum_q = static_cast<int>(meta.y);
-                g[o][t] = fmaf(
-                    dg * d8,
-                    static_cast<float>(
-                        Q1Dot32Unpacked(gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7, q0, q1, sum_q)),
-                    g[o][t]);
-                u[o][t] = fmaf(
-                    du * d8,
-                    static_cast<float>(
-                        Q1Dot32Unpacked(um0, um1, um2, um3, um4, um5, um6, um7, q0, q1, sum_q)),
-                    u[o][t]);
+                g[o][t] = fmaf(dg * d8,
+                               static_cast<float>(Q1Dot32Unpacked(gm0, gm1, gm2, gm3, gm4, gm5, gm6,
+                                                                  gm7, q0, q1, sum_q)),
+                               g[o][t]);
+                u[o][t] = fmaf(du * d8,
+                               static_cast<float>(Q1Dot32Unpacked(um0, um1, um2, um3, um4, um5, um6,
+                                                                  um7, q0, q1, sum_q)),
+                               u[o][t]);
               }
             }
           }
@@ -4140,16 +4141,14 @@ __global__ void __launch_bounds__(128)
                 const uint2 meta = d8_sum_in[tc];
                 const float d8 = __uint_as_float(meta.x);
                 const int sum_q = static_cast<int>(meta.y);
-                g[o][t] = fmaf(
-                    dg * d8,
-                    static_cast<float>(
-                        Pq2Dot32Unpacked(tg0, tg1, tg2, tg3, tg4, tg5, tg6, tg7, q0, q1, sum_q)),
-                    g[o][t]);
-                u[o][t] = fmaf(
-                    du * d8,
-                    static_cast<float>(
-                        Pq2Dot32Unpacked(tu0, tu1, tu2, tu3, tu4, tu5, tu6, tu7, q0, q1, sum_q)),
-                    u[o][t]);
+                g[o][t] = fmaf(dg * d8,
+                               static_cast<float>(Pq2Dot32Unpacked(tg0, tg1, tg2, tg3, tg4, tg5,
+                                                                   tg6, tg7, q0, q1, sum_q)),
+                               g[o][t]);
+                u[o][t] = fmaf(du * d8,
+                               static_cast<float>(Pq2Dot32Unpacked(tu0, tu1, tu2, tu3, tu4, tu5,
+                                                                   tu6, tu7, q0, q1, sum_q)),
+                               u[o][t]);
               }
             }
           }

@@ -967,8 +967,8 @@ std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, NodeId anchor) {
       node.src[0].valid() && node.src[1].valid()) {
     const TensorId streams = node.src[0];
     const NodeId prod = Made(c, streams);
-    if (!prod.valid() || c.node(prod).key != ir::Fused(FusedKind::kHcCombine) ||
-        c.kept(streams) || c.external(streams)) {
+    if (!prod.valid() || c.node(prod).key != ir::Fused(FusedKind::kHcCombine) || c.kept(streams) ||
+        c.external(streams)) {
       return std::nullopt;
     }
     const ir::TensorDesc& xd = c.tensor(streams);
@@ -1161,9 +1161,9 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   // Preserve selected final-norm HC corridors (kGetRows -> kReshape -> kHcPrep
   // -> ... -> kHcFold) so lowering's selected_hc proof and protected pair
   // contract remain intact.
-  if (const NodeId prep_id = Made(c, xn);
-      prep_id.valid() && c.node(prep_id).key == ir::Fused(FusedKind::kHcPrep) &&
-      c.node(prep_id).nsrc == 5 && c.node(prep_id).nout == 1) {
+  if (const NodeId prep_id = Made(c, xn); prep_id.valid() &&
+                                          c.node(prep_id).key == ir::Fused(FusedKind::kHcPrep) &&
+                                          c.node(prep_id).nsrc == 5 && c.node(prep_id).nout == 1) {
     const NodeId reshape_id = Made(c, c.node(prep_id).src[0]);
     if (Is(c, reshape_id, Op::kReshape) && c.node(reshape_id).nsrc == 1) {
       const NodeId rows_id = Made(c, c.node(reshape_id).src[0]);
@@ -1189,9 +1189,8 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   }
   const std::uint64_t rows = c.tensor(lob).ne(1);
   const std::uint64_t width = c.tensor(fold.out[0]).ne(0);
-  if (rows == 0 || width == 0 || (width % 32U) != 0 ||
-      c.tensor(w_up).ne(1) != width * 4U || c.tensor(xn).ne(0) != width * 4U ||
-      c.tensor(xn).ne(1) != rows) {
+  if (rows == 0 || width == 0 || (width % 32U) != 0 || c.tensor(w_up).ne(1) != width * 4U ||
+      c.tensor(xn).ne(0) != width * 4U || c.tensor(xn).ne(1) != rows) {
     return std::nullopt;
   }
   // Multi-owner single-output decode waves require row-invariant arithmetic:
@@ -1228,8 +1227,8 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
       .streams = 4, .prepared = false, .rounded = emit_rounded_only, .eps = 0.0f};
   const std::array<const ir::TensorDesc*, 3> src_descs = {&c.tensor(w_up), &c.tensor(lob),
                                                           &c.tensor(xn)};
-  const std::array<const ir::TensorDesc*, 1> out_descs = {
-      emit_rounded_only ? &c.tensor(out1) : &c.tensor(out0)};
+  const std::array<const ir::TensorDesc*, 1> out_descs = {emit_rounded_only ? &c.tensor(out1)
+                                                                            : &c.tensor(out0)};
   if (!Has(c, ir::Fused(FusedKind::kMatMulHcFold), src_descs, out_descs,
            ir::ToBytes(fused_params))) {
     return std::nullopt;
@@ -1245,9 +1244,8 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
     const ir::Graph& g = r.original();
     ContextOf(r, g.node(anchor));
     ir::Builder& rb = r.builder();
-    const TensorId fused =
-        rb.Fused(FusedKind::kMatMulHcFold, std::array{r.Map(w_up), r.Map(lob), r.Map(xn)},
-                 fused_params)[0];
+    const TensorId fused = rb.Fused(
+        FusedKind::kMatMulHcFold, std::array{r.Map(w_up), r.Map(lob), r.Map(xn)}, fused_params)[0];
     if (emit_rounded_only) {
       r.Set(out1, fused);
     } else if (!out1_live) {
@@ -2782,17 +2780,15 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       s[1] = r.Map(w);
       s[2] = cohort_write ? r.Map(idx) : TensorId{};
       for (std::uint32_t o = 0; o < count; ++o) s[3 + o] = r.Map(chain[first + o].history);
-      const TensorId conv =
-          bb.Fused(FusedKind::kGdnOwnersConv, std::span(s).first(3 + count),
-                   ir::GdnOwnersConvParams{
-                       .conv = params, .owners = count, .read_only = !cohort_write})[0];
+      const TensorId conv = bb.Fused(
+          FusedKind::kGdnOwnersConv, std::span(s).first(3 + count),
+          ir::GdnOwnersConvParams{.conv = params, .owners = count, .read_only = !cohort_write})[0];
       for (std::uint32_t o = 0; o < count; ++o) {
         if (!chain[first + o].save_conv) continue;
-        const TensorId slice =
-            count == 1
-                ? conv
-                : bb.View(conv, ir::ShapeOf({ch, n}),
-                          {4, ch * 4, ch * n * 4, ch * n * 4}, o * n * ch * 4);
+        const TensorId slice = count == 1
+                                   ? conv
+                                   : bb.View(conv, ir::ShapeOf({ch, n}),
+                                             {4, ch * 4, ch * n * 4, ch * n * 4}, o * n * ch * 4);
         r.Set(chain[first + o].conv_out, slice);
       }
       std::array<TensorId, ir::kMaxSources> t{};
@@ -4847,8 +4843,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
       if (post_node.nsrc != 4 || !post_node.src[3].valid() || post_node.out[0] != h_src ||
           post_node.params != ir::ToBytes(ir::HcParams{.streams = 4}) ||
           post_node.batch != end_node.batch || c.node(flat_id).batch != end_node.batch ||
-          top.batch != end_node.batch ||
-          c.tensor(h_src).segment != c.tensor(normed_out).segment ||
+          top.batch != end_node.batch || c.tensor(h_src).segment != c.tensor(normed_out).segment ||
           c.tensor(top.src[0]).segment != c.tensor(normed_out).segment ||
           c.tensor(top.out[0]).segment != c.tensor(normed_out).segment) {
         return std::nullopt;
@@ -5418,8 +5413,7 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
       v1 = Made(c, c.node(gl).src[0]);
       v2 = Made(c, c.node(gl).src[1]);
     }
-    if (!Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) ||
-        c.node(v1).src[0] != c.node(v2).src[0]) {
+    if (!Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) || c.node(v1).src[0] != c.node(v2).src[0]) {
       return std::nullopt;
     }
     mi1 = Made(c, c.node(v1).src[0]);
@@ -5515,11 +5509,10 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   // takes a node once).
   bool added = false;
   if (scaled) {
-    added = ungated_relu2
-                ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2, gd->rs,
-                         gd->rp, gd->gr, anchor})
-                : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu,
-                         gl, mi2, gd->rs, gd->rp, gd->gr, anchor});
+    added = ungated_relu2 ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2,
+                                   gd->rs, gd->rp, gd->gr, anchor})
+                          : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp,
+                                   gu->gr, mu, gl, mi2, gd->rs, gd->rp, gd->gr, anchor});
   } else {
     added = ungated_relu2 ? b.Add({ri, mi1, relu_node, act_node, mi2, anchor})
                           : b.Add({ri, mi1, v1, v2, gl, mi2, anchor});
@@ -7550,11 +7543,11 @@ std::optional<GroupedProduct> GroupedProductOf(const ir::Graph& g, NodeId produc
       original.format.layout != format::Layout::kGgmlBlocks || grouped.view_offset != 0 ||
       grouped.format.shape.rank != 3 || grouped.ne(3) != 1 || grouped.ne(0) != original.ne(0) ||
       grouped.ne(2) < 2 || !ir::IsContiguous(grouped) ||
-      (direct_3d ? (original.format.shape.rank != 3 || original.ne(1) != grouped.ne(1) ||
-                    original.ne(2) != grouped.ne(2))
-                 : (original.format.shape.rank != 2 ||
-                    original.ne(1) / grouped.ne(2) != grouped.ne(1) ||
-                    original.ne(1) % grouped.ne(2) != 0)) ||
+      (direct_3d
+           ? (original.format.shape.rank != 3 || original.ne(1) != grouped.ne(1) ||
+              original.ne(2) != grouped.ne(2))
+           : (original.format.shape.rank != 2 || original.ne(1) / grouped.ne(2) != grouped.ne(1) ||
+              original.ne(1) % grouped.ne(2) != 0)) ||
       input.format.encoding != Encoding::kF32 || input.format.layout != format::Layout::kDense ||
       input.nb[0] != sizeof(float) || input.nb[1] % sizeof(float) != 0 ||
       input.nb[2] % sizeof(float) != 0 || input.nb[1] < sizeof(float) * grouped.ne(0) ||
@@ -7638,8 +7631,7 @@ std::optional<Match> GroupedVecQMatch(const MatchContext& c, NodeId anchor) {
   // The final packed assembly remains an ordinary Cont when it is a graph
   // output; otherwise its contiguous grouped result reshapes in place. When
   // there is no Cont (e.g. w_kb feeding Concat), replace up to output_permute.
-  const bool fold_cont =
-      has_cont && !c.external(c.node(grouped_product->assembly).out[0]);
+  const bool fold_cont = has_cont && !c.external(c.node(grouped_product->assembly).out[0]);
   Building b(c);
   if (fold_cont) {
     const NodeId cont_id = grouped_product->assembly;
@@ -7892,8 +7884,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
     }
     if (gdn_f16 && (!can_f32 || !gdn_scalar_chunk)) {
       std::ranges::sort(gdn_shaped);
-      items.push_back(
-          {.matmul = r, .kind = Kind::kGdnRowsF16, .shaped = std::move(gdn_shaped)});
+      items.push_back({.matmul = r, .kind = Kind::kGdnRowsF16, .shaped = std::move(gdn_shaped)});
     } else if (!x_already_f16 && can_f32 && (!c.external(q.out[0]) || !can_f16)) {
       items.push_back({.matmul = r, .kind = Kind::kF32Out});
     } else if (!x_already_f16 && can_f16) {
@@ -9063,8 +9054,7 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
       for (std::size_t i = 0; i < level.size();) {
         if (i + 1 < level.size()) {
           const auto cat = Only(c, level[i]);
-          if (cat && Is(c, *cat, Op::kConcat) &&
-              c.node(*cat).Params<ir::ConcatParams>().dim == 2 &&
+          if (cat && Is(c, *cat, Op::kConcat) && c.node(*cat).Params<ir::ConcatParams>().dim == 2 &&
               c.node(*cat).src[0] == level[i] && c.node(*cat).src[1] == level[i + 1]) {
             if (!b.Add(*cat)) return std::nullopt;
             final_node = *cat;

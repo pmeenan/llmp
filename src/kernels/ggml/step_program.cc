@@ -334,9 +334,9 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     if (auto moved = ggml::Rebind(lowered_, table, try_in_place ? &changed : nullptr); !moved)
       return std::unexpected(Failure(moved.error()));
     if (try_in_place) {
-      if (auto ok = bound_->RebindSteps(
-              lowered_.plan, lowered_.selected, (*launch_)->selected(), bound_scratch_,
-              std::span(bound_lane_ws_).first(bound_n_lanes_), changed);
+      if (auto ok = bound_->RebindSteps(lowered_.plan, lowered_.selected, (*launch_)->selected(),
+                                        bound_scratch_,
+                                        std::span(bound_lane_ws_).first(bound_n_lanes_), changed);
           ok) {
         rebound_in_place_ = true;
         return {};
@@ -825,11 +825,10 @@ std::expected<std::unique_ptr<Recorded>, StepFailure> GgmlStepLaunch::CaptureCon
       params_dev, [&](LaunchContext&) -> std::expected<void, KernelFailure> {
         auto recorded = body();
         if (!recorded) {
-          return std::unexpected(
-              KernelFailure{.error = recorded.error().error == StepError::kUnknown
-                                         ? KernelError::kUnknown
-                                         : KernelError::kRejected,
-                            .detail = recorded.error().detail});
+          return std::unexpected(KernelFailure{
+              .error = recorded.error().error == StepError::kUnknown ? KernelError::kUnknown
+                                                                     : KernelError::kRejected,
+              .detail = recorded.error().detail});
         }
         return {};
       });
@@ -1150,8 +1149,7 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
     int device, providers::DeviceExecution& execution, providers::StreamId stream,
     CublasHandle* cublas, GgmlBackendOptions options) {
   const auto lanes = options.lanes;
-  if (lanes.count > kMaxLanes)
-    return std::unexpected("the backend supports at most four lanes");
+  if (lanes.count > kMaxLanes) return std::unexpected("the backend supports at most four lanes");
   std::unique_ptr<GgmlBackend> backend(new GgmlBackend(device, execution, stream, cublas, options));
   if (options.lower.selected_source && options.lower.selected_source != options.selected.get())
     return std::unexpected("the selected lowering and owned source differ");

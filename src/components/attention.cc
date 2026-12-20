@@ -723,9 +723,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     std::uint64_t pairs = 0;
     for (const auto s : d.rope_sections) pairs += s;
     if (in.params.Ints("rope_sections").size() < 3 || in.params.Ints("rope_sections").size() > 4 ||
-        2 * pairs != d.rope_dims || !d.neox || d.freqs || d.longrope ||
-        d.yarn_enabled || d.llama3_rope || d.rope_offset != 0 || d.rotated_dims != UINT32_MAX ||
-        d.injected || d.rope_axes[1] != 0 || d.rope_axes[2] != 0)
+        2 * pairs != d.rope_dims || !d.neox || d.freqs || d.longrope || d.yarn_enabled ||
+        d.llama3_rope || d.rope_offset != 0 || d.rotated_dims != UINT32_MAX || d.injected ||
+        d.rope_axes[1] != 0 || d.rope_axes[2] != 0)
       return std::unexpected(
           "rope_sections (three or four, their pairs rope_dims) need a plain NEOX rotation");
   }
@@ -1189,8 +1189,7 @@ ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::u
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
   const bool fused_ok =
-      !segments.empty() && !verify &&
-      std::ranges::all_of(segments, [&](const SegmentRows& s) {
+      !segments.empty() && !verify && std::ranges::all_of(segments, [&](const SegmentRows& s) {
         return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
       });
   if (fused_ok) {
@@ -1209,9 +1208,9 @@ ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::u
         if (coefficients.valid()) {
           const ir::TensorDesc cd = Desc(b, coefficients);
           const format::Shape cshape = Shape({d.kv_conv, heads, count * seg_rows});
-          coeff_chunk = b.View(coefficients, cshape,
-                               ViewStrides(cd.nb[0], cd.nb[1], cd.nb[2], cshape),
-                               first * seg_rows * cd.nb[2]);
+          coeff_chunk =
+              b.View(coefficients, cshape, ViewStrides(cd.nb[0], cd.nb[1], cd.nb[2], cshape),
+                     first * seg_rows * cd.nb[2]);
         }
       }
       std::vector<ir::TensorId> srcs;
@@ -1500,8 +1499,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     };
     const ir::TensorId k_src = d.kv_streams ? f.carry : x;
     const ir::TensorId v_src = d.kv_streams ? f.carry2 : x;
-    k_input = (!d.kv_input_norms && k_src == norm_src) ? normalized
-                                                       : input_norm(kKInputNorm, k_src);
+    k_input =
+        (!d.kv_input_norms && k_src == norm_src) ? normalized : input_norm(kKInputNorm, k_src);
     if (!d.kv_input_norms && v_src == norm_src) {
       v_input = normalized;
     } else if (!d.kv_input_norms && v_src == k_src) {
@@ -1783,11 +1782,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // Hoist non-sub-segment K/V stores right after K/V prep when all segments
   // have distinct caches so K/V conv, norm/clip, and cache stores stay adjacent
   // (enabling fused short-conv KV prep and GroupedStores).
-  bool hoist_kv_stores =
-      !d.borrowed && !d.stateless && !d.shared && !f.step.segments().empty() &&
-      std::ranges::none_of(f.step.segments(), [&](const SegmentRows& seg) {
-        return seg.packed || (sub != 0 && seg.rows > sub);
-      });
+  bool hoist_kv_stores = !d.borrowed && !d.stateless && !d.shared && !f.step.segments().empty() &&
+                         std::ranges::none_of(f.step.segments(), [&](const SegmentRows& seg) {
+                           return seg.packed || (sub != 0 && seg.rows > sub);
+                         });
   if (hoist_kv_stores) {
     for (std::size_t i = 0; i < f.step.segments().size() && hoist_kv_stores; ++i) {
       const ir::TensorId ki = f.State(i, 0);
@@ -1884,146 +1882,150 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const auto slice = [&](ir::TensorId t, std::uint64_t width) {
         return slice_seg(t, width, seg);
       };
-    // A bidirectional span (an injected image's rows) stays in one
-    // sub-segment: the ring's slack holds the widest (model::RingSlackRows'
-    // span_rows) and a prompt chunk starts at a span that would cross a
-    // sub-segment's end (Llm::PromptSession::PlanRows); its mask refuses a
-    // span that crosses one (engine/step_inputs.cc).
-    // A ring whose read cannot wrap (its segment's read cells, which hold
-    // its positions through the segment's end, within its capacity: early
-    // in a prompt, or a ring capped by its context) attends the whole
-    // segment as one part, its mask a sub-segment mask of all its rows
-    // (the device producer where the backend has one: a ring that has not
-    // wrapped holds each cell's own position).
-    if (sub != 0 && seg.rows > sub) {
-      const std::uint32_t step = seg.read_cells > cells.capacity ? sub : seg.rows;
-      if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
-      if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
-      const float sub_scale = d.scale_scores ? d.scale : 1.0F;
-      const ir::AttnParams sub_params{.scale = sub_scale,
-                                      .softcap = d.softcap,
-                                      .sinks = d.sinks,
-                                      .accumulate = ir::Accumulate::kF32};
-      const std::uint64_t read = f.step.ReadCells(s, cells);
-      for (std::uint32_t a = 0; a < seg.rows; a += step) {
-        const std::uint32_t r = std::min(step, seg.rows - a);
-        const auto part = [&](ir::TensorId t, std::uint64_t width) {
-          const auto nb = b.tensor(t).nb;
-          const format::Shape shape = Shape({width, r});
-          return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
-                        (std::uint64_t{seg.first_row} + a) * nb[1]);
-        };
-        const ir::TensorId store = f.step.SubStoreCells(s, cells, a, r);
-        EmitKvCacheStore(b, f.State(s, 0), part(k_rows, k_width), store, d.kv_encoding);
-        EmitKvCacheStore(b, f.State(s, 1), part(v_rows, v_width), store, d.kv_encoding);
-        if (!f.stream_needed) continue;
-        auto mask = f.step.SubMask(s, cells, d.window, a, r);
-        if (!mask) return std::unexpected(mask.error());
+      // A bidirectional span (an injected image's rows) stays in one
+      // sub-segment: the ring's slack holds the widest (model::RingSlackRows'
+      // span_rows) and a prompt chunk starts at a span that would cross a
+      // sub-segment's end (Llm::PromptSession::PlanRows); its mask refuses a
+      // span that crosses one (engine/step_inputs.cc).
+      // A ring whose read cannot wrap (its segment's read cells, which hold
+      // its positions through the segment's end, within its capacity: early
+      // in a prompt, or a ring capped by its context) attends the whole
+      // segment as one part, its mask a sub-segment mask of all its rows
+      // (the device producer where the backend has one: a ring that has not
+      // wrapped holds each cell's own position).
+      if (sub != 0 && seg.rows > sub) {
+        const std::uint32_t step = seg.read_cells > cells.capacity ? sub : seg.rows;
+        if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
+        if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
+        const float sub_scale = d.scale_scores ? d.scale : 1.0F;
+        const ir::AttnParams sub_params{.scale = sub_scale,
+                                        .softcap = d.softcap,
+                                        .sinks = d.sinks,
+                                        .accumulate = ir::Accumulate::kF32};
+        const std::uint64_t read = f.step.ReadCells(s, cells);
+        for (std::uint32_t a = 0; a < seg.rows; a += step) {
+          const std::uint32_t r = std::min(step, seg.rows - a);
+          const auto part = [&](ir::TensorId t, std::uint64_t width) {
+            const auto nb = b.tensor(t).nb;
+            const format::Shape shape = Shape({width, r});
+            return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
+                          (std::uint64_t{seg.first_row} + a) * nb[1]);
+          };
+          const ir::TensorId store = f.step.SubStoreCells(s, cells, a, r);
+          EmitKvCacheStore(b, f.State(s, 0), part(k_rows, k_width), store, d.kv_encoding);
+          EmitKvCacheStore(b, f.State(s, 1), part(v_rows, v_width), store, d.kv_encoding);
+          if (!f.stream_needed) continue;
+          auto mask = f.step.SubMask(s, cells, d.window, a, r);
+          if (!mask) return std::unexpected(mask.error());
+          b.SetOwner(static_cast<std::uint8_t>(s));
+          const ir::TensorId keys =
+              EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false);
+          const ir::TensorId values =
+              EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false);
+          SegmentRows part_rows = seg;
+          part_rows.first_row = seg.first_row + a;
+          part_rows.rows = r;
+          part_rows.past = seg.past + a;
+          part_rows.outputs = 0;
+          const ir::TensorId part_queries = EmitSegmentQueries(b, q, d.kd, d.heads, part_rows);
+          outputs.push_back(
+              biased_scores
+                  ? biased(s, part_rows, a, r, part_queries, keys, values, *mask, sub_scale)
+                  : EmitSegmentAttention(b, part_queries, keys, values, *mask, sinks, sub_params,
+                                         d.vd, d.heads, r, d.explicit_scores));
+          b.SetJoined();
+        }
+        continue;
+      }
+      if (!d.borrowed && !d.stateless && !d.shared && !hoist_kv_stores) {
+        const ir::TensorId store = f.step.StoreCells(s, cells);
+        if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
+        EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, k_width), store, d.kv_encoding);
+        if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
+        EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, v_width), store, d.kv_encoding);
+      }
+      if (!f.stream_needed) continue;
+      const float scale = d.scale_scores ? d.scale : 1.0F;
+      const ir::AttnParams attn_params{.scale = scale,
+                                       .softcap = d.softcap,
+                                       .sinks = d.sinks,
+                                       .accumulate = ir::Accumulate::kF32};
+      if (d.stateless) {
+        const ir::TensorId seg_pos = f.step.SegmentPositions(s);
         b.SetOwner(static_cast<std::uint8_t>(s));
-        const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false);
-        const ir::TensorId values =
-            EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false);
-        SegmentRows part_rows = seg;
-        part_rows.first_row = seg.first_row + a;
-        part_rows.rows = r;
-        part_rows.past = seg.past + a;
-        part_rows.outputs = 0;
-        const ir::TensorId part_queries = EmitSegmentQueries(b, q, d.kd, d.heads, part_rows);
-        outputs.push_back(
-            biased_scores ? biased(s, part_rows, a, r, part_queries, keys, values, *mask, sub_scale)
-                          : EmitSegmentAttention(b, part_queries, keys, values, *mask, sinks,
-                                                 sub_params, d.vd, d.heads, r, d.explicit_scores));
+        const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
+        const ir::TensorId keys = EmitSegmentQueries(b, k, d.kd, d.kv_heads, seg);
+        const ir::TensorId values = EmitSegmentQueries(b, v, d.vd, d.kv_heads, seg);
+        const ir::MaskParams mask_params =
+            d.bidirectional ? ir::MaskParams{.kind = ir::MaskKind::kBidirectional,
+                                             .exact_rows = true,
+                                             .window = d.window != 0 ? d.window + 1 : 0U}
+                            : ir::MaskParams{.kind = d.window != 0 ? ir::MaskKind::kWindow
+                                                                   : ir::MaskKind::kCausal,
+                                             .exact_rows = true,
+                                             .chunked = d.chunked_attention,
+                                             .window = d.window};
+        const ir::TensorId mask =
+            b.MaskBuild(seg_pos, seg_pos, seg.rows, mask_params, Encoding::kF16);
+        outputs.push_back(EmitSegmentAttention(b, queries, keys, values, mask, sinks, attn_params,
+                                               d.vd, d.heads, seg.rows, d.explicit_scores));
         b.SetJoined();
+        continue;
       }
-      continue;
-    }
-    if (!d.borrowed && !d.stateless && !d.shared && !hoist_kv_stores) {
-      const ir::TensorId store = f.step.StoreCells(s, cells);
-      if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
-      EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, k_width), store, d.kv_encoding);
-      if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
-      EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, v_width), store, d.kv_encoding);
-    }
-    if (!f.stream_needed) continue;
-    const float scale = d.scale_scores ? d.scale : 1.0F;
-    const ir::AttnParams attn_params{
-        .scale = scale, .softcap = d.softcap, .sinks = d.sinks, .accumulate = ir::Accumulate::kF32};
-    if (d.stateless) {
-      const ir::TensorId seg_pos = f.step.SegmentPositions(s);
+      const std::uint64_t read = f.step.ReadCells(s, cells);
+      if (d.injected && std::uint64_t{seg.rows} + d.window > cells.capacity) {
+        return std::unexpected(std::format("{} rows and a window of {} in a ring of {} cells",
+                                           seg.rows, d.window, cells.capacity));
+      }
+      auto mask = f.step.Mask(s, cells, d.window, d.injected && !d.injected_causal, false,
+                              d.chunked_attention);
+      if (!mask) return std::unexpected(mask.error());
       b.SetOwner(static_cast<std::uint8_t>(s));
-      const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
-      const ir::TensorId keys = EmitSegmentQueries(b, k, d.kd, d.kv_heads, seg);
-      const ir::TensorId values = EmitSegmentQueries(b, v, d.vd, d.kv_heads, seg);
-      const ir::MaskParams mask_params =
-          d.bidirectional ? ir::MaskParams{.kind = ir::MaskKind::kBidirectional,
-                                           .exact_rows = true,
-                                           .window = d.window != 0 ? d.window + 1 : 0U}
-                          : ir::MaskParams{.kind = d.window != 0 ? ir::MaskKind::kWindow
-                                                                 : ir::MaskKind::kCausal,
-                                           .exact_rows = true,
-                                           .chunked = d.chunked_attention,
-                                           .window = d.window};
-      const ir::TensorId mask =
-          b.MaskBuild(seg_pos, seg_pos, seg.rows, mask_params, Encoding::kF16);
-      outputs.push_back(EmitSegmentAttention(b, queries, keys, values, mask, sinks, attn_params,
-                                             d.vd, d.heads, seg.rows, d.explicit_scores));
-      b.SetJoined();
-      continue;
-    }
-    const std::uint64_t read = f.step.ReadCells(s, cells);
-    if (d.injected && std::uint64_t{seg.rows} + d.window > cells.capacity) {
-      return std::unexpected(std::format("{} rows and a window of {} in a ring of {} cells",
-                                         seg.rows, d.window, cells.capacity));
-    }
-    auto mask = f.step.Mask(s, cells, d.window, d.injected && !d.injected_causal, false,
-                            d.chunked_attention);
-    if (!mask) return std::unexpected(mask.error());
-    b.SetOwner(static_cast<std::uint8_t>(s));
-    // A chunked ring's segment reads its own chunk's cells (ReadFirst).
-    const std::uint64_t first = f.step.ReadFirst(s, cells);
-    const bool row_by_row = f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores;
-    // Q4_0 / FP8 K/V: multi-row prefill decodes K/V via the vectorized
-    // KvDecodeF16VecKernel / KvDecodeFp8F16Vec4Kernel (~10 us) into F16 for
-    // fa2_prefill.cu (+6.2-7.4% faster at PF8K than Br=64/Bc=32 on-chip MMA
-    // prefill on sm_89); single-row decode (or row-invariant verify) reads
-    // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
-    const bool decode_f16 = (d.kv_encoding == Encoding::kQ4_0 ||
-                             d.kv_encoding == Encoding::kF8E4M3) &&
-                            seg.rows > 1 && !row_by_row;
-    const ir::TensorId keys =
-        EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first, decode_f16);
-    const ir::TensorId values =
-        EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false, first, decode_f16);
-    if (row_by_row) {
-      // D-092's exact verify: the attention kernel's column tiles and KV
-      // split follow the query rows, so each row attends alone, as its
-      // one-row decode step does: its query row and mask row over the same
-      // cells (the runner keeps a row-invariant verify within one read
-      // class, ModelRunner::Validate).
-      const ir::TensorDesc md = Desc(b, *mask);
-      for (std::uint32_t r = 0; r < seg.rows; ++r) {
-        SegmentRows one = seg;
-        one.first_row = seg.first_row + r;
-        one.rows = 1;
-        one.past = seg.past + r;
-        one.outputs = 1;
-        const format::Shape row_shape = Shape({md.ne(0), 1});
-        const ir::TensorId row_mask =
-            b.View(*mask, row_shape, ViewStrides(md.nb[0], md.nb[1], 0, row_shape),
-                   std::uint64_t{r} * md.nb[1]);
-        outputs.push_back(EmitSegmentAttention(b, EmitSegmentQueries(b, q, d.kd, d.heads, one),
-                                               keys, values, row_mask, sinks, attn_params, d.vd,
-                                               d.heads, 1, false));
+      // A chunked ring's segment reads its own chunk's cells (ReadFirst).
+      const std::uint64_t first = f.step.ReadFirst(s, cells);
+      const bool row_by_row = f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores;
+      // Q4_0 / FP8 K/V: multi-row prefill decodes K/V via the vectorized
+      // KvDecodeF16VecKernel / KvDecodeFp8F16Vec4Kernel (~10 us) into F16 for
+      // fa2_prefill.cu (+6.2-7.4% faster at PF8K than Br=64/Bc=32 on-chip MMA
+      // prefill on sm_89); single-row decode (or row-invariant verify) reads
+      // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
+      const bool decode_f16 =
+          (d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
+          seg.rows > 1 && !row_by_row;
+      const ir::TensorId keys =
+          EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first, decode_f16);
+      const ir::TensorId values =
+          EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false, first, decode_f16);
+      if (row_by_row) {
+        // D-092's exact verify: the attention kernel's column tiles and KV
+        // split follow the query rows, so each row attends alone, as its
+        // one-row decode step does: its query row and mask row over the same
+        // cells (the runner keeps a row-invariant verify within one read
+        // class, ModelRunner::Validate).
+        const ir::TensorDesc md = Desc(b, *mask);
+        for (std::uint32_t r = 0; r < seg.rows; ++r) {
+          SegmentRows one = seg;
+          one.first_row = seg.first_row + r;
+          one.rows = 1;
+          one.past = seg.past + r;
+          one.outputs = 1;
+          const format::Shape row_shape = Shape({md.ne(0), 1});
+          const ir::TensorId row_mask =
+              b.View(*mask, row_shape, ViewStrides(md.nb[0], md.nb[1], 0, row_shape),
+                     std::uint64_t{r} * md.nb[1]);
+          outputs.push_back(EmitSegmentAttention(b, EmitSegmentQueries(b, q, d.kd, d.heads, one),
+                                                 keys, values, row_mask, sinks, attn_params, d.vd,
+                                                 d.heads, 1, false));
+        }
+        b.SetJoined();
+        continue;
       }
+      const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
+      outputs.push_back(biased_scores ? biased(s, seg, 0, 0, queries, keys, values, *mask, scale)
+                                      : EmitSegmentAttention(b, queries, keys, values, *mask, sinks,
+                                                             attn_params, d.vd, d.heads, seg.rows,
+                                                             d.explicit_scores));
       b.SetJoined();
-      continue;
-    }
-    const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
-    outputs.push_back(biased_scores ? biased(s, seg, 0, 0, queries, keys, values, *mask, scale)
-                                    : EmitSegmentAttention(b, queries, keys, values, *mask, sinks,
-                                                           attn_params, d.vd, d.heads, seg.rows,
-                                                           d.explicit_scores));
-    b.SetJoined();
     }
     if (!f.stream_needed) return FragmentOut{.stream = x};
     joined = JoinSegmentOutputs(b, outputs);
@@ -2119,8 +2121,9 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     for (std::size_t s = 0; s < segments.size(); ++s) {
       const SegmentRows& seg = segments[s];
       const format::Shape shape = Shape({id.ne(0), kept[s]});
-      const ir::TensorId one = b.View(input, shape, ViewStrides(id.nb[0], id.nb[1], 0, shape),
-                                      (std::uint64_t{seg.first_row} + seg.rows - kept[s]) * id.nb[1]);
+      const ir::TensorId one =
+          b.View(input, shape, ViewStrides(id.nb[0], id.nb[1], 0, shape),
+                 (std::uint64_t{seg.first_row} + seg.rows - kept[s]) * id.nb[1]);
       sliced = sliced.valid() ? b.Concat(sliced, one, 1) : one;
     }
     input = sliced;
@@ -2159,12 +2162,13 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     ir::TensorId mixed{};
     for (std::uint32_t t = 0; t < d.ctx_taps; ++t) {
       const format::Shape slice_shape = Shape({d.width, 1, injected});
-      const ir::TensorId tap_t = b.Reshape(
-          b.Cont(b.View(taps_3d, slice_shape, ViewStrides(t3d.nb[0], t3d.nb[1], t3d.nb[2], slice_shape),
-                        std::uint64_t{t} * t3d.nb[1])),
-          Shape({d.width, injected}));
-      const ir::TensorId a_t =
-          b.View(alpha, Shape({1, 1}), {4, 4, 4, 4}, (fuse_row * ad.nb[1]) + (std::uint64_t{t} * 4));
+      const ir::TensorId tap_t =
+          b.Reshape(b.Cont(b.View(taps_3d, slice_shape,
+                                  ViewStrides(t3d.nb[0], t3d.nb[1], t3d.nb[2], slice_shape),
+                                  std::uint64_t{t} * t3d.nb[1])),
+                    Shape({d.width, injected}));
+      const ir::TensorId a_t = b.View(alpha, Shape({1, 1}), {4, 4, 4, 4},
+                                      (fuse_row * ad.nb[1]) + (std::uint64_t{t} * 4));
       const ir::TensorId term = b.Mul(tap_t, a_t);
       mixed = mixed.valid() ? b.Add(mixed, term) : term;
     }
@@ -2745,12 +2749,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
           // and nothing past it: held < end (past + rows), by construction of
           // these arithmetic held positions (c < end above); the device mask
           // bounds it explicitly (engine/step_inputs.cc).
-          visible[c] =
-              held >= 0 &&
-                      (held <= p ? in_win
-                                 : d.injected && !d.injected_causal && std::cmp_less(held, end))
-                  ? 1U
-                  : 0U;
+          visible[c] = held >= 0 && (held <= p ? in_win
+                                               : d.injected && !d.injected_causal &&
+                                                     std::cmp_less(held, end))
+                           ? 1U
+                           : 0U;
           bias_at(held);
         }
         AttendCacheRow(

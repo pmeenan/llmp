@@ -673,9 +673,9 @@ std::expected<Checkpoint, Error> Assemble(
           if (!t.name.ends_with(sp.suffix) || t.name.size() <= sp.suffix.size()) continue;
           matched = true;
           const auto rb = format::RowBytes(t.format, t.part);
-          const auto total_rows =
-              (sp.first_rows && sp.second_rows) ? Add(*sp.first_rows, *sp.second_rows)
-                                                : std::nullopt;
+          const auto total_rows = (sp.first_rows && sp.second_rows)
+                                      ? Add(*sp.first_rows, *sp.second_rows)
+                                      : std::nullopt;
           const auto first_bytes = (sp.first_rows && rb) ? Mul(*sp.first_rows, *rb) : std::nullopt;
           const auto second_bytes =
               (sp.second_rows && rb) ? Mul(*sp.second_rows, *rb) : std::nullopt;
@@ -815,8 +815,7 @@ std::expected<Checkpoint, Error> Assemble(
         const std::size_t dot = t.name.find('.', 4);
         if (dot == std::string::npos) continue;
         std::int64_t blk = -1;
-        const auto [ptr, ec] =
-            std::from_chars(t.name.data() + 4, t.name.data() + dot, blk);
+        const auto [ptr, ec] = std::from_chars(t.name.data() + 4, t.name.data() + dot, blk);
         if (ec != std::errc{} || ptr != t.name.data() + dot || blk < *bc) continue;
         const std::string_view tail(t.name.data() + dot + 1, t.name.size() - dot - 1);
         std::string renamed;

@@ -1291,8 +1291,7 @@ TEST(ReferenceDecodeTest, Exl3RingTrellisNgramAndRotatedEmbedParity) {
         words[(r * 65U) + w] = static_cast<std::uint16_t>(rng() & 0xFFFFU);
       }
     }
-    const std::vector<ref::PartView> views = {
-        {PartRole::kCodes, std::as_bytes(std::span(words))}};
+    const std::vector<ref::PartView> views = {{PartRole::kCodes, std::as_bytes(std::span(words))}};
     const std::vector<float> got = Decode(f, views, 0, 0, kRows);
     for (std::uint64_t r = 0; r < kRows; ++r) {
       const auto want = ref_decode_ring(std::span(words).subspan(r * 65U, 65U), kDim, 8, {});
@@ -1348,7 +1347,8 @@ TEST(ReferenceDecodeTest, Exl3RingTrellisNgramAndRotatedEmbedParity) {
             std::span(words).subspan((r * kRowWords) + (g * kWordsPerGroup), kWordsPerGroup),
             kGroup, 6, std::span(signs).subspan(g * kGroup, kGroup));
         for (std::uint64_t j = 0; j < kGroup; ++j) {
-          ASSERT_NEAR(got[(r * kK) + (g * kGroup) + j], want[j], 1e-6f) << r << "," << g << "," << j;
+          ASSERT_NEAR(got[(r * kK) + (g * kGroup) + j], want[j], 1e-6f)
+              << r << "," << g << "," << j;
         }
       }
     }

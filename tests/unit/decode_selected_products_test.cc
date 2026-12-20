@@ -337,9 +337,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms);
   // + 1 prepared I16 fused GLU form (kPreparedI16ProductGlu for q8_0.ggml_blocks).
   ASSERT_EQ(implementations.size(),
-            product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 + 2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
-                (de::fp4::Available() ? 4 : 0));
+            product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 + 2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 +
+                2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_i16_product_glu.q8_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
@@ -691,9 +690,7 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   struct Choice {
     std::string name;
     std::string refusal;
@@ -780,9 +777,7 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   const auto plan_impl = [&](const fmt::TensorFormat& w, std::uint64_t rows, bool with_add,
                              bool declared_fp4) -> std::string {
     ir::Builder b;
@@ -815,14 +810,14 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
                          .shape = {.ne = {17408, 5120, 1, 1}, .rank = 2}};
   down.params.tensor_scale = true;
   down.params.fp4_inputs = true;
-  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
-                                std::uint64_t{4}}) {
+  for (const std::uint64_t r :
+       {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4}}) {
     EXPECT_EQ(plan_impl(down, r, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
     EXPECT_EQ(plan_impl(down, r, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
   }
-  const std::string gemm_name =
-      de::fp4::Available() ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
-                           : std::string(kg::kNvfp4GemmName);
+  const std::string gemm_name = de::fp4::Available()
+                                    ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                                    : std::string(kg::kNvfp4GemmName);
   if (Nvfp4GemmBuiltFor121()) EXPECT_EQ(plan_impl(down, 5, false, true), gemm_name);
 
   fmt::TensorFormat fp8{.encoding = fmt::Encoding::kFp8Scaled,
@@ -873,10 +868,10 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   auto source = de::ProductsSelectedSource(fmt::Encoding::kAffine);
   ASSERT_TRUE(source);
   const auto src_impls = (*source)->Implementations();
-  const auto vec_at =
-      std::ranges::find(src_impls, "llmp.decode.vector.affine.split.rows", &ex::Implementation::name);
-  const auto vec_add_at = std::ranges::find(
-      src_impls, "llmp.decode.vector_add.affine.split.rows", &ex::Implementation::name);
+  const auto vec_at = std::ranges::find(src_impls, "llmp.decode.vector.affine.split.rows",
+                                        &ex::Implementation::name);
+  const auto vec_add_at = std::ranges::find(src_impls, "llmp.decode.vector_add.affine.split.rows",
+                                            &ex::Implementation::name);
   ASSERT_NE(vec_at, src_impls.end());
   ASSERT_NE(vec_add_at, src_impls.end());
   auto arena = std::move(*kg::TensorArena::Create(16));
@@ -885,11 +880,10 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   kg::SelectedOperand ws_w{};
   ws_w.desc.format = affine_zp;
   ws_w.desc.format.shape = {.ne = {kWsK, kWsN, 1, 1}, .rank = 2};
-  ws_w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, kWsK / 2, kWsN))},
-                {Role::kBlockScales,
-                 kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) * 2, kWsN))},
-                {Role::kZeros,
-                 kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) / 2, kWsN))}};
+  ws_w.parts = {
+      {Role::kCodes, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, kWsK / 2, kWsN))},
+      {Role::kBlockScales, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) * 2, kWsN))},
+      {Role::kZeros, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) / 2, kWsN))}};
   for (std::size_t i = 0; i < ws_w.parts.size(); ++i) {
     kg::TensorArena::Bind(kg::TensorOf(ws_w.parts[i].tensor), 0x100000ULL + (i * 0x10000ULL));
   }
@@ -931,9 +925,7 @@ TEST(DecodeSelectedProducts, AffineGroup32SiblingProductsSelectedAsVectorMulti) 
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
 
   const auto make_weight = [](std::uint64_t k, std::uint64_t n, std::uint32_t group,
                               bool zero_point) {
@@ -952,12 +944,9 @@ TEST(DecodeSelectedProducts, AffineGroup32SiblingProductsSelectedAsVectorMulti) 
     ir::Builder b;
     const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1024, rows})));
     const ir::ProductParams params{.accumulate = ir::Accumulate::kF32, .arithmetic = arith};
-    const auto w0 =
-        b.Weight(make_weight(1024, 512, group, zero_point), ir::WeightRef{.role = 0});
-    const auto w1 =
-        b.Weight(make_weight(1024, 256, group, zero_point), ir::WeightRef{.role = 1});
-    const auto w2 =
-        b.Weight(make_weight(1024, 48, group, zero_point), ir::WeightRef{.role = 2});
+    const auto w0 = b.Weight(make_weight(1024, 512, group, zero_point), ir::WeightRef{.role = 0});
+    const auto w1 = b.Weight(make_weight(1024, 256, group, zero_point), ir::WeightRef{.role = 1});
+    const auto w2 = b.Weight(make_weight(1024, 48, group, zero_point), ir::WeightRef{.role = 2});
     b.Output(b.MatMul(w0, x, params));
     b.Output(b.MatMul(w1, x, params));
     b.Output(b.MatMul(w2, x, params));
@@ -1003,9 +992,7 @@ TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   const auto chosen = [&](std::uint64_t rows, bool declared_weight, bool option,
                           bool row_invariant) -> std::string {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
@@ -1068,9 +1055,7 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   const auto weight = [](std::uint64_t k, std::uint64_t n) {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,
@@ -1154,9 +1139,7 @@ TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   const auto weight = [](std::uint64_t k, std::uint64_t n) {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,
@@ -1242,9 +1225,7 @@ TEST(DecodeSelectedProducts, Q1SiblingProductsShareOneQuantization) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   for (const fmt::Encoding enc : {fmt::Encoding::kQ1_0, fmt::Encoding::kPq2_0}) {
     const auto weight = [enc](std::uint64_t k, std::uint64_t n) {
       return fmt::TensorFormat{.encoding = enc,
@@ -1305,9 +1286,7 @@ TEST(DecodeSelectedProducts, DeclaredNvfp4GluGivesWayToTheGemm) {
   ASSERT_TRUE(created);
   const ex::Registry registry = std::move(*created);
   const pl::DeviceFacts gb10{
-      .device_class = "sm_121",
-      .arch = 121,
-      .features = ex::FeaturesForArch(121)};
+      .device_class = "sm_121", .arch = 121, .features = ex::FeaturesForArch(121)};
   // The names of the steps that run the products, in plan order.
   const auto chosen = [&](std::uint64_t n, std::uint64_t rows,
                           bool declared) -> std::vector<std::string> {
@@ -2287,8 +2266,8 @@ TEST(DecodeSelectedProducts, PermutedSplitBf16IoAndBalancedSlice) {
   pl::Canonicalize(policy);
   const auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
   ASSERT_TRUE(plan) << plan.error().detail;
-  EXPECT_TRUE(std::ranges::any_of(plan->applied,
-                                  [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+  EXPECT_TRUE(
+      std::ranges::any_of(plan->applied, [](const auto& a) { return a.pattern == "bf16_inputs"; }));
   int permuted_dequant = 0;
   for (const auto& step : plan->steps) {
     if (registry.at(step.implementation).name == "llmp.decode.dequant_gemm.affine.permuted_split")
@@ -2346,10 +2325,10 @@ TEST(SelectedProducts, LowersDequantGemmHcMix) {
     ASSERT_TRUE(arena);
     auto* c = arena->context();
     auto rw = RawWeight(c, w, 0x100000);
-    auto lob = Activation(c, ir::ShapeOf({320, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16,
-                          0x2000000);
-    auto xn = Activation(c, ir::ShapeOf({10240, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16,
-                         0x3000000);
+    auto lob =
+        Activation(c, ir::ShapeOf({320, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16, 0x2000000);
+    auto xn =
+        Activation(c, ir::ShapeOf({10240, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16, 0x3000000);
     auto out = Activation(c, ir::ShapeOf({2560, 128}),
                           rounded ? fmt::Encoding::kBF16 : fmt::Encoding::kF32,
                           rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32, 0x4000000);
@@ -2412,8 +2391,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
   if (const auto* fp4_gemm = find("llmp.decode.fp4_gemm.nvfp4.scale_atoms")) {
     ASSERT_TRUE(fp4_gemm->capability.has_value());
     EXPECT_EQ(fp4_gemm->capability->device.max_arch, 0xFFFFFFFFU);
-    EXPECT_EQ(fp4_gemm->capability->device.needs,
-              ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma);
+    EXPECT_EQ(fp4_gemm->capability->device.needs, ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma);
     for (const std::uint32_t arch : {86U, 89U, 90U}) {
       EXPECT_FALSE(device_matches(fp4_gemm->capability->device, arch)) << "sm_" << arch;
     }
@@ -2527,8 +2505,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
                                  .features = ex::FeaturesForArch(89U)};
       const auto bf16_cands = ex::Candidates(*created, q_bf16);
       ASSERT_FALSE(bf16_cands.empty());
-      EXPECT_EQ(created->at(bf16_cands.front()).name,
-                "llmp.decode.dequant_gemm.fp8_scaled.split");
+      EXPECT_EQ(created->at(bf16_cands.front()).name, "llmp.decode.dequant_gemm.fp8_scaled.split");
 
       ex::CapabilityQuery q_w8a8 = q_bf16;
       q_w8a8.policy.options = fp8_opts;
@@ -2628,14 +2605,13 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       // while K=256 selects .w8a8.
       for (const std::uint64_t k : {std::uint64_t{192}, std::uint64_t{256}}) {
         const std::array pt_matmul_ops = {
-            ex::OperandFormat{
-                .operand = 0,
-                .encoding = fmt::Encoding::kFp8Scaled,
-                .layout = fmt::Layout::kSplit,
-                .params = {.fp8_inputs = true,
-                           .block_rows = 128,
-                           .block_cols = static_cast<std::uint32_t>(k)},
-                .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{.operand = 0,
+                              .encoding = fmt::Encoding::kFp8Scaled,
+                              .layout = fmt::Layout::kSplit,
+                              .params = {.fp8_inputs = true,
+                                         .block_rows = 128,
+                                         .block_cols = static_cast<std::uint32_t>(k)},
+                              .ne = {k, 128, 1, 1}},
             ex::OperandFormat{.operand = 1,
                               .encoding = fmt::Encoding::kF32,
                               .layout = fmt::Layout::kDense,
@@ -2660,22 +2636,20 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
             << "K=" << k;
 
         const std::array pt_glu_ops = {
-            ex::OperandFormat{
-                .operand = 0,
-                .encoding = fmt::Encoding::kFp8Scaled,
-                .layout = fmt::Layout::kSplit,
-                .params = {.fp8_inputs = true,
-                           .block_rows = 128,
-                           .block_cols = static_cast<std::uint32_t>(k)},
-                .ne = {k, 128, 1, 1}},
-            ex::OperandFormat{
-                .operand = 1,
-                .encoding = fmt::Encoding::kFp8Scaled,
-                .layout = fmt::Layout::kSplit,
-                .params = {.fp8_inputs = true,
-                           .block_rows = 128,
-                           .block_cols = static_cast<std::uint32_t>(k)},
-                .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{.operand = 0,
+                              .encoding = fmt::Encoding::kFp8Scaled,
+                              .layout = fmt::Layout::kSplit,
+                              .params = {.fp8_inputs = true,
+                                         .block_rows = 128,
+                                         .block_cols = static_cast<std::uint32_t>(k)},
+                              .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{.operand = 1,
+                              .encoding = fmt::Encoding::kFp8Scaled,
+                              .layout = fmt::Layout::kSplit,
+                              .params = {.fp8_inputs = true,
+                                         .block_rows = 128,
+                                         .block_cols = static_cast<std::uint32_t>(k)},
+                              .ne = {k, 128, 1, 1}},
             ex::OperandFormat{.operand = 2,
                               .encoding = fmt::Encoding::kF32,
                               .layout = fmt::Layout::kDense,
@@ -2891,11 +2865,10 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
   }
 
   // Portable arch=0 DeviceRange check: core MMA kernels do not require CUDA min_arch=80.
-  for (const char* name : {"llmp.decode.matrix.fp8_scaled.split",
-                           "llmp.decode.dequant_gemm.fp8_scaled.split",
-                           "llmp.decode.dequant_gemm_glu.affine.split",
-                           "llmp.decode.dequant_gemm_glu.nvfp4.split",
-                           "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"}) {
+  for (const char* name :
+       {"llmp.decode.matrix.fp8_scaled.split", "llmp.decode.dequant_gemm.fp8_scaled.split",
+        "llmp.decode.dequant_gemm_glu.affine.split", "llmp.decode.dequant_gemm_glu.nvfp4.split",
+        "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"}) {
     const auto* impl = find(name);
     ASSERT_NE(impl, nullptr) << name;
     ASSERT_TRUE(impl->capability.has_value()) << name;
@@ -2960,7 +2933,8 @@ TEST(DecodeSelectedProducts, Nvfp4PreBlackwellF32PrefillSelectsDequantGemmFrom32
         const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({4096, rows})));
         const auto wg = b.Weight(w, ir::WeightRef{.role = 0});
         const auto wu = b.Weight(w, ir::WeightRef{.role = 1});
-        b.Output(b.Glu(b.MatMul(wg, x), b.MatMul(wu, x), ir::GluParams{.kind = ir::GluKind::kSwiGlu}));
+        b.Output(
+            b.Glu(b.MatMul(wg, x), b.MatMul(wu, x), ir::GluParams{.kind = ir::GluKind::kSwiGlu}));
         auto g = std::move(b).Finish();
         if (!g) return {};
         pl::Policy policy;
@@ -3030,8 +3004,8 @@ TEST(DecodeSelectedProducts, Nvfp4SelectedDequantGemmScratchMatchesFusedPipe) {
       ASSERT_TRUE(arena);
       auto* c = arena->context();
       auto rw = RawWeight(c, wf, 0x100000);
-      std::array inputs{
-          rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array inputs{rw,
+                        Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
       std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
                                     GGML_TYPE_F32, 0x8000000)};
       ir::Node node;
@@ -3059,20 +3033,19 @@ TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
   constexpr std::uint64_t kTestK = 256;
   constexpr std::uint64_t kTestN = 128;
   constexpr std::uint64_t kTestRows = 64;
-  constexpr std::uint64_t kExpectedW8A8Scratch =
-      ((((kTestRows * kTestK) + 255U) / 256U) * 256U) +
-      (kTestRows * (kTestK >> 7U) * sizeof(float));
+  constexpr std::uint64_t kExpectedW8A8Scratch = ((((kTestRows * kTestK) + 255U) / 256U) * 256U) +
+                                                 (kTestRows * (kTestK >> 7U) * sizeof(float));
 
   fmt::TensorFormat wf{.encoding = fmt::Encoding::kFp8Scaled,
                        .params = {.fp8_inputs = true, .block_rows = 128, .block_cols = 128},
                        .layout = fmt::Layout::kSplit,
                        .shape = {.ne = {kTestK, kTestN, 1, 1}, .rank = 2}};
 
-  const auto dense_it = std::ranges::find(
-      impls, "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8", &ex::Implementation::name);
+  const auto dense_it = std::ranges::find(impls, "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8",
+                                          &ex::Implementation::name);
   ASSERT_NE(dense_it, impls.end());
-  const auto glu_it = std::ranges::find(
-      impls, "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8", &ex::Implementation::name);
+  const auto glu_it = std::ranges::find(impls, "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8",
+                                        &ex::Implementation::name);
   ASSERT_NE(glu_it, impls.end());
 
   for (const bool bf16_in : {false, true}) {
@@ -3085,8 +3058,8 @@ TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
       ASSERT_TRUE(arena);
       auto* c = arena->context();
       auto rw = RawWeight(c, wf, 0x100000);
-      std::array inputs{
-          rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array inputs{rw,
+                        Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
       std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
                                     GGML_TYPE_F32, 0x8000000)};
       ir::Node node;
@@ -3104,8 +3077,8 @@ TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
       auto* c = arena->context();
       auto rg = RawWeight(c, wf, 0x100000);
       auto ru = RawWeight(c, wf, 0x200000);
-      std::array inputs{
-          rg, ru, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array inputs{rg, ru,
+                        Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
       std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
                                     GGML_TYPE_F32, 0x8000000)};
       ir::Node node;

@@ -145,8 +145,7 @@ inline bool ValidRotary(std::span<const RotaryGrid> map) {
     std::uint64_t total = 0;
     if (g.t == 0 || g.h == 0 || g.w == 0 || g.first < end ||
         __builtin_mul_overflow(std::uint64_t{g.h}, std::uint64_t{g.w}, &hw) ||
-        __builtin_mul_overflow(std::uint64_t{g.t}, hw, &total) ||
-        total > UINT32_MAX - g.first)
+        __builtin_mul_overflow(std::uint64_t{g.t}, hw, &total) || total > UINT32_MAX - g.first)
       return false;
     end = std::uint64_t{g.first} + total;
   }

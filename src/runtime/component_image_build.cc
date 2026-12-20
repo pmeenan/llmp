@@ -1123,9 +1123,9 @@ std::expected<MingBatchGeometry, std::string> MingBatchOf(
       return Error("Ming-Image does not support reference images or prompt drop");
     auto geom = RequestOf(sources[i], settings, p);
     if (!geom) return Error(geom.error());
-    if (i > 0 && (geom->width != b.members.front().width ||
-                  geom->height != b.members.front().height ||
-                  geom->steps != b.members.front().steps || geom->rows != b.members.front().rows))
+    if (i > 0 &&
+        (geom->width != b.members.front().width || geom->height != b.members.front().height ||
+         geom->steps != b.members.front().steps || geom->rows != b.members.front().rows))
       return Error("Ming-Image batch images differ in size or steps");
     b.max_text_rows = std::max(b.max_text_rows, geom->text_rows);
     b.members.push_back(*geom);
@@ -1145,10 +1145,9 @@ std::expected<MingBatchGeometry, std::string> MingBatchOf(
     if (__builtin_add_overflow(tr, b.query_tokens, &tr_plus_q) ||
         __builtin_add_overflow(tr_plus_q, std::uint32_t{2}, &mllm_tot))
       return Error("Ming-Image MLLM sequence length overflows");
-    auto it = std::ranges::find_if(
-        b.groups, [tr](const MingTextGroup& g) { return g.text_rows == tr; });
-    if (it == b.groups.end())
-      it = b.groups.insert(b.groups.end(), MingTextGroup{tr, mllm_tot, {}});
+    auto it =
+        std::ranges::find_if(b.groups, [tr](const MingTextGroup& g) { return g.text_rows == tr; });
+    if (it == b.groups.end()) it = b.groups.insert(b.groups.end(), MingTextGroup{tr, mllm_tot, {}});
     it->members.push_back(i);
   }
   if (__builtin_add_overflow(b.max_text_rows, b.query_tokens, &b.cap_ori))
@@ -1185,13 +1184,13 @@ struct MingBatchOwner {
 struct MingPortLayout {
   std::uint32_t images = 1;
   std::uint32_t max_group_size = 1;
-  std::uint32_t query_base = 0;        // max_group_size ports (owners 0..max_group_size-1)
-  std::uint32_t directvlm_base = 0;    // N ports
-  std::uint32_t hs20_base = 0;         // N ports
-  std::uint32_t conn_in_base = 0;      // N ports
-  std::uint32_t conn_out_base = 0;     // N ports
-  std::uint32_t unpatched_base = 0;    // N ports
-  std::uint32_t cap2_view_base = 0;    // N disjoint views into port 0 (if N > 1)
+  std::uint32_t query_base = 0;           // max_group_size ports (owners 0..max_group_size-1)
+  std::uint32_t directvlm_base = 0;       // N ports
+  std::uint32_t hs20_base = 0;            // N ports
+  std::uint32_t conn_in_base = 0;         // N ports
+  std::uint32_t conn_out_base = 0;        // N ports
+  std::uint32_t unpatched_base = 0;       // N ports
+  std::uint32_t cap2_view_base = 0;       // N disjoint views into port 0 (if N > 1)
   std::uint32_t cap_feats_view_base = 0;  // N disjoint views into port 1 (if N > 1)
   std::uint32_t latent_view_base = 0;     // N disjoint views into port 2 (if N > 1)
 
@@ -1288,14 +1287,16 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
   // 0: cap_feats_2_padded [1, cap2_padded, 3840, N]
   // 1: cap_feats [1, 256, 2560, N]
   // 2: latents_patched [1, patch_rows, 64, N] (initial noise packed 2x2 per member)
-  out.ports.push_back({ir::Dense(format::Encoding::kF32,
-                                 ir::ShapeOf({1, b.cap2_padded, p.mlp.diffusion_inner_dim, images})),
-                       0,
-                       {}});
-  out.ports.push_back({ir::Dense(format::Encoding::kF32,
-                                 ir::ShapeOf({1, b.query_tokens, p.mlp.diffusion_c_input_dim, images})),
-                       0,
-                       {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32,
+                 ir::ShapeOf({1, b.cap2_padded, p.mlp.diffusion_inner_dim, images})),
+       0,
+       {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32,
+                 ir::ShapeOf({1, b.query_tokens, p.mlp.diffusion_c_input_dim, images})),
+       0,
+       {}});
   auto& latent = out.ports.emplace_back(ImagePort{
       ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, b.patch_rows, b.patch_channels, images})),
       0,
@@ -1318,9 +1319,9 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
               const float val = md::FromBf16(noise[(src_row * z_dim) + c]);
               if (!std::isfinite(val)) return Error("image source noise is not finite");
               const std::size_t dst_c = (((std::size_t{py} * b.patch) + px) * z_dim) + c;
-              std::memcpy(
-                  latent.initial.data() + ((base_off + dst_row + (b.patch_rows * dst_c)) * sizeof(float)),
-                  &val, sizeof(float));
+              std::memcpy(latent.initial.data() +
+                              ((base_off + dst_row + (b.patch_rows * dst_c)) * sizeof(float)),
+                          &val, sizeof(float));
             }
           }
       }
@@ -1377,15 +1378,14 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         std::uint64_t{b.query_tokens} * p.mlp.diffusion_c_input_dim * sizeof(float);
     const std::uint64_t latent_member_bytes = member_latent_elems * sizeof(float);
     for (std::uint32_t n = 0; n < images; ++n) {
-      out.ports.push_back(
-          {ir::Dense(format::Encoding::kF32,
-                     ir::ShapeOf({1, b.cap2_padded, p.mlp.diffusion_inner_dim, 1})),
-           group_owner_of[n],
-           {},
-           false,
-           false,
-           0U,
-           n * cap2_member_bytes});
+      out.ports.push_back({ir::Dense(format::Encoding::kF32,
+                                     ir::ShapeOf({1, b.cap2_padded, p.mlp.diffusion_inner_dim, 1})),
+                           group_owner_of[n],
+                           {},
+                           false,
+                           false,
+                           0U,
+                           n * cap2_member_bytes});
     }
     for (std::uint32_t n = 0; n < images; ++n) {
       out.ports.push_back(
@@ -1480,8 +1480,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         if (local == 2 && exact(4ULL * mllm_total)) {
           const auto pos = md::MingMllmPositions(text_rows, b.query_tokens);
           for (std::uint32_t r = 0; r < mllm_total; ++r)
-            for (std::uint32_t a = 0; a < 4; ++a)
-              put(r + (std::size_t{mllm_total} * a), pos[r][a]);
+            for (std::uint32_t a = 0; a < 4; ++a) put(r + (std::size_t{mllm_total} * a), pos[r][a]);
           return {};
         }
         if (local == 3 && exact(std::uint64_t{mllm_total} * mllm_total)) {
@@ -1612,8 +1611,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         return {};
       }
       if (slot == 10 && inv.iteration < first_held.request.steps && exact(1)) {
-        const float dt =
-            -(first_held.sigmas[inv.iteration + 1] - first_held.sigmas[inv.iteration]);
+        const float dt = -(first_held.sigmas[inv.iteration + 1] - first_held.sigmas[inv.iteration]);
         put(0, dt);
         return {};
       }
@@ -2271,7 +2269,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
           owner = static_cast<std::uint8_t>(at - group.members.begin());
       }
       out.ports.push_back(
-          {.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, 1})),
+          {.format =
+               ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, 1})),
            .owner = owner,
            .initial = {},
            .external = false,
@@ -3006,23 +3005,22 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
         {"joint_rows", std::int64_t{b.joint_total}},
         {"latent_rows", std::int64_t{b.patch_rows}},
     }};
-    planned.push_back({.role = 3,
-                       .input_encoding = format::Encoding::kF32,
-                       .mapping = spec::BindStageScalars(model->stored_specs[3], flow_scalars),
-                       .owners = {{0, {1, b.query_tokens, p.mlp.diffusion_c_input_dim, images}}},
-                       .inputs = {{0, 0, {1, b.patch_rows, b.patch_channels, images}},
-                                  {0, 1, {1, 1, p.denoiser.timestep_dim, 1}},
-                                  {0, 2, {std::uint64_t{b.patch_rows} * images, 3, 1, 1},
-                                   format::Encoding::kI32},
-                                  {0, 3, {b.patch_rows, b.patch_rows, 1, images}},
-                                  {0, 4, {std::uint64_t{b.cap_total} * images, 3, 1, 1},
-                                   format::Encoding::kI32},
-                                  {0, 5, {b.cap_total, b.cap_total, 1, images}},
-                                  {0, 6, {std::uint64_t{b.joint_total} * images, 3, 1, 1},
-                                   format::Encoding::kI32},
-                                  {0, 7, {b.joint_total, b.joint_total, 1, images}},
-                                  {0, 8, {1, b.cap2_padded, p.mlp.diffusion_inner_dim, images}},
-                                  {0, 9, {1, 1, 1, 1}}}});
+    planned.push_back(
+        {.role = 3,
+         .input_encoding = format::Encoding::kF32,
+         .mapping = spec::BindStageScalars(model->stored_specs[3], flow_scalars),
+         .owners = {{0, {1, b.query_tokens, p.mlp.diffusion_c_input_dim, images}}},
+         .inputs = {
+             {0, 0, {1, b.patch_rows, b.patch_channels, images}},
+             {0, 1, {1, 1, p.denoiser.timestep_dim, 1}},
+             {0, 2, {std::uint64_t{b.patch_rows} * images, 3, 1, 1}, format::Encoding::kI32},
+             {0, 3, {b.patch_rows, b.patch_rows, 1, images}},
+             {0, 4, {std::uint64_t{b.cap_total} * images, 3, 1, 1}, format::Encoding::kI32},
+             {0, 5, {b.cap_total, b.cap_total, 1, images}},
+             {0, 6, {std::uint64_t{b.joint_total} * images, 3, 1, 1}, format::Encoding::kI32},
+             {0, 7, {b.joint_total, b.joint_total, 1, images}},
+             {0, 8, {1, b.cap2_padded, p.mlp.diffusion_inner_dim, images}},
+             {0, 9, {1, 1, 1, 1}}}});
   }
   // Stage 2+4*G: unpatchify (role 4, zero weights)
   {
@@ -3032,8 +3030,7 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
                         .owners = {},
                         .inputs = {}};
     for (std::uint32_t n = 0; n < images; ++n) {
-      st.owners.push_back(
-          {static_cast<std::uint8_t>(n), {1, b.patch_rows, b.patch_channels, 1}});
+      st.owners.push_back({static_cast<std::uint8_t>(n), {1, b.patch_rows, b.patch_channels, 1}});
     }
     planned.push_back(std::move(st));
   }
@@ -3156,9 +3153,8 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
       if (kind == 0) {
         for (std::size_t o = 0; o < grp.members.size(); ++o) {
           const std::uint32_t m = grp.members[o];
-          stage.inputs.insert(
-              stage.inputs.end(),
-              {{}, pl.query_for(static_cast<std::uint32_t>(o)), {}, {}, {}});
+          stage.inputs.insert(stage.inputs.end(),
+                              {{}, pl.query_for(static_cast<std::uint32_t>(o)), {}, {}, {}});
           stage.outputs.emplace_back(pl.directvlm(m));
           stage.outputs.emplace_back(pl.hs20(m));
         }
@@ -4013,9 +4009,9 @@ EngineImageBuild ComponentImageGenerationBuild(
     if (!geometry_parts) return Error(geometry_parts.error());
     EngineImageParts out;
     out.supports_edits = held->has_vision_tower && held->has_vae_encoder;
-    out.supports_mixed_prompt_batch =
-        HasJointMask(*family.mapping) || family.profile.text.max_sequence_length > 0 ||
-        family.mapping->architecture == "MingImagePipeline";
+    out.supports_mixed_prompt_batch = HasJointMask(*family.mapping) ||
+                                      family.profile.text.max_sequence_length > 0 ||
+                                      family.mapping->architecture == "MingImagePipeline";
     out.uses_preset_guidance = family.mapping->architecture == "Ideogram4Pipeline" ||
                                family.mapping->architecture == "LTX25Pipeline";
     out.is_video = family.mapping->video;
@@ -4079,9 +4075,9 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   if (is_video) {
     constexpr auto kLtx25Steps = static_cast<std::uint32_t>(md::kLtx25DistilledSigmas.size());
     if (input.steps != 0 && input.steps != kLtx25Steps) {
-      return Error(std::format(
-          "LTX-2.5 distilled video pipeline only supports {} inference steps (got {})", kLtx25Steps,
-          input.steps));
+      return Error(
+          std::format("LTX-2.5 distilled video pipeline only supports {} inference steps (got {})",
+                      kLtx25Steps, input.steps));
     }
     settings.image_steps.value = kLtx25Steps;
   } else if (input.steps) {
@@ -4220,8 +4216,7 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
     Paid temp_paid(keep->paid.allowance, 0, keep->paid.node, keep->paid.cap);
     if (!temp_paid.Add(temp_peak))
       return Error("reference image decode/resize exceeds available memory");
-    if (!keep->paid.Add(buf_bytes))
-      return Error("reference image buffer exceeds available memory");
+    if (!keep->paid.Add(buf_bytes)) return Error("reference image buffer exceeds available memory");
     auto decoded = chat::DecodeImage(img_bytes, decode_bounds);
     if (!decoded) return Error("reference image decode failed: " + decoded.error());
     const chat::RgbImage* source_img = &*decoded;

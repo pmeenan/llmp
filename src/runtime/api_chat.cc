@@ -449,8 +449,8 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
         if (auto sig = item.find("signature"); sig && !sig->is_null()) {
           if (!sig->is_string()) return Bad(dat + ".signature must be a string", dat);
           if (!sig->string().empty()) {
-            reasoning_checks.push_back(PendingReasoningCheck{
-                .text = item_text, .signature = std::string(sig->string())});
+            reasoning_checks.push_back(
+                PendingReasoningCheck{.text = item_text, .signature = std::string(sig->string())});
           }
         }
         details_reasoning += item_text;
@@ -973,8 +973,8 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       };
       for (std::size_t i = 0; i < v.size(); ++i) {
         std::vector<chat::MessagePart> msg_tool_images;
-        auto m = ParseMessage(v.at(i), i, ignored, memory, charge, msg_tool_images,
-                              reasoning_checks);
+        auto m =
+            ParseMessage(v.at(i), i, ignored, memory, charge, msg_tool_images, reasoning_checks);
         if (!m) {
           return std::unexpected(m.error());
         }
@@ -1152,9 +1152,9 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
         json::AppendValue(*schema, raw_schema);
         auto validated = grammar::ValidateJsonSchema(raw_schema);
         if (!validated) {
-          return Bad(std::format("response_format.json_schema.schema: {}",
-                                 validated.error().message),
-                     name, "unsupported_schema");
+          return Bad(
+              std::format("response_format.json_schema.schema: {}", validated.error().message),
+              name, "unsupported_schema");
         }
         request.structured_output =
             StructuredOutputSpec{.kind = ResponseFormatKind::kJsonSchema,
@@ -1232,9 +1232,10 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
         if (rval.is_null()) continue;
         if (rkey == "effort") {
           if (!rval.is_string() || !chat::IsValidReasoningEffort(rval.string())) {
-            return Bad("reasoning.effort must be one of none, minimal, low, medium, high, "
-                       "xhigh, max",
-                       "reasoning.effort");
+            return Bad(
+                "reasoning.effort must be one of none, minimal, low, medium, high, "
+                "xhigh, max",
+                "reasoning.effort");
           }
           request.reasoning_effort = std::string(rval.string());
         } else if (rkey == "max_tokens") {

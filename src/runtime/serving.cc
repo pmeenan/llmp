@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "runtime/serving.h"
-#include "runtime/reasoning_sig.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -65,6 +64,7 @@
 #include "runtime/intake_limits.h"
 #include "runtime/memory_guard.h"
 #include "runtime/prefill.h"
+#include "runtime/reasoning_sig.h"
 #include "runtime/runtime.h"
 #include "runtime/serving_support.h"
 #include "runtime/swap_room.h"
@@ -711,11 +711,11 @@ Status Server::Start(bool snapshot) {
     if (lifecycle_.cache_discarded_corrupt()) {
       Log("model lifecycle: discarded corrupt or incompatible model-index-cache.json; rebuilding");
     }
-    Log(std::format("model lifecycle: shallow scan of {} artifacts in {:.2f} ms "
-                    "({} cache hits, {} misses, {} shallow failures, {} pruned; {} compact bytes)",
-                    telem.total_artifacts, telem.startup_scan_ms, telem.cache_hits,
-                    telem.cache_misses, telem.shallow_failures, telem.pruned_entries,
-                    telem.compact_metadata_bytes));
+    Log(std::format(
+        "model lifecycle: shallow scan of {} artifacts in {:.2f} ms "
+        "({} cache hits, {} misses, {} shallow failures, {} pruned; {} compact bytes)",
+        telem.total_artifacts, telem.startup_scan_ms, telem.cache_hits, telem.cache_misses,
+        telem.shallow_failures, telem.pruned_entries, telem.compact_metadata_bytes));
   }
   for (const config::ModelEntry& entry : config_.models) {
     auto opened = std::make_shared<OpenedModelArtifacts>();
@@ -737,8 +737,8 @@ Status Server::Start(bool snapshot) {
       if (const auto shallow = lifecycle_.ShallowOf(entry.name); shallow) {
         fp = shallow->fingerprint;
       }
-      lifecycle_.RecordRegisteredEntry(
-          entry.name, BuildModelIndexEntry(*opened->target, lifecycle_env_, fp));
+      lifecycle_.RecordRegisteredEntry(entry.name,
+                                       BuildModelIndexEntry(*opened->target, lifecycle_env_, fp));
     }
     facts->diagnostic_unqualified_verify = options_.diagnostic_unqualified_history_rows;
     // Its calibration on this machine, if one is recorded for this device,
@@ -768,9 +768,9 @@ Status Server::Start(bool snapshot) {
       if (pager_device_fingerprint_.empty()) {
         pager_device_fingerprint_ = CurrentDeviceFingerprint();
       }
-      if (const auto tuning = LoadRuntimeTuning(
-              roles_.state, {.model_id = entry.artifact.value_or(entry.name),
-                             .device_fingerprint = pager_device_fingerprint_})) {
+      if (const auto tuning =
+              LoadRuntimeTuning(roles_.state, {.model_id = entry.artifact.value_or(entry.name),
+                                               .device_fingerprint = pager_device_fingerprint_})) {
         ApplyRuntimeTuning(*resolved, *tuning);
       }
     }
@@ -814,8 +814,8 @@ Status Server::Start(bool snapshot) {
       pager_device_fingerprint_ = CurrentDeviceFingerprint();
     }
     if (const auto pager = LoadRuntimeTuning(
-            roles_.state, {.model_id = "__node_pager__",
-                           .device_fingerprint = pager_device_fingerprint_})) {
+            roles_.state,
+            {.model_id = "__node_pager__", .device_fingerprint = pager_device_fingerprint_})) {
       pager_tuning_.Seed(*pager);
     }
   }
@@ -842,7 +842,8 @@ Status Server::Start(bool snapshot) {
           return Error("startup needs discrete device memory past the uncounted margin");
         }
         if (capped != startup_cap_) {
-          Log(std::format("discrete device: residency budget cap {:.2f} GiB -> {:.2f} GiB "
+          Log(
+              std::format("discrete device: residency budget cap {:.2f} GiB -> {:.2f} GiB "
                           "({:.2f} GiB free VRAM; host startup cap {:.2f} GiB)",
                           static_cast<double>(startup_cap_) / (1ULL << 30U),
                           static_cast<double>(capped) / (1ULL << 30U),
@@ -2318,10 +2319,10 @@ void Server::PersistPagerTuning() {
   if (pager_device_fingerprint_.empty()) {
     pager_device_fingerprint_ = CurrentDeviceFingerprint();
   }
-  if (SaveRuntimeTuning(roles_.state,
-                        {.model_id = "__node_pager__",
-                         .device_fingerprint = pager_device_fingerprint_},
-                        pager_tuning_.record())
+  if (SaveRuntimeTuning(
+          roles_.state,
+          {.model_id = "__node_pager__", .device_fingerprint = pager_device_fingerprint_},
+          pager_tuning_.record())
           .has_value()) {
     pager_tuning_.ClearDirty();
   }

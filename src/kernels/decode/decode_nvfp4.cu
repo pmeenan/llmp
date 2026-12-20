@@ -36,9 +36,8 @@ enum class Nvfp4Epilogue : std::uint8_t { kPlain, kRelu2 };
 constexpr std::uint32_t NvGroupedPipeSplitM(std::uint32_t pairs, std::uint32_t experts,
                                             std::uint32_t bm) {
   if (experts == 0) return 1;
-  const std::uint64_t tiles =
-      ((4ULL * pairs) + (static_cast<std::uint64_t>(bm) * experts) - 1) /
-      (static_cast<std::uint64_t>(bm) * experts);
+  const std::uint64_t tiles = ((4ULL * pairs) + (static_cast<std::uint64_t>(bm) * experts) - 1) /
+                              (static_cast<std::uint64_t>(bm) * experts);
   return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
 }
 
@@ -79,8 +78,7 @@ __device__ __forceinline__ std::uint32_t Nvfp4DecodePairBf16Scaled(std::uint32_t
 __device__ __forceinline__ void UnpackUe4m3x4Half2(std::uint32_t sc, __half2 out[4]) {
   constexpr std::uint32_t kUe4m3SignBits = (0x80U << 24U) | (0x80U << 16U) | (0x80U << 8U) | 0x80U;
   if ((sc & kUe4m3SignBits) == 0U) {
-    const __half2_raw lo =
-        __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
+    const __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
     const __half2_raw hi =
         __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc >> 16U), __NV_E4M3);
     out[0] = __half2(__half2_raw{lo.x, lo.x});
@@ -98,9 +96,8 @@ __device__ __forceinline__ void UnpackUe4m3x4Half2(std::uint32_t sc, __half2 out
 __device__ __forceinline__ float2 E2m1ByteToFloat2Unscaled(std::uint32_t byte_val) {
   // Every E2M1 nibble n is bit-exactly 2^14 * f16(((n & 8) << 12) | ((n & 7) << 9)),
   // including +/-0.0 and subnormal +/-0.5.
-  const std::uint32_t h2_bits =
-      (((byte_val & 0x08U) << 12U) | ((byte_val & 0x07U) << 9U)) |
-      (((byte_val & 0x80U) << 24U) | ((byte_val & 0x70U) << 21U));
+  const std::uint32_t h2_bits = (((byte_val & 0x08U) << 12U) | ((byte_val & 0x07U) << 9U)) |
+                                (((byte_val & 0x80U) << 24U) | ((byte_val & 0x70U) << 21U));
   __half2 h2;
   std::memcpy(&h2, &h2_bits, sizeof(h2));
   return __half22float2(h2);
@@ -195,8 +192,7 @@ __global__ void __launch_bounds__(kNvDenseThreads, 1)
   const std::uint32_t bn = n0 + br;
   const bool b_live = bn < a.outputs;
   const std::uint32_t b_row = a.first + (b_live ? bn : 0U);
-  const std::uint8_t* const b_row_data =
-      w.data + (static_cast<std::uint64_t>(b_row) * w.row_bytes);
+  const std::uint8_t* const b_row_data = w.data + (static_cast<std::uint64_t>(b_row) * w.row_bytes);
   const bool b_aligned16 =
       ((reinterpret_cast<std::uintptr_t>(w.data) & 15U) == 0U) && ((w.row_bytes & 15U) == 0U);
 
@@ -283,8 +279,7 @@ __global__ void __launch_bounds__(kNvDenseThreads, 1)
         if (m0 + r < a.rows) {
           const float4 v = __ldg(reinterpret_cast<const float4*>(
               a.x + (static_cast<std::uint64_t>(m0 + r) * a.x_stride) + k0 + acol_f32));
-          *reinterpret_cast<uint2*>(a_dst) =
-              make_uint2(PackBf16x2(v.x, v.y), PackBf16x2(v.z, v.w));
+          *reinterpret_cast<uint2*>(a_dst) = make_uint2(PackBf16x2(v.x, v.y), PackBf16x2(v.z, v.w));
         } else {
           *reinterpret_cast<uint2*>(a_dst) = make_uint2(0U, 0U);
         }
@@ -302,8 +297,8 @@ __global__ void __launch_bounds__(kNvDenseThreads, 1)
         if ((reinterpret_cast<std::uintptr_t>(sp) & 3U) == 0U) {
           sc_word = __ldg(reinterpret_cast<const std::uint32_t*>(sp));
         } else {
-          sc_word = Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) |
-                    (Byte(sp + 3U) << 24U);
+          sc_word =
+              Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) | (Byte(sp + 3U) << 24U);
         }
       }
       sc_stage(stage)[br] = sc_word;
@@ -400,9 +395,8 @@ __global__ void __launch_bounds__(kNvDenseThreads, 1)
   auto store_pair = [&](std::uint32_t row, std::uint32_t col, float v0, float v1) {
     if (row >= a.rows || col >= a.outputs) return;
     if constexpr (kBf16Out) {
-      auto* const dst =
-          static_cast<__nv_bfloat16*>(a.y_bf16) + (static_cast<std::uint64_t>(row) * a.y_stride) +
-          col;
+      auto* const dst = static_cast<__nv_bfloat16*>(a.y_bf16) +
+                        (static_cast<std::uint64_t>(row) * a.y_stride) + col;
       if ((col + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U)) {
         *reinterpret_cast<std::uint32_t*>(dst) = PackBf16x2(v0, v1);
       } else {
@@ -425,9 +419,8 @@ __global__ void __launch_bounds__(kNvDenseThreads, 1)
     const std::uint32_t col = n0 + (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
-      const std::uint32_t r0 =
-          m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) + (static_cast<std::uint32_t>(mt) * 16U) +
-          g;
+      const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                               (static_cast<std::uint32_t>(mt) * 16U) + g;
       store_pair(r0, col, c[mt][nt][0], c[mt][nt][1]);
       store_pair(r0 + 8U, col, c[mt][nt][2], c[mt][nt][3]);
     }
@@ -455,9 +448,9 @@ bool LaunchNvfp4DensePipeInst(const Args& a, cudaStream_t s) {
     ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
              cudaSuccess &&
          static_cast<std::uint32_t>(optin) >= kSmem &&
-         cudaFuncSetAttribute(
-             Nvfp4DensePipeKernel<kBM, kBN, kStages, kAtoms, kBf16In, kBf16Out>,
-             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)) == cudaSuccess;
+         cudaFuncSetAttribute(Nvfp4DensePipeKernel<kBM, kBN, kStages, kAtoms, kBf16In, kBf16Out>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
   }
   if (!ok) return false;
@@ -566,9 +559,8 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
         const std::int32_t pr = __ldg(a.pair_rows + m);
         if (pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows) {
           if constexpr (kBf16In) {
-            xrow_bf16[i] =
-                static_cast<const __nv_bfloat16*>(a.x_bf16) +
-                (static_cast<std::uint64_t>(pr) * a.x_stride);
+            xrow_bf16[i] = static_cast<const __nv_bfloat16*>(a.x_bf16) +
+                           (static_cast<std::uint64_t>(pr) * a.x_stride);
           } else {
             xrow_f32[i] = a.x + (static_cast<std::uint64_t>(pr) * a.x_stride);
           }
@@ -579,8 +571,7 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
     auto issue_loads = [&](std::uint32_t st, int stage) {
       const std::uint32_t k0 = st * kNvPipeBK;
       const std::uint32_t swz_half = half ^ ((br >> 2U) & 1U);
-      std::uint8_t* const b_dst =
-          &b_codes[stage][(br * kNvPipeCodeStride) + (swz_half * 16U)];
+      std::uint8_t* const b_dst = &b_codes[stage][(br * kNvPipeCodeStride) + (swz_half * 16U)];
       if (b_live) {
         const std::uint8_t* const b_src = b_data_base + (st * 32U);
         if (b_aligned16) {
@@ -630,8 +621,8 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
           if ((reinterpret_cast<std::uintptr_t>(sp) & 3U) == 0U) {
             sc_word = __ldg(reinterpret_cast<const std::uint32_t*>(sp));
           } else {
-            sc_word = Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) |
-                      (Byte(sp + 3U) << 24U);
+            sc_word =
+                Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) | (Byte(sp + 3U) << 24U);
           }
         }
         b_scales[stage][br] = sc_word;
@@ -742,9 +733,8 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
       const float e0 = apply_epilogue(v0);
       const float e1 = apply_epilogue(v1);
       if constexpr (kBf16Out) {
-        auto* const dst =
-            static_cast<__nv_bfloat16*>(a.y_bf16) + (static_cast<std::uint64_t>(out) * a.y_stride) +
-            n;
+        auto* const dst = static_cast<__nv_bfloat16*>(a.y_bf16) +
+                          (static_cast<std::uint64_t>(out) * a.y_stride) + n;
         if ((n + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U)) {
           *reinterpret_cast<std::uint32_t*>(dst) = PackBf16x2(e0, e1);
         } else {
@@ -766,16 +756,16 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
     std::int64_t out_r1[kMt];
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
-      const std::uint32_t r =
-          (wm * static_cast<std::uint32_t>(kBM / kWarpM)) + (static_cast<std::uint32_t>(mt) * 16U) +
-          g;
+      const std::uint32_t r = (wm * static_cast<std::uint32_t>(kBM / kWarpM)) +
+                              (static_cast<std::uint32_t>(mt) * 16U) + g;
       out_r0[mt] = out_row(r);
       out_r1[mt] = out_row(r + 8U);
     }
 
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt) {
-      const std::uint32_t col = (wn * kWarpNCols) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+      const std::uint32_t col =
+          (wn * kWarpNCols) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         store_pair(out_r0[mt], col, c[mt][nt][0], c[mt][nt][1]);
@@ -805,8 +795,8 @@ __global__ void __launch_bounds__(kNvGVecWarps * 32, Cols <= 2 ? 3 : 2)
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
   const std::uint32_t end =
       hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
-  const std::uint32_t n0 = ((blockIdx.x * kNvGVecWarps) + (threadIdx.x >> 5U)) *
-                           static_cast<std::uint32_t>(kNvGVecOuts);
+  const std::uint32_t n0 =
+      ((blockIdx.x * kNvGVecWarps) + (threadIdx.x >> 5U)) * static_cast<std::uint32_t>(kNvGVecOuts);
   if (begin >= end || n0 >= a.outputs) {
     return;
   }
@@ -855,7 +845,7 @@ __global__ void __launch_bounds__(kNvGVecWarps * 32, Cols <= 2 ? 3 : 2)
                      : (w.scales + (static_cast<std::uint64_t>(r) * k_blocks) + lane);
     }
 
-    auto load_seg = [&](std::uint32_t seg, uint2 (&out_c)[kNvGVecOuts], std::uint32_t& out_sp) {
+    auto load_seg = [&](std::uint32_t seg, uint2(&out_c)[kNvGVecOuts], std::uint32_t& out_sp) {
       out_sp = 0U;
 #pragma unroll
       for (int o = 0; o < kNvGVecOuts; ++o) {
@@ -1097,9 +1087,8 @@ __device__ __noinline__ float Nvfp4WarpExactDotF64(const std::uint8_t* data,
                                                    const std::uint8_t* scales,
                                                    const float* tensor_scale, std::uint32_t k,
                                                    std::uint64_t row_bytes,
-                                                   std::uint32_t rows_per_scale,
-                                                   std::uint32_t row, const float* x_row,
-                                                   std::uint32_t lane) {
+                                                   std::uint32_t rows_per_scale, std::uint32_t row,
+                                                   const float* x_row, std::uint32_t lane) {
   const std::uint32_t segs = k / kSegment;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const std::uint8_t* const row_data = data + (static_cast<std::uint64_t>(row) * row_bytes);
@@ -1124,11 +1113,10 @@ __device__ __noinline__ float Nvfp4WarpExactDotF64(const std::uint8_t* data,
     }
   }
   const double sum = WarpSumF64(acc);
-  const float ts_f =
-      tensor_scale == nullptr
-          ? 1.0f
-          : (rows_per_scale > 0U ? __ldg(tensor_scale + (row / rows_per_scale))
-                                 : __ldg(tensor_scale));
+  const float ts_f = tensor_scale == nullptr
+                         ? 1.0f
+                         : (rows_per_scale > 0U ? __ldg(tensor_scale + (row / rows_per_scale))
+                                                : __ldg(tensor_scale));
   return static_cast<float>(sum * static_cast<double>(ts_f));
 }
 
@@ -1296,10 +1284,10 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
 }
 
 template <int Cols, int Outs, int Warps, int Regions = 1>
-__global__ void __launch_bounds__(
-    Warps * 32, (Warps == 4 && (Cols == 2 || Cols == 4) && Outs <= 2 && Regions == 1)
-                    ? 8
-                    : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
+__global__ void __launch_bounds__(Warps * 32, (Warps == 4 && (Cols == 2 || Cols == 4) &&
+                                               Outs <= 2 && Regions == 1)
+                                                  ? 8
+                                                  : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     Nvfp4SplitOutsSafeKernel(const Args a) {
   static_assert(Outs >= 1 && Outs <= 4 && Cols > 1);
   static_assert(Regions == 1 || Regions == 2);
@@ -1365,8 +1353,7 @@ __global__ void __launch_bounds__(
   const auto load_x_tile = [&](std::uint32_t tile_seg0) {
     if constexpr (kCoopX) {
       const std::uint32_t k0 = tile_seg0 * kSegment;
-      const std::uint32_t rem_vec4 =
-          (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
+      const std::uint32_t rem_vec4 = (a.w.k > k0) ? min(kTileVec4, (a.w.k - k0) >> 2U) : 0U;
       constexpr std::uint32_t kThreads = Warps * 32U;
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
@@ -1397,7 +1384,7 @@ __global__ void __launch_bounds__(
     }
   };
 
-  const auto fetch_seg = [&](std::uint32_t seg, uint2 (&c)[Regions][Outs],
+  const auto fetch_seg = [&](std::uint32_t seg, uint2(&c)[Regions][Outs],
                              std::uint32_t (&sp)[Regions]) {
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
@@ -1620,22 +1607,19 @@ __global__ void __launch_bounds__(
     const bool ts0_bad = (n < a.outputs) && NvIsExtremeTs(rscale[0][o]);
     const bool ts1_bad =
         (Regions == 2) && (n < a.outputs) && NvIsExtremeTs(rscale[Regions == 2 ? 1 : 0][o]);
-    const bool nz0 =
-        __any_sync(0xFFFFFFFFU, (nz_w & (1U << static_cast<std::uint32_t>(o))) != 0U);
+    const bool nz0 = __any_sync(0xFFFFFFFFU, (nz_w & (1U << static_cast<std::uint32_t>(o))) != 0U);
     const bool nz1 =
         (Regions == 2) &&
         __any_sync(0xFFFFFFFFU, (nz_w & (1U << static_cast<std::uint32_t>(Outs + o))) != 0U);
     const bool zero_w0 = !nz0 && isfinite(rscale[0][o]);
-    const bool zero_w1 =
-        (Regions == 2) && !nz1 && isfinite(rscale[Regions == 2 ? 1 : 0][o]);
+    const bool zero_w1 = (Regions == 2) && !nz1 && isfinite(rscale[Regions == 2 ? 1 : 0][o]);
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (n < a.outputs && static_cast<std::uint32_t>(t) < a.rows) {
         const std::uint32_t shift = static_cast<std::uint32_t>((o * Cols) + t);
         const float s0 = WarpSum(acc[0][o][t]);
-        const bool need_dd0 =
-            !(zero_w0 && isfinite(warp_mx[t]) && s0 == 0.0f) &&
-            NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
+        const bool need_dd0 = !(zero_w0 && isfinite(warp_mx[t]) && s0 == 0.0f) &&
+                              NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
         if (need_dd0) dd_bits0 |= 1ULL << shift;
         if constexpr (Regions == 1) {
           if (!need_dd0 && lane == 0) {
@@ -1650,14 +1634,12 @@ __global__ void __launch_bounds__(
           }
         } else {
           const float s1 = WarpSum(acc[1][o][t]);
-          const bool need_dd1 =
-              !(zero_w1 && isfinite(warp_mx[t]) && s1 == 0.0f) &&
-              NvRowNeedsF64(ts1_bad, warp_mx[t], s1);
+          const bool need_dd1 = !(zero_w1 && isfinite(warp_mx[t]) && s1 == 0.0f) &&
+                                NvRowNeedsF64(ts1_bad, warp_mx[t], s1);
           if (need_dd1) dd_bits1 |= 1ULL << shift;
           if (lane == 0) {
             if (!need_dd0 && !need_dd1) {
-              a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] =
-                  Glu(a.glu, s0, s1, a.limit);
+              a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Glu(a.glu, s0, s1, a.limit);
             } else if (!need_dd0) {
               a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s0;
             } else if (!need_dd1) {
@@ -1713,8 +1695,7 @@ __global__ void __launch_bounds__(
                 if ((reg == 0 && need_dd0) || (reg == 1 && need_dd1)) {
                   const Operand& op = (reg == 0) ? a.w : a.w2;
                   const std::uint32_t row_id = ((reg == 0) ? a.first : a.first2) + n;
-                  const float* const x_ptr =
-                      a.x + (static_cast<std::uint64_t>(t) * a.x_stride);
+                  const float* const x_ptr = a.x + (static_cast<std::uint64_t>(t) * a.x_stride);
                   const float val = Nvfp4CallExactDotF64<false>(op, row_id, x_ptr, lane);
                   if (reg == 0) {
                     v0 = val;
@@ -1724,8 +1705,7 @@ __global__ void __launch_bounds__(
                 }
               }
               if (lane == 0) {
-                a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] =
-                    Glu(a.glu, v0, v1, a.limit);
+                a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Glu(a.glu, v0, v1, a.limit);
               }
             }
           }
@@ -1745,9 +1725,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
   DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
-  float4* const smem_x =
-      CoopX ? reinterpret_cast<float4*>(StagedScales() + StagedBytes<Nvfp4Atoms>(a.w.k, Span, Regions))
-            : nullptr;
+  float4* const smem_x = CoopX ? reinterpret_cast<float4*>(
+                                     StagedScales() + StagedBytes<Nvfp4Atoms>(a.w.k, Span, Regions))
+                               : nullptr;
   float max_x[Cols];
 #pragma unroll
   for (int t = 0; t < Cols; ++t) max_x[t] = 0.0f;
@@ -2126,10 +2106,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
       warp_mx2[t] = mx;
     } else {
       warp_mx[t] = (static_cast<std::uint32_t>(t) < a.rows) ? NvWarpMax(max_x[t]) : 0.0f;
-      warp_mx2[t] =
-          (Regions == 2 && x2 != a.x && static_cast<std::uint32_t>(t) < a.rows)
-              ? NvWarpMax(max_x2[t])
-              : warp_mx[t];
+      warp_mx2[t] = (Regions == 2 && x2 != a.x && static_cast<std::uint32_t>(t) < a.rows)
+                        ? NvWarpMax(max_x2[t])
+                        : warp_mx[t];
     }
   }
   std::uint64_t dd_bits0 = 0ULL;
@@ -2464,10 +2443,9 @@ std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream
   const bool staged_scales = !AtomScalesGlobal();
   if (forced < 0) {
     if (Regions == 2 && Cols == 4 && outs > 2) outs = 2;
-    const bool narrow_outs4 =
-        (Regions == 1 && Cols == 4 && outs == 4 &&
-         ((a.outputs / kStagedRows) * (32U / 8U)) < kStagedDepth1Blocks &&
-         StagedAtomsFit<Nvfp4Atoms>(a, 8, 1, staged_scales));
+    const bool narrow_outs4 = (Regions == 1 && Cols == 4 && outs == 4 &&
+                               ((a.outputs / kStagedRows) * (32U / 8U)) < kStagedDepth1Blocks &&
+                               StagedAtomsFit<Nvfp4Atoms>(a, 8, 1, staged_scales));
     if (narrow_outs4) outs = 2;
     while (outs > 1 && !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions, staged_scales)) outs /= 2;
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
@@ -2519,8 +2497,8 @@ Status LaunchNvfp4VectorSafeCols(const Args& a, Stream stream) {
                              "llmp.decode.vector_outs");
       } else {
         return LaunchWithPdl(Nvfp4SplitOutsSafeKernel<Cols, Outs, kVectorWarps>,
-                             dim3(Blocks(a.outputs, kVectorWarps * Outs)),
-                             dim3(kVectorWarps * 32U), 0, s, a, "llmp.decode.vector_outs");
+                             dim3(Blocks(a.outputs, kVectorWarps * Outs)), dim3(kVectorWarps * 32U),
+                             0, s, a, "llmp.decode.vector_outs");
       }
     };
     if (a.w.k >= kPipelinedVectorK) {
@@ -2535,12 +2513,11 @@ Status LaunchNvfp4VectorSafeCols(const Args& a, Stream stream) {
   }
   if constexpr (std::is_same_v<D, Nvfp4Split> && Cols == 8) {
     const std::uint32_t warps = a.outputs <= 2048U ? 2U : 4U;
-    if (a.rows >= 5U && a.rows <= 8U && Blocks(a.outputs, warps * 2U) >= kVectorOutsMinBlocksCols4 &&
-        VectorOutsDevice()) {
+    if (a.rows >= 5U && a.rows <= 8U &&
+        Blocks(a.outputs, warps * 2U) >= kVectorOutsMinBlocksCols4 && VectorOutsDevice()) {
       if (warps == 2U) {
-        return LaunchWithPdl(Nvfp4SplitOutsSafeKernel<8, 2, 2, 1>,
-                             dim3(Blocks(a.outputs, 2U * 2U)), dim3(2U * 32U), 0, s, a,
-                             "llmp.decode.vector_outs");
+        return LaunchWithPdl(Nvfp4SplitOutsSafeKernel<8, 2, 2, 1>, dim3(Blocks(a.outputs, 2U * 2U)),
+                             dim3(2U * 32U), 0, s, a, "llmp.decode.vector_outs");
       }
       return LaunchWithPdl(Nvfp4SplitOutsSafeKernel<8, 2, 4, 1>, dim3(Blocks(a.outputs, 4U * 2U)),
                            dim3(4U * 32U), 0, s, a, "llmp.decode.vector_outs");
@@ -2844,9 +2821,7 @@ constexpr DecoderKernels kGgmlBlocks = Nvfp4GgmlBlocksKernels();
 
 }  // namespace
 
-bool Nvfp4DensePipeFits(const Operand& w) {
-  return (w.k > 0U) && ((w.k % kNvDenseBK) == 0U);
-}
+bool Nvfp4DensePipeFits(const Operand& w) { return (w.k > 0U) && ((w.k % kNvDenseBK) == 0U); }
 
 Status LaunchNvfp4DensePipe(const Args& a, Stream stream) {
   if (!Nvfp4DensePipeFits(a.w)) {

@@ -176,8 +176,8 @@ ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir
                                         ir::TensorId cell_pos, ir::TensorId row_sinks, float scale,
                                         std::uint64_t vd, std::uint64_t heads,
                                         std::uint64_t seg_rows, ir::TensorId rel_proj) {
-  const std::array<ir::TensorId, 9> sources{queries,   keys,  values,   mask,    rel_table,
-                                            q_pos,     cell_pos, row_sinks, rel_proj};
+  const std::array<ir::TensorId, 9> sources{queries, keys,     values,    mask,    rel_table,
+                                            q_pos,   cell_pos, row_sinks, rel_proj};
   const std::size_t nsrc = rel_proj.valid() ? 9 : 8;
   const ir::TensorId attention =
       b.Fused(ir::FusedKind::kBiasedAttention, std::span(sources).first(nsrc),
@@ -188,8 +188,9 @@ ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir
 
 ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold) {
   const std::array<ir::TensorId, 1> sources{x};
-  return b.Fused(ir::FusedKind::kL2Clip, sources,
-                 ir::L2ClipParams{.threshold = threshold, .eps = 1e-6F})
+  return b
+      .Fused(ir::FusedKind::kL2Clip, sources,
+             ir::L2ClipParams{.threshold = threshold, .eps = 1e-6F})
       .ids[0];
 }
 

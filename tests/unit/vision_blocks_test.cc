@@ -458,14 +458,14 @@ TEST(VisionBlocks, SpatialTokenAppendAndRowBreak) {
            .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
            .values = {Values(4, 15)},
            .owners = {{3, 2, 4, 1}, {2, 2, 4, 1}}});
-  RunCase({.name = "token.spatial row_break",
-           .component = {.kind = "token.spatial",
-                         .params = {{"channels", std::int64_t{4}},
-                                    {"mode", std::string("row_break")}},
-                         .weights = {{.role = "token", .tensor = "tok"}}},
-           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
-           .values = {Values(4, 16)},
-           .owners = {{3, 2, 4, 1}, {2, 4, 4, 1}}});
+  RunCase(
+      {.name = "token.spatial row_break",
+       .component = {.kind = "token.spatial",
+                     .params = {{"channels", std::int64_t{4}}, {"mode", std::string("row_break")}},
+                     .weights = {{.role = "token", .tensor = "tok"}}},
+       .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+       .values = {Values(4, 16)},
+       .owners = {{3, 2, 4, 1}, {2, 4, 4, 1}}});
 }
 
 TEST(VisionBlocks, FlatKernelPatchConvolutionMatchesReference) {
@@ -499,14 +499,14 @@ TEST(VisionBlocks, ResizedPositionTableWithCropSquare) {
 }
 
 TEST(VisionBlocks, SpatialTokenPrependSingleAndMulti) {
-  RunCase({.name = "token.spatial prepend 1",
-           .component = {.kind = "token.spatial",
-                         .params = {{"channels", std::int64_t{4}},
-                                    {"mode", std::string("prepend")}},
-                         .weights = {{.role = "token", .tensor = "tok"}}},
-           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
-           .values = {Values(4, 22)},
-           .owners = {{3, 2, 4, 1}, {2, 2, 4, 1}}});
+  RunCase(
+      {.name = "token.spatial prepend 1",
+       .component = {.kind = "token.spatial",
+                     .params = {{"channels", std::int64_t{4}}, {"mode", std::string("prepend")}},
+                     .weights = {{.role = "token", .tensor = "tok"}}},
+       .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+       .values = {Values(4, 22)},
+       .owners = {{3, 2, 4, 1}, {2, 2, 4, 1}}});
   RunCase({.name = "token.spatial prepend 3",
            .component = {.kind = "token.spatial",
                          .params = {{"channels", std::int64_t{4}},
@@ -533,18 +533,17 @@ TEST(VisionBlocks, DynamicTailSliceAndAuxiliaryReshape) {
   spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
   stage.stream.width = 4;
   stage.layers.push_back(
-      {.components = {
-           {.kind = "token.spatial",
-            .params = {{"channels", std::int64_t{4}},
-                       {"count", std::int64_t{2}},
-                       {"mode", std::string("prepend")}},
-            .weights = {{.role = "token", .tensor = "tok"}}},
-           {.kind = "slice.spatial",
-            .params = {{"axis", std::int64_t{1}},
-                       {"rows", std::int64_t{0}},
-                       {"start", std::int64_t{2}}}},
-           {.kind = "reshape.spatial",
-            .params = {{"height", std::int64_t{0}}, {"width", std::int64_t{0}}}}}});
+      {.components = {{.kind = "token.spatial",
+                       .params = {{"channels", std::int64_t{4}},
+                                  {"count", std::int64_t{2}},
+                                  {"mode", std::string("prepend")}},
+                       .weights = {{.role = "token", .tensor = "tok"}}},
+                      {.kind = "slice.spatial",
+                       .params = {{"axis", std::int64_t{1}},
+                                  {"rows", std::int64_t{0}},
+                                  {"start", std::int64_t{2}}}},
+                      {.kind = "reshape.spatial",
+                       .params = {{"height", std::int64_t{0}}, {"width", std::int64_t{0}}}}}});
   stage.links = {{.input = 0}, {.input = 1}, {.input = 2, .auxiliary = std::uint16_t{0}}};
   spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
   spec::Canonicalize(model);
@@ -672,16 +671,15 @@ TEST(VisionBlocks, InkVisionComponentGuardsRefuseInvalidConfigurations) {
   {
     spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
     stage.stream.width = 16;
-    stage.layers.push_back(
-        {.components = {
-             {.kind = "token.spatial",
-              .params = {{"channels", std::int64_t{16}}, {"mode", std::string("prepend")}},
-              .weights = {{.role = "token", .tensor = "tok"}}},
-             {.kind = "rope.spatial",
-              .params = {{"base", 10000.0},
-                         {"heads", std::int64_t{2}},
-                         {"layout", std::string("vision")},
-                         {"prefix_tokens", std::int64_t{1}}}}}});
+    stage.layers.push_back({.components = {{.kind = "token.spatial",
+                                            .params = {{"channels", std::int64_t{16}},
+                                                       {"mode", std::string("prepend")}},
+                                            .weights = {{.role = "token", .tensor = "tok"}}},
+                                           {.kind = "rope.spatial",
+                                            .params = {{"base", 10000.0},
+                                                       {"heads", std::int64_t{2}},
+                                                       {"layout", std::string("vision")},
+                                                       {"prefix_tokens", std::int64_t{1}}}}}});
     stage.links = {{.input = 0}, {.input = 1, .auxiliary = std::uint16_t{0}}};
     spec::ModelSpec m{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
     spec::Canonicalize(m);
@@ -691,18 +689,16 @@ TEST(VisionBlocks, InkVisionComponentGuardsRefuseInvalidConfigurations) {
   {
     spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
     stage.stream.width = 16;
-    stage.layers.push_back(
-        {.components = {
-             {.kind = "token.spatial",
-              .params = {{"channels", std::int64_t{16}},
-                         {"count", std::int64_t{2}},
-                         {"mode", std::string("prepend")}},
-              .weights = {{.role = "token", .tensor = "tok"}}},
-             {.kind = "rope.spatial",
-              .params = {{"base", 10000.0},
-                         {"heads", std::int64_t{2}},
-                         {"layout", std::string("axes_normal")},
-                         {"prefix_tokens", std::int64_t{1}}}}}});
+    stage.layers.push_back({.components = {{.kind = "token.spatial",
+                                            .params = {{"channels", std::int64_t{16}},
+                                                       {"count", std::int64_t{2}},
+                                                       {"mode", std::string("prepend")}},
+                                            .weights = {{.role = "token", .tensor = "tok"}}},
+                                           {.kind = "rope.spatial",
+                                            .params = {{"base", 10000.0},
+                                                       {"heads", std::int64_t{2}},
+                                                       {"layout", std::string("axes_normal")},
+                                                       {"prefix_tokens", std::int64_t{1}}}}}});
     stage.links = {{.input = 0}, {.input = 1, .auxiliary = std::uint16_t{0}}};
     spec::ModelSpec m{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
     spec::Canonicalize(m);
@@ -717,18 +713,17 @@ TEST(VisionBlocks, AxialNormalRopeWithPrefixTokensAndDynamicGrid) {
   spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
   stage.stream.width = 16;
   stage.layers.push_back(
-      {.components = {
-           {.kind = "token.spatial",
-            .params = {{"channels", std::int64_t{16}}, {"mode", std::string("prepend")}},
-            .weights = {{.role = "token", .tensor = "tok"}}},
-           {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
-           {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
-           {.kind = "rope.spatial",
-            .params = {{"base", 10000.0},
-                       {"heads", std::int64_t{2}},
-                       {"layout", std::string("axes_normal")},
-                       {"prefix_tokens", std::int64_t{1}},
-                       {"qkv", true}}}}});
+      {.components = {{.kind = "token.spatial",
+                       .params = {{"channels", std::int64_t{16}}, {"mode", std::string("prepend")}},
+                       .weights = {{.role = "token", .tensor = "tok"}}},
+                      {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
+                      {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
+                      {.kind = "rope.spatial",
+                       .params = {{"base", 10000.0},
+                                  {"heads", std::int64_t{2}},
+                                  {"layout", std::string("axes_normal")},
+                                  {"prefix_tokens", std::int64_t{1}},
+                                  {"qkv", true}}}}});
   stage.links = {{.input = 0},
                  {.input = 1, .auxiliary = std::uint16_t{1}},
                  {.input = 2, .auxiliary = std::uint16_t{1}},

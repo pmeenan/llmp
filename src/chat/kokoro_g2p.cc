@@ -63,10 +63,9 @@ std::string_view BlockFirstWord(std::string_view block) {
 std::optional<std::string_view> LookupBlocks(std::span<const std::string_view> blocks,
                                              std::string_view word) {
   if (blocks.empty() || word.empty()) return std::nullopt;
-  auto it = std::upper_bound(blocks.begin(), blocks.end(), word,
-                             [](std::string_view key, std::string_view blk) {
-                               return key < BlockFirstWord(blk);
-                             });
+  auto it = std::upper_bound(
+      blocks.begin(), blocks.end(), word,
+      [](std::string_view key, std::string_view blk) { return key < BlockFirstWord(blk); });
   if (it == blocks.begin()) return std::nullopt;
   --it;
   const std::string_view blk = *it;
@@ -473,9 +472,9 @@ std::string G2pWord(std::string_view raw, bool british) {
 
 std::string NumberToWords(std::uint64_t n) {
   static constexpr std::array<std::string_view, 20> kOnes{
-      "zero",     "one",      "two",      "three",   "four",    "five",    "six",
-      "seven",    "eight",    "nine",     "ten",     "eleven",  "twelve",  "thirteen",
-      "fourteen", "fifteen",  "sixteen",  "seventeen", "eighteen", "nineteen"};
+      "zero",     "one",     "two",     "three",     "four",     "five",    "six",
+      "seven",    "eight",   "nine",    "ten",       "eleven",   "twelve",  "thirteen",
+      "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"};
   static constexpr std::array<std::string_view, 10> kTens{
       "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"};
   if (n < 20) return std::string(kOnes[n]);
@@ -529,7 +528,8 @@ std::expected<KokoroVocab, std::string> ReadKokoroVocab(std::string_view config_
     out.n_token = static_cast<std::uint32_t>(*nt->int64());
   }
   if (const auto pb = root.find("plbert"); pb && pb->is_object()) {
-    if (const auto mp = pb->find("max_position_embeddings"); mp && mp->int64() && *mp->int64() >= 4) {
+    if (const auto mp = pb->find("max_position_embeddings");
+        mp && mp->int64() && *mp->int64() >= 4) {
       out.max_position_embeddings = static_cast<std::uint32_t>(*mp->int64());
     }
   }
@@ -566,10 +566,10 @@ std::expected<bool, std::string> KokoroSelectEnglishDialect(std::string_view lan
         "(a*/b* voices or language 'en'/'en-us'/'en-gb')",
         voice));
   }
-  return std::unexpected(std::format(
-      "unsupported language '{}': Kokoro native G2P currently supports English only "
-      "('en', 'en-us', 'en-gb', 'a', 'b')",
-      language));
+  return std::unexpected(
+      std::format("unsupported language '{}': Kokoro native G2P currently supports English only "
+                  "('en', 'en-us', 'en-gb', 'a', 'b')",
+                  language));
 }
 
 std::string KokoroEnglishG2p(std::string_view text, bool british) {
@@ -798,13 +798,15 @@ std::expected<std::vector<float>, std::string> KokoroParseVoicePt(std::string_vi
   const std::uint64_t cd_end = std::uint64_t{cd_off} + cd_size;
   if (cd_end > n) return std::unexpected("voice .pt ZIP central directory out of bounds");
 
-  const auto read_entry = [&](std::uint16_t method, std::uint32_t comp_size,
-                              std::uint32_t uncomp_size, std::uint32_t local_off,
-                              std::string_view label) -> std::expected<std::string_view, std::string> {
+  const auto read_entry =
+      [&](std::uint16_t method, std::uint32_t comp_size, std::uint32_t uncomp_size,
+          std::uint32_t local_off,
+          std::string_view label) -> std::expected<std::string_view, std::string> {
     if (method != 0)
       return std::unexpected(std::format("voice .pt {} entry must be stored uncompressed", label));
     if (comp_size != uncomp_size)
-      return std::unexpected(std::format("voice .pt {} compressed/uncompressed sizes differ", label));
+      return std::unexpected(
+          std::format("voice .pt {} compressed/uncompressed sizes differ", label));
     if (std::uint64_t{local_off} + 30 > n)
       return std::unexpected(std::format("voice .pt {} local file header out of bounds", label));
     if (p[local_off] != 0x50 || p[local_off + 1] != 0x4B || p[local_off + 2] != 0x03 ||
@@ -824,9 +826,9 @@ std::expected<std::vector<float>, std::string> KokoroParseVoicePt(std::string_vi
 
   std::uint64_t cursor = cd_off;
   for (std::uint16_t idx = 0; idx < entries; ++idx) {
-    if (cursor + 46 > cd_end)
-      return std::unexpected("voice .pt ZIP central directory truncated");
-    if (p[cursor] != 0x50 || p[cursor + 1] != 0x4B || p[cursor + 2] != 0x01 || p[cursor + 3] != 0x02)
+    if (cursor + 46 > cd_end) return std::unexpected("voice .pt ZIP central directory truncated");
+    if (p[cursor] != 0x50 || p[cursor + 1] != 0x4B || p[cursor + 2] != 0x01 ||
+        p[cursor + 3] != 0x02)
       return std::unexpected("voice .pt ZIP central directory signature mismatch");
     const std::uint16_t method = ReadLe16(p + cursor + 10);
     const std::uint32_t comp_size = ReadLe32(p + cursor + 20);
@@ -844,8 +846,8 @@ std::expected<std::vector<float>, std::string> KokoroParseVoicePt(std::string_vi
       auto payload = read_entry(method, comp_size, uncomp_size, local_off, "data/0");
       if (!payload) return std::unexpected(payload.error());
       if (payload->size() != kExpectedBytes)
-        return std::unexpected(
-            std::format("voice .pt data/0 size {} != expected {}", payload->size(), kExpectedBytes));
+        return std::unexpected(std::format("voice .pt data/0 size {} != expected {}",
+                                           payload->size(), kExpectedBytes));
       data0 = *payload;
     } else if (name.ends_with("/data.pkl") || name == "data.pkl") {
       auto payload = read_entry(method, comp_size, uncomp_size, local_off, "data.pkl");
@@ -1068,7 +1070,8 @@ std::vector<float> KokoroSineGen(std::span<const float> f0, std::uint64_t seed, 
         if (zero_noise) {
           std::fill_n(frame_dst, kHalfScale, s0);
         } else {
-          for (std::size_t j = 0; j < kHalfScale; ++j) frame_dst[j] = s0 + (noise_amp * next_norm());
+          for (std::size_t j = 0; j < kHalfScale; ++j)
+            frame_dst[j] = s0 + (noise_amp * next_norm());
         }
       } else {
         const double dp = (phase_down[i] - phase_down[i - 1]) * inv_scale;
@@ -1267,8 +1270,8 @@ std::vector<float> KokoroHannWindow(std::uint32_t n) {
   std::vector<float> win(n, 0.0F);
   for (std::uint32_t i = 0; i < n; ++i) {
     win[i] = static_cast<float>(
-        0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * static_cast<double>(i) /
-                              static_cast<double>(n))));
+        0.5 *
+        (1.0 - std::cos(2.0 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(n))));
   }
   return win;
 }

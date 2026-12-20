@@ -169,10 +169,9 @@ bool AdaptiveDraftController::FoldIntoPrior(AdaptiveDraftPrior& prior) const {
   } else {
     prior.acceptance_ema =
         std::clamp(prior.acceptance_ema + (kPriorAlpha * (ema_ - prior.acceptance_ema)), 0.0, 1.0);
-    const double blended_depth =
-        static_cast<double>(prior.initial_depth) +
-        (kPriorAlpha * (static_cast<double>(current_depth_) -
-                        static_cast<double>(prior.initial_depth)));
+    const double blended_depth = static_cast<double>(prior.initial_depth) +
+                                 (kPriorAlpha * (static_cast<double>(current_depth_) -
+                                                 static_cast<double>(prior.initial_depth)));
     prior.initial_depth = static_cast<std::uint32_t>(
         std::clamp(std::llround(blended_depth), static_cast<long long>(config_.min_depth),
                    static_cast<long long>(config_.max_depth)));

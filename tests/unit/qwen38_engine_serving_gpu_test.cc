@@ -613,8 +613,8 @@ TEST(Qwen38EngineServingGpu, PublishedGgufMatchesFrozenHeadsStateAndSpill) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
   }));
   std::error_code error;
-  if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string(id)},
-                                                              store.string());
+  if (const auto absent =
+          llmp::test_support::AbsentPublished(std::array{std::string(id)}, store.string());
       !absent.empty())
     GTEST_SKIP() << absent;
   if (id == kGguf && root == nullptr) {

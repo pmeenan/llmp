@@ -621,8 +621,7 @@ __global__ void __launch_bounds__(128)
       const auto cap_glu = [&](float gr, float ur) {
         const float gate = (gr * g) * gs;
         const float up = (ur * g) * us;
-        return (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) *
-               (up_cap * tanhf(up * inv_uc));
+        return (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) * (up_cap * tanhf(up * inv_uc));
       };
       const float4 y = make_float4(cap_glu(gv.x, uv.x), cap_glu(gv.y, uv.y), cap_glu(gv.z, uv.z),
                                    cap_glu(gv.w, uv.w));
@@ -634,10 +633,9 @@ __global__ void __launch_bounds__(128)
     for (int i4 = tid; i4 < n4; i4 += 128) {
       const float4 gv = LoadBf16x4(dr + (i4 * 4));
       const float4 uv = LoadBf16x4(dr + f + (i4 * 4));
-      const float4 y = make_float4(Silu((gv.x * g) * gs) * ((uv.x * g) * us),
-                                   Silu((gv.y * g) * gs) * ((uv.y * g) * us),
-                                   Silu((gv.z * g) * gs) * ((uv.z * g) * us),
-                                   Silu((gv.w * g) * gs) * ((uv.w * g) * us));
+      const float4 y = make_float4(
+          Silu((gv.x * g) * gs) * ((uv.x * g) * us), Silu((gv.y * g) * gs) * ((uv.y * g) * us),
+          Silu((gv.z * g) * gs) * ((uv.z * g) * us), Silu((gv.w * g) * gs) * ((uv.w * g) * us));
       act4[i4] = y;
       amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
     }
@@ -837,7 +835,7 @@ struct GemvArgs {
   float up_cap;
   int glu_kind;
   float* y;
-  int4* y_xq;   // non-null: quantize up-proj outputs directly for down-proj
+  int4* y_xq;  // non-null: quantize up-proj outputs directly for down-proj
   float* y_xd;
 };
 
@@ -988,9 +986,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
       for (int p = 0; p < 2; ++p) {
         const int s = tid + (p * 128);
-        const int my_group =
-            sh_warp_leaders[(p * 4) + warp] +
-            __popc(lead_mask_arr[p] & ((1u << static_cast<unsigned>(lane)) - 1u));
+        const int my_group = sh_warp_leaders[(p * 4) + warp] +
+                             __popc(lead_mask_arr[p] & ((1u << static_cast<unsigned>(lane)) - 1u));
         my_group_arr[p] = my_group;
         if (is_leader_arr[p]) {
           sh_group_of[s] = my_group;
@@ -1451,7 +1448,8 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
   }
   const int blocks = a.k / kSub;
   const auto x_base_of = [&](int s) -> int { return (a.x_slot == 0 ? (s / a.used) : s) * blocks; };
-  __shared__ __align__(16) float sh_qout[kQuantOut ? kMaxMatched : 1][kQuantOut ? (8 * kOutputs) : 1];
+  __shared__ __align__(
+      16) float sh_qout[kQuantOut ? kMaxMatched : 1][kQuantOut ? (8 * kOutputs) : 1];
   const auto flush_qout = [&](int tile_n0, int m_cnt) {
     if constexpr (kQuantOut) {
       __syncthreads();
@@ -1491,70 +1489,177 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
       }
       const int n0 = tile_n0 + (warp * kOutputs);
       if (n0 < a.n) {
-      const int rows = min(kOutputs, a.n - n0);
-      const auto row0 = static_cast<std::uint64_t>(a.row0 + n0);
-      const std::uint8_t* codes = w + a.codes + (row0 * static_cast<std::uint64_t>(a.k / 2));
-      if constexpr (kVec4) {
-        const int quads = blocks / 4;
-        const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
-        const auto dot_row = [&](int rr) -> float {
-          const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-          const std::uint8_t* s_row =
-              ScaleRowBase(scales_base, row0 + static_cast<std::uint64_t>(rr),
-                           static_cast<std::uint64_t>(blocks), a.split_scales);
-          float acc = 0.0f;
+        const int rows = min(kOutputs, a.n - n0);
+        const auto row0 = static_cast<std::uint64_t>(a.row0 + n0);
+        const std::uint8_t* codes = w + a.codes + (row0 * static_cast<std::uint64_t>(a.k / 2));
+        if constexpr (kVec4) {
+          const int quads = blocks / 4;
+          const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
+          const auto dot_row = [&](int rr) -> float {
+            const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+            const std::uint8_t* s_row =
+                ScaleRowBase(scales_base, row0 + static_cast<std::uint64_t>(rr),
+                             static_cast<std::uint64_t>(blocks), a.split_scales);
+            float acc = 0.0f;
 #pragma unroll 1
-          for (int g = lane; g < quads; g += 32) {
-            const ExpertCodes256 q = LoadExpertCodes256(c_row + (static_cast<std::int64_t>(g) * 32),
-                                                        a.codes_32b_aligned);
-            const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
-                s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
-            const int b0 = 4 * g;
+            for (int g = lane; g < quads; g += 32) {
+              const ExpertCodes256 q = LoadExpertCodes256(
+                  c_row + (static_cast<std::int64_t>(g) * 32), a.codes_32b_aligned);
+              const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
+                  s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
+              const int b0 = 4 * g;
 #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-              const int4 xq = a.xq[x_base + b0 + sub];
-              const float d = a.xd[x_base + b0 + sub];
-              const auto sb =
-                  static_cast<std::uint8_t>((s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU);
-              acc = Nvfp4DotBlock(q.w[2 * sub], q.w[(2 * sub) + 1], sb, xq, d, acc);
+              for (int sub = 0; sub < 4; ++sub) {
+                const int4 xq = a.xq[x_base + b0 + sub];
+                const float d = a.xd[x_base + b0 + sub];
+                const auto sb = static_cast<std::uint8_t>(
+                    (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU);
+                acc = Nvfp4DotBlock(q.w[2 * sub], q.w[(2 * sub) + 1], sb, xq, d, acc);
+              }
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+              acc += __shfl_xor_sync(0xffffffffu, acc, offset, 32);
+            }
+            return acc;
+          };
+          if constexpr (kGlu) {
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+              const int rr0 = min(half, rows - 1);
+              const float acc0 = dot_row(rr0);
+              const float acc1 = dot_row(rr0 + a.n);
+              if (half == 1 &&
+                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                ggml_cuda_pdl_lc();
+              }
+              if (lane == 0 && half < rows) {
+                const int s0 = static_cast<int>(grp->slots[0]);
+                a.y[(static_cast<std::int64_t>(s0) * a.n) + n0 + half] =
+                    GemvSwiglu(a, s0, e, acc0, acc1);
+              }
+            }
+          } else {
+#pragma unroll 1
+            for (int r = 0; r < kRows; ++r) {
+              const int rr = min(r, rows - 1);
+              const float acc = dot_row(rr);
+              if (r == kRows - 1 &&
+                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                ggml_cuda_pdl_lc();
+              }
+              if (lane == 0 && r < rows) {
+                const int s0 = static_cast<int>(grp->slots[0]);
+                float* out = a.y + (static_cast<std::int64_t>(s0) * a.n) + n0;
+                if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                  float u = acc;
+                  if (a.slot_weights != nullptr) {
+                    u *= a.slot_weights[s0];
+                  }
+                  u *= a.up_scale[e];
+                  const float rv = fmaxf(u, 0.0f);
+                  out[r] = rv * rv;
+                } else {
+                  out[r] = acc;
+                }
+              }
             }
           }
+          continue;
+        }
+        float sum1[kRows] = {};
+        {
+          const std::uint8_t* code_row[kRows];
+          const std::uint8_t* scale_row[kRows];
+          const std::uint64_t scale_lane_off = a.split_scales
+                                                   ? static_cast<std::uint64_t>(lane)
+                                                   : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
+                                                      static_cast<std::uint64_t>(lane & 3));
+          const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
+            code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+            scale_row[r] = ScaleRowBase(scales_base, row0 + static_cast<std::uint64_t>(rr),
+                                        static_cast<std::uint64_t>(blocks), a.split_scales) +
+                           scale_lane_off;
+          }
+          const auto load_w = [&](int b, uint2(&out_qs)[kRows], std::uint32_t& out_ss) {
+            out_ss = 0;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+              out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
+              const std::uint8_t s_byte = __ldg(scale_row[r]);
+              scale_row[r] += scale_step;
+              out_ss |= static_cast<std::uint32_t>(s_byte) << (8U * static_cast<std::uint32_t>(r));
+            }
+          };
+          if constexpr (kTiles <= 2) {
+            if (lane < blocks) {
+              uint2 qs[kRows];
+              std::uint32_t ss_packed = 0;
+              load_w(lane, qs, ss_packed);
+              for (int b = lane; b < blocks; b += 32) {
+                const int4 xq = a.xq[x_base + b];
+                const float d = a.xd[x_base + b];
+                uint2 nxt_qs[kRows];
+                std::uint32_t nxt_ss = 0;
+                const int b_next = b + 32;
+                if (b_next < blocks) {
+                  load_w(b_next, nxt_qs, nxt_ss);
+                }
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                  const auto sb = static_cast<std::uint8_t>(
+                      (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
+                  sum1[r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xq, d, sum1[r]);
+                }
+                if (b_next < blocks) {
+#pragma unroll
+                  for (int r = 0; r < kRows; ++r) {
+                    qs[r] = nxt_qs[r];
+                  }
+                  ss_packed = nxt_ss;
+                }
+              }
+            }
+          } else {
+            for (int b = lane; b < blocks; b += 32) {
+              uint2 qs[kRows];
+              std::uint32_t ss_packed = 0;
+              load_w(b, qs, ss_packed);
+              const int4 xq = a.xq[x_base + b];
+              const float d = a.xd[x_base + b];
+#pragma unroll
+              for (int r = 0; r < kRows; ++r) {
+                const auto sb = static_cast<std::uint8_t>(
+                    (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
+                sum1[r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xq, d, sum1[r]);
+              }
+            }
+          }
+        }
+        if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
+          ggml_cuda_pdl_lc();
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
 #pragma unroll
           for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_xor_sync(0xffffffffu, acc, offset, 32);
+            sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
           }
-          return acc;
-        };
-        if constexpr (kGlu) {
-#pragma unroll 1
-          for (int half = 0; half < 2; ++half) {
-            const int rr0 = min(half, rows - 1);
-            const float acc0 = dot_row(rr0);
-            const float acc1 = dot_row(rr0 + a.n);
-            if (half == 1 &&
-                (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-              ggml_cuda_pdl_lc();
-            }
-            if (lane == 0 && half < rows) {
-              const int s0 = static_cast<int>(grp->slots[0]);
-              a.y[(static_cast<std::int64_t>(s0) * a.n) + n0 + half] =
-                  GemvSwiglu(a, s0, e, acc0, acc1);
-            }
-          }
-        } else {
-#pragma unroll 1
-          for (int r = 0; r < kRows; ++r) {
-            const int rr = min(r, rows - 1);
-            const float acc = dot_row(rr);
-            if (r == kRows - 1 &&
-                (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-              ggml_cuda_pdl_lc();
-            }
-            if (lane == 0 && r < rows) {
-              const int s0 = static_cast<int>(grp->slots[0]);
-              float* out = a.y + (static_cast<std::int64_t>(s0) * a.n) + n0;
-              if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                float u = acc;
+        }
+        if (lane == 0) {
+          const int s0 = static_cast<int>(grp->slots[0]);
+          float* out = kQuantOut ? &sh_qout[0][warp * kOutputs]
+                                 : (a.y + (static_cast<std::int64_t>(s0) * a.n) + n0);
+#pragma unroll
+          for (int r = 0; r < kOutputs; ++r) {
+            if (r < rows) {
+              if constexpr (kGlu) {
+                out[r] = GemvSwiglu(a, s0, e, sum1[r], sum1[r + kOutputs]);
+              } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                float u = sum1[r];
                 if (a.slot_weights != nullptr) {
                   u *= a.slot_weights[s0];
                 }
@@ -1562,118 +1667,11 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
                 const float rv = fmaxf(u, 0.0f);
                 out[r] = rv * rv;
               } else {
-                out[r] = acc;
+                out[r] = sum1[r];
               }
             }
           }
         }
-        continue;
-      }
-      float sum1[kRows] = {};
-      {
-        const std::uint8_t* code_row[kRows];
-        const std::uint8_t* scale_row[kRows];
-        const std::uint64_t scale_lane_off = a.split_scales
-                                                 ? static_cast<std::uint64_t>(lane)
-                                                 : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
-                                                    static_cast<std::uint64_t>(lane & 3));
-        const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-          const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-          code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-          scale_row[r] = ScaleRowBase(scales_base, row0 + static_cast<std::uint64_t>(rr),
-                                      static_cast<std::uint64_t>(blocks), a.split_scales) +
-                         scale_lane_off;
-        }
-        const auto load_w = [&](int b, uint2(&out_qs)[kRows], std::uint32_t& out_ss) {
-          out_ss = 0;
-#pragma unroll
-          for (int r = 0; r < kRows; ++r) {
-            out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
-            const std::uint8_t s_byte = __ldg(scale_row[r]);
-            scale_row[r] += scale_step;
-            out_ss |= static_cast<std::uint32_t>(s_byte) << (8U * static_cast<std::uint32_t>(r));
-          }
-        };
-        if constexpr (kTiles <= 2) {
-          if (lane < blocks) {
-            uint2 qs[kRows];
-            std::uint32_t ss_packed = 0;
-            load_w(lane, qs, ss_packed);
-            for (int b = lane; b < blocks; b += 32) {
-              const int4 xq = a.xq[x_base + b];
-              const float d = a.xd[x_base + b];
-              uint2 nxt_qs[kRows];
-              std::uint32_t nxt_ss = 0;
-              const int b_next = b + 32;
-              if (b_next < blocks) {
-                load_w(b_next, nxt_qs, nxt_ss);
-              }
-#pragma unroll
-              for (int r = 0; r < kRows; ++r) {
-                const auto sb = static_cast<std::uint8_t>(
-                    (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
-                sum1[r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xq, d, sum1[r]);
-              }
-              if (b_next < blocks) {
-#pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                  qs[r] = nxt_qs[r];
-                }
-                ss_packed = nxt_ss;
-              }
-            }
-          }
-        } else {
-          for (int b = lane; b < blocks; b += 32) {
-            uint2 qs[kRows];
-            std::uint32_t ss_packed = 0;
-            load_w(b, qs, ss_packed);
-            const int4 xq = a.xq[x_base + b];
-            const float d = a.xd[x_base + b];
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-              const auto sb = static_cast<std::uint8_t>(
-                  (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
-              sum1[r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xq, d, sum1[r]);
-            }
-          }
-        }
-      }
-      if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
-        ggml_cuda_pdl_lc();
-      }
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-          sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
-        }
-      }
-      if (lane == 0) {
-        const int s0 = static_cast<int>(grp->slots[0]);
-        float* out = kQuantOut ? &sh_qout[0][warp * kOutputs]
-                               : (a.y + (static_cast<std::int64_t>(s0) * a.n) + n0);
-#pragma unroll
-        for (int r = 0; r < kOutputs; ++r) {
-          if (r < rows) {
-            if constexpr (kGlu) {
-              out[r] = GemvSwiglu(a, s0, e, sum1[r], sum1[r + kOutputs]);
-            } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-              float u = sum1[r];
-              if (a.slot_weights != nullptr) {
-                u *= a.slot_weights[s0];
-              }
-              u *= a.up_scale[e];
-              const float rv = fmaxf(u, 0.0f);
-              out[r] = rv * rv;
-            } else {
-              out[r] = sum1[r];
-            }
-          }
-        }
-      }
       }
       if constexpr (kQuantOut) {
         flush_qout(tile_n0, 1);
@@ -1701,98 +1699,213 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
         }
         const int n0 = tile_n0 + (warp * kOutputs);
         if (n0 < a.n) {
-        const int rows = min(kOutputs, a.n - n0);
-        const int row0 = a.row0 + n0;
-        const std::uint8_t* codes =
-            w + a.codes + (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
-        if constexpr (kVec4) {
-          const int quads = blocks / 4;
-          const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
-          const auto dot_row_pair = [&](int rr, float& out0, float& out1) {
-            const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-            const std::uint8_t* s_row =
-                ScaleRowBase(scales_base, static_cast<std::uint64_t>(row0 + rr),
-                             static_cast<std::uint64_t>(blocks), a.split_scales);
-            float a0 = 0.0f;
-            float a1 = 0.0f;
+          const int rows = min(kOutputs, a.n - n0);
+          const int row0 = a.row0 + n0;
+          const std::uint8_t* codes =
+              w + a.codes +
+              (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
+          if constexpr (kVec4) {
+            const int quads = blocks / 4;
+            const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
+            const auto dot_row_pair = [&](int rr, float& out0, float& out1) {
+              const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+              const std::uint8_t* s_row =
+                  ScaleRowBase(scales_base, static_cast<std::uint64_t>(row0 + rr),
+                               static_cast<std::uint64_t>(blocks), a.split_scales);
+              float a0 = 0.0f;
+              float a1 = 0.0f;
 #pragma unroll 1
-            for (int g = lane; g < quads; g += 32) {
-              const ExpertCodes256 q = LoadExpertCodes256(
-                  c_row + (static_cast<std::int64_t>(g) * 32), a.codes_32b_aligned);
-              const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
-                  s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
-              const int b0 = 4 * g;
+              for (int g = lane; g < quads; g += 32) {
+                const ExpertCodes256 q = LoadExpertCodes256(
+                    c_row + (static_cast<std::int64_t>(g) * 32), a.codes_32b_aligned);
+                const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
+                    s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
+                const int b0 = 4 * g;
 #pragma unroll
-              for (int sub = 0; sub < 4; ++sub) {
-                const int2 lo =
-                    get_int_from_table_16(static_cast<int>(q.w[2 * sub]), kvalues_mxfp4);
-                const int2 hi =
-                    get_int_from_table_16(static_cast<int>(q.w[(2 * sub) + 1]), kvalues_mxfp4);
-                const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
-                    (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU));
-                {
-                  const int4 xq0 = a.xq[x0_base + b0 + sub];
-                  const float d0 = a.xd[x0_base + b0 + sub];
+                for (int sub = 0; sub < 4; ++sub) {
+                  const int2 lo =
+                      get_int_from_table_16(static_cast<int>(q.w[2 * sub]), kvalues_mxfp4);
+                  const int2 hi =
+                      get_int_from_table_16(static_cast<int>(q.w[(2 * sub) + 1]), kvalues_mxfp4);
+                  const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                      (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU));
+                  {
+                    const int4 xq0 = a.xq[x0_base + b0 + sub];
+                    const float d0 = a.xd[x0_base + b0 + sub];
+                    int dot0 = ggml_cuda_dp4a(lo.x, xq0.x, 0);
+                    dot0 = ggml_cuda_dp4a(lo.y, xq0.y, dot0);
+                    dot0 = ggml_cuda_dp4a(hi.x, xq0.z, dot0);
+                    dot0 = ggml_cuda_dp4a(hi.y, xq0.w, dot0);
+                    a0 = fmaf(static_cast<float>(dot0), sc * d0, a0);
+                  }
+                  {
+                    const int4 xq1 = a.xq[x1_base + b0 + sub];
+                    const float d1 = a.xd[x1_base + b0 + sub];
+                    int dot1 = ggml_cuda_dp4a(lo.x, xq1.x, 0);
+                    dot1 = ggml_cuda_dp4a(lo.y, xq1.y, dot1);
+                    dot1 = ggml_cuda_dp4a(hi.x, xq1.z, dot1);
+                    dot1 = ggml_cuda_dp4a(hi.y, xq1.w, dot1);
+                    a1 = fmaf(static_cast<float>(dot1), sc * d1, a1);
+                  }
+                }
+              }
+#pragma unroll
+              for (int offset = 16; offset > 0; offset >>= 1) {
+                a0 += __shfl_xor_sync(0xffffffffu, a0, offset, 32);
+                a1 += __shfl_xor_sync(0xffffffffu, a1, offset, 32);
+              }
+              out0 = a0;
+              out1 = a1;
+            };
+            if constexpr (kGlu) {
+#pragma unroll 1
+              for (int half = 0; half < 2; ++half) {
+                const int rr0 = min(half, rows - 1);
+                float g0, g1, u0, u1;
+                dot_row_pair(rr0, g0, g1);
+                dot_row_pair(rr0 + a.n, u0, u1);
+                if (half == 1 &&
+                    (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                  ggml_cuda_pdl_lc();
+                }
+                if (lane == 0 && half < rows) {
+                  const int s0 = static_cast<int>(grp->slots[0]);
+                  const int s1 = static_cast<int>(grp->slots[1]);
+                  a.y[(static_cast<std::int64_t>(s0) * a.n) + n0 + half] =
+                      GemvSwiglu(a, s0, e, g0, u0);
+                  a.y[(static_cast<std::int64_t>(s1) * a.n) + n0 + half] =
+                      GemvSwiglu(a, s1, e, g1, u1);
+                }
+              }
+            } else {
+#pragma unroll 1
+              for (int r = 0; r < kRows; ++r) {
+                const int rr = min(r, rows - 1);
+                float v0, v1;
+                dot_row_pair(rr, v0, v1);
+                if (r == kRows - 1 &&
+                    (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                  ggml_cuda_pdl_lc();
+                }
+                if (lane == 0 && r < rows) {
+                  const auto write_one = [&](int s, float val) {
+                    float* out = a.y + (static_cast<std::int64_t>(s) * a.n) + n0;
+                    if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                      float u = val;
+                      if (a.slot_weights != nullptr) {
+                        u *= a.slot_weights[s];
+                      }
+                      u *= a.up_scale[e];
+                      const float rv = fmaxf(u, 0.0f);
+                      out[r] = rv * rv;
+                    } else {
+                      out[r] = val;
+                    }
+                  };
+                  write_one(static_cast<int>(grp->slots[0]), v0);
+                  write_one(static_cast<int>(grp->slots[1]), v1);
+                }
+              }
+            }
+            continue;
+          }
+          float sum0[kRows] = {};
+          float sum1[kRows] = {};
+          {
+            const std::uint8_t* code_row[kRows];
+            const std::uint8_t* scale_row[kRows];
+            const std::uint64_t scale_lane_off =
+                a.split_scales ? static_cast<std::uint64_t>(lane)
+                               : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
+                                  static_cast<std::uint64_t>(lane & 3));
+            const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+              const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
+              code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+              scale_row[r] = ScaleRowBase(scales_base, static_cast<std::uint64_t>(row0 + rr),
+                                          static_cast<std::uint64_t>(blocks), a.split_scales) +
+                             scale_lane_off;
+            }
+            const auto load_w = [&](int b, uint2(&out_qs)[kRows], std::uint32_t& out_ss) {
+              out_ss = 0;
+#pragma unroll
+              for (int r = 0; r < kRows; ++r) {
+                out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
+                const std::uint8_t s = __ldg(scale_row[r]);
+                scale_row[r] += scale_step;
+                out_ss |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
+              }
+            };
+            if (lane < blocks) {
+              uint2 qs[kRows];
+              std::uint32_t ss_packed = 0;
+              load_w(lane, qs, ss_packed);
+              for (int b = lane; b < blocks; b += 32) {
+                const int4 xq0 = a.xq[x0_base + b];
+                const float d0 = a.xd[x0_base + b];
+                const int4 xq1 = a.xq[x1_base + b];
+                const float d1 = a.xd[x1_base + b];
+                uint2 nxt_qs[kRows];
+                std::uint32_t nxt_ss = 0;
+                const int b_next = b + 32;
+                if (b_next < blocks) {
+                  load_w(b_next, nxt_qs, nxt_ss);
+                }
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                  const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+                  const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+                  const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                      (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
                   int dot0 = ggml_cuda_dp4a(lo.x, xq0.x, 0);
                   dot0 = ggml_cuda_dp4a(lo.y, xq0.y, dot0);
                   dot0 = ggml_cuda_dp4a(hi.x, xq0.z, dot0);
                   dot0 = ggml_cuda_dp4a(hi.y, xq0.w, dot0);
-                  a0 = fmaf(static_cast<float>(dot0), sc * d0, a0);
-                }
-                {
-                  const int4 xq1 = a.xq[x1_base + b0 + sub];
-                  const float d1 = a.xd[x1_base + b0 + sub];
+                  sum0[r] = fmaf(static_cast<float>(dot0), sc * d0, sum0[r]);
                   int dot1 = ggml_cuda_dp4a(lo.x, xq1.x, 0);
                   dot1 = ggml_cuda_dp4a(lo.y, xq1.y, dot1);
                   dot1 = ggml_cuda_dp4a(hi.x, xq1.z, dot1);
                   dot1 = ggml_cuda_dp4a(hi.y, xq1.w, dot1);
-                  a1 = fmaf(static_cast<float>(dot1), sc * d1, a1);
+                  sum1[r] = fmaf(static_cast<float>(dot1), sc * d1, sum1[r]);
+                }
+                if (b_next < blocks) {
+#pragma unroll
+                  for (int r = 0; r < kRows; ++r) {
+                    qs[r] = nxt_qs[r];
+                  }
+                  ss_packed = nxt_ss;
                 }
               }
             }
+          }
+          if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
+            ggml_cuda_pdl_lc();
+          }
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-              a0 += __shfl_xor_sync(0xffffffffu, a0, offset, 32);
-              a1 += __shfl_xor_sync(0xffffffffu, a1, offset, 32);
+              sum0[r] += __shfl_xor_sync(0xffffffffu, sum0[r], offset, 32);
+              sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
             }
-            out0 = a0;
-            out1 = a1;
-          };
-          if constexpr (kGlu) {
-#pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
-              const int rr0 = min(half, rows - 1);
-              float g0, g1, u0, u1;
-              dot_row_pair(rr0, g0, g1);
-              dot_row_pair(rr0 + a.n, u0, u1);
-              if (half == 1 &&
-                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-                ggml_cuda_pdl_lc();
-              }
-              if (lane == 0 && half < rows) {
-                const int s0 = static_cast<int>(grp->slots[0]);
-                const int s1 = static_cast<int>(grp->slots[1]);
-                a.y[(static_cast<std::int64_t>(s0) * a.n) + n0 + half] =
-                    GemvSwiglu(a, s0, e, g0, u0);
-                a.y[(static_cast<std::int64_t>(s1) * a.n) + n0 + half] =
-                    GemvSwiglu(a, s1, e, g1, u1);
-              }
-            }
-          } else {
-#pragma unroll 1
-            for (int r = 0; r < kRows; ++r) {
-              const int rr = min(r, rows - 1);
-              float v0, v1;
-              dot_row_pair(rr, v0, v1);
-              if (r == kRows - 1 &&
-                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-                ggml_cuda_pdl_lc();
-              }
-              if (lane == 0 && r < rows) {
-                const auto write_one = [&](int s, float val) {
-                  float* out = a.y + (static_cast<std::int64_t>(s) * a.n) + n0;
-                  if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                    float u = val;
+          }
+          if (lane == 0) {
+            const int pair_slots[2] = {static_cast<int>(grp->slots[0]),
+                                       static_cast<int>(grp->slots[1])};
+            for (int m = 0; m < 2; ++m) {
+              const int s = pair_slots[m];
+              float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
+                                     : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
+#pragma unroll
+              for (int r = 0; r < kOutputs; ++r) {
+                if (r < rows) {
+                  const float v0 = m == 0 ? sum0[r] : sum1[r];
+                  if constexpr (kGlu) {
+                    const float v1 = m == 0 ? sum0[r + kOutputs] : sum1[r + kOutputs];
+                    out[r] = GemvSwiglu(a, s, e, v0, v1);
+                  } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                    float u = v0;
                     if (a.slot_weights != nullptr) {
                       u *= a.slot_weights[s];
                     }
@@ -1800,126 +1913,12 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
                     const float rv = fmaxf(u, 0.0f);
                     out[r] = rv * rv;
                   } else {
-                    out[r] = val;
+                    out[r] = v0;
                   }
-                };
-                write_one(static_cast<int>(grp->slots[0]), v0);
-                write_one(static_cast<int>(grp->slots[1]), v1);
-              }
-            }
-          }
-          continue;
-        }
-        float sum0[kRows] = {};
-        float sum1[kRows] = {};
-        {
-          const std::uint8_t* code_row[kRows];
-          const std::uint8_t* scale_row[kRows];
-          const std::uint64_t scale_lane_off = a.split_scales
-                                                   ? static_cast<std::uint64_t>(lane)
-                                                   : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
-                                                      static_cast<std::uint64_t>(lane & 3));
-          const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
-#pragma unroll
-          for (int r = 0; r < kRows; ++r) {
-            const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-            code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-            scale_row[r] = ScaleRowBase(scales_base, static_cast<std::uint64_t>(row0 + rr),
-                                        static_cast<std::uint64_t>(blocks), a.split_scales) +
-                           scale_lane_off;
-          }
-          const auto load_w = [&](int b, uint2(&out_qs)[kRows], std::uint32_t& out_ss) {
-            out_ss = 0;
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-              out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
-              const std::uint8_t s = __ldg(scale_row[r]);
-              scale_row[r] += scale_step;
-              out_ss |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
-            }
-          };
-          if (lane < blocks) {
-            uint2 qs[kRows];
-            std::uint32_t ss_packed = 0;
-            load_w(lane, qs, ss_packed);
-            for (int b = lane; b < blocks; b += 32) {
-              const int4 xq0 = a.xq[x0_base + b];
-              const float d0 = a.xd[x0_base + b];
-              const int4 xq1 = a.xq[x1_base + b];
-              const float d1 = a.xd[x1_base + b];
-              uint2 nxt_qs[kRows];
-              std::uint32_t nxt_ss = 0;
-              const int b_next = b + 32;
-              if (b_next < blocks) {
-                load_w(b_next, nxt_qs, nxt_ss);
-              }
-#pragma unroll
-              for (int r = 0; r < kRows; ++r) {
-                const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-                const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-                const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
-                    (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
-                int dot0 = ggml_cuda_dp4a(lo.x, xq0.x, 0);
-                dot0 = ggml_cuda_dp4a(lo.y, xq0.y, dot0);
-                dot0 = ggml_cuda_dp4a(hi.x, xq0.z, dot0);
-                dot0 = ggml_cuda_dp4a(hi.y, xq0.w, dot0);
-                sum0[r] = fmaf(static_cast<float>(dot0), sc * d0, sum0[r]);
-                int dot1 = ggml_cuda_dp4a(lo.x, xq1.x, 0);
-                dot1 = ggml_cuda_dp4a(lo.y, xq1.y, dot1);
-                dot1 = ggml_cuda_dp4a(hi.x, xq1.z, dot1);
-                dot1 = ggml_cuda_dp4a(hi.y, xq1.w, dot1);
-                sum1[r] = fmaf(static_cast<float>(dot1), sc * d1, sum1[r]);
-              }
-              if (b_next < blocks) {
-#pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                  qs[r] = nxt_qs[r];
-                }
-                ss_packed = nxt_ss;
-              }
-            }
-          }
-        }
-        if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
-          ggml_cuda_pdl_lc();
-        }
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-          for (int offset = 16; offset > 0; offset >>= 1) {
-            sum0[r] += __shfl_xor_sync(0xffffffffu, sum0[r], offset, 32);
-            sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
-          }
-        }
-        if (lane == 0) {
-          const int pair_slots[2] = {static_cast<int>(grp->slots[0]),
-                                     static_cast<int>(grp->slots[1])};
-          for (int m = 0; m < 2; ++m) {
-            const int s = pair_slots[m];
-            float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
-                                   : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
-#pragma unroll
-            for (int r = 0; r < kOutputs; ++r) {
-              if (r < rows) {
-                const float v0 = m == 0 ? sum0[r] : sum1[r];
-                if constexpr (kGlu) {
-                  const float v1 = m == 0 ? sum0[r + kOutputs] : sum1[r + kOutputs];
-                  out[r] = GemvSwiglu(a, s, e, v0, v1);
-                } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                  float u = v0;
-                  if (a.slot_weights != nullptr) {
-                    u *= a.slot_weights[s];
-                  }
-                  u *= a.up_scale[e];
-                  const float rv = fmaxf(u, 0.0f);
-                  out[r] = rv * rv;
-                } else {
-                  out[r] = v0;
                 }
               }
             }
           }
-        }
         }
         if constexpr (kQuantOut) {
           flush_qout(tile_n0, 2);
@@ -1950,238 +1949,241 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
       }
       const int n0 = tile_n0 + (warp * kOutputs);
       if (n0 < a.n) {
-      const int rows = min(kOutputs, a.n - n0);
-      const int row0 = a.row0 + n0;
-      const std::uint8_t* codes =
-          w + a.codes + (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
-      if constexpr (kVec4) {
-        const int quads = blocks / 4;
-        const std::uint32_t scale_g_stride = a.split_scales ? 4U : 512U;
-        const auto dot_row_m = [&](int rr, float (&out_sum)[kMaxMatched]) {
-#pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-            out_sum[m] = 0.0f;
-          }
-          const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-          const std::uint8_t* s_row =
-              ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
-                           static_cast<std::uint64_t>(blocks), a.split_scales);
-#pragma unroll 1
-          for (int g = lane; g < quads; g += 32) {
-            const ExpertCodes256 q = LoadExpertCodes256(
-                c_row + (static_cast<std::uint32_t>(g) * 32U), a.codes_32b_aligned);
-            const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
-                s_row + (static_cast<std::uint32_t>(g) * scale_g_stride)));
-            const int b0 = 4 * g;
+        const int rows = min(kOutputs, a.n - n0);
+        const int row0 = a.row0 + n0;
+        const std::uint8_t* codes =
+            w + a.codes + (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
+        if constexpr (kVec4) {
+          const int quads = blocks / 4;
+          const std::uint32_t scale_g_stride = a.split_scales ? 4U : 512U;
+          const auto dot_row_m = [&](int rr, float (&out_sum)[kMaxMatched]) {
 #pragma unroll
             for (int m = 0; m < kMaxMatched; ++m) {
-              if (m < m_count) {
-                const int x_base = sh_xbase[warp][m];
-                float acc = out_sum[m];
-#pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                  const int4 xqm = a.xq[x_base + b0 + sub];
-                  const float dm = a.xd[x_base + b0 + sub];
-                  const auto sb = static_cast<std::uint8_t>(
-                      (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU);
-                  acc = Nvfp4DotBlock(q.w[2 * sub], q.w[(2 * sub) + 1], sb, xqm, dm, acc);
-                }
-                out_sum[m] = acc;
-              }
+              out_sum[m] = 0.0f;
             }
-          }
-#pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-            if (m < m_count) {
-#pragma unroll
-              for (int offset = 16; offset > 0; offset >>= 1) {
-                out_sum[m] += __shfl_xor_sync(0xffffffffu, out_sum[m], offset, 32);
-              }
-            }
-          }
-        };
-        if constexpr (kGlu) {
-          __shared__ float sh_gate[8][kMaxMatched];
+            const std::uint8_t* c_row = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+            const std::uint8_t* s_row =
+                ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
+                             static_cast<std::uint64_t>(blocks), a.split_scales);
 #pragma unroll 1
-          for (int half = 0; half < 2; ++half) {
-            const int rr0 = min(half, rows - 1);
-            float sum_r[kMaxMatched];
-            dot_row_m(rr0, sum_r);
-            if (lane == 0) {
-#pragma unroll
-              for (int m = 0; m < kMaxMatched; ++m) {
-                sh_gate[warp][m] = sum_r[m];
-              }
-            }
-            dot_row_m(rr0 + a.n, sum_r);
-            if (half == 1 &&
-                (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-              ggml_cuda_pdl_lc();
-            }
-            if (lane == 0 && half < rows) {
+            for (int g = lane; g < quads; g += 32) {
+              const ExpertCodes256 q = LoadExpertCodes256(
+                  c_row + (static_cast<std::uint32_t>(g) * 32U), a.codes_32b_aligned);
+              const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
+                  s_row + (static_cast<std::uint32_t>(g) * scale_g_stride)));
+              const int b0 = 4 * g;
 #pragma unroll
               for (int m = 0; m < kMaxMatched; ++m) {
                 if (m < m_count) {
-                  const int s = static_cast<int>(grp->slots[m]);
-                  a.y[(static_cast<std::int64_t>(s) * a.n) + n0 + half] =
-                      GemvSwiglu(a, s, e, sh_gate[warp][m], sum_r[m]);
+                  const int x_base = sh_xbase[warp][m];
+                  float acc = out_sum[m];
+#pragma unroll
+                  for (int sub = 0; sub < 4; ++sub) {
+                    const int4 xqm = a.xq[x_base + b0 + sub];
+                    const float dm = a.xd[x_base + b0 + sub];
+                    const auto sb = static_cast<std::uint8_t>(
+                        (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU);
+                    acc = Nvfp4DotBlock(q.w[2 * sub], q.w[(2 * sub) + 1], sb, xqm, dm, acc);
+                  }
+                  out_sum[m] = acc;
                 }
+              }
+            }
+#pragma unroll
+            for (int m = 0; m < kMaxMatched; ++m) {
+              if (m < m_count) {
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                  out_sum[m] += __shfl_xor_sync(0xffffffffu, out_sum[m], offset, 32);
+                }
+              }
+            }
+          };
+          if constexpr (kGlu) {
+            __shared__ float sh_gate[8][kMaxMatched];
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+              const int rr0 = min(half, rows - 1);
+              float sum_r[kMaxMatched];
+              dot_row_m(rr0, sum_r);
+              if (lane == 0) {
+#pragma unroll
+                for (int m = 0; m < kMaxMatched; ++m) {
+                  sh_gate[warp][m] = sum_r[m];
+                }
+              }
+              dot_row_m(rr0 + a.n, sum_r);
+              if (half == 1 &&
+                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                ggml_cuda_pdl_lc();
+              }
+              if (lane == 0 && half < rows) {
+#pragma unroll
+                for (int m = 0; m < kMaxMatched; ++m) {
+                  if (m < m_count) {
+                    const int s = static_cast<int>(grp->slots[m]);
+                    a.y[(static_cast<std::int64_t>(s) * a.n) + n0 + half] =
+                        GemvSwiglu(a, s, e, sh_gate[warp][m], sum_r[m]);
+                  }
+                }
+              }
+            }
+          } else {
+#pragma unroll 1
+            for (int r = 0; r < kRows; ++r) {
+              const int rr = min(r, rows - 1);
+              float sum_r[kMaxMatched];
+              dot_row_m(rr, sum_r);
+              if (r == kRows - 1 &&
+                  (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+                ggml_cuda_pdl_lc();
+              }
+              if (lane == 0 && r < rows) {
+                const bool is_relu2 = a.glu_kind == static_cast<int>(MoeGluKind::kRelu2);
+                const float u_sc = is_relu2 ? a.up_scale[e] : 1.0f;
+                const auto write_m = [&](int m, float val) {
+                  if (m < m_count) {
+                    const int s = static_cast<int>(grp->slots[m]);
+                    float out_v = val;
+                    if (is_relu2) {
+                      if (a.slot_weights != nullptr) {
+                        out_v *= a.slot_weights[s];
+                      }
+                      out_v *= u_sc;
+                      const float rv = fmaxf(out_v, 0.0f);
+                      out_v = rv * rv;
+                    }
+                    a.y[(static_cast<std::int64_t>(s) * a.n) + n0 + r] = out_v;
+                  }
+                };
+                write_m(0, sum_r[0]);
+                write_m(1, sum_r[1]);
+                write_m(2, sum_r[2]);
+                write_m(3, sum_r[3]);
               }
             }
           }
         } else {
+          constexpr int kPassRows = 2;
+          static_assert(kRows == 2 * kPassRows);
+          const std::uint64_t scale_lane_off = a.split_scales
+                                                   ? static_cast<std::uint64_t>(lane)
+                                                   : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
+                                                      static_cast<std::uint64_t>(lane & 3));
+          const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
 #pragma unroll 1
-          for (int r = 0; r < kRows; ++r) {
-            const int rr = min(r, rows - 1);
-            float sum_r[kMaxMatched];
-            dot_row_m(rr, sum_r);
-            if (r == kRows - 1 &&
+          for (int pass = 0; pass < 2; ++pass) {
+            float sum_m[kMaxMatched][kPassRows];
+#pragma unroll
+            for (int m = 0; m < kMaxMatched; ++m) {
+#pragma unroll
+              for (int r = 0; r < kPassRows; ++r) {
+                sum_m[m][r] = 0.0f;
+              }
+            }
+            {
+              const std::uint8_t* code_row[kPassRows];
+              const std::uint8_t* scale_row[kPassRows];
+#pragma unroll
+              for (int r = 0; r < kPassRows; ++r) {
+                const int rr = kGlu ? (min(pass, rows - 1) + (r == 1 ? a.n : 0))
+                                    : min((2 * pass) + r, rows - 1);
+                code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+                scale_row[r] = ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
+                                            static_cast<std::uint64_t>(blocks), a.split_scales) +
+                               scale_lane_off;
+              }
+              const auto load_w = [&](int b, uint2(&out_qs)[kPassRows], std::uint32_t& out_ss) {
+                out_ss = 0;
+#pragma unroll
+                for (int r = 0; r < kPassRows; ++r) {
+                  out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
+                  const std::uint8_t s = __ldg(scale_row[r]);
+                  scale_row[r] += scale_step;
+                  out_ss |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
+                }
+              };
+              if (lane < blocks) {
+                uint2 qs[kPassRows];
+                std::uint32_t ss_packed = 0;
+                load_w(lane, qs, ss_packed);
+                for (int b = lane; b < blocks; b += 32) {
+                  uint2 nxt_qs[kPassRows];
+                  std::uint32_t nxt_ss = 0;
+                  const int b_next = b + 32;
+                  if (b_next < blocks) {
+                    load_w(b_next, nxt_qs, nxt_ss);
+                  }
+#pragma unroll
+                  for (int r = 0; r < kPassRows; ++r) {
+                    const int2 lo_r =
+                        get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+                    const int2 hi_r =
+                        get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+                    const float sc_r = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                        (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
+#pragma unroll
+                    for (int m = 0; m < kMaxMatched; ++m) {
+                      if (m < m_count) {
+                        const int x_base = sh_xbase[warp][m];
+                        const int4 xqm = a.xq[x_base + b];
+                        const float dm = a.xd[x_base + b];
+                        int dot = ggml_cuda_dp4a(lo_r.x, xqm.x, 0);
+                        dot = ggml_cuda_dp4a(lo_r.y, xqm.y, dot);
+                        dot = ggml_cuda_dp4a(hi_r.x, xqm.z, dot);
+                        dot = ggml_cuda_dp4a(hi_r.y, xqm.w, dot);
+                        sum_m[m][r] = fmaf(static_cast<float>(dot), sc_r * dm, sum_m[m][r]);
+                      }
+                    }
+                  }
+                  if (b_next < blocks) {
+#pragma unroll
+                    for (int r = 0; r < kPassRows; ++r) {
+                      qs[r] = nxt_qs[r];
+                    }
+                    ss_packed = nxt_ss;
+                  }
+                }
+              }
+            }
+            if (pass == 1 &&
                 (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
               ggml_cuda_pdl_lc();
             }
-            if (lane == 0 && r < rows) {
-              const bool is_relu2 = a.glu_kind == static_cast<int>(MoeGluKind::kRelu2);
-              const float u_sc = is_relu2 ? a.up_scale[e] : 1.0f;
-              const auto write_m = [&](int m, float val) {
-                if (m < m_count) {
-                  const int s = static_cast<int>(grp->slots[m]);
-                  float out_v = val;
-                  if (is_relu2) {
-                    if (a.slot_weights != nullptr) {
-                      out_v *= a.slot_weights[s];
-                    }
-                    out_v *= u_sc;
-                    const float rv = fmaxf(out_v, 0.0f);
-                    out_v = rv * rv;
-                  }
-                  a.y[(static_cast<std::int64_t>(s) * a.n) + n0 + r] = out_v;
-                }
-              };
-              write_m(0, sum_r[0]);
-              write_m(1, sum_r[1]);
-              write_m(2, sum_r[2]);
-              write_m(3, sum_r[3]);
-            }
-          }
-        }
-      } else {
-        constexpr int kPassRows = 2;
-        static_assert(kRows == 2 * kPassRows);
-        const std::uint64_t scale_lane_off =
-            a.split_scales ? static_cast<std::uint64_t>(lane)
-                           : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
-                              static_cast<std::uint64_t>(lane & 3));
-        const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
-#pragma unroll 1
-        for (int pass = 0; pass < 2; ++pass) {
-          float sum_m[kMaxMatched][kPassRows];
 #pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-#pragma unroll
-            for (int r = 0; r < kPassRows; ++r) {
-              sum_m[m][r] = 0.0f;
-            }
-          }
-          {
-            const std::uint8_t* code_row[kPassRows];
-            const std::uint8_t* scale_row[kPassRows];
-#pragma unroll
-            for (int r = 0; r < kPassRows; ++r) {
-              const int rr = kGlu ? (min(pass, rows - 1) + (r == 1 ? a.n : 0))
-                                  : min((2 * pass) + r, rows - 1);
-              code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-              scale_row[r] = ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
-                                          static_cast<std::uint64_t>(blocks), a.split_scales) +
-                             scale_lane_off;
-            }
-            const auto load_w = [&](int b, uint2 (&out_qs)[kPassRows], std::uint32_t& out_ss) {
-              out_ss = 0;
-#pragma unroll
-              for (int r = 0; r < kPassRows; ++r) {
-                out_qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
-                const std::uint8_t s = __ldg(scale_row[r]);
-                scale_row[r] += scale_step;
-                out_ss |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
-              }
-            };
-            if (lane < blocks) {
-              uint2 qs[kPassRows];
-              std::uint32_t ss_packed = 0;
-              load_w(lane, qs, ss_packed);
-              for (int b = lane; b < blocks; b += 32) {
-                uint2 nxt_qs[kPassRows];
-                std::uint32_t nxt_ss = 0;
-                const int b_next = b + 32;
-                if (b_next < blocks) {
-                  load_w(b_next, nxt_qs, nxt_ss);
-                }
+            for (int m = 0; m < kMaxMatched; ++m) {
+              if (m < m_count) {
 #pragma unroll
                 for (int r = 0; r < kPassRows; ++r) {
-                  const int2 lo_r = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-                  const int2 hi_r = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-                  const float sc_r = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
-                      (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
 #pragma unroll
-                  for (int m = 0; m < kMaxMatched; ++m) {
-                    if (m < m_count) {
-                      const int x_base = sh_xbase[warp][m];
-                      const int4 xqm = a.xq[x_base + b];
-                      const float dm = a.xd[x_base + b];
-                      int dot = ggml_cuda_dp4a(lo_r.x, xqm.x, 0);
-                      dot = ggml_cuda_dp4a(lo_r.y, xqm.y, dot);
-                      dot = ggml_cuda_dp4a(hi_r.x, xqm.z, dot);
-                      dot = ggml_cuda_dp4a(hi_r.y, xqm.w, dot);
-                      sum_m[m][r] = fmaf(static_cast<float>(dot), sc_r * dm, sum_m[m][r]);
+                  for (int offset = 16; offset > 0; offset >>= 1) {
+                    sum_m[m][r] += __shfl_xor_sync(0xffffffffu, sum_m[m][r], offset, 32);
+                  }
+                }
+                if (lane == 0) {
+                  const int s = static_cast<int>(grp->slots[m]);
+                  float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
+                                         : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
+                  if constexpr (kGlu) {
+                    if (pass < rows) {
+                      out[pass] = GemvSwiglu(a, s, e, sum_m[m][0], sum_m[m][1]);
                     }
-                  }
-                }
-                if (b_next < blocks) {
+                  } else {
 #pragma unroll
-                  for (int r = 0; r < kPassRows; ++r) {
-                    qs[r] = nxt_qs[r];
-                  }
-                  ss_packed = nxt_ss;
-                }
-              }
-            }
-          }
-          if (pass == 1 &&
-              (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-            ggml_cuda_pdl_lc();
-          }
-#pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-            if (m < m_count) {
-#pragma unroll
-              for (int r = 0; r < kPassRows; ++r) {
-#pragma unroll
-                for (int offset = 16; offset > 0; offset >>= 1) {
-                  sum_m[m][r] += __shfl_xor_sync(0xffffffffu, sum_m[m][r], offset, 32);
-                }
-              }
-              if (lane == 0) {
-                const int s = static_cast<int>(grp->slots[m]);
-                float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
-                                       : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
-                if constexpr (kGlu) {
-                  if (pass < rows) {
-                    out[pass] = GemvSwiglu(a, s, e, sum_m[m][0], sum_m[m][1]);
-                  }
-                } else {
-#pragma unroll
-                  for (int r = 0; r < kPassRows; ++r) {
-                    const int out_r = (2 * pass) + r;
-                    if (out_r < rows) {
-                      if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                        float u = sum_m[m][r];
-                        if (a.slot_weights != nullptr) {
-                          u *= a.slot_weights[s];
+                    for (int r = 0; r < kPassRows; ++r) {
+                      const int out_r = (2 * pass) + r;
+                      if (out_r < rows) {
+                        if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                          float u = sum_m[m][r];
+                          if (a.slot_weights != nullptr) {
+                            u *= a.slot_weights[s];
+                          }
+                          u *= a.up_scale[e];
+                          const float rv = fmaxf(u, 0.0f);
+                          out[out_r] = rv * rv;
+                        } else {
+                          out[out_r] = sum_m[m][r];
                         }
-                        u *= a.up_scale[e];
-                        const float rv = fmaxf(u, 0.0f);
-                        out[out_r] = rv * rv;
-                      } else {
-                        out[out_r] = sum_m[m][r];
                       }
                     }
                   }
@@ -2190,7 +2192,6 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
             }
           }
         }
-      }
       }
       if constexpr (kQuantOut) {
         flush_qout(tile_n0, m_count);
@@ -2229,108 +2230,110 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
       }
       const int n0 = tile_n0 + (warp * kOutputs);
       if (n0 < a.n) {
-      const int rows = min(kOutputs, a.n - n0);
-      const int row0 = a.row0 + n0;
-      const std::uint8_t* codes =
-          w + a.codes + (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
-      if constexpr (kVec4) {
-        const int quads = blocks / 4;
-        const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
+        const int rows = min(kOutputs, a.n - n0);
+        const int row0 = a.row0 + n0;
+        const std::uint8_t* codes =
+            w + a.codes + (static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(a.k / 2));
+        if constexpr (kVec4) {
+          const int quads = blocks / 4;
+          const std::uint64_t scale_g_stride = a.split_scales ? 4ULL : 512ULL;
 #pragma unroll 1
-        for (int half = 0; half < 2; ++half) {
-          float sum_h[kMaxMatched][2];
+          for (int half = 0; half < 2; ++half) {
+            float sum_h[kMaxMatched][2];
 #pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-            sum_h[m][0] = 0.0f;
-            sum_h[m][1] = 0.0f;
-          }
-          const int rr0 = kGlu ? min(half, rows - 1) : min(half * 2, rows - 1);
-          const int rr1 = kGlu ? (min(half, rows - 1) + a.n) : min((half * 2) + 1, rows - 1);
-          const std::uint8_t* code_r0 = codes + (static_cast<std::int64_t>(rr0) * (a.k / 2));
-          const std::uint8_t* code_r1 = codes + (static_cast<std::int64_t>(rr1) * (a.k / 2));
-          const std::uint8_t* scale_r0 =
-              ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr0),
-                           static_cast<std::uint64_t>(blocks), a.split_scales);
-          const std::uint8_t* scale_r1 =
-              ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr1),
-                           static_cast<std::uint64_t>(blocks), a.split_scales);
-          const auto accum_row = [&](const std::uint8_t* c_row, const std::uint8_t* s_row, int g,
-                                     int b0, auto&& out_col) {
-            const ExpertCodes256 q = LoadExpertCodes256(c_row + (static_cast<std::int64_t>(g) * 32),
-                                                        a.codes_32b_aligned);
-            const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
-                s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
-#pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-              const int2 lo = get_int_from_table_16(static_cast<int>(q.w[2 * sub]), kvalues_mxfp4);
-              const int2 hi =
-                  get_int_from_table_16(static_cast<int>(q.w[(2 * sub) + 1]), kvalues_mxfp4);
-              const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
-                  (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU));
-#pragma unroll
-              for (int m = 0; m < kMaxMatched; ++m) {
-                if (m < m_count) {
-                  int4 xqm;
-                  float dm;
-                  if constexpr (kSmemX) {
-                    xqm = sh_xq[(m * blocks) + b0 + sub];
-                    dm = sh_d[(m * blocks) + b0 + sub];
-                  } else {
-                    const int x_base = x_base_of(static_cast<int>(grp->slots[m]));
-                    xqm = a.xq[x_base + b0 + sub];
-                    dm = a.xd[x_base + b0 + sub];
-                  }
-                  int dot = ggml_cuda_dp4a(lo.x, xqm.x, 0);
-                  dot = ggml_cuda_dp4a(lo.y, xqm.y, dot);
-                  dot = ggml_cuda_dp4a(hi.x, xqm.z, dot);
-                  dot = ggml_cuda_dp4a(hi.y, xqm.w, dot);
-                  out_col(m) = fmaf(static_cast<float>(dot), sc * dm, out_col(m));
-                }
-              }
+            for (int m = 0; m < kMaxMatched; ++m) {
+              sum_h[m][0] = 0.0f;
+              sum_h[m][1] = 0.0f;
             }
-          };
-#pragma unroll 1
-          for (int g = lane; g < quads; g += 32) {
-            const int b0 = 4 * g;
-            accum_row(code_r0, scale_r0, g, b0, [&](int m) -> float& { return sum_h[m][0]; });
-            accum_row(code_r1, scale_r1, g, b0, [&](int m) -> float& { return sum_h[m][1]; });
-          }
-          if (half == 1 &&
-              (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
-            ggml_cuda_pdl_lc();
-          }
+            const int rr0 = kGlu ? min(half, rows - 1) : min(half * 2, rows - 1);
+            const int rr1 = kGlu ? (min(half, rows - 1) + a.n) : min((half * 2) + 1, rows - 1);
+            const std::uint8_t* code_r0 = codes + (static_cast<std::int64_t>(rr0) * (a.k / 2));
+            const std::uint8_t* code_r1 = codes + (static_cast<std::int64_t>(rr1) * (a.k / 2));
+            const std::uint8_t* scale_r0 =
+                ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr0),
+                             static_cast<std::uint64_t>(blocks), a.split_scales);
+            const std::uint8_t* scale_r1 =
+                ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr1),
+                             static_cast<std::uint64_t>(blocks), a.split_scales);
+            const auto accum_row = [&](const std::uint8_t* c_row, const std::uint8_t* s_row, int g,
+                                       int b0, auto&& out_col) {
+              const ExpertCodes256 q = LoadExpertCodes256(
+                  c_row + (static_cast<std::int64_t>(g) * 32), a.codes_32b_aligned);
+              const std::uint32_t s4 = __ldg(reinterpret_cast<const std::uint32_t*>(
+                  s_row + (static_cast<std::uint64_t>(g) * scale_g_stride)));
 #pragma unroll
-          for (int m = 0; m < kMaxMatched; ++m) {
-            if (m < m_count) {
+              for (int sub = 0; sub < 4; ++sub) {
+                const int2 lo =
+                    get_int_from_table_16(static_cast<int>(q.w[2 * sub]), kvalues_mxfp4);
+                const int2 hi =
+                    get_int_from_table_16(static_cast<int>(q.w[(2 * sub) + 1]), kvalues_mxfp4);
+                const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                    (s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU));
 #pragma unroll
-              for (int p = 0; p < 2; ++p) {
-#pragma unroll
-                for (int offset = 16; offset > 0; offset >>= 1) {
-                  sum_h[m][p] += __shfl_xor_sync(0xffffffffu, sum_h[m][p], offset, 32);
+                for (int m = 0; m < kMaxMatched; ++m) {
+                  if (m < m_count) {
+                    int4 xqm;
+                    float dm;
+                    if constexpr (kSmemX) {
+                      xqm = sh_xq[(m * blocks) + b0 + sub];
+                      dm = sh_d[(m * blocks) + b0 + sub];
+                    } else {
+                      const int x_base = x_base_of(static_cast<int>(grp->slots[m]));
+                      xqm = a.xq[x_base + b0 + sub];
+                      dm = a.xd[x_base + b0 + sub];
+                    }
+                    int dot = ggml_cuda_dp4a(lo.x, xqm.x, 0);
+                    dot = ggml_cuda_dp4a(lo.y, xqm.y, dot);
+                    dot = ggml_cuda_dp4a(hi.x, xqm.z, dot);
+                    dot = ggml_cuda_dp4a(hi.y, xqm.w, dot);
+                    out_col(m) = fmaf(static_cast<float>(dot), sc * dm, out_col(m));
+                  }
                 }
               }
-              if (lane == 0) {
-                const int s = static_cast<int>(grp->slots[m]);
-                float* out = a.y + (static_cast<std::int64_t>(s) * a.n) + n0;
-                if constexpr (kGlu) {
-                  if (half < rows) {
-                    out[half] = GemvSwiglu(a, s, e, sum_h[m][0], sum_h[m][1]);
-                  }
-                } else {
+            };
+#pragma unroll 1
+            for (int g = lane; g < quads; g += 32) {
+              const int b0 = 4 * g;
+              accum_row(code_r0, scale_r0, g, b0, [&](int m) -> float& { return sum_h[m][0]; });
+              accum_row(code_r1, scale_r1, g, b0, [&](int m) -> float& { return sum_h[m][1]; });
+            }
+            if (half == 1 &&
+                (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n)) {
+              ggml_cuda_pdl_lc();
+            }
 #pragma unroll
-                  for (int p = 0; p < 2; ++p) {
-                    const int r_out = (half * 2) + p;
-                    if (r_out < rows) {
-                      if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                        float u = sum_h[m][p];
-                        if (a.slot_weights != nullptr) {
-                          u *= a.slot_weights[s];
+            for (int m = 0; m < kMaxMatched; ++m) {
+              if (m < m_count) {
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                  for (int offset = 16; offset > 0; offset >>= 1) {
+                    sum_h[m][p] += __shfl_xor_sync(0xffffffffu, sum_h[m][p], offset, 32);
+                  }
+                }
+                if (lane == 0) {
+                  const int s = static_cast<int>(grp->slots[m]);
+                  float* out = a.y + (static_cast<std::int64_t>(s) * a.n) + n0;
+                  if constexpr (kGlu) {
+                    if (half < rows) {
+                      out[half] = GemvSwiglu(a, s, e, sum_h[m][0], sum_h[m][1]);
+                    }
+                  } else {
+#pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                      const int r_out = (half * 2) + p;
+                      if (r_out < rows) {
+                        if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                          float u = sum_h[m][p];
+                          if (a.slot_weights != nullptr) {
+                            u *= a.slot_weights[s];
+                          }
+                          u *= a.up_scale[e];
+                          const float rv = fmaxf(u, 0.0f);
+                          out[r_out] = rv * rv;
+                        } else {
+                          out[r_out] = sum_h[m][p];
                         }
-                        u *= a.up_scale[e];
-                        const float rv = fmaxf(u, 0.0f);
-                        out[r_out] = rv * rv;
-                      } else {
-                        out[r_out] = sum_h[m][p];
                       }
                     }
                   }
@@ -2338,125 +2341,124 @@ __global__ void __launch_bounds__(256, (!kSmemX && kMaxMatched <= 4) ? 3 : 2)
               }
             }
           }
-        }
-      } else {
-        float sum[kMaxMatched][kRows];
+        } else {
+          float sum[kMaxMatched][kRows];
 #pragma unroll
-        for (int m = 0; m < kMaxMatched; ++m) {
-#pragma unroll
-          for (int r = 0; r < kRows; ++r) {
-            sum[m][r] = 0.0f;
-          }
-        }
-        {
-          const std::uint8_t* code_row[kRows];
-          const std::uint8_t* scale_row[kRows];
-          const std::uint64_t scale_lane_off = a.split_scales
-                                                   ? static_cast<std::uint64_t>(lane)
-                                                   : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
-                                                      static_cast<std::uint64_t>(lane & 3));
-          const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
-#pragma unroll
-          for (int r = 0; r < kRows; ++r) {
-            const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-            code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
-            scale_row[r] = ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
-                                        static_cast<std::uint64_t>(blocks), a.split_scales) +
-                           scale_lane_off;
-          }
-          for (int b = lane; b < blocks; b += 32) {
-            uint2 qs[kRows];
-            std::uint32_t ss_packed = 0;
+          for (int m = 0; m < kMaxMatched; ++m) {
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-              qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
-              const std::uint8_t s = __ldg(scale_row[r]);
-              scale_row[r] += scale_step;
-              ss_packed |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
+              sum[m][r] = 0.0f;
             }
-            if constexpr (kSmemX) {
-              int2 lo[kRows];
-              int2 hi[kRows];
-              float sc[kRows];
+          }
+          {
+            const std::uint8_t* code_row[kRows];
+            const std::uint8_t* scale_row[kRows];
+            const std::uint64_t scale_lane_off =
+                a.split_scales ? static_cast<std::uint64_t>(lane)
+                               : ((static_cast<std::uint64_t>(lane >> 2) << 9) +
+                                  static_cast<std::uint64_t>(lane & 3));
+            const std::uint64_t scale_step = a.split_scales ? 32ULL : 4096ULL;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+              const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
+              code_row[r] = codes + (static_cast<std::int64_t>(rr) * (a.k / 2));
+              scale_row[r] = ScaleRowBase(scales, static_cast<std::uint64_t>(row0 + rr),
+                                          static_cast<std::uint64_t>(blocks), a.split_scales) +
+                             scale_lane_off;
+            }
+            for (int b = lane; b < blocks; b += 32) {
+              uint2 qs[kRows];
+              std::uint32_t ss_packed = 0;
 #pragma unroll
               for (int r = 0; r < kRows; ++r) {
-                lo[r] = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-                hi[r] = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-                sc[r] = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
-                    (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
+                qs[r] = LoadExpertCodesEvictFirst(code_row[r] + (b * 8));
+                const std::uint8_t s = __ldg(scale_row[r]);
+                scale_row[r] += scale_step;
+                ss_packed |= static_cast<std::uint32_t>(s) << (8U * static_cast<std::uint32_t>(r));
               }
+              if constexpr (kSmemX) {
+                int2 lo[kRows];
+                int2 hi[kRows];
+                float sc[kRows];
 #pragma unroll
-              for (int m = 0; m < kMaxMatched; ++m) {
-                if (m < m_count) {
-                  const int4 xqm = sh_xq[(m * blocks) + b];
-                  const float dm = sh_d[(m * blocks) + b];
-#pragma unroll
-                  for (int r = 0; r < kRows; ++r) {
-                    int dot = ggml_cuda_dp4a(lo[r].x, xqm.x, 0);
-                    dot = ggml_cuda_dp4a(lo[r].y, xqm.y, dot);
-                    dot = ggml_cuda_dp4a(hi[r].x, xqm.z, dot);
-                    dot = ggml_cuda_dp4a(hi[r].y, xqm.w, dot);
-                    sum[m][r] = fmaf(static_cast<float>(dot), sc[r] * dm, sum[m][r]);
-                  }
+                for (int r = 0; r < kRows; ++r) {
+                  lo[r] = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+                  hi[r] = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+                  sc[r] = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                      (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
                 }
-              }
-            } else {
 #pragma unroll
-              for (int m = 0; m < kMaxMatched; ++m) {
-                if (m < m_count) {
-                  const std::int64_t x_base = x_base_of(static_cast<int>(grp->slots[m]));
-                  const int4 xqm = a.xq[x_base + b];
-                  const float dm = a.xd[x_base + b];
+                for (int m = 0; m < kMaxMatched; ++m) {
+                  if (m < m_count) {
+                    const int4 xqm = sh_xq[(m * blocks) + b];
+                    const float dm = sh_d[(m * blocks) + b];
 #pragma unroll
-                  for (int r = 0; r < kRows; ++r) {
-                    const auto sb = static_cast<std::uint8_t>(
-                        (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
-                    sum[m][r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xqm, dm, sum[m][r]);
-                  }
-                }
-              }
-            }
-          }
-        }
-        if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
-          ggml_cuda_pdl_lc();
-        }
-#pragma unroll
-        for (int m = 0; m < kMaxMatched; ++m) {
-          if (m < m_count) {
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-              for (int offset = 16; offset > 0; offset >>= 1) {
-                sum[m][r] += __shfl_xor_sync(0xffffffffu, sum[m][r], offset, 32);
-              }
-            }
-            if (lane == 0) {
-              const int s = static_cast<int>(grp->slots[m]);
-              float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
-                                     : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
-#pragma unroll
-              for (int r = 0; r < kOutputs; ++r) {
-                if (r < rows) {
-                  if constexpr (kGlu) {
-                    out[r] = GemvSwiglu(a, s, e, sum[m][r], sum[m][r + kOutputs]);
-                  } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
-                    float u = sum[m][r];
-                    if (a.slot_weights != nullptr) {
-                      u *= a.slot_weights[s];
+                    for (int r = 0; r < kRows; ++r) {
+                      int dot = ggml_cuda_dp4a(lo[r].x, xqm.x, 0);
+                      dot = ggml_cuda_dp4a(lo[r].y, xqm.y, dot);
+                      dot = ggml_cuda_dp4a(hi[r].x, xqm.z, dot);
+                      dot = ggml_cuda_dp4a(hi[r].y, xqm.w, dot);
+                      sum[m][r] = fmaf(static_cast<float>(dot), sc[r] * dm, sum[m][r]);
                     }
-                    u *= a.up_scale[e];
-                    const float rv = fmaxf(u, 0.0f);
-                    out[r] = rv * rv;
-                  } else {
-                    out[r] = sum[m][r];
+                  }
+                }
+              } else {
+#pragma unroll
+                for (int m = 0; m < kMaxMatched; ++m) {
+                  if (m < m_count) {
+                    const std::int64_t x_base = x_base_of(static_cast<int>(grp->slots[m]));
+                    const int4 xqm = a.xq[x_base + b];
+                    const float dm = a.xd[x_base + b];
+#pragma unroll
+                    for (int r = 0; r < kRows; ++r) {
+                      const auto sb = static_cast<std::uint8_t>(
+                          (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU);
+                      sum[m][r] = Nvfp4DotBlock(qs[r].x, qs[r].y, sb, xqm, dm, sum[m][r]);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (tile == tile0 + kTiles - 1 || ((((tile + 1) * 8) + warp) * kOutputs) >= a.n) {
+            ggml_cuda_pdl_lc();
+          }
+#pragma unroll
+          for (int m = 0; m < kMaxMatched; ++m) {
+            if (m < m_count) {
+#pragma unroll
+              for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                  sum[m][r] += __shfl_xor_sync(0xffffffffu, sum[m][r], offset, 32);
+                }
+              }
+              if (lane == 0) {
+                const int s = static_cast<int>(grp->slots[m]);
+                float* out = kQuantOut ? &sh_qout[m][warp * kOutputs]
+                                       : (a.y + (static_cast<std::int64_t>(s) * a.n) + n0);
+#pragma unroll
+                for (int r = 0; r < kOutputs; ++r) {
+                  if (r < rows) {
+                    if constexpr (kGlu) {
+                      out[r] = GemvSwiglu(a, s, e, sum[m][r], sum[m][r + kOutputs]);
+                    } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                      float u = sum[m][r];
+                      if (a.slot_weights != nullptr) {
+                        u *= a.slot_weights[s];
+                      }
+                      u *= a.up_scale[e];
+                      const float rv = fmaxf(u, 0.0f);
+                      out[r] = rv * rv;
+                    } else {
+                      out[r] = sum[m][r];
+                    }
                   }
                 }
               }
             }
           }
         }
-      }
       }
       if constexpr (kQuantOut) {
         flush_qout(tile_n0, m_count);
@@ -2674,8 +2676,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
   const int slots = used * tokens;
   std::uint64_t scratch = static_cast<std::uint64_t>(moe::GroupedGemmScratch(experts, device.nsm));
   if (moe::Nvfp4GroupedMmaAvailable() && experts >= 32) {
-    scratch = std::max(scratch,
-                       static_cast<std::uint64_t>(moe::Nvfp4GroupedGemmScratch(experts, slots)));
+    scratch =
+        std::max(scratch, static_cast<std::uint64_t>(moe::Nvfp4GroupedGemmScratch(experts, slots)));
     if (LlmpOpOf(node->src[0]) == LlmpOp::kMoeQuantize) {
       // Gate+up MoeGemm is fused into RunMoeGluQuantize whenever
       // UseNvfp4FusedGateUp is active; always include fused scratch here so
@@ -2946,8 +2948,7 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
       return ran;
     }
     if (status > 0) {
-      return Refused(
-          std::format("fused NVFP4 grouped MMA GLU+quant refused (status {})", status));
+      return Refused(std::format("fused NVFP4 grouped MMA GLU+quant refused (status {})", status));
     }
     return {};
   }
@@ -3090,8 +3091,9 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
   const bool expert_major = MoeGemvExpertMajor(w_check->ne[1], ids_check->ne[0], ids_check->ne[1]);
   const bool prequant_out = expert_major && IsMoeGemvPreQuantOut(node);
   const bool prequant_in = expert_major && IsMoeGemvPreQuantIn(node);
-  const MoeGemvScratchLayout layout =
-      (expert_major && !prequant_in) ? MoeGemvScratchOf(x_check, ids_check) : MoeGemvScratchLayout{};
+  const MoeGemvScratchLayout layout = (expert_major && !prequant_in)
+                                          ? MoeGemvScratchOf(x_check, ids_check)
+                                          : MoeGemvScratchLayout{};
   const std::uint64_t scratch = layout.total_bytes;
   return launch.Run(base::Bytes(scratch), [node, expert_major, prequant_out, prequant_in,
                                            layout](ggml_backend_cuda_context& context) {
@@ -3484,8 +3486,8 @@ __global__ void Mxfp8MoeGluQuantizeKernel(const float* __restrict__ d,
   const float inv_gc = gate_cap > 0.0f ? 1.0f / gate_cap : 0.0f;
   const float inv_uc = up_cap > 0.0f ? 1.0f / up_cap : 0.0f;
   const bool relu2 = glu_kind == static_cast<int>(MoeGluKind::kRelu2);
-  const float* d_row =
-      relu2 ? (d + (static_cast<std::int64_t>(row) * f)) : (d + (static_cast<std::int64_t>(row) * 2 * f));
+  const float* d_row = relu2 ? (d + (static_cast<std::int64_t>(row) * f))
+                             : (d + (static_cast<std::int64_t>(row) * 2 * f));
   for (int b = tid; b < blocks; b += static_cast<int>(blockDim.x)) {
     float4 v[8];
     float amax = 0.0f;
@@ -3505,10 +3507,11 @@ __global__ void Mxfp8MoeGluQuantizeKernel(const float* __restrict__ d,
       for (int i = 0; i < 8; ++i) {
         const float4 g = *reinterpret_cast<const float4*>(d_row + (b * 32) + (i * 4));
         const float4 u = *reinterpret_cast<const float4*>(d_row + f + (b * 32) + (i * 4));
-        v[i] = make_float4(ApplyMxfp8Glu(g.x * w, u.x * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
-                           ApplyMxfp8Glu(g.y * w, u.y * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
-                           ApplyMxfp8Glu(g.z * w, u.z * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
-                           ApplyMxfp8Glu(g.w * w, u.w * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc));
+        v[i] = make_float4(
+            ApplyMxfp8Glu(g.x * w, u.x * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
+            ApplyMxfp8Glu(g.y * w, u.y * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
+            ApplyMxfp8Glu(g.z * w, u.z * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc),
+            ApplyMxfp8Glu(g.w * w, u.w * w, glu_kind, gate_cap, inv_gc, up_cap, inv_uc));
         amax = fmaxf(
             amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
       }
@@ -3697,8 +3700,9 @@ std::expected<void, KernelFailure> RunMxfp8MoeGluQuantize(LaunchContext& launch,
     const Route r = RouteOf(node->src[1]);
     const int f = LlmpOpInt(node, 3);
     const auto slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens);
-    const mxfp8::GroupedRowsLayout q{
-        .k = static_cast<std::uint64_t>(f), .slots = slots, .experts = static_cast<std::uint64_t>(r.experts)};
+    const mxfp8::GroupedRowsLayout q{.k = static_cast<std::uint64_t>(f),
+                                     .slots = slots,
+                                     .experts = static_cast<std::uint64_t>(r.experts)};
     auto* base = static_cast<std::uint8_t*>(node->data);
     auto* codes = base + q.codes();
     auto* scales = base + q.scales();
@@ -3891,8 +3895,8 @@ __global__ void __launch_bounds__(128)
       for (int base = s & ~31; base < slots && found < max_matched; base += 32) {
         const int idx = base + tid;
         const std::uint32_t done_mask = sh_done[base >> 5];
-        const bool match = (idx >= s) && (idx < slots) && ((done_mask & (1u << tid)) == 0u) &&
-                           (sh_ids[idx] == e);
+        const bool match =
+            (idx >= s) && (idx < slots) && ((done_mask & (1u << tid)) == 0u) && (sh_ids[idx] == e);
         const std::uint32_t m_ballot = __ballot_sync(0xffffffffu, match);
         if (m_ballot == 0u) {
           continue;
@@ -3962,7 +3966,8 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : (kMaxMatched == 2 
   const int rows = min(kRows, a.n - n0);
   if (e < 0 || e >= a.experts) {
     if (lane < rows) {
-      a.y[(static_cast<std::int64_t>(grp_slots[0]) * a.n) + n0 + lane] = __uint_as_float(0x7fc00000u);
+      a.y[(static_cast<std::int64_t>(grp_slots[0]) * a.n) + n0 + lane] =
+          __uint_as_float(0x7fc00000u);
     }
     return;
   }
@@ -3985,7 +3990,7 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : (kMaxMatched == 2 
                    static_cast<std::uint64_t>(b));
     }
   };
-  const auto load_vec = [&](int v, uint4 (&qs)[kRows], float (&scs)[kRows]) {
+  const auto load_vec = [&](int v, uint4(&qs)[kRows], float (&scs)[kRows]) {
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       const int rr = min(r, rows - 1);
@@ -4239,7 +4244,8 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : (kMaxMatched == 2 
   const int rows = min(kPairs, a.n - n0);
   if (e < 0 || e >= a.experts) {
     if (lane < rows) {
-      a.y[(static_cast<std::int64_t>(grp_slots[0]) * a.n) + n0 + lane] = __uint_as_float(0x7fc00000u);
+      a.y[(static_cast<std::int64_t>(grp_slots[0]) * a.n) + n0 + lane] =
+          __uint_as_float(0x7fc00000u);
     }
     return;
   }
@@ -4261,7 +4267,7 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : (kMaxMatched == 2 
                    static_cast<std::uint64_t>(b));
     }
   };
-  const auto load_vec = [&](int v, uint4 (&qs)[kRows], float (&scs)[kRows]) {
+  const auto load_vec = [&](int v, uint4(&qs)[kRows], float (&scs)[kRows]) {
 #pragma unroll
     for (int p = 0; p < kPairs; ++p) {
       const int rr = min(p, rows - 1);
@@ -4496,91 +4502,86 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemv(const LaunchContext
 std::expected<void, KernelFailure> RunMxfp8MoeGemv(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMxfp8MoeGemv(node); !checked) return checked;
   const Mxfp8MoeGemvScratchLayout layout = Mxfp8MoeGemvScratchOf(node->src[3]);
-  return launch.Run(base::Bytes(layout.total_bytes),
-                    [node, layout](ggml_backend_cuda_context& context) {
-                      const ggml_tensor* codes = node->src[0];
-                      const ggml_tensor* scales = node->src[1];
-                      const ggml_tensor* x = node->src[2];
-                      const ggml_tensor* ids = node->src[3];
-                      const bool atoms = LlmpOpInt(node, 0) == 1;
-                      const int glu_mode = LlmpOpInt(node, 1);
-                      const bool gated_glu = glu_mode == 1 || glu_mode == 2;
-                      const bool relu2 = glu_mode == 3;
-                      const float* slot_weights =
-                          LlmpOpInt(node, 4) != 0 ? static_cast<const float*>(node->src[4]->data)
-                                                  : nullptr;
-                      const int n = static_cast<int>(node->ne[0]);
-                      const int k = static_cast<int>(x->ne[0]);
-                      const int experts = static_cast<int>(codes->ne[1]);
-                      const int used = static_cast<int>(ids->ne[0]);
-                      const int tokens = static_cast<int>(ids->ne[1]);
-                      const int slots = used * tokens;
-                      const int ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t));
-                      Mxfp8MoeGemvArgs args{.codes = static_cast<const std::uint8_t*>(codes->data),
-                                            .scales = static_cast<const std::uint8_t*>(scales->data),
-                                            .codes_stride = codes->nb[1],
-                                            .scales_stride = scales->nb[1],
-                                            .x = static_cast<const float*>(x->data),
-                                            .ids = static_cast<const std::int32_t*>(ids->data),
-                                            .num_groups = nullptr,
-                                            .groups = nullptr,
-                                            .slot_weights = slot_weights,
-                                            .y = static_cast<float*>(node->data),
-                                            .n = n,
-                                            .k = k,
-                                            .experts = experts,
-                                            .used = used,
-                                            .ids_stride = ids_stride,
-                                            .gate_cap = LlmpOpFloat(node, 2),
-                                            .up_cap = LlmpOpFloat(node, 3),
-                                            .glu_kind = glu_mode > 0 ? (glu_mode - 1) : 0,
-                                            .x_per_slot = x->ne[1] != 1};
-                      const std::uint64_t cta_rows = gated_glu ? 16ULL : 32ULL;
-                      const dim3 grid(
-                          static_cast<unsigned>((static_cast<std::uint64_t>(n) + cta_rows - 1ULL) /
-                                                cta_rows),
-                          static_cast<unsigned>(slots));
-                      const ggml_cuda_kernel_launch_params p(grid, dim3(256), 0, context.stream());
-                      auto launch_for = [&](auto matched_tag, auto atoms_tag) {
-                        constexpr int kM = decltype(matched_tag)::value;
-                        constexpr bool kA = decltype(atoms_tag)::value;
-                        if (gated_glu) {
-                          ggml_cuda_kernel_launch(Mxfp8MoeGemvGluExperts<kM, kA>, p, args);
-                        } else if (relu2) {
-                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<kM, kA, true>, p, args);
-                        } else {
-                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<kM, kA, false>, p, args);
-                        }
-                      };
-                      auto dispatch_atoms = [&](auto matched_tag) {
-                        if (atoms) {
-                          launch_for(matched_tag, std::true_type{});
-                        } else {
-                          launch_for(matched_tag, std::false_type{});
-                        }
-                      };
-                      if (tokens == 1) {
-                        dispatch_atoms(std::integral_constant<int, 1>{});
-                        return;
-                      }
-                      ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), layout.total_bytes);
-                      auto* num_groups = reinterpret_cast<int*>(pool.get());
-                      auto* groups =
-                          reinterpret_cast<MoeExpertGroup*>(pool.get() + layout.groups_offset);
-                      const int max_matched = tokens <= 2 ? 2 : 4;
-                      const ggml_cuda_kernel_launch_params gp(dim3(1), dim3(128), 0,
-                                                              context.stream());
-                      ggml_cuda_kernel_launch(Mxfp8MoeBuildGroupsKernel, gp, args.ids,
-                                              args.ids_stride, used, slots, experts, max_matched,
-                                              num_groups, groups);
-                      args.num_groups = num_groups;
-                      args.groups = groups;
-                      if (tokens <= 2) {
-                        dispatch_atoms(std::integral_constant<int, 2>{});
-                      } else {
-                        dispatch_atoms(std::integral_constant<int, 4>{});
-                      }
-                    });
+  return launch.Run(
+      base::Bytes(layout.total_bytes), [node, layout](ggml_backend_cuda_context& context) {
+        const ggml_tensor* codes = node->src[0];
+        const ggml_tensor* scales = node->src[1];
+        const ggml_tensor* x = node->src[2];
+        const ggml_tensor* ids = node->src[3];
+        const bool atoms = LlmpOpInt(node, 0) == 1;
+        const int glu_mode = LlmpOpInt(node, 1);
+        const bool gated_glu = glu_mode == 1 || glu_mode == 2;
+        const bool relu2 = glu_mode == 3;
+        const float* slot_weights =
+            LlmpOpInt(node, 4) != 0 ? static_cast<const float*>(node->src[4]->data) : nullptr;
+        const int n = static_cast<int>(node->ne[0]);
+        const int k = static_cast<int>(x->ne[0]);
+        const int experts = static_cast<int>(codes->ne[1]);
+        const int used = static_cast<int>(ids->ne[0]);
+        const int tokens = static_cast<int>(ids->ne[1]);
+        const int slots = used * tokens;
+        const int ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t));
+        Mxfp8MoeGemvArgs args{.codes = static_cast<const std::uint8_t*>(codes->data),
+                              .scales = static_cast<const std::uint8_t*>(scales->data),
+                              .codes_stride = codes->nb[1],
+                              .scales_stride = scales->nb[1],
+                              .x = static_cast<const float*>(x->data),
+                              .ids = static_cast<const std::int32_t*>(ids->data),
+                              .num_groups = nullptr,
+                              .groups = nullptr,
+                              .slot_weights = slot_weights,
+                              .y = static_cast<float*>(node->data),
+                              .n = n,
+                              .k = k,
+                              .experts = experts,
+                              .used = used,
+                              .ids_stride = ids_stride,
+                              .gate_cap = LlmpOpFloat(node, 2),
+                              .up_cap = LlmpOpFloat(node, 3),
+                              .glu_kind = glu_mode > 0 ? (glu_mode - 1) : 0,
+                              .x_per_slot = x->ne[1] != 1};
+        const std::uint64_t cta_rows = gated_glu ? 16ULL : 32ULL;
+        const dim3 grid(
+            static_cast<unsigned>((static_cast<std::uint64_t>(n) + cta_rows - 1ULL) / cta_rows),
+            static_cast<unsigned>(slots));
+        const ggml_cuda_kernel_launch_params p(grid, dim3(256), 0, context.stream());
+        auto launch_for = [&](auto matched_tag, auto atoms_tag) {
+          constexpr int kM = decltype(matched_tag)::value;
+          constexpr bool kA = decltype(atoms_tag)::value;
+          if (gated_glu) {
+            ggml_cuda_kernel_launch(Mxfp8MoeGemvGluExperts<kM, kA>, p, args);
+          } else if (relu2) {
+            ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<kM, kA, true>, p, args);
+          } else {
+            ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<kM, kA, false>, p, args);
+          }
+        };
+        auto dispatch_atoms = [&](auto matched_tag) {
+          if (atoms) {
+            launch_for(matched_tag, std::true_type{});
+          } else {
+            launch_for(matched_tag, std::false_type{});
+          }
+        };
+        if (tokens == 1) {
+          dispatch_atoms(std::integral_constant<int, 1>{});
+          return;
+        }
+        ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), layout.total_bytes);
+        auto* num_groups = reinterpret_cast<int*>(pool.get());
+        auto* groups = reinterpret_cast<MoeExpertGroup*>(pool.get() + layout.groups_offset);
+        const int max_matched = tokens <= 2 ? 2 : 4;
+        const ggml_cuda_kernel_launch_params gp(dim3(1), dim3(128), 0, context.stream());
+        ggml_cuda_kernel_launch(Mxfp8MoeBuildGroupsKernel, gp, args.ids, args.ids_stride, used,
+                                slots, experts, max_matched, num_groups, groups);
+        args.num_groups = num_groups;
+        args.groups = groups;
+        if (tokens <= 2) {
+          dispatch_atoms(std::integral_constant<int, 2>{});
+        } else {
+          dispatch_atoms(std::integral_constant<int, 4>{});
+        }
+      });
 }
 
 }  // namespace llmp::kernels::ggml

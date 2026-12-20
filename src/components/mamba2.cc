@@ -353,10 +353,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // fuses dt+gate (fused_dt=true) on every prefill segment.
   const bool all_single_row =
       std::ranges::all_of(segments, [](const auto& seg) { return seg.rows == 1; });
-  const bool all_verify =
-      verify || std::ranges::all_of(segments, [](const auto& seg) {
-        return seg.origin_phase == planner::Phase::kVerify;
-      });
+  const bool all_verify = verify || std::ranges::all_of(segments, [](const auto& seg) {
+                            return seg.origin_phase == planner::Phase::kVerify;
+                          });
   const bool shared_dt_gate = one || all_single_row;
   const bool shared_dt_only = !shared_dt_gate && all_verify;
   ir::TensorId dt{};
@@ -385,10 +384,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // Cont(Transpose(rows_of(xbc))); for seg_verify with rows == 1 (anchor-only
     // or 1-row verify), a 1-row transpose is already contiguous in memory.
     const ir::TensorId cols =
-        seg_verify_one
-            ? b.View(proj, Shape({1, conv_ch, 1}), {el, el, conv_ch * el, conv_ch * el},
-                     ((segments[s].first_row * tot) + d_inner) * el)
-            : b.Cont(b.Transpose(rows_of(xbc, s, 1)));
+        seg_verify_one ? b.View(proj, Shape({1, conv_ch, 1}), {el, el, conv_ch * el, conv_ch * el},
+                                ((segments[s].first_row * tot) + d_inner) * el)
+                       : b.Cont(b.Transpose(rows_of(xbc, s, 1)));
     inputs[s] = b.Concat(history[s], cols, 0);
     if (!seg_verify) {
       const ir::TensorDesc it = Desc(b, inputs[s]);
@@ -414,11 +412,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     const bool seg_verify_one = seg_verify && n == 1;
     const ir::TensorId x_ssm =
-        seg_verify_one
-            ? b.View(conv, Shape({d.head_dim, d.heads, 1, 1}),
-                     {el, d.head_dim * el, d_inner * el, d_inner * el}, 0)
-            : b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
-                     {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
+        seg_verify_one ? b.View(conv, Shape({d.head_dim, d.heads, 1, 1}),
+                                {el, d.head_dim * el, d_inner * el, d_inner * el}, 0)
+                       : b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
+                                {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
     const ir::TensorId b_ssm =
         seg_verify_one
             ? b.View(conv, Shape({d.state_size, d.groups, 1, 1}),
@@ -427,15 +424,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                      d_inner * el)
             : b.View(conv, Shape({d.state_size, d.groups, n, 1}),
                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
-    const ir::TensorId c_ssm =
-        seg_verify_one
-            ? b.View(conv, Shape({d.state_size, d.groups, 1, 1}),
-                     {el, d.state_size * el, d.groups * d.state_size * el,
-                      d.groups * d.state_size * el},
-                     (d_inner + (d.groups * d.state_size)) * el)
-            : b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-                     {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                     (d_inner + (d.groups * d.state_size)) * el);
+    const ir::TensorId c_ssm = seg_verify_one
+                                   ? b.View(conv, Shape({d.state_size, d.groups, 1, 1}),
+                                            {el, d.state_size * el, d.groups * d.state_size * el,
+                                             d.groups * d.state_size * el},
+                                            (d_inner + (d.groups * d.state_size)) * el)
+                                   : b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                                            {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                                            (d_inner + (d.groups * d.state_size)) * el);
 
     ir::TensorId seg_dt{};
     ir::TensorId seg_dt_heads{};

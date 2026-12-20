@@ -269,7 +269,7 @@ struct Completion {
   std::uint32_t cached_tokens = 0;       // the prompt's tokens the state already held
   std::uint32_t cache_write_tokens = 0;  // prompt tokens newly written to prefix/continuation cache
   bool stopped = false;                  // ended at the model's stop token
-  LiteralResult literal{};              // empty for chat completions
+  LiteralResult literal{};               // empty for chat completions
   // Set when the request yielded its place (Exchange::Yielding): the
   // counts above are so far, and the response goes on when it continues.
   std::shared_ptr<Yielded> yielded = nullptr;
@@ -1162,7 +1162,7 @@ class Server {
   std::condition_variable drained_;  // a paused channel's output was taken, or it ended
   mutable std::mutex health_mutex_;  // on_health's calls, one at a time
   std::deque<Pending> queue_;
-  std::uint64_t enqueued_ = 0;          // requests ever queued (a waiting cohort's wake)
+  std::uint64_t enqueued_ = 0;  // requests ever queued (a waiting cohort's wake)
   // Set aside for another model's turn, waiting for a substitute (their
   // Pendings are ServeCooperative's): driver-owned under mutex_.
   std::vector<const Channel*> suspended_;

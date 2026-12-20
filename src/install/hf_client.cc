@@ -73,16 +73,14 @@ std::string HexLower(std::span<const unsigned char> bytes) {
 
 bool IsHexLower40(std::string_view s) {
   if (s.size() != 40) return false;
-  return std::ranges::all_of(s, [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
+  return std::ranges::all_of(
+      s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 bool IsHexLower64(std::string_view s) {
   if (s.size() != 64) return false;
-  return std::ranges::all_of(s, [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
+  return std::ranges::all_of(
+      s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 bool IsValidRepoPart(std::string_view part) {
@@ -253,8 +251,8 @@ std::size_t HeaderDownloadCallback(char* buffer, std::size_t size, std::size_t n
     const std::size_t sp = line.find(' ');
     if (sp != std::string_view::npos && sp + 4 <= line.size()) {
       const std::string_view code = line.substr(sp + 1, 3);
-      if (code[0] >= '0' && code[0] <= '9' && code[1] >= '0' && code[1] <= '9' &&
-          code[2] >= '0' && code[2] <= '9') {
+      if (code[0] >= '0' && code[0] <= '9' && code[1] >= '0' && code[1] <= '9' && code[2] >= '0' &&
+          code[2] <= '9') {
         sink->http_status = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
         if (sink->http_status == 200 && sink->resume_offset > 0) {
           sink->server_ignored_range = true;
@@ -406,9 +404,9 @@ std::expected<HfRevisionInfo, std::string> HfClient::FetchRevision(std::string_v
     return std::unexpected("curl_easy_init failed");
   }
 
-  const std::string url = std::format("{}/api/models/{}/revision/{}?blobs=true", options_.endpoint,
-                                      UrlEncodePath(curl.get(), repo),
-                                      UrlEncodeSegment(curl.get(), rev));
+  const std::string url =
+      std::format("{}/api/models/{}/revision/{}?blobs=true", options_.endpoint,
+                  UrlEncodePath(curl.get(), repo), UrlEncodeSegment(curl.get(), rev));
   MemorySink sink;
   std::array<char, CURL_ERROR_SIZE> errbuf{};
   CurlSlist headers;
@@ -439,10 +437,9 @@ std::expected<HfRevisionInfo, std::string> HfClient::FetchRevision(std::string_v
 
   const CURLcode rc = curl_easy_perform(curl.get());
   if (rc != CURLE_OK) {
-    const std::string msg = errbuf[0] != '\0' ? std::string(errbuf.data())
-                                              : std::string(curl_easy_strerror(rc));
-    const std::string safe =
-        options_.token ? RedactToken(msg, *options_.token) : msg;
+    const std::string msg =
+        errbuf[0] != '\0' ? std::string(errbuf.data()) : std::string(curl_easy_strerror(rc));
+    const std::string safe = options_.token ? RedactToken(msg, *options_.token) : msg;
     return std::unexpected(std::format("HF revision request failed: {}", safe));
   }
   if (sink.overflow) {
@@ -565,9 +562,8 @@ std::expected<HfRevisionInfo, std::string> HfClient::FetchRevision(std::string_v
     info.files.push_back(std::move(entry));
   }
 
-  std::ranges::sort(info.files, [](const HfFileEntry& a, const HfFileEntry& b) {
-    return a.path < b.path;
-  });
+  std::ranges::sort(info.files,
+                    [](const HfFileEntry& a, const HfFileEntry& b) { return a.path < b.path; });
   return info;
 }
 
@@ -592,9 +588,8 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
   std::error_code ec;
   std::filesystem::create_directories(partial_path.parent_path(), ec);
   if (ec) {
-    return std::unexpected(
-        std::format("cannot create directory '{}': {}", partial_path.parent_path().string(),
-                    ec.message()));
+    return std::unexpected(std::format("cannot create directory '{}': {}",
+                                       partial_path.parent_path().string(), ec.message()));
   }
 
   CurlHandle curl(curl_easy_init());
@@ -602,18 +597,16 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
     return std::unexpected("curl_easy_init failed");
   }
 
-  const std::string url = std::format("{}/{}/resolve/{}/{}", options_.endpoint,
-                                      UrlEncodePath(curl.get(), rev.repo),
-                                      UrlEncodeSegment(curl.get(), rev.commit),
-                                      UrlEncodePath(curl.get(), file.path));
+  const std::string url =
+      std::format("{}/{}/resolve/{}/{}", options_.endpoint, UrlEncodePath(curl.get(), rev.repo),
+                  UrlEncodeSegment(curl.get(), rev.commit), UrlEncodePath(curl.get(), file.path));
 
   std::uint32_t failures = 0;
   while (true) {
     int fd = ::open(partial_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) {
-      return std::unexpected(
-          std::format("cannot open partial file '{}': {}", partial_path.string(),
-                      std::strerror(errno)));
+      return std::unexpected(std::format("cannot open partial file '{}': {}", partial_path.string(),
+                                         std::strerror(errno)));
     }
     struct FdGuard {
       int fd;
@@ -694,8 +687,8 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
       const CURLcode rc = curl_easy_perform(curl.get());
       if (sink.fs_errno != 0) {
         // Filesystem write error (ENOSPC, EIO, etc.): never retry as network error.
-        return std::unexpected(std::format("write failed for '{}': {}", file.path,
-                                           std::strerror(sink.fs_errno)));
+        return std::unexpected(
+            std::format("write failed for '{}': {}", file.path, std::strerror(sink.fs_errno)));
       }
       if (sink.range_mismatch) {
         std::filesystem::remove(partial_path, ec);
@@ -712,8 +705,8 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
         if (failures <= options_.max_retries) {
           continue;
         }
-        const std::string msg = errbuf[0] != '\0' ? std::string(errbuf.data())
-                                                  : std::string(curl_easy_strerror(rc));
+        const std::string msg =
+            errbuf[0] != '\0' ? std::string(errbuf.data()) : std::string(curl_easy_strerror(rc));
         const std::string safe = options_.token ? RedactToken(msg, *options_.token) : msg;
         return std::unexpected(std::format("download failed for '{}': {}", file.path, safe));
       }
@@ -729,8 +722,7 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
         (void)::ftruncate(fd, 0);
         ++failures;
         if (failures <= options_.max_retries) continue;
-        return std::unexpected(
-            std::format("HF Hub returned HTTP 416 for '{}'", file.path));
+        return std::unexpected(std::format("HF Hub returned HTTP 416 for '{}'", file.path));
       }
       if (http_code >= 500 && http_code < 600) {
         ++failures;
@@ -747,9 +739,8 @@ std::expected<std::string, std::string> HfClient::DownloadFile(
     // Verify exact size.
     if (sink.written != file.size) {
       std::filesystem::remove(partial_path, ec);
-      return std::unexpected(
-          std::format("size mismatch for '{}': got {} bytes, expected {}", file.path, sink.written,
-                      file.size));
+      return std::unexpected(std::format("size mismatch for '{}': got {} bytes, expected {}",
+                                         file.path, sink.written, file.size));
     }
 
     // Verify SHA-256 (for LFS) and Git blob OID (for non-LFS).

@@ -54,12 +54,12 @@ struct AnalyticalMask {
 };
 
 struct Args {
-  const void* q = nullptr;           // F32 or F16 [rows][heads][d] at the strides below (in elements)
-  const void* k = nullptr;           // F16 [cells][kv_heads][d]
-  const void* v = nullptr;           // F16 [cells][kv_heads][d]
-  const void* mask = nullptr;        // F16 [rows][cells] or null (every cell visible, or analytical)
-  const float* sinks = nullptr;      // [heads] or null
-  void* o = nullptr;                 // F32, BF16, or F16 [rows][heads][d] (strides in elements)
+  const void* q = nullptr;       // F32 or F16 [rows][heads][d] at the strides below (in elements)
+  const void* k = nullptr;       // F16 [cells][kv_heads][d]
+  const void* v = nullptr;       // F16 [cells][kv_heads][d]
+  const void* mask = nullptr;    // F16 [rows][cells] or null (every cell visible, or analytical)
+  const float* sinks = nullptr;  // [heads] or null
+  void* o = nullptr;             // F32, BF16, or F16 [rows][heads][d] (strides in elements)
   std::uint32_t* classes = nullptr;  // scratch: TileClassBytes, when there is a mask
   std::int64_t q_row = 0, q_head = 0;
   std::int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;

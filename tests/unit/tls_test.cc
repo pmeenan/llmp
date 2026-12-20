@@ -49,8 +49,8 @@ class TempDir {
  public:
   explicit TempDir(std::string_view tag) {
     const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
-    fs::path base = (scratch != nullptr && scratch[0] != '\0') ? fs::path(scratch)
-                                                               : fs::temp_directory_path();
+    fs::path base =
+        (scratch != nullptr && scratch[0] != '\0') ? fs::path(scratch) : fs::temp_directory_path();
     std::error_code ec;
     fs::create_directories(base, ec);
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -415,8 +415,8 @@ TEST(LocalCaTest, CriticalNameConstraintsDnsOnlyIpOnlyMixedAndReissue) {
     ASSERT_NE(leaf_x509, nullptr);
     ASSERT_NE(ca_x509, nullptr);
 
-    auto* sans =
-        static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(leaf_x509, NID_subject_alt_name, nullptr, nullptr));
+    auto* sans = static_cast<GENERAL_NAMES*>(
+        X509_get_ext_d2i(leaf_x509, NID_subject_alt_name, nullptr, nullptr));
     ASSERT_NE(sans, nullptr);
     EXPECT_EQ(sk_GENERAL_NAME_num(sans), 3);  // 2 DNS + 1 IP
     GENERAL_NAMES_free(sans);
@@ -436,10 +436,10 @@ TEST(LocalCaTest, CriticalNameConstraintsDnsOnlyIpOnlyMixedAndReissue) {
 
 TEST(TlsStoreTest, ValidationSymlinkRejectionKeyMismatchAndHotReload) {
   TempDir tmp("store");
-  const GeneratedCert pair_a = MakeSelfSigned("alpha.example.test", "alpha.example.test", -300,
-                                              86400L * 60);
-  const GeneratedCert pair_b = MakeSelfSigned("beta.example.test", "beta.example.test", -300,
-                                              86400L * 60);
+  const GeneratedCert pair_a =
+      MakeSelfSigned("alpha.example.test", "alpha.example.test", -300, 86400L * 60);
+  const GeneratedCert pair_b =
+      MakeSelfSigned("beta.example.test", "beta.example.test", -300, 86400L * 60);
   const GeneratedCert expired = MakeSelfSigned("old.example.test", "old.example.test", -7200, -60);
   const GeneratedCert soon =
       MakeSelfSigned("soon.example.test", "soon.example.test", -300, 86400L * 3);
@@ -450,8 +450,10 @@ TEST(TlsStoreTest, ValidationSymlinkRejectionKeyMismatchAndHotReload) {
   WriteFile(real_pem, pair_a.combined_pem, 0640);
   fs::create_symlink(real_pem, link_pem);
   {
-    config::TlsCertificateConfig cfg{
-        .names = {"alpha.example.test"}, .pem = link_pem, .cert = std::nullopt, .key = std::nullopt};
+    config::TlsCertificateConfig cfg{.names = {"alpha.example.test"},
+                                     .pem = link_pem,
+                                     .cert = std::nullopt,
+                                     .key = std::nullopt};
     auto r = LoadCertificatePair(cfg);
     EXPECT_FALSE(r.has_value());
   }
@@ -530,10 +532,10 @@ TEST(TlsStoreTest, ValidationSymlinkRejectionKeyMismatchAndHotReload) {
 
 TEST(TlsContextTest, SniSelectionAndNonBlockingHttpOverTls) {
   TempDir tmp("sni");
-  const GeneratedCert pair_a = MakeSelfSigned("alpha.example.test", "alpha.example.test", -300,
-                                              86400L * 60);
-  const GeneratedCert pair_b = MakeSelfSigned("beta.example.test", "beta.example.test", -300,
-                                              86400L * 60);
+  const GeneratedCert pair_a =
+      MakeSelfSigned("alpha.example.test", "alpha.example.test", -300, 86400L * 60);
+  const GeneratedCert pair_b =
+      MakeSelfSigned("beta.example.test", "beta.example.test", -300, 86400L * 60);
   const fs::path a_pem = tmp.path() / "alpha.pem";
   const fs::path b_pem = tmp.path() / "beta.pem";
   WriteFile(a_pem, pair_a.combined_pem, 0640);
@@ -619,8 +621,8 @@ TEST(TlsCliTest, ExportCaWritesLocalCaPem) {
 
   const std::string cfg_s = cfg_path.string();
   const std::string out_s = out_pem.string();
-  const std::vector<std::string_view> args = {"tls", "export-ca", "--config", cfg_s, "--out",
-                                              out_s};
+  const std::vector<std::string_view> args = {"tls", "export-ca", "--config",
+                                              cfg_s, "--out",     out_s};
   std::FILE* devnull = std::fopen("/dev/null", "wb");
   ASSERT_NE(devnull, nullptr);
   const int rc = cli::Run(args, devnull, devnull);
@@ -642,8 +644,8 @@ int RunHook(const std::string& lineage_env, const fs::path& live_dir, const fs::
     const std::string hook = LLMP_TEST_CERTBOT_HOOK;
     const std::string live = live_dir.string();
     const std::string out = out_dir.string();
-    ::execl("/bin/bash", "bash", hook.c_str(), "--live-dir", live.c_str(), "--out-dir",
-            out.c_str(), "--no-chown", static_cast<char*>(nullptr));
+    ::execl("/bin/bash", "bash", hook.c_str(), "--live-dir", live.c_str(), "--out-dir", out.c_str(),
+            "--no-chown", static_cast<char*>(nullptr));
     ::_exit(127);
   }
   int status = 0;
@@ -665,8 +667,7 @@ TEST(CertbotDeployHookTest, RejectsTraversalAndWritesAtomic0640CombinedPem) {
   WriteFile(archive_dir / "privkey1.pem", cert.key_pem, 0600);
   WriteFile(archive_dir / "fullchain1.pem", cert.cert_pem, 0644);
   // Mimic certbot's live/ symlinks into archive/.
-  fs::create_symlink(archive_dir / "privkey1.pem",
-                     live_dir / "spark.example.test" / "privkey.pem");
+  fs::create_symlink(archive_dir / "privkey1.pem", live_dir / "spark.example.test" / "privkey.pem");
   fs::create_symlink(archive_dir / "fullchain1.pem",
                      live_dir / "spark.example.test" / "fullchain.pem");
 
@@ -698,10 +699,8 @@ TEST(CertbotDeployHookTest, RejectsTraversalAndWritesAtomic0640CombinedPem) {
   }
   WriteFile(archive_dir / "privkey1.pem", key_no_nl, 0600);
   EXPECT_EQ(RunHook((live_dir / "spark.example.test").string(), live_dir, out_dir), 0);
-  config::TlsCertificateConfig loaded_cfg{.names = {"spark.example.test"},
-                                          .pem = target,
-                                          .cert = std::nullopt,
-                                          .key = std::nullopt};
+  config::TlsCertificateConfig loaded_cfg{
+      .names = {"spark.example.test"}, .pem = target, .cert = std::nullopt, .key = std::nullopt};
   auto parsed = LoadCertificatePair(loaded_cfg);
   EXPECT_TRUE(parsed.has_value()) << parsed.error();
 }

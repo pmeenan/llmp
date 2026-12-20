@@ -108,8 +108,7 @@ class Composition {
 // `expected_id` and `expected_content` as in OpenOptions: by default the
 // directory's name and only the content.sha256 record.
 std::expected<Composition, Error> OpenComposition(
-    const std::filesystem::path& root,
-    const std::optional<std::string>& expected_id = std::nullopt,
+    const std::filesystem::path& root, const std::optional<std::string>& expected_id = std::nullopt,
     const std::optional<std::string>& expected_content = std::nullopt);
 
 // As Artifact::OpenLegacy, for `llmp store reseal` alone: a pre-D-138

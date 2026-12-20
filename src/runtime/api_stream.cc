@@ -227,12 +227,10 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
         const auto est = channel_.encoder.EstimateToolStartMemory(id, call.name);
         overflow = wire > maximum - est.output_bytes;
         out_bytes = overflow ? maximum : wire + est.output_bytes;
-        const std::uint64_t out_growth =
-            overflow ? maximum : channel_.out.GrowthBytes(out_bytes);
-        overflow = overflow || (out_growth == maximum) ||
-                   (channel_.out.capacity() > maximum - out_growth);
-        const std::uint64_t target_cap =
-            overflow ? maximum : channel_.out.capacity() + out_growth;
+        const std::uint64_t out_growth = overflow ? maximum : channel_.out.GrowthBytes(out_bytes);
+        overflow =
+            overflow || (out_growth == maximum) || (channel_.out.capacity() > maximum - out_growth);
+        const std::uint64_t target_cap = overflow ? maximum : channel_.out.capacity() + out_growth;
         const std::uint64_t out_more =
             target_cap > channel_.unread.bytes() ? target_cap - channel_.unread.bytes() : 0;
         const std::uint64_t tool_retained =
@@ -381,9 +379,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     std::optional<std::string_view> reasoning_sig_view;
     if (reasoning_view) {
       const std::string conv_scope = MakeConversationScope(
-          pending_.request.model,
-          pending_.route == Route::kMessages ? std::string_view(pending_.request.claude_session_id)
-                                             : std::string_view{});
+          pending_.request.model, pending_.route == Route::kMessages
+                                      ? std::string_view(pending_.request.claude_session_id)
+                                      : std::string_view{});
       reasoning_sig_storage = SignReasoningBlock(
           ReasoningSigContext{.principal_scope = pending_.request.principal_scope,
                               .conversation_scope = conv_scope},
@@ -411,8 +409,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     } else if (pending_.route == Route::kGeminiGenerate) {
-      const auto bound = GeminiGenerateJsonBytes(pending_.request.model, content_, reasoning_view,
-                                                 tool_calls_);
+      const auto bound =
+          GeminiGenerateJsonBytes(pending_.request.model, content_, reasoning_view, tool_calls_);
       std::uint64_t peak = 0;
       funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, 512, &peak) &&
                body_charge.Add(*server_.memory_, peak);
@@ -420,9 +418,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     } else if (pending_.route == Route::kResponses) {
-      const auto bound =
-          ResponsesJsonBytes(channel_.id, pending_.request.model, content_, reasoning_view,
-                             tool_calls_, reasoning_sig_view);
+      const auto bound = ResponsesJsonBytes(channel_.id, pending_.request.model, content_,
+                                            reasoning_view, tool_calls_, reasoning_sig_view);
       std::uint64_t peak = 0;
       funded = bound &&
                !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
@@ -476,9 +473,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::expected<std::string, Error>(
             InfillJson(pending_.request.model, content_, infill_finish, usage_, stop_seq_view));
       } else if (pending_.route == Route::kFimCompletions) {
-        body = std::expected<std::string, Error>(
-            CompletionJson(channel_.id, channel_.created, pending_.request.model, content_,
-                           std::nullopt, finish, usage_));
+        body = std::expected<std::string, Error>(CompletionJson(channel_.id, channel_.created,
+                                                                pending_.request.model, content_,
+                                                                std::nullopt, finish, usage_));
       } else if (pending_.route == Route::kResponses) {
         body = std::expected<std::string, Error>(
             ResponsesJson(channel_.id, channel_.created, pending_.request.model, content_,
@@ -550,10 +547,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     } else {
       if (tail) {
         for (int attempt = 0; attempt < 2; ++attempt) {
-          const bool need_settle =
-              EmitLocked(*tail, /*digested=*/true,
-                         /*allow_settle=*/attempt == 0 && !cooperative_ &&
-                             server_.memory_->grows());
+          const bool need_settle = EmitLocked(
+              *tail, /*digested=*/true,
+              /*allow_settle=*/attempt == 0 && !cooperative_ && server_.memory_->grows());
           if (!need_settle) break;
           lock.unlock();
           server_.memory_->Settle();
@@ -601,17 +597,17 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
                 overflow ? maximum : channel_.out.capacity() + out_growth;
             const std::uint64_t out_more =
                 target_cap > channel_.unread.bytes() ? target_cap - channel_.unread.bytes() : 0;
-            const std::uint64_t scratch_need =
-                est.scratch_bytes > maximum - est.retained_delta
-                    ? maximum
-                    : est.scratch_bytes + est.retained_delta;
+            const std::uint64_t scratch_need = est.scratch_bytes > maximum - est.retained_delta
+                                                   ? maximum
+                                                   : est.scratch_bytes + est.retained_delta;
             overflow = overflow || (est.scratch_bytes > maximum - est.retained_delta) ||
                        (out_more > maximum - scratch_need);
             want = overflow ? maximum : out_more + scratch_need;
             finish_scratch.Reset();
-            funded = !overflow &&
-                     (scratch_need == 0 || finish_scratch.Add(*server_.memory_, scratch_need, true)) &&
-                     (out_more == 0 || channel_.unread.Add(*server_.memory_, out_more, true));
+            funded =
+                !overflow &&
+                (scratch_need == 0 || finish_scratch.Add(*server_.memory_, scratch_need, true)) &&
+                (out_more == 0 || channel_.unread.Add(*server_.memory_, out_more, true));
             if (funded || overflow || attempt != 0 || cooperative_ || !server_.memory_->grows()) {
               break;
             }
@@ -739,8 +735,8 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
     if (emit_reasoning && pending_.route == Route::kResponses) {
       std::uint64_t q_r = 0;
       const std::uint64_t q_r_bound =
-          __builtin_mul_overflow(static_cast<std::uint64_t>(out.reasoning.size()),
-                                 std::uint64_t{6}, &q_r)
+          __builtin_mul_overflow(static_cast<std::uint64_t>(out.reasoning.size()), std::uint64_t{6},
+                                 &q_r)
               ? maximum
               : sat_add(q_r, 320);
       const std::uint64_t three_r =
@@ -753,28 +749,24 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
     }
   }
   const std::uint64_t est_retained = sat_add(channel_.encoder.RetainedBytes(), est.retained_delta);
-  const std::uint64_t retained_more =
-      est_retained > channel_.encoder_charge.bytes() ? est_retained - channel_.encoder_charge.bytes() : 0;
+  const std::uint64_t retained_more = est_retained > channel_.encoder_charge.bytes()
+                                          ? est_retained - channel_.encoder_charge.bytes()
+                                          : 0;
   const std::uint64_t out_growth =
       est.output_bytes > 0 ? channel_.out.GrowthBytes(est.output_bytes) : 0;
   const bool out_overflow =
       (out_growth == maximum) || (channel_.out.capacity() > maximum - out_growth);
-  const std::uint64_t target_cap =
-      out_overflow ? maximum : channel_.out.capacity() + out_growth;
-  const std::uint64_t close_out_more =
-      est.output_bytes > 0 && target_cap > channel_.unread.bytes()
-          ? target_cap - channel_.unread.bytes()
-          : 0;
+  const std::uint64_t target_cap = out_overflow ? maximum : channel_.out.capacity() + out_growth;
+  const std::uint64_t close_out_more = est.output_bytes > 0 && target_cap > channel_.unread.bytes()
+                                           ? target_cap - channel_.unread.bytes()
+                                           : 0;
   const bool sum_overflow = out_overflow || (est.scratch_bytes > maximum - retained_more) ||
                             ((est.scratch_bytes + retained_more) > maximum - close_out_more);
-  const std::uint64_t hold_need =
-      sum_overflow ? maximum : est.scratch_bytes + retained_more;
-  const std::uint64_t total_need =
-      sum_overflow ? maximum : hold_need + close_out_more;
+  const std::uint64_t hold_need = sum_overflow ? maximum : est.scratch_bytes + retained_more;
+  const std::uint64_t total_need = sum_overflow ? maximum : hold_need + close_out_more;
   MemoryCharge text_hold;
   const bool funded =
-      !sum_overflow &&
-      (hold_need == 0 || text_hold.Add(*server_.memory_, hold_need, true)) &&
+      !sum_overflow && (hold_need == 0 || text_hold.Add(*server_.memory_, hold_need, true)) &&
       (close_out_more == 0 || channel_.unread.Add(*server_.memory_, close_out_more, true));
   if (!funded) {
     if (allow_settle && !sum_overflow) {
@@ -891,9 +883,9 @@ void Server::Stream::Emit(const OutputText::Out& out) {
     bool need_settle = false;
     {
       const std::scoped_lock lock(server_.mutex_);
-      need_settle = EmitLocked(
-          out, /*digested=*/attempt != 0,
-          /*allow_settle=*/attempt == 0 && !cooperative_ && server_.memory_->grows());
+      need_settle =
+          EmitLocked(out, /*digested=*/attempt != 0,
+                     /*allow_settle=*/attempt == 0 && !cooperative_ && server_.memory_->grows());
     }
     if (!need_settle) {
       break;

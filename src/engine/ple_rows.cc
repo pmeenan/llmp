@@ -118,9 +118,11 @@ std::expected<PleDistinctRows, std::string> PlanPleDistinct(std::span<const std:
   return out;
 }
 
-std::expected<PleRowPlan, std::string> PlanPleRowsFromDistinct(
-    const PleTable& table, const PleDistinctRows& distinct_in, std::uint64_t landing_capacity,
-    std::uint64_t max_slots, std::uint64_t max_read) {
+std::expected<PleRowPlan, std::string> PlanPleRowsFromDistinct(const PleTable& table,
+                                                               const PleDistinctRows& distinct_in,
+                                                               std::uint64_t landing_capacity,
+                                                               std::uint64_t max_slots,
+                                                               std::uint64_t max_read) {
   if (table.row_bytes == 0 || table.rows == 0 || max_read < 2 * kPleBlock ||
       max_read % kPleBlock != 0 || table.file_offset < table.chunk_file_offset ||
       table.chunk_file_offset % kPleBlock != 0 || table.file_offset > table.file_bytes ||
@@ -880,8 +882,8 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
   return {};
 }
 
-std::expected<void, std::string> PleRowReadAhead::WaitAll(
-    std::span<PleRowReadAhead* const> readers, std::chrono::milliseconds stall) {
+std::expected<void, std::string> PleRowReadAhead::WaitAll(std::span<PleRowReadAhead* const> readers,
+                                                          std::chrono::milliseconds stall) {
   if (readers.empty()) {
     return {};
   }
