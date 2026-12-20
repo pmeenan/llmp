@@ -69,7 +69,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, principal-isolated cross-conversation history pooling, canonical `H=15` buckets across all 7 qualified LLM/VLM formats & Whisper ASR, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification; `done` (2026-12-10, `38ee23c5`), see the [record](m39-record.md) | M3.8 |
 | M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10/`sm_86`/`sm_89` hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark [owner-accepted isolated `c4 0.940×` tap-overhead exception], `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash`/`clef-2`, `Gemma-4` 13/13, `Qwen4-35B-A3B` standing-store pins + `IQ3_XXS`), plus 6-model `ml-drift` roofline sweep and 9 external-review correctness fixes — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144); `done` (2026-12-12, `eb138093`), see the [record](m310-record.md) | M3.9 |
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
-| M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
+| M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144); `done` (2026-12-20, `f86942a40`), see the [record](m6-record.md) | M5 |
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
 | Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5 & Nemotron Cascade 3 | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), and `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), with quality verification and GB10 roofline optimization | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
@@ -1244,7 +1244,7 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       bounded chunk at a time, yielding to any request. Open: warming a
       retained conversation's state (its spilled blocks) ahead of its
       continuation; the `llmp` CLI's `warm` command (M3.11's CLI).
-- [ ] **Diagnostics:** status, the admission what-if query, Perfetto trace
+- [x] **Diagnostics:** status, the admission what-if query, Perfetto trace
       export and eviction explanations; management controls for priorities,
       residency policies and trace capture; Prometheus `/metrics` with
       compatible health and load queries (D-044).
@@ -1372,7 +1372,7 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
               shows decode and prefill tok/s, requests, KV use and TTFT/ITL p95
               on its LLM card (recorded with the sparkDash commit), and
               runtime-serving.md and the CHANGELOG describe the route.
-- [ ] **Storage scheduling:** demand reads mixed with spill write-back,
+- [x] **Storage scheduling:** demand reads mixed with spill write-back,
       inside the pinned write budget. *(M6 R5b2d, 2026-12-19: entry spills
       are gated on the bytes they newly write. R5b2e, 2026-12-19: their
       writes and reads run on the storage lane, pipelined through pinned
@@ -1383,7 +1383,7 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       R5b2f3, 2026-12-19: remaining conversations and swap/eviction
       write-backs moved onto the entry store, per-slot spill files /
       `StateKeeper` / D-105's kept record retired — closes R5.)*
-- [ ] Add the A→B→A workload and its regression thresholds to `check:spark`.
+- [x] Add the A→B→A workload and its regression thresholds to `check:spark`. *(M6 M2, 2026-12-20: `aba-check@<host>` in `tools/check` `spark` tier with M1 thresholds, 33/33 `test_check.py`, live `spark` 4/4 in 36 s.)*
 - [ ] **Discrete GPU, secondary** (D-082; runs here on the single-node track
       ahead of M4 per D-144):
       the A→B→A fast swap, one model
