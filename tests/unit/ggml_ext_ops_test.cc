@@ -1523,7 +1523,7 @@ TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
       }
       const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
       const bool custom_int8_mma =
-          facts.has_value() && facts->int8_mma && facts->bf16_mma &&
+          MeasuredProfile() && facts.has_value() && facts->int8_mma && facts->bf16_mma &&
           facts->shared_mem_per_block_optin >= 96 * 1024 + 512 &&
           (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
       if (!custom_int8_mma) {
@@ -1604,8 +1604,8 @@ TEST_F(GgmlExtOpsTest, TheLauncherGroupsWideDenseProductsByTheDevicesL2) {
   const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
   };
-  const bool custom_int8_mma =
-      facts->int8_mma && facts->bf16_mma && facts->shared_mem_per_block_optin >= 96 * 1024 + 512;
+  const bool custom_int8_mma = MeasuredProfile() && facts->int8_mma && facts->bf16_mma &&
+                               facts->shared_mem_per_block_optin >= 96 * 1024 + 512;
   if (!custom_int8_mma) {
     EXPECT_TRUE(same(chosen, forced)) << "the launcher did not take group " << group;
     if (group < column_tiles) {
@@ -2336,7 +2336,8 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
       // override == 0 dispatches Q4_K/Q8_0 to the INT8 MMA kernel, whose K-reduction order
       // differs from GGML MMQ.
       const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
-      const bool custom_int8_mma = facts.has_value() && facts->int8_mma && facts->bf16_mma &&
+      const bool custom_int8_mma = MeasuredProfile() && facts.has_value() && facts->int8_mma &&
+                                   facts->bf16_mma &&
                                    facts->shared_mem_per_block_optin >= 96 * 1024 + 512;
       if (custom_int8_mma && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0)) {
         const std::vector<double> upstream_f64(upstream.begin(), upstream.end());
@@ -2438,8 +2439,8 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
       const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
-      const bool custom_int8_mma_q4k_q80 = facts.has_value() && facts->int8_mma &&
-                                           facts->bf16_mma &&
+      const bool custom_int8_mma_q4k_q80 = MeasuredProfile() && facts.has_value() &&
+                                           facts->int8_mma && facts->bf16_mma &&
                                            facts->shared_mem_per_block_optin >= 96 * 1024 + 512 &&
                                            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
       if (!custom_mxfp4_f8 && !custom_int8_mma_q4k_q80) {

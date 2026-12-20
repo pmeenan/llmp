@@ -25,7 +25,9 @@
   `ggml_llmp_measured_profile`, instead of `cc == GGML_CUDA_CC_GB10`; M6 F21), `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
   `0029` MMQ add/GLU/Q8 writeback, `0030` fattn process-tile sync, `0031`
   Q-resident K-looping MMA lightning indexer with all-masked tile early skip for
-  multi-row prefill, `0032`/`0033`, and `0034` 1D expert column groups on fused gate/up MMQ). Dropped as superseded upstream at `b13046`:
+  multi-row prefill (register-K `lightning_indexer_kernel_mma_regk` for aligned
+  F16 keys, SMEM-K `mma_prefill` for quantized/unaligned keys, and
+  `lightning_indexer_fits_grid` bounds check), `0032`/`0033`, and `0034` 1D expert column groups on fused gate/up MMQ). Dropped as superseded upstream at `b13046`:
   `0007` (fattn empty rows, replaced by upstream `fattn_normalize`),
   `0011` (BF16 `SET_ROWS`, upstream `#32387`),
   `0017` (PDL ordered copies, upstream `#33384` applied `GGML_CUDA_RESTRICT` directly to `ggml_cuda_memcpy_1`),

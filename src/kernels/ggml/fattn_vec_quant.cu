@@ -789,6 +789,12 @@ bool UseCustomDecode(const ggml_tensor* node, int device_cc) {
   const std::int64_t rows = q->ne[1];
   const std::int64_t gqa = q->ne[2] / k->ne[2];
   const std::int64_t cells = k->ne[1];
+  // For Q8_0 KV multi-row decode (rows >= 2) with small GQA (<= 4), GGML's
+  // dp4a flash_attn_ext_vec shares KV loads across column pairs and beats
+  // QuantDecodeMmaKernel by 16-26% on GB10 and 30-44% on RTX 3080 Ti.
+  if (k->type == GGML_TYPE_Q8_0 && rows >= 2 && gqa <= 4) {
+    return false;
+  }
   // Use GQA-packed split-K MMA decode when KV bandwidth dominates (long context
   // with GQA >= 3 so K/V sharing amortizes the MMA setup over 3x-16x heads).
   // Short L2-resident caches (< 1024 cells) stay on GGML's low-latency vector path.

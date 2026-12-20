@@ -238,7 +238,7 @@
         },
         {
           "path": "patches/ggml/0031-llmp-lightning-indexer-qtiled.patch",
-          "sha256": "d8078cceaaa384e69489f8b34aa6a14a9d81c2e52b3c26907baae0345c5add81"
+          "sha256": "9b4f7fb4045efe9cbbdccc51b847a81380d93ca1846171a9eee6d6a8db721d26"
         },
         {
           "path": "patches/ggml/0032-llmp-norm-rope-one-token-launch.patch",
@@ -253,7 +253,7 @@
           "sha256": "f76eaf378895bd567e23ae7ca94efced92ae7c831dc4c4ce8cc8ff94def50051"
         }
       ],
-      "tree_sha256": "cd37961f5dcc24bd9c0f5583145899d65e1d960bec04fe623226709e6d2f16e9",
+      "tree_sha256": "1d916be635f44e8c8df6a5de8f95ea66b3a794c51455ee7bbb78e468e566a7e3",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

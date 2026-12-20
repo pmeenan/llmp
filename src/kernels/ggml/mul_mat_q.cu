@@ -1292,7 +1292,13 @@ std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor
   const int cc = Device(launch).cc;
   const ggml_prec prec_src1 = PackingPrecision(up, cc);
   const ggml_type type = up->src[0]->type;
-  if (ggml_cuda_mmq_llmp_column_group_override == 0 && ampere_mma_available(cc) &&
+  const bool int8_mma_only_glu =
+      type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+      type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+      type == GGML_TYPE_IQ4_NL;
+  if (ggml_cuda_mmq_llmp_column_group_override == 0 &&
+      (internal::IntegratedBlockScaledDevice(launch.device()) || int8_mma_only_glu) &&
+      ampere_mma_available(cc) &&
       (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
        type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
        type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||

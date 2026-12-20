@@ -5,6 +5,7 @@
 // Q4_K, Q8_0, and dispatch across Q2_K, Q3_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS
 // (q4k_q80_int8_mma.cuh).
 
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/q4k_q80_int8_mma_common.cuh"
 
 namespace llmp::kernels::ggml {
@@ -1321,8 +1322,18 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args, bool dst_bf16) {
   if (!ampere_mma_available(device_cc)) {
     return false;
   }
+  const int device = ggml_cuda_get_device();
+  const bool int8_mma_only_glu =
+      args.fusion.gate != nullptr &&
+      (args.type_x == GGML_TYPE_Q4_0 || args.type_x == GGML_TYPE_Q4_1 ||
+       args.type_x == GGML_TYPE_Q5_0 || args.type_x == GGML_TYPE_Q5_1 ||
+       args.type_x == GGML_TYPE_Q2_K || args.type_x == GGML_TYPE_Q3_K ||
+       args.type_x == GGML_TYPE_IQ4_NL);
+  if (!internal::IntegratedBlockScaledDevice(device) && !int8_mma_only_glu) {
+    return false;
+  }
   // Largest 128x128 MoE instantiation (Q6_K) requires 98,816 B (96 KiB + 512 B).
-  const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+  const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
   if (smpbo < 96 * 1024 + 512) {
     return false;
   }
