@@ -71,7 +71,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144); `done` (2026-12-20, `f86942a40`), see the [record](m6-record.md) | M5 |
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
-| Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5 & Nemotron Cascade 3 | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), and `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), with quality verification and GB10 roofline optimization | M3.11 |
+| Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3 & Nemotron 3 Nano 30B | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), and `NVIDIA-Nemotron-3-Nano-30B-A3B` (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317`, 63.17 GB BF16 + archived official ModelOpt `NVFP4@6efb4a2a` 19.36 GB & `FP8@9bee1944` 32.70 GB companions, `nemotron_h` 52-layer Mamba-2/MoE/Attention), with quality verification and GB10 roofline optimization | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
@@ -352,9 +352,9 @@ verification.
 - `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
 - All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
 
-## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro), Mistral 5 Nano, Muse Glimmer 1.5 & Nemotron Cascade 3  `pending`
+## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro), Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3 & Nemotron 3 Nano 30B  `pending`
 
-Goal: bring up four new frontier single-Spark models ahead of M4's two-Spark
+Goal: bring up five new frontier single-Spark models ahead of M4's two-Spark
 sharding, landing shared backbones and infrastructure reused by M4:
 
 1. **`DeepSeek-V4.1-Flash-1214`** on a **single 128 GB DGX Spark** using
@@ -413,6 +413,21 @@ sharding, landing shared backbones and infrastructure reused by M4:
    the `nvidia/nemotron-cascade-3` collection; archive and add the best
    calibrated quantized checkpoint(s) (NVFP4, GGUF, EXL3, MLX) and any
    compatible drafter once available.
+5. **`NVIDIA-Nemotron-3-Nano-30B-A3B`** (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317`,
+   *owner addition 2026-12-20*, archived on NAS at 63.17 GB BF16; NVIDIA
+   Nemotron Open Model License `nvidia-nemotron-open-model-license`, `license:
+   other` — recorded per D-087): 31.6B total / ~3B active hybrid Mamba-2 + MoE
+   + Attention model (`NemotronHForCausalLM` / `nemotron_h`, same 52-layer
+   `MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME` geometry as Cascade 3:
+   23 Mamba-2, 23 MoE, 6 Attention; `hidden_size: 2688`, 128 routed experts
+   `top_k: 6` `moe_intermediate_size: 1856` + 1 shared expert `3712`, `relu2`,
+   32Q/2KV `head_dim: 128`, 64 Mamba heads `mamba_head_dim: 64`,
+   `ssm_state_size: 128`, `vocab_size: 131072`, `max_position_embeddings:
+   262144`, `nano_v3` reasoning). Official NVIDIA ModelOpt quantized companions
+   also archived on NAS: `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a`
+   (19.36 GB, ModelOpt `NVFP4` `group_size: 16` with attention/conv1d/selected
+   Mamba layers excluded) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee1944`
+   (32.70 GB, ModelOpt `FP8`).
 
 **Entry:** M3.11 exit (`M3.11 → Pre-M4 → M4`).
 
@@ -433,11 +448,11 @@ sharding, landing shared backbones and infrastructure reused by M4:
   - Extend the existing `muse_glimmer` mapping (`src/spec/mappings/frontier.cc`) and shared components for Muse Glimmer 1.5's 1M+ context, 1.5 ViT-G/14 vision/video encoder (`use_ij_pos_encoding`, `patch_temporal: 2`, `video_compression_ratio: 4`, mixed-precision PTQ NVFP4+MXFP8 / `Q4_1`+`Q8_0` projector), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) chat-template handling, and 4-bit embeddings / `lm_head` in the official QAD NVFP4 checkpoint.
   - Support hybrid per-layer KV-cache quantization (4-bit NVFP4 or `Q4_1` on the 13 global layers + BF16/FP16 on the 39 SWA-2048 layers) with DFlash-2 drafter compatibility, and bring up the archived official QAD NVFP4, GGUF `Q4_K`, packed INT4, and DFlash-2 companion checkpoints alongside the BF16 reference (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`).
   - *`lxe/inference-optimization` leads (CC0 1.0, measure first):* `overlapped-side-stream-dflash-context-commit` (capture DFlash-2 `fc + norm + k/v_proj` on a side stream after the last tapped layer inside the verify graph, and skip context commits on early prefill chunks `>2048` tokens before prompt end), `zero-entropy-speculation-tree-verify` (lossless deterministic Gumbel-max ZE 16-node tree verify over the DFlash-2 lattice inside the fixed-width verify graph; opt-in MZE), and `nvfp4-qat-matched-kv-cache`. Recorded negative result to avoid: `two-bit-q2-lm-head-screen-rescore` (degrades `T=1.0` DFlash-2 acceptance even when greedy top-1 matches).
-- [ ] **5. Nemotron-Labs Cascade-3 (`Nemotron-Labs-Cascade-3-30B-A3B`) bring-up & companion exploration:**
-  - Verify `nemotron_h` (`src/spec/mappings/nemotron_h.cc`) import, serving, ChatML `<think>...</think>` (`enable_thinking` / `truncate_history_thinking`, `nano_v3` reasoning), and `qwen3_coder` tool-call parsing on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672` (BF16, 1M context).
-  - Explore and archive the best calibrated quantized checkpoint(s) (e.g., official/community NVFP4, GGUF, EXL3, or MLX) and any compatible speculative drafter once available, and qualify alongside the archived BF16 checkpoint.
+- [ ] **5. Nemotron-Labs Cascade-3 (`Nemotron-Labs-Cascade-3-30B-A3B`) & Nemotron 3 Nano (`NVIDIA-Nemotron-3-Nano-30B-A3B`) bring-up:**
+  - Verify `nemotron_h` (`src/spec/mappings/nemotron_h.cc`) import, serving, ChatML `<think>...</think>` (`enable_thinking` / `truncate_history_thinking`, `nano_v3` reasoning), and `qwen3_coder` tool-call parsing across both 52-layer `nemotron_h` models: `nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672` (BF16, 1M context) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-{BF16@bf77c317,NVFP4@6efb4a2a,FP8@9bee1944}`.
+  - Explore and archive the best calibrated quantized checkpoint(s) (e.g., official/community NVFP4, GGUF, EXL3, or MLX) and any compatible speculative drafter for Cascade-3 once available (and evaluate community GGUF/MLX/EAGLE3 companions for Nemotron 3 Nano), and qualify alongside the archived checkpoints.
 - [ ] **6. Independent-reference quality & roofline verification:**
-  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video), and vLLM on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (BF16 + any archived quants), solo and batched, and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
+  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video), and vLLM on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (BF16 + any archived quants) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B` (BF16, NVFP4, FP8), solo and batched, and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
 
 ## M4 — Two-Spark fast full swap  `pending`
 
