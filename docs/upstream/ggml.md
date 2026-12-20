@@ -15,17 +15,17 @@
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0031 rebased onto `b13046`
-  (25 patches; including `0015-llmp-mxfp8-activations.patch`:
+  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0034 rebased onto `b13046`
+  (28 patches; including `0015-llmp-mxfp8-activations.patch`:
   `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
   MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
-  `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 key dot,
-  `0025` vector attention skips hidden cells, `0026` whole tiles for causal prompt
+  `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 paired F32 key/value unpack + signed-dot fallback,
+  `0025` vector attention skips hidden cells and reuses mask loads, `0026` whole tiles for causal prompt
   chunks on GB10 (under `GGML_LLMP` keyed on the queried measured profile,
   `ggml_llmp_measured_profile`, instead of `cc == GGML_CUDA_CC_GB10`; M6 F21), `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
-  `0029` MMQ add/GLU/Q8 writeback, `0030` fattn process-tile sync, and `0031`
+  `0029` MMQ add/GLU/Q8 writeback, `0030` fattn process-tile sync, `0031`
   Q-resident K-looping MMA lightning indexer with all-masked tile early skip for
-  multi-row prefill). Dropped as superseded upstream at `b13046`:
+  multi-row prefill, `0032`/`0033`, and `0034` 1D expert column groups on fused gate/up MMQ). Dropped as superseded upstream at `b13046`:
   `0007` (fattn empty rows, replaced by upstream `fattn_normalize`),
   `0011` (BF16 `SET_ROWS`, upstream `#32387`),
   `0017` (PDL ordered copies, upstream `#33384` applied `GGML_CUDA_RESTRICT` directly to `ggml_cuda_memcpy_1`),
@@ -1670,7 +1670,13 @@ already gets F32 compute, by upcasting the weights).
   8 adds about `8 · d_K` times its Q element's rounding error. With attention
   sinks this shifts mass between the sink and the tokens (RE-075; Q4_0 K/V at decode; measured on kv_quant_gpu_test's outlier cases, NMSE 1e-4 to 6.8e-4 before, 1e-5 to 2.3e-5 after). Patch 0024 subtracts 8 from the codes
   (`__vsub4`) and drops the `Q_ds.y` term. The same pattern in
-  `vec_dot_fattn_vec_KQ_q5_0` was not changed (not compiled here).
+  `vec_dot_fattn_vec_KQ_q5_0` was not changed (not compiled here). On NVIDIA CUDA,
+  patch 0024 additionally keeps Q in F32 for `type_K == GGML_TYPE_Q4_0` and
+  unpacks adjacent Q4_0 K/V nibbles in pairs with 16 lanes per score (ported
+  from `fast-llama.cpp` `cd0fd208b`; `kv_quant_gpu_test` outlier NMSE dropped
+  from `1e-5..2.3e-5` to `3.5e-13..1.3e-12`, and GB10 `qwen3-1.7b-q4kv` ABBA
+  measured `1.0094x` pp / `1.0057x` tg alongside 0025). The `__vsub4` signed-dot
+  fix in `fattn-common.cuh` remains as the fallback for HIP/MUSA.
 - **Links:** `third_party/patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch`,
   [m35-kvq4](../experiments/m35-kvq4/README.md).
 
@@ -1687,10 +1693,14 @@ already gets F32 compute, by upcasting the weights).
   its mask hides: Muse Glimmer 30B's 39 sliding layers (window 2,048) read
   all 8K cells at an 8K depth.
 - **Change:** patch 0025 skips, per warp, the 32 cells of a tile that the
-  mask hides (-inf) from every query of the block (`__any_sync` of the
-  warp's mask reads). Each warp reads and weighs only its own cells (warp
-  syncs only), and a hidden cell adds exp(-inf) = 0 to the row sums, keeps
-  the maximum and adds 0 × V, so the result is bit-identical.
+  mask hides (-inf) from every query of the block (`ggml_cuda_any` of the
+  warp's mask reads), retains the loaded mask values in `mask_val[ncols]` for
+  the retained score addition (including `bias_indexed`) to avoid a second
+  `maskh` load, and reduces the per-column maximum with `warp_reduce_max`
+  (mask reuse ported from `fast-llama.cpp` `116e95386`). Each warp reads and
+  weighs only its own cells (warp syncs only), and a hidden cell adds
+  exp(-inf) = 0 to the row sums, keeps the maximum and adds 0 × V, so the
+  result is bit-identical.
 - **Links:** `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch`,
   [m35-d2f1d](../experiments/m35-d2f1d/README.md).
 
@@ -1753,3 +1763,18 @@ already gets F32 compute, by upcasting the weights).
 - **Found:** 2026-12-11 (M3.10 ABBA qualification), pin b13043.
 - **Problem:** On GB10 (`sm_121`), `llama-server b13043` emits degenerate `[0, 0, ...]` output on `Mistral-Small-4-119B-2603-MXFP4_MOE`, and aborts at `ggml/src/ggml-cuda/mmq.cuh:1496` during 8K prefill on `Inkling-2-Mini-GGUF` (`UD-Q8_K_XL`) and on `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF`.
 - **Impact / links:** Blocks `llama-server b13043` as an ABBA comparator for `Inkling-2-Mini-GGUF` and `Bolt-24GB-GGUF` (`RE-097`).
+
+## 1D expert column groups on fused gate/up MMQ (patch 0034; candidate)
+
+- **Status:** llmpalooza patch (ported from `fast-llama.cpp` `94a2df680`).
+- **Found:** 2026-12-20 (back-port Batch 1), pin b13046.
+- **Problem:** `mmq.cuh`'s `if (has_fusion || !config.stream_k)` early-return
+  branch passed `column_group = 0`, bypassing patch `0016`'s 1D expert column
+  grouping on all fused gate/up MoE launches.
+- **Change:** patch 0034 hoists `int64_t ntiles_dst`, `tiles_nwaves`,
+  `tiles_efficiency_percent`, and `column_group` above the `has_fusion` branch,
+  launches 1D `dim3(int(ntiles_dst), 1, 1)` with `column_group_tiling` for
+  fused NVIDIA expert products (`J >= 64`, `tiles_efficiency_percent >= 90`,
+  `ntzw == 1`), and uses `nti_dst = (nrows_x + I_dst - 1) / I_dst` inside
+  `mul_mat_q` while keeping non-fused `!config.stream_k` on 2D tiling.
+- **Links:** `third_party/patches/ggml/0034-llmp-mmq-fused-expert-column-groups.patch`.

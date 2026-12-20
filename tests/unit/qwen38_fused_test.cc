@@ -1277,6 +1277,156 @@ TEST_F(Qwen38FusedTest, GatedDeltaNetChunkedIsTheRecurrenceInBf16Pairs) {
   }
 }
 
+// fast-llama.cpp RE-008: parallel F32 warp scan rounds [-2147483648, -640, -256, -32] at tokens
+// 64..67 so gc[3] - gc[2] = +256 -> expf(256) = +inf -> NaN. Verify valid rows (68, 80),
+// padding (67), ultra-extreme (-1e20), finite mixed-sign, and overflowing mixed-sign controls
+// against the scalar FP64 reference on both single-CTA and cluster kernels.
+TEST_F(Qwen38FusedTest, GatedDeltaNetChunkedRoundedDecayMatchesReference) {
+  constexpr std::int64_t kS = 128;
+  constexpr std::int64_t kHk = 16;
+  constexpr std::int64_t kHv = 48;
+  constexpr std::int64_t kChannels = kS * ((2 * kHk) + kHv);
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+
+  struct Case {
+    const char* name;
+    std::int64_t tokens;
+    std::vector<float> tail_g;
+    bool mixed_sign_control;
+  };
+  const std::vector<Case> cases = {
+      {"re008_68", 68, {-2147483648.0f, -640.0f, -256.0f, -32.0f}, false},
+      {"re008_80", 80, {-2147483648.0f, -640.0f, -256.0f, -32.0f}, false},
+      {"re008_pad67", 67, {-2147483648.0f, -640.0f, -256.0f}, false},
+      {"extreme_neg_68", 68, {-1.0e20f, -640.0f, -256.0f, -32.0f}, false},
+      {"safe_scan_68", 68, {-200.0f, -1.0e-5f, -1.0e-5f, -1.0e-5f}, false},
+      {"mixed_sign_finite_68", 68, {-200.0f, 10.0f, -10.0f, 4.0f}, false},
+      {"mixed_sign_overflow_68", 68, {-2147483648.0f, 120.0f, -120.0f, 32.0f}, true},
+  };
+
+  const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+  ASSERT_TRUE(facts.has_value());
+  std::vector<kg::GdnClusterPolicy> policies = {kg::GdnClusterPolicy::kDisable};
+  if (facts->clusters) {
+    policies.push_back(kg::GdnClusterPolicy::kForce);
+  }
+
+  for (const auto& tc : cases) {
+    std::vector<float> conv = Normal(251, n(kChannels * tc.tokens));
+    for (std::int64_t t = 0; t < tc.tokens; ++t) {
+      for (std::int64_t head = 0; head < 2 * kHk; ++head) {
+        float* row = conv.data() + n((t * kChannels) + (head * kS));
+        double norm = 0.0;
+        for (std::int64_t i = 0; i < kS; ++i) norm += static_cast<double>(row[i]) * row[i];
+        for (std::int64_t i = 0; i < kS; ++i) row[i] = static_cast<float>(row[i] / std::sqrt(norm));
+      }
+    }
+    std::vector<float> g = Normal(254, n(kHv * tc.tokens), 0.25f, -0.5f);
+    for (float& v : g) v = -std::abs(v);
+    for (std::size_t i = 0; i < tc.tail_g.size(); ++i) {
+      const std::int64_t t = 64 + static_cast<std::int64_t>(i);
+      for (std::int64_t h = 0; h < kHv; ++h) {
+        g[n((t * kHv) + h)] = tc.tail_g[i];
+      }
+    }
+    std::vector<float> beta = Normal(255, n(kHv * tc.tokens), 0.2f, 0.5f);
+    for (float& v : beta) v = std::clamp(v, 0.0f, 1.0f);
+    std::vector<float> state = Normal(256, n(kS * kS * kHv), 0.1f);
+
+    ggml_tensor* c_all = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tc.tokens), conv);
+    const std::size_t head = ggml_row_size(GGML_TYPE_F32, kS);
+    const std::size_t token = c_all->nb[1];
+    ggml_tensor* tq =
+        ggml_view_4d(c(), c_all, kS, kHk, tc.tokens, 1, head, token, token * n(tc.tokens), 0);
+    ggml_tensor* tk = ggml_view_4d(c(), c_all, kS, kHk, tc.tokens, 1, head, token,
+                                   token * n(tc.tokens), head * n(kHk));
+    ggml_tensor* tv = ggml_view_4d(c(), c_all, kS, kHv, tc.tokens, 1, head, token,
+                                   token * n(tc.tokens), head * n(2 * kHk));
+    ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tc.tokens, 1), g);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tc.tokens, 1), beta);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
+    ggml_tensor* chunked = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr,
+                                                    nullptr, nullptr, false);
+    TensorArena::Bind(chunked, Allocate(ggml_nbytes(chunked)));
+    const std::vector<ggml_tensor*> views = {tq, tk, tv};
+    kg::BindViews(views);
+
+    // Scalar FP64 reference.
+    std::vector<double> want(n(kS * kHv * tc.tokens) + n(kS * kS * kHv));
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kS));
+    for (std::int64_t h = 0; h < kHv; ++h) {
+      std::vector<double> s(state.begin() + static_cast<std::ptrdiff_t>(h * kS * kS),
+                            state.begin() + static_cast<std::ptrdiff_t>((h + 1) * kS * kS));
+      for (std::int64_t t = 0; t < tc.tokens; ++t) {
+        const double decay = std::exp(static_cast<double>(g[n((t * kHv) + h)]));
+        const double b = beta[n((t * kHv) + h)];
+        const float* qt = conv.data() + n((t * kChannels) + ((h % kHk) * kS));
+        const float* kt = qt + (kHk * kS);
+        const float* vt = conv.data() + n((t * kChannels) + (((2 * kHk) + h) * kS));
+        for (std::int64_t col = 0; col < kS; ++col) {
+          double kv = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) kv += s[n((col * kS) + i)] * kt[i];
+          const double delta = (vt[col] - (decay * kv)) * b;
+          double attn = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) {
+            double& cell = s[n((col * kS) + i)];
+            cell = (decay * cell) + (kt[i] * delta);
+            attn += cell * qt[i];
+          }
+          want[n(((t * kHv) + h) * kS) + n(col)] = attn * scale;
+        }
+      }
+      std::ranges::copy(
+          s, want.begin() + static_cast<std::ptrdiff_t>((kS * kHv * tc.tokens) + (h * kS * kS)));
+    }
+    const std::size_t attn_size = n(kS * kHv * tc.tokens);
+
+    for (const auto policy : policies) {
+      ASSERT_TRUE(kg::RunGatedDeltaNetChunked(launch(), chunked, policy).has_value())
+          << tc.name;
+      const auto got = Download(chunked);
+      const std::string what =
+          std::string(tc.name) +
+          (policy == kg::GdnClusterPolicy::kForce ? " (cluster)" : " (single)");
+      if (tc.mixed_sign_control) {
+        // Mixed-sign overflow control: tokens 0..63 must still match the FP64 reference
+        // accurately, while expf(+120) at token 65 overflows F32 (positive gate not clamped).
+        const std::size_t prefix_size = n(64 * kHv * kS);
+        for (std::size_t i = 0; i < prefix_size; ++i) {
+          ASSERT_TRUE(std::isfinite(got[i])) << what << " non-finite prefix at " << i;
+        }
+        const std::vector<float> got_prefix(got.begin(),
+                                            got.begin() + static_cast<std::ptrdiff_t>(prefix_size));
+        const std::vector<double> want_prefix(
+            want.begin(), want.begin() + static_cast<std::ptrdiff_t>(prefix_size));
+        EXPECT_LE(Nmse(got_prefix, want_prefix), 2e-10) << what << " (prefix 0..63)";
+        bool saw_nonfinite = false;
+        for (std::size_t i = n(65 * kHv * kS); i < n(66 * kHv * kS); ++i) {
+          if (!std::isfinite(got[i])) {
+            saw_nonfinite = true;
+            break;
+          }
+        }
+        EXPECT_TRUE(saw_nonfinite) << what << " expected positive-gate overflow";
+        continue;
+      }
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << what << " non-finite at " << i;
+      }
+      const std::vector<float> got_attn(got.begin(),
+                                        got.begin() + static_cast<std::ptrdiff_t>(attn_size));
+      const std::vector<double> want_attn(want.begin(),
+                                          want.begin() + static_cast<std::ptrdiff_t>(attn_size));
+      const std::vector<float> got_state(got.begin() + static_cast<std::ptrdiff_t>(attn_size),
+                                         got.end());
+      const std::vector<double> want_state(want.begin() + static_cast<std::ptrdiff_t>(attn_size),
+                                           want.end());
+      EXPECT_LE(Nmse(got_attn, want_attn), 2e-10) << what << " (attention)";
+      EXPECT_LE(Nmse(got_state, want_state), 2e-10) << what << " (state)";
+    }
+  }
+}
+
 // llmp.gdn.chunk (GDNP2): the convolution in the chunked recurrence's loads.
 // Against FP64 (the convolution over the history then the rows, SiLU, the
 // q and k heads' L2 norms, then the token recurrence with value head h

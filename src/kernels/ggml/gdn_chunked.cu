@@ -31,9 +31,11 @@
 // 3e-12 for the F32 lanes kernel; the pairs cost about 10% of the operator.
 // tests/unit/qwen38_fused_test.cc bounds it; docs/experiments/m35-gdnp gates it against the BF16
 // truth. Shared memory: k's pair for the whole chunk; q's pair until the state's products, then T
-// and P's pair in its place (P waits in registers); A, then Tu's pair in its place. The decays
-// enter as differences of cumulative sums, so a decay of exactly zero (g = -inf, outside GDN's
-// softplus gate) would give NaN where the token recurrence gives 0.
+// and P's pair in its place (P waits in registers); A, then Tu's pair in its place. Moderate decays
+// (|gc|, |gv| < 40) use gam[i] * inv_gam[j]; larger finite decays (|gc|, |gv| < 256) use
+// expf(gc[i] - gc[j]) directly without FP64; extreme or non-finite decays sum per-token g[j+1..i]
+// directly so parallel F32 scan rounding cannot flip a non-positive difference positive
+// (fast-llama.cpp RE-008) or cancel small decays behind a huge negative gate.
 //
 // llmp.gdn.chunk (GDNP2) is the same kernel with llmp.gdn.conv folded into its loads: it reads
 // the qkv rows before the convolution (F32 or BF16) and computes, as GdnConvKernel does, each
@@ -101,12 +103,68 @@ struct Smem {
   // output staging (kGate != 0, after Step 4b): zero global v round-trip and
   // zero pre-epilogue barrier.
   float vo[kC][kD + 4];
-  float gc[kC];
+  float gc[kC];       // prefix sum for mode >= 0; raw per-token g for mode < 0
   float beta[kC];
   float gam[kC];      // expf(gc[t])
-  float inv_gam[kC];  // expf(-gc[t]) when glast > -40
-  float dlast[kC];    // expf(gc[kC - 1] - gc[t])
+  float inv_gam[kC];  // >0: expf(-gc[t]) fast path; 0: FP64-scanned gc diff; <0: raw g sum
+  float dlast[kC];    // expf(sum_{m=t+1}^{kC-1} g[m])
 };
+
+template <typename S>
+__device__ __forceinline__ void StoreDecayTables(S& s, int lane, float gv, float bv) {
+  float gc = gv;
+#pragma unroll
+  for (int o = 1; o < kC; o <<= 1) {
+    const float y = __shfl_up_sync(0xffffffffu, gc, o);
+    if (lane >= o) gc += y;
+  }
+  const bool fast = __all_sync(0xffffffffu, fabsf(gc) < 40.0f && fabsf(gv) < 40.0f);
+  s.beta[lane] = bv;
+  if (fast) {
+    const float glast = __shfl_sync(0xffffffffu, gc, kC - 1);
+    s.gc[lane] = gc;
+    s.gam[lane] = expf(gc);
+    s.inv_gam[lane] = expf(-gc);
+    s.dlast[lane] = expf(glast - gc);
+    return;
+  }
+  const bool safe_scan = __all_sync(0xffffffffu, fabsf(gc) < 256.0f && fabsf(gv) < 256.0f);
+  if (safe_scan) {
+    const float glast = __shfl_sync(0xffffffffu, gc, kC - 1);
+    s.gc[lane] = gc;
+    s.gam[lane] = expf(gc);
+    s.inv_gam[lane] = 0.f;
+    s.dlast[lane] = expf(glast - gc);
+    return;
+  }
+  // Extreme or non-finite gates (e.g. [-2147483648, -640, -256, -32], -1e20, -inf):
+  // store raw per-token g and sum g[j+1..i] directly so parallel F32 scan rounding
+  // cannot flip a non-positive difference positive (fast-llama.cpp RE-008) or erase small decays.
+  s.gc[lane] = gv;
+  double d_prefix = 0.0;
+  double d_suffix = 0.0;
+  for (int t = 0; t < kC; ++t) {
+    const double gt = static_cast<double>(__shfl_sync(0xffffffffu, gv, t));
+    if (t <= lane) d_prefix += gt;
+    if (t > lane) d_suffix += gt;
+  }
+  s.gam[lane] = expf(static_cast<float>(d_prefix));
+  s.inv_gam[lane] = -1.f;
+  s.dlast[lane] = expf(static_cast<float>(d_suffix));
+}
+
+template <typename S>
+__device__ __forceinline__ float DecayFactor(const S& s, float decay_mode, int i, int j) {
+  if (decay_mode > 0.f) {
+    return s.gam[i] * s.inv_gam[j];
+  }
+  if (decay_mode == 0.f) {
+    return expf(s.gc[i] - s.gc[j]);
+  }
+  float sum = 0.f;
+  for (int m = j + 1; m <= i; ++m) sum += s.gc[m];
+  return expf(sum);
+}
 
 __device__ __forceinline__ std::uint32_t Smem32(const void* p) {
   return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
@@ -182,11 +240,11 @@ struct ClusterSmem {
     TilePair tu;       // T diag(beta) (computed on CTA 0, exchanged to CTA 1 via DSMEM)
   } u;
   float vo[kC][kClusterBV + 4];  // staged v (kMode != 0) & gated-norm staging (kGate != 0)
-  float gc[kC];
+  float gc[kC];       // prefix sum for mode >= 0; raw per-token g for mode < 0
   float beta[kC];
   float gam[kC];      // expf(gc[t])
-  float inv_gam[kC];  // expf(-gc[t]) when glast > -40
-  float dlast[kC];    // expf(gc[kC - 1] - gc[t])
+  float inv_gam[kC];  // >0: expf(-gc[t]) fast path; 0: FP64-scanned gc diff; <0: raw g sum
+  float dlast[kC];    // expf(sum_{m=t+1}^{kC-1} g[m])
   float norm_ss[kC];  // partial 64-col sum-of-squares for kGate != 0 DSMEM exchange
 };
 
@@ -475,22 +533,10 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         gv = g[gb];
         bv = beta[gb];
       }
-      float gc = gv;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const float y = __shfl_up_sync(0xffffffffu, gc, o);
-        if (lane >= o) gc += y;
-      }
-      const float glast = __shfl_sync(0xffffffffu, gc, 31);
-      const bool fast = __all_sync(0xffffffffu, fabsf(gc) < 40.0f);
-      s.gc[lane] = gc;
-      s.beta[lane] = bv;
-      s.gam[lane] = expf(gc);
-      s.inv_gam[lane] = fast ? expf(-gc) : 0.f;
-      s.dlast[lane] = expf(glast - gc);
+      StoreDecayTables(s, lane, gv, bv);
     }
     __syncthreads();
-    const bool fast_exp = s.inv_gam[0] != 0.f;
+    const float decay_mode = s.inv_gam[0];
     // 2a. A = strictly lower beta_i e^(gc_i - gc_j) k_i.k_j (F32, to shared memory)
     // and P = lower-or-diag q_i.k_j (held in registers until q is dead):
     // 3 lower 16x16 tiles of A (warps 0..2) and 3 of P (warps 3..5) in one pass.
@@ -530,11 +576,8 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
             const int i = (16 * mt) + gi + (hi * 8);
             const int j = (16 * np) + (8 * nt) + (2 * ti);
             const float b = s.beta[i];
-            const float e0 =
-                i > j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
-            const float e1 =
-                i > j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
-                          : 0.f;
+            const float e0 = i > j ? DecayFactor(s, decay_mode, i, j) : 0.f;
+            const float e1 = i > j + 1 ? DecayFactor(s, decay_mode, i, j + 1) : 0.f;
             s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * e0 : 0.f;
             s.u.a[i][j + 1] = i > j + 1 ? acc[nt][(2 * hi) + 1] * b * e1 : 0.f;
           }
@@ -623,11 +666,8 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         for (int hi = 0; hi < 2; ++hi) {
           const int i = (16 * mt) + gi + (hi * 8);
           const int j = (16 * np) + (8 * nt) + (2 * ti);
-          const float e0 =
-              i >= j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
-          const float e1 =
-              i >= j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
-                         : 0.f;
+          const float e0 = i >= j ? DecayFactor(s, decay_mode, i, j) : 0.f;
+          const float e1 = i >= j + 1 ? DecayFactor(s, decay_mode, i, j + 1) : 0.f;
           const float p0 = i >= j ? pacc[nt][2 * hi] * scale * e0 : 0.f;
           const float p1 = i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * e1 : 0.f;
           std::uint32_t ph = 0, pl = 0;
@@ -1062,22 +1102,10 @@ __global__ void __launch_bounds__(128, 2) GdnChunkedClusterKernel(const ChunkArg
         gv = g[gb];
         bv = beta[gb];
       }
-      float gc = gv;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const float y = __shfl_up_sync(0xffffffffu, gc, o);
-        if (lane >= o) gc += y;
-      }
-      const float glast = __shfl_sync(0xffffffffu, gc, 31);
-      const bool fast = __all_sync(0xffffffffu, fabsf(gc) < 40.0f);
-      s.gc[lane] = gc;
-      s.beta[lane] = bv;
-      s.gam[lane] = expf(gc);
-      s.inv_gam[lane] = fast ? expf(-gc) : 0.f;
-      s.dlast[lane] = expf(glast - gc);
+      StoreDecayTables(s, lane, gv, bv);
     }
     __syncthreads();
-    const bool fast_exp = s.inv_gam[0] != 0.f;
+    const float decay_mode = s.inv_gam[0];
     // 2a. Split across cluster: CTA 0 warps 0..2 compute A (3 lower tiles);
     // CTA 1 warps 0..2 compute P (3 lower tiles, held in pacc until q is dead).
     float pacc[2][4] = {};
@@ -1116,11 +1144,8 @@ __global__ void __launch_bounds__(128, 2) GdnChunkedClusterKernel(const ChunkArg
             const int i = (16 * mt) + gi + (hi * 8);
             const int j = (16 * np) + (8 * nt) + (2 * ti);
             const float b = s.beta[i];
-            const float e0 =
-                i > j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
-            const float e1 =
-                i > j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
-                          : 0.f;
+            const float e0 = i > j ? DecayFactor(s, decay_mode, i, j) : 0.f;
+            const float e1 = i > j + 1 ? DecayFactor(s, decay_mode, i, j + 1) : 0.f;
             s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * e0 : 0.f;
             s.u.a[i][j + 1] = i > j + 1 ? acc[nt][(2 * hi) + 1] * b * e1 : 0.f;
           }
@@ -1259,11 +1284,8 @@ __global__ void __launch_bounds__(128, 2) GdnChunkedClusterKernel(const ChunkArg
           for (int hi = 0; hi < 2; ++hi) {
             const int i = (16 * mt) + gi + (hi * 8);
             const int j = (16 * np) + (8 * nt) + (2 * ti);
-            const float e0 =
-                i >= j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
-            const float e1 =
-                i >= j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
-                           : 0.f;
+            const float e0 = i >= j ? DecayFactor(s, decay_mode, i, j) : 0.f;
+            const float e1 = i >= j + 1 ? DecayFactor(s, decay_mode, i, j + 1) : 0.f;
             const float p0 = i >= j ? pacc[nt][2 * hi] * scale * e0 : 0.f;
             const float p1 = i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * e1 : 0.f;
             std::uint32_t ph = 0, pl = 0;

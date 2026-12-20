@@ -1,0 +1,105 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1292,8 +1292,20 @@
+         const int jt = ids_dst ? blockIdx.y : blockIdx.x;
+         const int it = ids_dst ? blockIdx.x : blockIdx.y;
+ #else
+-        const int jt = blockIdx.x;
+-        const int it = blockIdx.y;
++        int jt = blockIdx.x;
++        int it = blockIdx.y;
++#if defined(GGML_LLMP)
++        if (column_group > 0) {
++            // All row tiles of column_group entries of the tile list, then the next entries.
++            const int nti_dst = (nrows_x + I_dst - 1) / I_dst;
++            const int span    = column_group * nti_dst;
++            const int first   = blockIdx.x / span * column_group;
++            const int width   = min(column_group, int(ntj.z) - first);
++            const int r       = blockIdx.x % span;
++            it = r / width;
++            jt = first + r % width;
++        }
++#endif // defined(GGML_LLMP)
+ #endif // defined(GGML_USE_HIP)
+ 
+         // Defaults for regular matrix multiplication:
+@@ -1878,9 +1890,33 @@
+     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
+     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
+ 
++    const int64_t ntiles_dst = int64_t(args.ntj) * nti * ntzw;
++    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
++    const int64_t tiles_efficiency_percent = tiles_nwaves > 0 ? 100 * ntiles_dst / (int64_t(nsm) * tiles_nwaves) : 0;
++
++#if defined(GGML_LLMP)
++    const int column_group = (!has_fusion || args.ids_dst != nullptr) ?
++        (args.ids_dst != nullptr ?
++            mmq_llmp_expert_column_group_rule(mmq_llmp_expert_tiles(args.ntj, args.nchannels_x), args.ntj*ntzw,
++                ggml_cuda_mmq_llmp_column_group_override) :
++            mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
++                mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1)) : 0;
++    // With full waves on NVIDIA, fused expert products with at least 64 columns use 1D tiling in
++    // column groups so src1 tiles stay in L2 while all row tiles use them.
++    const int column_group_tiling = has_fusion && J >= 64 && args.ids_dst && GGML_CUDA_CC_IS_NVIDIA(cc) &&
++        tiles_efficiency_percent >= 90 && ntzw == 1 && ntiles_dst > 0 && ntiles_dst <= INT_MAX &&
++        column_group > 0 && column_group < args.ntj ? column_group : 0;
++#endif // defined(GGML_LLMP)
++
+     if (has_fusion || !config.stream_k) {
++#if defined(GGML_LLMP)
++        GGML_ASSERT(column_group_tiling > 0 || (rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
++        const dim3 block_nums = column_group_tiling > 0 ? dim3(int(ntiles_dst), 1, 1) : block_nums_xy_tiling;
++#else
+         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++        const dim3 block_nums = block_nums_xy_tiling;
++#endif // defined(GGML_LLMP)
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+@@ -1888,17 +1924,12 @@
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+              ntj_fd
+ #if defined(GGML_LLMP)
+-             , 0, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
++             , column_group_tiling, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
+              args.q8_dst, args.q8_dst_layout
+ #endif // defined(GGML_LLMP)
+              );
+         return;
+     }
+-
+-    // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
+-    const int ntiles_dst = args.ntj * nti * ntzw;
+-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
+     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
+@@ -1931,8 +1962,8 @@
+ 
+     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
+ 
+-    const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
+-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
++    const int nwork = int(ntiles_dst) * k_chunks; // Maximum number of CUDA blocks that can do useful work.
++    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? int(ntiles_dst) : std::min(stream_k_blocks, nwork);
+     if (multi_block_cu && ntiles_dst < nsm) {
+         // Use a 512-thread budget per CU when the tiles do not fill the device.
+         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
+@@ -1953,13 +1984,6 @@
+     const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
+     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
+ 
+-#if defined(GGML_LLMP)
+-    const int column_group = args.ids_dst != nullptr ?
+-        mmq_llmp_expert_column_group_rule(mmq_llmp_expert_tiles(args.ntj, args.nchannels_x), args.ntj*ntzw,
+-            ggml_cuda_mmq_llmp_column_group_override) :
+-        mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
+-            mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
+-#endif // defined(GGML_LLMP)
+     mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,

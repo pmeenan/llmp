@@ -210,11 +210,11 @@
         },
         {
           "path": "patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch",
-          "sha256": "4d4420f7a1ede89f96ea66193a7c657e9348ba0eab1a73cf73255269beaa886f"
+          "sha256": "5032e9cae74eef6ba748b7b9e4cad9f368d140d82cd87fcd385d3533f5a7dfd3"
         },
         {
           "path": "patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch",
-          "sha256": "8394a58640c8fe03aa335fda49f29f9b79c28149ca976411e6f75953b512e0c9"
+          "sha256": "9be753eba8fe16b60082156a8de27a58964d1efc6d3b38e1b9554ae9e1eddbc5"
         },
         {
           "path": "patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch",
@@ -247,9 +247,13 @@
         {
           "path": "patches/ggml/0033-llmp-conv2d-direct-f32.patch",
           "sha256": "a63e2e9525c199e6f8c04af282879fd4cf1472de3a7ad62f723f97f6e1b71dde"
+        },
+        {
+          "path": "patches/ggml/0034-llmp-mmq-fused-expert-column-groups.patch",
+          "sha256": "f76eaf378895bd567e23ae7ca94efced92ae7c831dc4c4ce8cc8ff94def50051"
         }
       ],
-      "tree_sha256": "00a7b0ab36cca5017f3948ef45495102716754dfbd424f964e4cd8fc50931f2b",
+      "tree_sha256": "cd37961f5dcc24bd9c0f5583145899d65e1d960bec04fe623226709e6d2f16e9",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

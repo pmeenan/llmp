@@ -23,8 +23,9 @@
 //   without softcap, against
 //   the reference executor (kernels/reference/exec.h: the same K and V
 //   bytes decoded exactly, attention in F64) within upstream's own bound
-//   for flash attention (test-backend-ops.cpp's NMSE 5e-4; the kernel
-//   quantizes Q to Q8_1 for the K product and accumulates V in F16);
+//   for flash attention (test-backend-ops.cpp's NMSE 5e-4; Q8_0 quantizes Q
+//   to Q8_1 for the K product, Q4_0 keeps Q in F32 with paired nibble unpack
+//   on NVIDIA CUDA, and both accumulate V in F16);
 // - the checks refuse what the kernels would not take, before any launch;
 // - the registry declares the five implementations with their capabilities,
 //   and Candidates() finds each for its formats only.
