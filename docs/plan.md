@@ -64,7 +64,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3 Single-Spark fast swap | DeepSeek V4 Flash, Qwen3.8 Flash Next and Qwen-Image-2.1 swap A→B→A on one Spark, aiming at ~10 s to first token, as correct, fast and lean as their references | M2 |
 | M3.5 Model families | The core engine runs the major open model families, MoE and dense (Gemma, Llama, MiMo and the other top-tier families), each correct, as fast as its reference and flat with context, before the system is built around it; image, video and audio file inputs on the models that take them, decision models over the Jev API, and image, video and speech generation routes (D-101); `done` (2026-11-30), see the [record](m35-record.md) | M3; parked 2026-10-08, resumed on M3.6's exit |
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
-| M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
+| M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`), see the [record](m37-record.md) | M3.5 |
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations across 5 waves + correctness hardening; `done` (2026-12-09, `353c8063`), see the [record](m38-record.md) | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, principal-isolated cross-conversation history pooling, canonical `H=15` buckets across all 7 qualified LLM/VLM formats & Whisper ASR, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification; `done` (2026-12-10, `38ee23c5`), see the [record](m39-record.md) | M3.8 |
 | M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10/`sm_86`/`sm_89` hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark [owner-accepted isolated `c4 0.940×` tap-overhead exception], `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash`/`clef-2`, `Gemma-4` 13/13, `Qwen4-35B-A3B` standing-store pins + `IQ3_XXS`), plus 6-model `ml-drift` roofline sweep and 9 external-review correctness fixes — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144); `done` (2026-12-12, `eb138093`), see the [record](m310-record.md) | M3.9 |
@@ -225,174 +225,22 @@ takes the remaining structural optimization leads.
 
 ## M3.7 — Hardware-roofline optimizations  `done`
 
-Goal: move beyond "beat every reference engine" (D-142) by pushing shared
-components, kernels, and scheduling toward GB10's physical hardware limits
-(`245 GB/s` sustained / `273 GB/s` peak LPDDR5X; `100 / 200 / 400 TFLOPS`
-BF16 / FP8-INT8 / NVFP4 Tensor-Core ceilings), and exploring byte-reduction
-approaches where models are already bandwidth-saturated. Every optimization
-lands in shared components, patterns, or kernels (D-107) and defaults to
-enabled across its valid architectural domain (Rule 11).
-
-**Exit criterion (owner direction, 2026-12-01, 2026-12-02, 2026-12-03 & 2026-12-04):** **Optimize until
-genuine diminishing returns — never stop early at bare `1.000×` parity or try to
-close M3.7 while waves are still delivering clear wins.**
-Continue pushing GPU utilization, **true** memory bandwidth limits (`>= 90%` of
-each platform's measured pure-DRAM streaming ceiling from `bw_ceiling.cu` —
-**`235.0 GB/s`** pure read / **`215.3 GB/s`** R+W copy on GB10 `sm_121a`,
-**`849.7 GB/s`** pure read / **`801.7 GB/s`** R+W copy on RTX 3080 Ti `sm_86` —
-and never declare a kernel memory-bound just because DRAM utilization approaches
-the ceiling: verify that transferred bytes themselves are minimized so it is not
-a *false* memory limit caused by avoidable intermediate activation round-trips,
-L2-overflow corridor passes, redundant expert weight reads, or unnecessary state
-re-reads/writes), compute-bound Tensor-Core utilization (`85.4 TFLOPS` BF16-F32
-cuBLAS on GB10; `71 / 142 / 272` BF16 / FP16 / INT8 TFLOPS on RTX 3080 Ti),
-cross-op register/SMEM value reuse, and generalizing static limits into explicit
-device/shape/budget-derived calculations (plus bounded in-memory startup
-micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, FP8, EXL3,
-MLX/AWQ/GPTQ, BF16) on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`,
-fitting `<12 GB` models under `hostlock shared`, unlocking Ampere-compatible
-optimizations like `cp.async` FP16/INT8 MMA, packed ops, and 80-SM saturation)**
-until remaining hardware-roofline headroom is genuinely marginal.
-
-**Edge-case retrospective & generalization rule (owner direction, 2026-12-03):**
-Whenever profiling uncovers an edge-case bottleneck or missed optimization on
-one model, shape, or GPU, perform a brief root-cause retrospective before
-closing the wave: ask *why* it was missed, whether a hardcoded/configured
-threshold should become a runtime calculation from queried hardware and tensor
-properties (`sms`, `l2_bytes`, `optin_smem`, `M/N/K/group/experts`), and
-whether the same pattern exists across sibling kernels or other
-quant/attention/planner paths — fixing the underlying calculation once so all
-models and architectures benefit automatically even when their pipelines differ.
-
-**Status (2026-12-04, post-audit fixes):** **100 / 101** approved entries are D-142 `kQualified`, **1** `kUnresolved` (`mtp-gemma-4-26b-a4b-it`), **0** `kSlower`, **0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (**LLMs & embeddings 74/75 `kQualified` + 1 `kUnresolved`**, **image 2/2**, **encoders 16/16**, **speech 8/8**), up from M3.5 exit's 87/101 (`9` `kSlower`, `5` `kUnmeasured`) after qualifying 13 of the 14 remaining models in M3.7 (`nemotron-3-super-120b-a12b-nvfp4`, `nemotron-3.5-lightning-30b-a3b-nvfp4`, `qwen3.8-flash-next-modelopt`, `qwen3.8-flash-next-modelopt-mtp-mia47172`, `qwen3.8-flash-next-mlx`, `qwen2.5-0.5b-instruct-exl3-4.0bpw`, `mtp-gemma-4-31b-it`, `qwen3-tts-12hz-1.7b-base`, all 4 Gemma-4 QAT vision encoders, and `inkling2-mini-vision-bf16`; `mtp-gemma-4-26b-a4b-it` passed `prefill_8k 1.5387×` and `decode_8k 1.2759×` but remained `kUnresolved` on `c1/c2/c4_decode` in full 8-cell ABBA; [m37-roofline](experiments/m37-roofline/)). Full final roofline, cross-GPU (`sm_121a`, `sm_86`, `sm_89`), capability-gated dispatch, and self-tuning summary lives in [optimization-inventory.md](optimization-inventory.md#m37-final-roofline--self-tuning-summary-2026-12-04):
-- **W1 (done):** GGUF `MXFP4`/`NVFP4` MoE compact/pair/`GluPair` + F8 `occ=2` (`3f2b6d74`, `glm-4.7-flash-mxfp4_moe` `pf8k +8.99%`), low-bit MoE `GluPair`/`Prequant` up to `E=1024` (`c026befd`, `glm-4.7-flash-q4_k_m` `pf8k +6.50%`) and all 9 remaining MMQ types (`0abdf4af`, `glm-4.7-flash-q8_0` `+3.89%`, `kimi-linear-48b-q8_0` `+2.04%`), custom Blackwell `cp.async` INT8 MMA for `Q4_K`/`Q8_0` (`b30c60c0`, `qwen3.8-27b-q4_k_m` `+8.8%`, `glm-4.7-flash-q4_k_m` `+4.4%`, `gemma-4-12b-q8_0` `+1.9%`), EXL3 MoE MCG `M32/64` & `128×128×32` 3-stage GEMM (`acbc8c8b`, Gemma-4 26B EXL3 `pf +8.4%–10.8%`) + 2-CTA/SM `FSTAGE_1BAR` prefill (`a8e24ad3`, `mistral-small-4-119b-exl3-2.03bpw` `4k_c1_prefill +6.08%`), fused MXFP8 MoE + `kGateUp` scale-atoms relayout (`3f65dfa5`, `inkling-2-mini` `pf8k +2.51%`, Waves 24A–38 `+3.52%`), NVFP4 MoE `QuantizeRows`/`GluQuantizeRows` vectorization (`c30ad441`), uniform W8A8 FP8 `ScaleGranularityN=16` (`27d32518`, `nemotron-3.5-lightning-30b` `pf8k +48.85%`), Gemma-4 `prefill_chunk` cap lift (`31d30871`, 31B `+37.1%`, 26B `+9.2%`), Inkling-2-Mini 8K chunk + tiled `DualGate` (`e4bad1ec`, `pf8k +9.36%`), MLX `kStages=2` (`a38d7df8`), `GdnChunkedKernel` & `SsmChunkedKernel` zero-spill `TileMt`/`TileNp` (`18c89dcc`, `644b4da0`), `FA2 K128w` 35/35 wins + analytical position masks + half-width `F16 Q`/`BF16 O` (`5b5fe680`), `qwen4exp` 8K prefill chunk + rounded-only `HcMixBf16` + BF16 compact HC streams (`02e9bb27`) + state-aware PLE residency (`d05af4b7`), `max_prefill_capture_rows=512` (`569a9b8a`), and Waves 24A–38 prefill/MoE wins (`gemma-4-e4b-it-q8_0` `+11.82%` PF8K, `ornith-1.5-35b-a3b-q4km` `+9.74%` PF8K / `+5.0%` C4, `gemma-4-26b-a4b-nvfp4` `+7.30%` PF2K / `+6.25%` PF8K, `qwen3.8-flash-next-ud-iq3xxs` `+6.72%` PF2K / `+10.34%` C4, `qwen3.8-flash-next-modelopt` `+6.10%` PF8K, **`qwen3.8-flash-next-mlx` `QUALIFIED`** in paired `n=3` ABBA).
-- **W2 (done):** EXL3 PDL decode chain + Blackwell 0-SMEM 2/3-bit wide-GEMV fallback (`acbc8c8b`, `mistral-small-4-119b-exl3-2.03bpw` dec `+1.69%`), fused gate+up coop decode and `HALF=true` wide GEMV (`a8e24ad3`, `mistral-small-4-119b-exl3-2.03bpw` `1k_c4_decode +8.35%`), lifting EXL3 decode to `93.3–98.6%` of measured GB10 pure-read BW.
-- **W3 (done):** Sparse NVFP4 MoE C4 scaling (`75de59bf`: Humming Case 3 flipped to `Reject` at `1.10×–1.71×` faster than Humming), shared Mamba-2 `q16_0` `ssm_state` (`d26015f3`: **`nemotron-3-super-120b-a12b-nvfp4` `QUALIFIED`**), cooperative HTTP micro-batch coalescing + balanced Mamba-2 joined-prefill + fused NVFP4 MoE GEMV `prequant` (`5d7df2d1`: **`nemotron-3.5-lightning-30b-a3b-nvfp4`**, **`qwen3.8-flash-next-modelopt`**, and **`qwen2.5-0.5b-instruct-exl3-4.0bpw` `QUALIFIED`**), batched-MTP C2/C4 fixes (`e3cce838` + full 8-cell ABBA `w40d-mtp-gemma4-abba3b`: **`mtp-gemma-4-31b-it` `QUALIFIED`**, `mtp-gemma-4-26b-a4b-it` `kUnresolved` on C1/C2/C4 decode; **`qwen3.8-flash-next-modelopt-mtp-mia47172` `QUALIFIED`** `2254cef1`), `Q1_0`/`PQ2_0` multi-row `uint4` & INT8 MMA (`98b587b6`, `PQ2_0 94.0%`), `kPleOwnersMax` `3 -> 4` (`31d30871`), GGUF `VecQ` `P=4` (`c026befd`), and Tensor-Core split-KV absorbed MLA decode (`7205c0db`, `glm-4.7-flash-mxfp4_moe` C1/C2/C4 `+7.9%–8.4%`).
-- **W4 (done):** Persistent FP4 `Residual` + BF16 `ElementC` + lowered `MatMulAdd` bounds (`798a8bd5`), uniform W8A8 FP8 `ScaleGranularityN=16` (`27d32518`), GGUF MMQ `MatMulAdd` + direct `Q8_1` GLU epilogue (`e758723b`), custom `cp.async` INT8 MMA (`b30c60c0`), fused MXFP8 MoE + `kGateUp` scale-atoms (`3f65dfa5`), fused `llmp.mla.kv_prep` (`7205c0db`), and `kHwFp8` non-TMA FP8 `m16n8k32` (`+29.0%` PF2048 on `sm_89`).
-- **W5 (done):** MLX/affine `M=1` 32B decode + `AffineGroupedVector256Kernel` (`66599fd4`), `GdnChunkedKernel`/`HcMixBf16` (`7fc8fe00`), GB10 `ncu` SM pipe-overlap audit ([audit](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), and cross-GPU roofline sweeps on GB10 (`sm_121a`, `90–98.8%` across major decode formats), RTX 3080 Ti (`sm_86`, 6-model fitting-format scorecard), and RTX 4080 Super (`sm_89`, Blind Step 1 → Step 2 → Step 3 6-model fitting-format scorecard), with Round 16 audit confirming genuine diminishing returns.
-- **W6 (done):** Opt-in quantized KV cache (`q8_0`, `q4_0`, `fp8`) with on-chip MMA prefill/decode, warp stores, and vectorized `KvDecodeF16` (`606e41e8`, `20c7f8d0`, `5c850211`, `644b4da0`: `-50%` GQA / `-43.1%` MLA KV footprint; `q8_0` KV `+31.4%` PF2048 beating `f16` KV by `+4.4%` and `fp8` KV `+52.36%` `DEC8K C1` on `sm_89`), adaptive lossless speculative decoding (`AdaptiveDraftController` with overshoot probing beyond `K=5`, `4.500×` code/JSON speedup, `0.0%` prose overhead, `C×K` harmonization), unified live self-tuning (`RuntimeTuningStore` + expanded `kernel_autotune`), cooperative HTTP micro-batch coalescing (`5d7df2d1`), stage-local `RunChainedDraft` + state-aware PLE residency (`d05af4b7`), and pruned/extended concurrent graph lanes (`<=16` rows).
-- **W7 (done):** Speech HTTP micro-batch coalesce (`d2a3e3c2`, `qwen3-tts-12hz-1.7b-base` `QUALIFIED` 6/6 faster), Humming Cases 2a/2b/3 native baselines (`d2a3e3c2` + `75de59bf`), all 5 `kUnmeasured` encoders qualified (`gemma-4` QAT × 4 `1.64×–1.65×`; `inkling2-mini-vision-bf16` `c6fad5d2` `0.64× → 1.37×`), 13 of 14 remaining M3.5 `kSlower`/`kUnmeasured` entries qualified (**`100/101 kQualified`**, `1 kUnresolved` `mtp-gemma-4-26b-a4b-it`, `0 kSlower`, `0 kUnmeasured`), capability-gated planner/selection dispatch (`execution::Feature`, `(rung, priority)` monotonicity test, `tools/llmp_boundaries.py` `ARCH_GATING` permanent lint with downward-ratcheting legacy allowlist), `pdl_audit.py` **`0`** production violations across `13,617` functions, **`0`** ASan/UBSan/LSan/TSan bugs, `q16_0` GDN truth quality gate PASS, `fast_abba.py` `logprobs=1` bias audit + paired `--unique-prompts` fix, and all test suites green across `native`, `native-gpu`, `cpu`, `spark-native`, `cross-asan`, and `cross-tsan` (remaining unserved/unapproved archive variants and media breadth carry forward to M3.8/M4/M5).
-
-Guided by the
-retroactive Layer-1 GB10 roofline baseline
-([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)),
-the GB10 SM functional-unit overlap audit
-([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)),
-and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
-`tools/fast_abba.py` (`539590c3`).
-
-**Scope (workstreams ordered by fleet-wide hardware headroom):**
-
-- [x] **W1 — Persistent grouped-GEMM MoE prefill across formats (NVFP4, GGUF, EXL3):**
-  Baseline `prefill_8k` across 20+ MoE models sits at `18.5–65.1 TFLOPS`
-  (`7%–34%` of tier peak) even where `llmp` already beats references by
-  `1.2×–2.1×`. Build persistent grouped-GEMM MoE prefill with dynamic tile
-  scheduling across all active experts in one launch, fused SwiGLU/ReLU²
-  activation epilogues, and minimal token scatter/gather across NVFP4, GGUF
-  (`MMQ`), and EXL3 decoders (also audit lossless grouped-MoE and dispatch
-  ideas from Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold`
-  patches `0029`/`0030`):
-  - *NVFP4 (`moe_cutlass.cu`):* adaptive `BM=64` vs `BM=128` TMA block-scaled
-    tiles (cutting `37%–87%` zero-padded M-row Tensor Core waste at
-    `M_e = 16..80`) + Ping-Pong consumer epilogue fusion of `SwiGLU`/`ReLU²`
-    (SFU) + dynamic `NVFP4` scale-atom quantization (CUDA/`cvt`), eliminating
-    inter-GEMM BF16 DRAM scatter and quantize passes.
-  - *GGUF `MXFP4`/`NVFP4` MoE (`validate_ext.cc`, `mul_mat_q.cu`):* lift FP4
-    exclusions from `CheckMulMatIdQCompact` (`T07`), `CheckMulMatIdQPair`
-    (`T04`), and `GluPair` (`T09`), and drive `MXFP4` experts on Blackwell
-    `.kind::mxf8f6f4.block_scale` (`E2M1 × E4M3`).
-  - *EXL3 MoE (`heavy_moe.cu`, `grouped_moe.cu`):* replace the two-pass
-    `512 MiB` DRAM `reconstruct_had_batch` + CUTLASS 2.x `Sm80` (`cp.async`)
-    grouped GEMM with warp-specialized `Sm120` TMA + inline or L2-resident
-    (`<= 12 MiB`) trellis+`Hadamard128` unpack overlapped with `mma.sync`.
-  - *GB10 occupancy guardrail (`c82d2bc3` lesson):* keep homogeneous-warp
-    `cp.async`+unpack+MMA pipes at `<= 48 KiB` SMEM and `<= 128` regs
-    (`2 CTAs/SM` on GB10's `101 KiB` SMEM/SM); only drop to `1 CTA/SM`
-    (`49–99 KiB`) with true intra-CTA warp specialization (`named_barrier`
-    Ping-Pong).
-- [x] **W2 — EXL3 MoE & low-bpw decode efficiency:**
-  Dense 4.0 bpw EXL3 already reaches `87%–89%` sustained LPDDR5X BW, while
-  2–3 bpw and MoE EXL3 drop to `63.6%–75.3%` (`45%–52.5%` on 0.5B). Fuse
-  router + grouped EXL3 `gate_up+GLU` + `down` with PDL and reduce
-  Hadamard/trellis unpack register pressure and launch overhead to lift low-bpw
-  and MoE EXL3 toward `85%+` sustained BW.
-- [x] **W3 — Ultra-low-bit & high-concurrency (C4+) decode scaling:**
-  Close the `-12 to -26 pp` C4 bandwidth drop seen on `Q1_0`/`PQ2_0`
-  (`52.7%–66.3%` at C4), sparse NVFP4/IQ2/IQ3 MoE (`58.2%–60.3%` at C4), and
-  small models: warp-tiled / MMA `M=4+` `Q1_0`/`PQ2_0` kernels, zero-SMEM /
-  low-occupancy-free MoE GEMV at `T >= 2`, and fused recurrent/SSM/GDN gate
-  launches across arbitrary concurrency (`C >= 4`).
-- [x] **W4 — Dense NVFP4 & GGUF prefill compute utilization:**
-  Dense BF16/FP8 prefills reach `81–122 TFLOPS`, while dense NVFP4 (`29%–40%`
-  of 400 TF) and GGUF Q4/Q8 (`31%–44%` of 200 TF) leave over half of GB10's
-  FP4/INT8 Tensor Cores idle. Switch `fp4_gemm.cu`'s `Residual` (`ElementC`
-  float/BF16) to `PersistentScheduler` and lower `MatMulAdd` row bounds to
-  measured GB10 crossovers; extend `SwiGLU`+`quantize_mmq_q8_1` and `MMQ`
-  `MatMulAdd` epilogue fusion to GGUF; emit early `PDL`
-  (`cudaTriggerProgrammaticLaunchCompletion` right after the final K-loop MMA)
-  to overlap GEMM epilogue store drain with next-layer `RMSNorm + Quantize`;
-  and audit lossless BF16/NVFP4 prefill attention & epilogue improvements (e.g.
-  Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` patches
-  `0015`/`0022`).
-- [x] **W5 — MLX/affine `M=1` polish & `ncu` hardware-counter audits:**
-  Push remaining Band B/C affine & MLX models into Band A (`≥85%` sustained
-  BW) and run targeted non-timed `ncu` DRAM-sector / SM-compute audits
-  (including SM pipe duty-cycle overlap counters: `sm__pipe_tensor_cycles_active`,
-  `pipe_alu`, `pipe_fma`, `pipe_xu`, and math-throttle vs scoreboard/barrier
-  stalls) on any remaining `<65%` Band C outlier to separate physical limits
-  (L2/ALU/latency) from scheduling, launch, or occupancy gaps.
-- [x] **W6 — Band-A byte-reduction, opt-in quality/speed modes & scheduling exploration:**
-  For models already saturated at `≥85%` sustained LPDDR5X BW (20+ dense and
-  large MoE models in the baseline), explore approaches that reduce bytes read
-  per token or overlap independent work:
-  - Broader speculative-decoding coverage: MTP, DFlash/DFlash2 (including
-    Inkling-2-Mini DFlash2 alongside native DSpark), DSpark, and prompt-lookup.
-  - Per-alias opt-in quality/speed modes (strictly off by default per D-108 /
-    D-085): `fp8` KV cache across attention backends, opt-in FP8 attention
-    projections and prompt attention (matching the quality/speed tradeoffs in
-    `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` `0016`/`0019`), and
-    quality-neutral KV/activation compression modes.
-  - Cross-component PDL/stream overlap: concurrent graph lanes overlapping
-    ALU/state subgraphs (MoE router/sort, Mamba-2/GDN scans, PLE, KV quant)
-    beside `shared_expert` / `o_proj` Tensor Core GEMMs; scope `FA3`-style
-    SFU+TensorCore Ping-Pong attention strictly to `32K–128K` full-causal
-    prefill (only `3%–15%` of FLOPs at 8K).
-- [x] **W7 — M3.5 review carry-overs (honesty, evidence, generality, media batching & sanitizers):**
-  - Generalize shape/device-gated fast paths and remove `tools/llmp_boundaries.py`
-    file exemptions (M3.5 review Section 3).
-  - Run a truth-based quality gate for the `q16_0` GDN recurrent state default
-    and an A/B bias check on `tools/fast_abba.py`'s `logprobs` default; re-run
-    `n=2` and inline-only qualifications with full `n>=3` recorded ABBA reports
-    under `docs/`.
-  - Address `qwen3-tts-12hz-1.7b-base` (`c2_wall_s 0.9425×`, speech HTTP
-    micro-batch coalesce) and the 3 reverted `kSlower` entries
-    (`mtp-gemma-4-26b-a4b-it`, `mtp-gemma-4-31b-it`,
-    `qwen2.5-0.5b-instruct-exl3-4.0bpw`) with recorded `n>=3` ABBA reports under
-    `docs/`; wire and run native baselines for Humming screen Cases 2a, 2b, and
-    3 (`benchmarks/humming_screen_kernels.cu`); measure the 5 `kUnmeasured`
-    encoder entries (`gemma-4-{26b-a4b,31b}-it-qat-{,google-}vision*`,
-    `inkling2-mini-vision-bf16`).
-  - Video, Kokoro, and vision multi-request batching improvements, plus
-    MiniMax-H3 eager eviction and audio latents (M3.5 review #10, #12).
-  - Run `cross-asan@spark-b`, `cross-tsan@spark-b`, `pdl-audit@spark-b`, and
-    regenerate `~/.local/share/llmp/m35-p3b2-ref` on the Sparks.
-  - Carried M3.5 breadth & polish leftovers: `SpeedPolicy` consolidation, `T5`
-    shared-prefix reuse determinism, `T6`/`T6a` device-side logsumexp/gathered
-    logprobs, `VEncFA-2` F32-Q/P encoder flash attention, `D3a-k` streaming
-    scoring head, `tools/speed_gate.py` `IMAGE_PIXELS_SHA256` pin refresh,
-    `EAGLE-3` drafter follow-ups, and remaining unserved/unapproved archive
-    variants (`Ornith`/`Muse` NVFP4/EXL3, `Q35` unarchived quants, `G4-12`
-    remaining quants, `F13-Nemotron-VL` VLM serving, `FLUX.2-klein-9B`
-    default-store approval & `ideogram-4-fp8`, `FAM-OPT`).
-
-**Exit criteria (`100/101` qualified: measurements at `b55b3c84`, approval-table correction at `cd8448f3`, 2026-12-04; `mtp-gemma-4-26b-a4b-it` remains `kUnresolved`):**
-
-- [x] **All 3 NVIDIA targets audited & ≥ 90% roofline (or verified physical floor):** Every major shared format (GGUF `Q4_K`/`Q8_0`/`IQ2`/`IQ3`/`PQ2_0`, `NVFP4`, `MXFP8`/`MXFP4`, `FP8`, `EXL3`, `MLX`/`AWQ`/`GPTQ`, `BF16`) has recorded hardware-roofline numbers against measured device ceilings on **GB10 (`sm_121a`: `234.99 GB/s` pure read / `215.29 GB/s` copy, `85.4 TF` BF16-F32 — `90–98.8%` across all major decode formats)**, **RTX 3080 Ti (`sm_86`: `849.74 GB/s` pure read — final 6-model scorecard)**, and **RTX 4080 Super (`sm_89`: `714.29 GB/s` pure read — Blind Step 1 → Step 2 → Step 3 final 6-model scorecard)** recorded in [optimization-inventory.md](optimization-inventory.md#m37-final-roofline--self-tuning-summary-head--6a670582-2026-12-04).
-- [x] **No premature closeout while big wins remain:** Genuine diminishing returns (`< ~1–2%` remaining recoverable headroom) confirmed by the Round 16 roofline audit across GB10, `sm_86`, and `sm_89`.
-- [x] **D-142 qualification (`100 / 101`):** **`100/101 kQualified`**, **`1 kUnresolved`** (`mtp-gemma-4-26b-a4b-it`, `C4 decode 0.9660×`), **`0 kSlower`**, and **`0 kUnmeasured`** across all four `src/runtime/approvals.cc` tables (including `qwen3.8-flash-next-mlx` and `qwen3.8-flash-next-modelopt-mtp-mia47172`), with zero quality regressions.
-- [x] **Capability-gated dispatch & `ARCH_GATING` lint (owner direction, 2026-12-04):** Replaced hardcoded architecture-number gates with queried `DeviceCapabilities` / `execution::Feature` flags (`kF16Mma`, `kBf16Mma`, `kInt8Mma`, `kHwFp8`, `kHwFp4`, `kClusters`, `kPdl`, `kTma`, plus `forbids` for software fallbacks), backed by the `(rung, priority)` monotonicity test and permanent `ARCH_GATING` lint guardrail in `tools/llmp_boundaries.py`.
-- [x] **Quantized KV (`q8_0`/`q4_0`/`fp8`), adaptive speculative decoding & live self-tuning:** On-chip MMA prefill/decode + warp-store fast paths for `q8_0`/`q4_0`/`fp8` KV caches, lossless `AdaptiveDraftController` (overshoot probing beyond `K=5`, `4.500×` code/JSON speedup, `0.0%` prose overhead, `C×K` harmonization), and unified live self-tuning (`RuntimeTuningStore` + expanded `kernel_autotune`).
-- [x] **Clean verification across all hosts & presets:** Binary-wide `tools/pdl_audit.py` (**`0`** production PDL violations across `13,617` functions), **`0`** ASan/UBSan/LSan/TSan bugs, **`0`** stack spills on hot kernels (`GdnChunkedKernel`/`SsmChunkedKernel`), `100%` green test suites across `native`, `native-gpu`, `cpu`, `spark-native` (CPU + GPU), `cross-asan`, and `cross-tsan`, plus updated [optimization-inventory.md](optimization-inventory.md) and [model-support.md](model-support.md).
+Exited `done` on 2026-12-04 (`6a670582`; measurements at `b55b3c84`,
+approval-table correction at `cd8448f3`). Pushed shared components, kernels,
+and scheduling toward measured hardware ceilings across GB10 (`sm_121a`:
+`234.99 GB/s` pure read, `90–98.8%` across major decode formats), RTX 3080 Ti
+(`sm_86`: `849.74 GB/s` pure read), and RTX 4080 Super (`sm_89`: `714.29 GB/s`
+pure read) until Round 16 confirmed genuine diminishing returns (`< ~1–2%`
+remaining headroom). Lifted D-142 qualification from 87/101 to **`100/101`
+`kQualified`** (`1 kUnresolved` `mtp-gemma-4-26b-a4b-it`, `0 kSlower`,
+`0 kUnmeasured`), landed capability-gated dispatch (`execution::Feature`,
+`ARCH_GATING` lint in `tools/llmp_boundaries.py`), opt-in quantized KV
+(`q8_0`/`q4_0`/`fp8`), lossless `AdaptiveDraftController`, and unified live
+self-tuning (`RuntimeTuningStore`), with `0` production PDL violations across
+`13,617` functions and `0` ASan/UBSan/LSan/TSan bugs across all presets. The
+[M3.7 record](m37-record.md) and
+[optimization-inventory.md](optimization-inventory.md#m37-final-roofline--self-tuning-summary-2026-12-04)
+hold the full W1–W7 wave history and cross-GPU scorecards.
 
 ## M3.8 — Qwen4-35B-A3B support and optimization  `done`
 
