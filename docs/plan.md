@@ -1392,7 +1392,13 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       its PCIe restore rate reported, within a configured device budget and
       with the landing zone reported apart from it. Whole-model swaps and
       paging within device memory only; no on-demand expert paging from the
-      SSD there. Not an exit criterion.
+      SSD there. Not an exit criterion. *(M6 G1, 2026-12-19: RTX 3080 Ti
+      `sm_86` bounded `budget_gib = 8` `swap-table` 12/12 exact/`state_exact`
+      and HTTP A→B→A with `entries/` spill/restore, partial weight retention,
+      `staging` landing zone reported apart, and `idle_release_seconds` VRAM
+      release verified; fixed `budget_gib` clamping host `startup_cap_` on
+      discrete GPUs; [report](experiments/m6-g1-discrete-gpu/README.md). Full
+      `mise run test -- native --gpu` suite not yet re-run.)*
 
 **Exit criteria:**
 

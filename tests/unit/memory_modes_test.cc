@@ -1769,6 +1769,37 @@ TEST(MemoryPolicy, StartupBudgetCapUsesDiscreteVramAndPreservesUnifiedHostCap) {
   EXPECT_EQ(rt::StartupBudgetCap(kHostCap, /*unified=*/false, rt::kDeviceUncountedMargin), 0U);
 }
 
+TEST(MemoryPolicy, StartupHostExecutionCapDoesNotClampDiscreteHostLoanByVramBudget) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kHostCeiling = 48ULL * kGiB;
+  const auto bootstrap = rt::StartupBootstrapBytes(2);
+  ASSERT_TRUE(bootstrap.has_value());
+  ASSERT_GT(*bootstrap, 8ULL * kGiB);
+
+  // Discrete GPU with `[memory] budget_gib = 6` (smaller than the host parser
+  // loan): host startup cap stays at host headroom so startup succeeds while
+  // the device budget cap is applied separately to VRAM.
+  const std::uint64_t discrete_host_cap = rt::StartupHostExecutionCap(
+      kHostCeiling, /*unified=*/false, /*automatic_startup=*/true, std::nullopt, 6);
+  EXPECT_EQ(discrete_host_cap, kHostCeiling);
+  EXPECT_TRUE(rt::CheckStartupHostAllowance(*bootstrap, discrete_host_cap, 54ULL * kGiB));
+
+  // Unified memory (e.g. GB10 Spark): `[memory] budget_gib` still narrows the
+  // shared host+device startup cap.
+  const std::uint64_t unified_cap = rt::StartupHostExecutionCap(
+      kHostCeiling, /*unified=*/true, /*automatic_startup=*/true, std::nullopt, 6);
+  EXPECT_EQ(unified_cap, 6ULL * kGiB);
+  EXPECT_FALSE(rt::CheckStartupHostAllowance(*bootstrap, unified_cap, 54ULL * kGiB));
+
+  // Explicit diagnostic cap still applies on both unified and discrete hosts.
+  EXPECT_EQ(rt::StartupHostExecutionCap(kHostCeiling, /*unified=*/false,
+                                        /*automatic_startup=*/true, 10ULL * kGiB, 6),
+            10ULL * kGiB);
+  EXPECT_EQ(rt::StartupHostExecutionCap(kHostCeiling, /*unified=*/false,
+                                        /*automatic_startup=*/false, std::nullopt, 6),
+            0U);
+}
+
 TEST(MemoryPolicy, ResolveStartupResidencyBudgetSeparatesDiscreteVramFromHostStartupLoan) {
   constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
   // 12 GiB discrete GPU (e.g. RTX 3080 Ti) with 11.37 GiB free VRAM and 32 GiB host RAM.

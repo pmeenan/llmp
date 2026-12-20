@@ -621,12 +621,11 @@ Status Server::Start(bool snapshot) {
     const auto ceiling = MeasuredStartupCeiling(available);
     if (AutomaticStartup() && ceiling == 0)
       return Error("startup needs known physical memory past the uncounted margin");
-    std::uint64_t cap = AutomaticStartup() ? ceiling : 0;
-    if (options_.diagnostic_budget_cap_bytes) {
-      cap = std::min(*options_.diagnostic_budget_cap_bytes, ceiling);
-    } else if (AutomaticStartup() && config_.memory.budget_gib.value > 0) {
-      cap = std::min(cap, std::uint64_t{config_.memory.budget_gib.value} << 30U);
-    }
+    const auto early_facts = providers::QueryDeviceFacts(node_.device_ordinal());
+    const bool early_unified = !early_facts || early_facts->unified;
+    const std::uint64_t cap = StartupHostExecutionCap(ceiling, early_unified, AutomaticStartup(),
+                                                      options_.diagnostic_budget_cap_bytes,
+                                                      config_.memory.budget_gib.value);
     if (auto check = CheckStartupHostAllowance(bytes, cap, available); !check) return check;
     startup_parser_loan_ = bytes;
     startup_cap_ = cap;
@@ -833,8 +832,12 @@ Status Server::Start(bool snapshot) {
     policy_ = ChooseMemoryPolicy(config_.memory, unified_);
     if (!unified_ && AutomaticStartup() && startup_cap_ != 0) {
       if (const auto info = providers::QueryDeviceMemory(); info) {
-        const auto capped =
-            StartupBudgetCap(startup_cap_, unified_, info->free, kDeviceUncountedMargin, kExtent);
+        const std::uint64_t device_base_cap =
+            config_.memory.budget_gib.value > 0
+                ? std::min(startup_cap_, std::uint64_t{config_.memory.budget_gib.value} << 30U)
+                : startup_cap_;
+        const auto capped = StartupBudgetCap(device_base_cap, unified_, info->free,
+                                             kDeviceUncountedMargin, kExtent);
         if (capped == 0) {
           return Error("startup needs discrete device memory past the uncounted margin");
         }

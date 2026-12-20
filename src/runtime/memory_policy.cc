@@ -57,6 +57,18 @@ std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
   return std::min(host_cap, device_cap);
 }
 
+std::uint64_t StartupHostExecutionCap(std::uint64_t host_ceiling, bool unified,
+                                      bool automatic_startup,
+                                      std::optional<std::uint64_t> diagnostic_cap,
+                                      std::uint64_t configured_budget_gib) {
+  if (diagnostic_cap) return std::min(*diagnostic_cap, host_ceiling);
+  std::uint64_t cap = automatic_startup ? host_ceiling : 0;
+  if (automatic_startup && unified && configured_budget_gib > 0) {
+    cap = std::min(cap, configured_budget_gib << 30U);
+  }
+  return cap;
+}
+
 ResidencyBudget ResolveStartupResidencyBudget(const ResidencyBudgetInputs& inputs) {
   if (inputs.node_budget != 0) {
     return {.budget = inputs.node_budget, .fixed_bytes = inputs.fixed_catalog_bytes};

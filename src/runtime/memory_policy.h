@@ -78,6 +78,17 @@ std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
                                std::uint64_t device_reserve = kDeviceUncountedMargin,
                                std::uint64_t extent = std::uint64_t{2} << 20U);
 
+// Host startup execution cap (for the startup parser loan, compiler admission,
+// and retained host metadata). On unified memory, a configured
+// `[memory] budget_gib` narrows this cap because host RAM and device memory
+// share one budget. On a discrete GPU, `budget_gib` bounds device VRAM (via
+// `device_startup_cap_` and `budget_`), never the host-RAM startup loan.
+// An explicit `diagnostic_cap` still bounds host+device together when set.
+std::uint64_t StartupHostExecutionCap(std::uint64_t host_ceiling, bool unified,
+                                      bool automatic_startup,
+                                      std::optional<std::uint64_t> diagnostic_cap,
+                                      std::uint64_t configured_budget_gib);
+
 // Device-memory residency budget and fixed occupancy for startup sizing
 // decisions (PLE/Engram row-table auto-paging, adaptive prefill_chunk
 // headroom). On unified memory, host and device share one domain so catalog
