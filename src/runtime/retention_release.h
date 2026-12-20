@@ -167,6 +167,19 @@ class ReleaseLedger {
   std::vector<EndedEntry> Close(RetentionIndex& index, std::string_view scope,
                                 std::string_view handle, RetentionClock::time_point now);
 
+  // The release identity of an active retaining request (scope, affinity, and
+  // lineage), used to tag branch-level spills that have no RetentionIndex
+  // entry (e.g., when retained_state_gib = 0).
+  struct ReleaseKey {
+    std::string scope;
+    std::optional<Affinity> affinity;
+    LineageId lineage = 0;
+  };
+  std::optional<ReleaseKey> ReleaseKeyOf(RequestId id) const;
+
+  // Opens an opaque handle in `scope`, returning its lineage if valid.
+  std::optional<LineageId> Open(std::string_view scope, std::string_view handle) const;
+
   std::size_t size() const noexcept { return records_.size(); }
 
  private:
@@ -200,7 +213,6 @@ class ReleaseLedger {
   explicit ReleaseLedger(const Key& key) : key_(key) {}
 
   std::string Handle(std::string_view scope, LineageId lineage) const;
-  std::optional<LineageId> Open(std::string_view scope, std::string_view handle) const;
   template <typename Match>
   void Withhold(std::string_view scope, Match match);
 

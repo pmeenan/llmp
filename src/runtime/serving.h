@@ -858,6 +858,17 @@ class Llm : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginMediaPrompt(
         std::span<const std::int32_t> tokens, std::span<const PromptMedia> media,
         std::uint32_t stable_boundary = 0, bool fresh = false, std::uint32_t prefix_boundary = 0) &;
+    // Release identity of the last retaining turn published from this branch
+    // (tracks branch-level spills that have no RetentionIndex entry, e.g.
+    // when retained_state_gib = 0).
+    struct BranchRelease {
+      std::string scope;
+      std::optional<Affinity> affinity;
+      std::uint64_t lineage = 0;  // 0: unset
+    };
+    const std::optional<BranchRelease>& release() const { return release_; }
+    void set_release(BranchRelease r) { release_ = std::move(r); }
+    void clear_release() { release_.reset(); }
     std::uint64_t store_entry() const { return store_entry_; }
     bool store_entry_clean() const { return store_entry_clean_; }
     bool store_entry_evicted() const { return store_entry_evicted_; }
@@ -979,6 +990,7 @@ class Llm : public Served {
     std::uint64_t store_entry_ = 0;
     bool store_entry_clean_ = false;
     bool store_entry_evicted_ = false;
+    std::optional<BranchRelease> release_;
     Paged paged_;
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
@@ -1939,6 +1951,12 @@ class Llm : public Served {
   void DropStoreEntry(Branch& branch);
   void MarkStoreEntryDirty(Branch& branch);
   void StoreEntryEnded(std::uint64_t store, MissReason reason);
+  // Releases branch-level spills matching `(scope, affinity)` (compaction) or
+  // `(scope, lineage)` (close), even when no RetentionIndex entry exists
+  // (e.g. retained_state_gib = 0). Never touches held or resident state (D-007,
+  // D-050); for resident branches only drops any stale spilled copy.
+  void ReleaseBranchSpills(std::string_view scope, std::optional<Affinity> affinity,
+                           std::uint64_t lineage);
   bool AdoptStoredConversation(std::uint64_t store, const spill::SpilledEntry& entry,
                                const EntryMeta& meta, MemoryCharge token_charge);
   // A test seam on the entry I/O (R5b2e): the descriptor each transfer of
@@ -3753,6 +3771,8 @@ class Server {
   void Persist(Clock::time_point deadline, const std::function<void()>& progress);
   void PersistEntryStore();
   void NotifyStoreEnded(spill::EntryId id, MissReason reason);
+  void ReleaseSpilledBranches(std::string_view scope, std::optional<Affinity> affinity,
+                              std::uint64_t lineage);
 
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual");

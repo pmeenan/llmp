@@ -1682,6 +1682,13 @@ void Server::NotifyStoreEnded(spill::EntryId id, MissReason reason) {
   }
 }
 
+void Server::ReleaseSpilledBranches(std::string_view scope, std::optional<Affinity> affinity,
+                                    std::uint64_t lineage) {
+  for (const auto& model : models_) {
+    if (model->llm()) static_cast<Llm&>(*model).ReleaseBranchSpills(scope, affinity, lineage);
+  }
+}
+
 void Server::PersistEntryStore() {
   if (entry_store_ == nullptr) {
     return;

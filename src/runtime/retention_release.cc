@@ -265,6 +265,17 @@ bool ReleaseLedger::Publishes(RequestId id) const {
          !it->second.withheld;
 }
 
+std::optional<ReleaseLedger::ReleaseKey> ReleaseLedger::ReleaseKeyOf(RequestId id) const {
+  const auto it = records_.find(id);
+  if (it == records_.end() || !it->second.ticket || it->second.mode != RetainMode::kRetain ||
+      it->second.withheld) {
+    return std::nullopt;
+  }
+  return ReleaseKey{.scope = it->second.scope,
+                    .affinity = it->second.affinity,
+                    .lineage = it->second.ticket->lineage};
+}
+
 void ReleaseLedger::Drop(RequestId id) { records_.erase(id); }
 
 std::vector<EndedEntry> ReleaseLedger::Close(RetentionIndex& index, std::string_view scope,

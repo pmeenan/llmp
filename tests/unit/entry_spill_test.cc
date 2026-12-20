@@ -1136,6 +1136,72 @@ TEST_F(EntrySpillTest, ARestingEntrySurvivesBranchStoreSpill) {
   llm_->runner().slots().CollectRetiredState();
 }
 
+// M6 M3: branch-level spills without a RetentionIndex entry (e.g., when
+// retained_state_gib = 0) are released by compaction (scope + affinity) and
+// explicit close (scope + lineage), while foreign scopes/sessions and resident
+// state remain untouched (D-007, D-148).
+TEST_F(EntrySpillTest, BranchSpillReleaseMatchesAffinityAndLineage) {
+  const auto tokens = Prompt(kTokens, 53);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+
+  const rt::Affinity alpha{.session = {0x11, 0x22, 0x33}, .agent = std::nullopt};
+  const rt::Affinity beta{.session = {0x44, 0x55, 0x66}, .agent = std::nullopt};
+  BranchAt(0).set_release({.scope = "scope-a", .affinity = alpha, .lineage = 7});
+
+  auto plan = llm_->PrepareBranchSpill(BranchAt(0), rt::serving_support::NowUnixMs());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto res = llm_->WriteBranchSpill(BranchAt(0), std::move(*plan), /*drop_state=*/true);
+  ASSERT_NE(res.store, 0U);
+  ASSERT_TRUE(BranchAt(0).store_entry_evicted());
+  ASSERT_GT(store_->used_bytes(), 0U);
+
+  // Wrong scope or wrong affinity/lineage releases nothing.
+  llm_->ReleaseBranchSpills("scope-b", alpha, 7);
+  llm_->ReleaseBranchSpills("scope-a", beta, 99);
+  EXPECT_EQ(BranchAt(0).store_entry(), res.store);
+  EXPECT_TRUE(BranchAt(0).store_entry_evicted());
+  EXPECT_GT(store_->used_bytes(), 0U);
+
+  // Matching affinity (compaction) drops the evicted store entry and history.
+  llm_->ReleaseBranchSpills("scope-a", alpha, 0);
+  EXPECT_EQ(BranchAt(0).store_entry(), 0U);
+  EXPECT_FALSE(BranchAt(0).store_entry_evicted());
+  EXPECT_TRUE(BranchAt(0).history().empty());
+  EXPECT_FALSE(BranchAt(0).release().has_value());
+  EXPECT_EQ(store_->used_bytes(), 0U);
+
+  // Repeat with lineage match (explicit close).
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  BranchAt(0).set_release({.scope = "scope-a", .affinity = alpha, .lineage = 42});
+  auto plan2 = llm_->PrepareBranchSpill(BranchAt(0), rt::serving_support::NowUnixMs());
+  ASSERT_TRUE(plan2.has_value()) << plan2.error();
+  const auto res2 = llm_->WriteBranchSpill(BranchAt(0), std::move(*plan2), /*drop_state=*/true);
+  ASSERT_NE(res2.store, 0U);
+  llm_->ReleaseBranchSpills("scope-a", std::nullopt, 42);
+  EXPECT_EQ(BranchAt(0).store_entry(), 0U);
+  EXPECT_FALSE(BranchAt(0).store_entry_evicted());
+  EXPECT_TRUE(BranchAt(0).history().empty());
+  EXPECT_EQ(store_->used_bytes(), 0U);
+
+  // Resident branch (D-007): release clears release tag without evicting state.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  const std::uint64_t resident_before = llm_->ResidentStateBytes(BranchAt(0));
+  ASSERT_GT(resident_before, 0U);
+  BranchAt(0).set_release({.scope = "scope-a", .affinity = alpha, .lineage = 77});
+  llm_->ReleaseBranchSpills("scope-a", alpha, 0);
+  EXPECT_FALSE(BranchAt(0).release().has_value());
+  EXPECT_EQ(llm_->ResidentStateBytes(BranchAt(0)), resident_before);
+  EXPECT_FALSE(BranchAt(0).history().empty());
+}
+
 // M6 R5b2f2: a multi-stage entry (per-position target + packed MTP snapshot +
 // unsettled block drafter) spills onto the entry store with per-stage metadata,
 // restores exact content at full length, refuses a shorter prefix on packed

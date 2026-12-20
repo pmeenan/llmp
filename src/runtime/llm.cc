@@ -170,6 +170,7 @@ void Llm::DropHistoryIndex(Branch& branch, bool settle) {
 
 void Llm::ReleaseHistory(Branch& branch) {
   SourceChanged(branch, SourceChange::kLost);
+  branch.release_.reset();
   PublishCrossHistory(branch);
   branch.cross_published_len_ = 0;
   branch.conv_id_ = NextCrossHistoryConvId();

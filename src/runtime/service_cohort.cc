@@ -2334,6 +2334,9 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
                                        ? std::nullopt
                                        : std::optional<std::string_view>(request.claude_agent_id));
   }
+  if (request.context_compacted && affinity && arrival == nullptr) {
+    server_.ReleaseSpilledBranches(request.principal_scope, affinity, 0);
+  }
   auto admitted = retention->Admit(TrackedRequest{.domain = model.PrefixDomainFor(),
                                                   .scope = request.principal_scope,
                                                   .tokens = rendered.tokens(),
@@ -2423,6 +2426,7 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   const EntrySource source = model.SourceOf(branch);
   if (!own || (branch.spilled() && !snapshot) || restore.Resume(input_end) != input_end ||
       !retention->Publishes(id)) {
+    if (own && !retention->Publishes(id)) branch.clear_release();
     // An unpublished snapshot's claim ends with it (Retire drops it).
     PublishedBlocks unpublished;
     if (snapshot) unpublished = std::move(*snapshot);
@@ -2458,6 +2462,12 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
       if (backing != backings.end()) blocks.snapshots.push_back(*backing);
     }
   }
+  const auto release_key = retention->ReleaseKeyOf(id);
+  if (release_key) {
+    branch.set_release(Llm::Branch::BranchRelease{.scope = release_key->scope,
+                                                  .affinity = release_key->affinity,
+                                                  .lineage = release_key->lineage});
+  }
   const RetentionClock::time_point now = RetentionClock::now();
   retention->set_retained_cap(server_.RetainedCap(), now);
   auto retired = retention->Retire(
@@ -2485,6 +2495,9 @@ void NodeBackend::Arrived(const std::shared_ptr<const api::Arrival>& arrival) {
                                     ? std::nullopt
                                     : std::optional<std::string_view>(arrival->claude_agent_id));
   }
+  if (arrival->context_compacted && affinity) {
+    server_.ReleaseSpilledBranches(arrival->scope, affinity, 0);
+  }
   retention->Track(ArrivingRequest{.scope = arrival->scope,
                                    .affinity = affinity,
                                    .mode = arrival->retain,
@@ -2494,7 +2507,9 @@ void NodeBackend::Arrived(const std::shared_ptr<const api::Arrival>& arrival) {
 
 void NodeBackend::CloseContinuation(std::string_view scope, std::string_view handle) {
   if (ServingRetention* retention = server_.retention_entries()) {
+    const auto lineage = retention->OpenHandle(scope, handle);
     retention->Close(scope, handle, RetentionClock::now());
+    if (lineage) server_.ReleaseSpilledBranches(scope, std::nullopt, *lineage);
   }
 }
 

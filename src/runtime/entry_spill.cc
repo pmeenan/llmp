@@ -960,12 +960,44 @@ void Llm::DropStoreEntry(Branch& branch) {
   const std::uint64_t id = std::exchange(branch.store_entry_, 0);
   branch.store_entry_clean_ = false;
   branch.store_entry_evicted_ = false;
+  branch.release_.reset();
   if (id != 0 && entry_store_ != nullptr) {
     std::ignore = entry_store_->Drop(id);
   }
 }
 
 void Llm::MarkStoreEntryDirty(Branch& branch) { branch.store_entry_clean_ = false; }
+
+void Llm::ReleaseBranchSpills(std::string_view scope, std::optional<Affinity> affinity,
+                              std::uint64_t lineage) {
+  for (std::uint32_t slot = 0; slot < branch_count_; ++slot) {
+    Branch& branch = slot == 0 ? default_branch_ : *extra_branches_[slot - 1];
+    if (!branch.release_ || branch.release_->scope != scope) continue;
+    const bool by_affinity = affinity && branch.release_->affinity == affinity;
+    const bool by_lineage = lineage != 0 && branch.release_->lineage == lineage;
+    if (!by_affinity && !by_lineage) continue;
+    if (branch.HeldByContinuation()) continue;
+    const std::uint64_t id = branch.store_entry_;
+    if (branch.store_entry_evicted_) {
+      branch.release_.reset();
+      if (id != 0) {
+        if (entry_store_ != nullptr) std::ignore = entry_store_->Drop(id);
+        StoreEntryEnded(id, MissReason::kReleased);
+      } else {
+        branch.turn_checkpoints_.clear();
+        branch.score_rows_ = {};
+        ReleaseHistory(branch);
+        branch.needs_clear_ = false;
+        branch.history_used_ = Clock::now();
+      }
+    } else {
+      // Resident branch (D-007): release drops eligibility and any stale
+      // spilled copy, never resident memory.
+      branch.release_.reset();
+      if (id != 0) DropStoreEntry(branch);
+    }
+  }
+}
 
 void Llm::StoreEntryEnded(std::uint64_t store, MissReason /*reason*/) {
   if (store == 0) return;

@@ -275,6 +275,15 @@ class ServingRetention {
   // Whether Retire would publish the request's continuation (its mode
   // retains and no close or compaction covered it), cap aside.
   bool Publishes(RequestId id) const { return ledger_.Publishes(id); }
+  // The release identity of an active retaining request (empty when absent,
+  // non-retaining, or withheld).
+  std::optional<ReleaseLedger::ReleaseKey> ReleaseKeyOf(RequestId id) const {
+    return ledger_.ReleaseKeyOf(id);
+  }
+  // Opens an opaque continuation handle within `scope` without ending entries.
+  std::optional<LineageId> OpenHandle(std::string_view scope, std::string_view handle) const {
+    return ledger_.Open(scope, handle);
+  }
   // R5b6: whether `id` may publish a shared-prefix entry (admitted, did not
   // continue a continuation entry).
   bool CanPublishPrefix(RequestId id) const;
