@@ -990,8 +990,7 @@ TEST_F(Dsv4EngineDspark, FourSlotSpeculativeWavesFitTheStartupAllowance) {
 // states at prompts that cross CSA and HCA blocks (a block's end, and
 // five past it) and the raw ring (4,352 cells at the 4,096-row chunk), as
 // two owners' prompts and as one that passes the ring twice; and the
-// lookahead really ran when on, and did not when off. (DeepSeek's prompts
-// are not joined: its steps run each owner's chunks alone.)
+// lookahead really ran when on, and did not when off.
 TEST_F(Dsv4EngineTarget, PrefillLookaheadOnAndOffGiveTheSameHeadsAndState) {
   struct Arm {
     std::array<std::vector<float>, 2> joined_aligned, joined_odd;

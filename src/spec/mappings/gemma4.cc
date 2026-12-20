@@ -964,8 +964,10 @@ constexpr std::array kAssistantReads = {
     ReadRule{.kind = ReadKind::kTap, .name = "features", .point = TapPoint::kPostFinalNorm},
 };
 
-// The assistant's plans are plain primitives today (engine/
-// gemma4_assistant.cc: no target fusion is inherited).
+// All standard shared fusions are enabled on the assistant stage (the legacy
+// gemma4_assistant.cc runner was removed in M3.6). `owner_padded_reads` stays
+// disabled for the same unequal-width 4-owner global attention wave KV-padding
+// regression measured on the target (`kPolicies` above).
 constexpr std::array kAssistantPolicies = {
     PolicyRule{.text = "max_decode_rows 16\n"
                        "vector_rows 16\n"

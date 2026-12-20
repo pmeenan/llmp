@@ -901,24 +901,44 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
       push_unique(std::move(shape), en::ModelRunner::PrewarmItem::Capture::kFull);
     }
     if (runtime_keep) {
-      for (const std::uint32_t w : {2U, 3U, 4U}) {
-        if (w > slots_) continue;
+      const auto add_commit_slots = [&](std::span<const std::uint32_t> slot_ids) {
         planner::StepShape shape{
             .stage = 0, .phase = planner::Phase::kCommit, .segments = {}, .row_invariant = true};
-        shape.segments.reserve(w);
-        for (std::uint32_t i = 0; i < w; ++i) {
-          shape.segments.push_back({.slot = static_cast<std::uint8_t>(i),
+        shape.segments.reserve(slot_ids.size());
+        for (const std::uint32_t s : slot_ids) {
+          shape.segments.push_back({.slot = static_cast<std::uint8_t>(s),
                                     .rows = verify_rows_,
                                     .past = 1U,
                                     .read_cells = ctx,
                                     .want_head = false});
         }
         push_unique(std::move(shape), en::ModelRunner::PrewarmItem::Capture::kFull);
+      };
+      for (const std::uint32_t w : {2U, 3U, 4U}) {
+        if (w > slots_) continue;
+        const std::array<std::uint32_t, 4> base_slots{0U, 1U, 2U, 3U};
+        add_commit_slots(std::span(base_slots).first(w));
+      }
+      if (slots_ >= 4U) {
+        // Non-zero tail-drain subsets (0 extra lowered plans with SlotFree).
+        for (const std::array<std::uint32_t, 3> triple :
+             {std::array<std::uint32_t, 3>{1U, 2U, 3U}, {0U, 2U, 3U}, {0U, 1U, 3U}}) {
+          add_commit_slots(triple);
+        }
+        for (const std::array<std::uint32_t, 2> pair :
+             {std::array<std::uint32_t, 2>{1U, 2U}, {2U, 3U}, {0U, 2U}, {0U, 3U}, {1U, 3U}}) {
+          add_commit_slots(pair);
+        }
+      } else if (slots_ == 3U) {
+        for (const std::array<std::uint32_t, 2> pair :
+             {std::array<std::uint32_t, 2>{1U, 2U}, {0U, 2U}}) {
+          add_commit_slots(pair);
+        }
       }
     }
   }
-  // 2. Canonical uniform and 1-slot catch-up kDraft shapes (keeping uniform
-  // peers without prewarming ~250 cold 4-slot mixed Stage-1 permutations).
+  // 2. Canonical uniform and headless excess catch-up kDraft shapes (keeping
+  // uniform peers without prewarming ~250 cold 4-slot mixed Stage-1 permutations).
   for (const auto& draft : mode.drafters) {
     const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
     const bool greedy = draft.device_tokens && device_greedy_;
@@ -993,31 +1013,16 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     if (!block && slots_ >= 3U) {
       add_ar_draft_width(3U);
     }
-    if (draft.catch_up && !block && greedy) {
-      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 4U);
-      if (slots_ >= 2 && max_r >= 2) {
-        for (std::uint32_t r0 = max_r; r0 >= 1; --r0) {
-          for (std::uint32_t r1 = max_r; r1 >= 1; --r1) {
-            if (r0 == r1) continue;
-            const std::array<std::uint32_t, 2> pair{r0, r1};
-            add_composed_rows(draft.stage, planner::Phase::kDraft, pair, false, 1U, greedy, false,
-                              false, capture);
-          }
-        }
-      }
-      if (slots_ >= 4 && max_r >= 2) {
-        const std::uint32_t mid = max_r - 1U;
-        // Single-slot catch-up with 3 uniform peers in {max_r, mid, 1}.
-        for (const std::uint32_t peer : {max_r, mid, 1U}) {
-          for (std::uint32_t other = max_r; other >= 1; --other) {
-            if (other == peer) continue;
-            for (std::size_t pos = 0; pos < 4; ++pos) {
-              std::array<std::uint32_t, 4> quad{peer, peer, peer, peer};
-              quad[pos] = other;
-              add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy, false,
-                                false, capture);
-            }
-          }
+    if (draft.catch_up && !block && slots_ >= 2U && draft.draft_wave_max != 1U) {
+      // Headless uniform excess catch-up shapes (outputs=0, want_head=false)
+      // used by DecodingOrchestrator to decouple heterogeneous C>=2 catch-up
+      // backlogs before uniform [min_b, min_b, ...] pass 0.
+      constexpr std::uint32_t kMaxExcess = 3U;
+      const std::uint32_t max_drain_w = std::min<std::uint32_t>(slots_ - 1U, 3U);
+      for (std::uint32_t w = 1U; w <= max_drain_w; ++w) {
+        for (std::uint32_t r = 1U; r <= kMaxExcess; ++r) {
+          add_composed(draft.stage, planner::Phase::kDraft, w, r, 0U, false, false, false,
+                       en::ModelRunner::PrewarmItem::Capture::kFull);
         }
       }
     }

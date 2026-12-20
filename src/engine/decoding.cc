@@ -1903,21 +1903,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         if (last_0 - past + 1 > chunk) past = last_0 + 1 - chunk;
         return past;
       };
-      for (;;) {
-        std::uint32_t target_step = 0U;
-        for (std::size_t i = 0; i < work.size(); ++i) {
-          if (!drafting[i]) continue;
-          const Unit& u = units[i];
-          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
-          const std::uint32_t past = compute_catchup_past(i);
-          const std::uint32_t backlog = last_0 - past + 1U;
-          if (backlog > kMaxCatchUpRowsAtPass0) {
-            const std::uint32_t step_rows =
-                std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
-            target_step = std::max(target_step, step_rows);
-          }
-        }
-        if (target_step == 0U) break;
+      const auto run_headless_drain = [&](std::uint32_t target_step, auto&& step_rows_for) {
         std::vector<PendingWork> drain_pending;
         std::vector<std::vector<std::int32_t>> drain_tokens;
         std::vector<std::span<const std::int32_t>> drain_histories;
@@ -1932,9 +1918,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
           const std::uint32_t past = compute_catchup_past(i);
           const std::uint32_t backlog = last_0 - past + 1U;
-          if (backlog <= kMaxCatchUpRowsAtPass0) continue;
-          const std::uint32_t step_rows =
-              std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
+          const std::uint32_t step_rows = step_rows_for(backlog);
           if (step_rows != target_step) continue;
           const auto token = [&](std::uint32_t q) {
             return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
@@ -1963,7 +1947,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           drain_of.push_back(i);
           drain_ends.push_back(past + step_rows);
         }
-        if (drain_pending.empty()) break;
+        if (drain_pending.empty()) return false;
         std::vector<SegmentWork> drain_segments;
         drain_segments.reserve(drain_tokens.size());
         for (std::size_t j = 0; j < drain_tokens.size(); ++j) {
@@ -1996,6 +1980,55 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             cursor_.at(At(work[i].slot, d)) = drain_ends[j];
             if (drain_ends[j] > u.positions) u.caught_up[d] = true;
           }
+        }
+        return true;
+      };
+      for (;;) {
+        std::uint32_t target_step = 0U;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (!drafting[i]) continue;
+          const Unit& u = units[i];
+          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+          const std::uint32_t past = compute_catchup_past(i);
+          const std::uint32_t backlog = last_0 - past + 1U;
+          if (backlog > kMaxCatchUpRowsAtPass0) {
+            const std::uint32_t step_rows =
+                std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
+            target_step = std::max(target_step, step_rows);
+          }
+        }
+        if (target_step == 0U) break;
+        if (!run_headless_drain(target_step, [&](std::uint32_t backlog) -> std::uint32_t {
+              if (backlog <= kMaxCatchUpRowsAtPass0) return 0U;
+              return std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
+            })) {
+          break;
+        }
+      }
+      // Decouple heterogeneous multi-slot catch-up rows (in {1..4}) so pass 0
+      // always runs a uniform [min_b, min_b, ...] shape instead of up to 4^4
+      // mixed shapes. Equal backlogs (including the k_s == 1 fast path) and
+      // solo drafting (draft_wave_max == 1) pay zero extra launches or syncs.
+      for (; spec.draft_wave_max != 1U;) {
+        std::size_t active_drafting = 0U;
+        std::uint32_t min_b = UINT32_MAX;
+        std::uint32_t max_b = 0U;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (!drafting[i]) continue;
+          const Unit& u = units[i];
+          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+          const std::uint32_t past = compute_catchup_past(i);
+          const std::uint32_t backlog = last_0 - past + 1U;
+          ++active_drafting;
+          min_b = std::min(min_b, backlog);
+          max_b = std::max(max_b, backlog);
+        }
+        if (active_drafting < 2U || min_b >= max_b) break;
+        const std::uint32_t target_step = max_b - min_b;
+        if (!run_headless_drain(target_step, [&](std::uint32_t backlog) -> std::uint32_t {
+              return backlog > min_b ? backlog - min_b : 0U;
+            })) {
+          break;
         }
       }
     }

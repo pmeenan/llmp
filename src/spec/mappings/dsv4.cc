@@ -212,15 +212,16 @@ constexpr std::array kParams = {
 };
 
 // Its serving: the derived shared route, in its automatic shape only (no
-// qualified envelopes of its own), with kDeepSeekServingPolicy, prompt
-// chunks each alone and none captured ahead; its fast plan's attention mask
-// bounds a prompt chunk's rows (RE-037); 4,096-row prompt chunks (2,048 above
-// 262,144 tokens: the mask's memory); at most eight owners while speculating
-// (a DSpark verify takes two of a wave's sixteen rows); adaptive waves on
-// lanes of their own. Its chat route thinks unless a request turns thinking
-// off.
+// qualified envelopes of its own), with kDeepSeekServingPolicy, joined prompt
+// chunks bounded to 4,096 rows per step (none captured ahead; its fast plan's
+// attention mask bounds a prompt chunk's rows, RE-037); 4,096-row prompt
+// chunks (2,048 above 262,144 tokens: the mask's memory); at most eight owners
+// while speculating (a DSpark verify takes two of a wave's sixteen rows);
+// adaptive waves on lanes of their own. Its chat route thinks unless a request
+// turns thinking off.
 constexpr PolicyRule kServingRule{.text = kDeepSeekServingPolicy,
-                                  .prompts_alone = true,
+                                  .prompts_alone = false,
+                                  .joined_prompt_rows = 4096,
                                   .common_read = true,
                                   .capture_ahead = false};
 constexpr ServingRecipe kServing{.family = "DeepSeek V4",

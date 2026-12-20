@@ -2891,15 +2891,32 @@ TEST(ChainedGreedyDraftTest, BitIdenticalWithUnchainedAcrossC1C2C4AndRollback) {
         const std::uint64_t jobs_u_delta = unchained.node.TakeTimes(0).steps;
         // Chained draft: 1 job for all 3 draft passes + 1 verify job = 2 device jobs
         // (+ 1 headless 4-row drain job when the prior round accepted all 4 rows,
-        // leaving backlog == 5 > 4).
+        // leaving backlog == 5 > 4, plus one headless excess drain per distinct
+        // backlog above min_b when width >= 2 and backlogs are heterogeneous).
         // Unchained draft: 3 separate draft jobs + 1 verify job = 4 device jobs (+ drain).
         bool prev_kept_all = false;
+        std::uint64_t expected_excess = 0U;
         if (round > 0) {
+          std::uint32_t min_b = UINT32_MAX;
+          std::array<std::uint32_t, 4> backlogs{};
           for (std::uint32_t s = 0; s < width; ++s) {
             prev_kept_all = prev_kept_all || accept_schedule[round - 1][s] >= 3U;
+            const std::uint32_t kept = 1U + accept_schedule[round - 1][s];
+            // A prior kept == 4 (backlog 5 > 4) drains 4 rows first, leaving backlog 1.
+            backlogs[s] = kept > 4U ? kept - 4U : kept;
+            min_b = std::min(min_b, backlogs[s]);
+          }
+          if (width >= 2U) {
+            std::vector<std::uint32_t> excesses;
+            for (std::uint32_t s = 0; s < width; ++s) {
+              if (backlogs[s] > min_b) excesses.push_back(backlogs[s] - min_b);
+            }
+            std::ranges::sort(excesses);
+            excesses.erase(std::unique(excesses.begin(), excesses.end()), excesses.end());
+            expected_excess = excesses.size();
           }
         }
-        const std::uint64_t expected_drain = prev_kept_all ? 1U : 0U;
+        const std::uint64_t expected_drain = (prev_kept_all ? 1U : 0U) + expected_excess;
         EXPECT_EQ(jobs_c_delta, 2U + expected_drain) << "width=" << width << " round=" << round;
         EXPECT_EQ(jobs_u_delta, 4U + expected_drain) << "width=" << width << " round=" << round;
         EXPECT_EQ(rep_c.steps, rep_u.steps);
@@ -2932,6 +2949,93 @@ TEST(ChainedGreedyDraftTest, BitIdenticalWithUnchainedAcrossC1C2C4AndRollback) {
       // Steady-state rounds must have captured and replayed body-only draft graphs (D-090).
       EXPECT_GT(chained.runner->graph_stats().replayed, 0U);
     }
+  }
+}
+
+TEST(ChainedGreedyDraftTest, DecouplesHeterogeneousC4CatchUpIntoUniformPass0Shapes) {
+  ChainedHarness h;
+  ChainedHarness ref;
+  h.Init(4U, /*joined_inputs=*/true);
+  ref.Init(4U, /*joined_inputs=*/true);
+
+  en::DrafterSpec spec = Mtp(3);
+  spec.features = true;
+  spec.device_tokens = true;
+  en::DrafterSpec ref_spec = spec;
+  ref_spec.features_dynamic = true;
+
+  auto dec = en::DecodingOrchestrator::Make(
+      *h.runner, *h.composer, {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+      h.Policy());
+  auto dec_ref = en::DecodingOrchestrator::Make(
+      *ref.runner, *ref.composer,
+      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {ref_spec}}, ref.Policy());
+  ASSERT_TRUE(dec.has_value()) << dec.error();
+  ASSERT_TRUE(dec_ref.has_value()) << dec_ref.error();
+
+  const std::array<std::uint32_t, 4> lens{20U, 24U, 28U, 32U};
+  h.Prefill(lens, *dec);
+  ref.Prefill(lens, *dec_ref);
+
+  const auto check_uniform_draft_builds = [&]() {
+    for (const auto& b : h.source->built()) {
+      if (b.shape.stage != kMtp || b.shape.phase != pl::Phase::kDraft) continue;
+      ASSERT_FALSE(b.shape.segments.empty());
+      const std::uint32_t r0 = b.shape.segments.front().rows;
+      for (const auto& seg : b.shape.segments) {
+        EXPECT_EQ(seg.rows, r0) << "non-uniform kDraft shape emitted with want_head="
+                                << seg.want_head;
+      }
+    }
+  };
+
+  struct Round {
+    std::array<std::uint32_t, 4> accept;
+    std::uint64_t expected_drain;
+  };
+  // Round 0 sees uniform backlog 1 (after Prefill catch_up=true) -> 0 drain.
+  //   accept={0,0,0,0} -> kept={1,1,1,1} -> next backlog={2,2,2,2}.
+  // Round 1 sees uniform backlog 2 -> 0 drain.
+  //   accept={2,2,2,2} -> kept={3,3,3,3} -> next backlog={4,4,4,4}.
+  // Round 2 sees uniform backlog 4 -> 0 drain.
+  //   accept={2,2,0,0} -> kept={3,3,1,1} -> next backlog={4,4,2,2}.
+  // Round 3 sees heterogeneous backlog {4,4,2,2} -> 1 batched drain (w=2, r=2),
+  //   uniform pass 0=[2,2,2,2]. accept={0,3,1,2} -> kept={1,4,2,3} -> next backlog={2,5,3,4}.
+  // Round 4 sees heterogeneous backlog {2,5,3,4} -> >4 loop drains slot 1 by 4
+  //   (leaving {2,1,3,4}), then 3 excess drains (r=3, r=2, r=1) -> 4 drains total,
+  //   uniform pass 0=[1,1,1,1].
+  const std::array<Round, 5> rounds{{
+      {.accept = {0, 0, 0, 0}, .expected_drain = 0U},
+      {.accept = {2, 2, 2, 2}, .expected_drain = 0U},
+      {.accept = {2, 2, 0, 0}, .expected_drain = 0U},
+      {.accept = {0, 3, 1, 2}, .expected_drain = 1U},
+      {.accept = {0, 0, 0, 0}, .expected_drain = 4U},
+  }};
+  for (std::size_t round = 0; round < rounds.size(); ++round) {
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      h.accept[s] = rounds[round].accept[s];
+      ref.accept[s] = rounds[round].accept[s];
+    }
+    (void)h.node.TakeTimes(0);
+    const auto rep = h.StepSlots(*dec, {0, 1, 2, 3}, /*greedy=*/true);
+    const auto rep_ref = ref.StepSlots(*dec_ref, {0, 1, 2, 3}, /*greedy=*/true);
+    const std::uint64_t jobs = h.node.TakeTimes(0).steps;
+    EXPECT_EQ(jobs, 2U + rounds[round].expected_drain) << "round=" << round;
+    EXPECT_EQ(h.runner->chained_drafts(), round + 1U);
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+      ASSERT_FALSE(rep_ref.outcomes[s].refusal) << rep_ref.outcomes[s].refusal->what;
+      EXPECT_EQ(rep.outcomes[s].proposed, rep_ref.outcomes[s].proposed)
+          << "round=" << round << " slot=" << s;
+      EXPECT_EQ(rep.outcomes[s].tokens, rep_ref.outcomes[s].tokens)
+          << "round=" << round << " slot=" << s;
+      EXPECT_EQ(rep.outcomes[s].kept, rep_ref.outcomes[s].kept)
+          << "round=" << round << " slot=" << s;
+      EXPECT_EQ(h.runner->slots().positions(s), ref.runner->slots().positions(s))
+          << "round=" << round << " slot=" << s;
+      EXPECT_EQ(h.proposal_meta[s], ref.proposal_meta[s]) << "round=" << round << " slot=" << s;
+    }
+    check_uniform_draft_builds();
   }
 }
 
@@ -2993,15 +3097,35 @@ TEST(ChainedGreedyDraftTest, DraftWaveMaxChunksJoinedChainedSubWaves) {
 
       // Both width=4 ([0,1]+[2,3]) and width=3 ([0,1]+[2]) execute 2 chained draft sub-waves
       // + 1 joined verify = 3 device jobs per wave (+ 2 headless 4-row drain sub-waves when
-      // backlog == 5 > 4). Solo (draft_wave_max=1) executes `width` chained 1-owner drafts
+      // backlog == 5 > 4, plus excess headless drains for heterogeneous backlogs).
+      // Solo (draft_wave_max=1) skips excess drains and executes `width` chained 1-owner drafts
       // + 1 joined verify (+ `width` headless drain sub-waves when backlog > 4).
       std::uint64_t drain_slots = 0U;
+      std::uint64_t chunked_excess = 0U;
       if (round > 0) {
+        std::uint32_t min_b = UINT32_MAX;
+        std::array<std::uint32_t, 4> backlogs{};
         for (std::uint32_t s = 0; s < width; ++s) {
           if (accept_schedule[round - 1][s] >= 3U) ++drain_slots;
+          const std::uint32_t kept = 1U + accept_schedule[round - 1][s];
+          backlogs[s] = kept > 4U ? kept - 4U : kept;
+          min_b = std::min(min_b, backlogs[s]);
+        }
+        std::vector<std::uint32_t> excesses;
+        for (std::uint32_t s = 0; s < width; ++s) {
+          if (backlogs[s] > min_b) excesses.push_back(backlogs[s] - min_b);
+        }
+        std::ranges::sort(excesses);
+        excesses.erase(std::unique(excesses.begin(), excesses.end()), excesses.end());
+        for (const std::uint32_t ex : excesses) {
+          std::uint64_t cnt = 0U;
+          for (std::uint32_t s = 0; s < width; ++s) {
+            if (backlogs[s] - min_b == ex) ++cnt;
+          }
+          chunked_excess += (cnt + 1U) / 2U;
         }
       }
-      const std::uint64_t chunked_drain = (drain_slots + 1U) / 2U;
+      const std::uint64_t chunked_drain = ((drain_slots + 1U) / 2U) + chunked_excess;
       const std::uint64_t solo_drain = drain_slots;
       EXPECT_EQ(chunked.node.TakeTimes(0).steps, 3U + chunked_drain)
           << "width=" << width << " round=" << round;
@@ -6406,8 +6530,8 @@ TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadles
       for (const pl::Segment& seg : shape.segments) {
         EXPECT_EQ(seg.outputs, 0U);
         EXPECT_FALSE(seg.want_head);
-        EXPECT_TRUE(seg.rows == 4U || seg.rows == 8U || seg.rows == 16U || seg.rows == 32U ||
-                    seg.rows == 64U)
+        EXPECT_TRUE(seg.rows == 1U || seg.rows == 2U || seg.rows == 3U || seg.rows == 4U ||
+                    seg.rows == 8U || seg.rows == 16U || seg.rows == 32U || seg.rows == 64U)
             << "unexpected headless drain rows=" << seg.rows;
         wave.emplace_back(seg.slot, seg.rows);
       }
@@ -6421,13 +6545,15 @@ TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadles
   }
   // Wave 1: slot 0 drains 8 rows (backlog 16 -> 8).
   // Wave 2: slot 0 (backlog 8 -> 4) and slot 1 (backlog 7 -> 3) coalesce at 4 rows.
-  ASSERT_EQ(headless_waves.size(), 2U);
+  // Wave 3: slot 0 drains its excess 1 row (4 -> 3) so pass 0 enters uniform at [3, 3].
+  ASSERT_EQ(headless_waves.size(), 3U);
   EXPECT_EQ(headless_waves[0], (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 8U}}));
   EXPECT_EQ(headless_waves[1],
             (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 4U}, {1U, 4U}}));
-  // Pass 0 enters with rows in {1, 2, 3, 4}: slot 0 has 4 rows, slot 1 has 3 rows.
+  EXPECT_EQ(headless_waves[2], (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 1U}}));
+  // Pass 0 enters with uniform rows: both slot 0 and slot 1 have 3 rows.
   EXPECT_EQ(headed_pass0_rows,
-            (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 4U}, {1U, 3U}}));
+            (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 3U}, {1U, 3U}}));
   EXPECT_EQ(o.cursor(0, 0), 47U);
   EXPECT_EQ(o.cursor(1, 0), 38U);
 }

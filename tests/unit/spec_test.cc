@@ -1529,6 +1529,16 @@ TEST(MappingTest, LlamaPromptsJoinUnder4096) {
   EXPECT_EQ((*mistral)->joined_prompt_rows, 0U);
 }
 
+TEST(MappingTest, Dsv4PromptsJoinUnder4096) {
+  const Mapping& m = mappings::Dsv4Mapping();
+  ASSERT_NE(m.serving, nullptr);
+  ASSERT_NE(m.serving->serving_rule, nullptr);
+  EXPECT_FALSE(m.serving->serving_rule->prompts_alone);
+  EXPECT_EQ(m.serving->serving_rule->joined_prompt_rows, 4096U);
+  EXPECT_FALSE(m.serving->serving_rule->owners_alone);
+  EXPECT_TRUE(m.serving->serving_rule->common_read);
+}
+
 TEST(MappingTest, Gemma4MappingRefusesWhatItDoesNotCover) {
   const Mapping& m = mappings::Gemma4Mapping();
   const auto values26 = *fam::Gemma4Values(G4(26));
