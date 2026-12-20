@@ -4487,4 +4487,251 @@ TEST_F(NestedEntryForkTest, AShorterForkOfAForkedEntryCopiesEachTensorFromWhereI
   EXPECT_EQ(Residency(), "");
 }
 
+// M6 R5b6: a drafted (two-stage) model's SnapshotEntry claims every stage at
+// its own settled count (a catch-up drafter's lagging min(n, cursor)), raises
+// each stage's share bound to its own count, packs each stage into its own
+// pool's pack region, and ForkEntry forks both stages byte-exact (skipping a
+// drafter whose settled count is 0).
+class MultiStageSnapshotEntryTest : public ForkSlotTest {
+ protected:
+  void End(llmp::catalog::ClaimId claim) {
+    ASSERT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          if (!node_.catalog().DropClaim(claim)) return std::unexpected("test drop");
+          return {};
+        },
+        "the entry ended"));
+  }
+  void FillStage(std::uint32_t slot, std::size_t stage, std::uint8_t kv_fill,
+                 std::uint8_t state_fill, std::uint32_t count) {
+    if (stage == 0) {
+      const std::array kv = {Range{.region = 0, .offset = 0, .bytes = std::uint64_t{count} * 512}};
+      const auto& st = slots().layout(0).items[1];
+      const std::array fixed = {Range{.region = 0, .offset = st.offset, .bytes = st.bytes}};
+      Fill(slot, kv, kv_fill);
+      Fill(slot, fixed, state_fill);
+    } else {
+      const std::array mtp = {Range{.region = 1, .offset = 0, .bytes = std::uint64_t{count} * 512}};
+      Fill(slot, mtp, kv_fill);
+    }
+  }
+  std::vector<std::uint8_t> ReadStage(std::uint32_t slot, std::size_t stage) {
+    const bool opened = !node_.InRequest(0);
+    if (opened) Hold();
+    std::vector<std::uint8_t> out;
+    for (const Range& r : Used(slot)) {
+      if (r.region != stage) continue;
+      const std::array one = {r};
+      auto copied = slots().CopyState(slot, host_, one, true);
+      EXPECT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+      if (!copied) break;
+      const auto* p = static_cast<const std::uint8_t*>(host_);
+      out.insert(out.end(), p, p + r.bytes);
+    }
+    if (opened && node_.InRequest(0)) EXPECT_TRUE(node_.EndRequest(0));
+    return out;
+  }
+};
+
+TEST_F(MultiStageSnapshotEntryTest, SnapshotsAndForksEveryStageAtItsOwnSettledCount) {
+  constexpr std::uint32_t kCursor =
+      5000;  // drafter lags target (kN = 9000): extent 0 whole, 1 tail
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  FillStage(0, 0, 0xA1, 0xA2, kN);
+  FillStage(0, 1, 0xA3, 0, kCursor);
+  // Capture target's exact snapshot bytes before overwriting (and before marking stale drafter).
+  const auto expected_target = ReadStage(0, 0);
+  // Mark stale rows past kCursor in the drafter to prove they are not copied.
+  const std::array stale = {
+      Range{.region = 1, .offset = std::uint64_t{kCursor} * 512, .bytes = (kN - kCursor) * 512}};
+  Fill(0, stale, 0xEE);
+
+  const std::array<std::uint32_t, 2> settled = {kN, kCursor};
+  Hold();
+  auto claim = slots().SnapshotEntry(0, settled);
+  ASSERT_TRUE(claim) << claim.error();
+  Drop();
+  EXPECT_EQ(slots().live(0, 0).share_bound(), kN);
+  EXPECT_EQ(slots().live(0, 1).share_bound(), kCursor);
+  EXPECT_EQ(slots().snapshot_packs(), 2U) << "one pack region per stage";
+
+  // Target and drafter move on (overwrite past their own share bounds).
+  Hold();
+  const std::array more_kv = {
+      Range{.region = 0, .offset = std::uint64_t{kN} * 512, .bytes = 128 * 512}};
+  const auto& st = slots().layout(0).items[1];
+  const std::array more_st = {Range{.region = 0, .offset = st.offset, .bytes = st.bytes}};
+  const std::array more_mtp = {
+      Range{.region = 1, .offset = std::uint64_t{kCursor} * 512, .bytes = 256 * 512}};
+  Fill(0, more_kv, 0xB1);
+  Fill(0, more_st, 0xB2);
+  Fill(0, more_mtp, 0xB3);
+  Drop();
+
+  // Slot 1 forks the multi-stage entry with each stage's sealed count.
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kN, kN, settled);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kN);
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  EXPECT_EQ(Mapped(1, 1), 1U) << "drafter shares only extent 0 below cursor " << kCursor;
+  // Compare target stage byte-exact against snapshot taken at kN.
+  EXPECT_EQ(Differs(ReadStage(1, 0), expected_target), "");
+  // Compare drafter stage byte-exact through kCursor (stale rows past kCursor zeroed).
+  const auto drafter_got = ReadStage(1, 1);
+  ASSERT_GE(drafter_got.size(), std::uint64_t{kCursor} * 512);
+  for (std::uint64_t i = 0; i < std::uint64_t{kCursor} * 512; ++i) {
+    ASSERT_EQ(drafter_got[i], 0xA3) << "drafter byte " << i;
+  }
+  for (std::uint64_t i = std::uint64_t{kCursor} * 512; i < drafter_got.size(); ++i) {
+    ASSERT_EQ(drafter_got[i], 0x00) << "stale drafter byte " << i << " must be zero";
+  }
+  EXPECT_EQ(Residency(), "");
+
+  // A drafter with settled count 0 is skipped (stage 1 left empty on fork).
+  Select({0});
+  const std::array<std::uint32_t, 2> no_drafter = {kN, 0};
+  Hold();
+  auto claim0 = slots().SnapshotEntry(0, no_drafter);
+  ASSERT_TRUE(claim0) << claim0.error();
+  Drop();
+  Select({0, 1});
+  Hold();
+  auto forked0 = slots().ForkEntry(1, *claim0, kN, kN, no_drafter);
+  ASSERT_TRUE(forked0) << llmp::test_support::Failed(forked0).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kN);
+  EXPECT_TRUE(slots().live(1, 1).used_ranges().empty());
+  EXPECT_EQ(Residency(), "");
+
+  End(*claim);
+  End(*claim0);
+  Select({0, 1});
+  Hold();
+  ASSERT_TRUE(slots().Clear(1));
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+// M6 R5b6: a multi-stage per-position entry published in place at each
+// stage's own settled count (drafter lagging target) forks cleanly at a
+// shorter prefix `positions < sealed` across both stages.
+class MultiStagePerPositionForkEntryTest : public SlotLifecycleTest {
+ protected:
+  static constexpr std::uint32_t kN = 9000;
+  std::uint64_t BudgetExtents() const override { return 64; }
+  std::vector<en::StageState> MakeStages() const override {
+    using C = md::StateTensorContract;
+    const auto layout = [](std::vector<C> tensors) {
+      const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+          {0, {.tensors = std::move(tensors)}}};
+      return md::ExtentLayout(layers, 16384, 64, kExtent).value();
+    };
+    return {
+        {.name = "target",
+         .layout = layout({{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512}})},
+        {.name = "mtp",
+         .layout = layout({{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512}})},
+    };
+  }
+  void End(llmp::catalog::ClaimId claim) {
+    ASSERT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          if (!node_.catalog().DropClaim(claim)) return std::unexpected("test drop");
+          return {};
+        },
+        "the entry ended"));
+  }
+  void Hold() {
+    if (!node_.InRequest(0)) ASSERT_TRUE(node_.BeginRequest(0, slots().execution(), "a test step"));
+  }
+  void Drop() {
+    if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
+  }
+};
+
+TEST_F(MultiStagePerPositionForkEntryTest, ForksAtShorterPrefixAcrossBothStages) {
+  constexpr std::uint32_t kCursor = 6000;
+  constexpr std::uint32_t kFork = 5000;  // shorter than both target (9000) and drafter (6000)
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array t_fill = {Range{.region = 0, .offset = 0, .bytes = std::uint64_t{kN} * 512}};
+  const std::array d_fill = {
+      Range{.region = 1, .offset = 0, .bytes = std::uint64_t{kCursor} * 512}};
+  Fill(0, t_fill, 0xC1);
+  Fill(0, d_fill, 0xD2);
+
+  // Claim every used extent in place per stage at {kN, kCursor}.
+  auto block_runs = [&](std::size_t stage, std::uint32_t count) {
+    std::vector<Range> runs;
+    auto used = md::UsedThrough(slots().layout(stage), count);
+    EXPECT_TRUE(used.has_value());
+    std::vector<std::uint64_t> exts;
+    for (const auto& r : *used) {
+      for (std::uint64_t e = r.offset / kExtent; e * kExtent < r.offset + r.bytes; ++e)
+        exts.push_back(e);
+    }
+    std::ranges::sort(exts);
+    exts.erase(std::ranges::unique(exts).begin(), exts.end());
+    for (const std::uint64_t e : exts) {
+      if (!runs.empty() && runs.back().offset + runs.back().bytes == e * kExtent) {
+        runs.back().bytes += kExtent;
+      } else {
+        runs.push_back({.region = 0, .offset = e * kExtent, .bytes = kExtent});
+      }
+    }
+    return runs;
+  };
+  const std::vector<Range> b0 = block_runs(0, kN);
+  const std::vector<Range> b1 = block_runs(1, kCursor);
+  const std::array<en::LiveState::PublishPart, 2> parts = {
+      en::LiveState::PublishPart{.state = &slots().live(0, 0), .blocks = b0, .count = kN},
+      en::LiveState::PublishPart{.state = &slots().live(0, 1), .blocks = b1, .count = kCursor}};
+  auto claim = en::LiveState::Publish(node_, parts);
+  ASSERT_TRUE(claim) << claim.error();
+
+  // Slot 1 forks at kFork < kN: both stages fork byte-exact at kFork.
+  const std::array<std::uint32_t, 2> sealed = {kN, kCursor};
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kFork, kN, sealed);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kFork);
+  const auto check_stage = [&](std::size_t stage, std::uint8_t fill) {
+    Hold();
+    // Copy stage bytes via CopyState (two extents span kFork * 512 = 2,560,000 bytes).
+    std::vector<std::uint8_t> got;
+    for (std::uint64_t off = 0; off < std::uint64_t{kFork} * 512; off += kExtent) {
+      const std::uint64_t bytes =
+          std::min<std::uint64_t>(kExtent, std::uint64_t{kFork} * 512 - off);
+      const std::array chunk = {Range{.region = stage, .offset = off, .bytes = bytes}};
+      ASSERT_TRUE(slots().CopyState(1, host_, chunk, true));
+      const auto* p = static_cast<const std::uint8_t*>(host_);
+      got.insert(got.end(), p, p + bytes);
+    }
+    Drop();
+    ASSERT_EQ(got.size(), std::uint64_t{kFork} * 512);
+    EXPECT_TRUE(std::ranges::all_of(got, [&](std::uint8_t b) { return b == fill; }));
+  };
+  check_stage(0, 0xC1);
+  check_stage(1, 0xD2);
+  End(*claim);
+  Select({0, 1});
+  Hold();
+  ASSERT_TRUE(slots().Clear(1));
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+}
+
 }  // namespace

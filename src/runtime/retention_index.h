@@ -197,6 +197,9 @@ struct RetentionLookup {
   std::optional<RetentionHit> hit;
   MissReason reason = MissReason::kNone;
   RetentionTicket ticket;
+  // R5b6: all shared-prefix entries refreshed by this lookup (a longer hit
+  // also refreshes shorter prefixes it covers).
+  std::vector<EntryId> refreshed_prefixes{};
 };
 
 struct Publication {
@@ -270,6 +273,13 @@ class RetentionIndex {
   std::expected<PublishResult, std::string> PublishPrefix(const RetentionTicket& ticket,
                                                           const Publication& publication,
                                                           RetentionClock::time_point now);
+  // R5b6: refreshes an existing unexpired shared-prefix entry equal to
+  // `tokens` under `domain` without creating or claiming state. Returns the
+  // refreshed entry's id, if any.
+  std::optional<EntryId> RefreshPrefix(const PrefixDomain& domain,
+                                       std::span<const std::int32_t> tokens,
+                                       RetentionClock::time_point now);
+  std::size_t min_prefix_tokens() const noexcept { return bounds_.min_prefix_tokens; }
 
   // An entry adopted from an earlier process (startup, R5b2c): validated as
   // a publication of its class is, a new lineage and branch of its own (an

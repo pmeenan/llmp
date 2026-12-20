@@ -96,10 +96,13 @@ std::expected<Llm::EntrySpillPlan, std::string> Llm::PrepareEntrySpill(
   }
   auto extents = slots.EntryExtents(catalog::ClaimFromHandle(claim), count);
   if (!extents) return std::unexpected(extents.error());
+  // Packed when EntryExtents found pack extents (a snapshot entry, or a
+  // shared-prefix entry created via SnapshotEntry on a per-position layout).
+  const bool is_packed = std::ranges::any_of(*extents, &en::SlotLifecycle::EntryExtent::packed);
   // The rows a fork at its length keeps of each block (the restore's
   // plan): a private block is written with only those (or, for a packed
   // snapshot entry, its pack extents already hold only its used cells).
-  auto keep = slots.EntryRestorePlan(count);
+  auto keep = slots.EntryRestorePlan(count, is_packed);
   if (!keep) return std::unexpected(keep.error());
   EntrySpillPlan plan;
   plan.keep = std::move(*keep);
@@ -365,7 +368,7 @@ std::expected<bool, std::string> Llm::RestoreEntryFor(Branch& branch,
     return miss(meta ? "its description does not match its blocks" : meta.error());
   }
   const bool per_position = en::SlotLifecycle::PerPositionOnly(slots.layout(0));
-  if (meta->packed == per_position) {
+  if (!per_position && !meta->packed) {
     if (store_ended_) store_ended_(offer.spilled, MissReason::kIncompatibleIdentity);
     std::ignore = store.Drop(offer.spilled);
     return miss("its packing does not match this model's layout");
@@ -374,7 +377,7 @@ std::expected<bool, std::string> Llm::RestoreEntryFor(Branch& branch,
     return miss(meta->packed ? "a snapshot entry restores only at its own count"
                              : "the requested prefix passes the entry's count");
   }
-  auto plan = slots.EntryRestorePlan(position);
+  auto plan = slots.EntryRestorePlan(position, meta->packed);
   if (!plan) return miss(plan.error());
   if (plan->is_packed) {
     std::vector<std::size_t> shared_pages;

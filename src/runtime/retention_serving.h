@@ -106,6 +106,9 @@ struct PublishedBlocks {
   std::vector<SnapshotBacking> snapshots;
   bool own = false;
   std::size_t count = 0;
+  // R5b6: per-stage sealed counts for multi-stage entries (empty for
+  // single-stage entries).
+  std::vector<std::uint32_t> stage_counts{};
 };
 
 // How a source branch's state changed: lost (cleared, released, rewound,
@@ -207,6 +210,9 @@ class ServingRetention {
     std::optional<EntrySource> source;
     bool own = false;
     std::size_t count = 0;
+    // R5b6: per-stage sealed counts for multi-stage entries (empty for
+    // single-stage entries).
+    std::vector<std::uint32_t> stage_counts;
     // R5b2c: the hit's state is on the entry spill store (its entry
     // there, spill::EntryId; 0: not), restorable from it into the
     // request's branch at most `count` positions.
@@ -268,6 +274,20 @@ class ServingRetention {
   // Whether Retire would publish the request's continuation (its mode
   // retains and no close or compaction covered it), cap aside.
   bool Publishes(RequestId id) const { return ledger_.Publishes(id); }
+  // R5b6: whether `id` may publish a shared-prefix entry (admitted, did not
+  // continue a continuation entry).
+  bool CanPublishPrefix(RequestId id) const;
+  std::size_t min_prefix_tokens() const noexcept { return index_.min_prefix_tokens(); }
+  // Refreshes an existing unexpired shared-prefix entry matching `tokens`
+  // under `id`'s ticket domain without claiming new state.
+  bool RefreshPrefix(RequestId id, std::span<const std::int32_t> tokens,
+                     RetentionClock::time_point now);
+  // Publishes a shared-prefix entry at `tokens`' end over `blocks` under
+  // `id`'s ticket. Drops `blocks.claim` when refused or when an equal
+  // unexpired entry was refreshed instead (returning nullopt).
+  std::expected<std::optional<EntryId>, std::string> PublishPrefix(
+      RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
+      PublishedBlocks blocks, RetentionClock::time_point now);
 
   // The request leaves without retiring (refused, failed, cancelled; a
   // yield parks it instead): nothing published, nothing released. Unknown
@@ -353,9 +373,10 @@ class ServingRetention {
   // spill drops first (Changed), so a spill's sizing does not count them as
   // other holders (Llm::SpillSizesOf).
   std::vector<StateHandle> ClaimsOf(EntrySource source) const;
-  // R5b2f: the longest entry resting on `source` whose claim holds its
-  // whole state (an idle conversation's own, which may move onto the entry
-  // store in its branch's place), not past its idle cap; none otherwise.
+  // R5b2f: the longest continuation entry resting on `source` whose claim
+  // holds its whole state (an idle conversation's own, which may move onto
+  // the entry store in its branch's place), not past its idle cap; none
+  // otherwise.
   std::optional<EntryVictim> Resting(EntrySource source, RetentionClock::time_point now) const;
   const RetentionIndex& index() const { return index_; }
   ServingRetentionStats Stats() const;
@@ -366,6 +387,7 @@ class ServingRetention {
     StateHandle claim = 0;      // 0 once dropped
     bool own = false;           // PublishedBlocks::own
     std::size_t count = 0;      // PublishedBlocks::count (0: the entry's length)
+    std::vector<std::uint32_t> stage_counts;  // PublishedBlocks::stage_counts
     std::uint64_t spilled = 0;  // its entry on the entry spill store (R5b2c); 0: none
     bool attached = true;   // still resting on `branch` (Changed)
     std::vector<std::uint64_t> extents;

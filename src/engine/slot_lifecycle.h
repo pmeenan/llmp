@@ -465,8 +465,13 @@ class SlotLifecycle {
   // SnapshotEntry). `sealed` is the entry's own count (the rows its claim
   // sealed): a fork past it is refused, since its private extents may hold
   // a later turn's rows there. Outcomes as Fork's (a gone entry is a miss).
+  // `stage_sealed` (R5b6): per-stage sealed counts for multi-stage entries
+  // (empty: single-stage entry, `stage_sealed = {sealed}`). Each drafter
+  // stage is forked at `min(positions, stage_sealed[s])` (skipped when 0,
+  // or when a packed/snapshot drafter cannot fork shorter than its count);
+  // the caller resets the drafters after the fork as Fork's does.
   Status ForkEntry(std::uint32_t index, catalog::ClaimId entry, std::uint32_t positions,
-                   std::uint32_t sealed);
+                   std::uint32_t sealed, std::span<const std::uint32_t> stage_sealed = {});
   // R5b3: a snapshot contract's entry (rings, recurrent, compressed
   // state), published at `index`'s positions (an input's end): one claim
   // over the extents shareable there, left in place and sealed (the
@@ -486,6 +491,13 @@ class SlotLifecycle {
   // not whole extents per tensor tail; ForkEntry reads it back from there,
   // at the entry's own count only (the packing is that count's).
   std::expected<catalog::ClaimId, std::string> SnapshotEntry(std::uint32_t index,
+                                                             std::uint64_t max_bytes = UINT64_MAX);
+  // R5b6: multi-stage overload; each stage `s` is snapshotted at its own
+  // settled count `settled[s]` (<= slot's positions; a catch-up drafter's
+  // min(positions, cursor); 0 skips the stage), all claimed under one
+  // ClaimId.
+  std::expected<catalog::ClaimId, std::string> SnapshotEntry(std::uint32_t index,
+                                                             std::span<const std::uint32_t> settled,
                                                              std::uint64_t max_bytes = UINT64_MAX);
   // R5b4: a snapshot entry's private part packed: its copies (ForkCopies'
   // ranges at the entry's count, ascending) laid end to end in pack space,
@@ -542,7 +554,10 @@ class SlotLifecycle {
     std::vector<PackedCopy> packed;
     std::size_t pack_extents = 0;
   };
-  std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t positions) const;
+  // `force_packed` (R5b6): treat a per-position layout as packed (a
+  // shared-prefix entry created via SnapshotEntry).
+  std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t positions,
+                                                            bool force_packed = false) const;
   // Slot `index`'s stage-0 extents at `extents` (region indices): each
   // one's catalog extent and content generation now (a restored block's
   // provenance, R5b2c).

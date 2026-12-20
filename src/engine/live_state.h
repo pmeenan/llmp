@@ -365,6 +365,16 @@ class LiveState {
                                                        std::span<const Range> blocks,
                                                        std::uint32_t count, LiveState& also,
                                                        std::span<const Range> also_blocks);
+  // R5b6: one claim across any number of states (every stage and its pack
+  // regions), each with its own settled count (`share_bound()`). Empty parts
+  // are skipped; duplicate states are refused.
+  struct PublishPart {
+    LiveState* state = nullptr;
+    std::span<const Range> blocks{};
+    std::uint32_t count = kUnboundedShare;
+  };
+  static std::expected<catalog::ClaimId, std::string> Publish(PagedNode& node,
+                                                              std::span<const PublishPart> parts);
   // The copy-on-write guard, before a job writes `writes`: an extent it
   // maps from another branch is first copied into private backing (its
   // place unmapped, its own extent grown and the block's bytes copied
@@ -653,9 +663,8 @@ class LiveState {
   using At = std::pair<std::size_t, std::size_t>;  // (region, extent)
   catalog::ExtentId Holding(const Region& r, std::size_t i) const;
   // Publish over one or more states' whole used extents: one claim.
-  static std::expected<catalog::ClaimId, std::string> PublishIn(
-      std::initializer_list<std::pair<LiveState*, std::span<const Range>>> parts, PagedNode& node,
-      std::uint32_t count);
+  static std::expected<catalog::ClaimId, std::string> PublishIn(std::span<const PublishPart> parts,
+                                                                PagedNode& node);
   static void SizeTables(Region& r);
   // The aliases at `at` unmapped on the VMM lane, in runs, and their places
   // removed: gone from the books, used no more. An unknown outcome, or a

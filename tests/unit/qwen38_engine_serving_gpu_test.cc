@@ -1556,7 +1556,7 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
     rt::Generation fork_out;
     ASSERT_TRUE(r = Alone(1)) << ok(r);
     ASSERT_TRUE(r = Branch(1).Clear()) << ok(r);
-    Engine().OfferEntry(Branch(1), entry->claim, forked, kPeer, kPeer);
+    Engine().OfferEntry(Branch(1), entry->claim, forked, kPeer, kPeer, 0, entry->stage_counts);
     ASSERT_TRUE(r = Branch(1).PreparePrompt(forked, 0, head_fork, reused)) << ok(r);
     EXPECT_EQ(reused, kPeer) << "the entry's count\n" << Log();
     EXPECT_EQ(Engine().entry_forks(), forks + 1);
@@ -1822,6 +1822,9 @@ class Qwen38MtpForkGpu : public Qwen38ForkGpu {
   Qwen38MtpForkGpu() { mtp = true; }
 };
 TEST_F(Qwen38MtpForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }
+TEST_F(Qwen38MtpForkGpu, AnEntrySnapshotAtTheInputsEndForksExactly) {
+  CheckEntrySnapshotForksExactly();
+}
 TEST_F(Qwen38MtpForkGpu, TimesTheClearOfAForkedSource) { TimeClearOfAForkedSource(); }
 
 // The native (NVFP4) target without its drafter.

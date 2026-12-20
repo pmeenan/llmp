@@ -342,6 +342,7 @@ RetentionLookup RetentionIndex::Lookup(const RetentionQuery& query,
         continue;
       }
       entry.last_refresh = now;
+      out.refreshed_prefixes.push_back(id);
     }
   }
 
@@ -464,6 +465,26 @@ std::expected<PublishResult, std::string> RetentionIndex::PublishPrefix(
   result.ended.insert(result.ended.end(), room.begin(), room.end());
   result.entry = Insert(std::move(entry)).id;
   return result;
+}
+
+std::optional<EntryId> RetentionIndex::RefreshPrefix(const PrefixDomain& domain,
+                                                     std::span<const std::int32_t> tokens,
+                                                     RetentionClock::time_point now) {
+  const std::size_t length = tokens.size();
+  if (length < bounds_.min_prefix_tokens) return std::nullopt;
+  const base::Xxh3Digest domain_digest = ComputePrefixDomainDigest(domain);
+  const std::vector<base::Xxh3Digest> chain = ComputePrefixBlockChain(domain, tokens);
+  for (auto& [id, existing] : entries_) {
+    if (existing.entry_class != EntryClass::kPrefix || existing.length() != length ||
+        existing.domain_digest != domain_digest || existing.chain != chain ||
+        Common(existing, tokens, domain.conditioning, chain, true) != length) {
+      continue;
+    }
+    if (Expired(existing, now)) return std::nullopt;
+    existing.last_refresh = now;
+    return id;
+  }
+  return std::nullopt;
 }
 
 std::expected<PublishResult, std::string> RetentionIndex::Adopt(const AdoptedEntry& adopted,

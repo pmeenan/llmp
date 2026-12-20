@@ -868,10 +868,10 @@ spills or store entries (least recently used first, only ones used
 before it); the move asks room with an empty `SpillView`, so the
 mover's own kept file counts in `S_spill` and other branches' kept
 files may be released before it (the drop frees it anyway); once
-`RetentionIndex::PublishPrefix` is wired into serving, a shared-prefix
-entry resting on the moved branch must be spilled too (its whole blocks
-already on the store), not ended, as the scope-bound continuation does
-not serve another scope; dropping a fork whose source spilled to its
+`RetentionIndex::PublishPrefix` is wired into serving (done in R5b6),
+shared-prefix entries are published as detached snapshots (`attached =
+false`), so they outlive a conversation's move onto the store automatically
+and spill/evict independently under reclaim; dropping a fork whose source spilled to its
 file (`ClearIdle`/`Clear`, `may_write = false`) now releases the
 source's saved-current blocks it alone kept unwritten while leaving
 unsaved ones resident until a charged spill or `may_write = true`
@@ -1274,6 +1274,30 @@ order price a snapshot entry's recompute at its count
 (`EntryVictim::restores`), not its length: its generated tail is
 prefilled after a restore either way. Drafter stages and shared-prefix
 checkpoints as entries (`PublishPrefix`) move to R5b6.
+
+**As built: drafter stages and shared-prefix entries (M6 R5b6).** Drafted
+models claim and fork every stage at its own settled count (a catch-up
+drafter's `min(n, cursor)`, 0 while a reset is pending) under one claim
+([state-block-sharing.md](state-block-sharing.md#as-built-r5b6-2026-12-19-drafter-stages-and-shared-prefix-entries-over-blocks));
+multi-stage store spill stays with R5b2f2. Shared-prefix boundaries of at
+least `min_prefix_tokens` on tracked text requests that did not continue a
+branch publish at the prefix boundary (like the host-file prefix checkpoint
+they replace, so concurrent requests can reuse the shared prompt prefix
+during a long generation) as detached `own` `kPrefix` entries over blocks
+(`PublishPrefix`, refreshing an equal unexpired prefix without copying,
+offered through the prefix index across caller scopes and spillable onto
+the entry store as packed entries even on per-position models; allowed even
+when `spill_budget_ == 0`, falling back to the host-file checkpoint when
+capture cannot publish). Because `PublishPrefix` entries are detached
+snapshots (`attached = false`), they outlive a conversation's move onto the
+store automatically and spill/evict independently under reclaim;
+`ServingRetention::Resting` selects only `kContinuation` entries.
+`RetentionIndex::Lookup` propagates all refreshed prefix IDs so
+`ServingRetention::Admit` updates reclaim stamps and `touch_spilled_` for
+shorter spilled prefixes covered by a longer hit. R5b5 review
+cleanups: `ForEachDeletableStoreEntry` prices packed entries at
+`min(count, tokens.size())`, and `AdoptSpilledEntries` requires
+`snapshots == {count}` for packed records.
 
 ## M6 acceptance workload
 

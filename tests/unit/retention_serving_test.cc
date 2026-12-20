@@ -1104,3 +1104,118 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   bad_packed.replace(bad_packed.find(R"("packed":true)"), 13, R"("packed":1)");
   EXPECT_FALSE(rt::ParseEntryMeta(bad_packed).has_value());
 }
+
+TEST_F(ServingRetentionTest, PublishPrefixRefreshesAndSurvivesBranchEnd) {
+  const auto prefix = Seq(1, 256);
+  auto full = prefix;
+  full.push_back(999);
+  const auto admitted = Admit(full, kT0);
+  ASSERT_TRUE(retention->CanPublishPrefix(admitted.id));
+
+  // Publish a detached shared-prefix snapshot entry (own = true, count > 0).
+  rt::PublishedBlocks first{
+      .claim = 10, .extents = {1}, .snapshots = {}, .own = true, .count = prefix.size()};
+  auto made = retention->PublishPrefix(admitted.id, prefix,
+                                       {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                        .lowest_resume = 0,
+                                        .snapshots = {prefix.size()}},
+                                       branch0, first, kT0);
+  ASSERT_TRUE(made.has_value()) << made.error();
+  ASSERT_TRUE(made->has_value());
+  EXPECT_EQ(retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)],
+            1U);
+
+  // Refreshing without copying hits the existing prefix entry.
+  EXPECT_TRUE(retention->RefreshPrefix(admitted.id, prefix, kT0 + std::chrono::seconds(5)));
+  // Duplicate PublishPrefix refreshes and drops the duplicate claim.
+  rt::PublishedBlocks dup{
+      .claim = 11, .extents = {2}, .snapshots = {}, .own = true, .count = prefix.size()};
+  auto again = retention->PublishPrefix(admitted.id, prefix,
+                                        {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                         .lowest_resume = 0,
+                                         .snapshots = {prefix.size()}},
+                                        branch0, dup, kT0 + std::chrono::seconds(10));
+  ASSERT_TRUE(again.has_value()) << again.error();
+  EXPECT_FALSE(again->has_value());
+  EXPECT_NE(std::ranges::find(dropped, 11U), dropped.end());
+
+  // Resting() returns only continuations (never detached or prefix entries).
+  EXPECT_FALSE(retention->Resting(branch0, kT0 + std::chrono::seconds(10)).has_value());
+
+  // A different scope hits the shared-prefix entry.
+  const auto other = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                         .scope = "other",
+                                                         .tokens = full,
+                                                         .affinity = std::nullopt,
+                                                         .mode = RetainMode::kRetain,
+                                                         .context_compacted = false},
+                                      kT0 + std::chrono::seconds(10));
+  ASSERT_TRUE(other.has_value());
+  ASSERT_TRUE(other->lookup.hit.has_value());
+  EXPECT_EQ(other->lookup.hit->entry_class, rt::EntryClass::kPrefix);
+  EXPECT_EQ(other->lookup.hit->reuse, prefix.size());
+  retention->Drop(other->id);
+
+  // A request that continued a branch may not publish a shared prefix.
+  ASSERT_TRUE(
+      retention->Retire(admitted.id,
+                        rt::Continuation{.publication = {.tokens = full, .restore = {}, .state = 0},
+                                         .input_end = 257},
+                        branch0, {.claim = 12, .extents = {3}, .snapshots = {}, .own = true}, kT0));
+  EXPECT_TRUE(retention->Resting(branch0, kT0).has_value());
+  // Ending branch 0 ends its continuation, never the detached prefix entry.
+  retention->Changed(branch0, rt::SourceChange::kEnded);
+  EXPECT_EQ(retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)],
+            1U);
+}
+
+// R5b6 (Astra #2): a lookup that starts a new branch and hits a longer
+// shared prefix also updates the reclaim stamp and touch_spilled_ for
+// shorter spilled prefixes covered by the hit.
+TEST_F(ServingRetentionTest, LongerHitRefreshesShorterSpilledPrefix) {
+  std::vector<std::uint64_t> touched;
+  retention->set_touch_spilled([&](std::uint64_t store_id) { touched.push_back(store_id); });
+
+  const auto short_prefix = Seq(1, 256);
+  const auto long_prefix = Seq(1, 320);
+  auto prompt = long_prefix;
+  prompt.push_back(999);
+
+  const auto a1 = Admit(prompt, kT0);
+  auto short_id = retention->PublishPrefix(
+      a1.id, short_prefix,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {short_prefix.size()}},
+      branch0,
+      {.claim = 20, .extents = {20}, .snapshots = {}, .own = true, .count = short_prefix.size()},
+      kT0);
+  ASSERT_TRUE(short_id.has_value() && short_id->has_value());
+  auto long_id = retention->PublishPrefix(
+      a1.id, long_prefix,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {long_prefix.size()}},
+      branch0,
+      {.claim = 21, .extents = {21}, .snapshots = {}, .own = true, .count = long_prefix.size()},
+      kT0);
+  ASSERT_TRUE(long_id.has_value() && long_id->has_value());
+  ASSERT_TRUE(retention->Spilled(**short_id, 101));
+  ASSERT_TRUE(retention->Spilled(**long_id, 202));
+  retention->Drop(a1.id);
+
+  // Another scope hits the longer prefix: both store records must be touched.
+  const auto a2 = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                      .scope = "other",
+                                                      .tokens = prompt,
+                                                      .affinity = std::nullopt,
+                                                      .mode = RetainMode::kRetain,
+                                                      .context_compacted = false},
+                                   kT0 + std::chrono::seconds(30));
+  ASSERT_TRUE(a2.has_value());
+  ASSERT_TRUE(a2->lookup.hit.has_value());
+  EXPECT_EQ(a2->lookup.hit->entry, **long_id);
+  EXPECT_NE(std::ranges::find(touched, 101U), touched.end());
+  EXPECT_NE(std::ranges::find(touched, 202U), touched.end());
+  retention->Drop(a2->id);
+}

@@ -149,9 +149,12 @@ void Server::ForEachDeletableStoreEntry(
         break;
       }
     }
-    found.push_back({.id = id,
-                     .used = used,
-                     .seconds = static_cast<double>(e->tokens.size()) * ms_per_token / 1000.0});
+    std::size_t tokens = e->tokens.size();
+    if (auto meta = ParseEntryMeta(e->meta); meta && meta->packed && meta->count != 0) {
+      tokens = std::min<std::size_t>(meta->count, tokens);
+    }
+    found.push_back(
+        {.id = id, .used = used, .seconds = static_cast<double>(tokens) * ms_per_token / 1000.0});
   }
   // In the order the budget deletes them (least recently used first), each
   // counted for the slots its end frees after those before it: a slot
@@ -364,6 +367,8 @@ bool Server::ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_
   }
   // The entry resting on it at its whole length, holding its whole state
   // (the conversation's own: its tokens are the branch's history).
+  // Published shared-prefix entries are detached snapshots (attached = false)
+  // and outlive this move independently.
   const auto lead = retention->Resting(owner.SourceOf(branch), RetentionClock::now());
   if (!lead) return false;
   const RetainedEntry* e = retention->index().Get(lead->id);
@@ -375,6 +380,44 @@ bool Server::ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_
   // Never more than its slot's file would write (Llm::SpillOntoStore).
   if (SpillEntry(owner, *lead, *e, view, most_writes)) return false;
   NotePersistableReclaim();  // moved for room or at a stop: as a spill
+  return true;
+}
+
+bool Server::PublishPrefixEntry(Llm& owner, Llm::Branch& branch, std::uint64_t request_id,
+                                std::size_t boundary) {
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr || !retention->CanPublishPrefix(request_id) ||
+      branch.history().size() != boundary || boundary < retention->min_prefix_tokens()) {
+    return false;
+  }
+  const auto now = RetentionClock::now();
+  const std::span<const std::int32_t> prefix(branch.history().data(), boundary);
+  if (retention->RefreshPrefix(request_id, prefix, now)) {
+    return true;
+  }
+  const std::uint64_t cap = RetainedCap();
+  retention->set_retained_cap(cap, now);
+  if (cap == 0) return false;
+  auto snapped = owner.SnapshotEntryBlocks(branch, cap);
+  if (!snapped) {
+    Log(std::format("{}: no shared-prefix entry at {} tokens ({})", owner.name(), boundary,
+                    snapped.error()));
+    return false;
+  }
+  RestorePoints restore{
+      .rule = RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {boundary}};
+  auto published = retention->PublishPrefix(request_id, prefix, std::move(restore),
+                                            owner.SourceOf(branch), std::move(*snapped), now);
+  if (!published) {
+    Log(std::format("{}: shared-prefix entry at {} tokens not published ({})", owner.name(),
+                    boundary, published.error()));
+    return false;
+  }
+  if (!*published) {
+    // Either refused for room (MakeRoom) or an equal unexpired entry was
+    // refreshed concurrently; check which so callers fall back only on refusal.
+    return retention->RefreshPrefix(request_id, prefix, now);
+  }
   return true;
 }
 

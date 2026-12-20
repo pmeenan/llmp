@@ -1463,6 +1463,10 @@ Status Server::Start(bool snapshot) {
       llm.set_entry_claims([this](const Llm::Branch& branch) {
         return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));
       });
+      llm.set_prefix_entry(
+          [this, &llm](Llm::Branch& branch, std::uint64_t request_id, std::size_t boundary) {
+            return PublishPrefixEntry(llm, branch, request_id, boundary);
+          });
       llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
       llm.set_spill_writes(
@@ -1530,8 +1534,8 @@ void Server::AdoptSpilledEntries() {
                !(meta->packed ? (meta->count != 0 && meta->count <= e->tokens.size())
                               : (meta->count == e->tokens.size())) ||
                (meta->packed && (meta->restore.rule != RestorePoints::Rule::kSnapshots ||
-                                 std::ranges::find(meta->restore.snapshots, meta->count) ==
-                                     meta->restore.snapshots.end())) ||
+                                 meta->restore.snapshots.size() != 1 ||
+                                 meta->restore.snapshots[0] != meta->count)) ||
                meta->blocks.size() != std::size_t{e->shared_blocks} + e->private_blocks) {
       why = "its description does not match its record";
     } else if (std::ranges::none_of(models_, [&](const auto& m) {

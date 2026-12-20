@@ -2390,6 +2390,42 @@ TEST_P(EntrySwapRoomGpu, ASwapsRoomDropsAHeldSnapshotBeforeItRefuses) {
   EXPECT_EQ(Stats().retained_bytes, 0U);
 }
 
+// M6 R5b6: a shared-prefix boundary >= min_prefix_tokens publishes a
+// kPrefix entry over blocks (no host-file checkpoint written), hits from
+// another caller scope via ForkEntry, and survives clearing the source
+// branch.
+TEST_F(DenseDecoderRetentionGpu, SharedPrefixPublishedOverBlocksCrossesScopesAndSurvivesClear) {
+  std::string sys = "System rules:";
+  for (std::uint32_t i = 0; i < 160; ++i) {
+    sys += std::format(" rule-{}={}", i, 1000 + ((i * 3571U) % 9000U));
+  }
+  const std::string sys_msg = Message("system", sys);
+  auto req_a = Chat(sys_msg + "," + Message("user", "Alpha question one."));
+  req_a.principal_scope = "scope-a";
+  Capture a;
+  auto done_a = Run(req_a, a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  EXPECT_EQ(llm->shared_prefix_checkpoints(), 0U) << "no host-file checkpoint written";
+  EXPECT_EQ(Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)], 1U);
+  EXPECT_GT(Stats().retained_bytes, 0U);
+
+  // Clear branch 0: the packed kPrefix entry outlives it.
+  ASSERT_TRUE(llm->Clear());
+  EXPECT_EQ(Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)], 1U);
+
+  // A new conversation from another caller scope hits and forks the kPrefix entry.
+  auto req_b = Chat(sys_msg + "," + Message("user", "Beta question two."));
+  req_b.principal_scope = "scope-b";
+  const std::uint64_t forks = llm->entry_forks();
+  const std::uint64_t prefix_hits =
+      Stats().index.hits[static_cast<std::size_t>(rt::EntryClass::kPrefix)];
+  Capture b;
+  auto done_b = Run(req_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  EXPECT_EQ(Stats().index.hits[static_cast<std::size_t>(rt::EntryClass::kPrefix)], prefix_hits + 1);
+  EXPECT_EQ(llm->entry_forks(), forks + 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySwapRoomGpu, ::testing::Values("qwen38-gguf"),
                          [](const auto& info) {
                            std::string name = info.param;

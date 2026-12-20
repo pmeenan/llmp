@@ -922,8 +922,19 @@ class Llm : public Served {
       // R5b2c: the entry's state is on the entry spill store (its entry
       // there; `claim` 0): restored into the branch, not forked.
       std::uint64_t spilled = 0;
+      // R5b6: per-stage sealed counts for multi-stage entries (empty for
+      // single-stage entries).
+      std::vector<std::uint32_t> stage_counts;
     };
     std::optional<EntryOffer> entry_offer_;
+    // R5b6: a shared-prefix entry this admission may publish over blocks
+    // (RetentionIndex::PublishPrefix) at the prompt's prefix boundary instead
+    // of a host-file checkpoint.
+    struct PrefixEntry {
+      std::uint64_t request_id = 0;
+      std::size_t min_tokens = 0;
+    };
+    std::optional<PrefixEntry> prefix_entry_;
     // R5b3: the request publishes an entry, so a snapshot contract's state
     // is snapshotted at its input's end: the room (the retained-state cap
     // the entry must fit; 0: none) its turn's next fresh generation takes
@@ -940,6 +951,7 @@ class Llm : public Served {
       StateHandle claim = 0;
       std::size_t position = 0;
       base::Xxh3Digest prefix{};
+      std::vector<std::uint32_t> stage_counts;  // R5b6: multi-stage settled counts
     };
     std::optional<EntrySnapshot> entry_snapshot_;
     Paged paged_;
@@ -1648,6 +1660,9 @@ class Llm : public Served {
     // ReusePrompt sees the session const; a capacity refusal puts it back
     // for the retry.
     mutable std::optional<Branch::EntryOffer> entry_offer_;
+    // R5b6: shared-prefix publication request from admission (moved from the
+    // branch when the session began).
+    std::optional<Branch::PrefixEntry> prefix_entry_;
     const bool fresh_;
     const bool resume_;
     const bool scoring_;
@@ -1706,6 +1721,7 @@ class Llm : public Served {
     std::optional<ContinuationOutput> continuation_output_;
     bool checkpoint_pending_ = false;
     bool prefix_checkpoint_pending_ = false;
+    bool prefix_entry_pending_ = false;
     bool complete_ = false;
     bool finished_ = false;
     bool advancing_ = false;
@@ -1785,7 +1801,27 @@ class Llm : public Served {
   // lookup's reuse, below the prompt's length), if its ReusePrompt finds
   // nothing closer (ForkEntryFor).
   void OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
-                  std::size_t reuse, std::size_t sealed, std::uint64_t spilled = 0);
+                  std::size_t reuse, std::size_t sealed, std::uint64_t spilled = 0,
+                  std::span<const std::uint32_t> stage_counts = {});
+  // R5b6: whether this model supports shared-prefix entries over blocks
+  // (stage 0 has state-block granularity).
+  bool PrefixEntriesSupported() const;
+  // R5b6: marks the next prompt on `branch` as eligible to publish a
+  // shared-prefix entry over blocks (`request_id == 0` clears it).
+  void WantPrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t min_tokens);
+  // Hook wired by Server to publish a shared-prefix entry at `boundary`.
+  // Returns true if an entry was published or an equal unexpired one was
+  // refreshed; false lets the caller fall back to the host-file checkpoint.
+  using PrefixEntryHook =
+      std::function<bool(Branch&, std::uint64_t request_id, std::size_t boundary)>;
+  void set_prefix_entry(PrefixEntryHook hook) { prefix_entry_ = std::move(hook); }
+  // Invoked by PromptSession at Phase::kCheckpoint for a prefix entry.
+  bool CapturePrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t boundary);
+  // R5b6: snapshots `branch`'s every stage at its settled count into one
+  // claim (used by SnapshotEntryFor and Server::PublishPrefixEntry).
+  // `describe`: false skips ClaimClosure when the caller needs no extent list.
+  std::expected<PublishedBlocks, std::string> SnapshotEntryBlocks(
+      Branch& branch, std::uint64_t max_bytes = UINT64_MAX, bool describe = true);
   // R5b3: whether this model's entries are snapshots (one stage of state
   // blocks whose contract is no per-position state alone: rings,
   // recurrent, compressed), published at an input's end (SnapshotEntryFor)
@@ -2680,6 +2716,7 @@ class Llm : public Served {
   SourceChangeHook source_change_;
   EntryClaimsHook entry_claims_;
   OntoStoreHook onto_store_;
+  PrefixEntryHook prefix_entry_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
   std::uint64_t entry_snapshots_ = 0;  // R5b3: snapshots taken at an input's end
@@ -3559,6 +3596,13 @@ class Server {
   // `most_writes` newly written (Llm::SpillOntoStore's bound).
   bool ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_t most_writes,
                              SpillView view = {});
+  // R5b6 (Llm::CapturePrefixEntry's hook): snapshots and publishes a
+  // shared-prefix entry over blocks at `boundary` under `request_id`'s
+  // ticket, refreshing an equal existing entry without copying. Returns true
+  // if published or refreshed, false when the caller may fall back to a
+  // host-file checkpoint.
+  bool PublishPrefixEntry(Llm& owner, Llm::Branch& branch, std::uint64_t request_id,
+                          std::size_t boundary);
   // The retention sweep (M6 R6), as of `later` past now (tests advance the
   // idle clocks with it): idle conversations past `[memory] retention_hours`
   // released (never a branch a request holds, `spare`, or one a

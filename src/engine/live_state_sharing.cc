@@ -379,28 +379,43 @@ LiveState::Status LiveState::CollectDetached(PagedNode& node) {
 std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
                                                                 std::span<const Range> blocks,
                                                                 std::uint32_t count) {
-  return PublishIn({{this, blocks}}, node, count);
+  const PublishPart part{.state = this, .blocks = blocks, .count = count};
+  return PublishIn(std::span(&part, 1), node);
 }
 
 std::expected<catalog::ClaimId, std::string> LiveState::Publish(
     PagedNode& node, std::span<const Range> blocks, std::uint32_t count, LiveState& also,
     std::span<const Range> also_blocks) {
   if (&also == this) return Error("publishing one state twice");
-  return PublishIn({{this, blocks}, {&also, also_blocks}}, node, count);
+  const PublishPart parts[2] = {{.state = this, .blocks = blocks, .count = count},
+                                {.state = &also, .blocks = also_blocks, .count = count}};
+  return PublishIn(parts, node);
+}
+
+std::expected<catalog::ClaimId, std::string> LiveState::Publish(
+    PagedNode& node, std::span<const PublishPart> parts) {
+  return PublishIn(parts, node);
 }
 
 std::expected<catalog::ClaimId, std::string> LiveState::PublishIn(
-    std::initializer_list<std::pair<LiveState*, std::span<const Range>>> parts, PagedNode& node,
-    std::uint32_t count) {
+    std::span<const PublishPart> parts, PagedNode& node) {
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    if (parts[i].state == nullptr) return Error("publishing a null state");
+    for (std::size_t j = i + 1; j < parts.size(); ++j) {
+      if (parts[j].state == parts[i].state) return Error("publishing one state twice");
+    }
+  }
   std::vector<std::pair<LiveState*, At>> at;
-  for (const auto& [state, blocks] : parts) {
+  for (const PublishPart& part : parts) {
+    if (part.blocks.empty()) continue;
+    LiveState* state = part.state;
     if (auto finished = state->FinishPreparation(); !finished) return Error(finished.error());
     if (auto usable = state->Usable(); !usable) return Error(usable.error());
     if (state->owed() || state->verify_rows_ != 0) {
       return Error("publishing state a verify still owes");
     }
     const auto& regions = state->regions_;
-    for (const Range& range : blocks) {
+    for (const Range& range : part.blocks) {
       if (range.region >= regions.size() || !regions[range.region].growing ||
           range.offset % kExtent != 0 || range.bytes % kExtent != 0 || range.bytes == 0 ||
           range.offset > regions[range.region].bytes ||
@@ -436,10 +451,11 @@ std::expected<catalog::ClaimId, std::string> LiveState::PublishIn(
     Region& r = state->regions_[where.first];
     if (!r.aliases[where.second].block.valid()) r.shared[where.second] = 1;
   }
-  for (const auto& [state, blocks] : parts) {
-    if (blocks.empty()) continue;
+  for (const PublishPart& part : parts) {
+    if (part.blocks.empty()) continue;
+    LiveState* state = part.state;
     state->sharing_ = true;
-    state->share_bound_ = std::max(state->share_bound_, count);
+    state->share_bound_ = std::max(state->share_bound_, part.count);
     state->InvalidatePlaces();
   }
   return claim;

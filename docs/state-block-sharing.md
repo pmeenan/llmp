@@ -977,6 +977,67 @@ adopts them with their sealed count. Drafter stages and shared-prefix
 checkpoints as entries (`PublishPrefix`, with R5b2f1's review note)
 split to R5b6.
 
+**As built (R5b6, 2026-12-19): drafter stages and shared-prefix entries
+over blocks.** *Drafter stages.* `LiveState::Publish` takes a span of
+`PublishPart{state, blocks, count}`, raising each stage's `share_bound()`
+to its own settled count under one `catalog::ClaimId` (duplicate states
+refused, empty parts skipped). `SlotLifecycle::SnapshotEntry(index,
+settled, max_bytes)` claims and packs every active stage (`layout.bytes != 0`,
+`extent == kPagedExtent`, `settled[s] > 0`) into its own `pool_[s]` pack
+region (`snapshot_packs()` and `snapshot_pack_extents()` sum across all
+stages); `SlotLifecycle::ForkEntry` takes `stage_sealed`, resolving each
+stage's claimed extents from `slots_[*].stages[s]` and `pool_[s]`, forking
+each drafter stage at `min(positions, stage_sealed[s])` (skipped when 0, or
+when a packed/snapshot drafter cannot fork shorter than its sealed count),
+and `Llm::ForkEntryFor` resets drafters as `ForkPeerFor` does.
+`Llm::PublishBlocks`, `RestorePointsFor`, `SnapshotEntries`,
+`SnapshotEntryBlocks`, `OfferEntry`, `PublishedBlocks`, `Admitted`,
+`EntryOffer`, and `EntrySnapshot` carry per-stage `stage_counts` (from
+`EntrySettledCounts`: stage 0 at `positions`, drafters at
+`min(positions, speculative_->Settled(slot, s))`, 0 when a drafter reset is
+pending). Multi-stage `EntryExtents`/`EntryRestorePlan` stay refused until
+R5b2f2 extends the entry store format to multi-stage entries.
+*Shared-prefix entries (`PublishPrefix`).* For text requests tracked by
+`ServingRetention` that did not continue a branch (`CanPublishPrefix`,
+re-armed on `resume != nullptr` in `AdmitRetention`) and have
+`prefix_boundary >= min_prefix_tokens`, `AdmitRetention` calls
+`Llm::WantPrefixEntry` regardless of `prefix_checkpoints_` (so nodes with
+`spill_budget_ == 0` still publish in-memory `kPrefix` entries under
+`RetainedCap()`); at `Phase::kCheckpoint`, `PromptSession` calls
+`Llm::CapturePrefixEntry` -> `Server::PublishPrefixEntry` instead of
+capturing a host-file checkpoint, falling back to
+`CaptureSharedPrefixCheckpoint` (under its original gating) if the hook
+returns `false` (for example `RetainedCap() == 0`, over cap, or refused
+`MakeRoom`/`SnapshotEntry`). Host-file checkpoints remain for media,
+literal, `Llm`-only, and `< min_prefix_tokens` prefixes.
+`RetentionIndex::RefreshPrefix` / `ServingRetention::RefreshPrefix`
+refresh an equal unexpired prefix without copying; otherwise
+`SnapshotEntryBlocks` snapshots all stages at `boundary` and
+`ServingRetention::PublishPrefix` publishes a detached `own` `kPrefix`
+entry (`attached = false`, `restore = {kSnapshots, 0, {boundary}}`) that
+outlives its source conversation's move onto the entry store automatically
+and spills/evicts independently under reclaim (`ConversationOntoStore`
+touches only the branch's `kContinuation` entry). `RetentionIndex::Lookup`
+returns all refreshed prefix IDs (`refreshed_prefixes`) so
+`ServingRetention::Admit` updates reclaim stamps and `touch_spilled_` for
+shorter spilled prefixes covered by a longer hit. Because a
+`kPrefix` entry on a `PerPositionOnly` model packs its private tail,
+`EntryExtents` now accepts pack extents on any layout,
+`PrepareEntrySpill` detects `is_packed` from `EntryExtent::packed`,
+`EntryRestorePlan(positions, force_packed)` computes packed slices, and
+`RestoreEntryFor` allows packed entries on `PerPositionOnly` layouts.
+*Tests:* `MultiStageSnapshotEntryTest.SnapshotsAndForksEveryStageAtItsOwnSettledCount`,
+`MultiStagePerPositionForkEntryTest.ForksAtShorterPrefixAcrossBothStages`,
+`ServingRetentionTest.PublishPrefixRefreshesAndSurvivesBranchEnd`,
+`ServingRetentionTest.LongerHitRefreshesShorterSpilledPrefix`,
+`EntrySpillTest.APackedPerPositionPrefixEntrySpillsAndRestoresExactly`,
+`EntrySpillTest.DetachedPrefixSnapshotSurvivesConversationMoveOntoStore`,
+`EntrySpillTest.PrefixEntryIgnoresDisabledFileCheckpointsAndFallsBackOnFalse`; on GB10,
+`Qwen38MtpForkGpu.AnEntrySnapshotAtTheInputsEndForksExactly` (32.03 ms,
+207 extents / 414 MiB private, 60 extents mapped, bit-identical head,
+tokens, and logits) and
+`DenseDecoderRetentionGpu.SharedPrefixPublishedOverBlocksCrossesScopesAndSurvivesClear`.
+
 ### Operations
 
 - **Fork,** in this order:

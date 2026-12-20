@@ -15,6 +15,7 @@
 
 #include "base/xxh3.h"
 #include "catalog/catalog.h"
+#include "engine/decoding.h"
 #include "engine/live_state.h"
 #include "engine/slot_lifecycle.h"
 #include "model/state_contract.h"
@@ -29,6 +30,24 @@ using serving_support::Error;
 std::uint64_t ExtentKey(catalog::ExtentId id) {
   return (std::uint64_t{id.generation()} << 32U) | id.index();
 }
+
+// Each stage's settled count for an entry claim or snapshot: stage 0 at
+// `positions`, each drafter stage at `min(positions, cursor)` (0 when a
+// drafter reset is pending, so stale rows are never claimed; a fork resets
+// the drafters anyway).
+std::vector<std::uint32_t> EntrySettledCounts(const en::SlotLifecycle& slots,
+                                              const en::DecodingOrchestrator* speculative,
+                                              std::span<const bool> reset, std::uint32_t slot,
+                                              std::uint32_t positions) {
+  std::vector<std::uint32_t> settled(slots.stages(), positions);
+  if (speculative != nullptr) {
+    const bool pending_reset = slot < reset.size() && reset[slot];
+    for (std::size_t s = 1; s < settled.size(); ++s) {
+      settled[s] = pending_reset ? 0U : std::min(positions, speculative->Settled(slot, s));
+    }
+  }
+  return settled;
+}
 }  // namespace
 
 std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
@@ -36,54 +55,60 @@ std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
   if (!runner_ || node_ == nullptr) return out;
   en::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
-  // One stage only: a drafter stage's shareable count is its own cursor
-  // (state-block-sharing.md, "Drafters"), which R3e's forks pass per stage.
-  if (slots.stages() != 1 || !slots.usable(slot)) return out;
+  if (!slots.usable(slot)) return out;
   const std::uint32_t positions = slots.positions(slot);
   if (positions == 0 || positions != branch.history_.size()) return out;
-  const model::StateLayoutDerived& layout = slots.layout(0);
-  if (layout.extent == 0) return out;
-  auto shareable = model::ShareableExtents(layout, positions);
-  if (!shareable) return Error(std::format("{}'s shareable state: {}", name_, shareable.error()));
-  // Per-position state (R5b2b): the claim also takes the entry's private
-  // part in place, the extents past its last whole block, whose rows below
-  // `positions` no later write of the branch reaches (an append writes
-  // from the positions on; a rewind below them moves the branch off, R3e2),
-  // so the entry holds its whole state and outlives the branch's. Bytes
-  // past its count in those extents are not the entry's (a fork copies its
-  // rows below them only).
-  std::vector<std::uint64_t> claimed = *shareable;
-  if (en::SlotLifecycle::PerPositionOnly(layout)) {
-    auto used = model::UsedThrough(layout, positions);
-    if (!used) return Error(std::format("{}'s used state: {}", name_, used.error()));
-    for (const model::StateRange& r : *used) {
-      for (std::uint64_t e = r.offset / layout.extent; e * layout.extent < r.offset + r.bytes;
-           ++e) {
-        claimed.push_back(e);
+  if (slots.layout(0).extent == 0) return out;
+  const std::vector<std::uint32_t> settled =
+      EntrySettledCounts(slots, speculative_ ? &*speculative_ : nullptr, reset_, slot, positions);
+  // Per-position state (R5b2b; multi-stage R5b6): the claim also takes the
+  // entry's private part in place, the extents past its last whole block,
+  // whose rows below each stage's settled count no later write reaches, so
+  // the entry holds its whole state and outlives the branch's.
+  bool all_per_position = true;
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    if (slots.layout(s).bytes == 0) continue;
+    all_per_position = all_per_position && slots.layout(s).extent != 0 &&
+                       en::SlotLifecycle::PerPositionOnly(slots.layout(s));
+  }
+  std::vector<std::vector<en::LiveState::Range>> stage_blocks(slots.stages());
+  std::vector<en::LiveState::PublishPart> parts;
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    const model::StateLayoutDerived& layout = slots.layout(s);
+    if (layout.bytes == 0 || layout.extent == 0 || settled[s] == 0) continue;
+    auto shareable = model::ShareableExtents(layout, settled[s]);
+    if (!shareable) return Error(std::format("{}'s shareable state: {}", name_, shareable.error()));
+    std::vector<std::uint64_t> claimed = *shareable;
+    if (all_per_position) {
+      auto used = model::UsedThrough(layout, settled[s]);
+      if (!used) return Error(std::format("{}'s used state: {}", name_, used.error()));
+      for (const model::StateRange& r : *used) {
+        for (std::uint64_t e = r.offset / layout.extent; e * layout.extent < r.offset + r.bytes;
+             ++e) {
+          claimed.push_back(e);
+        }
+      }
+      std::ranges::sort(claimed);
+      claimed.erase(std::ranges::unique(claimed).begin(), claimed.end());
+    }
+    auto& blocks = stage_blocks[s];
+    for (const std::uint64_t e : claimed) {
+      if (!blocks.empty() && blocks.back().offset + blocks.back().bytes == e * layout.extent) {
+        blocks.back().bytes += layout.extent;
+      } else {
+        blocks.push_back({.region = 0, .offset = e * layout.extent, .bytes = layout.extent});
       }
     }
-    std::ranges::sort(claimed);
-    claimed.erase(std::ranges::unique(claimed).begin(), claimed.end());
-    out.own = true;
-  }
-  if (claimed.empty()) {
-    out.own = false;
-    return out;
-  }
-  std::vector<en::LiveState::Range> blocks;
-  for (const std::uint64_t e : claimed) {
-    if (!blocks.empty() && blocks.back().offset + blocks.back().bytes == e * layout.extent) {
-      blocks.back().bytes += layout.extent;
-    } else {
-      blocks.push_back({.region = 0, .offset = e * layout.extent, .bytes = layout.extent});
+    if (!blocks.empty()) {
+      parts.push_back({.state = &slots.live(slot, s), .blocks = blocks, .count = settled[s]});
     }
   }
-  auto claim = slots.live(slot, 0).Publish(*node_, blocks, positions);
-  if (!claim) {
-    out.own = false;
-    return Error(std::format("{}'s published state: {}", name_, claim.error()));
-  }
+  if (parts.empty()) return out;
+  auto claim = en::LiveState::Publish(*node_, parts);
+  if (!claim) return Error(std::format("{}'s published state: {}", name_, claim.error()));
+  out.own = all_per_position;
   out.claim = catalog::ClaimHandle(*claim);
+  if (slots.stages() > 1) out.stage_counts = settled;
   auto described = node_->Call(
       [&]() -> Status {
         auto closure = node_->catalog().ClaimClosure(*claim);
@@ -105,8 +130,9 @@ RestorePoints Llm::RestorePointsFor(const Branch& branch) const {
   RestorePoints out;
   if (!runner_) return out;
   const en::SlotLifecycle& slots = runner_->slots();
-  bool per_position = slots.stages() == 1;
+  bool per_position = true;
   for (std::size_t s = 0; per_position && s < slots.stages(); ++s) {
+    if (slots.layout(s).bytes == 0) continue;
     for (const auto& item : slots.layout(s).items) {
       // A replayable tensor may rewrite completed cells (state_contract.h):
       // its state at m is not its state's first m cells.
@@ -194,7 +220,8 @@ void Llm::EndClaimsOn(std::span<const catalog::ExtentId> blocks) {
 }
 
 void Llm::OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
-                     std::size_t reuse, std::size_t sealed, std::uint64_t spilled) {
+                     std::size_t reuse, std::size_t sealed, std::uint64_t spilled,
+                     std::span<const std::uint32_t> stage_counts) {
   branch.entry_offer_.reset();
   if ((claim == 0) == (spilled == 0) || reuse == 0 || reuse >= prompt.size() || reuse > sealed) {
     return;
@@ -204,7 +231,8 @@ void Llm::OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int
                          .reuse = reuse,
                          .sealed = sealed,
                          .prefix = base::Xxh3_128(std::as_bytes(prompt.first(reuse))),
-                         .spilled = spilled};
+                         .spilled = spilled,
+                         .stage_counts = {stage_counts.begin(), stage_counts.end()}};
 }
 
 std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
@@ -214,7 +242,7 @@ std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
   const auto position = static_cast<std::uint32_t>(offer.reuse);
   SourceChanged(branch, SourceChange::kLost);
   if (auto forked = slots.ForkEntry(Slot(branch), catalog::ClaimFromHandle(offer.claim), position,
-                                    static_cast<std::uint32_t>(offer.sealed));
+                                    static_cast<std::uint32_t>(offer.sealed), offer.stage_counts);
       !forked) {
     if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(forked.error());
     Say(
@@ -228,38 +256,107 @@ std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
   return true;
 }
 
+bool Llm::PrefixEntriesSupported() const {
+  if (!runner_ || node_ == nullptr || !prefix_entry_) return false;
+  const en::SlotLifecycle& slots = runner_->slots();
+  return slots.layout(0).bytes != 0 && slots.layout(0).extent == model::kStateExtent;
+}
+
+void Llm::WantPrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t min_tokens) {
+  if (request_id == 0 || min_tokens == 0) {
+    branch.prefix_entry_.reset();
+    return;
+  }
+  branch.prefix_entry_ = Branch::PrefixEntry{.request_id = request_id, .min_tokens = min_tokens};
+}
+
+bool Llm::CapturePrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t boundary) {
+  if (!prefix_entry_ || request_id == 0 || boundary == 0 || branch.history_.size() != boundary) {
+    return false;
+  }
+  return prefix_entry_(branch, request_id, boundary);
+}
+
 bool Llm::SnapshotEntries() const {
   if (!runner_ || node_ == nullptr) return false;
   const en::SlotLifecycle& slots = runner_->slots();
-  return slots.stages() == 1 && slots.layout(0).extent == model::kStateExtent &&
-         !en::SlotLifecycle::PerPositionOnly(slots.layout(0));
+  if (slots.layout(0).extent != model::kStateExtent) return false;
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    if (slots.layout(s).bytes == 0) continue;
+    if (!en::SlotLifecycle::PerPositionOnly(slots.layout(s))) return true;
+  }
+  return false;
+}
+
+std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& branch,
+                                                                     std::uint64_t max_bytes,
+                                                                     bool describe) {
+  if (!runner_ || node_ == nullptr) return Error("no runner");
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  const std::uint32_t positions = slots.positions(slot);
+  if (positions == 0 || positions > branch.history_.size() || !slots.usable(slot)) {
+    return Error("no usable state to snapshot");
+  }
+  std::vector<std::uint32_t> settled =
+      EntrySettledCounts(slots, speculative_ ? &*speculative_ : nullptr, reset_, slot, positions);
+  const auto started = std::chrono::steady_clock::now();
+  auto claim = slots.stages() == 1 ? slots.SnapshotEntry(slot, max_bytes)
+                                   : slots.SnapshotEntry(slot, settled, max_bytes);
+  entry_snapshot_seconds_ +=
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  if (!claim) return std::unexpected(claim.error());
+  ++entry_snapshots_;
+  PublishedBlocks out{.claim = catalog::ClaimHandle(*claim),
+                      .extents = {},
+                      .snapshots = {},
+                      .own = true,
+                      .count = positions,
+                      .stage_counts = {}};
+  if (slots.stages() > 1) out.stage_counts = std::move(settled);
+  if (!describe) return out;
+  auto described = node_->Call(
+      [&]() -> Status {
+        auto closure = node_->catalog().ClaimClosure(*claim);
+        if (!closure) return Error("the snapshot's claim is gone");
+        for (const auto& [extent, generation] : closure->extents) {
+          out.extents.push_back(ExtentKey(extent));
+        }
+        return {};
+      },
+      "describing an entry's snapshot");
+  if (!described) {
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(*claim);
+          return {};
+        },
+        "dropping an entry's snapshot");
+    return std::unexpected(described.error());
+  }
+  return out;
 }
 
 void Llm::SnapshotEntryFor(Branch& branch, std::uint64_t room) {
   DropEntrySnapshot(branch);
   if (!SnapshotEntries() || room == 0) return;
-  en::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
-  // The state's positions: the history's first ones (a generation's
-  // tokens past them are not in the state yet).
-  const std::size_t positions = slots.positions(slot);
-  if (positions == 0 || positions > branch.history_.size() || !slots.usable(slot)) return;
-  const auto started = std::chrono::steady_clock::now();
-  auto claim = slots.SnapshotEntry(slot, room);
-  entry_snapshot_seconds_ +=
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-  if (!claim) {
+  const std::size_t positions = runner_->slots().positions(slot);
+  if (positions == 0 || positions > branch.history_.size() || !runner_->slots().usable(slot))
+    return;
+  auto snapped = SnapshotEntryBlocks(branch, room, /*describe=*/false);
+  if (!snapped) {
     Say(std::format(
         "{}: no entry snapshot at the input's end of {} tokens ({}): the turn publishes "
         "no entry",
-        name_, positions, claim.error()));
+        name_, positions, snapped.error()));
     return;
   }
-  ++entry_snapshots_;
   branch.entry_snapshot_ = Branch::EntrySnapshot{
-      .claim = catalog::ClaimHandle(*claim),
+      .claim = snapped->claim,
       .position = positions,
-      .prefix = base::Xxh3_128(std::as_bytes(std::span(branch.history_).first(positions)))};
+      .prefix = base::Xxh3_128(std::as_bytes(std::span(branch.history_).first(positions))),
+      .stage_counts = std::move(snapped->stage_counts)};
 }
 
 void Llm::CaptureEntrySnapshot(Branch& branch) {
@@ -281,7 +378,8 @@ std::optional<PublishedBlocks> Llm::TakeEntrySnapshot(Branch& branch,
                       .extents = {},
                       .snapshots = {},
                       .own = true,
-                      .count = snapshot.position};
+                      .count = snapshot.position,
+                      .stage_counts = snapshot.stage_counts};
   const catalog::ClaimId claim = catalog::ClaimFromHandle(snapshot.claim);
   auto described = node_->Call(
       [&]() -> Status {

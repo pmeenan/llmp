@@ -2284,6 +2284,7 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   // An offer is this admission's alone (R5b2b): none left on the branch
   // by another request reaches this one's prompt.
   model.OfferEntry(branch, 0, {}, 0, 0);
+  model.WantPrefixEntry(branch, 0, 0);
   model.WantEntrySnapshot(branch, 0);
   record.snapshot_room = 0;
   ServingRetention* retention = server_.retention_entries();
@@ -2302,6 +2303,9 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
       record.id = parked->id;
       record.handle = std::move(parked->handle);
       record.snapshot_room = snapshot_room(parked->id);
+      if (model.PrefixEntriesSupported() && retention->CanPublishPrefix(parked->id)) {
+        model.WantPrefixEntry(branch, parked->id, retention->min_prefix_tokens());
+      }
     }
     return;
   }
@@ -2335,16 +2339,19 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   record.id = admitted->id;
   record.handle = std::move(admitted->handle);
   record.snapshot_room = snapshot_room(admitted->id);
+  if (model.PrefixEntriesSupported() && retention->CanPublishPrefix(admitted->id)) {
+    model.WantPrefixEntry(branch, admitted->id, retention->min_prefix_tokens());
+  }
   // A hit whose claim holds the entry's whole state is offered to the
   // prompt's reuse as a fork (R5b2b); anything closer it finds wins.
   const auto& hit = admitted->lookup.hit;
   if (hit && admitted->own && hit->state != 0) {
     model.OfferEntry(branch, hit->state, rendered.tokens(), std::min(hit->reuse, admitted->count),
-                     admitted->count);
+                     admitted->count, 0, admitted->stage_counts);
   } else if (hit && admitted->spilled != 0 && model.has_entry_store()) {
     // Its state on the entry store (R5b2c): restored into the branch.
     model.OfferEntry(branch, 0, rendered.tokens(), std::min(hit->reuse, admitted->count),
-                     admitted->count, admitted->spilled);
+                     admitted->count, admitted->spilled, admitted->stage_counts);
   }
 }
 

@@ -188,6 +188,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   // An admission's entry offer (R5b2b) is this prompt's or no one's: taken
   // off the branch before anything can refuse the prompt.
   std::optional<Branch::EntryOffer> offer = std::exchange(branch.entry_offer_, std::nullopt);
+  // R5b6: a shared-prefix entry publication request is this prompt's alone.
+  std::optional<Branch::PrefixEntry> prefix_entry =
+      std::exchange(branch.prefix_entry_, std::nullopt);
   // A prompt that is not a resumption replaces whatever entry snapshot
   // (R5b3) an earlier turn left unpublished.
   if (!resume) DropEntrySnapshot(branch);
@@ -221,6 +224,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
                         valid_prefix_boundary));
   branch.prompt_session_ = session.get();
   session->entry_offer_ = std::move(offer);
+  session->prefix_entry_ = std::move(prefix_entry);
   if (!ReserveTokens(branch, session->tokens_, session->tokens_charge_, tokens.size())) {
     session->Cancel();
     std::ignore = session->Finish();
@@ -735,23 +739,38 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       Stop();
       return {};
     }
+    const bool want_prefix_entry = !scoring_ && prefix_entry_.has_value() &&
+                                   prefix_entry_->request_id != 0 && prefix_boundary_ != 0 &&
+                                   prefix_boundary_ >= prefix_entry_->min_tokens &&
+                                   prefix_boundary_ >= branch_.history_.size();
+    prefix_entry_pending_ = want_prefix_entry;
     prefix_checkpoint_pending_ =
-        !scoring_ && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
-        prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
-        !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_));
+        want_prefix_entry ||
+        (!scoring_ && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
+         prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
+         !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_)));
     checkpoint_pending_ = model_.turn_checkpoint_capture_ && stable_boundary_ != 0 &&
                           stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
     if (prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
-      auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, go_on, run_.stopped, this);
+      bool handled = false;
+      if (prefix_entry_pending_) {
+        handled = model_.CapturePrefixEntry(branch_, prefix_entry_->request_id, prefix_boundary_);
+        prefix_entry_pending_ = false;
+      }
+      if (!handled && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
+          !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_))) {
+        auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, go_on, run_.stopped, this);
+        prefix_checkpoint_pending_ = false;
+        if (!captured) {
+          return Fail(captured.error());
+        }
+        if (run_.stopped) {
+          Stop();
+          return {};
+        }
+      }
       prefix_checkpoint_pending_ = false;
-      if (!captured) {
-        return Fail(captured.error());
-      }
-      if (run_.stopped) {
-        Stop();
-        return {};
-      }
     }
     if (checkpoint_pending_ && branch_.history_.size() == stable_boundary_) {
       auto captured = model_.CaptureTurnCheckpoint(branch_, go_on, run_.stopped, this);

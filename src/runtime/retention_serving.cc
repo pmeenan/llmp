@@ -68,7 +68,8 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
   Admitted out{.id = id,
                .lookup = std::move(admission->lookup),
                .handle = std::move(admission->handle),
-               .source = std::nullopt};
+               .source = std::nullopt,
+               .stage_counts = {}};
   if (out.lookup.hit) {
     const auto it = sources_.find(out.lookup.hit->entry);
     if (it != sources_.end()) {
@@ -83,6 +84,7 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
         out.count =
             it->second.count != 0 ? std::min(it->second.count, hit->length()) : hit->length();
       }
+      out.stage_counts = it->second.stage_counts;
     }
     if (out.lookup.hit->continues) ++continued_;
     // A hit its class's rules refreshed is a use for the reclaim order too,
@@ -93,6 +95,18 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
     if (it != sources_.end() && entry != nullptr && entry->last_refresh == now) {
       it->second.stamp = memory::StampUse();
       if (it->second.spilled != 0 && touch_spilled_) touch_spilled_(it->second.spilled);
+    }
+  }
+  // R5b6: a lookup that starts a branch also refreshes shorter shared
+  // prefixes covered by its reuse; update their reclaim stamps and store
+  // records too (skipping the winning hit already touched above).
+  const std::optional<EntryId> hit_id =
+      out.lookup.hit ? std::optional<EntryId>(out.lookup.hit->entry) : std::nullopt;
+  for (const EntryId rid : out.lookup.refreshed_prefixes) {
+    if (hit_id && rid == *hit_id) continue;
+    if (const auto pit = sources_.find(rid); pit != sources_.end()) {
+      pit->second.stamp = memory::StampUse();
+      if (pit->second.spilled != 0 && touch_spilled_) touch_spilled_(pit->second.spilled);
     }
   }
   return out;
@@ -192,6 +206,7 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
                                            .claim = blocks.claim,
                                            .own = blocks.own && blocks.claim != 0,
                                            .count = blocks.count,
+                                           .stage_counts = std::move(blocks.stage_counts),
                                            // A snapshot (R5b3) holds its own
                                            // state: it rests on no branch.
                                            .attached = blocks.count == 0 || !blocks.own,
@@ -199,6 +214,72 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
                                            .snapshots = std::move(blocks.snapshots),
                                            .stamp = memory::StampUse()});
   return retired;
+}
+
+bool ServingRetention::CanPublishPrefix(RequestId id) const {
+  const RetentionTicket* ticket = ledger_.Ticket(id);
+  return ticket != nullptr && ticket->lineage != 0 && !ticket->continued;
+}
+
+bool ServingRetention::RefreshPrefix(RequestId id, std::span<const std::int32_t> tokens,
+                                     RetentionClock::time_point now) {
+  const RetentionTicket* ticket = ledger_.Ticket(id);
+  if (ticket == nullptr || ticket->lineage == 0 || ticket->continued) return false;
+  const std::optional<EntryId> refreshed = index_.RefreshPrefix(ticket->domain, tokens, now);
+  if (!refreshed) return false;
+  if (auto it = sources_.find(*refreshed); it != sources_.end()) {
+    it->second.stamp = memory::StampUse();
+    if (it->second.spilled != 0 && touch_spilled_) touch_spilled_(it->second.spilled);
+  }
+  return true;
+}
+
+std::expected<std::optional<EntryId>, std::string> ServingRetention::PublishPrefix(
+    RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
+    PublishedBlocks blocks, RetentionClock::time_point now) {
+  const auto unclaimed = [&] {
+    if (blocks.claim != 0) drop_(blocks.claim);
+    blocks.claim = 0;
+  };
+  const RetentionTicket* ticket = ledger_.Ticket(id);
+  if (ticket == nullptr || ticket->lineage == 0 || ticket->continued) {
+    unclaimed();
+    return std::unexpected("the request may not publish a shared prefix");
+  }
+  std::vector<std::uint64_t> distinct(blocks.extents.begin(), blocks.extents.end());
+  std::ranges::sort(distinct);
+  distinct.erase(std::ranges::unique(distinct).begin(), distinct.end());
+  if (!MakeRoom(distinct, now)) {
+    ++refused_;
+    unclaimed();
+    return std::optional<EntryId>{std::nullopt};
+  }
+  auto result = index_.PublishPrefix(
+      *ticket, {.tokens = tokens, .restore = std::move(restore), .state = blocks.claim}, now);
+  if (!result) {
+    unclaimed();
+    return std::unexpected(result.error());
+  }
+  Ended(result->ended);
+  if (!result->created) {
+    unclaimed();
+    if (auto it = sources_.find(result->entry); it != sources_.end()) {
+      it->second.stamp = memory::StampUse();
+      if (it->second.spilled != 0 && touch_spilled_) touch_spilled_(it->second.spilled);
+    }
+    return std::optional<EntryId>{std::nullopt};
+  }
+  for (const std::uint64_t extent : blocks.extents) ++claimed_[extent];
+  sources_.emplace(result->entry, Source{.branch = source,
+                                         .claim = blocks.claim,
+                                         .own = blocks.own && blocks.claim != 0,
+                                         .count = blocks.count,
+                                         .stage_counts = std::move(blocks.stage_counts),
+                                         .attached = blocks.count == 0 || !blocks.own,
+                                         .extents = std::move(blocks.extents),
+                                         .snapshots = std::move(blocks.snapshots),
+                                         .stamp = memory::StampUse()});
+  return std::optional<EntryId>{result->entry};
 }
 
 void ServingRetention::Forget(const void* arrived) {
@@ -342,6 +423,7 @@ std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const Adopted
                                        .claim = 0,
                                        .own = true,
                                        .count = count,
+                                       .stage_counts = {},
                                        .spilled = store,
                                        .attached = false,
                                        .extents = {},
@@ -425,7 +507,10 @@ std::optional<EntryVictim> ServingRetention::Resting(EntrySource source,
   for (const auto& [id, s] : sources_) {
     if (s.branch != source || !s.attached || !s.own || s.claim == 0) continue;
     const RetainedEntry* entry = index_.Get(id);
-    if (entry == nullptr || index_.Expired(*entry, now)) continue;
+    if (entry == nullptr || entry->entry_class != EntryClass::kContinuation ||
+        index_.Expired(*entry, now)) {
+      continue;
+    }
     // The longest; ids (publication order) break ties, the newest kept.
     if (lead && entry->length() < lead->tokens) continue;
     lead = EntryVictim{.id = id,

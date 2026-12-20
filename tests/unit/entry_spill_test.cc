@@ -863,4 +863,196 @@ TEST_F(SnapshotEntrySpillTest, ACorruptPackedSlotIsRefusedAndEndsTheEntry) {
   EXPECT_EQ(ended_[0].second, MissReason::kIntegrityFailure);
 }
 
+// M6 R5b6: a shared-prefix entry created via SnapshotEntry on a
+// per-position model packs its private tail; it spills onto the entry store
+// and restores digest-checked at its exact count.
+TEST_F(EntrySpillTest, APackedPerPositionPrefixEntrySpillsAndRestoresExactly) {
+  const auto prefix = Prompt(kTokens, 61);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prefix, 0, head, reused));
+  Close();
+  auto snapped = llm_->SnapshotEntryBlocks(BranchAt(0));
+  ASSERT_TRUE(snapped.has_value()) << snapped.error();
+  ASSERT_TRUE(snapped->own);
+  claims_.push_back(snapped->claim);
+
+  // Move branch 0 on so only the prefix entry's claim holds its state.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+
+  rt::EntryMeta meta = Meta();
+  meta.entry_class = rt::EntryClass::kPrefix;
+  meta.restore = {
+      .rule = rt::RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {kTokens}};
+  meta.count = static_cast<std::uint32_t>(kTokens);
+  auto plan =
+      llm_->PrepareEntrySpill(snapped->claim, prefix, rt::serving_support::NowUnixMs(), meta);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_TRUE(plan->keep.is_packed);
+  ASSERT_GT(plan->privates.size(), 0U);
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+
+  DropClaims();
+  llm_->runner().slots().CollectRetiredState();
+  EXPECT_TRUE(llm_->runner().slots().retired_extents().empty());
+
+  const std::uint64_t restores = llm_->entry_restores();
+  EXPECT_EQ(Resume(prefix, spilled.store), kTokens);
+  EXPECT_EQ(llm_->entry_restores(), restores + 1);
+  EXPECT_TRUE(ended_.empty());
+}
+
+// M6 R5b6: a detached PublishPrefix snapshot outlives its source
+// conversation's move onto the entry store automatically and serves another
+// caller scope (via ForkEntry) without being touched by ConversationOntoStore.
+TEST_F(EntrySpillTest, DetachedPrefixSnapshotSurvivesConversationMoveOntoStore) {
+  const auto prefix = Prompt(256, 81);
+  auto full = prefix;
+  const auto tail = Prompt(64, 82);
+  full.insert(full.end(), tail.begin(), tail.end());
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prefix, 0, head, reused));
+  Close();
+  auto pref_blocks = llm_->SnapshotEntryBlocks(BranchAt(0));
+  ASSERT_TRUE(pref_blocks.has_value() && pref_blocks->own);
+  ASSERT_EQ(pref_blocks->count, prefix.size());
+
+  // Continue prefilling the same branch to the full prompt and publish its
+  // continuation entry (attached to branch 0).
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(full, 0, head, reused));
+  Close();
+  auto cont_blocks = llm_->PublishBlocks(BranchAt(0));
+  ASSERT_TRUE(cont_blocks.has_value() && cont_blocks->own);
+
+  auto retention = rt::ServingRetention::Create(
+      rt::RetentionBounds{.min_prefix_tokens = 256}, std::uint64_t{1} << 34U, kExtent,
+      [&](rt::StateHandle h) {
+        EXPECT_TRUE(node_->Call(
+            [&]() -> en::Status {
+              std::ignore = node_->catalog().DropClaim(llmp::catalog::ClaimFromHandle(h));
+              return {};
+            },
+            "dropping entry claim"));
+      });
+  ASSERT_TRUE(retention.has_value());
+  const auto now = rt::RetentionClock::now();
+  const rt::PrefixDomain domain{
+      .artifact_id = llm_->ArtifactId(), .plan_id = llm_->KeptLayout(), .conditioning = {}};
+  const auto adm = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                       .scope = "a",
+                                                       .tokens = full,
+                                                       .affinity = std::nullopt,
+                                                       .mode = rt::RetainMode::kRetain,
+                                                       .context_compacted = false},
+                                    now);
+  ASSERT_TRUE(adm.has_value());
+  const rt::EntrySource src = llm_->SourceOf(BranchAt(0));
+  auto pref_id = retention->PublishPrefix(adm->id, prefix,
+                                          {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                           .lowest_resume = 0,
+                                           .snapshots = {prefix.size()}},
+                                          src, *pref_blocks, now);
+  ASSERT_TRUE(pref_id.has_value() && pref_id->has_value());
+  ASSERT_TRUE(
+      retention->Retire(adm->id,
+                        rt::Continuation{.publication = {.tokens = full, .restore = {}, .state = 0},
+                                         .input_end = full.size()},
+                        src, *cont_blocks, now));
+
+  // Move the conversation's continuation onto the store, then simulate
+  // DropState -> Changed(kEnded): the detached prefix stays resident and live.
+  const auto lead = retention->Resting(src, now);
+  ASSERT_TRUE(lead.has_value());
+  const rt::RetainedEntry* e = retention->index().Get(lead->id);
+  ASSERT_NE(e, nullptr);
+  auto plan =
+      llm_->PrepareEntrySpill(lead->claim, e->tokens, rt::serving_support::NowUnixMs(),
+                              rt::EntryMeta{.entry_class = e->entry_class,
+                                            .domain = domain,
+                                            .restore = e->restore,
+                                            .input_end = e->input_end,
+                                            .scope = e->scope,
+                                            .affinity = e->affinity,
+                                            .count = static_cast<std::uint32_t>(lead->count),
+                                            .blocks = {}});
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto res = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(res.store, 0U);
+  ASSERT_TRUE(retention->Spilled(lead->id, res.store));
+  retention->Changed(src, rt::SourceChange::kEnded);
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(MissReason::kEvicted)], 0U);
+  EXPECT_EQ(retention->Stats().on_store, 1U);
+
+  // Another scope hits the detached resident prefix entry and forks it cleanly.
+  auto next = prefix;
+  next.push_back(777);
+  const auto other = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                         .scope = "b",
+                                                         .tokens = next,
+                                                         .affinity = std::nullopt,
+                                                         .mode = rt::RetainMode::kRetain,
+                                                         .context_compacted = false},
+                                      now);
+  ASSERT_TRUE(other.has_value());
+  ASSERT_TRUE(other->lookup.hit.has_value());
+  EXPECT_EQ(other->lookup.hit->entry_class, rt::EntryClass::kPrefix);
+  EXPECT_TRUE(other->own);
+  EXPECT_EQ(other->spilled, 0U);
+  llm_->OfferEntry(BranchAt(1), other->lookup.hit->state, next, prefix.size(), other->count);
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(next, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, prefix.size());
+  retention->Drop(other->id);
+  retention->ReleaseClaims();
+  llm_->runner().slots().CollectRetiredState();
+}
+
+// M6 R5b6: in-memory kPrefix entries still run when host-file checkpoints
+// are disabled (spill_budget_ == 0), and PromptSession falls back to the
+// host-file checkpoint when the prefix entry hook returns false.
+TEST_F(EntrySpillTest, PrefixEntryIgnoresDisabledFileCheckpointsAndFallsBackOnFalse) {
+  const auto prompt = Prompt(300, 91);
+  // 1. With host-file prefix checkpoints disabled, the prefix-entry hook still runs.
+  llm_->set_prefix_checkpoints(false);
+  bool hook_ran = false;
+  llm_->set_prefix_entry([&](rt::Llm::Branch&, std::uint64_t id, std::size_t boundary) {
+    EXPECT_EQ(id, 7U);
+    EXPECT_EQ(boundary, 256U);
+    hook_ran = true;
+    return true;
+  });
+  llm_->WantPrefixEntry(BranchAt(0), 7, 256);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, false, false, 256));
+  Close();
+  EXPECT_TRUE(hook_ran);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
+
+  // 2. When the prefix-entry hook returns false and file checkpoints are
+  // enabled, PromptSession falls back to CaptureSharedPrefixCheckpoint.
+  llm_->set_prefix_checkpoints(true);
+  llm_->set_spill_writes({});
+  hook_ran = false;
+  llm_->set_prefix_entry([&](rt::Llm::Branch&, std::uint64_t, std::size_t) {
+    hook_ran = true;
+    return false;
+  });
+  llm_->WantPrefixEntry(BranchAt(1), 8, 256);
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused, {}, nullptr, false, false, 256));
+  Close();
+  EXPECT_TRUE(hook_ran);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+}
+
 }  // namespace
