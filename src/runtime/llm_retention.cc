@@ -338,6 +338,23 @@ bool Llm::CapturePrefixEntry(Branch& branch, std::uint64_t request_id, std::size
   return prefix_entry_(branch, request_id, boundary);
 }
 
+bool Llm::ScopedSnapshotsSupported() const { return scoped_snapshot_ && SnapshotEntries(); }
+
+void Llm::WantScopedSnapshot(Branch& branch, std::uint64_t request_id, std::size_t min_tokens) {
+  if (request_id == 0 || min_tokens == 0) {
+    branch.scoped_snapshot_.reset();
+    return;
+  }
+  branch.scoped_snapshot_ = Branch::PrefixEntry{.request_id = request_id, .min_tokens = min_tokens};
+}
+
+bool Llm::CaptureScopedSnapshot(Branch& branch, std::uint64_t request_id, std::size_t boundary) {
+  if (!scoped_snapshot_ || request_id == 0 || boundary == 0 || branch.history_.size() != boundary) {
+    return false;
+  }
+  return scoped_snapshot_(branch, request_id, boundary);
+}
+
 bool Llm::SnapshotEntries() const {
   if (!runner_ || node_ == nullptr) return false;
   const en::SlotLifecycle& slots = runner_->slots();
@@ -351,7 +368,8 @@ bool Llm::SnapshotEntries() const {
 
 std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& branch,
                                                                      std::uint64_t max_bytes,
-                                                                     bool describe) {
+                                                                     bool describe,
+                                                                     bool count_input_end) {
   if (!runner_ || node_ == nullptr) return Error("no runner");
   en::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
@@ -367,7 +385,11 @@ std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& bra
   entry_snapshot_seconds_ +=
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   if (!claim) return std::unexpected(claim.error());
-  ++entry_snapshots_;
+  if (count_input_end) {
+    ++entry_snapshots_;
+  } else {
+    ++scoped_entry_snapshots_;
+  }
   PublishedBlocks out{.claim = catalog::ClaimHandle(*claim),
                       .extents = {},
                       .snapshots = {},
@@ -399,7 +421,18 @@ std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& bra
 }
 
 void Llm::SnapshotEntryFor(Branch& branch, std::uint64_t room) {
-  DropEntrySnapshot(branch);
+  branch.entry_snapshot_room_ = 0;
+  branch.entry_snapshot_pending_ = 0;
+  if (const auto previous = std::exchange(branch.entry_snapshot_, std::nullopt);
+      previous && node_ != nullptr) {
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(previous->claim));
+          return {};
+        },
+        "dropping an entry's snapshot");
+    if (runner_) runner_->slots().CollectRetiredState();
+  }
   if (!SnapshotEntries() || room == 0) return;
   const std::uint32_t slot = Slot(branch);
   const std::size_t positions = runner_->slots().positions(slot);
@@ -425,13 +458,94 @@ void Llm::CaptureEntrySnapshot(Branch& branch) {
   if (room != 0) SnapshotEntryFor(branch, room);
 }
 
+bool Llm::SnapshotScopedEntryFor(Branch& branch, std::uint64_t room) {
+  DropScopedEntrySnapshot(branch);
+  if (!SnapshotEntries() || room == 0) return false;
+  const std::uint32_t slot = Slot(branch);
+  const std::size_t positions = runner_->slots().positions(slot);
+  if (positions == 0 || positions > branch.history_.size() || !runner_->slots().usable(slot))
+    return false;
+  auto snapped =
+      SnapshotEntryBlocks(branch, room, /*describe=*/false, /*count_input_end=*/false);
+  if (!snapped) {
+    Say(std::format("{}: no scoped snapshot at {} tokens ({})", name_, positions, snapped.error()));
+    return false;
+  }
+  branch.scoped_entry_snapshot_ = Branch::EntrySnapshot{
+      .claim = snapped->claim,
+      .position = positions,
+      .prefix = base::Xxh3_128(std::as_bytes(std::span(branch.history_).first(positions))),
+      .stage_counts = std::move(snapped->stage_counts)};
+  return true;
+}
+
+std::optional<PublishedBlocks> Llm::TakeScopedEntrySnapshot(Branch& branch,
+                                                            std::span<const std::int32_t> input) {
+  if (!branch.scoped_entry_snapshot_ || node_ == nullptr) return std::nullopt;
+  const Branch::EntrySnapshot snapshot = *branch.scoped_entry_snapshot_;
+  if (snapshot.position == 0 || snapshot.position >= input.size() ||
+      snapshot.prefix != base::Xxh3_128(std::as_bytes(input.first(snapshot.position)))) {
+    DropScopedEntrySnapshot(branch);
+    return std::nullopt;
+  }
+  branch.scoped_entry_snapshot_.reset();
+  PublishedBlocks out{.claim = snapshot.claim,
+                      .extents = {},
+                      .snapshots = {},
+                      .own = true,
+                      .count = snapshot.position,
+                      .stage_counts = snapshot.stage_counts};
+  const catalog::ClaimId claim = catalog::ClaimFromHandle(snapshot.claim);
+  auto described = node_->Call(
+      [&]() -> Status {
+        auto closure = node_->catalog().ClaimClosure(claim);
+        if (!closure) return Error("the scoped snapshot's claim is gone");
+        for (const auto& [extent, generation] : closure->extents) {
+          out.extents.push_back(ExtentKey(extent));
+        }
+        return {};
+      },
+      "describing a scoped entry snapshot");
+  if (!described) {
+    Say(std::format("{}: a scoped entry snapshot: {}", name_, described.error()));
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(claim);
+          return {};
+        },
+        "dropping a scoped entry snapshot");
+    if (runner_) runner_->slots().CollectRetiredState();
+    return std::nullopt;
+  }
+  return out;
+}
+
+void Llm::DropScopedEntrySnapshot(Branch& branch) {
+  const auto snapshot = std::exchange(branch.scoped_entry_snapshot_, std::nullopt);
+  if (!snapshot || node_ == nullptr) return;
+  std::ignore = node_->Call(
+      [&]() -> Status {
+        (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+        return {};
+      },
+      "dropping a scoped entry snapshot");
+  if (runner_) runner_->slots().CollectRetiredState();
+}
+
 std::optional<PublishedBlocks> Llm::TakeEntrySnapshot(Branch& branch,
                                                       std::span<const std::int32_t> input) {
   if (!branch.entry_snapshot_ || node_ == nullptr) return std::nullopt;
   const Branch::EntrySnapshot snapshot = *branch.entry_snapshot_;
   if (snapshot.position != input.size() ||
       snapshot.prefix != base::Xxh3_128(std::as_bytes(input))) {
-    DropEntrySnapshot(branch);
+    branch.entry_snapshot_.reset();
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot.claim));
+          return {};
+        },
+        "dropping an entry's snapshot");
+    if (runner_) runner_->slots().CollectRetiredState();
     return std::nullopt;
   }
   branch.entry_snapshot_.reset();
@@ -469,10 +583,12 @@ void Llm::DropEntrySnapshot(Branch& branch) {
   branch.entry_snapshot_room_ = 0;
   branch.entry_snapshot_pending_ = 0;
   const auto snapshot = std::exchange(branch.entry_snapshot_, std::nullopt);
-  if (!snapshot || node_ == nullptr) return;
+  const auto scoped = std::exchange(branch.scoped_entry_snapshot_, std::nullopt);
+  if ((!snapshot && !scoped) || node_ == nullptr) return;
   std::ignore = node_->Call(
       [&]() -> Status {
-        (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+        if (snapshot) (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+        if (scoped) (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(scoped->claim));
         return {};
       },
       "dropping an entry's snapshot");
@@ -490,10 +606,12 @@ bool Llm::DropHeldEntrySnapshots() {
   for (std::size_t i = 0; i < branch_count_; ++i) {
     Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
     const auto snapshot = std::exchange(branch.entry_snapshot_, std::nullopt);
-    if (!snapshot || node_ == nullptr) continue;
+    const auto scoped = std::exchange(branch.scoped_entry_snapshot_, std::nullopt);
+    if ((!snapshot && !scoped) || node_ == nullptr) continue;
     std::ignore = node_->Call(
         [&]() -> Status {
-          (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+          if (snapshot) (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+          if (scoped) (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(scoped->claim));
           return {};
         },
         "dropping an entry's snapshot for capacity");
@@ -533,7 +651,9 @@ Status Llm::CollectDetached() {
   // (R5b3): nothing names it any more.
   for (std::size_t i = 0; i < branch_count_; ++i) {
     Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
-    if (branch.entry_snapshot_ && BranchIdle(branch)) DropEntrySnapshot(branch);
+    if ((branch.entry_snapshot_ || branch.scoped_entry_snapshot_) && BranchIdle(branch)) {
+      DropEntrySnapshot(branch);
+    }
   }
   slots.CollectRetiredState();
   for (std::size_t i = 0; i < branch_count_; ++i) {

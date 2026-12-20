@@ -1494,6 +1494,10 @@ Status Server::Start(bool snapshot) {
           [this, &llm](Llm::Branch& branch, std::uint64_t request_id, std::size_t boundary) {
             return PublishPrefixEntry(llm, branch, request_id, boundary);
           });
+      llm.set_scoped_snapshot(
+          [this, &llm](Llm::Branch& branch, std::uint64_t request_id, std::size_t boundary) {
+            return CaptureScopedSnapshot(llm, branch, request_id, boundary);
+          });
       llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
       llm.set_spill_writes(

@@ -189,6 +189,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   // R5b6: a shared-prefix entry publication request is this prompt's alone.
   std::optional<Branch::PrefixEntry> prefix_entry =
       std::exchange(branch.prefix_entry_, std::nullopt);
+  std::optional<Branch::PrefixEntry> scoped_snapshot =
+      std::exchange(branch.scoped_snapshot_, std::nullopt);
   // A prompt that is not a resumption replaces whatever entry snapshot
   // (R5b3) an earlier turn left unpublished.
   if (!resume) DropEntrySnapshot(branch);
@@ -225,6 +227,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   branch.prompt_session_ = session.get();
   session->entry_offer_ = std::move(offer);
   session->prefix_entry_ = std::move(prefix_entry);
+  session->scoped_snapshot_ = std::move(scoped_snapshot);
   if (!ReserveTokens(branch, session->tokens_, session->tokens_charge_, tokens.size())) {
     session->Cancel();
     std::ignore = session->Finish();
@@ -363,9 +366,12 @@ void Llm::PromptSession::NextPhase() {
   if (checkpoint_pending_ && (stable_boundary_ == 0 || stable_boundary_ < at)) {
     checkpoint_pending_ = false;
   }
+  if (scoped_snapshot_pending_ && (stable_boundary_ == 0 || stable_boundary_ < at)) {
+    scoped_snapshot_pending_ = false;
+  }
   const bool under_pressure = !model_.spill_writes_.pressure || model_.spill_writes_.pressure();
   prefix_split_ = prefix_entry_pending_ || (prefix_checkpoint_pending_ && under_pressure);
-  stable_split_ = checkpoint_pending_ && under_pressure;
+  stable_split_ = scoped_snapshot_pending_ || (checkpoint_pending_ && under_pressure);
   if (scoring_ && !branch_.score_rows_.bytes.empty()) {
     phase_ = Phase::kScores;
   } else if ((prefix_split_ && at == prefix_boundary_) ||
@@ -760,8 +766,13 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
         (!scoring_ && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
          prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
          !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_)));
-    checkpoint_pending_ = model_.turn_checkpoint_capture_ && model_.turn_checkpoints_ &&
-                          stable_boundary_ != 0 && stable_boundary_ >= branch_.history_.size();
+    checkpoint_pending_ = model_.turn_checkpoint_capture_ && stable_boundary_ != 0 &&
+                          stable_boundary_ >= branch_.history_.size();
+    scoped_snapshot_pending_ = !scoring_ && scoped_snapshot_.has_value() &&
+                               scoped_snapshot_->request_id != 0 &&
+                               stable_boundary_ > prefix_boundary_ &&
+                               stable_boundary_ >= scoped_snapshot_->min_tokens &&
+                               stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
     if (prefix_split_ && prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
       bool handled = false;
@@ -786,16 +797,26 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       }
       prefix_checkpoint_pending_ = false;
     }
-    if (stable_split_ && checkpoint_pending_ && branch_.history_.size() == stable_boundary_) {
-      auto captured = model_.CaptureTurnCheckpoint(branch_, go_on, run_.stopped, this);
+    if (stable_split_ && (scoped_snapshot_pending_ || checkpoint_pending_) &&
+        branch_.history_.size() == stable_boundary_) {
+      if (scoped_snapshot_pending_) {
+        std::ignore = model_.CaptureScopedSnapshot(branch_, scoped_snapshot_->request_id,
+                                                   stable_boundary_);
+        scoped_snapshot_pending_ = false;
+      }
+      if (checkpoint_pending_ && model_.turn_checkpoint_capture_ && model_.turn_checkpoints_ &&
+          (!model_.spill_writes_.pressure || model_.spill_writes_.pressure())) {
+        auto captured = model_.CaptureTurnCheckpoint(branch_, go_on, run_.stopped, this);
+        checkpoint_pending_ = false;
+        if (!captured) {
+          return Fail(captured.error());
+        }
+        if (run_.stopped) {
+          Stop();
+          return {};
+        }
+      }
       checkpoint_pending_ = false;
-      if (!captured) {
-        return Fail(captured.error());
-      }
-      if (run_.stopped) {
-        Stop();
-        return {};
-      }
     }
   } else if (next->phase == Phase::kScores) {
     if (auto published = PublishScores(); !published) return published;

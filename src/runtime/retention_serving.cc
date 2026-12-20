@@ -308,6 +308,85 @@ std::expected<std::optional<EntryId>, std::string> ServingRetention::PublishPref
   return std::optional<EntryId>{result->entry};
 }
 
+bool ServingRetention::CanPublishScopedSnapshot(RequestId id) const {
+  return ledger_.Publishes(id);
+}
+
+bool ServingRetention::RefreshScopedSnapshot(RequestId id, std::span<const std::int32_t> tokens,
+                                             RetentionClock::time_point now) {
+  const RetentionTicket* ticket = ledger_.Ticket(id);
+  if (ticket == nullptr || !ledger_.Publishes(id) || ticket->lineage == 0) return false;
+  const auto in_vram = [&](EntryId entry) {
+    const auto it = sources_.find(entry);
+    return it != sources_.end() && it->second.own && it->second.claim != 0;
+  };
+  const std::optional<EntryId> refreshed = index_.RefreshScopedSnapshot(
+      ticket->domain, ticket->scope, ticket->lineage, tokens, now, in_vram);
+  if (!refreshed) return false;
+  if (auto it = sources_.find(*refreshed); it != sources_.end()) {
+    it->second.stamp = memory::StampUse();
+  }
+  return true;
+}
+
+std::expected<std::optional<EntryId>, std::string> ServingRetention::PublishScopedSnapshot(
+    RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
+    PublishedBlocks blocks, RetentionClock::time_point now) {
+  const auto unclaimed = [&] {
+    if (blocks.claim != 0) drop_(blocks.claim);
+    blocks.claim = 0;
+  };
+  const RetentionTicket* ticket = ledger_.Ticket(id);
+  const std::optional<ReleaseLedger::ReleaseKey> key = ledger_.ReleaseKeyOf(id);
+  if (ticket == nullptr || !key || ticket->lineage == 0) {
+    unclaimed();
+    return std::unexpected("the request may not publish a scoped snapshot");
+  }
+  if (RefreshScopedSnapshot(id, tokens, now)) {
+    unclaimed();
+    return std::optional<EntryId>{std::nullopt};
+  }
+  std::vector<std::uint64_t> distinct(blocks.extents.begin(), blocks.extents.end());
+  std::ranges::sort(distinct);
+  distinct.erase(std::ranges::unique(distinct).begin(), distinct.end());
+  if (!MakeRoom(distinct, now)) {
+    ++refused_;
+    unclaimed();
+    return std::optional<EntryId>{std::nullopt};
+  }
+  const auto in_vram = [&](EntryId entry) {
+    const auto it = sources_.find(entry);
+    return it != sources_.end() && it->second.own && it->second.claim != 0;
+  };
+  auto result = index_.PublishScopedSnapshot(
+      *ticket, {.tokens = tokens, .restore = std::move(restore), .state = blocks.claim},
+      key->affinity, now, in_vram);
+  if (!result) {
+    unclaimed();
+    return std::unexpected(result.error());
+  }
+  Ended(result->ended);
+  if (!result->created) {
+    unclaimed();
+    if (auto it = sources_.find(result->entry); it != sources_.end()) {
+      it->second.stamp = memory::StampUse();
+    }
+    return std::optional<EntryId>{std::nullopt};
+  }
+  ++published_;
+  for (const std::uint64_t extent : blocks.extents) ++claimed_[extent];
+  sources_.emplace(result->entry, Source{.branch = source,
+                                         .claim = blocks.claim,
+                                         .own = blocks.own && blocks.claim != 0,
+                                         .count = blocks.count,
+                                         .stage_counts = std::move(blocks.stage_counts),
+                                         .attached = blocks.count == 0 || !blocks.own,
+                                         .extents = std::move(blocks.extents),
+                                         .snapshots = std::move(blocks.snapshots),
+                                         .stamp = memory::StampUse()});
+  return std::optional<EntryId>{result->entry};
+}
+
 void ServingRetention::Forget(const void* arrived) {
   const auto it = Find(arrived, false);
   if (it == waiting_.end()) return;

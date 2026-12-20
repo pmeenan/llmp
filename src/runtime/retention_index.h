@@ -280,6 +280,18 @@ class RetentionIndex {
   std::optional<EntryId> RefreshPrefix(const PrefixDomain& domain,
                                        std::span<const std::int32_t> tokens,
                                        RetentionClock::time_point now);
+  // BP-19: publishes or refreshes a scoped continuation snapshot (never global
+  // kPrefix, D-055) at `tokens`' end within `ticket.scope` and
+  // `ticket.lineage` without requiring `!ticket.continued` and without
+  // superseding `ticket.continued`.
+  std::optional<EntryId> RefreshScopedSnapshot(
+      const PrefixDomain& domain, std::string_view scope, LineageId lineage,
+      std::span<const std::int32_t> tokens, RetentionClock::time_point now,
+      const std::function<bool(EntryId)>& accept = {});
+  std::expected<PublishResult, std::string> PublishScopedSnapshot(
+      const RetentionTicket& ticket, const Publication& publication,
+      std::optional<Affinity> affinity, RetentionClock::time_point now,
+      const std::function<bool(EntryId)>& accept = {});
   // BP-19: read-only lookup for the longest unexpired shared-prefix entry
   // matching `tokens` strictly below its final token under `domain`.
   // When `accept` is provided, only entries for which it returns true qualify.

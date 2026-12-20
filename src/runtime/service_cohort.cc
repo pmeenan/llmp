@@ -2564,6 +2564,7 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   // by another request reaches this one's prompt.
   model.OfferEntry(branch, 0, {}, 0, 0);
   model.WantPrefixEntry(branch, 0, 0);
+  model.WantScopedSnapshot(branch, 0, 0);
   model.WantEntrySnapshot(branch, 0);
   record.snapshot_room = 0;
   ServingRetention* retention = server_.retention_entries();
@@ -2624,6 +2625,10 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   if (model.PrefixEntriesSupported() && retention->CanPublishPrefix(admitted->id)) {
     model.WantPrefixEntry(branch, admitted->id, retention->min_prefix_tokens());
   }
+  if (model.ScopedSnapshotsSupported() && record.snapshot_room != 0 &&
+      retention->CanPublishScopedSnapshot(admitted->id)) {
+    model.WantScopedSnapshot(branch, admitted->id, retention->min_prefix_tokens());
+  }
   // A hit whose claim holds the entry's whole state is offered to the
   // prompt's reuse as a fork (R5b2b); anything closer it finds wins.
   const auto& hit = admitted->lookup.hit;
@@ -2683,7 +2688,14 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   if (own) model.CaptureEntrySnapshot(branch);
   std::optional<PublishedBlocks> snapshot =
       own ? model.TakeEntrySnapshot(branch, std::span(input)) : std::nullopt;
+  // On snapshot models, if the input_end snapshot was dropped or refused under
+  // memory pressure, drop the earlier stable_boundary_ snapshot too instead of
+  // pinning VRAM (R5b3).
+  const bool keep_scoped =
+      own && retention->Publishes(id) &&
+      (!model.SnapshotEntries() || (record.snapshot_room != 0 && snapshot.has_value()));
   if (!own) model.DropEntrySnapshot(branch);
+  if (own && !keep_scoped) model.DropScopedEntrySnapshot(branch);
   if (snapshot) {
     restore = RestorePoints{
         .rule = RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {input_end}};
@@ -2696,6 +2708,7 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   const EntrySource source = model.SourceOf(branch);
   if (!own || (branch.spilled() && !snapshot) || restore.Resume(input_end) != input_end ||
       !retention->Publishes(id)) {
+    if (own) model.DropScopedEntrySnapshot(branch);
     if (own && !retention->Publishes(id)) branch.clear_release();
     // An unpublished snapshot's claim ends with it (Retire drops it).
     PublishedBlocks unpublished;
@@ -2707,6 +2720,8 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
     }
     return;
   }
+  std::optional<PublishedBlocks> scoped_snapshot =
+      keep_scoped ? model.TakeScopedEntrySnapshot(branch, std::span(input)) : std::nullopt;
   // The state's whole blocks are claimed in place (no copy); the rest of
   // the entry's state stays its branch's (R3e and R5 move it).
   PublishedBlocks blocks;
@@ -2740,6 +2755,17 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   }
   const RetentionClock::time_point now = RetentionClock::now();
   retention->set_retained_cap(server_.RetainedCap(), now);
+  if (scoped_snapshot) {
+    const std::size_t count = scoped_snapshot->count;
+    RestorePoints scoped_restore{
+        .rule = RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {count}};
+    if (auto pub = retention->PublishScopedSnapshot(id, std::span(input).first(count),
+                                                    std::move(scoped_restore), source,
+                                                    std::move(*scoped_snapshot), now);
+        !pub) {
+      Say(log_, std::format("{}: a scoped snapshot not published: {}", model.name(), pub.error()));
+    }
+  }
   auto retired = retention->Retire(
       id,
       Continuation{.publication = {.tokens = history, .restore = std::move(restore), .state = 0},

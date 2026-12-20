@@ -969,6 +969,9 @@ class Llm : public Served {
       std::size_t min_tokens = 0;
     };
     std::optional<PrefixEntry> prefix_entry_;
+    // BP-19: a scoped in-VRAM continuation snapshot at stable_boundary_ (never
+    // global kPrefix, D-055) for SWA/GDN warm-slot divergence.
+    std::optional<PrefixEntry> scoped_snapshot_;
     // R5b3: the request publishes an entry, so a snapshot contract's state
     // is snapshotted at its input's end: the room (the retained-state cap
     // the entry must fit; 0: none) its turn's next fresh generation takes
@@ -988,6 +991,11 @@ class Llm : public Served {
       std::vector<std::uint32_t> stage_counts;  // R5b6: multi-stage settled counts
     };
     std::optional<EntrySnapshot> entry_snapshot_;
+    // BP-19: unpublished scoped snapshot captured at stable_boundary_ during
+    // prefill, held until RetireRetention publishes it (or DropEntrySnapshot /
+    // DropHeldEntrySnapshots releases its claim on cancel, preempt, yield,
+    // close, or capacity pressure).
+    std::optional<EntrySnapshot> scoped_entry_snapshot_;
     // R5b2f3: branch conversation spill on the entry spill store (0: none).
     std::uint64_t store_entry_ = 0;
     bool store_entry_clean_ = false;
@@ -1699,6 +1707,8 @@ class Llm : public Served {
     // R5b6: shared-prefix publication request from admission (moved from the
     // branch when the session began).
     std::optional<Branch::PrefixEntry> prefix_entry_;
+    // BP-19: scoped continuation snapshot request from admission.
+    std::optional<Branch::PrefixEntry> scoped_snapshot_;
     const bool fresh_;
     const bool resume_;
     const bool scoring_;
@@ -1758,6 +1768,7 @@ class Llm : public Served {
     bool checkpoint_pending_ = false;
     bool prefix_checkpoint_pending_ = false;
     bool prefix_entry_pending_ = false;
+    bool scoped_snapshot_pending_ = false;
     bool stable_split_ = false;
     bool prefix_split_ = false;
     std::uint32_t prefix_checkpoint_attempted_ = 0;
@@ -1860,11 +1871,26 @@ class Llm : public Served {
   void set_prefix_entry(PrefixEntryHook hook) { prefix_entry_ = std::move(hook); }
   // Invoked by PromptSession at Phase::kCheckpoint for a prefix entry.
   bool CapturePrefixEntry(Branch& branch, std::uint64_t request_id, std::size_t boundary);
+  // BP-19: hook wired by Server to publish a scoped in-VRAM continuation
+  // snapshot at stable_boundary_ (never global kPrefix, D-055).
+  void set_scoped_snapshot(PrefixEntryHook hook) { scoped_snapshot_ = std::move(hook); }
+  bool ScopedSnapshotsSupported() const;
+  void WantScopedSnapshot(Branch& branch, std::uint64_t request_id, std::size_t min_tokens);
+  bool CaptureScopedSnapshot(Branch& branch, std::uint64_t request_id, std::size_t boundary);
+  // BP-19: captures branch's current state (at stable_boundary_) into
+  // branch.scoped_entry_snapshot_ without publishing until RetireRetention.
+  bool SnapshotScopedEntryFor(Branch& branch, std::uint64_t room = UINT64_MAX);
+  std::optional<PublishedBlocks> TakeScopedEntrySnapshot(Branch& branch,
+                                                         std::span<const std::int32_t> input);
+  void DropScopedEntrySnapshot(Branch& branch);
+  std::uint64_t scoped_entry_snapshots() const { return scoped_entry_snapshots_; }
   // R5b6: snapshots `branch`'s every stage at its settled count into one
   // claim (used by SnapshotEntryFor and Server::PublishPrefixEntry).
   // `describe`: false skips ClaimClosure when the caller needs no extent list.
+  // `count_input_end`: false records under scoped_entry_snapshots_ instead.
   std::expected<PublishedBlocks, std::string> SnapshotEntryBlocks(
-      Branch& branch, std::uint64_t max_bytes = UINT64_MAX, bool describe = true);
+      Branch& branch, std::uint64_t max_bytes = UINT64_MAX, bool describe = true,
+      bool count_input_end = true);
   // R5b3: whether this model's entries are snapshots (one stage of state
   // blocks whose contract is no per-position state alone: rings,
   // recurrent, compressed), published at an input's end (SnapshotEntryFor)
@@ -2802,9 +2828,11 @@ class Llm : public Served {
   EntryClaimsHook entry_claims_;
   OntoStoreHook onto_store_;
   PrefixEntryHook prefix_entry_;
+  PrefixEntryHook scoped_snapshot_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
   std::uint64_t entry_snapshots_ = 0;  // R5b3: snapshots taken at an input's end
+  std::uint64_t scoped_entry_snapshots_ = 0;  // BP-19: snapshots at stable_boundary_
   double entry_snapshot_seconds_ = 0;
   spill::SpillStore* entry_store_ = nullptr;
   memory::SpillWriteBudget* entry_writes_ = nullptr;
@@ -3733,6 +3761,12 @@ class Server {
   // host-file checkpoint.
   bool PublishPrefixEntry(Llm& owner, Llm::Branch& branch, std::uint64_t request_id,
                           std::size_t boundary);
+  // BP-19: captures a held scoped snapshot at `stable_boundary_` (never
+  // global kPrefix, D-055) for SWA/GDN warm-slot divergence, refreshing an
+  // equal in-VRAM entry in the same lineage without copying; RetireRetention
+  // publishes it only if the turn completes and still publishes.
+  bool CaptureScopedSnapshot(Llm& owner, Llm::Branch& branch, std::uint64_t request_id,
+                             std::size_t boundary);
   // The retention sweep (M6 R6), as of `later` past now (tests advance the
   // idle clocks with it): idle conversations past `[memory] retention_hours`
   // released (never a branch a request holds, `spare`, or one a

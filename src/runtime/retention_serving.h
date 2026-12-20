@@ -313,6 +313,15 @@ class ServingRetention {
   std::expected<std::optional<EntryId>, std::string> PublishPrefix(
       RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
       PublishedBlocks blocks, RetentionClock::time_point now);
+  // BP-19: scoped in-VRAM continuation snapshot at `stable_boundary_` (never
+  // global kPrefix, D-055). Allowed only for retaining, non-withheld requests;
+  // works whether or not the request continued an earlier entry.
+  bool CanPublishScopedSnapshot(RequestId id) const;
+  bool RefreshScopedSnapshot(RequestId id, std::span<const std::int32_t> tokens,
+                             RetentionClock::time_point now);
+  std::expected<std::optional<EntryId>, std::string> PublishScopedSnapshot(
+      RequestId id, std::span<const std::int32_t> tokens, RestorePoints restore, EntrySource source,
+      PublishedBlocks blocks, RetentionClock::time_point now);
 
   // The request leaves without retiring (refused, failed, cancelled; a
   // yield parks it instead): nothing published, nothing released. Unknown

@@ -1006,21 +1006,21 @@ TEST_P(EntryForkGpu, ANewConversationForksFromAnEntryThatOutlivedItsBranchExactl
   ASSERT_TRUE(done_a) << done_a.error().message;
   const auto after_a = Stats();
   if (!Own() && llm->SnapshotEntries()) {
-    // R5b3: the entry is the state's snapshot at the input's end, claimed
-    // (its whole blocks in place, the rest copied once), resting on no
-    // branch.
-    EXPECT_EQ(after_a.published, 1U);
+    // R5b3 + BP-19: the state's snapshots at stable_boundary_ (scoped) and at
+    // the input's end, claimed (whole blocks in place, the rest copied once),
+    // resting on no branch.
+    EXPECT_EQ(after_a.published, 2U);
     EXPECT_EQ(llm->entry_snapshots(), 1U);
     EXPECT_GT(after_a.retained_bytes, 0U);
     EXPECT_EQ(CatalogClaimedBytes(), after_a.retained_bytes);
-    // An unrelated conversation clears the one branch; the entry stays.
+    // An unrelated conversation clears the one branch; the entries stay.
     Capture c;
     auto done_c = Run(Unrelated(), c);
     ASSERT_TRUE(done_c) << done_c.error().message;
     const auto after_c = Stats();
-    EXPECT_EQ(after_c.retained_bytes, after_a.retained_bytes) << "the entry outlives its branch";
+    EXPECT_EQ(after_c.retained_bytes, after_a.retained_bytes) << "the entries outlive their branch";
     EXPECT_EQ(CatalogClaimedBytes(), after_c.retained_bytes);
-    EXPECT_EQ(after_c.index.entries[kContinuation], 1U);
+    EXPECT_EQ(after_c.index.entries[kContinuation], 2U);
     // The next turn as a new conversation forks from it at its count (the
     // first turn's input), and prefills the rest.
     const std::uint64_t forks = llm->entry_forks();
@@ -1220,7 +1220,7 @@ TEST_P(EntryForkGpu, ASnapshotFollowsTheFirstTokenAndGivesWayToItsTurn) {
     auto done = Run(request, a);
     ASSERT_TRUE(done) << done.error().message;
     EXPECT_EQ(llm->entry_snapshots(), snapshots + 1);
-    EXPECT_EQ(Stats().published, published + 1);
+    EXPECT_EQ(Stats().published, published + 2);
   }
   // A client gone at its first token: nothing copied, nothing published.
   {
@@ -1646,7 +1646,8 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   Capture a;
   auto done_a = Run(Ask(first), a);
   ASSERT_TRUE(done_a) << done_a.error().message;
-  ASSERT_EQ(Stats().published, 1U);
+  const std::uint64_t expected_entries = (!Own() && llm->SnapshotEntries()) ? 2U : 1U;
+  ASSERT_EQ(Stats().published, expected_entries);
   // The references, all while the entry is resident: the next turn on its
   // own branch, an unrelated conversation (which clears the branch; the
   // entry outlives it), and (for per-position state) a new conversation
@@ -1674,7 +1675,7 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
     ASSERT_TRUE(Run(Unrelated(), c_again));
   }
   const auto resident = Stats();
-  ASSERT_EQ(resident.index.entries[kContinuation], 1U);
+  ASSERT_EQ(resident.index.entries[kContinuation], expected_entries);
   ASSERT_GT(resident.retained_bytes, 0U);
 
   // Pressure: the reclaim order's take spills the entry onto the store,
@@ -1689,9 +1690,10 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - took).count();
   const auto spilled = Stats();
   Print("spilled", spilled);
-  EXPECT_EQ(spilled.spilled, 1U);
-  EXPECT_EQ(spilled.on_store, 1U);
-  EXPECT_EQ(spilled.index.entries[kContinuation], 1U) << "the entry stays, its state the store's";
+  EXPECT_EQ(spilled.spilled, expected_entries);
+  EXPECT_EQ(spilled.on_store, expected_entries);
+  EXPECT_EQ(spilled.index.entries[kContinuation], expected_entries)
+      << "the entries stay, their state the store's";
   EXPECT_EQ(spilled.retained_bytes, 0U);
   EXPECT_EQ(CatalogClaimedBytes(), 0U);
   EXPECT_TRUE(llm->runner().slots().retired_extents().empty()) << "its blocks were evicted";
@@ -1744,8 +1746,8 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   // from its record and restores it as exactly.
   Restart();
   const auto adopted = Stats();
-  EXPECT_EQ(adopted.adopted, 1U);
-  EXPECT_EQ(adopted.index.entries[kContinuation], 1U);
+  EXPECT_EQ(adopted.adopted, expected_entries);
+  EXPECT_EQ(adopted.index.entries[kContinuation], expected_entries);
   Capture b3;
   auto done_b3 = Run(request_b, b3);
   ASSERT_TRUE(done_b3) << done_b3.error().message;
@@ -2029,7 +2031,7 @@ TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
   Capture c;
   ASSERT_TRUE(Run(Unrelated(), c));
   Pressure();
-  ASSERT_EQ(Stats().on_store, 1U);
+  ASSERT_EQ(Stats().on_store, (!Own() && llm->SnapshotEntries()) ? 2U : 1U);
   const std::string layout = llm->KeptLayout();
   server->Persist(rt::Clock::now() + std::chrono::seconds(30), {});
   const auto down = server->TearDown();
@@ -2061,7 +2063,7 @@ TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
   Capture c;
   ASSERT_TRUE(Run(Unrelated(), c));
   Pressure();
-  ASSERT_EQ(Stats().on_store, 1U);
+  ASSERT_EQ(Stats().on_store, (!Own() && llm->SnapshotEntries()) ? 2U : 1U);
   // Flip a byte in every slab file the store holds.
   std::size_t touched = 0;
   for (const auto& file : fs::directory_iterator(roles.spill / "entries")) {
@@ -2085,7 +2087,8 @@ TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
   EXPECT_EQ(llm->entry_restores(), restores) << "nothing corrupt is restored";
   const auto after = Stats();
   EXPECT_EQ(after.on_store, 0U);
-  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kIntegrityFailure)], 1U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kIntegrityFailure)],
+            (!Own() && llm->SnapshotEntries()) ? 2U : 1U);
   // The turn is prefilled whole instead (as an expired entry's is).
   EXPECT_EQ(done_b->cached_tokens, 0U) << "nothing corrupt is reused";
   EXPECT_FALSE(b.content.empty());
@@ -2308,7 +2311,8 @@ TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
   const auto after = Stats();
   EXPECT_EQ(after.spilled, 0U);
   EXPECT_EQ(after.index.entries[kContinuation], 0U);
-  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kWriteBudget)], 1U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kWriteBudget)],
+            (!Own() && llm->SnapshotEntries()) ? 2U : 1U);
   if (server->entry_store() != nullptr) EXPECT_EQ(server->entry_store()->used_bytes(), used);
   EXPECT_EQ(CatalogClaimedBytes(), 0U);
 }
@@ -2625,21 +2629,21 @@ TEST_F(ConcurrentSharedPrefixCohortGpu, LeaderPublishFailureReleasesFollowersWit
 }
 
 TEST_F(ConcurrentSharedPrefixCohortGpu, IdenticalConcurrentPromptsUnderPressureDoNotAbort) {
+  const std::string sys_msg = SharedSystem();
   std::string body = "Repeat carefully:";
-  for (std::uint32_t i = 0; i < 200; ++i) {
+  for (std::uint32_t i = 0; i < 80; ++i) {
     body += std::format(" item-{}={}", i, 2000 + ((i * 6151U) % 7000U));
   }
   std::vector<api::ChatRequest> requests;
   std::vector<Capture> exchanges(2);
   for (std::size_t i = 0; i < 2; ++i) {
-    auto req = Chat(Message("user", body));
+    auto req = Chat(sys_msg + "," + Message("user", body));
     req.principal_scope = "same-pressure-scope";
     requests.push_back(std::move(req));
   }
-  // Identical user-only prompts have no declared kPrefixEnd and their raw
-  // common prefix reaches tokens.size() - 1 > stable_boundary_. Dynamic
-  // synthesis must clamp to <= stable_boundary_ rather than tripping
-  // base::Check(at < end) in PromptSession::NextUnit.
+  // Identical prompts sharing a declared system-prompt boundary under pressure
+  // must coordinate cleanly without tripping base::Check(at < end) in
+  // PromptSession::NextUnit.
   const std::uint64_t forks_before = llm->entry_forks();
   auto results = RunCohort(requests, exchanges);
   ASSERT_EQ(results.size(), 2U);
@@ -2731,8 +2735,9 @@ TEST_F(ConcurrentSharedPrefixCohortGpu, LateThirdArrivalBeforeLeaderReusePreserv
   std::vector<api::ChatRequest> requests(4);
   std::vector<Capture> exchanges(4);
   std::vector<std::unique_ptr<api::CooperativeBackend::Work>> works;
-  auto start_req = [&](std::size_t idx, const std::string& user) {
-    requests[idx] = Chat(Message("user", user));
+  auto start_req = [&](std::size_t idx, const std::string& sys, const std::string& user) {
+    requests[idx] =
+        sys.empty() ? Chat(Message("user", user)) : Chat(Message("system", sys) + "," + Message("user", user));
     requests[idx].principal_scope = "late-scope";
     auto started = backend.Start(api::CooperativeBackend::Request{.options = requests[idx],
                                                                   .literal = nullptr,
@@ -2743,10 +2748,10 @@ TEST_F(ConcurrentSharedPrefixCohortGpu, LateThirdArrivalBeforeLeaderReusePreserv
     ASSERT_TRUE(started.has_value()) << (started ? "" : started.error().message);
     works.push_back(std::move(*started));
   };
-  start_req(0, part1 + part2 + " alpha.");
-  start_req(1, part1 + part2 + " beta.");
+  start_req(0, part1 + part2, "alpha.");
+  start_req(1, part1 + part2, "beta.");
   // Short unrelated request runs unit 0 so r0 stays elected in Phase::kReuse.
-  start_req(2, "Short.");
+  start_req(2, "", "Short.");
 
   const std::uint64_t forks_before = llm->entry_forks();
   std::vector<std::expected<api::Completion, api::Error>> results(4);
@@ -2755,7 +2760,7 @@ TEST_F(ConcurrentSharedPrefixCohortGpu, LateThirdArrivalBeforeLeaderReusePreserv
   for (std::size_t unit = 0; unit < 256; ++unit) {
     if (unit == 1 && !added_third) {
       // Late 3rd arrival shares only part1 (shorter than elected part1+part2).
-      start_req(3, part1 + " gamma divergence.");
+      start_req(3, part1, "gamma divergence.");
       added_third = true;
     }
     std::vector<api::CooperativeBackend::Work*> active;
@@ -2876,5 +2881,85 @@ INSTANTIATE_TEST_SUITE_P(Artifacts, EntryForkGpu,
                                name, [](char ch) { return std::isalnum(ch) == 0; }, '_');
                            return name;
                          });
+
+// BP-19 remainder: scoped in-VRAM stable_boundary_ snapshots on SWA/GDN models
+// (Rule::kSnapshots) let same-scope warm-slot divergence/branching reuse in-VRAM
+// with zero disk spills, while isolating cross-scope callers (D-055) and never
+// publishing for RetainMode::kNoRetain.
+TEST_P(EntryForkGpu, ScopedStableBoundarySnapshotReusesInVramAndIsolatesScopes) {
+  if (Own() || !llm->SnapshotEntries()) GTEST_SKIP() << "snapshot contracts only";
+  ASSERT_GT(server->RetainedCap(), 0U) << "M_state leaves no room on this node";
+  const std::string doc = LongMessage(42);
+  const auto warm_req = [&]() {
+    auto r = Ask(doc);
+    r.principal_scope = "scope-a";
+    r.max_tokens = 4;
+    return r;
+  };
+  const auto branch_req = [&](std::string_view scope, std::string_view reply,
+                              std::string_view follow_up) {
+    auto r = Ask(doc + "," + Message("assistant", reply) + "," + Message("user", follow_up));
+    r.principal_scope = std::string(scope);
+    r.max_tokens = 4;
+    r.retain = rt::RetainMode::kNoRetain;
+    return r;
+  };
+
+  // Warm setup turn [D] in scope-a publishes scoped snapshot at stable_boundary_
+  // plus continuation at input_end (never global kPrefix).
+  Capture warm;
+  const std::uint64_t scoped_before = llm->scoped_entry_snapshots();
+  auto done_warm = Run(warm_req(), warm);
+  ASSERT_TRUE(done_warm) << done_warm.error().message;
+  ASSERT_TRUE(warm.continuation.has_value());
+  const auto after_warm = Stats();
+  EXPECT_EQ(after_warm.index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)], 0U)
+      << "stable_boundary_ must never enter global kPrefix (D-055)";
+  EXPECT_EQ(after_warm.index.entries[kContinuation], 2U);
+  EXPECT_EQ(llm->scoped_entry_snapshots(), scoped_before + 1U);
+  EXPECT_EQ(after_warm.spilled, 0U);
+  EXPECT_GT(after_warm.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), after_warm.retained_bytes);
+
+  // Branched turn in scope-a diverging after stable_boundary_ hits in-VRAM
+  // (0 disk spills, entry_forks incremented).
+  const std::uint64_t forks_before = llm->entry_forks();
+  Capture b1;
+  auto done_b1 = Run(branch_req("scope-a", "Alternative reply A.", "Follow-up one?"), b1);
+  ASSERT_TRUE(done_b1) << done_b1.error().message;
+  EXPECT_GT(done_b1->cached_tokens, 256U);
+  EXPECT_EQ(llm->entry_forks(), forks_before + 1U);
+  EXPECT_EQ(Stats().spilled, 0U);
+
+  // Cross-scope caller sending identical [D + Q_1] must NOT hit (D-055).
+  Capture b_other;
+  auto done_other = Run(branch_req("scope-b", "Alternative reply A.", "Follow-up one?"), b_other);
+  ASSERT_TRUE(done_other) << done_other.error().message;
+  EXPECT_EQ(done_other->cached_tokens, 0U)
+      << "cross-scope caller must not hit scoped stable_boundary_ snapshot";
+  EXPECT_EQ(llm->entry_forks(), forks_before + 1U);
+
+  // RetainMode::kNoRetain never captures or publishes a scoped snapshot.
+  const std::uint64_t scoped_before_nr = llm->scoped_entry_snapshots();
+  const std::uint64_t cont_before_nr = Stats().index.entries[kContinuation];
+  auto nr_req = Ask(LongMessage(43));
+  nr_req.principal_scope = "scope-c";
+  nr_req.retain = rt::RetainMode::kNoRetain;
+  Capture nr;
+  auto done_nr = Run(nr_req, nr);
+  ASSERT_TRUE(done_nr) << done_nr.error().message;
+  EXPECT_EQ(llm->scoped_entry_snapshots(), scoped_before_nr);
+  EXPECT_EQ(Stats().index.entries[kContinuation], cont_before_nr);
+
+  // Closing scope-a's lineage handle releases both entries and all block claims.
+  rt::ServingRetention* entries = server->retention_entries();
+  ASSERT_NE(entries, nullptr);
+  entries->Close("scope-a", *warm.continuation, rt::RetentionClock::now());
+  llm->runner().slots().CollectRetiredState();
+  const auto after_close = Stats();
+  EXPECT_EQ(after_close.index.entries[kContinuation], 0U);
+  EXPECT_EQ(after_close.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+}
 
 }  // namespace

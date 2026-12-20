@@ -462,6 +462,26 @@ bool Server::PublishPrefixEntry(Llm& owner, Llm::Branch& branch, std::uint64_t r
   return true;
 }
 
+bool Server::CaptureScopedSnapshot(Llm& owner, Llm::Branch& branch, std::uint64_t request_id,
+                                   std::size_t boundary) {
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr || !owner.SnapshotEntries() ||
+      !retention->CanPublishScopedSnapshot(request_id) ||
+      branch.history().size() != boundary || boundary < retention->min_prefix_tokens()) {
+    return false;
+  }
+  const auto now = RetentionClock::now();
+  const std::span<const std::int32_t> prefix(branch.history().data(), boundary);
+  if (retention->RefreshScopedSnapshot(request_id, prefix, now)) {
+    return true;
+  }
+  // Never raise a lower cap set before this request (RetireRetention refreshes
+  // M_state at retirement).
+  const std::uint64_t cap = std::min(retention->retained_cap(), RetainedCap());
+  if (cap == 0) return false;
+  return owner.SnapshotScopedEntryFor(branch, cap);
+}
+
 bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
                               std::uint64_t restore) {
   const auto now = Clock::now();

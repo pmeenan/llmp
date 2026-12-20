@@ -1333,3 +1333,232 @@ TEST_F(ServingRetentionTest, FindPrefixReturnsLongestMatchingInVramOrSpilledEntr
   // is 168h).
   EXPECT_FALSE(retention->FindPrefix(domain, prompt, kT0 + std::chrono::hours(170)).has_value());
 }
+
+TEST_F(ServingRetentionTest, ScopedSnapshotIsScopeIsolatedAndNeverGlobalPrefix) {
+  const auto stable = Seq(1, 256);
+  auto input = stable;
+  for (std::int32_t t = 500; t < 544; ++t) input.push_back(t);  // 300 tokens
+  auto turn0 = input;
+  turn0.push_back(900);  // 1 generated token
+
+  const auto a0 = Admit(turn0, kT0);
+  ASSERT_TRUE(retention->CanPublishScopedSnapshot(a0.id));
+  auto scoped_id = retention->PublishScopedSnapshot(
+      a0.id, stable,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {stable.size()}},
+      branch0,
+      {.claim = 100, .extents = {10, 11}, .snapshots = {}, .own = true, .count = stable.size()},
+      kT0);
+  ASSERT_TRUE(scoped_id.has_value()) << scoped_id.error();
+  ASSERT_TRUE(scoped_id->has_value());
+
+  ASSERT_TRUE(retention->Retire(
+      a0.id,
+      rt::Continuation{.publication = {.tokens = turn0,
+                                       .restore = {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                                   .lowest_resume = 0,
+                                                   .snapshots = {input.size()}},
+                                       .state = 0},
+                       .input_end = input.size()},
+      branch0,
+      {.claim = 101, .extents = {10, 12}, .snapshots = {}, .own = true, .count = input.size()},
+      kT0));
+
+  EXPECT_EQ(retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kPrefix)],
+            0U)
+      << "stable_boundary_ must never enter global kPrefix (D-055)";
+  EXPECT_EQ(
+      retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kContinuation)],
+      2U);
+  EXPECT_EQ(retention->Stats().retained_bytes, 3U * kExtent);
+
+  // Branch diverging right after stable_boundary_ hits in-VRAM in the same scope.
+  auto branch_q = [&](std::int32_t tail) {
+    auto q = stable;
+    for (std::int32_t t = 0; t < 16; ++t) q.push_back(tail + t);
+    return q;
+  };
+  const auto q1 = branch_q(700);
+  EXPECT_FALSE(retention->FindPrefix(domain, q1, kT0).has_value());
+
+  const auto a1 = Admit(q1, kT0 + std::chrono::seconds(1));
+  ASSERT_TRUE(a1.lookup.hit.has_value());
+  EXPECT_EQ(a1.lookup.hit->entry_class, rt::EntryClass::kContinuation);
+  EXPECT_EQ(a1.lookup.hit->entry, **scoped_id);
+  EXPECT_EQ(a1.lookup.hit->reuse, stable.size());
+  EXPECT_TRUE(a1.lookup.hit->continues);
+  EXPECT_TRUE(a1.own);
+  EXPECT_EQ(a1.lookup.hit->state, 100U);
+  EXPECT_EQ(a1.count, stable.size());
+  EXPECT_EQ(a1.spilled, 0U);
+  // Retiring branch 1 marks the scoped snapshot superseded (with grace) without removing it.
+  ASSERT_TRUE(retention->Retire(
+      a1.id,
+      rt::Continuation{.publication = {.tokens = q1,
+                                       .restore = {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                                   .lowest_resume = 0,
+                                                   .snapshots = {q1.size()}},
+                                       .state = 0},
+                       .input_end = q1.size()},
+      branch0,
+      {.claim = 102, .extents = {10, 13}, .snapshots = {}, .own = true, .count = q1.size()},
+      kT0 + std::chrono::seconds(1)));
+
+  // Second and third branches in the same scope still hit the scoped snapshot in-VRAM.
+  for (std::int32_t tail : {800, 900}) {
+    const auto q = branch_q(tail);
+    const auto ax = Admit(q, kT0 + std::chrono::seconds(2));
+    ASSERT_TRUE(ax.lookup.hit.has_value());
+    EXPECT_EQ(ax.lookup.hit->entry, **scoped_id);
+    EXPECT_EQ(ax.lookup.hit->reuse, stable.size());
+    EXPECT_EQ(ax.lookup.hit->state, 100U);
+    EXPECT_EQ(ax.spilled, 0U);
+    retention->Drop(ax.id);
+  }
+
+  // Cross-scope caller sending identical [D + Q_1] must NOT hit (D-055).
+  const auto other = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                         .scope = "other",
+                                                         .tokens = q1,
+                                                         .affinity = std::nullopt,
+                                                         .mode = RetainMode::kRetain,
+                                                         .context_compacted = false},
+                                      kT0 + std::chrono::seconds(2));
+  ASSERT_TRUE(other.has_value());
+  EXPECT_FALSE(other->lookup.hit.has_value()) << "cross-scope must not see scoped snapshot";
+  retention->Drop(other->id);
+
+  // Closing from a foreign scope does nothing; owning scope ("k1") releases all
+  // three entries (scoped snapshot, turn0 input_end, and branch1 input_end).
+  ASSERT_TRUE(a0.handle.has_value());
+  retention->Close("foreign-scope", *a0.handle, kT0 + std::chrono::seconds(3));
+  EXPECT_EQ(
+      retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kContinuation)],
+      3U);
+  retention->Close("k1", *a0.handle, kT0 + std::chrono::seconds(3));
+  EXPECT_EQ(
+      retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kContinuation)],
+      0U);
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+  EXPECT_NE(std::ranges::find(dropped, 100U), dropped.end());
+  EXPECT_NE(std::ranges::find(dropped, 101U), dropped.end());
+  EXPECT_NE(std::ranges::find(dropped, 102U), dropped.end());
+}
+
+TEST_F(ServingRetentionTest, ScopedSnapshotRespectsNoRetainRefreshesInVramAndFreesOnCapZero) {
+  const auto stable = Seq(20, 256);
+  auto prompt = stable;
+  prompt.push_back(999);
+
+  // kNoRetain and kFinal must never publish a scoped snapshot (and drop passed claims).
+  for (const auto mode : {RetainMode::kNoRetain, RetainMode::kFinal}) {
+    const auto a = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                       .scope = "scope-a",
+                                                       .tokens = prompt,
+                                                       .affinity = std::nullopt,
+                                                       .mode = mode,
+                                                       .context_compacted = false},
+                                    kT0);
+    ASSERT_TRUE(a.has_value());
+    EXPECT_FALSE(retention->CanPublishScopedSnapshot(a->id));
+    const rt::StateHandle claim = mode == RetainMode::kNoRetain ? 200U : 201U;
+    auto res = retention->PublishScopedSnapshot(
+        a->id, stable,
+        {.rule = rt::RestorePoints::Rule::kSnapshots,
+         .lowest_resume = 0,
+         .snapshots = {stable.size()}},
+        branch0,
+        {.claim = claim, .extents = {20}, .snapshots = {}, .own = true, .count = stable.size()},
+        kT0);
+    EXPECT_FALSE(res.has_value());
+    EXPECT_NE(std::ranges::find(dropped, claim), dropped.end());
+    retention->Drop(a->id);
+  }
+  EXPECT_EQ(
+      retention->Stats().index.entries[static_cast<std::size_t>(rt::EntryClass::kContinuation)],
+      0U);
+
+  // Retaining request publishes once, refreshes duplicate in-VRAM without new claim,
+  // and spilled duplicate does not satisfy RefreshScopedSnapshot.
+  const auto a1 = Admit(prompt, kT0);
+  auto id1 = retention->PublishScopedSnapshot(
+      a1.id, stable,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {stable.size()}},
+      branch0,
+      {.claim = 210, .extents = {21}, .snapshots = {}, .own = true, .count = stable.size()}, kT0);
+  ASSERT_TRUE(id1.has_value() && id1->has_value());
+  EXPECT_TRUE(retention->RefreshScopedSnapshot(a1.id, stable, kT0 + std::chrono::seconds(5)));
+  auto dup = retention->PublishScopedSnapshot(
+      a1.id, stable,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {stable.size()}},
+      branch0,
+      {.claim = 211, .extents = {22}, .snapshots = {}, .own = true, .count = stable.size()},
+      kT0 + std::chrono::seconds(6));
+  ASSERT_TRUE(dup.has_value());
+  EXPECT_FALSE(dup->has_value());
+  EXPECT_NE(std::ranges::find(dropped, 211U), dropped.end());
+
+  ASSERT_TRUE(retention->Spilled(**id1, 909));
+  EXPECT_FALSE(retention->RefreshScopedSnapshot(a1.id, stable, kT0 + std::chrono::seconds(7)));
+  auto id2 = retention->PublishScopedSnapshot(
+      a1.id, stable,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {stable.size()}},
+      branch0,
+      {.claim = 212, .extents = {23}, .snapshots = {}, .own = true, .count = stable.size()},
+      kT0 + std::chrono::seconds(8));
+  ASSERT_TRUE(id2.has_value() && id2->has_value());
+  retention->Drop(a1.id);
+
+  // Eviction via zero retained cap cleanly releases all in-VRAM claims.
+  retention->set_retained_cap(0, kT0 + std::chrono::seconds(9));
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+  EXPECT_NE(std::ranges::find(dropped, 212U), dropped.end());
+}
+
+TEST_F(ServingRetentionTest, ScopedSnapshotAllowedWhenContinuingAndDoesNotSupersedeTip) {
+  const auto turn0 = Seq(30, 260);
+  const auto a0 = Admit(turn0, kT0);
+  ASSERT_TRUE(retention->Retire(
+      a0.id,
+      rt::Continuation{.publication = {.tokens = turn0,
+                                       .restore = {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                                   .lowest_resume = 0,
+                                                   .snapshots = {turn0.size()}},
+                                       .state = 0},
+                       .input_end = turn0.size()},
+      branch0,
+      {.claim = 300, .extents = {30}, .snapshots = {}, .own = true, .count = turn0.size()}, kT0));
+
+  auto turn1_stable = turn0;
+  for (std::int32_t t = 500; t < 540; ++t) turn1_stable.push_back(t);  // 300 tokens
+  auto turn1 = turn1_stable;
+  turn1.push_back(999);
+  const auto a1 = Admit(turn1, kT0 + std::chrono::seconds(1));
+  ASSERT_TRUE(a1.lookup.hit.has_value());
+  ASSERT_TRUE(a1.lookup.hit->continues);
+  const rt::EntryId prev_tip = a1.lookup.hit->entry;
+  ASSERT_TRUE(retention->CanPublishScopedSnapshot(a1.id));
+
+  auto snap = retention->PublishScopedSnapshot(
+      a1.id, turn1_stable,
+      {.rule = rt::RestorePoints::Rule::kSnapshots,
+       .lowest_resume = 0,
+       .snapshots = {turn1_stable.size()}},
+      branch0,
+      {.claim = 301, .extents = {31}, .snapshots = {}, .own = true, .count = turn1_stable.size()},
+      kT0 + std::chrono::seconds(1));
+  ASSERT_TRUE(snap.has_value() && snap->has_value());
+  // Previous tip stays active until turn1 actually retires.
+  const rt::RetainedEntry* prev = retention->index().Get(prev_tip);
+  ASSERT_NE(prev, nullptr);
+  EXPECT_TRUE(prev->tip);
+  retention->Drop(a1.id);
+}

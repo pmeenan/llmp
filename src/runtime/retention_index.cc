@@ -487,6 +487,79 @@ std::optional<EntryId> RetentionIndex::RefreshPrefix(const PrefixDomain& domain,
   return std::nullopt;
 }
 
+std::optional<EntryId> RetentionIndex::RefreshScopedSnapshot(
+    const PrefixDomain& domain, std::string_view scope, LineageId lineage,
+    std::span<const std::int32_t> tokens, RetentionClock::time_point now,
+    const std::function<bool(EntryId)>& accept) {
+  const std::size_t length = tokens.size();
+  if (lineage == 0 || length < bounds_.min_prefix_tokens) return std::nullopt;
+  const base::Xxh3Digest domain_digest = ComputePrefixDomainDigest(domain);
+  const std::vector<base::Xxh3Digest> chain = ComputePrefixBlockChain(domain, tokens);
+  for (auto& [id, existing] : entries_) {
+    if (existing.entry_class != EntryClass::kContinuation || existing.scope != scope ||
+        existing.lineage != lineage || existing.length() != length || existing.input_end != length ||
+        existing.domain_digest != domain_digest || existing.chain != chain ||
+        Common(existing, tokens, domain.conditioning, chain, true) != length) {
+      continue;
+    }
+    if (Expired(existing, now) || (accept && !accept(id))) continue;
+    existing.last_refresh = now;
+    return id;
+  }
+  return std::nullopt;
+}
+
+std::expected<PublishResult, std::string> RetentionIndex::PublishScopedSnapshot(
+    const RetentionTicket& ticket, const Publication& publication, std::optional<Affinity> affinity,
+    RetentionClock::time_point now, const std::function<bool(EntryId)>& accept) {
+  if (ticket.lineage == 0) return std::unexpected("the ticket did not come from a lookup");
+  if (auto valid = Validate(publication); !valid) return std::unexpected(valid.error());
+  const std::size_t length = publication.tokens.size();
+  if (length < bounds_.min_prefix_tokens) {
+    return std::unexpected("a scoped snapshot is shorter than the minimum prefix length");
+  }
+  if (publication.restore.Resume(length) != length) {
+    return std::unexpected("a scoped snapshot must end where its state can resume");
+  }
+
+  RetainedEntry entry = NewEntry(EntryClass::kContinuation, ticket, publication, now);
+  PublishResult result;
+  std::vector<EntryId> expired_matches;
+  for (auto& [id, existing] : entries_) {
+    if (existing.entry_class != EntryClass::kContinuation || existing.scope != ticket.scope ||
+        existing.lineage != ticket.lineage || existing.length() != length ||
+        existing.input_end != length || existing.domain_digest != entry.domain_digest ||
+        existing.chain != entry.chain ||
+        Common(existing, entry.tokens, entry.conditioning, entry.chain, true) != length) {
+      continue;
+    }
+    if (Expired(existing, now)) {
+      expired_matches.push_back(id);
+      continue;
+    }
+    if (accept && !accept(id)) continue;
+    existing.last_refresh = now;
+    for (const EntryId exp : expired_matches) {
+      result.ended.push_back(Remove(exp, MissReason::kExpired));
+    }
+    result.entry = id;
+    result.created = false;
+    return result;
+  }
+  for (const EntryId exp : expired_matches) {
+    result.ended.push_back(Remove(exp, MissReason::kExpired));
+  }
+  auto room = MakeRoom(EntryClass::kContinuation, ticket.scope, now);
+  result.ended.insert(result.ended.end(), room.begin(), room.end());
+  entry.input_end = length;
+  entry.scope = ticket.scope;
+  entry.lineage = ticket.lineage;
+  entry.branch = ++sequence_;
+  entry.affinity = affinity;
+  result.entry = Insert(std::move(entry)).id;
+  return result;
+}
+
 std::optional<RetentionIndex::PrefixHit> RetentionIndex::FindLongestPrefix(
     const PrefixDomain& domain, std::span<const std::int32_t> tokens,
     RetentionClock::time_point now, const std::function<bool(EntryId)>& accept) const {
