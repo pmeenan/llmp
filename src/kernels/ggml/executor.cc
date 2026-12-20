@@ -1270,6 +1270,24 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
                                                         std::size_t end) const {
   if (!routed_ || first > end || end > steps_.size())
     return Rejected("invalid owned routed segment");
+  return RunRangeImpl(launch, first, end);
+}
+
+std::expected<void, KernelFailure> BoundGraph::RunSlice(LaunchContext& launch, std::size_t first,
+                                                        std::size_t end) const {
+  if (first > end || end > steps_.size()) return Rejected("invalid step slice range");
+  for (const auto& region : regions_) {
+    if ((first > region.first && first <= region.last) ||
+        (end > region.first && end <= region.last)) {
+      return Rejected("step slice splits a concurrent-lane region");
+    }
+  }
+  return RunRangeImpl(launch, first, end);
+}
+
+std::expected<void, KernelFailure> BoundGraph::RunRangeImpl(LaunchContext& launch,
+                                                            std::size_t first,
+                                                            std::size_t end) const {
   if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_) {
     return RunLanesRange(launch, first, end);
   }

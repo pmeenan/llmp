@@ -86,6 +86,8 @@
 #include "memory/reclaim.h"
 #include "model/shape_parameters.h"
 #include "planner/step_shape.h"
+#include "providers/device_runtime.h"
+#include "scheduler/group_load.h"
 
 namespace llmp::test_support {
 class RoutedComponentInspection;
@@ -562,6 +564,26 @@ struct ChainedDraftError {
 };
 
 // NOLINTNEXTLINE(misc-multiple-inheritance)
+// Context for running the first prefill unit across an early-committed
+// grouped swap (M6 P5c2; shared with M7 layer-major prefill). Owned by the
+// serving layer while an in-flight swap is open; cleared by `finish()`.
+struct LayerSwapContext {
+  std::shared_ptr<scheduler::GroupLoadProgress> progress;
+  std::vector<scheduler::LoadGroup> groups;
+  std::size_t commit_after = 0;  // prefix groups already resident & validated at commit
+  // Driver-thread callbacks (never called under a catalog lock, D-007).
+  std::function<Status(std::size_t group_index)> wait_group;
+  std::function<Status(std::size_t group_index)> validate_group;
+  // Completes the swap (awaits remaining groups, validates places, runs
+  // UndoSwap on post-commit failure, clears this pointer, and refreshes the
+  // request lease to the full closure on success).
+  std::function<Status()> finish;
+  // Telemetry populated by the first sliced prefill unit.
+  std::size_t slices_run = 0;
+  std::size_t slice_groups_waited = 0;
+  double wait_seconds = 0.0;
+};
+
 class ModelRunner final : public PagedModel, public SpecializationQuery {
  public:
   using Plans = BasicPlanCache<planner::PlanKey, StepPlanned, 2, StepPlanRuns>;
@@ -656,6 +678,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // unsupported here and refuse before mutation. A completed request's lease
   // is extended atomically; clean capacity refusal preserves its old closure.
   Status PrepareStep(const planner::StepShape& shape);
+  void set_layer_swap(LayerSwapContext* ctx) noexcept { layer_swap_ = ctx; }
+  LayerSwapContext* layer_swap() const noexcept { return layer_swap_; }
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
   void CancelPipelined();
   Status DrainPipelined(bool discard_if_ran = false);
@@ -1192,6 +1216,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // is built only over it (PagedNode::MapModelWorkspace or
   // ReleaseModelWorkspace under a bound runner would move it).
   std::uint64_t bound_activations_ = 0, bound_pool_ = 0;
+  LayerSwapContext* layer_swap_ = nullptr;
 };
 
 }  // namespace llmp::engine

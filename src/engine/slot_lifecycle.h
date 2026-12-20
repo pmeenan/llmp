@@ -202,6 +202,8 @@ class SlotLifecycle {
   // weights, the workspace, the runner's own memory), and the weights
   // CheckPlaces checks. Builds the closures.
   Status Bind(std::vector<catalog::ExtentId> shared, std::vector<const PagedWeights*> weights);
+  // The bound weight sets (target first, optional drafters after).
+  std::span<const PagedWeights* const> weight_sets() const noexcept { return weights_; }
   // Stable-address workspace growth, before any new state/model work. New
   // cataloged extents become shared only after atomic request admission.
   // Capacity refusal preserves the old closures; unknown replacement faults

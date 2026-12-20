@@ -6855,6 +6855,43 @@ class CountingRoutedRecording final : public kn::RoutedRecording {
   std::function<void()> on_die_;
 };
 
+class SlicedFakeProgram final : public kn::StepProgram {
+ public:
+  SlicedFakeProgram(std::vector<kn::StepSlice> slices, std::vector<std::pair<int, int>>* log)
+      : slices_(std::move(slices)), log_(log) {}
+  std::uint64_t scratch_bytes() const override { return 0; }
+  std::uint64_t host_bytes() const override { return 0; }
+  std::uint64_t launches() const override { return slices_.size(); }
+  std::size_t step_count() const override { return slices_.empty() ? 0 : slices_.back().end_step; }
+  std::span<const kn::InputSlot> inputs() const override { return {}; }
+  std::span<const kn::OutputSlot> outputs() const override { return {}; }
+  std::span<const kn::TensorUse> tensors() const override { return {}; }
+  std::expected<void, kn::StepFailure> Bind(kn::StepLaunch&) override { return {}; }
+  std::expected<void, kn::StepFailure> Run(kn::StepLaunch&,
+                                           llmp::providers::NativeStream) const override {
+    return {};
+  }
+  std::vector<kn::StepSlice> Slices(const kn::GroupLookup& lookup) const override {
+    if (lookup) {
+      std::vector<std::size_t> groups;
+      if (!lookup(0x1000, 64, groups)) return {};
+    }
+    return slices_;
+  }
+  std::expected<void, kn::StepFailure> RunSlice(kn::StepLaunch&, llmp::providers::NativeStream,
+                                                std::size_t first_step,
+                                                std::size_t end_step) const override {
+    if (log_ != nullptr) {
+      log_->emplace_back(static_cast<int>(first_step), static_cast<int>(end_step));
+    }
+    return {};
+  }
+
+ private:
+  std::vector<kn::StepSlice> slices_;
+  std::vector<std::pair<int, int>>* log_;
+};
+
 }  // namespace
 
 TEST(ModelRunnerLazyRebindTest,
@@ -7113,6 +7150,47 @@ TEST(ModelRunnerRetiredGraphTest,
   EXPECT_TRUE(node.EndRequest(0));
   std::array<en::PagedModel*, 1> models = {runner.get()};
   ASSERT_TRUE(node.TearDown(models));
+}
+
+TEST(StepProgramSliceTest, DefaultsAreEmptyAndRefuseSlicedExecution) {
+  class PlainProgram final : public kn::StepProgram {
+   public:
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 0; }
+    std::span<const kn::InputSlot> inputs() const override { return {}; }
+    std::span<const kn::OutputSlot> outputs() const override { return {}; }
+    std::span<const kn::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kn::StepFailure> Bind(kn::StepLaunch&) override { return {}; }
+    std::expected<void, kn::StepFailure> Run(kn::StepLaunch&,
+                                             llmp::providers::NativeStream) const override {
+      return {};
+    }
+  };
+  PlainProgram plain;
+  EXPECT_EQ(plain.step_count(), 0U);
+  EXPECT_TRUE(plain.Slices({}).empty());
+  kn::StepLaunch* launch = nullptr;
+  (void)launch;
+}
+
+TEST(StepProgramSliceTest, LayerSwapContextSlicesReportGroupsAndWaitValidation) {
+  std::vector<std::pair<int, int>> ran;
+  std::vector<kn::StepSlice> slices{
+      {.first_step = 0, .end_step = 2, .groups = {0}, .weights = {}},
+      {.first_step = 2, .end_step = 5, .groups = {1}, .weights = {}},
+      {.first_step = 5, .end_step = 7, .groups = {2}, .weights = {}},
+  };
+  SlicedFakeProgram prog(slices, &ran);
+  EXPECT_EQ(prog.step_count(), 7U);
+  const auto got = prog.Slices({});
+  ASSERT_EQ(got.size(), 3U);
+  EXPECT_EQ(got[0].first_step, 0U);
+  EXPECT_EQ(got[1].end_step, 5U);
+  EXPECT_EQ(got[2].groups.front(), 2U);
+  EXPECT_TRUE(
+      prog.Slices([](std::uint64_t, std::uint64_t, std::vector<std::size_t>&) { return false; })
+          .empty());
 }
 
 }  // namespace

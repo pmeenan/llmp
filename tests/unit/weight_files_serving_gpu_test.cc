@@ -253,6 +253,12 @@ class WeightFilesServingGpu : public ::testing::Test {
     request.token_ids = {2, 818};
     return request;
   }
+  static rt::api::CompletionRequest GreedyRequest(std::string name) {
+    auto request = Request(std::move(name));
+    request.options.temperature = 0;
+    request.options.sent = rt::api::ChatRequest::kSentTemperature;
+    return request;
+  }
 };
 
 // The service returns directly after activation: no prompt content or
@@ -545,6 +551,204 @@ TEST_F(WeightFilesServingGpu, ASwitchWritesBackTheOutgoingConversationAndItsRetu
   EXPECT_FALSE(g2->residency().written_back);
   EXPECT_EQ(g3->residency().written_back, g3->HasRetainedState());
   EXPECT_TRUE(backend.healthy()) << backend.failure();
+}
+
+class CapturingExchange final : public rt::api::Exchange {
+ public:
+  std::string text;
+  bool Admit(const Admission&) override { return true; }
+  bool Next(rt::Phase, std::uint64_t) override { return true; }
+  bool Reasoning(std::string_view) override { return true; }
+  bool Content(std::string_view chunk) override {
+    text.append(chunk);
+    return true;
+  }
+  bool Continue() override { return true; }
+};
+
+TEST_F(WeightFilesServingGpu, PerLayerSwapOverlapCommitsEarlyAndMatchesExactOutput) {
+  auto memory = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
+  std::string base_g2, base_g3;
+  {
+    rt::service_detail::NodeBackend backend(*server, config, memory, log);
+    CapturingExchange ex2;
+    auto r2 = backend.Complete(GreedyRequest("gemma2"), ex2);
+    ASSERT_TRUE(r2) << llmp::test_support::Failed(r2, &rt::api::Error::message).value_or("") << "\n"
+                    << Log();
+    base_g2 = ex2.text;
+    backend.AfterResponse();
+    CapturingExchange ex3;
+    auto r3 = backend.Complete(GreedyRequest("gemma3"), ex3);
+    ASSERT_TRUE(r3) << llmp::test_support::Failed(r3, &rt::api::Error::message).value_or("");
+    base_g3 = ex3.text;
+    backend.AfterResponse();
+  }
+  ASSERT_TRUE(server->TearDown());
+  server.reset();
+
+  rt::ServingOptions overlap_opts = options;
+  overlap_opts.per_layer_swap_overlap = true;
+  auto overlap_server = std::make_unique<rt::Server>(config, roles, overlap_opts, log);
+  ASSERT_TRUE(overlap_server->Start(false));
+  {
+    rt::service_detail::NodeBackend backend(*overlap_server, config, memory, log);
+    CapturingExchange ex2;
+    auto r2 = backend.Complete(GreedyRequest("gemma2"), ex2);
+    ASSERT_TRUE(r2) << llmp::test_support::Failed(r2, &rt::api::Error::message).value_or("") << "\n"
+                    << Log();
+    EXPECT_EQ(ex2.text, base_g2);
+    backend.AfterResponse();
+    EXPECT_FALSE(overlap_server->has_in_flight_swap());
+    CapturingExchange ex3;
+    auto r3 = backend.Complete(GreedyRequest("gemma3"), ex3);
+    ASSERT_TRUE(r3) << llmp::test_support::Failed(r3, &rt::api::Error::message).value_or("");
+    EXPECT_EQ(ex3.text, base_g3);
+    backend.AfterResponse();
+    EXPECT_FALSE(overlap_server->has_in_flight_swap());
+    CapturingExchange ex2_again;
+    auto r2_again = backend.Complete(GreedyRequest("gemma2"), ex2_again);
+    ASSERT_TRUE(r2_again)
+        << llmp::test_support::Failed(r2_again, &rt::api::Error::message).value_or("");
+    EXPECT_EQ(ex2_again.text, base_g2);
+    backend.AfterResponse();
+    EXPECT_FALSE(overlap_server->has_in_flight_swap());
+    EXPECT_TRUE(backend.healthy()) << backend.failure();
+  }
+  ASSERT_TRUE(overlap_server->TearDown());
+}
+
+TEST_F(WeightFilesServingGpu, PerLayerSwapOverlapPostCommitFailureUnwindsWithUndoSwap) {
+  ASSERT_TRUE(server->TearDown());
+  server.reset();
+
+  rt::ServingOptions overlap_opts = options;
+  overlap_opts.per_layer_swap_overlap = true;
+  auto overlap_server = std::make_unique<rt::Server>(config, roles, overlap_opts, log);
+  ASSERT_TRUE(overlap_server->Start(false));
+  rt::Served* og2 = overlap_server->Find("gemma2");
+  rt::Served* og3 = overlap_server->Find("gemma3");
+  ASSERT_NE(og2, nullptr);
+  ASSERT_NE(og3, nullptr);
+  auto memory = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
+  {
+    rt::service_detail::NodeBackend backend(*overlap_server, config, memory, log);
+    CapturingExchange ex2;
+    auto r2 = backend.Complete(GreedyRequest("gemma2"), ex2);
+    ASSERT_TRUE(r2) << llmp::test_support::Failed(r2, &rt::api::Error::message).value_or("") << "\n"
+                    << Log();
+    const std::string expected_g2 = ex2.text;
+    backend.AfterResponse();
+    ASSERT_EQ(overlap_server->resident(), og2);
+
+    // Trigger a deterministic failure on the first post-commit layer group of gemma3.
+    overlap_server->SetFailAfterCommitForTest(true);
+    rt::SwapParts parts;
+    const auto activated = overlap_server->Activate(*og3, parts);
+    overlap_server->SetFailAfterCommitForTest(false);
+    ASSERT_TRUE(parts.early_committed);
+    if (activated && overlap_server->has_in_flight_swap()) {
+      const auto finished = overlap_server->FinishInFlightSwap();
+      EXPECT_FALSE(finished);
+    } else {
+      // Fast path: progress->done() already ran FinishInFlightSwap() inside Activate.
+      EXPECT_FALSE(activated);
+    }
+    EXPECT_FALSE(overlap_server->has_in_flight_swap());
+    // UndoSwap must restore gemma2 as resident and keep the runtime usable.
+    EXPECT_EQ(overlap_server->resident(), og2);
+    EXPECT_TRUE(backend.healthy()) << backend.failure();
+    CapturingExchange ex2_after;
+    auto r2_after = backend.Complete(GreedyRequest("gemma2"), ex2_after);
+    ASSERT_TRUE(r2_after)
+        << llmp::test_support::Failed(r2_after, &rt::api::Error::message).value_or("");
+    EXPECT_EQ(ex2_after.text, expected_g2);
+    backend.AfterResponse();
+  }
+  ASSERT_TRUE(overlap_server->TearDown());
+}
+
+TEST_F(WeightFilesServingGpu, PerLayerSwapOverlapActivateThenFinishSwapPopulatesParts) {
+  ASSERT_TRUE(server->TearDown());
+  server.reset();
+
+  rt::ServingOptions overlap_opts = options;
+  overlap_opts.per_layer_swap_overlap = true;
+  auto overlap_server = std::make_unique<rt::Server>(config, roles, overlap_opts, log);
+  ASSERT_TRUE(overlap_server->Start(false));
+  rt::Served* og2 = overlap_server->Find("gemma2");
+  rt::Served* og3 = overlap_server->Find("gemma3");
+  ASSERT_NE(og2, nullptr);
+  ASSERT_NE(og3, nullptr);
+
+  rt::SwapParts p2;
+  ASSERT_TRUE(overlap_server->Activate(*og2, p2));
+  ASSERT_TRUE(overlap_server->FinishSwap(p2));
+  EXPECT_TRUE(p2.early_committed);
+  EXPECT_GT(p2.total, 0.0);
+  EXPECT_GT(p2.loaded, 0U);
+  EXPECT_FALSE(overlap_server->has_in_flight_swap());
+
+  rt::SwapParts p3;
+  ASSERT_TRUE(overlap_server->Activate(*og3, p3));
+  ASSERT_TRUE(overlap_server->FinishSwap(p3));
+  EXPECT_TRUE(p3.early_committed);
+  EXPECT_GT(p3.total, 0.0);
+  EXPECT_GT(p3.loaded, 0U);
+  EXPECT_FALSE(overlap_server->has_in_flight_swap());
+
+  ASSERT_TRUE(overlap_server->TearDown());
+}
+
+TEST_F(WeightFilesServingGpu, PerLayerSwapOverlapInRequestPostCommitFailureUnwindsWithUndoSwap) {
+  ASSERT_TRUE(server->TearDown());
+  server.reset();
+
+  rt::ServingOptions overlap_opts = options;
+  overlap_opts.per_layer_swap_overlap = true;
+  auto overlap_server = std::make_unique<rt::Server>(config, roles, overlap_opts, log);
+  ASSERT_TRUE(overlap_server->Start(false));
+  rt::Served* og2 = overlap_server->Find("gemma2");
+  rt::Served* og3 = overlap_server->Find("gemma3");
+  ASSERT_NE(og2, nullptr);
+  ASSERT_NE(og3, nullptr);
+  auto memory = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
+  {
+    rt::service_detail::NodeBackend backend(*overlap_server, config, memory, log);
+    CapturingExchange ex2;
+    auto r2 = backend.Complete(GreedyRequest("gemma2"), ex2);
+    ASSERT_TRUE(r2) << llmp::test_support::Failed(r2, &rt::api::Error::message).value_or("") << "\n"
+                    << Log();
+    const std::string expected_g2 = ex2.text;
+    backend.AfterResponse();
+    ASSERT_EQ(overlap_server->resident(), og2);
+
+    overlap_server->SetFailAfterCommitForTest(true);
+    rt::SwapParts parts;
+    const auto activated = overlap_server->Activate(*og3, parts);
+    overlap_server->SetFailAfterCommitForTest(false);
+    ASSERT_TRUE(parts.early_committed);
+    if (activated && overlap_server->has_in_flight_swap()) {
+      // Run an in-request completion while the failed group is pending:
+      // StepTransaction::Queue's finish() must fail and unwind via UndoSwap.
+      CapturingExchange ex3;
+      auto r3 = backend.Complete(GreedyRequest("gemma3"), ex3);
+      EXPECT_FALSE(r3);
+    } else {
+      EXPECT_FALSE(activated);
+    }
+    EXPECT_FALSE(overlap_server->has_in_flight_swap());
+    EXPECT_EQ(overlap_server->resident(), og2);
+    // NodeBackend latches healthy() false on a non-capacity 500 completion error;
+    // the server itself unwound via UndoSwap and serves gemma2 identically below.
+    EXPECT_FALSE(backend.healthy());
+    CapturingExchange ex2_after;
+    auto r2_after = backend.Complete(GreedyRequest("gemma2"), ex2_after);
+    ASSERT_TRUE(r2_after)
+        << llmp::test_support::Failed(r2_after, &rt::api::Error::message).value_or("");
+    EXPECT_EQ(ex2_after.text, expected_g2);
+    backend.AfterResponse();
+  }
+  ASSERT_TRUE(overlap_server->TearDown());
 }
 
 }  // namespace

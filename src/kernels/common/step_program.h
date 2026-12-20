@@ -406,6 +406,25 @@ struct PlanCoverage {
   std::uint64_t unmaterialized_roots = 0;
 };
 
+// One contiguous range [first_step, end_step) of a StepProgram's execution
+// plan (M6 P5c2; shared with M7 layer-major prefill). `groups` lists every
+// ordered weight-group index touched by [first_step, end_step) (sorted,
+// unique); `weights` lists the unique device weight ranges read by it.
+struct StepSlice {
+  std::uint32_t first_step = 0;
+  std::uint32_t end_step = 0;
+  std::vector<std::size_t> groups;
+  std::vector<TensorUse> weights;
+};
+
+// Maps a device byte interval [address, address + bytes) to every ordered
+// weight-group index it overlaps. Leaves `out_groups` unchanged (or appends)
+// for non-weight ranges (activations, state, constants).
+// Returns true if the range is completely attributed (either non-weight or all
+// touched weight extents mapped into `out_groups`), false to refuse slicing.
+using GroupLookup = std::function<bool(std::uint64_t address, std::uint64_t bytes,
+                                       std::vector<std::size_t>& out_groups)>;
+
 class StepProgram {
  public:
   StepProgram() = default;
@@ -540,6 +559,22 @@ class StepProgram {
   // The step's work queued on `stream`, after what is queued there.
   virtual std::expected<void, StepFailure> Run(StepLaunch& launch,
                                                providers::NativeStream stream) const = 0;
+  // Number of atomic plan steps (0 if the program does not expose slicing).
+  virtual std::size_t step_count() const { return 0; }
+  // Partitions the plan into contiguous layer-aligned slices according to
+  // `lookup` (M6 P5c2; shared with M7 layer-major prefill). Returns empty
+  // when slicing is unsupported or any weight range cannot be attributed to
+  // a step (safe fallback to whole-step execution).
+  virtual std::vector<StepSlice> Slices(const GroupLookup& /*lookup*/) const { return {}; }
+  // Queues only plan steps [first_step, end_step) on `stream` (M6 P5c2).
+  // Caller guarantees all weight extents of that slice are resident and leased,
+  // and that no other program touches the launch's workspace between slices.
+  virtual std::expected<void, StepFailure> RunSlice(StepLaunch& /*launch*/,
+                                                    providers::NativeStream /*stream*/,
+                                                    std::size_t /*first_step*/,
+                                                    std::size_t /*end_step*/) const {
+    return std::unexpected(StepFailure{.detail = "the program does not support sliced execution"});
+  }
   // Whether a warm run differs from Run: the plan has invariant inputs
   // (InputSlot::invariant) or a prologue (planner/plan.h StepPlan::prologue).
   virtual bool warm() const { return false; }
@@ -635,6 +670,19 @@ class ForwardingStepProgram : public StepProgram {
   std::expected<void, StepFailure> Run(StepLaunch& launch,
                                        providers::NativeStream stream) const override {
     return program_->Run(launch, stream);
+  }
+  std::size_t step_count() const override { return program_ ? program_->step_count() : 0; }
+  std::vector<StepSlice> Slices(const GroupLookup& lookup) const override {
+    return program_ ? program_->Slices(lookup) : std::vector<StepSlice>{};
+  }
+  std::expected<void, StepFailure> RunSlice(StepLaunch& launch, providers::NativeStream stream,
+                                            std::size_t first_step,
+                                            std::size_t end_step) const override {
+    if (!program_) {
+      return std::unexpected(
+          StepFailure{.detail = "the program does not support sliced execution"});
+    }
+    return program_->RunSlice(launch, stream, first_step, end_step);
   }
   bool warm() const override { return program_ && program_->warm(); }
   std::expected<void, StepFailure> RunWarm(StepLaunch& launch,

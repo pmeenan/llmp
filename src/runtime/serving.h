@@ -272,6 +272,9 @@ struct SwapParts {
   std::shared_ptr<scheduler::EvictionReceipt> receipt_;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   std::unique_ptr<char[]> names_;
+  // Populated by FinishInFlightSwap() for early-committed activations so
+  // PollSwap/FinishSwap observe finalized metrics without dangling pointers.
+  std::shared_ptr<SwapParts> async_parts_;
 
  public:
   SwapParts() = default;
@@ -300,6 +303,11 @@ struct SwapParts {
   double setup = 0;         // then its checks (DeepSeek's hash routing, Qwen3.8's n-gram hash)
   double total = 0;         // the request to the end of setup (the first output is the turn's)
   double release = 0;       // after it: backing no load took, released (off the path)
+  // M6 P5c2 early-commit overlap telemetry (0 when synchronous).
+  double committed_seconds = 0;
+  std::size_t slices_run = 0;
+  std::uint64_t groups_committed = 0;
+  bool early_committed = false;
   std::uint64_t evicted = 0;
   std::uint64_t loaded = 0;
   std::uint64_t read_bytes = 0;  // weights and state paged in
@@ -1038,6 +1046,8 @@ class Llm : public Served {
   Status PrepareDefaultRequest() override;
   std::uint64_t weight_read_bytes() const override;
   Status CheckPlaces() override;
+  void set_layer_swap(engine::LayerSwapContext* ctx) noexcept;
+  std::span<const engine::PagedWeights* const> weight_sets() const noexcept;
   void DropPlans() override;
   Status Prewarm(const std::function<bool()>& stop = {}, bool* stopped = nullptr) override;
   // D-102's rung 2: the lifecycle's recovery (its untouched spilled slots
@@ -3294,6 +3304,18 @@ class Server {
   // Commands/benchmarks explicitly wait for this measurement alone. The
   // service uses PollSwap between units and never waits for reporting.
   Status FinishSwap(SwapParts& parts);
+  // Completes an early-committed grouped swap (M6 P5c2), awaiting remaining
+  // layer groups, validating places, and running UndoSwap if a later group
+  // failed. No-op returning {} if no swap is in flight.
+  Status FinishInFlightSwap();
+  bool has_in_flight_swap() const noexcept { return in_flight_swap_ != nullptr; }
+  bool has_in_flight_swap_for(const Served& m) const noexcept;
+  catalog::Closure in_flight_committed_prefix() const;
+  std::vector<catalog::ExtentId> in_flight_deferred_extents() const;
+  std::size_t last_swap_slices_run() const noexcept { return last_swap_slices_run_; }
+  // Test hook (M6 P5c2): deterministically fails the first post-commit layer
+  // group immediately after early commit to test serving UndoSwap unwind.
+  void SetFailAfterCommitForTest(bool fail) noexcept { fail_after_commit_for_test_ = fail; }
   // `body` as one request of `m` (D-093): its closure leased once, every
   // job of `body` a step under it.
   // `capacity_refused`, if given, is true only when the request was refused
@@ -3877,6 +3899,13 @@ class Server {
   }
   // Before models_, so it outlives every branch that reports to it.
   std::optional<ServingRetention> retention_entries_;
+  struct InFlightSwap;
+  struct InFlightSwapDeleter {
+    void operator()(InFlightSwap* p) const noexcept;
+  };
+  std::unique_ptr<InFlightSwap, InFlightSwapDeleter> in_flight_swap_;
+  std::size_t last_swap_slices_run_ = 0;
+  bool fail_after_commit_for_test_ = false;
   std::vector<std::unique_ptr<Served>> models_;
   // The records' active set and the resident model among it, written only
   // through SetResident, AddResident and Deactivate.

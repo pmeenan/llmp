@@ -146,6 +146,30 @@ request's `stall_s`: that call's end past the request's arrival (the stop latenc
 - **Otherwise** it stays an off-by-default measurement arm, these numbers recorded, with
   the stall distribution as the likely reason where a wall cell lost.
 
+## Per-layer swap overlap (P5c2): bounds (written before its run, D-079, rule 11)
+
+The arm `overlap` (`ServingOptions::per_layer_swap_overlap`,
+`LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`) partitions the incoming model's closure into
+first-use groups (`workspace`, `state`, `runtime`, `prelude`, `layer_0..L-1`, `head`, `aux`),
+commits early once the prefix before `layer_0` is resident and validated, and runs the first
+prefill unit layer-sliced (`StepProgram::Slices` / `RunSlice`) waiting on each layer group's
+completion (`GroupEvent` via `LaunchWork::wait_events`, contiguous already-ready slices
+coalesced). `base` is the default load-then-run swap (with P5b2's deferred prewarm on).
+
+- **P5 overlap upper bounds (reference):** q38-g4 1.13-1.49x, g4-q38 1.05-1.57x, ds-bolt
+  1.09-1.51x (TTFT / (TTFT - min(reads, first prefill unit))).
+- **Method.** `swap_ttft_bench.py run --arms base,overlap --blocks 3` (ABBA: base, overlap,
+  overlap, base, ...; n = 3 paired blocks), one `--gpu` job per Spark on a narrowed
+  `-DLLMP_CUDA_ARCHITECTURES=121` build: `spark` q38-g4 and g4-q38 (lengths 2,000 and 8,000),
+  `spark-b` ds-bolt (lengths 2,000, 8,000 and 32,000). `swap_ttft_bench.py gate --ref base
+  --arm overlap`, then `tools/parity_gate.py --equiv-bound 0.01`, ratios base / overlap
+  (above 1: overlap faster).
+- **Default on** only where no cell (TTFT or wall) is `slower` and TTFT cells win by a real
+  crossover (>= 1.05x, or smaller gain with n >= 3 non-overlapping ranges; rule 11) expressible
+  as measured capability/crossover limits (never model allowlists).
+- **Otherwise** it stays an off-by-default diagnostic arm (`LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`),
+  these numbers recorded cleanly.
+
 ## Results
 
 ### Where the time goes (characterization)
@@ -261,3 +285,74 @@ What moved since P5:
   capture to the next idle time (`prewarmed 1 hot plans and 0 graphs ... (stopped for
   work)`). One lowering is now the floor: a Qwen3.8 plan's lowering is 0.07-0.15 s and is
   not interruptible.
+
+### Per-layer swap overlap (P5c2, ABBA)
+
+Runs on narrowed `-DLLMP_CUDA_ARCHITECTURES=121` builds, one `--gpu` job per Spark,
+n = 3 paired ABBA blocks (`base,overlap`): `spark` `m6-p5c2-ab-s3` (q38-g4 and g4-q38,
+lengths 2,000 and 8,000, 0 errors), `spark-b` `m6-p5c2-ab-b6` (ds-bolt, lengths 2,000,
+8,000 and 32,000, 0 errors). `parity_gate.py --equiv-bound 0.01`, ratios base / overlap
+(above 1: overlap faster).
+
+| Shape | Case | base ttft_s | overlap ttft_s | base paging_s / unit_s | overlap paging_s / unit_s | TTFT ratio [95% CI] | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| q38-g4 | first | 6.699 | 6.814 | 5.706 / 0.843 | 0.195 / 6.374 | 0.9832x [0.9699, 0.9966] | slower |
+| q38-g4 | new-2000 | 1.484 | 1.585 | 0.995 / 0.393 | 0.517 / 0.924 | 0.9360x [0.8531, 1.0269] | unresolved |
+| q38-g4 | new-8000 | 1.916 | 2.016 | 1.141 / 0.676 | 0.590 / 1.328 | 0.9502x [0.7967, 1.1332] | unresolved |
+| q38-g4 | cont-2000 | 1.599 | 1.609 | 1.150 / 0.312 | 0.551 / 0.864 | 0.9938x [0.8343, 1.1838] | unresolved |
+| q38-g4 | cont-8000 | 1.561 | 1.522 | 1.153 / 0.285 | 0.547 / 0.791 | 1.0245x [0.9220, 1.1384] | unresolved |
+| q38-g4 | b | 2.677 | 2.670 | 0.556 / 1.598 | 0.223 / 1.903 | 1.0028x [0.9441, 1.0651] | unresolved |
+| g4-q38 | first | 4.724 | 4.705 | 2.488 / 1.670 | 0.167 / 3.998 | 1.0040x [0.9842, 1.0242] | parity |
+| g4-q38 | new-2000 | 1.249 | 1.299 | 0.387 / 0.589 | 0.119 / 0.809 | 0.9633x [0.8321, 1.1151] | unresolved |
+| g4-q38 | new-8000 | 2.656 | 2.702 | 0.452 / 1.700 | 0.137 / 1.983 | 0.9829x [0.9113, 1.0601] | unresolved |
+| g4-q38 | cont-2000 | 1.274 | 1.240 | 0.420 / 0.464 | 0.131 / 0.505 | 1.0273x [0.9155, 1.1527] | unresolved |
+| g4-q38 | cont-8000 | 1.924 | 1.952 | 0.620 / 0.487 | 0.255 / 0.485 | 0.9849x [0.8976, 1.0807] | unresolved |
+| g4-q38 | b | 1.421 | 1.438 | 0.684 / 0.634 | 0.279 / 1.057 | 0.9895x [0.9149, 1.0702] | unresolved |
+| ds-bolt | first | 10.650 | 10.412 | 7.748 / 2.685 | 0.132 / 10.085 | 1.0219x [0.8943, 1.1677] | unresolved |
+| ds-bolt | new-2000 | 1.869 | 1.949 | 0.691 / 0.992 | 0.168 / 1.602 | 0.9588x [0.9215, 0.9976] | slower |
+| ds-bolt | new-8000 | 2.906 | 2.942 | 0.745 / 1.981 | 0.159 / 2.614 | 0.9877x [0.9660, 1.0099] | unresolved |
+| ds-bolt | new-32000 | 7.326 | 7.369 | 0.747 / 6.387 | 0.165 / 7.003 | 0.9941x [0.9801, 1.0082] | unresolved |
+| ds-bolt | cont-2000 | 1.785 | 1.814 | 0.728 / 0.777 | 0.167 / 1.111 | 0.9835x [0.9661, 1.0013] | unresolved |
+| ds-bolt | cont-8000 | 1.892 | 1.806 | 0.734 / 0.872 | 0.162 / 1.137 | 1.0468x [0.9529, 1.1499] | unresolved |
+| ds-bolt | cont-32000 | 1.929 | 1.862 | 0.752 / 0.886 | 0.183 / 1.155 | 1.0354x [0.9766, 1.0978] | parity |
+| ds-bolt | b | 1.716 | 1.743 | 0.800 / 0.825 | 0.187 / 1.417 | 0.9834x [0.9511, 1.0167] | unresolved |
+
+(Wall ratios: `g4-q38/new-8000/wall` `1.0375x [1.0005, 1.0758]` `faster`,
+`g4-q38/cont-2000/wall`, `g4-q38/first/wall`, `ds-bolt/cont-32000/wall` `parity`,
+all remaining wall cells `unresolved`. Overall `parity_gate.py` label: `NOT_QUALIFIED`.)
+
+**Verdict: keep off by default** (`ServingOptions::per_layer_swap_overlap = false`,
+diagnostic arm `LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`). Under the rule written
+before the run, no TTFT cell cleared `>= 1.05x` with separated ranges and two TTFT
+cells were `slower` (`q38-g4/first/ttft` `0.9832x`, `ds-bolt/new-2000/ttft` `0.9588x`).
+
+What the measurement proved:
+- **Early commit and progressive serving work end-to-end across all three shapes (0 errors):**
+  `paging_s` collapsed (`q38-g4 first` 5.706 -> 0.195 s, `g4-q38 first` 2.488 -> 0.167 s,
+  `ds-bolt first` 7.748 -> 0.132 s), and post-commit `Clear()` / lease shrinking
+  (`RefreshRequest` calling `ReplaceRequestLease` while `held.loading` is empty) and
+  `SwapProgram` skipping already-committed groups `< commit_after` ran cleanly across
+  every block.
+- **Why overlap did not reach P5's 1.05-1.57x upper bounds:** three of the four
+  models are routed MoE (`q38`: 48 `ffn.moe`, `ds`: 43, `bolt`: 40), so
+  `program.routed() != nullptr` causes `StepTransaction::Queue` to fall through to
+  `swap->finish()` before the prefill unit runs, moving the layer-read wait from
+  `paging_s` into `first_unit_s` while paying `+15-43 ms` extra `setup_s` (`ds-bolt`
+  0.008 -> 0.051 s, `q38-g4` 0.006 -> 0.040 s, `g4-q38` 0.003 -> 0.018 s; `g4-q38
+  cont-8000` also had 0.301 s `setup_s`). Dense `g4` (`ffn.moe: 0`) also absorbed
+  ~2.33 s of its 2.45 s page-in inside `first_unit_s` (1.670 -> 3.998 s; 1.0040x
+  parity); the ABBA harness did not yet record `slices_run`, so multi-slice execution
+  on `g4` is not claimed from that run; in `WeightFilesServingGpu` on dense `gemma3`,
+  `last_swap_slices_run()` was also `0` and the in-request post-commit failure test hit
+  `FinishInFlightSwap`'s `"a later load group failed after commit"` rather than
+  `wait_group`'s per-group error, confirming `StepTransaction::Queue` fell through to
+  `swap->finish()` on `gemma3` as well. Structurally, three costs in the current
+  sliced path also suppress overlap even when a model slices: (1) host-side readiness
+  waiting (`wait_group`) blocks until a group is already `kReady`, leaving
+  `LaunchWork::wait_events` empty rather than queuing dependent slices ahead on device
+  fences; (2) per-slice `SliceJob` synchronizes retirement between slices; and
+  (3) `RunSlice` invalidates/rebinds scratch per slice instead of carrying a single
+  prefill run. Follow-up (M7 / P5c3): record `slices_run` / `early_committed` in
+  `swap_ttft_bench.py`, switch to device-side fence chaining without per-slice host
+  retirement waits, diagnose dense `g4`, and add routed MoE layer slicing
+  (`routed() != nullptr`) before re-gating.

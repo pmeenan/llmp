@@ -184,6 +184,12 @@ struct ServingOptions {
   // GB10 shapes, docs/experiments/m6-p5-swap-pipelining/); off only as the
   // matched arm (LLMP_DIAGNOSTIC_DEFERRED_PREWARM=0).
   bool deferred_prewarm = true;
+  // Per-layer swap overlap (M6 P5c2; D-008): partition incoming closures into
+  // first-use load groups (workspace, state, runtime, prelude, layer 0..L-1,
+  // head, aux), commit early once the prefix is resident, and run the first
+  // prefill unit layer-sliced waiting on per-group completion. Off by default
+  // until ABBA gate decides (LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1).
+  bool per_layer_swap_overlap = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.

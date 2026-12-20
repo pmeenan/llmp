@@ -946,6 +946,12 @@ class Scheduler {
   std::expected<catalog::LeaseId, WorkError> HoldLoadingLease(
       TaskId task, const catalog::Closure& closure,
       std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr);
+  // Extends a live request lease with newly resident extents of a load group
+  // (M6 P5c2). Atomic on failure: validates every extent in `closure` before
+  // mutating the catalog lease. Returns kNotResident if any extent is not yet
+  // resident (still loading or nonresident), kUnavailable if the lease failed.
+  std::expected<void, WorkError> ExtendLeaseGroup(TaskId task, catalog::LeaseId lease,
+                                                  const catalog::Closure& closure);
   std::expected<Readiness, WorkError> EndLease(TaskId task, catalog::LeaseId lease);
   std::expected<Readiness, WorkError> AwaitRelease(TaskId task,
                                                    std::span<const catalog::ExtentId> extents);
@@ -1239,6 +1245,11 @@ class TaskContext {
       const catalog::Closure& closure,
       std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr) {
     return scheduler_.HoldLoadingLease(task_, closure, std::move(external));
+  }
+  // Extends `held` with newly resident extents from `closure` (M6 P5c2).
+  std::expected<void, WorkError> ExtendLeaseGroup(catalog::LeaseId held,
+                                                  const catalog::Closure& closure) {
+    return scheduler_.ExtendLeaseGroup(task_, held, closure);
   }
   bool LeaseFailed(catalog::LeaseId held) const {
     const auto found = scheduler_.held_.find(held);

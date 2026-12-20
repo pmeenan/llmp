@@ -1484,6 +1484,30 @@ trace capture shows each idle call (`plans` track, `prewarm`). The measurements 
 the rule are in
 [m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
 
+The **per-layer swap overlap** arm (M6 P5c2; `ServingOptions::per_layer_swap_overlap`,
+`LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`) is **off by default** as a diagnostic
+arm. When enabled, `Server::Activate` partitions the incoming model's closure into
+first-use groups (`workspace`, `state`, `runtime`, `prelude`, `layer_0..L-1`,
+`head`, `aux_<i>`), commits early once groups before `layer_0` are resident and
+validated (`ValidateSwapGroupPlaces`), and keeps the remaining layer groups loading
+in `SwapProgram` while the request opens a progressive `HoldLoadingLease`
+(`BeginLoadingRequest`). `StepTransaction::Queue` runs eligible non-routed
+prefills layer-sliced (`StepProgram::Slices` / `RunSlice`), waiting on each
+group's `GroupEvent` via `LaunchWork::wait_events` and coalescing contiguous ready
+slices; non-sliceable steps complete `FinishInFlightSwap()` first. Post-commit
+`RefreshRequest` acquires any non-resident extents outside the in-flight swap's
+deferred groups (propagating `over_budget`), replaces resident-only leases via
+`ReplaceRequestLease` on drops or generation changes (for `Clear()`), and extends
+pure additions via `SliceJob`; `SwapProgram` stops re-checking already-committed
+groups `< commit_after` after commit. Calling `Server::FinishSwap` on an
+early-committed swap's `SwapParts` finalizes the in-flight swap first and syncs
+its telemetry back via shared state. If a
+post-commit group fails, `Server::FinishInFlightSwap()` ends the request and
+unwinds via `UndoSwap` (falling back to the outgoing spill-preservation check if
+undo fails). Traces add `early_committed`, `committed_us`, `groups_committed` and
+`slices_run` on the swap event. ABBA results and why it stays off by default are
+in [m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
+
 Each switch keeps a **displacement record** (`SwapParts::displaced`,
 `reloaded_extents`, `reloaded_bytes`): per model, the weight extents and
 bytes it actually displaced (completed or parked), including weights the

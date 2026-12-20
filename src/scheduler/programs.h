@@ -465,8 +465,9 @@ class SwapProgram final : public EvictingProgram {
     // Retry every unresolved group on each wake: a group that returned
     // kWaiting for an incoming extent's eviction must be materialized again
     // once that eviction finishes (pagein.cc:311).
+    const bool pre_commit = !committed_ && (!progress_ || !progress_->committed());
     for (std::size_t g = 0; g < groups_.size(); ++g) {
-      if (group_done_[g]) continue;
+      if (group_done_[g] || (!pre_commit && progress_ && g < progress_->commit_after())) continue;
       std::shared_ptr<GroupEvent> event;
       if (progress_) {
         event = progress_->StatusOf(g).event;
@@ -494,7 +495,9 @@ class SwapProgram final : public EvictingProgram {
     PollGroups(context);
     bool all_ready = true;
     bool needs_rematerialize = false;
-    for (std::size_t i = 0; i < groups_.size(); ++i) {
+    const std::size_t check_from =
+        (progress_ && (committed_ || progress_->committed())) ? progress_->commit_after() : 0;
+    for (std::size_t i = check_from; i < groups_.size(); ++i) {
       if (!group_done_[i]) {
         all_ready = false;
         continue;
@@ -681,6 +684,146 @@ class RequestProgram final : public ReportingProgram {
 
   catalog::Closure closure_;
   RequestChannel& channel_;
+  catalog::LeaseId lease_;
+  Phase phase_ = Phase::kLeasing;
+};
+
+// Channel for LoadingRequestProgram (M6 P5c2): like RequestChannel, plus the
+// per-slice group closure to extend onto the lease, the exact required resident
+// extents checked by Scheduler::Submit, and optional device-waitable GroupEvents
+// waited on before the slice's job runs.
+struct LoadingRequestChannel : RequestChannel {
+  catalog::Closure extend_closure;
+  std::vector<catalog::ExtentId> required_extents;
+  std::vector<std::shared_ptr<GroupEvent>> wait_events;
+};
+
+// Request program for an early-committed swap (M6 P5c2; D-008): holds a
+// HoldLoadingLease on the committed prefix closure, and for each slice extends
+// the lease with newly resident group extents (ExtendLeaseGroup) before
+// submitting LaunchWork with required_extents and wait_events. Enforces pager
+// invariant 1: no slice runs over nonresident or loading extents.
+class LoadingRequestProgram final : public ReportingProgram {
+ public:
+  LoadingRequestProgram(ProgramDone& done, catalog::Closure prefix_closure,
+                        LoadingRequestChannel& channel)
+      : ReportingProgram(done), prefix_(std::move(prefix_closure)), channel_(channel) {}
+
+  scheduler::Step Advance(scheduler::TaskContext& context) override {
+    while (true) {
+      switch (phase_) {
+        case Phase::kLeasing: {
+          if (context.TakeFailure()) {
+            return scheduler::Step::Finish(scheduler::TaskOutcome::kFailed);
+          }
+          const auto held = context.HoldLoadingLease(prefix_, channel_.external);
+          if (!held) {
+            if (held.error() == scheduler::WorkError::kBusy) {
+              return scheduler::Step::Yield();
+            }
+            return Fail(held.error());
+          }
+          lease_ = *held;
+          channel_.lease = lease_;
+          phase_ = Phase::kIdle;
+          channel_.held.store(true, std::memory_order_release);
+          continue;
+        }
+        case Phase::kIdle: {
+          const auto signalled = context.AwaitSignal();
+          if (!signalled) {
+            return Fail(signalled.error());
+          }
+          if (*signalled == scheduler::Readiness::kWaiting) {
+            return scheduler::Step::Wait();
+          }
+          if (channel_.end) {
+            phase_ = Phase::kEnding;
+            const auto ended = context.EndLease(lease_);
+            if (!ended) {
+              return Fail(ended.error());
+            }
+            if (*ended == scheduler::Readiness::kWaiting) {
+              return scheduler::Step::Wait();
+            }
+            return scheduler::Step::Finish(scheduler::TaskOutcome::kSucceeded);
+          }
+          phase_ = Phase::kSubmitting;
+          continue;
+        }
+        case Phase::kSubmitting: {
+          if (!channel_.extend_closure.extents.empty()) {
+            const auto extended = context.ExtendLeaseGroup(lease_, channel_.extend_closure);
+            if (!extended) {
+              channel_.job = nullptr;
+              channel_.extend_closure = {};
+              channel_.required_extents.clear();
+              channel_.wait_events.clear();
+              Report(true, static_cast<int>(extended.error()), true);
+              continue;
+            }
+          }
+          if (!channel_.job) {
+            channel_.extend_closure = {};
+            channel_.required_extents.clear();
+            channel_.wait_events.clear();
+            Report(false, -1, true);
+            continue;
+          }
+          scheduler::LaunchWork work{.stream = channel_.stream,
+                                     .job = std::move(channel_.job),
+                                     .wait_events = std::move(channel_.wait_events)};
+          const auto submitted =
+              context.SubmitLaunch(lease_, channel_.required_extents, std::move(work));
+          if (!submitted) {
+            if (submitted.error() == scheduler::WorkError::kBusy) {
+              // NOLINTNEXTLINE(bugprone-use-after-move)
+              channel_.job = std::move(work.job);
+              // NOLINTNEXTLINE(bugprone-use-after-move)
+              channel_.wait_events = std::move(work.wait_events);
+              return scheduler::Step::Yield();
+            }
+            work.job = nullptr;
+            channel_.extend_closure = {};
+            channel_.required_extents.clear();
+            channel_.wait_events.clear();
+            Report(true, static_cast<int>(submitted.error()), true);
+            continue;
+          }
+          channel_.extend_closure = {};
+          channel_.required_extents.clear();
+          channel_.wait_events.clear();
+          phase_ = Phase::kRunning;
+          return scheduler::Step::Wait();
+        }
+        case Phase::kRunning: {
+          const bool failed = context.TakeFailure();
+          const bool retired = context.LeaseWorkRetired(lease_);
+          if (!retired && !failed) return scheduler::Step::Wait();
+          Report(failed, -1, retired);
+          continue;
+        }
+        case Phase::kEnding:
+          return scheduler::Step::Finish(context.TakeFailure()
+                                             ? scheduler::TaskOutcome::kFailed
+                                             : scheduler::TaskOutcome::kSucceeded);
+      }
+    }
+  }
+
+ private:
+  enum class Phase : std::uint8_t { kLeasing, kIdle, kSubmitting, kRunning, kEnding };
+  void Report(bool failed, int error, bool retired) {
+    phase_ = Phase::kIdle;
+    channel_.step_failed.store(failed, std::memory_order_relaxed);
+    channel_.step_error.store(error, std::memory_order_relaxed);
+    channel_.step_retired.store(retired, std::memory_order_relaxed);
+    channel_.steps.fetch_add(1, std::memory_order_release);
+    channel_.reported.Signal();
+  }
+
+  catalog::Closure prefix_;
+  LoadingRequestChannel& channel_;
   catalog::LeaseId lease_;
   Phase phase_ = Phase::kLeasing;
 };

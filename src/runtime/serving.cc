@@ -2153,6 +2153,7 @@ Status Server::TearDown() {
     return {};
   }
   if (started_) {
+    std::ignore = FinishInFlightSwap();
     // Entries end with the process (retention-policy.md "Restart"): their
     // claims drop before any state is torn down, and no hook outlives this.
     for (const auto& m : models_) {
@@ -2409,6 +2410,27 @@ Status Server::InRequest(Served& m, const std::function<Status()>& body, bool* c
   if (auto selected = m.PrepareDefaultRequest(); !selected) {
     return selected;
   }
+  if (has_in_flight_swap_for(m)) {
+    const auto stream = m.paged().stream();
+    const auto deferred = in_flight_deferred_extents();
+    if (auto opened =
+            node_.BeginLoadingRequest(stream, in_flight_committed_prefix(),
+                                      std::format("{}'s loading request", m.name()), deferred);
+        !opened) {
+      std::ignore = FinishInFlightSwap();
+      return opened;
+    }
+    Status ran = body();
+    Status finished = FinishInFlightSwap();
+    Status ended = node_.InRequest(stream) ? node_.EndRequest(stream) : Status{};
+    if (!ran) return ran;
+    if (!finished) return finished;
+    if (!ended) return ended;
+    return RecordWeightUse(m);
+  }
+  if (has_in_flight_swap()) {
+    if (auto finished = FinishInFlightSwap(); !finished) return finished;
+  }
   auto ran = node_.WithRequest(m.paged().stream(), m.request_closure(),
                                std::format("{}'s request", m.name()), body, capacity_refused);
   if (ran) return RecordWeightUse(m);
@@ -2439,6 +2461,15 @@ Status Server::SelectRequestBranches(Llm& model, std::span<Llm::Branch* const> a
     return selected;
   }
   const auto stream = model.paged().stream();
+  if (has_in_flight_swap_for(model) && !node_.InRequest(stream)) {
+    const auto deferred = in_flight_deferred_extents();
+    return node_.BeginLoadingRequest(stream, in_flight_committed_prefix(),
+                                     std::format("{}'s loading request cohort", model.name()),
+                                     deferred);
+  }
+  if (has_in_flight_swap()) {
+    if (auto finished = FinishInFlightSwap(); !finished) return finished;
+  }
   if (node_.InRequest(stream)) {
     return node_.RefreshRequest(stream, model.request_closure());
   }
@@ -2451,6 +2482,9 @@ Status Server::EndRequestBranches(Llm& model) {
     return Error("a retiring request cohort does not own a running model");
   }
   if (auto drained = model.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
+  if (has_in_flight_swap()) {
+    std::ignore = FinishInFlightSwap();
+  }
   const auto stream = model.paged().stream();
   // A proven failed job or state helper can already have ended its request.
   // The caller must separately prove that no work still borrows its owners.
@@ -2461,6 +2495,9 @@ Status Server::EndRequestBranches(Llm& model) {
 }
 
 Server::ReferenceRetirement Server::RetireRequestBranches(Llm& model, bool last_owner) {
+  if (has_in_flight_swap()) {
+    std::ignore = FinishInFlightSwap();
+  }
   if (!started_ || torn_down_ || !Runs(model) || !model.generation_cohort_usable()) {
     return {.result = Error("the native cohort cannot prove reference retirement"),
             .references_retired = false};

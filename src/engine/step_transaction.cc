@@ -2578,6 +2578,289 @@ void StepTransaction::Queue(Frame& frame) {
     }
     return std::nullopt;
   };
+  if (LayerSwapContext* swap = runner_.layer_swap(); swap != nullptr) {
+    const bool can_slice = shape.phase == pl::Phase::kPrefill && !frame.batch &&
+                           program.routed() == nullptr && row_reads.empty() && features->empty() &&
+                           runner_.node_.InLoadingRequest(runner_.stream_) && swap->progress &&
+                           !swap->groups.empty();
+    std::vector<catalog::ExtentId> deferred_group_extents;
+    std::vector<catalog::ExtentId> base_required_extents;
+    std::vector<kn::StepSlice> slices;
+    if (can_slice) {
+      std::vector<std::pair<catalog::ExtentId, std::size_t>> extent_to_group;
+      for (std::size_t g = 0; g < swap->groups.size(); ++g) {
+        for (const auto& [extent, gen] : swap->groups[g].closure.extents) {
+          (void)gen;
+          extent_to_group.emplace_back(extent, g);
+          if (g >= swap->commit_after) {
+            deferred_group_extents.push_back(extent);
+          }
+        }
+      }
+      std::ranges::sort(extent_to_group, {}, &std::pair<catalog::ExtentId, std::size_t>::first);
+      std::ranges::sort(deferred_group_extents);
+      deferred_group_extents.erase(std::ranges::unique(deferred_group_extents).begin(),
+                                   deferred_group_extents.end());
+      // Include every non-deferred extent of the request closure (workspace,
+      // state, runtime, prelude) in each slice's required_extents (pager invariant 1).
+      const catalog::Closure& exec_closure = runner_.slots_.execution();
+      base_required_extents.reserve(exec_closure.extents.size());
+      for (const auto& [extent, gen] : exec_closure.extents) {
+        (void)gen;
+        if (!std::ranges::binary_search(deferred_group_extents, extent)) {
+          base_required_extents.push_back(extent);
+        }
+      }
+      std::ranges::sort(base_required_extents);
+      base_required_extents.erase(std::ranges::unique(base_required_extents).begin(),
+                                  base_required_extents.end());
+      const auto weight_sets = runner_.slots_.weight_sets();
+      std::vector<catalog::ExtentId> touched(64);
+      bool attribution_complete = true;
+      const kn::GroupLookup lookup = [&](std::uint64_t addr, std::uint64_t bytes,
+                                         std::vector<std::size_t>& out_groups) -> bool {
+        for (const PagedWeights* w : weight_sets) {
+          if (w == nullptr || !w->Contains(addr, bytes)) continue;
+          auto count = w->ExtentsTouching(addr, bytes, touched);
+          while (!count && touched.size() < 65536) {
+            touched.resize(touched.size() * 2);
+            count = w->ExtentsTouching(addr, bytes, touched);
+          }
+          if (!count) {
+            attribution_complete = false;
+            return false;
+          }
+          for (std::size_t i = 0; i < *count; ++i) {
+            const auto it = std::ranges::lower_bound(
+                extent_to_group, touched[i], {}, &std::pair<catalog::ExtentId, std::size_t>::first);
+            if (it == extent_to_group.end() || it->first != touched[i]) {
+              attribution_complete = false;
+              return false;
+            }
+            out_groups.push_back(it->second);
+          }
+        }
+        return true;
+      };
+      slices = program.Slices(lookup);
+      if (!attribution_complete) {
+        slices.clear();
+      }
+    }
+    if (slices.size() > 1) {
+      const auto group_ready = [&](std::size_t g) {
+        return g < swap->commit_after ||
+               swap->progress->StatusOf(g).state == sc::GroupState::kReady;
+      };
+      const auto slice_ready = [&](const kn::StepSlice& sl) {
+        return std::ranges::all_of(sl.groups, group_ready);
+      };
+      bool slice_ok = true;
+      bool any_ran = false;
+      bool any_unproven = false;
+      for (std::size_t s = 0; s < slices.size() && slice_ok;) {
+        // Wait for any unready group of slice `s`.
+        for (const std::size_t g : slices[s].groups) {
+          if (g < swap->commit_after || group_ready(g)) continue;
+          const auto wait_began = std::chrono::steady_clock::now();
+          const Status waited = swap->wait_group ? swap->wait_group(g) : Status{};
+          swap->wait_seconds +=
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_began).count();
+          ++swap->slice_groups_waited;
+          if (!waited) {
+            failure = waited.error();
+            posted = waited;
+            slice_ok = false;
+            break;
+          }
+        }
+        if (!slice_ok) break;
+        // Coalesce contiguous slices whose groups are already ready to avoid
+        // unnecessary fence round-trips when I/O stays ahead of compute.
+        std::size_t end_s = s + 1;
+        while (end_s < slices.size() && slice_ready(slices[end_s])) {
+          ++end_s;
+        }
+        std::vector<std::size_t> batch_groups;
+        for (std::size_t k = s; k < end_s; ++k) {
+          batch_groups.insert(batch_groups.end(), slices[k].groups.begin(), slices[k].groups.end());
+        }
+        std::ranges::sort(batch_groups);
+        batch_groups.erase(std::ranges::unique(batch_groups).begin(), batch_groups.end());
+        catalog::Closure group_closure;
+        std::vector<catalog::ExtentId> required_extents = base_required_extents;
+        std::vector<std::shared_ptr<sc::GroupEvent>> wait_events;
+        for (const std::size_t g : batch_groups) {
+          if (g >= swap->commit_after && swap->validate_group) {
+            if (auto valid = swap->validate_group(g); !valid) {
+              failure = valid.error();
+              posted = valid;
+              slice_ok = false;
+              break;
+            }
+          }
+          if (g >= swap->commit_after) {
+            for (const auto& entry_pair : swap->groups[g].closure.extents) {
+              group_closure.extents.push_back(entry_pair);
+            }
+          }
+          for (const auto& entry_pair : swap->groups[g].closure.extents) {
+            required_extents.push_back(entry_pair.first);
+          }
+          const auto st = swap->progress->StatusOf(g);
+          if (st.event && !st.event->complete.load(std::memory_order_acquire)) {
+            wait_events.push_back(st.event);
+          }
+        }
+        if (!slice_ok) break;
+        std::ranges::sort(group_closure.extents, {},
+                          &std::pair<catalog::ExtentId, std::uint64_t>::first);
+        group_closure.extents.erase(
+            std::ranges::unique(group_closure.extents,
+                                [](const auto& a, const auto& b) { return a.first == b.first; })
+                .begin(),
+            group_closure.extents.end());
+        std::ranges::sort(required_extents);
+        required_extents.erase(std::ranges::unique(required_extents).begin(),
+                               required_extents.end());
+        const bool is_first = (s == 0);
+        const bool is_last = (end_s == slices.size());
+        JobReport slice_report;
+        const Status slice_posted = runner_.node_.SliceJob(
+            group_closure, required_extents, wait_events,
+            [&](providers::NativeStream native) {
+              const providers::ScopedSubmitRegion submit_guard;
+              if (is_first) {
+                if (const auto failed = queue_all_owed(native)) return *failed;
+                for (Saving& sv : saving) {
+                  if (sv.any) {
+                    if (auto saved = sv.live->QueueSaves(native); !saved) {
+                      failure = saved.error().detail;
+                      unknown = saved.error().unknown;
+                      return unknown ? sc::JobResult::kUnknown
+                                     : ((wrote || saves_queued || copies_queued)
+                                            ? sc::JobResult::kFailed
+                                            : sc::JobResult::kNotStarted);
+                    }
+                    saves_queued = true;
+                  }
+                  sv.queued = true;
+                }
+                for (const auto& [to, from, bytes] : *taps) {
+                  const auto copied =
+                      providers::CopyAsync(native, support::Pointer(to), support::Pointer(from),
+                                           bytes, providers::CopyKind::kDeviceToDevice);
+                  if (!copied.ok()) {
+                    failure = std::format("a chunk tap's carry: {}", copied.text());
+                    unknown = true;
+                    return sc::JobResult::kUnknown;
+                  }
+                  copies_queued = true;
+                  own_wrote = true;
+                }
+                for (const auto& [to, bytes, at] : frame.input_copies()) {
+                  const auto copied = providers::CopyAsync(native, support::Pointer(to),
+                                                           frame.execution.staging() + at, bytes,
+                                                           providers::CopyKind::kHostToDevice);
+                  if (!copied.ok()) {
+                    failure = std::format("an input copy: {}", copied.text());
+                    unknown = true;
+                    return sc::JobResult::kUnknown;
+                  }
+                  copies_queued = true;
+                }
+              }
+              for (std::size_t k = s; k < end_s; ++k) {
+                if (auto ran = program.RunSlice(*frame.execution.launch(), native,
+                                                slices[k].first_step, slices[k].end_step);
+                    !ran) {
+                  failure = ran.error().detail;
+                  unknown = ran.error().error == kn::StepError::kUnknown;
+                  frame.own_program_unknown = unknown;
+                  return unknown ? sc::JobResult::kUnknown
+                                 : ((wrote || saves_queued || copies_queued)
+                                        ? sc::JobResult::kFailed
+                                        : sc::JobResult::kNotStarted);
+                }
+                own_wrote = true;
+                wrote = true;
+              }
+              if (is_last) {
+                for (const auto& [to, from, bytes] : *carries) {
+                  const auto copied =
+                      providers::CopyAsync(native, support::Pointer(to), support::Pointer(from),
+                                           bytes, providers::CopyKind::kDeviceToDevice);
+                  if (!copied.ok()) {
+                    failure = std::format("a step's carried features: {}", copied.text());
+                    unknown = true;
+                    return sc::JobResult::kUnknown;
+                  }
+                }
+                for (const auto& [to, from, bytes] : *outputs) {
+                  const auto copied =
+                      providers::CopyAsync(native, support::Pointer(to), support::Pointer(from),
+                                           bytes, providers::CopyKind::kDeviceToHost);
+                  if (!copied.ok()) {
+                    failure = std::format("an output's copy: {}", copied.text());
+                    unknown = true;
+                    return sc::JobResult::kUnknown;
+                  }
+                }
+              }
+              return sc::JobResult::kQueued;
+            },
+            "a model step slice", runner_.stream_, &slice_report);
+        ++swap->slices_run;
+        if (is_first) {
+          frame.prefix_retirement = slice_report.retirement;
+        }
+        if (slice_report.retirement == JobReport::Retirement::kUnproven) {
+          any_unproven = true;
+        }
+        if (slice_report.retirement != JobReport::Retirement::kNotSubmitted) {
+          any_ran = true;
+        }
+        if (!slice_posted) {
+          if (failure.empty()) failure = slice_posted.error();
+          posted = slice_posted;
+          slice_ok = false;
+          break;
+        }
+        if (slice_report.retirement != JobReport::Retirement::kRetired) {
+          if (failure.empty()) failure = "a model step slice did not prove retirement";
+          if (posted) posted = Error(failure);
+          slice_ok = false;
+          break;
+        }
+        s = end_s;
+      }
+      report.path = RunPath::kEager;
+      if (any_unproven) {
+        job_report.retirement = JobReport::Retirement::kUnproven;
+      } else if (any_ran) {
+        job_report.retirement = JobReport::Retirement::kRetired;
+      } else {
+        job_report.retirement = JobReport::Retirement::kNotSubmitted;
+      }
+      if (swap->finish) {
+        const Status finished = swap->finish();
+        if (!finished && posted) {
+          posted = finished;
+        }
+      }
+      return;
+    }
+    // Not sliceable (single slice, capture, routed, etc.): complete the
+    // in-flight swap before any un-sliced launch can touch unresident backing.
+    if (swap->finish) {
+      const Status finished = swap->finish();
+      if (!finished) {
+        posted = finished;
+        frame.prefix_retirement = job_report.retirement;
+        return;
+      }
+    }
+  }
   if (can_bootstrap_pipeline) {
     auto& params0 = runner_.pipe_host_ctrl_->params[0];
     params0 = providers::ConditionalRelayParams{};

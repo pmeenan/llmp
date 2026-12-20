@@ -60,7 +60,8 @@ import warm_gap_bench as wg  # noqa: E402
 
 FORMAT = "llmp-swap-ttft-bench-v1"
 ARMS = {"base": {}, "sync": {"LLMP_DIAGNOSTIC_DEFERRED_PREWARM": "0"},
-        "defer": {"LLMP_DIAGNOSTIC_DEFERRED_PREWARM": "1"}}
+        "defer": {"LLMP_DIAGNOSTIC_DEFERRED_PREWARM": "1"},
+        "overlap": {"LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP": "1"}}
 GIB = 1 << 30
 PREWARM = re.compile(r"model (\S+): prewarmed (\d+) hot plans and (\d+) graphs .* in ([0-9.]+) s")
 

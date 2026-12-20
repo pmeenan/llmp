@@ -366,6 +366,164 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     return {};
   }
 
+  std::size_t step_count() const override { return lowered_.plan.steps.size(); }
+
+  std::vector<StepSlice> Slices(const GroupLookup& lookup) const override {
+    if (!lowered_.routing.empty() || !lookup || lowered_.plan.steps.empty()) {
+      return {};
+    }
+    // Index every kWeight TensorUse so we can verify complete attribution:
+    // if any weight range in lowered_.tensors is not visited by a plan step,
+    // refuse slicing so whole-step execution runs safely (pager invariant 1).
+    struct WeightKey {
+      std::uint64_t address = 0;
+      std::uint64_t bytes = 0;
+      auto operator<=>(const WeightKey& o) const = default;
+    };
+    std::vector<WeightKey> all_weights;
+    for (const TensorUse& use : lowered_.tensors) {
+      if (use.role == ir::Role::kWeight && use.address != 0 && use.bytes != 0) {
+        all_weights.push_back({.address = use.address, .bytes = use.bytes});
+      }
+    }
+    std::ranges::sort(all_weights);
+    all_weights.erase(std::ranges::unique(all_weights,
+                                          [](const WeightKey& a, const WeightKey& b) {
+                                            return a.address == b.address && a.bytes == b.bytes;
+                                          })
+                          .begin(),
+                      all_weights.end());
+    std::vector<bool> weight_seen(all_weights.size(), false);
+
+    const auto inside_region = [&](std::size_t step) {
+      return std::ranges::any_of(lowered_.plan.regions, [&](const GraphPlan::Region& r) {
+        return step > r.first && step <= r.last;
+      });
+    };
+
+    const std::size_t n_steps = lowered_.plan.steps.size();
+    std::vector<StepSlice> slices;
+    std::size_t slice_start = 0;
+    bool have_high = false;
+    std::size_t current_high = 0;
+    std::vector<std::size_t> slice_groups;
+    std::vector<WeightKey> slice_weights;
+
+    const auto close_slice = [&](std::size_t end) {
+      if (end <= slice_start) return;
+      std::ranges::sort(slice_groups);
+      slice_groups.erase(std::ranges::unique(slice_groups).begin(), slice_groups.end());
+      std::ranges::sort(slice_weights);
+      slice_weights.erase(std::ranges::unique(slice_weights,
+                                              [](const WeightKey& a, const WeightKey& b) {
+                                                return a.address == b.address && a.bytes == b.bytes;
+                                              })
+                              .begin(),
+                          slice_weights.end());
+      std::vector<TensorUse> weights;
+      weights.reserve(slice_weights.size());
+      for (const WeightKey& wk : slice_weights) {
+        weights.push_back(
+            TensorUse{.address = wk.address, .bytes = wk.bytes, .role = ir::Role::kWeight});
+      }
+      slices.push_back(StepSlice{
+          .first_step = static_cast<std::uint32_t>(slice_start),
+          .end_step = static_cast<std::uint32_t>(end),
+          .groups = std::move(slice_groups),
+          .weights = std::move(weights),
+      });
+      slice_groups.clear();
+      slice_weights.clear();
+      slice_start = end;
+      have_high = false;
+      current_high = 0;
+    };
+
+    std::vector<std::size_t> step_groups;
+    std::vector<WeightKey> step_weights;
+    const auto visit_tensor = [&](const ggml_tensor* t) -> bool {
+      if (t == nullptr || t->data == nullptr) return true;
+      const auto bytes = static_cast<std::uint64_t>(ggml_nbytes(t));
+      if (bytes == 0) return true;
+      const auto addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
+      const WeightKey key{.address = addr, .bytes = bytes};
+      const auto it = std::ranges::lower_bound(all_weights, key);
+      const bool is_weight =
+          it != all_weights.end() && it->address == key.address && it->bytes == key.bytes;
+      if (is_weight) {
+        weight_seen[static_cast<std::size_t>(it - all_weights.begin())] = true;
+        step_weights.push_back(key);
+      }
+      const std::size_t before = step_groups.size();
+      if (!lookup(addr, bytes, step_groups)) return false;
+      if (is_weight && step_groups.size() == before) return false;
+      return true;
+    };
+
+    for (std::size_t i = 0; i < n_steps; ++i) {
+      step_groups.clear();
+      step_weights.clear();
+      for (const ggml_tensor* n : lowered_.plan.steps[i].nodes) {
+        if (!visit_tensor(n)) return {};
+        if (n == nullptr) continue;
+        for (const ggml_tensor* src : n->src) {
+          if (src == nullptr) continue;
+          if (src->op == GGML_OP_NONE && src->data == nullptr && src->src[0] != nullptr) {
+            for (const ggml_tensor* inner : src->src) {
+              if (inner != nullptr && !visit_tensor(inner)) return {};
+            }
+            continue;
+          }
+          if (!visit_tensor(src)) return {};
+        }
+      }
+      std::size_t step_max = 0;
+      bool has_group = false;
+      for (const std::size_t g : step_groups) {
+        if (!has_group || g > step_max) {
+          step_max = g;
+          has_group = true;
+        }
+      }
+      if (has_group && have_high && step_max > current_high && i > slice_start &&
+          !inside_region(i)) {
+        close_slice(i);
+      }
+      if (has_group) {
+        if (!have_high || step_max > current_high) {
+          current_high = step_max;
+          have_high = true;
+        }
+        slice_groups.insert(slice_groups.end(), step_groups.begin(), step_groups.end());
+      }
+      slice_weights.insert(slice_weights.end(), step_weights.begin(), step_weights.end());
+    }
+    close_slice(n_steps);
+    if (std::ranges::any_of(weight_seen, [](bool seen) { return !seen; })) {
+      return {};
+    }
+    return slices;
+  }
+
+  std::expected<void, StepFailure> RunSlice(StepLaunch& launch, providers::NativeStream stream,
+                                            std::size_t first_step,
+                                            std::size_t end_step) const override {
+    if (!lowered_.routing.empty())
+      return std::unexpected(StepFailure{.detail = "routed program refuses sliced Run"});
+    if (owner_) {
+      if (auto ready = owner_->Ready(); !ready)
+        return std::unexpected(StepFailure{.detail = ready.error()});
+    }
+    if (!bound_ || &launch != *launch_ || bound_generation_ != *generation_) {
+      return std::unexpected(StepFailure{.detail = "the step is not bound to this launch"});
+    }
+    if (auto same = SameStream((*launch_)->context(), stream); !same) return same;
+    if (auto ran = bound_->RunSlice((*launch_)->context(), first_step, end_step); !ran) {
+      return std::unexpected(Failure(ran.error()));
+    }
+    return {};
+  }
+
   bool warm() const override {
     return !lowered_.prologue.empty() ||
            std::ranges::any_of(lowered_.inputs, [](const InputSlot& s) { return s.invariant; });

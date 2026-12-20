@@ -157,6 +157,13 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
       return Error("LLMP_DIAGNOSTIC_DEFERRED_PREWARM is 0 or 1");
     options.deferred_prewarm = *deferred == "1";
   }
+  // M6 P5c2's matched arm: per-layer swap overlap with early commit and
+  // layer-sliced first prefill (off by default until ABBA gate decides).
+  if (const auto overlap = value("LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP")) {
+    if (*overlap != "0" && *overlap != "1")
+      return Error("LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP is 0 or 1");
+    options.per_layer_swap_overlap = *overlap == "1";
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

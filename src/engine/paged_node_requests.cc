@@ -432,10 +432,330 @@ Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& clo
   return {};
 }
 
+bool PagedNode::InLoadingRequest(std::uint32_t stream) const {
+  const auto found = requests_.find(stream);
+  return found != requests_.end() && found->second->loading_channel != nullptr;
+}
+
+Status PagedNode::BeginLoadingRequest(std::uint32_t stream,
+                                      const catalog::Closure& committed_prefix,
+                                      std::string_view what,
+                                      std::span<const catalog::ExtentId> deferred_extents) {
+  if (supplemental_) return Error("an unretired supplemental operation blocks new requests");
+  if (requests_.contains(stream)) {
+    return Error(std::format("{}: a request is open on stream {} already", what, stream));
+  }
+  if (auto files = SyncWeightFiles(); !files) {
+    return files;
+  }
+  auto open = std::make_unique<OpenRequest>();
+  open->what = what;
+  open->closure = committed_prefix;
+  std::ranges::sort(open->closure.extents);
+  open->closure.extents.erase(
+      std::ranges::unique(open->closure.extents,
+                          [](const auto& a, const auto& b) { return a.first == b.first; })
+          .begin(),
+      open->closure.extents.end());
+  open->deferred_extents.assign(deferred_extents.begin(), deferred_extents.end());
+  std::ranges::sort(open->deferred_extents);
+  open->deferred_extents.erase(std::ranges::unique(open->deferred_extents).begin(),
+                               open->deferred_extents.end());
+  open->loading_channel = std::make_unique<sc::LoadingRequestChannel>();
+  auto program = std::make_unique<sc::LoadingRequestProgram>(open->done, committed_prefix,
+                                                             *open->loading_channel);
+  if (!threads_.empty()) {
+    open->request = Submit(std::move(program));
+  } else {
+    open->request = ++request_;
+    if (!scheduler_->Start(open->request, std::move(program), 1)) {
+      return Error(std::format("{} was not admitted", what));
+    }
+  }
+  bool cancelled = false;
+  {
+    Waiter wait(*this, what);
+    while (!open->loading_channel->held.load(std::memory_order_acquire) &&
+           !open->done.gone.load()) {
+      switch (wait.Poll(std::chrono::steady_clock::now())) {
+        case WaitVerdict::kCancel:
+          cancelled = true;
+          Cancel(open->request);
+          break;
+        case WaitVerdict::kGiveUp:
+          GiveUp(what);
+        case WaitVerdict::kWait:
+          break;
+      }
+      if (cancelled) break;
+      if (threads_.empty()) {
+        Round();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+      }
+    }
+  }
+  if (cancelled || !open->loading_channel->held.load(std::memory_order_acquire)) {
+    const std::uint64_t counted = hang_cancels_;
+    auto ended = Await(open->done, what, open->request);
+    if (cancelled) {
+      hang_cancelled_ = true;
+      hang_cancels_ = counted + 1;
+      return Error(std::format("{}: no loading lease (cancelled){}", what,
+                               ended ? "" : ": " + ended.error()));
+    }
+    return Error(std::format("{}: no loading lease{}", what, ended ? "" : ": " + ended.error()));
+  }
+  requests_.emplace(stream, std::move(open));
+  open_requests_.store(requests_.size(), std::memory_order_release);
+  return {};
+}
+
+Status PagedNode::SliceJob(const catalog::Closure& group_closure,
+                           std::span<const catalog::ExtentId> required_extents,
+                           std::span<const std::shared_ptr<sc::GroupEvent>> wait_events,
+                           sc::DeviceJob job, std::string_view what, std::uint32_t stream,
+                           JobReport* report) {
+  if (report) *report = {};
+  if (job_active_) return Error("a device job cannot recursively dispatch another job");
+  job_active_ = true;
+  struct ActiveJob {
+    explicit ActiveJob(bool& active_in) : active(active_in) {}
+    ActiveJob(const ActiveJob&) = delete;
+    ActiveJob& operator=(const ActiveJob&) = delete;
+    ActiveJob(ActiveJob&&) = delete;
+    ActiveJob& operator=(ActiveJob&&) = delete;
+    bool& active;
+    ~ActiveJob() { active = false; }
+  } active{job_active_};
+  return SliceJobImpl(group_closure, required_extents, wait_events, std::move(job), what, stream,
+                      report);
+}
+
+Status PagedNode::SliceJobImpl(const catalog::Closure& group_closure,
+                               std::span<const catalog::ExtentId> required_extents,
+                               std::span<const std::shared_ptr<sc::GroupEvent>> wait_events,
+                               sc::DeviceJob job, std::string_view what, std::uint32_t stream,
+                               JobReport* report) {
+  if (supplemental_) return Error("a supplemental operation has not proven retirement");
+  const auto found = requests_.find(stream);
+  if (found == requests_.end() || found->second->loading_channel == nullptr) {
+    return Error(std::format("{}: no loading request is open on stream {}", what, stream));
+  }
+  OpenRequest& open = *found->second;
+  if (open.cancelled || open.unproven) {
+    return Error(std::format("{}: loading request is closed or unproven", what));
+  }
+  if (report && job) {
+    job = [inner = std::move(job), report](providers::NativeStream native) mutable {
+      const auto result = inner(native);
+      report->callback_result = result;
+      return result;
+    };
+  }
+
+  sc::LoadingRequestChannel& channel = *open.loading_channel;
+  const std::uint64_t expected_steps = channel.steps.load(std::memory_order_acquire) + 1;
+  Timing timing;
+  const auto called = std::chrono::steady_clock::now();
+  channel.stream = stream;
+  const bool has_job = static_cast<bool>(job);
+  channel.job = has_job ? Timed(std::move(job), stream, timing) : sc::DeviceJob{};
+  channel.extend_closure = group_closure;
+  channel.required_extents.assign(required_extents.begin(), required_extents.end());
+  channel.wait_events.assign(wait_events.begin(), wait_events.end());
+  channel.reported.Consume();
+  Signal(open.request);
+
+  bool cancelled = false;
+  {
+    Waiter wait(*this, what);
+    while (channel.steps.load(std::memory_order_acquire) < expected_steps &&
+           !open.done.gone.load()) {
+      switch (wait.Poll(std::chrono::steady_clock::now())) {
+        case WaitVerdict::kCancel:
+          cancelled = true;
+          open.cancelled = true;
+          Cancel(open.request);
+          break;
+        case WaitVerdict::kGiveUp:
+          GiveUp(what);
+        case WaitVerdict::kWait:
+          break;
+      }
+      if (threads_.empty()) {
+        Round();
+      } else {
+        (void)channel.reported.WaitFor(kPatienceCheck);
+      }
+    }
+  }
+  (void)channel.reported.Consume();
+  if (channel.steps.load(std::memory_order_acquire) < expected_steps) {
+    // The task ended (cancelled or failed) before the slice reported. Wait for
+    // its task retirement before freeing stack-owned Timing/JobReport/captures.
+    channel.job = nullptr;
+    const std::uint64_t counted = hang_cancels_;
+    auto ended = Await(open.done, open.what, open.request);
+    if (report) {
+      report->retirement = open.done.retired.load() ? JobReport::Retirement::kRetired
+                                                    : JobReport::Retirement::kUnproven;
+    }
+    if (!open.done.retired.load()) {
+      open.unproven = true;
+      open.other_unproven = true;
+    }
+    requests_.erase(stream);  // `open` is gone from here on
+    open_requests_.store(requests_.size(), std::memory_order_release);
+    if (cancelled) {
+      hang_cancelled_ = true;
+      hang_cancels_ = counted + 1;
+      return Error(std::format("{}: slice did not move, so its request was cancelled (a hang){}",
+                               what, ended ? "" : ": " + ended.error()));
+    }
+    return Error(std::format("{}: the request ended{}", what, ended ? "" : ": " + ended.error()));
+  }
+  if (cancelled) {
+    // Completed after cancellation arrived too late to stop it.
+    hang_cancelled_ = true;
+    ++hang_cancels_;
+  }
+  const bool retired = channel.step_retired.load(std::memory_order_acquire);
+  const bool failed = channel.step_failed.load(std::memory_order_acquire);
+  const int err = channel.step_error.load(std::memory_order_acquire);
+  if (report) {
+    report->retirement =
+        retired ? JobReport::Retirement::kRetired : JobReport::Retirement::kUnproven;
+    if (report->callback_result == sc::JobResult::kNotStarted) {
+      report->retirement = JobReport::Retirement::kNotSubmitted;
+    }
+  }
+  if (!retired) {
+    open.unproven = true;
+    open.other_unproven = true;
+  }
+  if (failed) {
+    return Error(std::format("{}: slice failed (error {})", what, err));
+  }
+  // Keep open.closure consistent with newly leased extents for diagnostics.
+  if (!group_closure.extents.empty()) {
+    for (const auto& entry : group_closure.extents) {
+      const auto it = std::ranges::lower_bound(open.closure.extents, entry.first, {},
+                                               &std::pair<catalog::ExtentId, std::uint64_t>::first);
+      if (it == open.closure.extents.end() || it->first != entry.first) {
+        open.closure.extents.insert(it, entry);
+      }
+    }
+  }
+  if (has_job) {
+    Note(stream, called, timing);
+  }
+  return {};
+}
+
+Status PagedNode::RefreshLoadingRequest(std::uint32_t stream, const catalog::Closure& closure,
+                                        bool* over_budget) {
+  if (over_budget) *over_budget = false;
+  const auto open = requests_.find(stream);
+  if (open == requests_.end() || open->second->loading_channel == nullptr) {
+    return {};
+  }
+  OpenRequest& req = *open->second;
+  catalog::Closure resident_target;
+  catalog::Closure to_acquire;
+  const auto listed = Call(
+      [&]() -> Status {
+        resident_target.extents.reserve(closure.extents.size());
+        for (const auto& [extent, gen] : closure.extents) {
+          const auto view = catalog_.Describe(extent);
+          if (!view) {
+            return Error("requested extent is missing from catalog during loading refresh");
+          }
+          if (view->state == catalog::ExtentState::kResident && view->content_generation == gen &&
+              !view->discarded) {
+            resident_target.extents.emplace_back(extent, gen);
+            continue;
+          }
+          // Skip only extents owned by still-loading swap groups (>= commit_after).
+          if (std::ranges::binary_search(req.deferred_extents, extent)) {
+            continue;
+          }
+          to_acquire.extents.emplace_back(extent, gen);
+        }
+        return {};
+      },
+      "classifying extents for progressive loading request refresh");
+  if (!listed) return listed;
+  if (!to_acquire.extents.empty()) {
+    std::ranges::sort(to_acquire.extents, {}, &std::pair<catalog::ExtentId, std::uint64_t>::first);
+    to_acquire.extents.erase(
+        std::ranges::unique(to_acquire.extents,
+                            [](const auto& a, const auto& b) { return a.first == b.first; })
+            .begin(),
+        to_acquire.extents.end());
+    AcquireReport acquired;
+    if (auto admitted = Acquire(to_acquire, acquired,
+                                "admitting progressive loading request extents", over_budget);
+        !admitted) {
+      return admitted;
+    }
+    const auto rechecked = Call(
+        [&]() -> Status {
+          for (const auto& [extent, gen] : to_acquire.extents) {
+            const auto view = catalog_.Describe(extent);
+            if (!view || view->state != catalog::ExtentState::kResident ||
+                view->content_generation != gen || view->discarded) {
+              return Error("acquired extent is not resident at expected generation");
+            }
+            resident_target.extents.emplace_back(extent, gen);
+          }
+          return {};
+        },
+        "rechecking acquired extents for progressive loading request refresh");
+    if (!rechecked) return rechecked;
+  }
+  std::ranges::sort(resident_target.extents);
+  resident_target.extents.erase(
+      std::ranges::unique(resident_target.extents,
+                          [](const auto& a, const auto& b) { return a.first == b.first; })
+          .begin(),
+      resident_target.extents.end());
+  // Compare full (ExtentId, generation) pairs so generation changes replace atomically.
+  const bool dropping = std::ranges::any_of(req.closure.extents, [&](const auto& entry) {
+    return !std::ranges::binary_search(resident_target.extents, entry);
+  });
+  if (dropping) {
+    if (job_active_ || supplemental_ || req.unproven || req.cancelled || req.done.gone.load() ||
+        !req.loading_channel->held.load(std::memory_order_acquire)) {
+      return Error("progressive loading request replacement needs a healthy completed boundary");
+    }
+    auto replaced = CallMetadata(
+        [&]() -> Status {
+          auto result = scheduler_->ReplaceRequestLease(req.request, req.loading_channel->lease,
+                                                        resident_target);
+          if (!result) return Error(sc::ToString(result.error()));
+          return {};
+        },
+        "replacing a progressive loading request lease");
+    if (!replaced) return replaced;
+    req.closure = std::move(resident_target);
+    return {};
+  }
+  catalog::Closure newly_resident;
+  std::ranges::set_difference(resident_target.extents, req.closure.extents,
+                              std::back_inserter(newly_resident.extents));
+  if (newly_resident.extents.empty()) return {};
+  return SliceJob(newly_resident, {}, {}, nullptr, "extending progressive loading request lease",
+                  stream);
+}
+
 Status PagedNode::RefreshRequest(std::uint32_t stream, const catalog::Closure& closure) {
   const auto open = requests_.find(stream);
   if (open == requests_.end()) {
     return {};
+  }
+  if (open->second->loading_channel != nullptr) {
+    return RefreshLoadingRequest(stream, closure, nullptr);
   }
   if ((closure.revision != 0 && closure.revision == open->second->closure.revision) ||
       open->second->closure.extents == closure.extents) {
@@ -661,6 +981,10 @@ Status PagedNode::CloseRequestExtension(const RequestExtension& extension) {
 Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure& requested,
                                     bool* over_budget) {
   if (over_budget) *over_budget = false;
+  if (const auto open = requests_.find(stream);
+      open != requests_.end() && open->second->loading_channel != nullptr) {
+    return RefreshLoadingRequest(stream, requested, over_budget);
+  }
   const auto found = requests_.find(stream);
   if (found == requests_.end()) return Error("request replacement needs an open owner");
   OpenRequest& open = *found->second;
@@ -823,6 +1147,24 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
                        const std::function<void()>& meanwhile, JobReport* report) {
   // Admission refusal is independent of draining a request at its end. Keep
   // the complete request/lease owner when its original work is unproven.
+  if (open.loading_channel != nullptr) {
+    // Allow jobs that touch ONLY already-resident committed-prefix extents
+    // (e.g. Clear/Zero on restored state) to run through SliceJob while later
+    // layer groups remain in flight (pager invariant 1).
+    const bool in_prefix = std::ranges::all_of(closure.extents, [&open](const auto& entry) {
+      return std::ranges::binary_search(open.closure.extents, entry);
+    });
+    if (!in_prefix) {
+      return Error(std::format("{}: a progressive loading request runs via SliceJob", what));
+    }
+    std::vector<catalog::ExtentId> required;
+    required.reserve(closure.extents.size());
+    for (const auto& [extent, gen] : closure.extents) {
+      (void)gen;
+      required.push_back(extent);
+    }
+    return SliceJobImpl({}, required, {}, std::move(job), what, stream, report);
+  }
   if (open.unproven) return Error(std::format("{}: its request retains unproven work", what));
   if (open.cancelled || open.done.gone.load())
     return Ended(stream, what, "the request cannot continue after failed work");
@@ -1269,6 +1611,7 @@ bool PagedNode::CanSubmitDirect(std::uint32_t stream, const catalog::Closure& cl
   const auto found = requests_.find(stream);
   if (found == requests_.end()) return false;
   const OpenRequest& open = *found->second;
+  if (open.loading_channel != nullptr) return false;
   if (open.unproven || open.cancelled || open.done.gone.load()) return false;
   const bool same_closure = (closure.revision != 0 && closure.revision == open.closure.revision) ||
                             closure.extents == open.closure.extents;
@@ -1307,6 +1650,9 @@ std::expected<PagedNode::PendingJob, std::string> PagedNode::SubmitDirectJob(
     return Error(std::format("{}: no open request on stream {}", what, stream));
   }
   OpenRequest& open = *found->second;
+  if (open.loading_channel != nullptr) {
+    return Error(std::format("{}: direct steps are unavailable while a swap is loading", what));
+  }
   if (open.unproven || open.cancelled || open.done.gone.load()) {
     auto ended = Ended(
         stream, what,
@@ -1539,7 +1885,11 @@ Status PagedNode::EndRequest(std::uint32_t stream) {
     open_requests_.store(requests_.size(), std::memory_order_release);
     return ended;
   }
-  open.channel.end = true;
+  if (open.loading_channel != nullptr) {
+    open.loading_channel->end = true;
+  } else {
+    open.channel.end = true;
+  }
   Signal(open.request);
   auto ended = Await(open.done, open.what, open.request);
   requests_.erase(found);

@@ -459,6 +459,60 @@ Status PagedNode::Swap(std::vector<ExtentId> out, const catalog::Closure& in, bo
   return swapped;
 }
 
+Status PagedNode::SubmitSwap(AsyncSwapHandle& handle, bool handoff) {
+  if (auto files = SyncWeightFiles(); !files) {
+    return files;
+  }
+  if (!handle.weights.extents.empty()) {
+    auto checked = Call(
+        [&]() -> Status {
+          for (const auto& [extent, generation] : handle.weights.extents) {
+            const auto view = catalog_.Describe(extent);
+            if (!view || view->content_generation != generation ||
+                !catalog::Catalog::Evictable(*view))
+              return Error("a selected idle weight is stale or held");
+          }
+          return {};
+        },
+        "validating selected idle weights before request retirement");
+    if (!checked) return checked;
+  }
+  auto ended = EndRequestsOver(handle.out);
+  if (!ended) {
+    return std::unexpected(ended.error());
+  }
+  handle.requests_ended = *ended;
+  auto program = std::make_unique<SwapProgram>(handle.done, handle.out, handle.in, handoff,
+                                               handle.report, handle.release, handle.weights,
+                                               eviction_receipt_, handle.groups, handle.progress);
+  if (!threads_.empty()) {
+    handle.request_id = Submit(std::move(program));
+  } else {
+    handle.request_id = ++request_;
+    if (!scheduler_->Start(handle.request_id, std::move(program), 1)) {
+      return Error("a grouped swap was not admitted");
+    }
+  }
+  handle.submitted = true;
+  return {};
+}
+
+Status PagedNode::AwaitSwap(AsyncSwapHandle& handle) {
+  if (!handle.submitted || handle.awaited) {
+    return {};
+  }
+  Status result = Await(handle.done, "a swap", handle.request_id);
+  handle.report.requests_ended = handle.requests_ended;
+  handle.awaited = true;
+  return result;
+}
+
+void PagedNode::CancelSwap(AsyncSwapHandle& handle) {
+  if (handle.submitted && !handle.awaited) {
+    Cancel(handle.request_id);
+  }
+}
+
 std::expected<sc::SchedulerStats, std::string> PagedNode::Stats() {
   sc::SchedulerStats stats;
   if (auto r = Call(

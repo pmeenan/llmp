@@ -99,6 +99,7 @@ class GroupLoadProgress {
   bool done() const noexcept { return done_.load(std::memory_order_acquire); }
   bool failed() const noexcept { return failed_count() != 0; }
   base::WakeFlag& commit_wake() noexcept { return commit_wake_; }
+  base::WakeFlag& group_wake() noexcept { return group_wake_; }
 
   void MarkLoading(std::size_t index) {
     std::scoped_lock lock(mutex_);
@@ -138,6 +139,7 @@ class GroupLoadProgress {
     }
     ready_count_.fetch_add(1, std::memory_order_release);
     if (callback) callback(index);
+    group_wake_.Signal();
     return true;
   }
 
@@ -153,6 +155,8 @@ class GroupLoadProgress {
       Settle(statuses_[index]);
     }
     failed_count_.fetch_add(1, std::memory_order_release);
+    commit_wake_.Signal();
+    group_wake_.Signal();
     return true;
   }
 
@@ -181,6 +185,7 @@ class GroupLoadProgress {
   void MarkAllDone() {
     done_.store(true, std::memory_order_release);
     commit_wake_.Signal();
+    group_wake_.Signal();
   }
 
   GroupStatus StatusOf(std::size_t index) const {
@@ -224,6 +229,7 @@ class GroupLoadProgress {
   std::atomic<bool> committed_{false};
   std::atomic<bool> done_{false};
   base::WakeFlag commit_wake_;
+  base::WakeFlag group_wake_;
 };
 
 // Partitions `closure` into ordered LoadGroups in first-use order:

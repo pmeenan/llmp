@@ -31,6 +31,7 @@
 #include "runtime/serving_support.h"
 #include "runtime/serving_trace.h"
 #include "runtime/swap_room.h"
+#include "scheduler/group_load.h"
 
 namespace llmp::runtime {
 namespace {
@@ -64,7 +65,104 @@ std::expected<SwapParts, std::string> SwapParts::Create(engine::PagedNode& node,
   return result;
 }
 
+struct Server::InFlightSwap {
+  Served* m = nullptr;
+  Served* outgoing_model = nullptr;
+  engine::PagedNode::AsyncSwapHandle handle;
+  std::shared_ptr<scheduler::EvictionReceipt> receipt;
+  std::shared_ptr<scheduler::EvictionReceipt> prev_receipt;
+  SwapParts parts;
+  std::vector<catalog::ExtentId> preexisting;
+  catalog::Closure saved_state;
+  catalog::Closure saved_outgoing;
+  catalog::Closure committed_prefix;
+  std::vector<bool> validated_groups;
+  std::size_t commit_after = 0;
+  PendingWeightEvictions pending;
+  std::vector<catalog::ExtentId> whole;
+  std::vector<std::pair<std::size_t, std::uint64_t>> whole_owners;
+  std::uint64_t reloading_extents = 0;
+  std::uint64_t reloading_bytes = 0;
+  std::uint64_t completed_before = 0;
+  std::uint64_t submitted_before = 0;
+  std::uint64_t writes_before = 0;
+  std::uint64_t write_back_bytes = 0;
+  bool restoring = false;
+  bool state_was_spilled = true;
+  bool incoming_was_active = false;
+  std::shared_ptr<SwapParts> caller_parts;
+  Clock::time_point evicted;
+  Clock::time_point loaded;
+  engine::LayerSwapContext layer_ctx;
+};
+
+void Server::InFlightSwapDeleter::operator()(InFlightSwap* p) const noexcept { delete p; }
+
+bool Server::has_in_flight_swap_for(const Served& m) const noexcept {
+  return in_flight_swap_ != nullptr && in_flight_swap_->m == &m;
+}
+
+catalog::Closure Server::in_flight_committed_prefix() const {
+  return in_flight_swap_ ? in_flight_swap_->committed_prefix : catalog::Closure{};
+}
+
+std::vector<catalog::ExtentId> Server::in_flight_deferred_extents() const {
+  std::vector<catalog::ExtentId> deferred;
+  if (!in_flight_swap_) return deferred;
+  for (std::size_t g = in_flight_swap_->commit_after; g < in_flight_swap_->handle.groups.size();
+       ++g) {
+    for (const auto& [extent, gen] : in_flight_swap_->handle.groups[g].closure.extents) {
+      (void)gen;
+      deferred.push_back(extent);
+    }
+  }
+  std::ranges::sort(deferred);
+  deferred.erase(std::ranges::unique(deferred).begin(), deferred.end());
+  return deferred;
+}
+
+namespace {
+void CopySwapTelemetry(SwapParts& dst, const SwapParts& src) {
+  dst.with_state = src.with_state;
+  dst.evict = src.evict;
+  dst.restore = src.restore;
+  dst.page_in = src.page_in;
+  dst.setup = src.setup;
+  dst.total = src.total;
+  dst.committed_seconds = src.committed_seconds;
+  dst.slices_run = src.slices_run;
+  dst.groups_committed = src.groups_committed;
+  dst.early_committed = src.early_committed;
+  dst.evicted = src.evicted;
+  dst.loaded = src.loaded;
+  dst.read_bytes = src.read_bytes;
+  dst.read_submitted_bytes = src.read_submitted_bytes;
+  dst.occupancy_requested = src.occupancy_requested;
+  dst.retained_incoming_weight_bytes = src.retained_incoming_weight_bytes;
+  dst.retained_outgoing_weight_bytes = src.retained_outgoing_weight_bytes;
+  dst.evicted_weight_bytes = src.evicted_weight_bytes;
+  dst.displaced = src.displaced;
+  dst.reloaded_extents = src.reloaded_extents;
+  dst.reloaded_bytes = src.reloaded_bytes;
+  dst.spilled_bytes = src.spilled_bytes;
+  dst.dropped_graphs = src.dropped_graphs;
+  dst.requested = src.requested;
+  dst.ready = src.ready;
+}
+}  // namespace
+
 std::expected<bool, std::string> Server::PollSwap(SwapParts& parts) {
+  if (in_flight_swap_ != nullptr && parts.receipt_ && in_flight_swap_->receipt == parts.receipt_) {
+    return false;
+  }
+  if (parts.async_parts_ != nullptr) {
+    CopySwapTelemetry(parts, *parts.async_parts_);
+    parts.capture_failed_ = parts.capture_failed_ || parts.async_parts_->capture_failed_;
+    if (parts.ended_ == Clock::time_point{} && parts.async_parts_->ended_ != Clock::time_point{}) {
+      parts.ended_ = parts.async_parts_->ended_;
+    }
+    parts.async_parts_.reset();
+  }
   if (parts.capture_failed_)
     return Error("the swap's release measurement could not be funded or sealed");
   if (parts.finished_ || !parts.receipt_) return true;
@@ -85,7 +183,8 @@ std::expected<bool, std::string> Server::PollSwap(SwapParts& parts) {
     return Error("the swap's own backing releases made no progress for the node's quiet time");
   if (!snapshot.complete) return false;
   if (snapshot.quarantined != 0) return Error("the swap's backing release was quarantined");
-  parts.release = Seconds(snapshot.TailAfter(parts.ended_));
+  const Clock::time_point ended = parts.ended_ == Clock::time_point{} ? Clock::now() : parts.ended_;
+  parts.release = Seconds(snapshot.TailAfter(ended));
   parts.handed_off = snapshot.handed_off;
   parts.released_unused = snapshot.released_unused;
   parts.occupancy_released = snapshot.occupancy;
@@ -94,6 +193,19 @@ std::expected<bool, std::string> Server::PollSwap(SwapParts& parts) {
 }
 
 Status Server::FinishSwap(SwapParts& parts) {
+  if (in_flight_swap_ != nullptr && parts.receipt_ && in_flight_swap_->receipt == parts.receipt_) {
+    Status finished = FinishInFlightSwap();
+    if (parts.async_parts_ != nullptr) {
+      CopySwapTelemetry(parts, *parts.async_parts_);
+      parts.capture_failed_ = parts.capture_failed_ || parts.async_parts_->capture_failed_;
+      if (parts.ended_ == Clock::time_point{} &&
+          parts.async_parts_->ended_ != Clock::time_point{}) {
+        parts.ended_ = parts.async_parts_->ended_;
+      }
+      parts.async_parts_.reset();
+    }
+    if (!finished) return finished;
+  }
   for (;;) {
     const auto finished = PollSwap(parts);
     if (!finished) return std::unexpected(finished.error());
@@ -151,6 +263,9 @@ std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
 }
 
 Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
+  if (auto finished = FinishInFlightSwap(); !finished) {
+    Log(std::format("finishing in-flight swap before evicting {}: {}", m.name(), finished.error()));
+  }
   // Only what a swap moves: its weights and its conversation state (the
   // shared workspace and its own pinned runtime memory stay where they
   // are), with the zeroed backing its clears kept. State is written back
@@ -410,6 +525,7 @@ void Server::RunDeferredPrewarm(const std::function<bool()>& stop) {
 }
 
 Status Server::RecoverModel(Served& m) {
+  std::ignore = FinishInFlightSwap();
   if (!NodeHealthy()) {
     return Error("the node's scheduler faulted");
   }
@@ -526,6 +642,17 @@ Status Server::UndoSwap(Served& out, Served& in, std::span<const catalog::Extent
     return listed;
   if (!newly_resident.empty())
     if (auto evicted = node_.Evict(newly_resident); !evicted) return evicted;
+  const std::size_t protect_mark = activation_protect_.size();
+  struct ProtectGuard {
+    explicit ProtectGuard(std::vector<catalog::ExtentId>& p, std::size_t m) : protect(p), mark(m) {}
+    ProtectGuard(const ProtectGuard&) = delete;
+    ProtectGuard& operator=(const ProtectGuard&) = delete;
+    ProtectGuard(ProtectGuard&&) = delete;
+    ProtectGuard& operator=(ProtectGuard&&) = delete;
+    std::vector<catalog::ExtentId>& protect;
+    std::size_t mark;
+    ~ProtectGuard() { protect.resize(mark); }
+  } protect_guard{activation_protect_, protect_mark};
   for (const auto& [extent, generation] : out.everything().extents) {
     (void)generation;
     activation_protect_.push_back(extent);
@@ -1557,7 +1684,434 @@ struct Server::Activation {
   }
 };
 
+namespace {
+
+bool BuildIncomingSwapGroups(engine::PagedNode& node, const Served& m, int owner,
+                             std::vector<scheduler::LoadGroup>& groups, std::size_t& commit_after) {
+  groups.clear();
+  commit_after = 0;
+  if (!m.llm()) return false;
+  const auto& llm = static_cast<const Llm&>(m);
+  const auto weight_sets = llm.weight_sets();
+  if (weight_sets.empty() || weight_sets[0] == nullptr) return false;
+  const auto primary = weight_sets[0]->LayerGroups();
+  if (primary.empty()) return false;
+
+  const auto workspace = node.workspace_extents(owner);
+  const auto state = m.state();
+
+  std::set<catalog::ExtentId> classified;
+  for (const auto e : workspace) classified.insert(e);
+  for (const auto e : state) classified.insert(e);
+  for (const engine::PagedWeights* ws : weight_sets) {
+    if (ws == nullptr) continue;
+    for (const auto e : ws->extents()) classified.insert(e);
+  }
+  std::vector<catalog::ExtentId> runtime_extents;
+  for (const auto& [extent, gen] : m.everything().extents) {
+    (void)gen;
+    if (!classified.contains(extent)) runtime_extents.push_back(extent);
+  }
+
+  std::vector<std::pair<std::string, std::vector<catalog::ExtentId>>> layers;
+  if (!runtime_extents.empty()) {
+    layers.emplace_back("runtime", std::move(runtime_extents));
+  }
+  bool has_layer = false;
+  for (const auto& g : primary) {
+    std::string name;
+    switch (g.key.phase) {
+      case engine::WeightGroupKey::Phase::kPrelude:
+        name = "prelude";
+        break;
+      case engine::WeightGroupKey::Phase::kLayer:
+        name = std::format("layer_{}", g.key.layer);
+        has_layer = true;
+        break;
+      case engine::WeightGroupKey::Phase::kHead:
+        name = "head";
+        break;
+    }
+    layers.emplace_back(std::move(name), g.extents);
+  }
+  if (!has_layer) return false;
+  for (std::size_t i = 1; i < weight_sets.size(); ++i) {
+    if (weight_sets[i] == nullptr) continue;
+    layers.emplace_back(std::format("aux_{}", i), weight_sets[i]->extents());
+  }
+  groups = scheduler::BuildSwapGroups(m.everything(), workspace, state, layers);
+  if (groups.empty()) return false;
+  for (std::size_t i = 0; i < groups.size(); ++i) {
+    if (groups[i].name.starts_with("layer_")) {
+      commit_after = i;
+      break;
+    }
+  }
+  // Early commit only makes sense when at least one prefix group precedes
+  // layer_0 and at least one layer group follows the prefix.
+  return commit_after > 0 && commit_after < groups.size();
+}
+
+Status ValidateSwapGroupPlaces(engine::PagedNode& node, Served& m,
+                               const scheduler::LoadGroup& group,
+                               std::span<const catalog::ExtentId> managed_sorted = {}) {
+  std::vector<catalog::ExtentId> ids;
+  ids.reserve(group.closure.extents.size());
+  for (const auto& [extent, gen] : group.closure.extents) {
+    (void)gen;
+    ids.push_back(extent);
+  }
+  std::vector<catalog::ExtentId> owned_managed;
+  std::span<const catalog::ExtentId> managed = managed_sorted;
+  if (managed.empty()) {
+    owned_managed = m.paged().managed_extents();
+    std::ranges::sort(owned_managed);
+    managed = owned_managed;
+  }
+  std::size_t unpinned = 0;
+  engine::PlaceCheck check;
+  const auto checked = node.Call(
+      [&]() -> Status {
+        for (const catalog::ExtentId extent : ids) {
+          if (std::ranges::binary_search(managed, extent) &&
+              !node.scheduler().PlacePinned(extent)) {
+            ++unpinned;
+          }
+        }
+        if (m.llm()) {
+          for (const engine::PagedWeights* ws : static_cast<const Llm&>(m).weight_sets()) {
+            if (ws != nullptr) ws->CheckGroupPlaces(node.scheduler(), ids, check);
+          }
+        }
+        return {};
+      },
+      "validating incoming swap group places");
+  if (!checked) return checked;
+  if (unpinned != 0) {
+    return Error(std::format("{} of {}'s extents in group {} are not pinned at their places",
+                             unpinned, m.name(), group.name));
+  }
+  if (check.moved != 0) {
+    return Error(std::format("{} places moved in {}'s group {} (first: {})", check.moved, m.name(),
+                             group.name, check.first));
+  }
+  return {};
+}
+
+Status WaitForSwapProgress(engine::PagedNode& node,
+                           const std::shared_ptr<scheduler::GroupLoadProgress>& progress,
+                           base::WakeFlag& wake, const std::function<bool()>& done,
+                           std::string_view what) {
+  const auto quiet = node.quiet();
+  auto progressed = Clock::now();
+  std::uint64_t last_progress = node.progress();
+  while (!done()) {
+    wake.Consume();
+    if (done()) break;
+    (void)wake.WaitFor(std::chrono::milliseconds(10));
+    if (done()) break;
+    const std::uint64_t now_progress = node.progress();
+    if (now_progress != last_progress) {
+      last_progress = now_progress;
+      progressed = Clock::now();
+    } else if (quiet.count() > 0 && Clock::now() - progressed >= quiet) {
+      return Error(std::format("{}: no progress for {} ms", what, quiet.count()));
+    }
+    if (progress->done() && !done()) break;
+  }
+  return {};
+}
+
+}  // namespace
+
+Status Server::FinishInFlightSwap() {
+  if (!in_flight_swap_) return {};
+  auto swap = std::move(in_flight_swap_);
+  Served& m = *swap->m;
+  if (m.llm()) {
+    static_cast<Llm&>(m).set_layer_swap(nullptr);
+  }
+  const Status awaited = node_.AwaitSwap(swap->handle);
+  (void)node_.SetEvictionReceipt(std::move(swap->prev_receipt));
+  const auto sealed = node_.Call(
+      [&]() -> Status {
+        swap->receipt->Seal(node_.catalog().OccupancyOf(node_.domain()).Total().value());
+        return {};
+      },
+      "sealing an early-committed activation's release receipt");
+  swap->parts.capture_failed_ = swap->parts.capture_failed_ || !sealed;
+  if (sealed) release_tail_ = swap->receipt;
+
+  const auto account_pending = [&]() {
+    std::vector<std::optional<double>> priorities(models_.size());
+    std::vector<DisplacedWeights> by_model(models_.size());
+    std::ignore = node_.Call(
+        [&]() -> Status {
+          const auto gone = [&](catalog::ExtentId extent, std::optional<std::uint64_t> generation) {
+            const auto view = node_.catalog().Describe(extent);
+            return view && (!generation || view->content_generation == *generation) &&
+                   (view->state == catalog::ExtentState::kNonresident ||
+                    node_.scheduler().EvictionUnmapped(extent));
+          };
+          for (const auto& selected : swap->pending.selected) {
+            if (!gone(selected.extent, selected.generation)) continue;
+            swap->parts.evicted_weight_bytes += selected.candidate.bytes;
+            if (const auto owner = selected.candidate.owner; owner < by_model.size()) {
+              ++by_model[owner].extents;
+              by_model[owner].bytes += selected.candidate.bytes;
+              priorities[owner] =
+                  std::max(priorities[owner].value_or(selected.priority), selected.priority);
+            }
+          }
+          for (std::size_t i = 0; i < swap->whole.size(); ++i) {
+            if (!gone(swap->whole[i], std::nullopt)) continue;
+            const auto [owner, bytes] = swap->whole_owners[i];
+            swap->parts.evicted_weight_bytes += bytes;
+            ++by_model[owner].extents;
+            by_model[owner].bytes += bytes;
+          }
+          return {};
+        },
+        "accounting completed or parked weight evictions after early commit");
+    for (const auto& priority : priorities)
+      if (priority) memory::RaiseReclaimInflation(*priority);
+    for (std::size_t i = 0; i < by_model.size(); ++i)
+      AddDisplaced(swap->parts.displaced, models_[i]->name(), by_model[i].extents,
+                   by_model[i].bytes);
+  };
+  account_pending();
+
+  const auto rekeep_incoming = [&]() {
+    if (!swap->restoring || !swap->state_was_spilled || swap->saved_state.extents.empty() ||
+        !m.llm())
+      return;
+    bool intact = true;
+    const auto checked = node_.Call(
+        [&]() -> Status {
+          for (const auto& [extent, generation] : swap->saved_state.extents) {
+            const auto view = node_.catalog().Describe(extent);
+            intact = intact && view && view->content_generation == generation &&
+                     view->state == catalog::ExtentState::kNonresident && !view->discarded;
+          }
+          return {};
+        },
+        "proving a failed incoming load still has whole saved generations");
+    if (!checked || !intact) return;
+    Server::WroteBack(m);
+  };
+
+  const int outcome = swap->handle.done.outcome.load(std::memory_order_acquire);
+  const bool swap_failed = !awaited || !swap->handle.progress || swap->handle.progress->failed() ||
+                           outcome != static_cast<int>(scheduler::TaskOutcome::kSucceeded);
+  const auto unwind_failed_swap = [&](std::string err) -> Status {
+    const auto stream = m.paged().stream();
+    if (node_.InRequest(stream)) {
+      std::ignore = node_.EndRequest(stream);
+    }
+    if (node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) ==
+        swap->writes_before) {
+      spill_writes_.Refund(swap->write_back_bytes);
+    }
+    if (swap->parts.with_state && swap->outgoing_model != nullptr) {
+      swap->outgoing_model->StateWrittenBack(false);
+      Server::ClearWrittenBack(*swap->outgoing_model);
+    }
+    if (swap->outgoing_model != nullptr) {
+      if (auto undone = UndoSwap(*swap->outgoing_model, m, swap->preexisting); undone) {
+        SetResident(swap->outgoing_model);
+        Log(std::format("post-commit swap {} -> {} failed and was undone: {}",
+                        swap->outgoing_model->name(), m.name(), err));
+      } else {
+        Log(
+            std::format("post-commit swap {} -> {} failed ({}) and could not be undone ({}): no "
+                        "model is resident until the next one loads whole",
+                        swap->outgoing_model->name(), m.name(), err, undone.error()));
+        SetResident(nullptr);
+        if (swap->parts.with_state && !swap->saved_outgoing.extents.empty()) {
+          std::vector<catalog::ExtentId> restored;
+          auto proved = node_.Call(
+              [&]() -> Status {
+                for (const auto& [extent, generation] : swap->saved_outgoing.extents) {
+                  const auto view = node_.catalog().Describe(extent);
+                  const auto* source = node_.scheduler().SourceOf(extent);
+                  if (!view || view->content_generation != generation ||
+                      view->saved_generation != generation || view->discarded ||
+                      source == nullptr || !source->write_back ||
+                      (view->state != catalog::ExtentState::kResident &&
+                       view->state != catalog::ExtentState::kNonresident)) {
+                    return Error("outgoing saved generations cannot be proven after failed undo");
+                  }
+                  if (view->state == catalog::ExtentState::kResident) {
+                    restored.push_back(extent);
+                  } else if (!view->preserved) {
+                    return Error("outgoing saved state is not preserved");
+                  }
+                }
+                return {};
+              },
+              "proving the completed outgoing spill after failed post-commit undo");
+          if (proved && !restored.empty()) {
+            proved = node_.Evict(restored, {.unchanged = true});
+          }
+          if (proved) {
+            proved = node_.Call(
+                [&]() -> Status {
+                  for (const auto& [extent, generation] : swap->saved_outgoing.extents) {
+                    const auto view = node_.catalog().Describe(extent);
+                    if (!view || view->content_generation != generation ||
+                        view->saved_generation != generation || !view->preserved ||
+                        view->state != catalog::ExtentState::kNonresident) {
+                      return Error("outgoing state did not retire wholly to its saved generations");
+                    }
+                  }
+                  return {};
+                },
+                "checking whole outgoing spill retirement after failed post-commit undo");
+          }
+          if (proved) {
+            if (swap->outgoing_model->HasRetainedState()) {
+              Server::WroteBack(*swap->outgoing_model);
+            } else {
+              swap->outgoing_model->StateWrittenBack(false);
+              Server::ClearWrittenBack(*swap->outgoing_model);
+            }
+          } else {
+            Log(std::format("failed post-commit undo's outgoing state was not kept: {}",
+                            proved.error()));
+          }
+        }
+      }
+      if (swap->incoming_was_active) {
+        std::ignore = EvictPaged(m, /*weights=*/false);
+      }
+      rekeep_incoming();
+    } else {
+      const std::set<catalog::ExtentId> cached(swap->preexisting.begin(), swap->preexisting.end());
+      std::vector<catalog::ExtentId> newly_loaded;
+      std::ignore = node_.Call(
+          [&]() -> Status {
+            for (const auto& [extent, gen] : m.everything().extents) {
+              (void)gen;
+              const auto view = node_.catalog().Describe(extent);
+              if (!cached.contains(extent) && view &&
+                  view->state == catalog::ExtentState::kResident) {
+                newly_loaded.push_back(extent);
+              }
+            }
+            return {};
+          },
+          "listing newly loaded extents of a failed early-committed first load");
+      if (!newly_loaded.empty()) std::ignore = node_.Evict(newly_loaded);
+      SetResident(nullptr);
+      rekeep_incoming();
+    }
+    DeactivateIdleModels();
+    swap->parts.ended_ = Clock::now();
+    swap->parts.slices_run = swap->layer_ctx.slices_run;
+    last_swap_slices_run_ = swap->parts.slices_run;
+    if (swap->caller_parts != nullptr) {
+      CopySwapTelemetry(*swap->caller_parts, swap->parts);
+      swap->caller_parts->capture_failed_ = swap->parts.capture_failed_;
+      swap->caller_parts->ended_ = swap->parts.ended_;
+    }
+    if (base::trace::Enabled()) TraceSwap(swap->parts, swap->parts.ended_);
+    return Error(std::move(err));
+  };
+
+  if (swap_failed) {
+    std::string why = !awaited ? awaited.error() : "a later load group failed after commit";
+    return unwind_failed_swap(std::move(why));
+  }
+
+  std::vector<catalog::ExtentId> managed_sorted = m.paged().managed_extents();
+  std::ranges::sort(managed_sorted);
+  for (std::size_t g = 0; g < swap->handle.groups.size(); ++g) {
+    if (g < swap->validated_groups.size() && swap->validated_groups[g]) continue;
+    if (auto valid = ValidateSwapGroupPlaces(node_, m, swap->handle.groups[g], managed_sorted);
+        !valid) {
+      return unwind_failed_swap(valid.error());
+    }
+    if (g < swap->validated_groups.size()) swap->validated_groups[g] = true;
+  }
+  if (auto after = m.AfterLoad(); !after) {
+    return unwind_failed_swap(std::format("{} after its load: {}", m.name(), after.error()));
+  }
+  if (auto places = m.CheckPlaces(); !places) {
+    return unwind_failed_swap(std::format("{}'s places: {}", m.name(), places.error()));
+  }
+
+  // All groups loaded and validated cleanly: finish accounting and commit.
+  if (swap->parts.with_state) spill_writes_.Wrote(swap->write_back_bytes);
+  swap->evicted = swap->handle.report.evicted == Clock::time_point{} ? swap->evicted
+                                                                     : swap->handle.report.evicted;
+  swap->loaded =
+      swap->handle.report.loaded == Clock::time_point{} ? Clock::now() : swap->handle.report.loaded;
+  swap->parts.evicted += swap->handle.report.evictions;
+  swap->parts.loaded = swap->handle.report.loads;
+  swap->parts.evict = Seconds(swap->evicted - swap->parts.requested);
+  Clock::time_point restored = swap->evicted;
+  if (swap->restoring) {
+    restored = std::max(restored, times_.Latest(m.state()));
+    swap->parts.restore = Seconds(restored - swap->evicted);
+  }
+  swap->parts.page_in = Seconds(swap->loaded - restored);
+  swap->parts.read_bytes = node_.counting().read_completed_bytes.load() - swap->completed_before;
+  swap->parts.read_submitted_bytes =
+      node_.counting().read_submitted_bytes.load() - swap->submitted_before;
+  swap->parts.reloaded_extents = swap->reloading_extents;
+  swap->parts.reloaded_bytes = swap->reloading_bytes;
+  swap->parts.slices_run = swap->layer_ctx.slices_run;
+  if (swap->outgoing_model != nullptr) {
+    std::ignore = node_.Call(
+        [&]() -> Status {
+          for (const auto extent : swap->outgoing_model->weights()) {
+            const auto view = node_.catalog().Describe(extent);
+            if (view && view->state == catalog::ExtentState::kResident)
+              swap->parts.retained_outgoing_weight_bytes += view->descriptor.size.value();
+          }
+          return {};
+        },
+        "measuring actual retained outgoing weights after early commit");
+  }
+  if (swap->restoring) Server::ClearWrittenBack(m);
+  page_read_bytes_ += swap->parts.read_bytes;
+  page_read_seconds_ += swap->parts.page_in + swap->parts.restore;
+  if (swap->parts.read_bytes > 0 && (swap->parts.page_in + swap->parts.restore) > 0.0) {
+    pager_tuning_.ObserveWeightReadTransfer(swap->parts.read_bytes,
+                                            swap->parts.page_in + swap->parts.restore);
+  }
+  swap->parts.ready = Clock::now();
+  swap->parts.setup = Seconds(swap->parts.ready - swap->loaded);
+  swap->parts.total = Seconds(swap->parts.ready - swap->parts.requested);
+  swap->parts.ended_ = swap->parts.ready;
+  last_swap_slices_run_ = swap->parts.slices_run;
+  if (swap->caller_parts != nullptr) {
+    CopySwapTelemetry(*swap->caller_parts, swap->parts);
+    swap->caller_parts->capture_failed_ = swap->parts.capture_failed_;
+    swap->caller_parts->ended_ = swap->parts.ended_;
+  }
+  if (base::trace::Enabled()) TraceSwap(swap->parts, swap->parts.ended_);
+  DeactivateIdleModels();
+
+  // Upgrade any open progressive loading request on this stream to the full
+  // closure lease for subsequent prefill chunks and decode.
+  const auto stream = m.paged().stream();
+  if (node_.InLoadingRequest(stream)) {
+    if (auto ended = node_.EndRequest(stream); !ended) return ended;
+    if (auto opened =
+            node_.BeginRequest(stream, m.request_closure(), std::format("{}'s request", m.name()));
+        !opened) {
+      return opened;
+    }
+  }
+  return {};
+}
+
 Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_state) {
+  if (auto prev = FinishInFlightSwap(); !prev) {
+    Log(std::format("previous in-flight swap ended with error before activating {}: {}", m.name(),
+                    prev.error()));
+  }
   // Records' hashing waits while a swap moves the models (StateKeeper::
   // Quiet): their reads and the swap's share the drive.
   const StateKeeper::Quiet quiet(keeper_.get());
@@ -1590,7 +2144,9 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     Server& server;
     SwapParts& parts;
     std::shared_ptr<scheduler::EvictionReceipt> previous;
+    bool handed_off = false;
     ~Measurement() {
+      if (handed_off) return;
       parts.ended_ = parts.ready == Clock::time_point{} ? Clock::now() : parts.ready;
       if (base::trace::Enabled()) TraceSwap(parts, parts.ended_);
       if (parts.diagnostic.enabled) {
@@ -1630,7 +2186,10 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     IdleFiles(IdleFiles&&) = delete;
     IdleFiles& operator=(IdleFiles&&) = delete;
     Server& server;
-    ~IdleFiles() { server.DeactivateIdleModels(); }
+    bool handed_off = false;
+    ~IdleFiles() {
+      if (!handed_off) server.DeactivateIdleModels();
+    }
   } idle_files{*this};
   if (options_.diagnostic_budget_cap_bytes) {
     parts.diagnostic.enabled = true;
@@ -1642,8 +2201,271 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   }
   Activation activation(*this, m, parts, spill_state);
   if (auto prepared = activation.SnapshotIncoming(); !prepared) return prepared;
+  // M6 P5c2: attempt grouped early-commit swap when opted in.
+  const auto try_early_commit = [&](std::vector<catalog::ExtentId>& victims,
+                                    bool is_swap) -> std::optional<Status> {
+    if (!options_.per_layer_swap_overlap || !m.llm() || activation.co_resident ||
+        activation.reloading_extents == 0) {
+      return std::nullopt;
+    }
+    const int owner = static_cast<int>(
+        std::ranges::find_if(models_, [&](const auto& owned) { return owned.get() == &m; }) -
+        models_.begin());
+    std::vector<scheduler::LoadGroup> groups;
+    std::size_t commit_after = 0;
+    if (!BuildIncomingSwapGroups(node_, m, owner, groups, commit_after)) {
+      return std::nullopt;
+    }
+    if (is_swap && !activation.unchanged.empty()) {
+      if (auto r = node_.Evict(activation.unchanged, {.unchanged = true}); !r) {
+        activation.RefundWriteBack();
+        if (outgoing != nullptr) {
+          activation.outgoing_model->StateWrittenBack(false);
+          Server::ClearWrittenBack(*activation.outgoing_model);
+        }
+        if (outgoing != nullptr &&
+            !UndoSwap(*activation.outgoing_model, m, activation.preexisting)) {
+          activation.Revert(nullptr);
+        }
+        activation.RekeepIncoming();
+        return r;
+      }
+    }
+    std::vector<catalog::ExtentId> release;
+    if (auto partition = activation.PartitionBacking(victims, release); !partition) {
+      if (is_swap) {
+        activation.RefundWriteBack();
+        if (outgoing != nullptr &&
+            !UndoSwap(*activation.outgoing_model, m, activation.preexisting)) {
+          activation.Revert(nullptr);
+        }
+      }
+      activation.RekeepIncoming();
+      return partition;
+    }
+    std::unique_ptr<InFlightSwap, InFlightSwapDeleter> in_flight(new InFlightSwap());
+    in_flight->m = &m;
+    in_flight->outgoing_model = activation.outgoing_model;
+    in_flight->handle.out = std::move(victims);
+    in_flight->handle.in = m.everything();
+    in_flight->handle.release = std::move(release);
+    in_flight->handle.weights = activation.SelectedWeights();
+    in_flight->handle.groups = std::move(groups);
+    in_flight->handle.progress =
+        std::make_shared<scheduler::GroupLoadProgress>(in_flight->handle.groups, commit_after);
+    in_flight->receipt = parts.receipt_;
+    in_flight->prev_receipt = measurement.previous;
+    in_flight->preexisting = activation.preexisting;
+    in_flight->saved_state = activation.saved_state;
+    in_flight->saved_outgoing = activation.saved_outgoing;
+    in_flight->commit_after = commit_after;
+    in_flight->validated_groups.assign(in_flight->handle.groups.size(), false);
+    in_flight->pending = std::move(activation.pending);
+    in_flight->whole = activation.whole;
+    in_flight->whole_owners = activation.whole_owners;
+    in_flight->reloading_extents = activation.reloading_extents;
+    in_flight->reloading_bytes = activation.reloading_bytes;
+    in_flight->completed_before = activation.completed_before;
+    in_flight->submitted_before = activation.submitted_before;
+    in_flight->writes_before =
+        node_.counting().write_submitted_bytes.load(std::memory_order_relaxed);
+    in_flight->write_back_bytes = activation.write_back_bytes;
+    in_flight->restoring = activation.restoring;
+    in_flight->state_was_spilled = activation.state_was_spilled;
+    in_flight->incoming_was_active = activation.incoming_was_active;
+    in_flight->evicted = activation.evicted;
+    in_flight->parts.from = parts.from;
+    in_flight->parts.to = parts.to;
+    in_flight->parts.requested = parts.requested;
+    in_flight->parts.with_state = parts.with_state;
+    in_flight->parts.spilled_bytes = parts.spilled_bytes;
+    in_flight->parts.dropped_graphs = parts.dropped_graphs;
+    in_flight->parts.occupancy_requested = parts.occupancy_requested;
+    in_flight->parts.retained_incoming_weight_bytes = parts.retained_incoming_weight_bytes;
+    in_flight->parts.early_committed = true;
+    auto shared_parts = std::make_shared<SwapParts>();
+    in_flight->caller_parts = shared_parts;
+    parts.async_parts_ = std::move(shared_parts);
+
+    activation.UnkeepIncoming();
+    if (auto submitted = node_.SubmitSwap(in_flight->handle, handoff_); !submitted) {
+      if (is_swap) {
+        if (node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) ==
+            in_flight->writes_before) {
+          spill_writes_.Refund(in_flight->write_back_bytes);
+        }
+        if (parts.with_state && activation.outgoing_model != nullptr) {
+          activation.outgoing_model->StateWrittenBack(false);
+          Server::ClearWrittenBack(*activation.outgoing_model);
+        }
+        if (activation.outgoing_model != nullptr &&
+            !UndoSwap(*activation.outgoing_model, m, activation.preexisting)) {
+          activation.KeepOutgoingAfterFailedUndo();
+          activation.Revert(nullptr);
+        }
+      }
+      activation.RekeepIncoming();
+      return submitted;
+    }
+
+    const auto progress = in_flight->handle.progress;
+    const Status waited = WaitForSwapProgress(
+        node_, progress, progress->commit_wake(),
+        [&]() { return progress->committed() || progress->done() || progress->failed(); },
+        "waiting for swap commit prefix");
+    if (!waited || !progress->committed() || progress->failed()) {
+      node_.CancelSwap(in_flight->handle);
+      std::ignore = node_.AwaitSwap(in_flight->handle);
+      in_flight->parts.ended_ = Clock::now();
+      in_flight->parts.evicted += in_flight->handle.report.evictions;
+      in_flight->parts.loaded = in_flight->handle.report.loads;
+      if (is_swap) {
+        if (node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) ==
+            in_flight->writes_before) {
+          spill_writes_.Refund(in_flight->write_back_bytes);
+        }
+        if (parts.with_state && activation.outgoing_model != nullptr) {
+          activation.outgoing_model->StateWrittenBack(false);
+          Server::ClearWrittenBack(*activation.outgoing_model);
+        }
+        if (activation.outgoing_model != nullptr) {
+          if (!UndoSwap(*activation.outgoing_model, m, activation.preexisting)) {
+            activation.KeepOutgoingAfterFailedUndo();
+            activation.Revert(nullptr);
+          }
+        } else {
+          std::ignore = activation.DiscardNewIncoming();
+        }
+      } else {
+        std::ignore = activation.DiscardNewIncoming();
+      }
+      activation.RekeepIncoming();
+      return !waited ? waited : Error("incoming swap failed before commit prefix became resident");
+    }
+
+    // Validate every group in the commit prefix before marking resident.
+    std::vector<catalog::ExtentId> managed_sorted = m.paged().managed_extents();
+    std::ranges::sort(managed_sorted);
+    for (std::size_t g = 0; g < commit_after; ++g) {
+      if (auto valid =
+              ValidateSwapGroupPlaces(node_, m, in_flight->handle.groups[g], managed_sorted);
+          !valid) {
+        node_.CancelSwap(in_flight->handle);
+        std::ignore = node_.AwaitSwap(in_flight->handle);
+        if (is_swap && node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) ==
+                           in_flight->writes_before) {
+          spill_writes_.Refund(in_flight->write_back_bytes);
+        }
+        if (parts.with_state && activation.outgoing_model != nullptr) {
+          activation.outgoing_model->StateWrittenBack(false);
+          Server::ClearWrittenBack(*activation.outgoing_model);
+        }
+        if (activation.outgoing_model != nullptr) {
+          if (!UndoSwap(*activation.outgoing_model, m, activation.preexisting)) {
+            activation.KeepOutgoingAfterFailedUndo();
+            activation.Revert(nullptr);
+          }
+        } else {
+          std::ignore = activation.DiscardNewIncoming();
+        }
+        activation.RekeepIncoming();
+        return valid;
+      }
+      in_flight->validated_groups[g] = true;
+      for (const auto& entry_pair : in_flight->handle.groups[g].closure.extents) {
+        in_flight->committed_prefix.extents.push_back(entry_pair);
+      }
+    }
+    std::ranges::sort(in_flight->committed_prefix.extents, {},
+                      &std::pair<catalog::ExtentId, std::uint64_t>::first);
+    in_flight->committed_prefix.extents.erase(
+        std::ranges::unique(in_flight->committed_prefix.extents,
+                            [](const auto& a, const auto& b) { return a.first == b.first; })
+            .begin(),
+        in_flight->committed_prefix.extents.end());
+
+    const auto [committed_at, groups_committed] = progress->CommitRecord();
+    in_flight->parts.committed_seconds = Seconds(committed_at - parts.requested);
+    in_flight->parts.groups_committed = groups_committed;
+    parts.early_committed = true;
+    parts.committed_seconds = in_flight->parts.committed_seconds;
+    parts.groups_committed = groups_committed;
+
+    // Publish outgoing and switch residency to incoming; later layer groups
+    // continue paging in on the scheduler/copy lanes while the first prefill
+    // unit runs slice by slice.
+    activation.PublishOutgoing();
+    SetResident(&m);
+    if (options_.deferred_prewarm) {
+      deferred_prewarm_ = &m;  // never run full Prewarm while layers remain in flight
+    }
+
+    // Wire driver-thread LayerSwapContext callbacks onto the runner.
+    in_flight->layer_ctx.progress = progress;
+    in_flight->layer_ctx.groups = in_flight->handle.groups;
+    in_flight->layer_ctx.commit_after = commit_after;
+    in_flight->layer_ctx.wait_group = [this, progress](std::size_t g) -> Status {
+      const Status waited_g = WaitForSwapProgress(
+          node_, progress, progress->group_wake(),
+          [&]() {
+            const auto st = progress->StatusOf(g).state;
+            return st == scheduler::GroupState::kReady || st == scheduler::GroupState::kFailed ||
+                   progress->done();
+          },
+          std::format("waiting for incoming swap group {}", g));
+      if (!waited_g) return waited_g;
+      const auto st = progress->StatusOf(g);
+      if (st.state != scheduler::GroupState::kReady) {
+        return Error(std::format("incoming swap group {} ({}) failed after commit", g, st.name));
+      }
+      return {};
+    };
+    in_flight->layer_ctx.validate_group = [this](std::size_t g) -> Status {
+      if (!in_flight_swap_ || g >= in_flight_swap_->handle.groups.size()) {
+        return Error("in-flight swap state disappeared during group validation");
+      }
+      if (in_flight_swap_->validated_groups[g]) return {};
+      if (auto valid = ValidateSwapGroupPlaces(node_, *in_flight_swap_->m,
+                                               in_flight_swap_->handle.groups[g]);
+          !valid) {
+        return valid;
+      }
+      in_flight_swap_->validated_groups[g] = true;
+      return {};
+    };
+    in_flight->layer_ctx.finish = [this]() -> Status { return FinishInFlightSwap(); };
+
+    static_cast<Llm&>(m).set_layer_swap(&in_flight->layer_ctx);
+    in_flight_swap_ = std::move(in_flight);
+    measurement.handed_off = true;
+    idle_files.handed_off = true;
+    if (fail_after_commit_for_test_ && commit_after < in_flight_swap_->handle.groups.size()) {
+      progress->MarkFailed(commit_after, scheduler::WorkError::kUnavailable);
+    }
+    // Fast path: if every group already completed before returning, finalize now.
+    if (progress->done()) {
+      Status finished = FinishInFlightSwap();
+      if (parts.async_parts_ != nullptr) {
+        CopySwapTelemetry(parts, *parts.async_parts_);
+        parts.capture_failed_ = parts.capture_failed_ || parts.async_parts_->capture_failed_;
+        if (parts.ended_ == Clock::time_point{} &&
+            parts.async_parts_->ended_ != Clock::time_point{}) {
+          parts.ended_ = parts.async_parts_->ended_;
+        }
+        parts.async_parts_.reset();
+      }
+      return finished;
+    }
+    return Status{};
+  };
+
   if (outgoing == nullptr) {
     if (auto prepared = activation.PrepareFirstLoad(); !prepared) return prepared;
+    if (options_.per_layer_swap_overlap) {
+      std::vector<catalog::ExtentId> victims = activation.whole;
+      for (const auto& selected : activation.pending.selected) victims.push_back(selected.extent);
+      if (auto early = try_early_commit(victims, /*is_swap=*/false)) return *early;
+    }
     if (auto loaded = activation.LoadFirst(); !loaded) return loaded;
   } else if (auto ended = activation.EndOutgoing(); !ended) {
     return ended;
@@ -1657,6 +2479,9 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     return Error(std::format("{} does not fit beside the models whose cohorts run", m.name()));
   } else {
     if (auto prepared = activation.PrepareOutgoing(); !prepared) return prepared;
+    if (options_.per_layer_swap_overlap) {
+      if (auto early = try_early_commit(activation.extents, /*is_swap=*/true)) return *early;
+    }
     if (auto swapped = activation.SwapResident(); !swapped) return swapped;
   }
   activation.AccountTransfer();

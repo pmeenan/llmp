@@ -371,6 +371,9 @@ class CountingStorage final : public providers::Storage {
   // not yet harvested) was submitted; none when nothing is. Any thread.
   std::optional<std::chrono::steady_clock::time_point> oldest_in_flight() const;
 
+  // Test hook (M6 P5c2): when set, subsequent read requests fail with -EIO in
+  // Harvest so post-commit swap unwind (UndoSwap) can be tested
+  // deterministically on real storage lanes.
   std::atomic<std::uint64_t> requests{0};
   std::atomic<std::uint64_t> pieces{0};
   // Actual storage reads, independently of write-backs and zero-fill loads.
@@ -990,6 +993,46 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   Status Swap(std::vector<catalog::ExtentId> out, const catalog::Closure& in, bool handoff,
               scheduler::SwapReport& report, std::vector<catalog::ExtentId> release = {},
               catalog::Closure weights = {});
+  // Asynchronous grouped swap (M6 P5c2): caller owns `handle` until
+  // AwaitSwap returns (completion-aware lifetime, D-048).
+  struct AsyncSwapHandle {
+    std::vector<catalog::ExtentId> out;
+    catalog::Closure in;
+    std::vector<catalog::ExtentId> release;
+    catalog::Closure weights;
+    std::vector<scheduler::LoadGroup> groups;
+    std::shared_ptr<scheduler::GroupLoadProgress> progress;
+    scheduler::ProgramDone done;
+    scheduler::SwapReport report;
+    std::uint64_t request_id = 0;
+    std::uint64_t requests_ended = 0;
+    bool submitted = false;
+    bool awaited = false;
+  };
+  Status SubmitSwap(AsyncSwapHandle& handle, bool handoff);
+  Status AwaitSwap(AsyncSwapHandle& handle);
+  void CancelSwap(AsyncSwapHandle& handle);
+  // Opens a progressive loading request on `stream` holding HoldLoadingLease
+  // on `committed_prefix` (M6 P5c2; D-008). Slices execute via SliceJob.
+  Status BeginLoadingRequest(std::uint32_t stream, const catalog::Closure& committed_prefix,
+                             std::string_view what,
+                             std::span<const catalog::ExtentId> deferred_extents = {});
+  // Executes one slice of a loading request opened by BeginLoadingRequest:
+  // extends the lease with `group_closure`, enforces `required_extents` are
+  // resident and leased (pager invariant 1), and waits on `wait_events`.
+  Status SliceJob(const catalog::Closure& group_closure,
+                  std::span<const catalog::ExtentId> required_extents,
+                  std::span<const std::shared_ptr<scheduler::GroupEvent>> wait_events,
+                  scheduler::DeviceJob job, std::string_view what, std::uint32_t stream,
+                  JobReport* report = nullptr);
+  Status RefreshLoadingRequest(std::uint32_t stream, const catalog::Closure& closure,
+                               bool* over_budget);
+  Status SliceJobImpl(const catalog::Closure& group_closure,
+                      std::span<const catalog::ExtentId> required_extents,
+                      std::span<const std::shared_ptr<scheduler::GroupEvent>> wait_events,
+                      scheduler::DeviceJob job, std::string_view what, std::uint32_t stream,
+                      JobReport* report);
+  bool InLoadingRequest(std::uint32_t stream) const;
   // The scheduler's counters, read on its thread.
   std::expected<scheduler::SchedulerStats, std::string> Stats();
   // The backing lane's atomic/mutex counters, without a scheduler call.
@@ -1384,6 +1427,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     std::uint64_t request = 0;
     scheduler::ProgramDone done;
     scheduler::RequestChannel channel;
+    // Set only for progressive loading requests (BeginLoadingRequest, M6 P5c2).
+    std::unique_ptr<scheduler::LoadingRequestChannel> loading_channel;
+    // Extents owned by still-loading swap groups (>= commit_after).
+    std::vector<catalog::ExtentId> deferred_extents;
     // Direct steps: the request was cancelled (its task ends; no step may
     // follow), or a step's end can never be proven (its lease kept).
     bool cancelled = false;

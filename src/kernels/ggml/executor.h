@@ -156,6 +156,13 @@ class BoundGraph {
       std::span<const ggml_tensor* const> changed);
   std::expected<void, KernelFailure> RunRange(LaunchContext& launch, std::size_t first,
                                               std::size_t end) const;
+  // Runs contiguous steps [first, end) of a non-routed graph (M6 P5c2; shared
+  // with M7 layer-major prefill). Caller keeps the launch exclusive across
+  // slices and ensures slice boundaries do not split a concurrent-lane region.
+  std::expected<void, KernelFailure> RunSlice(LaunchContext& launch, std::size_t first,
+                                              std::size_t end) const;
+  std::expected<void, KernelFailure> RunRangeImpl(LaunchContext& launch, std::size_t first,
+                                                  std::size_t end) const;
   bool routed_ = false;
   struct Step {
     std::variant<Kernel, RmsNormMulKernel, std::unique_ptr<BoundSelectedCall>> kernel;

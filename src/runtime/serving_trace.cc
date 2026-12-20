@@ -41,6 +41,13 @@ void TraceSwap(const SwapParts& parts, Clock::time_point ended) {
   swap.Add("dropped_graphs", parts.dropped_graphs);
   swap.Add("with_state", parts.with_state ? 1U : 0U);
   swap.Add("reloaded_bytes", parts.reloaded_bytes);
+  if (parts.early_committed) {
+    swap.Add("early_committed", 1U);
+    swap.Add("committed_us",
+             static_cast<std::uint64_t>(std::max(0.0, parts.committed_seconds * 1e6)));
+    swap.Add("groups_committed", parts.groups_committed);
+    swap.Add("slices_run", parts.slices_run);
+  }
   trace::Process().Record(swap);
   for (const DisplacedWeights& d : parts.displaced) {
     trace::Event displaced{};

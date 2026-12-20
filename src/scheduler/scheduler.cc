@@ -682,6 +682,78 @@ std::expected<catalog::LeaseId, WorkError> Scheduler::HoldLoadingLease(
   return *lease;
 }
 
+std::expected<void, WorkError> Scheduler::ExtendLeaseGroup(TaskId task, catalog::LeaseId lease,
+                                                           const catalog::Closure& closure) {
+  const auto found = held_.find(lease);
+  if (found == held_.end() || found->second.task != task) {
+    return std::unexpected(WorkError::kInvalid);
+  }
+  Held& held = found->second;
+  if (held.ending) {
+    return std::unexpected(WorkError::kClosed);
+  }
+  if (held.failed) {
+    return std::unexpected(WorkError::kUnavailable);
+  }
+  // Validate every new extent before mutating the catalog lease.
+  std::vector<std::pair<catalog::ExtentId, std::uint64_t>> to_add;
+  to_add.reserve(closure.extents.size());
+  for (const auto& [extent, generation] : closure.extents) {
+    if (std::ranges::binary_search(held.loading, extent, {},
+                                   &std::pair<catalog::ExtentId, std::uint64_t>::first)) {
+      return std::unexpected(WorkError::kNotResident);
+    }
+    if (std::ranges::binary_search(held.extents, extent)) {
+      const auto view = catalog_.Describe(extent);
+      if (!view || view->state != catalog::ExtentState::kResident ||
+          view->content_generation != generation || view->discarded) {
+        return std::unexpected(WorkError::kStale);
+      }
+      continue;
+    }
+    const auto view = catalog_.Describe(extent);
+    if (!view) {
+      return std::unexpected(WorkError::kUnavailable);
+    }
+    switch (view->state) {
+      case catalog::ExtentState::kResident:
+        if (view->content_generation != generation || view->discarded) {
+          return std::unexpected(WorkError::kStale);
+        }
+        to_add.emplace_back(extent, generation);
+        break;
+      case catalog::ExtentState::kLoading:
+      case catalog::ExtentState::kNonresident:
+        return std::unexpected(WorkError::kNotResident);
+      case catalog::ExtentState::kEvicting:
+        return std::unexpected(WorkError::kBusy);
+      case catalog::ExtentState::kQuarantined:
+        return std::unexpected(WorkError::kUnavailable);
+    }
+  }
+  std::ranges::sort(to_add, {}, &std::pair<catalog::ExtentId, std::uint64_t>::first);
+  for (std::size_t i = 1; i < to_add.size(); ++i) {
+    if (to_add[i].first == to_add[i - 1].first && to_add[i].second != to_add[i - 1].second) {
+      return std::unexpected(WorkError::kStale);
+    }
+  }
+  to_add.erase(
+      std::ranges::unique(to_add, [](const auto& a, const auto& b) { return a.first == b.first; })
+          .begin(),
+      to_add.end());
+  for (const auto& [extent, generation] : to_add) {
+    const auto extended = catalog_.ExtendLease(lease, extent, generation);
+    if (!extended) {
+      return std::unexpected(ErrorOf(extended.error()));
+    }
+    const auto ins = std::ranges::lower_bound(held.extents, extent);
+    if (ins == held.extents.end() || *ins != extent) {
+      held.extents.insert(ins, extent);
+    }
+  }
+  return {};
+}
+
 std::expected<void, WorkError> Scheduler::CheckRequestLease(std::uint64_t request,
                                                             catalog::LeaseId lease) {
   const auto found = held_.find(lease);

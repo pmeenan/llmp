@@ -4956,6 +4956,213 @@ TEST_P(CopyLaneTest, LaunchWorkWaitsOnPendingGroupEventBeforeCopyCompletes) {
   EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
 }
 
+TEST_P(PageInTest, GroupLoadProgressMarkFailedSignalsCommitAndGroupWake) {
+  Build();
+  const Closure closure = Of({0, 1});
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(closure, std::vector<ExtentId>{extents_[0]}, {}, {});
+  ASSERT_EQ(groups.size(), 2U);
+  llmp::scheduler::GroupLoadProgress progress(groups, /*commit_after_groups=*/1);
+  ASSERT_TRUE(progress.MarkFailed(0, WorkError::kUnavailable, extents_[0]));
+  EXPECT_TRUE(progress.commit_wake().WaitFor(std::chrono::milliseconds(50)));
+  EXPECT_TRUE(progress.group_wake().WaitFor(std::chrono::milliseconds(50)));
+  EXPECT_TRUE(progress.failed());
+  EXPECT_EQ(progress.StatusOf(0).state, llmp::scheduler::GroupState::kFailed);
+  EXPECT_EQ(progress.StatusOf(0).failed_extent, extents_[0]);
+}
+
+TEST_P(PageInTest, LoadingRequestExtendsLeaseAndRunsSlicesAfterGroupReady) {
+  Build(2, 32, kSize * 16);
+  // Materialize group 0 (prefix: extent 0) while group 1 (extent 1) stays
+  // nonresident, then submit a grouped SwapProgram so extent 1 loads.
+  LoadProgram::Report anchor_report;
+  ASSERT_TRUE(scheduler_->Start(1, Load(anchor_report, Of({0}))).has_value());
+  Settle();
+  const Closure prefix = Of({0});
+  const Closure group1 = Of({1});
+  const Closure full = Of({0, 1});
+  llmp::scheduler::ProgramDone req_done;
+  llmp::scheduler::LoadingRequestChannel channel;
+  ASSERT_TRUE(scheduler_
+                  ->Start(2, std::make_unique<llmp::scheduler::LoadingRequestProgram>(
+                                 req_done, prefix, channel))
+                  .has_value());
+  for (int i = 0; i < 64 && !channel.held.load(std::memory_order_acquire); ++i) {
+    (void)scheduler_->Turn();
+  }
+  ASSERT_TRUE(channel.held.load(std::memory_order_acquire));
+
+  // Slice touching group 1 while it is still nonresident must be refused
+  // without starting the job (pager invariant 1).
+  bool ran_early = false;
+  channel.extend_closure = group1;
+  channel.required_extents = {extents_[1]};
+  channel.job = [&](llmp::providers::NativeStream) {
+    ran_early = true;
+    return llmp::scheduler::JobResult::kQueued;
+  };
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  for (int i = 0; i < 64 && channel.steps.load(std::memory_order_acquire) < 1; ++i) {
+    (void)scheduler_->Turn();
+  }
+  ASSERT_EQ(channel.steps.load(std::memory_order_acquire), 1U);
+  EXPECT_TRUE(channel.step_failed.load(std::memory_order_acquire));
+  EXPECT_EQ(channel.step_error.load(std::memory_order_acquire),
+            static_cast<int>(WorkError::kNotResident));
+  EXPECT_FALSE(ran_early);
+
+  // Now load group 1 via SwapProgram.
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(full, std::vector<ExtentId>{extents_[0]}, {}, {});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  llmp::scheduler::ProgramDone swap_done;
+  llmp::scheduler::SwapReport swap_report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(3, std::make_unique<llmp::scheduler::SwapProgram>(
+                         swap_done, std::vector<ExtentId>{}, full, /*handoff=*/false, swap_report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  Settle();
+  ASSERT_TRUE(swap_done.gone.load());
+  ASSERT_EQ(swap_done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_EQ(progress->StatusOf(1).state, llmp::scheduler::GroupState::kReady);
+
+  // Extend the loading lease with group 1 and execute the slice waiting on its GroupEvent.
+  bool ran_slice = false;
+  channel.extend_closure = group1;
+  channel.required_extents = {extents_[1]};
+  channel.wait_events = {progress->StatusOf(1).event};
+  channel.job = [&](llmp::providers::NativeStream) {
+    ran_slice = true;
+    return llmp::scheduler::JobResult::kQueued;
+  };
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  for (int i = 0; i < 64 && channel.steps.load(std::memory_order_acquire) < 2; ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(channel.steps.load(std::memory_order_acquire), 2U);
+  EXPECT_FALSE(channel.step_failed.load(std::memory_order_acquire));
+  EXPECT_TRUE(ran_slice);
+
+  // Clean end releases lease.
+  channel.end = true;
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  Settle();
+  ASSERT_TRUE(req_done.gone.load());
+  EXPECT_EQ(req_done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+TEST_P(PageInTest, ExtendLeaseGroupDedupesAndRejectsConflictingGenerations) {
+  Build(2, 32, kSize * 16);
+  LoadProgram::Report load_report;
+  ASSERT_TRUE(scheduler_->Start(1, Load(load_report, Of({0, 1}))).has_value());
+  Settle();
+
+  const Closure prefix = Of({0});
+  llmp::scheduler::ProgramDone req_done;
+  llmp::scheduler::LoadingRequestChannel channel;
+  ASSERT_TRUE(scheduler_
+                  ->Start(2, std::make_unique<llmp::scheduler::LoadingRequestProgram>(
+                                 req_done, prefix, channel))
+                  .has_value());
+  for (int i = 0; i < 64 && !channel.held.load(std::memory_order_acquire); ++i) {
+    (void)scheduler_->Turn();
+  }
+  ASSERT_TRUE(channel.held.load(std::memory_order_acquire));
+
+  const auto gen1 = catalog_.Describe(extents_[1])->content_generation;
+  // Conflicting generations for the same ExtentId must be refused atomically.
+  Closure conflicting;
+  conflicting.extents = {{extents_[1], gen1}, {extents_[1], gen1 + 1}};
+  channel.extend_closure = conflicting;
+  channel.required_extents = {};
+  channel.job = {};
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  for (int i = 0; i < 64 && channel.steps.load(std::memory_order_acquire) < 1; ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(channel.steps.load(std::memory_order_acquire), 1U);
+  EXPECT_TRUE(channel.step_failed.load(std::memory_order_acquire));
+  EXPECT_EQ(channel.step_error.load(std::memory_order_acquire),
+            static_cast<int>(WorkError::kStale));
+  EXPECT_EQ(catalog_.Describe(extents_[1])->leases, 0U);
+
+  // Duplicate identical entries must dedupe cleanly and attach the lease once.
+  Closure dup;
+  dup.extents = {{extents_[1], gen1}, {extents_[1], gen1}};
+  channel.extend_closure = dup;
+  channel.required_extents = {};
+  channel.job = {};
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  for (int i = 0; i < 64 && channel.steps.load(std::memory_order_acquire) < 2; ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(channel.steps.load(std::memory_order_acquire), 2U);
+  EXPECT_FALSE(channel.step_failed.load(std::memory_order_acquire));
+  EXPECT_EQ(catalog_.Describe(extents_[1])->leases, 1U);
+
+  channel.end = true;
+  ASSERT_EQ(scheduler_->Post(llmp::scheduler::SignalRequest{.request = 2}),
+            llmp::base::PushResult::kAccepted);
+  Settle();
+  ASSERT_TRUE(req_done.gone.load());
+  EXPECT_EQ(req_done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+TEST_P(PageInTest, SwapProgramSkipsAlreadyCommittedGroupsAfterCommit) {
+  Build(2, 32, kSize * 16);
+  // Group 0 (state) starts resident; group 1 (weight extent 0) is nonresident.
+  const ExtentId state = AddState(0);
+  const Closure state_closure = Checked(catalog_.ClosureOfExtents(std::vector{state}));
+  const Closure weight_closure = Of({0});
+  Closure full;
+  full.extents = {state_closure.extents[0], weight_closure.extents[0]};
+  std::ranges::sort(full.extents);
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(full, std::vector<ExtentId>{state}, {}, {});
+  ASSERT_EQ(groups.size(), 2U);
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, /*commit_after=*/1);
+
+  // Hold extent 0's reads so group 1 stays in flight after group 0 commits.
+  HoldNext(16);
+  llmp::scheduler::ProgramDone swap_done;
+  llmp::scheduler::SwapReport swap_report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(2, std::make_unique<llmp::scheduler::SwapProgram>(
+                         swap_done, std::vector<ExtentId>{}, full, /*handoff=*/false, swap_report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  for (int i = 0; i < 128 && (!progress->committed() || storage_.submitted().empty()); ++i) {
+    (void)Round();
+  }
+  EXPECT_TRUE(progress->committed());
+  EXPECT_FALSE(swap_done.gone.load());
+
+  // Simulate post-commit Clear() invalidating the already-committed state extent.
+  EXPECT_TRUE(catalog_.InvalidateContents(state));
+
+  // Release all held reads so SwapProgram drains cleanly before stack locals leave scope.
+  for (int round = 0; round < 20 && !swap_done.gone.load(); ++round) {
+    ReleaseReads();
+    Settle();
+  }
+  ASSERT_TRUE(swap_done.gone.load());
+  EXPECT_EQ(swap_done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_FALSE(progress->failed());
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
 INSTANTIATE_TEST_SUITE_P(VmmWork, PageInTest, ::testing::Bool(), [](const auto& info) {
   return info.param ? std::string("OnAVmmLane") : std::string("OnTheDeviceLane");
 });

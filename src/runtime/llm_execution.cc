@@ -437,6 +437,12 @@ Status Llm::CheckPlaces() {
   if (auto built = Built(); !built) return built;
   return runner_->slots().CheckPlaces();
 }
+void Llm::set_layer_swap(engine::LayerSwapContext* ctx) noexcept {
+  if (runner_) runner_->set_layer_swap(ctx);
+}
+std::span<const engine::PagedWeights* const> Llm::weight_sets() const noexcept {
+  return runner_ ? runner_->slots().weight_sets() : std::span<const engine::PagedWeights* const>{};
+}
 void Llm::DropPlans() {
   if (runner_) runner_->DropPlans();
 }
