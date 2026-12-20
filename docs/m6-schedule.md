@@ -122,7 +122,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | M0c | Spill write budget pin | — | — | done (pinned by R5a/R5b1: device-agnostic policy in retention-policy.md "Bounds and defaults", D-055 as amended 2026-12-17; `[memory] spill_write_gib_per_day` wired) |
 | M0d | EXL3 matched switching controls (folded into M0b: needs llmp arms) | M0b | — | done (`spark-b`, `m6-m0d-smoke2`: `m6_equivalence.py capture` + `repeat` vs `J-all` across all 5 arms in both `o2` EXL3 and `o1` FP16: 16/16 `ok=True`, 0 token divergences, bit-identical greedy SHA-256 across all arms (`o2` B=`c1712f518091`, R=`549fc66b9f5a`; `o1` B=`b00a8cb8dde2`, R=`549fc66b9f5a`), max KL `5.236e-03` EXL3 (< 0.02) and `4.349e-06` FP16 (< 0.0002), `reused=0/5,795`; 1-rep `J-partial`/`J-spill` smoke via `m6_reference.py run` + `m6_abba.py analyze` passed 8/8 in 75 s, 0 correctness failures, 0 rejections) |
 | M0e | Cross-schedule + nondeterminism bounds | — | — | landed (D-055 amended: quality, not exact match; floor RE-107 pending F20) |
-| M0p | D-079 pre-registration (committed apart) | M0a–M0e | — | queued |
+| M0p | D-079 pre-registration (committed apart) | M0a–M0e | — | done (`docs/experiments/m6-acceptance/preregistration.md`, `budgets.json`, `schedule-o1.json`, `schedule-o2.json`; D-055 amended 2026-12-19 for lean `n = 6` median order-statistic gate) |
 | M1 | D-055 acceptance runs | all | — | queued |
 | M2 | A→B→A in `check:spark` with thresholds | M1 | TOOLS | queued |
 | M3 | Named-client A→B→A + context-compacted release | B2, R5 | — | queued |
