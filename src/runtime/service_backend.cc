@@ -2381,7 +2381,11 @@ void NodeBackend::Maintain() {
 }
 
 void NodeBackend::WhileIdle(const std::function<bool()>& arrived) {
-  if (failure_.empty() && server_.prewarm_deferred()) server_.RunDeferredPrewarm(arrived);
+  if (!failure_.empty()) return;
+  if (server_.drafter_deferred()) server_.RunDeferredDrafter(arrived);
+  if (server_.prewarm_deferred() && !server_.drafter_deferred()) {
+    server_.RunDeferredPrewarm(arrived);
+  }
 }
 
 bool NodeBackend::healthy() const { return failure_.empty(); }

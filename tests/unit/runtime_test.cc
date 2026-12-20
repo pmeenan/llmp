@@ -1592,6 +1592,25 @@ TEST(ServiceDiagnostics, DeferredPrewarmIsTheDefaultAndItsArmIsZeroOrOne) {
       llmp::runtime::ServingOptions options;
       if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options)) std::_Exit(7);
     }
+    if (::unsetenv("LLMP_DIAGNOSTIC_DEFERRED_PREWARM") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER") != 0)
+      std::_Exit(8);
+    llmp::runtime::ServingOptions drafter_unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(drafter_unset) ||
+        drafter_unset.deferred_drafter)
+      std::_Exit(9);
+    for (const auto& [text, deferred] : {std::pair{"0", false}, std::pair{"1", true}}) {
+      if (::setenv("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER", text, 1) != 0) std::_Exit(10);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.deferred_drafter != deferred)
+        std::_Exit(11);
+    }
+    for (const char* bad : {"", "2", "on", "off", " 0", "0 "}) {
+      if (::setenv("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER", bad, 1) != 0) std::_Exit(12);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options)) std::_Exit(13);
+    }
     // NOLINTEND(concurrency-mt-unsafe)
     std::_Exit(0);
   });

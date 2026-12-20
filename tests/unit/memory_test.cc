@@ -1859,6 +1859,61 @@ TEST(ReclaimOrder, WeightBatchStopsAtActualRemainingNeedAfterRoundedPlanRelease)
   EXPECT_EQ(tried_weights, 1U);
 }
 
+TEST(ReclaimOrder, DrafterWeightsGoBeforeTargetWeightsEvenIfNewer) {
+  constexpr std::uint64_t kExtent = 2U << 20U;
+  std::vector<ReclaimCandidate> candidates = {
+      {.kind = ReclaimKind::kIdleWeights,
+       .owner = 0,
+       .id = 10,
+       .bytes = kExtent,
+       .last_use = 1,
+       .inflation = 1.0,
+       .restore_seconds = 0.01,
+       .drafter = false},
+      {.kind = ReclaimKind::kIdleWeights,
+       .owner = 0,
+       .id = 11,
+       .bytes = kExtent,
+       .last_use = 2,
+       .inflation = 1.0,
+       .restore_seconds = 0.01,
+       .drafter = false},
+      // Drafter loaded after target (newer last_use), still reclaimed first.
+      {.kind = ReclaimKind::kIdleWeights,
+       .owner = 0,
+       .id = 20,
+       .bytes = kExtent,
+       .last_use = 100,
+       .inflation = 1.0,
+       .restore_seconds = 0.01,
+       .drafter = true},
+      {.kind = ReclaimKind::kIdleWeights,
+       .owner = 0,
+       .id = 21,
+       .bytes = kExtent,
+       .last_use = 101,
+       .inflation = 1.0,
+       .restore_seconds = 0.01,
+       .drafter = true},
+      // An older idle model (lower inflation) still goes before both.
+      {.kind = ReclaimKind::kIdleWeights,
+       .owner = 1,
+       .id = 30,
+       .bytes = kExtent,
+       .last_use = 50,
+       .inflation = 0.0,
+       .restore_seconds = 0.01,
+       .drafter = false},
+  };
+  const auto order = ReclaimOrder(candidates);
+  ASSERT_EQ(order.size(), 5U);
+  EXPECT_EQ(candidates[order[0]].id, 30U);
+  EXPECT_EQ(candidates[order[1]].id, 20U);
+  EXPECT_EQ(candidates[order[2]].id, 21U);
+  EXPECT_EQ(candidates[order[3]].id, 10U);
+  EXPECT_EQ(candidates[order[4]].id, 11U);
+}
+
 TEST(ReclaimOrder, SharedPlanGroupCreditsSharedBytesStrictlyOnFinalMemberInAnyOrder) {
   constexpr std::uint64_t kShared = 8U << 20U;
   constexpr std::uint64_t kWrapper = 24U << 10U;

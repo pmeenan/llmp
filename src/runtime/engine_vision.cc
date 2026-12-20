@@ -696,18 +696,20 @@ Status VisionLlm::RefreshTypedClosure(Half& half) {
       typed_extents_ = std::move(merged);
     }
     merged_stale_ = true;
+    activation_stale_ = true;
     return {};
   };
   if (node_.budget().value() != 0) return node_.Call(refresh, "binding the encoder's closure");
   return refresh();
 }
 
-const catalog::Closure& VisionLlm::everything() const {
-  const auto& llm = Llm::everything();
+const catalog::Closure& VisionLlm::MergeWithTyped(
+    const catalog::Closure& llm, catalog::Closure& out_closure,
+    std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from, bool& stale) const {
   // Made again only when the LLM's closure changed (its state grew or
   // shrank) or an encoder's did: a reference a caller holds stays valid
   // across calls between those changes.
-  if (!merged_stale_ && merged_from_ == llm.extents) return everything_;
+  if (!stale && from == llm.extents) return out_closure;
   catalog::Closure out;
   out.bytes_by_domain = llm.bytes_by_domain;
   out.extents.reserve(llm.extents.size() + typed_extents_.size());
@@ -726,10 +728,20 @@ const catalog::Closure& VisionLlm::everything() const {
     }
   }
   while (i < llm.extents.size()) out.extents.push_back(llm.extents[i++]);
-  everything_ = std::move(out);
-  merged_from_ = llm.extents;
-  merged_stale_ = false;
-  return everything_;
+  out_closure = std::move(out);
+  from = llm.extents;
+  stale = false;
+  return out_closure;
+}
+
+const catalog::Closure& VisionLlm::everything() const {
+  return MergeWithTyped(Llm::everything(), everything_, merged_from_, merged_stale_);
+}
+
+const catalog::Closure& VisionLlm::activation_closure() const {
+  if (!drafter_pending()) return everything();
+  return MergeWithTyped(Llm::activation_closure(), activation_closure_, activation_from_,
+                        activation_stale_);
 }
 
 std::uint64_t VisionLlm::activations_needed() const {

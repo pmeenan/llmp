@@ -48,6 +48,9 @@ void TraceSwap(const SwapParts& parts, Clock::time_point ended) {
     swap.Add("groups_committed", parts.groups_committed);
     swap.Add("slices_run", parts.slices_run);
   }
+  if (parts.deferred_drafter) {
+    swap.Add("deferred_drafter", 1U);
+  }
   trace::Process().Record(swap);
   for (const DisplacedWeights& d : parts.displaced) {
     trace::Event displaced{};

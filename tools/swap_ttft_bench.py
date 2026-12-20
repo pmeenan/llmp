@@ -61,7 +61,9 @@ import warm_gap_bench as wg  # noqa: E402
 FORMAT = "llmp-swap-ttft-bench-v1"
 ARMS = {"base": {}, "sync": {"LLMP_DIAGNOSTIC_DEFERRED_PREWARM": "0"},
         "defer": {"LLMP_DIAGNOSTIC_DEFERRED_PREWARM": "1"},
-        "overlap": {"LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP": "1"}}
+        "overlap": {"LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP": "1"},
+        "drafter_sync": {"LLMP_DIAGNOSTIC_DEFERRED_DRAFTER": "0"},
+        "drafter_last": {"LLMP_DIAGNOSTIC_DEFERRED_DRAFTER": "1"}}
 GIB = 1 << 30
 PREWARM = re.compile(r"model (\S+): prewarmed (\d+) hot plans and (\d+) graphs .* in ([0-9.]+) s")
 
@@ -136,21 +138,27 @@ def bounds(r: dict) -> dict:
 
 
 def run_server(port: int, mport: int, args: argparse.Namespace) -> list[dict]:
-    """One server's sequence (both models warm first); each request's record."""
-    plan: list[tuple[str, str]] = []  # (model, case) in the order sent
-    sent: list[dict] = []
+    """One server's sequence (both models warm first); each request's record.
+
+    Traces are captured per prompt length (four requests each) so large models
+    that leave little MemAvailable (whose default trace ring is MemAvailable/64)
+    do not wrap and drop the earliest request breakdowns.
+    """
     for i in range(2):  # both models' plans warm, A resident last (B's first turn swaps)
         sb.short(port, "b", sb.WARM_PROMPT + 2 * i)
         sb.short(port, "a", sb.WARM_PROMPT + 2 * i + 1)
-    sb.trace_start(mport)
-    try:
-        def turn(alias: str, case: str, messages: list[dict]) -> str:
-            reply, usage = wg.chat(port, alias, messages, args.tokens)
-            plan.append((alias, case))
-            sent.append({"model": alias, "case": case, "usage": usage})
-            return reply
-        index = 100
-        for chars in args.lengths:
+    out: list[dict] = []
+    index = 100
+    for chars in args.lengths:
+        plan: list[tuple[str, str]] = []  # (model, case) in the order sent
+        sent: list[dict] = []
+        sb.trace_start(mport)
+        try:
+            def turn(alias: str, case: str, messages: list[dict]) -> str:
+                reply, usage = wg.chat(port, alias, messages, args.tokens)
+                plan.append((alias, case))
+                sent.append({"model": alias, "case": case, "usage": usage})
+                return reply
             index += 10
             turn("b", "b", wg.opening(index, args.b_prompt_chars))
             a_msgs = wg.opening(index + 1, chars)
@@ -160,14 +168,15 @@ def run_server(port: int, mport: int, args: argparse.Namespace) -> list[dict]:
                        {"role": "user", "content": "Tool result:\n" +
                         sb.prompt_text(index + 3, args.tool_chars)}]
             turn("a", f"cont-{chars}", a_msgs)
-        time.sleep(args.settle)
-    finally:
-        trace = sb.trace_stop(mport)
-    requests = sb.breakdowns(trace)
-    if len(requests) != len(plan) or [r["model"] for r in requests] != [m for m, _ in plan]:
-        raise RuntimeError(f"breakdowns {[r['model'] for r in requests]} for {plan}")
-    return [request_parts(trace, {**r, "case": s["case"], "usage": s["usage"]})
-            for r, s in zip(requests, sent)]
+            time.sleep(args.settle)
+        finally:
+            trace = sb.trace_stop(mport)
+        requests = sb.breakdowns(trace)
+        if len(requests) != len(plan) or [r["model"] for r in requests] != [m for m, _ in plan]:
+            raise RuntimeError(f"breakdowns {[r['model'] for r in requests]} for {plan}")
+        out.extend(request_parts(trace, {**r, "case": s["case"], "usage": s["usage"]})
+                   for r, s in zip(requests, sent))
+    return out
 
 
 def request_parts(trace: dict, r: dict) -> dict:

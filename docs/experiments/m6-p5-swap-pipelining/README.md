@@ -3,15 +3,11 @@
 
 # Swap pipelining and load order (M6 P5)
 
-Status (M6 P5c, 2026-12-19): deferred prewarm is on by default (P5b2). P5c landed the
-foundational per-layer swap machinery — (a) `PagedWeights` per-layer extent map, (b) first-use
-group page-in ordering, (c) scheduler-published per-group completion with device-waitable
-`GroupEvent`s (a fence where one covers the group, else completed once the group is
-resident), (d) `Catalog::ExtendLease` + `Scheduler::HoldLoadingLease` + resident-only
-step admission + early commit signal in `SwapProgram`, and (f) deterministic fake-backend
-failure-after-commit testing. P5c2 carries (e) the layer-sliced `StepProgram` + `serving_swap.cc`
-wiring + serving-level undo after commit, and (g) the ABBA measurement against P5's 1.13-1.57x
-overlap bounds. Drafter-last loading stays P5b's.
+Status (M6 P5b4, 2026-12-19): deferred prewarm is on by default (P5b2). Per-layer swap overlap
+(P5c built the layer-sliced execution foundation; P5c2 wired it end-to-end as an opt-in arm) and
+drafter-last loading and reclaim (P5b4) are implemented as off-by-default diagnostic arms
+(`LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`, `LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1`). See the
+Results sections below for exact ABBA measurements and verdicts.
 
 ## The question
 
@@ -169,6 +165,34 @@ coalesced). `base` is the default load-then-run swap (with P5b2's deferred prewa
   as measured capability/crossover limits (never model allowlists).
 - **Otherwise** it stays an off-by-default diagnostic arm (`LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1`),
   these numbers recorded cleanly.
+
+## Drafter-last loading and reclaim (P5b4): bounds (written before its run, D-079, rule 11)
+
+The arm `drafter_last` (`ServingOptions::deferred_drafter`, `LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1`)
+separates separate drafter weight sets (`weight_sets[1..]`, e.g. DeepSeek's DSpark) from the
+target's activation closure so the target commits and serves its first token without waiting for
+drafter weights to page in, keeps speculation disabled (plain decode; `ModelRunner::Admit` also
+refuses stage `>= 1`) until the drafter weights load asynchronously after the first token and
+validate (`CheckDrafterPlaces`), and ranks idle drafter weights strictly ahead of their target's
+weights in `memory::ReclaimOrder`. `drafter_sync` (`LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=0`) is
+today's full-closure load and LRU weight reclaim.
+
+- **P5 drafter upper bounds (reference):** `dsd-bolt` `first` `1.08x` (reads 100.5 vs 90.3 GiB),
+  returns up to `1.43x` (reads 17.8 vs 7.7 GiB).
+- **Method.** `swap_ttft_bench.py run --arms drafter_sync,drafter_last --blocks 3` (ABBA:
+  `drafter_sync`, `drafter_last`, `drafter_last`, `drafter_sync`, ...; n = 3 paired blocks), one
+  `--gpu` exclusive job on `spark-b` on a narrowed `-DLLMP_CUDA_ARCHITECTURES=121` build: `dsd-bolt`
+  (A DeepSeek V4 Flash 0731 UD-Q2_K_XL `a7d4b845…`, drafter DSpark `ece99a8e…`, B Nemotron 3.5 Bolt
+  74B-A9B `34b5d1ed…`; lengths 2,000, 8,000 and 32,000). `swap_ttft_bench.py gate --ref
+  drafter_sync --arm drafter_last`, then `tools/parity_gate.py --equiv-bound 0.01`, ratios
+  `drafter_sync / drafter_last` (above 1: `drafter_last` faster). Note: `q38-g4` on `spark` has
+  in-artifact MTP heads inside `weight_sets[0]` rather than a separate drafter artifact, so
+  `dsd-bolt` is the staged separate-drafter pair.
+- **Default on** only under P5's pre-registered rule: no cell (TTFT or wall) is `slower`, and at
+  least one TTFT cell is `faster` with a ratio of at least `1.05x`, every cell having at least 3
+  paired blocks.
+- **Otherwise** it stays an off-by-default diagnostic arm (`LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1`),
+  these numbers and the diagnosis recorded cleanly.
 
 ## Results
 
@@ -356,3 +380,55 @@ What the measurement proved:
   `swap_ttft_bench.py`, switch to device-side fence chaining without per-slice host
   retirement waits, diagnose dense `g4`, and add routed MoE layer slicing
   (`routed() != nullptr`) before re-gating.
+
+### Drafter-last loading and reclaim (P5b4, ABBA)
+
+Run on a narrowed `-DLLMP_CUDA_ARCHITECTURES=121` build on `spark-b`, one `--gpu` exclusive job,
+n = 3 paired ABBA blocks (`drafter_sync,drafter_last`), `dsd-bolt` (lengths 2,000, 8,000 and
+32,000, `max_tokens = 16`, 0 errors, 0 problems, 0.000 s idle-prewarm `stall_s`): `m6-p5b4-ab4`.
+`parity_gate.py --equiv-bound 0.01`, ratios `drafter_sync / drafter_last` (above 1:
+`drafter_last` faster).
+
+| Case | `drafter_sync` ttft_s | `drafter_last` ttft_s | `sync` reads_s / GiB | `last` reads_s / GiB | TTFT ratio [95% CI] | TTFT status | Wall ratio [95% CI] | Wall status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| first | 11.841 | 10.344 | 8.491 / 100.48 | 7.645 / 90.40 | 1.1447x [1.1094, 1.1811] | faster | 1.0144x [0.9817, 1.0482] | parity |
+| new-2000 | 2.689 | 1.793 | 1.414 / 16.87 | 0.568 / 6.77 | 1.4994x [1.4594, 1.5405] | faster | 0.8640x [0.8402, 0.8885] | slower |
+| new-8000 | 3.930 | 2.947 | 1.426 / 17.00 | 0.582 / 6.93 | 1.3315x [1.0361, 1.7110] | faster | 0.9171x [0.7461, 1.1273] | unresolved |
+| new-32000 | 8.811 | 7.379 | 1.428 / 17.02 | 0.582 / 6.92 | 1.1941x [1.1805, 1.2078] | faster | 1.0070x [0.9945, 1.0197] | parity |
+| cont-2000 | 3.006 | 2.092 | 1.425 / 17.00 | 0.580 / 6.91 | 1.4362x [1.3344, 1.5457] | faster | 0.8768x [0.8202, 0.9374] | slower |
+| cont-8000 | 4.006 | 3.133 | 1.427 / 17.01 | 0.580 / 6.92 | 1.2786x [1.2076, 1.3538] | faster | 0.8850x [0.8481, 0.9236] | slower |
+| cont-32000 | 8.531 | 7.608 | 1.430 / 17.04 | 0.583 / 6.95 | 1.1213x [1.0997, 1.1433] | faster | 0.9344x [0.9179, 0.9512] | slower |
+| b (n = 18) | 2.439 | 2.439 | 1.410 / 17.33 | 1.407 / 17.31 | 0.9999x [0.9747, 1.0257] | unresolved | 1.0014x [0.9776, 1.0258] | unresolved |
+
+(Overall `parity_gate.py` label: `NOT_QUALIFIED`.)
+
+**Verdict: keep off by default** (`ServingOptions::deferred_drafter = false`, diagnostic arm
+`LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1`). Under P5's pre-registered rule (no cell, TTFT or wall,
+`slower`), four short-reply (`max_tokens = 16`) `wall` cells measured `slower` (`new-2000`
+`0.8640x`, `cont-2000` `0.8768x`, `cont-8000` `0.8850x`, `cont-32000` `0.9344x`).
+
+What the measurement proved:
+- **Both mechanisms work cleanly end-to-end (0 errors, 0 catalog-coverage violations):** every
+  `a` TTFT cell cleared `>= 1.12x` (`first` `1.145x`, `new-2000` `1.499x`, `cont-2000` `1.436x`,
+  `new-8000` `1.332x`, `cont-8000` `1.279x`, `new-32000` `1.194x`, `cont-32000` `1.121x`),
+  exceeding P5's `1.08x`/`1.43x` upper bounds. On every return, the reclaim order took DSpark
+  ahead of DeepSeek's target weights, cutting return reads from `16.87-17.04 GiB` (`1.41-1.43 s`)
+  to `6.77-6.95 GiB` (`0.57-0.58 s`). `CheckCoverage` caught that DSpark's `fc.weight` (51 MiB)
+  is read by target `stage 0` during tap projection (`EmbeddingProjectsTap`); adding the general
+  `StepSource::TargetReadDrafterExtents` hook (implemented via `components::BuildStep` for
+  `stage 0` `kPrefill`/`kDecode` and forwarded by `StagedStepSource`) kept `fc.weight` in the
+  target closure and deferred the remaining `10,332.0 MiB` (`10.09 GiB`) until after token 0,
+  re-enabling speculation after `1.584-1.645 s` (`model a: deferred drafter ready (10332.0 MiB in
+  1.584-1.645 s); speculation on`).
+- **Why short-reply (`max_tokens = 16`) `wall` cells lost:** `15` plain decode tokens on
+  DeepSeek finish in ~`1.2 s`, faster than the `1.59-1.65 s` async background load of DSpark's
+  `10.09 GiB`. So in `ab4` every `drafter_last` reply finished all `16` tokens plain
+  (`speculative_units: 0, greedy_tokens: 128`) before speculation re-enabled, trading DSpark's
+  ~`0.85 s` decode win against the `0.86-0.91 s` TTFT win (plus reclaim/read contention during
+  decode); mid-generation re-enable on long replies is therefore not yet measured in this ABBA.
+  `first` (`1.0144x` parity) and `new-32000` (`1.0070x` parity) broke even even at 16
+  tokens. Starting the async load during prefill or gating on generation length (`max_tokens`) is
+  a follow-up before turning on by default.
+- **Harness fix:** `tools/swap_ttft_bench.py` now captures one trace per prompt length (4
+  requests each) so large models that leave little `MemAvailable` (default trace ring
+  `MemAvailable / 64`) do not wrap and drop the earliest request breakdowns (`m6-p5b4-ab`).

@@ -1508,6 +1508,27 @@ undo fails). Traces add `early_committed`, `committed_us`, `groups_committed` an
 `slices_run` on the swap event. ABBA results and why it stays off by default are
 in [m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
 
+The **drafter-last loading and reclaim** arm (M6 P5b4; `ServingOptions::deferred_drafter`,
+`LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1`) is **off by default** as a diagnostic arm. For models with
+separate drafter weight sets (`weight_sets[1..]`, e.g. DSpark or external MTP; fused in-artifact
+MTP heads inside `weight_sets[0]` are unaffected), `StepSource::TargetReadDrafterExtents` keeps
+any drafter tensors read by target `stage 0` (e.g. DSpark's 51 MiB `fc.weight` tap projection) in
+the target closure, while omitting the remaining drafter-only weight extents from
+`SlotLifecycle::activation_everything()`, `execution_`, and `CheckPlaces` until they land.
+`Llm::SetDrafterPending(true)` keeps speculation off (plain decode; `ModelRunner::Admit` also
+refuses stage `>= 1` while deferred, pager invariant 1) and `Server::AdvanceDeferredDrafter` /
+`RunDeferredDrafter` pages the missing drafter extents in asynchronously after the first token
+(reclaiming inactive weights if needed, never active closures), validates them via
+`CheckDrafterPlaces()`, resets drafter cursors cleanly, and re-enables speculation.
+`Server::CancelDeferredDrafter` cancels and awaits any in-flight drafter load before swaps,
+evictions, recovery, working-set release, and teardown. In `memory::ReclaimOrder`,
+`ReclaimCandidate::drafter` ranks idle drafter weights strictly ahead of their target's weights
+of the same priority and running state even when loaded more recently, so returns read only the
+missing target extents before token 0. Traces emit `deferred_drafter` on the swap event and a
+`drafter_load` span when the background load finishes. ABBA results (`dsd-bolt` TTFT 1.12x–1.50x
+faster, 4 short `max_tokens = 16` wall cells slower) and why it stays off by default are in
+[m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
+
 Each switch keeps a **displacement record** (`SwapParts::displaced`,
 `reloaded_extents`, `reloaded_bytes`): per model, the weight extents and
 bytes it actually displaced (completed or parked), including weights the

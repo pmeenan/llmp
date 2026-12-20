@@ -201,9 +201,24 @@ class SlotLifecycle {
   // After the workspace: what every job leases beside the state (the
   // weights, the workspace, the runner's own memory), and the weights
   // CheckPlaces checks. Builds the closures.
-  Status Bind(std::vector<catalog::ExtentId> shared, std::vector<const PagedWeights*> weights);
+  Status Bind(std::vector<catalog::ExtentId> shared, std::vector<const PagedWeights*> weights,
+              std::vector<catalog::ExtentId> target_read_drafter_extents = {});
   // The bound weight sets (target first, optional drafters after).
   std::span<const PagedWeights* const> weight_sets() const noexcept { return weights_; }
+  // M6 P5b4: exclude drafter weight sets (weights_[1..]) from execution_ and
+  // CheckPlaces while the drafter weights are deferred past target commit.
+  // `everything_` stays full so teardown/unwind/discard always see all extents;
+  // `activation_everything()` omits drafter weights while deferred.
+  Status SetDrafterDeferred(bool deferred);
+  bool drafter_deferred() const noexcept { return drafter_deferred_; }
+  const std::vector<catalog::ExtentId>& drafter_weight_extents() const noexcept {
+    return drafter_weight_extents_;
+  }
+  const catalog::Closure& activation_everything() const {
+    return (drafter_deferred_ && !drafter_weight_extents_.empty()) ? target_everything_
+                                                                   : everything_;
+  }
+  Status CheckDrafterPlaces();
   // Stable-address workspace growth, before any new state/model work. New
   // cataloged extents become shared only after atomic request admission.
   // Capacity refusal preserves the old closures; unknown replacement faults
@@ -874,8 +889,11 @@ class SlotLifecycle {
   ReleaseStats release_stats_;
   bool refuse_moves_ = false;
   std::vector<catalog::ExtentId> shared_;
+  std::vector<catalog::ExtentId> drafter_weight_extents_;
+  std::vector<catalog::ExtentId> target_read_drafter_extents_;
   std::vector<const PagedWeights*> weights_;
-  catalog::Closure everything_, fence_, execution_;
+  catalog::Closure everything_, target_everything_, fence_, execution_;
+  bool drafter_deferred_ = false;
   std::optional<std::uint64_t> places_clean_;
   std::string kept_layout_id_;
   std::uint64_t borrow_identity_ = 0;

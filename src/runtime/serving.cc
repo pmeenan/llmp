@@ -1824,6 +1824,7 @@ Status Server::TearDown() {
     return {};
   }
   if (started_) {
+    CancelDeferredDrafter();
     std::ignore = FinishInFlightSwap();
     // Entries end with the process (retention-policy.md "Restart"): their
     // claims drop before any state is torn down, and no hook outlives this.

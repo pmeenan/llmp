@@ -201,10 +201,35 @@ std::vector<ExtentId> SlotLifecycle::reserved_extents() const {
   return all;
 }
 
-Status SlotLifecycle::Bind(std::vector<ExtentId> shared, std::vector<const PagedWeights*> weights) {
+Status SlotLifecycle::Bind(std::vector<ExtentId> shared, std::vector<const PagedWeights*> weights,
+                           std::vector<ExtentId> target_read_drafter_extents) {
   if (!registered_ || bound_ || released_) return Refuse("slot bind order");
   shared_ = std::move(shared);
   weights_ = std::move(weights);
+  target_read_drafter_extents_ = std::move(target_read_drafter_extents);
+  std::ranges::sort(target_read_drafter_extents_);
+  target_read_drafter_extents_.erase(std::ranges::unique(target_read_drafter_extents_).begin(),
+                                     target_read_drafter_extents_.end());
+  drafter_weight_extents_.clear();
+  if (weights_.size() > 1) {
+    std::vector<ExtentId> target_extents;
+    if (weights_[0] != nullptr) {
+      target_extents = weights_[0]->extents();
+      std::ranges::sort(target_extents);
+    }
+    for (std::size_t i = 1; i < weights_.size(); ++i) {
+      if (weights_[i] == nullptr) continue;
+      for (const ExtentId ext : weights_[i]->extents()) {
+        if (!std::ranges::binary_search(target_extents, ext) &&
+            !std::ranges::binary_search(target_read_drafter_extents_, ext)) {
+          drafter_weight_extents_.push_back(ext);
+        }
+      }
+    }
+    std::ranges::sort(drafter_weight_extents_);
+    drafter_weight_extents_.erase(std::ranges::unique(drafter_weight_extents_).begin(),
+                                  drafter_weight_extents_.end());
+  }
   bound_ = true;
   if (auto refreshed = RefreshClosures(); !refreshed) {
     bound_ = false;
@@ -265,6 +290,7 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
   std::ranges::sort(next);
   next.erase(std::ranges::unique(next).begin(), next.end());
   RequestCohort::Closures candidate;
+  catalog::Closure candidate_target_everything;
   auto built = node_.Call(
       [&]() -> Status {
         std::array<std::vector<ExtentId>, kMaxRequestSlots> extents;
@@ -280,6 +306,19 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
         auto made = cohort_.Build(node_.catalog(), next, of, cohort_.active());
         if (!made) return Refuse(made.error());
         candidate = std::move(*made);
+        if (drafter_deferred_ && !drafter_weight_extents_.empty()) {
+          std::vector<ExtentId> target_shared;
+          target_shared.reserve(next.size());
+          for (const ExtentId ext : next) {
+            if (!std::ranges::binary_search(drafter_weight_extents_, ext)) {
+              target_shared.push_back(ext);
+            }
+          }
+          auto target = cohort_.Build(node_.catalog(), target_shared, of, cohort_.active());
+          if (!target) return Refuse(target.error());
+          candidate_target_everything = std::move(target->everything);
+          candidate.execution = std::move(target->execution);
+        }
         return {};
       },
       "preparing grown workspace closures");
@@ -312,10 +351,12 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
   {
     auto old_shared = std::move(shared_);
     auto old_everything = std::move(everything_);
+    auto old_target_everything = std::move(target_everything_);
     auto old_fence = std::move(fence_);
     auto old_execution = std::move(execution_);
     shared_ = std::move(next);
     everything_ = std::move(candidate.everything);
+    target_everything_ = std::move(candidate_target_everything);
     fence_ = std::move(candidate.fence);
     execution_ = std::move(candidate.execution);
     for (Slot& slot : slots_) slot.fence = std::move(candidate.slot_fences[slot.index]);
@@ -723,6 +764,18 @@ std::uint64_t SlotLifecycle::spill_file_bytes(std::uint32_t slot) const {
 
 // ------------------------------------------------------------------ closures
 
+Status SlotLifecycle::SetDrafterDeferred(bool deferred) {
+  if (!bound_ || released_) return Refuse("slots are not bound");
+  if (drafter_deferred_ == deferred) return {};
+  const bool previous = drafter_deferred_;
+  drafter_deferred_ = deferred;
+  if (auto refreshed = RefreshClosures(); !refreshed) {
+    drafter_deferred_ = previous;
+    return refreshed;
+  }
+  return {};
+}
+
 Status SlotLifecycle::RefreshClosures(SlotMask protect) {
   places_clean_.reset();
   auto refreshed = node_.Call(
@@ -741,7 +794,22 @@ Status SlotLifecycle::RefreshClosures(SlotMask protect) {
         if (!closures) return std::unexpected(closures.error());
         everything_ = std::move(closures->everything);
         fence_ = std::move(closures->fence);
-        execution_ = std::move(closures->execution);
+        if (drafter_deferred_ && !drafter_weight_extents_.empty()) {
+          std::vector<ExtentId> target_shared;
+          target_shared.reserve(shared_.size());
+          for (const ExtentId ext : shared_) {
+            if (!std::ranges::binary_search(drafter_weight_extents_, ext)) {
+              target_shared.push_back(ext);
+            }
+          }
+          auto target = cohort_.Build(node_.catalog(), target_shared, of, protect);
+          if (!target) return std::unexpected(target.error());
+          target_everything_ = std::move(target->everything);
+          execution_ = std::move(target->execution);
+        } else {
+          target_everything_ = {};
+          execution_ = std::move(closures->execution);
+        }
         execution_.revision = catalog::Closure::NextRevision();
         for (Slot& slot : slots_) slot.fence = std::move(closures->slot_fences[slot.index]);
         return {};
@@ -3290,8 +3358,15 @@ Status SlotLifecycle::CheckPlaces() {
   PlaceCheck check;
   auto checked = node_.Call(
       [&]() -> Status {
-        for (const PagedWeights* weights : weights_) {
-          weights->CheckPlaces(node_.scheduler(), check);
+        for (std::size_t i = 0; i < weights_.size(); ++i) {
+          if (weights_[i] == nullptr) continue;
+          if (drafter_deferred_ && i > 0) {
+            if (!target_read_drafter_extents_.empty()) {
+              weights_[i]->CheckGroupPlaces(node_.scheduler(), target_read_drafter_extents_, check);
+            }
+            continue;
+          }
+          weights_[i]->CheckPlaces(node_.scheduler(), check);
         }
         for (const Slot& slot : slots_) {
           for (const Stage& stage : slot.stages) {
@@ -3308,6 +3383,34 @@ Status SlotLifecycle::CheckPlaces() {
                               check.first));
   }
   places_clean_ = changes;
+  return {};
+}
+
+Status SlotLifecycle::CheckDrafterPlaces() {
+  if (!bound_ || released_) return Refuse("slots are not bound");
+  if (weights_.size() <= 1) return {};
+  std::size_t unpinned = 0;
+  PlaceCheck check;
+  auto checked = node_.Call(
+      [&]() -> Status {
+        for (const ExtentId extent : drafter_weight_extents_) {
+          if (!node_.scheduler().PlacePinned(extent)) ++unpinned;
+        }
+        for (std::size_t i = 1; i < weights_.size(); ++i) {
+          if (weights_[i] != nullptr) weights_[i]->CheckPlaces(node_.scheduler(), check);
+        }
+        return {};
+      },
+      "checking deferred drafter weight places");
+  if (!checked) return checked;
+  if (unpinned != 0) {
+    return Refuse(
+        std::format("{} drafter weight extents are not pinned at their places", unpinned));
+  }
+  if (check.moved != 0) {
+    return Refuse(
+        std::format("{} drafter weight places moved (first: {})", check.moved, check.first));
+  }
   return {};
 }
 

@@ -96,6 +96,15 @@ struct Server::InFlightSwap {
   engine::LayerSwapContext layer_ctx;
 };
 
+struct Server::DeferredDrafterLoad {
+  Served* m = nullptr;
+  engine::PagedNode::AsyncSwapHandle handle;
+  Clock::time_point started;
+  std::uint64_t bytes = 0;
+};
+
+void Server::DeferredDrafterDeleter::operator()(DeferredDrafterLoad* p) const noexcept { delete p; }
+
 void Server::InFlightSwapDeleter::operator()(InFlightSwap* p) const noexcept { delete p; }
 
 bool Server::has_in_flight_swap_for(const Served& m) const noexcept {
@@ -133,6 +142,7 @@ void CopySwapTelemetry(SwapParts& dst, const SwapParts& src) {
   dst.slices_run = src.slices_run;
   dst.groups_committed = src.groups_committed;
   dst.early_committed = src.early_committed;
+  dst.deferred_drafter = src.deferred_drafter;
   dst.evicted = src.evicted;
   dst.loaded = src.loaded;
   dst.read_bytes = src.read_bytes;
@@ -263,6 +273,7 @@ std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
 }
 
 Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
+  if (weights && deferred_drafter_ == &m) CancelDeferredDrafter();
   if (auto finished = FinishInFlightSwap(); !finished) {
     Log(std::format("finishing in-flight swap before evicting {}: {}", m.name(), finished.error()));
   }
@@ -577,7 +588,7 @@ std::expected<std::vector<catalog::ExtentId>, std::string> Server::SpareWorkspac
   std::vector<catalog::ExtentId> spare;
   if (!node_.workspace_pageable()) return spare;
   std::set<catalog::ExtentId> named;
-  for (const auto& [extent, generation] : in.everything().extents) {
+  for (const auto& [extent, generation] : in.activation_closure().extents) {
     (void)generation;
     named.insert(extent);
   }
@@ -621,6 +632,248 @@ Status Server::FenceModel(Served& m) {
   return node_.FenceStream(m.paged().stream());
 }
 
+void Server::CancelDeferredDrafter() {
+  if (drafter_load_ != nullptr) {
+    if (drafter_load_->handle.submitted && !drafter_load_->handle.awaited) {
+      node_.CancelSwap(drafter_load_->handle);
+      std::ignore = node_.AwaitSwap(drafter_load_->handle);
+    }
+    drafter_load_.reset();
+  }
+  deferred_drafter_ = nullptr;
+  deferred_drafter_retry_logged_ = false;
+}
+
+void Server::AdvanceDeferredDrafter(Served& m) {
+  if (deferred_drafter_ != &m || resident() != &m || !m.llm()) {
+    return;
+  }
+  if (!m.drafter_pending()) {
+    CancelDeferredDrafter();
+    return;
+  }
+  if (has_in_flight_swap()) {
+    return;
+  }
+  const auto enable_if_resident = [&](const std::vector<catalog::ExtentId>& drafter_ids,
+                                      std::optional<std::uint64_t> loaded_bytes,
+                                      std::optional<double> seconds) -> bool {
+    if (auto drained = static_cast<Llm&>(m).DrainPipelined(/*discard_if_ran=*/false); !drained) {
+      if (!deferred_drafter_retry_logged_) {
+        Log(std::format("model {}: draining before enabling deferred drafter failed: {}; retrying",
+                        m.name(), drained.error()));
+        deferred_drafter_retry_logged_ = true;
+      }
+      return false;
+    }
+    bool all_resident = true;
+    const auto verified = node_.Call(
+        [&]() -> Status {
+          for (const catalog::ExtentId extent : drafter_ids) {
+            const auto view = node_.catalog().Describe(extent);
+            if (!view || view->discarded || view->state == catalog::ExtentState::kQuarantined) {
+              return Error("deferred drafter extent is invalid or quarantined");
+            }
+            if (view->state != catalog::ExtentState::kResident) {
+              all_resident = false;
+            }
+          }
+          return {};
+        },
+        "verifying deferred drafter extents are resident before enabling speculation");
+    if (!verified) {
+      Log(std::format("model {}: verifying deferred drafter failed: {}; staying plain decode",
+                      m.name(), verified.error()));
+      deferred_drafter_ = nullptr;
+      deferred_drafter_retry_logged_ = false;
+      return false;
+    }
+    if (!all_resident) {
+      // An eviction or pending transition arrived while draining; keep armed to retry.
+      return false;
+    }
+    // SetDrafterPending(false) checks places and refreshes the expanded execution
+    // lease via RefreshClosures()/cohort_.Hold() before publishing readiness.
+    if (auto set = m.SetDrafterPending(false); !set) {
+      Log(std::format("model {}: validating deferred drafter failed: {}; staying plain decode",
+                      m.name(), set.error()));
+      deferred_drafter_ = nullptr;
+      deferred_drafter_retry_logged_ = false;
+      return false;
+    }
+    deferred_drafter_ = nullptr;
+    deferred_drafter_retry_logged_ = false;
+    if (loaded_bytes && seconds) {
+      Log(std::format("model {}: deferred drafter ready ({:.1f} MiB in {:.3f} s); speculation on",
+                      m.name(), static_cast<double>(*loaded_bytes) / (1024.0 * 1024.0), *seconds));
+    } else {
+      Log(std::format("model {}: deferred drafter already resident; speculation on", m.name()));
+    }
+    return true;
+  };
+  if (drafter_load_ == nullptr) {
+    const std::vector<catalog::ExtentId> drafter_ids = m.drafter_weights();
+    if (drafter_ids.empty()) {
+      std::ignore = enable_if_resident(drafter_ids, std::nullopt, std::nullopt);
+      return;
+    }
+    std::vector<catalog::ExtentId> missing;
+    std::uint64_t missing_bytes = 0;
+    bool waiting = false;
+    const auto listed = node_.Call(
+        [&]() -> Status {
+          for (const catalog::ExtentId extent : drafter_ids) {
+            const auto view = node_.catalog().Describe(extent);
+            if (!view || view->discarded || view->state == catalog::ExtentState::kQuarantined) {
+              return Error("deferred drafter extent is invalid or quarantined");
+            }
+            if (view->state == catalog::ExtentState::kNonresident) {
+              missing.push_back(extent);
+              missing_bytes += view->descriptor.size.value();
+            } else if (view->state != catalog::ExtentState::kResident) {
+              waiting = true;
+            }
+          }
+          return {};
+        },
+        "listing missing deferred drafter weight extents");
+    if (!listed) {
+      Log(std::format("model {}: deferred drafter check failed: {}; staying plain decode", m.name(),
+                      listed.error()));
+      deferred_drafter_ = nullptr;
+      deferred_drafter_retry_logged_ = false;
+      return;
+    }
+    if (waiting) {
+      // Wait for in-flight eviction or load transitions to settle before retrying.
+      return;
+    }
+    if (missing.empty()) {
+      std::ignore = enable_if_resident(drafter_ids, std::nullopt, std::nullopt);
+      return;
+    }
+    std::uint64_t free_bytes = 0;
+    if (auto free = node_.FreeBytes(); free) {
+      free_bytes = *free;
+    } else {
+      if (!deferred_drafter_retry_logged_) {
+        Log(std::format("model {}: reading free bytes for deferred drafter: {}; will retry",
+                        m.name(), free.error()));
+        deferred_drafter_retry_logged_ = true;
+      }
+      return;
+    }
+    if (free_bytes < missing_bytes) {
+      std::vector<catalog::ExtentId> protect = drafter_ids;
+      for (const Served* active : active_) {
+        const auto& closure = active == &m ? m.request_closure() : active->activation_closure();
+        for (const auto& [extent, gen] : closure.extents) {
+          (void)gen;
+          protect.push_back(extent);
+        }
+      }
+      std::ranges::sort(protect);
+      protect.erase(std::ranges::unique(protect).begin(), protect.end());
+      const std::uint64_t need = missing_bytes - free_bytes;
+      std::ignore = Reclaim(need, /*states=*/false, "deferred drafter", &m,
+                            /*below_kind=*/std::nullopt, /*partial=*/false,
+                            /*spare=*/nullptr, /*token_incoming=*/0, protect);
+      if (auto free_after = node_.FreeBytes(); free_after) {
+        free_bytes = *free_after;
+      }
+    }
+    if (free_bytes < missing_bytes) {
+      if (!deferred_drafter_retry_logged_) {
+        Log(
+            std::format("model {}: not enough room for deferred drafter ({:.1f} MiB free, {:.1f} "
+                        "MiB needed); will retry",
+                        m.name(), static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(missing_bytes) / (1024.0 * 1024.0)));
+        deferred_drafter_retry_logged_ = true;
+      }
+      return;
+    }
+    catalog::Closure drafter_closure;
+    const auto built = node_.Call(
+        [&]() -> Status {
+          auto closure = node_.catalog().ClosureOfExtents(missing);
+          if (!closure) return Error("deferred drafter closure is no longer cataloged");
+          drafter_closure = std::move(*closure);
+          return {};
+        },
+        "building deferred drafter load closure");
+    if (!built) {
+      Log(std::format("model {}: building deferred drafter closure: {}; staying plain decode",
+                      m.name(), built.error()));
+      deferred_drafter_ = nullptr;
+      deferred_drafter_retry_logged_ = false;
+      return;
+    }
+    std::unique_ptr<DeferredDrafterLoad, DeferredDrafterDeleter> load(new DeferredDrafterLoad());
+    load->m = &m;
+    load->handle.in = std::move(drafter_closure);
+    load->started = Clock::now();
+    load->bytes = missing_bytes;
+    if (auto submitted = node_.SubmitSwap(load->handle, /*handoff=*/false); !submitted) {
+      if (!deferred_drafter_retry_logged_) {
+        Log(std::format("model {}: submitting deferred drafter load failed: {}; will retry",
+                        m.name(), submitted.error()));
+        deferred_drafter_retry_logged_ = true;
+      }
+      return;
+    }
+    deferred_drafter_retry_logged_ = false;
+    drafter_load_ = std::move(load);
+    return;
+  }
+  if (!drafter_load_->handle.done.gone.load(std::memory_order_acquire)) {
+    return;
+  }
+  auto load = std::move(drafter_load_);
+  const Status awaited = node_.AwaitSwap(load->handle);
+  const int outcome = load->handle.done.outcome.load(std::memory_order_acquire);
+  const bool ok = awaited && outcome == static_cast<int>(scheduler::TaskOutcome::kSucceeded);
+  const Clock::time_point finished = Clock::now();
+  const double seconds = Seconds(finished - load->started);
+  bool enabled = false;
+  if (ok) {
+    enabled = enable_if_resident(m.drafter_weights(), load->bytes, seconds);
+  } else {
+    Log(std::format("model {}: deferred drafter load failed: {}; staying plain decode", m.name(),
+                    !awaited ? awaited.error() : "task did not succeed"));
+    deferred_drafter_ = nullptr;
+    deferred_drafter_retry_logged_ = false;
+  }
+  if (base::trace::Enabled()) {
+    base::trace::Event ev{};
+    ev.track = base::trace::Track::kSwap;
+    ev.name = "drafter_load";
+    ev.start_ns = base::trace::Ns(load->started);
+    ev.duration_ns = std::max(base::trace::Ns(finished), ev.start_ns) - ev.start_ns;
+    ev.SetModel(m.name());
+    ev.Add("read_bytes", load->bytes);
+    ev.Add("ok", enabled ? 1U : 0U);
+    base::trace::Process().Record(ev);
+  }
+}
+
+void Server::RunDeferredDrafter(const std::function<bool()>& stop) {
+  Served* const m = deferred_drafter_;
+  if (m == nullptr || resident() != m) {
+    CancelDeferredDrafter();
+    return;
+  }
+  if (stop()) return;
+  AdvanceDeferredDrafter(*m);
+  while (drafter_load_ != nullptr && !stop()) {
+    if (drafter_load_->handle.done.gone.load(std::memory_order_acquire)) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (drafter_load_ != nullptr && drafter_load_->handle.done.gone.load(std::memory_order_acquire)) {
+    AdvanceDeferredDrafter(*drafter_load_->m);
+  }
+}
+
 void Server::RunDeferredPrewarm(const std::function<bool()>& stop) {
   Served* const m = deferred_prewarm_;
   // Another model became resident since (its own activation decided its
@@ -655,6 +908,7 @@ void Server::RunDeferredPrewarm(const std::function<bool()>& stop) {
 }
 
 Status Server::RecoverModel(Served& m) {
+  if (deferred_drafter_ == &m) CancelDeferredDrafter();
   std::ignore = FinishInFlightSwap();
   if (!NodeHealthy()) {
     return Error("the node's scheduler faulted");
@@ -887,24 +1141,29 @@ struct Server::Activation {
       return std::unexpected(before.error());
     }
     parts.occupancy_requested = before->catalog_occupancy_bytes;
-    for (const auto& [extent, generation] : m.everything().extents) {
+    for (const auto& [extent, generation] : m.activation_closure().extents) {
       (void)generation;
       server.activation_protect_.push_back(extent);
     }
     if (auto snapshot = server.node_.Call(
             [&]() -> Status {
-              for (const auto& [extent, generation] : m.everything().extents) {
+              for (const auto& [extent, generation] : m.activation_closure().extents) {
                 const auto view = server.node_.catalog().Describe(extent);
                 if (!view || view->content_generation != generation || view->discarded ||
                     view->state == catalog::ExtentState::kQuarantined)
                   return Error("the incoming activation closure is stale or invalid");
-                if (view->state == catalog::ExtentState::kResident) {
-                  preexisting.push_back(extent);
-                } else if (view->state == catalog::ExtentState::kNonresident) {
+                if (view->state == catalog::ExtentState::kNonresident) {
                   // Paged in from its source (an extent still parked from an
                   // eviction returns without a read and is not counted).
                   ++reloading_extents;
                   reloading_bytes += view->descriptor.size.value();
+                }
+              }
+              for (const auto& [extent, generation] : m.everything().extents) {
+                const auto view = server.node_.catalog().Describe(extent);
+                if (view && view->content_generation == generation && !view->discarded &&
+                    view->state == catalog::ExtentState::kResident) {
+                  preexisting.push_back(extent);
                 }
               }
               for (const auto extent : m.state()) {
@@ -1047,7 +1306,7 @@ struct Server::Activation {
     if (!server.options_.whole_model_control) return {};
     const std::set<catalog::ExtentId> incoming = [&] {
       std::set<catalog::ExtentId> ids;
-      for (const auto& [extent, generation] : m.everything().extents) ids.insert(extent);
+      for (const auto& [extent, generation] : m.activation_closure().extents) ids.insert(extent);
       return ids;
     }();
     return server.node_.Call(
@@ -1175,7 +1434,7 @@ struct Server::Activation {
                                               .size = source->backing->size.value()};
             return result;
           };
-          for (const auto& [extent, generation] : m.everything().extents) {
+          for (const auto& [extent, generation] : m.activation_closure().extents) {
             (void)generation;
             const auto view = server.node_.catalog().Describe(extent);
             if (view && view->state != catalog::ExtentState::kResident) {
@@ -1301,7 +1560,7 @@ struct Server::Activation {
     scheduler::SwapReport report;
     UnkeepIncoming();
     const Status loaded_result =
-        server.node_.Swap(std::move(victims), m.everything(), server.handoff_, report,
+        server.node_.Swap(std::move(victims), m.activation_closure(), server.handoff_, report,
                           std::move(release), SelectedWeights());
     AccountPendingWeights();
     if (loaded_result) RecordEvictionSplit(report);
@@ -1377,7 +1636,7 @@ struct Server::Activation {
           [&]() -> Status {
             const auto& catalog = server.node_.catalog();
             std::uint64_t evicting = catalog.OccupancyOf(server.node_.domain()).evicting.value();
-            for (const auto& [extent, generation] : m.everything().extents) {
+            for (const auto& [extent, generation] : m.activation_closure().extents) {
               (void)generation;
               const auto view = catalog.Describe(extent);
               if (view && view->state == catalog::ExtentState::kEvicting)
@@ -1687,8 +1946,9 @@ struct Server::Activation {
     }
     const std::uint64_t writes_before =
         server.node_.counting().write_submitted_bytes.load(std::memory_order_relaxed);
-    const auto swapped = server.node_.Swap(std::move(extents), m.everything(), server.handoff_,
-                                           report, std::move(release), SelectedWeights());
+    const auto swapped =
+        server.node_.Swap(std::move(extents), m.activation_closure(), server.handoff_, report,
+                          std::move(release), SelectedWeights());
     AccountPendingWeights();
     if (!swapped) {
       const auto& r = swapped;
@@ -1865,7 +2125,7 @@ bool BuildIncomingSwapGroups(engine::PagedNode& node, const Served& m, int owner
     for (const auto e : ws->extents()) classified.insert(e);
   }
   std::vector<catalog::ExtentId> runtime_extents;
-  for (const auto& [extent, gen] : m.everything().extents) {
+  for (const auto& [extent, gen] : m.activation_closure().extents) {
     (void)gen;
     if (!classified.contains(extent)) runtime_extents.push_back(extent);
   }
@@ -1892,11 +2152,13 @@ bool BuildIncomingSwapGroups(engine::PagedNode& node, const Served& m, int owner
     layers.emplace_back(std::move(name), g.extents);
   }
   if (!has_layer) return false;
-  for (std::size_t i = 1; i < weight_sets.size(); ++i) {
-    if (weight_sets[i] == nullptr) continue;
-    layers.emplace_back(std::format("aux_{}", i), weight_sets[i]->extents());
+  if (!llm.drafter_pending()) {
+    for (std::size_t i = 1; i < weight_sets.size(); ++i) {
+      if (weight_sets[i] == nullptr) continue;
+      layers.emplace_back(std::format("aux_{}", i), weight_sets[i]->extents());
+    }
   }
-  groups = scheduler::BuildSwapGroups(m.everything(), workspace, state, layers);
+  groups = scheduler::BuildSwapGroups(m.activation_closure(), workspace, state, layers);
   if (groups.empty()) return false;
   for (std::size_t i = 0; i < groups.size(); ++i) {
     if (groups[i].name.starts_with("layer_")) {
@@ -2061,6 +2323,7 @@ Status Server::FinishInFlightSwap() {
   const bool swap_failed = !awaited || !swap->handle.progress || swap->handle.progress->failed() ||
                            outcome != static_cast<int>(scheduler::TaskOutcome::kSucceeded);
   const auto unwind_failed_swap = [&](std::string err) -> Status {
+    if (deferred_drafter_ == &m) CancelDeferredDrafter();
     const auto stream = m.paged().stream();
     if (node_.InRequest(stream)) {
       std::ignore = node_.EndRequest(stream);
@@ -2286,6 +2549,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   if (resident() == &m) {
     return {};
   }
+  CancelDeferredDrafter();
   const Served* const outgoing = resident();
   auto observer = SwapParts::Create(
       node_, outgoing != nullptr ? std::string_view(outgoing->name()) : std::string_view{},
@@ -2358,6 +2622,40 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
         std::chrono::duration_cast<std::chrono::nanoseconds>(parts.requested.time_since_epoch())
             .count());
   }
+  // M6 P5b4: defer separate drafter weight extents past target commit when
+  // opted in and at least one drafter extent is currently nonresident.
+  if (m.llm()) {
+    if (options_.deferred_drafter && m.has_separate_drafter()) {
+      bool missing_drafter = false;
+      const auto drafter_ids = m.drafter_weights();
+      const auto checked = node_.Call(
+          [&]() -> Status {
+            for (const catalog::ExtentId extent : drafter_ids) {
+              const auto view = node_.catalog().Describe(extent);
+              if (!view || view->state == catalog::ExtentState::kNonresident) {
+                missing_drafter = true;
+                break;
+              }
+            }
+            return {};
+          },
+          "checking whether separate drafter weights are resident");
+      if (!checked) return checked;
+      if (missing_drafter) {
+        if (auto pending = m.SetDrafterPending(true); !pending) return pending;
+        parts.deferred_drafter = true;
+      } else if (m.drafter_pending()) {
+        if (auto ready = m.SetDrafterPending(false); !ready) {
+          if (auto pending = m.SetDrafterPending(true); !pending) return pending;
+          parts.deferred_drafter = true;
+        }
+      }
+    } else if (m.drafter_pending()) {
+      // Flag off: restore full closure so this activation loads and validates
+      // every drafter weight extent before committing.
+      if (auto cleared = static_cast<Llm&>(m).ClearDrafterDeferred(); !cleared) return cleared;
+    }
+  }
   Activation activation(*this, m, parts, spill_state);
   if (auto prepared = activation.SnapshotIncoming(); !prepared) return prepared;
   // M6 P5c2: attempt grouped early-commit swap when opted in.
@@ -2406,7 +2704,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     in_flight->m = &m;
     in_flight->outgoing_model = activation.outgoing_model;
     in_flight->handle.out = std::move(victims);
-    in_flight->handle.in = m.everything();
+    in_flight->handle.in = m.activation_closure();
     in_flight->handle.release = std::move(release);
     in_flight->handle.weights = activation.SelectedWeights();
     in_flight->handle.groups = std::move(groups);
@@ -2442,6 +2740,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     in_flight->parts.occupancy_requested = parts.occupancy_requested;
     in_flight->parts.retained_incoming_weight_bytes = parts.retained_incoming_weight_bytes;
     in_flight->parts.early_committed = true;
+    in_flight->parts.deferred_drafter = parts.deferred_drafter;
     auto shared_parts = std::make_shared<SwapParts>();
     in_flight->caller_parts = shared_parts;
     parts.async_parts_ = std::move(shared_parts);
@@ -2555,6 +2854,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     // unit runs slice by slice.
     activation.PublishOutgoing();
     SetResident(&m);
+    if (m.drafter_pending()) deferred_drafter_ = &m;
     if (options_.deferred_prewarm) {
       deferred_prewarm_ = &m;  // never run full Prewarm while layers remain in flight
     }
@@ -2645,7 +2945,11 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   }
   activation.AccountTransfer();
   if (auto valid = activation.ValidateIncoming(); !valid) return valid;
-  return activation.Commit();
+  Status committed = activation.Commit();
+  if (committed && m.drafter_pending()) {
+    deferred_drafter_ = &m;
+  }
+  return committed;
 }
 
 }  // namespace llmp::runtime

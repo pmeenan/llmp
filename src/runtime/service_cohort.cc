@@ -1285,6 +1285,9 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
     }
     if (frame.prompt_session->done()) {
       auto begun = BeginChatGeneration(frame);
+      if (begun && frame.stage == ChatWork::Stage::kGeneration && server_.drafter_deferred()) {
+        server_.AdvanceDeferredDrafter(frame.model);
+      }
       Rebalance();
       return begun;
     }
@@ -1368,6 +1371,9 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
   }
   if (!deferred_drain.empty() && !overlap_ran) {
     drain_all_deferred();
+  }
+  if (advanced && server_.drafter_deferred() && lane_->model != nullptr) {
+    server_.AdvanceDeferredDrafter(*lane_->model);
   }
   if (!advanced) {
     for (ChatWork* frame : stepped) {
@@ -1720,6 +1726,9 @@ Status NodeBackend::AdvancePrefillWave() {
       }
     } else if (sessions[i]->done()) {
       if (auto begun = BeginChatGeneration(frame); !begun) return begun;
+      if (frame.stage == ChatWork::Stage::kGeneration && server_.drafter_deferred()) {
+        server_.AdvanceDeferredDrafter(frame.model);
+      }
     }
   }
   for (std::size_t i = 0; i < gcount; ++i) {

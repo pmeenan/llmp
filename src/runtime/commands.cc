@@ -164,6 +164,13 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
       return Error("LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP is 0 or 1");
     options.per_layer_swap_overlap = *overlap == "1";
   }
+  // M6 P5b4's matched arm: drafter-last loading and reclaim (off by default
+  // until ABBA gate decides).
+  if (const auto deferred_drafter = value("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER")) {
+    if (*deferred_drafter != "0" && *deferred_drafter != "1")
+      return Error("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER is 0 or 1");
+    options.deferred_drafter = *deferred_drafter == "1";
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

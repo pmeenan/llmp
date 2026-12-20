@@ -306,6 +306,8 @@ struct SwapParts {
   std::size_t slices_run = 0;
   std::uint64_t groups_committed = 0;
   bool early_committed = false;
+  // M6 P5b4: target committed with separate drafter weights deferred.
+  bool deferred_drafter = false;
   std::uint64_t evicted = 0;
   std::uint64_t loaded = 0;
   std::uint64_t read_bytes = 0;  // weights and state paged in
@@ -444,6 +446,13 @@ class Served {
   virtual Status Register() = 0;
   virtual Status Bind() = 0;
   virtual std::vector<catalog::ExtentId> weights() const = 0;
+  // Separate drafter weight extents (M6 P5b4: weight_sets[1..], empty for
+  // undrafted models or fused in-artifact MTP heads).
+  virtual std::vector<catalog::ExtentId> drafter_weights() const { return {}; }
+  virtual bool has_separate_drafter() const noexcept { return false; }
+  virtual bool drafter_pending() const noexcept { return false; }
+  virtual Status SetDrafterPending(bool /*pending*/) { return {}; }
+  virtual Status CheckDrafterPlaces() { return {}; }
   virtual std::vector<catalog::ExtentId> state() const { return {}; }
   // Zeroed backing its clears kept outside the state: no contents, freed
   // with the model on a swap and the reclaim order's first victims.
@@ -456,6 +465,9 @@ class Served {
   virtual void StateWrittenBack(bool /*whole*/) {}
   virtual bool HasRetainedState() const { return false; }
   virtual const catalog::Closure& everything() const = 0;
+  // Closure required to activate/commit this model (omits deferred drafter
+  // weights when drafter_pending() is true; otherwise identical to everything()).
+  virtual const catalog::Closure& activation_closure() const { return everything(); }
   // Execution may protect fewer idle retained states than full swaps do.
   virtual const catalog::Closure& request_closure() const { return everything(); }
   virtual Status PrepareDefaultRequest() { return {}; }
@@ -1046,7 +1058,14 @@ class Llm : public Served {
   std::vector<catalog::ExtentId> unchanged_state() const override;
   void StateWrittenBack(bool whole) override;
   bool HasRetainedState() const override { return AnyBranchHasRetainedState(); }
+  std::vector<catalog::ExtentId> drafter_weights() const override;
+  bool has_separate_drafter() const noexcept override;
+  bool drafter_pending() const noexcept override { return drafter_pending_; }
+  Status SetDrafterPending(bool pending) override;
+  Status CheckDrafterPlaces() override;
+  Status ClearDrafterDeferred();
   const catalog::Closure& everything() const override;
+  const catalog::Closure& activation_closure() const override;
   const catalog::Closure& request_closure() const override;
   Status PrepareDefaultRequest() override;
   std::uint64_t weight_read_bytes() const override;
@@ -2586,6 +2605,11 @@ class Llm : public Served {
   std::uint32_t context_ = config::kDefaultContext;
   bool speculate_ = false;
   bool drafted_ = false;  // speculating with drafters (history copies alone do not)
+  // M6 P5b4: true while separate drafter weight extents are deferred/not yet
+  // resident and validated; speculation stays off until cleared.
+  bool drafter_pending_ = false;
+  // Reset speculative drafter cursors across all slots before re-enabling.
+  void ResetDeferredDrafters();
   // Its token stage takes the caller's side rows (a speech talker): no chat
   // turns, so no chat template is required (Setup).
   bool turnless_ = false;
@@ -3382,6 +3406,15 @@ class Server {
   // whole at its next activation), as a failed swap's would not serve it.
   void RunDeferredPrewarm(const std::function<bool()>& stop);
   bool prewarm_deferred() const { return deferred_prewarm_ != nullptr; }
+  // M6 P5b4: deferred drafter paging after target commit.
+  // AdvanceDeferredDrafter is safe at completed step boundaries (starts async
+  // load once after first token; non-blocking poll thereafter; validates and
+  // re-enables speculation once resident). RunDeferredDrafter waits in short
+  // slices while idle until done or `stop()` returns true.
+  void AdvanceDeferredDrafter(Served& m);
+  void RunDeferredDrafter(const std::function<bool()>& stop);
+  void CancelDeferredDrafter();
+  bool drafter_deferred() const { return deferred_drafter_ != nullptr; }
   // Writes each model's calibration record when its uses measured a value
   // it did not have (calibration.h), in force from the next registration.
   // Also at teardown.
@@ -3892,6 +3925,14 @@ class Server {
   // The model whose activation deferred its prewarm (RunDeferredPrewarm),
   // until it completes or another model becomes resident.
   Served* deferred_prewarm_ = nullptr;
+  // M6 P5b4: model whose separate drafter weights are deferred past commit.
+  struct DeferredDrafterLoad;
+  struct DeferredDrafterDeleter {
+    void operator()(DeferredDrafterLoad* p) const noexcept;
+  };
+  Served* deferred_drafter_ = nullptr;
+  bool deferred_drafter_retry_logged_ = false;
+  std::unique_ptr<DeferredDrafterLoad, DeferredDrafterDeleter> drafter_load_;
   // The models whose cohorts run as lanes (BeginLane), in no order.
   std::vector<Served*> lanes_;
   // Each LLM beside another maps a workspace of its own (Start; lanes may run).

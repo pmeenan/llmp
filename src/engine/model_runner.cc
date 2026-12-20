@@ -1935,7 +1935,23 @@ Status ModelRunner::Bind() {
   std::vector<const PagedWeights*> weights;
   weights.reserve(config_.weights.size());
   for (const StageWeights& w : config_.weights) weights.push_back(w.weights.get());
-  if (auto r = slots_.Bind(std::move(shared), std::move(weights)); !r) return r;
+  std::vector<catalog::ExtentId> target_read_drafter;
+  if (weights.size() > 1) {
+    if (auto found = source_->TargetReadDrafterExtents(weights)) {
+      target_read_drafter = std::move(*found);
+    } else {
+      // Fail safe: if stage 0's cross-stage weight reads cannot be proven,
+      // treat every drafter weight extent as required by the target.
+      for (std::size_t i = 1; i < weights.size(); ++i) {
+        if (weights[i] == nullptr) continue;
+        target_read_drafter.insert(target_read_drafter.end(), weights[i]->extents().begin(),
+                                   weights[i]->extents().end());
+      }
+    }
+  }
+  if (auto r = slots_.Bind(std::move(shared), std::move(weights), std::move(target_read_drafter));
+      !r)
+    return r;
   bound_ = true;
   return {};
 }
@@ -2932,6 +2948,9 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
     // committed position not among its rows or before them) re-runs
     // positions its state already holds and drafts from none.
     if (advance) return Refused("a drafter's step never commits positions", true, slot);
+    if (slots_.drafter_deferred()) {
+      return Refused("drafter weights are deferred and not yet resident", false, slot);
+    }
     // Headless catch-up chunks (want_head == false, outputs == 0) may drain a
     // large catch-up backlog in canonical power-of-two chunks before pass 0
     // reaches `positions`; headed draft steps must still reach `positions`.

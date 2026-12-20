@@ -190,6 +190,14 @@ struct ServingOptions {
   // prefill unit layer-sliced waiting on per-group completion. Off by default
   // until ABBA gate decides (LLMP_DIAGNOSTIC_PER_LAYER_SWAP_OVERLAP=1).
   bool per_layer_swap_overlap = false;
+  // Drafter-last loading and reclaim (M6 P5b4; D-008/D-090): for models with
+  // separate drafter weight sets (e.g. DSpark, external MTP), omit drafter
+  // weights from the target's activation closure so the target commits and
+  // serves its first token without waiting for the drafter, keep speculation
+  // disabled until the drafter lands asynchronously and validates, and rank
+  // idle drafter weights ahead of their target's weights in the reclaim order.
+  // Off by default until ABBA gate decides (LLMP_DIAGNOSTIC_DEFERRED_DRAFTER=1).
+  bool deferred_drafter = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.

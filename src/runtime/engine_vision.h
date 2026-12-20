@@ -277,6 +277,7 @@ class VisionLlm final : public Llm {
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id) override;
   std::vector<catalog::ExtentId> weights() const override;
   const catalog::Closure& everything() const override;
+  const catalog::Closure& activation_closure() const override;
   std::uint64_t weight_read_bytes() const override;
   Status AfterLoad() override;
   Status CheckPlaces() override;
@@ -403,6 +404,9 @@ class VisionLlm final : public Llm {
   };
   Status InstallBatch(Half& half, std::span<const PipelineOwner> owners);
   Status RefreshTypedClosure(Half& half);
+  const catalog::Closure& MergeWithTyped(
+      const catalog::Closure& llm, catalog::Closure& out_closure,
+      std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from, bool& stale) const;
   std::string HalfExtra(const Half& half) const;
   // The index of the half whose contract `contract` is.
   std::uint32_t HalfOf(const VisionContract& contract) const;
@@ -430,6 +434,9 @@ class VisionLlm final : public Llm {
   mutable catalog::Closure everything_;
   mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> merged_from_;
   mutable bool merged_stale_ = true;
+  mutable catalog::Closure activation_closure_;
+  mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> activation_from_;
+  mutable bool activation_stale_ = true;
   std::uint64_t images_ = 0, batches_ = 0;
   // MediaTimes' counters: Fit is const and may run beside Encode.
   mutable std::atomic<std::uint64_t> decode_ns_{0}, resize_ns_{0}, tower_ns_{0};

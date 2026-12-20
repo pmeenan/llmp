@@ -133,6 +133,14 @@ class StepSource : public ShapeExecutionFacts {
         .uses_non_token_side_rows = UsesNonTokenSideRows(stage),
         .commit_buffers = [this, stage](std::uint32_t rows) { return CommitBuffers(stage, rows); }};
   }
+  // M6 P5b4: weight extents from drafter stages (weights[1..]) that stage 0's
+  // own steps read (e.g. a tap-projection drafter's embedding weights such as
+  // DSpark's fc.weight). Returns nullopt if the source cannot prove the set
+  // (caller then disables drafter deferral for this model).
+  virtual std::optional<std::vector<catalog::ExtentId>> TargetReadDrafterExtents(
+      std::span<const PagedWeights* const> /*weights*/) const {
+    return std::nullopt;
+  }
   // A side-table component's row IDs from the owner's complete token
   // history. Pure host work before any state admission or device writes.
   virtual bool UsesSideRows(std::uint16_t /*stage*/) const { return false; }

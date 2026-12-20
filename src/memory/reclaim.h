@@ -110,6 +110,11 @@ struct ReclaimCandidate {
   // before every candidate with any, and SelectReclaim never passes it over
   // for a smaller one of its kind. Ties among such break by `last_use`.
   bool stale = false;
+  // A drafter's idle weights (M6 P5b4): reclaimed strictly before its target's
+  // weights of the same priority/running state even when loaded more recently,
+  // so returning to the target brings the target back fast and pages the
+  // drafter in after the first token.
+  bool drafter = false;
   // Staleness: reclaims taken since its last use, and seconds idle since.
   std::uint64_t reclaims_since = 0;
   double idle_seconds = 0;

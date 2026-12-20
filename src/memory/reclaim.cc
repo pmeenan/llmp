@@ -193,12 +193,13 @@ std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidat
       order.push_back(i);
     }
   }
-  using Key = std::tuple<double, std::size_t, bool, std::uint64_t, std::uint32_t, std::uint64_t>;
+  using Key =
+      std::tuple<double, std::size_t, bool, bool, std::uint64_t, std::uint32_t, std::uint64_t>;
   std::vector<Key> keys;
   keys.reserve(candidates.size());
   for (const ReclaimCandidate& c : candidates) {
     keys.emplace_back(ReclaimPriority(c, cost), static_cast<std::size_t>(c.kind), c.running,
-                      c.last_use, c.owner, c.id);
+                      !c.drafter, c.last_use, c.owner, c.id);
   }
   const auto key = [&](std::size_t i) -> const Key& { return keys[i]; };
   std::ranges::sort(order, [&](std::size_t a, std::size_t b) { return key(a) < key(b); });

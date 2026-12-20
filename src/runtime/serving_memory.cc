@@ -1448,10 +1448,19 @@ struct Server::Reclamation {
         for (const auto& selected : pending->selected) pending_ids.insert(selected.extent);
       }
       std::vector<std::vector<catalog::ExtentId>> weights;
+      std::vector<std::vector<catalog::ExtentId>> drafter_ids;
       weights.reserve(server.models_.size());
+      drafter_ids.reserve(server.models_.size());
       for (const auto& model : server.models_) {
-        weights.push_back(Running(model.get()) ? std::vector<catalog::ExtentId>{}
-                                               : model->weights());
+        const bool is_running = Running(model.get());
+        weights.push_back(is_running ? std::vector<catalog::ExtentId>{} : model->weights());
+        if (!is_running && server.options_.deferred_drafter) {
+          auto ids = model->drafter_weights();
+          std::ranges::sort(ids);
+          drafter_ids.push_back(std::move(ids));
+        } else {
+          drafter_ids.emplace_back();
+        }
       }
       const auto listed = server.node_.Call(
           [&]() -> Status {
@@ -1477,7 +1486,9 @@ struct Server::Reclamation {
                      .id = WeightHandle(extent),
                      .bytes = view->descriptor.size.value(),
                      .last_use = view->last_use,
-                     .restore_seconds = static_cast<double>(source->read.length) / weight_rate});
+                     .restore_seconds = static_cast<double>(source->read.length) / weight_rate,
+                     .drafter = !drafter_ids[i].empty() &&
+                                std::ranges::binary_search(drafter_ids[i], extent)});
                 memory::SetUse(candidates.back(), server.models_[i]->weight_use());
               }
             }
@@ -2059,7 +2070,7 @@ Status Server::SizeSwapRoom(const Served& m, std::span<const catalog::ExtentId> 
   size.occupancy = occupancy;
   std::uint64_t after = occupancy.Total().value();
   size.evicting = occupancy.evicting.value();
-  for (const auto& [extent, generation] : m.everything().extents) {
+  for (const auto& [extent, generation] : m.activation_closure().extents) {
     const auto view = catalog.Describe(extent);
     if (!view || view->descriptor.domain != node_.domain() ||
         view->content_generation != generation || view->discarded ||
@@ -2462,6 +2473,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   if (HasActiveTurnWork()) {
     return std::unexpected("busy");
   }
+  CancelDeferredDrafter();
   api::ReleaseReport report;
   std::uint64_t before_occupancy = 0;
   if (auto r = node_.Call(

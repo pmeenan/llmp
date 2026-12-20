@@ -7193,4 +7193,275 @@ TEST(StepProgramSliceTest, LayerSwapContextSlicesReportGroupsAndWaitValidation) 
           .empty());
 }
 
+namespace {
+
+class TargetReadFakeStepSource final : public en::StepSource {
+ public:
+  explicit TargetReadFakeStepSource(ts::FakeSourceOptions options,
+                                    std::optional<std::size_t> target_read_group)
+      : inner_(std::move(options)), target_read_group_(target_read_group) {}
+
+  pl::PlanKey KeyBase() const override { return inner_.KeyBase(); }
+  std::optional<std::vector<llmp::catalog::ExtentId>> TargetReadDrafterExtents(
+      std::span<const en::PagedWeights* const> weights) const override {
+    if (!target_read_group_) return std::nullopt;
+    if (weights.size() <= 1 || weights[1] == nullptr) return std::vector<llmp::catalog::ExtentId>{};
+    const auto& art = weights[1]->artifact();
+    if (*target_read_group_ >= art.groups().size()) return std::nullopt;
+    std::uint32_t res_index = 0;
+    bool found = false;
+    for (std::uint32_t i = 0; i < art.resources().size(); ++i) {
+      if (art.resources()[i].group == *target_read_group_) {
+        res_index = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return std::nullopt;
+    const std::uint64_t addr = weights[1]->resource_address(res_index);
+    const std::uint64_t bytes = art.resources()[res_index].bytes.value();
+    std::vector<llmp::catalog::ExtentId> out(64);
+    auto count = weights[1]->ExtentsTouching(addr, bytes, out);
+    if (!count) return std::nullopt;
+    out.resize(*count);
+    return out;
+  }
+  std::expected<std::unique_ptr<kn::StepProgram>, std::string> Build(
+      const pl::StepShape& shape, const kn::Addresses& addresses) override {
+    return inner_.Build(shape, addresses);
+  }
+
+ private:
+  ts::FakeStepSource inner_;
+  std::optional<std::size_t> target_read_group_;
+};
+
+bool ClosureContains(const llmp::catalog::Closure& closure, llmp::catalog::ExtentId id) {
+  return std::ranges::any_of(closure.extents,
+                             [id](const auto& entry) { return entry.first == id; });
+}
+
+struct DeferredDrafterFixture {
+  explicit DeferredDrafterFixture(std::string_view test_name,
+                                  std::optional<std::size_t> target_read_group,
+                                  bool use_default_source)
+      : node(en::NodeSettings{.compute_streams = 1,
+                              .slots = 2,
+                              .copy_lane = true,
+                              .slot_bytes = kExtent,
+                              .direct_steps = true}) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+    const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+    EXPECT_NE(scratch, nullptr);
+    if (scratch == nullptr) return;
+    scratch_dir = std::filesystem::path(scratch) / std::string(test_name);
+    std::error_code ec;
+    std::filesystem::remove_all(scratch_dir, ec);
+    std::filesystem::create_directories(scratch_dir);
+    EXPECT_TRUE(node.Open());
+    fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+
+    const format::TensorFormat dense_fmt{.encoding = format::Encoding::kF32,
+                                         .layout = format::Layout::kDense,
+                                         .shape = {.ne = {16, 16, 1, 1}, .rank = 2}};
+    llmp::test::V1Plan target_plan;
+    target_plan.groups = {{.kind = llmp::artifact::GroupKind::kGlobal,
+                           .resources = {{.name = "target_w", .format = dense_fmt}}}};
+    auto target_w = std::make_unique<en::PagedWeights>();
+    EXPECT_TRUE(target_w->Open(
+        llmp::test::Publish(scratch_dir / "target", llmp::test::Render(target_plan))));
+    const en::PagedWeights* tw_ptr = target_w.get();
+
+    llmp::test::V1Plan drafter_plan;
+    drafter_plan.groups = {{.kind = llmp::artifact::GroupKind::kGlobal,
+                            .resources = {{.name = "fc_weight", .format = dense_fmt}}},
+                           {.kind = llmp::artifact::GroupKind::kGlobal,
+                            .resources = {{.name = "drafter_layer0", .format = dense_fmt}}}};
+    auto drafter_w = std::make_unique<en::PagedWeights>();
+    EXPECT_TRUE(drafter_w->Open(
+        llmp::test::Publish(scratch_dir / "drafter", llmp::test::Render(drafter_plan))));
+    const en::PagedWeights* dw_ptr = drafter_w.get();
+
+    const std::array<std::pair<std::uint32_t, md::StateContract>, 1> layers{
+        {{0, {.tensors = {{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 4096}}}}}};
+    const std::vector<en::StageState> stages{
+        {.name = "target", .layout = md::Layout(layers, kContext, 256).value()},
+        {.name = "drafter", .layout = md::Layout(layers, kContext, 256).value()},
+    };
+    ts::FakeSourceOptions src_opts;
+    for (const en::StageState& s : stages) src_opts.layouts.push_back(s.layout);
+    std::unique_ptr<en::StepSource> source;
+    if (use_default_source) {
+      source = std::make_unique<ts::FakeStepSource>(std::move(src_opts));
+    } else {
+      source = std::make_unique<TargetReadFakeStepSource>(std::move(src_opts), target_read_group);
+    }
+
+    en::RunnerConfig config;
+    config.slots = {.model = "FakeDeferredDrafter",
+                    .slots = 2,
+                    .stages = stages,
+                    .spec = {},
+                    .read_align = 256,
+                    .spill_place = {},
+                    .spill_directory = scratch_dir,
+                    .invalidate = {},
+                    .drop_plans = {}};
+    config.weights.push_back(
+        {.weights = std::move(target_w), .places = {en::GroupPlace::kDevice}, .slabs = {}});
+    config.weights.push_back({.weights = std::move(drafter_w),
+                              .places = {en::GroupPlace::kDevice, en::GroupPlace::kDevice},
+                              .slabs = {}});
+    config.max_verify_rows = 4;
+    config.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, 0, 4, 1)}),
+                           Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}),
+                           pl::StepShape{.stage = 1,
+                                         .phase = pl::Phase::kDraft,
+                                         .segments = {Seg(0, 0, 1, 1)},
+                                         .read_align = 256}};
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return std::make_unique<kn::RecordingLaunch>();
+    };
+
+    auto created = en::ModelRunner::Create(node, std::move(config), std::move(source), 0, 0);
+    EXPECT_TRUE(created.has_value()) << (created ? "" : created.error());
+    if (!created) return;
+    runner = std::move(*created);
+    EXPECT_TRUE(runner->Setup());
+    EXPECT_TRUE(
+        node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
+    EXPECT_TRUE(node.Start(Bytes(fixed + (64 * kExtent))));
+    EXPECT_TRUE(runner->Register());
+    node.Run();
+    EXPECT_TRUE(runner->Bind());
+
+    target_extents = tw_ptr->extents();
+    const auto& dw = *dw_ptr;
+    std::vector<llmp::catalog::ExtentId> tmp(64);
+    auto g0_count =
+        dw.ExtentsTouching(dw.resource_address(0), dw.artifact().resources()[0].bytes.value(), tmp);
+    EXPECT_TRUE(g0_count.has_value() && *g0_count >= 1U);
+    if (g0_count)
+      fc_extents.assign(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(*g0_count));
+    auto g1_count =
+        dw.ExtentsTouching(dw.resource_address(1), dw.artifact().resources()[1].bytes.value(), tmp);
+    EXPECT_TRUE(g1_count.has_value() && *g1_count >= 1U);
+    if (g1_count)
+      layer0_extents.assign(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(*g1_count));
+  }
+
+  ~DeferredDrafterFixture() {
+    if (runner != nullptr) {
+      if (node.InRequest(0)) EXPECT_TRUE(node.EndRequest(0));
+      std::array<en::PagedModel*, 1> models = {runner.get()};
+      const auto closed = node.TearDown(models);
+      EXPECT_TRUE(closed) << ts::Failed(closed).value_or("");
+    }
+    if (!scratch_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(scratch_dir, ec);
+    }
+  }
+
+  std::filesystem::path scratch_dir;
+  en::PagedNode node;
+  std::uint64_t fixed = 0;
+  std::unique_ptr<en::ModelRunner> runner;
+  std::vector<llmp::catalog::ExtentId> target_extents;
+  std::vector<llmp::catalog::ExtentId> fc_extents;
+  std::vector<llmp::catalog::ExtentId> layer0_extents;
+};
+
+}  // namespace
+
+TEST(DeferredDrafterTest, DefaultTargetReadDrafterExtentsFailsSafeAndDisablesDeferral) {
+  DeferredDrafterFixture f("deferred-drafter-nullopt", std::nullopt, /*use_default_source=*/true);
+  ASSERT_NE(f.runner, nullptr);
+  ASSERT_FALSE(f.fc_extents.empty());
+  ASSERT_FALSE(f.layer0_extents.empty());
+
+  // Default StepSource::TargetReadDrafterExtents returns nullopt, so deferral
+  // treats every drafter extent as target-read and leaves drafter_weight_extents empty.
+  EXPECT_TRUE(f.runner->slots().drafter_weight_extents().empty());
+  ASSERT_TRUE(f.runner->slots().SetDrafterDeferred(true));
+  for (const auto ext : f.fc_extents) {
+    EXPECT_TRUE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().execution(), ext));
+  }
+  for (const auto ext : f.layer0_extents) {
+    EXPECT_TRUE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().execution(), ext));
+  }
+}
+
+TEST(DeferredDrafterTest, SetDrafterDeferredSeparatesDrafterOnlyAndRefusesDraftAdmission) {
+  DeferredDrafterFixture f("deferred-drafter-separate", /*target_read_group=*/0,
+                           /*use_default_source=*/false);
+  ASSERT_NE(f.runner, nullptr);
+  ASSERT_FALSE(f.fc_extents.empty());
+  ASSERT_FALSE(f.layer0_extents.empty());
+  // Ensure the two groups occupy distinct extents so separation is observable.
+  ASSERT_FALSE(std::ranges::any_of(f.layer0_extents, [&](auto ext) {
+    return std::ranges::find(f.fc_extents, ext) != f.fc_extents.end();
+  }));
+
+  const auto deferred_ids = f.runner->slots().drafter_weight_extents();
+  for (const auto ext : f.fc_extents) {
+    EXPECT_EQ(std::ranges::find(deferred_ids, ext), deferred_ids.end());
+  }
+  for (const auto ext : f.layer0_extents) {
+    EXPECT_NE(std::ranges::find(deferred_ids, ext), deferred_ids.end());
+  }
+
+  ASSERT_TRUE(f.runner->slots().SetDrafterDeferred(true));
+  EXPECT_TRUE(f.runner->slots().drafter_deferred());
+  for (const auto ext : f.target_extents) {
+    EXPECT_TRUE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().execution(), ext));
+  }
+  for (const auto ext : f.fc_extents) {
+    EXPECT_TRUE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().execution(), ext));
+  }
+  for (const auto ext : f.layer0_extents) {
+    EXPECT_FALSE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_FALSE(ClosureContains(f.runner->slots().execution(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().everything(), ext));
+  }
+
+  // Admit refuses stage >= 1 while drafter_deferred() is true.
+  ASSERT_TRUE(f.runner->slots().SelectSlots(std::vector<std::uint32_t>{0}));
+  ASSERT_TRUE(f.node.BeginRequest(0, f.runner->slots().execution(), "deferred-drafter-test"));
+  const std::array<std::int32_t, 2> tokens{1, 2};
+  const std::array<en::SegmentWork, 1> prefill_work{{{.tokens = tokens, .history = tokens}}};
+  auto pre = f.runner->RunStep({.shape = Shape(pl::Phase::kPrefill, {Seg(0, 0, 2, 1)}),
+                                .work = prefill_work,
+                                .step_bytes = {},
+                                .advance = true,
+                                .ahead = {}});
+  ASSERT_TRUE(pre.has_value()) << pre.error().what;
+
+  const std::array<std::int32_t, 1> draft_tok{3};
+  const std::array<en::SegmentWork, 1> draft_work{{{.tokens = draft_tok, .history = tokens}}};
+  const pl::StepShape draft_shape{
+      .stage = 1, .phase = pl::Phase::kDraft, .segments = {Seg(0, 1, 1, 1)}, .read_align = 256};
+  auto refused = f.runner->RunStep(
+      {.shape = draft_shape, .work = draft_work, .step_bytes = {}, .advance = false, .ahead = {}});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().what.find("drafter weights are deferred"), std::string::npos)
+      << refused.error().what;
+
+  // Clearing deferral restores the full closure and allows stage >= 1 steps.
+  ASSERT_TRUE(f.runner->slots().SetDrafterDeferred(false));
+  EXPECT_FALSE(f.runner->slots().drafter_deferred());
+  for (const auto ext : f.layer0_extents) {
+    EXPECT_TRUE(ClosureContains(f.runner->slots().activation_everything(), ext));
+    EXPECT_TRUE(ClosureContains(f.runner->slots().execution(), ext));
+  }
+  auto allowed = f.runner->RunStep(
+      {.shape = draft_shape, .work = draft_work, .step_bytes = {}, .advance = false, .ahead = {}});
+  ASSERT_TRUE(allowed.has_value()) << allowed.error().what;
+}
+
 }  // namespace

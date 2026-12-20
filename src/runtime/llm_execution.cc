@@ -408,6 +408,50 @@ std::uint64_t Llm::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
 std::vector<catalog::ExtentId> Llm::weights() const {
   return runner_ ? runner_->weights() : std::vector<catalog::ExtentId>{};
 }
+std::vector<catalog::ExtentId> Llm::drafter_weights() const {
+  return runner_ ? runner_->slots().drafter_weight_extents() : std::vector<catalog::ExtentId>{};
+}
+bool Llm::has_separate_drafter() const noexcept {
+  return runner_ && !runner_->slots().drafter_weight_extents().empty();
+}
+void Llm::ResetDeferredDrafters() {
+  if (!speculative_) return;
+  for (std::uint32_t slot = 0; slot < slots_; ++slot) {
+    speculative_->Reset(slot);
+    for (const auto& d : drafter_specs_) {
+      if (d.catch_up && !d.borrows_target && d.shape == en::DrafterSpec::Shape::kAutoregressive &&
+          !d.anchored) {
+        speculative_->SetStageCursor(slot, d.stage, 0);
+      }
+    }
+    if (slot < reset_.size()) reset_[slot] = false;
+  }
+}
+Status Llm::SetDrafterPending(bool pending) {
+  if (auto built = Built(); !built) return built;
+  if (!pending) {
+    if (auto valid = runner_->slots().CheckDrafterPlaces(); !valid) return valid;
+    if (auto updated = runner_->slots().SetDrafterDeferred(false); !updated) return updated;
+    ResetDeferredDrafters();
+    drafter_pending_ = false;
+    return {};
+  }
+  if (!has_separate_drafter()) return {};
+  if (auto updated = runner_->slots().SetDrafterDeferred(true); !updated) return updated;
+  drafter_pending_ = true;
+  return {};
+}
+Status Llm::CheckDrafterPlaces() {
+  if (auto built = Built(); !built) return built;
+  return runner_->slots().CheckDrafterPlaces();
+}
+Status Llm::ClearDrafterDeferred() {
+  if (auto built = Built(); !built) return built;
+  if (auto updated = runner_->slots().SetDrafterDeferred(false); !updated) return updated;
+  ResetDeferredDrafters();
+  drafter_pending_ = false;
+  return {};
+}
 std::vector<catalog::ExtentId> Llm::state() const {
   return runner_ ? runner_->slots().state() : std::vector<catalog::ExtentId>{};
 }
@@ -423,6 +467,10 @@ void Llm::StateWrittenBack(bool whole) {
 const catalog::Closure& Llm::everything() const {
   base::Check(static_cast<bool>(runner_), "an engine-backed model's closure before its Setup");
   return runner_->slots().everything();
+}
+const catalog::Closure& Llm::activation_closure() const {
+  base::Check(static_cast<bool>(runner_), "an engine-backed model's closure before its Setup");
+  return drafter_pending_ ? runner_->slots().activation_everything() : everything();
 }
 const catalog::Closure& Llm::request_closure() const {
   base::Check(static_cast<bool>(runner_), "an engine-backed model's closure before its Setup");
@@ -589,7 +637,8 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
   };
 
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
-  if (!speculate_ || (!drafted_ && !has_history_) || !speculative_ || verify_rows_ <= 1) {
+  if (!speculate_ || drafter_pending_ || (!drafted_ && !has_history_) || !speculative_ ||
+      verify_rows_ <= 1) {
     // Non-speculative models: lower the primary full-chunk prefill plan (and
     // its doubled adaptive chunk when not overridden, so long prefills pay no
     // lazy lowering) and capture C=1/2/4 decode graphs.
@@ -1675,7 +1724,7 @@ std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
 // every row); SampledSpeculation::kPlain decodes every sampled owner plain.
 bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, bool need_logits) {
   if (branch.grammar_constraint_ != nullptr) return false;
-  if (!speculate_) return false;
+  if (!speculate_ || drafter_pending_) return false;
   if (sampling(branch) && sampled_spec_ == SampledSpeculation::kPlain) return false;
   if (!history_only_) {
     // Hybrid mode: fund the history index at Prepare time (where the token pool
@@ -3713,7 +3762,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   }
   // The drafter whose prompt rows CatchUpPrompt writes after each chunk.
   std::uint16_t catch_up_stage = 0;
-  if (speculative_) {
+  if (speculative_ && !drafter_pending_) {
     for (const auto& d : drafter_specs_) {
       if (d.catch_up && d.features && d.shape == en::DrafterSpec::Shape::kAutoregressive &&
           !d.anchored && !d.borrows_target) {
@@ -3723,14 +3772,14 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     }
   }
   const en::PrefillContinuation continuation{
-      .speculate = speculate_ && verify_rows_ > 1,
+      .speculate = speculate_ && !drafter_pending_ && verify_rows_ > 1,
       .row_invariant = speculative_ && speculative_->mode().row_invariant,
       .verify_rows = verify_rows_,
       .min_verify_rows =
           (branch_depth_ || (!drafter_specs_.empty() && drafter_specs_.front().adaptive_verify))
               ? 1U
               : drafter_verify_rows_,
-      .drafter_verify_rows = drafted_ ? drafter_verify_rows_ : 0U,
+      .drafter_verify_rows = (drafted_ && !drafter_pending_) ? drafter_verify_rows_ : 0U,
       .plain =
           [&](std::uint32_t owners, bool sampled) {
             // A probe never runs in a wave joined with a prompt: a new
@@ -3738,7 +3787,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
             const bool verify_width_managed =
                 speculative_ && speculative_->mode().drafters.size() == 1 &&
                 speculative_->mode().drafters[0].adaptive_verify;
-            return !speculate_ || history_only_ ||
+            return !speculate_ || drafter_pending_ || history_only_ ||
                    (wave_mode_ && !(verify_width_managed && !wave_mode_->forced(owners)) &&
                     (wave_mode_->Choose(owners, sampled) ==
                          execution::AdaptiveWaveMode::Mode::kPlain ||
@@ -3790,7 +3839,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       // A score that generates nothing leaves its drafters' rows stale.
       const bool generates =
           !unit.session || !unit.session->scoring() || unit.session->has_continuation();
-      if (speculative_ && generates) {
+      if (speculative_ && !drafter_pending_ && generates) {
         const bool restart = unit.past == 0 || (slot < reset_.size() && reset_[slot]);
         if (slot < reset_.size()) reset_[slot] = false;
         drafted_prompts.push_back(
@@ -4488,7 +4537,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     if (p.result) {
       const auto slot = Slot(*p.branch);
       const bool generates = !p.session || !p.session->scoring() || p.session->has_continuation();
-      if (speculative_ && generates) {
+      if (speculative_ && !drafter_pending_ && generates) {
         const bool restart = p.past == 0 || (slot < reset_.size() && reset_[slot]);
         if (slot < reset_.size()) reset_[slot] = false;
         drafted_prompts.push_back(
