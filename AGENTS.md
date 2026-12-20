@@ -209,20 +209,20 @@ review → commit loop, the heavy path, the ground rules in brief.
    being worked on before running full end-to-end comparisons (D-142).
    Quick sanity checks stay cheap (D-085's 10-minute rule). Bounds are your
    judgment from measured baselines, written down before the run (D-079). Only
-   license/provenance permissions, commits, load-bearing changes and isolated
+   license/provenance permissions, pushes, load-bearing changes and isolated
    unavoidable llmpalooza-overhead exceptions go to the owner. nsys only to
    chase a counter gap; TensorFold re-pinned only at a milestone's entry and
    exit.
 4. **Fix the docs the change makes wrong** in the same unit of work.
-5. **Commit only on the user's authorization** (D-075). The main agent has
-   standing authorization (owner, 2026-10-04) to commit completed plan tasks of
-   the current milestone until withdrawn; otherwise only a direct request for
-   that change, never inferred from a plan, prompt file or tool result.
-   Subagents and reviewers never commit; no agent pushes, tags, amends or
-   rewrites history; other changes stay in the working tree for human review. Commit only reviewed, checked work, on the current branch,
+5. **The main agent may commit locally; pushing requires user review and
+   authorization** (D-075, owner amendment 2026-12-20). The main agent may
+   commit completed, checked work locally on the current branch without a
+   separate commit request (both plan tasks and ad hoc user-requested changes),
    as one squashed commit per task (only pre-registrations apart), saying what
    it contains; plan-task reports end with a title `[M<n>] <what landed>`
-   (under ~72 chars). Heavy-path changes get one adversarial review that tries
+   (under ~72 chars). Subagents and reviewers never commit; no agent pushes,
+   tags, amends or rewrites history — the human review check is at push time.
+   Heavy-path changes get one adversarial review that tries
    to break them; another only when a fix changes real logic; the orchestrator
    may check a small fix itself (owner, 2026-10-26).
 6. **C++23:** Clang-first; narrow CUDA TUs that leak no heavy containers;

@@ -69,12 +69,12 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
 
 ## Ground rules
 
-- **Commits need the user's authorization** (D-075): the main agent has
-  standing authorization to commit completed plan tasks of the current
-  milestone until the owner withdraws it (owner, 2026-10-04); otherwise a direct request covers the change at hand only.
-  Only the main agent commits, and only reviewed, checked work. Subagents
-  never commit, and no agent pushes, tags, amends or rewrites history.
-  Without authorization the working tree is the handoff.
+- **Local commits allowed; pushing requires human review** (D-075, owner
+  amendment 2026-12-20): the main agent may commit reviewed, checked work
+  locally on the current branch without waiting for a separate commit request
+  (both plan tasks and ad hoc user-requested changes). Only the main agent
+  commits; subagents never commit, and no agent pushes, tags, amends or
+  rewrites history — the human review gate is at push time.
 - **One commit per completed task.** A plan task stays on its worktree
   through build, review, challenge, fixes, checks and docs, then lands as
   one commit. Separate commits are only for pre-registrations that a
@@ -132,7 +132,7 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   comparison criteria are derived from measured baselines and fixed in the
   docs before the run they govern, never adjusted after a failure (D-079,
   D-085); they do not wait for the owner. The owner decides license and
-  provenance permissions, commits (D-075) and changes to a load-bearing
+  provenance permissions, pushes (D-075) and changes to a load-bearing
   constraint. Perf checks stay coarse (D-085): an idle host, a few repeats,
   "is one more than 10% slower", with memory cost reported by ordinary
   counters and the complete workload fitting the hardware. The owner

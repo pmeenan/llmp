@@ -424,12 +424,15 @@ sharding, landing shared backbones and infrastructure reused by M4:
 - [ ] **2. DeepSeek-V4.1-Flash backbone & TFQ6 (`*.tffp6`) support:**
   - Declarative `DeepSeek-V4.1-Flash-1214` mapping (CSA2 attention, hierarchical indexer, non-MoE FP8/BF16 shards `nonmoe-00001..00004.safetensors`, and MXFP4 DSpark MTP `mtp.0..2`).
   - Native importer support for TFQ6 (`tfq6_manifest.json`, `moe_L00..L39.tffp6`) and GPU kernels for TFQ6 v6 (zero-LUT pure-ALU IH-4 SWAR, `0.50–4.50 bpw` mixed precision, A8 Hadamard) fitting cleanly in one 128 GB Spark with KV headroom.
+  - *`lxe/inference-optimization` lead (CC0 1.0, measure first):* `cross-layer-kv-source-layers` — allocate and cache compressed KV rows only at the checkpoint's declared KV-source layers rather than duplicating across consumer layers.
 - [ ] **3. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) bring-up & shared NemoChonk components:**
   - Declarative NemoChonk mapping and shared components (`src/components/`, `src/spec/mappings/`, `src/import/`): `PackMxfp4RoutedExperts` + block-32 MXFP8 (`ue8m0`) import, latent-projected MoE with `expert_latent_rms_norm` and clamped `squared_relu`, DSA sparse attention (`16Q/1KV` `nope`, FP8 indexer with cross-layer sharing), GDP linear-attention layers (`num_householder: 3`, Mamba-2 gate), `wide_residual` (`num_residuals: 3`), 30-layer `patch_merge` vision encoder, Tekken `n4-v6` tokenizer, and 1-layer `depth: 3` MoE+DSA MTP drafter.
   - **Quantized checkpoint exploration (owner note, 2026-12-17):** explore what the best optimized quantized checkpoint(s) for Mistral 5 Nano would be to add to the support matrix alongside the official 63.33 GB MXFP4+MXFP8 checkpoint (e.g., NVFP4, EXL3, GGUF, TFQ-Micro, or other calibrated community/official releases that improve GB10 decode bandwidth or memory footprint without unacceptable quality loss).
+  - *`lxe/inference-optimization` leads (CC0 1.0, measure first):* `replay-ssm-verify-rollback` (read-only GDP recurrent state during verify with compact per-token replay rows — note the recorded pitfall that `all_rep_k` must stay FP32 rather than BF16 for Householder-3 GDP to remain bit-exact) and `constant-b-adaptive-two-branch-tree-recurrent-replay` (constant-`B` adaptive 2-branch speculative tree with NoPE + SMEM recurrent-state replay when step-0 top-2 draft margin is low).
 - [ ] **4. Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B`) bring-up, QAD quant formats, vision/video & DFlash-2:**
   - Extend the existing `muse_glimmer` mapping (`src/spec/mappings/frontier.cc`) and shared components for Muse Glimmer 1.5's 1M+ context, 1.5 ViT-G/14 vision/video encoder (`use_ij_pos_encoding`, `patch_temporal: 2`, `video_compression_ratio: 4`, mixed-precision PTQ NVFP4+MXFP8 / `Q4_1`+`Q8_0` projector), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) chat-template handling, and 4-bit embeddings / `lm_head` in the official QAD NVFP4 checkpoint.
   - Support hybrid per-layer KV-cache quantization (4-bit NVFP4 or `Q4_1` on the 13 global layers + BF16/FP16 on the 39 SWA-2048 layers) with DFlash-2 drafter compatibility, and bring up the archived official QAD NVFP4, GGUF `Q4_K`, packed INT4, and DFlash-2 companion checkpoints alongside the BF16 reference (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`).
+  - *`lxe/inference-optimization` leads (CC0 1.0, measure first):* `overlapped-side-stream-dflash-context-commit` (capture DFlash-2 `fc + norm + k/v_proj` on a side stream after the last tapped layer inside the verify graph, and skip context commits on early prefill chunks `>2048` tokens before prompt end), `zero-entropy-speculation-tree-verify` (lossless deterministic Gumbel-max ZE 16-node tree verify over the DFlash-2 lattice inside the fixed-width verify graph; opt-in MZE), and `nvfp4-qat-matched-kv-cache`. Recorded negative result to avoid: `two-bit-q2-lm-head-screen-rescore` (degrades `T=1.0` DFlash-2 acceptance even when greedy top-1 matches).
 - [ ] **5. Nemotron-Labs Cascade-3 (`Nemotron-Labs-Cascade-3-30B-A3B`) bring-up & companion exploration:**
   - Verify `nemotron_h` (`src/spec/mappings/nemotron_h.cc`) import, serving, ChatML `<think>...</think>` (`enable_thinking` / `truncate_history_thinking`, `nano_v3` reasoning), and `qwen3_coder` tool-call parsing on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672` (BF16, 1M context).
   - Explore and archive the best calibrated quantized checkpoint(s) (e.g., official/community NVFP4, GGUF, EXL3, or MLX) and any compatible speculative drafter once available, and qualify alongside the archived BF16 checkpoint.
@@ -635,6 +638,16 @@ requantization from optimizations at unchanged quality.
       once at a stable address and bound by every model's graphs, so a
       swap never pays NCCL or queue-pair setup; a vocabulary-parallel
       greedy pick ([Flare](flare-assessment.md#6-two-node-transport-and-the-ep-vs-tp-decision-m4-entry)).
+      *`lxe/inference-optimization` leads (CC0 1.0, measure first):*
+      `shared-expert-overlap-with-cross-gpu-hop` (early `ROUTE` signal to hide
+      the cross-node hop behind shared-expert compute),
+      `symmetric-memory-epoch-flag-barriers`,
+      `device-initiated-expert-pair-push-combine`,
+      `hybrid-dual-resident-pp2-prefill-tp2-decode` (if prefill all-reduces
+      dominate over the interconnect), and
+      `distributed-rank-divergence-hang-traps` (hang-avoidance checklist);
+      recorded negative result to avoid:
+      `lossless-activation-compression-for-collectives`.
 - [ ] **Coordinated readiness, minimal** (the start of M8's coordinated
       admission): no collective or execution of B begins until both ranks
       report ready, their shard loaded and its memory obtained. A
@@ -939,6 +952,13 @@ sustained-use schedule and duration.
       `AdaptiveDraftController` to fit `T_verify(n) = a + s·(n + 1)` online
       over timed forward passes (including miss stalls) so speculative depth
       shrinks automatically when extra draft positions trigger I/O misses.
+      *`lxe/inference-optimization` leads (CC0 1.0, measure first):*
+      `elastic-kv-shared-with-expert-cache` (grow VMM KV mappings on demand
+      while the expert cache yields slots back),
+      `dual-size-traffic-proportioned-moe-arena` (per-arena LRU/LFU
+      hysteresis), `batched-expert-dma-cudamemcpybatchasync`,
+      `hugepage-pinned-host-arena`, and
+      `mincore-residency-adaptive-stager-threads`.
 - [ ] **Expert layout:** expert compaction and demand-paged dispatch from
       the M7 GGML proof, building on M3's initial pointer-table or
       uniform-stride choice per format, and the MoE mapping in v0 artifacts.
@@ -1178,6 +1198,13 @@ partial-retention benefit workload are pinned before acceptance runs
       v0.9.0, inside the coarse bound and not localized: DeepSeek V4 Flash
       +1.4-1.8% (C1/C2/C4) and Gemma 4 26B-A4B C1 +3.7%
       ([D3b report](experiments/m35-d3b-ggml-mmq/README.md), "Final gates").
+      *`lxe/inference-optimization` leads (CC0 1.0, measure first):*
+      `hadamard-q4-and-k8v4-kv-formats` (256-pt Walsh-Hadamard rotated `q4_0`
+      and asymmetric `K8V4` opt-in KV encodings),
+      `replay-ssm-verify-rollback` (generalized across GDN/GDP/SSM layers),
+      and query `https://inference-optimization.lxe.co/api/techniques` before
+      new kernel sweeps (noting recorded negative results such as
+      `moe-last-wave-tail-splitting`).
 - [ ] **Evaluate lossless weight compression with fused on-chip decode**
       (owner, 2026-10-17): M9 candidate, with a bounded experiment eligible
       earlier after M3.6 if measured weight-bandwidth pressure justifies it.
@@ -1241,6 +1268,17 @@ partial-retention benefit workload are pinned before acceptance runs
         (Heterogeneous per-slot `Segment::rows` in `C >= 2` waves remains
         excluded unless M9 adopts row-independent `PlanKey`s + varlen ragged
         attention; 32–256 prefill-path verify is rejected.)
+      - *`lxe/inference-optimization` speculative leads (CC0 1.0, measure first):*
+        `in-graph-verify-truncation-moe-masking` (GPU-computed surviving draft
+        length masking cut rows' expert IDs inside a fixed-width verify graph
+        so MoE dedup skips unused expert loads),
+        `suffix-automaton-shadow-view-drafting` (linear-time Suffix Automaton
+        over JSON-escaped and `+/-` diff-prefixed shadow views + numeric
+        progressions, complementing the 2-tier transformation-aware history
+        drafting lead above), and `zero-entropy-speculation-tree-verify`
+        (lossless deterministic Gumbel-max tree verify over drafter lattices).
+        Recorded negative result to avoid:
+        `speculative-riders-cold-chunk-lru-eviction-trap`.
 - [ ] **Shared-prefix batched decode attention (Hydragen-style, post-M6 paged
       KV, measure first)** (2026-12-12): for `C >= 2` concurrent sibling
       branches sharing a long physical KV prefix (16K–128K tokens) on
@@ -1278,6 +1316,11 @@ partial-retention benefit workload are pinned before acceptance runs
       admission — with `semianalysisai/cc-traces-weka-062126` (subagent
       trees and context compaction) as a candidate external replay trace
       ([assessment](flashstates-assessment.md#4-atomic-hybrid-state-dependency-and-ancestor-aware-marginal-gds-cost-density)).
+      *`lxe/inference-optimization` leads (CC0 1.0, measure first):*
+      `protected-lru-prefix-cache-segment` (capped protected LRU segment for
+      multi-request shared prefixes) and
+      `radix-tree-partial-prefix-eviction` (page-aligned suffix eviction of
+      long cached prefixes instead of whole-conversation eviction).
 - [ ] Deferred optimizations whose triggers have fired (prefetch, residency
       warm-start and the others in features.md), each against its
       demand-only control.

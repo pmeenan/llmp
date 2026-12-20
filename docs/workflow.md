@@ -4,15 +4,14 @@
 # Development workflow
 
 How AI agents and the human developer collaborate on this repository.
-Complements the root `AGENTS.md` rules (especially: commits need the user's
-authorization; the main agent has standing authorization to commit
-completed plan tasks).
+Complements the root `AGENTS.md` rules (especially: the main agent may commit
+completed work locally; human review gates pushing, D-075).
 
 Llmpalooza is a single-developer project that is meant to be consumed externally
 (D-016). The process is sized for that: heavier than a personal project,
-lighter than a team with maintainers. The default path from idea to commit is
-**one agent builds, a second agent reviews, the human commits** (or asks
-the main agent to).
+lighter than a team with maintainers. The default path from idea to push is
+**one agent builds, a second agent reviews, the main agent commits locally, and
+the human reviews before pushing**.
 
 ## The loop
 
@@ -48,11 +47,11 @@ the main agent to).
    set only if it is the last to change the slice's code; it reports a
    review note the same way. A clean review is a valid result and
    is stated as such.
-3. **Commit.** The human commits or authorizes the main agent to commit
-   (D-075), with both notes and the diff available for review at whatever
-   depth the change warrants. The owner's standing authorization covers
-   completed plan tasks of the current milestone; otherwise the main agent needs a direct request
-   for the change at hand. No other agent commits.
+3. **Commit & push.** The main agent commits reviewed, checked work locally on
+   the current branch (D-075, owner amendment 2026-12-20), with both notes and
+   the diff available for review. No other agent commits. Pushing, tagging,
+   amending, and rewriting history remain gated on human review and explicit
+   authorization.
 
 The human may explicitly waive step 2 for a specific trivial change (a typo, a
 doc-only status update). Agents never waive it themselves.
@@ -87,12 +86,13 @@ The full rules, with their owner dates, are in
 [workflow-reference.md](workflow-reference.md#ground-rules); this is the summary
 every builder keeps in mind.
 
-- **Commits** need the user's authorization (D-075). The main agent has standing
-  authorization to commit completed plan tasks of the current milestone (owner,
-  2026-10-04); only reviewed, checked work. Subagents never commit, and no agent
-  pushes, tags, amends or rewrites history. One squashed commit per reviewed
-  plan task or sub-task; only a protocol's pre-registration (D-079) is committed
-  apart. Main always builds and passes.
+- **Local commits allowed; pushing requires human review** (D-075, owner
+  amendment 2026-12-20). The main agent may commit reviewed, checked work
+  locally on the current branch without waiting for a separate commit request.
+  Subagents never commit, and no agent pushes, tags, amends or rewrites
+  history — the human review check is at push time. One squashed commit per
+  reviewed plan task or sub-task; only a protocol's pre-registration (D-079)
+  is committed apart. Main always builds and passes.
 - **Sparks first, the workstation as overflow (owner, 2026-11-17).** Run work
   where it can start soonest; an idle Spark wins. The workstation is available,
   never preferred: builds (`native`, `cpu`, `cross`), CPU and qemu tests, every
@@ -108,7 +108,7 @@ every builder keeps in mind.
 - **Judgment calls are the agent's.** Thresholds and bounds come from measured
   baselines and are written down before the run they govern, never adjusted after
   a failure (D-079, D-085). The owner decides license and provenance permissions,
-  commits and load-bearing constraints. Perf checks stay coarse (D-085); nsys only
+  pushes and load-bearing constraints. Perf checks stay coarse (D-085); nsys only
   to debug a gap counters found.
 - **Subagents and models.** Give each the AGENTS.md rules, this file and the host
   limits. Cheaper models for mechanical work; the strongest for design, heavy-path
@@ -151,6 +151,15 @@ every builder keeps in mind.
   lifecycle piece it belongs to, never in one model's code. Fix the docs the change
   makes wrong in the same change; keep the upstream log current; public-surface
   changes get a decisions.md entry; external pull requests never run locally (D-061).
+- **Check prior art and negative results before kernel/serving experiments:**
+  alongside [optimization-inventory.md](optimization-inventory.md) and
+  [rough-edges.md](rough-edges.md), query the CC0 1.0
+  [`lxe/inference-optimization`](https://inference-optimization.lxe.co/) library
+  (`GET https://inference-optimization.lxe.co/api/techniques?q=<topic>&hardware=<gpu>`)
+  for measured techniques, hardware caveats, and rejected dead ends before
+  designing new kernel, speculative, KV-cache, paging, or multi-GPU experiments.
+  Treat external entries as measure-first leads, never as GB10/llmpalooza
+  evidence (AGENTS.md rules 3 and 11).
 - **Notes stay out of the docs**: handoff and review notes live in the final
   message and the commit.
 

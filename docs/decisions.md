@@ -6100,6 +6100,15 @@ owner withdraws it. Work outside a plan task (a review's fixes, an ad hoc
 change) still needs a direct request. Every other condition of the
 2026-09-29 amendment stands.
 
+**Owner amendment, 2026-12-20.** The main agent may commit completed,
+reviewed/checked work locally on the current branch without waiting for a
+separate commit authorization — covering both plan tasks and ad hoc
+user-requested changes. The human review gate moves from committing to
+**pushing**: no agent pushes, tags, amends, or rewrites history without
+explicit user authorization. Subagents and reviewers still never commit, and
+the review loop, heavy path, check gates, and one squashed commit per
+completed task remain unchanged.
+
 **Reopen if.** Agents commit something the user did not ask for, or other
 contributors join and need a merge policy.
 
