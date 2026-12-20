@@ -496,7 +496,15 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   }
   if (capacity.refusal()) {
     RefusedAlone(l);
-    return std::unexpected(Failure(500, *capacity.refusal()));
+    const std::size_t held =
+        std::max(l.history().size(), tokens.size() + generation.tokens.size());
+    const auto positions =
+        static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, l.context()));
+    const auto needed = l.StateBytesThrough(positions);
+    const std::uint64_t required = needed ? *needed : l.ResidentStateBytes(branch);
+    const int status = SoloCapacityRefusalStatus(required, server_.state_room_for(l),
+                                                 server_.state_room_known());
+    return std::unexpected(Failure(status, *capacity.refusal(), "capacity_refused"));
   }
   if (token_problem) {
     return std::unexpected(*token_problem);
@@ -774,7 +782,15 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   }
   if (capacity.refusal()) {
     RefusedAlone(llm);
-    return std::unexpected(Failure(500, *capacity.refusal()));
+    const std::size_t held =
+        std::max(llm.history().size(), tokens.size() + generation.tokens.size());
+    const auto positions =
+        static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, llm.context()));
+    const auto needed = llm.StateBytesThrough(positions);
+    const std::uint64_t required = needed ? *needed : llm.ResidentStateBytes(llm.default_branch());
+    const int status = SoloCapacityRefusalStatus(required, server_.state_room_for(llm),
+                                                 server_.state_room_known());
+    return std::unexpected(Failure(status, *capacity.refusal(), "capacity_refused"));
   }
   if (output_problem) {
     return std::unexpected(*output_problem);

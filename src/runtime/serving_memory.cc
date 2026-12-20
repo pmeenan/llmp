@@ -696,6 +696,8 @@ struct Server::Reclamation {
   PendingWeightEvictions* pending;
   bool allow_weights;
   bool diagnostic;
+  bool host_domain = false;
+  bool HostReclaim() const { return !server.node_.unified_memory() && host_domain; }
   std::set<catalog::ExtentId> protected_ids;
   std::uint64_t kept = 0;
   double spill_rate = kSpillBytesPerSecond;
@@ -1413,9 +1415,12 @@ struct Server::Reclamation {
     history_groups.clear();
     entry_groups.clear();
     weight_views.clear();
+    const bool unified = server.node_.unified_memory();
+    const bool host_reclaim = HostReclaim();
     for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
       const std::size_t first_candidate = candidates.size();
       server.models_[i]->ReclaimCandidates(i, Running(server.models_[i].get()), candidates);
+      FilterReclaimCandidatesForDomain(candidates, first_candidate, unified, host_reclaim);
       if (pending != nullptr && server.models_[i].get() == running) {
         // Room for an activation: its incoming model's plans and graphs are
         // used now (its prewarm and first output run them), however long it
@@ -1426,7 +1431,7 @@ struct Server::Reclamation {
         for (std::size_t c = first_candidate; c < candidates.size(); ++c)
           memory::SetUse(candidates[c], now);
       }
-      if (states && server.models_[i]->llm()) {
+      if (states && (unified || host_reclaim) && server.models_[i]->llm()) {
         auto& model = static_cast<Llm&>(*server.models_[i]);
         for (std::size_t slot = 0; slot < model.branches(); ++slot) {
           auto branch = model.branch(slot);
@@ -1441,7 +1446,7 @@ struct Server::Reclamation {
         }
       }
     }
-    if (allow_weights) {
+    if (allow_weights && !host_reclaim) {
       std::set<catalog::ExtentId> pending_ids;
       if (pending != nullptr) {
         pending_ids = pending->rejected;
@@ -1553,7 +1558,7 @@ struct Server::Reclamation {
     std::erase_if(candidates, [](const memory::ReclaimCandidate& c) { return c.held; });
     // Every active model's idle conversations (co-resident placements keep
     // theirs resident until the order takes them), owned by its index.
-    for (std::uint32_t i = 0; states && i < server.models_.size(); ++i) {
+    for (std::uint32_t i = 0; states && !host_reclaim && i < server.models_.size(); ++i) {
       Served* active = server.models_[i].get();
       if (!active->residency().active || !active->llm()) continue;
       AddIdleStateCandidates(
@@ -1574,7 +1579,7 @@ struct Server::Reclamation {
           candidates);
       if (!Running(active) && active != server.current_) AddParkedCandidate(i, candidates);
     }
-    if (states) {
+    if (states && !host_reclaim) {
       AddEntryCandidates(candidates);
       AddSharedBlockGroups(candidates);
     }
@@ -1591,12 +1596,19 @@ struct Server::Reclamation {
     below_bound = below;
   }
 
-  std::optional<std::uint64_t> Occupancy() { return CatalogOccupancy(server.node_); }
+  std::optional<std::uint64_t> Occupancy() {
+    return HostReclaim() ? CatalogOccupancyOf(server.node_, server.node_.host_domain())
+                         : CatalogOccupancy(server.node_);
+  }
 
   std::uint64_t Take(const memory::ReclaimCandidate& c) {
     const SwapPhaseTimer timer(diagnostic ? &server.swap_host_phases_.take_seconds : nullptr);
+    const bool unified = server.node_.unified_memory();
+    const bool host_reclaim = HostReclaim();
     std::uint64_t got = 0;
     if (c.kind == memory::ReclaimKind::kTokenHistory) {
+      if (!unified && host_reclaim && c.in_device_domain) return 0;
+      if (!unified && !host_reclaim && !c.in_device_domain) return 0;
       std::size_t first = 0;
       bool matched_history = false;
       const auto prospective = [&]() {
@@ -1605,7 +1617,9 @@ struct Server::Reclamation {
       };
       const auto before = prospective();
       const auto charged_before = server.node_.token_charged();
-      const auto free_before = server.node_.FreeBytes();
+      const auto free_before =
+          host_reclaim ? std::expected<std::uint64_t, std::string>{std::unexpected(std::string{})}
+                       : server.node_.FreeBytes();
       for (const auto& group : history_groups) {
         const auto& oldest = histories[first];
         if (oldest.owner == c.owner && oldest.slot == c.id) {
@@ -1641,13 +1655,20 @@ struct Server::Reclamation {
         }
       } else {
         const auto after = prospective();
-        const auto free_after = server.node_.FreeBytes();
         const auto actual_tokens =
             charged_before - std::min(charged_before, server.node_.token_charged());
-        // Dropping a history can also release its resident native state. Count
-        // the measured catalog gain once, including overlapping idle victims.
-        got = free_before && free_after && *free_after >= *free_before ? *free_after - *free_before
-                                                                       : actual_tokens;
+        if (host_reclaim) {
+          // On discrete GPUs, token histories live in host_domain_; never
+          // credit VRAM free-byte drops against host-domain pressure.
+          got = actual_tokens;
+        } else {
+          const auto free_after = server.node_.FreeBytes();
+          // Dropping a history can also release its resident native state. Count
+          // the measured catalog gain once, including overlapping idle victims.
+          got = free_before && free_after && *free_after >= *free_before
+                    ? *free_after - *free_before
+                    : actual_tokens;
+        }
         if (token_incoming != 0) {
           const auto target_drop = before - std::min(before, after);
           // The incoming allocation can change which rounded boundary matters.
@@ -1656,6 +1677,7 @@ struct Server::Reclamation {
         }
       }
     } else if (c.kind == memory::ReclaimKind::kRetainedEntry) {
+      if (host_reclaim) return 0;
       // Ended (its claim dropped, never a lease: D-007), then the blocks no
       // holder keeps any more evicted; credited with what that freed.
       ServingRetention* retention = server.retention_entries();
@@ -1694,8 +1716,10 @@ struct Server::Reclamation {
       // Persistable state dropped for room: pressure (D-055 as amended, R5b).
       if (got != 0) server.NotePersistableReclaim();
     } else if (c.kind == memory::ReclaimKind::kIdleState && c.id == kParkedModel) {
+      if (host_reclaim) return 0;
       got = TakeParked(*server.models_[c.owner]);
     } else if (c.kind == memory::ReclaimKind::kIdleState) {
+      if (host_reclaim) return 0;
       Served& owner = *server.models_[c.owner];
       if (!owner.residency().active || !owner.llm()) {
         return 0;  // only active models' idle state is a candidate
@@ -1761,6 +1785,11 @@ struct Server::Reclamation {
         });
       }
     } else {
+      const bool plan_or_graph =
+          c.kind == memory::ReclaimKind::kPlan || c.kind == memory::ReclaimKind::kGraph;
+      if (host_reclaim && (c.in_device_domain || c.kind != memory::ReclaimKind::kPlan)) return 0;
+      if (!unified && !host_reclaim && !c.in_device_domain && c.kind != memory::ReclaimKind::kGraph)
+        return 0;
       const std::optional<std::uint64_t> before_charge = Occupancy();
       // Inside a host charge's ask (a plan or graph past the free budget),
       // its shortfall counts the occupancy without the current charge and
@@ -1768,19 +1797,37 @@ struct Server::Reclamation {
       // it took off the rest of the occupancy and off that charge
       // (PagedNode::host_reclaimable, below the floor too; RE-155), the
       // same measure Gather offered it by.
-      const bool host = server.node_.host_asking() && (c.kind == memory::ReclaimKind::kPlan ||
-                                                       c.kind == memory::ReclaimKind::kGraph);
-      const std::uint64_t charged = host ? server.node_.host_charged() : 0;
-      const std::uint64_t asked = host ? server.node_.host_reclaimable() : 0;
-      got = server.models_[c.owner]->Reclaim(c.kind, c.id);
-      if (before_charge) {
-        const auto after = Occupancy();
-        got = after ? *before_charge - std::min(*before_charge, *after) : 0;
-      }
-      if (host) {
-        const std::uint64_t charge_fell = charged - std::min(charged, server.node_.host_charged());
-        const std::uint64_t ask_fell = asked - std::min(asked, server.node_.host_reclaimable());
-        got = got - std::min(got, charge_fell) + ask_fell;
+      if (host_reclaim && server.node_.host_asking() && plan_or_graph) {
+        const std::uint64_t before_ask = server.node_.host_reclaimable();
+        got = server.models_[c.owner]->Reclaim(c.kind, c.id);
+        const std::uint64_t now_ask = server.node_.host_reclaimable();
+        got = before_ask - std::min(before_ask, now_ask);
+      } else {
+        const bool host =
+            !host_reclaim &&
+            (unified ? server.node_.host_asking() : server.node_.device_graph_asking()) &&
+            plan_or_graph;
+        const std::uint64_t charged =
+            host ? (unified ? server.node_.host_charged() : server.node_.device_graph_charged())
+                 : 0;
+        const std::uint64_t asked =
+            host ? (unified ? server.node_.host_reclaimable()
+                            : server.node_.device_graph_reclaimable())
+                 : 0;
+        got = server.models_[c.owner]->Reclaim(c.kind, c.id);
+        if (before_charge) {
+          const auto after = Occupancy();
+          got = after ? *before_charge - std::min(*before_charge, *after) : 0;
+        }
+        if (host) {
+          const std::uint64_t now_charged =
+              unified ? server.node_.host_charged() : server.node_.device_graph_charged();
+          const std::uint64_t now_asked =
+              unified ? server.node_.host_reclaimable() : server.node_.device_graph_reclaimable();
+          const std::uint64_t charge_fell = charged - std::min(charged, now_charged);
+          const std::uint64_t ask_fell = asked - std::min(asked, now_asked);
+          got = got - std::min(got, charge_fell) + ask_fell;
+        }
       }
     }
     if (got != 0) {
@@ -1858,7 +1905,11 @@ struct Server::Reclamation {
     const auto explain = [this](auto candidates, const memory::ReclaimPlan& plan) {
       Explain(candidates, plan);
     };
-    const auto plan_charge = [this] { return server.node_.host_reclaimable(); };
+    const auto plan_charge = [this] {
+      return (server.node_.unified_memory() || HostReclaim())
+                 ? server.node_.host_reclaimable()
+                 : server.node_.device_graph_reclaimable();
+    };
     if (pending == nullptr) {
       run = memory::RunReclaim(
           needed - kept, partial, gather, take,
@@ -1950,7 +2001,8 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                               const Served* running, std::optional<memory::ReclaimKind> below_kind,
                               bool partial, const Llm::Branch* spare, std::uint64_t token_incoming,
                               std::span<const catalog::ExtentId> protect,
-                              PendingWeightEvictions* pending, bool allow_weights) {
+                              PendingWeightEvictions* pending, bool allow_weights,
+                              bool host_domain) {
   if (reclaiming_ || !started_ || torn_down_ || needed == 0) {
     return 0;
   }
@@ -1979,18 +2031,22 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .pending = pending,
                       .allow_weights = allow_weights,
                       .diagnostic = diagnostic,
+                      .host_domain = host_domain,
                       .protected_ids = {},
                       .histories = {},
                       .history_groups = {},
                       .entry_groups = {},
                       .weight_views = {}};
-  reclaim.ReleaseEmptyBacking(protect);
+  const bool host_reclaim = reclaim.HostReclaim();
+  if (!host_reclaim) {
+    reclaim.ReleaseEmptyBacking(protect);
+  }
   // Admission pressure runs the retention sweep at once (M6 R6): what is
   // past its retention or released goes before anything the order prices.
   // Not inside a swap (`pending`): its closures are being settled.
   // A token admission meets the rounded prospective target, not the
   // charge: the sweep is credited as a token history's take is.
-  if (states && pending == nullptr && reclaim.kept < needed) {
+  if (states && !host_reclaim && pending == nullptr && reclaim.kept < needed) {
     const std::uint64_t used_before = token_memory_.used();
     const std::uint64_t charged_before = node_.token_charged();
     const std::uint64_t swept = SweepRetention({}, spare);
@@ -2011,7 +2067,8 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
 }
 
 ReclaimWhatIf Server::PlanReclaim(std::uint64_t needed, bool states, const Served* running,
-                                  std::span<const catalog::ExtentId> protect, bool swap) {
+                                  std::span<const catalog::ExtentId> protect, bool swap,
+                                  bool host_domain) {
   ReclaimWhatIf plan{.needed = needed};
   if (needed == 0 || !started_ || torn_down_ || reclaiming_) return plan;
   // A swap's room defers its weight victims to the swap (MakeRoomForSwap):
@@ -2029,27 +2086,33 @@ ReclaimWhatIf Server::PlanReclaim(std::uint64_t needed, bool states, const Serve
                       .pending = swap ? &pending : nullptr,
                       .allow_weights = true,
                       .diagnostic = false,
+                      .host_domain = host_domain,
                       .protected_ids = {},
                       .histories = {},
                       .history_groups = {},
                       .entry_groups = {},
                       .weight_views = {}};
+  const bool host_reclaim = reclaim.HostReclaim();
   // ReleaseEmptyBacking's, listed and not evicted.
-  reclaim.protected_ids.insert(activation_protect_.begin(), activation_protect_.end());
-  reclaim.protected_ids.insert(protect.begin(), protect.end());
-  const std::vector<catalog::ExtentId> held(reclaim.protected_ids.begin(),
-                                            reclaim.protected_ids.end());
-  if (auto kept = ListKeptBacking(needed, reclaim.running, held); kept) {
-    plan.empty_backing = kept->bytes;
+  if (!host_reclaim) {
+    reclaim.protected_ids.insert(activation_protect_.begin(), activation_protect_.end());
+    reclaim.protected_ids.insert(protect.begin(), protect.end());
+    const std::vector<catalog::ExtentId> held(reclaim.protected_ids.begin(),
+                                              reclaim.protected_ids.end());
+    if (auto kept = ListKeptBacking(needed, reclaim.running, held); kept) {
+      plan.empty_backing = kept->bytes;
+    }
+    if (plan.empty_backing >= needed) return plan;
+    reclaim.kept = plan.empty_backing;
   }
-  if (plan.empty_backing >= needed) return plan;
-  reclaim.kept = plan.empty_backing;
   reclaim.preview = true;
   reclaim.MeasureRates();
   std::vector<memory::ReclaimCandidate> candidates;
   double below = std::numeric_limits<double>::infinity();
   reclaim.Gather(candidates, below);
-  memory::LimitPlansToCharge(candidates, node_.host_reclaimable());
+  memory::LimitPlansToCharge(candidates, (node_.unified_memory() || host_reclaim)
+                                             ? node_.host_reclaimable()
+                                             : node_.device_graph_reclaimable());
   const memory::ReclaimPlan selected =
       memory::SelectReclaim(candidates, needed - plan.empty_backing, below);
   memory::ExplainSelection(candidates, selected, needed - plan.empty_backing, below,

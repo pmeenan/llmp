@@ -124,6 +124,10 @@ struct ReclaimCandidate {
   std::uint64_t shared_group = 0;
   std::uint64_t shared_bytes = 0;
   std::uint32_t shared_members = 0;
+  // True when a kPlan or kTokenHistory candidate is booked in the device
+  // catalog domain (e.g. cached staged geometry or speech metadata caches)
+  // rather than the host domain on discrete GPUs.
+  bool in_device_domain = false;
   // Optional shared state-block group credits (R5b2f2): one entry per
   // distinct holder set sharing resident unleased blocks with this candidate.
   std::vector<SharedBlockRef> shared_blocks{};

@@ -79,17 +79,22 @@ std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint
   return chosen;
 }
 
-std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node) {
+std::optional<std::uint64_t> CatalogOccupancyOf(engine::PagedNode& node,
+                                                 catalog::DomainId domain) {
   std::optional<std::uint64_t> total;
   if (!node.Call(
           [&]() -> Status {
-            total = node.catalog().OccupancyOf(node.domain()).Total().value();
+            total = node.catalog().OccupancyOf(domain).Total().value();
             return {};
           },
           "measuring the catalog's occupancy")) {
     return std::nullopt;
   }
   return total;
+}
+
+std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node) {
+  return CatalogOccupancyOf(node, node.domain());
 }
 
 std::uint64_t MeasuredFree(engine::PagedNode* node,

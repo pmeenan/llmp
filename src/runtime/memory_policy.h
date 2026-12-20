@@ -65,7 +65,13 @@ std::optional<std::uint64_t> BudgetHeadroom(const HeadroomInputs& inputs);
 // What a discrete device keeps outside the catalog beside a step's plans
 // (the driver's context, library workspaces): a bound, not a measurement,
 // until M6 measures the device budget (D-082).
+inline constexpr std::uint64_t kDeviceUncountedMarginMin = std::uint64_t{384} << 20U;
 inline constexpr std::uint64_t kDeviceUncountedMargin = std::uint64_t{1} << 30U;
+
+// Proportional uncounted CUDA context margin for discrete GPUs:
+// clamp(device_total / 16, 384 MiB, 1 GiB). Returns kDeviceUncountedMargin
+// when `device_total` is unknown or zero.
+std::uint64_t DeviceUncountedMargin(std::optional<std::uint64_t> device_total);
 
 // Automatic startup budget cap (in whole extents of `extent` bytes):
 // starts from `host_cap` (the host's MeasuredStartupCeiling, optionally

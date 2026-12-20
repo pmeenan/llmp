@@ -657,6 +657,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     return source_->ExecutionIdentity();
   }
   std::uint64_t plan_floor_bytes() const { return plan_floor_bytes_; }
+  std::uint64_t host_plan_floor_bytes() const { return host_plan_floor_bytes_; }
+  std::uint64_t device_plan_floor_bytes() const { return device_plan_floor_bytes_; }
   std::uint64_t single_plan_floor_bytes() const { return single_plan_floor_bytes_; }
   std::uint64_t working_set_plan_bytes() const { return working_set_plan_bytes_; }
   std::expected<HostPayment, std::string> PayHostMetadata(std::uint64_t bytes) {
@@ -1061,6 +1063,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::vector<std::uint64_t> single_stage_plan_floor_bytes_;
   std::uint64_t working_set_plan_bytes_ = 0;
   std::uint64_t plan_floor_bytes_ = 0;
+  std::uint64_t host_plan_floor_bytes_ = 0;
+  std::uint64_t device_plan_floor_bytes_ = 0;
   void* inputs_staging_ = nullptr;
   std::uint64_t inputs_staging_bytes_ = 0;
   std::byte* outputs_staging_ = nullptr;

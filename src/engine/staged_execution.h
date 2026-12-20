@@ -190,6 +190,8 @@ class StagedExecution final : public PagedModel {
   std::uint64_t host_input_bytes() const;
   std::uint64_t startup_host_bytes() const;
   std::uint64_t plan_floor_bytes() const;
+  std::uint64_t host_plan_floor_bytes() const;
+  std::uint64_t device_plan_floor_bytes() const;
   void ReclaimCandidates(std::uint32_t owner, bool running,
                          std::vector<memory::ReclaimCandidate>& out);
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id);

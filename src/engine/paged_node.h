@@ -842,6 +842,17 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     const std::uint64_t used = host_counted();
     return host_floor_ > used ? host_floor_ - used : 0;
   }
+  // On discrete GPUs (`!unified_memory()`), host RAM (`host_domain_`) has its
+  // own budget separate from discrete VRAM (`budget()`). Device-side CUDA graph
+  // allocations keep their own floor against VRAM (`domain_`).
+  void SetHostBudget(base::Bytes budget) {
+    host_budget_ = budget;
+    host_budget_set_ = true;
+  }
+  base::Bytes host_budget() const { return host_budget_; }
+  bool host_budget_set() const { return host_budget_set_; }
+  void SetDeviceGraphFloor(std::uint64_t floor) { device_graph_floor_ = floor; }
+  std::uint64_t device_graph_floor() const { return device_graph_floor_; }
   // What a charge or a pinned allocation that does not fit asks first: free
   // at least `needed` bytes through the node's one reclaim order (the
   // runtime's), between completed jobs, sparing what the step under way
@@ -862,6 +873,11 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // which is always taken: the excess then refuses later growth until a
   // reclaim gives it back.
   bool ChargeHost(std::uint64_t bytes, bool required);
+  // Device-side CUDA graph charges: on unified memory these delegate to
+  // ChargeHost/UnchargeHost; on discrete GPUs they are booked in `domain_`
+  // (VRAM) against `device_graph_floor_`.
+  bool ChargeDeviceGraph(std::uint64_t bytes, bool required);
+  void UnchargeDeviceGraph(std::uint64_t bytes);
   // Execution metadata once the node has started (on the driver's thread,
   // outside a job): an allowance admitted, or grown to fund `bytes` more
   // of its live charge, in this node's domain, judged against the execution
@@ -907,6 +923,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return released > host_total_ ? 0 : host_total_ - released;
   }
   std::uint64_t host_charged() const { return host_charged_; }
+  std::uint64_t device_graph_counted() const { return device_graph_total_; }
+  std::uint64_t device_graph_charged() const { return device_graph_charged_; }
+  std::uint64_t device_graph_reclaimable() const;
+  bool device_graph_asking() const { return device_graph_asking_ != 0; }
   // What dropping plans and graphs can give back (RE-155): the charge past
   // the floor; while a host charge asks the reclaimer for room (ChargeHost,
   // PrepayHost: host_asking), the charge the counted bytes and the asking
@@ -1599,17 +1619,27 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool ChargeHostFor(std::uint64_t bytes, ReclaimFor what, bool required);
   // The host memory charged beside the catalog (ChargeHost).
   bool Recharge(std::uint64_t total, bool force, std::uint64_t* shortfall);
+  // The device-side CUDA graph memory charged in domain_ (discrete GPUs).
+  bool RechargeDeviceGraph(std::uint64_t total, bool force, std::uint64_t* shortfall);
   // One pinned runtime extent `held`, of `charged` bytes, set to `bytes` in
-  // whole extents: growth that does not fit the budget is refused (unless
-  // `force`), the shortfall in *shortfall.
+  // whole extents in `target_domain`: growth that does not fit the domain's
+  // budget is refused (unless `force`), the shortfall in *shortfall.
   bool ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, std::uint64_t bytes,
-                     bool force, std::uint64_t* shortfall, std::string_view what);
+                     bool force, std::uint64_t* shortfall, std::string_view what,
+                     catalog::DomainId target_domain);
+  base::Bytes host_budget_;
+  bool host_budget_set_ = false;
   std::uint64_t token_charged_ = 0;
   catalog::ExtentId token_extent_;
   std::uint64_t request_charged_ = 0;
   catalog::ExtentId request_extent_;
   std::uint64_t host_floor_ = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t host_total_ = 0;
+  std::uint64_t device_graph_floor_ = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t device_graph_total_ = 0;
+  std::uint64_t device_graph_charged_ = 0;
+  std::uint64_t device_graph_asking_ = 0;
+  catalog::ExtentId device_graph_extent_;
   std::unique_ptr<HostPayment::Releases, HostPayment::DropReleases> host_releases_;
   void CollectHostReleases();
   // Catalog/span vector capacity remains node-owned after geometry retirement.

@@ -63,6 +63,11 @@ std::expected<void, std::string> ProgramLifecycle::BindLaunch(
   account_.Bind(
       [this](std::uint64_t bytes, bool required) { return node_.ChargeHost(bytes, required); },
       [this](std::uint64_t bytes) { node_.UnchargeHost(bytes); });
+  account_.BindDevice(
+      [this](std::uint64_t bytes, bool required) {
+        return node_.ChargeDeviceGraph(bytes, required);
+      },
+      [this](std::uint64_t bytes) { node_.UnchargeDeviceGraph(bytes); });
   return {};
 }
 
@@ -92,7 +97,8 @@ std::expected<Coverage, std::string> ProgramLifecycle::BindPrepared(StepPlanned&
   return checked;
 }
 void ProgramLifecycle::ReleaseAfterDrain() {
-  base::Check(account_.bytes() == 0, "program caches must retire before their launch");
+  base::Check(account_.bytes() == 0 && account_.device_bytes() == 0,
+              "program caches must retire before their launch");
   runs_.SetLaunch(nullptr);
   launch_.reset();
 }

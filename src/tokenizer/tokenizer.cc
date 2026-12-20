@@ -891,8 +891,13 @@ struct Tokenizer::Impl {
         }
       }
       symbols.clear();
-      for (const char b : bytes) {
-        symbols.push_back(byte_token[static_cast<unsigned char>(b)]);
+      for (const char ch : bytes) {
+        const auto b = static_cast<unsigned char>(ch);
+        const auto id = byte_token[b];
+        if (id < 0) {
+          return std::unexpected(Error{Rule::kVocabulary, "a byte has no fallback token", b});
+        }
+        symbols.push_back(id);
       }
       if (auto m = Merge(symbols, options, out, base); !m) {
         return m;
@@ -1351,6 +1356,7 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
     }
   }
 
+  impl->byte_token.fill(-1);
   for (unsigned b = 0; b < 256; ++b) {
     if (Raw(spec.pre_tokenizer)) {
       constexpr std::string_view hex = "0123456789ABCDEF";
@@ -1359,6 +1365,14 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
       impl->byte_text[b][4] = hex[b & 15U];
     }
     const auto it = impl->by_text.find(impl->byte_text[b]);
+    // Byte-BPE valid-UTF-8 vocabularies (e.g. TriLM's 243-byte vocabulary)
+    // may omit the 13 bytes that can never appear in valid UTF-8 (0xC0, 0xC1,
+    // 0xF5..0xFF). Raw-byte modes stay strict, and encoding an impossible byte
+    // still fails cleanly if ever encountered.
+    const bool impossible_utf8 = b == 0xC0U || b == 0xC1U || b >= 0xF5U;
+    if (it == impl->by_text.end() && !Raw(spec.pre_tokenizer) && impossible_utf8) {
+      continue;
+    }
     // Raw BPE seeds complete code points before using byte fallback. An
     // unchanged ASCII character can therefore be covered by its normal
     // model token (Gemma 2 stores tab this way), without changing its kind

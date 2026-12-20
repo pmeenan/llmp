@@ -2995,8 +2995,8 @@ requests that needed it with a 503 `backend_hung` and the model is reset
 in place ([hang recovery](#hang-recovery)); any other failure of the
 node itself (a job that failed) ends the request with a 500 or 503 and
 stops the service with status 1. A request whose conversation state does not fit the
-execution budget even alone is not one: it fails with a 500 and the
-service goes on ([state capacity](#state-capacity-in-a-cohort)).
+execution budget even alone is not one: it fails with a 400 (or 503 if room is
+unknown) `capacity_refused` and the service goes on ([state capacity](#state-capacity-in-a-cohort)).
 
 **Connections.** HTTP/1.1 connections persist: a response carries
 `Connection: keep-alive` unless the client asked to close, an HTTP/1.0
@@ -3397,8 +3397,9 @@ again later. Every other failure ends its request as before. The policy
   one about to retire included. It retries when a peer retires (its state
   is then idle, and reclaimable) or is preempted.
 - A member refused while no other branch holds state cannot fit alone and
-  fails with the refusal (a 500 naming the chunk or step, as a lone
-  request's).
+  fails with the refusal (`400` when its required state exceeds the active
+  model's solo state room, otherwise `503`, with error code
+  `"capacity_refused"`, naming the chunk or step).
 - When no member can go on (every one holding state waits and none is about
   to retire), the youngest waiting member is set aside (preempted): its
   sessions end at their completed boundary, the host keeps its tokens (the
@@ -3433,8 +3434,10 @@ a cohort) runs alone, as a cohort of one. Its prefill chunk,
 scored row, decode step or spilled state's restore refused this way
 (DeepSeek's runner types the same refusal) has the reclaim order free what
 it asked for and runs again (`Llm::set_capacity_reclaim`); once nothing is
-left, the request fails with the refusal (a 500 naming the chunk or
-step), its state usable at its completed prefix, and the service goes on.
+left, the request fails with the refusal (`400` when its required state
+exceeds the active model's solo state room, otherwise `503`, with error code
+`"capacity_refused"`, naming the chunk or step), its state usable at its
+completed prefix, and the service goes on.
 Any other failure still stops the service, as below. The runtime
 logs each wait, preemption, reclaim and refusal with slots, token counts
 and bytes only.
@@ -3822,8 +3825,8 @@ spilled for its measured shortfall when they can cover it
 Generated rows
 join the ordinary plain or speculative decode waves. Idle chat branches'
 retained state gives way to it when the state's
-capacity refuses it; one that cannot fit alone fails with a 500
-([state capacity](#state-capacity-in-a-cohort)). Admission validates IDs
+capacity refuses it; one that cannot fit alone fails with a 400 (or 503 if room
+is unknown) `capacity_refused` ([state capacity](#state-capacity-in-a-cohort)). Admission validates IDs
 against the actual model vocabulary, refuses unused padding IDs and checks
 prompt plus requested output against the usable context. Supplied EOS/stop
 IDs are ordinary teacher-forced inputs.

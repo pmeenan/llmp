@@ -188,6 +188,7 @@ class Dsv4EngineBase : public testing::Test {
     bool diagnostic_tuple = false;  // the speed gate's `auto` + cap
     bool keep = false;              // conversations kept across a restart (D-105)
     bool history = false;           // the derived history_rows default, not 0
+    std::optional<std::uint32_t> history_override;
   };
   struct Lifetime {
     cfg::NodeConfig config;
@@ -246,7 +247,11 @@ class Dsv4EngineBase : public testing::Test {
     // history (the process-wide pool), a different composition whose verify
     // widths change the committed state's bits (RE-114, RE-135), so the
     // bit-for-bit comparisons here pin it off too.
-    if (!shape.history) entry.overrides["history_rows"] = std::int64_t{0};
+    if (shape.history_override) {
+      entry.overrides["history_rows"] = std::int64_t{*shape.history_override};
+    } else if (!shape.history) {
+      entry.overrides["history_rows"] = std::int64_t{0};
+    }
     // Diagnostic: an alias's fp4_activation_encoding for an A/B of the
     // MXFP4 layers' activation arms (G6a); unset, the default.
     if (const char* fp4 =
@@ -491,8 +496,18 @@ TEST_F(Dsv4EngineTarget, TheDerivedHistoryDefaultStartsWithinItsSavedRings) {
   for (std::size_t stage = 0; stage < runner.slots().stages(); ++stage)
     layouts.push_back(runner.slots().layout(stage));
   const std::uint32_t bound = llmp::model::VerifyRowsBound(layouts);
+  EXPECT_GE(bound, 32U);
   EXPECT_EQ(runner.max_verify_rows(), std::min(bound, history.value + 1U));
   RecordProperty("max_verify_rows", std::to_string(runner.max_verify_rows()));
+}
+
+TEST_F(Dsv4EngineTarget, OutOfContractHistoryRowsOverrideFailsFastAtStartup) {
+  Shape shape;
+  shape.history_override = 32U;  // 33 verify rows exceeds the 32-cell compressor ring
+  const auto started = Start(shape);
+  ASSERT_FALSE(started);
+  EXPECT_NE(started.error().find("exceeds the stage state contracts'"), std::string::npos)
+      << started.error();
 }
 
 // With DSpark configured and joined waves forced plain, joined active

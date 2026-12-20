@@ -99,6 +99,16 @@ inline std::uint64_t StateToCome(std::uint64_t total, std::uint64_t held) {
   return total > held ? total - held : 0;
 }
 
+// HTTP status for a request refused alone for state capacity: 400 when its
+// required state exceeds the model's total state room even with zero peers
+// (including `state_room_bytes == 0` when `room_known` is true), otherwise 503
+// (transient capacity_refused).
+inline int SoloCapacityRefusalStatus(std::uint64_t required_bytes, std::uint64_t state_room_bytes,
+                                     bool room_known = false) {
+  if (!room_known && state_room_bytes == 0) return 503;
+  return required_bytes > state_room_bytes ? 400 : 503;
+}
+
 // The queue's head looked at for memory: once a request found no room
 // beside its peers, none is looked at again until a member retires (its
 // state then idle, reclaimable); a request alone always starts.

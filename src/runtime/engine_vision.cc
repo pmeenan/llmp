@@ -770,6 +770,18 @@ std::uint64_t VisionLlm::plan_floor_bytes() const {
     if (half.typed) total += half.typed->plan_floor_bytes();
   return total;
 }
+std::uint64_t VisionLlm::host_plan_floor_bytes() const {
+  std::uint64_t total = Llm::host_plan_floor_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->host_plan_floor_bytes();
+  return total;
+}
+std::uint64_t VisionLlm::device_plan_floor_bytes() const {
+  std::uint64_t total = Llm::device_plan_floor_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->device_plan_floor_bytes();
+  return total;
+}
 std::uint64_t VisionLlm::startup_host_bytes() const {
   std::uint64_t total = Llm::startup_host_bytes();
   for (const auto& half : halves_)

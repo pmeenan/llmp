@@ -2482,7 +2482,8 @@ void EngineSpeech::ReclaimCandidates(std::uint32_t owner, bool running,
                                     .bytes = reclaimable,
                                     .last_use = voice_cache_last_use_,
                                     .restore_seconds = voice_cache_restore_seconds_,
-                                    .running = running};
+                                    .running = running,
+                                    .in_device_domain = true};
       if (voice_cache_stamp_.at != std::chrono::steady_clock::time_point{}) {
         memory::SetUse(cand, voice_cache_stamp_);
       }
@@ -2499,7 +2500,8 @@ void EngineSpeech::ReclaimCandidates(std::uint32_t owner, bool running,
                                     .bytes = entry.charged_bytes,
                                     .last_use = entry.last_use,
                                     .restore_seconds = entry.restore_seconds,
-                                    .running = running};
+                                    .running = running,
+                                    .in_device_domain = true};
       if (entry.stamp.at != std::chrono::steady_clock::time_point{}) {
         memory::SetUse(cand, entry.stamp);
       }

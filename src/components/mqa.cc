@@ -409,13 +409,20 @@ model::StateContract State(const Instance& in) {
                          // The compressed cache follows the raw window: one bank.
                          .bank_with_previous = kind == model::StateKind::kCompressed});
     const std::uint64_t coff = kind == model::StateKind::kIndex ? 2 : Coff(d);
+    const std::uint32_t base_ring = static_cast<std::uint32_t>(coff * d.ratio);
+    // Size the position ring to at least 32 cells (rounded up to a multiple of
+    // coff * ratio) so speculative verify steps up to 32 rows (e.g. 16-row
+    // verify) never overwrite a ring cell twice before rollback, matching
+    // mla.cc's indexer ring sizing.
+    const std::uint32_t ring_cells =
+        ((std::max<std::uint32_t>(base_ring, 32U) + base_ring - 1U) / base_ring) * base_ring;
     for (const char* part : {"_kv", "_score"}) {
       c.tensors.push_back({.name = std::string(name) + part,
                            .kind = model::StateKind::kCompressor,
                            .encoding = Encoding::kF32,
                            .cell_bytes = coff * dim * 4,
                            .cells = model::CellRule::kPositionRing,
-                           .fixed_cells = static_cast<std::uint32_t>(coff * d.ratio),
+                           .fixed_cells = ring_cells,
                            .rollback = model::Rollback::kSnapshot});
     }
   };

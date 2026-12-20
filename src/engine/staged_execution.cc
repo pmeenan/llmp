@@ -125,6 +125,8 @@ struct StagedExecution::State {
   std::byte* output = nullptr;
   std::uint64_t input_bytes = 0, output_bytes = 0, activation_bytes = 0, pool_bytes = 0;
   std::uint64_t plan_floor = 0;
+  std::uint64_t host_plan_floor = 0;
+  std::uint64_t device_plan_floor = 0;
   std::size_t next = 0;
   bool setup = false, registered = false, bound = false, released = false;
   // Work this state queued whose end is unproven (unproven_work.h).
@@ -623,13 +625,17 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
     std::uint64_t nodes = envelope->launches;
     std::uint64_t capture_bytes = 0;
     std::uint64_t retained = envelope->host;
+    std::uint64_t device_retained = 0;
     if (__builtin_add_overflow(nodes, (*program)->inputs().size(), &nodes) ||
         __builtin_add_overflow(nodes, (*program)->outputs().size() + 1ULL, &nodes) ||
         __builtin_mul_overflow(nodes, en::kGraphNodeHostBytes, &capture_bytes) ||
         (s.model->parts.graphs && __builtin_add_overflow(retained, capture_bytes, &retained)))
       return Error("image capture inventory overflows");
+    if (s.model->parts.graphs) device_retained = capture_bytes;
     s.stage_capture_nodes.push_back(nodes);
-    if (__builtin_add_overflow(s.plan_floor, retained, &s.plan_floor))
+    if (__builtin_add_overflow(s.plan_floor, retained, &s.plan_floor) ||
+        __builtin_add_overflow(s.host_plan_floor, envelope->host, &s.host_plan_floor) ||
+        __builtin_add_overflow(s.device_plan_floor, device_retained, &s.device_plan_floor))
       return Error("retained image program inventory overflows");
     auto& selected = s.stage_weights.emplace_back();
     const auto& weights = *s.model->parts.weights[s.parts.stages[stage].weights].weights;
@@ -2065,6 +2071,16 @@ std::uint64_t StagedExecution::plan_floor_bytes() const {
   for (const auto& c : cached_states_) out += c->plan_floor;
   return out;
 }
+std::uint64_t StagedExecution::host_plan_floor_bytes() const {
+  std::uint64_t out = state_ ? state_->host_plan_floor : 0;
+  for (const auto& c : cached_states_) out += c->host_plan_floor;
+  return out;
+}
+std::uint64_t StagedExecution::device_plan_floor_bytes() const {
+  std::uint64_t out = state_ ? state_->device_plan_floor : 0;
+  for (const auto& c : cached_states_) out += c->device_plan_floor;
+  return out;
+}
 namespace {
 // Bit 56 stays below VisionLlm's kHalfMask (bits 59..61) and kTypedCandidate (bit 63).
 constexpr std::uint64_t kCachedGeometryReclaimBit = std::uint64_t{1} << 56U;
@@ -2088,6 +2104,7 @@ void StagedExecution::ReclaimCandidates(std::uint32_t owner, bool running,
                       kCachedGeometryAddrMask);
       candidate.bytes = bytes;
       candidate.running = false;
+      candidate.in_device_domain = true;
       out.push_back(candidate);
     }
   }

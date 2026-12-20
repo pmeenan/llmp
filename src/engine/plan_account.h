@@ -82,6 +82,10 @@ class PlanAccount {
     charge_ = std::move(charge);
     release_ = std::move(release);
   }
+  void BindDevice(ChargeFn charge, ReleaseFn release) {
+    device_charge_ = std::move(charge);
+    device_release_ = std::move(release);
+  }
   bool Charge(std::uint64_t bytes, bool required) {
     if (bytes != 0 && charge_ && !charge_(bytes, required)) {
       return false;
@@ -96,12 +100,37 @@ class PlanAccount {
       release_(bytes);
     }
   }
+  // Device-side graph capture charges: on unified memory (or when no separate
+  // device account is bound) these delegate to Charge/Uncharge.
+  bool ChargeDevice(std::uint64_t bytes, bool required) {
+    if (!device_charge_) return Charge(bytes, required);
+    if (bytes != 0 && !device_charge_(bytes, required)) {
+      return false;
+    }
+    device_bytes_ += bytes;
+    return true;
+  }
+  void UnchargeDevice(std::uint64_t bytes) {
+    if (!device_release_) {
+      Uncharge(bytes);
+      return;
+    }
+    bytes = std::min(bytes, device_bytes_);
+    device_bytes_ -= bytes;
+    if (bytes != 0) {
+      device_release_(bytes);
+    }
+  }
   std::uint64_t bytes() const { return bytes_; }
+  std::uint64_t device_bytes() const { return device_bytes_; }
 
  private:
   ChargeFn charge_;
   ReleaseFn release_;
+  ChargeFn device_charge_;
+  ReleaseFn device_release_;
   std::uint64_t bytes_ = 0;
+  std::uint64_t device_bytes_ = 0;
 };
 
 // What the reclaimer sees of a plan cache, whatever its key and plan type:

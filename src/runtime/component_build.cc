@@ -1177,8 +1177,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
         const bool unified = !facts || facts->unified;
         std::optional<std::uint64_t> device_free;
+        std::optional<std::uint64_t> device_total;
         if (!unified && node.budget().value() == 0 && options.automatic_device_budget_cap == 0) {
-          if (const auto info = providers::QueryDeviceMemory(); info) device_free = info->free;
+          if (const auto info = providers::QueryDeviceMemory(); info) {
+            device_free = info->free;
+            device_total = info->total;
+          }
         }
         const auto resolved_budget = ResolveStartupResidencyBudget(
             {.node_budget = node.budget().value(),
@@ -1190,7 +1194,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
              .host_reserve = kUncountedMargin,
              .unified = unified,
              .device_free = device_free,
-             .device_reserve = kDeviceUncountedMargin,
+             .device_reserve = DeviceUncountedMargin(device_total),
              .extent = kExtent});
         const std::uint64_t avail_budget = resolved_budget.budget;
         const auto sum_art_bytes = [](const ja::Artifact& art) -> std::uint64_t {
@@ -1326,12 +1330,22 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         (speculate || drafter_id.empty()) ? settings.history_rows.value : 0U;
     // A derived default never builds a verify the stages' contracts refuse;
     // an override wider than they admit is refused as asked.
+    const std::uint32_t max_verify = model::VerifyRowsBound(hold->layouts);
     if (history_rows != 0 && settings.history_rows.source != SettingSource::kOverride) {
-      const std::uint32_t max_verify = model::VerifyRowsBound(hold->layouts);
       if (max_verify <= 1U) {
         history_rows = 0U;
-      } else if (history_rows + 1U > max_verify) {
+      } else if (history_rows > max_verify - 1U) {
         history_rows = max_verify - 1U;
+      }
+    }
+    if (speculate && depth != 0 && settings.draft_rows.source != SettingSource::kOverride) {
+      if (max_verify <= 1U) {
+        return Error(std::format(
+            "a verify of {} rows exceeds the stage state contracts' {}-row bound", depth + 1U,
+            max_verify));
+      }
+      if (depth > max_verify - 1U) {
+        depth = max_verify - 1U;
       }
     }
     std::uint32_t verify_rows = 0;
@@ -1355,6 +1369,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
             "a verify of {} rows exceeds a window ring's {}-row sub-segments (its rollback "
             "would overwrite its accepted rows' window)",
             verify_rows, subs.front()));
+    }
+    if (verify_rows != 0 && verify_rows > max_verify) {
+      return Error(
+          std::format("a verify of {} rows exceeds the stage state contracts' {}-row bound",
+                      verify_rows, max_verify));
     }
     const bool is_moe =
         std::ranges::any_of(hold->spec.stages.front().layers, [](const spec::Layer& layer) {
@@ -1487,10 +1506,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const auto placement_facts = providers::QueryDeviceFacts(node.device_ordinal());
     const bool placement_unified = !placement_facts || placement_facts->unified;
     std::optional<std::uint64_t> placement_device_free;
+    std::optional<std::uint64_t> placement_device_total;
     if (!placement_unified && node.budget().value() == 0 &&
         options.automatic_device_budget_cap == 0) {
       if (const auto info = providers::QueryDeviceMemory(); info) {
         placement_device_free = info->free;
+        placement_device_total = info->total;
       }
     }
     const auto residency = ResolveStartupResidencyBudget(
@@ -1503,7 +1524,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .host_reserve = kUncountedMargin,
          .unified = placement_unified,
          .device_free = placement_device_free,
-         .device_reserve = kDeviceUncountedMargin,
+         .device_reserve = DeviceUncountedMargin(placement_device_total),
          .extent = kExtent});
     std::uint64_t total_state_bytes = 0;
     for (const auto& layout : hold->layouts) {

@@ -532,6 +532,12 @@ std::uint64_t StagedVideo::pool_needed() const { return execution_->pool_needed(
 std::uint64_t StagedVideo::host_input_bytes() const { return execution_->host_input_bytes(); }
 std::uint64_t StagedVideo::startup_host_bytes() const { return execution_->startup_host_bytes(); }
 std::uint64_t StagedVideo::plan_floor_bytes() const { return execution_->plan_floor_bytes(); }
+std::uint64_t StagedVideo::host_plan_floor_bytes() const {
+  return execution_->host_plan_floor_bytes();
+}
+std::uint64_t StagedVideo::device_plan_floor_bytes() const {
+  return execution_->device_plan_floor_bytes();
+}
 std::string StagedVideo::plan_report() const { return execution_->plan_report(); }
 void StagedVideo::set_plan_report_sink(kernels::PlanRecordSink sink) {
   plan_report_sink_ = std::move(sink);

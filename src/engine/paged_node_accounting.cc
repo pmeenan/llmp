@@ -11,21 +11,30 @@ namespace llmp::engine {
 
 bool PagedNode::Recharge(std::uint64_t total, bool force, std::uint64_t* shortfall) {
   const std::uint64_t past = total > host_floor_ ? total - host_floor_ : 0;
-  return ChargeRuntime(host_extent_, host_charged_, past, force, shortfall, "plans and graphs");
+  return ChargeRuntime(host_extent_, host_charged_, past, force, shortfall, "plans and graphs",
+                       host_domain_);
+}
+
+bool PagedNode::RechargeDeviceGraph(std::uint64_t total, bool force, std::uint64_t* shortfall) {
+  const std::uint64_t past = total > device_graph_floor_ ? total - device_graph_floor_ : 0;
+  return ChargeRuntime(device_graph_extent_, device_graph_charged_, past, force, shortfall,
+                       "captured CUDA graphs", domain_);
 }
 
 bool PagedNode::SetTokenCharge(std::uint64_t bytes, std::uint64_t* shortfall) {
   return ChargeRuntime(token_extent_, token_charged_, bytes, bytes <= token_charged_, shortfall,
-                       "native token histories");
+                       "native token histories", host_domain_);
 }
 
 bool PagedNode::SetRequestCharge(std::uint64_t bytes, std::uint64_t* shortfall) {
   return ChargeRuntime(request_extent_, request_charged_, bytes, bytes <= request_charged_,
-                       shortfall, "request memory");
+                       shortfall, "request memory", host_domain_);
 }
 
 bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, std::uint64_t bytes,
-                              bool force, std::uint64_t* shortfall, std::string_view what) {
+                              bool force, std::uint64_t* shortfall, std::string_view what,
+                              catalog::DomainId target_domain) {
+  const bool in_device_domain = target_domain == domain_;
   const std::uint64_t charge = (bytes + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
   if (charge == charged) {
     return true;
@@ -34,10 +43,14 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
   // charge against in the catalog, but a configured budget still bounds
   // non-forced pre-start growth.
   if (scheduler_ == nullptr || torn_down_) {
-    if (!torn_down_ && !force && charge > charged && budget_.value() > 0) {
-      const std::uint64_t cap = budget_.value();
-      const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
-      const std::uint64_t pending = host_charged_ + token_charged_ + request_charged_ - charged;
+    const std::uint64_t cap = in_device_domain ? budget_.value() : host_budget_.value();
+    const bool check_cap = in_device_domain ? cap > 0 : host_budget_set_;
+    if (!torn_down_ && !force && charge > charged && check_cap) {
+      const std::uint64_t occupancy = catalog_.OccupancyOf(target_domain).Total().value();
+      const std::uint64_t pending =
+          in_device_domain && !unified_memory_
+              ? (device_graph_charged_ - charged)
+              : (host_charged_ + token_charged_ + request_charged_ - charged);
       const std::uint64_t others = occupancy + pending;
       if (occupancy > cap || pending > cap - occupancy || charge > cap - others) {
         if (shortfall != nullptr) {
@@ -52,7 +65,7 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
   // The catalog's charge, `size` (0: none), in place of what `held` books.
   const auto book = [&](std::uint64_t size) -> Status {
     if (size != 0) {
-      auto extent = catalog_.AddExtent({.domain = domain_,
+      auto extent = catalog_.AddExtent({.domain = target_domain,
                                         .memory_class = MemoryClass::kRuntime,
                                         .recovery = catalog::Recovery::kPinned,
                                         .size = Bytes(size),
@@ -81,20 +94,21 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
   auto changed = RegionCatalog(
       [&]() -> Status {
         ForgetStaleCharges();
-        const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
+        const std::uint64_t occupancy = catalog_.OccupancyOf(target_domain).Total().value();
         const std::uint64_t others = occupancy - std::min(occupancy, charged);
-        if (charge > charged && !force &&
-            (others > budget().value() || charge > budget().value() - others)) {
+        const std::uint64_t cap = in_device_domain ? budget().value() : host_budget_.value();
+        const bool check_cap = in_device_domain || host_budget_set_;
+        if (charge > charged && !force && check_cap && (others > cap || charge > cap - others)) {
           fits = false;
           if (shortfall != nullptr) {
-            *shortfall = others + charge - budget().value();
+            *shortfall = others + charge - cap;
           }
           return {};
         }
         if (auto booked = book(charge); !booked) return booked;
-        // A larger charge displaces the pool's empty handles: shed them
-        // now, so the caller's allocation follows their release (below).
-        if (charge > charged) scheduler_->RebalancePool();
+        // A larger device-domain charge displaces the pool's empty handles:
+        // shed them now, so the caller's allocation follows their release.
+        if (in_device_domain && charge > charged) scheduler_->RebalancePool();
         return {};
       },
       std::format("charging {}", what));
@@ -102,7 +116,7 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
     // Only the count is kept; the catalog's charge is what it was.
     return force;
   }
-  if (fits && charge > charged) {
+  if (in_device_domain && fits && charge > charged) {
     // The caller allocates what it was charged for (host memory, outside
     // the pool) when this returns: the handles the larger charge displaced
     // are released first, so physical use stays within the budget at that
@@ -134,6 +148,61 @@ std::uint64_t PagedNode::host_reclaimable() const {
   const std::uint64_t total = host_counted() + host_asking_;
   const std::uint64_t past = total > host_floor_ ? total - host_floor_ : 0;
   return (past + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+}
+
+std::uint64_t PagedNode::device_graph_reclaimable() const {
+  if (device_graph_asking_ == 0) return device_graph_charged_;
+  const std::uint64_t total = device_graph_total_ + device_graph_asking_;
+  const std::uint64_t past = total > device_graph_floor_ ? total - device_graph_floor_ : 0;
+  return (past + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+}
+
+bool PagedNode::ChargeDeviceGraph(std::uint64_t bytes, bool required) {
+  if (unified_memory_) {
+    return ChargeHost(bytes, required);
+  }
+  if (bytes > UINT64_MAX - device_graph_total_ ||
+      device_graph_total_ + bytes > UINT64_MAX - (kPagedExtent - 1)) {
+    return false;
+  }
+  if (bytes == 0) {
+    return true;
+  }
+  std::uint64_t shortfall = 0;
+  if (RechargeDeviceGraph(device_graph_total_ + bytes, false, &shortfall)) {
+    device_graph_total_ += bytes;
+    return true;
+  }
+  for (int attempt = 0; attempt < 3 && shortfall != 0; ++attempt) {
+    const std::uint64_t ask = (shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+    device_graph_asking_ = bytes;
+    const std::uint64_t freed = AskReclaim(ask, ReclaimFor::kGraph);
+    device_graph_asking_ = 0;
+    if (freed == 0) {
+      break;
+    }
+    shortfall = 0;
+    if (RechargeDeviceGraph(device_graph_total_ + bytes, false, &shortfall)) {
+      device_graph_total_ += bytes;
+      return true;
+    }
+  }
+  if (!required) {
+    return false;
+  }
+  ++host_overcharges_;
+  (void)RechargeDeviceGraph(device_graph_total_ + bytes, true, nullptr);
+  device_graph_total_ += bytes;
+  return true;
+}
+
+void PagedNode::UnchargeDeviceGraph(std::uint64_t bytes) {
+  if (unified_memory_) {
+    UnchargeHost(bytes);
+    return;
+  }
+  device_graph_total_ -= std::min(bytes, device_graph_total_);
+  (void)RechargeDeviceGraph(device_graph_total_, true, nullptr);
 }
 
 bool PagedNode::ChargeHost(std::uint64_t bytes, bool required) {
@@ -266,9 +335,10 @@ bool PagedNode::TryChargeHost(std::uint64_t bytes) {
   CollectHostReleases();
   if (bytes > UINT64_MAX - host_total_ || host_total_ + bytes > UINT64_MAX - (kPagedExtent - 1))
     return false;
-  if (scheduler_ == nullptr && budget_.value() > 0 && bytes > 0) {
-    const std::uint64_t cap = budget_.value();
-    const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
+  const std::uint64_t cap = unified_memory_ ? budget_.value() : host_budget_.value();
+  const bool check_cap = unified_memory_ ? cap > 0 : host_budget_set_;
+  if (scheduler_ == nullptr && check_cap && bytes > 0) {
+    const std::uint64_t occupancy = catalog_.OccupancyOf(host_domain_).Total().value();
     if (occupancy > cap) return false;
     std::uint64_t remaining = cap - occupancy;
     if (host_total_ > remaining) return false;

@@ -763,6 +763,53 @@ TEST(Bpe, EveryByteEncodesAndRoundTrips) {
   EXPECT_EQ(Encode(t, "é"), (std::vector<TokenId>{256}));
 }
 
+TEST(Bpe, Allows243ByteVocabMissingImpossibleUtf8Bytes) {
+  // TriLM-style 243-byte vocabulary omits the 13 bytes that can never appear
+  // in valid UTF-8: 0xC0, 0xC1, 0xF5..0xFF.
+  auto impossible = [](unsigned b) { return b == 0xC0U || b == 0xC1U || b >= 0xF5U; };
+  tok::TokenizerSpec spec;
+  spec.pre_tokenizer = PreTokenizer::kByteBpe;
+  std::size_t kept = 0;
+  for (unsigned b = 0; b < 256; ++b) {
+    if (impossible(b)) continue;
+    spec.tokens.push_back(ByteText(b));
+    spec.kinds.push_back(TokenKind::kNormal);
+    ++kept;
+  }
+  ASSERT_EQ(kept, 243U);
+  auto t = tok::Tokenizer::Create(spec);
+  ASSERT_TRUE(t.has_value()) << t.error().ToString();
+  const std::string text = "Hello, world! é中😀\x01\t\n";
+  const auto ids = Encode(*t, text);
+  std::string back;
+  ASSERT_TRUE(t->Decode(ids, {}, back).has_value());
+  EXPECT_EQ(back, text);
+
+  // Missing a valid UTF-8 byte in byte-BPE mode is still rejected.
+  tok::TokenizerSpec missing_valid = spec;
+  missing_valid.tokens.erase(missing_valid.tokens.begin() + 'A');
+  missing_valid.kinds.erase(missing_valid.kinds.begin() + 'A');
+  EXPECT_FALSE(tok::Tokenizer::Create(missing_valid).has_value());
+
+  // Raw-byte modes stay strict and reject missing impossible UTF-8 bytes.
+  for (const PreTokenizer mode : {PreTokenizer::kRawBpe, PreTokenizer::kSentencePiece}) {
+    tok::TokenizerSpec raw;
+    raw.pre_tokenizer = mode;
+    raw.tokens.push_back("▁");
+    raw.kinds.push_back(TokenKind::kNormal);
+    constexpr std::string_view kHex = "0123456789ABCDEF";
+    for (unsigned b = 0; b < 256; ++b) {
+      if (impossible(b)) continue;
+      std::string tok_str = "<0x00>";
+      tok_str[3] = kHex[b >> 4U];
+      tok_str[4] = kHex[b & 15U];
+      raw.tokens.push_back(std::move(tok_str));
+      raw.kinds.push_back(TokenKind::kByte);
+    }
+    EXPECT_FALSE(tok::Tokenizer::Create(raw).has_value());
+  }
+}
+
 // Cohere's GGUF vocabulary types its emoji and symbol tokens (U+200D, U+2122, ...) NORMAL though
 // their text is outside the byte alphabet: accepted, never produced by BPE, decoded as their text.
 TEST(Bpe, NormalTokenOutsideTheByteAlphabetIsLiteralAndNeverEncoded) {

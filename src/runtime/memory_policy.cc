@@ -29,6 +29,11 @@ MemoryPolicy ChooseMemoryPolicy(const config::MemoryConfig& memory, bool unified
   return policy;
 }
 
+std::uint64_t DeviceUncountedMargin(std::optional<std::uint64_t> device_total) {
+  if (!device_total || *device_total == 0) return kDeviceUncountedMargin;
+  return std::clamp(*device_total / 16U, kDeviceUncountedMarginMin, kDeviceUncountedMargin);
+}
+
 std::optional<std::uint64_t> BudgetHeadroom(const HeadroomInputs& inputs) {
   const std::uint64_t extent = std::max<std::uint64_t>(inputs.extent, 1);
   const auto whole = [extent](std::uint64_t bytes) { return bytes / extent * extent; };

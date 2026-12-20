@@ -413,6 +413,8 @@ class Served {
   // is charged inside the budget and given back through the node's one
   // reclaim order (Server::Reclaim); a swap keeps them (D-090 as amended).
   virtual std::uint64_t plan_floor_bytes() const { return 0; }
+  virtual std::uint64_t host_plan_floor_bytes() const { return plan_floor_bytes(); }
+  virtual std::uint64_t device_plan_floor_bytes() const { return 0; }
   // Actual source-derived startup reservations, separate from live plan charges.
   virtual std::uint64_t startup_host_bytes() const { return 0; }
   // What its kept graphs took of the device's free memory at their
@@ -1056,6 +1058,8 @@ class Llm : public Served {
   std::uint64_t pool_needed() const override;
   std::uint64_t host_input_bytes() const override;
   std::uint64_t plan_floor_bytes() const override;
+  std::uint64_t host_plan_floor_bytes() const override;
+  std::uint64_t device_plan_floor_bytes() const override;
   std::string plan_report() const override;
   void set_plan_report_sink(kernels::PlanRecordSink sink) override;
   void set_recording_observer(engine::RecordingObserver observer) override;
@@ -3169,7 +3173,23 @@ std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint
                                       const std::function<bool(std::uint64_t)>& fits);
 // The node's catalog occupancy in its domain (Total, as the budget counts
 // it); nullopt when the node cannot be asked.
+std::optional<std::uint64_t> CatalogOccupancyOf(engine::PagedNode& node, catalog::DomainId domain);
 std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node);
+// Filters reclaim candidates emitted from `first` onward to match the target
+// domain on discrete GPUs (`!unified`). On unified memory, all candidates stay.
+inline void FilterReclaimCandidatesForDomain(std::vector<memory::ReclaimCandidate>& candidates,
+                                             std::size_t first, bool unified, bool host_reclaim) {
+  if (unified || first >= candidates.size()) return;
+  const auto keep_end = std::remove_if(
+      candidates.begin() + static_cast<std::ptrdiff_t>(first), candidates.end(),
+      [host_reclaim](const memory::ReclaimCandidate& c) {
+        const bool is_host_only = !c.in_device_domain &&
+                                  (c.kind == memory::ReclaimKind::kPlan ||
+                                   c.kind == memory::ReclaimKind::kTokenHistory);
+        return host_reclaim ? !is_host_only : is_host_only;
+      });
+  candidates.erase(keep_end, candidates.end());
+}
 // Runs one reclaim `step` and credits what it actually freed: the drop in
 // `node`'s catalog occupancy across it. None of a state already out of
 // residence (counted state the node evicted unspilled: ResidentStateBytes
@@ -3400,7 +3420,8 @@ class Server {
                         bool partial = false, const Llm::Branch* spare = nullptr,
                         std::uint64_t token_incoming = 0,
                         std::span<const catalog::ExtentId> protect = {},
-                        PendingWeightEvictions* pending = nullptr, bool allow_weights = true);
+                        PendingWeightEvictions* pending = nullptr, bool allow_weights = true,
+                        bool host_domain = false);
   // Whether the resident model has `needed` bytes of the budget for another
   // request slot's state (docs/runtime-serving.md#request-slots): free now,
   // or freed through the reclaim order (Reclaim with idle state, all of it
@@ -3704,6 +3725,9 @@ class Server {
   // The most one step of any model holds of plans at once (Served::
   // plan_floor_bytes): what the start's guard set apart beside the budget.
   std::uint64_t plan_floor_bytes() const { return plans_; }
+  std::uint64_t state_room() const { return state_room_; }
+  std::uint64_t state_room_for(const Served& model) const;
+  bool state_room_known() const { return started_ && budget_ != 0; }
   std::uint64_t workspace_bytes() const { return workspace_; }  // the shared activations and pool
   // The request memory's floor set apart at Start (intake_limits.h), out of
   // the catalog's budget: kRequestMemoryFloor, or [client]
@@ -4025,7 +4049,8 @@ class Server {
   // The order's selection for `needed` as Reclaim would make it (none of
   // it taken): the what-if's (WhatIfActivation, WhatIfRequest).
   ReclaimWhatIf PlanReclaim(std::uint64_t needed, bool states, const Served* running,
-                            std::span<const catalog::ExtentId> protect, bool swap);
+                            std::span<const catalog::ExtentId> protect, bool swap,
+                            bool host_domain = false);
   Clock::duration retention_;
   std::uint64_t spill_budget_ = 0;
   memory::SpillWriteBudget spill_writes_;

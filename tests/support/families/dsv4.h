@@ -364,8 +364,13 @@ inline std::expected<Dsv4StateLayout, std::string> Dsv4State(
   };
   s.csa_cells = comp_cells(kDsv4CsaRatio);
   s.hca_cells = comp_cells(kDsv4HcaRatio);
-  s.csa_state_rows = 2 * kDsv4CsaRatio;
-  s.hca_state_rows = kDsv4HcaRatio;
+  const std::uint32_t csa_base_ring = 2U * kDsv4CsaRatio;
+  s.csa_state_rows =
+      ((std::max<std::uint32_t>(csa_base_ring, 32U) + csa_base_ring - 1U) / csa_base_ring) *
+      csa_base_ring;
+  s.hca_state_rows =
+      ((std::max<std::uint32_t>(kDsv4HcaRatio, 32U) + kDsv4HcaRatio - 1U) / kDsv4HcaRatio) *
+      kDsv4HcaRatio;
   const auto add = [&](K kind, std::uint32_t layer, bool f16, std::uint64_t ne0,
                        std::uint64_t ne1) {
     const std::uint64_t bytes = ne0 * ne1 * (f16 ? 2 : 4);

@@ -170,9 +170,9 @@ class BasicPlanCache final : public PlanCacheBase {
       return false;
     }
     const std::uint64_t bytes = entry.nodes * kGraphNodeHostBytes;
-    if (account_ != nullptr && !account_->Charge(bytes, false)) {
+    if (account_ != nullptr && !account_->ChargeDevice(bytes, false)) {
       const bool freed = before_charge_refuse_ && before_charge_refuse_();
-      if (!freed || !account_->Charge(bytes, false)) {
+      if (!freed || !account_->ChargeDevice(bytes, false)) {
         entry.graph_backoff =
             std::min(std::max<std::uint32_t>(1, 2 * entry.graph_backoff), kGraphRetryMost);
         entry.graph_skip = entry.graph_backoff;
@@ -189,14 +189,17 @@ class BasicPlanCache final : public PlanCacheBase {
   // Destroys every plan and graph (before the launch context), only
   // between jobs.
   void Clear() override {
-    std::uint64_t bytes = 0;
+    std::uint64_t host_bytes = 0;
+    std::uint64_t graph_bytes = 0;
     for (const auto& e : entries_) {
-      bytes += e->host_bytes + Charged(*e);
+      host_bytes += e->host_bytes;
+      graph_bytes += Charged(*e);
     }
     index_.clear();
     entries_.clear();
     if (account_ != nullptr) {
-      account_->Uncharge(bytes);
+      account_->Uncharge(host_bytes);
+      account_->UnchargeDevice(graph_bytes);
     }
   }
   template <typename F>
@@ -315,9 +318,10 @@ class BasicPlanCache final : public PlanCacheBase {
       return 0;
     }
     Entry& e = **at;
-    std::uint64_t bytes = Charged(e);
+    const std::uint64_t graph_bytes = Charged(e);
+    std::uint64_t host_bytes = 0;
     if (kind == memory::ReclaimKind::kGraph) {
-      if (bytes == 0) {
+      if (graph_bytes == 0) {
         return 0;
       }
       for (std::size_t v = 0; v < Variants; ++v) {
@@ -326,15 +330,16 @@ class BasicPlanCache final : public PlanCacheBase {
       }
       ++reclaimed_graphs_;
     } else if (kind == memory::ReclaimKind::kPlan) {
-      bytes += Erase(at);
+      host_bytes = Erase(at);
       ++reclaimed_plans_;
     } else {
       return 0;
     }
     if (account_ != nullptr) {
-      account_->Uncharge(bytes);
+      if (host_bytes != 0) account_->Uncharge(host_bytes);
+      if (graph_bytes != 0) account_->UnchargeDevice(graph_bytes);
     }
-    return bytes;
+    return host_bytes + graph_bytes;
   }
   // Erases one entry immediately (e.g. a deferred rebind that failed on next
   // use), uncharging its host and graph bytes.
@@ -342,8 +347,12 @@ class BasicPlanCache final : public PlanCacheBase {
     const auto at = std::ranges::find_if(
         entries_, [&target](const std::unique_ptr<Entry>& e) { return e.get() == &target; });
     if (at == entries_.end()) return;
-    const std::uint64_t bytes = Charged(**at) + Erase(at);
-    if (account_ != nullptr && bytes != 0) account_->Uncharge(bytes);
+    const std::uint64_t graph_bytes = Charged(**at);
+    const std::uint64_t host_bytes = Erase(at);
+    if (account_ != nullptr) {
+      if (host_bytes != 0) account_->Uncharge(host_bytes);
+      if (graph_bytes != 0) account_->UnchargeDevice(graph_bytes);
+    }
   }
   // Every plan whose key `binds` names (bound to addresses that moved,
   // R3e2's branch regions), whatever the reclaim order's pins: its graphs
@@ -355,7 +364,8 @@ class BasicPlanCache final : public PlanCacheBase {
   template <typename B, typename R, typename D = std::nullptr_t>
   std::size_t RebindIf(B&& binds, R&& rebind, D&& defer_graph = nullptr) {
     Settle();
-    std::uint64_t bytes = 0;
+    std::uint64_t host_bytes = 0;
+    std::uint64_t graph_bytes = 0;
     std::size_t dropped = 0;
     for (std::size_t i = 0; i < entries_.size();) {
       Entry& e = *entries_[i];
@@ -382,16 +392,17 @@ class BasicPlanCache final : public PlanCacheBase {
         e.runs[v].eager_runs = 0;
         e.charged[v] = false;
       }
-      bytes += charged - std::min(charged, kept);
+      graph_bytes += charged - std::min(charged, kept);
       if (rebind(e)) {
         ++i;
         continue;
       }
-      bytes += Erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+      host_bytes += Erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
       ++dropped;
     }
     if (account_ != nullptr) {
-      account_->Uncharge(bytes);
+      if (host_bytes != 0) account_->Uncharge(host_bytes);
+      if (graph_bytes != 0) account_->UnchargeDevice(graph_bytes);
     }
     return dropped;
   }
@@ -494,7 +505,7 @@ class BasicPlanCache final : public PlanCacheBase {
       release += Reconcile(*e, since);
     }
     if (release != 0 && account_ != nullptr) {
-      account_->Uncharge(release);
+      account_->UnchargeDevice(release);
     }
   }
 
@@ -504,7 +515,7 @@ class BasicPlanCache final : public PlanCacheBase {
   void Settle(Entry& e) {
     const std::uint64_t release = Reconcile(e, PlanStepStart());
     if (release != 0 && account_ != nullptr) {
-      account_->Uncharge(release);
+      account_->UnchargeDevice(release);
     }
   }
 
@@ -517,7 +528,7 @@ class BasicPlanCache final : public PlanCacheBase {
         e.charged[v] = false;
       } else if (!e.charged[v] && has) {
         if (account_ != nullptr) {
-          (void)account_->Charge(e.nodes * kGraphNodeHostBytes, true);
+          (void)account_->ChargeDevice(e.nodes * kGraphNodeHostBytes, true);
         }
         e.charged[v] = true;
       }

@@ -676,10 +676,16 @@ Status ModelRunner::Setup() {
   };
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
   single_stage_plan_floor_bytes_.assign(slots_.stages(), 0);
-  std::uint64_t c1_verify_plan_bytes = 0;
-  std::uint64_t c4_verify_plan_bytes = 0;
-  std::uint64_t c4_draft_plan_bytes = 0;
-  std::uint64_t block_draft_plan_bytes = 0;
+  std::uint64_t c1_verify_host_bytes = 0;
+  std::uint64_t c1_verify_graph_bytes = 0;
+  std::uint64_t c4_verify_host_bytes = 0;
+  std::uint64_t c4_verify_graph_bytes = 0;
+  std::uint64_t c4_draft_host_bytes = 0;
+  std::uint64_t c4_draft_graph_bytes = 0;
+  std::uint64_t block_draft_host_bytes = 0;
+  std::uint64_t block_draft_graph_bytes = 0;
+  host_plan_floor_bytes_ = 0;
+  device_plan_floor_bytes_ = 0;
   std::optional<pl::StepShape> lane_probe_base;
   std::uint32_t max_target_rows = 0;
   std::uint32_t measured_lane_rows_mask = 0;
@@ -780,20 +786,26 @@ Status ModelRunner::Setup() {
       single_stage_plan_floor_bytes_[shape.stage] =
           std::max(single_stage_plan_floor_bytes_[shape.stage], measured->host);
     }
-    const std::uint64_t shape_plan_bytes =
-        add_sat(measured->host, expected_graph_bytes(shape, p, measured->launches));
+    const std::uint64_t shape_graph_bytes = expected_graph_bytes(shape, p, measured->launches);
+    host_plan_floor_bytes_ = add_sat(host_plan_floor_bytes_, measured->host);
+    device_plan_floor_bytes_ = add_sat(device_plan_floor_bytes_, shape_graph_bytes);
+    const std::uint64_t shape_plan_bytes = add_sat(measured->host, shape_graph_bytes);
     working_set_plan_bytes_ = add_sat(working_set_plan_bytes_, shape_plan_bytes);
     if (shape.segments.size() == 1 && shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
-      c1_verify_plan_bytes = std::max(c1_verify_plan_bytes, shape_plan_bytes);
+      c1_verify_host_bytes = std::max(c1_verify_host_bytes, measured->host);
+      c1_verify_graph_bytes = std::max(c1_verify_graph_bytes, shape_graph_bytes);
     } else if (shape.segments.size() >= 4) {
       if (shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
-        c4_verify_plan_bytes = std::max(c4_verify_plan_bytes, shape_plan_bytes);
+        c4_verify_host_bytes = std::max(c4_verify_host_bytes, measured->host);
+        c4_verify_graph_bytes = std::max(c4_verify_graph_bytes, shape_graph_bytes);
       } else if (shape.stage > 0 && shape.phase == pl::Phase::kDraft &&
                  shape.segments[0].rows > 1 && shape.segments[0].rows <= config_.max_verify_rows) {
         if (shape.segments[0].outputs <= 1) {
-          c4_draft_plan_bytes = std::max(c4_draft_plan_bytes, shape_plan_bytes);
+          c4_draft_host_bytes = std::max(c4_draft_host_bytes, measured->host);
+          c4_draft_graph_bytes = std::max(c4_draft_graph_bytes, shape_graph_bytes);
         } else {
-          block_draft_plan_bytes = std::max(block_draft_plan_bytes, shape_plan_bytes);
+          block_draft_host_bytes = std::max(block_draft_host_bytes, measured->host);
+          block_draft_graph_bytes = std::max(block_draft_graph_bytes, shape_graph_bytes);
         }
       }
     }
@@ -829,9 +841,12 @@ Status ModelRunner::Setup() {
         single_stage_plan_floor_bytes_[shape.stage] =
             std::max(single_stage_plan_floor_bytes_[shape.stage], measured->host);
       }
+      const std::uint64_t commit_graph_bytes =
+          expected_graph_bytes(shape, **p, measured->launches);
+      host_plan_floor_bytes_ = add_sat(host_plan_floor_bytes_, measured->host);
+      device_plan_floor_bytes_ = add_sat(device_plan_floor_bytes_, commit_graph_bytes);
       working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_,
-                  add_sat(measured->host, expected_graph_bytes(shape, **p, measured->launches)));
+          add_sat(working_set_plan_bytes_, add_sat(measured->host, commit_graph_bytes));
     }
   }
   // Account for C=4 speculative mixed verify (1-off depth transitions) and
@@ -847,27 +862,52 @@ Status ModelRunner::Setup() {
     // widths via VerifyWidthSelector rather than 26 mixed per-slot AR tuples.
     const std::uint64_t ar_verify_mixed_floor = config_.max_verify_rows > 8U ? 26U : 12U;
     const std::uint64_t c4_verify_mixed_floor =
-        block_draft_plan_bytes != 0 ? 6U : ar_verify_mixed_floor;
+        (block_draft_host_bytes != 0 || block_draft_graph_bytes != 0) ? 6U : ar_verify_mixed_floor;
     const std::uint64_t ar_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
     const std::uint64_t c4_draft_mixed_floor =
-        block_draft_plan_bytes != 0 ? 16U : ar_draft_mixed_floor;
-    if (c4_verify_plan_bytes != 0) {
+        (block_draft_host_bytes != 0 || block_draft_graph_bytes != 0) ? 16U : ar_draft_mixed_floor;
+    if (c4_verify_host_bytes != 0 || c4_verify_graph_bytes != 0) {
+      host_plan_floor_bytes_ =
+          add_sat(host_plan_floor_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_host_bytes));
+      device_plan_floor_bytes_ =
+          add_sat(device_plan_floor_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_graph_bytes));
       working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_plan_bytes));
+          add_sat(working_set_plan_bytes_,
+                  mul_sat(c4_verify_mixed_floor,
+                          add_sat(c4_verify_host_bytes, c4_verify_graph_bytes)));
     }
-    if (c4_draft_plan_bytes != 0) {
+    if (c4_draft_host_bytes != 0 || c4_draft_graph_bytes != 0) {
+      host_plan_floor_bytes_ =
+          add_sat(host_plan_floor_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_host_bytes));
+      device_plan_floor_bytes_ =
+          add_sat(device_plan_floor_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_graph_bytes));
       working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_plan_bytes));
+          add_sat(working_set_plan_bytes_,
+                  mul_sat(c4_draft_mixed_floor,
+                          add_sat(c4_draft_host_bytes, c4_draft_graph_bytes)));
     }
-  } else if (slots_.slots() < 4 && config_.max_verify_rows >= 4 && c1_verify_plan_bytes != 0) {
+  } else if (slots_.slots() < 4 && config_.max_verify_rows >= 4 &&
+             (c1_verify_host_bytes != 0 || c1_verify_graph_bytes != 0)) {
     constexpr std::uint64_t kC1VerifyBucketFloor = 4;
+    host_plan_floor_bytes_ =
+        add_sat(host_plan_floor_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_host_bytes));
+    device_plan_floor_bytes_ =
+        add_sat(device_plan_floor_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_graph_bytes));
     working_set_plan_bytes_ =
-        add_sat(working_set_plan_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_plan_bytes));
+        add_sat(working_set_plan_bytes_,
+                mul_sat(kC1VerifyBucketFloor,
+                        add_sat(c1_verify_host_bytes, c1_verify_graph_bytes)));
   }
-  if (block_draft_plan_bytes != 0) {
+  if (block_draft_host_bytes != 0 || block_draft_graph_bytes != 0) {
     constexpr std::uint64_t kBlockDraftFloor = 6U;
+    host_plan_floor_bytes_ =
+        add_sat(host_plan_floor_bytes_, mul_sat(kBlockDraftFloor, block_draft_host_bytes));
+    device_plan_floor_bytes_ =
+        add_sat(device_plan_floor_bytes_, mul_sat(kBlockDraftFloor, block_draft_graph_bytes));
     working_set_plan_bytes_ =
-        add_sat(working_set_plan_bytes_, mul_sat(kBlockDraftFloor, block_draft_plan_bytes));
+        add_sat(working_set_plan_bytes_,
+                mul_sat(kBlockDraftFloor,
+                        add_sat(block_draft_host_bytes, block_draft_graph_bytes)));
   }
   plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;
@@ -2379,7 +2419,7 @@ void ModelRunner::RebindPlansOf(std::uint32_t slot) {
         runs.TakeGraphs(graphs, routed);
         const std::size_t total = graphs.size() + routed.size();
         if (total == 0) {
-          programs_.account().Uncharge(bytes);
+          programs_.account().UnchargeDevice(bytes);
           return;
         }
         const std::uint64_t id = kRetiredGraphIdBit | next_retired_id_++;
@@ -2426,7 +2466,7 @@ void ModelRunner::DrainRetiredGraphs(bool only_while_pending) {
     retired_graphs_.pop_back();
     dead.graph.reset();
     dead.routed.reset();
-    if (dead.bytes != 0) programs_.account().Uncharge(dead.bytes);
+    if (dead.bytes != 0) programs_.account().UnchargeDevice(dead.bytes);
   }
 }
 
@@ -2587,7 +2627,7 @@ std::uint64_t ModelRunner::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
         ++it;
       }
     }
-    if (freed != 0) programs_.account().Uncharge(freed);
+    if (freed != 0) programs_.account().UnchargeDevice(freed);
     return freed;
   }
   std::array<PlanCacheBase*, 1> caches{&plans_};
@@ -2767,26 +2807,46 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
         std::max(kPrewarmBudgetReserve, std::min<std::uint64_t>(*free / 2U, slot_reserve));
     extra_budget = *free > reserve ? (*free - reserve) : 0U;
   }
+  const auto add_sat = [](std::uint64_t a, std::uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
   const std::uint64_t host_floor = node_.host_floor();
   const std::uint64_t host_start = node_.host_counted();
-  const std::uint64_t over_floor_start = host_start > host_floor ? host_start - host_floor : 0;
+  const std::uint64_t host_over_start = host_start > host_floor ? host_start - host_floor : 0;
+  const std::uint64_t dev_floor = node_.device_graph_floor();
+  const std::uint64_t dev_start = node_.unified_memory() ? 0 : node_.device_graph_counted();
+  const std::uint64_t dev_over_start =
+      (!node_.unified_memory() && dev_start > dev_floor) ? dev_start - dev_floor : 0;
   const std::uint64_t graph_measured_start = plans_.graph_measured_bytes();
   const auto headroom = [&]() -> std::uint64_t {
     const std::uint64_t used = plans_.host_bytes() + plans_.graph_bytes();
     const std::uint64_t own = plan_floor_bytes_ > used ? plan_floor_bytes_ - used : 0;
-    const std::uint64_t floor_room = std::min(own, node_.host_floor_headroom());
+    const std::uint64_t dev_floor_room =
+        (!node_.unified_memory() && dev_floor > node_.device_graph_counted())
+            ? dev_floor - node_.device_graph_counted()
+            : 0;
+    const std::uint64_t combined_floor = node_.unified_memory()
+                                             ? node_.host_floor_headroom()
+                                             : add_sat(node_.host_floor_headroom(), dev_floor_room);
+    const std::uint64_t floor_room = std::min(own, combined_floor);
     const std::uint64_t host_now = node_.host_counted();
-    const std::uint64_t over_floor_now = host_now > host_floor ? host_now - host_floor : 0;
+    const std::uint64_t host_over_now = host_now > host_floor ? host_now - host_floor : 0;
     const std::uint64_t host_extra_spent =
-        over_floor_now > over_floor_start ? over_floor_now - over_floor_start : 0;
+        host_over_now > host_over_start ? host_over_now - host_over_start : 0;
+    const std::uint64_t dev_now = node_.unified_memory() ? 0 : node_.device_graph_counted();
+    const std::uint64_t dev_over_now =
+        (!node_.unified_memory() && dev_now > dev_floor) ? dev_now - dev_floor : 0;
+    const std::uint64_t dev_charge_extra_spent =
+        dev_over_now > dev_over_start ? dev_over_now - dev_over_start : 0;
     const std::uint64_t graph_measured_now = plans_.graph_measured_bytes();
-    const std::uint64_t device_extra_spent =
+    const std::uint64_t graph_measured_extra =
         graph_measured_now > graph_measured_start ? graph_measured_now - graph_measured_start : 0;
+    const std::uint64_t device_extra_spent = std::max(dev_charge_extra_spent, graph_measured_extra);
     const std::uint64_t extra_spent = std::max(host_extra_spent, device_extra_spent);
     const std::uint64_t extra_room = extra_budget > extra_spent ? extra_budget - extra_spent : 0;
     // ChargeHost rounds bytes past host_floor_ up to whole kPagedExtent extents.
     const std::uint64_t aligned_extra = extra_room > kPagedExtent ? extra_room - kPagedExtent : 0;
-    return floor_room + aligned_extra;
+    return add_sat(floor_room, aligned_extra);
   };
   const bool graphs_on = programs_.runs().graphs() && programs_.launch() != nullptr;
   std::optional<providers::NativeStream> native;

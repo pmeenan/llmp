@@ -837,7 +837,7 @@ Status Server::Start(bool snapshot) {
                 ? std::min(startup_cap_, std::uint64_t{config_.memory.budget_gib.value} << 30U)
                 : startup_cap_;
         const auto capped = StartupBudgetCap(device_base_cap, unified_, info->free,
-                                             kDeviceUncountedMargin, kExtent);
+                                             DeviceUncountedMargin(info->total), kExtent);
         if (capped == 0) {
           return Error("startup needs discrete device memory past the uncounted margin");
         }
@@ -885,6 +885,8 @@ Status Server::Start(bool snapshot) {
   bool has_image = false;
   std::uint64_t host_inputs = 0;
   std::uint64_t plans = 0;
+  std::uint64_t host_plans = 0;
+  std::uint64_t device_plans = 0;
   // Each model's active footprint and weights (E_m, RetainedCap).
   std::vector<std::uint64_t> footprints;
   std::vector<std::uint64_t> weight_bytes;
@@ -958,6 +960,8 @@ Status Server::Start(bool snapshot) {
     activations = std::max(activations, m->activations_needed());
     host_inputs = std::max(host_inputs, m->host_input_bytes());
     plans = std::max(plans, m->plan_floor_bytes());
+    host_plans = std::max(host_plans, m->host_plan_floor_bytes());
+    device_plans = std::max(device_plans, m->device_plan_floor_bytes());
     pool = std::max(pool, m->pool_needed());
     // What it holds resident while it runs: its weights and its own prefix
     // of the shared workspace, which pages with it (MapWorkspace below), not
@@ -1072,7 +1076,7 @@ Status Server::Start(bool snapshot) {
   }
   const MemoryGuard startup_guard{.largest = largest,
                                   .host_inputs = host_inputs,
-                                  .plans = plans,
+                                  .plans = unified_ ? plans : host_plans,
                                   .available = startup_available,
                                   .fixed = 0,
                                   .requests = RequestFloor(config_.client)};
@@ -1201,7 +1205,7 @@ Status Server::Start(bool snapshot) {
   const std::uint64_t available = MemorySampler::Available();
   MemoryGuard bounds = {.largest = largest,
                         .host_inputs = host_inputs,
-                        .plans = plans,
+                        .plans = unified_ ? plans : host_plans,
                         .available = available,
                         .fixed = fixed_,
                         .requests = 0};
@@ -1235,13 +1239,19 @@ Status Server::Start(bool snapshot) {
   // cap is also its free memory less what it keeps outside the catalog
   // (a step's plans and kDeviceUncountedMargin), never the host's alone.
   std::optional<std::uint64_t> device_free;
+  std::optional<std::uint64_t> device_total;
   if (!unified_) {
-    if (const auto info = providers::QueryDeviceMemory(); info) device_free = info->free;
+    if (const auto info = providers::QueryDeviceMemory(); info) {
+      device_free = info->free;
+      device_total = info->total;
+    }
   }
+  const std::uint64_t device_reserve =
+      (unified_ ? plans : device_plans) + DeviceUncountedMargin(device_total);
   const auto headroom = BudgetHeadroom({.host_available = available,
                                         .host_reserve = GuardReserve(bounds),
                                         .device_free = device_free,
-                                        .device_reserve = plans + kDeviceUncountedMargin,
+                                        .device_reserve = device_reserve,
                                         .extent = kExtent});
   if (headroom) {
     budget_ = fixed_ + *headroom;
@@ -1348,7 +1358,25 @@ Status Server::Start(bool snapshot) {
   node_.Run();
   // Plans and graphs past the floor are charged inside the budget; a charge
   // that does not fit has the reclaim order make room first.
-  node_.SetHostFloor(plans);
+  if (unified_) {
+    node_.SetHostFloor(plans);
+  } else {
+    node_.SetHostFloor(host_plans);
+    node_.SetDeviceGraphFloor(device_plans);
+    if (available != 0) {
+      const std::uint64_t host_reserve = GuardReserve(bounds);
+      const std::uint64_t host_headroom =
+          available > host_reserve ? (available - host_reserve) / kExtent * kExtent : 0;
+      std::uint64_t host_fixed = 0;
+      const auto read_host = node_.Call(
+          [&]() -> Status {
+            host_fixed = node_.catalog().OccupancyOf(node_.host_domain()).Total().value();
+            return {};
+          },
+          "measuring pre-existing host-domain occupancy");
+      node_.SetHostBudget(base::Bytes(read_host ? add_sat(host_fixed, host_headroom) : host_headroom));
+    }
+  }
   node_.SetReclaimer([this](std::uint64_t needed, engine::PagedNode::ReclaimFor what,
                             std::span<const catalog::ExtentId> protect) {
     // Cache charges displace other plans, graphs, or unleased idle weights
@@ -1358,13 +1386,14 @@ Status Server::Start(bool snapshot) {
     // and may spill idle conversations. Pass `resident()` as `running` so
     // ProtectFloor protects the active model's working-set plans and graphs.
     using For = engine::PagedNode::ReclaimFor;
+    const bool host_ask = !unified_ && node_.host_asking();
     switch (what) {
       case For::kPlan:
         return Reclaim(needed, false, "a plan past the free budget", resident(), std::nullopt,
-                       false, nullptr, 0, {}, nullptr, true);
+                       false, nullptr, 0, {}, nullptr, true, host_ask);
       case For::kGraph:
         return Reclaim(needed, false, "a graph past the free budget", resident(),
-                       memory::ReclaimKind::kGraph, false, nullptr, 0, {}, nullptr, true);
+                       memory::ReclaimKind::kGraph, false, nullptr, 0, {}, nullptr, true, host_ask);
       case For::kStaging:
         break;
       case For::kMaterialize:
@@ -1761,6 +1790,17 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
       static_cast<double>(bytes) / (1U << 20U)));
 }
 
+std::uint64_t Server::state_room_for(const Served& model) const {
+  if (!started_ || budget_ == 0) return 0;
+  const std::uint64_t weights = model.weights().size() * kExtent;
+  const std::uint64_t footprint =
+      node_.workspace_pageable()
+          ? ActiveFootprint(weights, model.activations_needed(), model.pool_needed())
+          : weights;
+  const std::uint64_t base = fixed_ > UINT64_MAX - footprint ? UINT64_MAX : fixed_ + footprint;
+  return budget_ > base ? budget_ - base : 0;
+}
+
 std::uint64_t Server::context_body_bytes() const {
   std::uint64_t most = 0;
   for (const auto& m : models_) {
@@ -1793,7 +1833,8 @@ bool Server::SetRequestMemory(std::uint64_t to) {
   }
   for (int attempt = 0; attempt < 3 && shortfall != 0; ++attempt) {
     const std::uint64_t ask = ((shortfall + kExtent - 1) / kExtent * kExtent) + kExtent;
-    if (Reclaim(ask, true, "request memory") == 0) {
+    if (Reclaim(ask, true, "request memory", nullptr, std::nullopt, false, nullptr, 0, {},
+                nullptr, true, /*host_domain=*/!unified_) == 0) {
       break;
     }
     shortfall = 0;
@@ -1820,7 +1861,8 @@ bool Server::SetTokenMemory(std::uint64_t incoming) {
       return true;
     }
     if (attempt == 3 || Reclaim(shortfall, true, "native token history", nullptr, std::nullopt,
-                                false, nullptr, incoming) == 0) {
+                                false, nullptr, incoming, {}, nullptr, true,
+                                /*host_domain=*/!unified_) == 0) {
       return false;
     }
   }

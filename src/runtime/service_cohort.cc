@@ -1966,15 +1966,28 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
   }
   for (const std::size_t slot : decision.refuse) {
     ChatWork& frame = *lane_->cohort[slot];
-    frame.error = Failure(500, frame.refusal);
+    const std::size_t gen_sum = frame.rendered.tokens().size() + frame.generation.tokens.size();
+    const std::size_t held =
+        frame.generation_session != nullptr
+            ? (gen_sum > 0 ? gen_sum - 1 : 0)
+            : std::max(frame.branch.history().size(), frame.rendered.tokens().size());
+    const auto positions =
+        static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, frame.model.context()));
+    const auto needed = frame.model.StateBytesThrough(positions);
+    const std::uint64_t required =
+        needed ? *needed : frame.model.ResidentStateBytes(frame.branch);
+    const int status = SoloCapacityRefusalStatus(required, server_.state_room_for(frame.model),
+                                                 server_.state_room_known());
+    frame.error = Failure(status, frame.refusal, "capacity_refused");
   }
   // Positions and slots only (D-014).
   for (const ChatWork* frame : refused) {
     // The tokens its state holds: a generation publishes its history only
     // when it ends, and its anchor is not processed yet.
+    const std::size_t gen_sum = frame->rendered.tokens().size() + frame->generation.tokens.size();
     const std::size_t held =
         frame->generation_session != nullptr
-            ? frame->rendered.tokens().size() + frame->generation.tokens.size() - 1
+            ? (gen_sum > 0 ? gen_sum - 1 : 0)
             : frame->branch.history().size();
     if (frame->wait == CapacityWait::kBlocked) {
       Say(log_, std::format("{}'s request in slot {} waits for conversation-state capacity at "

@@ -138,6 +138,12 @@ std::uint64_t EngineImage::startup_host_bytes() const {
 std::uint64_t EngineImage::plan_floor_bytes() const {
   return execution_ ? execution_->plan_floor_bytes() : 0;
 }
+std::uint64_t EngineImage::host_plan_floor_bytes() const {
+  return execution_ ? execution_->host_plan_floor_bytes() : 0;
+}
+std::uint64_t EngineImage::device_plan_floor_bytes() const {
+  return execution_ ? execution_->device_plan_floor_bytes() : 0;
+}
 std::vector<catalog::ExtentId> EngineImage::weights() const {
   return execution_ ? execution_->weights() : std::vector<catalog::ExtentId>{};
 }

@@ -381,6 +381,12 @@ std::uint64_t Llm::host_input_bytes() const {
   return (runner_ ? runner_->host_input_bytes() : 0) + heap;
 }
 std::uint64_t Llm::plan_floor_bytes() const { return runner_ ? runner_->plan_floor_bytes() : 0; }
+std::uint64_t Llm::host_plan_floor_bytes() const {
+  return runner_ ? runner_->host_plan_floor_bytes() : 0;
+}
+std::uint64_t Llm::device_plan_floor_bytes() const {
+  return runner_ ? runner_->device_plan_floor_bytes() : 0;
+}
 
 std::string Llm::plan_report() const { return runner_ ? runner_->plan_report() : ""; }
 void Llm::set_plan_report_sink(kernels::PlanRecordSink sink) {

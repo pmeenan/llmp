@@ -268,6 +268,8 @@ class VisionLlm final : public Llm {
   std::uint64_t pool_needed() const override;
   std::uint64_t host_input_bytes() const override;
   std::uint64_t plan_floor_bytes() const override;
+  std::uint64_t host_plan_floor_bytes() const override;
+  std::uint64_t device_plan_floor_bytes() const override;
   std::uint64_t startup_host_bytes() const override;
   std::string plan_report() const override;
   void set_plan_report_sink(kernels::PlanRecordSink sink) override;

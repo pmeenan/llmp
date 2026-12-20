@@ -1307,6 +1307,14 @@ std::uint64_t EnginePipeline::host_input_bytes() const {
 std::uint64_t EnginePipeline::plan_floor_bytes() const {
   return (token_ ? token_->plan_floor_bytes() : 0) + (typed_ ? typed_->plan_floor_bytes() : 0);
 }
+std::uint64_t EnginePipeline::host_plan_floor_bytes() const {
+  return (token_ ? token_->host_plan_floor_bytes() : 0) +
+         (typed_ ? typed_->host_plan_floor_bytes() : 0);
+}
+std::uint64_t EnginePipeline::device_plan_floor_bytes() const {
+  return (token_ ? token_->device_plan_floor_bytes() : 0) +
+         (typed_ ? typed_->device_plan_floor_bytes() : 0);
+}
 std::uint64_t EnginePipeline::startup_host_bytes() const {
   return (token_ ? token_->startup_host_bytes() : 0) + (typed_ ? typed_->startup_host_bytes() : 0);
 }

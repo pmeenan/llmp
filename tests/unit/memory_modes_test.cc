@@ -35,6 +35,7 @@
 #include "runtime/memory_guard.h"
 #include "runtime/memory_policy.h"
 #include "runtime/pressure_trim.h"
+#include "runtime/serving.h"
 #include "scheduler/services.h"
 
 namespace {
@@ -1940,6 +1941,234 @@ TEST(MemoryPolicy, TwelveGiBDiscreteGpuFundsConstructionMetadataAndRefusesOversi
   EXPECT_GE(budget, fixed + (800ULL << 20U));  // 0.8 GiB model fits
   EXPECT_LT(budget, fixed + (12ULL * kGiB));   // 12 GiB model is refused
 
+  EXPECT_TRUE(node.TearDown({}));
+}
+
+TEST(MemoryPolicy, DeviceUncountedMarginScalesProportionallyAndClamps) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  EXPECT_EQ(rt::DeviceUncountedMargin(std::nullopt), 1ULL * kGiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(0U), 1ULL * kGiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(4ULL * kGiB), 384ULL * kMiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(6ULL * kGiB), 384ULL * kMiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(12ULL * kGiB), 768ULL * kMiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(16ULL * kGiB), 1ULL * kGiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(24ULL * kGiB), 1ULL * kGiB);
+  EXPECT_EQ(rt::DeviceUncountedMargin(80ULL * kGiB), 1ULL * kGiB);
+}
+
+TEST(MemoryPolicy, DiscreteRuntimeChargesSplitHostDomainFromDeviceVram) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  pr::fake::ConfigureFakeDevice(
+      {.capacity = Bytes(12ULL * kGiB), .unified = false, .free = Bytes(10ULL * kGiB)});
+  struct Restore {
+    ~Restore() { pr::fake::ConfigureFakeDevice({}); }
+  } restore;
+
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1, .slots = 1, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  ASSERT_FALSE(node.unified_memory());
+  ASSERT_NE(node.host_domain(), node.domain());
+  const std::uint64_t base_dev_init = node.catalog().OccupancyOf(node.domain()).Total().value();
+  node.SetHostFloor(0);
+  node.SetDeviceGraphFloor(0);
+  node.SetHostBudget(Bytes(16ULL * kExtent));
+  ASSERT_TRUE(node.Start(Bytes(base_dev_init + (8ULL * kExtent)), std::nullopt));
+  node.Run();
+
+  const std::uint64_t base_dev = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const std::uint64_t base_host = node.catalog().OccupancyOf(node.host_domain()).Total().value();
+
+  // Host-RAM charges (plans, token histories, request buffers) land in host_domain().
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node.ChargeHost(3 * kExtent, false));
+  ASSERT_TRUE(node.SetTokenCharge(2 * kExtent, &shortfall));
+  ASSERT_TRUE(node.SetRequestCharge(2 * kExtent, &shortfall));
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), base_dev);
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(),
+            base_host + (7 * kExtent));
+
+  // Device-side CUDA graph charges land in domain_() (discrete VRAM).
+  ASSERT_TRUE(node.ChargeDeviceGraph(4 * kExtent, false));
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), base_dev + (4 * kExtent));
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(),
+            base_host + (7 * kExtent));
+
+  // Device graph charge exceeding VRAM budget is refused without disturbing host charges.
+  EXPECT_FALSE(node.ChargeDeviceGraph(5 * kExtent, false));
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), base_dev + (4 * kExtent));
+
+  // Host-domain charge exceeding host budget is refused without disturbing device VRAM.
+  EXPECT_FALSE(node.SetTokenCharge(12 * kExtent, &shortfall));
+  EXPECT_GT(shortfall, 0U);
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(),
+            base_host + (7 * kExtent));
+
+  // Release symmetry returns both domains to baseline.
+  node.UnchargeDeviceGraph(4 * kExtent);
+  node.UnchargeHost(3 * kExtent);
+  ASSERT_TRUE(node.SetTokenCharge(0, &shortfall));
+  ASSERT_TRUE(node.SetRequestCharge(0, &shortfall));
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), base_dev);
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(), base_host);
+
+  // Explicit host_budget = 0 means zero headroom, not unlimited.
+  node.SetHostBudget(Bytes(0));
+  ASSERT_TRUE(node.host_budget_set());
+  EXPECT_FALSE(node.ChargeHost(kExtent, false));
+  EXPECT_FALSE(node.SetTokenCharge(kExtent, &shortfall));
+  EXPECT_GT(shortfall, 0U);
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(), base_host);
+  EXPECT_TRUE(node.TearDown({}));
+}
+
+TEST(MemoryPolicy, DiscreteReclaimIsolatesHostDomainFromDeviceVram) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  pr::fake::ConfigureFakeDevice(
+      {.capacity = Bytes(12ULL * kGiB), .unified = false, .free = Bytes(10ULL * kGiB)});
+  struct Restore {
+    ~Restore() { pr::fake::ConfigureFakeDevice({}); }
+  } restore;
+
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1, .slots = 1, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  ASSERT_FALSE(node.unified_memory());
+  ASSERT_NE(node.host_domain(), node.domain());
+  const std::uint64_t base_dev_init = node.catalog().OccupancyOf(node.domain()).Total().value();
+  node.SetHostFloor(0);
+  node.SetDeviceGraphFloor(0);
+  // Pre-existing host occupancy (e.g. PLE pinned buffer) must fit beside the headroom.
+  node.SetHostBudget(Bytes(6ULL * kExtent));
+  ASSERT_TRUE(node.Start(Bytes(base_dev_init + (8ULL * kExtent)), std::nullopt));
+  node.Run();
+
+  llmp::catalog::ExtentId weight_extent;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        auto added = node.catalog().AddExtent(
+            {.domain = node.domain(),
+             .memory_class = llmp::catalog::MemoryClass::kWeights,
+             .recovery = llmp::catalog::Recovery::kFromArtifact,
+             .size = Bytes(4 * kExtent),
+             .content = {}},
+            /*resident=*/true);
+        if (!added) return std::unexpected("failed to add weight extent");
+        weight_extent = *added;
+        return {};
+      },
+      "adding test VRAM weight extent"));
+
+  // Fill host domain (3 plan + 2 token = 5 of 6) and VRAM (4 weight + 3 graph = 7 of 8).
+  ASSERT_TRUE(node.ChargeHost(3 * kExtent, false));
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node.SetTokenCharge(2 * kExtent, &shortfall));
+  ASSERT_TRUE(node.ChargeDeviceGraph(3 * kExtent, false));
+
+  bool plan_held = true;
+  bool token_held = true;
+  bool graph_held = true;
+  int host_reclaim_calls = 0;
+  int vram_reclaim_calls = 0;
+  std::vector<llmp::memory::ReclaimKind> host_seen_kinds;
+  std::vector<llmp::memory::ReclaimKind> vram_seen_kinds;
+
+  node.SetReclaimer([&](std::uint64_t needed, en::PagedNode::ReclaimFor what,
+                        std::span<const llmp::catalog::ExtentId> /*protect*/) -> std::uint64_t {
+    using K = llmp::memory::ReclaimKind;
+    const bool host_reclaim = node.host_asking();
+    std::vector<llmp::memory::ReclaimCandidate> candidates;
+    if (plan_held) {
+      candidates.push_back({.kind = K::kPlan, .owner = 0, .id = 1, .bytes = 3 * kExtent});
+    }
+    if (token_held) {
+      candidates.push_back({.kind = K::kTokenHistory, .owner = 0, .id = 2, .bytes = 2 * kExtent});
+    }
+    if (graph_held) {
+      candidates.push_back({.kind = K::kGraph, .owner = 0, .id = 3, .bytes = 3 * kExtent});
+    }
+    candidates.push_back({.kind = K::kIdleWeights, .owner = 0, .id = 4, .bytes = 4 * kExtent});
+    candidates.push_back({.kind = K::kIdleState, .owner = 0, .id = 5, .bytes = 2 * kExtent});
+    candidates.push_back({.kind = K::kRetainedEntry, .owner = 0, .id = 6, .bytes = 2 * kExtent});
+    rt::FilterReclaimCandidatesForDomain(candidates, 0, node.unified_memory(), host_reclaim);
+
+    if (host_reclaim) {
+      EXPECT_FALSE(node.device_graph_asking());
+      EXPECT_EQ(what, en::PagedNode::ReclaimFor::kPlan);
+      ++host_reclaim_calls;
+      std::uint64_t freed = 0;
+      for (const auto& c : candidates) {
+        host_seen_kinds.push_back(c.kind);
+        if (c.kind == K::kPlan && plan_held && freed < needed) {
+          plan_held = false;
+          node.UnchargeHost(3 * kExtent);
+          freed += 3 * kExtent;
+        }
+      }
+      return freed;
+    }
+
+    EXPECT_TRUE(node.device_graph_asking());
+    EXPECT_EQ(what, en::PagedNode::ReclaimFor::kGraph);
+    ++vram_reclaim_calls;
+    std::uint64_t freed = 0;
+    for (const auto& c : candidates) {
+      vram_seen_kinds.push_back(c.kind);
+      if (c.kind == K::kGraph && graph_held && freed < needed) {
+        graph_held = false;
+        node.UnchargeDeviceGraph(3 * kExtent);
+        freed += 3 * kExtent;
+      }
+    }
+    return freed;
+  });
+
+  const std::uint64_t vram_before_host_pressure =
+      node.catalog().OccupancyOf(node.domain()).Total().value();
+
+  // (a) Host-domain pressure reclaims host candidates and never touches VRAM.
+  ASSERT_TRUE(node.ChargeHost(3 * kExtent, /*required=*/true));
+  EXPECT_EQ(host_reclaim_calls, 1);
+  EXPECT_EQ(vram_reclaim_calls, 0);
+  EXPECT_FALSE(plan_held);
+  EXPECT_TRUE(graph_held);
+  EXPECT_TRUE(token_held);
+  ASSERT_FALSE(host_seen_kinds.empty());
+  for (const auto kind : host_seen_kinds) {
+    EXPECT_TRUE(kind == llmp::memory::ReclaimKind::kPlan ||
+                kind == llmp::memory::ReclaimKind::kTokenHistory);
+  }
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), vram_before_host_pressure);
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        const auto view = node.catalog().Describe(weight_extent);
+        if (!view || view->state != llmp::catalog::ExtentState::kResident) {
+          return std::unexpected("VRAM weight extent was evicted during host-domain reclaim");
+        }
+        return {};
+      },
+      "checking VRAM weight extent residency after host reclaim"));
+
+  const std::uint64_t host_before_vram_pressure =
+      node.catalog().OccupancyOf(node.host_domain()).Total().value();
+
+  // (b) VRAM pressure reclaims VRAM candidates and never touches host plans/tokens.
+  ASSERT_TRUE(node.ChargeDeviceGraph(3 * kExtent, /*required=*/false));
+  EXPECT_EQ(vram_reclaim_calls, 1);
+  EXPECT_FALSE(graph_held);
+  EXPECT_TRUE(token_held);
+  ASSERT_FALSE(vram_seen_kinds.empty());
+  for (const auto kind : vram_seen_kinds) {
+    EXPECT_NE(kind, llmp::memory::ReclaimKind::kPlan);
+    EXPECT_NE(kind, llmp::memory::ReclaimKind::kTokenHistory);
+  }
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(),
+            host_before_vram_pressure);
+
+  // Clean up test holdings.
+  node.SetReclaimer({});
+  node.UnchargeDeviceGraph(3 * kExtent);
+  node.UnchargeHost(3 * kExtent);
+  ASSERT_TRUE(node.SetTokenCharge(0, &shortfall));
   EXPECT_TRUE(node.TearDown({}));
 }
 

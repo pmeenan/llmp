@@ -737,13 +737,13 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
   }
 }
 
-// Each test's lowered steps' logical and physical activation layouts, as
-// the lowering placed them before F16 made placement faster
-// (PlacementDigest).
+// Each test's lowered steps' logical and physical activation layouts
+// (PlacementDigest). Updated for BP-07a when DeepSeek V4 CSA compressor
+// position rings expanded from 8 to 32 cells (matching mla.cc's ring sizing).
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "c65bfdfb31dff31aa733b325929fc97d38a33655362710a987629043d44e0e90";
+    "78c8315764d51bb3cec43feffa9cbfc44979c802765d6f58e4eced42aa71f2be";
 constexpr std::string_view kFrozenLocalFormPlacements =
-    "915779a483425c52d34ec1b8c0ca6ee05ff1655d3d83f84f42d03fc1290e60d2";
+    "6e449e4d8fd0293784c53d5d186dd81d72e86c858906d5bd7d164a7018873fc9";
 
 TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
   Fixture f;

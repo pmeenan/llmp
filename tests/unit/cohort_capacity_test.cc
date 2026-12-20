@@ -327,4 +327,13 @@ TEST(CohortCapacity, AdmissionByMemoryWaitsForARetirementNeverAlone) {
   EXPECT_FALSE(wait.Blocked(2));
 }
 
+TEST(CohortCapacity, SoloCapacityRefusalStatusMapsTo400Or503Never500) {
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(100, 200), 503);
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(200, 200), 503);
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(201, 200), 400);
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(100, 0), 503);
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(100, 0, /*room_known=*/true), 400);
+  EXPECT_EQ(rt::SoloCapacityRefusalStatus(0, 0, /*room_known=*/true), 503);
+}
+
 }  // namespace

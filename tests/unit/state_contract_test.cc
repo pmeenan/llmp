@@ -764,19 +764,26 @@ Layers Dsv4Contracts(const fam::Dsv4Profile& p, fam::Dsv4Window window) {
     const std::uint64_t hd2 = 2ULL * p.head_dim * 4;
     const std::uint64_t ihd2 = 2ULL * p.indexer_head_dim * 4;
     if (p.compress_ratios[il] == fam::kDsv4CsaRatio) {
+      constexpr std::uint32_t kCsaBase = 2U * fam::kDsv4CsaRatio;
+      constexpr std::uint32_t kCsaRing =
+          ((std::max<std::uint32_t>(kCsaBase, 32U) + kCsaBase - 1U) / kCsaBase) * kCsaBase;
       c.tensors.push_back(compressed("csa", StateKind::kCompressed, std::uint64_t{p.head_dim} * 2,
                                      fam::kDsv4CsaRatio));
-      c.tensors.push_back(ring("csa_kv", hd2, 2 * fam::kDsv4CsaRatio));
-      c.tensors.push_back(ring("csa_score", hd2, 2 * fam::kDsv4CsaRatio));
+      c.tensors.push_back(ring("csa_kv", hd2, kCsaRing));
+      c.tensors.push_back(ring("csa_score", hd2, kCsaRing));
       c.tensors.push_back(compressed("lid", StateKind::kIndex,
                                      std::uint64_t{p.indexer_head_dim} * 2, fam::kDsv4CsaRatio));
-      c.tensors.push_back(ring("lid_kv", ihd2, 2 * fam::kDsv4CsaRatio));
-      c.tensors.push_back(ring("lid_score", ihd2, 2 * fam::kDsv4CsaRatio));
+      c.tensors.push_back(ring("lid_kv", ihd2, kCsaRing));
+      c.tensors.push_back(ring("lid_score", ihd2, kCsaRing));
     } else if (p.compress_ratios[il] == fam::kDsv4HcaRatio) {
+      constexpr std::uint32_t kHcaRing =
+          ((std::max<std::uint32_t>(fam::kDsv4HcaRatio, 32U) + fam::kDsv4HcaRatio - 1U) /
+           fam::kDsv4HcaRatio) *
+          fam::kDsv4HcaRatio;
       c.tensors.push_back(compressed("hca", StateKind::kCompressed, std::uint64_t{p.head_dim} * 2,
                                      fam::kDsv4HcaRatio));
-      c.tensors.push_back(ring("hca_kv", std::uint64_t{p.head_dim} * 4, fam::kDsv4HcaRatio));
-      c.tensors.push_back(ring("hca_score", std::uint64_t{p.head_dim} * 4, fam::kDsv4HcaRatio));
+      c.tensors.push_back(ring("hca_kv", std::uint64_t{p.head_dim} * 4, kHcaRing));
+      c.tensors.push_back(ring("hca_score", std::uint64_t{p.head_dim} * 4, kHcaRing));
     }
     layers.push_back({il, std::move(c)});
   }
@@ -1370,13 +1377,13 @@ TEST(StateContractTest, VerifyRowsBoundIsTheWidestVerifyTheStagesSaves) {
   // The target's writes into a drafter's saved ring bound it.
   EXPECT_EQ(md::VerifyRowsBound(std::array{stage({}), stage({ring(8, Rollback::kSnapshot, true)})}),
             8U);
-  // The real contracts: DeepSeek V4's compressor rings (2 x its CSA ratio)
-  // bound its verify; Qwen3.8 and its MTP drafter save no ring, so only the
-  // chunk bound does.
+  // The real contracts: DeepSeek V4's compressor rings (rounded to >= 32
+  // cells) bound its verify; Qwen3.8 and its MTP drafter save no ring, so only
+  // the chunk bound does.
   const auto dsv4 =
       md::Layout(Dsv4Contracts(fam::Dsv4Flash(), fam::Dsv4Window::kRing), 4096, 512).value();
-  EXPECT_EQ(md::VerifyRowsBound(std::array{dsv4}), 2U * fam::kDsv4CsaRatio);
-  EXPECT_FALSE(md::WritesFor(dsv4, 0, (2U * fam::kDsv4CsaRatio) + 1).has_value());
+  EXPECT_EQ(md::VerifyRowsBound(std::array{dsv4}), 32U);
+  EXPECT_FALSE(md::WritesFor(dsv4, 0, 33U).has_value());
   const auto& qwen = fam::Qwen38Flash();
   const std::array qwen_stages{md::Layout(QwenContracts(qwen), 8192, 512).value(),
                                md::Layout(QwenMtpContracts(qwen), 8192, 512).value()};

@@ -612,9 +612,37 @@ TEST(ComponentsDsv4Test, CompressedSparseAttentionMatchesItsReference) {
   EXPECT_EQ(contract.tensors[1].cells, model::CellRule::kPerBlock);
   EXPECT_TRUE(contract.tensors[1].dummy_last);
   EXPECT_EQ(contract.tensors[2].cells, model::CellRule::kPositionRing);
-  EXPECT_EQ(contract.tensors[2].fixed_cells, 8U);
+  EXPECT_EQ(contract.tensors[2].fixed_cells, 32U);
   EXPECT_EQ(contract.tensors[2].cell_bytes, 2U * kHead * 4U);
+  EXPECT_EQ(contract.tensors[5].fixed_cells, 32U);
   EXPECT_EQ(contract.tensors[5].cell_bytes, 2U * kIndexDim * 4U);
+}
+
+TEST(ComponentsDsv4Test, CsaCompressorRingAllowsSixteenRowVerify) {
+  auto in = MakeInstance(
+      Mqa("ring", 4,
+          {P("overlap", B(true)), P("indexer", B(true)), P("indexer_heads", I(kIndexHeads)),
+           P("index_dim", I(kIndexDim)), P("top_k", I(3))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto contract = in->def->state(*in);
+  ASSERT_EQ(contract.tensors.size(), 7U);
+  for (const std::size_t idx : {std::size_t{2}, std::size_t{3}, std::size_t{5}, std::size_t{6}}) {
+    EXPECT_EQ(contract.tensors[idx].cells, model::CellRule::kPositionRing);
+    EXPECT_GE(contract.tensors[idx].fixed_cells, 32U);
+    EXPECT_EQ(contract.tensors[idx].fixed_cells % 8U, 0U);
+  }
+  const std::array<std::pair<std::uint32_t, model::StateContract>, 1> layers{{{0U, contract}}};
+  const auto layout = model::Layout(layers, 128, 64);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  EXPECT_GE(model::VerifyRowsBound(std::array{*layout}), 16U);
+  EXPECT_TRUE(model::WritesFor(*layout, 0, 16).has_value());
+  EXPECT_TRUE(model::WritesFor(*layout, 12, 16).has_value());
+  EXPECT_FALSE(model::WritesFor(*layout, 0, 33).has_value());
+  const std::array<std::uint64_t, 7> cells{64, 32, 32, 32, 32, 32, 32};
+  const std::array<Step, 2> steps{Step{.shape = {.segments = {Seg(0, 12, 0, 64, 1)}}},
+                                  Step{.shape = {.segments = {Seg(0, 16, 12, 64, 1)}}}};
+  Compare(*in, MqaFormats(Encoding::kF32, 2), cells, steps, kTolerance, kF16State);
 }
 
 TEST(ComponentsDsv4Test, OverlapDummyRowsDoNotReadMaskedStateScores) {
