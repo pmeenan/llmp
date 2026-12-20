@@ -244,6 +244,70 @@ TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   const auto c4_ar = ar_sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
   EXPECT_TRUE(c4_ar.cold_start);
   EXPECT_EQ(c4_ar.width, 3U);
+
+  // A MoE autoregressive drafter skips the forced plain-first wave at C>=2 and
+  // keeps the standard w=3 cold-start cap for C>=3 (deriving plain_ms from the
+  // c0 prior until low acceptance triggers the one-time plain calibration probe).
+  VerifyWidthSelector moe_ar_sel(7U, /*autoregressive=*/true, /*is_moe=*/true);
+  const auto c3_moe_ar =
+      moe_ar_sel.Choose(std::span<const AcceptanceProfile* const>(c4.data(), 3), 256U, 7U);
+  EXPECT_TRUE(c3_moe_ar.cold_start);
+  EXPECT_EQ(c3_moe_ar.width, 3U);
+  const auto c4_moe_ar = moe_ar_sel.Choose(c4, /*max_past_positions=*/256U, 7U);
+  EXPECT_TRUE(c4_moe_ar.cold_start);
+  EXPECT_EQ(c4_moe_ar.width, 3U);
+  const auto c2_moe_ar =
+      moe_ar_sel.Choose(std::span<const AcceptanceProfile* const>(c4.data(), 2), 256U, 7U);
+  EXPECT_TRUE(c2_moe_ar.cold_start);
+  EXPECT_GT(c2_moe_ar.width, 0U);
+}
+
+TEST(VerifyWidthSelectorTest, MoeAutoregressiveMultiSlotPlainProbeRespectsAcceptance) {
+  using llmp::execution::VerifyWidthSelector;
+  auto run_case = [](std::uint32_t wave_width, std::uint32_t accepted_per_step) {
+    VerifyWidthSelector sel(7U, /*autoregressive=*/true, /*is_moe=*/true);
+    std::vector<AcceptanceProfile> profs(wave_width);
+    std::vector<const AcceptanceProfile*> ptrs(wave_width);
+    for (std::uint32_t i = 0; i < wave_width; ++i) {
+      ptrs[i] = &profs[i];
+    }
+    // Observe >= 2 positive-width timings without any direct plain timing.
+    for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+      const auto c = sel.Choose(ptrs, /*max_past_positions=*/256U, 7U);
+      EXPECT_TRUE(c.cold_start) << "wave=" << wave_width << " step=" << step;
+      EXPECT_GT(c.width, 0U) << "wave=" << wave_width << " step=" << step;
+      sel.ObserveStep(ptrs, /*max_past_positions=*/256U, c);
+      sel.ObserveCost(wave_width, 0U, c.width, 30.0 + (3.0 * static_cast<double>(c.width)));
+      for (auto& p : profs) {
+        p.Observe(ProposalSource::kLearnedDrafter, c.width,
+                  std::min(accepted_per_step, c.width));
+      }
+    }
+    // Advance two post-cold-start steady steps (matching
+    // PlainCalibrationProbeWaitsForColdStartSteps) so last_best_width settles
+    // and steps_since_probe >= 1.
+    for (int step = 0; step < 2; ++step) {
+      const auto warm = sel.Choose(ptrs, /*max_past_positions=*/256U, 7U);
+      EXPECT_FALSE(warm.cold_start) << "wave=" << wave_width << " step=" << step;
+      EXPECT_GT(warm.width, 0U) << "wave=" << wave_width << " step=" << step;
+      sel.ObserveStep(ptrs, /*max_past_positions=*/256U, warm);
+      sel.ObserveCost(wave_width, 0U, warm.width, 30.0 + (3.0 * static_cast<double>(warm.width)));
+    }
+    return sel.Choose(ptrs, /*max_past_positions=*/256U, 7U);
+  };
+
+  // Low-acceptance C2/C4 MoE AR triggers the one-time w == 0 plain probe.
+  for (const std::uint32_t w : {2U, 4U}) {
+    const auto low = run_case(w, /*accepted_per_step=*/1U);
+    EXPECT_FALSE(low.cold_start) << "wave=" << w;
+    EXPECT_EQ(low.width, 0U) << "wave=" << w;
+    EXPECT_FALSE(low.probing) << "wave=" << w;
+
+    // High-acceptance C2/C4 MoE AR skips the plain probe and keeps speculating.
+    const auto high = run_case(w, /*accepted_per_step=*/7U);
+    EXPECT_FALSE(high.cold_start) << "wave=" << w;
+    EXPECT_GT(high.width, 0U) << "wave=" << w;
+  }
 }
 
 TEST(VerifyWidthSelectorTest, PlainCalibrationProbeWaitsForColdStartSteps) {

@@ -169,6 +169,7 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
   std::vector<double> costs;
   costs.reserve(mode_.drafters.size());
   for (const DrafterSpec& d : mode_.drafters) costs.push_back(d.unit_cost);
+  const bool drafterless_history = mode_.drafters.empty() && mode_.history_depth != 0U;
   const bool hybrid_history = !mode_.drafters.empty() && mode_.history_depth != 0U;
   const std::uint32_t hybrid_preempt =
       hybrid_history ? std::min(mode_.history_depth, EffectiveHistoryPreemptMin(mode_)) : 0U;
@@ -188,7 +189,13 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
     }
     ema_history_.emplace_back(AdaptiveDraftConfig{
         .max_depth = mode_.adaptive_history ? mode_.history_depth : 0U,
-        .min_depth = 0U,
+        .min_depth = (mode_.adaptive_history && drafterless_history)
+                         ? std::min<std::uint32_t>(mode_.history_depth, 3U)
+                         : 0U,
+        // Keep drafterless initial_depth capped at 7 (not 15): starting at 15
+        // records bucket 4 on step 1 and lets step 2's Beta-shrunk posterior
+        // drop to bucket 3 (7 drafts) against the downward cost prior, causing
+        // bimodal -6% to -11% regressions on gemma4-e2b repeat-256/512.
         .initial_depth =
             mode_.adaptive_history
                 ? (hybrid_history ? mode_.history_depth : std::min(mode_.history_depth, 7U))
@@ -1698,74 +1705,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
         if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
       }
-    } else if (live_units >= 2U && !has_block && policy_.history_propose_match) {
-      // Per-slot preemption at C >= 2 (non-block drafters only; parallel block
-      // drafters still run for peer slots anyway, so single-slot preemption
-      // saves zero draft time while shattering kDraft and kVerify into mixed
-      // un-prewarmed compositions): allow an individual slot with a strong
-      // match to verify its history proposals directly while peer slots draft.
-      for (std::size_t i = 0; i < work.size(); ++i) {
-        Unit& u = units[i];
-        if (!u.live || history_want_cache[i] <= drafter_max_rows) continue;
-        const std::size_t min_slot_match =
-            (u.depth[0] > 0 && drafter_high_acceptance(work[i].slot, u.depth[0])) ? 12U : 8U;
-        if (!history_cache[i]) {
-          history_cache[i] = query_history(work[i].slot, work[i].history, {}, history_want_cache[i],
-                                           min_slot_match, min_slot_match);
-        }
-        const HistoryProposal& cached = *history_cache[i];
-        const std::size_t raw_avail =
-            std::min<std::size_t>(cached.tokens.size(), history_want_cache[i]);
-        const std::size_t avail = snap_history_take(i, raw_avail);
-        if (cached.match_len >= min_slot_match && avail > drafter_max_rows) {
-          if (has_cost_model && u.depth[0] > 0 && !mode_.drafters.empty() &&
-              mode_.drafters[0].catch_up && !mode_.drafters[0].anchored) {
-            const std::uint32_t slot = work[i].slot;
-            const execution::AcceptanceProfile* prof =
-                policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
-            if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
-            double best_drafter_rate = -1.0;
-            for (const std::uint32_t b : verify_width_.buckets()) {
-              if (b > u.depth[0]) break;
-              const double c = preempt_cost.At(b);
-              if (c <= 0.0) continue;
-              const double expected =
-                  b == 0U ? 1.0
-                          : ExpectedTokensExtended(*prof,
-                                                   execution::ProposalSource::kLearnedDrafter, b);
-              best_drafter_rate = std::max(best_drafter_rate, expected / c);
-            }
-            const std::size_t verify_drafts = can_pad_16(i, avail) ? 15U : avail;
-            const std::size_t verify_bucket = execution::VerifyBucketCosts::BucketIndex(
-                static_cast<std::uint32_t>(verify_drafts));
-            double verify_only_ms =
-                verify_buckets_.EstimateMs(preempt_wave_c, preempt_band, verify_bucket,
-                                           preempt_cost.plain_ms, preempt_cost.c1);
-            const double hist_expected =
-                prof->Steps(cached.source) >= 1U
-                    ? ExpectedTokensExtended(*prof, cached.source, avail)
-                    : expected_history_tokens(slot, avail, cached.match_len, cached.source);
-            const double catchup_per_tok =
-                std::max(0.0, (preempt_cost.c0 - preempt_cost.plain_ms) * 0.35);
-            verify_only_ms += catchup_per_tok * hist_expected;
-            if (!(verify_only_ms > 0.0 && best_drafter_rate > 0.0 &&
-                  (hist_expected / verify_only_ms) > 1.05 * best_drafter_rate)) {
-              continue;
-            }
-          }
-          u.history_used = true;
-          u.history_source = cached.source;
-          u.depth.assign(drafters, 0U);
-          u.ema_paused.assign(drafters, false);
-          u.alternative.reset();
-          const auto take = static_cast<std::ptrdiff_t>(avail);
-          u.proposed.insert(u.proposed.end(), cached.tokens.begin(), cached.tokens.begin() + take);
-          if (any_history) {
-            u.history.insert(u.history.end(), cached.tokens.begin(), cached.tokens.begin() + take);
-          }
-        }
-      }
     }
+    // Per-slot C >= 2 history preemption is intentionally disabled so all
+    // active slots stay in lockstep on uniform wave-level preemption or
+    // drafting, preventing one slot from shattering kDraft into an un-prewarmed
+    // w = C - 1 composition (matching fast-llama.cpp).
   }
 
   // Adaptive target verify width (execution::VerifyWidthSelector): chosen

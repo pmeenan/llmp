@@ -146,6 +146,21 @@ std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> dr
                                                        const SamplingParams& params,
                                                        const SamplingKey& key,
                                                        std::vector<SamplingCandidate>& scratch);
+// Maximum post-nucleus candidate count cached per draft row in kept_q_scratch;
+// denser distributions store raw logits instead so VerifySampledDraft takes
+// the O(V) dense path and memory stays bounded (<= 960 KiB at verify_rows=16).
+inline constexpr std::size_t kMaxCachedKeptQ = 4096;
+
+// Same draw as SampleDraft, also capturing the compact normalized post-nucleus
+// draft distribution (`kept_q_out`, sorted ascending by token id, probabilities
+// summing to 1) so VerifySampledDraft can reuse it without re-running
+// Distribution(draft_logits). Left empty for greedy parameters (temperature 0
+// or top_k 1).
+std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> draft_logits,
+                                                       const SamplingParams& params,
+                                                       const SamplingKey& key,
+                                                       std::vector<SamplingCandidate>& scratch,
+                                                       std::vector<SamplingCandidate>& kept_q_out);
 
 std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> logits,
                                                        std::int32_t draft,
@@ -166,6 +181,12 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
     std::vector<SamplingCandidate>& q_scratch);
+// Cached overload using the compact normalized post-nucleus `kept_q` produced
+// by SampleDraft (sorted ascending by token id, probabilities summing to 1).
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const SamplingCandidate> kept_q,
+    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
+    std::vector<SamplingCandidate>& scratch);
 
 // One row's choice as the device sampler (IR kSample, SampleKind::kRows;
 // GGML's llmp.sample) takes and gives it: a fixed record a row, so a step

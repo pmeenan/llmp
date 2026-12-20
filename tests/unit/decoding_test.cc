@@ -3668,16 +3668,17 @@ TEST(ChainedGreedyDraftTest, AdaptiveHistoryRowsLosslessAndGatesOnAcceptance) {
     const auto rep = dec_hist->Step(std::span(&w, 1));
     ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
     for (const std::int32_t t : rep.outcomes[0].tokens) hist_h.history[0].push_back(t);
-    if (dec_hist->HistoryDraftDepth(0) == 0U) break;
+    if (dec_hist->HistoryDraftDepth(0) == 3U) break;
   }
-  EXPECT_EQ(dec_hist->HistoryDraftDepth(0), 0U);
-  const std::uint32_t calls_before = propose_calls;
+  // Drafterless history floors at min_depth = 3 (never 0), since no-match
+  // steps already run 1-row kDecode with negligible cost.
+  EXPECT_EQ(dec_hist->HistoryDraftDepth(0), 3U);
   const en::DecodeWork w{.slot = 0, .history = hist_h.history[0], .left = 100, .greedy = true};
-  const auto paused_rep = dec_hist->Step(std::span(&w, 1));
-  ASSERT_FALSE(paused_rep.outcomes[0].refusal) << paused_rep.outcomes[0].refusal->what;
-  EXPECT_EQ(propose_calls, calls_before);
-  EXPECT_TRUE(paused_rep.outcomes[0].proposed.empty());
-  EXPECT_EQ(paused_rep.outcomes[0].kept, 1U);
+  const auto floored_rep = dec_hist->Step(std::span(&w, 1));
+  ASSERT_FALSE(floored_rep.outcomes[0].refusal) << floored_rep.outcomes[0].refusal->what;
+  EXPECT_GE(propose_calls, 1U);
+  EXPECT_LE(floored_rep.outcomes[0].proposed.size(), 3U);
+  EXPECT_EQ(floored_rep.outcomes[0].kept, 1U);
 }
 
 TEST(ChainedGreedyDraftTest, BatchedC4PolicyDepthHarmonizesAndChainsDrafts) {
@@ -5424,21 +5425,19 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
   ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
   ASSERT_FALSE(rep.outcomes[1].refusal) << rep.outcomes[1].refusal->what;
 
-  // Slot 0 preempts with 7 history tokens (canonical rows=8 > drafter_max_rows=3,
-  // match_len=12 >= 8); Slot 1 runs the drafter for 3 tokens.
-  EXPECT_TRUE(rep.outcomes[0].history_proposed);
-  EXPECT_TRUE(rep.outcomes[0].drafts.empty());
-  EXPECT_EQ(rep.outcomes[0].proposed.size(), 7U);
+  // Per-slot C >= 2 preemption is disabled so slot 0 stays on the drafter in
+  // lockstep with slot 1 instead of shattering kDraft into a w = 1 wave.
+  EXPECT_FALSE(rep.outcomes[0].history_proposed);
+  EXPECT_FALSE(rep.outcomes[0].drafts.empty());
+  EXPECT_EQ(rep.outcomes[0].proposed.size(), 3U);
 
   EXPECT_FALSE(rep.outcomes[1].history_proposed);
   EXPECT_FALSE(rep.outcomes[1].drafts.empty());
   EXPECT_EQ(rep.outcomes[1].proposed.size(), 3U);
 
-  // Uniform C2 padding: both slots pad verify rows to wave_fill_width (8U) so
-  // C2 waves reuse prewarmed uniform graphs, while slot 1 only judges its 4 real rows.
-  EXPECT_EQ(verify_wave_rows[0], 8U);
-  EXPECT_EQ(verify_wave_rows[1], 8U);
-  EXPECT_EQ(judged_row_counts[0], 8U);
+  EXPECT_EQ(verify_wave_rows[0], 4U);
+  EXPECT_EQ(verify_wave_rows[1], 4U);
+  EXPECT_EQ(judged_row_counts[0], 4U);
   EXPECT_EQ(judged_row_counts[1], 4U);
 }
 

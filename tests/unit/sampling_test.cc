@@ -1134,6 +1134,146 @@ TEST(SampledSpeculation, VerifySampledDraftForcedOneTokenConstraint) {
       ex::SamplingError::kInvalidLogits);
 }
 
+TEST(SampledSpeculation, OctavePrefilterMatchesFullScanDistribution) {
+  // Reference full-scan top-p distribution (same float exp, min-p, and bucket
+  // logic as Distribution without the logit-domain octave prefilter).
+  auto full_scan_dist = [](std::span<const float> logits, const ex::SamplingParams& p) {
+    float max_l = -INFINITY;
+    for (const float x : logits) {
+      if (x > max_l) max_l = x;
+    }
+    const double inv = 1.0 / static_cast<double>(p.temperature);
+    std::vector<ex::SamplingCandidate> cands;
+    cands.reserve(logits.size());
+    double total = 0.0;
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const float w = std::exp(static_cast<float>((static_cast<double>(logits[i]) - max_l) * inv));
+      if (w >= p.min_p && w > 0.0F) {
+        cands.push_back({static_cast<double>(w), static_cast<std::int32_t>(i)});
+        total += w;
+      }
+    }
+    std::ranges::sort(cands, [](const ex::SamplingCandidate& a, const ex::SamplingCandidate& b) {
+      return a.value > b.value || (a.value == b.value && a.id < b.id);
+    });
+    const double target = static_cast<double>(p.top_p) * total;
+    double cum = 0.0;
+    std::vector<ex::SamplingCandidate> out;
+    for (const auto& c : cands) {
+      out.push_back(c);
+      cum += c.value;
+      if (cum >= target) break;
+    }
+    for (auto& c : out) c.value /= cum;
+    std::ranges::sort(out, [](const ex::SamplingCandidate& a, const ex::SamplingCandidate& b) {
+      return a.id < b.id;
+    });
+    return out;
+  };
+
+  constexpr std::size_t kVocab = 65536;
+  std::vector<float> peaked(kVocab, -25.0F);
+  for (std::size_t i = 0; i < 64; ++i) {
+    peaked[(i * 997U + 13U) % kVocab] = 10.0F - static_cast<float>(i) * 0.25F;
+  }
+  peaked[17] = 10.0F;       // tie with highest logit
+  peaked[100] = -INFINITY;  // legal padding
+
+  // Near-uniform logits where the prefilter must gracefully fall back to full scan.
+  std::vector<float> flat(kVocab, 0.0F);
+  for (std::size_t i = 0; i < kVocab; ++i) {
+    flat[i] = -0.1F * static_cast<float>(i % 7U);
+  }
+
+  // Boundary case where omitted tail mass is non-negligible vs nucleus gap.
+  std::vector<float> razor(kVocab, -10.0F);
+  razor[0] = 2.0F;
+  razor[1] = 2.0F - static_cast<float>(std::log(1.0 / 0.12));
+
+  // Accumulation-rounding boundary: 4 tied max logits + 3 tiny tail logits
+  // where `0.5 * 4.0 == 2.0` exactly without tail mass, but full scan sees
+  // `target > 2.0` and keeps a 3rd token.
+  const std::vector<float> tie_rounding{0.0F, -36.6F, -36.6F, -36.6F, 0.0F, 0.0F, 0.0F};
+
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<ex::SamplingCandidate> kept_q;
+  const ex::SamplingKey key{.seed = 1234, .stream = 5, .position = 7};
+  const ex::SamplingParams configs[] = {
+      {.temperature = 1.0F, .top_k = 0, .top_p = 0.9F, .min_p = 0.0F},
+      {.temperature = 0.7F, .top_k = 0, .top_p = 0.95F, .min_p = 0.0F},
+      {.temperature = 1.3F, .top_k = 0, .top_p = 0.85F, .min_p = 0.05F},
+      {.temperature = 1.0F, .top_k = 0, .top_p = 0.5F, .min_p = 0.0F},
+  };
+  for (const auto& logits : {peaked, flat, razor, tie_rounding}) {
+    for (const auto& p : configs) {
+      const auto ref = full_scan_dist(logits, p);
+      const auto tok = ex::SampleDraft(logits, p, key, scratch, kept_q);
+      ASSERT_TRUE(tok.has_value());
+      ASSERT_EQ(kept_q.size(), ref.size());
+      double sum = 0.0;
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_EQ(kept_q[i].id, ref[i].id);
+        EXPECT_NEAR(kept_q[i].value, ref[i].value, 1e-12);
+        sum += kept_q[i].value;
+      }
+      EXPECT_NEAR(sum, 1.0, 1e-10);
+      const auto tok_plain = ex::SampleDraft(logits, p, key, scratch);
+      ASSERT_TRUE(tok_plain.has_value());
+      EXPECT_EQ(*tok, *tok_plain);
+    }
+  }
+}
+
+TEST(SampledSpeculation, CachedKeptQMatchesUncachedVerifySampledDraft) {
+  constexpr std::size_t kVocab = 4096;
+  std::vector<float> target(kVocab, -20.0F);
+  std::vector<float> draft(kVocab, -20.0F);
+  for (std::size_t i = 0; i < 32; ++i) {
+    target[i * 101U] = 6.0F - static_cast<float>(i) * 0.3F;
+    draft[i * 101U] = 5.5F - static_cast<float>(i) * 0.28F;
+  }
+  draft[5] = 6.2F;   // extra draft peak outside target's top logits
+  target[7] = 5.9F;  // extra target peak outside draft's top logits
+  draft[1000] = -INFINITY;
+
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<ex::SamplingCandidate> q_scratch;
+  std::vector<ex::SamplingCandidate> kept_q;
+  const ex::SamplingParams configs[] = {
+      {.temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.0F},
+      {.temperature = 0.8F, .top_k = 0, .top_p = 0.9F, .min_p = 0.0F},
+      {.temperature = 0.9F, .top_k = 16, .top_p = 0.85F, .min_p = 0.02F},
+      {.temperature = 0.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.0F},
+      {.temperature = 1.0F, .top_k = 1, .top_p = 1.0F, .min_p = 0.0F},
+  };
+  for (const auto& p : configs) {
+    for (std::uint64_t pos = 0; pos < 64; ++pos) {
+      const ex::SamplingKey key{.seed = 9001, .stream = 42, .position = pos};
+      const auto d_cached = ex::SampleDraft(draft, p, key, scratch, kept_q);
+      const auto d_uncached = ex::SampleDraft(draft, p, key, scratch);
+      ASSERT_TRUE(d_cached.has_value());
+      ASSERT_TRUE(d_uncached.has_value());
+      EXPECT_EQ(*d_cached, *d_uncached);
+      const auto v_uncached =
+          ex::VerifySampledDraft(target, draft, *d_cached, p, key, scratch, q_scratch);
+      ASSERT_TRUE(v_uncached.has_value());
+      if (p.temperature == 0.0F || p.top_k == 1U) {
+        EXPECT_TRUE(kept_q.empty());
+        const auto v_greedy = ex::VerifySampledDraft(target, kept_q, *d_cached, p, key, scratch);
+        ASSERT_TRUE(v_greedy.has_value());
+        EXPECT_EQ(v_greedy->accepted, v_uncached->accepted);
+        EXPECT_EQ(v_greedy->token, v_uncached->token);
+      } else {
+        ASSERT_FALSE(kept_q.empty());
+        const auto v_cached = ex::VerifySampledDraft(target, kept_q, *d_cached, p, key, scratch);
+        ASSERT_TRUE(v_cached.has_value());
+        EXPECT_EQ(v_cached->accepted, v_uncached->accepted);
+        EXPECT_EQ(v_cached->token, v_uncached->token);
+      }
+    }
+  }
+}
+
 TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
   ex::AcceptanceProfile profile;
   EXPECT_EQ(profile.Steps(ex::ProposalSource::kLearnedDrafter), 0U);

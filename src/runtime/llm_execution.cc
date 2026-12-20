@@ -375,9 +375,13 @@ std::uint64_t Llm::host_input_bytes() const {
   // draft rows' logits bound ((verify_rows - 1) × vocabulary).
   const std::uint64_t draft_rows = (speculate_ && verify_rows_ > 1) ? (verify_rows_ - 1) : 0;
   const std::uint64_t candidate_factor = speculate_ ? 4 : 2;
-  const std::uint64_t heap = std::uint64_t{slots_} * logit_width_ *
-                             (((2 + draft_rows) * sizeof(float)) +
-                              (candidate_factor * sizeof(execution::SamplingCandidate)));
+  const std::uint64_t kept_q_cap = draft_rows * std::uint64_t{execution::kMaxCachedKeptQ} *
+                                   sizeof(execution::SamplingCandidate);
+  const std::uint64_t heap =
+      std::uint64_t{slots_} *
+      ((logit_width_ * (((2 + draft_rows) * sizeof(float)) +
+                        (candidate_factor * sizeof(execution::SamplingCandidate)))) +
+       kept_q_cap);
   return (runner_ ? runner_->host_input_bytes() : 0) + heap;
 }
 std::uint64_t Llm::plan_floor_bytes() const { return runner_ ? runner_->plan_floor_bytes() : 0; }
@@ -748,7 +752,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
         if (w >= 4U && b > compact_cap) return;
         const std::uint32_t rows = 1U + b;
         const std::uint32_t moe_verify_budget =
-            block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_) : verify_rows_;
+            block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
+                          : std::min<std::uint32_t>(
+                                32U, w * std::max(verify_rows_, drafter_verify_rows_));
         if (w >= 4U && speculative_->verify_width().is_moe() && rows * w > moe_verify_budget) {
           return;
         }
@@ -783,7 +789,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
           // before sampled plans consume graph headroom. When total verify rows
           // at w>=4 are constrained, include b=1 in Tier 1 as well.
           const std::uint32_t moe_verify_budget =
-              block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_) : verify_rows_;
+              block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
+                            : std::min<std::uint32_t>(
+                                  32U, w * std::max(verify_rows_, drafter_verify_rows_));
           if (w >= 4U && speculative_->verify_width().is_moe() && moe_verify_budget < w * 3U) {
             add_bucket(w, 1U, verify_capture);
           }
@@ -965,7 +973,7 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
       }
       continue;
     }
-    for (const std::uint32_t w : kWidths) {
+    const auto add_ar_draft_width = [&](std::uint32_t w) {
       add_composed(draft.stage, planner::Phase::kDraft, w, base_rows, base_outs, greedy, false,
                    false, capture);
       if (capture == en::ModelRunner::PrewarmItem::Capture::kBody) {
@@ -978,6 +986,12 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
                        capture);
         }
       }
+    };
+    for (const std::uint32_t w : kWidths) {
+      add_ar_draft_width(w);
+    }
+    if (!block && slots_ >= 3U) {
+      add_ar_draft_width(3U);
     }
     if (draft.catch_up && !block && greedy) {
       const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 4U);
@@ -1848,6 +1862,7 @@ en::DecodingPolicy Llm::Policy() {
       auto& slot_proposals = draft_proposals_.at(slot);
       if (slot_proposals.empty() && b) {
         (*b)->draft_logits_scratch_.clear();
+        (*b)->draft_kept_q_scratch_.clear();
       }
       const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
       slot_proposals.reserve(slot_proposals.size() + tokens.size());
@@ -1874,22 +1889,28 @@ en::DecodingPolicy Llm::Policy() {
     auto& slot_proposals = draft_proposals_.at(slot);
     if (slot_proposals.empty() && b) {
       (*b)->draft_logits_scratch_.clear();
+      (*b)->draft_kept_q_scratch_.clear();
     }
     struct ProposalLoopRollback {
       std::vector<DraftProposalMeta>& proposals;
       std::vector<float>* logits_scratch = nullptr;
+      std::vector<execution::SamplingCandidate>* kept_q_scratch = nullptr;
       std::vector<float>& confidences;
       std::size_t initial_proposals = 0;
       std::size_t initial_logits = 0;
+      std::size_t initial_kept_q = 0;
       std::size_t initial_confidences = 0;
       bool committed = false;
       ProposalLoopRollback(std::vector<DraftProposalMeta>& p, std::vector<float>* ls,
-                           std::vector<float>& c, std::size_t ip, std::size_t il, std::size_t ic)
+                           std::vector<execution::SamplingCandidate>* kq, std::vector<float>& c,
+                           std::size_t ip, std::size_t il, std::size_t ikq, std::size_t ic)
           : proposals(p),
             logits_scratch(ls),
+            kept_q_scratch(kq),
             confidences(c),
             initial_proposals(ip),
             initial_logits(il),
+            initial_kept_q(ikq),
             initial_confidences(ic) {}
       ProposalLoopRollback(const ProposalLoopRollback&) = delete;
       ProposalLoopRollback& operator=(const ProposalLoopRollback&) = delete;
@@ -1901,15 +1922,20 @@ en::DecodingPolicy Llm::Policy() {
           if (logits_scratch != nullptr) {
             logits_scratch->resize(initial_logits);
           }
+          if (kept_q_scratch != nullptr) {
+            kept_q_scratch->resize(initial_kept_q);
+          }
           confidences.resize(initial_confidences);
         }
       }
     } rollback_guard{
         slot_proposals,
         b ? &(*b)->draft_logits_scratch_ : nullptr,
+        b ? &(*b)->draft_kept_q_scratch_ : nullptr,
         draft_confidences_.at(slot),
         slot_proposals.size(),
         b ? (*b)->draft_logits_scratch_.size() : 0,
+        b ? (*b)->draft_kept_q_scratch_.size() : 0,
         draft_confidences_.at(slot).size(),
     };
     const std::size_t max_rows = rows;
@@ -1939,42 +1965,71 @@ en::DecodingPolicy Llm::Policy() {
       bool sampled_distribution = false;
       std::size_t sampled_offset = 0;
       std::size_t sampled_size = 0;
+      std::size_t kept_q_offset = 0;
+      std::size_t kept_q_size = 0;
       if (b && sampling(**b) && !point_mass && (identity || injective_shortlist)) {
         auto& scratch_logits = (*b)->draft_logits_scratch_;
-        sampled_offset = scratch_logits.size();
-        if (identity) {
-          scratch_logits.insert(scratch_logits.end(), row.begin(), row.end());
-          if (row.size() < full_vocab) {
-            scratch_logits.resize(sampled_offset + full_vocab,
-                                  -std::numeric_limits<float>::infinity());
-            sampled_size = full_vocab;
-          } else {
-            sampled_size = row.size();
-          }
-        } else {
-          scratch_logits.resize(sampled_offset + full_vocab,
-                                -std::numeric_limits<float>::infinity());
-          for (std::size_t k = 0; k < row.size() && k < drafter_spec.head_ids->size(); ++k) {
-            const std::int32_t tid = (*drafter_spec.head_ids)[k];
-            if (tid >= 0 && std::cmp_less(tid, full_vocab)) {
-              scratch_logits[sampled_offset + static_cast<std::size_t>(tid)] = row[k];
-            }
-          }
-          sampled_size = full_vocab;
-        }
-        const std::span<const float> draft_vocab(scratch_logits.data() + sampled_offset,
-                                                 sampled_size);
-        if (auto prepared = PrepareSamplingScratchFor(**b, draft_vocab.size()); !prepared) {
+        auto& kept_q_scratch = (*b)->draft_kept_q_scratch_;
+        auto& row_kept_q = (*b)->draft_scratch_;
+        const bool direct_row = identity && row.size() >= full_vocab;
+        if (auto prepared = PrepareSamplingScratchFor(**b, direct_row ? row.size() : full_vocab);
+            !prepared) {
           return std::unexpected(prepared.error());
         }
+        const std::size_t row_base = scratch_logits.size();
+        std::span<const float> draft_vocab{};
+        if (direct_row) {
+          draft_vocab = row;
+        } else {
+          scratch_logits.resize(row_base + full_vocab, -std::numeric_limits<float>::infinity());
+          if (identity) {
+            std::copy(row.begin(), row.end(),
+                      scratch_logits.begin() + static_cast<std::ptrdiff_t>(row_base));
+          } else {
+            for (std::size_t k = 0; k < row.size() && k < drafter_spec.head_ids->size(); ++k) {
+              const std::int32_t tid = (*drafter_spec.head_ids)[k];
+              if (tid >= 0 && std::cmp_less(tid, full_vocab)) {
+                scratch_logits[row_base + static_cast<std::size_t>(tid)] = row[k];
+              }
+            }
+          }
+          draft_vocab = std::span<const float>(scratch_logits.data() + row_base, full_vocab);
+        }
+        row_kept_q.clear();
         auto sampled = execution::SampleDraft(
             draft_vocab, *(*b)->sampling_, {.seed = (*b)->seed_, .stream = 0, .position = position},
-            (*b)->scratch_);
+            (*b)->scratch_, row_kept_q);
         if (!sampled) {
           return Error(std::format("sampling: {}", execution::SamplingErrorName(sampled.error())));
         }
         selected_token = *sampled;
-        sampled_distribution = true;
+        const std::size_t kept_q_budget =
+            (verify_rows_ > 1 ? static_cast<std::size_t>(verify_rows_ - 1) : 0) *
+            execution::kMaxCachedKeptQ;
+        if (!row_kept_q.empty() && row_kept_q.size() <= execution::kMaxCachedKeptQ &&
+            kept_q_scratch.size() + row_kept_q.size() <= kept_q_budget) {
+          if (!direct_row) {
+            scratch_logits.resize(row_base);
+          }
+          kept_q_offset = kept_q_scratch.size();
+          kept_q_scratch.insert(kept_q_scratch.end(), row_kept_q.begin(), row_kept_q.end());
+          kept_q_size = row_kept_q.size();
+          sampled_distribution = true;
+        } else if (!row_kept_q.empty()) {
+          if (direct_row) {
+            sampled_offset = row_base;
+            sampled_size = row.size();
+            scratch_logits.insert(scratch_logits.end(), row.begin(), row.end());
+          } else {
+            sampled_offset = row_base;
+            sampled_size = full_vocab;
+          }
+          kept_q_offset = 0;
+          kept_q_size = 0;
+          sampled_distribution = true;
+        } else if (!direct_row) {
+          scratch_logits.resize(row_base);
+        }
       } else {
         selected_index = static_cast<std::uint32_t>(Argmax(row));
         auto token = en::DrafterHeadToken(drafter_spec, selected_index, logit_width_);
@@ -1990,13 +2045,17 @@ en::DecodingPolicy Llm::Policy() {
                                                    .token = selected_token,
                                                    .position = position,
                                                    .logits_offset = sampled_offset,
-                                                   .logits_size = sampled_size});
+                                                   .logits_size = sampled_size,
+                                                   .kept_q_offset = kept_q_offset,
+                                                   .kept_q_size = kept_q_size});
       } else {
         slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
                                                    .token = selected_token,
                                                    .position = position,
                                                    .logits_offset = 0,
-                                                   .logits_size = 0});
+                                                   .logits_size = 0,
+                                                   .kept_q_offset = 0,
+                                                   .kept_q_size = 0});
       }
     }
     rollback_guard.committed = true;
@@ -2227,18 +2286,26 @@ en::DecodingPolicy Llm::Policy() {
       std::int32_t token = -1;
       if (m + 1 < verified.size()) {
         std::span<const float> draft_row{};
+        std::span<const execution::SamplingCandidate> cached_kept_q{};
         if (m < slot_draft_proposals.size()) {
           const auto& meta = slot_draft_proposals[m];
           const auto& scratch_logits = (*branch)->draft_logits_scratch_;
+          const auto& kept_q_scratch = (*branch)->draft_kept_q_scratch_;
           if (meta.kind == DraftProposalKind::kSampledDistribution &&
-              meta.token == verified[m + 1] && meta.position == position &&
-              meta.logits_offset + meta.logits_size <= scratch_logits.size()) {
-            draft_row = std::span<const float>(scratch_logits)
-                            .subspan(meta.logits_offset, meta.logits_size);
+              meta.token == verified[m + 1] && meta.position == position) {
+            if (meta.kept_q_size > 0 &&
+                meta.kept_q_offset + meta.kept_q_size <= kept_q_scratch.size()) {
+              cached_kept_q = std::span<const execution::SamplingCandidate>(kept_q_scratch)
+                                  .subspan(meta.kept_q_offset, meta.kept_q_size);
+            } else if (meta.logits_size > 0 &&
+                       meta.logits_offset + meta.logits_size <= scratch_logits.size()) {
+              draft_row = std::span<const float>(scratch_logits)
+                              .subspan(meta.logits_offset, meta.logits_size);
+            }
           }
         }
         auto keep = Keep(**branch, *row, verified[m + 1], position, token,
-                         tentative ? &*tentative : nullptr, draft_row);
+                         tentative ? &*tentative : nullptr, draft_row, cached_kept_q);
         if (!keep) return std::unexpected(keep.error());
         if (*keep) {
           ++accepted_drafts;

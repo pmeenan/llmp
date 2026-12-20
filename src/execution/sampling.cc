@@ -295,10 +295,130 @@ Kept Distribution(std::span<const float> logits, const SamplingParams& p, const 
     }
     return {.keep = kept, .total = total, .dense = false};
   }
+  const bool nucleus = p.top_p < 1;
+  if (nucleus) {
+    // Single-pass sparse logit-domain prefilter before calling std::exp across
+    // the full vocabulary: only tokens above `x_cut` (within `kPrefilterNats` of
+    // scan.max in scaled logit space) evaluate std::exp or write scratch, while
+    // skipped finite tokens record only `(tail_count, tail_max_x)`. After the
+    // scan, `tail_cap` is a rigorous upper bound on every skipped token's
+    // weight (derived from the actual `tail_max_x`, so float rounding of
+    // `x_cut` cannot affect exactness). If both `target_lo` and `target_hi`
+    // select the exact same nucleus prefix and every kept weight strictly
+    // exceeds `tail_cap`, return directly; otherwise fall back to the full scan.
+    constexpr double kPrefilterNats = 24.0;
+    const float x_cut = static_cast<float>(
+        static_cast<double>(scan.max) - (kPrefilterNats * static_cast<double>(p.temperature)));
+    const std::size_t sparse_cap = std::max<std::size_t>(1024U, logits.size() / 8U);
+    const double p_d = static_cast<double>(p.top_p);
+    const double floor_d = static_cast<double>(floor);
+    scratch.clear();
+    std::size_t tail_count = 0;
+    float tail_max_x = -kInfinity;
+    std::array<double, kBuckets> p_buckets{};
+    double prefix_total = 0.0;
+    bool overflowed = false;
+    // Branch-hint the common tail case so the CPU predicts the skip cleanly
+    // while tracking exact `(tail_count, tail_max_x)` in a single pass.
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const float x = logits[i];
+      if (__builtin_expect(x > x_cut, 0)) {
+        if (scratch.size() >= sparse_cap) {
+          overflowed = true;
+          break;
+        }
+        const float w = weight(x);
+        if (w >= floor && w > 0.0F) {
+          scratch.push_back({static_cast<double>(w), static_cast<std::int32_t>(i)});
+          prefix_total += w;
+          p_buckets[Bucket(w)] += w;
+        }
+      } else if (x > -kInfinity) {
+        ++tail_count;
+        tail_max_x = x > tail_max_x ? x : tail_max_x;
+      }
+    }
+    if (!overflowed && !scratch.empty()) {
+      const double tail_cap =
+          tail_count == 0U
+              ? 0.0
+              : std::min(1.0, static_cast<double>(weight(tail_max_x)) * (1.0 + 1e-5));
+      const double real_tail_max =
+          ((tail_cap >= floor_d) ? (static_cast<double>(tail_count) * tail_cap) : 0.0) +
+          (static_cast<double>(tail_count) * 0x1.0p-52 * prefix_total) + (1e-12 * prefix_total);
+      const double target_lo = p_d * prefix_total;
+      const double target_hi = p_d * (prefix_total + real_tail_max);
+      if (prefix_total >= target_hi) {
+        double cum_lo = 0.0;
+        std::uint32_t last_lo = kBuckets - 1U;
+        for (std::uint32_t b = 0; b < kBuckets; ++b) {
+          cum_lo += p_buckets[b];
+          if (cum_lo >= target_lo) {
+            last_lo = b;
+            break;
+          }
+        }
+        double cum_hi = 0.0;
+        std::uint32_t last_hi = kBuckets - 1U;
+        for (std::uint32_t b = 0; b < kBuckets; ++b) {
+          cum_hi += p_buckets[b];
+          if (cum_hi >= target_hi) {
+            last_hi = b;
+            break;
+          }
+        }
+        if (last_lo == last_hi) {
+          std::size_t count = 0;
+          for (std::size_t i = 0; i < scratch.size(); ++i) {
+            const auto w = static_cast<float>(scratch[i].value);
+            if (Bucket(w) <= last_hi) {
+              scratch[count++] = scratch[i];
+            }
+          }
+          const auto end = scratch.begin() + static_cast<std::ptrdiff_t>(count);
+          const auto boundary = std::partition(scratch.begin(), end, [last_hi](
+                                                                       const SamplingCandidate& c) {
+            return Bucket(static_cast<float>(c.value)) < last_hi;
+          });
+          double base_kept = 0.0;
+          bool strictly_above_tail = true;
+          for (auto it = scratch.begin(); it != boundary; ++it) {
+            base_kept += it->value;
+            if (it->value <= tail_cap) strictly_above_tail = false;
+          }
+          std::sort(boundary, end, Before);
+          auto it_lo = boundary;
+          double kept_lo = base_kept;
+          while (it_lo != end && kept_lo < target_lo) {
+            kept_lo += it_lo->value;
+            ++it_lo;
+          }
+          auto it_hi = it_lo;
+          double kept_hi = kept_lo;
+          while (it_hi != end && kept_hi < target_hi) {
+            kept_hi += it_hi->value;
+            ++it_hi;
+          }
+          if (it_lo == it_hi && kept_hi >= target_hi && strictly_above_tail) {
+            for (auto it = boundary; it != it_hi; ++it) {
+              if (it->value <= tail_cap) {
+                strictly_above_tail = false;
+                break;
+              }
+            }
+            if (strictly_above_tail) {
+              return {.keep = static_cast<std::size_t>(it_hi - scratch.begin()),
+                      .total = kept_hi,
+                      .dense = false};
+            }
+          }
+        }
+      }
+    }
+  }
   // Every token, in ID order.
   scratch.resize(logits.size());
   std::array<double, kBuckets> buckets{};
-  const bool nucleus = p.top_p < 1;
   double total = 0;
   for (std::size_t i = 0; i < logits.size(); ++i) {
     float w = weight(logits[i]);
@@ -528,6 +648,43 @@ std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> dr
                 scratch);
 }
 
+std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> draft_logits,
+                                                       const SamplingParams& params,
+                                                       const SamplingKey& key,
+                                                       std::vector<SamplingCandidate>& scratch,
+                                                       std::vector<SamplingCandidate>& kept_q_out) {
+  kept_q_out.clear();
+  if (!ParamsValid(params)) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (params.temperature == 0 || params.top_k == 1) {
+    return Greedy(draft_logits);
+  }
+  const auto scan = ScanLogits(draft_logits);
+  if (!scan) {
+    return std::unexpected(scan.error());
+  }
+  const Kept kept = Distribution(draft_logits, params, *scan, scratch);
+  const SamplingKey draft_key{
+      .seed = key.seed, .stream = key.stream ^ kDraftStream, .position = key.position};
+  const std::int32_t token = Draw(scratch, kept, UniformAt(draft_key), -1);
+  if (kept.total > 0.0) {
+    kept_q_out.reserve(kept.keep);
+    const double inv_total = 1.0 / kept.total;
+    for (std::size_t i = 0; i < kept.keep; ++i) {
+      const SamplingCandidate& c = scratch[i];
+      if (c.value > 0.0) {
+        kept_q_out.push_back({c.value * inv_total, c.id});
+      }
+    }
+    if (!kept.dense) {
+      std::sort(kept_q_out.begin(), kept_q_out.end(),
+                [](const SamplingCandidate& a, const SamplingCandidate& b) { return a.id < b.id; });
+    }
+  }
+  return token;
+}
+
 std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> logits,
                                                        std::int32_t draft, const SamplingParams& p,
                                                        const SamplingKey& key,
@@ -579,6 +736,111 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
                             draft_scratch);
 }
 
+namespace {
+
+std::expected<DraftVerdict, SamplingError> VerifySampledWithKeptQ(
+    std::span<const float> target_logits, const Scan& scan_p, const Kept& kept_p,
+    std::span<const SamplingCandidate> kept_q, bool kept_q_dense, double kept_q_total,
+    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
+    std::vector<SamplingCandidate>& scratch) {
+  double p_draft = 0.0;
+  if (kept_p.dense) {
+    if (draft >= 0 && std::cmp_less(draft, kept_p.keep)) {
+      p_draft = scratch[static_cast<std::size_t>(draft)].value / kept_p.total;
+    }
+  } else {
+    for (std::size_t i = 0; i < kept_p.keep; ++i) {
+      if (scratch[i].id == draft) {
+        p_draft = scratch[i].value / kept_p.total;
+        break;
+      }
+    }
+  }
+
+  double q_draft = 0.0;
+  if (kept_q_dense) {
+    if (draft >= 0 && std::cmp_less(draft, kept_q.size())) {
+      q_draft = kept_q[static_cast<std::size_t>(draft)].value / kept_q_total;
+    }
+  } else {
+    const auto it = std::lower_bound(
+        kept_q.begin(), kept_q.end(), draft,
+        [](const SamplingCandidate& c, std::int32_t target_id) { return c.id < target_id; });
+    if (it != kept_q.end() && it->id == draft) {
+      q_draft = kept_q_total == 1.0 ? it->value : (it->value / kept_q_total);
+    }
+  }
+
+  const SamplingKey accept_key{
+      .seed = key.seed, .stream = key.stream ^ kAcceptStream, .position = key.position};
+  const double u_accept = UniformAt(accept_key);
+  if (p_draft > 0.0) {
+    if (q_draft <= 0.0 || p_draft >= q_draft || (u_accept * q_draft < p_draft)) {
+      return DraftVerdict{.accepted = true, .token = draft};
+    }
+  }
+
+  // Rejected: resample from normalized residual distribution max(0, p(x) - q(x)).
+  double residual_total = 0.0;
+  for (std::size_t i = 0; i < kept_p.keep; ++i) {
+    const std::int32_t id = scratch[i].id;
+    const double p_x = scratch[i].value / kept_p.total;
+    double q_x = 0.0;
+    if (kept_q_dense) {
+      if (id >= 0 && std::cmp_less(id, kept_q.size())) {
+        q_x = kept_q[static_cast<std::size_t>(id)].value / kept_q_total;
+      }
+    } else {
+      const auto it = std::lower_bound(
+          kept_q.begin(), kept_q.end(), id,
+          [](const SamplingCandidate& c, std::int32_t target_id) { return c.id < target_id; });
+      if (it != kept_q.end() && it->id == id) {
+        q_x = kept_q_total == 1.0 ? it->value : (it->value / kept_q_total);
+      }
+    }
+    const double r = std::max(0.0, p_x - q_x);
+    scratch[i].value = r;
+    residual_total += r;
+  }
+
+  if (residual_total <= 0.0) {
+    const Kept fallback_p = Distribution(target_logits, params, scan_p, scratch);
+    const std::int32_t replacement = Draw(scratch, fallback_p, UniformAt(key), -1);
+    return DraftVerdict{.accepted = false, .token = replacement};
+  }
+
+  const Kept rest{.keep = kept_p.keep, .total = residual_total, .dense = false};
+  const std::int32_t replacement = Draw(scratch, rest, UniformAt(key), -1);
+  return DraftVerdict{.accepted = false, .token = replacement};
+}
+
+}  // namespace
+
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const SamplingCandidate> kept_q,
+    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
+    std::vector<SamplingCandidate>& scratch) {
+  if (!ParamsValid(params)) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (params.temperature == 0 || params.top_k == 1) {
+    return VerifyDraft(target_logits, draft, params, key, scratch);
+  }
+  if (kept_q.empty()) {
+    return std::unexpected(SamplingError::kNoLogits);
+  }
+  const auto scan_p = ScanLogits(target_logits);
+  if (!scan_p) {
+    return std::unexpected(scan_p.error());
+  }
+  const Kept kept_p = Distribution(target_logits, params, *scan_p, scratch);
+  if (kept_p.total <= 0.0) {
+    return std::unexpected(SamplingError::kNoLogits);
+  }
+  return VerifySampledWithKeptQ(target_logits, *scan_p, kept_p, kept_q, /*kept_q_dense=*/false,
+                                /*kept_q_total=*/1.0, draft, params, key, scratch);
+}
+
 std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
@@ -615,80 +877,13 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     return std::unexpected(SamplingError::kNoLogits);
   }
 
-  double p_draft = 0.0;
-  if (kept_p.dense) {
-    if (draft >= 0 && std::cmp_less(draft, kept_p.keep)) {
-      p_draft = scratch[static_cast<std::size_t>(draft)].value / kept_p.total;
-    }
-  } else {
-    for (std::size_t i = 0; i < kept_p.keep; ++i) {
-      if (scratch[i].id == draft) {
-        p_draft = scratch[i].value / kept_p.total;
-        break;
-      }
-    }
-  }
-
-  double q_draft = 0.0;
-  if (kept_q.dense) {
-    if (draft >= 0 && std::cmp_less(draft, kept_q.keep)) {
-      q_draft = q_scratch[static_cast<std::size_t>(draft)].value / kept_q.total;
-    }
-  } else {
-    for (std::size_t i = 0; i < kept_q.keep; ++i) {
-      if (q_scratch[i].id == draft) {
-        q_draft = q_scratch[i].value / kept_q.total;
-        break;
-      }
-    }
-  }
-
-  const SamplingKey accept_key{
-      .seed = key.seed, .stream = key.stream ^ kAcceptStream, .position = key.position};
-  const double u_accept = UniformAt(accept_key);
-  if (p_draft > 0.0) {
-    if (q_draft <= 0.0 || p_draft >= q_draft || (u_accept * q_draft < p_draft)) {
-      return DraftVerdict{.accepted = true, .token = draft};
-    }
-  }
-
-  // Rejected: resample from normalized residual distribution max(0, p(x) - q(x)).
   if (!kept_q.dense) {
     std::sort(q_scratch.begin(), q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep),
               [](const SamplingCandidate& a, const SamplingCandidate& b) { return a.id < b.id; });
   }
-
-  double residual_total = 0.0;
-  for (std::size_t i = 0; i < kept_p.keep; ++i) {
-    const std::int32_t id = scratch[i].id;
-    const double p_x = scratch[i].value / kept_p.total;
-    double q_x = 0.0;
-    if (kept_q.dense) {
-      if (id >= 0 && std::cmp_less(id, kept_q.keep)) {
-        q_x = q_scratch[static_cast<std::size_t>(id)].value / kept_q.total;
-      }
-    } else {
-      const auto it = std::lower_bound(
-          q_scratch.begin(), q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep), id,
-          [](const SamplingCandidate& c, std::int32_t target_id) { return c.id < target_id; });
-      if (it != q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep) && it->id == id) {
-        q_x = it->value / kept_q.total;
-      }
-    }
-    const double r = std::max(0.0, p_x - q_x);
-    scratch[i].value = r;
-    residual_total += r;
-  }
-
-  if (residual_total <= 0.0) {
-    const Kept fallback_p = Distribution(target_logits, params, *scan_p, scratch);
-    const std::int32_t replacement = Draw(scratch, fallback_p, UniformAt(key), -1);
-    return DraftVerdict{.accepted = false, .token = replacement};
-  }
-
-  const Kept rest{.keep = kept_p.keep, .total = residual_total, .dense = false};
-  const std::int32_t replacement = Draw(scratch, rest, UniformAt(key), -1);
-  return DraftVerdict{.accepted = false, .token = replacement};
+  return VerifySampledWithKeptQ(target_logits, *scan_p, kept_p,
+                                std::span<const SamplingCandidate>(q_scratch.data(), kept_q.keep),
+                                kept_q.dense, kept_q.total, draft, params, key, scratch);
 }
 
 std::expected<double, SamplingError> RandomizedPit(std::span<const float> logits,

@@ -1051,12 +1051,14 @@ void Llm::ReserveBranchSamplingScratch(Branch& branch, std::size_t capacity) {
     const std::size_t draft_rows =
         verify_rows_ > 1 ? static_cast<std::size_t>(verify_rows_ - 1) : 0;
     branch.draft_logits_scratch_.reserve(draft_rows * std::size_t{logit_width_});
+    branch.draft_kept_q_scratch_.reserve(draft_rows * execution::kMaxCachedKeptQ);
   }
 }
 void Llm::DropBranchSamplingScratch(Branch& branch) {
   CheckBranch(branch);
   std::vector<execution::SamplingCandidate>().swap(branch.scratch_);
   std::vector<execution::SamplingCandidate>().swap(branch.draft_scratch_);
+  std::vector<execution::SamplingCandidate>().swap(branch.draft_kept_q_scratch_);
   std::vector<float>().swap(branch.draft_logits_scratch_);
 }
 
@@ -1212,10 +1214,10 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
   return *token;
 }
 
-std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float> row,
-                                           std::int32_t draft, std::uint64_t position,
-                                           std::int32_t& next, chat::ToolSampling* constraint,
-                                           std::span<const float> draft_logits) {
+std::expected<bool, std::string> Llm::Keep(
+    Branch& branch, std::span<const float> row, std::int32_t draft, std::uint64_t position,
+    std::int32_t& next, chat::ToolSampling* constraint, std::span<const float> draft_logits,
+    std::span<const execution::SamplingCandidate> cached_kept_q) {
   CheckBranch(branch);
   // As Choose: the tokenizer's tokens alone (a draft past them has no
   // probability, so it is refused and replaced).
@@ -1238,7 +1240,7 @@ std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float
         next = branch.lazy_ids_.front();
         return next == draft;
       }
-    } else if (draft_logits.empty() && branch.sampling_->top_k != 0) {
+    } else if (draft_logits.empty() && cached_kept_q.empty() && branch.sampling_->top_k != 0) {
       if (auto prepared = PrepareSamplingScratchFor(branch, row.size()); !prepared)
         return std::unexpected(prepared.error());
       if (LeadingAllowed(branch, row, *mask, branch.sampling_->top_k)) {
@@ -1271,7 +1273,11 @@ std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float
   const auto draft_vocab =
       execution::VocabularyRow(draft_logits, tokenizer_ ? tokenizer_->size() : 0);
   auto verdict =
-      !draft_vocab.empty() && draft_vocab.size() == row.size()
+      !cached_kept_q.empty()
+          ? execution::VerifySampledDraft(row, cached_kept_q, draft, *branch.sampling_,
+                                          {.seed = branch.seed_, .stream = 0, .position = position},
+                                          branch.scratch_)
+      : (!draft_vocab.empty() && draft_vocab.size() == row.size())
           ? execution::VerifySampledDraft(row, draft_vocab, draft, *branch.sampling_,
                                           {.seed = branch.seed_, .stream = 0, .position = position},
                                           branch.scratch_, branch.draft_scratch_)

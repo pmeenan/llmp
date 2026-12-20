@@ -522,13 +522,14 @@ std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQChecked(const LaunchC
   if (node->op == GGML_OP_MUL_MAT_ID) {
     // ggml_cuda_mul_mat_id: the vector kernel up to the type's batch, then
     // the tile kernel; for quantized weights never the float families.
-    // On GB10 sparse MoEs (n_experts >= 32), keep speculative verify batches
-    // (tokens <= 32) on chunked per-warp mul_mat_vec_q_moe so C1/C2/C4 decode
-    // and verify share identical 32-thread K-reduction order.
+    // On kInt8Mma-capable devices with sparse MoEs (n_experts >= 32), keep
+    // speculative verify batches (tokens <= 32) on chunked per-warp
+    // mul_mat_vec_q_moe so C1/C2/C4 decode and verify share identical
+    // 32-thread K-reduction order.
     const std::int64_t tokens = node->ne[2];
-    const bool sparse_blackwell_verify =
-        cc >= GGML_CUDA_CC_BLACKWELL && weights->ne[2] >= 32 && tokens <= 32;
-    if (sparse_blackwell_verify ||
+    const bool sparse_moe_verify = turing_mma_available(cc) && node->type != GGML_TYPE_BF16 &&
+                                   weights->ne[2] >= 32 && tokens <= 32;
+    if (sparse_moe_verify ||
         (tokens <= MMVQ_MAX_BATCH_SIZE && tokens <= get_mmvq_mmid_max_batch(weights->type, cc))) {
       if (node->type == GGML_TYPE_BF16) {
         return Rejected("BF16 routed expert output is supported on the MMQ tile path only");

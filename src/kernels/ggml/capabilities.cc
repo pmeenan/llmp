@@ -8250,10 +8250,11 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
     if (!params || params->hint != ir::ProductHint::kNone ||
         (input->ne[1] != 1 && input->ne[1] != ids->ne[0]) || input->ne[2] != q.rows)
       return unknown;
-    const bool sparse_blackwell_verify =
-        (q.features & ex::kHwFp4) != 0U && weight->ne[2] >= 32 && q.rows <= 32;
+    const bool sparse_moe_verify = (q.features & ex::kInt8Mma) != 0U &&
+                                   output->encoding != Encoding::kBF16 && weight->ne[2] >= 32 &&
+                                   q.rows <= 32;
     const bool vector_routed =
-        sparse_blackwell_verify ||
+        sparse_moe_verify ||
         (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
     if (!vector_routed) return unknown;
   }

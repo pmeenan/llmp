@@ -907,7 +907,7 @@ class Llm : public Served {
     // set_capacity_reclaim): the state usable at its completed prefix.
     bool capacity_refused() const { return capacity_refused_; }
     std::uint64_t sampling_scratch_bytes() const {
-      return ((scratch_.capacity() + draft_scratch_.capacity()) *
+      return ((scratch_.capacity() + draft_scratch_.capacity() + draft_kept_q_scratch_.capacity()) *
               sizeof(execution::SamplingCandidate)) +
              (draft_logits_scratch_.capacity() * sizeof(float));
     }
@@ -1013,6 +1013,7 @@ class Llm : public Served {
 
     std::vector<execution::SamplingCandidate> scratch_;
     std::vector<execution::SamplingCandidate> draft_scratch_;
+    std::vector<execution::SamplingCandidate> draft_kept_q_scratch_;
     std::vector<float> draft_logits_scratch_;
     std::vector<TurnCheckpoint> turn_checkpoints_;
     std::uint64_t checkpoint_capture_bytes_ = 0;
@@ -2630,11 +2631,11 @@ class Llm : public Served {
   std::expected<std::int32_t, std::string> Choose(Branch& branch, std::span<const float> row,
                                                   std::uint64_t position,
                                                   chat::ToolSampling* constraint = nullptr);
-  std::expected<bool, std::string> Keep(Branch& branch, std::span<const float> row,
-                                        std::int32_t draft, std::uint64_t position,
-                                        std::int32_t& next,
-                                        chat::ToolSampling* constraint = nullptr,
-                                        std::span<const float> draft_logits = {});
+  std::expected<bool, std::string> Keep(
+      Branch& branch, std::span<const float> row, std::int32_t draft, std::uint64_t position,
+      std::int32_t& next, chat::ToolSampling* constraint = nullptr,
+      std::span<const float> draft_logits = {},
+      std::span<const execution::SamplingCandidate> cached_kept_q = {});
   // The model's tokenizer, reasoning markers (its settings') and chat
   // template, from its artifact or the files `entry` names
   // (model_settings.h ReadChatAssets); then UseTemplate.
@@ -2993,6 +2994,8 @@ class Llm : public Served {
     std::uint64_t position = 0;
     std::size_t logits_offset = 0;
     std::size_t logits_size = 0;
+    std::size_t kept_q_offset = 0;
+    std::size_t kept_q_size = 0;
   };
 
   // Per slot: its drafters' cursors to reset before its next speculative

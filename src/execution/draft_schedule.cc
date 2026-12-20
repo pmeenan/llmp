@@ -553,7 +553,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   // (w == 0) before running speculative cold-start or uncalibrated multi-slot
   // waves, since plain C2/C4 is cheap and avoids burning speculative waves and
   // graph captures before plain_ms is known.
-  if (allow_plain && wave_width >= 2U && !has_direct_plain &&
+  if (allow_plain && wave_width >= 2U && !has_direct_plain && !(is_moe_ && autoregressive_) &&
       cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
     return Selection{.width = 0U, .probing = false, .cold_start = false};
   }
@@ -696,15 +696,18 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     }
   }
 
-  // One-time plain-decode calibration probe for C == 1: once positive-width
-  // timings are being recorded in this cell, sample w == 0 (drafter skipped)
-  // on low-acceptance waves to measure true plain_ms rather than relying on
-  // the prior plain/draft ratio (or verify-only derived plain_ms). Multi-slot
-  // (C >= 2) is calibrated plain-first above. Guarded on min_profile_steps >=
-  // kColdStartSteps so it never fires before cold-start has observed the actual
-  // acceptance profile. Skipped when allow_plain is false (forced speculative).
+  // One-time plain-decode calibration probe for C == 1 (and MoE autoregressive
+  // drafters at C >= 2, which skip the plain-first wave during cold-start):
+  // once positive-width timings are being recorded in this cell, sample w == 0
+  // (drafter skipped) on low-acceptance waves to measure true plain_ms rather
+  // than relying on the prior plain/draft ratio (or verify-only derived
+  // plain_ms). Non-MoE or block multi-slot (C >= 2) is calibrated plain-first
+  // above. Guarded on min_profile_steps >= kColdStartSteps so it never fires
+  // before cold-start has observed the actual acceptance profile. Skipped when
+  // allow_plain is false (forced speculative).
   if (allow_plain && best_w > 0U && state.steps_since_probe >= 1U &&
-      min_profile_steps >= kColdStartSteps && wave_width == 1U &&
+      min_profile_steps >= kColdStartSteps &&
+      (wave_width == 1U || (is_moe_ && autoregressive_ && wave_width >= 2U)) &&
       AvgExpectedTokens(profiles, best_w) < 3.0) {
     if (!has_direct_plain && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
