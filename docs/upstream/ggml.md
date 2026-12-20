@@ -15,8 +15,8 @@
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0034 rebased onto `b13046`
-  (28 patches; including `0015-llmp-mxfp8-activations.patch`:
+  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0035 rebased onto `b13046`
+  (29 patches; including `0015-llmp-mxfp8-activations.patch`:
   `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
   MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
   `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 paired F32 key/value unpack + signed-dot fallback,
@@ -1780,3 +1780,16 @@ already gets F32 compute, by upcasting the weights).
   `ntzw == 1`), and uses `nti_dst = (nrows_x + I_dst - 1) / I_dst` inside
   `mul_mat_q` while keeping non-fused `!config.stream_k` on 2D tiling.
 - **Links:** `third_party/patches/ggml/0034-llmp-mmq-fused-expert-column-groups.patch`.
+
+## Vectorized NVFP4 MMQ tile loads (patch 0035; candidate)
+
+- **Status:** llmpalooza patch (ported from `fast-llama.cpp` `c2d4a35f4`).
+- **Found:** 2026-12-20 (back-port Batch 5, `BP-16`), pin b13046.
+- **Problem:** `ggml_cuda_mmq_load_tiles_nvfp4` (`ggml/src/ggml-cuda/mmq-load-tiles.cuh`)
+  loaded NVFP4 scales per sub-block and stored `x_df`/`x_qs` with scalar 32-bit
+  shared-memory writes.
+- **Change:** patch 0035 loads all four UE4M3 scales with one 32-bit
+  `get_int_b4(bxi->d, 0)` read and writes `x_df` (`float4`) and `x_qs` (`int4`)
+  with 16-byte shared-memory stores on `AMD_MFMA_AVAILABLE || TURING_MMA_AVAILABLE || AMD_WMMA_AVAILABLE`,
+  preserving exact INT8 MMA numerics and the non-MMA fallback path.
+- **Links:** `third_party/patches/ggml/0035-llmp-mmq-nvfp4-vec-load.patch`.

@@ -251,9 +251,13 @@
         {
           "path": "patches/ggml/0034-llmp-mmq-fused-expert-column-groups.patch",
           "sha256": "f76eaf378895bd567e23ae7ca94efced92ae7c831dc4c4ce8cc8ff94def50051"
+        },
+        {
+          "path": "patches/ggml/0035-llmp-mmq-nvfp4-vec-load.patch",
+          "sha256": "7815c4a8e149c605145093dcdf9206e6d5e3fb8d13c67382e844458265490794"
         }
       ],
-      "tree_sha256": "1d916be635f44e8c8df6a5de8f95ea66b3a794c51455ee7bbb78e468e566a7e3",
+      "tree_sha256": "f06b20a68e1a6464f207dea124927b2494dc21a819c30968f7afbd4cba0288ee",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
