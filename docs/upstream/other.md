@@ -198,6 +198,24 @@ status are recorded per entry below.
 - **Proposed action:** report with the PR history; ask Mistral to confirm the trained
   arithmetic, and the converter to honour `apply_scale`.
 
+## sparkDash: `LlmProbe._probeIsOllama()` claims llmpalooza before `/metrics`
+
+- **Status:** open; recorded during M6 A3 observation (2026-12-19).
+- **Project:** [MiaAI-Lab/sparkDash](https://github.com/MiaAI-Lab/sparkDash) at `df6a223`
+  (`server/collectors/LlmProbe.js`).
+- **Problem:** `LlmProbe` runs `_probeIsOllama()` (`GET /api/tags`, checking for a JSON
+  object with a `models` array) before falling through to the vLLM `/metrics` path.
+  Because `llmp-runtime` serves `/api/tags` for Ollama client compatibility alongside
+  `/v1/models` (`owned_by: "llmp"`) and vLLM-compatible `/metrics`, `LlmProbe`
+  classifies `llmp-runtime` as `backend: "ollama"` and never scrapes `/metrics`,
+  leaving tok/s, KV usage, and TTFT/ITL empty. When `_probeIsOllama()` does not claim
+  it, `LlmProbe` parses every vLLM-named `/metrics` series from `llmp-runtime` cleanly
+  (verified live on `spark-b`, `qwen2.5-0.5b-instruct-fp16.gguf`).
+- **Proposed action:** check `owned_by === "llmp"` (or add an `llmp` backend) in
+  `LlmProbe` ahead of `_probeIsOllama()` so `sparkDash` scrapes `/metrics` and does not
+  misclassify multi-API runtimes as Ollama.
+
+
 ## XGrammar: JSON string escaping for basic strings, length-bounded strings, and `pattern` regexes
 
 - **Status:** patched locally (`third_party/patches/xgrammar/0002-llmp-json-string-escapes.patch`).

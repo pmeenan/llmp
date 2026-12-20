@@ -77,7 +77,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | --- | --- | --- | --- | --- |
 | A1 | `/healthz` + `/readyz` on the chat listener | — | API | landed |
 | A2 | Metrics snapshot + Prometheus exposition (new `runtime/metrics.*`) | — | — | landed a7598d40 |
-| A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | landed ce575ac46 (sparkDash observation open) |
+| A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | done (ce575ac46 + 2026-12-19 sparkDash `df6a223` observation on `spark-b`: vLLM `/metrics` path populates all card fields live; upstream `_probeIsOllama()` matches `/api/tags` first, recorded in `docs/upstream/other.md`) |
 | B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | landed |
 | B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | done (3d717a84f) |
 | B2b | Serving issues handles from arrival (queued turns tracked in the ledger, a close covers them) | B2, R4 | API, CORE | done (arrival records made in OnRequest before the inline/off-thread split for chat, Messages, Responses and Gemini; arrivals and closes reach the driver in one ordered list; a close or compaction covers turns still queued; compaction applies at arrival; Gemini + own review; spark shared 6774/6774, GPU 30 + 13 by-design skips) |

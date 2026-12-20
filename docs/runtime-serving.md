@@ -3965,6 +3965,11 @@ live values (about 0.2 µs a registered alias on GB10, measured).
   each completed request's `queue`, `paging`, `first_token` and `paused`
   seconds, on the TTFT buckets).
 
+- **sparkDash observation (`df6a223`, 2026-12-19, `spark-b`, `qwen2.5-0.5b-instruct-fp16.gguf`):**
+  Probed from the workstation via `LlmProbe` (`server/collectors/LlmProbe.js`) against a live `llmp-runtime` over an SSH loopback tunnel (plain HTTP; tailnet uses TLS by default, and `LlmProbe` auto-falls back to SSH loopback tunneling on direct failure). Two findings:
+  1. Unmodified `LlmProbe` at `df6a223` calls `_probeIsOllama()` (`/api/tags`), which `llmp-runtime` answers with `{"models":[...]}` for Ollama client compatibility, so `sparkDash` classifies `llmp-runtime` as `backend: "ollama"` and never scrapes `/metrics` (recorded in [docs/upstream/other.md](upstream/other.md)).
+  2. When `_probeIsOllama()` does not claim it (taking the vLLM `/metrics` path), every card field parses and updates live from `/metrics`: `backend: "vllm"`, `modelId: "qwen05"`, `prefillTps: 1348.32`, `generationTps: 209–218`, `requestsRunning: 1`, `requestsWaiting: 0`, `kvCacheUsage: 0.039 -> 0.048`, `ttftP95Seconds: 0.988`, `itlP95Seconds: 0.01`, `totalPromptTokens: 1244`, `totalOutputTokens: 400`.
+
 ## Request breakdown
 
 Where each chat or literal request's time went (M6 S2;

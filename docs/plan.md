@@ -1272,11 +1272,17 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             what-if's path, outgoing model, written-back bytes and weights
             read match the activation that follows, and the order's
             selection matches the reclaim it then records.
-      - [ ] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
+      - [x] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
             2026-10-22; D-044): this item's first slice. The snapshot and
-            its text (slice A2) and the route with its counting hooks (slice
-            A3, runtime-serving.md#metrics) are in; open: the sparkDash
-            observation below.
+            its text (slice A2), the route with its counting hooks (slice
+            A3, runtime-serving.md#metrics), and the sparkDash `df6a223`
+            observation (2026-12-19, `spark-b`) are in: all `/metrics` series
+            populate `LlmProbe`'s LLM card cleanly (`prefillTps`, `generationTps`,
+            `requestsRunning`, `kvCacheUsage`, `ttftP95Seconds`, `itlP95Seconds`),
+            and an upstream sparkDash conflict was recorded
+            ([docs/upstream/other.md](upstream/other.md): `LlmProbe._probeIsOllama()`
+            matches llmpalooza's `/api/tags` route before reaching the vLLM
+            `/metrics` fallback).
             [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (read at
             `df6a223`) has no plugin or push API. Its `LlmProbe` polls each LLM
             port, identifies the engine by `owned_by` on `/v1/models` and by
