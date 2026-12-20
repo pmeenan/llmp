@@ -53,6 +53,40 @@ bool SharedGroupEligible(const ReclaimCandidate& c,
   return it != group_counts.end() && it->second == c.shared_members;
 }
 
+bool IsBlockKind(ReclaimKind kind) {
+  return kind == ReclaimKind::kIdleState || kind == ReclaimKind::kRetainedEntry;
+}
+
+std::map<std::uint64_t, std::uint32_t> CountSharedBlockGroups(
+    std::span<const ReclaimCandidate> candidates) {
+  std::map<std::uint64_t, std::uint32_t> counts;
+  for (const ReclaimCandidate& c : candidates) {
+    if (c.held || !IsBlockKind(c.kind)) continue;
+    for (const SharedBlockRef& ref : c.shared_blocks) {
+      if (ref.group != 0 && ref.bytes != 0 && ref.members >= 2) {
+        ++counts[ref.group];
+      }
+    }
+  }
+  return counts;
+}
+
+bool SharedBlockEligible(const SharedBlockRef& ref,
+                         const std::map<std::uint64_t, std::uint32_t>& block_counts) {
+  if (ref.group == 0 || ref.bytes == 0 || ref.members < 2) return false;
+  const auto it = block_counts.find(ref.group);
+  return it != block_counts.end() && it->second == ref.members;
+}
+
+bool HasEligibleSharedBlock(const ReclaimCandidate& c,
+                            const std::map<std::uint64_t, std::uint32_t>& block_counts) {
+  if (!IsBlockKind(c.kind)) return false;
+  for (const SharedBlockRef& ref : c.shared_blocks) {
+    if (SharedBlockEligible(ref, block_counts)) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 double ReclaimInflation() { return inflation.load(std::memory_order_relaxed); }
@@ -105,6 +139,7 @@ std::array<double, kReclaimKinds> KindCosts(std::span<const ReclaimCandidate> ca
   std::array<double, kReclaimKinds> seconds{};
   std::array<double, kReclaimKinds> bytes{};
   const auto group_counts = CountSharedPlanGroups(candidates);
+  const auto block_counts = CountSharedBlockGroups(candidates);
   std::set<SharedGroupKey> group_counted;
   for (const ReclaimCandidate& c : candidates) {
     const auto k = static_cast<std::size_t>(c.kind);
@@ -112,11 +147,19 @@ std::array<double, kReclaimKinds> KindCosts(std::span<const ReclaimCandidate> ca
       continue;
     }
     const bool eligible_shared = SharedGroupEligible(c, group_counts);
-    if (c.bytes != 0 || eligible_shared) {
+    const bool eligible_block = HasEligibleSharedBlock(c, block_counts);
+    if (c.bytes != 0 || eligible_shared || eligible_block) {
       seconds[k] += std::max(c.restore_seconds, 0.0);
       bytes[k] += static_cast<double>(c.bytes);
       if (eligible_shared && group_counted.emplace(c.owner, c.shared_group).second) {
         bytes[k] += static_cast<double>(c.shared_bytes);
+      }
+      if (eligible_block) {
+        for (const SharedBlockRef& ref : c.shared_blocks) {
+          if (SharedBlockEligible(ref, block_counts)) {
+            bytes[k] += static_cast<double>(ref.bytes) / static_cast<double>(ref.members);
+          }
+        }
       }
     }
   }
@@ -139,11 +182,13 @@ double ReclaimPriority(const ReclaimCandidate& candidate,
 std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidates) {
   const std::array<double, kReclaimKinds> cost = KindCosts(candidates);
   const auto group_counts = CountSharedPlanGroups(candidates);
+  const auto block_counts = CountSharedBlockGroups(candidates);
   std::vector<std::size_t> order;
   order.reserve(candidates.size());
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const ReclaimCandidate& c = candidates[i];
-    const bool has_bytes = c.bytes != 0 || SharedGroupEligible(c, group_counts);
+    const bool has_bytes = c.bytes != 0 || SharedGroupEligible(c, group_counts) ||
+                           HasEligibleSharedBlock(c, block_counts);
     if (has_bytes && !c.held && static_cast<std::size_t>(c.kind) < kReclaimKinds) {
       order.push_back(i);
     }
@@ -190,6 +235,23 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
   std::set<std::pair<std::uint32_t, std::uint64_t>> plans;
   std::set<std::pair<std::uint32_t, std::uint64_t>> graphs;
   std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> group_selected;
+  std::vector<std::size_t> order;
+  std::map<std::uint64_t, std::uint32_t> block_counts;
+  for (const std::size_t i : all_order) {
+    if ((kinds & (1U << static_cast<unsigned>(candidates[i].kind))) != 0) {
+      order.push_back(i);
+      const ReclaimCandidate& c = candidates[i];
+      if (!c.held && IsBlockKind(c.kind) && ReclaimPriority(c, cost) < below) {
+        for (const SharedBlockRef& ref : c.shared_blocks) {
+          if (ref.group != 0 && ref.bytes != 0 && ref.members >= 2) {
+            ++block_counts[ref.group];
+          }
+        }
+      }
+    }
+  }
+  std::map<std::uint64_t, std::uint32_t> block_selected;
+  bool any_zero_block = false;
   const auto graph_of = [&](const ReclaimCandidate& plan_candidate) -> const ReclaimCandidate* {
     const auto found = graph_by_handle.find({plan_candidate.owner, plan_candidate.id});
     return found != graph_by_handle.end() ? found->second : nullptr;
@@ -212,15 +274,18 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
           b = c.shared_bytes > UINT64_MAX - b ? UINT64_MAX : b + c.shared_bytes;
         }
       }
+    } else if (IsBlockKind(c.kind)) {
+      for (const SharedBlockRef& ref : c.shared_blocks) {
+        if (!SharedBlockEligible(ref, block_counts)) continue;
+        const auto it = block_selected.find(ref.group);
+        const std::uint32_t selected = it != block_selected.end() ? it->second : 0;
+        if (selected + 1 == ref.members) {
+          b = ref.bytes > UINT64_MAX - b ? UINT64_MAX : b + ref.bytes;
+        }
+      }
     }
     return b;
   };
-  std::vector<std::size_t> order;
-  for (const std::size_t i : all_order) {
-    if ((kinds & (1U << static_cast<unsigned>(candidates[i].kind))) != 0) {
-      order.push_back(i);
-    }
-  }
   std::vector<bool> taken(order.size(), false);
   for (std::size_t p = 0; p < order.size(); ++p) {
     if (plan.bytes >= needed) {
@@ -291,11 +356,65 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
       if (c.shared_group != 0 && c.shared_bytes != 0 && c.shared_members != 0) {
         ++group_selected[{c.owner, c.shared_group}];
       }
+    } else if (IsBlockKind(c.kind)) {
+      if (c.bytes == 0) any_zero_block = true;
+      for (const SharedBlockRef& ref : c.shared_blocks) {
+        if (SharedBlockEligible(ref, block_counts)) {
+          ++block_selected[ref.group];
+        }
+      }
     }
     plan.victims.push_back(i);
     plan.priorities.push_back(priority);
     plan.bytes = b > UINT64_MAX - plan.bytes ? UINT64_MAX : plan.bytes + b;
     expected += seconds * ReuseChance(c);
+  }
+  // Prune any zero-byte block victim whose shared-block groups did not all
+  // complete (e.g., an intervening victim met `needed` first or a co-holder
+  // was cut off): iterating to a fixed point preserves `plan.bytes` while
+  // avoiding wasting a spill/drop for 0 freed bytes.
+  if (any_zero_block) {
+    std::vector<bool> keep(plan.victims.size(), true);
+    bool pruned = true;
+    while (pruned) {
+      pruned = false;
+      for (std::size_t k = 0; k < plan.victims.size(); ++k) {
+        if (!keep[k]) continue;
+        const ReclaimCandidate& c = candidates[plan.victims[k]];
+        if (!IsBlockKind(c.kind) || c.bytes != 0) continue;
+        bool completed_any = false;
+        for (const SharedBlockRef& ref : c.shared_blocks) {
+          if (!SharedBlockEligible(ref, block_counts)) continue;
+          const auto it = block_selected.find(ref.group);
+          if (it != block_selected.end() && it->second == ref.members) {
+            completed_any = true;
+            break;
+          }
+        }
+        if (completed_any) continue;
+        keep[k] = false;
+        pruned = true;
+        expected = std::max(0.0, expected - (std::max(c.restore_seconds, 0.0) * ReuseChance(c)));
+        for (const SharedBlockRef& ref : c.shared_blocks) {
+          if (SharedBlockEligible(ref, block_counts)) {
+            auto it = block_selected.find(ref.group);
+            if (it != block_selected.end() && it->second > 0) --it->second;
+          }
+        }
+      }
+    }
+    std::vector<std::size_t> kept_victims;
+    std::vector<double> kept_priorities;
+    kept_victims.reserve(plan.victims.size());
+    kept_priorities.reserve(plan.priorities.size());
+    for (std::size_t k = 0; k < plan.victims.size(); ++k) {
+      if (keep[k]) {
+        kept_victims.push_back(plan.victims[k]);
+        kept_priorities.push_back(plan.priorities[k]);
+      }
+    }
+    plan.victims = std::move(kept_victims);
+    plan.priorities = std::move(kept_priorities);
   }
   plan.sufficient = plan.bytes >= needed;
   return plan;

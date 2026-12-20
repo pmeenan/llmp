@@ -418,6 +418,9 @@ class LiveState {
     std::uint64_t frees = 0;
     std::uint64_t restores = 0;
     std::uint64_t file = 0;
+    // Subset of `writes` that releases unsaved orphaned blocks of a spilled
+    // source (ReleaseOrphanedHomes, R5b2e/R5b2f2).
+    std::uint64_t orphaned_writes = 0;
   };
   std::expected<SpillSizes, std::string> SizeSpill(PagedNode& node,
                                                    std::span<const catalog::ExtentId> written,

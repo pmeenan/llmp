@@ -523,6 +523,7 @@ class SlotLifecycle {
   // pack-extent order (packed = true, bytes = used bytes in that pack
   // extent, index = region index in the pack).
   struct EntryExtent {
+    std::uint32_t stage = 0;  // stage index owning this extent (or its pack pool)
     std::uint64_t index = 0;  // in the stage's (or pack's) region
     catalog::ExtentId id{};
     std::uint64_t bytes = 0;
@@ -531,8 +532,9 @@ class SlotLifecycle {
     std::uint64_t lineage = 0;
     std::uint64_t generation = 0;
   };
-  std::expected<std::vector<EntryExtent>, std::string> EntryExtents(catalog::ClaimId entry,
-                                                                    std::uint32_t sealed);
+  std::expected<std::vector<EntryExtent>, std::string> EntryExtents(
+      catalog::ClaimId entry, std::uint32_t sealed,
+      std::span<const std::uint32_t> stage_counts = {});
   // One of them copied to pinned host memory (its `bytes`), from the region
   // holding it, after every slot's pipelined step drained; the held request
   // ends first. Retirement as CopyState's.
@@ -558,11 +560,23 @@ class SlotLifecycle {
   // shared-prefix entry created via SnapshotEntry).
   std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t positions,
                                                             bool force_packed = false) const;
-  // Slot `index`'s stage-0 extents at `extents` (region indices): each
+  // R5b2f2: per-stage variant for multi-stage entries.
+  std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t stage,
+                                                            std::uint32_t positions,
+                                                            bool force_packed) const;
+  // Slot `index`'s `stage` extents at `extents` (region indices): each
   // one's catalog extent and content generation now (a restored block's
-  // provenance, R5b2c).
+  // provenance, R5b2c/R5b2f2).
   std::expected<std::vector<std::pair<catalog::ExtentId, std::uint64_t>>, std::string>
-  BlockGenerations(std::uint32_t index, std::span<const std::uint64_t> extents);
+  BlockGenerations(std::uint32_t index, std::span<const std::uint64_t> extents,
+                   std::uint32_t stage = 0);
+  // R5b2f2: live own and aliased extents of a non-spilled slot (for
+  // plan-time shared-block group credit across resident holders).
+  struct LiveBlockSets {
+    std::vector<catalog::ExtentId> own;
+    std::vector<catalog::ExtentId> mapped;
+  };
+  LiveBlockSets LiveBlocksOf(std::uint32_t slot) const;
   // Which of `ids` are still cataloged (a freed extent's identity is never
   // issued again: base::Id's generation).
   std::vector<bool> Cataloged(std::span<const catalog::ExtentId> ids);

@@ -1456,8 +1456,9 @@ Status Server::Start(bool snapshot) {
       // R5b2f: an idle conversation that is its entry moves onto the
       // entry store in its branch's place.
       if (entry_store_ != nullptr && spill_budget_ != 0) {
-        llm.set_onto_store([this, &llm](Llm::Branch& branch, std::uint64_t most) {
-          return ConversationOntoStore(llm, branch, most);
+        llm.set_onto_store([this, &llm](Llm::Branch& branch, std::uint64_t most, bool may_delete,
+                                        std::uint64_t reserved_writes) {
+          return ConversationOntoStore(llm, branch, most, {}, may_delete, reserved_writes);
         });
       }
       llm.set_entry_claims([this](const Llm::Branch& branch) {
@@ -1528,15 +1529,55 @@ void Server::AdoptSpilledEntries() {
     // blocks and tokens: anything else is removed, never served.
     std::string why;
     auto meta = ParseEntryMeta(e->meta);
+    std::vector<std::uint32_t> stage_counts;
+    bool meta_ok = false;
+    if (meta) {
+      if (meta->stages.empty()) {
+        meta_ok = (meta->packed ? (meta->count != 0 && meta->count <= e->tokens.size())
+                                : (meta->count == e->tokens.size())) &&
+                  (!meta->packed || (meta->restore.rule == RestorePoints::Rule::kSnapshots &&
+                                     meta->restore.snapshots.size() == 1 &&
+                                     meta->restore.snapshots[0] == meta->count)) &&
+                  meta->blocks.size() == std::size_t{e->shared_blocks} + e->private_blocks;
+      } else {
+        meta_ok = true;
+        if (const auto it = std::ranges::find_if(models_,
+                                                 [&](const auto& m) {
+                                                   if (!m->llm()) return false;
+                                                   const auto& l = static_cast<const Llm&>(*m);
+                                                   return l.ArtifactId() == e->artifact &&
+                                                          l.KeptLayout() == e->layout;
+                                                 });
+            it != models_.end()) {
+          const std::size_t model_stages = static_cast<const Llm&>(**it).state_stages();
+          meta_ok = model_stages == 0 || meta->stages.size() == model_stages;
+        }
+        std::size_t sum_shared = 0;
+        std::size_t sum_private = 0;
+        meta_ok =
+            meta_ok && meta->blocks.empty() &&
+            (meta->stages[0].packed ? (meta->count != 0 && meta->count <= e->tokens.size())
+                                    : (meta->count == e->tokens.size())) &&
+            meta->stages[0].count == meta->count &&
+            (!meta->stages[0].packed ||
+             (meta->restore.rule == RestorePoints::Rule::kSnapshots &&
+              meta->restore.snapshots.size() == 1 && meta->restore.snapshots[0] == meta->count));
+        for (const EntryStageMeta& st : meta->stages) {
+          sum_shared += st.shared_blocks;
+          sum_private += st.private_blocks;
+          const bool unsettled_has_blocks =
+              st.count == 0 &&
+              (st.shared_blocks != 0 || st.private_blocks != 0 || !st.blocks.empty());
+          meta_ok = meta_ok && !unsettled_has_blocks &&
+                    st.blocks.size() == std::size_t{st.shared_blocks} + st.private_blocks;
+          stage_counts.push_back(st.count);
+        }
+        meta_ok = meta_ok && sum_shared == e->shared_blocks && sum_private == e->private_blocks;
+      }
+    }
     if (!meta) {
       why = meta.error();
-    } else if (meta->domain.artifact_id != e->artifact ||
-               !(meta->packed ? (meta->count != 0 && meta->count <= e->tokens.size())
-                              : (meta->count == e->tokens.size())) ||
-               (meta->packed && (meta->restore.rule != RestorePoints::Rule::kSnapshots ||
-                                 meta->restore.snapshots.size() != 1 ||
-                                 meta->restore.snapshots[0] != meta->count)) ||
-               meta->blocks.size() != std::size_t{e->shared_blocks} + e->private_blocks) {
+    } else if (meta->domain.artifact_id != e->artifact || !meta_ok) {
       why = "its description does not match its record";
     } else if (std::ranges::none_of(models_, [&](const auto& m) {
                  return m->llm() && static_cast<const Llm&>(*m).ArtifactId() == e->artifact;
@@ -1564,8 +1605,9 @@ void Server::AdoptSpilledEntries() {
           .input_end = meta->input_end,
           .scope = meta->scope,
           .affinity = meta->affinity};
-      const std::size_t sealed = meta->packed ? meta->count : 0;
-      if (auto made = retention_entries_->AdoptSpilled(entry, id, now, sealed); !made)
+      const bool stage0_packed = meta->stages.empty() ? meta->packed : meta->stages[0].packed;
+      const std::size_t sealed = stage0_packed ? meta->count : 0;
+      if (auto made = retention_entries_->AdoptSpilled(entry, id, now, sealed, stage_counts); !made)
         why = made.error();
     }
     if (why.empty()) {

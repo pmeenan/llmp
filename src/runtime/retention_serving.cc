@@ -380,6 +380,7 @@ std::vector<EntryVictim> ServingRetention::Outlived(const void* model) const {
                    .claim = entry.claim,
                    .tokens = e->length(),
                    .count = entry.count,
+                   .stage_counts = entry.stage_counts,
                    .stamp = entry.stamp,
                    .stale = false,
                    .own = true});
@@ -411,10 +412,9 @@ void ServingRetention::StoreEnded(std::uint64_t store, MissReason reason) {
   Ended(gone);
 }
 
-std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const AdoptedEntry& adopted,
-                                                                   std::uint64_t store,
-                                                                   RetentionClock::time_point now,
-                                                                   std::size_t count) {
+std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(
+    const AdoptedEntry& adopted, std::uint64_t store, RetentionClock::time_point now,
+    std::size_t count, std::span<const std::uint32_t> stage_counts) {
   if (store == 0) return std::unexpected("an adopted entry with no state on the store");
   auto made = index_.Adopt(adopted, now);
   if (!made) return std::unexpected(made.error());
@@ -423,7 +423,7 @@ std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const Adopted
                                        .claim = 0,
                                        .own = true,
                                        .count = count,
-                                       .stage_counts = {},
+                                       .stage_counts = {stage_counts.begin(), stage_counts.end()},
                                        .spilled = store,
                                        .attached = false,
                                        .extents = {},
@@ -494,6 +494,7 @@ std::vector<EntryVictim> ServingRetention::Victims(RetentionClock::time_point no
                    .claim = it->second.claim,
                    .tokens = entry->length(),
                    .count = it->second.count,
+                   .stage_counts = it->second.stage_counts,
                    .stamp = it->second.stamp,
                    .stale = PastGrace(*entry) || index_.Expired(*entry, now),
                    .own = it->second.own});
@@ -518,6 +519,7 @@ std::optional<EntryVictim> ServingRetention::Resting(EntrySource source,
                        .claim = s.claim,
                        .tokens = entry->length(),
                        .count = s.count,
+                       .stage_counts = s.stage_counts,
                        .stamp = s.stamp,
                        .stale = false,
                        .own = true};

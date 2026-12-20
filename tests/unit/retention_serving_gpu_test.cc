@@ -1860,6 +1860,68 @@ TEST_P(EntrySpillGpu, AGracefulStopMovesAConversationThatIsItsEntryOntoTheStore)
   EXPECT_EQ(b2.content, b.content);
 }
 
+// R5b2f2 (R5b2f1 review residual): a conversation spilled to its slot's file
+// and restored from it (keeping its file) bounds its store move to its file's
+// incremental write bytes; once its file is released (or store writes fit the
+// bound), it moves onto the entry store and continues identically.
+TEST_P(EntrySpillGpu, AFileRestoredConversationMovesOntoTheStoreBoundedByFileWrites) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_NE(server->entry_store(), nullptr);
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  const auto request_b = Next(first, a.content);
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U);
+  // Start fresh with `first` and spill it to its slot's file only.
+  Capture hello;
+  ASSERT_TRUE(Run(Unrelated(), hello));
+  Capture a_again;
+  ASSERT_TRUE(Run(Ask(first), a_again));
+  ASSERT_EQ(a_again.content, a.content);
+  rt::Llm::Branch& branch = llm->default_branch();
+  ASSERT_TRUE(llm->SpillIdle(branch, /*try_store=*/false));
+  ASSERT_TRUE(branch.spilled());
+  // Restore from its slot's file on a continuing turn (keeping its file,
+  // publishing its entry, and disabling turn checkpoints so the entry is its
+  // whole durable state, matching EntrySpillTest).
+  llm->set_turn_checkpoints(false);
+  auto req_b_keep = request_b;
+  req_b_keep.retain = rt::RetainMode::kRetain;
+  Capture b_file;
+  auto done_b_file = Run(req_b_keep, b_file);
+  ASSERT_TRUE(done_b_file) << done_b_file.error().message;
+  EXPECT_EQ(b_file.content, b.content);
+  ASSERT_GT(llm->RetainedSpillBytes(branch), 0U) << "file kept after restore";
+  ASSERT_TRUE(llm->MovesOntoStore(branch));
+  const auto sizes = llm->SpillSizesOf(branch);
+  const auto stats_before = llm->spill_stats();
+  if (sizes.writes < sizes.frees) {
+    // Store has none of its blocks yet, and its file holds its unchanged ones:
+    // the store move must be refused (never write more than its file's spill).
+    EXPECT_FALSE(llm->SpillOntoStore(branch));
+    EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store);
+    EXPECT_FALSE(branch.history().empty());
+    // Once its retained file is released, its next store move succeeds.
+    ASSERT_TRUE(llm->ReleaseRetainedSpill(branch));
+    ASSERT_EQ(llm->RetainedSpillBytes(branch), 0U);
+  }
+  ASSERT_TRUE(llm->SpillOntoStore(branch));
+  EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store + 1);
+  EXPECT_TRUE(branch.history().empty());
+  EXPECT_EQ(llm->ResidentStateBytes(branch), 0U);
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b_store;
+  auto done_b_store = Run(request_b, b_store);
+  ASSERT_TRUE(done_b_store) << done_b_store.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores + 1);
+  EXPECT_GT(done_b_store->cached_tokens, 0U);
+  EXPECT_EQ(b_store.content, b.content);
+}
+
 // R5b2c review: a block restored from the store whose rows then change
 // (here a shorter prefix of the entry restored into the same branch, the
 // rest prefilled from another prompt) is written to the store again when

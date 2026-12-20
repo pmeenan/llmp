@@ -94,20 +94,48 @@ std::expected<Llm::EntrySpillPlan, std::string> Llm::PrepareEntrySpill(
   if (count == 0 || count > tokens.size()) {
     return std::unexpected("an entry's count is past its tokens");
   }
-  auto extents = slots.EntryExtents(catalog::ClaimFromHandle(claim), count);
+  const std::size_t stage_count = slots.stages();
+  std::vector<std::uint32_t> stage_counts;
+  if (stage_count > 1) {
+    if (meta.stages.size() != stage_count || meta.stages[0].count != count) {
+      return std::unexpected("a multi-stage entry must name every stage's sealed count");
+    }
+    stage_counts.reserve(stage_count);
+    for (const auto& st : meta.stages) stage_counts.push_back(st.count);
+  } else {
+    meta.stages.clear();
+  }
+  auto extents = slots.EntryExtents(catalog::ClaimFromHandle(claim), count, stage_counts);
   if (!extents) return std::unexpected(extents.error());
-  // Packed when EntryExtents found pack extents (a snapshot entry, or a
-  // shared-prefix entry created via SnapshotEntry on a per-position layout).
-  const bool is_packed = std::ranges::any_of(*extents, &en::SlotLifecycle::EntryExtent::packed);
-  // The rows a fork at its length keeps of each block (the restore's
-  // plan): a private block is written with only those (or, for a packed
-  // snapshot entry, its pack extents already hold only its used cells).
-  auto keep = slots.EntryRestorePlan(count, is_packed);
-  if (!keep) return std::unexpected(keep.error());
   EntrySpillPlan plan;
-  plan.keep = std::move(*keep);
+  if (stage_count == 1) {
+    // Packed when EntryExtents found pack extents (a snapshot entry, or a
+    // shared-prefix entry created via SnapshotEntry on a per-position layout).
+    const bool is_packed = std::ranges::any_of(*extents, &en::SlotLifecycle::EntryExtent::packed);
+    // The rows a fork at its length keeps of each block (the restore's
+    // plan): a private block is written with only those (or, for a packed
+    // snapshot entry, its pack extents already hold only its used cells).
+    auto keep = slots.EntryRestorePlan(count, is_packed);
+    if (!keep) return std::unexpected(keep.error());
+    plan.keep = std::move(*keep);
+  } else {
+    plan.stage_keeps.resize(stage_count);
+    for (std::size_t s = 0; s < stage_count; ++s) {
+      const std::uint32_t s_count = stage_counts[s];
+      if (s_count == 0 || slots.layout(s).bytes == 0 ||
+          slots.layout(s).extent != en::kPagedExtent) {
+        continue;
+      }
+      const bool s_packed =
+          std::ranges::any_of(*extents, [&](const auto& x) { return x.stage == s && x.packed; });
+      auto keep = slots.EntryRestorePlan(static_cast<std::uint32_t>(s), s_count, s_packed);
+      if (!keep) return std::unexpected(keep.error());
+      plan.stage_keeps[s] = std::move(*keep);
+    }
+    plan.keep = plan.stage_keeps[0];
+  }
   // The store's block order: the whole blocks (its shared lineage) in
-  // offset order, then the rest (its private blocks).
+  // (stage, offset) order, then the rest (its private blocks).
   for (const auto& x : *extents) (x.whole ? plan.shared : plan.privates).push_back(x);
   const std::uint64_t incarnation = node_->catalog().incarnation();
   plan.spec.artifact = meta.domain.artifact_id;
@@ -115,14 +143,29 @@ std::expected<Llm::EntrySpillPlan, std::string> Llm::PrepareEntrySpill(
   plan.spec.tokens.assign(tokens.begin(), tokens.end());
   plan.spec.used_unix_ms = used_unix_ms;
   meta.count = count;
-  meta.packed = plan.keep.is_packed;
+  meta.packed = stage_count == 1 ? plan.keep.is_packed
+                                 : std::ranges::any_of(plan.stage_keeps,
+                                                       &en::SlotLifecycle::EntryRestore::is_packed);
   meta.blocks.clear();
+  if (stage_count > 1) {
+    for (std::size_t s = 0; s < stage_count; ++s) {
+      meta.stages[s].packed = plan.stage_keeps[s].is_packed;
+      meta.stages[s].shared_blocks = 0;
+      meta.stages[s].private_blocks = 0;
+      meta.stages[s].blocks.clear();
+    }
+  }
   std::optional<en::CheckpointStaging> staging;
   for (const auto& x : plan.shared) {
     const spill::BlockKey key{
         .incarnation = incarnation, .lineage = x.lineage, .generation = x.generation};
     plan.spec.shared.push_back(key);
-    meta.blocks.push_back(x.index);
+    if (stage_count == 1) {
+      meta.blocks.push_back(x.index);
+    } else {
+      ++meta.stages[x.stage].shared_blocks;
+      meta.stages[x.stage].blocks.push_back(x.index);
+    }
     // Restored from the store and unchanged since: its slot is this block
     // (its key bound to it), so the spill writes it no more. A changed
     // content generation rules it out at once, but the same one does not
@@ -159,8 +202,17 @@ std::expected<Llm::EntrySpillPlan, std::string> Llm::PrepareEntrySpill(
     // hashes them again before binding).
     if (!bound && !plan.stopped) restored_blocks_.erase(it);
   }
-  for (std::size_t p = 0; p < plan.privates.size(); ++p) {
-    meta.blocks.push_back(plan.keep.is_packed ? p : plan.privates[p].index);
+  if (stage_count == 1) {
+    for (std::size_t p = 0; p < plan.privates.size(); ++p) {
+      meta.blocks.push_back(plan.keep.is_packed ? p : plan.privates[p].index);
+    }
+  } else {
+    std::vector<std::size_t> pack_p(stage_count, 0);
+    for (const auto& x : plan.privates) {
+      const bool s_packed = plan.stage_keeps[x.stage].is_packed;
+      ++meta.stages[x.stage].private_blocks;
+      meta.stages[x.stage].blocks.push_back(s_packed ? pack_p[x.stage]++ : x.index);
+    }
   }
   plan.spec.private_blocks = static_cast<std::uint32_t>(plan.privates.size());
   plan.spec.meta = EncodeEntryMeta(meta);
@@ -180,9 +232,12 @@ Llm::EntrySpillResult Llm::WriteEntrySpill(EntrySpillPlan plan) {
   spill::SpillStore& store = *entry_store_;
   en::SlotLifecycle& slots = runner_->slots();
   const std::size_t tokens = plan.spec.tokens.size();
-  std::map<std::uint64_t, std::size_t> keep_of;  // extent index -> footprint index
-  for (std::size_t f = 0; f < plan.keep.extents.size(); ++f)
-    keep_of.emplace(plan.keep.extents[f], f);
+  const std::size_t keep_stages = plan.stage_keeps.empty() ? 1 : plan.stage_keeps.size();
+  std::vector<std::map<std::uint64_t, std::size_t>> keep_of(keep_stages);
+  for (std::size_t s = 0; s < keep_stages; ++s) {
+    const auto& rk = plan.stage_keeps.empty() ? plan.keep : plan.stage_keeps[s];
+    for (std::size_t f = 0; f < rk.extents.size(); ++f) keep_of[s].emplace(rk.extents[f], f);
+  }
   std::vector<std::byte> scratch;
   bool stopped = plan.stopped;
   std::string why = std::move(plan.why);
@@ -282,16 +337,20 @@ Llm::EntrySpillResult Llm::WriteEntrySpill(EntrySpillPlan plan) {
     // entry's length, the rest zero (a whole block holds none past it; a
     // packed snapshot extent already holds only its used cells, its unused
     // tail zeroed below).
-    if (!t.shared && !plan.keep.is_packed) {
-      const auto k = keep_of.find(x.index);
-      if (k == keep_of.end()) {
-        why = "a private block is not in the entry's footprint";
-        stopped = true;
-        settle(t.slot, spill::WriteOutcome::kNotStarted);
-        continue;
-      }
-      if (!plan.keep.whole[k->second]) {
-        KeepOnly(bytes, plan.keep.footprint[k->second], plan.keep.keeps[k->second], scratch);
+    if (!t.shared) {
+      const std::size_t s = plan.stage_keeps.empty() ? 0 : x.stage;
+      const auto& rk = plan.stage_keeps.empty() ? plan.keep : plan.stage_keeps[s];
+      if (!rk.is_packed) {
+        const auto k = keep_of[s].find(x.index);
+        if (k == keep_of[s].end()) {
+          why = "a private block is not in the entry's footprint";
+          stopped = true;
+          settle(t.slot, spill::WriteOutcome::kNotStarted);
+          continue;
+        }
+        if (!rk.whole[k->second]) {
+          KeepOnly(bytes, rk.footprint[k->second], rk.keeps[k->second], scratch);
+        }
       }
     }
     if (x.bytes < t.bytes) std::memset(bytes + x.bytes, 0, t.bytes - x.bytes);
@@ -359,13 +418,325 @@ std::expected<bool, std::string> Llm::RestoreEntryFor(Branch& branch,
     return miss("its layout is not this model's");
   }
   auto meta = ParseEntryMeta(entry->meta);
-  if (!meta ||
-      !(meta->packed ? (meta->count != 0 && meta->count <= entry->tokens.size())
+  if (!meta) {
+    if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
+    std::ignore = store.Drop(offer.spilled);
+    return miss(meta.error());
+  }
+  if (!meta->stages.empty()) {
+    // Multi-stage entry (R5b2f2): validate per-stage metadata, build full
+    // footprint across all stages (so ValidateFootprint passes), and read
+    // only the store blocks needed for this prefix.
+    const std::size_t stage_count = slots.stages();
+    std::size_t sum_shared = 0;
+    std::size_t sum_private = 0;
+    bool meta_ok = meta->stages.size() == stage_count && meta->blocks.empty() && meta->count != 0 &&
+                   meta->count <= entry->tokens.size() && meta->stages[0].count == meta->count;
+    for (std::size_t s = 0; meta_ok && s < stage_count; ++s) {
+      const EntryStageMeta& st = meta->stages[s];
+      sum_shared += st.shared_blocks;
+      sum_private += st.private_blocks;
+      meta_ok = st.blocks.size() == std::size_t{st.shared_blocks} + st.private_blocks &&
+                st.count <= slots.layout(s).context;
+    }
+    if (!meta_ok || sum_shared != entry->shared_blocks || sum_private != entry->private_blocks) {
+      if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
+      std::ignore = store.Drop(offer.spilled);
+      return miss("the multi-stage entry's description does not match its blocks");
+    }
+    if (position > meta->count) {
+      return miss("the requested prefix passes the entry's count");
+    }
+    if (meta->stages[0].packed && position != meta->count) {
+      return miss("a packed snapshot entry restores only at its own count");
+    }
+    for (std::size_t s = 0; s < stage_count; ++s) {
+      if (meta->stages[s].count != 0 && !meta->stages[s].packed &&
+          !en::SlotLifecycle::PerPositionOnly(slots.layout(s))) {
+        if (store_ended_) store_ended_(offer.spilled, MissReason::kIncompatibleIdentity);
+        std::ignore = store.Drop(offer.spilled);
+        return miss("a stage's packing does not match its layout");
+      }
+    }
+    struct ReadOp {
+      std::uint32_t block = 0;
+      std::uint32_t stage = 0;
+      bool whole = false;
+      bool packed = false;
+      en::LiveState::Range page{};
+      std::uint64_t extent_index = 0;
+      std::vector<en::LiveState::Range> keeps{};
+      std::vector<std::pair<en::LiveState::Range, std::uint64_t>> slices{};  // (dest, pack_offset)
+    };
+    std::vector<en::LiveState::Range> footprint;
+    std::vector<en::LiveState::Range> needed;
+    std::vector<ReadOp> ops;
+    bool any_packed_restored = false;
+    std::size_t shared_base = 0;
+    std::size_t private_base = entry->shared_blocks;
+    for (std::size_t s = 0; s < stage_count; ++s) {
+      const EntryStageMeta& st = meta->stages[s];
+      const model::StateLayoutDerived& layout = slots.layout(s);
+      const std::uint32_t s_fp_pos = std::min(position, layout.context);
+      if (layout.bytes != 0 && layout.extent == en::kPagedExtent && s_fp_pos != 0) {
+        auto used = model::UsedThrough(layout, s_fp_pos);
+        if (!used) return miss(used.error());
+        std::vector<std::uint64_t> fp_extents;
+        for (const model::StateRange& r : *used) {
+          for (std::uint64_t e = r.offset / en::kPagedExtent;
+               e * en::kPagedExtent < r.offset + r.bytes; ++e) {
+            fp_extents.push_back(e);
+          }
+        }
+        std::ranges::sort(fp_extents);
+        fp_extents.erase(std::ranges::unique(fp_extents).begin(), fp_extents.end());
+        for (const std::uint64_t e : fp_extents) {
+          footprint.push_back(
+              {.region = static_cast<std::uint32_t>(s),
+               .offset = e * en::kPagedExtent,
+               .bytes = std::min(en::kPagedExtent, layout.bytes - (e * en::kPagedExtent))});
+        }
+      }
+      const std::uint32_t s_pos =
+          s == 0 ? position : std::min({position, st.count, layout.context});
+      const bool skip_stage =
+          s != 0 && (st.count == 0 || s_pos == 0 || layout.bytes == 0 ||
+                     layout.extent != en::kPagedExtent || (st.packed && s_pos != st.count));
+      if (!skip_stage) {
+        auto s_plan = slots.EntryRestorePlan(static_cast<std::uint32_t>(s), s_pos, st.packed);
+        if (!s_plan) return miss(s_plan.error());
+        if (s_plan->is_packed) {
+          any_packed_restored = true;
+          std::vector<std::size_t> shared_pages;
+          for (std::size_t f = 0; f < s_plan->footprint.size(); ++f) {
+            if (s_plan->whole[f]) shared_pages.push_back(f);
+          }
+          if (st.shared_blocks != shared_pages.size() ||
+              st.private_blocks != s_plan->pack_extents) {
+            if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
+            std::ignore = store.Drop(offer.spilled);
+            return miss("the multi-stage snapshot's blocks do not match its count");
+          }
+          for (std::size_t i = 0; i < shared_pages.size(); ++i) {
+            if (st.blocks[i] != s_plan->extents[shared_pages[i]]) {
+              if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
+              std::ignore = store.Drop(offer.spilled);
+              return miss("the multi-stage snapshot's shared blocks do not match its layout");
+            }
+            const auto& page = s_plan->footprint[shared_pages[i]];
+            needed.push_back(page);
+            ops.push_back({.block = static_cast<std::uint32_t>(shared_base + i),
+                           .stage = static_cast<std::uint32_t>(s),
+                           .whole = true,
+                           .packed = false,
+                           .page = page,
+                           .extent_index = s_plan->extents[shared_pages[i]]});
+          }
+          std::vector<std::vector<std::pair<en::LiveState::Range, std::uint64_t>>> slices_of_pack(
+              s_plan->pack_extents);
+          for (const auto& c : s_plan->packed) {
+            const en::LiveState::Range dest{
+                .region = static_cast<std::uint32_t>(s), .offset = c.offset, .bytes = c.bytes};
+            needed.push_back(dest);
+            slices_of_pack[c.pack / en::kPagedExtent].emplace_back(dest, c.pack % en::kPagedExtent);
+          }
+          for (std::size_t p = 0; p < s_plan->pack_extents; ++p) {
+            if (st.blocks[shared_pages.size() + p] != p) {
+              if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
+              std::ignore = store.Drop(offer.spilled);
+              return miss("the multi-stage snapshot's packed blocks are out of order");
+            }
+            ops.push_back({.block = static_cast<std::uint32_t>(private_base + p),
+                           .stage = static_cast<std::uint32_t>(s),
+                           .whole = false,
+                           .packed = true,
+                           .slices = std::move(slices_of_pack[p])});
+          }
+        } else {
+          for (std::size_t f = 0; f < s_plan->extents.size(); ++f) {
+            const auto found = std::ranges::find(st.blocks, s_plan->extents[f]);
+            if (found == st.blocks.end()) {
+              return miss("a stage's blocks do not cover the prefix");
+            }
+            const std::size_t local = static_cast<std::size_t>(found - st.blocks.begin());
+            const std::uint32_t b_idx = static_cast<std::uint32_t>(
+                local < st.shared_blocks ? shared_base + local
+                                         : private_base + (local - st.shared_blocks));
+            needed.push_back(s_plan->footprint[f]);
+            ops.push_back({.block = b_idx,
+                           .stage = static_cast<std::uint32_t>(s),
+                           .whole = s_plan->whole[f],
+                           .packed = false,
+                           .page = s_plan->footprint[f],
+                           .extent_index = s_plan->extents[f],
+                           .keeps = s_plan->keeps[f]});
+          }
+        }
+      }
+      shared_base += st.shared_blocks;
+      private_base += st.private_blocks;
+    }
+    std::ranges::sort(ops, {}, &ReadOp::block);
+    std::vector<std::uint32_t> blocks;
+    blocks.reserve(ops.size());
+    for (const ReadOp& op : ops) blocks.push_back(op.block);
+    auto reads = store.BeginRestore(offer.spilled,
+                                    {.shared_blocks = 0, .with_private = false, .blocks = blocks});
+    if (!reads) return miss(std::string(spill::ToString(reads.error())));
+    const auto end_reads = [&](std::size_t from) {
+      for (std::size_t i = from; i < reads->size(); ++i) store.EndRead((*reads)[i].slot);
+    };
+    if (any_packed_restored && UsedStateBytesFor(branch) != 0) {
+      end_reads(0);
+      std::ignore = Clear(branch, prompt, conversation);
+      return miss("its branch still holds state");
+    }
+    if (auto prepared = PreparePositionRestoreFor(branch, position, position, footprint,
+                                                  KeptLayout(), /*full_footprint=*/false,
+                                                  /*mutable_ranges=*/false, needed);
+        !prepared) {
+      end_reads(0);
+      if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(prepared.error());
+      return miss(prepared.error());
+    }
+    en::FileTransfers* io = entry_io_;
+    std::vector<std::uint32_t> ring;
+    for (std::uint32_t i = 0; io != nullptr && i < io->slots(); ++i) {
+      if (io->usable(i) && !io->busy(i)) ring.push_back(i);
+    }
+    if (ring.empty() || reads->size() != ops.size()) {
+      end_reads(0);
+      std::ignore = Clear(branch, prompt, conversation);
+      return miss(ring.empty() ? "no staging for its reads" : "its reads are not its blocks");
+    }
+    std::vector<spill::EntryId> corrupt;
+    std::vector<std::byte> scratch;
+    std::string why;
+    std::vector<bool> ended(ops.size(), false);
+    const auto slot_of = [&](std::size_t r) { return ring[r % ring.size()]; };
+    const auto start = [&](std::size_t r) {
+      const spill::Transfer& t = (*reads)[r];
+      if (t.bytes > io->slot_bytes()) {
+        if (why.empty()) why = "a slot is not one block";
+        return false;
+      }
+      if (auto started = io->Start(slot_of(r), EntryFd(t.fd, /*write=*/false), t.offset, t.bytes,
+                                   /*write=*/false);
+          !started) {
+        if (why.empty()) why = started.error();
+        return false;
+      }
+      return true;
+    };
+    std::size_t issued = 0;
+    while (issued < ops.size() && issued < ring.size() && start(issued)) ++issued;
+    std::vector<std::vector<std::pair<std::uint64_t, spill::SlotRef>>> whole_by_stage(stage_count);
+    for (std::size_t r = 0; r < ops.size() && why.empty(); ++r) {
+      if (r >= issued) break;
+      const spill::Transfer& t = (*reads)[r];
+      const ReadOp& op = ops[r];
+      const std::uint32_t at = slot_of(r);
+      const en::FileTransfers::Result read = io->Wait(at);
+      std::byte* bytes = io->memory(at);
+      const std::span<const std::byte> slot_bytes(bytes, t.bytes);
+      if (read.outcome == en::FileTransfers::Outcome::kNotStarted) {
+        why = std::format("reading a slot: {}", read.why);
+      } else if (read.outcome != en::FileTransfers::Outcome::kDone) {
+        why = std::format("reading a slot: {}", read.why);
+        const auto gone = store.Corrupt(t.slot);
+        corrupt.insert(corrupt.end(), gone.begin(), gone.end());
+      } else if (!store.Verify(t, slot_bytes)) {
+        why = "a slot's digest differs from what was written";
+        const auto gone = store.Corrupt(t.slot);
+        corrupt.insert(corrupt.end(), gone.begin(), gone.end());
+      }
+      store.EndRead(t.slot);
+      ended[r] = true;
+      if (!why.empty()) break;
+      if (op.packed) {
+        for (const auto& [dest, off] : op.slices) {
+          if (off + dest.bytes > t.bytes) {
+            why = "a packed slice passes its slot";
+            break;
+          }
+          en::LiveState::CopyRetirement retirement = en::LiveState::CopyRetirement::kProven;
+          const en::LiveState::Range in[] = {dest};
+          if (auto copied = CopyCheckpointStateFor(branch, bytes + off, in, /*to_host=*/false,
+                                                   &retirement, {});
+              !copied) {
+            if (retirement == en::LiveState::CopyRetirement::kUnproven) io->Lose(at);
+            why = copied.error();
+            break;
+          }
+        }
+        if (!why.empty()) break;
+      } else {
+        if (op.page.bytes > t.bytes) {
+          why = "a slot is not one block";
+          break;
+        }
+        if (!op.whole) KeepOnly(bytes, op.page, op.keeps, scratch);
+        en::LiveState::CopyRetirement retirement = en::LiveState::CopyRetirement::kProven;
+        const en::LiveState::Range in[] = {op.page};
+        if (auto copied =
+                CopyCheckpointStateFor(branch, bytes, in, /*to_host=*/false, &retirement, {});
+            !copied) {
+          if (retirement == en::LiveState::CopyRetirement::kUnproven) io->Lose(at);
+          why = copied.error();
+          break;
+        }
+        if (op.whole) whole_by_stage[op.stage].emplace_back(op.extent_index, t.slot);
+      }
+      if (issued < ops.size() && start(issued)) ++issued;
+    }
+    for (std::size_t r = 0; r < ops.size(); ++r) {
+      if (ended[r]) continue;
+      if (r < issued) std::ignore = io->Wait(slot_of(r));
+      store.EndRead((*reads)[r].slot);
+      ended[r] = true;
+    }
+    for (const spill::EntryId id : corrupt) {
+      if (store_ended_) store_ended_(id, MissReason::kIntegrityFailure);
+    }
+    if (!why.empty()) {
+      std::ignore = Clear(branch, prompt, conversation);
+      return miss(why);
+    }
+    if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
+      std::ignore = Clear(branch, prompt, conversation);
+      return miss(completed.error());
+    }
+    if (!restored_blocks_.empty()) {
+      std::vector<catalog::ExtentId> known;
+      for (const auto& [id, block] : restored_blocks_) known.push_back(id);
+      const std::vector<bool> live = slots.Cataloged(known);
+      for (std::size_t i = 0; i < known.size(); ++i) {
+        if (!live[i]) restored_blocks_.erase(known[i]);
+      }
+    }
+    for (std::size_t s = 0; s < stage_count; ++s) {
+      if (whole_by_stage[s].empty()) continue;
+      std::vector<std::uint64_t> indices;
+      indices.reserve(whole_by_stage[s].size());
+      for (const auto& [index, ref] : whole_by_stage[s]) indices.push_back(index);
+      if (auto generations = slots.BlockGenerations(slot, indices, static_cast<std::uint32_t>(s));
+          generations) {
+        for (std::size_t i = 0; i < whole_by_stage[s].size(); ++i) {
+          restored_blocks_[(*generations)[i].first] = RestoredBlock{
+              .generation = (*generations)[i].second, .slot = whole_by_stage[s][i].second};
+        }
+      }
+    }
+    ++entry_restores_;
+    if (position < meta->count) ++partial_entry_restores_;
+    return true;
+  }
+  if (!(meta->packed ? (meta->count != 0 && meta->count <= entry->tokens.size())
                      : (meta->count == entry->tokens.size())) ||
       meta->blocks.size() != std::size_t{entry->shared_blocks} + entry->private_blocks) {
     if (store_ended_) store_ended_(offer.spilled, MissReason::kIntegrityFailure);
     std::ignore = store.Drop(offer.spilled);
-    return miss(meta ? "its description does not match its blocks" : meta.error());
+    return miss("its description does not match its blocks");
   }
   const bool per_position = en::SlotLifecycle::PerPositionOnly(slots.layout(0));
   if (!per_position && !meta->packed) {

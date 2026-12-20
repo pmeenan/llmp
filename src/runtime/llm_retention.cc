@@ -516,6 +516,17 @@ en::LiveState::SpillSizes Llm::SpillSizesOf(const Branch& branch) const {
   return sized ? *sized : whole();
 }
 
+en::SlotLifecycle::LiveBlockSets Llm::LiveBlocksOf(const Branch& branch) const {
+  CheckBranch(branch);
+  if (!runner_ || SpilledFor(branch)) return {};
+  return runner_->slots().LiveBlocksOf(Slot(branch));
+}
+
+std::vector<StateHandle> Llm::EntryClaimsOf(const Branch& branch) const {
+  CheckBranch(branch);
+  return entry_claims_ ? entry_claims_(branch) : std::vector<StateHandle>{};
+}
+
 void Llm::SourceChanged(Branch& branch, SourceChange change) {
   // Without the hook (no retention, or torn down) nothing was published.
   if (!source_change_) return;

@@ -1103,6 +1103,22 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   std::string bad_packed = text;
   bad_packed.replace(bad_packed.find(R"("packed":true)"), 13, R"("packed":1)");
   EXPECT_FALSE(rt::ParseEntryMeta(bad_packed).has_value());
+  // R5b2f2: multi-stage metadata round-trips and refuses malformed objects.
+  meta.stages = {
+      {.count = 12, .packed = false, .shared_blocks = 2, .private_blocks = 1, .blocks = {0, 1, 2}},
+      {.count = 8, .packed = true, .shared_blocks = 1, .private_blocks = 1, .blocks = {0, 0}}};
+  meta.blocks.clear();
+  const std::string ms_text = rt::EncodeEntryMeta(meta);
+  parsed = rt::ParseEntryMeta(ms_text);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_EQ(parsed->stages, meta.stages);
+  std::string bad_stage = ms_text;
+  bad_stage.replace(bad_stage.find(R"("shared":2)"), 10, R"("shared":-1)");
+  EXPECT_FALSE(rt::ParseEntryMeta(bad_stage).has_value());
+  std::string extra_stage_field = ms_text;
+  const std::size_t pos = extra_stage_field.find(R"("stages":[{)") + 11;
+  extra_stage_field.insert(pos, R"("x":1,)");
+  EXPECT_FALSE(rt::ParseEntryMeta(extra_stage_field).has_value());
 }
 
 TEST_F(ServingRetentionTest, PublishPrefixRefreshesAndSurvivesBranchEnd) {

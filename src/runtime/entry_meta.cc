@@ -142,21 +142,48 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
   out += "],";
   durable::AppendKey("packed", out);
   out += meta.packed ? "true" : "false";
-  out += '}';
+  out += ',';
+  durable::AppendKey("stages", out);
+  out += '[';
+  for (std::size_t s = 0; s < meta.stages.size(); ++s) {
+    if (s != 0) out += ',';
+    const EntryStageMeta& st = meta.stages[s];
+    out += '{';
+    durable::AppendKey("count", out);
+    durable::AppendNumber(st.count, out);
+    out += ',';
+    durable::AppendKey("packed", out);
+    out += st.packed ? "true" : "false";
+    out += ',';
+    durable::AppendKey("shared", out);
+    durable::AppendNumber(st.shared_blocks, out);
+    out += ',';
+    durable::AppendKey("private", out);
+    durable::AppendNumber(st.private_blocks, out);
+    out += ',';
+    durable::AppendKey("blocks", out);
+    out += '[';
+    for (std::size_t i = 0; i < st.blocks.size(); ++i) {
+      if (i != 0) out += ',';
+      durable::AppendNumber(st.blocks[i], out);
+    }
+    out += "]}";
+  }
+  out += "]}";
   return out;
 }
 
 std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   json::Limits limits;
   limits.max_bytes = kMostMetaBytes;
-  limits.max_depth = 4;
+  limits.max_depth = 6;
   limits.max_values = kMostMetaBytes / 2;
   auto parsed = json::Parse(text, limits);
   if (!parsed) return Bad("is not JSON");
   const json::Value root = parsed->root();
-  if (!durable::HasExactly(
-          root, {"class", "artifact", "plan", "conditioning", "rule", "lowest", "snapshots",
-                 "input_end", "scope", "session", "agent", "count", "blocks", "packed"})) {
+  if (!durable::HasExactly(root, {"class", "artifact", "plan", "conditioning", "rule", "lowest",
+                                  "snapshots", "input_end", "scope", "session", "agent", "count",
+                                  "blocks", "packed", "stages"})) {
     return Bad("is not an object of its fields");
   }
   EntryMeta out;
@@ -205,6 +232,29 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   const json::Value packed = At(root, "packed");
   if (!packed.is_bool()) return Bad("has a bad packed flag");
   out.packed = packed.boolean();
+  const json::Value stages = At(root, "stages");
+  if (!stages.is_array()) return Bad("has no stages list");
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    const json::Value s = stages.at(i);
+    if (!durable::HasExactly(s, {"count", "packed", "shared", "private", "blocks"})) {
+      return Bad("has a bad stage object");
+    }
+    const auto scount = durable::Unsigned(At(s, "count"));
+    const json::Value spacked = At(s, "packed");
+    const auto sshared = durable::Unsigned(At(s, "shared"));
+    const auto sprivate = durable::Unsigned(At(s, "private"));
+    const auto sblocks = Numbers(At(s, "blocks"));
+    if (!scount || *scount > std::numeric_limits<std::uint32_t>::max() || !spacked.is_bool() ||
+        !sshared || *sshared > std::numeric_limits<std::uint32_t>::max() || !sprivate ||
+        *sprivate > std::numeric_limits<std::uint32_t>::max() || !sblocks) {
+      return Bad("has a bad stage field");
+    }
+    out.stages.push_back({.count = static_cast<std::uint32_t>(*scount),
+                          .packed = spacked.boolean(),
+                          .shared_blocks = static_cast<std::uint32_t>(*sshared),
+                          .private_blocks = static_cast<std::uint32_t>(*sprivate),
+                          .blocks = *sblocks});
+  }
   const json::Value session = At(root, "session");
   const json::Value agent = At(root, "agent");
   if (!session.is_null()) {

@@ -115,7 +115,9 @@ std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
     // A spill that failed stops the ask; what it freed part way still
     // counts.
     spilled += MeasuredFree(v.model->paged_node(), [&]() -> std::optional<std::uint64_t> {
-      const auto done = spill ? spill(*v.branch) : v.model->SpillIdle(*v.branch);
+      const auto done = spill ? spill(*v.branch)
+                              : v.model->SpillIdle(*v.branch, /*try_store=*/true,
+                                                   /*may_delete=*/false);
       went = (done && v.branch->spilled()) ||
              (v.model->ResidentStateBytes(*v.branch) == 0 && !v.branch->spilled());
       return went ? bytes : 0;

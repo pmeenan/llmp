@@ -229,7 +229,8 @@ bool Server::WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint
 
 std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
                                              const RetainedEntry& entry, SpillView view,
-                                             std::uint64_t most_writes) {
+                                             std::uint64_t most_writes, bool may_delete,
+                                             std::uint64_t reserved_writes) {
   ServingRetention* retention = retention_entries();
   const RetainedEntry* e = &entry;
   const RuntimeTuningRecord& tuning = pager_tuning_.record();
@@ -249,6 +250,11 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
   const auto used_at = Clock::now() - std::chrono::duration_cast<Clock::duration>(age);
   const std::int64_t used_ms = serving_support::NowUnixMs() -
                                std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+  std::vector<EntryStageMeta> stage_meta;
+  stage_meta.reserve(v.stage_counts.size());
+  for (const std::uint32_t sc : v.stage_counts) {
+    stage_meta.push_back({.count = sc});
+  }
   if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
     reason = MissReason::kIncompatibleIdentity;
   } else if (auto plan =
@@ -260,7 +266,9 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
                                                    .scope = e->scope,
                                                    .affinity = e->affinity,
                                                    .count = static_cast<std::uint32_t>(v.count),
-                                                   .blocks = {}});
+                                                   .blocks = {},
+                                                   .packed = false,
+                                                   .stages = std::move(stage_meta)});
              !plan) {
     Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({})", owner.name(),
                     e->length(), plan.error()));
@@ -278,6 +286,14 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
     // every block. Its known blocks are held meanwhile, so making room
     // never frees (or credits) one it claims.
     const std::uint64_t writes = plan->held.new_bytes;
+    const std::uint64_t gate_writes =
+        reserved_writes > std::numeric_limits<std::uint64_t>::max() - writes
+            ? std::numeric_limits<std::uint64_t>::max()
+            : writes + reserved_writes;
+    const std::uint64_t gate_reads =
+        reserved_writes > std::numeric_limits<std::uint64_t>::max() - plan->read_bytes
+            ? std::numeric_limits<std::uint64_t>::max()
+            : plan->read_bytes + reserved_writes;
     const auto now = Clock::now();
     // What a restore saves: the positions its state holds (a snapshot
     // entry's count, R5b5, not its generated tail, which is prefilled).
@@ -291,18 +307,21 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
       // More than its caller's bound (a conversation whose slot's file
       // would write less): nothing changed, no room made.
       refused = MissReason::kWriteBudget;
-    } else if (writes != 0 && !spill_writes_.WorthSpilling(
-                                  recompute, static_cast<double>(writes) / spill_rate,
-                                  static_cast<double>(plan->read_bytes) / restore_rate, now)) {
+    } else if (gate_writes != 0 && !spill_writes_.WorthSpilling(
+                                       recompute, static_cast<double>(gate_writes) / spill_rate,
+                                       static_cast<double>(gate_reads) / restore_rate, now)) {
       refused = MissReason::kWriteBudget;
-    } else if (!spill_writes_.Covers(writes, now)) {
+    } else if (!spill_writes_.Covers(gate_writes, now)) {
       // Asked before making room: nothing is deleted for a write the
       // budget refuses.
       refused = MissReason::kWriteBudget;
-    } else if (writes != 0 && !KeepWithinSpillBudget(writes, view, used_at)) {
+    } else if (writes != 0 && !(may_delete ? KeepWithinSpillBudget(writes, view, used_at)
+                                           : TurnCheckpointFits(spill_budget_, SpilledBytes(view),
+                                                                TurnCheckpointBytes(), writes))) {
       // S_spill (the slots' files and the store together) cannot hold
       // its new blocks without deleting a more recently used spill
-      // (one that writes nothing asks no room).
+      // (one that writes nothing asks no room; with may_delete false,
+      // cohort room refuses rather than deleting anything).
       refused = MissReason::kSpillFull;
     } else if (retention->index().Get(v.id) == nullptr) {
       // Ended while room was made (a deletion's hooks): nothing to
@@ -359,12 +378,15 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
 }
 
 bool Server::ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_t most_writes,
-                                   SpillView view) {
+                                   SpillView view, bool may_delete, std::uint64_t reserved_writes) {
   ServingRetention* retention = retention_entries();
   if (retention == nullptr || entry_store_ == nullptr || spill_budget_ == 0 ||
       !owner.has_entry_store()) {
     return false;
   }
+  // Exclude this branch's own kept spill file from S_spill room-making:
+  // a successful move drops it right after (R5b2f1 review residual).
+  if (view.spilling == nullptr) view.spilling = &branch;
   // The entry resting on it at its whole length, holding its whole state
   // (the conversation's own: its tokens are the branch's history).
   // Published shared-prefix entries are detached snapshots (attached = false)
@@ -378,7 +400,7 @@ bool Server::ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_
   // for it), or refused with the entry left resting on the branch, whose
   // own spill then decides.
   // Never more than its slot's file would write (Llm::SpillOntoStore).
-  if (SpillEntry(owner, *lead, *e, view, most_writes)) return false;
+  if (SpillEntry(owner, *lead, *e, view, most_writes, may_delete, reserved_writes)) return false;
   NotePersistableReclaim();  // moved for room or at a stop: as a spill
   return true;
 }
@@ -898,6 +920,348 @@ struct Server::Reclamation {
     return server.node_.Load(again, std::format("{}'s parked state back", owner.name()), log);
   }
 
+  // Plan-time group credit (M6 R5b2f2): a resident unleased block shared by
+  // two or more candidate holders (idle branches via home/alias, or detached
+  // retained-entry candidates) is credited to neither alone, so attach a
+  // SharedBlockRef to every holder candidate when all holders of the block
+  // are present in this gather (including idle branches whose own
+  // `sizes.frees` was 0 and detached entries whose blocks are all aliased).
+  void AddSharedBlockGroups(std::vector<memory::ReclaimCandidate>& candidates) {
+    struct BranchInfo {
+      std::uint32_t owner = 0;
+      std::size_t slot = 0;
+      Llm* model = nullptr;
+      Llm::Branch* branch = nullptr;
+      std::optional<std::size_t> candidate_idx;
+      memory::ReclaimCandidate provisional;
+      engine::SlotLifecycle::LiveBlockSets blocks;
+      std::vector<StateHandle> resting_claims;
+      bool will_drop = false;
+      std::uint64_t spill_writes = 0;
+      std::uint64_t spill_restores = 0;
+      double room_seconds = 0.0;
+    };
+    struct EntryInfo {
+      EntryId id = 0;
+      StateHandle claim = 0;
+      std::optional<std::size_t> candidate_idx = std::nullopt;
+      memory::ReclaimCandidate provisional{};
+      const std::vector<catalog::ExtentId>* detached_extents = nullptr;
+    };
+    std::vector<BranchInfo> branches;
+    std::vector<EntryInfo> entries;
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::size_t> idle_idx;
+    std::map<std::uint64_t, std::size_t> entry_idx;
+    for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+      const auto& c = candidates[ci];
+      if (c.held) continue;
+      if (c.kind == memory::ReclaimKind::kIdleState && c.id != kParkedModel) {
+        idle_idx.emplace(std::pair(c.owner, c.id), ci);
+      } else if (c.kind == memory::ReclaimKind::kRetainedEntry) {
+        entry_idx.emplace(c.id, ci);
+      }
+    }
+    // Gather eligible idle non-spilled branches across active LLM models.
+    for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
+      Served* active = server.models_[i].get();
+      if (!active->residency().active || !active->llm()) continue;
+      auto& l = static_cast<Llm&>(*active);
+      const bool is_running = Running(active);
+      for (std::size_t slot = 0; slot < l.branches(); ++slot) {
+        auto b = l.branch(slot);
+        if (!b || *b == spare || !l.BranchIdle(**b) || (*b)->history().empty() ||
+            l.SpilledStateBytes(**b) != 0) {
+          continue;
+        }
+        engine::SlotLifecycle::LiveBlockSets blocks = l.LiveBlocksOf(**b);
+        if (blocks.own.empty() && blocks.mapped.empty()) continue;
+        BranchInfo info{.owner = i,
+                        .slot = slot,
+                        .model = &l,
+                        .branch = *b,
+                        .candidate_idx = std::nullopt,
+                        .provisional = {},
+                        .blocks = std::move(blocks),
+                        .resting_claims = l.EntryClaimsOf(**b)};
+        if (const auto it = idle_idx.find({i, slot}); it != idle_idx.end()) {
+          info.candidate_idx = it->second;
+        } else {
+          // Was skipped by AddIdleStateCandidates because sizes.frees == 0:
+          // build a provisional candidate if it is reclaimable.
+          const engine::LiveState::SpillSizes sizes = l.SpillSizesOf(**b);
+          std::optional<double> room;
+          if (sizes.file <= server.spill_budget_) {
+            if (server.SpillWriteAdmits(l, **b, sizes.writes, sizes.restores)) {
+              room = server.SpillRoomSeconds(sizes.file, {.spilling = *b});
+            }
+          }
+          info.will_drop = !room.has_value();
+          if (info.will_drop && (*b)->HeldByContinuation()) continue;
+          info.spill_writes = sizes.writes;
+          info.spill_restores = sizes.restores;
+          info.room_seconds = room.value_or(0.0);
+          info.provisional = memory::ReclaimCandidate{
+              .kind = memory::ReclaimKind::kIdleState,
+              .owner = i,
+              .id = slot,
+              .bytes = 0,
+              .last_use = static_cast<std::uint64_t>(l.LastUsed(**b).time_since_epoch().count()),
+              .restore_seconds = info.will_drop
+                                     ? static_cast<double>((*b)->history().size()) *
+                                           l.settings().recompute_ms_per_token.value / 1000.0
+                                     : (static_cast<double>(sizes.writes) / spill_rate) +
+                                           (static_cast<double>(sizes.restores) / restore_rate) +
+                                           info.room_seconds,
+              .running = is_running};
+          memory::SetUse(info.provisional, l.LastStamp(**b));
+        }
+        branches.push_back(std::move(info));
+      }
+    }
+    // Gather detached retained entries (existing candidates AND provisional
+    // ones whose blocks are all aliased by idle branches, so a block held by
+    // an idle fork and a detached entry is credited when both go).
+    std::map<const void*, std::pair<std::uint32_t, std::vector<catalog::ExtentId>>> detached;
+    for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
+      Served* m = server.models_[i].get();
+      if (!m->residency().active || !m->llm()) continue;
+      const auto& l = static_cast<const Llm&>(*m);
+      if (auto blocks = l.DetachedState(); !blocks.empty()) {
+        detached.emplace(static_cast<const void*>(&l), std::pair(i, std::move(blocks)));
+      }
+    }
+    ServingRetention* retention = server.retention_entries();
+    if (retention != nullptr && !detached.empty()) {
+      const std::vector<EntryVictim> victims = retention->Victims(RetentionClock::now());
+      std::map<EntryId, std::size_t> victim_rank;
+      for (std::size_t rank = 0; rank < victims.size(); ++rank) {
+        victim_rank.emplace(victims[rank].id, rank);
+      }
+      std::set<EntryId> covered;
+      for (const auto& [lead_id, ci] : entry_idx) {
+        std::vector<EntryId> ids{lead_id};
+        if (const auto g = entry_groups.find(lead_id); g != entry_groups.end()) {
+          ids = g->second;
+        }
+        for (const EntryId id : ids) {
+          covered.insert(id);
+          const auto vr = victim_rank.find(id);
+          if (vr == victim_rank.end()) continue;
+          const EntryVictim& v = victims[vr->second];
+          if (v.claim == 0) continue;
+          entries.push_back({.id = id, .claim = v.claim, .candidate_idx = ci, .provisional = {}});
+        }
+      }
+      std::set<StateHandle> branch_resting_claims;
+      for (const BranchInfo& info : branches) {
+        branch_resting_claims.insert(info.resting_claims.begin(), info.resting_claims.end());
+      }
+      for (std::size_t rank = 0; rank < victims.size(); ++rank) {
+        const EntryVictim& v = victims[rank];
+        if (v.claim == 0 || covered.contains(v.id) || branch_resting_claims.contains(v.claim)) {
+          continue;
+        }
+        const auto d_it = detached.find(v.source.model);
+        if (d_it == detached.end()) continue;
+        const std::uint32_t owner = d_it->second.first;
+        const auto& l = static_cast<const Llm&>(*server.models_[owner]);
+        entries.push_back(
+            {.id = v.id,
+             .claim = v.claim,
+             .candidate_idx = std::nullopt,
+             .provisional = EntryReclaimCandidate(v, rank, owner, /*bytes=*/0,
+                                                  l.settings().recompute_ms_per_token.value,
+                                                  Running(server.models_[owner].get())),
+             .detached_extents = &d_it->second.second});
+      }
+    }
+    if (branches.empty() && entries.empty()) return;
+    // Live own extents of branches that are NOT eligible candidates
+    // (busy, spare, unspillable): gathered outside the catalog lock (D-007).
+    std::set<catalog::ExtentId> non_candidate_own;
+    {
+      std::set<std::pair<const Llm*, const Llm::Branch*>> candidate_branches;
+      for (const BranchInfo& info : branches) candidate_branches.emplace(info.model, info.branch);
+      for (const auto& m : server.models_) {
+        if (!m->residency().active || !m->llm()) continue;
+        auto& l = static_cast<Llm&>(*m);
+        for (std::size_t s = 0; s < l.branches(); ++s) {
+          const auto b = l.branch(s);
+          if (!b || l.SpilledStateBytes(**b) != 0 || candidate_branches.contains({&l, *b})) {
+            continue;
+          }
+          const auto own = l.LiveBlocksOf(**b).own;
+          non_candidate_own.insert(own.begin(), own.end());
+        }
+      }
+    }
+    // Map each extent to its home branch and alias branches.
+    std::map<catalog::ExtentId, std::size_t> home_of;
+    std::map<catalog::ExtentId, std::vector<std::size_t>> aliases_of;
+    std::set<catalog::ExtentId> interesting;
+    for (std::size_t bi = 0; bi < branches.size(); ++bi) {
+      for (const catalog::ExtentId id : branches[bi].blocks.own) {
+        home_of.try_emplace(id, bi);
+      }
+      for (const catalog::ExtentId id : branches[bi].blocks.mapped) {
+        aliases_of[id].push_back(bi);
+        interesting.insert(id);
+      }
+    }
+    struct Holder {
+      bool is_entry = false;
+      std::size_t idx = 0;  // branch index or entries[] index
+      auto operator<=>(const Holder&) const noexcept = default;
+    };
+    std::map<std::vector<Holder>, std::uint64_t> groups;
+    const auto analyzed = server.node_.Call(
+        [&]() -> Status {
+          const catalog::Catalog& catalog = server.node_.catalog();
+          // Claims resting on each branch (dropped automatically if that branch spills).
+          std::map<catalog::ExtentId, std::vector<std::size_t>> resting_by_extent;
+          for (std::size_t bi = 0; bi < branches.size(); ++bi) {
+            for (const StateHandle h : branches[bi].resting_claims) {
+              const auto closure = catalog.ClaimClosure(catalog::ClaimFromHandle(h));
+              if (!closure) continue;
+              for (const auto& [extent, gen] : closure->extents) {
+                (void)gen;
+                resting_by_extent[extent].push_back(bi);
+              }
+            }
+          }
+          // Claims belonging to detached entries (existing or provisional).
+          std::map<catalog::ExtentId, std::vector<std::size_t>> entry_by_extent;
+          for (std::size_t ei = 0; ei < entries.size(); ++ei) {
+            const EntryInfo& info = entries[ei];
+            const auto closure = catalog.ClaimClosure(catalog::ClaimFromHandle(info.claim));
+            if (!closure) continue;
+            for (const auto& [extent, gen] : closure->extents) {
+              (void)gen;
+              if (info.detached_extents != nullptr &&
+                  !std::ranges::binary_search(*info.detached_extents, extent)) {
+                continue;
+              }
+              entry_by_extent[extent].push_back(ei);
+              interesting.insert(extent);
+            }
+          }
+          for (const catalog::ExtentId extent : interesting) {
+            if (protected_ids.contains(extent)) continue;
+            const auto view = catalog.Describe(extent);
+            if (!view || view->state != catalog::ExtentState::kResident || view->leases != 0 ||
+                view->registrations != 0) {
+              continue;
+            }
+            const auto home_it = home_of.find(extent);
+            const auto alias_it = aliases_of.find(extent);
+            const std::size_t alias_count =
+                alias_it == aliases_of.end() ? 0 : alias_it->second.size();
+            if (alias_count != view->places) continue;
+            // If the extent is currently mapped in its home slot, that home
+            // branch must be one of our eligible candidates; otherwise the
+            // home branch is busy/spare/unspillable and cannot release it.
+            // An extent absent from `home_of` is freeable only when not owned
+            // by a live non-candidate branch (checked via `non_candidate_own`).
+            std::vector<Holder> holders;
+            if (home_it != home_of.end()) {
+              holders.push_back({.is_entry = false, .idx = home_it->second});
+            }
+            if (alias_it != aliases_of.end()) {
+              for (const std::size_t bi : alias_it->second) {
+                holders.push_back({.is_entry = false, .idx = bi});
+              }
+            }
+            // Match every claim on `extent`: resting claims count only if
+            // their branch is already in `holders`; detached kRetainedEntry
+            // claims add their entry holder to `holders`.
+            std::uint32_t matched_claims = 0;
+            if (const auto r_it = resting_by_extent.find(extent); r_it != resting_by_extent.end()) {
+              for (const std::size_t bi : r_it->second) {
+                const bool branch_included = std::ranges::any_of(
+                    holders, [&](const Holder& h) { return !h.is_entry && h.idx == bi; });
+                if (branch_included) ++matched_claims;
+              }
+            }
+            if (const auto e_it = entry_by_extent.find(extent); e_it != entry_by_extent.end()) {
+              matched_claims += static_cast<std::uint32_t>(e_it->second.size());
+              for (const std::size_t ei : e_it->second) {
+                holders.push_back({.is_entry = true, .idx = ei});
+              }
+            }
+            if (matched_claims != view->claims) continue;
+            std::ranges::sort(holders);
+            holders.erase(std::ranges::unique(holders).begin(), holders.end());
+            if (holders.size() < 2) continue;
+            // Verify the home isn't a live non-candidate branch.
+            if (home_it == home_of.end() && non_candidate_own.contains(extent)) continue;
+            groups[holders] += view->descriptor.size.value();
+          }
+          return {};
+        },
+        "grouping shared state blocks across reclaim candidates");
+    if (!analyzed) return;
+    // Sum each provisional branch's credited share so KindCosts is not biased
+    // toward 0.0 when sizes.writes / sizes.restores are 0.
+    std::map<std::size_t, double> branch_share;
+    for (const auto& [holders, bytes] : groups) {
+      if (bytes == 0) continue;
+      const double per_member = static_cast<double>(bytes) / static_cast<double>(holders.size());
+      for (const Holder& h : holders) {
+        if (!h.is_entry && !branches[h.idx].candidate_idx) {
+          branch_share[h.idx] += per_member;
+        }
+      }
+    }
+    std::uint64_t next_group = 1;
+    for (const auto& [holders, bytes] : groups) {
+      if (bytes == 0) continue;
+      const std::uint64_t group_id = next_group++;
+      std::set<std::size_t> attached_candidates;
+      for (const Holder& h : holders) {
+        std::size_t ci = 0;
+        if (h.is_entry) {
+          EntryInfo& info = entries[h.idx];
+          if (!info.candidate_idx) {
+            info.candidate_idx = candidates.size();
+            candidates.push_back(std::move(info.provisional));
+          }
+          ci = *info.candidate_idx;
+        } else {
+          BranchInfo& info = branches[h.idx];
+          if (!info.candidate_idx) {
+            if (!info.will_drop) {
+              const double share = branch_share[h.idx];
+              const double w =
+                  info.spill_writes != 0 ? static_cast<double>(info.spill_writes) : share;
+              const double r =
+                  info.spill_restores != 0 ? static_cast<double>(info.spill_restores) : share;
+              info.provisional.restore_seconds =
+                  (w / spill_rate) + (r / restore_rate) + info.room_seconds;
+            }
+            info.candidate_idx = candidates.size();
+            candidates.push_back(std::move(info.provisional));
+          }
+          ci = *info.candidate_idx;
+        }
+        // Two entries belonging to one existing entry_group map to one
+        // candidate: never count the same candidate twice for one group.
+        if (attached_candidates.insert(ci).second) {
+          candidates[ci].shared_blocks.push_back({.group = group_id, .bytes = bytes, .members = 0});
+        }
+      }
+      const auto distinct_members = static_cast<std::uint32_t>(attached_candidates.size());
+      for (const std::size_t ci : attached_candidates) {
+        auto& ref = candidates[ci].shared_blocks.back();
+        ref.members = distinct_members;
+      }
+      if (distinct_members < 2) {
+        for (const std::size_t ci : attached_candidates) {
+          candidates[ci].shared_blocks.pop_back();
+        }
+      }
+    }
+  }
+
   // Retained entries (M6 R6) whose ending frees memory: the blocks their
   // source model's branches let go (detached) that their claims alone hold
   // (no other claim, lease, registration or place: freeable), so admitted
@@ -1182,7 +1546,10 @@ struct Server::Reclamation {
           candidates);
       if (!Running(active) && active != server.current_) AddParkedCandidate(i, candidates);
     }
-    if (states) AddEntryCandidates(candidates);
+    if (states) {
+      AddEntryCandidates(candidates);
+      AddSharedBlockGroups(candidates);
+    }
     cost = memory::KindCosts(candidates);
     if (below_kind) {
       // What the charge would cost to restore a GiB: its kind's measured

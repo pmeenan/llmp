@@ -29,6 +29,15 @@
 
 namespace llmp::runtime {
 
+struct EntryStageMeta {
+  std::uint32_t count = 0;              // sealed positions this stage holds (0: none claimed)
+  bool packed = false;                  // private blocks hold packed snapshot copies
+  std::uint32_t shared_blocks = 0;      // count of shared whole blocks for this stage
+  std::uint32_t private_blocks = 0;     // count of private blocks for this stage
+  std::vector<std::uint64_t> blocks{};  // region (or pack order) indices, shared then private
+  bool operator==(const EntryStageMeta&) const noexcept = default;
+};
+
 struct EntryMeta {
   EntryClass entry_class = EntryClass::kContinuation;
   PrefixDomain domain;
@@ -39,6 +48,8 @@ struct EntryMeta {
   std::uint32_t count = 0;            // the positions its blocks hold
   std::vector<std::uint64_t> blocks;  // each store block's region (or pack order) index
   bool packed = false;                // R5b5: private blocks hold packed snapshot copies
+  // R5b2f2: per-stage metadata for multi-stage entries (empty for single-stage).
+  std::vector<EntryStageMeta> stages{};
 };
 
 std::string EncodeEntryMeta(const EntryMeta& meta);

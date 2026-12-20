@@ -1103,8 +1103,10 @@ class Llm : public Served {
   // `try_store` (R5b2f): it first tries the entry store (SpillOntoStore);
   // a caller that already asked it and was refused passes false, so the
   // fallback is its slot's file alone (never a second store write, nor
-  // its charge, nor its copies again).
-  Status SpillIdle(Branch& branch, bool try_store = true);
+  // its charge, nor its copies again). `may_delete` (R5b2f2): false when
+  // the caller (cohort room) must not delete other spilled state or
+  // checkpoints to make room in S_spill.
+  Status SpillIdle(Branch& branch, bool try_store = true, bool may_delete = true);
   // Whether SpillIdle would spill the branch's state exactly (idle, known
   // contents, resident and not spilled yet), never clear it.
   bool SpillsIdle(const Branch& branch) const;
@@ -1127,17 +1129,21 @@ class Llm : public Served {
   // write-back's included) goes onto the store only if that writes no
   // more than its file's spill would (only its changed blocks): a block
   // its file holds is never written again (D-055).
-  bool SpillOntoStore(Branch& branch);
+  bool SpillOntoStore(Branch& branch, bool may_delete = true);
   // Whether the branch is such a conversation as far as the model sees:
-  // idle, settled and usable, one stage of per-position state only (what a
-  // retained entry holds whole, R5b2b), its positions its history, no turn
-  // checkpoint and no continuation holding it, nothing borrowing it, no
-  // block it maps a spilled source's (its file spill releases those). The
-  // entry itself is the server's to find (set_onto_store).
+  // idle, settled and usable, per-position state only across all stages
+  // (what a retained entry holds whole, R5b2b/R5b6/R5b2f2), its positions
+  // its history, no turn checkpoint and no continuation holding it, nothing
+  // borrowing it. A fork mapping blocks of a file-spilled source is
+  // allowed (R5b2f2: orphaned home write-backs are charged and released).
+  // The entry itself is the server's to find (set_onto_store).
   bool MovesOntoStore(const Branch& branch) const;
-  // The hook: the branch, and the most it may newly write onto the store
-  // (SpillOntoStore's bound; the largest value: none).
-  using OntoStoreHook = std::function<bool(Branch&, std::uint64_t most_writes)>;
+  // The hook: the branch, the most it may newly write onto the store
+  // (SpillOntoStore's bound; the largest value: none), whether room
+  // making may delete older spills or checkpoints (`may_delete`, R5b2f2),
+  // and any orphaned-home write-back bytes charged right after (R5b2f2).
+  using OntoStoreHook = std::function<bool(Branch&, std::uint64_t most_writes, bool may_delete,
+                                           std::uint64_t reserved_writes)>;
   void set_onto_store(OntoStoreHook hook) { onto_store_ = std::move(hook); }
   // Whether a branch is idle: no session open, its state not leased by a
   // request open on the model's stream.
@@ -1174,6 +1180,11 @@ class Llm : public Served {
   // spill drops them) and what its restore reads back (the value gate's).
   // Falls back to the whole used state where the catalog cannot size it.
   engine::LiveState::SpillSizes SpillSizesOf(const Branch& branch) const;
+  // R5b2f2: resident own and mapped blocks of a non-spilled branch (for
+  // plan-time shared-block group credit across resident holders).
+  engine::SlotLifecycle::LiveBlockSets LiveBlocksOf(const Branch& branch) const;
+  // R5b2f2: claims of entries resting on `branch` (dropped when it spills).
+  std::vector<StateHandle> EntryClaimsOf(const Branch& branch) const;
   // What of `tokens` a prompt on `branch` would reuse, as its first unit
   // decides (host-only): its live history when the prompt continues it,
   // else the latest turn checkpoint inside their common prefix; 0 when
@@ -1908,6 +1919,7 @@ class Llm : public Served {
     std::vector<engine::SlotLifecycle::EntryExtent> shared;
     std::vector<engine::SlotLifecycle::EntryExtent> privates;
     engine::SlotLifecycle::EntryRestore keep;
+    std::vector<engine::SlotLifecycle::EntryRestore> stage_keeps;  // R5b2f2: multi-stage
     spill::Holding held;
     std::uint64_t read_bytes = 0;
     bool stopped = false;  // a staging copy's end unproven: nothing more written
@@ -2106,6 +2118,7 @@ class Llm : public Served {
   // The runner, after Setup (the tests' and the report's view).
   const engine::ModelRunner& runner() const { return *runner_; }
   engine::ModelRunner& runner() { return *runner_; }
+  std::size_t state_stages() const { return runner_ ? runner_->slots().stages() : 0; }
   engine::PagedNode* paged_node() const { return node_; }
   const model::Batching& batching_caps() const { return caps_; }
   // Units run so far: joined prefill steps and their rows, generation
@@ -2424,7 +2437,7 @@ class Llm : public Served {
     branch.capacity_refused_ = refused;
   }
   // Discards an unselected branch's native state (Branch::ReleaseIdleState).
-  Status ReleaseIdleStateFor(Branch& branch);
+  Status ReleaseIdleStateFor(Branch& branch, bool may_write_orphaned = false);
   // A branch's native state spilled to its slot's spill file, and restored
   // (a clean capacity refusal: StateRefusedFor true, still spilled);
   // whether it is spilled, and what its spill holds; whether a request
@@ -2617,7 +2630,7 @@ class Llm : public Served {
   Status ReleaseIdleState(Branch& branch);
   Status DropUnwritten(Branch& branch);
   // ReleaseIdleState's and DropUnwritten's release, whoever holds it.
-  Status DropState(Branch& branch);
+  Status DropState(Branch& branch, bool may_write_orphaned = false);
   void Forget(Branch& branch, const PromptSession* prompt = nullptr);
   // R5b2c: the branch's state becomes a spilled entry's at `offer.reuse`
   // positions, read from the entry store slot by slot (each checked
@@ -2706,7 +2719,7 @@ class Llm : public Served {
   // Restores the branch's spilled state (a prompt's first unit): a clean
   // capacity refusal sets `refused`, the branch still spilled.
   Status RestoreSpilled(Branch& branch, bool& refused);
-  Status Spill(Branch& branch, bool set_aside, bool try_store = false);
+  Status Spill(Branch& branch, bool set_aside, bool try_store = false, bool may_delete = true);
 
   std::filesystem::path checkpoint_directory_;
   Kept kept_;
@@ -3588,14 +3601,19 @@ class Server {
   // changed).
   std::optional<MissReason> SpillEntry(
       Llm& owner, const EntryVictim& v, const RetainedEntry& entry, SpillView view,
-      std::uint64_t most_writes = std::numeric_limits<std::uint64_t>::max());
+      std::uint64_t most_writes = std::numeric_limits<std::uint64_t>::max(), bool may_delete = true,
+      std::uint64_t reserved_writes = 0);
   // R5b2f (Llm::SpillOntoStore's hook): an idle conversation's entry at
   // its whole length spilled onto the entry store in its branch's place
   // (SpillEntry, under its gates); true if it went, the caller then
   // dropping the branch's state; false with nothing changed. At most
   // `most_writes` newly written (Llm::SpillOntoStore's bound).
+  // `may_delete` (R5b2f2): false refuses instead of deleting older spills.
+  // `reserved_writes` (R5b2f2): orphaned-home write-back bytes the caller
+  // will charge right after a successful move.
   bool ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_t most_writes,
-                             SpillView view = {});
+                             SpillView view = {}, bool may_delete = true,
+                             std::uint64_t reserved_writes = 0);
   // R5b6 (Llm::CapturePrefixEntry's hook): snapshots and publishes a
   // shared-prefix entry over blocks at `boundary` under `request_id`'s
   // ticket, refreshing an equal existing entry without copying. Returns true

@@ -50,6 +50,7 @@ class EntrySpillTest : public LlmFixture {
   void SetUp() override {
     LlmFixture::SetUp();
     cell_bytes_ = 8192;  // 256 positions an extent
+    drafter_cell_bytes_ = 8192;
     extent_layouts_ = true;
     Start(/*drafters=*/false, /*speculate=*/false);
     store_root_ = root_ / "entry-spill";
@@ -379,10 +380,13 @@ TEST_F(EntrySpillTest, AConversationThatIsItsEntryMovesOntoTheStore) {
   bool accept = false;
   int asked = 0;
   std::uint64_t stored = 0;
-  llm_->set_onto_store([&](rt::Llm::Branch& branch, std::uint64_t most) {
+  llm_->set_onto_store([&](rt::Llm::Branch& branch, std::uint64_t most, bool may_delete,
+                           std::uint64_t reserved_writes) {
     ++asked;
     EXPECT_EQ(&branch, &BranchAt(0));
     EXPECT_EQ(most, std::numeric_limits<std::uint64_t>::max()) << "it keeps no slot's file";
+    EXPECT_TRUE(may_delete);
+    EXPECT_EQ(reserved_writes, 0U);
     if (!accept) return false;
     auto plan = Prepare(blocks->claim, tokens);
     if (!plan) return false;
@@ -433,7 +437,7 @@ TEST_F(EntrySpillTest, AConversationTheStoreRefusesSpillsToItsSlotsFile) {
   ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
   Close();
   int asked = 0;
-  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t, bool, std::uint64_t) {
     ++asked;
     return false;
   });
@@ -479,7 +483,7 @@ TEST_F(EntrySpillTest, AConversationKeepingItsSlotsFileBoundsItsStoreWrites) {
   const auto sizes = llm_->SpillSizesOf(BranchAt(0));
   ASSERT_LT(sizes.writes, sizes.frees) << "its file holds its unchanged blocks";
   std::uint64_t bound = 0;
-  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t most) {
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t most, bool, std::uint64_t) {
     bound = most;
     return false;  // as the server refuses a store spill past it
   });
@@ -495,12 +499,10 @@ TEST_F(EntrySpillTest, AConversationKeepingItsSlotsFileBoundsItsStoreWrites) {
   llm_->set_entry_claims({});
 }
 
-// R5b2f review: a fork mapping blocks of a source spilled to its file
-// (left resident to the fork's places, LeaveShared) is not moved onto the
-// store: its drop would leave those blocks resident with no holder. Its
-// file spill releases them (ReleaseOrphanedHomes), every block it is
-// credited for freed.
-TEST_F(EntrySpillTest, AForkOfASpilledSourceSpillsToItsFileNotTheStore) {
+// R5b2f2 (R5b2f1 review residual): a fork mapping blocks of a source spilled
+// to its file moves onto the store too, reserving and charging any unsaved
+// orphaned-home write-backs and releasing clean orphaned homes unwritten.
+TEST_F(EntrySpillTest, AForkOfASpilledSourceMovesOntoTheStoreAndReleasesOrphanedHomes) {
   const auto tokens = Prompt(kTokens, 25);
   std::vector<float> head;
   std::uint32_t reused = 0;
@@ -516,12 +518,26 @@ TEST_F(EntrySpillTest, AForkOfASpilledSourceSpillsToItsFileNotTheStore) {
   ASSERT_EQ(reused, kTokens) << "forked from its idle peer";
   ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());  // no hook: its file
   ASSERT_TRUE(BranchAt(0).spilled());
+  const auto sizes = llm_->SpillSizesOf(BranchAt(1));
+  ASSERT_GT(sizes.orphaned_writes, 0U) << "source left unsaved blocks behind for the fork";
+  llm_->set_spill_writes({.charge =
+                              [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t) {
+                                return budget_->TryCharge(bytes, SpillWriteBudget::Clock::now());
+                              },
+                          .admits = {},
+                          .wrote = {},
+                          .pressure = {}});
+  const std::uint64_t avail_before = Available();
   int asked = 0;
-  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
-    ++asked;
-    return true;  // a store that takes anything (the branch's state then dropped)
-  });
-  EXPECT_FALSE(llm_->MovesOntoStore(BranchAt(1))) << "it maps the spilled source's blocks";
+  std::uint64_t reserved = 999;
+  llm_->set_onto_store(
+      [&](rt::Llm::Branch& branch, std::uint64_t, bool, std::uint64_t reserved_writes) {
+        ++asked;
+        EXPECT_EQ(&branch, &BranchAt(1));
+        reserved = reserved_writes;
+        return true;
+      });
+  EXPECT_TRUE(llm_->MovesOntoStore(BranchAt(1))) << "orphaned homes are charged and released";
   const auto occupancy = [&]() {
     std::uint64_t total = 0;
     EXPECT_TRUE(node_->Call(
@@ -532,13 +548,38 @@ TEST_F(EntrySpillTest, AForkOfASpilledSourceSpillsToItsFileNotTheStore) {
         "the test's occupancy"));
     return total;
   };
-  const auto sizes = llm_->SpillSizesOf(BranchAt(1));
   const std::uint64_t before = occupancy();
+  const auto stats_before = llm_->spill_stats();
   ASSERT_TRUE(llm_->SpillIdle(BranchAt(1)).has_value());
-  EXPECT_EQ(asked, 0);
-  EXPECT_TRUE(BranchAt(1).spilled()) << "its slot's file";
+  EXPECT_EQ(asked, 1);
+  EXPECT_EQ(reserved, sizes.orphaned_writes);
+  EXPECT_EQ(avail_before - Available(), sizes.orphaned_writes);
+  EXPECT_EQ(llm_->spill_stats().onto_store, stats_before.onto_store + 1);
+  EXPECT_FALSE(BranchAt(1).spilled()) << "moved onto the store, not its file";
   EXPECT_EQ(before - occupancy(), sizes.frees)
       << "its own blocks and the source's it alone kept, all released";
+  llm_->set_spill_writes({});
+  llm_->set_onto_store({});
+}
+
+// R5b2f2 (R5b2f1 review residual): SpillIdle(..., /*may_delete=*/false)
+// forwards may_delete = false to onto_store_ so cohort room never deletes
+// older spills or checkpoints to make room for a store move.
+TEST_F(EntrySpillTest, ACohortRoomSpillPassesMayDeleteFalse) {
+  const auto tokens = Prompt(kTokens, 29);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  bool saw_may_delete = true;
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t, bool may_delete, std::uint64_t) {
+    saw_may_delete = may_delete;
+    return false;
+  });
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0), /*try_store=*/true, /*may_delete=*/false).has_value());
+  EXPECT_FALSE(saw_may_delete);
+  EXPECT_TRUE(BranchAt(0).spilled()) << "falls back to the slot's file";
   llm_->set_onto_store({});
 }
 
@@ -570,7 +611,7 @@ TEST_F(EntrySpillTest, AFailedStoreMoveFallsBackToTheFileAlone) {
   int asked = 0;
   std::uint64_t started = 0;
   int read_only = -1;
-  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t, bool, std::uint64_t) {
     ++asked;
     auto plan = Prepare(claim, tokens);
     if (!plan) return false;
@@ -1053,6 +1094,163 @@ TEST_F(EntrySpillTest, PrefixEntryIgnoresDisabledFileCheckpointsAndFallsBackOnFa
   Close();
   EXPECT_TRUE(hook_ran);
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+}
+
+// M6 R5b2f2: a multi-stage entry (per-position target + packed MTP snapshot +
+// unsettled block drafter) spills onto the entry store with per-stage metadata,
+// restores exact content at full length, refuses a shorter prefix on packed
+// snapshots, and refuses mismatched stage metadata.
+class MultiStageEntrySpillTest : public LlmFixture {
+ protected:
+  void SetUp() override {
+    LlmFixture::SetUp();
+    cell_bytes_ = 8192;  // 256 positions an extent
+    drafter_cell_bytes_ = 8192;
+    extent_layouts_ = true;
+    Start(/*drafters=*/true, /*speculate=*/true);
+    store_root_ = root_ / "ms-entry-spill";
+    fs::create_directories(store_root_);
+    fs::permissions(store_root_, fs::perms::owner_all, fs::perm_options::replace);
+    dir_ = ::open(store_root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(dir_, 0);
+    auto store = spill::SpillStore::Open(dir_, {.capacity_bytes = 64 * kExtent,
+                                                .slot_bytes = kExtent,
+                                                .slab_slots = 64,
+                                                .build = "build",
+                                                .keep_across_restart = false,
+                                                .now_unix_ms = rt::serving_support::NowUnixMs(),
+                                                .retention_ms = 86'400'000});
+    ASSERT_TRUE(store.has_value()) << store.error();
+    store_ = std::move(*store);
+    budget_.emplace(
+        SpillBudgetSettings{.burst_bytes = std::uint64_t{1} << 40U, .refill_bytes_per_second = 1.0},
+        SpillWriteBudget::Clock::now());
+    io_ = std::make_unique<en::FileTransfers>(*node_);
+    ASSERT_TRUE(io_->Open(8, kExtent));
+    llm_->set_entry_store(
+        store_.get(), &*budget_,
+        [this](std::uint64_t id, MissReason why) { ended_.emplace_back(id, why); }, io_.get());
+  }
+  void TearDown() override {
+    if (node_ != nullptr) {
+      for (const rt::StateHandle claim : claims_) {
+        std::ignore = node_->Call(
+            [&]() -> en::Status {
+              std::ignore = node_->catalog().DropClaim(llmp::catalog::ClaimFromHandle(claim));
+              return {};
+            },
+            "dropping test claims");
+      }
+      claims_.clear();
+    }
+    if (llm_ != nullptr) llm_->set_entry_store(nullptr, nullptr, {}, nullptr);
+    io_.reset();
+    store_.reset();
+    if (dir_ >= 0) ::close(dir_);
+    LlmFixture::TearDown();
+  }
+  fs::path store_root_;
+  int dir_ = -1;
+  std::unique_ptr<en::FileTransfers> io_;
+  std::unique_ptr<spill::SpillStore> store_;
+  std::optional<SpillWriteBudget> budget_;
+  std::vector<std::pair<std::uint64_t, MissReason>> ended_;
+  std::vector<rt::StateHandle> claims_;
+};
+
+TEST_F(MultiStageEntrySpillTest, AMultiStageEntrySpillsAndRestoresExactly) {
+  ASSERT_GT(llm_->runner().slots().stages(), 1U);
+  const auto tokens = Prompt(kTokens, 33);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  const auto expected_head = head;
+  auto blocks = llm_->SnapshotEntryBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  claims_.push_back(blocks->claim);
+  ASSERT_TRUE(blocks->own);
+  ASSERT_EQ(blocks->stage_counts.size(), llm_->runner().slots().stages());
+
+  // Move branch 0 off so the claim alone holds the multi-stage entry.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+
+  rt::EntryMeta meta;
+  meta.domain.artifact_id = llm_->ArtifactId();
+  meta.domain.plan_id = llm_->KeptLayout();
+  meta.restore.rule = rt::RestorePoints::Rule::kSnapshots;
+  meta.restore.snapshots = {tokens.size()};
+  meta.count = static_cast<std::uint32_t>(tokens.size());
+  for (const std::uint32_t sc : blocks->stage_counts) meta.stages.push_back({.count = sc});
+
+  auto plan =
+      llm_->PrepareEntrySpill(blocks->claim, tokens, rt::serving_support::NowUnixMs(), meta);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_FALSE(plan->shared.empty());
+  EXPECT_FALSE(plan->stage_keeps.empty());
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  EXPECT_GT(spilled.written, 0U);
+
+  const auto* stored = store_->Find(spilled.store);
+  ASSERT_NE(stored, nullptr);
+  auto parsed = rt::ParseEntryMeta(stored->meta);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_EQ(parsed->stages.size(), llm_->runner().slots().stages());
+  EXPECT_TRUE(parsed->blocks.empty());
+  EXPECT_TRUE(parsed->stages[0].packed) << "SnapshotEntryBlocks packs stage 0's tail";
+  EXPECT_TRUE(parsed->stages[1].packed) << "MTP drafter stage is packed";
+  EXPECT_FALSE(parsed->stages[2].packed) << "unsettled block drafter claims nothing";
+  EXPECT_EQ(parsed->stages[2].count, 0U);
+  EXPECT_TRUE(parsed->stages[2].blocks.empty());
+
+  // Full restore into branch 1 (all settled stages, including packed MTP).
+  // Compare logits after continuing with the exact same suffix against branch 0.
+  auto prompt = tokens;
+  const auto more = Prompt(32, 88);
+  prompt.insert(prompt.end(), more.begin(), more.end());
+  llm_->OfferEntry(BranchAt(1), 0, prompt, tokens.size(), tokens.size(), spilled.store,
+                   blocks->stage_counts);
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, kTokens);
+  EXPECT_FALSE(head.empty());
+  const auto restored_head = head;
+
+  // Fresh recompute on branch 1 matches the restored multi-stage entry's logits.
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(restored_head, head);
+  EXPECT_FALSE(expected_head.empty());
+
+  // A packed snapshot entry refuses a shorter prefix restore (exact count only).
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  Close();
+  const std::size_t partial = 300;
+  llm_->OfferEntry(BranchAt(1), 0, prompt, partial, tokens.size(), spilled.store,
+                   blocks->stage_counts);
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(llm_->entry_restores(), 1U);
+  EXPECT_EQ(llm_->partial_entry_restores(), 0U);
+  EXPECT_TRUE(ended_.empty());
+
+  // Mismatched stage metadata (wrong stage count) is refused.
+  auto bad_meta = *parsed;
+  bad_meta.stages.pop_back();
+  auto bad_plan =
+      llm_->PrepareEntrySpill(blocks->claim, tokens, rt::serving_support::NowUnixMs(), bad_meta);
+  EXPECT_FALSE(bad_plan.has_value()) << "wrong stage count must be refused";
 }
 
 }  // namespace

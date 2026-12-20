@@ -829,56 +829,51 @@ branches), the working set's release (`Server::ReleaseWorkingSet`), and a gracef
 kept conversations; each asks it before its file's gates. Counted in
 `Llm::SpillStats::onto_store` and the store's entry stats.
 
-What stays on the per-slot files and D-105's record (R5b2f2, named, not
-retired): a conversation whose state no entry holds whole (drafter
-stages, whose counts are their own; snapshot or recurrent state, which
-resumes only at turn checkpoints, R5b3's entry forms), one with state
-past its last entry or none at all (a turn that retains nothing: a
-literal or media prompt, `retain` off, a cut-short turn), one a
-continuation holds (a paused request) or with turn checkpoints, a set
-aside cohort member (recomputed within its request), one whose kept
-slot file makes its file's spill the smaller write (above), a fork
-mapping blocks of a source spilled to its file (left resident to it,
-`LeaveShared`: its file spill releases them, `ReleaseOrphanedHomes`, and
-charges their write-back; an uncharged drop (`ClearIdle`/`Clear` with
-`may_write = false`) releases only saved-current orphaned blocks
-unwritten and leaves unsaved ones resident until a charged spill or
-`may_write = true` release), and every
-conversation a swap's or eviction's write-back moves (`EvictPaged`, the
-swap's write-back: charged per model before anything moves, so a refused
-swap keeps every state resident; moving its conversations onto the store
-must happen at the swap's commit point with their write-back charges
-given back). Until these move, the two durable formats stay side by
-side: a conversation that goes to the store writes nothing to its file,
-and one that goes to its file leaves its entries resting on the branch
-(`kSpilled` drops their claims), writing nothing to the store. One block
-can still be written to both: a conversation forked from an entry that
-outlived its branch (R5b2b) and spilled to its file (one of those
-above; one that is its own entry goes to the store, its shared blocks
-keyed with the source's) writes the blocks it
-maps from that entry, which the entry's own spill writes to the store
-(or wrote already); that conversation moves onto the store with
-R5b2f2's forms. The plan-time half of the first R5b2a
-residual (a block shared by two resident holders is credited to neither
-when both spill in one take: a group credit, as entry groups have) is
-R5b2f2's too, as are these R5b2f1 review residuals: a cohort's room
-(`SpillForRoom`) prices a victim's spill as deleting nothing, but its
-move onto the store asks `KeepWithinSpillBudget`, which may delete older
-spills or store entries (least recently used first, only ones used
-before it); the move asks room with an empty `SpillView`, so the
-mover's own kept file counts in `S_spill` and other branches' kept
-files may be released before it (the drop frees it anyway); once
-`RetentionIndex::PublishPrefix` is wired into serving (done in R5b6),
-shared-prefix entries are published as detached snapshots (`attached =
-false`), so they outlive a conversation's move onto the store automatically
-and spill/evict independently under reclaim; dropping a fork whose source spilled to its
-file (`ClearIdle`/`Clear`, `may_write = false`) now releases the
-source's saved-current blocks it alone kept unwritten while leaving
-unsaved ones resident until a charged spill or `may_write = true`
-release (F79, `ReleaseOrphanedHomes`), and moving such a fork onto the
-store still waits for R5b2f2's write-budget charge; and no GPU test yet covers a conversation restored from its
-file (a swap's write-back) and then moved, the store-write bound proven
-on the fake backend only (`EntrySpillTest`).
+What moves onto the store in R5b2f2: multi-stage entries (per-stage
+`EntryMeta::stages` in `runtime/entry_meta.h`, `SlotLifecycle::EntryExtents`
+and `EntryRestorePlan(stage, ...)`, `RestoreEntryFor` digest-checking and
+restoring every settled stage, including packed drafter stages, and skipping
+unsettled or non-matching packed drafter stages — note that `ResetDrafters`
+currently sets every drafter cursor to `positions` rather than
+`min(positions, st.count)`, so setting per-stage cursors for catch-up belongs
+in R5b2f3; multi-stage per-position conversations allowed in `MovesOntoStore`),
+forks mapping blocks of a file-spilled source (`maps_spilled_home` allowed in
+`MovesOntoStore`; `LiveState::SpillSizes::orphaned_writes` reserved in
+`SpillEntry`'s write-budget/value-gate checks and charged in
+`SpillOntoStore` before `DropState(..., may_write_orphaned)` calls
+`ReleaseOrphanedHomes`), the mover's own kept file excluded from `S_spill`
+room-making (`view.spilling = &branch` in `Server::ConversationOntoStore`),
+cohort-room spills keeping `RelieveRoom`'s no-deletion rule
+(`may_delete = false` through `SpillIdle` -> `SpillOntoStore` ->
+`ConversationOntoStore` -> `SpillEntry`, falling back to the slot's file
+when `S_spill` has no room without deleting), plan-time shared-block group
+credit (`memory::SharedBlockRef` on `ReclaimCandidate` and
+`Reclamation::AddSharedBlockGroups`: a resident unleased block shared by two
+or more candidate holders — idle branches via home/alias or detached
+`kRetainedEntry` candidates, including zero-byte provisional ones — is
+credited once every holder is selected below `below`, with incomplete zero-byte
+co-holders pruned and provisional idle branches priced from their credited
+share), and a GPU test of a file-restored conversation bounded by its file's
+incremental writes then moved onto the store
+(`EntrySpillGpu.AFileRestoredConversationMovesOntoTheStoreBoundedByFileWrites`).
+Until R5b2f3 retires per-slot files, the two durable formats stay side by side:
+one block can still be written to both when a conversation not yet eligible for
+the store is forked from an outlived entry and spilled to its slot's file.
+
+What stays on the per-slot files and D-105's record for R5b2f3 (split out
+so R5b2f2 stays reviewable and avoids conflicting with P5c2 on
+`serving_swap.cc`): snapshot-contract conversations whose state is past their
+input-end snapshot, conversations with state past or without an entry (a turn
+that retains nothing: literal or media prompts, `retain` off, cut-short
+turns), conversations a continuation holds (paused requests) or with turn
+checkpoints, set-aside cohort members, conversations whose kept slot file
+makes the file spill the smaller write, and swap/eviction write-backs
+(`EvictPaged`, `serving_swap.cc`) moved onto the store at their commit points
+with their write-back charges given back; setting skipped/partial drafter
+cursors to `min(positions, st.count)` on restore so `CatchUpPrompt` rebuilds
+them; unifying `EntryMeta` onto `stages` and deduplicating
+`RestoreEntryFor`'s read-ring helper; then retiring per-slot spill files,
+`StateKeeper`, and D-105's kept record (one durable format, amending D-105).
 
 A caller whose store move was refused falls back to the slot's file
 alone (`Llm::SpillIdle(branch, /*try_store=*/false)`: the reclaim take,

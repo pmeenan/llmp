@@ -1306,6 +1306,113 @@ TEST(ReclaimOrder, ASharedProgramCountsOnlyWithinTheCharge) {
   EXPECT_FALSE(SelectReclaim(own, 16).sufficient);
 }
 
+// R5b2f2: a resident block shared by two holders (idle branches or a branch
+// and a retained entry) is credited to neither alone, only when both go in
+// the same selection.
+TEST(ReclaimOrder, SharedBlockCountsOnlyWhenAllHoldersAreSelected) {
+  using llmp::memory::SharedBlockRef;
+  const auto holder = [](ReclaimKind kind, std::uint64_t id, std::uint64_t own_bytes) {
+    return ReclaimCandidate{
+        .kind = kind,
+        .owner = 0,
+        .id = id,
+        .bytes = own_bytes,
+        .last_use = id,
+        .restore_seconds = 0.001,
+        .shared_blocks = {SharedBlockRef{.group = 42, .bytes = 100, .members = 2}}};
+  };
+  // Two idle branches whose only block is shared (own bytes = 0 each).
+  std::vector<ReclaimCandidate> pair = {holder(ReclaimKind::kIdleState, 1, 0),
+                                        holder(ReclaimKind::kIdleState, 2, 0)};
+  const auto order = llmp::memory::ReclaimOrder(pair);
+  ASSERT_EQ(order.size(), 2U);
+  const auto plan = SelectReclaim(pair, 100);
+  EXPECT_TRUE(plan.sufficient);
+  EXPECT_EQ(plan.bytes, 100U);
+  EXPECT_EQ(plan.victims.size(), 2U);
+  EXPECT_FALSE(SelectReclaim(pair, 101).sufficient);
+
+  // If one holder is held (unavailable), the shared block cannot be freed.
+  auto held_one = pair;
+  held_one[1].held = true;
+  EXPECT_TRUE(llmp::memory::ReclaimOrder(held_one).empty());
+  EXPECT_FALSE(SelectReclaim(held_one, 1).sufficient);
+
+  // Cross-kind pair (idle branch + retained entry): credited once both go.
+  std::vector<ReclaimCandidate> cross = {holder(ReclaimKind::kIdleState, 1, 0),
+                                         holder(ReclaimKind::kRetainedEntry, 2, 10)};
+  const auto cross_plan = SelectReclaim(cross, 110);
+  EXPECT_TRUE(cross_plan.sufficient);
+  EXPECT_EQ(cross_plan.bytes, 110U);
+  EXPECT_EQ(cross_plan.victims.size(), 2U);
+}
+
+// R5b2f2 review fix: a zero-byte co-holder whose shared-block group does not
+// complete (because an intervening victim satisfies `needed`, or because its
+// co-holder is cut off by `below`) is pruned so it is never spilled/dropped
+// for 0 freed bytes.
+TEST(ReclaimOrder, SharedBlockZeroByteCoHolderPrunedWhenIncomplete) {
+  using llmp::memory::SharedBlockRef;
+  // Case 1: intervening victim D satisfies `needed` before co-holder B runs.
+  std::vector<ReclaimCandidate> mid = {
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 1,
+                       .bytes = 0,
+                       .last_use = 1,
+                       .restore_seconds = 0.001,
+                       .shared_blocks = {SharedBlockRef{.group = 9, .bytes = 100, .members = 2}}},
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 2,
+                       .bytes = 50,
+                       .last_use = 2,
+                       .restore_seconds = 0.001},
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 3,
+                       .bytes = 0,
+                       .last_use = 3,
+                       .restore_seconds = 0.001,
+                       .shared_blocks = {SharedBlockRef{.group = 9, .bytes = 100, .members = 2}}}};
+  const auto mid_plan = SelectReclaim(mid, 50);
+  ASSERT_TRUE(mid_plan.sufficient);
+  EXPECT_EQ(mid_plan.bytes, 50U);
+  ASSERT_EQ(mid_plan.victims.size(), 1U);
+  EXPECT_EQ(mid[mid_plan.victims[0]].id, 2U) << "zero-byte co-holder A must be pruned";
+
+  // Case 2: co-holder B is cut off by `below` (higher inflation/priority).
+  std::vector<ReclaimCandidate> cutoff = {
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 10,
+                       .bytes = 0,
+                       .last_use = 1,
+                       .inflation = 0.0,
+                       .restore_seconds = 1e-10,
+                       .shared_blocks = {SharedBlockRef{.group = 11, .bytes = 100, .members = 2}}},
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 11,
+                       .bytes = 0,
+                       .last_use = 2,
+                       .inflation = 10.0,
+                       .restore_seconds = 1e-10,
+                       .shared_blocks = {SharedBlockRef{.group = 11, .bytes = 100, .members = 2}}},
+      ReclaimCandidate{.kind = ReclaimKind::kIdleState,
+                       .owner = 0,
+                       .id = 12,
+                       .bytes = 50,
+                       .last_use = 3,
+                       .inflation = 0.0,
+                       .restore_seconds = 1e-10}};
+  const auto cutoff_plan = SelectReclaim(cutoff, 50, /*below=*/5.0);
+  ASSERT_TRUE(cutoff_plan.sufficient);
+  EXPECT_EQ(cutoff_plan.bytes, 50U);
+  ASSERT_EQ(cutoff_plan.victims.size(), 1U);
+  EXPECT_EQ(cutoff[cutoff_plan.victims[0]].id, 12U) << "group cut off by below must be excluded";
+}
+
 // A swap's reclaim (RunDeferredReclaim): weight victims are deferred to
 // the swap, never taken; a taken victim that gives back less than it
 // counted (a graph whose charge did not move) leaves the round short, and

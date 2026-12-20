@@ -151,6 +151,7 @@ struct EntryVictim {
   StateHandle claim = 0;
   std::size_t tokens = 0;
   std::size_t count = 0;  // sealed state positions (0: tokens; R5b5 snapshot entries)
+  std::vector<std::uint32_t> stage_counts{};  // R5b2f2: multi-stage sealed counts (empty: single)
   memory::ReclaimStamp stamp;
   bool stale = false;
   bool own = false;  // its claim holds its whole state (R5b2b): spillable
@@ -333,9 +334,9 @@ class ServingRetention {
   // adoption), registered with its state on the store as `store`.
   // `count`: sealed state positions when not the entry's length (R5b5
   // snapshot entries; 0: its length).
-  std::expected<EntryId, std::string> AdoptSpilled(const AdoptedEntry& adopted, std::uint64_t store,
-                                                   RetentionClock::time_point now,
-                                                   std::size_t count = 0);
+  std::expected<EntryId, std::string> AdoptSpilled(
+      const AdoptedEntry& adopted, std::uint64_t store, RetentionClock::time_point now,
+      std::size_t count = 0, std::span<const std::uint32_t> stage_counts = {});
 
   // The entries claiming any of `extents` (PublishedBlocks' identities)
   // end (kEvicted): their blocks must go back to the region that holds

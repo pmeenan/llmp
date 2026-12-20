@@ -4877,7 +4877,7 @@ bool Llm::StateRefusedFor(const Branch& branch) const {
   return branch.capacity_refused() || (runner_ && runner_->slots().state_refused(Slot(branch)));
 }
 
-Status Llm::ReleaseIdleStateFor(Branch& branch) {
+Status Llm::ReleaseIdleStateFor(Branch& branch, bool may_write_orphaned) {
   // A drop (the reclaim order's, the sweep's, a failed spill's): its
   // entries end with it, own ones too (R5b2b), so their blocks free with
   // the state the drop is credited for instead of moving to a retired
@@ -4888,7 +4888,7 @@ Status Llm::ReleaseIdleStateFor(Branch& branch) {
   // released conversation's history goes too (ReleaseIdleState), so no
   // later prompt continues it: the next one is a new conversation, whose
   // Clear (Conversation::kNew) restarts the schedule.
-  return runner_->slots().ClearIdle(Slot(branch));
+  return runner_->slots().ClearIdle(Slot(branch), may_write_orphaned);
 }
 
 Status Llm::SpillFor(Branch& branch) {

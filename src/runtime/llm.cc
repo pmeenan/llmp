@@ -1822,7 +1822,9 @@ void Llm::PreserveKeptFiles() {
   }
 }
 
-Status Llm::SpillIdle(Branch& branch, bool try_store) { return Spill(branch, false, try_store); }
+Status Llm::SpillIdle(Branch& branch, bool try_store, bool may_delete) {
+  return Spill(branch, false, try_store, may_delete);
+}
 
 bool Llm::SpillsIdle(const Branch& branch) const {
   CheckBranch(branch);
@@ -1839,21 +1841,25 @@ bool Llm::MovesOntoStore(const Branch& branch) const {
       !StateUsableFor(branch) || SpilledFor(branch) || ResidentStateBytes(branch) == 0) {
     return false;
   }
-  // What a retained entry holds whole (R5b2b): one stage (no drafter's
-  // state, whose count is its own), per-position cells only (no snapshot
-  // or recurrent state), settled (no verify's rows or owed restore), every
-  // position its history's. Not a fork mapping blocks of a spilled source
-  // (left resident to it, LeaveShared): its file spill releases those
-  // (ReleaseOrphanedHomes, charged), its drop here would not (R5b2f2).
+  // What a retained entry holds whole (R5b2b/R5b6/R5b2f2): per-position
+  // cells only across every active stage (no snapshot or recurrent state),
+  // settled (no verify's rows or owed restore), every position its
+  // history's. A fork mapping blocks of a file-spilled source is allowed
+  // (R5b2f2: orphaned home write-backs are charged and released).
   const engine::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
-  return slots.stages() == 1 && engine::SlotLifecycle::PerPositionOnly(slots.layout(0)) &&
-         slots.usable(slot) && !slots.owed(slot) && !slots.verify_pending(slot) &&
-         !slots.borrowed(slot) && !slots.maps_spilled_home(slot) &&
+  bool all_per_position = slots.stages() > 0 && slots.layout(0).extent == model::kStateExtent;
+  for (std::size_t s = 0; all_per_position && s < slots.stages(); ++s) {
+    if (slots.layout(s).bytes == 0) continue;
+    all_per_position = slots.layout(s).extent == model::kStateExtent &&
+                       engine::SlotLifecycle::PerPositionOnly(slots.layout(s));
+  }
+  return all_per_position && slots.usable(slot) && !slots.owed(slot) &&
+         !slots.verify_pending(slot) && !slots.borrowed(slot) &&
          slots.positions(slot) == branch.history_.size();
 }
 
-bool Llm::SpillOntoStore(Branch& branch) {
+bool Llm::SpillOntoStore(Branch& branch, bool may_delete) {
   if (!MovesOntoStore(branch)) return false;
   CheckIdleGeneration(branch);
   const std::uint64_t held = ResidentStateBytes(branch);
@@ -1863,17 +1869,32 @@ bool Llm::SpillOntoStore(Branch& branch) {
   // with nothing changed. One that keeps its slot's file (restored from
   // it) goes only if that writes no more than its file's spill would
   // (its changed blocks): never a block its file holds written again.
-  const std::uint64_t most = RetainedSpillBytesFor(branch) != 0
-                                 ? SpillSizesOf(branch).writes
-                                 : std::numeric_limits<std::uint64_t>::max();
-  if (!onto_store_(branch, most)) return false;
+  // A fork mapping unsaved blocks of a file-spilled source also checks
+  // and charges their ReleaseOrphanedHomes write-backs (R5b2f2).
+  const bool has_file = RetainedSpillBytesFor(branch) != 0;
+  const bool maps_spilled = runner_->slots().maps_spilled_home(Slot(branch));
+  std::uint64_t most = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t orphaned = 0;
+  if (has_file || maps_spilled) {
+    const engine::LiveState::SpillSizes sizes = SpillSizesOf(branch);
+    orphaned = sizes.orphaned_writes;
+    if (has_file) most = sizes.writes > orphaned ? sizes.writes - orphaned : 0;
+  }
+  if (!onto_store_(branch, most, may_delete, orphaned)) return false;
+  // Charge any unsaved orphaned-home write-backs before releasing them;
+  // if refused, DropState leaves dirty orphans resident (F79 invariant)
+  // while still releasing clean saved-current ones unwritten.
+  const bool write_orphaned =
+      orphaned != 0 && spill_writes_.charge && spill_writes_.charge(branch, orphaned, orphaned);
   // Its state is the store's entry's now: the branch's goes, written
   // nowhere (its file is not its conversation's any more). Its other
   // entries, prefixes of the one spilled, end with it (`evicted`): a
   // partial restore of that one serves them.
-  if (auto dropped = DropState(branch); !dropped) {
+  if (auto dropped = DropState(branch, write_orphaned); !dropped) {
     Say(std::format("{}: a conversation moved onto the entry store left state behind ({})", name_,
                     dropped.error()));
+  } else if (write_orphaned && spill_writes_.wrote) {
+    spill_writes_.wrote(orphaned);
   }
   ++spill_stats_.onto_store;
   if (base::trace::Enabled()) {
@@ -1884,7 +1905,7 @@ bool Llm::SpillOntoStore(Branch& branch) {
   return true;
 }
 
-Status Llm::Spill(Branch& branch, bool set_aside, bool try_store) {
+Status Llm::Spill(Branch& branch, bool set_aside, bool try_store, bool may_delete) {
   CheckIdleGeneration(branch);
   if (!set_aside && !BranchIdle(branch)) {
     return Error("a conversation in use is not spilled");
@@ -1905,7 +1926,7 @@ Status Llm::Spill(Branch& branch, bool set_aside, bool try_store) {
   }
   // R5b2f: a conversation that is its entry goes onto the entry store,
   // its blocks written once there, its slot's file not written.
-  if (!set_aside && try_store && SpillOntoStore(branch)) return {};
+  if (!set_aside && try_store && SpillOntoStore(branch, may_delete)) return {};
   // What it writes (only what changed since its last spill, block by
   // block: none of a block another holder keeps) and what its restore
   // reads back, from the catalog (M6 R5b2a): the write budget's charge and
@@ -2066,7 +2087,7 @@ Status Llm::DropUnwritten(Branch& branch) {
   return DropState(branch);
 }
 
-Status Llm::DropState(Branch& branch) {
+Status Llm::DropState(Branch& branch, bool may_write_orphaned) {
   CheckIdleGeneration(branch);
   // A drop, not a move on: its entries end, own ones too (R5b2b), before
   // the history's release would only detach them.
@@ -2075,7 +2096,7 @@ Status Llm::DropState(Branch& branch) {
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
   ReleaseHistory(branch);
-  if (auto released = ReleaseIdleStateFor(branch); !released) {
+  if (auto released = ReleaseIdleStateFor(branch, may_write_orphaned); !released) {
     branch.needs_clear_ = true;  // its next use clears whatever is left
     return released;
   }

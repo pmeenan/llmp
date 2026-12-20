@@ -80,6 +80,17 @@ inline constexpr std::size_t kReclaimKinds = 6;
 
 std::string_view ToString(ReclaimKind kind);
 
+// Shared state-block group accounting across resident holders
+// (kIdleState and kRetainedEntry, R5b2f2): `bytes` is freed only once
+// every one of the `members` live candidates referencing `group` is
+// reclaimed in the same selection.
+struct SharedBlockRef {
+  std::uint64_t group = 0;
+  std::uint64_t bytes = 0;
+  std::uint32_t members = 0;
+  bool operator==(const SharedBlockRef&) const noexcept = default;
+};
+
 struct ReclaimCandidate {
   ReclaimKind kind = ReclaimKind::kPlan;
   std::uint32_t owner = 0;     // the model's registration index
@@ -108,6 +119,9 @@ struct ReclaimCandidate {
   std::uint64_t shared_group = 0;
   std::uint64_t shared_bytes = 0;
   std::uint32_t shared_members = 0;
+  // Optional shared state-block group credits (R5b2f2): one entry per
+  // distinct holder set sharing resident unleased blocks with this candidate.
+  std::vector<SharedBlockRef> shared_blocks{};
 };
 
 // Sets a candidate's inflation and staleness from its owner's stamp, now.

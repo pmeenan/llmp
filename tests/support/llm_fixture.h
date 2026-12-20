@@ -80,7 +80,8 @@ inline std::string Why(const rt::Status& s) { return Failed(s).value_or(""); }
 inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t context = kContext,
                                                std::uint32_t chunk = kChunk,
                                                std::uint64_t cell_bytes = 256,
-                                               bool by_extent = false, bool snapshot = false) {
+                                               bool by_extent = false, bool snapshot = false,
+                                               std::uint64_t drafter_cell_bytes = 256) {
   // By extent (D-146): what a fork may share; otherwise uniform.
   const auto lay = [&](const auto& layers) {
     return by_extent ? md::ExtentLayout(layers, context, chunk, kExtent).value()
@@ -102,20 +103,21 @@ inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t cont
                                        .rollback = md::Rollback::kSnapshot});
     return {{.name = "target", .layout = lay(snap), .read_align = 0}};
   }
-  const Layers mtp = {{0,
-                       {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 256},
-                                    C{.name = "streams",
-                                      .kind = md::StateKind::kFeatures,
-                                      .encoding = md::Encoding::kF32,
-                                      .cell_bytes = 256,
-                                      .cells = md::CellRule::kPositionRing,
-                                      .fixed_cells = std::max(64U, chunk),
-                                      .rollback = md::Rollback::kSnapshot,
-                                      .target_writes = true}}}}};
+  const Layers mtp = {
+      {0,
+       {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = drafter_cell_bytes},
+                    C{.name = "streams",
+                      .kind = md::StateKind::kFeatures,
+                      .encoding = md::Encoding::kF32,
+                      .cell_bytes = drafter_cell_bytes,
+                      .cells = md::CellRule::kPositionRing,
+                      .fixed_cells = std::max(64U, chunk),
+                      .rollback = md::Rollback::kSnapshot,
+                      .target_writes = true}}}}};
   const Layers block = {{0,
                          {.tensors = {C{.name = "ring",
                                         .kind = md::StateKind::kDrafterRing,
-                                        .cell_bytes = 256,
+                                        .cell_bytes = drafter_cell_bytes,
                                         .cells = md::CellRule::kPositionRing,
                                         .fixed_cells = 256,
                                         .rollback = md::Rollback::kSnapshot,
@@ -251,7 +253,7 @@ class LlmFixture : public ::testing::Test {
       rt::LlmBuildParts parts;
       std::vector<en::StageState> stages = StageStates(
           drafters, context_rows_, drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_,
-          cell_bytes_, extent_layouts_, snapshot_contract_);
+          cell_bytes_, extent_layouts_, snapshot_contract_, drafter_cell_bytes_);
       ts::FakeSourceOptions o;
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
@@ -673,6 +675,7 @@ class LlmFixture : public ::testing::Test {
 
   std::uint32_t compute_streams_ = 1;
   std::uint64_t cell_bytes_ = 256;
+  std::uint64_t drafter_cell_bytes_ = 256;
   // Each plan's host bytes (FakeSourceOptions::host_bytes).
   std::uint64_t plan_host_bytes_ = 4096;
   bool extent_layouts_ = false;  // StageStates' by_extent
