@@ -20,10 +20,15 @@ upstream's disk page cache for restore). One model is loaded at a time.
         report records the trace's identity
     every response must reach its cap: one that stops early stops the command
     (the trace needs a new identity), it is never a rejection
-    m6_reference.py run    --work DIR --fp16 GGUF --exl3 DIR --trace TRACE.json --trace-dir DIR
-                           --schedule FILE --controls SMOKE.json --out RESULTS.jsonl
+    m6_reference.py run    --work DIR [--fp16 GGUF --exl3 DIR --controls SMOKE.json]
+                           [--runtime BIN --budgets JSON | --b-all B --b-half B]
+                           [--installed DIR --fp16-artifact ID --exl3-artifact ID]
+                           [--arms A,...] [--orientations O,...] [--repetitions N]
+                           --trace TRACE.json --trace-dir DIR --schedule FILE --out RESULTS.jsonl
         executes a recorded schedule (m6_abba.py schedule) into a new results file;
         refuses pending arms, and controls that are invalid or from another trace
+        (controls are required when any scheduled arm is a reference arm; runtime
+        and budgets are required when any scheduled arm is an llmp arm)
 
 Images and pins come from tools/reference/images/images.json (`llamacpp`,
 `exl3`, `hf`); each image's ID is checked before use. Everything this writes
@@ -35,11 +40,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import http.client
 import json
 import mmap
 import os
 import pathlib
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -76,6 +83,14 @@ LLAMA_VIEWS = {
 }
 EXL3_CHUNK = 2048  # Generator's default max_chunk_size
 EXL3_CPU_CACHE_BYTES = 1 << 30  # the CPU tier the disk tier writes through (upstream requires one)
+DEFAULT_INSTALLED = pathlib.Path.home() / ".local" / "share" / "llmp" / "selfart-v1-artifacts"
+DEFAULT_ARTIFACTS = {
+    "fp16": "2a061cb5a6460ddf6f65fc36fd2c6abae026944cb84d14de652773dfbb4077ff",
+    "exl3": "cc8cd68227f00ab6a633b23f24a27a969b5ef8b1f0909f65f52a70fdf157f04f",
+}
+LLMP_DEFAULT_RETAINED_STATE_GIB = 16
+LLMP_DEFAULT_SPILL_BUDGET_GIB = 128
+LLMP_MAX_SLOTS = 4
 
 
 class Failure(RuntimeError):
@@ -459,6 +474,242 @@ class Exl3Process:
                 return out
 
 
+class LlmpStream:
+    """One streamed /v1/chat/completions response from llmp-runtime."""
+
+    def __init__(self) -> None:
+        self.text_parts: list[str] = []
+        self.arrivals: list[int] = []  # monotonic ns of each nonempty token event
+        self.send_ns: int = 0
+        self.terminal_ns: int = 0
+        self.prompt_tokens: int = 0
+        self.completion_tokens: int = 0
+        self.reused: int = 0
+        self.stop: str | None = None
+
+    @property
+    def text(self) -> str:
+        return "".join(self.text_parts)
+
+    def first_ns(self) -> int:
+        check(bool(self.arrivals), "no token arrived from llmp-runtime")
+        return self.arrivals[0]
+
+
+def _llmp_http(port: int, method: str, path: str, body: dict | None = None,
+               timeout: float = 120) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        headers = {}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, payload, headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+class LlmpProcess:
+    """One fresh llmp-runtime process configured for one M6 acceptance arm."""
+
+    name = "llmp-runtime"
+
+    def __init__(self, binary: pathlib.Path, installed: pathlib.Path,
+                 artifacts: dict[str, str], work: pathlib.Path, *,
+                 context: int, budget_bytes: int, retained_state_gib: int,
+                 spill_budget_gib: int, whole_model_control: bool,
+                 startup_host_bytes: str = "auto",
+                 max_slots: int = LLMP_MAX_SLOTS) -> None:
+        self.binary = binary
+        self.installed = installed
+        self.artifacts = dict(artifacts)
+        self.work = work
+        self.context = context
+        self.budget_bytes = int(budget_bytes)
+        self.retained_state_gib = int(retained_state_gib)
+        self.spill_budget_gib = int(spill_budget_gib)
+        self.whole_model_control = bool(whole_model_control)
+        self.startup_host_bytes = str(startup_host_bytes)
+        self.max_slots = int(max_slots)
+        self.data_dir = work / "llmp-data"
+        self.data_dir.mkdir(mode=0o700, parents=True)
+        self.cport = free_port()
+        self.mport = free_port()
+        while self.mport == self.cport:
+            self.mport = free_port()
+        self.config_path = work / "node.toml"
+        lines = [
+            "schema_version = 2",
+            "[storage]",
+            f"data_dir = {json.dumps(str(self.data_dir))}",
+            f"installed = {json.dumps(str(self.installed))}",
+            "[client]",
+            'bind = ["loopback"]',
+            f"port = {self.cport}",
+            "[management]",
+            'bind = ["loopback"]',
+            f"port = {self.mport}",
+            "[memory]",
+            "keep_across_restart = false",
+            f"spill_budget_gib = {self.spill_budget_gib}",
+            f"retained_state_gib = {self.retained_state_gib}",
+        ]
+        for alias in ("a", "b"):
+            lines += [
+                f"[models.{alias}]",
+                f"artifact = {json.dumps(self.artifacts[alias])}",
+                f"context = {self.context}",
+                f"max_slots = {self.max_slots}",
+            ]
+        self.config_path.write_text("\n".join(lines) + "\n")
+        self.proc: subprocess.Popen | None = None
+        self.log = None
+
+    def model_files(self, alias: str) -> list[pathlib.Path]:
+        data_dir = self.installed / self.artifacts[alias] / "data"
+        files = sorted(p for p in data_dir.iterdir() if p.is_file())
+        check(bool(files), f"no shard files under {data_dir}")
+        return files
+
+    def start(self) -> None:
+        env = os.environ.copy()
+        env["LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES"] = self.startup_host_bytes
+        env["LLMP_DIAGNOSTIC_NODE_CAP_BYTES"] = str(self.budget_bytes)
+        env["LLMP_DIAGNOSTIC_WHOLE_MODEL_CONTROL"] = "1" if self.whole_model_control else "0"
+        self.log_path = self.work / "llmp-runtime.log"
+        self.log = self.log_path.open("w")
+        self.proc = subprocess.Popen(
+            [str(self.binary), "--config", str(self.config_path),
+             "--anchor", str(self.work / "enrollment")],
+            stdout=self.log, stderr=subprocess.STDOUT, env=env,
+        )
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                self.log.flush()
+                tail = self.log_path.read_text(errors="replace")[-1200:]
+                raise Failure(f"llmp-runtime exited early ({self.proc.returncode}): {tail}")
+            try:
+                code, _ = _llmp_http(self.cport, "GET", "/readyz", timeout=2)
+                if code == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise Failure("llmp-runtime did not become ready within 180 s")
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                self.proc.send_signal(signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=10)
+        finally:
+            self.proc = None
+            if self.log is not None:
+                self.log.close()
+                self.log = None
+
+    def status(self) -> dict:
+        code, raw = _llmp_http(self.mport, "GET", "/llmp/v1/node/status", timeout=30)
+        check(code == 200, f"node status HTTP {code}: {raw[:300]!r}")
+        return json.loads(raw)
+
+    def evictions(self) -> dict:
+        code, raw = _llmp_http(self.mport, "GET", "/llmp/v1/node/evictions", timeout=30)
+        check(code == 200, f"node evictions HTTP {code}: {raw[:300]!r}")
+        return json.loads(raw)
+
+    def trace_start(self) -> None:
+        code, raw = _llmp_http(self.mport, "POST", "/llmp/v1/trace/start", {}, timeout=30)
+        check(code == 200, f"trace start HTTP {code}: {raw[:300]!r}")
+
+    def trace_stop(self) -> dict:
+        code, raw = _llmp_http(self.mport, "POST", "/llmp/v1/trace/stop", {}, timeout=60)
+        check(code == 200, f"trace stop HTTP {code}: {raw[:300]!r}")
+        meta = json.loads(raw)
+        name = meta.get("file") or meta.get("name") or pathlib.Path(meta.get("path", "")).name
+        check(bool(name), f"trace stop returned no file name: {raw[:300]!r}")
+        code, data = _llmp_http(self.mport, "GET", f"/llmp/v1/trace/files/{name}", timeout=120)
+        check(code == 200, f"trace fetch HTTP {code}")
+        _llmp_http(self.mport, "DELETE", f"/llmp/v1/trace/files/{name}", {}, timeout=30)
+        return json.loads(data)
+
+    def chat(self, model_alias: str, messages: list[dict], cap: int, seed: int,
+             timeout: float = 600) -> LlmpStream:
+        payload = json.dumps({
+            "model": model_alias,
+            "messages": messages,
+            "max_tokens": cap,
+            "temperature": 0,
+            "seed": seed,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.cport, timeout=timeout)
+        out = LlmpStream()
+        try:
+            out.send_ns = time.monotonic_ns()
+            conn.request("POST", "/v1/chat/completions", payload,
+                         {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                body = resp.read()
+                raise Failure(f"chat {model_alias} HTTP {resp.status}: {body[:400]!r}")
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
+                if not raw.startswith(b"data:"):
+                    continue
+                data = raw[5:].strip()
+                if data == b"[DONE]":
+                    out.terminal_ns = time.monotonic_ns()
+                    break
+                event = json.loads(data)
+                check("error" not in event, f"llmp stream error: {event}")
+                choices = event.get("choices") or []
+                if choices:
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
+                    piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                    if piece:
+                        out.text_parts.append(piece)
+                        out.arrivals.append(time.monotonic_ns())
+                    if choice.get("finish_reason"):
+                        out.stop = choice["finish_reason"]
+                usage = event.get("usage")
+                if usage:
+                    out.prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    out.completion_tokens = int(usage.get("completion_tokens") or 0)
+                    details = usage.get("prompt_tokens_details") or {}
+                    out.reused = int(details.get("cached_tokens") or 0)
+            if out.terminal_ns == 0:
+                out.terminal_ns = time.monotonic_ns()
+        finally:
+            conn.close()
+        return out
+
+    def __enter__(self) -> "LlmpProcess":
+        try:
+            self.start()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.stop()
+
+
 # ------------------------------------------------------------------ the cycle
 
 
@@ -534,6 +785,229 @@ def run_trial(args, ids: dict, orientation: str, cache: str, arm_name: str, work
         record["return"] = switch(b, a, a_ids["R"], caps["A"], restore, "return R")
         a.unload()
     record["peak_used_bytes"] = memory.peak
+    return record
+
+
+def load_budgets(args) -> dict[str, int]:
+    """Resolve B_all / B_half from --budgets JSON and/or --b-all / --b-half."""
+    out: dict[str, int] = {}
+    if getattr(args, "budgets", None):
+        raw = json.loads(args.budgets.read_text())
+        for key, aliases in (("B_all", ("B_all", "b_all")), ("B_half", ("B_half", "b_half"))):
+            for alias in aliases:
+                if alias in raw:
+                    out[key] = int(raw[alias])
+                    break
+        if getattr(args, "startup_host_bytes", "auto") == "auto" and "startup_host_bytes" in raw:
+            args.startup_host_bytes = str(raw["startup_host_bytes"])
+    if getattr(args, "b_all", None) is not None:
+        out["B_all"] = int(args.b_all)
+    if getattr(args, "b_half", None) is not None:
+        out["B_half"] = int(args.b_half)
+    return out
+
+
+def _model_status(status: dict, alias: str) -> dict:
+    for m in status.get("models", []):
+        if m.get("model") == alias:
+            return m
+    return {}
+
+
+def _llmp_arm_params(arm_name: str, budgets: dict[str, int]) -> dict:
+    spec = m6_abba.arm(arm_name)
+    check(spec.engine == "llmp", f"{arm_name} is not an llmp arm")
+    check(spec.runnable, f"{arm_name} is pending: {spec.pending}")
+    check(spec.budget in budgets, f"missing budget {spec.budget} for arm {arm_name}")
+    return {
+        "budget_bytes": int(budgets[spec.budget]),
+        "retained_state_gib": 0 if arm_name in ("J-spill", "J-whole-spill")
+        else LLMP_DEFAULT_RETAINED_STATE_GIB,
+        "spill_budget_gib": LLMP_DEFAULT_SPILL_BUDGET_GIB,
+        "whole_model_control": arm_name in ("J-whole", "J-whole-spill"),
+    }
+
+
+def _recheck_cache(paths: list[pathlib.Path], kind: str) -> dict:
+    out = {}
+    for p in paths:
+        out[str(p)] = None if p.stat().st_size == 0 else residency(p)
+    return out
+
+
+def _summarize_trace(trace: dict) -> dict:
+    events = trace.get("traceEvents", [])
+    swaps = [e for e in events if e.get("ph") == "X" and e.get("cat") == "swap"]
+    breakdowns = [e for e in events if e.get("ph") == "X" and e.get("cat") == "breakdown"]
+    spills = [e for e in events if e.get("cat") in ("spill", "retention") or "spill" in e.get("name", "")]
+    return {
+        "event_count": len(events),
+        "dropped": int(trace.get("otherData", {}).get("dropped", 0)),
+        "swap_count": len(swaps),
+        "breakdown_count": len(breakdowns),
+        "spill_events": len(spills),
+    }
+
+
+def run_llmp_trial(args, trace: dict, budgets: dict[str, int], orientation: str,
+                   cache: str, arm_name: str, work: pathlib.Path) -> dict:
+    """One llmp-runtime trial: history (untimed), outward and return (timed)."""
+    params = _llmp_arm_params(arm_name, budgets)
+    roles = m6_abba.ORIENTATIONS[orientation]
+    artifacts = {"a": args.fp16_artifact if roles["A"] == "fp16" else args.exl3_artifact,
+                 "b": args.fp16_artifact if roles["B"] == "fp16" else args.exl3_artifact}
+    sizes = m6_trace.check_record(trace)
+    msgs = m6_trace.messages(sizes)
+    caps, seed = m6_trace.CAPS, m6_trace.SEED
+    record: dict = {
+        "orientation": orientation, "cache": cache, "arm": arm_name,
+        "budget_bytes": params["budget_bytes"],
+        "retained_state_gib": params["retained_state_gib"],
+        "whole_model_control": params["whole_model_control"],
+        "status": "accepted", "reason": "",
+    }
+    proc = LlmpProcess(
+        args.runtime, args.installed, artifacts, work,
+        context=m6_trace.CONTEXT,
+        budget_bytes=params["budget_bytes"],
+        retained_state_gib=params["retained_state_gib"],
+        spill_budget_gib=params["spill_budget_gib"],
+        whole_model_control=params["whole_model_control"],
+        startup_host_bytes=getattr(args, "startup_host_bytes", "auto"),
+    )
+    # Condition both model shard sets before the cycle (Direct I/O keeps cold files cold).
+    cond_before = {
+        "a": condition(proc.model_files("a"), cache),
+        "b": condition(proc.model_files("b"), cache),
+    }
+    record["condition_before"] = cond_before
+    cache_defect = False
+    with proc, MemorySampler() as memory:
+        # Startup reads the safetensors JSON header (a few KiB at byte 0). Snapshot
+        # residency after /readyz so Direct I/O checks detect any page gained during
+        # request execution or weight paging while recording the exact startup fraction.
+        after_readyz = {
+            "a": _recheck_cache(proc.model_files("a"), cache),
+            "b": _recheck_cache(proc.model_files("b"), cache),
+        }
+        record["condition_after_readyz"] = after_readyz
+        trace_active = False
+        try:
+            proc.trace_start()
+            trace_active = True
+        except Failure as e:
+            record["trace_error"] = str(e)
+        status_start = proc.status()
+        history = []
+        last_terminal_ns = 0
+        for name in ("A1", "A2", "A3"):
+            s = proc.chat("a", msgs[name], caps["A"], seed)
+            if s.completion_tokens != caps["A"]:
+                raise EarlyStop(f"llmp history {name} stopped at {s.completion_tokens} of {caps['A']}")
+            last_terminal_ns = s.terminal_ns
+            history.append({"request": name, "prompt_tokens": s.prompt_tokens,
+                            "completion_tokens": s.completion_tokens,
+                            "reused": s.reused, "stop": s.stop})
+        record["history"] = history
+        status_after_history = proc.status()
+
+        def timed_switch(alias: str, prompt_name: str, cap: int, prev_term_ns: int):
+            nonlocal cache_defect
+            files = proc.model_files(alias)
+            at_start = _recheck_cache(files, cache)
+            if cache == "cold":
+                baseline = after_readyz[alias]
+                for p, v in at_start.items():
+                    frac = v or 0.0
+                    base = baseline.get(p) or 0.0
+                    if frac > base or frac >= 0.001:
+                        cache_defect = True
+            elif cache == "warm":
+                for p, v in at_start.items():
+                    if (v or 0.0) < 0.999:
+                        raise Rejection(f"warm cache dropped before {prompt_name}: {p}={v}")
+            io_before = counters(args.device)
+            s = proc.chat(alias, msgs[prompt_name], cap, seed)
+            if s.completion_tokens != cap:
+                raise EarlyStop(f"llmp {prompt_name} stopped at {s.completion_tokens} of {cap}")
+            first_ns = s.first_ns()
+            io_after = counters(args.device)
+            phase = {
+                "condition_at_start": at_start,
+                "first_token_s": (first_ns - s.send_ns) / 1e9,
+                "from_prev_terminal_s": (first_ns - (min(prev_term_ns, s.send_ns) if prev_term_ns else s.send_ns)) / 1e9,
+                "send_to_first_token_s": (first_ns - s.send_ns) / 1e9,
+                "gaps_s": [(t - u) / 1e9 for u, t in zip(s.arrivals, s.arrivals[1:])],
+                "prompt_tokens": s.prompt_tokens,
+                "completion_tokens": s.completion_tokens,
+                "reused": s.reused,
+                "stop": s.stop,
+                "io": {k: io_after[k] - io_before[k] for k in io_before},
+            }
+            return phase, s.terminal_ns
+
+        record["outward"], b_term_ns = timed_switch("b", "B", caps["B"], last_terminal_ns)
+        status_after_outward = proc.status()
+        record["return"], _ = timed_switch("a", "R", caps["A"], b_term_ns)
+        status_after_return = proc.status()
+        record["evictions"] = len(proc.evictions().get("reclaims", []))
+        if trace_active:
+            try:
+                record["trace_summary"] = _summarize_trace(proc.trace_stop())
+            except Failure as e:
+                record["trace_error"] = str(e)
+    record["peak_used_bytes"] = memory.peak
+    a_hist = _model_status(status_after_history, "a")
+    a_out = _model_status(status_after_outward, "a")
+    record["node_summary"] = {
+        "budget_bytes": status_start.get("node", {}).get("budget_bytes"),
+        "fixed_bytes": status_start.get("node", {}).get("charged", {}).get("fixed_bytes"),
+        "workspace_bytes": status_start.get("node", {}).get("charged", {}).get("workspace_bytes"),
+        "plan_floor_bytes": status_start.get("node", {}).get("charged", {}).get("plan_floor_bytes"),
+        "retained_cap_bytes": status_after_history.get("retention", {}).get("cap_bytes"),
+        "retained_bytes_after_history": status_after_history.get("retention", {}).get("retained_bytes"),
+        "a_weight_bytes": a_hist.get("weight_bytes"),
+        "a_weight_resident_after_history": a_hist.get("weight_resident_bytes"),
+        "a_weight_resident_after_outward": a_out.get("weight_resident_bytes"),
+        "a_displaced_bytes": max(0, (a_hist.get("weight_resident_bytes") or 0) -
+                                 (a_out.get("weight_resident_bytes") or 0)),
+        "a_state_resident_after_outward": a_out.get("state_resident_bytes"),
+        "a_state_spilled_after_outward": a_out.get("state_spilled_bytes"),
+        "written_bytes_total": status_after_return.get("write_budget", {}).get("written_bytes"),
+        "entry_store_used_after_outward": (
+            (status_after_outward.get("spill", {}).get("entry_store") or {}).get("used_bytes", 0)),
+        "entry_store_used_after_return": (
+            (status_after_return.get("spill", {}).get("entry_store") or {}).get("used_bytes", 0)),
+    }
+    displaced = record["node_summary"]["a_displaced_bytes"]
+    a_weight_bytes = record["node_summary"]["a_weight_bytes"] or 0
+    if arm_name == "J-all":
+        displacement_ok = displaced == 0
+    elif arm_name in ("J-partial", "J-spill"):
+        displacement_ok = 0 < displaced < a_weight_bytes
+    elif arm_name in ("J-whole", "J-whole-spill"):
+        displacement_ok = displaced == a_weight_bytes
+    else:
+        displacement_ok = True
+    spill_ok = True
+    if arm_name in ("J-spill", "J-whole-spill"):
+        spill_ok = (record["node_summary"]["a_state_resident_after_outward"] == 0 and
+                    (record["node_summary"]["entry_store_used_after_outward"] or 0) > 0)
+    record["checks"] = {
+        "outward_zero_reuse": record["outward"]["reused"] == 0,
+        "return_reused": record["return"]["reused"] > 0,
+        "cold_files_stayed_cold": not cache_defect,
+        "history_caps_ok": all(h["completion_tokens"] == caps["A"] for h in record["history"]),
+        "outward_cap_ok": record["outward"]["completion_tokens"] == caps["B"],
+        "return_cap_ok": record["return"]["completion_tokens"] == caps["A"],
+        "displacement_ok": displacement_ok,
+        "spill_ok": spill_ok,
+    }
+    record["valid"] = all(record["checks"].values())
+    if not record["valid"]:
+        record["status"] = "correctness_failure"
+        bad = [k for k, ok in record["checks"].items() if not ok]
+        record["reason"] = "correctness failure: " + ", ".join(bad)
     return record
 
 
@@ -682,24 +1156,79 @@ def command_trace(args) -> int:
 
 def command_smoke(args) -> int:
     trace, ids = verified_ids(args)
+    orientations = ([o for o in args.orientations.split(",") if o]
+                    if args.orientations else list(m6_abba.ORIENTATIONS))
+    if args.arms:
+        arm_names = [a for a in args.arms.split(",") if a]
+    else:
+        arm_names = [a.name for a in m6_abba.ARMS if a.engine == "reference"]
+    unknown = sorted(set(arm_names) - set(m6_abba.ARM_NAMES))
+    check(not unknown, f"unknown arms: {unknown}")
+    unknown_o = sorted(set(orientations) - set(m6_abba.ORIENTATIONS))
+    check(not unknown_o, f"unknown orientations: {unknown_o}")
+    needs_ref = any(m6_abba.arm(a).engine == "reference" for a in arm_names)
+    needs_llmp = any(m6_abba.arm(a).engine == "llmp" for a in arm_names)
+    budgets = load_budgets(args) if needs_llmp else {}
+    if needs_ref:
+        check(args.fp16 is not None and args.exl3 is not None,
+              "reference arms require --fp16 and --exl3")
+    if needs_llmp:
+        check(args.runtime is not None, "llmp arms require --runtime")
+        for a in arm_names:
+            if m6_abba.arm(a).engine == "llmp":
+                _llmp_arm_params(a, budgets)
     args.work.mkdir(parents=True, exist_ok=False)
-    report = {"trace_identity": trace_identity(trace), "images": {n: image(n) for n in ("llamacpp", "exl3")},
-              "controls": controls(args, ids, args.work), "trials": []}
-    for orientation in m6_abba.ORIENTATIONS:
-        for arm in (a.name for a in m6_abba.ARMS if a.engine == "reference"):
+    report: dict = {"trace_identity": trace_identity(trace), "trials": []}
+    if needs_ref:
+        report["images"] = {n: image(n) for n in ("llamacpp", "exl3")}
+        report["controls"] = controls(args, ids, args.work)
+    if needs_llmp:
+        report["budgets"] = budgets
+    for orientation in orientations:
+        for arm in arm_names:
             sub = args.work / f"trial-{orientation}-{arm}"
             sub.mkdir()
-            t = run_trial(args, ids, orientation, args.cache, arm, sub)
-            judge(t, report["controls"])
+            if m6_abba.arm(arm).engine == "reference":
+                t = run_trial(args, ids, orientation, args.cache, arm, sub)
+                judge(t, report["controls"])
+            else:
+                t = run_llmp_trial(args, trace, budgets, orientation, args.cache, arm, sub)
             report["trials"].append(t)
             print(f"{orientation} {arm}: outward {t['outward']['first_token_s']:.3f} s, return "
                   f"{t['return']['first_token_s']:.3f} s, reused {t['return']['reused']}, "
                   f"checks {t['checks']}", flush=True)
-    args.out.write_text(json.dumps(report) + "\n")
-    problems = control_problems(report["controls"])
+    args.out.write_text(json.dumps(report, indent=1) + "\n")
+    problems = control_problems(report["controls"]) if needs_ref else []
     for p in problems:
         print(f"controls: {p}", flush=True)
     return 0 if not problems and all(t["valid"] for t in report["trials"]) else 1
+
+
+def _filter_schedule_order(schedule: dict, args) -> list[list[list[str]]]:
+    order = schedule["order"]
+    if getattr(args, "repetitions", None) is not None:
+        check(args.repetitions > 0, "--repetitions must be positive")
+        check(args.repetitions <= len(order),
+              f"--repetitions {args.repetitions} exceeds schedule length {len(order)}")
+        order = order[:args.repetitions]
+    arm_filter = {a for a in (args.arms or "").split(",") if a} if getattr(args, "arms", None) else None
+    ori_filter = {o for o in (args.orientations or "").split(",") if o} if getattr(args, "orientations", None) else None
+    if arm_filter is not None:
+        unknown = sorted(arm_filter - set(m6_abba.ARM_NAMES))
+        check(not unknown, f"unknown arms: {unknown}")
+    if ori_filter is not None:
+        unknown_o = sorted(ori_filter - set(m6_abba.ORIENTATIONS))
+        check(not unknown_o, f"unknown orientations: {unknown_o}")
+    if arm_filter is None and ori_filter is None:
+        return order
+    filtered = []
+    for rep_order in order:
+        cells = [c for c in rep_order
+                 if (arm_filter is None or c[2] in arm_filter)
+                 and (ori_filter is None or c[0] in ori_filter)]
+        check(bool(cells), "arm/orientation filter left a repetition empty")
+        filtered.append(cells)
+    return filtered
 
 
 def command_run(args) -> int:
@@ -709,28 +1238,48 @@ def command_run(args) -> int:
     which reruns in the same order (at most --max-reruns times, then the run stops
     with the cause: a deterministic harness failure is fixed, not retried)."""
     schedule = json.loads(args.schedule.read_text())
-    pending = sorted({a for a in schedule["arms"] if not m6_abba.arm(a).runnable})
+    order_list = _filter_schedule_order(schedule, args)
+    used_arms = sorted({c[2] for rep in order_list for c in rep})
+    pending = sorted({a for a in used_arms if not m6_abba.arm(a).runnable})
     check(not pending, "arms not runnable yet: " + "; ".join(
         f"{a} ({m6_abba.arm(a).pending})" for a in pending))
+    needs_ref = any(m6_abba.arm(a).engine == "reference" for a in used_arms)
+    needs_llmp = any(m6_abba.arm(a).engine == "llmp" for a in used_arms)
+    budgets = load_budgets(args) if needs_llmp else {}
+    if needs_ref:
+        check(getattr(args, "controls", None) is not None, "reference arms require --controls")
+    if needs_llmp:
+        check(getattr(args, "runtime", None) is not None, "llmp arms require --runtime")
+        for a in used_arms:
+            if m6_abba.arm(a).engine == "llmp":
+                _llmp_arm_params(a, budgets)
     trace, ids = verified_ids(args)
-    smoke = json.loads(args.controls.read_text())
-    check(smoke.get("trace_identity") == trace_identity(trace),
-          f"{args.controls} holds controls for another trace")
-    control = smoke["controls"]
-    problems = control_problems(control)
-    check(not problems, "controls do not admit the reference arms: " + "; ".join(problems))
+    control = None
+    if needs_ref:
+        smoke = json.loads(args.controls.read_text())
+        check(smoke.get("trace_identity") == trace_identity(trace),
+              f"{args.controls} holds controls for another trace")
+        control = smoke["controls"]
+        problems = control_problems(control)
+        check(not problems, "controls do not admit the reference arms: " + "; ".join(problems))
     check(not args.out.exists() or args.out.stat().st_size == 0,
           f"{args.out} already holds results: a run starts a new results file")
+    if needs_ref:
+        check(getattr(args, "fp16", None) is not None and getattr(args, "exl3", None) is not None,
+              "reference arms require --fp16 and --exl3")
     args.work.mkdir(parents=True, exist_ok=False)
     with args.out.open("w") as results:
-        for repetition, order in enumerate(schedule["order"]):
+        for repetition, order in enumerate(order_list):
             for attempt in range(args.max_reruns + 1):
                 records, rejected = [], ""
                 for slot, (orientation, cache, arm) in enumerate(order):
                     sub = args.work / f"r{repetition}-a{attempt}-s{slot}"
                     sub.mkdir()
                     try:
-                        t = run_trial(args, ids, orientation, cache, arm, sub)
+                        if m6_abba.arm(arm).engine == "reference":
+                            t = run_trial(args, ids, orientation, cache, arm, sub)
+                        else:
+                            t = run_llmp_trial(args, trace, budgets, orientation, cache, arm, sub)
                     except Rejection as e:
                         rejected = str(e)
                     except Failure as e:
@@ -739,7 +1288,8 @@ def command_run(args) -> int:
                         records.append({"orientation": orientation, "cache": cache, "arm": arm,
                                         "status": "rejected", "reason": rejected})
                         break
-                    judge(t, control)
+                    if m6_abba.arm(arm).engine == "reference":
+                        judge(t, control)
                     records.append(t)
                 for slot, t in enumerate(records):
                     results.write(json.dumps({"repetition": repetition, "attempt": attempt,
@@ -773,8 +1323,10 @@ def main(argv=None) -> int:
     for name in ("trace", "smoke", "run"):
         p = sub.add_parser(name)
         p.add_argument("--work", type=pathlib.Path, required=True)
-        p.add_argument("--fp16", type=pathlib.Path, required=True, help="the FP16 GGUF file")
-        p.add_argument("--exl3", type=pathlib.Path, required=True, help="the EXL3 4.0 bpw directory")
+        p.add_argument("--fp16", type=pathlib.Path, required=name == "trace",
+                       help="the FP16 GGUF file (required for reference arms and trace)")
+        p.add_argument("--exl3", type=pathlib.Path, required=name == "trace",
+                       help="the EXL3 4.0 bpw directory (required for reference arms and trace)")
         p.add_argument("--out", type=pathlib.Path, required=True)
         p.add_argument("--device", default="nvme0n1")
         p.add_argument("--kernel-cache", type=pathlib.Path,
@@ -785,6 +1337,23 @@ def main(argv=None) -> int:
     t.add_argument("--render", type=pathlib.Path, required=True, help="llmp_chat_render")
     t.add_argument("--fp16-artifact", type=pathlib.Path, required=True)
     t.add_argument("--exl3-artifact", type=pathlib.Path, required=True)
+    for name in ("smoke", "run"):
+        p = sub.choices[name]
+        p.add_argument("--runtime", type=pathlib.Path, help="path to llmp-runtime (for llmp arms)")
+        p.add_argument("--installed", type=pathlib.Path, default=DEFAULT_INSTALLED,
+                       help="artifact store directory (for llmp arms)")
+        p.add_argument("--fp16-artifact", default=DEFAULT_ARTIFACTS["fp16"],
+                       help="prepared FP16 artifact ID")
+        p.add_argument("--exl3-artifact", default=DEFAULT_ARTIFACTS["exl3"],
+                       help="prepared EXL3 4.0 bpw artifact ID")
+        p.add_argument("--budgets", type=pathlib.Path,
+                       help="JSON file holding B_all and B_half in bytes")
+        p.add_argument("--b-all", type=int, help="B_all budget in bytes (overrides --budgets)")
+        p.add_argument("--b-half", type=int, help="B_half budget in bytes (overrides --budgets)")
+        p.add_argument("--startup-host-bytes", default="auto",
+                       help="LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES value ('auto' or 2 MiB-aligned bytes)")
+        p.add_argument("--arms", help="comma-separated arm filter")
+        p.add_argument("--orientations", help="comma-separated orientation filter (e.g. o1,o2)")
     s = sub.choices["smoke"]
     s.add_argument("--trace", type=pathlib.Path, required=True)
     s.add_argument("--trace-dir", type=pathlib.Path, required=True, help="the trace run's --work")
@@ -793,11 +1362,15 @@ def main(argv=None) -> int:
     r.add_argument("--trace", type=pathlib.Path, required=True)
     r.add_argument("--trace-dir", type=pathlib.Path, required=True, help="the trace run's --work")
     r.add_argument("--schedule", type=pathlib.Path, required=True, help="m6_abba.py schedule's output")
-    r.add_argument("--controls", type=pathlib.Path, required=True, help="a smoke report holding the controls")
+    r.add_argument("--controls", type=pathlib.Path,
+                   help="a smoke report holding the reference controls (required for reference arms)")
+    r.add_argument("--repetitions", type=int, help="run only the first N repetitions of the schedule")
     r.add_argument("--max-reruns", type=int, default=3)
     args = parser.parse_args(argv)
     for p in ("fp16", "exl3"):
-        setattr(args, p, getattr(args, p).resolve())
+        val = getattr(args, p)
+        if val is not None:
+            setattr(args, p, val.resolve())
     return {"trace": command_trace, "smoke": command_smoke, "run": command_run}[args.command](args)
 
 

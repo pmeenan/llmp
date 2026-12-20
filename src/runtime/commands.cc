@@ -171,6 +171,13 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
       return Error("LLMP_DIAGNOSTIC_DEFERRED_DRAFTER is 0 or 1");
     options.deferred_drafter = *deferred_drafter == "1";
   }
+  // M6 D-036/D-055 whole-model eviction control (J-whole / J-whole-spill):
+  // evicts all of every other model's resident weights on swap, off by default.
+  if (const auto whole_model = value("LLMP_DIAGNOSTIC_WHOLE_MODEL_CONTROL")) {
+    if (*whole_model != "0" && *whole_model != "1")
+      return Error("LLMP_DIAGNOSTIC_WHOLE_MODEL_CONTROL is 0 or 1");
+    options.whole_model_control = *whole_model == "1";
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

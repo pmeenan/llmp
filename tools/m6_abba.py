@@ -6,7 +6,8 @@ workload"): arms, the seeded interleaved schedule, trial records and the
 pass-rule analysis.
 
     m6_abba.py arms                        the arm table and what each still needs
-    m6_abba.py schedule --seed N --repetitions R [--out FILE]
+    m6_abba.py schedule --seed N --repetitions R [--arms A,...] [--orientations O,...]
+                                           [--caches C,...] [--out FILE]
                                            the interleaved order, recorded before a run
     m6_abba.py analyze RESULTS.jsonl --schedule FILE [--out FILE]
                                            the pass rule over accepted trials; refuses
@@ -69,18 +70,16 @@ class Arm:
 
 _BUDGETS = "budgets B_all/B_half from M0b"
 ARMS: tuple[Arm, ...] = (
-    Arm("J-all", "llmp", "B_all", "-", "resident", "provenance control; concurrent cohort",
-        pending=f"{_BUDGETS}; concurrent residency across models (P1, P4)"),
-    Arm("J-partial", "llmp", "B_half", "extent-level (D-008)", "entries resident", "floor gate",
-        pending=f"{_BUDGETS}; partial eviction (P2) and retained entries (R4)"),
+    Arm("J-all", "llmp", "B_all", "-", "resident", "provenance control; concurrent cohort"),
+    Arm("J-partial", "llmp", "B_half", "extent-level (D-008)", "entries resident", "floor gate"),
     Arm("J-spill", "llmp", "B_half", "extent-level", "M_state = 0: spilled, restored on return",
-        "floor gate", pending=f"{_BUDGETS}; entry spill (R5)"),
+        "floor gate"),
     Arm("J-whole", "llmp", "B_half", "whole-model control (D-036)", "as J-partial",
-        "whole-model comparator", pending=f"{_BUDGETS}; retained entries (R4)"),
+        "whole-model comparator"),
     Arm("J-whole-spill", "llmp", "B_half", "whole-model control", "as J-spill",
-        "whole-model comparator for spill", pending=f"{_BUDGETS}; entry spill (R5)"),
+        "whole-model comparator for spill"),
     Arm("J-recompute", "llmp", "B_half", "extent-level", "no retention", "fallback control",
-        pending=f"{_BUDGETS}; partial eviction (P2)"),
+        pending="no-retention mode disabling live-history reuse"),
     # Reference arms (D-025, D-036): llama.cpp runs FP16 through its router (one
     # child per load, slot files for restore); ExLlamaV3 runs EXL3 in one
     # persistent process (its disk page cache for restore). One model loaded at a time.
@@ -103,28 +102,43 @@ def arm(name: str) -> Arm:
     raise KeyError(name)
 
 
-def cells(arms: Iterable[str] = ARM_NAMES) -> list[tuple[str, str, str]]:
+def cells(arms: Iterable[str] = ARM_NAMES,
+          orientations: Iterable[str] = ORIENTATIONS,
+          caches: Iterable[str] = CACHES) -> list[tuple[str, str, str]]:
     """Every (orientation, cache, arm) a repetition runs once."""
-    return [(o, c, a) for o in ORIENTATIONS for c in CACHES for a in arms]
+    return [(o, c, a) for o in orientations for c in caches for a in arms]
 
 
-def repetition_order(seed: int, repetition: int, arms: Iterable[str] = ARM_NAMES
-                     ) -> list[tuple[str, str, str]]:
+def repetition_order(seed: int, repetition: int, arms: Iterable[str] = ARM_NAMES,
+                     orientations: Iterable[str] = ORIENTATIONS,
+                     caches: Iterable[str] = CACHES) -> list[tuple[str, str, str]]:
     """One repetition's interleaved order: a seeded shuffle of every cell.
 
     Seeded by the string "m6:<seed>:<repetition>" (Python's string seeding is
     SHA-512 based and stable across versions), so a rerun of a rejected
     repetition replays the order that was recorded before the run."""
-    order = cells(arms)
+    order = cells(arms, orientations, caches)
     random.Random(f"m6:{seed}:{repetition}").shuffle(order)
     return order
 
 
-def schedule(seed: int, repetitions: int, arms: Iterable[str] = ARM_NAMES) -> dict:
+def schedule(seed: int, repetitions: int, arms: Iterable[str] = ARM_NAMES,
+             orientations: Iterable[str] = ORIENTATIONS,
+             caches: Iterable[str] = CACHES) -> dict:
     arms = tuple(arms)
+    orientations = tuple(orientations)
+    caches = tuple(caches)
     unknown = sorted(set(arms) - set(ARM_NAMES))
     if unknown:
         raise ValueError(f"unknown arms {unknown}")
+    unknown_o = sorted(set(orientations) - set(ORIENTATIONS))
+    if unknown_o:
+        raise ValueError(f"unknown orientations {unknown_o}")
+    unknown_c = sorted(set(caches) - set(CACHES))
+    if unknown_c:
+        raise ValueError(f"unknown caches {unknown_c}")
+    if not arms or not orientations or not caches:
+        raise ValueError("arms, orientations, and caches must be non-empty")
     if repetitions <= 0:
         raise ValueError("repetitions must be positive")
     return {
@@ -132,7 +146,10 @@ def schedule(seed: int, repetitions: int, arms: Iterable[str] = ARM_NAMES) -> di
         "seed": seed,
         "repetitions": repetitions,
         "arms": list(arms),
-        "order": [[list(c) for c in repetition_order(seed, r, arms)] for r in range(repetitions)],
+        "orientations": list(orientations),
+        "caches": list(caches),
+        "order": [[list(c) for c in repetition_order(seed, r, arms, orientations, caches)]
+                  for r in range(repetitions)],
     }
 
 
@@ -191,20 +208,28 @@ def analyze(trials: Iterable[dict], schedule: dict) -> dict:
     for t in kept:
         if t["status"] != "accepted":
             continue
+        engine = arm(t["arm"]).engine
+        if engine == "llmp" and not t.get("valid", True):
+            failures.append(t)
+            continue
         for d in DIRECTIONS:
             key = (t["orientation"], d, t["cache"], t["arm"])
-            if arm(t["arm"]).engine == "reference" and not t.get("valid", False):
+            if engine == "reference" and not t.get("valid", False):
                 invalid.add(key)
                 continue
             samples[key].append(float(t[d]["first_token_s"]))
+    scheduled_arms = set(schedule.get("arms", ARM_NAMES))
+    scheduled_orientations = tuple(schedule.get("orientations", ORIENTATIONS))
+    scheduled_caches = tuple(schedule.get("caches", CACHES))
+    floor_arms = tuple(a for a in FLOOR_ARMS if a in scheduled_arms) or FLOOR_ARMS
     comparisons = []
-    for o in ORIENTATIONS:
+    for o in scheduled_orientations:
         for d in DIRECTIONS:
-            for c in CACHES:
+            for c in scheduled_caches:
                 refs = {a.name: samples[(o, d, c, a.name)] for a in ARMS
                         if a.engine == "reference" and (o, d, c, a.name) not in invalid
                         and samples.get((o, d, c, a.name))}
-                for floor in FLOOR_ARMS:
+                for floor in floor_arms:
                     mine = samples.get((o, d, c, floor))
                     for stat in m6_stats.STATISTICS:
                         key = (o, d, c, floor, stat)
@@ -250,6 +275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     s.add_argument("--seed", type=int, required=True)
     s.add_argument("--repetitions", type=int, default=REPETITIONS)
     s.add_argument("--arms", default=",".join(ARM_NAMES))
+    s.add_argument("--orientations", default=",".join(ORIENTATIONS))
+    s.add_argument("--caches", default=",".join(CACHES))
     s.add_argument("--out", type=pathlib.Path)
     a = sub.add_parser("analyze", help="the pass rule over a results file")
     a.add_argument("results", type=pathlib.Path)
@@ -262,7 +289,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                   f"{'runnable' if x.runnable else 'pending: ' + x.pending}")
         return 0
     if args.command == "schedule":
-        out = schedule(args.seed, args.repetitions, [n for n in args.arms.split(",") if n])
+        out = schedule(args.seed, args.repetitions,
+                       [n for n in args.arms.split(",") if n],
+                       [o for o in args.orientations.split(",") if o],
+                       [c for c in args.caches.split(",") if c])
     else:
         try:
             out = analyze(read_trials(args.results), json.loads(args.schedule.read_text()))

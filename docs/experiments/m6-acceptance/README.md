@@ -75,10 +75,15 @@ template `cd8e9439…`), both through the template interpreter.
 
 ## Arms
 
-`m6_abba.py arms` prints the table. The six llmpalooza arms are declared and
-pending: they need M0b's budgets and, per arm, concurrent residency (P1, P4),
-partial eviction (P2), retained entries (R4) or entry spill (R5). The harness
-refuses them rather than run a stand-in.
+`m6_abba.py arms` prints the table. The five llmpalooza arms `J-all`,
+`J-partial`, `J-spill`, `J-whole`, and `J-whole-spill` are runnable via
+`tools/m6_reference.py run` / `smoke` (with `--runtime`, `--budgets` or
+`--b-all`/`--b-half`, and `--startup-host-bytes`; `J-whole`/`J-whole-spill`
+enable `LLMP_DIAGNOSTIC_WHOLE_MODEL_CONTROL=1`, and `J-spill`/`J-whole-spill`
+set `retained_state_gib = 0`). `J-recompute` remains pending until a
+no-retention mode disables live-history reuse on partially retained models.
+`m6_abba.py schedule` accepts `--repetitions`, `--arms`, `--orientations`, and
+`--caches` for lean targeted schedules.
 
 Reference arms (restore and recompute, matched and normal views) run fresh
 processes each trial, one model loaded at a time:
@@ -142,11 +147,113 @@ control. The controls and token arrays stay on `spark` under
 `~/.local/share/llmp/m6-m0a/` (`trace/`, `smoke.json`) for M0b and M0p; nothing
 raw is in Git.
 
+## M0b budgets, displacement & arms (2026-12-19)
+
+Measured on `spark-b` (GB10, `llmp-runtime` built from `f7112bf15` +
+`LLMP_DIAGNOSTIC_WHOLE_MODEL_CONTROL`, `spark-native`,
+`-DLLMP_CUDA_ARCHITECTURES=121`, job `m6-m0b-build`, `ServiceDiagnostics.*`
+12/12). Artifacts: `2a061cb5…` (FP16 GGUF) and `cc8cd682…` (EXL3 4.0 bpw).
+
+### Sizing probe (`m6-m0b-size2`, `--gpu-functional`, 16 GiB diagnostic cap)
+
+| Quantity | Value (bytes) | Value (MiB) | Notes |
+| --- | ---: | ---: | --- |
+| `F` (fixed catalog, incl. workspace at 16 GiB cap) | 2,824,028,747 | 2,693.2 | `runtime` 1,795.3 + `staging` 59.9 + `scratch` 838.0 |
+| `J` (shared workspace at 16 GiB cap) | 878,706,688 | 838.0 | activations 742.0 + pool 96.0 (auto-scales to 442.0 MiB at 4.0 GiB cap) |
+| Outside `budget_` reserves | 687,388,224 | 655.5 | `plan_floor` 311.0 + `host_inputs` 88.5 + `request_memory` 256.0 |
+| `startup_host_bytes` (retained host metadata) | 1,132,462,080 | 1,080.0 | `ceil_extent(1,130,550,847)` retained host bytes after parser loan |
+| `W_fp16` (`E_fp16` weights only) | 1,300,234,240 | 1,240.0 | 620 × 2 MiB extents |
+| `W_exl3` (`E_exl3` weights only) | 612,368,384 | 584.0 | 292 × 2 MiB extents |
+| `R` (8K context single-slot KV) | 100,663,296 | 96.0 | identical for FP16 and EXL3 |
+| `R_fp16` / `R_exl3` (trace peak A, live regions) | 201,326,592 / 301,989,888 | 192.0 / 288.0 | 2 live regions (FP16) / 3 live regions (EXL3) after A1→A2→A3 |
+| `S_fp16` / `S_exl3` (retained after A3) | 205,520,896 / 306,184,192 | 196.0 / 292.0 | 1 shared_prefix + 3 continuation entries |
+| `S_B` (retained after B, either model) | 100,663,296 | 96.0 | 1 continuation entry |
+| `B_all` (selected, co-resident control) | **5,637,144,576** | **5,376.0** | 0% displaced on both `o1` (`4,868.2 MiB` peak) and `o2` (`5,126.3 MiB` peak) |
+| `B_half` (selected, partial-eviction budget) | **4,299,161,600** | **4,100.0** | `fixed` 2,322.0 MiB at 4.0 GiB cap; strictly partial displacement in every cell |
+
+*Notes:*
+- Explicit `LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES=1132462080` is required because
+  `auto` checks the temporary startup parser loan against
+  `LLMP_DIAGNOSTIC_NODE_CAP_BYTES` (`CheckStartupHostAllowance` refuses
+  `bytes > cap` when the cap is 4.0–5.25 GiB).
+- Under `B_half = 4,614 MiB` (`m6-m0b-disp2`), `o1` displaced 0.0 MiB because
+  auto-sized workspace shrank from 838 MiB to 442 MiB (`fixed = 2,322 MiB`).
+  Sweeping `4,400–4,100 MiB` (`m6-m0b-tune`) selected `B_half = 4,100 MiB` so
+  every extent-level `(orientation, arm)` pair displaces strictly
+  `0 < displaced < W_A` (`11.8%–53.1%`).
+- Cold Direct I/O `mincore` diagnostic (`m6-m0b-tune`): `condition(..., "cold")`
+  brings both shards to `0.0`. Startup reads only the safetensors header
+  (16 pages = 64 KiB on FP16, `5.20e-5`; 32 pages = 128 KiB on EXL3,
+  `2.22e-4`). Across `after_readyz → after_a3 → after_b → after_r`, **0
+  additional pages** enter the page cache. `run_llmp_trial` checks both
+  `at_start <= after_readyz` and `at_start < 0.001`.
+
+### Displacement & timing matrix (`m6-m0b-final2`, `--gpu` exclusive, `n = 1`)
+
+All 20/20 cells `valid=True` (`outward reused = 0`, `return reused = 5,795`,
+0 pages gained during Direct I/O, all caps reached).
+
+| Orientation | Cache | Arm | Outward, s | Return, s | Displaced (MiB / %) | Written, MiB | Store out/ret, MiB | `M_state` cap, MiB |
+| --- | --- | --- | ---: | ---: | --- | ---: | --- | ---: |
+| o1 | cold | J-all | 0.414 | 0.205 | 0.0 / 1,240.0 (0.0%) | 0.0 | 0.0 / 0.0 | 1,718.0 |
+| o1 | cold | J-partial | 0.516 | 0.213 | 146.0 / 1,240.0 (11.8%) | 676.0 | 484.0 / 676.0 | 442.0 |
+| o1 | cold | J-spill | 0.451 | 0.192 | 160.0 / 1,240.0 (12.9%) | 288.0 | 192.0 / 288.0 | 0.0 |
+| o1 | cold | J-whole | 0.558 | 0.380 | 1,240.0 / 1,240.0 (100.0%) | 676.0 | 484.0 / 676.0 | 442.0 |
+| o1 | cold | J-whole-spill | 0.455 | 0.338 | 1,240.0 / 1,240.0 (100.0%) | 288.0 | 192.0 / 288.0 | 0.0 |
+| o1 | warm | J-all | 0.398 | 0.191 | 0.0 / 1,240.0 (0.0%) | 0.0 | 0.0 / 0.0 | 1,718.0 |
+| o1 | warm | J-partial | 0.558 | 0.231 | 146.0 / 1,240.0 (11.8%) | 676.0 | 484.0 / 676.0 | 442.0 |
+| o1 | warm | J-spill | 0.461 | 0.183 | 168.0 / 1,240.0 (13.5%) | 288.0 | 192.0 / 288.0 | 0.0 |
+| o1 | warm | J-whole | 0.507 | 0.397 | 1,240.0 / 1,240.0 (100.0%) | 676.0 | 484.0 / 676.0 | 442.0 |
+| o1 | warm | J-whole-spill | 0.446 | 0.336 | 1,240.0 / 1,240.0 (100.0%) | 288.0 | 192.0 / 288.0 | 0.0 |
+| o2 | cold | J-all | 0.223 | 0.262 | 0.0 / 584.0 (0.0%) | 0.0 | 0.0 / 0.0 | 1,481.9 |
+| o2 | cold | J-partial | 0.425 | 0.352 | 174.0 / 584.0 (29.8%) | 772.0 | 580.0 / 772.0 | 442.0 |
+| o2 | cold | J-spill | 0.327 | 0.354 | 310.0 / 584.0 (53.1%) | 384.0 | 288.0 / 384.0 | 0.0 |
+| o2 | cold | J-whole | 0.363 | 0.385 | 584.0 / 584.0 (100.0%) | 772.0 | 580.0 / 772.0 | 442.0 |
+| o2 | cold | J-whole-spill | 0.329 | 0.345 | 584.0 / 584.0 (100.0%) | 384.0 | 288.0 / 384.0 | 0.0 |
+| o2 | warm | J-all | 0.252 | 0.321 | 0.0 / 584.0 (0.0%) | 0.0 | 0.0 / 0.0 | 1,481.9 |
+| o2 | warm | J-partial | 0.397 | 0.391 | 170.0 / 584.0 (29.1%) | 772.0 | 580.0 / 772.0 | 442.0 |
+| o2 | warm | J-spill | 0.337 | 0.362 | 310.0 / 584.0 (53.1%) | 384.0 | 288.0 / 384.0 | 0.0 |
+| o2 | warm | J-whole | 0.378 | 0.385 | 584.0 / 584.0 (100.0%) | 772.0 | 580.0 / 772.0 | 442.0 |
+| o2 | warm | J-whole-spill | 0.309 | 0.339 | 584.0 / 584.0 (100.0%) | 384.0 | 288.0 / 384.0 | 0.0 |
+
+## M0d EXL3 + FP16 matched switching controls (2026-12-19)
+
+Job `m6-m0d-smoke2` (`spark-b`, `--gpu` exclusive): captured via
+`tools/m6_equivalence.py capture` across all 5 arms (`J-all`, `J-partial`,
+`J-spill`, `J-whole`, `J-whole-spill`) in both orientations at `B_all = 5,376 MiB`,
+`B_half = 4,100 MiB`, `startup_host_bytes = 1,080 MiB`, checked with
+`m6_equivalence.py repeat` vs `J-all` against `equivalence-bounds.json`:
+
+- **16/16 checks `ok=True`, 0 token divergences** across every arm and request.
+- `o2` (`A = EXL3, B = FP16`): `fp16:B` `sha=c1712f518091` (64/64, reused 0,
+  max KL `3.434e-16`), `exl3:R` `sha=549fc66b9f5a` (128/128, reused 5,795, max KL
+  `3.331e-16` on `J-partial`/`J-whole` and `5.236e-03` on
+  `J-spill`/`J-whole-spill`, below M0e repeat bound `0.02`).
+- `o1` (`A = FP16, B = EXL3`): `exl3:B` `sha=b00a8cb8dde2` (64/64, reused 0,
+  max KL `3.342e-16`), `fp16:R` `sha=549fc66b9f5a` (128/128, reused 5,795, max KL
+  `3.331e-16` on `J-partial`/`J-whole` and `4.349e-06` on
+  `J-spill`/`J-whole-spill`, below M0e repeat bound `0.0002`).
+
+### 1-rep smoke trial (`tools/m6_reference.py run` + `m6_abba.py analyze`)
+
+Same job `m6-m0d-smoke2`: `m6_abba.py schedule --seed 20261219 --repetitions 1
+--arms J-partial,J-spill` executed all 8 cells in 75 s with
+`correctness_failures = 0`, `rejected = []`, `verdict = inconclusive` (expected
+at `n = 1` with no reference arms):
+
+- `o1`: cold `J-partial` `0.507 / 0.188 s` (`disp 146.0 MiB`), cold `J-spill`
+  `0.453 / 0.168 s` (`disp 160.0 MiB`); warm `J-partial` `0.525 / 0.210 s`,
+  warm `J-spill` `0.473 / 0.190 s`.
+- `o2`: cold `J-partial` `0.403 / 0.407 s` (`disp 170.0 MiB`), cold `J-spill`
+  `0.315 / 0.364 s` (`disp 310.0 MiB`); warm `J-partial` `0.406 / 0.349 s`,
+  warm `J-spill` `0.316 / 0.356 s`.
+
 ## Not done here
 
-- Pre-registration (M0p): budgets, displacement record, repetition count,
-  arm-order seed, rejection criteria, kernel and tuning caches for both
-  references, and the frozen-output controls per engine.
-- The llmpalooza arm driver (fresh runtime per trial, `mincore` rechecks at
-  timer start, ledger and spill counters, the terminal-event ordering check):
-  it lands with the arms it drives.
+- Pre-registration (M0p, committed apart per D-079): pin `B_all`, `B_half`,
+  `startup_host_bytes`, and the owner's 2026-12-19 lean acceptance schedule
+  (`n = 4–6`, `J-partial` + `J-spill` (+ `J-all` optional) vs matched reference
+  floor, amending D-055).
+- `J-recompute` (requires a no-retention mode disabling live-history reuse).
+- Full terminal-event ordering assertion parsed from the Perfetto trace JSON
+  (currently recorded in `trace_summary` and timed from client `min(prev_terminal_ns, send_ns)`).

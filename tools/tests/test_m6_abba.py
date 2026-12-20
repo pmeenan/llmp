@@ -123,10 +123,24 @@ class ScheduleTests(unittest.TestCase):
             m6_abba.schedule(1, 0)
 
     def test_pending_arms_are_declared_not_runnable(self):
-        for name in ("J-partial", "J-spill", "J-whole-spill"):
-            self.assertFalse(m6_abba.arm(name).runnable)
-            self.assertTrue(m6_abba.arm(name).pending)
+        for name in ("J-all", "J-partial", "J-spill", "J-whole", "J-whole-spill"):
+            self.assertTrue(m6_abba.arm(name).runnable, name)
+            self.assertEqual(m6_abba.arm(name).pending, "", name)
+        self.assertFalse(m6_abba.arm("J-recompute").runnable)
+        self.assertTrue(m6_abba.arm("J-recompute").pending)
         self.assertTrue(m6_abba.arm("ref-restore-matched").runnable)
+
+    def test_schedule_orientation_and_cache_filters(self):
+        s = m6_abba.schedule(7, 4, arms=("J-partial", "J-spill"), orientations=("o2",), caches=("cold",))
+        self.assertEqual(s["orientations"], ["o2"])
+        self.assertEqual(s["caches"], ["cold"])
+        self.assertEqual(len(s["order"]), 4)
+        for rep in s["order"]:
+            self.assertEqual(sorted(map(tuple, rep)), [("o2", "cold", "J-partial"), ("o2", "cold", "J-spill")])
+        with self.assertRaises(ValueError):
+            m6_abba.schedule(1, 1, orientations=("o9",))
+        with self.assertRaises(ValueError):
+            m6_abba.schedule(1, 1, caches=("hot",))
 
 
 def trial(rep, slot, cell, out, ret, status="accepted", valid=True, attempt=0):
@@ -212,6 +226,16 @@ class AnalyzeTests(unittest.TestCase):
             if t["arm"] == "ref-recompute-normal":
                 t["valid"] = True
         self.assertEqual(self.analyze(trials)["verdict"], "fail")
+
+    def test_invalid_llmp_trial_fails_analysis(self):
+        trials = self.synthetic(floor=1.0, ref=2.0)
+        for t in trials:
+            if t["arm"] == "J-partial":
+                t["valid"] = False
+                break
+        report = self.analyze(trials)
+        self.assertEqual(report["correctness_failures"], 1)
+        self.assertEqual(report["verdict"], "fail")
 
 
 class TraceTests(unittest.TestCase):
@@ -347,6 +371,45 @@ class ReferenceHarnessTests(unittest.TestCase):
         (self.dir / "token-arrays.json").write_text(json.dumps({"fp16": fake_renders()}))
         with self.assertRaisesRegex(m6_reference.Failure, "exl3"):
             m6_reference.verified_ids(args)
+
+    def test_llmp_arm_params_and_budgets(self):
+        bfile = self.dir / "budgets.json"
+        bfile.write_text(json.dumps({"B_all": 4000, "B_half": 2000}))
+        loaded = m6_reference.load_budgets(types.SimpleNamespace(budgets=bfile, b_all=None, b_half=None))
+        self.assertEqual(loaded, {"B_all": 4000, "B_half": 2000})
+        overridden = m6_reference.load_budgets(types.SimpleNamespace(budgets=bfile, b_all=5000, b_half=None))
+        self.assertEqual(overridden, {"B_all": 5000, "B_half": 2000})
+        self.assertEqual(m6_reference._llmp_arm_params("J-all", loaded),
+                         {"budget_bytes": 4000, "retained_state_gib": 16,
+                          "spill_budget_gib": 128, "whole_model_control": False})
+        self.assertEqual(m6_reference._llmp_arm_params("J-partial", loaded),
+                         {"budget_bytes": 2000, "retained_state_gib": 16,
+                          "spill_budget_gib": 128, "whole_model_control": False})
+        self.assertEqual(m6_reference._llmp_arm_params("J-spill", loaded),
+                         {"budget_bytes": 2000, "retained_state_gib": 0,
+                          "spill_budget_gib": 128, "whole_model_control": False})
+        self.assertEqual(m6_reference._llmp_arm_params("J-whole", loaded),
+                         {"budget_bytes": 2000, "retained_state_gib": 16,
+                          "spill_budget_gib": 128, "whole_model_control": True})
+        self.assertEqual(m6_reference._llmp_arm_params("J-whole-spill", loaded),
+                         {"budget_bytes": 2000, "retained_state_gib": 0,
+                          "spill_budget_gib": 128, "whole_model_control": True})
+        with self.assertRaisesRegex(m6_reference.Failure, "pending"):
+            m6_reference._llmp_arm_params("J-recompute", loaded)
+        with self.assertRaisesRegex(m6_reference.Failure, "missing budget"):
+            m6_reference._llmp_arm_params("J-partial", {"B_all": 4000})
+
+    def test_schedule_filter_helper(self):
+        sched = m6_abba.schedule(5, 4, arms=("J-partial", "J-spill", "J-all"))
+        filtered = m6_reference._filter_schedule_order(
+            sched, types.SimpleNamespace(repetitions=2, arms="J-partial,J-spill", orientations="o2"))
+        self.assertEqual(len(filtered), 2)
+        for rep in filtered:
+            self.assertEqual(len(rep), 4)  # 1 ori * 2 caches * 2 arms
+            self.assertTrue(all(c[0] == "o2" and c[2] in ("J-partial", "J-spill") for c in rep))
+        with self.assertRaisesRegex(m6_reference.Failure, "exceeds schedule length"):
+            m6_reference._filter_schedule_order(
+                sched, types.SimpleNamespace(repetitions=5, arms=None, orientations=None))
 
 
 if __name__ == "__main__":
