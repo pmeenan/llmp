@@ -716,6 +716,10 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
                                     .slabs = std::move(built.placements[1].slabs)});
     parts.config.max_verify_rows = built.verify_rows;
     parts.mode = std::move(built.mode);
+    if (!parts.mode.drafters.empty() && parts.mode.drafters.front().device_sampling) {
+      parts.config.max_sampled_draft_rows = parts.mode.drafters.front().max_depth;
+      parts.config.draft_logit_width = built.logit_width;
+    }
   }
   if (history) {
     parts.config.max_verify_rows = built.verify_rows;
@@ -1253,6 +1257,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // A candidate selector's head (DFlash2's) proposes its walk's tokens,
     // which only its device tokens carry.
     bool selector_head = false;
+    bool has_markov = false;
+    bool has_selected = false;
     if (speculate) {
       auto output = spec::DrafterOutput(hold->spec.stages.back());
       if (!output) return Error(output.error());
@@ -1260,6 +1266,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         if (const auto* k = std::get_if<std::int64_t>(&p->value)) selector_head = *k != 0;
       if (const auto* p = (*output)->Find("lilicorr_topk"))
         if (const auto* k = std::get_if<std::int64_t>(&p->value)) selector_head |= *k != 0;
+      if (const auto* p = (*output)->Find("markov"))
+        if (const auto* v = std::get_if<bool>(&p->value)) has_markov |= *v;
+      if (const auto* p = (*output)->Find("markov_rnn"))
+        if (const auto* v = std::get_if<bool>(&p->value)) has_markov |= *v;
+      if (const auto* p = (*output)->Find("selected"))
+        if (const auto* v = std::get_if<bool>(&p->value)) has_selected = *v;
       if (selector_head && !block)
         return Error("a candidate selector proposes a block drafter's rows only");
     }
@@ -1383,6 +1395,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         });
     const std::uint32_t read_align = serving_policy->read_align();
     engine::DecodingMode mode;
+    const std::uint32_t choice_vocab =
+        hold->choice_vocabulary != 0 ? hold->choice_vocabulary : target_vocabulary;
     if (speculate)
       mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
               .drafters = {engine::DrafterSpec{
@@ -1407,6 +1421,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                       settings.wave_form.value != config::WaveForm::kSpeculative,
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
+                  .device_sampling = !block && serving_policy->device_tokens() &&
+                                     serving_policy->device_sampling() && !selector_head &&
+                                     !has_markov && !has_selected &&
+                                     (!hold->draft_head_ids || hold->draft_head_ids->empty()) &&
+                                     (hold->draft_head_rows == 0 ||
+                                      hold->draft_head_rows >= choice_vocab),
                   .draft_before_limit = true,
                   .head_ids = hold->draft_head_ids,
                   .head_rows = hold->draft_head_rows}},

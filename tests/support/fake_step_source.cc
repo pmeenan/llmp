@@ -314,6 +314,14 @@ class FakeProgram final : public kn::StepProgram {
       if (s.sampled) {
         for (std::uint32_t o = 0; o < s.outputs; ++o) {
           const std::uint32_t r = s.rows - s.outputs + o;
+          if (s.kept != 0 && s.logits != 0) {
+            std::vector<float> row(s.logits, 0.0F);
+            row[static_cast<std::size_t>(choice(r))] = 1.0F;
+            if (options.transform_logits)
+              options.transform_logits(phase, s.slot, position_of(r), row);
+            std::memcpy(At<void>(s.kept + (std::uint64_t{o} * s.logits * sizeof(float))),
+                        row.data(), row.size() * sizeof(float));
+          }
           const std::int32_t chosen = s.logits != 0 ? choice(r) : tokens[r] + 1000;
           const auto* words = At<const std::int32_t>(
               s.sample_rows + (std::uint64_t{o} * 4 * execution::kSampleRowWords));

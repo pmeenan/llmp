@@ -2936,6 +2936,9 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     draft_confidences_.at(slot).clear();
     anchor_only_[slot] = unit.anchor_only;
     history_given_.at(slot) = 0;
+    const bool owner_sample_drafts =
+        owner_sampled && sampling(*unit.branch) &&
+        sampled_spec_ == SampledSpeculation::kAuto && SupportsDeviceSampledDrafters();
     work.push_back(
         {.slot = slot,
          .history = unit.step.all,
@@ -2943,6 +2946,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
          .greedy = owner_device,
          .sample = owner_sampled ? std::span<const std::int32_t>(sample_rows[u])
                                  : std::span<const std::int32_t>{},
+         .sample_drafts = owner_sample_drafts,
+         .choice_vocabulary = choice_vocabulary_,
          .score = {},
          .rotary = unit.branch->rotary_,
          .fill_verify = FillsVerifyFor(*unit.branch) && (!unit.step.need_logits || owner_scored)});

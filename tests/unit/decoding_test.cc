@@ -7198,4 +7198,216 @@ TEST_F(DenseVerifyDecodingTest4, MoeCompactBlockPreemptsAtC2AndC4WithoutDeadlock
   }
 }
 
+// BP-20: device-native chained sampled drafting & parallel speculative
+// rejection verification on fake stream (zero logit readback, P==Q 100%
+// acceptance, mixed greedy+sampled wave, hybrid MTP + history suffix).
+TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
+  constexpr std::uint32_t kNumSlots = 2;
+  constexpr std::uint32_t kDraftDepth = 3;
+  constexpr std::uint32_t kLocalVerifyRows = kDraftDepth + 2;  // room for hybrid suffix
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  ASSERT_NE(scratch, nullptr);
+  std::filesystem::create_directories(scratch);
+
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1,
+                                      .slots = 2,
+                                      .copy_lane = true,
+                                      .slot_bytes = kExtent,
+                                      .direct_steps = true});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const auto stages = StageStates(md::Rollback::kTruncate, /*fixed=*/false);
+  ts::FakeSourceOptions o;
+  for (const auto& s : stages) o.layouts.push_back(s.layout);
+  constexpr std::uint32_t kVocab = 16;
+  o.logits = kVocab;
+  o.features = true;
+  o.joined_inputs = true;
+  o.retained = true;
+  // Make P == Q with a smooth distribution over [0, 8) for P==Q 100% acceptance.
+  o.transform_logits = [](pl::Phase, std::int32_t, std::int32_t, std::span<float> row) {
+    for (std::size_t i = 0; i < row.size(); ++i) {
+      row[i] = i < 8 ? (2.0F - 0.15F * static_cast<float>(i)) : -10.0F;
+    }
+  };
+  o.sample = [](pl::Phase, std::int32_t, std::int32_t, std::span<const std::int32_t> row,
+                std::int32_t chosen) {
+    const auto params = llmp::execution::SamplingParams{
+        .temperature = std::bit_cast<float>(row[0]),
+        .top_k = std::bit_cast<std::uint32_t>(row[1]),
+        .top_p = std::bit_cast<float>(row[2]),
+        .min_p = std::bit_cast<float>(row[3])};
+    const llmp::execution::SamplingKey key{
+        .seed = std::uint64_t{std::bit_cast<std::uint32_t>(row[4])} |
+                (std::uint64_t{std::bit_cast<std::uint32_t>(row[5])} << 32U),
+        .stream = std::uint64_t{std::bit_cast<std::uint32_t>(row[6])} |
+                  (std::uint64_t{std::bit_cast<std::uint32_t>(row[7])} << 32U),
+        .position = std::uint64_t{std::bit_cast<std::uint32_t>(row[8])} |
+                    (std::uint64_t{std::bit_cast<std::uint32_t>(row[9])} << 32U)};
+    if (params.temperature == 0.0F) {
+      return llmp::execution::SampleRecord{.token = chosen};
+    }
+    std::vector<float> logits(kVocab, -10.0F);
+    for (std::size_t i = 0; i < 8; ++i) logits[i] = 2.0F - 0.15F * static_cast<float>(i);
+    std::vector<llmp::execution::SamplingCandidate> scratch;
+    return llmp::execution::SampleRow(logits, params, key, scratch, -1,
+                                      std::bit_cast<std::uint32_t>(row[11]));
+  };
+  auto src = std::make_unique<ts::FakeStepSource>(std::move(o));
+
+  en::RunnerConfig config;
+  config.slots = {.model = "FakeChainedSampled",
+                  .slots = kNumSlots,
+                  .stages = stages,
+                  .spec = {},
+                  .read_align = 256,
+                  .spill_place = {},
+                  .spill_directory = scratch,
+                  .invalidate = {},
+                  .drop_plans = {}};
+  const auto wide = [&](std::uint16_t stage, pl::Phase phase, std::uint32_t rows,
+                        std::uint32_t align, bool greedy, bool sampled = false) {
+    std::vector<pl::Segment> segments;
+    for (std::uint8_t s = 0; s < kNumSlots; ++s) {
+      auto seg = Seg(s, kContext - rows, rows, align);
+      seg.greedy = greedy;
+      seg.sampled = sampled;
+      seg.outputs = greedy && phase == pl::Phase::kDraft ? 1U : rows;
+      segments.push_back(seg);
+    }
+    return Shape(stage, phase, std::move(segments), align);
+  };
+  config.setup_shapes = {wide(0, pl::Phase::kPrefill, kChunk, 256, false),
+                         wide(0, pl::Phase::kVerify, kLocalVerifyRows, 256, true),
+                         wide(kMtp, pl::Phase::kDraft, kChunk, 512, true),
+                         wide(kMtp, pl::Phase::kDraft, kChunk, 512, true, true),
+                         wide(kAssistant, pl::Phase::kDraft, kChunk, 256, true),
+                         wide(kAssistant, pl::Phase::kDraft, kChunk, 256, true, true)};
+  config.launch = [](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    return std::make_unique<kn::RecordingLaunch>();
+  };
+  config.max_verify_rows = kLocalVerifyRows;
+  config.max_sampled_draft_rows = kDraftDepth;
+  config.draft_logit_width = kVocab;
+
+  auto created = en::ModelRunner::Create(node, std::move(config), std::move(src), 0, 0);
+  ASSERT_TRUE(created.has_value()) << created.error();
+  auto runner = std::move(*created);
+  ASSERT_TRUE(runner->Setup());
+  ASSERT_TRUE(node.MapWorkspace(runner->activations_needed(),
+                                std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(node.Start(Bytes(fixed + (64 * kExtent))));
+  ASSERT_TRUE(runner->Register());
+  node.Run();
+  ASSERT_TRUE(runner->Bind());
+  const std::array<std::uint32_t, 2> sel_slots{0, 1};
+  ASSERT_TRUE(runner->slots().SelectSlots(sel_slots));
+  ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "chained sampled test"));
+  auto composer = en::WaveComposer::For(Caps(kNumSlots), runner->slots());
+  ASSERT_TRUE(composer.has_value()) << composer.error();
+
+  en::DrafterSpec spec = Mtp(kDraftDepth);
+  spec.features = true;
+  spec.device_tokens = true;
+  spec.device_sampling = true;
+
+  en::DecodingPolicy policy;
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte> out,
+                      std::uint32_t want, std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    std::vector<std::int32_t> tokens(want);
+    std::memcpy(tokens.data(), out.data(), tokens.size() * sizeof(std::int32_t));
+    return tokens;
+  };
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
+                    std::span<const std::byte> out) -> std::expected<en::Verdict, std::string> {
+    const std::size_t rows = verified.size();
+    std::vector<std::int32_t> target_tokens(rows, 0);
+    if (out.size() == rows * sizeof(std::int32_t)) {
+      std::memcpy(target_tokens.data(), out.data(), out.size());
+    } else {
+      constexpr std::size_t kRecBytes =
+          llmp::execution::kSampleRecordWords * sizeof(std::int32_t);
+      if (out.size() != rows * kRecBytes) {
+        return std::unexpected("unexpected verify output bytes");
+      }
+      for (std::size_t r = 0; r < rows; ++r) {
+        std::memcpy(&target_tokens[r], out.data() + (r * kRecBytes), sizeof(std::int32_t));
+      }
+    }
+    en::Verdict v;
+    for (std::size_t m = 0;; ++m) {
+      if (m + 1 >= rows || target_tokens[m] != verified[m + 1]) {
+        v.keep = static_cast<std::uint32_t>(m + 1);
+        v.tokens.assign(verified.begin() + 1,
+                        verified.begin() + 1 + static_cast<std::ptrdiff_t>(m));
+        v.tokens.push_back(target_tokens[m]);
+        return v;
+      }
+    }
+  };
+
+  auto dec = en::DecodingOrchestrator::Make(
+      *runner, *composer,
+      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}}, std::move(policy));
+  ASSERT_TRUE(dec.has_value()) << dec.error();
+
+  std::vector<std::vector<std::int32_t>> histories(kNumSlots);
+  for (std::uint32_t s = 0; s < kNumSlots; ++s) {
+    histories[s].assign(20, static_cast<std::int32_t>(s + 1));
+    std::vector<en::SegmentWork> seg_w{{.tokens = std::span(histories[s]).first(19)}};
+    std::vector<en::PendingWork> p_w{
+        {.slot = s, .stage = 0, .phase = pl::Phase::kPrefill, .past = 0, .rows = 19, .outputs = 1}};
+    auto pre = en::RunWave(*runner, *composer, p_w, seg_w, /*advance=*/true);
+    ASSERT_FALSE(pre.outcomes[0].refusal) << pre.outcomes[0].refusal->what;
+    const en::PromptCatchUp cu{.slot = s, .first = 0, .history = histories[s], .restart = true};
+    ASSERT_TRUE(dec->CatchUpPrompt(std::span(&cu, 1)));
+  }
+
+  // 1. C1 sampled MTP3 with P == Q => 100% acceptance, 2 device jobs, 0 logit readback.
+  const auto srow = llmp::execution::PackSampleRow(
+      {.temperature = 0.7F, .top_p = 0.95F},
+      llmp::execution::SamplingKey{.seed = 1234, .stream = 0, .position = 0});
+  (void)node.TakeTimes(0);
+  const std::array<en::DecodeWork, 1> c1_work{en::DecodeWork{.slot = 0,
+                                                             .history = histories[0],
+                                                             .left = 64,
+                                                             .greedy = true,
+                                                             .sample = srow,
+                                                             .sample_drafts = true}};
+  const auto c1_rep = dec->Step(c1_work);
+  ASSERT_FALSE(c1_rep.outcomes[0].refusal) << c1_rep.outcomes[0].refusal->what;
+  EXPECT_FALSE(en::DraftLogitsReadbackEnabled(*runner));
+  EXPECT_EQ(runner->chained_drafts(), 1U);
+  EXPECT_EQ(c1_rep.outcomes[0].proposed.size(), kDraftDepth);
+  EXPECT_EQ(c1_rep.outcomes[0].kept, kDraftDepth + 1U)
+      << "P == Q sampled MTP must accept all 3 drafts + bonus";
+  EXPECT_EQ(node.TakeTimes(0).steps, 2U);  // 1 chained draft job + 1 greedy kVerify job
+  histories[0].insert(histories[0].end(), c1_rep.outcomes[0].tokens.begin(),
+                      c1_rep.outcomes[0].tokens.end());
+
+  // 2. Mixed C2 wave (slot 0 sampled + slot 1 greedy) runs in 1 chained draft + 1 verify job.
+  (void)node.TakeTimes(0);
+  const std::array<en::DecodeWork, 2> c2_work{
+      en::DecodeWork{.slot = 0,
+                     .history = histories[0],
+                     .left = 64,
+                     .greedy = true,
+                     .sample = srow,
+                     .sample_drafts = true},
+      en::DecodeWork{.slot = 1, .history = histories[1], .left = 64, .greedy = true}};
+  const auto c2_rep = dec->Step(c2_work);
+  ASSERT_FALSE(c2_rep.outcomes[0].refusal) << c2_rep.outcomes[0].refusal->what;
+  ASSERT_FALSE(c2_rep.outcomes[1].refusal) << c2_rep.outcomes[1].refusal->what;
+  EXPECT_EQ(runner->chained_drafts(), 2U);
+  EXPECT_EQ(c2_rep.outcomes[0].kept, kDraftDepth + 1U);
+  EXPECT_EQ(c2_rep.outcomes[1].proposed.size(), kDraftDepth);
+  EXPECT_EQ(node.TakeTimes(0).steps, 3U);  // 1 drain (slot 0 kept all 4) + 1 chained draft + 1 verify
+
+  EXPECT_TRUE(node.EndRequest(0));
+  std::array<en::PagedModel*, 1> models = {runner.get()};
+  EXPECT_TRUE(node.TearDown(models));
+}
+
 }  // namespace

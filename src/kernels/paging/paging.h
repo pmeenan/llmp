@@ -86,6 +86,36 @@ inline bool RangeCopiesValid(const RangeCopy* ranges, std::uint32_t count) {
 // Queues the `count` copies (RangeCopiesValid's ranges; nothing for none).
 bool CopyRanges(const RangeCopy* ranges, std::uint32_t count, void* stream);
 
+// One row descriptor for parallel GPU speculative rejection verification
+// (VerifySampledDraftRows): one cluster/block per row across all segments.
+//   - draft_token < 0: bonus row, drawn from p_logits
+//   - draft_token >= 0, q_logits == 0: point-mass draft (e.g. history suffix)
+//   - draft_token >= 0, q_logits != 0: sampled draft (Leviathan residual)
+// Every rejection strictly emits y_r != draft_token so DeviceVerdict reads
+// the accept/reject decision directly from SampleRecord word[0].
+struct SampledVerifyRowDesc {
+  std::uint64_t p_logits = 0;    // device address of target F32[n]
+  std::uint64_t q_logits = 0;    // device address of draft F32[n] (0 = point-mass/bonus)
+  std::uint64_t out_record = 0;  // device address of I32[kSampleRecordWords]
+  std::uint64_t seed = 0;
+  std::uint64_t stream = 0;
+  std::uint64_t position = 0;
+  std::int32_t n = 0;
+  std::int32_t draft_token = -1;
+  float temperature = 0.0F;
+  std::uint32_t top_k = 0;
+  float top_p = 1.0F;
+  float min_p = 0.0F;
+  std::uint32_t score_top = 0;
+  std::uint32_t reserved = 0;
+};
+static_assert(sizeof(SampledVerifyRowDesc) == 80);
+
+// Verifies `count` speculative rows described by device-readable `descs`
+// (in device memory, or host memory on the fake backend), writing one
+// execution::SampleRecord per row.
+bool VerifySampledDraftRows(const SampledVerifyRowDesc* descs, std::uint32_t count, void* stream);
+
 }  // namespace llmp::kernels::paging
 
 #endif  // LLMP_KERNELS_PAGING_PAGING_H_

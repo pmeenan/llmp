@@ -148,6 +148,9 @@ struct DrafterSpec {
   // Return native I32 vocabulary tokens (including a selected-head ID map),
   // instead of F32 head rows. Any next-feature output follows those tokens.
   bool device_tokens = false;
+  // Supports device-native sampled drafting (llmp.sample writing SampleRecord
+  // with raw logits retained for GPU speculative rejection verification).
+  bool device_sampling = false;
   // Run the complete requested autoregressive pass count before truncating
   // the verify at the reply boundary (a full block verify judges only the
   // rows the reply may still emit); near the context's end the count shrinks
@@ -235,6 +238,12 @@ struct DecodeWork {
   // position (positions + 1 + row) as the host's verdict keys it; its
   // outcome's outputs are then a record a verified row. Empty: the argmax.
   std::span<const std::int32_t> sample{};
+  // When true (with `sample` non-empty and a drafter with `device_sampling`),
+  // draft on-device with llmp.sample (kDraftStream), stash raw draft logits in
+  // VRAM, and run parallel GPU speculative rejection verification on Stage 0.
+  bool sample_drafts = false;
+  // Active choice vocabulary bound below the head's logit width (0: full width).
+  std::uint32_t choice_vocabulary = 0;
   // Scored: the tokens whose every row's outputs return, from the slot's
   // positions.
   std::span<const std::int32_t> score{};

@@ -1088,6 +1088,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     bool verify_width_managed = false;        // governed by VerifyWidthSelector this wave
     execution::ProposalSource history_source = execution::ProposalSource::kHistoryCopy;
     std::uint32_t drafted_count = 0;  // neural-drafted proposals before chained tail
+    std::uint32_t sampled_draft_count = 0;  // neural drafts with stashed draft logits in VRAM
     std::uint32_t chained_count = 0;  // bonus history tokens appended post-drafter
     execution::ProposalSource chained_source = execution::ProposalSource::kHistoryCopy;
     std::optional<std::size_t> alternative;  // the drafter chosen
@@ -2035,6 +2036,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
                      !policy_.confidence_early_stop && !DraftLogitsReadbackEnabled(*runner_) &&
                      !runner_->ReadsHistory(spec.stage);
+    const auto unit_samples_draft = [&](std::size_t i) {
+      return work[i].greedy && work[i].sample_drafts && spec.device_sampling &&
+             work[i].sample.size() == execution::kSampleRowWords;
+    };
+    const auto make_draft_sample_row = [&](const DecodeWork& w, std::uint64_t position) {
+      std::array<std::int32_t, execution::kSampleRowWords> row{};
+      std::ranges::copy(w.sample, row.begin());
+      const std::uint64_t orig_stream =
+          std::uint64_t{std::bit_cast<std::uint32_t>(row[6])} |
+          (std::uint64_t{std::bit_cast<std::uint32_t>(row[7])} << 32U);
+      const std::uint64_t draft_stream = orig_stream ^ execution::kDraftStream;
+      row[6] = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(draft_stream));
+      row[7] = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(draft_stream >> 32U));
+      row[execution::kSampleRowPositionWord] =
+          std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(position));
+      row[execution::kSampleRowPositionWord + 1] =
+          std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(position >> 32U));
+      row[10] = -1;  // forced: none
+      row[11] = 0;   // score_top: none
+      return row;
+    };
+    static const auto kGreedyDraftSampleRow =
+        execution::PackSampleRow({.temperature = 0.0F}, execution::SamplingKey{});
     if (can_chain) {
       if (composer_->stages() > slots.stages()) {
         can_chain = false;
@@ -2054,7 +2078,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (can_chain) {
       for (std::size_t i = 0; i < work.size(); ++i) {
         if (!drafting[i]) continue;
-        if (!work[i].greedy || !work[i].sample.empty() || units[i].depth[d] != passes) {
+        if (!work[i].greedy || (!work[i].sample.empty() && !unit_samples_draft(i)) ||
+            units[i].depth[d] != passes) {
           can_chain = false;
           break;
         }
@@ -2087,7 +2112,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const std::span<const std::size_t> chunk_active =
             std::span(active).subspan(start, std::min(chunk_max, active.size() - start));
         bool chunk_can_chain = true;
+        const bool chunk_any_sampled = std::ranges::any_of(
+            chunk_active, [&](std::size_t i) { return unit_samples_draft(i); });
         std::vector<std::vector<std::int32_t>> pass0_tokens(chunk_active.size());
+        std::vector<std::array<std::int32_t, execution::kSampleRowWords>> pass_sample_rows;
+        if (chunk_any_sampled) {
+          pass_sample_rows.resize(std::size_t{passes} * chunk_active.size());
+        }
         std::vector<std::vector<SegmentWork>> pass_segments(passes);
         std::vector<std::vector<StepAuthorization>> pass_auth(passes);
         std::vector<pl::StepShape> pass_shapes(passes);
@@ -2133,11 +2164,26 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                                                  .position = feature_first}
                                                    : FeatureFrom{.kind = FeatureFrom::Kind::kCarry})
                                          : FeatureFrom{};
+            std::span<const std::int32_t> seg_sample{};
+            std::int32_t stash_row = -1;
+            if (chunk_any_sampled) {
+              auto& dst = pass_sample_rows[(std::size_t{p} * chunk_active.size()) + j];
+              if (unit_samples_draft(i)) {
+                const std::uint64_t draw_pos = std::uint64_t{last_0} + 1 + p;
+                dst = make_draft_sample_row(w, draw_pos);
+                stash_row = static_cast<std::int32_t>(u.proposed.size() + p);
+              } else {
+                dst = kGreedyDraftSampleRow;
+              }
+              seg_sample = dst;
+            }
             raw_work.push_back({.tokens = p == 0 ? std::span<const std::int32_t>(pass0_tokens[j])
                                                  : std::span<const std::int32_t>{},
                                 .bytes = {},
                                 .feature = feat,
-                                .history = {}});
+                                .history = {},
+                                .sample = seg_sample,
+                                .draft_stash_row = stash_row});
             pending.push_back({.slot = w.slot,
                                .stage = spec.stage,
                                .phase = pl::Phase::kDraft,
@@ -2146,6 +2192,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                .outputs = 1U,
                                .want_head = true,
                                .greedy = true,
+                               .sampled = chunk_any_sampled,
                                .row_invariant = false,
                                .alone = false});
           }
@@ -2177,6 +2224,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                   permit.outputs_ = pending[idx].outputs;
                   permit.want_head_ = pending[idx].want_head;
                   permit.greedy_ = pending[idx].greedy;
+                  permit.sampled_ = pending[idx].sampled;
                   permit.feature_ = raw_work[idx].feature;
                   permit.borrowed_ = borrowed;
                 }
@@ -2202,6 +2250,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                   permit.outputs_ = pending[idx].outputs;
                   permit.want_head_ = pending[idx].want_head;
                   permit.greedy_ = pending[idx].greedy;
+                  permit.sampled_ = pending[idx].sampled;
                   permit.feature_ = raw_work[idx].feature;
                   permit.borrowed_ = borrowed;
                 }
@@ -2230,6 +2279,15 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 ++run.steps;
                 if (p == 0 && spec.catch_up) u.caught_up[d] = true;
                 const std::size_t elem_idx = (std::size_t{p} * seg_count) + s;
+                if (chunk_any_sampled && elem_idx < chained->statuses.size() &&
+                    chained->statuses[elem_idx] != 0) {
+                  run.refusal = Refusal(
+                      std::format("a sampled draft failed with status {}",
+                                  chained->statuses[elem_idx]),
+                      work[i].slot);
+                  drafting[i] = false;
+                  continue;
+                }
                 const std::int32_t tok = chained->tokens[elem_idx];
                 const std::span<const float> conf =
                     chained->confidences.size() == chained->tokens.size()
@@ -2247,6 +2305,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
                 if (any_history)
                   u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
+                if (unit_samples_draft(i)) u.sampled_draft_count += take;
                 run.proposed += take;
                 if (take < 1U) drafting[i] = false;
               }
@@ -2267,8 +2326,23 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       std::vector<std::vector<std::int32_t>> tokens;
       std::vector<std::span<const std::int32_t>> histories;
       std::vector<FeatureFrom> features;
+      std::vector<std::array<std::int32_t, execution::kSampleRowWords>> draft_sample_rows;
+      std::vector<std::int32_t> draft_stash_rows;
       std::vector<std::size_t> of;
       tokens.reserve(work.size());
+      bool pass_any_sampled = false;
+      if (!block && spec.device_tokens && spec.device_sampling) {
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (drafting[i] && pass < units[i].depth[d] && unit_samples_draft(i)) {
+            pass_any_sampled = true;
+            break;
+          }
+        }
+      }
+      if (pass_any_sampled) {
+        draft_sample_rows.reserve(work.size());
+        draft_stash_rows.reserve(work.size());
+      }
       for (std::size_t i = 0; i < work.size(); ++i) {
         Unit& u = units[i];
         if (!drafting[i] || pass >= (block ? 1U : u.depth[d])) continue;
@@ -2338,6 +2412,16 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                 ? std::span<const std::int32_t>(u.history)
                                 : std::span<const std::int32_t>{});
         tokens.push_back(std::move(in));
+        if (pass_any_sampled) {
+          if (unit_samples_draft(i)) {
+            draft_sample_rows.push_back(
+                make_draft_sample_row(w, std::uint64_t{last} + 1));
+            draft_stash_rows.push_back(static_cast<std::int32_t>(u.proposed.size()));
+          } else {
+            draft_sample_rows.push_back(kGreedyDraftSampleRow);
+            draft_stash_rows.push_back(-1);
+          }
+        }
         pending.push_back({.slot = w.slot,
                            .stage = spec.stage,
                            .phase = pl::Phase::kDraft,
@@ -2346,6 +2430,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                            .outputs = block ? u.depth[d] : 1U,
                            .want_head = true,
                            .greedy = spec.device_tokens,
+                           .sampled = pass_any_sampled,
                            .row_invariant = false,
                            .alone = false});
         of.push_back(i);
@@ -2355,7 +2440,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       segments.reserve(tokens.size());
       for (std::size_t j = 0; j < tokens.size(); ++j) {
         segments.push_back(
-            {.tokens = tokens[j], .bytes = {}, .feature = features[j], .history = histories[j]});
+            {.tokens = tokens[j],
+             .bytes = {},
+             .feature = features[j],
+             .history = histories[j],
+             .sample = pass_any_sampled ? std::span<const std::int32_t>(draft_sample_rows[j])
+                                        : std::span<const std::int32_t>{},
+             .draft_stash_row = pass_any_sampled ? draft_stash_rows[j] : -1});
       }
       std::vector<StepAuthorization> authorization(pending.size());
       for (std::size_t j = 0; j < pending.size(); ++j) {
@@ -2371,6 +2462,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           permit.outputs_ = pending[j].outputs;
           permit.want_head_ = pending[j].want_head;
           permit.greedy_ = pending[j].greedy;
+          permit.sampled_ = pending[j].sampled;
           permit.feature_ = segments[j].feature;
           permit.borrowed_ = borrowed;
         }
@@ -2413,7 +2505,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             confidences = std::span(reinterpret_cast<const float*>(ran.confidence.data()),
                                     ran.confidence.size() / sizeof(float));
           }
-          auto proposed = policy_.propose(work[i].slot, d, ran.outputs, want, confidences);
+          std::span<const std::byte> propose_bytes = ran.outputs;
+          std::int32_t sampled_tok = 0;
+          if (pending[j].sampled) {
+            constexpr std::size_t kRecBytes =
+                execution::kSampleRecordWords * sizeof(std::int32_t);
+            if (ran.outputs.size() < kRecBytes) {
+              run.refusal = Refusal("a sampled draft returned no complete record", work[i].slot);
+              drafting[i] = false;
+              continue;
+            }
+            std::int32_t status = 0;
+            std::memcpy(&sampled_tok, ran.outputs.data(), sizeof(sampled_tok));
+            std::memcpy(&status, ran.outputs.data() + sizeof(sampled_tok), sizeof(status));
+            if (status != 0) {
+              run.refusal =
+                  Refusal(std::format("a sampled draft failed with status {}", status),
+                          work[i].slot);
+              drafting[i] = false;
+              continue;
+            }
+            propose_bytes = std::as_bytes(std::span(&sampled_tok, 1));
+          }
+          auto proposed = policy_.propose(work[i].slot, d, propose_bytes, want, confidences);
           if (!proposed) {
             run.refusal = Refusal(proposed.error(), work[i].slot);
             drafting[i] = false;
@@ -2424,6 +2538,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
           if (any_history)
             u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
+          if (pending[j].sampled && unit_samples_draft(i)) u.sampled_draft_count += take;
           run.proposed += take;
           if (take < want || block) drafting[i] = false;
         }
@@ -2459,6 +2574,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (keep[j] >= u.proposed.size()) continue;
       const std::size_t cut = u.proposed.size() - keep[j];
       u.proposed.resize(keep[j]);
+      u.sampled_draft_count =
+          std::min(u.sampled_draft_count, static_cast<std::uint32_t>(keep[j]));
       if (any_history) u.history.resize(u.history.size() - cut);
       u.full.assign(u.full.size(), false);
     }
@@ -2474,6 +2591,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (verify_width_sel->width < u.proposed.size()) {
         const std::size_t cut = u.proposed.size() - verify_width_sel->width;
         u.proposed.resize(verify_width_sel->width);
+        u.sampled_draft_count = std::min(u.sampled_draft_count, verify_width_sel->width);
         if (any_history) u.history.resize(u.history.size() - cut);
         if (policy_.trim_drafts) policy_.trim_drafts(work[i].slot, u.proposed.size());
       }
@@ -2677,6 +2795,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                   prefix_chained.source) > 0.0) {
                 const std::size_t cut = orig_k - kPrefix;
                 u.proposed.resize(kPrefix);
+                u.sampled_draft_count =
+                    std::min(u.sampled_draft_count, static_cast<std::uint32_t>(kPrefix));
                 if (any_history) u.history.resize(u.history.size() - cut);
                 u.drafted_count = static_cast<std::uint32_t>(kPrefix);
                 if (policy_.trim_drafts) policy_.trim_drafts(w.slot, kPrefix);
@@ -2734,11 +2854,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // A sampled verify's rows' parameters and keys (DecodeWork::sample),
   // which outlive the wave.
   std::vector<std::vector<std::int32_t>> sample_rows;
+  std::vector<std::vector<std::int32_t>> verify_drafts;
   std::vector<std::span<const std::int32_t>> histories;
   std::vector<std::size_t> of;
   pending.reserve(work.size());
   verified.reserve(work.size());
   sample_rows.reserve(work.size());
+  verify_drafts.reserve(work.size());
   histories.reserve(work.size());
   of.reserve(work.size());
   const bool full_block_verify = drafters == 1 && mode_.drafters[0].draft_before_limit;
@@ -2849,6 +2971,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       continue;
     }
     const bool sampled = !work[i].sample.empty();
+    const bool use_gpu_sampled_verify =
+        sampled && work[i].sample_drafts &&
+        std::ranges::any_of(mode_.drafters, [](const DrafterSpec& spec) {
+          return spec.device_sampling && spec.shape == DrafterSpec::Shape::kAutoregressive;
+        });
     sample_rows.emplace_back();
     if (sampled) {
       auto& words = sample_rows.back();
@@ -2863,6 +2990,18 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(position >> 32U));
       }
     }
+    verify_drafts.emplace_back();
+    if (use_gpu_sampled_verify && rows.size() > 1U + count) {
+      auto& drafts = verify_drafts.back();
+      drafts.reserve(rows.size());
+      for (std::size_t r = 0; r < rows.size(); ++r) {
+        drafts.push_back(r < count ? rows[r + 1] : -1);
+      }
+    }
+    const std::uint32_t neural_rows =
+        use_gpu_sampled_verify
+            ? std::min<std::uint32_t>(u.sampled_draft_count, static_cast<std::uint32_t>(count))
+            : 0U;
     pending.push_back({.slot = work[i].slot,
                        .stage = 0,
                        .phase = pl::Phase::kVerify,
@@ -2871,7 +3010,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                        .outputs = static_cast<std::uint32_t>(rows.size()),
                        .want_head = true,
                        .greedy = work[i].greedy,
-                       .sampled = sampled,
+                       .sampled = sampled && !use_gpu_sampled_verify,
                        // A solo one-row verify is the decode step's own shape:
                        // its ordinary plan computes what decode computes, and
                        // stays `.alone` so mixed-wave verify_runner never joins
@@ -2888,15 +3027,30 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                        : std::span<const std::int32_t>{});
     verified.push_back(std::move(rows));
     of.push_back(i);
+    // Keep neural_rows/use_gpu_sampled_verify synchronized on `u` for SegmentWork.
+    u.sampled_draft_count = neural_rows;
   }
   std::vector<SegmentWork> segments;
   segments.reserve(verified.size());
-  for (std::size_t i = 0; i < verified.size(); ++i)
+  for (std::size_t i = 0; i < verified.size(); ++i) {
+    const std::size_t wi = of[i];
+    const bool use_gpu_sampled_verify =
+        !work[wi].sample.empty() && work[wi].sample_drafts &&
+        std::ranges::any_of(mode_.drafters, [](const DrafterSpec& spec) {
+          return spec.device_sampling && spec.shape == DrafterSpec::Shape::kAutoregressive;
+        });
     segments.push_back({.tokens = verified[i],
                         .bytes = {},
                         .history = histories[i],
-                        .rotary = work[of[i]].rotary,
-                        .sample = sample_rows[i]});
+                        .rotary = work[wi].rotary,
+                        .sample = sample_rows[i],
+                        .sampled_verify = use_gpu_sampled_verify,
+                        .sampled_verify_drafts = verify_drafts[i],
+                        .sampled_verify_neural_rows =
+                            use_gpu_sampled_verify ? units[wi].sampled_draft_count : 0U,
+                        .sampled_verify_vocab =
+                            use_gpu_sampled_verify ? work[wi].choice_vocabulary : 0U});
+  }
   // When VerifyWidthSelector chose width == 0 and every live unit has zero
   // proposals (no history fallback fired), run Stage 0 in Phase::kDecode with
   // advance = true rather than Phase::kVerify + Phase::kCommit.
@@ -2906,10 +3060,17 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       !pending.empty() &&
       std::ranges::all_of(pending, [](const PendingWork& p) { return p.rows == 1U; });
   if (plain_decode_wave) {
-    for (PendingWork& p : pending) {
-      p.phase = pl::Phase::kDecode;
-      p.row_invariant = false;
-      p.alone = false;
+    for (std::size_t j = 0; j < pending.size(); ++j) {
+      pending[j].phase = pl::Phase::kDecode;
+      pending[j].row_invariant = false;
+      pending[j].alone = false;
+      if (segments[j].sampled_verify) {
+        pending[j].sampled = true;
+        segments[j].sampled_verify = false;
+        segments[j].sampled_verify_drafts = {};
+        segments[j].sampled_verify_neural_rows = 0U;
+        segments[j].sampled_verify_vocab = 0U;
+      }
     }
   }
   WaveReport wave = verify_runner

@@ -493,16 +493,19 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         1048560: "65535 grid blocks times 16 columns per block",
         4194240: "65535 grid blocks times 64 rows per tile",
     },
-    "src/kernels/ggml/llmp_ops.cu": {
-        640: "32 lanes times the wide lane stride",
-        0x7fc00000: "F32 quiet NaN bit pattern",
+    "src/kernels/device/sample_rows.cuh": {
         0xFF800000: "F32 negative-infinity bit pattern",
-        0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
         0x80000000: "F32 sign bit, for the order-preserving key flip",
         0xD2511F53: "Philox4x32 round multiplier 0 (Salmon et al., SC11)",
         0xCD9E8D57: "Philox4x32 round multiplier 1 (Salmon et al., SC11)",
         0x9E3779B9: "Philox4x32 key increment 0, the golden ratio as a 32-bit fraction",
         0xBB67AE85: "Philox4x32 key increment 1, sqrt(3) - 1 as a 32-bit fraction",
+    },
+    "src/kernels/ggml/llmp_ops.cu": {
+        640: "32 lanes times the wide lane stride",
+        0x7fc00000: "F32 quiet NaN bit pattern",
+        0xFF800000: "F32 negative-infinity bit pattern",
+        0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
     },
     "src/kernels/ggml/mqa_sparse.cu": {
         8704: "key tile times its padded stride",

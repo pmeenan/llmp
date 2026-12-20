@@ -412,7 +412,8 @@ Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
   }
   if (verify_device) {
     const bool sampled_mode = sampled_spec_ == SampledSpeculation::kDevice ||
-                              (sampled_spec_ == SampledSpeculation::kAuto && history_only_);
+                              (sampled_spec_ == SampledSpeculation::kAuto &&
+                               (history_only_ || SupportsDeviceSampledDrafters()));
     verify_device = sampling ? (sampled_mode && device_sampling_ && !caps_.mixed_causal &&
                                 !PaddedHead() && ToolsUnrestricted(mask) && DeviceChooses(mask))
                              : DeviceChooses(mask);
@@ -457,12 +458,13 @@ bool Llm::DeviceSampledVerify(const Branch& branch, bool need_logits,
                               [[maybe_unused]] std::size_t wave) const {
   // As DeviceSampled, for a verify's rows: the record's token is the
   // target's draw at each row, which a point-mass draft must equal.
-  // kAuto: drafterless models only; a drafter model keeps main's path at every
-  // width. Whether a sampled wave speculates at all is the speed policy's, by
-  // sampled waves' own measured costs (execution/adaptive_wave_mode.h);
+  // kAuto: drafterless models and models supporting device-sampled drafters;
+  // other drafter models keep main's path at every width. Whether a sampled wave speculates at all
+  // is the speed policy's, by sampled waves' own measured costs (execution/adaptive_wave_mode.h);
   // which verify it takes stays this proxy until SpeedPolicy-2 costs both.
   const bool mode = sampled_spec_ == SampledSpeculation::kDevice ||
-                    (sampled_spec_ == SampledSpeculation::kAuto && history_only_);
+                    (sampled_spec_ == SampledSpeculation::kAuto &&
+                     (history_only_ || SupportsDeviceSampledDrafters()));
   return mode && device_verify_ && device_sampling_ && !caps_.mixed_causal &&
          branch.sampling_.has_value() && !need_logits && !PaddedHead() &&
          ToolsUnrestricted(branch) && DeviceChooses(branch);

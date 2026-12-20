@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -123,6 +124,12 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
     bytes(std::as_bytes(work.spans));
     bytes(std::as_bytes(work.packed_lengths));
     bytes(std::as_bytes(work.rotary));
+    bytes(std::as_bytes(work.sample));
+    const std::array<std::int64_t, 4> samp_meta{work.draft_stash_row, work.sampled_verify ? 1 : 0,
+                                                work.sampled_verify_neural_rows,
+                                                work.sampled_verify_vocab};
+    bytes(std::as_bytes(std::span(samp_meta)));
+    bytes(std::as_bytes(work.sampled_verify_drafts));
   }
   return hash.Finish();
 }
@@ -408,6 +415,19 @@ struct StepTransaction::Frame {
   std::uint16_t batched_commit_stage = std::numeric_limits<std::uint16_t>::max();
   std::array<std::uint32_t, kOwners> batched_commit_slots{};
   std::size_t batched_commit_count = 0;
+  struct DraftStash {
+    std::uint64_t to = 0;
+    std::uint64_t from = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t slot = 0;
+    std::uint32_t row = 0;
+  };
+  bool any_sampled_verify = false;
+  std::uint32_t sampled_verify_count = 0;
+  std::array<std::uint32_t, kOwners> sampled_verify_offset{};
+  std::array<bool, kOwners> seg_sampled_verify{};
+  std::vector<kernels::paging::SampledVerifyRowDesc> sampled_verify_descs;
+  std::vector<DraftStash> draft_stashes;
   Status posted, preparation;
   explicit Frame(const StepRequest& input) : request(&input) {}
 };
@@ -1605,6 +1625,146 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
     }
     return {};
   }
+  // Helper: locate a segment's retained F32 logits slice (handles per-segment
+  // and joined retained slots identically to ggml/lower.cc).
+  const auto retained_slice =
+      [&](std::size_t seg_idx) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+    const auto retained = program.retained();
+    const auto& seg = shape.segments[seg_idx];
+    if (seg.outputs == 0) return std::nullopt;
+    const auto kept = std::ranges::find_if(retained, [&](const kn::OutputSlot& slot) {
+      return slot.segment == seg_idx || slot.segment == ir::kJoinedSegment;
+    });
+    if (kept == retained.end() || kept->bytes == 0) return std::nullopt;
+    if (kept->segment == ir::kJoinedSegment) {
+      std::uint64_t total_out = 0;
+      std::uint64_t first_out = 0;
+      for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+        if (i < seg_idx) first_out += shape.segments[i].outputs;
+        total_out += shape.segments[i].outputs;
+      }
+      if (total_out == 0 || kept->bytes % total_out != 0) return std::nullopt;
+      const std::uint64_t row_bytes = kept->bytes / total_out;
+      return std::pair{kept->device_address + (first_out * row_bytes), row_bytes};
+    }
+    if (kept->bytes % seg.outputs != 0) return std::nullopt;
+    return std::pair{kept->device_address, kept->bytes / seg.outputs};
+  };
+
+  // Unchained Phase::kDraft VRAM draft-logit stashes (BP-20).
+  frame.draft_stashes.clear();
+  if (shape.phase == pl::Phase::kDraft) {
+    for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+      const auto& w = request.work[s];
+      if (w.draft_stash_row < 0) continue;
+      const auto& seg = shape.segments[s];
+      if (seg.outputs != 1 || !seg.greedy || runner_.draft_logits_.base == 0 ||
+          std::cmp_greater_equal(w.draft_stash_row, runner_.config_.max_sampled_draft_rows)) {
+        return Refused("draft logit stash row exceeds runner capacity");
+      }
+      const auto slice = retained_slice(s);
+      if (!slice || slice->second == 0 || slice->second > runner_.draft_logits_row_bytes_) {
+        return Refused("draft step retained no stashable F32 logits");
+      }
+      frame.draft_stashes.push_back({.to = runner_.DraftLogitsAddress(
+                                         seg.slot, static_cast<std::uint32_t>(w.draft_stash_row)),
+                                     .from = slice->first,
+                                     .bytes = slice->second,
+                                     .slot = seg.slot,
+                                     .row = static_cast<std::uint32_t>(w.draft_stash_row)});
+    }
+  }
+
+  // Parallel GPU speculative rejection verification descriptors (BP-20).
+  frame.any_sampled_verify = false;
+  frame.sampled_verify_count = 0;
+  frame.sampled_verify_offset = {};
+  frame.seg_sampled_verify = {};
+  frame.sampled_verify_descs.clear();
+  for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+    const auto& w = request.work[s];
+    if (!w.sampled_verify) continue;
+    const auto& seg = shape.segments[s];
+    if (shape.stage != 0 || shape.phase != pl::Phase::kVerify || !seg.greedy || seg.sampled ||
+        !seg.want_head || seg.outputs == 0) {
+      return Refused("sampled_verify requires a greedy non-sampled target kVerify segment");
+    }
+    if (w.sample.size() != std::size_t{seg.outputs} * execution::kSampleRowWords) {
+      return Refused("sampled_verify requires one packed sample row per verify output");
+    }
+    if (!w.sampled_verify_drafts.empty() && w.sampled_verify_drafts.size() != seg.outputs) {
+      return Refused("sampled_verify_drafts length must match verify output rows");
+    }
+    if (runner_.sampled_verify_dev_.base == 0 || runner_.sampled_verify_desc_host_ == nullptr ||
+        runner_.sampled_verify_out_host_ == nullptr ||
+        frame.sampled_verify_count > runner_.sampled_verify_capacity_ ||
+        seg.outputs > runner_.sampled_verify_capacity_ - frame.sampled_verify_count) {
+      return Refused("sampled_verify exceeds runner descriptor/output capacity");
+    }
+    const auto slice = retained_slice(s);
+    if (!slice || slice->second == 0 || slice->second % sizeof(float) != 0) {
+      return Refused("sampled_verify requires retained target F32 logits");
+    }
+    const std::uint64_t p_row_floats = slice->second / sizeof(float);
+    const std::uint64_t n = (w.sampled_verify_vocab > 0 && w.sampled_verify_vocab < p_row_floats)
+                                ? std::uint64_t{w.sampled_verify_vocab}
+                                : p_row_floats;
+    if (n == 0 || n > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+      return Refused("sampled_verify vocabulary width is out of range");
+    }
+    if (w.sampled_verify_neural_rows > 0 &&
+        (runner_.draft_logits_.base == 0 ||
+         w.sampled_verify_neural_rows > runner_.config_.max_sampled_draft_rows ||
+         runner_.draft_logits_row_bytes_ < n * sizeof(float))) {
+      return Refused("sampled_verify neural draft rows exceed runner draft-logit stash");
+    }
+    const std::uint32_t base_idx = frame.sampled_verify_count;
+    const std::uint64_t out_dev_base =
+        runner_.sampled_verify_dev_.base + runner_.sampled_verify_out_offset_;
+    constexpr std::uint64_t kRecBytes =
+        std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t);
+    for (std::uint32_t r = 0; r < seg.outputs; ++r) {
+      const std::int32_t* sw = w.sample.data() + (std::size_t{r} * execution::kSampleRowWords);
+      const auto u32 = [sw](std::size_t idx) { return std::bit_cast<std::uint32_t>(sw[idx]); };
+      std::int32_t draft_tok = -1;
+      if (!w.sampled_verify_drafts.empty()) {
+        draft_tok = w.sampled_verify_drafts[r];
+      } else if (r + 1 < w.tokens.size()) {
+        draft_tok = w.tokens[r + 1];
+      }
+      const bool use_q =
+          (draft_tok >= 0 && r < w.sampled_verify_neural_rows && r + 1 < seg.outputs);
+      if (use_q) {
+        const std::size_t stash_at =
+            (std::size_t{seg.slot} * runner_.config_.max_sampled_draft_rows) + r;
+        if (stash_at >= runner_.draft_logits_stashed_bytes_.size() ||
+            runner_.draft_logits_stashed_bytes_[stash_at] < n * sizeof(float)) {
+          return Refused("sampled_verify draft-logit stash is narrower than verify vocabulary");
+        }
+      }
+      const std::uint32_t rec_idx = base_idx + r;
+      frame.sampled_verify_descs.push_back(kernels::paging::SampledVerifyRowDesc{
+          .p_logits = slice->first + (std::uint64_t{r} * slice->second),
+          .q_logits = use_q ? runner_.DraftLogitsAddress(seg.slot, r) : 0,
+          .out_record = out_dev_base + (std::uint64_t{rec_idx} * kRecBytes),
+          .seed = std::uint64_t{u32(4)} | (std::uint64_t{u32(5)} << 32U),
+          .stream = std::uint64_t{u32(6)} | (std::uint64_t{u32(7)} << 32U),
+          .position = std::uint64_t{u32(8)} | (std::uint64_t{u32(9)} << 32U),
+          .n = static_cast<std::int32_t>(n),
+          .draft_token = draft_tok,
+          .temperature = std::bit_cast<float>(sw[0]),
+          .top_k = u32(1),
+          .top_p = std::bit_cast<float>(sw[2]),
+          .min_p = std::bit_cast<float>(sw[3]),
+          .score_top = u32(11),
+          .reserved = 0});
+    }
+    frame.any_sampled_verify = true;
+    frame.seg_sampled_verify[s] = true;
+    frame.sampled_verify_offset[s] = base_idx;
+    frame.sampled_verify_count += seg.outputs;
+  }
+
   // Exact output payload and segment-view metadata are funded/allocated
   // before queueing. Joining owners shares immutable backing rather than
   // allocating one duplicate of the joined output for every owner.
@@ -1623,9 +1783,15 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
       frame.report.confidence.at(output.segment) = {.offset = segment_bytes[output.segment],
                                                     .bytes = output.bytes};
     }
+    const std::uint64_t out_bytes =
+        (output.segment != ir::kJoinedSegment && output.kind == kn::OutputKind::kHead &&
+         frame.seg_sampled_verify[output.segment])
+            ? std::uint64_t{shape.segments[output.segment].outputs} *
+                  execution::kSampleRecordWords * sizeof(std::int32_t)
+            : output.bytes;
     auto& count =
         output.segment == ir::kJoinedSegment ? joined_bytes : segment_bytes[output.segment];
-    if (__builtin_add_overflow(count, output.bytes, &count))
+    if (__builtin_add_overflow(count, out_bytes, &count))
       return Refused("host output payload inventory overflows");
   }
   bool over_budget = false;
@@ -1733,7 +1899,7 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
           const pl::Segment& s = shape.segments[i];
           const auto words = request.work[i].sample;
           if (s.sampled ? words.size() != std::size_t{s.outputs} * execution::kSampleRowWords
-                        : !words.empty())
+                        : (!request.work[i].sampled_verify && !words.empty()))
             return Error("a sampled segment's parameters and keys, a row each, and no others");
           if (s.sampled) {
             for (const auto word : words) values.push_back(word);
@@ -3058,7 +3224,7 @@ void StepTransaction::Queue(Frame& frame) {
                                                             : sc::JobResult::kNotStarted;
           }();
         }
-        if (!program.routed())
+        if (!program.routed()) {
           for (const auto& [to, from, bytes] : *carries) {
             if (const providers::DeviceStatus copied =
                     providers::CopyAsync(native, support::Pointer(to), support::Pointer(from),
@@ -3069,6 +3235,53 @@ void StepTransaction::Queue(Frame& frame) {
               return sc::JobResult::kUnknown;
             }
           }
+          for (const auto& stash : frame.draft_stashes) {
+            if (const providers::DeviceStatus copied = providers::CopyAsync(
+                    native, support::Pointer(stash.to), support::Pointer(stash.from), stash.bytes,
+                    providers::CopyKind::kDeviceToDevice);
+                !copied.ok()) {
+              failure = std::format("a draft's logit stash: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+          }
+          if (frame.any_sampled_verify) {
+            constexpr std::uint64_t kRecBytes =
+                std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t);
+            const std::uint64_t desc_bytes = std::uint64_t{frame.sampled_verify_count} *
+                                             sizeof(kernels::paging::SampledVerifyRowDesc);
+            const std::uint64_t rec_bytes = std::uint64_t{frame.sampled_verify_count} * kRecBytes;
+            const std::uint64_t out_dev_base =
+                runner_.sampled_verify_dev_.base + runner_.sampled_verify_out_offset_;
+            std::memcpy(runner_.sampled_verify_desc_host_, frame.sampled_verify_descs.data(),
+                        desc_bytes);
+            if (const providers::DeviceStatus h2d =
+                    providers::CopyAsync(native, support::Pointer(runner_.sampled_verify_dev_.base),
+                                         runner_.sampled_verify_desc_host_, desc_bytes,
+                                         providers::CopyKind::kHostToDevice);
+                !h2d.ok()) {
+              failure = std::format("sampled verify descriptors H2D: {}", h2d.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+            if (!kernels::paging::VerifySampledDraftRows(
+                    reinterpret_cast<const kernels::paging::SampledVerifyRowDesc*>(
+                        support::Pointer(runner_.sampled_verify_dev_.base)),
+                    frame.sampled_verify_count, native.handle)) {
+              failure = "sampled verify kernel launch failed";
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+            if (const providers::DeviceStatus d2h = providers::CopyAsync(
+                    native, runner_.sampled_verify_out_host_, support::Pointer(out_dev_base),
+                    rec_bytes, providers::CopyKind::kDeviceToHost);
+                !d2h.ok()) {
+              failure = std::format("sampled verify records D2H: {}", d2h.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+          }
+        }
         submit_guard.reset();
         if (upcoming != nullptr) {
           const GraphStats ahead_before = runner_.graph_stats_;
@@ -3112,6 +3325,68 @@ void StepTransaction::Queue(Frame& frame) {
       unknown = true;  // prefix effects exist; no completion inferred from refusal
       posted = Error(continued.error());
       job_report.retirement = JobReport::Retirement::kUnproven;
+    } else if (!frame.draft_stashes.empty() || frame.any_sampled_verify) {
+      JobReport tail_job;
+      const Status tail_posted = runner_.node_.Job(
+          runner_.slots_.execution(),
+          [&](providers::NativeStream native) {
+            for (const auto& stash : frame.draft_stashes) {
+              if (const providers::DeviceStatus copied = providers::CopyAsync(
+                      native, support::Pointer(stash.to), support::Pointer(stash.from), stash.bytes,
+                      providers::CopyKind::kDeviceToDevice);
+                  !copied.ok()) {
+                failure = std::format("a draft's logit stash: {}", copied.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+            }
+            if (frame.any_sampled_verify) {
+              constexpr std::uint64_t kRecBytes =
+                  std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t);
+              const std::uint64_t desc_bytes = std::uint64_t{frame.sampled_verify_count} *
+                                               sizeof(kernels::paging::SampledVerifyRowDesc);
+              const std::uint64_t rec_bytes = std::uint64_t{frame.sampled_verify_count} * kRecBytes;
+              const std::uint64_t out_dev_base =
+                  runner_.sampled_verify_dev_.base + runner_.sampled_verify_out_offset_;
+              std::memcpy(runner_.sampled_verify_desc_host_, frame.sampled_verify_descs.data(),
+                          desc_bytes);
+              if (const providers::DeviceStatus h2d = providers::CopyAsync(
+                      native, support::Pointer(runner_.sampled_verify_dev_.base),
+                      runner_.sampled_verify_desc_host_, desc_bytes,
+                      providers::CopyKind::kHostToDevice);
+                  !h2d.ok()) {
+                failure = std::format("sampled verify descriptors H2D: {}", h2d.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+              if (!kernels::paging::VerifySampledDraftRows(
+                      reinterpret_cast<const kernels::paging::SampledVerifyRowDesc*>(
+                          support::Pointer(runner_.sampled_verify_dev_.base)),
+                      frame.sampled_verify_count, native.handle)) {
+                failure = "sampled verify kernel launch failed";
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+              if (const providers::DeviceStatus d2h = providers::CopyAsync(
+                      native, runner_.sampled_verify_out_host_, support::Pointer(out_dev_base),
+                      rec_bytes, providers::CopyKind::kDeviceToHost);
+                  !d2h.ok()) {
+                failure = std::format("sampled verify records D2H: {}", d2h.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+            }
+            return sc::JobResult::kQueued;
+          },
+          "routed sampled verify", runner_.stream_, {}, &tail_job);
+      if (!tail_posted || !failure.empty() ||
+          tail_job.retirement != JobReport::Retirement::kRetired) {
+        if (failure.empty())
+          failure = !tail_posted ? tail_posted.error() : "routed sampled verify did not retire";
+        unknown = true;
+        posted = Error(failure);
+        job_report.retirement = JobReport::Retirement::kUnproven;
+      }
     }
   }
 }
@@ -3135,6 +3410,13 @@ std::expected<void, StepRefusal> StepTransaction::Settle(Frame& frame) {
   // What a drafter step carried, by its slots: nothing until it ran.
   for (const pl::Segment& seg : shape.segments) {
     runner_.carry_rows_.at((std::size_t{seg.slot} * runner_.slots_.stages()) + shape.stage) = 0;
+  }
+  for (const auto& stash : frame.draft_stashes) {
+    const std::size_t at =
+        (std::size_t{stash.slot} * runner_.config_.max_sampled_draft_rows) + stash.row;
+    if (at < runner_.draft_logits_stashed_bytes_.size()) {
+      runner_.draft_logits_stashed_bytes_[at] = 0;
+    }
   }
   const bool prefix_retired = frame.prefix_retirement == JobReport::Retirement::kRetired;
   const bool unproven = job_report.retirement == JobReport::Retirement::kUnproven;
@@ -3332,6 +3614,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
           seg.outputs;
     }
   }
+  for (const auto& stash : frame.draft_stashes) {
+    const std::size_t at =
+        (std::size_t{stash.slot} * runner_.config_.max_sampled_draft_rows) + stash.row;
+    if (at < runner_.draft_logits_stashed_bytes_.size()) {
+      runner_.draft_logits_stashed_bytes_[at] = stash.bytes;
+    }
+  }
   runner_.lookahead_.captured_ahead += report.captured_ahead;
   if (shape.stage == 0) {
     for (const pl::Segment& seg : shape.segments) {
@@ -3383,11 +3672,23 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   for (std::size_t i = 0; i < program.outputs().size(); ++i) {
     const auto& slot = program.outputs()[i];
     if (slot.bytes == 0) continue;
-    const auto* from = support::Pointer((*outputs)[i][0]);
     const bool joined = slot.segment == ir::kJoinedSegment;
     auto buffer = joined ? report.joined : report.outputs.at(slot.segment);
     auto& offset = joined ? joined_copied : copied[slot.segment];
     auto to = buffer.Writable();
+    if (!joined && slot.kind == kn::OutputKind::kHead && frame.seg_sampled_verify[slot.segment]) {
+      constexpr std::uint64_t kRecBytes =
+          std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t);
+      const std::uint64_t bytes = std::uint64_t{shape.segments[slot.segment].outputs} * kRecBytes;
+      if (offset > to.size() || bytes > to.size() - offset)
+        return refuse_publication("completed sampled verify output exceeds its prepaid view");
+      const auto* from = runner_.sampled_verify_out_host_ +
+                         (frame.sampled_verify_offset[slot.segment] * kRecBytes);
+      std::memcpy(to.data() + offset, from, static_cast<std::size_t>(bytes));
+      offset += static_cast<std::size_t>(bytes);
+      continue;
+    }
+    const auto* from = support::Pointer((*outputs)[i][0]);
     if (offset > to.size() || slot.bytes > to.size() - offset)
       return refuse_publication("completed host output exceeds its prepaid view");
     std::memcpy(to.data() + offset, from, slot.bytes);
@@ -3701,6 +4002,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   }
   const std::size_t seg_count = passes[0].shape.segments.size();
   if (seg_count == 0 || seg_count > Frame::kOwners) return fallback();
+  bool any_sampled = false;
   for (std::size_t p = 0; p < k; ++p) {
     const auto& shape = passes[p].shape;
     if (shape.stage != stage || shape.phase != pl::Phase::kDraft || shape.row_invariant ||
@@ -3713,10 +4015,21 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
       const auto& seg = shape.segments[s];
       const auto& w = passes[p].work[s];
       if (seg.slot != passes[0].shape.segments[s].slot || !seg.want_head || !seg.greedy ||
-          seg.outputs != 1 || seg.sampled || seg.hidden || seg.hidden_logits || seg.embeds ||
-          seg.spans || seg.packed || seg.origin_phase.has_value() || !w.injected.empty() ||
-          !w.spans.empty() || !w.sample.empty() || !w.side.empty() || !w.packed_lengths.empty() ||
-          !w.writes.empty()) {
+          seg.outputs != 1 || seg.hidden || seg.hidden_logits || seg.embeds || seg.spans ||
+          seg.packed || seg.origin_phase.has_value() || !w.injected.empty() || !w.spans.empty() ||
+          !w.side.empty() || !w.packed_lengths.empty() || !w.writes.empty() || w.sampled_verify ||
+          !w.sampled_verify_drafts.empty()) {
+        return fallback();
+      }
+      if (seg.sampled) {
+        if (w.sample.size() != execution::kSampleRowWords) return fallback();
+        any_sampled = true;
+      } else if (!w.sample.empty()) {
+        return fallback();
+      }
+      if (w.draft_stash_row >= 0 &&
+          (runner.draft_logits_.base == 0 ||
+           std::cmp_greater_equal(w.draft_stash_row, runner.config_.max_sampled_draft_rows))) {
         return fallback();
       }
       if (p > 0 && seg.rows != 1) return fallback();
@@ -3764,6 +4077,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   std::vector<std::vector<std::uint64_t>> tok_in_addr(k, std::vector<std::uint64_t>(seg_count, 0));
   std::vector<std::vector<std::uint64_t>> feat_out_bytes(k,
                                                          std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<StepTransaction::Frame::DraftStash>> pass_stashes(k);
   bool any_confidence = false;
   for (std::size_t p = 0; p < k; ++p) {
     auto planned = runner.Planned(passes[p].shape);
@@ -3776,7 +4090,12 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         return fallback();
       }
       if (out.kind == kn::OutputKind::kHead) {
-        if (out.segment >= seg_count || out.bytes != sizeof(std::int32_t)) return fallback();
+        if (out.segment >= seg_count) return fallback();
+        const std::uint64_t expected_bytes =
+            passes[p].shape.segments[out.segment].sampled
+                ? std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t)
+                : std::uint64_t{sizeof(std::int32_t)};
+        if (out.bytes != expected_bytes) return fallback();
         head_out_addr[p][out.segment] = out.device_address;
       } else if (out.kind == kn::OutputKind::kConfidence) {
         if (out.segment >= seg_count || out.bytes != sizeof(float)) return fallback();
@@ -3789,6 +4108,29 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     }
     for (std::size_t s = 0; s < seg_count; ++s) {
       if (head_out_addr[p][s] == 0) return fallback();
+      const auto& w = passes[p].work[s];
+      if (w.draft_stash_row >= 0) {
+        const auto retained = program.retained();
+        const auto kept = std::ranges::find_if(retained, [&](const kn::OutputSlot& slot) {
+          return slot.segment == s || slot.segment == ir::kJoinedSegment;
+        });
+        if (kept == retained.end() || kept->bytes == 0) return fallback();
+        std::uint64_t bytes = kept->bytes;
+        std::uint64_t from = kept->device_address;
+        if (kept->segment == ir::kJoinedSegment) {
+          if (kept->bytes % seg_count != 0) return fallback();
+          bytes = kept->bytes / seg_count;
+          from += s * bytes;
+        }
+        if (bytes == 0 || bytes > runner.draft_logits_row_bytes_) return fallback();
+        pass_stashes[p].push_back(
+            {.to = runner.DraftLogitsAddress(passes[p].shape.segments[s].slot,
+                                             static_cast<std::uint32_t>(w.draft_stash_row)),
+             .from = from,
+             .bytes = bytes,
+             .slot = passes[p].shape.segments[s].slot,
+             .row = static_cast<std::uint32_t>(w.draft_stash_row)});
+      }
     }
     for (const kn::InputSlot& in : program.inputs()) {
       switch (in.kind) {
@@ -3797,9 +4139,11 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         case kn::InputKind::kEmbedRows:
         case kn::InputKind::kSpanEnds:
         case kn::InputKind::kLayerEmbeds:
-        case kn::InputKind::kSampleRows:
         case kn::InputKind::kSequenceBounds:
           return fallback();
+        case kn::InputKind::kSampleRows:
+          if (!any_sampled || in.segment != ir::kJoinedSegment) return fallback();
+          break;
         case kn::InputKind::kTokens:
           if (p > 0) {
             if (in.segment == ir::kJoinedSegment) {
@@ -3843,9 +4187,11 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
                              &total_tok_bytes)) {
     return fallback();
   }
+  const std::uint64_t total_status_bytes = any_sampled ? total_tok_bytes : 0;
   const std::uint64_t total_conf_bytes = all_confidence ? total_tok_bytes : 0;
   std::uint64_t total_out_bytes = 0;
-  if (__builtin_add_overflow(total_tok_bytes, total_conf_bytes, &total_out_bytes) ||
+  if (__builtin_add_overflow(total_tok_bytes, total_status_bytes, &total_out_bytes) ||
+      __builtin_add_overflow(total_out_bytes, total_conf_bytes, &total_out_bytes) ||
       total_out_bytes > runner.outputs_staging_bytes_) {
     return fallback();
   }
@@ -3926,6 +4272,19 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
           for (std::size_t i = 0; i < seg_count; ++i) rotary[i] = passes[p].work[i].rotary;
           filled =
               step_inputs::WriteBlockPositions(in, shape, std::span(rotary).first(seg_count), out);
+          break;
+        }
+        case kn::InputKind::kSampleRows: {
+          static const auto greedy_row =
+              execution::PackSampleRow({.temperature = 0.0F}, execution::SamplingKey{});
+          for (std::size_t i = 0; i < seg_count; ++i) {
+            if (shape.segments[i].sampled) {
+              for (const auto word : passes[p].work[i].sample) values.push_back(word);
+            } else {
+              for (const auto word : greedy_row) values.push_back(word);
+            }
+          }
+          filled = values.Finish();
           break;
         }
         case kn::InputKind::kOutputRows:
@@ -4233,8 +4592,25 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
               unknown = true;
               return sc::JobResult::kUnknown;
             }
+            if (any_sampled && passes[p].shape.segments[s].sampled) {
+              const std::uint64_t status_off = total_tok_bytes + elem_off;
+              const std::uint64_t status_addr = head_out_addr[p][s] + sizeof(std::int32_t);
+              const auto st_copied =
+                  use_dev_relay
+                      ? providers::CopyAsync(native, support::Pointer(relay_dev_base + status_off),
+                                             support::Pointer(status_addr), sizeof(std::int32_t),
+                                             providers::CopyKind::kDeviceToDevice)
+                      : providers::CopyAsync(native, runner.outputs_staging_ + status_off,
+                                             support::Pointer(status_addr), sizeof(std::int32_t),
+                                             providers::CopyKind::kDeviceToHost);
+              if (!st_copied.ok()) {
+                failure = std::format("a chained draft's status save: {}", st_copied.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+            }
             if (all_confidence) {
-              const std::uint64_t conf_off = total_tok_bytes + elem_off;
+              const std::uint64_t conf_off = total_tok_bytes + total_status_bytes + elem_off;
               const auto conf_copied =
                   use_dev_relay
                       ? providers::CopyAsync(native, support::Pointer(relay_dev_base + conf_off),
@@ -4248,6 +4624,16 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
                 unknown = true;
                 return sc::JobResult::kUnknown;
               }
+            }
+          }
+          for (const auto& stash : pass_stashes[p]) {
+            const auto copied = providers::CopyAsync(native, support::Pointer(stash.to),
+                                                     support::Pointer(stash.from), stash.bytes,
+                                                     providers::CopyKind::kDeviceToDevice);
+            if (!copied.ok()) {
+              failure = std::format("a chained draft's logit stash: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
             }
           }
           for (const auto& [to, from, bytes] : pass_carries[p]) {
@@ -4282,6 +4668,15 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
 
   for (const pl::Segment& seg : passes[0].shape.segments) {
     runner.carry_rows_.at((std::size_t{seg.slot} * runner.slots_.stages()) + stage) = 0;
+  }
+  for (std::size_t p = 0; p < k; ++p) {
+    for (const auto& stash : pass_stashes[p]) {
+      const std::size_t at =
+          (std::size_t{stash.slot} * runner.config_.max_sampled_draft_rows) + stash.row;
+      if (at < runner.draft_logits_stashed_bytes_.size()) {
+        runner.draft_logits_stashed_bytes_[at] = 0;
+      }
+    }
   }
 
   const bool prefix_retired = job_report.retirement == JobReport::Retirement::kRetired;
@@ -4327,16 +4722,35 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
           (std::size_t{passes[0].shape.segments[s].slot} * runner.slots_.stages()) + stage) = 1;
     }
   }
+  for (std::size_t p = 0; p < k; ++p) {
+    for (const auto& stash : pass_stashes[p]) {
+      const std::size_t at =
+          (std::size_t{stash.slot} * runner.config_.max_sampled_draft_rows) + stash.row;
+      if (at < runner.draft_logits_stashed_bytes_.size()) {
+        runner.draft_logits_stashed_bytes_[at] = stash.bytes;
+      }
+    }
+  }
   for (const RunPath path : paths) Count(runner.graph_stats_, path);
   ++runner.chained_drafts_;
 
   ChainedDraftReport report;
   report.tokens.resize(k * seg_count);
   std::memcpy(report.tokens.data(), runner.outputs_staging_, total_tok_bytes);
+  if (any_sampled) {
+    report.statuses.assign(k * seg_count, 0);
+    std::memcpy(report.statuses.data(), runner.outputs_staging_ + total_tok_bytes,
+                total_status_bytes);
+    for (std::size_t p = 0; p < k; ++p) {
+      for (std::size_t s = 0; s < seg_count; ++s) {
+        if (!passes[p].shape.segments[s].sampled) report.statuses[(p * seg_count) + s] = 0;
+      }
+    }
+  }
   if (all_confidence) {
     report.confidences.resize(k * seg_count);
-    std::memcpy(report.confidences.data(), runner.outputs_staging_ + total_tok_bytes,
-                total_conf_bytes);
+    std::memcpy(report.confidences.data(),
+                runner.outputs_staging_ + total_tok_bytes + total_status_bytes, total_conf_bytes);
   }
   report.steps = static_cast<std::uint32_t>(k);
   report.paths = std::move(paths);

@@ -320,6 +320,11 @@ struct RunnerConfig {
   // and refuses a feature tap ring of fewer cells than a verify's rows
   // (each verify row's feature has a cell of its own).
   std::uint32_t max_verify_rows = 0;
+  // Device-native sampled drafting & GPU speculative rejection verification
+  // (BP-20): per-slot draft-logit stash rows and full head logit width in F32
+  // elements. Zero disables the VRAM stash allocation.
+  std::uint32_t max_sampled_draft_rows = 0;
+  std::uint32_t draft_logit_width = 0;
   // A stage's commit of a verify's kept rows (LiveState::Commit: Qwen3.8's
   // recurrent state), per slot; unset or empty: none.
   std::function<LiveState::Commit(std::uint32_t slot, std::size_t stage)> commit;
@@ -427,6 +432,16 @@ struct SegmentWork {
   // 0 per sub-sequence and populates kSequenceBounds with each sequence's
   // [start, end) token range.
   std::span<const std::uint32_t> packed_lengths{};
+  // Device-native sampled drafting (Phase::kDraft): when >= 0, async D2D-stash
+  // this segment's retained F32 logits into draft_logits_[slot, row].
+  std::int32_t draft_stash_row = -1;
+  // Parallel GPU speculative rejection verification (Phase::kVerify with
+  // greedy=true, sampled=false): verify rows against draft_logits_ and/or
+  // point-mass drafts, returning SampleRecord words in StepReport::outputs.
+  bool sampled_verify = false;
+  std::span<const std::int32_t> sampled_verify_drafts{};
+  std::uint32_t sampled_verify_neural_rows = 0;
+  std::uint32_t sampled_verify_vocab = 0;
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -569,6 +584,9 @@ struct ChainedDraftReport {
   // Proposed int32_t token for each (pass, segment) in row-major order:
   // tokens[pass * segments + segment], in the shape's ascending slot order.
   std::vector<std::int32_t> tokens;
+  // Per-(pass, segment) SampleRecord status (word[1]) when any segment ran
+  // sampled; empty for pure greedy chains.
+  std::vector<std::int32_t> statuses;
   // Optional top-1 confidence (F32) per (pass, segment) in the same order when
   // every pass emits OutputKind::kConfidence; empty otherwise.
   std::vector<float> confidences;
@@ -900,6 +918,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // Each slot's carried features on each stage whose steps return them
   // (`carry_bytes` by stage, from the setup shapes' programs).
   Status SetupCarry(std::span<const std::uint64_t> carry_bytes);
+  // Per-slot VRAM stash for sampled draft logits and GPU speculative verify
+  // descriptor/output buffers (BP-20).
+  Status SetupSampledDrafts();
+  std::uint64_t DraftLogitsAddress(std::uint32_t slot, std::uint32_t row) const;
   // The device copies filling a step's kFeatures input from where each
   // segment's work names it.
   std::expected<std::vector<RunCopy>, std::string> FeatureCopies(
@@ -1204,6 +1226,15 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::uint64_t carry_stride_ = 0;
   std::uint64_t carry_used_ = 0;
   std::vector<std::uint32_t> carry_rows_;  // by slot, then stage
+  // Device-native sampled drafting & GPU speculative rejection verification.
+  Mapped draft_logits_;
+  std::uint64_t draft_logits_row_bytes_ = 0;
+  std::vector<std::uint64_t> draft_logits_stashed_bytes_;  // by slot, then row
+  Mapped sampled_verify_dev_;
+  std::uint64_t sampled_verify_out_offset_ = 0;
+  std::uint32_t sampled_verify_capacity_ = 0;
+  std::byte* sampled_verify_desc_host_ = nullptr;
+  std::byte* sampled_verify_out_host_ = nullptr;
   std::uint64_t chained_drafts_ = 0;
   std::vector<TapRows> tap_rows_, previous_tap_rows_;  // per-row taps; by slot, then stage
   std::vector<bool> frozen_;                           // by stage

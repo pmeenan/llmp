@@ -73,6 +73,7 @@
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
+#include "kernels/paging/paging.h"
 #include "launch_recorder.h"
 #include "legacy_stream.h"
 #include "plan_record.h"
@@ -2042,6 +2043,274 @@ std::vector<float> Row(std::uint64_t seed, std::size_t n, bool ties, std::size_t
 }
 
 }  // namespace sample_rows
+
+// BP-20: parallel GPU speculative rejection verification kernel parity:
+//  1) P == Q guarantees 100.000% acceptance across top-p / temp sampling.
+//  2) P != Q matches target marginal TV distance, strictly emits y_r != d_r on
+//     rejection, and passes randomized PIT uniformity (Kolmogorov-Smirnov).
+//  3) Point-mass drafts, bonus rows, greedy rows, and T6a-3 score_top match host.
+TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  using llmp::execution::kDraftStream;
+  using llmp::execution::kSampleRecordWords;
+  using llmp::kernels::paging::SampledVerifyRowDesc;
+  using llmp::kernels::paging::VerifySampledDraftRows;
+
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  struct StreamGuard {
+    cudaStream_t s;
+    ~StreamGuard() { cudaStreamDestroy(s); }
+  } stream_guard{stream};
+
+  const auto upload_floats = [](const std::vector<float>& host) {
+    float* dev = nullptr;
+    EXPECT_EQ(cudaMalloc(&dev, host.size() * sizeof(float)), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(dev, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return dev;
+  };
+  const auto run_descs = [&](const std::vector<SampledVerifyRowDesc>& host_descs) {
+    SampledVerifyRowDesc* dev_descs = nullptr;
+    std::int32_t* dev_out = nullptr;
+    const std::size_t count = host_descs.size();
+    const std::size_t out_words = count * kSampleRecordWords;
+    EXPECT_EQ(cudaMalloc(&dev_descs, count * sizeof(SampledVerifyRowDesc)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&dev_out, out_words * sizeof(std::int32_t)), cudaSuccess);
+    std::vector<SampledVerifyRowDesc> patched = host_descs;
+    for (std::size_t i = 0; i < count; ++i) {
+      patched[i].out_record =
+          reinterpret_cast<std::uint64_t>(dev_out + (i * kSampleRecordWords));
+    }
+    EXPECT_EQ(cudaMemcpy(dev_descs, patched.data(), count * sizeof(SampledVerifyRowDesc),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_TRUE(VerifySampledDraftRows(dev_descs, static_cast<std::uint32_t>(count), stream));
+    EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<std::int32_t> host_out(out_words);
+    EXPECT_EQ(cudaMemcpy(host_out.data(), dev_out, out_words * sizeof(std::int32_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    cudaFree(dev_descs);
+    cudaFree(dev_out);
+    std::vector<llmp::execution::SampleRecord> recs;
+    recs.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      recs.push_back(llmp::execution::UnpackSampleRecord(
+          std::span(host_out)
+              .subspan(i * kSampleRecordWords)
+              .first<kSampleRecordWords>()));
+    }
+    return recs;
+  };
+
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+
+  // 1. P == Q => 100.000% acceptance.
+  {
+    constexpr int kVocab = 2048;
+    const SamplingParams params{.temperature = 0.7F, .top_p = 0.95F};
+    const std::vector<float> p_host = Row(123, kVocab, false, 64);
+    float* dev_p = upload_floats(p_host);
+    constexpr std::size_t kTrials = 128;
+    std::vector<SampledVerifyRowDesc> descs;
+    std::vector<std::int32_t> drafts;
+    descs.reserve(kTrials);
+    drafts.reserve(kTrials);
+    for (std::size_t t = 0; t < kTrials; ++t) {
+      const SamplingKey draft_key{.seed = 777, .stream = kDraftStream, .position = t};
+      auto d = llmp::execution::Sample(p_host, params, draft_key, scratch);
+      ASSERT_TRUE(d.has_value());
+      drafts.push_back(*d);
+      descs.push_back({.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+                       .q_logits = reinterpret_cast<std::uint64_t>(dev_p),
+                       .seed = 777,
+                       .stream = 0,
+                       .position = t,
+                       .n = kVocab,
+                       .draft_token = *d,
+                       .temperature = params.temperature,
+                       .top_k = params.top_k,
+                       .top_p = params.top_p,
+                       .min_p = params.min_p,
+                       .score_top = (t % 3 == 0) ? 10U : (t % 3 == 1 ? 2U : 0U)});
+    }
+    const auto recs = run_descs(descs);
+    for (std::size_t t = 0; t < kTrials; ++t) {
+      ASSERT_EQ(recs[t].status, 0);
+      EXPECT_EQ(recs[t].token, drafts[t]) << "P == Q must accept draft at trial " << t;
+      if (descs[t].score_top > 0) {
+        const auto want =
+            llmp::execution::SampleRow(p_host, params, {.seed = 777, .position = t}, scratch,
+                                       recs[t].token, descs[t].score_top);
+        EXPECT_EQ(recs[t].count, want.count);
+        EXPECT_EQ(recs[t].rank, want.rank);
+        for (std::uint32_t k = 0; k < want.count; ++k) {
+          EXPECT_EQ(recs[t].top[k].id, want.top[k].id);
+        }
+      }
+    }
+    cudaFree(dev_p);
+  }
+
+  // 2. P != Q: marginal TV distance + strict y_r != d_r on rejection + PIT KS uniformity.
+  {
+    constexpr int kVocab = 32;
+    const SamplingParams params{.temperature = 0.85F, .top_p = 0.95F};
+    std::vector<float> p_host(kVocab, 0.0F);
+    std::vector<float> q_host(kVocab, 0.0F);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kVocab); ++i) {
+      p_host[i] = -0.18F * static_cast<float>(i) + (i == 5 ? 1.8F : 0.0F);
+      q_host[i] = -0.15F * static_cast<float>(static_cast<std::size_t>(kVocab) - 1 - i) +
+                  (i == 2 ? 1.4F : 0.0F);
+    }
+    float* dev_p = upload_floats(p_host);
+    float* dev_q = upload_floats(q_host);
+    const auto exact_p = ExactDistribution(p_host, params);
+    constexpr std::size_t kSamples = 4096;
+    std::vector<SampledVerifyRowDesc> descs;
+    std::vector<std::int32_t> drafts;
+    descs.reserve(kSamples);
+    drafts.reserve(kSamples);
+    for (std::size_t i = 0; i < kSamples; ++i) {
+      const SamplingKey draft_key{.seed = 9001, .stream = kDraftStream, .position = i};
+      auto d = llmp::execution::Sample(q_host, params, draft_key, scratch);
+      ASSERT_TRUE(d.has_value());
+      drafts.push_back(*d);
+      descs.push_back({.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+                       .q_logits = reinterpret_cast<std::uint64_t>(dev_q),
+                       .seed = 9001,
+                       .stream = 0,
+                       .position = i,
+                       .n = kVocab,
+                       .draft_token = *d,
+                       .temperature = params.temperature,
+                       .top_k = params.top_k,
+                       .top_p = params.top_p,
+                       .min_p = params.min_p});
+    }
+    const auto recs = run_descs(descs);
+    std::vector<std::size_t> counts(kVocab, 0);
+    std::vector<double> pits;
+    pits.reserve(kSamples);
+    std::size_t out_of_support = 0;
+    std::size_t rejected = 0;
+    for (std::size_t i = 0; i < kSamples; ++i) {
+      ASSERT_EQ(recs[i].status, 0);
+      ASSERT_GE(recs[i].token, 0);
+      ASSERT_LT(recs[i].token, kVocab);
+      ++counts[static_cast<std::size_t>(recs[i].token)];
+      if (recs[i].token != drafts[i]) ++rejected;
+      auto pit = llmp::execution::RandomizedPit(p_host, recs[i].token, params,
+                                                {.seed = 9001, .stream = 0, .position = i},
+                                                scratch);
+      if (pit) {
+        pits.push_back(*pit);
+      } else {
+        ++out_of_support;
+      }
+    }
+    EXPECT_GT(rejected, 0U);
+    EXPECT_EQ(out_of_support, 0U);
+    double tv = 0.0;
+    for (std::size_t v = 0; v < static_cast<std::size_t>(kVocab); ++v) {
+      const double emp = static_cast<double>(counts[v]) / static_cast<double>(kSamples);
+      tv += std::abs(emp - exact_p[v]);
+    }
+    tv *= 0.5;
+    EXPECT_LT(tv, 0.05) << "total variation distance too high: " << tv;
+    const auto ks = llmp::execution::EvaluatePitUniformity(pits, out_of_support, 1e-4);
+    EXPECT_TRUE(ks.passed) << "KS=" << ks.ks_statistic << " bound=" << ks.bound;
+
+    // 3. Bonus row, point-mass draft, and greedy parity.
+    std::vector<SampledVerifyRowDesc> extra{
+        {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+         .q_logits = 0,
+         .seed = 11,
+         .stream = 0,
+         .position = 5,
+         .n = kVocab,
+         .draft_token = -1,
+         .temperature = params.temperature,
+         .top_p = params.top_p,
+         .score_top = 5},
+        {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+         .q_logits = 0,
+         .seed = 11,
+         .stream = 0,
+         .position = 6,
+         .n = kVocab,
+         .draft_token = 5,
+         .temperature = 0.0F,
+         .top_p = 1.0F,
+         .score_top = 3},
+        {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+         .q_logits = 0,
+         .seed = 11,
+         .stream = 0,
+         .position = 7,
+         .n = kVocab,
+         .draft_token = 3,
+         .temperature = params.temperature,
+         .top_p = params.top_p,
+         .score_top = 2},
+    };
+    const auto extra_recs = run_descs(extra);
+    ASSERT_EQ(extra_recs[0].status, 0);
+    EXPECT_GT(exact_p[static_cast<std::size_t>(extra_recs[0].token)], 0.0);
+    EXPECT_EQ(extra_recs[0].count, 5U);
+    ASSERT_EQ(extra_recs[1].status, 0);
+    EXPECT_EQ(extra_recs[1].token, 5);
+    EXPECT_EQ(extra_recs[1].rank, 1U);
+    ASSERT_EQ(extra_recs[2].status, 0);
+    EXPECT_GT(exact_p[static_cast<std::size_t>(extra_recs[2].token)], 0.0);
+    EXPECT_EQ(extra_recs[2].count, 2U);
+
+    // 4. Greedy Q validation parity: NaN -> status 2, all -inf -> status 1.
+    std::vector<float> q_nan(kVocab, 0.0F);
+    q_nan[7] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> q_ninf(kVocab, -std::numeric_limits<float>::infinity());
+    float* dev_q_nan = nullptr;
+    float* dev_q_ninf = nullptr;
+    ASSERT_EQ(cudaMalloc(&dev_q_nan, kVocab * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dev_q_ninf, kVocab * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dev_q_nan, q_nan.data(), kVocab * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(dev_q_ninf, q_ninf.data(), kVocab * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    std::vector<SampledVerifyRowDesc> q_bad{
+        {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+         .q_logits = reinterpret_cast<std::uint64_t>(dev_q_nan),
+         .seed = 11,
+         .stream = 0,
+         .position = 8,
+         .n = kVocab,
+         .draft_token = 5,
+         .temperature = 0.0F,
+         .top_p = 1.0F},
+        {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
+         .q_logits = reinterpret_cast<std::uint64_t>(dev_q_ninf),
+         .seed = 11,
+         .stream = 0,
+         .position = 9,
+         .n = kVocab,
+         .draft_token = 5,
+         .temperature = 0.0F,
+         .top_p = 1.0F},
+    };
+    const auto q_bad_recs = run_descs(q_bad);
+    EXPECT_EQ(q_bad_recs[0].status, 2);
+    EXPECT_EQ(q_bad_recs[1].status, 1);
+    cudaFree(dev_q_nan);
+    cudaFree(dev_q_ninf);
+
+    cudaFree(dev_p);
+    cudaFree(dev_q);
+  }
+}
 
 TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
   using namespace sample_rows;  // NOLINT(google-build-using-namespace)

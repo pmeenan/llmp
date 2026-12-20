@@ -259,13 +259,17 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
         (s.hidden_logits && !s.hidden)) {
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
-    if (s.sampled && (!s.greedy || s.origin_phase || shape.stage != 0 ||
-                      ((shape.phase != pl::Phase::kDecode || s.outputs != 1 || s.rows != 1) &&
-                       ((shape.phase != pl::Phase::kScore && shape.phase != pl::Phase::kVerify) ||
-                        s.outputs != s.rows)))) {
+    if (s.sampled && (!s.greedy || s.origin_phase ||
+                      (shape.stage == 0
+                           ? ((shape.phase != pl::Phase::kDecode || s.outputs != 1 || s.rows != 1) &&
+                              ((shape.phase != pl::Phase::kScore &&
+                                shape.phase != pl::Phase::kVerify) ||
+                               s.outputs != s.rows))
+                           : (shape.phase != pl::Phase::kDraft || s.outputs == 0 ||
+                              s.outputs > s.rows)))) {
       return Error(std::format(
-          "slot {}'s sampled rows are a target's plain decode row, scored prompt rows or verify "
-          "rows",
+          "slot {}'s sampled rows are a target's plain decode row, scored prompt rows, verify "
+          "rows, or a drafter's draft rows",
           s.slot));
     }
     // D-092: a row-invariant step (an exact verify) reads what each owner
@@ -1060,8 +1064,71 @@ Status ModelRunner::Setup() {
     }
   }
   if (auto carried = SetupCarry(carry); !carried) return carried;
+  if (auto sampled_drafts = SetupSampledDrafts(); !sampled_drafts) return sampled_drafts;
   setup_ = true;
   return {};
+}
+
+Status ModelRunner::SetupSampledDrafts() {
+  draft_logits_row_bytes_ = 0;
+  draft_logits_stashed_bytes_.clear();
+  sampled_verify_out_offset_ = 0;
+  sampled_verify_capacity_ = 0;
+  sampled_verify_desc_host_ = nullptr;
+  sampled_verify_out_host_ = nullptr;
+  if (config_.max_sampled_draft_rows > 0 && config_.draft_logit_width > 0) {
+    draft_logits_row_bytes_ = Round(std::uint64_t{config_.draft_logit_width} * sizeof(float), 256);
+    std::uint64_t total = 0;
+    if (__builtin_mul_overflow(std::uint64_t{slots_.slots()},
+                               std::uint64_t{config_.max_sampled_draft_rows}, &total) ||
+        __builtin_mul_overflow(total, draft_logits_row_bytes_, &total)) {
+      return Error("the model's sampled draft logits buffer overflows");
+    }
+    if (auto mapped = memory_.Map(draft_logits_, "the model's sampled draft logits", total,
+                                  catalog::MemoryClass::kRuntime);
+        !mapped) {
+      return mapped;
+    }
+    draft_logits_stashed_bytes_.assign(
+        std::size_t{slots_.slots()} * std::size_t{config_.max_sampled_draft_rows}, 0);
+  }
+  if (config_.max_verify_rows > 0 && config_.draft_logit_width > 0) {
+    std::uint64_t cap = 0;
+    if (__builtin_mul_overflow(std::uint64_t{slots_.slots()},
+                               std::uint64_t{config_.max_verify_rows}, &cap) ||
+        cap > std::numeric_limits<std::uint32_t>::max()) {
+      return Error("the model's sampled verify buffer overflows");
+    }
+    const std::uint64_t desc_bytes =
+        Round(cap * sizeof(kernels::paging::SampledVerifyRowDesc), 256);
+    const std::uint64_t out_bytes =
+        Round(cap * ir::kSampleRecordWords * sizeof(std::int32_t), 256);
+    std::uint64_t dev_total = 0;
+    if (__builtin_add_overflow(desc_bytes, out_bytes, &dev_total)) {
+      return Error("the model's sampled verify buffer size overflows");
+    }
+    if (auto mapped = memory_.Map(sampled_verify_dev_, "the model's sampled verify buffers",
+                                  dev_total, catalog::MemoryClass::kRuntime);
+        !mapped) {
+      return mapped;
+    }
+    auto desc_host = memory_.Pinned(desc_bytes);
+    if (!desc_host) return Error(desc_host.error());
+    auto out_host = memory_.Pinned(out_bytes);
+    if (!out_host) return Error(out_host.error());
+    sampled_verify_desc_host_ = static_cast<std::byte*>(*desc_host);
+    sampled_verify_out_host_ = static_cast<std::byte*>(*out_host);
+    sampled_verify_out_offset_ = desc_bytes;
+    sampled_verify_capacity_ = static_cast<std::uint32_t>(cap);
+    host_input_bytes_ = Round(host_input_bytes_ + desc_bytes + out_bytes, kPagedExtent);
+  }
+  return {};
+}
+
+std::uint64_t ModelRunner::DraftLogitsAddress(std::uint32_t slot, std::uint32_t row) const {
+  const std::uint64_t index =
+      (std::uint64_t{slot} * config_.max_sampled_draft_rows) + std::uint64_t{row};
+  return draft_logits_.base + (index * draft_logits_row_bytes_);
 }
 
 Status ModelRunner::SetupCarry(std::span<const std::uint64_t> carry_bytes) {
@@ -1098,6 +1165,10 @@ void ModelRunner::ForgetCarry(std::uint32_t slot) {
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
     const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
     if (at < carry_rows_.size()) carry_rows_[at] = 0;
+  }
+  for (std::uint32_t row = 0; row < config_.max_sampled_draft_rows; ++row) {
+    const std::size_t at = (std::size_t{slot} * config_.max_sampled_draft_rows) + row;
+    if (at < draft_logits_stashed_bytes_.size()) draft_logits_stashed_bytes_[at] = 0;
   }
 }
 
@@ -2327,6 +2398,12 @@ Status ModelRunner::Release() {
     table->cache_offset = 0;
   }
   memory_.ReleaseMappings(problems);
+  draft_logits_row_bytes_ = 0;
+  draft_logits_stashed_bytes_.clear();
+  sampled_verify_out_offset_ = 0;
+  sampled_verify_capacity_ = 0;
+  sampled_verify_desc_host_ = nullptr;
+  sampled_verify_out_host_ = nullptr;
   slots_.Release(node_.memory(), problems);
   for (StageWeights& w : config_.weights) {
     if (auto r = w.weights->Release(node_.memory()); !r) problems.push_back(r.error());

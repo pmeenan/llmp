@@ -2382,6 +2382,13 @@ class Llm : public Served {
   // `wave` is the verify's owners (0: not yet known, a drafterless unit's
   // choice to speculate at all).
   bool DeviceSampledVerify(const Branch& branch, bool need_logits, std::size_t wave = 0) const;
+  bool SupportsDeviceSampledDrafters() const {
+    return !drafter_specs_.empty() &&
+           std::ranges::all_of(drafter_specs_, [](const engine::DrafterSpec& d) {
+             return d.shape == engine::DrafterSpec::Shape::kAutoregressive && d.device_tokens &&
+                    d.device_sampling && !d.point_mass;
+           });
+  }
   // A device sampler record's token (execution::SampleRecord), or its
   // refusal as the host sampler's error.
   std::expected<std::int32_t, std::string> RecordToken(std::span<const std::byte> bytes) const;
@@ -2402,9 +2409,9 @@ class Llm : public Served {
   // drafter's drafts from its distribution q on the host and verifies them
   // by min(1, p/q) with residual resampling (VerifySampledDraft) from read
   // back rows; kPlain decodes a sampled owner without speculation. kAuto,
-  // the default, is kDevice for a drafterless model and main's path (kHost
-  // at a wave of one, plain wider) for a drafter model: the device point
-  // mass lost to q's acceptance on Qwen3.8 + MTP at C1 and C4
+  // the default, is kDevice for a drafterless model or a model with
+  // device-sampled drafters (SupportsDeviceSampledDrafters()), and main's path
+  // (kHost at a wave of one, plain wider) for other drafter models
   // (docs/experiments/m35-sampled-speculation). Whether a sampled wave
   // speculates at all is the speed policy's (SpeedPolicy-1: sampled waves'
   // own costs a width); which verify it takes stays this proxy until

@@ -93,7 +93,12 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
            : 0U);
   for (const auto& draft : mode.drafters) {
     const bool draft_dense = wants_dense_qsa(draft.stage);
-    std::size_t extra = std::size_t{4} + (draft_dense ? 4U : 0U) + (draft.catch_up ? 8U : 0U);
+    const bool draft_sampled =
+        device_sampling && draft.device_sampling &&
+        draft.shape == engine::DrafterSpec::Shape::kAutoregressive;
+    std::size_t extra = std::size_t{4} + (draft_dense ? 4U : 0U) +
+                        (draft_sampled ? (2U + (draft_dense ? 2U : 0U)) : 0U) +
+                        (draft.catch_up ? 8U : 0U);
     if (draft.catch_up && verify > 1) {
       const auto v = static_cast<std::size_t>(verify);
       const auto w2_v = std::min<std::size_t>(v, std::max<std::size_t>(max_drafter_verify, 8U));
@@ -284,6 +289,17 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                                 false, false, false, false, true);
               !result)
             return Error(result.error());
+        if (!block && greedy && device_sampling && draft.device_sampling) {
+          if (auto result = add(draft.stage, planner::Phase::kDraft, width, 1U, 1U, true, false,
+                                false, true);
+              !result)
+            return Error(result.error());
+          if (wants_dense_qsa(draft.stage))
+            if (auto result = add(draft.stage, planner::Phase::kDraft, width, 1U, 1U, true, false,
+                                  false, true, false, false, true);
+                !result)
+              return Error(result.error());
+        }
         if (draft.catch_up) {
           std::uint32_t draft_chunk = layouts[draft.stage].max_rows;
           if (batching[draft.stage].max_segment_rows != 0)

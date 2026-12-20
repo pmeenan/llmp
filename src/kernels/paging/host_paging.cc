@@ -12,8 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <utility>
+#include <vector>
 
+#include "execution/sampling.h"
 #include "kernels/paging/paging.h"
 #include "providers/device_execution.h"
 #include "providers/fake/fake_device_execution.h"
@@ -92,6 +95,63 @@ bool CopyRanges(const RangeCopy* ranges, std::uint32_t count, void* stream) {
   return Queue(stream, [ranges, count] {
     for (std::uint32_t i = 0; i < count; ++i) {
       std::memmove(At(ranges[i].to), At(ranges[i].from), ranges[i].bytes);
+    }
+  });
+}
+
+bool VerifySampledDraftRows(const SampledVerifyRowDesc* descs, std::uint32_t count, void* stream) {
+  if (count == 0) {
+    return true;
+  }
+  if (descs == nullptr || count > kMaxGrid) {
+    return false;
+  }
+  return Queue(stream, [descs, count] {
+    std::vector<execution::SamplingCandidate> scratch;
+    std::vector<execution::SamplingCandidate> q_scratch;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const SampledVerifyRowDesc& d = descs[i];
+      if (d.out_record == 0) continue;
+      auto* out = static_cast<std::int32_t*>(At(d.out_record));
+      const auto write_error = [out](execution::SamplingError err) {
+        execution::SampleRecord rec{};
+        rec.status = 1 + static_cast<std::int32_t>(err);
+        const auto packed = execution::PackSampleRecord(rec);
+        std::memcpy(out, packed.data(), sizeof(packed));
+      };
+      if (d.p_logits == 0 || d.n <= 0 || d.score_top > execution::kSampleTopMost) {
+        write_error(execution::SamplingError::kInvalidParams);
+        continue;
+      }
+      const auto p_row = std::span(static_cast<const float*>(At(d.p_logits)),
+                                   static_cast<std::size_t>(d.n));
+      const execution::SamplingParams params{
+          .temperature = d.temperature, .top_k = d.top_k, .top_p = d.top_p, .min_p = d.min_p};
+      const execution::SamplingKey key{
+          .seed = d.seed, .stream = d.stream, .position = d.position};
+      execution::SampleRecord rec{};
+      if (d.draft_token < 0) {
+        rec = execution::SampleRow(p_row, params, key, scratch, -1, d.score_top);
+      } else if (d.q_logits == 0) {
+        auto verdict = execution::VerifyDraft(p_row, d.draft_token, params, key, scratch);
+        if (!verdict) {
+          write_error(verdict.error());
+          continue;
+        }
+        rec = execution::SampleRow(p_row, params, key, scratch, verdict->token, d.score_top);
+      } else {
+        const auto q_row = std::span(static_cast<const float*>(At(d.q_logits)),
+                                     static_cast<std::size_t>(d.n));
+        auto verdict = execution::VerifySampledDraft(p_row, q_row, d.draft_token, params, key,
+                                                     scratch, q_scratch);
+        if (!verdict) {
+          write_error(verdict.error());
+          continue;
+        }
+        rec = execution::SampleRow(p_row, params, key, scratch, verdict->token, d.score_top);
+      }
+      const auto packed = execution::PackSampleRecord(rec);
+      std::memcpy(out, packed.data(), sizeof(packed));
     }
   });
 }

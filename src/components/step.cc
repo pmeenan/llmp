@@ -317,16 +317,21 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
       return Refused("a greedy segment needs an output");
     }
     // The device sampler draws a plain decode row's token (T6a-2), scores
-    // a teacher-forced prompt's rows, a record each (T6a-3), or draws each
-    // row of a target's verify (SampSpec).
+    // a teacher-forced prompt's rows, a record each (T6a-3), draws each
+    // row of a target's verify (SampSpec), or draws a drafter's draft rows
+    // (BP-20).
     if (s.sampled &&
-        (!s.greedy || !s.want_head || s.hidden || s.embeds || s.spans || shape.stage != 0 ||
-         s.origin_phase ||
-         (shape.phase != planner::Phase::kDecode &&
-          ((shape.phase != planner::Phase::kScore && shape.phase != planner::Phase::kVerify) ||
-           s.outputs != s.rows))))
+        (!s.greedy || !s.want_head || s.hidden || s.embeds || s.spans || s.origin_phase ||
+         (shape.stage == 0
+              ? (shape.phase != planner::Phase::kDecode &&
+                 ((shape.phase != planner::Phase::kScore &&
+                   shape.phase != planner::Phase::kVerify) ||
+                  s.outputs != s.rows))
+              : (shape.phase != planner::Phase::kDraft || s.outputs == 0 ||
+                 s.outputs > s.rows))))
       return Refused(
-          "a sampled segment is a target's greedy decode row, scored prompt rows or verify rows");
+          "a sampled segment is a target's greedy decode row, scored prompt rows or verify rows, "
+          "or a drafter's greedy draft rows");
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
       return Refused("a hidden segment publishes its final norm's rows, never tokens");
     }
