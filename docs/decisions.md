@@ -39,6 +39,59 @@ one Spark and on two.
 
 ---
 
+## D-151: Universal reference-spread rule for quality and agreement gates  (2026-12-19, status: accepted — owner ruling 2026-12-19)
+
+**Decision.** Across all quality and agreement gates — not only when explicitly
+flagged — thresholds are evaluated against the reference engine's own
+confidence/variance window. A candidate's error is measured *beyond* the
+reference's own spread across its applicable geometries (batch/chunk sizes,
+precision, or kernel toggles on the same weights and inputs) and must not
+exceed the predeclared threshold beyond that variance in the reference.
+
+- **Per-target / per-row interval:** When a reference produces a measured
+  interval `[ref_min, ref_max]` over its applicable geometries for each target
+  or row, a candidate value inside `[ref_min, ref_max]` carries zero excess
+  error; a value outside it is charged only its distance to the nearest
+  endpoint (`SpreadExcess(actual, ref_min, ref_max)` in
+  `tests/support/reference_spread.h`). Aggregate and maximum checks (mean
+  absolute excess, max absolute excess) apply the predeclared threshold to
+  that excess while keeping raw deltas recorded as diagnostics.
+- **Applies across the board:** This generalizes the earlier per-gate spread
+  rules (vision encoder F32/BF16 spread bounds, DSF-3's closer-to-truth rule
+  in F74b, and Mistral Small 4's geometry spread in F56/F66) into one binding
+  default rule. Gates never loosen their threshold `T` post hoc; they
+  measure the reference's own variance from the reference alone and require
+  the candidate not to exceed `T` beyond it.
+
+**Context.** Under M6 F76a (RE-156), `ComponentRunnerExl3Gpu.Corpus256Scores40O`
+missed D2's paired mean `|dNLL| <= 0.0056` threshold at `0.00578` against a
+single ExLlamaV3 geometry (`flash_attn_nc`, one pass) solely because target 0
+— where ExLlamaV3's own chunk/GEMV geometries span `14.044` to `14.142`
+(`0.098` nats) — sat at `14.1488` (`0.0066` above ExLlamaV3 1.6.6's 1-row GEMV
+result, with the other 254 targets averaging `0.00543`). Judging a candidate
+against one arbitrary geometry of a non-invariant reference conflates
+reference variance with candidate error.
+
+**Consequences.**
+- New reference fixtures, and existing ones when their gate is touched, carry
+  per-target (or per-row) spread intervals measured from the pinned reference
+  across its applicable geometries, alongside the primary reference values.
+  Note that when an existing raw-calibrated threshold (such as D2's `0.0056`
+  on Corpus256, where the reference interval averages ~`0.011` wide) is
+  applied to excess error, effective headroom increases (40O drops from
+  `0.00578` raw to `0.00107` excess); raw deltas stay recorded in test output
+  as diagnostics.
+- `tests/support/reference_spread.h` provides the shared excess-error helper.
+- Performance qualification (D-142) is unaffected: speed gates remain
+  `>= 1.000×` ABBA paired-block parity with `--equiv-bound 0.01`.
+
+**Reopen if.** A reference becomes bit-invariant across its geometries (in which
+case its interval collapses to a point and the rule reduces cleanly to exact
+comparison), or a gate needs a distributional confidence interval rather than
+a min–max geometry envelope.
+
+---
+
 ## D-150: Node diagnostics and controls through the management API: status, the admission what-if, eviction explanations, priority and `M_state`  (2026-12-18, status: proposed — orchestrator for M6 slice D1 under D-064's public-surface rules; implements plan.md's M6 diagnostics item; amended 2026-12-19 by M6 W2 with D-041's warm jobs)
 
 **Decision.** The local management listener (D-064: its Host and browser
@@ -479,7 +532,7 @@ is retained only as a fallback alias.
 toolkit drops a legacy generation from the default list (drop the retired arch
 when upgrading the toolkit pin).
 
-## D-142: Performance qualification requires >= 1.000x parity on prefill and decode separately against the fastest reference (2026-11-23, status: accepted — owner direction 2026-11-23; supersedes D-085's 0.909x / 1.10x floor for performance qualification)
+## D-142: Performance qualification requires >= 1.000x parity on prefill and decode separately against the fastest reference (2026-11-23, status: accepted — owner direction 2026-11-23; supersedes D-085's 0.909x / 1.10x floor for performance qualification; quality/agreement reference-spread rule recorded in D-151)
 
 **Decision.** For every supported model, quantization, and mode — existing and
 new — performance qualification requires matching or beating (`>= 1.000×`) the

@@ -368,9 +368,11 @@ review → commit loop, the heavy path, the ground rules in brief.
       override may take the last few percent, kept separate as an override on
       top, measured like any other cell, never the first thing reached for
       (owner, 2026-11-15).
-    - *Gates measure quality, not agreement (owner, 2026-11-05).* Compare with
-      an independent truth (upstream code, exact FP32/BF16, a same-format
-      reference) within its own measured variance on the axis tested; never
+    - *Gates measure quality, not agreement (owner, 2026-11-05; D-151,
+      2026-12-19).* Compare with an independent truth (upstream code, exact
+      FP32/BF16, a same-format reference) within its own measured variance on
+      the axis tested (thresholds apply to excess error beyond the reference's
+      spread interval via `tests/support/reference_spread.h`, D-151); never
       demand equality to our solo or unbatched output or to one engine's
       arithmetic; where the reference cannot exercise the axis, measure against
       truth. Exact checks only for invariants (no cross-request leak,

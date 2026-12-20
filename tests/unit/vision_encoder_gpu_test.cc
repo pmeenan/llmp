@@ -720,14 +720,16 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
   }
 
   // The diagnostic tower (GELU-quick, llama.cpp's activation) against
-  // transformers with quick_gelu (the same fitted pixels), under the same
-  // per-image bound.
+  // transformers with quick_gelu (the same fitted pixels), under quick_gelu's
+  // own BF16-vs-F32 spread bound (D-151).
   if (GetParam().quick_bounds.empty()) return;
-  auto quick_bounds = load(GetParam().quick_bounds);
-  ASSERT_TRUE(quick_bounds.has_value());
-  const auto hf_quick = *quick_bounds->root().find("hf_quick");
-  const std::string quick_experiment(hf_quick.find("experiment")->string());
-  const std::string quick_file(hf_quick.find("file")->string());
+  const auto quick_v2 = bounds->root().find("hf_quick");
+  ASSERT_TRUE(quick_v2.has_value()) << "v2 bounds missing hf_quick section";
+  const auto quick_images = quick_v2->find("images");
+  ASSERT_TRUE(quick_images.has_value()) << "v2 hf_quick missing images";
+  const auto quick_per_image = *quick_images;
+  const std::string quick_experiment(quick_v2->find("experiment")->string());
+  const std::string quick_file(quick_v2->find("file")->string());
   auto* quick = dynamic_cast<rt::EnginePipeline*>(server_->Find("vision-quick"));
   ASSERT_NE(quick, nullptr);
   rt::SwapParts to_quick;
@@ -740,7 +742,7 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
     auto theirs = StandingRows(quick_experiment, quick_file, "embd." + cases[i].second);
     ASSERT_TRUE(theirs.has_value()) << theirs.error();
     const auto against = Compare((*ran)[0].values, *theirs);
-    const auto image = *per_image.find(cases[i].second);
+    const auto image = *quick_per_image.find(cases[i].second);
     std::printf("%s %s GELU-quick vs transformers quick_gelu: rel_rms %.6g min_row_cosine %.9f\n",
                 GetParam().artifact.c_str(), cases[i].first.c_str(), against.rel_rms,
                 against.min_cosine);

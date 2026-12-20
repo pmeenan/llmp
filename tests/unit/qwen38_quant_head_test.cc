@@ -4,13 +4,11 @@
 // A model-fixture check of the selected Q4_1 head's existing scalar/joined
 // VecQ kernels over flat operands captured from Draft (never raw checkpoint
 // data), authenticated here by their pinned SHA-256. The fixture is the
-// standing models directory's references/qwen-q4-head/operand-fixture-v2
+// standing models directory's references/qwen-q4-head/operand-fixture-v3
 // (LLMP_TEST_MODELS, else $HOME/.local/share/llmp, as v1_frozen.h's
-// StandingModelsDir), or LLMP_Q4_HEAD_FIXTURE. It was lost with the Sparks'
-// references (RE-113) and has no recipe yet (F23): while nothing is at its
-// path the test skips as a lost reference input, which tools/models-split
-// reports as an unexpected skip; a directory there that does not
-// authenticate still fails.
+// StandingModelsDir), or LLMP_Q4_HEAD_FIXTURE. While nothing is at its
+// path the test skips as a missing reference input; a directory there that
+// does not authenticate still fails.
 // v2 was v1 (docs/experiments/qwen38-quantized-draft-head/) with its two
 // expected head files re-recorded from these kernels after GB10's upstream
 // scalar VecQ schedule for Q4_1 (4533033c) moved them by at most 1.9e-6 with
@@ -21,6 +19,16 @@
 // test's record mode: LLMP_Q4_HEAD_RECORD=DIR (with LLMP_Q4_HEAD_FIXTURE the
 // v2 directory) authenticates the six input operands, writes the two head
 // files from the one-column kernels to DIR and prints their SHA-256s.
+// F76c (M6 fix batch 16): because qwen-device-masks/inputs was lost (RE-113)
+// with no committed generator and llmp_qwen38_spec was retired in M3.6
+// (d69c8036f), operand-fixture-v3 was recaptured from the published Qwen3.8
+// target (3d39c092) and 47,172-row BF16 MTP drafter (bc667e07): head.ids.i32
+// and head.q4_1 (quantized by llmp_qwen38_quantize_head) match the original
+// fixture bit for bit; first/changed.inputs.f32 hold four real, distinct
+// Draft hidden-state vectors captured from llmp.mul_mat.bf16_vec in
+// Qwen38JoinedMtpGpu (col0..2 and col1..3); first/changed.logits.f32 were
+// recorded by LLMP_Q4_HEAD_RECORD and first/changed.drafts.i32 are their
+// mapped argmax IDs.
 // Whatever the recorded files hold, each joined column is checked against
 // its own one-column run bit for bit first: that is the row invariance the
 // fast verify relies on (D-092).
@@ -66,12 +74,12 @@ struct Operand {
   std::string_view sha256;
 };
 constexpr std::array<Operand, 8> kFixture{{
-    {"changed.drafts.i32", "22a5e793639fadd15bfa5b576b650da43b86e7f156dc6768c6cc9aa94e0bfc85"},
-    {"changed.inputs.f32", "2d23849502549394d398b19150da6113ac600d2a2d0cdc22c06c80a0011df3b0"},
-    {"changed.logits.f32", "de17bce2bb212b4713f08420f819d4bb92fc9ec9846bd68dd08cdf4ce599703a"},
-    {"first.drafts.i32", "cf5ee42bff610642f1c599365bde44911bade35b6830e845611d01024aa07977"},
-    {"first.inputs.f32", "62c81e30104247cdffc8033b13bb0402e29fffb02a471ec46d412ebe10b9079a"},
-    {"first.logits.f32", "826928ff46e7370fb8ebaccde2802f41bc6707e3a6573a995103a05b1006bc13"},
+    {"changed.drafts.i32", "c8ad30dc88784b73b11d6b083d9ab2efc5488267bae20dc8a3fef2be7ed8d1df"},
+    {"changed.inputs.f32", "4a1bb478d266bc1eb234b4eaf42167854240598777a30adf18e823f232dad929"},
+    {"changed.logits.f32", "df440f5f1a40b4b2a51ee16031a877c1cb52af5844f7918f35de93e2d77d32c8"},
+    {"first.drafts.i32", "b8b278f5efd5bce07a16d1598a5d46d45edb11e57c6165a25450d57c6cdbf486"},
+    {"first.inputs.f32", "344f7520991e11ea099c5689d18f00d5a0571e080f5e3c9665f57483ef5d623d"},
+    {"first.logits.f32", "62facf645ad5b92e030e061ff3efad7114971b301cc756535139f15ef9288462"},
     {"head.ids.i32", "cfbfa2466c5c2b0246cdf62ca0ca2b6e7b94f72091fe650f62004909b1ac14b3"},
     {"head.q4_1", "18a5c8af022b5edd7ef0e13d624aa5c386349a6ea4245e4f313ffdc82990b51b"},
 }};

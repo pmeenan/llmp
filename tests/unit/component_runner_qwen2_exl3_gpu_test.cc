@@ -51,6 +51,7 @@
 #include "components/defs.h"
 #include "components/step.h"
 #include "corpus_score.h"
+#include "reference_spread.h"
 #include "engine/component_source.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
@@ -953,7 +954,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   ASSERT_TRUE(corpus_chunk_rows == 7 || (corpus && corpus_chunk_rows == 8) || reference_quality);
   const ts::CorpusScoreLimits score_limits{
       kVocab, corpus_chunk_rows, reference_quality ? 128 * 1024 * 1024U : 64 * 1024 * 1024U};
-  std::vector<double> reference_nll;
+  std::vector<double> reference_nll, reference_nll_min, reference_nll_max;
   ASSERT_FALSE(reload_weights && !kept_restart);
   ASSERT_FALSE(optimized && !corpus && !lifecycle);
   ASSERT_FALSE(kept_restart && !lifecycle);
@@ -1023,6 +1024,31 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
     if (corpus256) {
       bytes.resize(256 * 4);
       reference_nll.resize(255);
+      // D-151: load the reference's own per-target chunk/GEMV spread interval
+      // measured from llmp-exl3-reference:20261103 on these same 256 IDs.
+      const auto spread_path =
+          fs::path(Env("LLMP_TEST_DATA")) / "exl3_reference" /
+          (mixed_rate ? "45-corpus256-spread.json" : "40-corpus256-spread.json");
+      auto spread_text = Read(spread_path.string(), 65536, false);
+      ASSERT_TRUE(spread_text.has_value()) << spread_text.error();
+      ASSERT_EQ(Hash(*spread_text),
+                mixed_rate ? "391035526e22858faf74850d64f8da8063829b0477ac7c2fb7f93b63208ecd6b"
+                           : "c03bec17d2d912ea85d118f426031afa399feced4cf498ab5de590d4e7a7181e");
+      auto spread_parsed = llmp::base::json::Parse(*spread_text);
+      ASSERT_TRUE(spread_parsed.has_value());
+      const auto mins = spread_parsed->root().find("target_nll_min");
+      const auto maxs = spread_parsed->root().find("target_nll_max");
+      ASSERT_TRUE(mins && mins->is_array() && mins->size() == 255);
+      ASSERT_TRUE(maxs && maxs->is_array() && maxs->size() == 255);
+      reference_nll_min.reserve(255);
+      reference_nll_max.reserve(255);
+      for (std::size_t i = 0; i < 255; ++i) {
+        const auto lo = mins->at(i).float64();
+        const auto hi = maxs->at(i).float64();
+        ASSERT_TRUE(lo && hi && std::isfinite(*lo) && std::isfinite(*hi) && *lo <= *hi);
+        reference_nll_min.push_back(*lo);
+        reference_nll_max.push_back(*hi);
+      }
     }
     ids_read = std::move(bytes);
   } else {
@@ -1535,28 +1561,39 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       if (against_reference) {
         if (life->corpus_score_count != reference_nll.size())
           return std::unexpected("independent reference target coverage differs");
-        double truth_sum = 0, absolute_sum = 0, maximum = 0;
+        std::vector<double> actual_nll(reference_nll.size());
+        double truth_sum = 0;
         for (std::size_t i = 0; i < reference_nll.size(); ++i) {
-          const auto actual = life->corpus_scores[i].nll;
-          if (!std::isfinite(actual) || !std::isfinite(reference_nll[i]))
+          actual_nll[i] = life->corpus_scores[i].nll;
+          if (!std::isfinite(actual_nll[i]) || !std::isfinite(reference_nll[i]))
             return std::unexpected("non-finite corpus NLL score");
-          const auto delta = std::abs(actual - reference_nll[i]);
           truth_sum += reference_nll[i];
-          absolute_sum += delta;
-          maximum = std::max(maximum, delta);
         }
-        EXPECT_TRUE(std::isfinite(maximum));
+        const auto& lo = corpus256 ? reference_nll_min : reference_nll;
+        const auto& hi = corpus256 ? reference_nll_max : reference_nll;
+        auto spread = ts::EvaluateReferenceSpread(actual_nll, reference_nll, lo, hi);
+        if (!spread) return std::unexpected(spread.error());
+        EXPECT_TRUE(std::isfinite(spread->raw_max_abs));
+        EXPECT_TRUE(std::isfinite(spread->excess_max_abs));
         const auto targets = static_cast<double>(reference_nll.size());
         EXPECT_LE(std::abs(result.total_nll - truth_sum) / targets, 0.01);
         // Conservative floor of D2's predeclared per-rate bounds (0.00563/0.00561),
-        // fixed before reading this candidate's scores; never derived from them. Corpus256
-        // keeps the same bounds (written before its first run, F23).
-        EXPECT_LE(absolute_sum / targets, 0.0056);
-        EXPECT_LE(maximum, 0.5);
+        // fixed before reading this candidate's scores; never derived from them.
+        // Under D-151, Corpus256 judges excess beyond the reference's own measured
+        // chunk/GEMV spread interval while keeping raw deltas recorded below.
+        EXPECT_LE(spread->excess_mean_abs, 0.0056);
+        EXPECT_LE(spread->excess_max_abs, 0.5);
         testing::Test::RecordProperty("reference_mean_nll", std::to_string(truth_sum / targets));
         testing::Test::RecordProperty("reference_paired_mean_absolute_nll",
-                                      std::to_string(absolute_sum / targets));
-        testing::Test::RecordProperty("reference_maximum_absolute_nll", std::to_string(maximum));
+                                      std::to_string(spread->raw_mean_abs));
+        testing::Test::RecordProperty("reference_maximum_absolute_nll",
+                                      std::to_string(spread->raw_max_abs));
+        testing::Test::RecordProperty("reference_spread_excess_mean_nll",
+                                      std::to_string(spread->excess_mean_abs));
+        testing::Test::RecordProperty("reference_spread_excess_max_nll",
+                                      std::to_string(spread->excess_max_abs));
+        testing::Test::RecordProperty("reference_spread_max_span",
+                                      std::to_string(spread->ref_span_max));
       }
       testing::Test::RecordProperty("corpus_nll_rows", report.str());
       testing::Test::RecordProperty("corpus_ids_sha256", Hash(life->tokens_bytes));

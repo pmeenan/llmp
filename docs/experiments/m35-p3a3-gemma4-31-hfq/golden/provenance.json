@@ -23,14 +23,14 @@
   }
  ],
  "command": "tools/reference/vision_mtmd_golden.sh pack-hf OUT gemma4-31 hfq (after: hf-encode OUT gemma4-31 hfq ...)",
- "date": "2026-11-05T13:27:39Z",
+ "date": "2026-12-19T16:19:38Z",
  "format": "llmp-golden-provenance/1",
  "generator": "tools/reference/vision_mtmd_golden.py",
- "host": "spark-56f5",
+ "host": "spark-c4e2",
  "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
  "inputs": {
   "binary": {
-   "sha256": "cb6e791b00116b4c58df92bc94f3c9d6afcf2a0e50a9e4fc589f9382569e4a27",
+   "sha256": "5285554b0d3a915be37264fc91a926f14e962b21eb4716f80378535316346372",
    "source": "tools/reference/vision_hf_gemma4_golden.py"
   },
   "large.jpg": {
@@ -167,6 +167,7 @@
     }
    ],
    "n_embd": 5376,
+   "pixels_written": true,
    "torch": "2.13.0a0+9186a08b2c.nv26.07",
    "transformers": "5.22.1"
   },
@@ -189,8 +190,8 @@
  },
  "outputs": {
   "gemma4-31_hfq_encoder.safetensors": {
-   "bytes": 54858496,
-   "sha256": "643d2f48fe0249b35d41dc6bbc223d8fe21ff1f1143c32fc2e7a9488ca007a9c"
+   "bytes": 72491632,
+   "sha256": "f44530507752acc8360a8065fc3f11c10807afdb1d74cc1f20fe93968a9bb02a"
   }
  },
  "source_pin": "transformers (llmp-hf-reference:20261103): models/gemma4 Gemma4VisionModel, Gemma4MultimodalEmbedder"

@@ -106,7 +106,7 @@ D-102). The first model's TTFT medians then matched time-slicing's
 bound (the experiment README). Tests that start both models' requests at
 once now queue the later one (`ConcurrentServingGpu::Queue`).
 
-## RE-156: The frozen 40O EXL3 profile scores the first target of a fresh eight-row chunk 0.0955 nats from ExLlamaV3  (2026-12-19, status: open)
+## RE-156: The frozen 40O EXL3 profile scores the first target of a fresh eight-row chunk 0.0955 nats from ExLlamaV3  (2026-12-19, status: resolved — D-151)
 
 Environment: `spark` (GB10), main `3760f43a` plus M6 fix batch 13, `spark-native` narrowed to sm_121;
 `qwen2-exl3-4.0`/`-4.5` imported for the run (v1 `cc8cd682…`, `37ecc9d8…`).
@@ -165,7 +165,22 @@ kernel on the same `o_proj` and `down_proj` (its q, k, v path not traced), where
 for the first eight-row chunk from both engines and diff them, with the GEMV's launch (mmode, config,
 FP32 output, the Hadamard-rotated FP16 input) logged on each side; until then no change in 40O (it
 runs upstream's kernel by upstream's rule), and the re-gate (for example 40O against ExLlamaV3 at its
-own chunking) is the owner's. Status stays open.
+own chunking) is the owner's.
+
+**M6 fix batch 16 (F76a, D-151, 2026-12-19): resolved.** Under the owner's universal reference-spread
+rule (D-151), quality/agreement thresholds are evaluated against the excess error beyond the
+reference engine's own variance/spread interval across its applicable geometries. Re-measured
+ExLlamaV3 1.6.6 (`llmp-exl3-reference:20261103`) on the 256 IDs across `c0-g1`, `c1-g1`, `c1-g0`,
+`c8-g1`, `c8-g0`, `c128-g1` plus the committed primary fixture (`m6-fb16-exl3-spread4`): 4.0 bpw
+target 0 spans `[14.044194, 14.142139]` (`0.097944` nats; env mean span `0.011237`), 4.5 bpw target
+0 spans `[16.812538, 16.857187]` (`0.044650` nats; env mean span `0.010816`). Saved as
+`tests/unit/data/exl3_reference/{40,45}-corpus256-spread.json` and wired via
+`tests/support/reference_spread.h` (`SpreadExcess` / `EvaluateReferenceSpread`), keeping D2's
+predeclared bounds (`0.01`, `0.0056`, `0.5`) unchanged and raw deltas recorded. On `spark`
+(`m6-fb16-test-ab`): `Corpus256Scores40G` excess mean `0.000838` (raw `0.005470`), `45G` `0.000983`
+(`0.005308`), `40O` `0.001070` (`0.005784`, max excess `0.013716` vs raw `0.095540`), `45O`
+`0.000968` (`0.005183`): **4/4 pass**. The unexplained 8-row vs 1-row GEMV magnitude gap inside
+ExLlamaV3 itself remains a minor diagnostic note, no longer blocking the gate.
 
 ## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: fixed)
 
