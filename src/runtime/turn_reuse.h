@@ -7,8 +7,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace llmp::runtime {
 
@@ -17,10 +19,10 @@ namespace llmp::runtime {
 // retention and forks belong to the later request scheduler. Its bounds
 // are real resources' (D-102): `[memory] retention_hours`, the disk of
 // `[memory] spill_budget_gib` (shared with spilled conversations, which
-// come first: Server::TrimTurnCheckpoints) and a conversation's kept
-// record's format bound (kept::kMostCheckpoints).
+// come first: Server::TrimTurnCheckpoints) and `kMostTurnCheckpoints`.
 // The default of `[memory] retention_hours` (D-055's idle cap, 7 days).
 inline constexpr auto kTurnCheckpointRetention = std::chrono::hours(168);
+inline constexpr std::size_t kMostTurnCheckpoints = 64;
 
 // A checkpoint is optional: admit its complete padded file before writing
 // it, beside every retained checkpoint (including active/held branches)

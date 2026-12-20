@@ -44,9 +44,7 @@
 #include "model/state_contract.h"
 #include "planner/step_shape.h"
 #include "platform/kept_files.h"
-#include "runtime/kept_record.h"
 #include "runtime/serving.h"
-#include "runtime/state_keeper.h"
 
 namespace llmp::test_support::llm_fixture {
 
@@ -57,7 +55,6 @@ namespace pl = llmp::planner;
 namespace rt = llmp::runtime;
 namespace ts = llmp::test_support;
 namespace fs = std::filesystem;
-namespace kept = llmp::runtime::kept;
 namespace pf = llmp::platform;
 using llmp::base::Bytes;
 using llmp::test_support::Failed;

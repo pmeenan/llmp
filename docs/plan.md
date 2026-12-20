@@ -1378,9 +1378,11 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       writes and reads run on the storage lane, pipelined through pinned
       staging slots, the entry published only once every write retired;
       R5b2f1, 2026-12-19: an idle conversation whose whole state is its
-      entry moves onto the entry store instead of its slot's file; the
-      rest of the per-slot conversations, and the per-slot files'
-      retirement, are R5b2f2.)*
+      entry moves onto the entry store instead of its slot's file;
+      R5b2f2, 2026-12-19: multi-stage entries and shared-block group credit;
+      R5b2f3, 2026-12-19: remaining conversations and swap/eviction
+      write-backs moved onto the entry store, per-slot spill files /
+      `StateKeeper` / D-105's kept record retired — closes R5.)*
 - [ ] Add the A→B→A workload and its regression thresholds to `check:spark`.
 - [ ] **Discrete GPU, secondary** (D-082; runs here on the single-node track
       ahead of M4 per D-144):

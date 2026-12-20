@@ -12,22 +12,20 @@
 # server, watchdog and memory-derived limits (http.h, api.h, binding.h, api_server.h, watchdog.h, intake_limits.h;
 # D-097, D-102), each model's settings in three layers and their
 # calibration on the machine (model_settings.h, calibration.h; D-103),
-# hang recovery's ladder (hang_ladder.h, D-102), and the records of
-# conversations kept across a restart with their keeper (kept_record.h,
-# state_keeper.h, D-105), the vision models' fit memo (fit_memo.h), the
+# hang recovery's ladder (hang_ladder.h, D-102), the vision models' fit memo (fit_memo.h), the
 # `/metrics` snapshot and its Prometheus text (metrics.h, D-044), a request's
 # breakdown of where its time went (request_breakdown.h, M6 S2) and the
 # retained-state index, its release ledger and their serving side (retention_index.h,
 # retention_release.h, retention_serving.h, D-055), the entry spill store and its
-# durable manifest (spill_store.h, durable_record.h, D-055) and the explicit warm
+# durable manifest (spill_store.h, durable_record.h, D-055, D-105 as amended) and the explicit warm
 # jobs' state machine (warm_jobs.h, D-041), all vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                 api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_responses.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc reasoning_sig.cc grammar_constraint.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
-                                  durable_record.cc entry_meta.cc kept_record.cc spill_store.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
-                                  memory_policy.cc metrics.cc node_diagnostics.cc prefix_key.cc prefill.cc pressure_trim.cc request_breakdown.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
+                                  durable_record.cc entry_meta.cc spill_store.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
+                                  memory_policy.cc metrics.cc node_diagnostics.cc prefix_key.cc prefill.cc pressure_trim.cc request_breakdown.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc warm_jobs.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_memory llmp_platform

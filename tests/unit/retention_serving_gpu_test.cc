@@ -59,6 +59,12 @@ struct ServerTestAccess {
     return s.PlanReclaim(needed, true, nullptr, {}, /*swap=*/false);
   }
   static Status MakeRoomForSwap(Server& s, Served& m) { return s.MakeRoomForSwap(m, {}); }
+  static Status SpillBranchesToStore(Server& s, Llm& l, SpillView view, bool allow_partial_room,
+                                     std::size_t* dropped_idle, std::size_t* dropped_paused,
+                                     std::uint64_t* written_bytes) {
+    return s.SpillBranchesToStore(l, view, allow_partial_room, dropped_idle, dropped_paused,
+                                  written_bytes);
+  }
 };
 }  // namespace llmp::runtime
 
@@ -1860,68 +1866,6 @@ TEST_P(EntrySpillGpu, AGracefulStopMovesAConversationThatIsItsEntryOntoTheStore)
   EXPECT_EQ(b2.content, b.content);
 }
 
-// R5b2f2 (R5b2f1 review residual): a conversation spilled to its slot's file
-// and restored from it (keeping its file) bounds its store move to its file's
-// incremental write bytes; once its file is released (or store writes fit the
-// bound), it moves onto the entry store and continues identically.
-TEST_P(EntrySpillGpu, AFileRestoredConversationMovesOntoTheStoreBoundedByFileWrites) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
-  ASSERT_NE(server->entry_store(), nullptr);
-  const std::string first = LongMessage();
-  Capture a;
-  auto done_a = Run(Ask(first), a);
-  ASSERT_TRUE(done_a) << done_a.error().message;
-  const auto request_b = Next(first, a.content);
-  Capture b;
-  auto done_b = Run(request_b, b);
-  ASSERT_TRUE(done_b) << done_b.error().message;
-  ASSERT_GT(done_b->cached_tokens, 0U);
-  // Start fresh with `first` and spill it to its slot's file only.
-  Capture hello;
-  ASSERT_TRUE(Run(Unrelated(), hello));
-  Capture a_again;
-  ASSERT_TRUE(Run(Ask(first), a_again));
-  ASSERT_EQ(a_again.content, a.content);
-  rt::Llm::Branch& branch = llm->default_branch();
-  ASSERT_TRUE(llm->SpillIdle(branch, /*try_store=*/false));
-  ASSERT_TRUE(branch.spilled());
-  // Restore from its slot's file on a continuing turn (keeping its file,
-  // publishing its entry, and disabling turn checkpoints so the entry is its
-  // whole durable state, matching EntrySpillTest).
-  llm->set_turn_checkpoints(false);
-  auto req_b_keep = request_b;
-  req_b_keep.retain = rt::RetainMode::kRetain;
-  Capture b_file;
-  auto done_b_file = Run(req_b_keep, b_file);
-  ASSERT_TRUE(done_b_file) << done_b_file.error().message;
-  EXPECT_EQ(b_file.content, b.content);
-  ASSERT_GT(llm->RetainedSpillBytes(branch), 0U) << "file kept after restore";
-  ASSERT_TRUE(llm->MovesOntoStore(branch));
-  const auto sizes = llm->SpillSizesOf(branch);
-  const auto stats_before = llm->spill_stats();
-  if (sizes.writes < sizes.frees) {
-    // Store has none of its blocks yet, and its file holds its unchanged ones:
-    // the store move must be refused (never write more than its file's spill).
-    EXPECT_FALSE(llm->SpillOntoStore(branch));
-    EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store);
-    EXPECT_FALSE(branch.history().empty());
-    // Once its retained file is released, its next store move succeeds.
-    ASSERT_TRUE(llm->ReleaseRetainedSpill(branch));
-    ASSERT_EQ(llm->RetainedSpillBytes(branch), 0U);
-  }
-  ASSERT_TRUE(llm->SpillOntoStore(branch));
-  EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store + 1);
-  EXPECT_TRUE(branch.history().empty());
-  EXPECT_EQ(llm->ResidentStateBytes(branch), 0U);
-  const std::uint64_t restores = llm->entry_restores();
-  Capture b_store;
-  auto done_b_store = Run(request_b, b_store);
-  ASSERT_TRUE(done_b_store) << done_b_store.error().message;
-  EXPECT_EQ(llm->entry_restores(), restores + 1);
-  EXPECT_GT(done_b_store->cached_tokens, 0U);
-  EXPECT_EQ(b_store.content, b.content);
-}
-
 // R5b2c review: a block restored from the store whose rows then change
 // (here a shorter prefix of the entry restored into the same branch, the
 // rest prefilled from another prompt) is written to the store again when
@@ -2176,7 +2120,7 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
   ASSERT_NE(entry, nullptr);
   const auto meta = rt::ParseEntryMeta(entry->meta);
   ASSERT_TRUE(meta) << meta.error();
-  const auto plan = llm->runner().slots().EntryRestorePlan(meta->count);
+  const auto plan = llm->runner().slots().EntryRestorePlan(meta->count());
   ASSERT_TRUE(plan) << plan.error();
   auto reads = store.BeginRestore(id);
   ASSERT_TRUE(reads.has_value());
@@ -2185,7 +2129,7 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
   std::uint64_t kept = 0;
   for (const rt::spill::Transfer& t : *reads) {
     if (!t.shared) {
-      const std::uint64_t extent = meta->blocks.at(entry->shared_blocks + t.index);
+      const std::uint64_t extent = meta->stages[0].blocks.at(entry->shared_blocks + t.index);
       const auto f = static_cast<std::size_t>(std::ranges::find(plan->extents, extent) -
                                               plan->extents.begin());
       ASSERT_LT(f, plan->extents.size());
@@ -2220,6 +2164,34 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
   EXPECT_EQ(b2.content, b.content) << "the restore continues exactly as its source did";
 }
 
+// R5b2f3: a single outgoing branch whose store write fits within S_spill
+// is not double-counted or falsely dropped by SpillBranchesToStore.
+TEST_P(EntrySpillGpu, AnOutgoingBranchFittingInSpillBudgetIsNotDropped) {
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
+  Capture a;
+  ASSERT_TRUE(Run(Ask(LongMessage()), a));
+  rt::Llm::Branch& branch = llm->default_branch();
+  const std::uint64_t state_bytes = llm->StateBytes(branch);
+  ASSERT_GT(state_bytes, 0U);
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used = store.used_bytes();
+  // Room for this branch alone (less than 2 * state_bytes): a double-count
+  // of StateBytes beside p.plan.new_bytes() would falsely drop it.
+  server->SetSpillBudgetForTest(used + state_bytes + (state_bytes / 4));
+  std::size_t dropped_idle = 0;
+  std::size_t dropped_paused = 0;
+  std::uint64_t written = 0;
+  auto status = rt::ServerTestAccess::SpillBranchesToStore(
+      *server, *llm, {.out = llm}, /*allow_partial_room=*/true, &dropped_idle, &dropped_paused,
+      &written);
+  ASSERT_TRUE(status) << status.error();
+  EXPECT_EQ(dropped_idle, 0U);
+  EXPECT_EQ(dropped_paused, 0U);
+  EXPECT_TRUE(branch.store_entry_evicted());
+  EXPECT_NE(branch.store_entry(), 0U);
+  EXPECT_LE(written, state_bytes);
+}
+
 // R5b2c review: an eviction's write-backs to come count in S_spill beside
 // the entries it spills first: with room for the write-back alone, the
 // entry that outlived its branch is dropped (`spill full`), not written.
@@ -2242,14 +2214,17 @@ TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
   const auto after = Stats();
   EXPECT_EQ(after.spilled, 0U);
   EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kSpillFull)], 1U);
-  EXPECT_EQ(store.used_bytes(), used) << "nothing written past S_spill";
+  // R5b2f3: the branch's own write-back now lives on the entry store; the
+  // outlived entry was dropped without exceeding S_spill.
+  EXPECT_TRUE(llm->default_branch().store_entry_evicted());
+  EXPECT_LE(store.used_bytes() - used, write_back) << "nothing written past S_spill";
 }
 
-// R5b2d: an eviction charges its conversations' write-backs before its
-// entries spill; the room an entry's spill makes may delete one of those
-// conversations (older than the entry), which is then never written: its
-// charge goes back (Server::RefundDeleted) and it is not counted written
-// (D-055), only the newer conversation's write-back and the entry's slots.
+// R5b2f3: an eviction spills outlived entries while its branches still hold
+// their pre-write state (`SpillView{.out = &m}` counts every resident branch):
+// room-making for the entry deletes an older idle conversation before it is
+// ever written or charged, so only the entry and the newer conversation land
+// on the entry store and count against the spill write budget (D-055).
 TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
   if (!Own()) GTEST_SKIP() << "per-position entries only";
   ASSERT_TRUE(server->TearDown());
@@ -2284,17 +2259,16 @@ TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
   const std::uint64_t footprint = Stats().retained_bytes;
   const std::uint64_t older_held = llm->StateBytes(older);
   const std::uint64_t older_writes = llm->SpillWriteBytes(older);
-  const std::uint64_t newer_writes = llm->SpillWriteBytes(newer);
+  const std::uint64_t newer_held = llm->StateBytes(newer);
   ASSERT_GT(older_writes, 0U);
-  ASSERT_GT(newer_writes, 0U);
+  ASSERT_GT(newer_held, 0U);
   ASSERT_GT(footprint, 0U);
   // Room on disk for the newer conversation and the entry, not the older
-  // conversation too: the entry's room-making deletes it, after the
-  // eviction charged it. A large bucket refilling at a byte a second: its
-  // level shows every charge and refund.
+  // conversation too: the entry's room-making deletes it before it is written.
+  // A large bucket refilling at a byte a second: its level shows every charge.
   rt::spill::SpillStore& store = *server->entry_store();
   const std::uint64_t used = store.used_bytes();
-  server->SetSpillBudgetForTest(used + llm->StateBytes(newer) + footprint + (older_held / 2));
+  server->SetSpillBudgetForTest(used + newer_held + footprint + (older_held / 2));
   constexpr std::uint64_t kBurst = std::uint64_t{1} << 40U;
   server->spill_writes() = llmp::memory::SpillWriteBudget(
       {.burst_bytes = kBurst, .refill_bytes_per_second = 1.0}, std::chrono::steady_clock::now());
@@ -2304,12 +2278,13 @@ TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
   EXPECT_EQ(Stats().spilled, 1U) << "the entry was spilled";
   EXPECT_TRUE(older.history().empty()) << "the older conversation was deleted for the entry";
   EXPECT_FALSE(newer.history().empty());
-  EXPECT_LE(stored, footprint);
-  EXPECT_EQ(server->spill_writes().written_bytes(), newer_writes + stored)
-      << "the deleted conversation counted as written";
+  EXPECT_TRUE(newer.store_entry_evicted()) << "the newer conversation moved onto the entry store";
+  EXPECT_LE(stored, footprint + newer_held);
+  EXPECT_EQ(server->spill_writes().written_bytes(), stored)
+      << "the deleted conversation must never be written or charged";
   const std::uint64_t level = server->spill_writes().Available(std::chrono::steady_clock::now());
-  EXPECT_GE(level, kBurst - newer_writes - stored);
-  EXPECT_LT(level, kBurst - newer_writes - stored + (older_writes / 2)) << "never refunded";
+  EXPECT_GE(level, kBurst - stored);
+  EXPECT_LT(level, kBurst - stored + (older_writes / 2)) << "unexpected extra charge";
 }
 
 // R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)

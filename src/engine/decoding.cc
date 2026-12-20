@@ -286,6 +286,14 @@ void DecodingOrchestrator::Reset(std::uint32_t slot) {
   for (std::size_t d = 0; d < mode_.drafters.size(); ++d) cursor_.at(At(slot, d)) = positions;
 }
 
+void DecodingOrchestrator::SetStageCursor(std::uint32_t slot, std::size_t stage,
+                                          std::uint32_t position) {
+  const std::uint32_t clamped = std::min(position, runner_->slots().positions(slot));
+  for (std::size_t d = 0; d < mode_.drafters.size(); ++d) {
+    if (mode_.drafters[d].stage == stage) cursor_.at(At(slot, d)) = clamped;
+  }
+}
+
 std::uint32_t DecodingOrchestrator::CatchUpPrompt(std::span<const PromptCatchUp> work) {
   const SlotLifecycle& slots = runner_->slots();
   std::uint32_t steps = 0;

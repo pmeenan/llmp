@@ -1116,11 +1116,6 @@ Status Server::Start(bool snapshot) {
       std::this_thread::get_id(),
       [this](std::uint64_t incoming) { return SetTokenMemory(incoming); }, 0,
       std::chrono::milliseconds{0});
-  // Conversations the process before kept (D-105): read, checked and
-  // their files named before the node registers them.
-  if (auto kept = PrepareKept(); !kept) {
-    return kept;
-  }
   if (auto store = OpenEntryStore(); !store) {
     return store;
   }
@@ -1448,9 +1443,7 @@ Status Server::Start(bool snapshot) {
       if (entry_store_ != nullptr && spill_budget_ != 0) {
         llm.set_entry_store(
             entry_store_.get(), &spill_writes_,
-            [this](std::uint64_t store, MissReason reason) {
-              retention_entries_->StoreEnded(store, reason);
-            },
+            [this](std::uint64_t store, MissReason reason) { NotifyStoreEnded(store, reason); },
             entry_io_.get());
       }
       // R5b2f: an idle conversation that is its entry moves onto the
@@ -1497,21 +1490,8 @@ Status Server::Start(bool snapshot) {
   }
   token_catalog_ready_ = true;
   if (!SetTokenMemory(0)) {
-    // Only when availability was unknown at the start can what was decoded
-    // exceed the budget: those conversations are not adopted (their records
-    // removed, their files emptied), rather than every start failing.
-    Log("kept conversations' token histories do not fit the execution budget; none is adopted");
-    for (PendingAdoption& pending : adoptions_) {
-      if (auto branch = pending.model->branch(pending.record.slot); branch) {
-        std::ignore = (*branch)->ReleaseIdleState();
-      }
-    }
-    adoptions_.clear();
-    if (!SetTokenMemory(0)) {
-      return Error("kept token histories do not fit the execution budget");
-    }
+    return Error("token histories do not fit the execution budget");
   }
-  AdoptKept();
   AdoptSpilledEntries();
   return {};
 }
@@ -1532,36 +1512,28 @@ void Server::AdoptSpilledEntries() {
     std::vector<std::uint32_t> stage_counts;
     bool meta_ok = false;
     if (meta) {
-      if (meta->stages.empty()) {
-        meta_ok = (meta->packed ? (meta->count != 0 && meta->count <= e->tokens.size())
-                                : (meta->count == e->tokens.size())) &&
-                  (!meta->packed || (meta->restore.rule == RestorePoints::Rule::kSnapshots &&
-                                     meta->restore.snapshots.size() == 1 &&
-                                     meta->restore.snapshots[0] == meta->count)) &&
-                  meta->blocks.size() == std::size_t{e->shared_blocks} + e->private_blocks;
-      } else {
-        meta_ok = true;
-        if (const auto it = std::ranges::find_if(models_,
-                                                 [&](const auto& m) {
-                                                   if (!m->llm()) return false;
-                                                   const auto& l = static_cast<const Llm&>(*m);
-                                                   return l.ArtifactId() == e->artifact &&
-                                                          l.KeptLayout() == e->layout;
-                                                 });
-            it != models_.end()) {
-          const std::size_t model_stages = static_cast<const Llm&>(**it).state_stages();
-          meta_ok = model_stages == 0 || meta->stages.size() == model_stages;
-        }
+      meta_ok = !meta->stages.empty();
+      if (const auto it = std::ranges::find_if(models_,
+                                               [&](const auto& m) {
+                                                 if (!m->llm()) return false;
+                                                 const auto& l = static_cast<const Llm&>(*m);
+                                                 return l.ArtifactId() == e->artifact &&
+                                                        l.KeptLayout() == e->layout;
+                                               });
+          it != models_.end()) {
+        const std::size_t model_stages = static_cast<const Llm&>(**it).state_stages();
+        meta_ok = meta_ok && (model_stages == 0 || meta->stages.size() == model_stages);
+      }
+      if (meta_ok) {
+        const std::uint32_t sealed = meta->count();
         std::size_t sum_shared = 0;
         std::size_t sum_private = 0;
-        meta_ok =
-            meta_ok && meta->blocks.empty() &&
-            (meta->stages[0].packed ? (meta->count != 0 && meta->count <= e->tokens.size())
-                                    : (meta->count == e->tokens.size())) &&
-            meta->stages[0].count == meta->count &&
-            (!meta->stages[0].packed ||
-             (meta->restore.rule == RestorePoints::Rule::kSnapshots &&
-              meta->restore.snapshots.size() == 1 && meta->restore.snapshots[0] == meta->count));
+        meta_ok = (meta->conversation || meta->stages[0].packed
+                       ? (sealed != 0 && sealed <= e->tokens.size())
+                       : (sealed == e->tokens.size())) &&
+                  (meta->conversation || !meta->stages[0].packed ||
+                   (meta->restore.rule == RestorePoints::Rule::kSnapshots &&
+                    meta->restore.snapshots.size() == 1 && meta->restore.snapshots[0] == sealed));
         for (const EntryStageMeta& st : meta->stages) {
           sum_shared += st.shared_blocks;
           sum_private += st.private_blocks;
@@ -1589,10 +1561,22 @@ void Server::AdoptSpilledEntries() {
                  const auto& l = static_cast<const Llm&>(*m);
                  return l.ArtifactId() == e->artifact && l.KeptLayout() == e->layout;
                })) {
-      // Its state's layout (the plan, alias mode, tensor extents) is not
-      // what the model serving its artifact keeps now: a restore would
-      // refuse it, so it is not held in S_spill until then (R5b2d).
       why = "its layout is not the serving model's";
+    } else if (meta->conversation) {
+      const auto it = std::ranges::find_if(models_, [&](const auto& m) {
+        if (!m->llm()) return false;
+        const auto& l = static_cast<const Llm&>(*m);
+        return l.ArtifactId() == e->artifact && l.KeptLayout() == e->layout;
+      });
+      MemoryCharge token_charge;
+      const std::uint64_t bytes =
+          static_cast<std::uint64_t>(e->tokens.size()) * sizeof(std::int32_t);
+      if (it == models_.end() || !token_charge.Add(token_memory_, bytes, /*granted=*/false)) {
+        why = "its token history does not fit the execution budget";
+      } else if (!static_cast<Llm&>(**it).AdoptStoredConversation(id, *e, *meta,
+                                                                  std::move(token_charge))) {
+        why = "its conversation slot cannot adopt it";
+      }
     } else {
       const auto age =
           std::chrono::milliseconds(std::max<std::int64_t>(0, now_ms - e->used_unix_ms));
@@ -1605,8 +1589,7 @@ void Server::AdoptSpilledEntries() {
           .input_end = meta->input_end,
           .scope = meta->scope,
           .affinity = meta->affinity};
-      const bool stage0_packed = meta->stages.empty() ? meta->packed : meta->stages[0].packed;
-      const std::size_t sealed = stage0_packed ? meta->count : 0;
+      const std::size_t sealed = meta->stages[0].packed ? meta->count() : 0;
       if (auto made = retention_entries_->AdoptSpilled(entry, id, now, sealed, stage_counts); !made)
         why = made.error();
     }
@@ -1622,312 +1605,6 @@ void Server::AdoptSpilledEntries() {
     Log(std::format("adopted {} spilled retained entries from the process before ({} removed)",
                     adopted, refused));
   }
-}
-
-Status Server::PrepareKept() {
-  if (!options_.keep_conversations) {
-    return {};  // a command: what the service kept is left alone
-  }
-  const bool any_llm = std::ranges::any_of(models_, [](const auto& m) { return m->llm(); });
-  const auto stamp = platform::RunningExecutableStamp();
-  const bool wanted = config_.memory.keep_across_restart && spill_budget_ != 0;
-  const bool keep = any_llm && wanted && stamp.has_value();
-  const int spill = ::open(roles_.spill.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (spill < 0) {
-    return Error(std::format("the spill directory {}: {}", roles_.spill.string(), Errno(errno)));
-  }
-  const std::string root_name(kept::kDirectory);
-  if (!keep) {
-    // Nothing is kept with a spill budget of 0 (idle state is dropped) or
-    // with [memory] keep_across_restart false, and nothing kept before
-    // stays (D-014: its retention is explicit).
-    if (any_llm && wanted) {
-      Log("conversations are not kept across a restart: the executable's identity is unknown");
-    } else if (any_llm && !config_.memory.keep_across_restart) {
-      Log("conversations are not kept across a restart ([memory] keep_across_restart false)");
-    }
-    std::ignore = platform::RemovePrivate(spill, root_name.c_str());
-    (void)::close(spill);
-    return {};
-  }
-  auto opened = platform::OpenPrivateDirectory(spill, root_name.c_str());
-  (void)::close(spill);
-  if (!opened) {
-    Log(std::format("conversations are not kept across a restart: {}/{}: {}", roles_.spill.string(),
-                    root_name, Errno(opened.error())));
-    return {};
-  }
-  const int root = *opened;
-  // Found with other owners or modes it is used as it is (D-105 as amended
-  // on 2026-10-09), said once.
-  if (const std::string note = platform::PrivacyNote(root); !note.empty()) {
-    Log(std::format("warning: the kept conversations directory {}/{}: {}; used as found",
-                    roles_.spill.string(), root_name, note));
-  }
-  // Hashing a record's files: a few cores, off the driver's path.
-  keeper_ = std::make_unique<StateKeeper>(4, [this](std::string_view line) { Log(line); });
-  // Records are made when the node runs no request (D3a-j): their hashing
-  // never shares the GPU's memory and reads with a request's work.
-  keeper_->SetBusy([this] { return node_.open_requests() != 0; });
-  const std::string build = KeptBuild();
-  const std::int64_t now = NowUnixMs();
-  const std::int64_t retention_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(retention_).count();
-  std::vector<std::string> kept_dirs;
-  std::size_t adopted_count = 0;
-  std::uint64_t adopted_bytes = 0;
-  for (const auto& m : models_) {
-    if (!m->llm()) {
-      continue;
-    }
-    auto& l = static_cast<Llm&>(*m);
-    const auto entry = std::ranges::find(config_.models, l.name(), &config::ModelEntry::name);
-    const std::string artifact = entry != config_.models.end() ? entry->artifact.value_or("") : "";
-    auto execution = l.ExecutionIdentity();
-    if (!execution) {
-      Log(std::format("model {}: kept execution identity unavailable: {}", l.name(),
-                      execution.error()));
-      continue;
-    }
-    std::string model_build =
-        *execution ? build + ";execution-v1=" + base::ToHex(**execution) : build;
-    // The configured ID survives a re-import (D-138); the content does not.
-    if (!l.artifact_content().empty()) model_build += ";content=" + l.artifact_content();
-    const std::string layout = l.KeptLayout();
-    if (!kept::ValidDirectoryName(artifact) || layout.empty()) {
-      Log(
-          std::format("model {}: its conversations are not kept across a restart (its artifact "
-                      "ID names no directory)",
-                      l.name()));
-      continue;
-    }
-    auto dir = platform::OpenPrivateDirectory(root, artifact.c_str());
-    if (!dir) {
-      Log(std::format("model {}: its conversations are not kept across a restart: {}: {}", l.name(),
-                      artifact, Errno(dir.error())));
-      continue;
-    }
-    if (const std::string note = platform::PrivacyNote(*dir); !note.empty()) {
-      Log(
-          std::format("warning: model {}: its kept conversations directory {}/{}/{}: {}; used as "
-                      "found",
-                      l.name(), roles_.spill.string(), root_name, artifact, note));
-    }
-    kept_dirs.push_back(artifact);
-    // One found that the runtime cannot write (another user's, or its modes
-    // changed) keeps nothing and is left as it is: its slots' named spill
-    // files could not be made, and the model would not start.
-    if (::faccessat(*dir, ".", W_OK | X_OK, AT_EACCESS) != 0) {
-      const int error = errno;
-      Log(std::format("model {}: its conversations are not kept across a restart: {}/{}/{}: {}",
-                      l.name(), roles_.spill.string(), root_name, artifact, Errno(error)));
-      (void)::close(*dir);
-      continue;
-    }
-    const std::size_t index = keeper_->AddModel(*dir);
-    const kept::Identity identity{
-        .build = model_build,
-        .artifact = artifact,
-        .drafter = l.speculative() && entry->drafter ? *entry->drafter : std::string(),
-        .layout = layout};
-    kept::Expected expected{.version = Llm::KeptVersion(),
-                            .identity = identity,
-                            .slot = 0,
-                            .regions = l.KeptRegions(),
-                            .layouts = l.KeptLayouts(),
-                            .context = l.usable_context(),
-                            .vocabulary = static_cast<std::uint32_t>(l.tokenizer().size()),
-                            .now_unix_ms = now,
-                            .retention_ms = retention_ms};
-    // Each slot's record, checked whole and its files hashed; a record
-    // that does not validate is refused and its files emptied.
-    std::vector<std::uint32_t> adopt;
-    std::vector<std::vector<kept::FileId>> adopt_files;
-    std::vector<std::string> keep_files;
-    std::vector<PendingAdoption> pending;
-    bool deferred = false;
-    for (std::uint32_t slot = 0; slot < l.branches(); ++slot) {
-      const std::string record_name = kept::RecordFileName(slot);
-      auto text = platform::ReadPrivateFile(*dir, record_name.c_str(), kept::kMostRecordBytes);
-      if (!text) {
-        const int error = text.error();
-        if (error == ENOENT) {
-          continue;  // none kept for this slot
-        }
-        if (kept::ReadableLater(error)) {
-          // Not readable by this start (no usable /proc, out of descriptors
-          // or memory): nothing says the record is bad, so none of this
-          // model's kept conversations is removed this run; a start with
-          // them reads it.
-          Log(std::format("model {}: slot {}'s kept conversation could not be read: its record: {}",
-                          l.name(), slot,
-                          error == platform::kNoProcfs ? "/proc is not mounted" : Errno(error)));
-          deferred = true;
-          break;
-        }
-        // Not a record any start reads (kept::ReadableLater): refused, and
-        // removed with the slot's files below.
-        Log(std::format("model {}: slot {}'s kept conversation was refused: its record: {}",
-                        l.name(), slot, Errno(error)));
-        continue;
-      }
-      expected.slot = slot;
-      std::vector<std::string> dropped;
-      MemoryCharge token_charge;
-      bool memory_refused = false;
-      auto record = kept::Decode(*text, &token_memory_, &token_charge, &memory_refused);
-      std::string why;
-      if (memory_refused) {
-        // Memory this start lacks, not necessarily a bad record: checked
-        // uncharged (bounded as its text is), one this process would adopt
-        // keeps the model's records and files for a later start (below).
-        std::vector<std::string> unused;
-        auto plain = kept::Decode(*text);
-        if (!plain) {
-          why = plain.error();
-        } else if (auto checked = kept::Check(*plain, expected, &unused); !checked) {
-          why = checked.error();
-        } else {
-          Log(std::format("model {}: slot {}'s kept conversation does not fit this start: {}",
-                          l.name(), slot, record.error()));
-          deferred = true;
-          break;
-        }
-      } else if (!record) {
-        why = record.error();
-      } else if (auto checked = kept::Check(*record, expected, &dropped); !checked) {
-        why = checked.error();
-      }
-      // The files: the very ones the record names, whole, hashing as it says
-      // (version 2: one a stage).
-      if (why.empty()) {
-        why = VerifyKeptState(*dir, *record);
-      }
-      // Every extent the record does not list reads as zeros from here on,
-      // as a fresh slot's do: a record removed before a crash can come back
-      // (its removal not yet on disk), its listed extents still matching
-      // while the file's others hold what a later conversation wrote there,
-      // which this one would read when it grows into them (D-105). Each
-      // adoption empties them again, so their emptying need not be synced.
-      if (why.empty()) {
-        why = EmptyUnlisted(*dir, *record);
-      }
-      if (!why.empty()) {
-        Log(std::format("model {}: slot {}'s kept conversation was refused: {}", l.name(), slot,
-                        why));
-        continue;
-      }
-      std::erase_if(record->checkpoints, [&](const kept::Checkpoint& c) {
-        const std::string bad =
-            VerifyKeptFile(*dir, c.file, c.id, c.file_bytes, kept::CheckpointPlaces(c), c.digests);
-        if (!bad.empty()) {
-          dropped.push_back(bad);
-        }
-        return !bad.empty();
-      });
-      for (const std::string& line : dropped) {
-        Log(std::format("model {}: slot {}: a kept turn checkpoint was left out: {}", l.name(),
-                        slot, line));
-      }
-      adopt.push_back(slot);
-      adopt_files.emplace_back();
-      for (const kept::StateFile& file : record->files) {
-        keep_files.push_back(file.name);
-        adopt_files.back().push_back(file.id);
-      }
-      keep_files.push_back(record_name);
-      for (const kept::Checkpoint& c : record->checkpoints) {
-        keep_files.push_back(c.file);
-      }
-      pending.push_back(
-          {.model = &l, .token_charge = std::move(token_charge), .record = std::move(*record)});
-      StartProgress();
-    }
-    if (deferred) {
-      // Nothing of this model's is adopted, removed or kept this run: its
-      // slots spill to unnamed files, so its directory stays as it was
-      // until a start with the memory adopts it or its retention ends.
-      Log(std::format(
-          "model {}: its kept conversations stay for a later start; this run keeps none of its "
-          "conversations across a restart",
-          l.name()));
-      continue;
-    }
-    for (PendingAdoption& p : pending) {
-      adopted_bytes += p.record.extents.size() * kExtent;
-      ++adopted_count;
-      adoptions_.push_back(std::move(p));
-    }
-    // Nothing else stays: unadopted slots' files, other records, stale
-    // temporary files (D-014: what is kept is explicit).
-    if (auto entries = platform::ListPrivateDirectory(*dir); entries) {
-      for (const platform::DirectoryEntry& listed : *entries) {
-        if (!std::ranges::contains(keep_files, listed.name)) {
-          std::ignore = platform::RemovePrivate(*dir, listed.name.c_str());
-        }
-      }
-    }
-    l.set_kept({.keeper = keeper_.get(),
-                .model = index,
-                .directory = *dir,
-                .identity = identity,
-                .adopt = std::move(adopt),
-                .files = std::move(adopt_files)});
-  }
-  // Models no longer configured keep nothing (preserve the reasoning signing key).
-  if (auto entries = platform::ListPrivateDirectory(root); entries) {
-    for (const platform::DirectoryEntry& entry : *entries) {
-      if (entry.name == api::kReasoningSigKeyFilename) continue;
-      if (!std::ranges::contains(kept_dirs, entry.name)) {
-        std::ignore = platform::RemovePrivate(root, entry.name.c_str());
-      }
-    }
-  }
-  (void)::close(root);
-  Log(
-      std::format("conversations are kept across a restart in {}/{} (D-105): {} adopted ({:.1f} "
-                  "MiB of state)",
-                  roles_.spill.string(), root_name, adopted_count,
-                  static_cast<double>(adopted_bytes) / (1U << 20U)));
-  return {};
-}
-
-void Server::AdoptKept() {
-  // Slots whose spill files could not be named after the start's checks
-  // (their directory no longer writable): unnamed, nothing of theirs
-  // outlives this run.
-  for (const auto& m : models_) {
-    if (m->llm()) {
-      const auto& l = static_cast<const Llm&>(*m);
-      for (const std::string& note : l.UnkeptSlots()) {
-        Log(std::format("model {}: {}; its conversations are not kept across a restart", l.name(),
-                        note));
-      }
-    }
-  }
-  for (PendingAdoption& pending : adoptions_) {
-    Llm& l = *pending.model;
-    const std::uint32_t slot = pending.record.slot;
-    auto branch = l.branch(slot);
-    Status adopted = branch ? l.Adopt(**branch, pending.record, pending.token_charge)
-                            : Status(std::unexpected(branch.error()));
-    if (adopted) {
-      Log(std::format(
-          "model {}: slot {} adopted a kept conversation of {} tokens ({} turn "
-          "checkpoints); its next turn restores it",
-          l.name(), slot, (*branch)->history().size(), pending.record.checkpoints.size()));
-      continue;
-    }
-    Log(std::format("model {}: slot {}'s kept conversation was not adopted: {}", l.name(), slot,
-                    adopted.error()));
-    // Its file was kept as it is: emptied (a slot's fresh state reads zeros
-    // from it), and its record removed.
-    if (branch) {
-      std::ignore = (*branch)->ReleaseIdleState();
-    }
-  }
-  adoptions_.clear();
-  token_memory_.Settle(0, std::chrono::milliseconds{0});
 }
 
 Status Server::OpenEntryStore() {
@@ -1954,6 +1631,28 @@ Status Server::OpenEntryStore() {
        .retention_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_).count()},
       &notes);
   (void)::close(spill);
+  // Remove retired pre-R5b2f3 per-slot conversation subdirectories while
+  // preserving conversations/.reasoning_sig_key.
+  {
+    std::error_code ec;
+    const std::filesystem::path conv = roles_.spill / config::kKeptConversationsDirectory;
+    if (std::filesystem::is_directory(conv, ec) && !ec) {
+      std::size_t removed = 0;
+      for (const auto& entry : std::filesystem::directory_iterator(conv, ec)) {
+        if (ec) break;
+        std::error_code item_ec;
+        if (entry.path().filename() == api::kReasoningSigKeyFilename) continue;
+        if (entry.is_symlink(item_ec) || item_ec) continue;
+        if (!entry.is_directory(item_ec) || item_ec) continue;
+        std::filesystem::remove_all(entry.path(), item_ec);
+        if (!item_ec) ++removed;
+      }
+      if (removed != 0) {
+        Log(std::format("removed {} retired per-slot conversation directories from {}", removed,
+                        conv.string()));
+      }
+    }
+  }
   for (const std::string& note : notes) {
     Log(std::format("the entry spill store: {}", note));
   }
@@ -1973,6 +1672,13 @@ Status Server::OpenEntryStore() {
   return {};
 }
 
+void Server::NotifyStoreEnded(spill::EntryId id, MissReason reason) {
+  if (retention_entries_) retention_entries_->StoreEnded(id, reason);
+  for (const auto& model : models_) {
+    if (model->llm()) static_cast<Llm&>(*model).StoreEntryEnded(id, reason);
+  }
+}
+
 void Server::PersistEntryStore() {
   if (entry_store_ == nullptr) {
     return;
@@ -1986,10 +1692,12 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
   if (!started_ || torn_down_) {
     return;
   }
-  // The write budget's level (refunds included) and the spilled entries'
-  // records, kept or not as configured, whatever else is kept: after the
-  // spills below, so they are kept too.
-  if (keeper_ == nullptr) {
+  if (entry_store_ == nullptr) {
+    return;
+  }
+  const bool keep = config_.memory.keep_across_restart && spill_budget_ > 0 &&
+                    platform::RunningExecutableStamp().has_value();
+  if (!keep) {
     PersistEntryStore();
     return;
   }
@@ -2019,67 +1727,27 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
     }
     Llm& l = *model;
     const std::uint64_t held = l.ResidentStateBytes(*branch);
-    // R5b2f: a conversation that is its entry goes onto the entry store
-    // (kept across the restart by the store's records, not D-105's).
+    // R5b2f/R5b2f3: move onto the entry spill store (one durable format,
+    // kept across a restart by entries/entry-<N>.rec).
     if (held != 0 && l.SpillOntoStore(*branch)) {
       ++spilled;
       bytes += held;
     } else if (held != 0 && held <= spill_budget_ && SpillWriteAdmits(l, *branch) &&
                KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
-      // Within the spill budget, as every spill, but deleting only spilled
-      // state used before it (the least recently used first): one that
-      // fits only by displacing a more recent conversation is not kept.
-      // Its whole state counts once spilled, not only what the spill
-      // writes. Nor is one the spill write budget refuses (asked before
-      // anything is deleted for it): it stays as it is. Its file alone
-      // (the store refused it above).
       if (auto r = l.SpillIdle(*branch, /*try_store=*/false); r) {
         ++spilled;
         bytes += held;
       }
     }
-    // The stop's heartbeat after either way (or none).
     if (progress && Clock::now() - told >= std::chrono::seconds(1)) {
       progress();
       told = Clock::now();
     }
   }
-  // The models a swap wrote back have their records already queued. The
-  // keeper writes them while it makes progress (bytes hashed, records
-  // written), however long that takes; a minute with nothing moving ends
-  // the wait (a hung drive), as does the deadline.
-  bool drained = false;
-  const auto moved = [this] {
-    const StateKeeper::Stats s = keeper_->stats();
-    return s.hashed_bytes + s.written + s.failed + s.stale;
-  };
-  std::uint64_t seen = moved();
-  auto quiet_until = Clock::now() + std::chrono::minutes(1);
-  while (!(drained = keeper_->Drain(std::min(deadline, Clock::now() + std::chrono::seconds(1))))) {
-    const auto now = Clock::now();
-    if (const std::uint64_t at = moved(); at != seen) {
-      seen = at;
-      quiet_until = now + std::chrono::minutes(1);
-    }
-    if (now >= deadline || now >= quiet_until) {
-      break;
-    }
-    if (progress) {
-      progress();
-    }
-  }
   PersistEntryStore();
-  const StateKeeper::Stats stats = keeper_->stats();
-  Log(
-      std::format("kept for the next start: {} conversations spilled ({:.1f} MiB); records {} "
-                  "written in all, {} pending{}; {:.1f} MiB hashed in {:.2f} s",
-                  spilled, static_cast<double>(bytes) / (1U << 20U), stats.written,
-                  keeper_->pending(), drained ? "" : " (the stop's time ran out)",
-                  static_cast<double>(stats.hashed_bytes) / (1U << 20U), stats.hash_seconds));
-}
-
-bool Server::DrainKept(Clock::time_point deadline) {
-  return keeper_ == nullptr || keeper_->Drain(deadline);
+  Log(std::format(
+      "kept for the next start in the entry store: {} conversations spilled ({:.1f} MiB)", spilled,
+      static_cast<double>(bytes) / (1U << 20U)));
 }
 
 std::uint64_t Server::context_body_bytes() const {
@@ -2699,10 +2367,8 @@ void Server::Maintain() {
     const auto kept_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_);
     if (const auto ended = entry_store_->SweepExpired(NowUnixMs(), kept_ms.count());
         !ended.empty()) {
-      if (retention_entries_) {
-        for (const spill::EntryId id : ended) {
-          retention_entries_->StoreEnded(id, MissReason::kExpired);
-        }
+      for (const spill::EntryId id : ended) {
+        NotifyStoreEnded(id, MissReason::kExpired);
       }
       Log(std::format("deleted {} spilled entries past their retention of {} h", ended.size(),
                       config_.memory.retention_hours));

@@ -237,14 +237,6 @@ add_executable(metrics_test metrics_test.cc request_breakdown_test.cc)
 target_link_libraries(metrics_test PRIVATE llmp_runtime)
 llmp_gtest(metrics_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-# D-105's conversations kept across a restart, host-side: their owner-only
-# files, their record's format and checks, and the keeper that writes
-# records in the background.
-add_executable(kept_state_test kept_state_test.cc)
-target_link_libraries(kept_state_test PRIVATE llmp_runtime llmp_platform llmp_base)
-llmp_gtest(kept_state_test TEST_PREFIX unit. PROPERTIES LABELS unit
-             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
-
 # The entry spill store and the spill write budget (D-055 as amended
 # 2026-12-17): dedupe, quarantine, integrity, races, punching and restart.
 add_executable(spill_store_test spill_store_test.cc)

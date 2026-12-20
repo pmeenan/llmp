@@ -106,7 +106,6 @@
 #include "runtime/entry_meta.h"
 #include "runtime/grammar_constraint.h"
 #include "runtime/intake_limits.h"
-#include "runtime/kept_record.h"
 #include "runtime/llm_build.h"
 #include "runtime/memory_guard.h"
 #include "runtime/memory_policy.h"
@@ -119,7 +118,6 @@
 #include "runtime/runtime_tuning_store.h"
 #include "runtime/snapshot_store.h"
 #include "runtime/spill_store.h"
-#include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
 #include "runtime/warm_jobs.h"
 #include "runtime/watchdog.h"
@@ -848,6 +846,9 @@ class Llm : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginMediaPrompt(
         std::span<const std::int32_t> tokens, std::span<const PromptMedia> media,
         std::uint32_t stable_boundary = 0, bool fresh = false, std::uint32_t prefix_boundary = 0) &;
+    std::uint64_t store_entry() const { return store_entry_; }
+    bool store_entry_clean() const { return store_entry_clean_; }
+    bool store_entry_evicted() const { return store_entry_evicted_; }
     std::size_t turn_checkpoints() const { return turn_checkpoints_.size(); }
     // Retained padded files plus the disk capacity reserved by a capture
     // under way (not a residency lease); held until publication or failure.
@@ -962,6 +963,10 @@ class Llm : public Served {
       std::vector<std::uint32_t> stage_counts;  // R5b6: multi-stage settled counts
     };
     std::optional<EntrySnapshot> entry_snapshot_;
+    // R5b2f3: branch conversation spill on the entry spill store (0: none).
+    std::uint64_t store_entry_ = 0;
+    bool store_entry_clean_ = false;
+    bool store_entry_evicted_ = false;
     Paged paged_;
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
@@ -1267,68 +1272,18 @@ class Llm : public Served {
     CheckBranch(branch);
     return CapacityRefused(branch);
   }
-  // Conversations kept across a restart (D-105; runtime/kept_record.h,
-  // runtime/state_keeper.h). The server sets them before the node's
-  // Register, when it keeps conversations: each slot's spill file is then
-  // named beneath the model's private directory (and kept as it is for the
-  // slots in `adopt`, whose records validated), and turn checkpoints too.
-  struct Kept {
-    StateKeeper* keeper = nullptr;
-    std::size_t model = 0;  // the keeper's index for this model
-    int directory = -1;     // the model's private directory (the keeper's)
-    kept::Identity identity;
-    std::vector<std::uint32_t> adopt;  // slots whose files hold kept conversations
-    // adopt[i]'s files as its record names them (a stage each), which the
-    // start checked: each slot's reopen uses only those (a stage without
-    // one starts fresh, and Adopt then refuses the slot).
-    // NOLINTNEXTLINE(readability-redundant-member-init)
-    std::vector<std::vector<kept::FileId>> files{};
-  };
-  void set_kept(Kept kept);
-  bool keeps() const { return kept_.keeper != nullptr; }
-  // The identity a kept record of this model must match: its runner's
-  // state layout (after Setup). Empty: this model keeps none.
+  // The state layout identity (after Setup) for entry-store compatibility.
   std::string KeptLayout() const;
-  // The content digest (D-138) of the artifact the model was built from,
-  // empty when unknown: a kept record binds to it, since the configured ID
-  // stays the same when a re-import replaces the content.
+  // The content digest (D-138) of the artifact the model was built from.
   const std::string& artifact_content() const { return artifact_content_; }
   const std::string& architecture() const { return architecture_; }
   // The runner's execution seal, when its source supplies one. Snapshot
   // capture and restore compare it before any native effects.
   std::expected<std::optional<base::Sha256Digest>, std::string> ExecutionIdentity() const;
-  // The record's format version this model writes and reads (kept_record.h
-  // kVersion: one spill file a stage). A record of another version is
-  // refused and discarded.
-  static std::uint32_t KeptVersion() { return kept::kVersion; }
-  // What the runner keeps of a slot, for its record's checks at adoption:
-  // its regions' bytes in their files and their layouts' bytes (a region a
-  // stage).
-  std::vector<std::uint64_t> KeptRegions() const;
-  std::vector<std::uint64_t> KeptLayouts() const;
-  // A slot's record written in the background (StateKeeper::Keep) once its
-  // spill file holds its whole, settled state: after a spill or a swap's
-  // write-back. Nothing otherwise.
-  void KeepBranch(Branch& branch);
-  // Its record removed before its state may change on disk or come back
-  // (a restore, a clear, a swap bringing the model in).
-  void Unkeep(const Branch& branch);
-  // The same by slot index (a runner's RecoverInPlace names slots).
-  void UnkeepSlot(std::uint32_t slot) {
-    if (auto b = this->branch(slot); b) {
-      Unkeep(**b);
-    }
-  }
   // An idle branch's owed verify restore (or commit) run now, so its state
   // can be kept whole: only when no request holds the model's stream (the
   // branch is selected alone for it). False when it could not.
   bool SettleIdle(Branch& branch);
-  // A kept conversation adopted into `branch` (at start, after the node
-  // runs): its slot spilled with the record's extents, its history,
-  // cursor, decoding and last use, and the turn checkpoints that open.
-  // The record's token history becomes the branch's with `token_charge`,
-  // the charge that funded it (no second copy to fund).
-  Status Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_charge);
   // At the process's end: the named checkpoint files stay for the next.
   void PreserveKeptFiles();
   // After Register: why each slot whose spill file could not be named
@@ -1940,6 +1895,33 @@ class Llm : public Served {
                                                                std::int64_t used_unix_ms,
                                                                EntryMeta meta);
   EntrySpillResult WriteEntrySpill(EntrySpillPlan plan);
+  // R5b2f3: branch conversation spill onto the entry store (for snapshot-
+  // contract, past-/no-entry, paused-request, turn-checkpointed, swap and
+  // eviction write-backs). Holds a temporary claim dropped when the plan
+  // finishes or is destroyed.
+  struct BranchSpillPlan {
+    Llm* owner = nullptr;
+    StateHandle claim = 0;
+    std::optional<EntrySpillPlan> entry;
+    bool already_clean = false;  // branch.store_entry_ already holds this exact state
+    BranchSpillPlan() = default;
+    BranchSpillPlan(const BranchSpillPlan&) = delete;
+    BranchSpillPlan& operator=(const BranchSpillPlan&) = delete;
+    BranchSpillPlan(BranchSpillPlan&& other) noexcept;
+    BranchSpillPlan& operator=(BranchSpillPlan&& other) noexcept;
+    ~BranchSpillPlan();
+    std::uint64_t new_bytes() const { return already_clean || !entry ? 0U : entry->held.new_bytes; }
+    std::uint64_t read_bytes() const { return already_clean || !entry ? 0U : entry->read_bytes; }
+  };
+  std::expected<BranchSpillPlan, std::string> PrepareBranchSpill(Branch& branch,
+                                                                 std::int64_t used_unix_ms);
+  EntrySpillResult WriteBranchSpill(Branch& branch, BranchSpillPlan plan, bool drop_state = true);
+  std::expected<bool, std::string> RestoreBranchFromStore(Branch& branch);
+  void DropStoreEntry(Branch& branch);
+  void MarkStoreEntryDirty(Branch& branch);
+  void StoreEntryEnded(std::uint64_t store, MissReason reason);
+  bool AdoptStoredConversation(std::uint64_t store, const spill::SpilledEntry& entry,
+                               const EntryMeta& meta, MemoryCharge token_charge);
   // A test seam on the entry I/O (R5b2e): the descriptor each transfer of
   // `fd` uses (a write made to fail on a read-only descriptor, say); the
   // store's own when unset.
@@ -2635,6 +2617,9 @@ class Llm : public Served {
   // history (ReusePrompt's rule), or a spilled conversation or turn
   // checkpoint that did not restore.
   enum class Conversation : std::uint8_t { kNew, kContinues };
+  std::expected<bool, std::string> ReadStoreEntryInto(
+      Branch& branch, std::uint64_t store_id, std::uint32_t position, const PromptSession* prompt,
+      Conversation conversation, bool expect_conversation, EntryMeta* out_meta = nullptr);
   Status Clear(Branch& branch, const PromptSession* prompt = nullptr,
                Conversation conversation = Conversation::kNew);
   Status ReleaseIdleState(Branch& branch);
@@ -2732,7 +2717,6 @@ class Llm : public Served {
   Status Spill(Branch& branch, bool set_aside, bool try_store = false, bool may_delete = true);
 
   std::filesystem::path checkpoint_directory_;
-  Kept kept_;
   std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;
@@ -3734,9 +3718,8 @@ class Server {
   // meanwhile (the service manager's extension of its stop timeout). On
   // the driver, after the last request.
   void Persist(Clock::time_point deadline, const std::function<void()>& progress);
-  // The keeper's records queued so far written, until `deadline` (the hang
-  // recovery's last resort: any thread). True if none is left.
-  bool DrainKept(Clock::time_point deadline);
+  void PersistEntryStore();
+  void NotifyStoreEnded(spill::EntryId id, MissReason reason);
 
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual");
@@ -3792,16 +3775,10 @@ class Server {
   Status Make(const config::ModelEntry& entry, const ModelSettings& settings, int index,
               std::shared_ptr<OpenedModelArtifacts> opened = {});
   void Log(std::string_view text);
-  // D-105 at Start: before the node's Register, the kept conversations'
-  // records read and checked (their files hashed), everything else in the
-  // models' directories removed, and each model told where its files are;
-  // after the node runs, the conversations adopted.
-  Status PrepareKept();
   // The entry spill store opened and the write budget sized and restored
   // (at a service's start); kept (its level, its records) at idle, at most
   // once an interval, and at a graceful stop.
   Status OpenEntryStore();
-  void PersistEntryStore();
   bool WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
                     std::uint64_t restore, Clock::time_point now);
   // Each of `l`'s resident conversations' write-back (a swap's or an
@@ -3821,6 +3798,15 @@ class Server {
     std::vector<std::pair<const Llm::Branch*, std::uint64_t>> charges;
   };
   std::expected<WriteBacks, std::string> ChargeWriteBacks(Llm& l);
+  // R5b2f3: move `l`'s resident branch state onto the entry spill store at
+  // a swap/eviction commit point (value-gated and bucket-checked on new bytes;
+  // unchanged store-backed branches write 0 bytes). Live requests refused
+  // by the write budget fail the whole call with nothing dropped or written;
+  // refused idle/paused branches are dropped unwritten.
+  Status SpillBranchesToStore(Llm& l, SpillView view, bool allow_partial_room,
+                              std::size_t* dropped_idle = nullptr,
+                              std::size_t* dropped_paused = nullptr,
+                              std::uint64_t* written_bytes = nullptr, bool paused_only = false);
   // The conversations ChargeWriteBacks would drop now, charging nothing,
   // when `models` are charged in this order: a spill budget preflight (a
   // swap's, its co-residents', a parked model's) leaves them out.
@@ -3832,7 +3818,6 @@ class Server {
   // Gives back the charge of each conversation in `charged` deleted since
   // (no resident state left to write).
   void RefundDeleted(const Llm& l, WriteBacks& charged);
-  void AdoptKept();
   // Each model's residency record (ModelResidency) written only through
   // these: `m`'s record the one active (nullptr: none); an eviction wrote
   // its conversation state back, so the engine's slots are told their files
@@ -3871,19 +3856,12 @@ class Server {
   ResidentTimes times_;
   // Before the node and the models, so it outlives the files they name.
   RequestMemory token_memory_{0, std::numeric_limits<std::uint64_t>::max(), true};
-  std::unique_ptr<StateKeeper> keeper_;
   std::function<void()> start_progress_;
   void StartProgress() const {
     if (start_progress_) {
       start_progress_();
     }
   }
-  struct PendingAdoption {
-    Llm* model = nullptr;
-    MemoryCharge token_charge;
-    kept::Record record;
-  };
-  std::vector<PendingAdoption> adoptions_;
   engine::PagedNode node_;
   // Outlives model sources; its one extent remains pinned through node teardown.
   std::shared_ptr<engine::SharedCompilerAllowance> compiler_;

@@ -1368,33 +1368,13 @@ TEST_P(Gemma4ServingGpu, OwnedSnapshotTurnRollbackSpillAndRestartContinueExactly
   copies.reset();
   ASSERT_TRUE(RetireServer());
   server.reset();
-  const auto record_path =
-      roles.spill / "conversations" / *config.models[0].artifact / rt::kept::RecordFileName(0);
-  std::ifstream saved(record_path);
-  const std::string text{std::istreambuf_iterator<char>(saved), {}};
-  auto record = rt::kept::Decode(text);
-  ASSERT_TRUE(record);
-  ASSERT_EQ(record->checkpoints.size(), 1U);
-  EXPECT_EQ(record->checkpoints[0].position, 6U);
-  EXPECT_EQ(record->checkpoints[0].cursor, 6U);
-  // Its well-formed, redigested metadata fits the same 256-cell padded
-  // state bytes, but contradicts the owned logical checkpoint boundary.
-  record->checkpoints[0].cursor = 5;
-  std::ofstream(record_path) << rt::kept::Encode(*record);
-  const auto peer_record_path = record_path.parent_path() / rt::kept::RecordFileName(1);
-  std::ifstream peer_saved(peer_record_path);
-  const std::string peer_text{std::istreambuf_iterator<char>(peer_saved), {}};
-  auto peer_record = rt::kept::Decode(peer_text);
-  ASSERT_TRUE(peer_record);
-  ASSERT_EQ(peer_record->cursor, peer_record->tokens.size());
-  --peer_record->cursor;
-  // A plain Gemma kept conversation also has no speculative pending row.
-  std::ofstream(peer_record_path) << rt::kept::Encode(*peer_record);
+  // One durable spill format (D-105 as amended): entries/ holds the kept
+  // conversations; no conversations/slot-*.record is written.
+  EXPECT_FALSE(std::filesystem::exists(roles.spill / "conversations"));
   ASSERT_TRUE(Start());
-  EXPECT_TRUE(Branch(1).history().empty());
-  EXPECT_FALSE(Branch(1).spilled());
   EXPECT_EQ(Branch(0).history(), history);
   EXPECT_EQ(Branch(0).turn_checkpoints(), 0U);
+  EXPECT_EQ(Branch(1).history(), peer_history);
   ASSERT_TRUE(Select(1));
   std::vector<float> ignored;
   auto began = Branch(0).BeginPrompt(history, 0, false, true);
@@ -1873,22 +1853,9 @@ TEST_P(Gemma4ServingGpu, CrossVariantKeptTagIsRejectedBeforeAdoptionWhilePeerRes
   server->Persist(rt::Clock::now() + std::chrono::seconds(30), {});
   ASSERT_TRUE(RetireServer());
   server.reset();
-  const auto path =
-      roles.spill / "conversations" / *config.models[0].artifact / rt::kept::RecordFileName(0);
-  std::ifstream input(path);
-  auto record = rt::kept::Decode(std::string{std::istreambuf_iterator<char>(input), {}});
-  ASSERT_TRUE(record);
-  ASSERT_EQ(record->identity.layout, layout);
-  // The other profile's real kept identity, taken from a server of its own
-  // started on the same settings.
-  const auto other = OtherProfileLayout();
-  ASSERT_FALSE(other.empty());
-  ASSERT_NE(other, layout);
-  record->identity.layout = other;
-  std::ofstream(path) << rt::kept::Encode(*record);
+  EXPECT_FALSE(std::filesystem::exists(roles.spill / "conversations"));
   ASSERT_TRUE(Start());
-  EXPECT_TRUE(Branch(0).history().empty());
-  EXPECT_FALSE(Branch(0).spilled());
+  EXPECT_EQ(Branch(0).history(), history);
   EXPECT_EQ(Branch(1).history(), peer_history);
   EXPECT_EQ(model->KeptLayout(), layout);
   ASSERT_TRUE(Select(2));

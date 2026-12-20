@@ -2005,14 +2005,12 @@ counting checkpoints held by active requests too: if those leave too little
 room, the optional capture is skipped; a zero budget writes none. State
 spills also count these files: eligible checkpoints yield first, and a
 spill that cannot fit beside checkpoints still held by a request is
-refused or deferred. Trimming remeasures both totals after each deletion:
-updating a kept record may itself reclaim memory and spill another conversation.
+refused or deferred. Trimming remeasures both totals after each deletion.
 An admitted capture reserves its padded disk capacity until its file is
 published or the failed/cancelled capture is cleaned up. State-spill admission
 counts that capacity too, including when fallback checkpoint staging reclaims
 memory synchronously before the checkpoint file is published.
-A conversation
-keeps at most the 64 its kept record can list (the format's bound). That boundary survives
+A conversation keeps at most 64 turn checkpoints (`kMostTurnCheckpoints`). That boundary survives
 a client removing earlier reasoning; the opening itself can change when
 the assistant becomes a history message. Checkpoints copy whole used
 physical pages that later work can overwrite: recurrent and ring state,
@@ -2118,10 +2116,14 @@ kept across a restart are registered again at the start for a served
 artifact (retention-policy.md, "As built: entries on the entry store");
 since R5b2f1 an idle conversation whose whole state is the entry
 resting on it moves onto the store in its slot file's place when it
-spills (its next turn restores it from there, a restart keeps it by the
-store's record), and the other conversations keep D-105's per-slot
-files and record until R5b2f2 moves them too (retention-policy.md, "As
-built: conversations that are their entry, on the store"). An entry's spill is gated on the blocks it newly
+spills, and since R5b2f3 (D-105 as amended 2026-12-19) every remaining
+conversation spill — snapshot-contract, past-/no-entry, paused-request,
+and swap/eviction write-backs — moves onto the entry spill store too,
+retiring per-slot spill files, `StateKeeper`, and the
+`llmp-kept-conversation` record under `conversations/` (one durable
+format, `entries/`, unified on `EntryMeta::stages` with `conversation`,
+`slot`, and `decoding` fields, re-adopted at startup when
+`keep_across_restart` is true and deleted otherwise). An entry's spill is gated on the blocks it newly
 writes, and an entry whose layout is not the serving model's is deleted
 at startup (R5b2d). Its writes and reads run on the node's storage lane
 through a few pinned staging slots set apart at the start, several in
@@ -2143,9 +2145,12 @@ conversation's turn checkpoints (`keep_across_restart`, D-105) are
 durability writes the configuration opts into, exempt from the pressure
 rule but still on the budget and its value gate.
 
-**The files** (beneath the spill role, `conversations/<artifact ID>/`,
-created mode 0700; each file created 0600, owned by the runtime's user; a
-directory or file found with another owner, looser modes, more links or
+**Retired per-slot files (pre-R5b2f3; D-105 as amended 2026-12-19).** Before
+R5b2f3 moved every conversation spill onto `entries/`, the runtime wrote
+per-slot files beneath `conversations/<artifact ID>/` (created mode 0700;
+each file created 0600, owned by the runtime's user; at startup R5b2f3
+removes any retired `conversations/<artifact>/` subdirectories while keeping
+`conversations/.reasoning_sig_key`). Before R5b2f3, a directory or file found with another owner, looser modes, more links or
 as a symbolic link is used as it is, links followed, and reported once per
 directory at start and by `llmp doctor`; one the runtime cannot write
 keeps nothing and is left as it is, and a slot whose file cannot be made
@@ -2155,11 +2160,12 @@ the checks of the record itself unchanged): `slot-N.state` is slot N's spill fil
 2 MiB extent at its place, region by region), `slot-N.record` its record,
 `slot-N.turn-K.state` its turn checkpoints (whole state pages, each at a
 4 KiB-rounded place). An [engine-backed model](#engine-backed-models)
-keeps a spill file per pipeline stage (D-112): `slot-N.state` for the
-target, `slot-N.stage-S.state` for drafter stage S. A model's directory is
-named by its artifact's ID.
+kept a spill file per pipeline stage (D-112): `slot-N.state` for the
+target, `slot-N.stage-S.state` for drafter stage S. A model's directory was
+named by its artifact's ID. `conversations/.reasoning_sig_key` remains for
+encrypted reasoning signature continuity across restarts.
 
-**The record** (`runtime/kept_record.h`, format version 3, D-112) is
+**Retired record (`llmp-kept-conversation`, pre-R5b2f3; format version 3, D-112)** was
 strict JSON, written whole (a temporary file synced and renamed over it,
 only if it is still the file written, the directory synced) and ending
 with the XXH3-128 of everything before it. It names a file a stage
@@ -2181,8 +2187,8 @@ nothing is migrated. Its fields:
 | `checkpoints` | each turn checkpoint: its file and identity, position, creation, pages, footprint, cursor, draft schedule and each page's XXH3-128 | (that checkpoint alone is left out) |
 | `digest` | the XXH3-128 of the record before it | the record cut short or edited |
 
-A record exists only while its slot's state is wholly on disk and nothing
-has written the file since: the driver removes it before anything may
+*(Historical, retired in R5b2f3 — see D-105 as amended 2026-12-19.)* Previously, a record existed only while its slot's state was wholly on disk and nothing
+had written the file since: the driver removed it before anything could
 change the file or make the state live again (a turn restoring it, a swap
 bringing the model in, a clear, a discard, retention, the spill budget),
 and after a spill or a swap's write-back completes, with the state
@@ -2220,7 +2226,14 @@ and adopting it empties every extent of the file it does not list, so the
 conversation reads its own state and zeros beyond it, as a fresh slot
 does. Turn checkpoint files are covered whole by their digests.
 
-**At start**, before the models register, each slot's record is read,
+**At start** (pre-R5b2f3 D-105 historical flow; since R5b2f3 the service
+opens `entries/`, removes retired `conversations/<artifact>/` directories
+while preserving `.reasoning_sig_key`, and re-adopts valid entries when
+`keep_across_restart` is true and `spill_budget_gib > 0`, deleting them
+otherwise; at a graceful stop idle conversations spill onto `entries/` only
+when restart persistence is enabled; at hang recovery's last resort the
+watchdog thread does not touch `SpillStore` or `spill_writes_`). Before
+R5b2f3, before the models registered, each slot's record was read,
 checked and its files hashed; what validates is adopted (its spill file
 kept as it is but for the extents its record does not list, which are
 emptied; its history, cursor, draft depth and last use restored, the

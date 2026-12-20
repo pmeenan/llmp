@@ -34,13 +34,11 @@
 #include "platform/files.h"
 #include "platform/kept_files.h"
 #include "runtime/intake_limits.h"
-#include "runtime/kept_record.h"
 #include "runtime/llm_internal.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
-#include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
 #include "tokenizer/tokenizer.h"
 

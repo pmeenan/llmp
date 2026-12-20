@@ -477,6 +477,10 @@ class DecodingOrchestrator {
   // A slot's drafters' state now matches its committed positions (after a
   // prefill, a clear, a restore): each catch-up starts there.
   void Reset(std::uint32_t slot);
+  // Sets every drafter on `stage` to `min(position, slots.positions(slot))`
+  // (after a partial or skipped multi-stage restore so CatchUpPrompt rebuilds
+  // only missing rows).
+  void SetStageCursor(std::uint32_t slot, std::size_t stage, std::uint32_t position);
   // After a prompt chunk: every catch-up drafter (MTP) writes its state for
   // the slot's committed prompt rows, from its cursor (or the chunk's first
   // row, on a restart) to the slot's positions, in one headless step a slot

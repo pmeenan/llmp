@@ -51,7 +51,6 @@
 #include "components/defs.h"
 #include "components/step.h"
 #include "corpus_score.h"
-#include "reference_spread.h"
 #include "engine/component_source.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
@@ -76,8 +75,8 @@
 #include "platform/kept_files.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_runtime.h"
+#include "reference_spread.h"
 #include "runner_kernels.h"
-#include "runtime/kept_record.h"
 #include "runtime/memory_guard.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
@@ -96,6 +95,166 @@ namespace kn = llmp::kernels;
 namespace pl = llmp::planner;
 namespace sp = llmp::spec;
 namespace ts = llmp::test_support;
+
+// Minimal local receipt helper for the standalone EXL3 `SlotLifecycle::Adopt`
+// control test below (the runtime's D-105 kept record retired in R5b2f3).
+namespace kept {
+inline constexpr std::uint32_t kStageFilesVersion = 3;
+struct FileId {
+  std::uint64_t device = 0;
+  std::uint64_t inode = 0;
+  std::optional<std::uint64_t> generation;
+  bool operator==(const FileId&) const = default;
+};
+struct StateFile {
+  std::string name;
+  FileId id;
+  std::uint64_t bytes = 0;
+  bool operator==(const StateFile&) const = default;
+};
+struct Identity {
+  std::string build;
+  std::string artifact;
+  std::string drafter;
+  std::string layout;
+  bool operator==(const Identity&) const = default;
+};
+struct Extent {
+  std::uint32_t region = 0;
+  std::uint32_t index = 0;
+  llmp::base::Xxh3Digest digest{};
+  bool operator==(const Extent&) const = default;
+};
+struct Record {
+  std::uint32_t version = kStageFilesVersion;
+  Identity identity;
+  std::uint32_t slot = 0;
+  std::vector<StateFile> files;
+  std::vector<std::uint64_t> regions;
+  std::vector<Extent> extents;
+  std::vector<std::int32_t> tokens;
+  std::uint32_t cursor = 0;
+  std::vector<std::uint64_t> decoding;
+  std::int64_t used_unix_ms = 0;
+  std::vector<int> checkpoints;
+  bool operator==(const Record&) const = default;
+};
+struct Expected {
+  std::uint32_t version = kStageFilesVersion;
+  Identity identity;
+  std::uint32_t slot = 0;
+  std::vector<std::uint64_t> regions;
+  std::vector<std::uint64_t> layouts;
+  std::uint32_t context = 0;
+  std::uint32_t vocabulary = 0;
+  std::int64_t now_unix_ms = 0;
+  std::int64_t retention_ms = 0;
+};
+inline std::string Encode(const Record& r) {
+  std::ostringstream out;
+  out << "v=" << r.version << "\nbuild=" << r.identity.build << "\nartifact=" << r.identity.artifact
+      << "\ndrafter=" << r.identity.drafter << "\nlayout=" << r.identity.layout
+      << "\nslot=" << r.slot << "\ncursor=" << r.cursor << "\nused=" << r.used_unix_ms << '\n';
+  for (const auto& f : r.files) {
+    out << "file=" << f.name << ',' << f.id.device << ',' << f.id.inode << ','
+        << (f.id.generation ? std::to_string(*f.id.generation) : "none") << ',' << f.bytes << '\n';
+  }
+  for (const auto bytes : r.regions) out << "region=" << bytes << '\n';
+  for (const auto& e : r.extents) {
+    out << "extent=" << e.region << ',' << e.index << ',' << llmp::base::ToHex(e.digest) << '\n';
+  }
+  out << "tokens=";
+  for (std::size_t i = 0; i < r.tokens.size(); ++i) {
+    if (i != 0) out << ',';
+    out << r.tokens[i];
+  }
+  out << '\n';
+  return out.str();
+}
+inline std::expected<Record, std::string> Decode(std::string_view text) {
+  Record r;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const auto nl = text.find('\n', pos);
+    const std::string_view line =
+        text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
+    pos = nl == std::string_view::npos ? text.size() : nl + 1;
+    const auto eq = line.find('=');
+    if (eq == std::string_view::npos) return std::unexpected("bad receipt line");
+    const std::string_view k = line.substr(0, eq);
+    const std::string_view v = line.substr(eq + 1);
+    const auto parse_u64 = [](std::string_view s) -> std::uint64_t {
+      return std::strtoull(std::string(s).c_str(), nullptr, 10);
+    };
+    if (k == "v")
+      r.version = static_cast<std::uint32_t>(parse_u64(v));
+    else if (k == "build")
+      r.identity.build = std::string(v);
+    else if (k == "artifact")
+      r.identity.artifact = std::string(v);
+    else if (k == "drafter")
+      r.identity.drafter = std::string(v);
+    else if (k == "layout")
+      r.identity.layout = std::string(v);
+    else if (k == "slot")
+      r.slot = static_cast<std::uint32_t>(parse_u64(v));
+    else if (k == "cursor")
+      r.cursor = static_cast<std::uint32_t>(parse_u64(v));
+    else if (k == "used")
+      r.used_unix_ms = static_cast<std::int64_t>(std::strtoll(std::string(v).c_str(), nullptr, 10));
+    else if (k == "region")
+      r.regions.push_back(parse_u64(v));
+    else if (k == "file") {
+      std::istringstream ss{std::string(v)};
+      std::string name, dev, ino, gen, bytes;
+      if (!std::getline(ss, name, ',') || !std::getline(ss, dev, ',') ||
+          !std::getline(ss, ino, ',') || !std::getline(ss, gen, ',') || !std::getline(ss, bytes))
+        return std::unexpected("bad file entry");
+      std::optional<std::uint64_t> g;
+      if (gen != "none") g = parse_u64(gen);
+      r.files.push_back({.name = name,
+                         .id = {.device = parse_u64(dev), .inode = parse_u64(ino), .generation = g},
+                         .bytes = parse_u64(bytes)});
+    } else if (k == "extent") {
+      std::istringstream ss{std::string(v)};
+      std::string reg, idx, hex;
+      if (!std::getline(ss, reg, ',') || !std::getline(ss, idx, ',') || !std::getline(ss, hex))
+        return std::unexpected("bad extent entry");
+      if (hex.size() != sizeof(llmp::base::Xxh3Digest) * 2)
+        return std::unexpected("bad extent digest length");
+      llmp::base::Xxh3Digest digest{};
+      for (std::size_t i = 0; i < digest.size(); ++i) {
+        const auto nib = [](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          return -1;
+        };
+        const int hi = nib(hex[i * 2]);
+        const int lo = nib(hex[(i * 2) + 1]);
+        if (hi < 0 || lo < 0) return std::unexpected("bad extent digest");
+        digest[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+      }
+      r.extents.push_back({.region = static_cast<std::uint32_t>(parse_u64(reg)),
+                           .index = static_cast<std::uint32_t>(parse_u64(idx)),
+                           .digest = digest});
+    } else if (k == "tokens") {
+      std::istringstream ss{std::string(v)};
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) r.tokens.push_back(static_cast<std::int32_t>(std::stoi(tok)));
+      }
+    }
+  }
+  return r;
+}
+inline std::expected<void, std::string> Check(const Record& r, const Expected& e) {
+  if (r.version != e.version || r.identity != e.identity || r.slot != e.slot ||
+      r.regions != e.regions || r.tokens.size() > e.context ||
+      e.now_unix_ms - r.used_unix_ms > e.retention_ms)
+    return std::unexpected("local kept receipt mismatch");
+  return {};
+}
+}  // namespace kept
 
 // Qwen2.5 0.5B Instruct's vocabulary (the fixture's: its logit rows).
 constexpr std::uint32_t kVocab = 151936;
@@ -344,7 +503,6 @@ static_assert(kInheritedCompiler + kFullMetadataOwners + kFullObservationOwners 
                   kStateMetadata <=
               kHostAllowance);
 
-namespace kept = llmp::runtime::kept;
 using SelectedProfile = llmp::kernels::exl3::FrozenCache;
 constexpr std::string_view ProfileName(SelectedProfile profile) {
   switch (profile) {

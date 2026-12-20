@@ -26,7 +26,6 @@
 #include "engine/paged_node.h"
 #include "platform/host_probe.h"
 #include "platform/kept_files.h"
-#include "runtime/kept_record.h"
 #include "runtime/memory_guard.h"
 
 namespace llmp::runtime::serving_support {
@@ -164,32 +163,6 @@ inline std::int64_t NowUnixMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
-}
-
-inline kept::FileId KeptId(const platform::FileIdentity& id) {
-  return {.device = id.device, .inode = id.inode, .generation = id.generation};
-}
-inline platform::FileIdentity FileIdentityOf(const kept::FileId& id) {
-  return {.device = id.device, .inode = id.inode, .generation = id.generation};
-}
-
-inline std::vector<kept::Range> KeptRanges(std::span<const engine::LiveState::Range> ranges) {
-  std::vector<kept::Range> out;
-  out.reserve(ranges.size());
-  for (const auto& r : ranges) {
-    out.push_back(
-        {.region = static_cast<std::uint32_t>(r.region), .offset = r.offset, .bytes = r.bytes});
-  }
-  return out;
-}
-
-inline std::vector<engine::LiveState::Range> LiveRanges(std::span<const kept::Range> ranges) {
-  std::vector<engine::LiveState::Range> out;
-  out.reserve(ranges.size());
-  for (const auto& r : ranges) {
-    out.push_back({.region = r.region, .offset = r.offset, .bytes = r.bytes});
-  }
-  return out;
 }
 
 }  // namespace llmp::runtime::serving_support

@@ -338,19 +338,19 @@ Retention is `[memory] retention_hours` (below), enforced by the driver
 between units and while idle for resident and spilled state alike; the
 spill budget is `[memory] spill_budget_gib`, past which the least
 recently used spilled conversation, a swapped-out model's included, is
-deleted first. A conversation whose whole state is on disk (spilled, or
-written back by a swap, or spilled at a graceful stop) survives a
-restart of the service: its slot's spill file is a named owner-only file
-with a record the next process validates (build, model, layout, the
-files' identity and SHA-256 digests) and adopts, with its turn
-checkpoints; retention runs on from its recorded last use (each turn
-checkpoint from its creation, enforced while the service runs as well as
-at the next start), and the spill budget counts it (D-105,
-[runtime-serving](runtime-serving.md#conversations-kept-across-a-restart)).
+deleted first. A conversation whose whole state is on disk (spilled onto
+the entry spill store, written back by a swap, or spilled at a graceful stop
+when `keep_across_restart` is enabled) survives a restart of the service via
+its sealed `entries/` record (`EntryMeta::stages` with `conversation`, `slot`,
+and `decoding` fields, XXH3-128 block digests, validated against build, model,
+and layout; D-105 as amended 2026-12-19,
+[runtime-serving](runtime-serving.md#conversations-kept-across-a-restart));
+retention runs on from its recorded last use and the spill budget counts it.
 While the service is stopped nothing enforces retention until it starts
 again; `[memory] keep_across_restart = false` keeps nothing past the
-process, and purging the package removes the default spill directory's
-kept conversations.
+process (a graceful stop only persists the D-055 write-budget level), and
+legacy `conversations/<artifact>/` directories are removed at startup while
+`conversations/.reasoning_sig_key` is preserved.
 Plans and graphs are charged inside the budget past one
 step's floor (D-090 as amended), so growing state reclaims them through
 the same order. M6's state is small next to its weights, so it cannot show
@@ -856,30 +856,27 @@ co-holders pruned and provisional idle branches priced from their credited
 share), and a GPU test of a file-restored conversation bounded by its file's
 incremental writes then moved onto the store
 (`EntrySpillGpu.AFileRestoredConversationMovesOntoTheStoreBoundedByFileWrites`).
-Until R5b2f3 retires per-slot files, the two durable formats stay side by side:
-one block can still be written to both when a conversation not yet eligible for
-the store is forked from an outlived entry and spilled to its slot's file.
+In-process fallback per-slot spills remain only when `entry_store_` is absent
+(e.g. non-service commands or `spill_budget_ == 0`); durable `StateKeeper`
+and D-105's kept records are retired.
 
-What stays on the per-slot files and D-105's record for R5b2f3 (split out
-so R5b2f2 stays reviewable and avoids conflicting with P5c2 on
-`serving_swap.cc`): snapshot-contract conversations whose state is past their
-input-end snapshot, conversations with state past or without an entry (a turn
-that retains nothing: literal or media prompts, `retain` off, cut-short
-turns), conversations a continuation holds (paused requests) or with turn
-checkpoints, set-aside cohort members, conversations whose kept slot file
-makes the file spill the smaller write, and swap/eviction write-backs
-(`EvictPaged`, `serving_swap.cc`) moved onto the store at their commit points
-with their write-back charges given back; setting skipped/partial drafter
-cursors to `min(positions, st.count)` on restore so `CatchUpPrompt` rebuilds
-them; unifying `EntryMeta` onto `stages` and deduplicating
-`RestoreEntryFor`'s read-ring helper; then retiring per-slot spill files,
-`StateKeeper`, and D-105's kept record (one durable format, amending D-105).
-
-A caller whose store move was refused falls back to the slot's file
-alone (`Llm::SpillIdle(branch, /*try_store=*/false)`: the reclaim take,
-the working set's release, the graceful stop), never asking the store
-again: a write that failed part way keeps its started writes' charge,
-and a second attempt would spend it again (and its copies and hashing).
+What moved onto the store in R5b2f3 (closing R5): snapshot-contract
+conversations (Qwen3.8 hybrid, DeepSeek V4), past-/no-entry conversations,
+paused-request conversations, and swap/eviction write-backs
+(`Server::SpillBranchesToStore` in `serving_swap.cc`, with `EvictPaged`
+spilling outlived entries before branches so older idle branches dropped by
+room-making are never written or charged, and `KeepOutgoingAfterFailedUndo`
+handling store-evicted outgoing models). `EntryMeta` is unified onto non-empty
+`stages` (removing redundant top-level `count`/`blocks`/`packed` and adding
+strict-validated `conversation`, `slot`, and `decoding` fields). All three
+restore paths in `src/runtime/entry_spill.cc` share one read-ring helper
+(`Llm::ReadStoreEntryInto`), and skipped/partial drafter stages restore their
+per-stage cursor (`min(positions, st.count)`) via
+`DecodingOrchestrator::SetStageCursor`. Per-slot spill files, `StateKeeper`,
+and D-105's `llmp-kept-conversation` record (`conversations/`) are retired:
+the entry spill store (`entries/`) is the single durable spill format,
+re-adopted at startup when `keep_across_restart` is true and deleted at
+startup otherwise (D-105 as amended 2026-12-19).
 
 The take does not return before its writes retire (R5b2f, the fourth
 item): every caller of an entry's or conversation's spill needs the

@@ -957,7 +957,6 @@ struct Owner {
     if (life.server) {
       if (llm && life.server->node().InRequest(0) && !life.server->EndRequestBranches(*llm))
         return false;
-      if (!life.server->DrainKept(rt::Clock::now() + std::chrono::seconds(30))) return false;
       if (!life.server->TearDown()) return false;
     }
     retired = true;
@@ -1097,8 +1096,6 @@ rt::Status Run(Owner& owner, bool reopen) {
   if (auto s = server.EndRequestBranches(llm); !s) return s;
   for (auto* branch : branches)
     if (auto s = llm.SpillIdle(*branch); !s) return s;
-  if (!server.DrainKept(rt::Clock::now() + std::chrono::seconds(30)))
-    return std::unexpected("Server record writes did not retire");
   return {};
 }
 

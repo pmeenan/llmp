@@ -79,8 +79,12 @@ std::uint64_t Server::SpilledBytes(SpillView view) {
         // keep for their next (incremental) spill: not the incoming model's
         // (its conversations stop counting once it is resident), nor those
         // of the one about to spill, whose whole state the caller counts.
+        // Branches evicted onto or cleanly backed by entry_store_ are already
+        // counted in entry_store_->used_bytes() below.
+        const bool on_store =
+            (*b)->store_entry_evicted() || ((*b)->store_entry() != 0 && (*b)->store_entry_clean());
         const bool retained = m.get() != view.in && *b != view.spilling;
-        bytes += written_back && !dropping
+        bytes += (written_back && !dropping && !on_store)
                      ? l.StateBytes(**b)
                      : l.SpilledStateBytes(**b) + (retained ? l.RetainedSpillBytes(**b) : 0);
       }
@@ -110,7 +114,10 @@ void Server::ForEachDeletableSpill(
       }
       // Counted as SpilledBytes counts it: one a swap drops instead holds
       // only its files on disk.
-      const bool whole = written_back && (view.dropping == nullptr || !view.dropping->contains(*b));
+      const bool on_store =
+          (*b)->store_entry_evicted() || ((*b)->store_entry() != 0 && (*b)->store_entry_clean());
+      const bool whole =
+          written_back && !on_store && (view.dropping == nullptr || !view.dropping->contains(*b));
       const std::uint64_t counted = whole ? l.StateBytes(**b) : l.SpilledStateBytes(**b);
       if (counted != 0) {
         each(l, **b, counted, false);
@@ -130,6 +137,17 @@ void Server::ForEachDeletableStoreEntry(
   if (entry_store_ == nullptr) return;
   const auto now = Clock::now();
   const std::int64_t now_ms = serving_support::NowUnixMs();
+  std::set<spill::EntryId> held_entries;
+  for (const auto& m : models_) {
+    if (!m->llm()) continue;
+    auto& l = static_cast<Llm&>(*m);
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      if (auto b = l.branch(i);
+          b && (*b)->store_entry() != 0 && (!l.BranchIdle(**b) || (*b)->HeldByContinuation())) {
+        held_entries.insert((*b)->store_entry());
+      }
+    }
+  }
   struct Deletable {
     spill::EntryId id;
     Clock::time_point used;
@@ -137,6 +155,7 @@ void Server::ForEachDeletableStoreEntry(
   };
   std::vector<Deletable> found;
   for (const spill::EntryId id : entry_store_->entries()) {
+    if (held_entries.contains(id)) continue;
     const spill::SpilledEntry* e = entry_store_->Find(id);
     if (e == nullptr || e->state != spill::EntryState::kSpilled) continue;
     const Clock::time_point used =
@@ -150,8 +169,8 @@ void Server::ForEachDeletableStoreEntry(
       }
     }
     std::size_t tokens = e->tokens.size();
-    if (auto meta = ParseEntryMeta(e->meta); meta && meta->packed && meta->count != 0) {
-      tokens = std::min<std::size_t>(meta->count, tokens);
+    if (auto meta = ParseEntryMeta(e->meta); meta && meta->any_packed() && meta->count() != 0) {
+      tokens = std::min<std::size_t>(meta->count(), tokens);
     }
     found.push_back(
         {.id = id, .used = used, .seconds = static_cast<double>(tokens) * ms_per_token / 1000.0});
@@ -251,24 +270,24 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
   const std::int64_t used_ms = serving_support::NowUnixMs() -
                                std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
   std::vector<EntryStageMeta> stage_meta;
-  stage_meta.reserve(v.stage_counts.size());
-  for (const std::uint32_t sc : v.stage_counts) {
-    stage_meta.push_back({.count = sc});
+  if (!v.stage_counts.empty()) {
+    stage_meta.reserve(v.stage_counts.size());
+    for (const std::uint32_t sc : v.stage_counts) {
+      stage_meta.push_back({.count = sc});
+    }
+  } else {
+    stage_meta.push_back({.count = static_cast<std::uint32_t>(v.count)});
   }
   if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
     reason = MissReason::kIncompatibleIdentity;
-  } else if (auto plan =
-                 owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
-                                         EntryMeta{.entry_class = e->entry_class,
-                                                   .domain = domain,
-                                                   .restore = e->restore,
-                                                   .input_end = e->input_end,
-                                                   .scope = e->scope,
-                                                   .affinity = e->affinity,
-                                                   .count = static_cast<std::uint32_t>(v.count),
-                                                   .blocks = {},
-                                                   .packed = false,
-                                                   .stages = std::move(stage_meta)});
+  } else if (auto plan = owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
+                                                 EntryMeta{.entry_class = e->entry_class,
+                                                           .domain = domain,
+                                                           .restore = e->restore,
+                                                           .input_end = e->input_end,
+                                                           .scope = e->scope,
+                                                           .affinity = e->affinity,
+                                                           .stages = std::move(stage_meta)});
              !plan) {
     Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({})", owner.name(),
                     e->length(), plan.error()));
@@ -582,7 +601,7 @@ bool Server::DeleteSpilledPast(std::uint64_t extra, SpillView view,
           });
       if (entry && (branch == nullptr || entry_used < oldest->LastUsed(*branch))) {
         dropped_entries.push_back(*entry);  // once: a refused drop is not retried
-        if (retention_entries_) retention_entries_->StoreEnded(*entry, MissReason::kSpillFull);
+        NotifyStoreEnded(*entry, MissReason::kSpillFull);
         if (entry_store_->Drop(*entry)) ++deleted_entries;
         continue;
       }
@@ -869,10 +888,8 @@ struct Server::Reclamation {
     if (server.node_.InRequest(l.paged().stream())) {
       if (auto ended = server.node_.EndRequest(l.paged().stream()); !ended) return 0;
     }
-    if (l.keeps()) {  // D-105: each owed restore first, as a swap's write-back
-      for (std::size_t i = 0; i < l.branches(); ++i)
-        if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
-    }
+    for (std::size_t i = 0; i < l.branches(); ++i)
+      if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
     if (const Status out = server.EvictPaged(owner, /*weights=*/false); !out) {
       // A write-back that failed part way (a swap's undo, for this model
       // alone): its files do not hold its state whole, and what of it went

@@ -269,47 +269,81 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
   // Only what a swap moves: its weights and its conversation state (the
   // shared workspace and its own pinned runtime memory stay where they
   // are), with the zeroed backing its clears kept. State is written back
-  // to its places, its entries' claims dropped first (R4: claimed blocks
-  // refuse eviction; the entries follow the write-back).
-  // Each write-back is charged to the spill write budget first, or its
-  // state dropped (ChargeWriteBacks), as a swap's.
+  // onto the entry spill store (R5b2f3) or, when the store is absent,
+  // to its per-slot places.
   WriteBacks charged;
   if (m.llm()) {
     auto& l = static_cast<Llm&>(m);
     // A forked branch's blocks mapped from another refuse eviction (D-146):
-    // each made its own first, until R5's block-granular spill, as a swap
-    // does before it charges, so the charge counts the private copies
-    // written back too. The copies are device copies, never charged; a
-    // branch whose copy failed was released and is charged nothing.
+    // each made its own first, as a swap does before it charges, so the
+    // charge counts private copies written back too.
     l.UnshareState();
-    auto writes = ChargeWriteBacks(l);
-    if (!writes) return std::unexpected(writes.error());
-    charged = *writes;
-    if (charged.dropped + charged.paused != 0) {
-      Log(
-          std::format("evicting {}: {} idle conversations and {} paused requests' state dropped, "
-                      "not written back (the spill write budget): paused requests prefill again",
-                      m.name(), charged.dropped, charged.paused));
-    }
-    for (std::size_t i = 0; i < l.branches(); ++i) {
-      if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
-    }
-    // Entries that outlived their branches are spilled onto the entry
-    // store where it admits them (R5b2c), else end with the model's state,
-    // and the blocks only they held (retired regions', never in its
-    // state's list) are evicted now, not left resident while the model is
-    // out.
-    if (ServingRetention* retention = retention_entries()) {
-      // Its write-backs to come count in S_spill (EvictPaged charged them
-      // above; those the write budget refused were dropped).
-      SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
-      retention->Departs(&l);
-      // What their room-making deleted of its conversations is not
-      // written back: its charge goes back (D-055: never charged unwritten).
-      RefundDeleted(l, charged);
-    }
-    if (const Status collected = l.CollectDetached(); !collected) {
-      Log(std::format("evicting {}: {}", m.name(), collected.error()));
+    if (l.has_entry_store()) {
+      std::size_t dropped_idle = 0;
+      std::size_t dropped_paused = 0;
+      // Prioritize paused requests ahead of outlived entries for the D-055
+      // write budget (matching PrepareOutgoing).
+      if (auto spilled = SpillBranchesToStore(l, {.out = &m}, /*allow_partial_room=*/false,
+                                              &dropped_idle, &dropped_paused, nullptr,
+                                              /*paused_only=*/true);
+          !spilled) {
+        return spilled;
+      }
+      // Spill outlived entries while remaining idle branches still hold their
+      // pre-write state (`SpillView{.out = &m}` counts every resident branch's
+      // `StateBytes`): room-making drops an older idle branch before it is ever
+      // written or charged, instead of writing it and immediately deleting it.
+      if (ServingRetention* retention = retention_entries()) {
+        SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
+      }
+      std::size_t dropped_idle_rest = 0;
+      std::size_t dropped_paused_rest = 0;
+      if (auto spilled = SpillBranchesToStore(l, {.out = &m}, /*allow_partial_room=*/false,
+                                              &dropped_idle_rest, &dropped_paused_rest);
+          !spilled) {
+        return spilled;
+      }
+      dropped_idle += dropped_idle_rest;
+      dropped_paused += dropped_paused_rest;
+      if (dropped_idle + dropped_paused != 0) {
+        Log(std::format(
+            "evicting {}: {} idle conversations and {} paused requests' state dropped, not "
+            "written back (the spill write budget): paused requests prefill again",
+            m.name(), dropped_idle, dropped_paused));
+      }
+      for (std::size_t i = 0; i < l.branches(); ++i) {
+        if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
+      }
+      if (ServingRetention* retention = retention_entries()) {
+        // Spill own resting entries detached by WriteBranchSpill (kLost),
+        // deduping blocks already written by the branches above.
+        SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
+        retention->Departs(&l);
+      }
+      if (const Status collected = l.CollectDetached(); !collected) {
+        Log(std::format("evicting {}: {}", m.name(), collected.error()));
+      }
+    } else {
+      auto writes = ChargeWriteBacks(l);
+      if (!writes) return std::unexpected(writes.error());
+      charged = *writes;
+      if (charged.dropped + charged.paused != 0) {
+        Log(std::format(
+            "evicting {}: {} idle conversations and {} paused requests' state dropped, not "
+            "written back (the spill write budget): paused requests prefill again",
+            m.name(), charged.dropped, charged.paused));
+      }
+      for (std::size_t i = 0; i < l.branches(); ++i) {
+        if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
+      }
+      if (ServingRetention* retention = retention_entries()) {
+        SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
+        retention->Departs(&l);
+        RefundDeleted(l, charged);
+      }
+      if (const Status collected = l.CollectDetached(); !collected) {
+        Log(std::format("evicting {}: {}", m.name(), collected.error()));
+      }
     }
   }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
@@ -403,6 +437,106 @@ bool Server::LiveDrop(const std::set<const Llm::Branch*>& drops) {
                              [](const Llm::Branch* b) { return !b->model().BranchIdle(*b); });
 }
 
+Status Server::SpillBranchesToStore(Llm& l, SpillView view, bool allow_partial_room,
+                                    std::size_t* dropped_idle, std::size_t* dropped_paused,
+                                    std::uint64_t* written_bytes, bool paused_only) {
+  if (dropped_idle != nullptr) *dropped_idle = 0;
+  if (dropped_paused != nullptr) *dropped_paused = 0;
+  if (written_bytes != nullptr) *written_bytes = 0;
+  struct Pending {
+    Llm::Branch* branch = nullptr;
+    Llm::BranchSpillPlan plan;
+    bool held = false;
+    Clock::time_point used{};
+  };
+  std::vector<Pending> prepared;
+  std::set<const Llm::Branch*> refused;
+  std::uint64_t admitted = 0;
+  const auto now = Clock::now();
+  for (std::size_t i = 0; i < l.branches(); ++i) {
+    auto b = l.branch(i);
+    if (!b || l.ResidentStateBytes(**b) == 0) continue;
+    if (paused_only && !(*b)->HeldByContinuation() && l.BranchIdle(**b)) continue;
+    auto plan = l.PrepareBranchSpill(**b, serving_support::UnixMs(l.LastUsed(**b)));
+    if (!plan) {
+      if (!l.BranchIdle(**b)) {
+        return std::unexpected(
+            std::format("cannot spill a live request's state on {}: {}", l.name(), plan.error()));
+      }
+      refused.insert(*b);
+      continue;
+    }
+    const std::uint64_t writes = plan->new_bytes();
+    const std::uint64_t restores = plan->read_bytes();
+    if (writes == 0 || (WorthWriting(l, **b, writes, restores, now) &&
+                        spill_writes_.Covers(admitted + writes, now))) {
+      admitted += writes;
+      prepared.push_back({.branch = *b,
+                          .plan = std::move(*plan),
+                          .held = (*b)->HeldByContinuation(),
+                          .used = l.LastUsed(**b)});
+    } else {
+      refused.insert(*b);
+    }
+  }
+  if (LiveDrop(refused)) {
+    return std::unexpected(std::format(
+        "the spill write budget refuses the write-back of a live request's state on {}", l.name()));
+  }
+  for (std::size_t i = 0; i < l.branches(); ++i) {
+    auto b = l.branch(i);
+    if (!b || !refused.contains(*b)) continue;
+    const bool held = (*b)->HeldByContinuation();
+    if (auto released = (*b)->DropUnwritten(); !released) return released;
+    if (held && dropped_paused != nullptr) ++(*dropped_paused);
+    if (!held && dropped_idle != nullptr) ++(*dropped_idle);
+  }
+  // Paused requests first, then most recently used first, so if S_spill
+  // cannot fit every branch, older idle conversations are dropped without
+  // writing instead of being written and immediately deleted.
+  std::ranges::stable_sort(prepared, [](const Pending& a, const Pending& b) {
+    if (a.held != b.held) return a.held;
+    return a.used > b.used;
+  });
+  for (Pending& p : prepared) {
+    if (p.branch->history().empty() || l.ResidentStateBytes(*p.branch) == 0) {
+      p.plan = Llm::BranchSpillPlan{};
+      continue;
+    }
+    const std::uint64_t writes = p.plan.new_bytes();
+    if (allow_partial_room && writes != 0) {
+      const std::optional<Clock::time_point> older_than =
+          p.held ? std::nullopt : std::optional<Clock::time_point>(p.used);
+      // Use a per-branch view with `out = nullptr` so not-yet-evicted
+      // branches of `l` are neither double-counted against S_spill nor
+      // deleted out from under `prepared`.
+      SpillView branch_view = view;
+      branch_view.out = nullptr;
+      branch_view.spilling = p.branch;
+      if (!KeepWithinSpillBudget(writes, branch_view, older_than)) {
+        p.plan = Llm::BranchSpillPlan{};  // release temp claim/holds first
+        if (auto released = p.branch->DropUnwritten(); !released) return released;
+        if (p.held && dropped_paused != nullptr) ++(*dropped_paused);
+        if (!p.held && dropped_idle != nullptr) ++(*dropped_idle);
+        continue;
+      }
+    }
+    const auto result = l.WriteBranchSpill(*p.branch, std::move(p.plan), /*drop_state=*/true);
+    if (result.store == 0) {
+      if (!l.BranchIdle(*p.branch)) {
+        return std::unexpected(
+            std::format("spilling a live request's state on {} failed", l.name()));
+      }
+      if (auto released = p.branch->DropUnwritten(); !released) return released;
+      if (p.held && dropped_paused != nullptr) ++(*dropped_paused);
+      if (!p.held && dropped_idle != nullptr) ++(*dropped_idle);
+    } else if (written_bytes != nullptr) {
+      *written_bytes += result.written;
+    }
+  }
+  return {};
+}
+
 std::expected<Server::WriteBacks, std::string> Server::ChargeWriteBacks(Llm& l) {
   WriteBacks out;
   std::set<const Llm::Branch*> refused;
@@ -479,10 +613,6 @@ void Server::WroteBack(Served& m) {
   if (!m.llm()) return;
   m.StateWrittenBack(true);
   m.residency_.written_back = true;
-  auto& l = static_cast<Llm&>(m);
-  for (std::size_t i = 0; i < l.branches(); ++i) {
-    if (auto b = l.branch(i); b && !(*b)->spilled()) l.KeepBranch(**b);
-  }
 }
 
 Status Server::FenceModel(Served& m) {
@@ -826,18 +956,7 @@ struct Server::Activation {
       Server::WroteBack(m);
   }
 
-  // Remove restart records only once admission permits a load. Idle branches
-  // spilled by reclaim retain their records until their own restore.
-  void UnkeepIncoming() {
-    if (m.llm()) {
-      auto& in = static_cast<Llm&>(m);
-      for (std::size_t i = 0; i < in.branches(); ++i) {
-        if (auto b = in.branch(i); b && !(*b)->spilled()) {
-          in.Unkeep(**b);
-        }
-      }
-    }
-  }
+  void UnkeepIncoming() {}
 
   void RekeepIncoming() {
     if (!restoring || !state_was_spilled || saved_state.extents.empty() || !m.llm()) return;
@@ -964,8 +1083,30 @@ struct Server::Activation {
 
   void RefundWriteBack() { server.spill_writes_.Refund(std::exchange(write_back_bytes, 0)); }
 
+  static bool MarkStoreBackedOutgoing(Served* outgoing_model) {
+    if (outgoing_model == nullptr || !outgoing_model->llm() ||
+        !outgoing_model->HasRetainedState()) {
+      return false;
+    }
+    auto& l = static_cast<Llm&>(*outgoing_model);
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      if (auto b = l.branch(i); b && !(*b)->history().empty() && !(*b)->store_entry_evicted()) {
+        return false;
+      }
+    }
+    Server::WroteBack(*outgoing_model);
+    return true;
+  }
+
   void KeepOutgoingAfterFailedUndo() {
-    if (outgoing_model == nullptr || !parts.with_state || saved_outgoing.extents.empty()) return;
+    if (outgoing_model == nullptr || !parts.with_state) return;
+    if (saved_outgoing.extents.empty()) {
+      // R5b2f3: outgoing state was already moved onto the entry spill store
+      // before SwapResident; mark it written back if every branch with history
+      // is evicted cleanly onto the store.
+      (void)MarkStoreBackedOutgoing(outgoing_model);
+      return;
+    }
     std::vector<catalog::ExtentId> restored;
     auto proved = server.node_.Call(
         [&]() -> Status {
@@ -1308,10 +1449,8 @@ struct Server::Activation {
         if (auto drained = l.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
         // Kept across a restart (D-105): as the outgoing model's, each
         // conversation's owed restore first, so the write-back holds it.
-        if (l.keeps()) {
-          for (std::size_t i = 0; i < l.branches(); ++i) {
-            if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
-          }
+        for (std::size_t i = 0; i < l.branches(); ++i) {
+          if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
         }
       }
       if (server.node_.InRequest(other->paged().stream())) {
@@ -1369,11 +1508,9 @@ struct Server::Activation {
       // owed restore runs first (no request holds the stream during a
       // swap), so the write-back holds it whole. Before the room is sized:
       // whatever it charges is counted there.
-      if (l.keeps()) {
-        for (std::size_t i = 0; i < l.branches(); ++i) {
-          if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) {
-            (void)l.SettleIdle(**b);
-          }
+      for (std::size_t i = 0; i < l.branches(); ++i) {
+        if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) {
+          (void)l.SettleIdle(**b);
         }
       }
       // A fork's blocks mapped from another branch refuse eviction, and
@@ -1420,23 +1557,40 @@ struct Server::Activation {
     if (parts.with_state) {
       auto& l = static_cast<Llm&>(out);
       // The room is made, so the swap goes ahead unless the node fails it.
-      // Each conversation's write-back is worth its writes and within the
-      // spill write budget (D-055 as amended 2026-12-17), or its state is
-      // dropped now (the miss reason `write budget`), never written past
-      // the budget nor charged in part: after the swap's refusals, so a
-      // swap refused keeps every state resident. A paused request's state
-      // too: its continuation keeps every token and input (ChatResume), so
-      // it prefills them again when it resumes. Its charge goes back if
-      // the swap fails before its write-back starts (SwapResident).
-      auto charged = server.ChargeWriteBacks(l);
-      if (!charged) return std::unexpected(charged.error());
-      write_backs = std::move(*charged);
-      write_back_bytes = write_backs.charged;
-      if (write_backs.dropped + write_backs.paused != 0) {
-        server.Log(std::format(
-            "swap {} -> {}: {} idle conversations and {} paused requests' state dropped, not "
-            "written back (the spill write budget): paused requests prefill again",
-            out.name(), m.name(), write_backs.dropped, write_backs.paused));
+      // With the entry spill store (R5b2f3), every conversation spills onto
+      // `entry_store_` at this commit point (no per-slot spill file):
+      // paused requests first, then newest first, so an older conversation
+      // that does not fit S_spill beside a newer/paused one is dropped
+      // without being charged or written.
+      if (l.has_entry_store()) {
+        std::size_t dropped_idle = 0;
+        std::size_t dropped_paused = 0;
+        std::uint64_t written = 0;
+        if (auto spilled = server.SpillBranchesToStore(l, view, /*allow_partial_room=*/true,
+                                                       &dropped_idle, &dropped_paused, &written);
+            !spilled) {
+          return spilled;
+        }
+        parts.spilled_bytes += written;
+        if (dropped_idle + dropped_paused != 0) {
+          server.Log(std::format(
+              "swap {} -> {}: {} idle conversations and {} paused requests' state dropped, not "
+              "written back (the spill write budget / spill budget): paused requests prefill again",
+              out.name(), m.name(), dropped_idle, dropped_paused));
+        }
+        write_backs = {};
+        write_back_bytes = 0;
+      } else {
+        auto charged = server.ChargeWriteBacks(l);
+        if (!charged) return std::unexpected(charged.error());
+        write_backs = std::move(*charged);
+        write_back_bytes = write_backs.charged;
+        if (write_backs.dropped + write_backs.paused != 0) {
+          server.Log(std::format(
+              "swap {} -> {}: {} idle conversations and {} paused requests' state dropped, not "
+              "written back (the spill write budget): paused requests prefill again",
+              out.name(), m.name(), write_backs.dropped, write_backs.paused));
+        }
       }
       // The generations it saves (a failed undo proves them), once the
       // drops above changed what it holds.
@@ -1457,17 +1611,15 @@ struct Server::Activation {
       // The budget's deletions now, which the check above found enough
       // (nothing since spilled or restored; a deletion that fails still
       // refuses the swap before anything moves).
-      if (!server.KeepWithinSpillBudget(0, view)) {
-        RefundWriteBack();
-        return Error("the swap's retained request state exceeds the spill budget");
+      if (!l.has_entry_store()) {
+        if (!server.KeepWithinSpillBudget(0, view)) {
+          RefundWriteBack();
+          return Error("the swap's retained request state exceeds the spill budget");
+        }
+        server.RefundDeleted(l, write_backs);
+        write_back_bytes = write_backs.charged;
       }
-      // What it deleted of the outgoing model's own is not written back.
-      server.RefundDeleted(l, write_backs);
-      write_back_bytes = write_backs.charged;
-      // The swap moves its state from here: its entries' claims drop (R4;
-      // claimed blocks are not evicted), and until R5 an entry's state
-      // follows its branch's write-back. A swap refused above, before
-      // anything moved, left them claimed.
+      // The swap moves its state from here: its entries' claims drop (R4).
       for (std::size_t i = 0; i < l.branches(); ++i) {
         if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
       }
@@ -1477,10 +1629,10 @@ struct Server::Activation {
       if (ServingRetention* retention = server.retention_entries()) {
         server.SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, view);
         retention->Departs(&l);
-        // Their room-making may delete its conversations charged above:
-        // those are not written back, their charges go back.
-        server.RefundDeleted(l, write_backs);
-        write_back_bytes = write_backs.charged;
+        if (!l.has_entry_store()) {
+          server.RefundDeleted(l, write_backs);
+          write_back_bytes = write_backs.charged;
+        }
       }
       if (const Status collected = l.CollectDetached(); !collected) {
         server.Log(std::format("swapping out {}: {}", l.name(), collected.error()));
@@ -1666,7 +1818,12 @@ struct Server::Activation {
           },
           "measuring actual retained outgoing weights");
     }
-    if (restoring) Server::ClearWrittenBack(m);
+    if (restoring) {
+      // Store-evicted branches restore lazily when selected by a request
+      // (PreparePrompt -> RestoreSpilled -> RestoreBranchFromStore), never
+      // eagerly into unselected slots at swap-in.
+      Server::ClearWrittenBack(m);
+    }
     server.page_read_bytes_ += parts.read_bytes;
     server.page_read_seconds_ += parts.page_in + parts.restore;
     if (parts.read_bytes > 0 && (parts.page_in + parts.restore) > 0.0) {
@@ -1927,7 +2084,9 @@ Status Server::FinishInFlightSwap() {
                         "model is resident until the next one loads whole",
                         swap->outgoing_model->name(), m.name(), err, undone.error()));
         SetResident(nullptr);
-        if (swap->parts.with_state && !swap->saved_outgoing.extents.empty()) {
+        if (swap->parts.with_state && swap->saved_outgoing.extents.empty()) {
+          (void)Activation::MarkStoreBackedOutgoing(swap->outgoing_model);
+        } else if (swap->parts.with_state && !swap->saved_outgoing.extents.empty()) {
           std::vector<catalog::ExtentId> restored;
           auto proved = node_.Call(
               [&]() -> Status {
@@ -2073,7 +2232,10 @@ Status Server::FinishInFlightSwap() {
         },
         "measuring actual retained outgoing weights after early commit");
   }
-  if (swap->restoring) Server::ClearWrittenBack(m);
+  if (swap->restoring) {
+    // Store-evicted branches restore lazily on slot selection.
+    Server::ClearWrittenBack(m);
+  }
   page_read_bytes_ += swap->parts.read_bytes;
   page_read_seconds_ += swap->parts.page_in + swap->parts.restore;
   if (swap->parts.read_bytes > 0 && (swap->parts.page_in + swap->parts.restore) > 0.0) {
@@ -2112,9 +2274,6 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     Log(std::format("previous in-flight swap ended with error before activating {}: {}", m.name(),
                     prev.error()));
   }
-  // Records' hashing waits while a swap moves the models (StateKeeper::
-  // Quiet): their reads and the swap's share the drive.
-  const StateKeeper::Quiet quiet(keeper_.get());
   parts = SwapParts{};
   last_activity_ = Clock::now();
   if (pool_released_) {

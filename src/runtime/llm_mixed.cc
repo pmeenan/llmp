@@ -150,7 +150,6 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
   std::ranges::sort(prepared_generations, {},
                     [this](const auto& unit) { return BranchIndex(*unit.branch); });
   const auto started = Clock::now();
-  const StateKeeper::Quiet quiet(kept_.keeper);
   auto result = RunPreparedCausalWave(prepared_prompts, prepared_generations);
   if (!result || !GenerationCohortUsable()) {
     const auto error =

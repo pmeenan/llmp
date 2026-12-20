@@ -1380,7 +1380,7 @@ Status Llm::RecoverInPlace() {
   // their claims drop and the discard frees their blocks instead of leaving
   // them detached to a claim that then ends.
   auto discarded = runner_->slots().RecoverInPlace([this](std::uint32_t slot) {
-    UnkeepSlot(slot);
+    // In-process runner recovery drops conversations' state.
     if (slot < branch_count_) {
       SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kEnded);
     }
@@ -1532,24 +1532,6 @@ std::expected<std::optional<base::Sha256Digest>, std::string> Llm::ExecutionIden
 
 std::string Llm::KeptLayout() const {
   return runner_ ? runner_->slots().kept_layout_id() : std::string();
-}
-
-std::vector<std::uint64_t> Llm::KeptRegions() const {
-  std::vector<std::uint64_t> out;
-  if (!runner_) return out;
-  for (std::size_t s = 0; s < runner_->slots().stages(); ++s) {
-    out.push_back(runner_->slots().live(0, s).mapped_bytes(0));
-  }
-  return out;
-}
-
-std::vector<std::uint64_t> Llm::KeptLayouts() const {
-  std::vector<std::uint64_t> out;
-  if (!runner_) return out;
-  for (std::size_t s = 0; s < runner_->slots().stages(); ++s) {
-    out.push_back(runner_->slots().live(0, s).bytes(0));
-  }
-  return out;
 }
 
 std::vector<const en::LiveState*> Llm::KeptLivesFor(const Branch& branch) const {
@@ -4909,14 +4891,16 @@ Status Llm::RestoreFor(Branch& branch) {
 }
 
 bool Llm::SpilledFor(const Branch& branch) const {
-  return runner_ && runner_->slots().spilled(Slot(branch));
+  return branch.store_entry_evicted_ || (runner_ && runner_->slots().spilled(Slot(branch)));
 }
 
 std::uint64_t Llm::SpilledBytesFor(const Branch& branch) const {
+  if (branch.store_entry_evicted_) return 0;  // counted in entry_store_->used_bytes()
   return runner_ ? runner_->slots().spilled_bytes(Slot(branch)) : 0;
 }
 
 std::uint64_t Llm::RetainedSpillBytesFor(const Branch& branch) const {
+  if (branch.store_entry_ != 0) return 0;  // counted in entry_store_->used_bytes()
   return runner_ ? runner_->slots().retained_spill_bytes(Slot(branch)) : 0;
 }
 
@@ -4938,6 +4922,9 @@ std::uint64_t Llm::RefusedBytesFor(const Branch& branch) const {
 }
 
 std::uint64_t Llm::SpillWriteBytesFor(const Branch& branch) const {
+  if (branch.store_entry_evicted_ || (branch.store_entry_ != 0 && branch.store_entry_clean_)) {
+    return 0;
+  }
   return runner_ ? runner_->slots().spill_write_bytes(Slot(branch)) : 0;
 }
 

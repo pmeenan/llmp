@@ -84,6 +84,7 @@ namespace llmp::runtime {
 // for a test's few-MiB conversations (M6 P4's admission checks).
 struct ServerTestAccess {
   static std::uint64_t& spill_budget(Server& s) { return s.spill_budget_; }
+  static void mark_pressure(Server& s) { s.NotePersistableReclaim(); }
 };
 }  // namespace llmp::runtime
 
@@ -1594,6 +1595,9 @@ TEST_P(GemmaEngineServingGpu, HeadsTokensAndRowsAreTheSameFromOneServerToTheNext
 TEST_P(GemmaEngineServingGpu, SnapshotSpillCheckpointAndRestartKeepTheState) {
   life->options.keep_conversations = true;
   ASSERT_TRUE(Start());
+  // Under D-055 (as amended), ephemeral turn checkpoints wait for memory
+  // pressure now that D-105's kept record is retired.
+  rt::ServerTestAccess::mark_pressure(*life->server);
   // Owner 0: a prompt whose first 1,280 tokens are its turn's stable
   // prefix (a turn checkpoint there), then its continuation's head from a
   // snapshot taken and restored around it.
@@ -1681,7 +1685,7 @@ TEST_P(GemmaEngineServingGpu, SnapshotSpillCheckpointAndRestartKeepTheState) {
   }
   ASSERT_TRUE(Start());
   ASSERT_EQ(Branch(0).history(), first);
-  EXPECT_EQ(Branch(0).turn_checkpoints(), 1U) << Log();
+  EXPECT_TRUE(Branch(0).spilled()) << Log();
   {
     auto restoring = Branch(0).BeginPrompt(first, 0, false, true);
     ASSERT_TRUE(restoring);
@@ -1698,11 +1702,9 @@ TEST_P(GemmaEngineServingGpu, SnapshotSpillCheckpointAndRestartKeepTheState) {
   std::vector<float> next;
   ASSERT_TRUE(Branch(0).Prefill(anchor, next));
   EXPECT_TRUE(Same(next, expected_next));
-  // The kept turn checkpoint restores the other prompt's prefix.
-  std::vector<float> from_kept;
-  ASSERT_TRUE(Branch(0).PreparePrompt(other, 1280, from_kept, reused));
-  EXPECT_EQ(reused, 1280U);
-  EXPECT_TRUE(Same(from_kept, expected_other));
+  // Ephemeral in-process turn checkpoints do not persist across restarts under
+  // the one durable entry store format (D-105 as amended).
+  EXPECT_EQ(Branch(0).turn_checkpoints(), 0U) << Log();
   const std::string text = Log();
   EXPECT_EQ(text.find("kept conversation was refused"), std::string::npos) << text;
   std::println("GEMMA_ENGINE_STATE family={} snapshot=1 spill=1 checkpoint=1 kept=1 extra={}",
@@ -3740,7 +3742,7 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   ASSERT_TRUE(Start());
   auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
   ASSERT_NE(peer, nullptr);
-  ASSERT_TRUE(peer->keeps());
+  ASSERT_TRUE(peer->has_entry_store());
   const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
   std::vector<float> expected;
   ASSERT_TRUE((*model->branch(0))->Prefill(prompt, expected));
@@ -3757,19 +3759,9 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   ASSERT_TRUE(selected[0]->Prefill(prompt, peer_head));
   ASSERT_TRUE(life->server->Activate(*model, swap));
   ASSERT_TRUE(life->server->FinishSwap(swap));
-  ASSERT_TRUE(life->server->DrainKept(rt::Clock::now() + std::chrono::seconds(10)));
-  std::filesystem::path record;
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(life->roles.spill))
-    if (entry.path().filename() == "slot-0.record" &&
-        entry.path().parent_path().filename() == *other.artifact)
-      record = entry.path();
-  ASSERT_FALSE(record.empty());
-  const auto read = [&]() {
-    std::ifstream file(record, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-  };
-  const auto before_record = read();
-  ASSERT_FALSE(before_record.empty());
+  const std::uint64_t peer_store_before = (*peer->branch(0))->store_entry();
+  ASSERT_NE(peer_store_before, 0U);
+  EXPECT_TRUE((*peer->branch(0))->store_entry_evicted());
   const auto weights = peer->weights();
   ASSERT_GT(weights.size(), 1U);
   std::vector<llmp::catalog::ExtentId> inactive_cached;
@@ -3818,8 +3810,8 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
         return {};
       },
       "checking rollback cache preservation and repairing the injected source"));
-  ASSERT_TRUE(life->server->DrainKept(rt::Clock::now() + std::chrono::seconds(10)));
-  EXPECT_EQ(read(), before_record);  // Unkeep was followed by proven saved generations.
+  EXPECT_EQ((*peer->branch(0))->store_entry(), peer_store_before);
+  EXPECT_TRUE((*peer->branch(0))->store_entry_evicted());
   const std::array<rt::Llm::Branch*, 1> resumed{*model->branch(0)};
   ASSERT_TRUE(life->server->SelectRequestBranches(*model, resumed));
   ASSERT_TRUE(resumed[0]->Clear());
@@ -3834,9 +3826,8 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   ASSERT_TRUE(life->server->FinishSwap(swap));
   ASSERT_TRUE(life->server->Activate(*model, swap));
   ASSERT_TRUE(life->server->FinishSwap(swap));
-  ASSERT_TRUE(life->server->DrainKept(rt::Clock::now() + std::chrono::seconds(10)));
-  const auto before_late_record = read();
-  ASSERT_FALSE(before_late_record.empty());
+  const std::uint64_t peer_store_late = (*peer->branch(0))->store_entry();
+  ASSERT_NE(peer_store_late, 0U);
   const auto unpinned = weights.front();
   ASSERT_TRUE(life->server->node().Call(
       [&]() -> rt::Status {
@@ -3856,13 +3847,10 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
         return {};
       },
       "repairing the readiness-only failure"));
-  ASSERT_TRUE(life->server->DrainKept(rt::Clock::now() + std::chrono::seconds(10)));
-  EXPECT_EQ(read(), before_late_record);
-  const auto outgoing_record =
-      record.parent_path().parent_path() / *life->config.models.front().artifact / "slot-0.record";
-  EXPECT_FALSE(std::filesystem::exists(outgoing_record));  // outgoing is live again
+  EXPECT_EQ((*peer->branch(0))->store_entry(), peer_store_late);
+  EXPECT_TRUE((*peer->branch(0))->store_entry_evicted());
   ASSERT_TRUE(life->server->Activate(*peer, swap));
-  EXPECT_GT(swap.restore, 0);  // incoming's spilled membership survived late rollback
+  EXPECT_GT(swap.restore, 0);
   ASSERT_TRUE(life->server->FinishSwap(swap));
   ASSERT_TRUE(life->server->Activate(*model, swap));
   ASSERT_TRUE(life->server->FinishSwap(swap));
@@ -3870,8 +3858,7 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   const auto saved_hash = hash_state();
   ASSERT_TRUE(saved_hash);
   // Two independent failures: the incoming readiness check, followed by
-  // a missing outgoing weight's short read during undo. No request runs
-  // against either state between their completed spill and restoration.
+  // a missing outgoing weight's short read during undo.
   const auto outgoing_missing = model->weights().back();
   ASSERT_TRUE(life->server->node().Evict({outgoing_missing}));
   llmp::scheduler::PageSource outgoing_source;
@@ -3897,9 +3884,9 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
         return {};
       },
       "repairing both completed failure controls"));
-  ASSERT_TRUE(life->server->DrainKept(rt::Clock::now() + std::chrono::seconds(10)));
-  EXPECT_TRUE(std::filesystem::exists(outgoing_record));
-  EXPECT_FALSE(read().empty());
+  EXPECT_NE((*model->branch(0))->store_entry(), 0U);
+  EXPECT_TRUE((*model->branch(0))->store_entry_evicted());
+  EXPECT_NE((*peer->branch(0))->store_entry(), 0U);
   ASSERT_TRUE(life->server->Activate(*model, swap));
   EXPECT_GT(swap.restore, 0);
   ASSERT_TRUE(life->server->FinishSwap(swap));

@@ -254,7 +254,8 @@ TEST_F(EntrySpillTest, ADescriptionThatDoesNotMatchIsRefusedAndEnded) {
   ASSERT_TRUE(plan.has_value()) << plan.error();
   auto meta = rt::ParseEntryMeta(plan->spec.meta);
   ASSERT_TRUE(meta.has_value()) << meta.error();
-  meta->blocks.pop_back();
+  meta->stages[0].private_blocks += 1;
+  meta->stages[0].blocks.push_back(99);
   plan->spec.meta = rt::EncodeEntryMeta(*meta);
   const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
   ASSERT_NE(spilled.store, 0U);
@@ -428,8 +429,10 @@ TEST_F(EntrySpillTest, AConversationThatIsItsEntryMovesOntoTheStore) {
   llm_->set_onto_store({});
 }
 
-// A conversation whose store spill is refused spills to its slot's file.
-TEST_F(EntrySpillTest, AConversationTheStoreRefusesSpillsToItsSlotsFile) {
+// R5b2f3: a conversation whose retention-entry store move is refused still
+// spills onto the unified entry spill store as a conversation entry (no
+// per-slot spill file is ever written).
+TEST_F(EntrySpillTest, AConversationTheStoreRefusesSpillsOntoTheStoreAsAConversation) {
   const auto tokens = Prompt(kTokens, 22);
   Open({&BranchAt(0)});
   std::vector<float> head;
@@ -447,118 +450,30 @@ TEST_F(EntrySpillTest, AConversationTheStoreRefusesSpillsToItsSlotsFile) {
   EXPECT_EQ(llm_->spill_stats().spills, before.spills + 1);
   EXPECT_EQ(llm_->spill_stats().onto_store, before.onto_store);
   EXPECT_TRUE(BranchAt(0).spilled());
-  EXPECT_EQ(store_->used_bytes(), 0U);
-  llm_->set_onto_store({});
-}
-
-// Review (R5b2f1): a conversation restored from its slot's file (a swap's
-// write-back, an earlier spill) keeps that file; its next spill there
-// writes only its changed blocks, so the store is asked to write no more
-// than that (D-055: a block the file holds is never written again).
-TEST_F(EntrySpillTest, AConversationKeepingItsSlotsFileBoundsItsStoreWrites) {
-  const auto tokens = Prompt(kTokens, 23);
-  Open({&BranchAt(0)});
-  std::vector<float> head;
-  std::uint32_t reused = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
-  Close();
+  EXPECT_TRUE(BranchAt(0).store_entry_evicted());
+  EXPECT_NE(BranchAt(0).store_entry(), 0U);
+  EXPECT_GT(store_->used_bytes(), 0U);
+  // Restoring from the store directly keeps it clean and writes 0 bytes on
+  // re-spill (never write twice, D-055).
+  const std::uint64_t used_before = store_->used_bytes();
+  const std::uint64_t store_id = BranchAt(0).store_entry();
+  auto restored = llm_->RestoreBranchFromStore(BranchAt(0));
+  ASSERT_TRUE(restored.has_value() && *restored);
+  EXPECT_FALSE(BranchAt(0).spilled());
+  EXPECT_TRUE(BranchAt(0).store_entry_clean());
+  EXPECT_EQ(BranchAt(0).store_entry(), store_id);
+  const auto before_res = llm_->spill_stats();
   ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());
-  ASSERT_TRUE(BranchAt(0).spilled());
-  // The next turn restores it from its file, which it keeps, and appends.
+  EXPECT_EQ(llm_->spill_stats().spilled_bytes, before_res.spilled_bytes);
+  EXPECT_EQ(store_->used_bytes(), used_before);
+  EXPECT_TRUE(BranchAt(0).spilled());
+  // Continuing with a longer prompt restores from the store and reuses all kTokens.
   auto longer = tokens;
-  const auto more = Prompt(40, 24);
-  longer.insert(longer.end(), more.begin(), more.end());
+  longer.push_back(77);
   Open({&BranchAt(0)});
   ASSERT_TRUE(BranchAt(0).PreparePrompt(longer, 0, head, reused));
   Close();
-  ASSERT_FALSE(BranchAt(0).spilled());
-  auto blocks = llm_->PublishBlocks(BranchAt(0));
-  ASSERT_TRUE(blocks.has_value()) << blocks.error();
-  claims_.push_back(blocks->claim);
-  // Its entry's claim is its own (the server's ClaimsOf): not another
-  // holder its spill leaves out.
-  const rt::StateHandle claim = blocks->claim;
-  llm_->set_entry_claims(
-      [claim](const rt::Llm::Branch&) { return std::vector<rt::StateHandle>{claim}; });
-  const auto sizes = llm_->SpillSizesOf(BranchAt(0));
-  ASSERT_LT(sizes.writes, sizes.frees) << "its file holds its unchanged blocks";
-  std::uint64_t bound = 0;
-  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t most, bool, std::uint64_t) {
-    bound = most;
-    return false;  // as the server refuses a store spill past it
-  });
-  ASSERT_TRUE(llm_->MovesOntoStore(BranchAt(0)));
-  EXPECT_FALSE(llm_->SpillOntoStore(BranchAt(0)));
-  EXPECT_EQ(bound, sizes.writes) << "no more than its file's spill writes";
-  // The whole state on the store would write more: the file decides.
-  auto plan = Prepare(blocks->claim, longer);
-  ASSERT_TRUE(plan.has_value()) << plan.error();
-  EXPECT_GT(plan->held.new_bytes, bound);
-  EXPECT_GT(bound, 0U) << "its appended rows are written";
-  llm_->set_onto_store({});
-  llm_->set_entry_claims({});
-}
-
-// R5b2f2 (R5b2f1 review residual): a fork mapping blocks of a source spilled
-// to its file moves onto the store too, reserving and charging any unsaved
-// orphaned-home write-backs and releasing clean orphaned homes unwritten.
-TEST_F(EntrySpillTest, AForkOfASpilledSourceMovesOntoTheStoreAndReleasesOrphanedHomes) {
-  const auto tokens = Prompt(kTokens, 25);
-  std::vector<float> head;
-  std::uint32_t reused = 0;
-  Open({&BranchAt(0)});
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
-  Close();
-  auto longer = tokens;
-  const auto more = Prompt(40, 26);
-  longer.insert(longer.end(), more.begin(), more.end());
-  Open({&BranchAt(1)});
-  ASSERT_TRUE(BranchAt(1).PreparePrompt(longer, 0, head, reused));
-  Close();
-  ASSERT_EQ(reused, kTokens) << "forked from its idle peer";
-  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());  // no hook: its file
-  ASSERT_TRUE(BranchAt(0).spilled());
-  const auto sizes = llm_->SpillSizesOf(BranchAt(1));
-  ASSERT_GT(sizes.orphaned_writes, 0U) << "source left unsaved blocks behind for the fork";
-  llm_->set_spill_writes({.charge =
-                              [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t) {
-                                return budget_->TryCharge(bytes, SpillWriteBudget::Clock::now());
-                              },
-                          .admits = {},
-                          .wrote = {},
-                          .pressure = {}});
-  const std::uint64_t avail_before = Available();
-  int asked = 0;
-  std::uint64_t reserved = 999;
-  llm_->set_onto_store(
-      [&](rt::Llm::Branch& branch, std::uint64_t, bool, std::uint64_t reserved_writes) {
-        ++asked;
-        EXPECT_EQ(&branch, &BranchAt(1));
-        reserved = reserved_writes;
-        return true;
-      });
-  EXPECT_TRUE(llm_->MovesOntoStore(BranchAt(1))) << "orphaned homes are charged and released";
-  const auto occupancy = [&]() {
-    std::uint64_t total = 0;
-    EXPECT_TRUE(node_->Call(
-        [&]() -> en::Status {
-          total = node_->catalog().OccupancyOf(node_->domain()).Total().value();
-          return {};
-        },
-        "the test's occupancy"));
-    return total;
-  };
-  const std::uint64_t before = occupancy();
-  const auto stats_before = llm_->spill_stats();
-  ASSERT_TRUE(llm_->SpillIdle(BranchAt(1)).has_value());
-  EXPECT_EQ(asked, 1);
-  EXPECT_EQ(reserved, sizes.orphaned_writes);
-  EXPECT_EQ(avail_before - Available(), sizes.orphaned_writes);
-  EXPECT_EQ(llm_->spill_stats().onto_store, stats_before.onto_store + 1);
-  EXPECT_FALSE(BranchAt(1).spilled()) << "moved onto the store, not its file";
-  EXPECT_EQ(before - occupancy(), sizes.frees)
-      << "its own blocks and the source's it alone kept, all released";
-  llm_->set_spill_writes({});
+  EXPECT_EQ(reused, kTokens);
   llm_->set_onto_store({});
 }
 
@@ -713,7 +628,7 @@ class SnapshotEntrySpillTest : public EntrySpillTest {
     rt::EntryMeta meta = Meta();
     meta.restore.rule = rt::RestorePoints::Rule::kSnapshots;
     meta.restore.snapshots = {count};
-    meta.count = count;
+    meta.stages = {{.count = count}};
     return meta;
   }
 };
@@ -756,8 +671,8 @@ TEST_F(SnapshotEntrySpillTest, ASnapshotEntrySpillsPacksRestoresAndDedupesShared
   EXPECT_EQ(plan->read_bytes, expected_bytes);
   const auto parsed = rt::ParseEntryMeta(plan->spec.meta);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
-  EXPECT_TRUE(parsed->packed);
-  EXPECT_EQ(parsed->count, kTokens);
+  EXPECT_TRUE(parsed->any_packed());
+  EXPECT_EQ(parsed->count(), kTokens);
 
   const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
   ASSERT_NE(spilled.store, 0U);
@@ -928,7 +843,7 @@ TEST_F(EntrySpillTest, APackedPerPositionPrefixEntrySpillsAndRestoresExactly) {
   meta.entry_class = rt::EntryClass::kPrefix;
   meta.restore = {
       .rule = rt::RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {kTokens}};
-  meta.count = static_cast<std::uint32_t>(kTokens);
+  meta.stages = {{.count = static_cast<std::uint32_t>(kTokens)}};
   auto plan =
       llm_->PrepareEntrySpill(snapped->claim, prefix, rt::serving_support::NowUnixMs(), meta);
   ASSERT_TRUE(plan.has_value()) << plan.error();
@@ -1013,16 +928,20 @@ TEST_F(EntrySpillTest, DetachedPrefixSnapshotSurvivesConversationMoveOntoStore) 
   ASSERT_TRUE(lead.has_value());
   const rt::RetainedEntry* e = retention->index().Get(lead->id);
   ASSERT_NE(e, nullptr);
-  auto plan =
-      llm_->PrepareEntrySpill(lead->claim, e->tokens, rt::serving_support::NowUnixMs(),
-                              rt::EntryMeta{.entry_class = e->entry_class,
-                                            .domain = domain,
-                                            .restore = e->restore,
-                                            .input_end = e->input_end,
-                                            .scope = e->scope,
-                                            .affinity = e->affinity,
-                                            .count = static_cast<std::uint32_t>(lead->count),
-                                            .blocks = {}});
+  std::vector<rt::EntryStageMeta> stages;
+  if (!lead->stage_counts.empty()) {
+    for (const std::uint32_t sc : lead->stage_counts) stages.push_back({.count = sc});
+  } else {
+    stages.push_back({.count = static_cast<std::uint32_t>(lead->count)});
+  }
+  auto plan = llm_->PrepareEntrySpill(lead->claim, e->tokens, rt::serving_support::NowUnixMs(),
+                                      rt::EntryMeta{.entry_class = e->entry_class,
+                                                    .domain = domain,
+                                                    .restore = e->restore,
+                                                    .input_end = e->input_end,
+                                                    .scope = e->scope,
+                                                    .affinity = e->affinity,
+                                                    .stages = std::move(stages)});
   ASSERT_TRUE(plan.has_value()) << plan.error();
   const auto res = llm_->WriteEntrySpill(std::move(*plan));
   ASSERT_NE(res.store, 0U);
@@ -1094,6 +1013,127 @@ TEST_F(EntrySpillTest, PrefixEntryIgnoresDisabledFileCheckpointsAndFallsBackOnFa
   Close();
   EXPECT_TRUE(hook_ran);
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+}
+
+// M6 R5b2f3: a corrupt block during branch restore (RestoreSpilled ->
+// RestoreBranchFromStore) drops the orphaned store entry, clears non-held
+// history/state, and lets the next turn recompute cleanly without error.
+TEST_F(EntrySpillTest, ACorruptBlockOnBranchRestoreDropsStoreEntryAndRecomputes) {
+  const auto tokens = Prompt(kTokens, 41);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  ASSERT_EQ(reused, 0U);
+  const auto expected_head = head;
+
+  auto plan = llm_->PrepareBranchSpill(BranchAt(0), rt::serving_support::NowUnixMs());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto res = llm_->WriteBranchSpill(BranchAt(0), std::move(*plan), /*drop_state=*/true);
+  ASSERT_NE(res.store, 0U);
+  ASSERT_TRUE(BranchAt(0).store_entry_evicted());
+  ASSERT_EQ(BranchAt(0).store_entry(), res.store);
+  ASSERT_EQ(llm_->ResidentStateBytes(BranchAt(0)), 0U);
+
+  // Corrupt the stored block bytes on disk.
+  std::fstream slab(Slab(), std::ios::in | std::ios::out | std::ios::binary);
+  for (std::uint64_t at = 0; at < fs::file_size(Slab()); at += kExtent) {
+    slab.seekg(static_cast<std::streamoff>(at + 4096));
+    char byte = 0;
+    slab.read(&byte, 1);
+    slab.seekp(static_cast<std::streamoff>(at + 4096));
+    byte = static_cast<char>(byte ^ 0x5a);
+    slab.write(&byte, 1);
+  }
+  slab.close();
+
+  // Continuing turn sees the corrupt block during RestoreSpilled ->
+  // RestoreBranchFromStore, cleans up the branch and drops the orphaned store
+  // entry, and returns cleanly ready to recompute from start.
+  auto next = tokens;
+  next.push_back(77);
+  ended_.clear();
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(next, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(BranchAt(0).store_entry(), 0U);
+  EXPECT_FALSE(BranchAt(0).store_entry_evicted());
+  EXPECT_EQ(store_->Find(res.store), nullptr);
+  EXPECT_NE(std::ranges::find_if(ended_,
+                                 [&](const auto& p) {
+                                   return p.first == res.store &&
+                                          p.second == MissReason::kIntegrityFailure;
+                                 }),
+            ended_.end());
+  // Recomputing the original prompt yields the exact expected head logits.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(head, expected_head);
+}
+
+// M6 R5b2f3: an own resting entry on a branch survives WriteBranchSpill's
+// eviction (detached via kLost before ReleaseIdleStateFor sends kEnded),
+// while the branch's store entry stays marked clean.
+TEST_F(EntrySpillTest, ARestingEntrySurvivesBranchStoreSpill) {
+  const auto tokens = Prompt(kTokens, 52);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  auto blocks = llm_->PublishBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  ASSERT_TRUE(blocks->own);
+  claims_.push_back(blocks->claim);
+
+  auto retention = rt::ServingRetention::Create(
+      rt::RetentionBounds{.min_prefix_tokens = 256}, std::uint64_t{1} << 34U, kExtent,
+      [this](rt::StateHandle claim) {
+        std::ignore = node_->Call(
+            [&]() -> en::Status {
+              std::ignore = node_->catalog().DropClaim(llmp::catalog::ClaimFromHandle(claim));
+              return {};
+            },
+            "dropping retention test claim");
+      });
+  ASSERT_TRUE(retention.has_value());
+  llm_->set_source_change([&](const rt::Llm::Branch& b, rt::SourceChange change) {
+    retention->Changed(b.model().SourceOf(b), change);
+  });
+  const auto now = rt::RetentionClock::now();
+  const rt::PrefixDomain domain{
+      .artifact_id = llm_->ArtifactId(), .plan_id = llm_->KeptLayout(), .conditioning = {}};
+  const auto adm = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                       .scope = "s",
+                                                       .tokens = tokens,
+                                                       .affinity = std::nullopt,
+                                                       .mode = rt::RetainMode::kRetain,
+                                                       .context_compacted = false},
+                                    now);
+  ASSERT_TRUE(adm.has_value());
+  const rt::EntrySource src = llm_->SourceOf(BranchAt(0));
+  ASSERT_TRUE(retention->Retire(
+      adm->id,
+      rt::Continuation{.publication = {.tokens = tokens, .restore = {}, .state = 0},
+                       .input_end = tokens.size()},
+      src, *blocks, now));
+  claims_.pop_back();  // owned by retention now
+
+  auto plan = llm_->PrepareBranchSpill(BranchAt(0), rt::serving_support::NowUnixMs());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto res = llm_->WriteBranchSpill(BranchAt(0), std::move(*plan), /*drop_state=*/true);
+  ASSERT_NE(res.store, 0U);
+  EXPECT_TRUE(BranchAt(0).store_entry_clean());
+  EXPECT_TRUE(BranchAt(0).store_entry_evicted());
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(MissReason::kEvicted)], 0U);
+  EXPECT_EQ(retention->Outlived(llm_.get()).size(), 1U);
+  llm_->set_source_change({});
+  retention->ReleaseClaims();
+  llm_->runner().slots().CollectRetiredState();
 }
 
 // M6 R5b2f2: a multi-stage entry (per-position target + packed MTP snapshot +
@@ -1183,7 +1223,6 @@ TEST_F(MultiStageEntrySpillTest, AMultiStageEntrySpillsAndRestoresExactly) {
   meta.domain.plan_id = llm_->KeptLayout();
   meta.restore.rule = rt::RestorePoints::Rule::kSnapshots;
   meta.restore.snapshots = {tokens.size()};
-  meta.count = static_cast<std::uint32_t>(tokens.size());
   for (const std::uint32_t sc : blocks->stage_counts) meta.stages.push_back({.count = sc});
 
   auto plan =
@@ -1200,7 +1239,6 @@ TEST_F(MultiStageEntrySpillTest, AMultiStageEntrySpillsAndRestoresExactly) {
   auto parsed = rt::ParseEntryMeta(stored->meta);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
   EXPECT_EQ(parsed->stages.size(), llm_->runner().slots().stages());
-  EXPECT_TRUE(parsed->blocks.empty());
   EXPECT_TRUE(parsed->stages[0].packed) << "SnapshotEntryBlocks packs stage 0's tail";
   EXPECT_TRUE(parsed->stages[1].packed) << "MTP drafter stage is packed";
   EXPECT_FALSE(parsed->stages[2].packed) << "unsettled block drafter claims nothing";
@@ -1251,6 +1289,129 @@ TEST_F(MultiStageEntrySpillTest, AMultiStageEntrySpillsAndRestoresExactly) {
   auto bad_plan =
       llm_->PrepareEntrySpill(blocks->claim, tokens, rt::serving_support::NowUnixMs(), bad_meta);
   EXPECT_FALSE(bad_plan.has_value()) << "wrong stage count must be refused";
+}
+
+// M6 R5b2f3: a 3-stage entry whose middle stage (packed MTP) is skipped during
+// a partial-position restore still advances shared_base/private_base so the
+// trailing stage (stage 2) reads its own blocks instead of stage 1's.
+TEST_F(MultiStageEntrySpillTest, ASkippedMiddlePackedStageStillAdvancesBlockBaseForLaterStage) {
+  ASSERT_EQ(llm_->runner().slots().stages(), 3U);
+  const auto tokens = Prompt(kTokens, 77);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  auto blocks = llm_->SnapshotEntryBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  claims_.push_back(blocks->claim);
+  ASSERT_EQ(blocks->stage_counts.size(), 3U);
+  const std::uint32_t s0_count = blocks->stage_counts[0];
+  const std::uint32_t s1_count = blocks->stage_counts[1];
+  ASSERT_GT(s1_count, 0U);
+
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+
+  rt::EntryMeta meta;
+  meta.domain.artifact_id = llm_->ArtifactId();
+  meta.domain.plan_id = llm_->KeptLayout();
+  meta.restore.rule = rt::RestorePoints::Rule::kSnapshots;
+  meta.restore.snapshots = {s0_count};
+  for (const std::uint32_t sc : blocks->stage_counts) meta.stages.push_back({.count = sc});
+
+  auto plan =
+      llm_->PrepareEntrySpill(blocks->claim, tokens, rt::serving_support::NowUnixMs(), meta);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  const auto* stored = store_->Find(spilled.store);
+  ASSERT_NE(stored, nullptr);
+  auto parsed = rt::ParseEntryMeta(stored->meta);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  ASSERT_EQ(parsed->stages.size(), 3U);
+  ASSERT_TRUE(parsed->stages[1].packed);
+  ASSERT_GT(parsed->stages[1].shared_blocks + parsed->stages[1].private_blocks, 0U);
+
+  // Build a 3-stage store entry where stage 0 is per-position (so `partial`
+  // is admissible), stage 1 is packed at `s1_count` (skipped at `partial`),
+  // and stage 2 is packed at `partial` with distinct block bytes placed
+  // strictly after stage 1's blocks.
+  const std::uint32_t partial = 256;
+  ASSERT_LT(partial, s1_count);
+  auto s2_plan =
+      llm_->runner().slots().EntryRestorePlan(/*stage=*/2, partial, /*force_packed=*/true);
+  ASSERT_TRUE(s2_plan.has_value()) << s2_plan.error();
+  std::vector<std::uint64_t> s2_blocks;
+  for (std::size_t p = 0; p < s2_plan->pack_extents; ++p) s2_blocks.push_back(p);
+  rt::EntryMeta m3 = *parsed;
+  m3.restore.rule = rt::RestorePoints::Rule::kAnyPosition;
+  m3.restore.snapshots.clear();
+  m3.stages[0].packed = false;
+  m3.stages[2].count = partial;
+  m3.stages[2].packed = true;
+  m3.stages[2].shared_blocks = 0;
+  m3.stages[2].private_blocks = static_cast<std::uint32_t>(s2_blocks.size());
+  m3.stages[2].blocks = s2_blocks;
+  const std::uint32_t total_shared =
+      m3.stages[0].shared_blocks + m3.stages[1].shared_blocks + m3.stages[2].shared_blocks;
+  const std::uint32_t total_private =
+      m3.stages[0].private_blocks + m3.stages[1].private_blocks + m3.stages[2].private_blocks;
+  auto reads = store_->BeginRestore(
+      spilled.store, {.shared_blocks = stored->shared_blocks, .with_private = true, .blocks = {}});
+  ASSERT_TRUE(reads.has_value()) << spill::ToString(reads.error());
+  std::vector<std::vector<std::byte>> shared_bytes(total_shared, std::vector<std::byte>(kExtent));
+  std::vector<std::vector<std::byte>> private_bytes(total_private, std::vector<std::byte>(kExtent));
+  for (const auto& t : *reads) {
+    auto& dst = t.shared ? shared_bytes[t.index] : private_bytes[t.index];
+    ASSERT_EQ(::pread(t.fd, dst.data(), kExtent, static_cast<off_t>(t.offset)),
+              static_cast<ssize_t>(kExtent));
+    store_->EndRead(t.slot);
+  }
+  for (std::size_t p = 0; p < s2_blocks.size(); ++p) {
+    std::ranges::fill(private_bytes[m3.stages[0].private_blocks + m3.stages[1].private_blocks + p],
+                      std::byte{0x42});
+  }
+  std::vector<spill::BlockKey> shared_keys;
+  shared_keys.reserve(total_shared);
+  for (std::uint32_t i = 0; i < total_shared; ++i) {
+    shared_keys.push_back({.incarnation = 1, .lineage = 1000 + i, .generation = 1});
+  }
+  const auto now_ms = rt::serving_support::NowUnixMs();
+  auto begun = store_->BeginSpill({.artifact = llm_->ArtifactId(),
+                                   .layout = llm_->KeptLayout(),
+                                   .tokens = tokens,
+                                   .used_unix_ms = now_ms,
+                                   .shared = std::move(shared_keys),
+                                   .private_blocks = total_private,
+                                   .meta = rt::EncodeEntryMeta(m3)},
+                                  *budget_, SpillWriteBudget::Clock::now(), now_ms);
+  ASSERT_TRUE(begun.has_value()) << spill::ToString(begun.error());
+  for (const auto& w : begun->writes) {
+    const auto& src = w.shared ? shared_bytes[w.index] : private_bytes[w.index];
+    ASSERT_EQ(::pwrite(w.fd, src.data(), kExtent, static_cast<off_t>(w.offset)),
+              static_cast<ssize_t>(kExtent));
+    std::ignore = store_->FinishWrite(w.slot, spill::WriteOutcome::kDone, *budget_,
+                                      llmp::base::Xxh3_128(src));
+  }
+  ASSERT_NE(store_->Find(begun->entry), nullptr);
+  ASSERT_EQ(store_->Find(begun->entry)->state, spill::EntryState::kSpilled);
+
+  // Restore at `partial`: stage 0 restores `partial`, stage 1 (packed, count
+  // `s1_count != partial`) is SKIPPED, stage 2 (packed, count `partial`)
+  // MUST advance past stage 1's block indices and restore its own 0x42 block.
+  auto prompt = tokens;
+  const std::array<std::uint32_t, 3> stage_counts{s0_count, s1_count, partial};
+  llm_->OfferEntry(BranchAt(1), 0, prompt, partial, s0_count, begun->entry, stage_counts);
+  ended_.clear();
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+  Close();
+  EXPECT_EQ(reused, partial) << "stage 2 must read past skipped stage 1's block base";
+  EXPECT_EQ(llm_->entry_restores(), 1U);
+  EXPECT_EQ(llm_->partial_entry_restores(), 1U);
+  EXPECT_TRUE(ended_.empty());
 }
 
 }  // namespace

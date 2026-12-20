@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// What a retained entry spilled onto the entry store (runtime/spill_store.h)
-// carries of its own beside its blocks (M6 R5b2c, spill::EntrySpec::meta):
-// its retention identity (class, prefix domain, restore points, scope,
-// input end, release affinity hashes) and where each of its store blocks
-// lies in its state (its state's region extent, in the store's block
-// order: its shared lineage, then its private blocks), and the count its
-// blocks hold. Kept verbatim in the entry's record, so the next process can
-// register it again (startup adoption) and restore it into a branch. No
-// prompt text: the tokens are the record's own, as before; affinity is the
-// keyed hash the ledger already holds (D-045).
+// What an entry spilled onto the entry store (runtime/spill_store.h)
+// carries of its own beside its blocks (M6 R5b2c, R5b2f3,
+// spill::EntrySpec::meta): its retention identity (class, prefix domain,
+// restore points, scope, input end, release affinity hashes) and per-stage
+// state description (`stages`: always non-empty, stage 0 is the target;
+// each stage carries its sealed count, packing flag, shared/private block
+// counts, and region/pack-order block indices in store order).
+//
+// Conversation spills (`conversation == true`, R5b2f3) carry the slot and
+// saved DraftSchedule words so non-entry, snapshot-contract, paused-request,
+// swap and eviction write-backs share the one durable entry store format.
 //
 // The encoding is strict JSON in a string the record quotes: an object of
 // exactly its fields, parsed with bounds, anything else refused (the entry
@@ -19,8 +20,11 @@
 #ifndef LLMP_RUNTIME_ENTRY_META_H_
 #define LLMP_RUNTIME_ENTRY_META_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,11 +49,27 @@ struct EntryMeta {
   std::size_t input_end = 0;
   std::string scope;
   std::optional<Affinity> affinity;
-  std::uint32_t count = 0;            // the positions its blocks hold
-  std::vector<std::uint64_t> blocks;  // each store block's region (or pack order) index
-  bool packed = false;                // R5b5: private blocks hold packed snapshot copies
-  // R5b2f2: per-stage metadata for multi-stage entries (empty for single-stage).
+  // Unified per-stage description (always non-empty; stage 0 is the target).
   std::vector<EntryStageMeta> stages{};
+  // R5b2f3: true for a branch conversation spill (snapshot-contract,
+  // past-/no-entry, paused-request, swap/eviction write-back) not registered
+  // in RetentionIndex.
+  bool conversation = false;
+  std::uint32_t slot = 0;
+  std::vector<std::uint64_t> decoding{};  // DraftSchedule::Save() words when conversation is true
+
+  std::uint32_t count() const noexcept { return stages.empty() ? 0U : stages[0].count; }
+  bool any_packed() const noexcept { return std::ranges::any_of(stages, &EntryStageMeta::packed); }
+  std::size_t total_shared() const noexcept {
+    std::size_t sum = 0;
+    for (const auto& s : stages) sum += s.shared_blocks;
+    return sum;
+  }
+  std::size_t total_private() const noexcept {
+    std::size_t sum = 0;
+    for (const auto& s : stages) sum += s.private_blocks;
+    return sum;
+  }
 };
 
 std::string EncodeEntryMeta(const EntryMeta& meta);

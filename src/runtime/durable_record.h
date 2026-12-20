@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// What the runtime's durable records share (D-105's kept conversations,
-// runtime/kept_record.h; D-055's spill manifest, runtime/spill_store.h):
-// strict JSON objects written whole, sealed with the XXH3-128 of their text
-// as a final `"digest"` member (a corruption and consistency check, not a
-// MAC), and read back member by member with every field's type checked.
+// What the runtime's durable records share (D-055's spill manifest,
+// runtime/spill_store.h, D-105 as amended): strict JSON objects written
+// whole, sealed with the XXH3-128 of their text as a final `"digest"`
+// member (a corruption and consistency check, not a MAC), and read back
+// member by member with every field's type checked.
 // Vendor-free and host-only.
 
 #ifndef LLMP_RUNTIME_DURABLE_RECORD_H_

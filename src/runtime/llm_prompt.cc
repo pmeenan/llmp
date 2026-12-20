@@ -35,13 +35,11 @@
 #include "platform/files.h"
 #include "platform/kept_files.h"
 #include "runtime/intake_limits.h"
-#include "runtime/kept_record.h"
 #include "runtime/llm_internal.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
-#include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
 #include "tokenizer/tokenizer.h"
 
@@ -490,6 +488,7 @@ Status Llm::PromptSession::CompleteChunk(std::uint32_t rows, double wall_seconds
     return Fail(std::move(error));
   }
   branch_.history_.insert(branch_.history_.end(), tokens_.begin() + at, tokens_.begin() + end);
+  model_.MarkStoreEntryDirty(branch_);
   branch_.history_used_ = Clock::now();
   run_.end = end;
   ++run_.chunks;
@@ -656,7 +655,6 @@ Status Llm::RunPromptWave(std::span<PromptSession* const> sessions,
   auto prepared = std::span(storage).first(count);
   if (prepared.empty()) return {};
   std::ranges::sort(prepared, {}, [this](const auto& unit) { return BranchIndex(*unit.branch); });
-  const StateKeeper::Quiet quiet(kept_.keeper);
   if (auto ran = RunPreparedPrefillWave(prepared); !ran) {
     fail_cohort(ran.error());
     return ran;
@@ -802,7 +800,6 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
     const auto end = at + rows;
     const auto hint = NextPrefillHint(end);
     const auto started = Clock::now();
-    const StateKeeper::Quiet quiet(model_.kept_.keeper);  // records' hashing waits
     // Scalar sessions carry the same authoritative continuation facts as a
     // shared prompt wave, including scoring/speculative sessions that cannot
     // join the public RunPromptWave entry point.
@@ -871,8 +868,6 @@ Status Llm::Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::v
                     const PrefillGoOn& go_on, PrefillRun* run) {
   CheckIdleGeneration(branch);
   const HistoryFundingGuard funding(branch.funding_history_);
-  // Records' hashing waits while the prompt prefills (StateKeeper::Quiet).
-  const StateKeeper::Quiet quiet(kept_.keeper);
   branch.capacity_refused_ = false;
   if (branch.needs_clear_) {
     if (auto r = Clear(branch); !r) {

@@ -1065,9 +1065,14 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
                      .input_end = 7,
                      .scope = "scope",
                      .affinity = rt::Affinity{.session = {1, 2, 255}, .agent = std::nullopt},
-                     .count = 12,
-                     .blocks = {0, 8, 3},
-                     .packed = true};
+                     .stages = {{.count = 12,
+                                 .packed = true,
+                                 .shared_blocks = 2,
+                                 .private_blocks = 1,
+                                 .blocks = {0, 8, 3}}},
+                     .conversation = false,
+                     .slot = 0,
+                     .decoding = {}};
   const std::string text = rt::EncodeEntryMeta(meta);
   auto parsed = rt::ParseEntryMeta(text);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
@@ -1079,17 +1084,18 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   EXPECT_EQ(parsed->scope, "scope");
   ASSERT_TRUE(parsed->affinity.has_value());
   EXPECT_EQ(*parsed->affinity, *meta.affinity);
-  EXPECT_EQ(parsed->count, 12U);
-  EXPECT_EQ(parsed->blocks, meta.blocks);
-  EXPECT_TRUE(parsed->packed);
+  EXPECT_EQ(parsed->count(), 12U);
+  EXPECT_EQ(parsed->stages, meta.stages);
+  EXPECT_TRUE(parsed->any_packed());
+  EXPECT_FALSE(parsed->conversation);
   meta.affinity->agent = rt::AffinityHash{7};
   meta.entry_class = rt::EntryClass::kPrefix;
-  meta.packed = false;
+  meta.stages[0].packed = false;
   parsed = rt::ParseEntryMeta(rt::EncodeEntryMeta(meta));
   ASSERT_TRUE(parsed.has_value());
   EXPECT_EQ(*parsed->affinity, *meta.affinity);
   EXPECT_EQ(parsed->entry_class, rt::EntryClass::kPrefix);
-  EXPECT_FALSE(parsed->packed);
+  EXPECT_FALSE(parsed->any_packed());
   for (const std::string_view bad :
        {std::string_view("not json"), std::string_view("{}"), std::string_view("[]")}) {
     EXPECT_FALSE(rt::ParseEntryMeta(bad).has_value()) << bad;
@@ -1103,11 +1109,10 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   std::string bad_packed = text;
   bad_packed.replace(bad_packed.find(R"("packed":true)"), 13, R"("packed":1)");
   EXPECT_FALSE(rt::ParseEntryMeta(bad_packed).has_value());
-  // R5b2f2: multi-stage metadata round-trips and refuses malformed objects.
+  // Multi-stage metadata round-trips and refuses malformed objects.
   meta.stages = {
       {.count = 12, .packed = false, .shared_blocks = 2, .private_blocks = 1, .blocks = {0, 1, 2}},
       {.count = 8, .packed = true, .shared_blocks = 1, .private_blocks = 1, .blocks = {0, 0}}};
-  meta.blocks.clear();
   const std::string ms_text = rt::EncodeEntryMeta(meta);
   parsed = rt::ParseEntryMeta(ms_text);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
@@ -1119,6 +1124,22 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   const std::size_t pos = extra_stage_field.find(R"("stages":[{)") + 11;
   extra_stage_field.insert(pos, R"("x":1,)");
   EXPECT_FALSE(rt::ParseEntryMeta(extra_stage_field).has_value());
+  // Empty stages refused.
+  rt::EntryMeta empty_stages = meta;
+  empty_stages.stages.clear();
+  EXPECT_FALSE(rt::ParseEntryMeta(rt::EncodeEntryMeta(empty_stages)).has_value());
+  // Conversation spill metadata round-trips and refuses on retention entries.
+  rt::EntryMeta conv = meta;
+  conv.conversation = true;
+  conv.slot = 2;
+  conv.decoding = {1, 2, 3};
+  parsed = rt::ParseEntryMeta(rt::EncodeEntryMeta(conv));
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_TRUE(parsed->conversation);
+  EXPECT_EQ(parsed->slot, 2U);
+  EXPECT_EQ(parsed->decoding, conv.decoding);
+  conv.conversation = false;
+  EXPECT_FALSE(rt::ParseEntryMeta(rt::EncodeEntryMeta(conv)).has_value());
 }
 
 TEST_F(ServingRetentionTest, PublishPrefixRefreshesAndSurvivesBranchEnd) {

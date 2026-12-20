@@ -1175,7 +1175,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool RequestLeases(std::uint32_t stream, catalog::ExtentId extent) const;
   // How many requests are open (any stream), from any thread: a snapshot
   // the driver updates as requests open and end (a background worker's
-  // "is the node busy", runtime/state_keeper.h SetBusy).
+  // "is the node busy").
   std::size_t open_requests() const noexcept {
     return open_requests_.load(std::memory_order_acquire);
   }

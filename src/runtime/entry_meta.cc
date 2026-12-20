@@ -130,19 +130,6 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
     out += "null";
   }
   out += ',';
-  durable::AppendKey("count", out);
-  durable::AppendNumber(meta.count, out);
-  out += ',';
-  durable::AppendKey("blocks", out);
-  out += '[';
-  for (std::size_t i = 0; i < meta.blocks.size(); ++i) {
-    if (i != 0) out += ',';
-    durable::AppendNumber(meta.blocks[i], out);
-  }
-  out += "],";
-  durable::AppendKey("packed", out);
-  out += meta.packed ? "true" : "false";
-  out += ',';
   durable::AppendKey("stages", out);
   out += '[';
   for (std::size_t s = 0; s < meta.stages.size(); ++s) {
@@ -169,6 +156,19 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
     }
     out += "]}";
   }
+  out += "],";
+  durable::AppendKey("conversation", out);
+  out += meta.conversation ? "true" : "false";
+  out += ',';
+  durable::AppendKey("slot", out);
+  durable::AppendNumber(meta.slot, out);
+  out += ',';
+  durable::AppendKey("decoding", out);
+  out += '[';
+  for (std::size_t i = 0; i < meta.decoding.size(); ++i) {
+    if (i != 0) out += ',';
+    durable::AppendNumber(meta.decoding[i], out);
+  }
   out += "]}";
   return out;
 }
@@ -182,8 +182,8 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   if (!parsed) return Bad("is not JSON");
   const json::Value root = parsed->root();
   if (!durable::HasExactly(root, {"class", "artifact", "plan", "conditioning", "rule", "lowest",
-                                  "snapshots", "input_end", "scope", "session", "agent", "count",
-                                  "blocks", "packed", "stages"})) {
+                                  "snapshots", "input_end", "scope", "session", "agent", "stages",
+                                  "conversation", "slot", "decoding"})) {
     return Bad("is not an object of its fields");
   }
   EntryMeta out;
@@ -217,23 +217,15 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
       rule == "any" ? RestorePoints::Rule::kAnyPosition : RestorePoints::Rule::kSnapshots;
   const auto lowest = durable::Unsigned(At(root, "lowest"));
   const auto input_end = durable::Unsigned(At(root, "input_end"));
-  const auto count = durable::Unsigned(At(root, "count"));
   const auto snapshots = Numbers(At(root, "snapshots"));
-  const auto blocks = Numbers(At(root, "blocks"));
-  if (!lowest || !input_end || !count || *count > std::numeric_limits<std::uint32_t>::max() ||
-      !snapshots || !blocks) {
+  if (!lowest || !input_end || !snapshots) {
     return Bad("has a bad number");
   }
   out.restore.lowest_resume = *lowest;
   out.restore.snapshots.assign(snapshots->begin(), snapshots->end());
   out.input_end = *input_end;
-  out.count = static_cast<std::uint32_t>(*count);
-  out.blocks = *blocks;
-  const json::Value packed = At(root, "packed");
-  if (!packed.is_bool()) return Bad("has a bad packed flag");
-  out.packed = packed.boolean();
   const json::Value stages = At(root, "stages");
-  if (!stages.is_array()) return Bad("has no stages list");
+  if (!stages.is_array() || stages.size() == 0) return Bad("has no stages");
   for (std::size_t i = 0; i < stages.size(); ++i) {
     const json::Value s = stages.at(i);
     if (!durable::HasExactly(s, {"count", "packed", "shared", "private", "blocks"})) {
@@ -246,7 +238,8 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
     const auto sblocks = Numbers(At(s, "blocks"));
     if (!scount || *scount > std::numeric_limits<std::uint32_t>::max() || !spacked.is_bool() ||
         !sshared || *sshared > std::numeric_limits<std::uint32_t>::max() || !sprivate ||
-        *sprivate > std::numeric_limits<std::uint32_t>::max() || !sblocks) {
+        *sprivate > std::numeric_limits<std::uint32_t>::max() || !sblocks ||
+        sblocks->size() != std::size_t{*sshared} + *sprivate) {
       return Bad("has a bad stage field");
     }
     out.stages.push_back({.count = static_cast<std::uint32_t>(*scount),
@@ -254,6 +247,19 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
                           .shared_blocks = static_cast<std::uint32_t>(*sshared),
                           .private_blocks = static_cast<std::uint32_t>(*sprivate),
                           .blocks = *sblocks});
+  }
+  if (out.stages[0].count == 0) return Bad("has an empty stage 0");
+  const json::Value conv = At(root, "conversation");
+  const auto slot = durable::Unsigned(At(root, "slot"));
+  const auto decoding = Numbers(At(root, "decoding"));
+  if (!conv.is_bool() || !slot || *slot > std::numeric_limits<std::uint32_t>::max() || !decoding) {
+    return Bad("has a bad conversation field");
+  }
+  out.conversation = conv.boolean();
+  out.slot = static_cast<std::uint32_t>(*slot);
+  out.decoding = *decoding;
+  if (!out.conversation && (!out.decoding.empty() || out.slot != 0)) {
+    return Bad("has conversation fields on a retention entry");
   }
   const json::Value session = At(root, "session");
   const json::Value agent = At(root, "agent");

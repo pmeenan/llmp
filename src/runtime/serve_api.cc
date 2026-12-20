@@ -233,24 +233,22 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           : api::DefaultHang(std::chrono::seconds(client_limits.stall_seconds));
   HangLadder ladder(hang, Clock::now());
   ladder.set_log([log](std::string_view line) { Say(log, std::string(line)); });
-  // What can be kept is kept first, briefly (D-105): the conversation
-  // records already queued are written (their spill files are whole on
-  // disk); nothing new is spilled, since the device may be what hangs.
+  // Hang recovery's last resort runs on the watchdog thread, which does not
+  // own `SpillStore` or `spill_writes_` (driver-owned without a lock): nothing
+  // new is spilled or persisted here, since both the device and the driver
+  // may be what hangs.
   std::atomic<Server*> running{nullptr};
   ladder.set_last_resort([log, &running](const std::string& why) {
-    // The exit at the deadline, whatever blocks below (a drive that holds
-    // a record's write, a log that cannot be written): the keeping is
-    // bounded, never a wait on the hang itself.
+    // The exit at the deadline, whatever blocks below (a log that cannot be
+    // written): exit is bounded, never a wait on the hang itself.
     std::thread([] {
       std::this_thread::sleep_for(kLastResortKeep + kLastResortExitSlack);
       std::_Exit(kExitFailure);
     }).detach();
     Say(log, why);
     std::ignore = platform::NotifyServiceManager("STATUS=exiting after a confirmed hang");
-    if (Server* server = running.load(); server != nullptr) {
-      const bool kept = server->DrainKept(Clock::now() + kLastResortKeep);
-      Say(log, kept ? "the conversation records queued were written"
-                    : "some conversation records queued were not written in time");
+    if (running.load() != nullptr) {
+      Say(log, "skipping entry-store persistence on hang recovery's watchdog thread");
     }
     Say(log, "exiting for the supervisor to restart the runtime (hang recovery's last resort)");
     std::_Exit(kExitFailure);

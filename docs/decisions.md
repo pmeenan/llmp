@@ -3135,6 +3135,27 @@ SHA-256, computed inline with turn-checkpoint writes and verified before branch
 mutation on restore ([evidence](experiments/m35-xxh3-integrity/README.md)).
 Prepared artifacts retain SHA-256 under D-054.
 
+**Amended 2026-12-19 (M6 R5b2f3, retired into the unified entry spill store).**
+The per-slot spill files (`conversations/<artifact>/slot-N.state`,
+`slot-N.stage-S.state`), `StateKeeper` (`src/runtime/state_keeper.{h,cc}`), and
+the `llmp-kept-conversation` record (`src/runtime/kept_record.{h,cc}`) are
+retired. One durable spill format remains: the entry spill store (`entries/`,
+`src/runtime/spill_store.{h,cc}`, `src/runtime/entry_meta.{h,cc}`), unified on
+per-stage `EntryMeta::stages` with `conversation`, `slot`, and `decoding`
+fields for whole-branch conversation spills (snapshot-contract, past-/no-entry,
+paused-request, and swap/eviction write-backs). Every durable entry is
+digest-checked on restore with XXH3-128, gated by the device-agnostic spill
+write budget (D-055 as amended 2026-12-17: value gate and capacity-proportional
+bucket, charged and refunded authoritatively by `SpillStore`), re-adopted at
+startup when `keep_across_restart` is true, and deleted at startup otherwise.
+`conversations/.reasoning_sig_key` remains solely for encrypted reasoning
+signature continuity across restarts; `platform/kept_files.{h,cc}` and
+`engine::LiveState::RegisterSpill` remain as generic private-file and
+engine-level pager primitives; in-process fallback per-slot spills remain
+only when `entry_store_` is absent (non-service commands or
+`spill_budget_ == 0`). At startup, legacy `conversations/<artifact>/`
+subdirectories are removed (symlinks skipped; `.reasoning_sig_key` preserved).
+
 **Reopen if** adoption's hashing costs a start too much on large states
 (then keep per-extent digests incrementally), an upgrade must keep
 conversations (then a cross-version reader), or shared-prefix entries

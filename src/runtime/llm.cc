@@ -40,11 +40,11 @@
 #include "execution/draft_schedule.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
+#include "platform/direct_io.h"
 #include "platform/files.h"
 #include "platform/host_probe.h"
 #include "platform/kept_files.h"
 #include "runtime/intake_limits.h"
-#include "runtime/kept_record.h"
 #include "runtime/llm_internal.h"
 #include "runtime/media_key.h"
 #include "runtime/model_settings.h"
@@ -52,7 +52,6 @@
 #include "runtime/prefix_key.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
-#include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
 #include "tokenizer/tokenizer.h"
 
@@ -60,10 +59,7 @@ namespace llmp::runtime {
 namespace {
 
 using serving_support::Error;
-using serving_support::KeptId;
-using serving_support::KeptRanges;
 using serving_support::kExtent;
-using serving_support::LiveRanges;
 using serving_support::Seconds;
 using serving_support::SteadyAt;
 using serving_support::UnixMs;
@@ -196,6 +192,7 @@ void Llm::PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, Memor
   }
   branch.history_.swap(tokens);
   std::swap(branch.history_charge_, charge);
+  branch.store_entry_clean_ = false;
   ReleaseTokens(tokens, charge);
 }
 
@@ -1531,38 +1528,6 @@ std::size_t Llm::ReusablePrefix(const Branch& branch, std::span<const std::int32
 
 // ------------------------------------------- conversations kept (D-105)
 
-void Llm::set_kept(Kept kept) {
-  kept_ = std::move(kept);
-  if (kept_.keeper == nullptr) {
-    SetStageSpillPlaces({});
-    return;
-  }
-  // Each slot's spill files named beneath the model's private directory
-  // (one a stage), kept as they are for the slots whose records validated.
-  SetStageSpillPlaces([dir = kept_.directory, adopt = kept_.adopt, files = kept_.files,
-                       spill = checkpoint_directory_](std::uint32_t slot, std::uint32_t stage) {
-    const auto at = std::ranges::find(adopt, slot);
-    const auto index = static_cast<std::size_t>(at - adopt.begin());
-    // A stage's file is kept only as the one its record names, which
-    // the start checked: without that identity it starts fresh.
-    std::optional<platform::FileIdentity> expect;
-    if (at != adopt.end() && index < files.size() && stage < files[index].size()) {
-      expect = serving_support::FileIdentityOf(files[index][stage]);
-    }
-    return engine::LiveState::SpillPlace{.directory = spill,
-                                         .dir = dir,
-                                         .name = kept::StateFileName(slot, stage),
-                                         .keep = expect.has_value(),
-                                         .expect = expect};
-  });
-}
-
-void Llm::Unkeep(const Branch& branch) {
-  if (kept_.keeper != nullptr) {
-    kept_.keeper->Invalidate(kept_.model, BranchIndex(branch));
-  }
-}
-
 bool Llm::SettleIdle(Branch& branch) {
   if (!OwedFor(branch)) {
     return true;
@@ -1571,216 +1536,11 @@ bool Llm::SettleIdle(Branch& branch) {
       !StateUsableFor(branch)) {
     return false;
   }
-  // Selected alone (no request holds the stream), its owed restore runs as
-  // the next job's would have: the same bytes, now.
   std::array<Branch*, 1> alone{&branch};
   if (auto selected = SelectBranches(alone); !selected) {
     return false;
   }
   return SettleFor(branch).has_value();
-}
-
-void Llm::KeepBranch(Branch& branch) {
-  if (kept_.keeper == nullptr || branch.history_.empty() || branch.needs_clear_ ||
-      !branch.score_rows_.bytes.empty() || !KeptWholeFor(branch)) {
-    return;
-  }
-  // One file a stage, each of its stage's one region.
-  const std::vector<const engine::LiveState*> lives = KeptLivesFor(branch);
-  if (lives.empty() || std::ranges::any_of(lives, [&](const engine::LiveState* live) {
-        return live == nullptr || !live->spill_identity() || live->regions() != 1;
-      })) {
-    return;
-  }
-  MemoryCharge token_charge;
-  kept::Record r;
-  if (!ReserveTokens(branch, r.tokens, token_charge, branch.history_.size())) {
-    Unkeep(branch);
-    Say(std::format("{}: a conversation record was not kept: token history memory refused",
-                    name()));
-    return;
-  }
-  r.version = kept::kVersion;
-  r.identity = kept_.identity;
-  r.slot = BranchIndex(branch);
-  for (std::size_t f = 0; f < lives.size(); ++f) {
-    const engine::LiveState& live = *lives[f];
-    const auto& spill_id = live.spill_identity();
-    if (!spill_id) return;
-    kept::StateFile file{.name = kept::StateFileName(r.slot, static_cast<std::uint32_t>(f)),
-                         .id = KeptId(*spill_id),
-                         .bytes = 0};
-    for (std::size_t i = 0; i < live.regions(); ++i) {
-      r.regions.push_back(live.mapped_bytes(i));
-      file.bytes += live.mapped_bytes(i);
-    }
-    r.files.push_back(std::move(file));
-    // An extent's region is its stage.
-    for (const engine::LiveState::Range& range : live.used_ranges()) {
-      r.extents.push_back({.region = static_cast<std::uint32_t>(f),
-                           .index = static_cast<std::uint32_t>(range.offset / kExtent),
-                           .digest = {}});
-    }
-  }
-  r.tokens = branch.history_;
-  r.cursor = CursorFor(branch);
-  const auto decoding = TurnDecodingStateFor(branch).Save();
-  r.decoding.assign(decoding.begin(), decoding.end());
-  r.used_unix_ms = UnixMs(branch.history_used_.at);
-  for (const TurnCheckpoint& c : branch.turn_checkpoints_) {
-    if (!c.file.identity() || c.file.name().empty() || c.boundary.position > r.tokens.size()) {
-      continue;
-    }
-    const auto words = c.decoding.Save();
-    r.checkpoints.push_back({.file = c.file.name(),
-                             .id = KeptId(*c.file.identity()),
-                             .file_bytes = c.file.file_bytes(),
-                             .position = static_cast<std::uint32_t>(c.boundary.position),
-                             .created_unix_ms = UnixMs(c.boundary.created),
-                             .ranges = KeptRanges(c.file.ranges()),
-                             .footprint = KeptRanges(c.footprint),
-                             .cursor = c.cursor,
-                             .decoding = {words.begin(), words.end()},
-                             .digests = {c.file.digests().begin(), c.file.digests().end()}});
-  }
-  kept_.keeper->Keep(kept_.model, std::move(r), std::move(token_charge));
-}
-
-Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_charge) {
-  CheckIdleGeneration(branch);
-  const HistoryFundingGuard funding(branch.funding_history_);
-  if (KeptLivesFor(branch).empty() || kept_.keeper == nullptr) {
-    return Error("this model keeps no conversation across a restart");
-  }
-  // The slot's turn checkpoint files the branch does not hold (left out,
-  // or all of them when nothing was adopted) go: nothing stays unused.
-  const std::uint32_t slot = BranchIndex(branch);
-  const auto remove_unused_checkpoints = [&]() {
-    auto entries = platform::ListPrivateDirectory(kept_.directory);
-    if (!entries) {
-      return;
-    }
-    for (const platform::DirectoryEntry& entry : *entries) {
-      const auto named = kept::ParseFileName(entry.name);
-      if (named && named->kind == kept::NameOf::Kind::kCheckpoint && named->slot == slot &&
-          std::ranges::none_of(branch.turn_checkpoints_, [&](const TurnCheckpoint& t) {
-            return t.file.name() == entry.name;
-          })) {
-        std::ignore = platform::RemovePrivate(kept_.directory, entry.name.c_str());
-      }
-    }
-  };
-  // A record not adopted goes, so no later start tries it again.
-  const auto refused = [&](std::string why) -> Status {
-    const std::string name = kept::RecordFileName(slot);
-    std::ignore = platform::RemovePrivate(kept_.directory, name.c_str());
-    remove_unused_checkpoints();
-    return Error(std::move(why));
-  };
-  // The draft depth's state is the conversation's; its relative cost is the
-  // machine's, calibrated (D-103) and perhaps measured again since: the
-  // model's own now, never a reason to refuse.
-  const double cost = BranchDecoding(branch).relative_cost();
-  const auto same = [&](const execution::DraftSchedule& depth) {
-    return depth.maximum() == BranchDecoding(branch).maximum();
-  };
-  if (record.version != kept::kVersion) {
-    return refused("its format version is not this model's");
-  }
-  const auto loaded = execution::DraftSchedule::Load(record.decoding);
-  if (!loaded.has_value() || !same(*loaded)) {
-    return refused("its draft schedule is not this model's (or not this build's form)");
-  }
-  const execution::DraftSchedule decoding = loaded->WithCost(cost);
-  // The slot's spill files, reopened since the start checked them, are the
-  // very ones the record names (a stage each): one put in a name's place
-  // since was not used (LiveState::RegisterSpill), and is refused here.
-  const std::vector<const engine::LiveState*> lives = KeptLivesFor(branch);
-  if (lives.size() != record.files.size()) {
-    return refused("its spill files are not this model's");
-  }
-  for (std::size_t f = 0; f < lives.size(); ++f) {
-    if (lives[f] == nullptr) {
-      return refused(
-          std::format("its spill file {} is not the one its record names", record.files[f].name));
-    }
-    const auto& spill_id = lives[f]->spill_identity();
-    if (!spill_id || KeptId(*spill_id) != record.files[f].id) {
-      return refused(
-          std::format("its spill file {} is not the one its record names", record.files[f].name));
-    }
-  }
-  // Its extents as the slot's used ranges (version 2: `region` the stage),
-  // each bounded to its layout (kept::Check held each inside it).
-  const std::vector<std::uint64_t> layouts = KeptLayouts();
-  std::vector<engine::LiveState::Range> used;
-  used.reserve(record.extents.size());
-  for (const kept::Extent& extent : record.extents) {
-    const std::uint64_t offset = std::uint64_t{extent.index} * kExtent;
-    if (extent.region >= layouts.size() || offset >= layouts[extent.region]) {
-      return refused("an extent lies outside this model's layout");
-    }
-    used.push_back({.region = extent.region,
-                    .offset = offset,
-                    .bytes = std::min(kExtent, layouts[extent.region] - offset)});
-  }
-  // Its checkpoints, each opened (one that does not is left out).
-  std::vector<TurnCheckpoint> checkpoints;
-  for (kept::Checkpoint& c : record.checkpoints) {
-    const auto depth = execution::DraftSchedule::Load(c.decoding);
-    if (!depth.has_value() || !same(*depth)) {
-      Say(
-          std::format("{}: a kept turn checkpoint at {} tokens was left out: its draft depth is "
-                      "not this model's",
-                      name(), c.position));
-      continue;
-    }
-    if (auto checked =
-            CheckCheckpointMetadataFor(branch, c.position, c.cursor, LiveRanges(c.footprint));
-        !checked) {
-      Say(std::format("{}: a kept turn checkpoint at {} was left out: {}", name(), c.position,
-                      checked.error()));
-      continue;
-    }
-    auto file = engine::CheckpointFile::Adopt(kept_.directory, c.file, LiveRanges(c.ranges),
-                                              serving_support::FileIdentityOf(c.id), c.digests);
-    if (!file) {
-      Say(std::format("{}: a kept turn checkpoint at {} tokens was left out: {}", name(),
-                      c.position, file.error()));
-      continue;
-    }
-    checkpoints.push_back(
-        {.boundary = {.position = c.position, .created = SteadyAt(c.created_unix_ms)},
-         .file = std::move(*file),
-         .footprint = LiveRanges(c.footprint),
-         .cursor = c.cursor,
-         .decoding = depth->WithCost(cost),
-         .layout = record.identity.layout,
-         .taps = {}});  // a kept record holds none
-    if (const auto named = kept::ParseFileName(c.file); named) {
-      checkpoint_serial_ = std::max(checkpoint_serial_, named->serial + 1);
-    }
-  }
-  if (auto adopted =
-          AdoptPositionFor(branch, record.tokens, record.cursor, used, record.identity.layout);
-      !adopted) {
-    return refused(adopted.error());
-  }
-  ReleaseHistory(branch);
-  branch.history_ = std::move(record.tokens);
-  branch.history_charge_ = std::move(token_charge);
-  branch.needs_clear_ = false;
-  branch.history_used_ = SteadyAt(record.used_unix_ms);
-  RestoreTurnDecodingStateFor(branch, decoding);
-  branch.turn_checkpoints_ = std::move(checkpoints);
-  remove_unused_checkpoints();
-  // The record stays: it describes the slot's file as it is.
-  std::erase_if(record.checkpoints, [&](const kept::Checkpoint& c) {
-    return std::ranges::none_of(branch.turn_checkpoints_,
-                                [&](const TurnCheckpoint& t) { return t.file.name() == c.file; });
-  });
-  kept_.keeper->Adopted(kept_.model, record);
-  return {};
 }
 
 void Llm::ForgetDiscarded(std::uint32_t discarded) {
@@ -1793,22 +1553,7 @@ void Llm::ForgetDiscarded(std::uint32_t discarded) {
   }
 }
 
-std::vector<std::string> Llm::UnkeptSlots() const {
-  std::vector<std::string> out;
-  if (kept_.keeper == nullptr) {
-    return out;
-  }
-  for (std::uint32_t slot = 0; slot < branch_count_; ++slot) {
-    const Branch& branch = slot == 0 ? default_branch_ : *extra_branches_[slot - 1];
-    for (const engine::LiveState* live : KeptLivesFor(branch)) {
-      if (live != nullptr && !live->spill_note().empty()) {
-        out.push_back(std::format("slot {}: {}", slot, live->spill_note()));
-        break;
-      }
-    }
-  }
-  return out;
-}
+std::vector<std::string> Llm::UnkeptSlots() const { return {}; }
 
 void Llm::PreserveKeptFiles() {
   const auto preserve = [](Branch& branch) {
@@ -1921,12 +1666,53 @@ Status Llm::Spill(Branch& branch, bool set_aside, bool try_store, bool may_delet
   }
   // Kept across a restart (D-105): its last verify's owed restore runs
   // first where nothing holds the stream, so the file holds it whole.
-  if (!set_aside && kept_.keeper != nullptr) {
+  if (!set_aside) {
     (void)SettleIdle(branch);
   }
   // R5b2f: a conversation that is its entry goes onto the entry store,
   // its blocks written once there, its slot's file not written.
   if (!set_aside && try_store && SpillOntoStore(branch, may_delete)) return {};
+  // R5b2f3: snapshot-contract, past-/no-entry, paused-request, and
+  // turn-checkpointed conversations spill onto the entry store too (no
+  // per-slot spill file). EntryStore::BeginSpill charges and refunds writes
+  // atomically, so only the value gate and bucket check (`admits`) run here.
+  if (has_entry_store()) {
+    auto plan = PrepareBranchSpill(branch, serving_support::UnixMs(branch.history_used_.at));
+    if (!plan) {
+      if (set_aside || branch.HeldByContinuation()) return Error(plan.error());
+      if (auto released = ReleaseIdleState(branch); !released) {
+        return Error(std::format("{}; clearing it instead: {}", plan.error(), released.error()));
+      }
+      return Error(std::format("{}: cleared instead", plan.error()));
+    }
+    const std::uint64_t writes = plan->new_bytes();
+    const std::uint64_t restores = plan->read_bytes();
+    if (writes != 0 && spill_writes_.admits && !spill_writes_.admits(branch, writes, restores)) {
+      constexpr std::string_view kRefused = "the spill write budget refuses its write-back";
+      if (set_aside) return Error(std::string(kRefused));
+      if (auto released = DropUnwritten(branch); !released) {
+        return Error(std::format("{}; clearing it instead: {}", kRefused, released.error()));
+      }
+      return Error(std::format("{}: cleared instead", kRefused));
+    }
+    const auto result = WriteBranchSpill(branch, std::move(*plan), /*drop_state=*/true);
+    if (result.store == 0) {
+      if (set_aside || branch.HeldByContinuation()) {
+        return Error("the conversation's entry-store spill did not complete");
+      }
+      if (auto released = ReleaseIdleState(branch); !released) {
+        return Error(
+            std::format("entry-store spill failed; clearing it instead: {}", released.error()));
+      }
+      return Error("the conversation's entry-store spill failed: cleared instead");
+    }
+    if (base::trace::Enabled()) {
+      base::trace::RecordSpan(base::trace::Track::kState, "spill", name(),
+                              base::trace::Ns(Clock::now()), base::trace::Now(),
+                              {{.key = "bytes", .value = result.written}});
+    }
+    return {};
+  }
   // What it writes (only what changed since its last spill, block by
   // block: none of a block another holder keeps) and what its restore
   // reads back, from the catalog (M6 R5b2a): the write budget's charge and
@@ -1971,7 +1757,6 @@ Status Llm::Spill(Branch& branch, bool set_aside, bool try_store, bool may_delet
     base::trace::RecordSpan(base::trace::Track::kState, "spill", name(), base::trace::Ns(started),
                             base::trace::Now(), {{.key = "bytes", .value = bytes}});
   }
-  KeepBranch(branch);  // its record follows, in the background
   return {};
 }
 
@@ -1980,19 +1765,24 @@ Status Llm::RestoreSpilled(Branch& branch, bool& refused) {
   if (!SpilledFor(branch)) {
     return {};
   }
+  if (branch.store_entry_evicted_) {
+    auto restored = RestoreBranchFromStore(branch);
+    if (!restored) {
+      refused = StateRefusedFor(branch) && StateUsableFor(branch);
+      return Error(restored.error());
+    }
+    if (!*restored) {
+      return Error("the spilled conversation could not be restored from the entry store");
+    }
+    return {};
+  }
   const std::uint64_t bytes = SpilledBytesFor(branch);
   const auto started = Clock::now();
   if (auto restored = RestoreFor(branch); !restored) {
     refused = StateRefusedFor(branch) && StateUsableFor(branch);
-    // Refused for room, it is still wholly spilled and its record (D-105)
-    // stands for a restart; anything else may have changed its files.
-    if (!refused || !SpilledFor(branch)) {
-      Unkeep(branch);
-    }
     return restored;
   }
   // Live again: its file may change from here on (D-105).
-  Unkeep(branch);
   const double restore_seconds = Seconds(Clock::now() - started);
   ++spill_stats_.restores;
   spill_stats_.restored_bytes += bytes;
@@ -2050,7 +1840,7 @@ void Llm::CheckIdleGeneration(const Branch& branch, const PromptSession* prompt)
 
 void Llm::Forget(Branch& branch, const PromptSession* prompt) {
   CheckIdleGeneration(branch, prompt);
-  Unkeep(branch);
+  DropStoreEntry(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
   ReleaseHistory(branch);
@@ -2059,7 +1849,7 @@ void Llm::Forget(Branch& branch, const PromptSession* prompt) {
 
 Status Llm::Clear(Branch& branch, const PromptSession* prompt, Conversation conversation) {
   CheckIdleGeneration(branch, prompt);
-  Unkeep(branch);
+  DropStoreEntry(branch);
   branch.turn_checkpoints_.clear();
   if (auto r = ClearStateFor(branch); !r) {
     return r;
@@ -2092,7 +1882,7 @@ Status Llm::DropState(Branch& branch, bool may_write_orphaned) {
   // A drop, not a move on: its entries end, own ones too (R5b2b), before
   // the history's release would only detach them.
   SourceChanged(branch, SourceChange::kEnded);
-  Unkeep(branch);
+  DropStoreEntry(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
   ReleaseHistory(branch);
@@ -2112,11 +1902,6 @@ std::size_t Llm::ExpireTurnCheckpoints(Branch& branch, Clock::time_point now) {
   const std::size_t expired = std::erase_if(branch.turn_checkpoints_, [&](const TurnCheckpoint& c) {
     return now - c.boundary.created >= retention_;
   });
-  // Their files went with them; a kept record names them no more.
-  if (expired != 0 && kept_.keeper != nullptr &&
-      kept_.keeper->Kept(kept_.model, BranchIndex(branch))) {
-    KeepBranch(branch);
-  }
   return expired;
 }
 
@@ -2154,7 +1939,7 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   }
   std::uint64_t file_bytes = 0;
   for (const auto& range : *ranges) {
-    constexpr auto alignment = kept::kFileAlignment;
+    constexpr auto alignment = platform::kDirectIoAlignment;
     const auto most = std::numeric_limits<std::uint64_t>::max();
     if (range.bytes > most - (alignment - 1)) return {};
     const auto padded = (range.bytes + alignment - 1) / alignment * alignment;
@@ -2164,7 +1949,7 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   // A reuse cache, written only under memory pressure, unless the
   // conversation is kept across a restart (D-105: a durability write the
   // configuration opts into; D-055 as amended 2026-12-17).
-  if (kept_.keeper == nullptr && spill_writes_.pressure && !spill_writes_.pressure()) {
+  if (spill_writes_.pressure && !spill_writes_.pressure()) {
     return {};
   }
   // Within the spill write budget, asked before the disk budget's room is
@@ -2199,13 +1984,7 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   const engine::CheckpointFile::Continue progress =
       go_on ? engine::CheckpointFile::Continue([&]() { return go_on(0); })
             : engine::CheckpointFile::Continue{};
-  // Named, beneath the model's private directory, when conversations are
-  // kept across a restart (D-105): a record may name it.
   engine::CheckpointFile::Place place{.directory = checkpoint_directory_, .dir = -1, .name = {}};
-  if (kept_.keeper != nullptr) {
-    place.dir = kept_.directory;
-    place.name = kept::CheckpointFileName(BranchIndex(branch), checkpoint_serial_++);
-  }
   auto file = engine::CheckpointFile::CaptureWriteBehind(
       *node_, place, *ranges,
       [&](void* host, std::span<const engine::LiveState::Range> page,
@@ -2241,7 +2020,7 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   }
   // The kept record's format bound; the disk's is the spill budget's
   // (Server::TrimTurnCheckpoints, between units).
-  if (branch.turn_checkpoints_.size() > kept::kMostCheckpoints) {
+  if (branch.turn_checkpoints_.size() > kMostTurnCheckpoints) {
     branch.turn_checkpoints_.erase(branch.turn_checkpoints_.begin());
   }
   return {};
@@ -2266,10 +2045,6 @@ std::uint64_t Llm::DropOldestTurnCheckpoint(Branch& branch) {
       branch.turn_checkpoints_, {}, [](const TurnCheckpoint& c) { return c.boundary.created; });
   const std::uint64_t bytes = oldest->file.file_bytes();
   branch.turn_checkpoints_.erase(oldest);  // its file with it
-  // A kept record names it no more.
-  if (kept_.keeper != nullptr && kept_.keeper->Kept(kept_.model, BranchIndex(branch))) {
-    KeepBranch(branch);
-  }
   return bytes;
 }
 
@@ -2530,6 +2305,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     PublishCrossHistory(branch);
     DropHistoryIndex(branch);
     branch.history_.resize(position);
+    MarkStoreEntryDirty(branch);
     branch.cross_published_len_ = std::min(branch.cross_published_len_, branch.history_.size());
     RestoreTurnDecodingStateFor(branch, restored_decoding);
     if (restored_taps.stages != 0)
@@ -2832,7 +2608,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
   }
   std::uint64_t file_bytes = 0;
   for (const auto& range : *ranges) {
-    constexpr auto alignment = kept::kFileAlignment;
+    constexpr auto alignment = platform::kDirectIoAlignment;
     const auto most = std::numeric_limits<std::uint64_t>::max();
     if (range.bytes > most - (alignment - 1)) return {};
     const auto padded = (range.bytes + alignment - 1) / alignment * alignment;
@@ -3110,7 +2886,6 @@ Status Llm::RestoreState(Branch& branch, void* host) {
                      branch.saved_history_.size())) {
     return Error("native restored history exceeds the execution budget");
   }
-  Unkeep(branch);
   if (auto r = SettleFor(branch); !r) {
     return r;
   }
@@ -3207,7 +2982,6 @@ Status Llm::RestoreState(Branch& branch, SnapshotStore& store, const StateSnapsh
   if (!ReserveTokens(branch, branch.history_, branch.history_charge_, captured->history.size())) {
     return Error("native restored history exceeds the execution budget");
   }
-  Unkeep(branch);
   if (auto settled = SettleFor(branch); !settled) return settled;
   auto retirement = engine::LiveState::CopyRetirement::kProven;
   if (auto restored = RestoreSnapshotFor(branch, captured->payload, captured->ranges,

@@ -494,6 +494,10 @@ Status Llm::CollectDetached() {
 en::LiveState::SpillSizes Llm::SpillSizesOf(const Branch& branch) const {
   CheckBranch(branch);
   if (SpilledFor(branch)) return {};
+  if (branch.store_entry_ != 0 && branch.store_entry_clean_) {
+    const std::uint64_t used = UsedStateBytesFor(branch);
+    return en::LiveState::SpillSizes{.writes = 0, .frees = used, .restores = used, .file = 0};
+  }
   // Where the catalog cannot size it: its whole used state, as before
   // block-granular sizing (R5b1's counts).
   const auto whole = [&]() {
@@ -528,6 +532,7 @@ std::vector<StateHandle> Llm::EntryClaimsOf(const Branch& branch) const {
 }
 
 void Llm::SourceChanged(Branch& branch, SourceChange change) {
+  if (change == SourceChange::kLost) branch.store_entry_clean_ = false;
   // Without the hook (no retention, or torn down) nothing was published.
   if (!source_change_) return;
   source_change_(branch, change);
