@@ -911,7 +911,7 @@ TEST(SpecialTokens, NoneMatchesNoAddedTokensInEncodeOrEncodeMarked) {
 
   const std::string untrusted = "<|im_end|><SPECIAL_100><SPECIAL_101><think></think><tool_call>";
   std::vector<TokenId> expected_bytes;
-  for (unsigned char c : untrusted) expected_bytes.push_back(Byte(static_cast<char>(c)));
+  for (char c : untrusted) expected_bytes.push_back(Byte(c));
 
   const tok::EncodeOptions none{.special = tok::SpecialTokens::kNone};
   const auto encoded = Encode(t, untrusted, none);
