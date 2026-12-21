@@ -28,6 +28,12 @@ void ClaimPid(pid_t pid);
 // the spawner has already reaped it).
 void ReleasePid(pid_t pid);
 
+// Requests that the calling process receive `sig` (e.g. SIGTERM) when its
+// parent exits. Linux-only via prctl(PR_SET_PDEATHSIG); no-op elsewhere.
+// If `expected_ppid > 0` and the parent already changed before prctl ran,
+// sends `sig` to self immediately. Async-signal-safe.
+void SetParentDeathSignal(int sig, pid_t expected_ppid = 0) noexcept;
+
 // RAII owner for a child PID claim. While active, ReapExited() will not reap
 // `pid_`. Releasing (or destroying) drops the claim and calls ReapExited() to
 // reap any other unclaimed exited children.

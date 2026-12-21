@@ -19,13 +19,16 @@
 #include "cli/chat_cmd.h"
 #include "cli/client_cmd.h"
 #include "cli/config_cmd.h"
+#include "cli/describe_cmd.h"
 #include "cli/doctor.h"
 #include "cli/help.h"
 #include "cli/import.h"
 #include "cli/init.h"
 #include "cli/install.h"
 #include "cli/management.h"
+#include "cli/mcp_cmd.h"
 #include "cli/mcp_media.h"
+#include "cli/run_cmd.h"
 #include "cli/service.h"
 #include "cli/store.h"
 #include "cli/tls.h"
@@ -42,6 +45,11 @@ constexpr std::string_view kUsage =
     "[--no-start] [--skip-model]\n"
     "       llmp chat [MODEL] [-p|--prompt TEXT] [--system TEXT] [--endpoint URL] [--api-key KEY] "
     "[--ca-cert PATH] [--max-tokens N] [--temperature F] [--no-stream] [--json]\n"
+    "       llmp run [OPTIONS] [PROMPT|@FILE]\n"
+    "       llmp mcp [--endpoint URL] [--api-key KEY] [--ca-cert PATH] [--standalone] [--admin] "
+    "[--lock-file PATH] [--lock-timeout SEC]\n"
+    "       llmp describe [--json] [--config FILE]\n"
+    "       llmp skill [cli|http] [--url URL] [--config FILE]\n"
     "       llmp bench [MODEL] [--prompt-tokens N] [--max-tokens N] [--repeats N] [--endpoint URL] "
     "[--api-key KEY] [--ca-cert PATH] [--json]\n"
     "       llmp top [--endpoint URL] [--management-url URL] [--api-key KEY] [--ca-cert PATH] "
@@ -60,6 +68,7 @@ constexpr std::string_view kUsage =
     "DIRECTORY] [--quant PATTERN] [--background]\n"
     "       llmp download <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
     "       llmp archive <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp archive ls|info <repo|id> [--json] [--config FILE] [--archive DIR] [--store DIR]\n"
     "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
     "       llmp ls [--json] [--config FILE]\n"
     "       llmp info <MODEL> [--json] [--config FILE]\n"
@@ -84,6 +93,11 @@ constexpr std::string_view kHelp =
     "[--no-start] [--skip-model]\n"
     "       llmp chat [MODEL] [-p|--prompt TEXT] [--system TEXT] [--endpoint URL] [--api-key KEY] "
     "[--ca-cert PATH] [--max-tokens N] [--temperature F] [--no-stream] [--json]\n"
+    "       llmp run [OPTIONS] [PROMPT|@FILE]\n"
+    "       llmp mcp [--endpoint URL] [--api-key KEY] [--ca-cert PATH] [--standalone] [--admin] "
+    "[--lock-file PATH] [--lock-timeout SEC]\n"
+    "       llmp describe [--json] [--config FILE]\n"
+    "       llmp skill [cli|http] [--url URL] [--config FILE]\n"
     "       llmp bench [MODEL] [--prompt-tokens N] [--max-tokens N] [--repeats N] [--endpoint URL] "
     "[--api-key KEY] [--ca-cert PATH] [--json]\n"
     "       llmp top [--endpoint URL] [--management-url URL] [--api-key KEY] [--ca-cert PATH] "
@@ -102,6 +116,7 @@ constexpr std::string_view kHelp =
     "DIRECTORY] [--quant PATTERN] [--background]\n"
     "       llmp download <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
     "       llmp archive <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp archive ls|info <repo|id> [--json] [--config FILE] [--archive DIR] [--store DIR]\n"
     "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
     "       llmp ls [--json] [--config FILE]\n"
     "       llmp info <MODEL> [--json] [--config FILE]\n"
@@ -128,6 +143,7 @@ constexpr std::string_view kHelp =
     "             commands (no raw secrets)\n"
     "  completion generate shell completion scripts (bash, zsh, fish)\n"
     "  config     inspect, edit, validate, reset config and Tailscale integration\n"
+    "  describe   self-describing CLI manifest (commands, exit codes, NDJSON, models)\n"
     "  doctor     report this build, the host, the node's configuration and\n"
     "             storage, the GPU driver and devices, RDMA, memory budget,\n"
     "             ports, firewall, service, and Tailscale; exit 1 if this host\n"
@@ -137,7 +153,7 @@ constexpr std::string_view kHelp =
     "    --json         emit machine-readable JSON output\n"
     "  health     query the local management API health endpoint\n"
     "  help       show focused help for a topic (models, config, service,\n"
-    "             tailscale, tls, mcp, clients, auth, env, exit-codes)\n"
+    "             tailscale, tls, mcp, clients, auth, env, exit-codes, run, batch)\n"
     "  service    manage llmp.service lifecycle and idle-only auto-updates\n"
     "  import     verify a checkpoint and publish a native v1 artifact\n"
     "    --store DIRECTORY  destination artifact store (required)\n"
@@ -158,6 +174,9 @@ constexpr std::string_view kHelp =
     "    --endpoint URL     llmp HTTP endpoint (default http://127.0.0.1:8114)\n"
     "    --api-key KEY      optional API key for authorization\n"
     "    --timeout SECONDS  request timeout in seconds (default 300)\n"
+    "  mcp        run the full-capability MCP JSON-RPC 2.0 server over stdio\n"
+    "  run        run single-shot, --batch NDJSON, --keepalive, or --standalone inference\n"
+    "  skill      emit CLI-mode (default) or HTTP-mode SKILL.md\n"
     "  store reseal  rename a store's pre-D-138 artifacts to their stable IDs\n"
     "    --store DIRECTORY  the artifact store (required)\n"
     "    --map FILE         where the old -> new ID map is written (required)\n"
@@ -215,6 +234,7 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
       command != "health" && command != "models" && command != "ls" && command != "info" &&
       command != "jobs" && command != "rm" && command != "prune" && command != "warm" &&
       command != "unload" && command != "ps" && command != "doctor" && command != "mcp-media" &&
+      command != "mcp" && command != "run" && command != "describe" && command != "skill" &&
       command != "service" && command != "store" && command != "tls" && command != "verify" &&
       command != "init" && command != "chat" && command != "bench" && command != "top" &&
       command != "--version" && command != "--help" && command != "-h") {
@@ -222,7 +242,13 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   }
   if (command == "import") return Import(args.subspan(1), out, err);
   if (command == "install") return Install(args.subspan(1), out, err, false);
-  if (command == "download" || command == "archive") return Install(args.subspan(1), out, err, true);
+  if (command == "download") return Install(args.subspan(1), out, err, true);
+  if (command == "archive") {
+    if (args.size() >= 2 && (args[1] == "ls" || args[1] == "list" || args[1] == "info")) {
+      return RunArchiveDiscovery(args.subspan(1), out, err);
+    }
+    return Install(args.subspan(1), out, err, true);
+  }
   if (command == "catalog") return Catalog(args.subspan(1), out, err);
   if (command == "auth") return Auth(args.subspan(1), out, err);
   if (command == "client") return ClientCmd(args.subspan(1), out, err);
@@ -249,6 +275,10 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   if (command == "tls") return Tls(args.subspan(1), out, err);
   if (command == "verify") return Verify(args.subspan(1), out, err);
   if (command == "mcp-media") return RunMcpMedia(args.subspan(1), stdin, out, err);
+  if (command == "mcp") return RunMcp(args.subspan(1), stdin, out, err);
+  if (command == "run") return RunPrompt(args.subspan(1), stdin, out, err);
+  if (command == "describe") return RunDescribe(args.subspan(1), out, err);
+  if (command == "skill") return RunSkill(args.subspan(1), out, err);
   DoctorOptions options;
   bool doctor_json = false;
   bool version_json = false;

@@ -114,6 +114,7 @@
 #include <cstdio>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -773,6 +774,11 @@ struct ServerOptions {
   // and optional alias -> target model map from `[client.aliases]`.
   std::string default_model;
   std::map<std::string, std::string> model_aliases;
+  // Optional read-only inventory paths (M3.11 Wave 5):
+  // - `store_dir`: `storage.installed` (for GET /llmp/v1/models imported artifacts).
+  // - `archive_dir`: `storage.checkpoints` (for GET /llmp/v1/archive discovery).
+  std::filesystem::path store_dir;
+  std::filesystem::path archive_dir;
   // Optional front-door control callbacks (run on off-driver control workers so
   // `llmp-runtime` never links libcurl or blocks the driver/I/O thread).
   std::function<std::expected<std::string, Error>(std::string_view model)> unload_model;
@@ -1204,7 +1210,8 @@ class Server {
   bool SpawnControlWorker(Connection& c, std::shared_ptr<Channel> channel,
                           std::function<void(const std::stop_token&)> fn);
   void SendControlReply(const std::shared_ptr<Channel>& channel,
-                        const std::expected<std::string, Error>& reply, int ok_status = 200);
+                        const std::expected<std::string, Error>& reply, int ok_status = 200,
+                        std::vector<std::string> extra_headers = {});
   void HandleMcpProxy(Connection& c, std::shared_ptr<Channel> channel, http::Request request);
 
   Backend& backend_;

@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace llmp::cli {
 
@@ -35,6 +37,20 @@ std::span<const CatalogEntry> CuratedCatalog();
 
 // Resolves a catalog short-name (case-insensitive) to its catalog entry.
 std::optional<CatalogEntry> ResolveCatalogShortName(std::string_view name);
+
+// Finds the first curated catalog entry matching a Hugging Face repo id
+// (case-insensitive), or std::nullopt if absent.
+std::optional<CatalogEntry> FindCatalogByRepo(std::string_view repo);
+
+// Returns `https://huggingface.co/<repo>`, or an empty string if `repo` is empty
+// or already starts with `http://` / `https://` (returned unchanged).
+std::string HuggingFaceUrl(std::string_view repo);
+
+// Returns the advertised modalities for a catalog modality tag.
+std::vector<std::string_view> CatalogModalities(std::string_view modality);
+
+// Returns the supported HTTP/CLI request parameters for a catalog modality tag.
+std::vector<std::string_view> CatalogSupportedParameters(std::string_view modality);
 
 // Detects the host's usable memory/VRAM budget in GiB (best-effort via device
 // telemetry and host memory probes). Returns 0 when unavailable.

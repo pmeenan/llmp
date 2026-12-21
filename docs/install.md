@@ -61,6 +61,8 @@ sudo apt-get install -y llmp
 - `/var/lib/llmp` — default data root (via `packaging/llmp.tmpfiles`)
 - `/usr/share/doc/llmp/` — `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, Debian
   `copyright`, SPDX SBOM, and annotated `llmp.example.toml`
+- `/usr/share/man/man1/llmp.1` — `llmp(1)` manual page (also bundled as
+  `share/man/man1/llmp.1` in the relocatable `.tar.gz` tarball)
 
 The package marks `/etc/llmp/llmp.toml` as a `conffile` (`packaging/debian/conffiles`),
 so your configuration is preserved across upgrades. If no config exists yet, the
@@ -148,7 +150,9 @@ sudo dpkg -i llmp_<version>_$(dpkg --print-architecture).deb
 sudo apt-get install -f   # only if any base dependency is missing
 ```
 
-Or unpack a relocatable `.tar.gz` manually:
+Or unpack a relocatable `.tar.gz` manually (includes `bin/llmp`,
+`libexec/llmp/{llmp-runtime,llmp-verify,llmp-mcp}`, private shared libraries in
+`lib/llmp/`, `share/doc/llmp/`, and `share/man/man1/llmp.1`):
 
 ```sh
 mkdir -p "$HOME/.local/share/llmp" "$HOME/.local/bin"
@@ -366,7 +370,11 @@ llmp client skill all      # Print curl / PowerShell commands to install live SK
 
 The same snippets are served directly over HTTPS via
 `GET /llmp/v1/client-config?client=<name>` and `GET /llmp/v1/skill.md`
-(alias `/.well-known/llmp-skill.md`).
+(alias `/.well-known/llmp-skill.md`). For zero-config agent discovery, visit
+`GET /` (`Accept: text/markdown`, `application/json`, or `text/html`),
+`GET /llms.txt`, `GET /llmp/v1/openapi.json`, `GET /llmp/v1/catalog`,
+`GET /llmp/v1/models`, and `GET /llmp/v1/archive` — or run
+`llmp describe --json`, `llmp skill cli`, and `llmp mcp` from the shell.
 
 Example `opencode.jsonc` connecting both OpenAI-compatible chat (with chat-only
 `/v1/models` filtering via `X-Llmp-Models-Filter: chat`) and remote `/mcp`:

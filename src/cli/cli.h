@@ -20,6 +20,9 @@ namespace llmp::cli {
 inline constexpr int kExitOk = 0;
 inline constexpr int kExitFailure = 1;
 inline constexpr int kExitUsage = 2;
+inline constexpr int kExitLockBusy = 3;
+inline constexpr int kExitNotFound = 4;
+inline constexpr int kExitAuth = 5;
 
 // What `llmp --version` prints: `llmp <version>` on the first line, then
 // the commit, license profile, SDK and target (D-062).

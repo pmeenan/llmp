@@ -445,6 +445,8 @@ std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries,
     base::json::AppendQuoted(e.display_name, out);
     out.append(",\"repo\":");
     base::json::AppendQuoted(e.repo, out);
+    out.append(",\"huggingface_url\":");
+    base::json::AppendQuoted(HuggingFaceUrl(e.repo), out);
     out.append(",\"revision\":");
     base::json::AppendQuoted(e.revision, out);
     out.append(",\"format\":");
@@ -456,10 +458,22 @@ std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries,
     base::json::AppendQuoted(e.drafter, out);
     out.append(",\"modality\":");
     base::json::AppendQuoted(e.modality, out);
-    out.append(",\"status\":");
+    out.append(",\"modalities\":[");
+    const auto modalities = CatalogModalities(e.modality);
+    for (std::size_t j = 0; j < modalities.size(); ++j) {
+      if (j > 0) out.push_back(',');
+      base::json::AppendQuoted(modalities[j], out);
+    }
+    out.append("],\"supported_parameters\":[");
+    const auto params = CatalogSupportedParameters(e.modality);
+    for (std::size_t j = 0; j < params.size(); ++j) {
+      if (j > 0) out.push_back(',');
+      base::json::AppendQuoted(params[j], out);
+    }
+    out.append("],\"status\":");
     base::json::AppendQuoted(e.status, out);
-    out.append(std::format(",\"fits\":{},\"recommended\":{}", fits ? "true" : "false",
-                           rec ? "true" : "false"));
+    out.append(std::format(",\"default\":false,\"fits\":{},\"recommended\":{}",
+                           fits ? "true" : "false", rec ? "true" : "false"));
     out.append(",\"summary\":");
     base::json::AppendQuoted(e.summary, out);
     out.push_back('}');
@@ -505,6 +519,71 @@ std::optional<CatalogEntry> ResolveCatalogShortName(std::string_view name) {
     }
   }
   return std::nullopt;
+}
+
+std::optional<CatalogEntry> FindCatalogByRepo(std::string_view repo) {
+  if (repo.empty()) return std::nullopt;
+  const std::string needle = LowerAscii(repo);
+  for (const CatalogEntry& e : kCatalog) {
+    if (LowerAscii(e.repo) == needle) {
+      return e;
+    }
+  }
+  return std::nullopt;
+}
+
+std::string HuggingFaceUrl(std::string_view repo) {
+  if (repo.empty()) return {};
+  if (repo.starts_with("https://") || repo.starts_with("http://")) {
+    return std::string(repo);
+  }
+  return std::format("https://huggingface.co/{}", repo);
+}
+
+std::vector<std::string_view> CatalogModalities(std::string_view modality) {
+  const std::string m = LowerAscii(modality);
+  if (m == "vlm") return {"text", "image"};
+  if (m == "decision") return {"text", "decision"};
+  if (m == "image") return {"image"};
+  if (m == "speech") return {"audio"};
+  if (m == "asr") return {"audio", "text"};
+  if (m == "embedding") return {"text", "embedding"};
+  if (m == "video") return {"video"};
+  if (m == "drafter") return {"drafter"};
+  return {"text"};
+}
+
+std::vector<std::string_view> CatalogSupportedParameters(std::string_view modality) {
+  const std::string m = LowerAscii(modality);
+  if (m == "vlm") {
+    return {"temperature", "top_p", "top_k", "max_tokens", "stop", "stream",
+            "response_format", "json_schema", "tools", "tool_choice", "input"};
+  }
+  if (m == "decision") {
+    return {"state", "questions", "decision_attention_layout", "temperature", "max_tokens"};
+  }
+  if (m == "image") {
+    return {"prompt", "negative_prompt", "size", "n", "num_inference_steps",
+            "guidance_scale", "seed", "response_format"};
+  }
+  if (m == "speech") {
+    return {"input", "voice", "speed", "response_format", "reference_audio", "reference_text"};
+  }
+  if (m == "asr") {
+    return {"file", "language", "prompt", "response_format"};
+  }
+  if (m == "embedding") {
+    return {"input", "dimensions", "encoding_format"};
+  }
+  if (m == "video") {
+    return {"prompt", "size", "seconds", "fps", "num_inference_steps",
+            "guidance_scale", "seed", "image"};
+  }
+  if (m == "drafter") {
+    return {};
+  }
+  return {"temperature", "top_p", "top_k", "max_tokens", "stop", "stream",
+          "response_format", "json_schema", "tools", "tool_choice"};
 }
 
 std::uint32_t DetectBudgetGib() {

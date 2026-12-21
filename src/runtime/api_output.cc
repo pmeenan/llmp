@@ -19,6 +19,7 @@
 #include "base/check.h"
 #include "base/json.h"
 #include "runtime/api.h"
+#include "runtime/api_openapi.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -665,6 +666,53 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     supported_params = {"prompt", "size", "n", "response_format", "seed"};
   } else if (model.video) {
     supported_params = {"prompt", "size", "seconds", "seed"};
+  } else if (model.decision) {
+    supported_params = {"state", "questions", "images", "audio", "decision_attention_layout"};
+  }
+
+  std::vector<std::string_view> endpoints;
+  if (model.chat) {
+    endpoints.push_back("/v1/chat/completions");
+    endpoints.push_back("/v1/responses");
+    endpoints.push_back("/v1/messages");
+    endpoints.push_back("/v1/messages/count_tokens");
+    endpoints.push_back("/v1/completions");
+    if (model.fim) {
+      endpoints.push_back("/v1/fim/completions");
+      endpoints.push_back("/infill");
+    }
+    if (model.transcription) {
+      endpoints.push_back("/v1/audio/transcriptions");
+    }
+  }
+  if (model.embedding) endpoints.push_back("/v1/embeddings");
+  if (model.decision) endpoints.push_back("/v1/systemone");
+  if (model.image) {
+    endpoints.push_back("/v1/images/generations");
+    endpoints.push_back("/v1/images/edits");
+    endpoints.push_back("/sdapi/v1/txt2img");
+    endpoints.push_back("/sdapi/v1/img2img");
+  }
+  if (model.speech) endpoints.push_back("/v1/audio/speech");
+  if (model.transcription && !model.chat) endpoints.push_back("/v1/audio/transcriptions");
+  if (model.video) endpoints.push_back("/v1/videos");
+
+  std::vector<std::string_view> alias_views;
+  alias_views.reserve(model.aliases.size());
+  for (const std::string& a : model.aliases) {
+    alias_views.push_back(a);
+  }
+
+  std::string_view effective_repo =
+      !model.source_repo.empty() ? std::string_view(model.source_repo)
+                                 : std::string_view(model.hugging_face_id);
+  std::string effective_hf_url =
+      !model.huggingface_url.empty() ? model.huggingface_url : HuggingFaceUrlForRepo(effective_repo);
+
+  std::vector<std::string_view> decision_layouts;
+  if (model.decision) {
+    decision_layouts = {"state_sees_own_question", "state_sees_no_questions",
+                        "state_sees_all_questions"};
   }
 
   std::string default_params_json = "{}";
@@ -682,16 +730,35 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   if (!model.description.empty()) {
     out += ",\"description\":" + Quoted(model.description);
   }
+  out += std::format(R"(,"default":{},"aliases":{})", model.is_default ? "true" : "false",
+                     JsonStringArray(alias_views));
+  if (!model.format.empty()) {
+    out += ",\"format\":" + Quoted(model.format);
+  }
+  out += std::format(R"(,"max_slots":{})", model.max_slots);
   out += std::format(
       R"(,"context_length":{},"architecture":{{"modality":{},"input_modalities":{},)"
       R"("output_modalities":{},"tokenizer":{},"instruct_type":{}}},)"
+      R"("capabilities":{{"modalities":{{"input":{},"output":{}}},"streaming":{},)"
+      R"("tools":{},"reasoning":{},"json_schema":{},"vision":{},"audio":{},"fim":{},)"
+      R"("decision_layouts":{},"endpoints":{}}},)"
       R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
-      tokenizer_json, instruct_json, context_json, max_comp_json, JsonStringArray(supported_params),
-      default_params_json);
+      tokenizer_json, instruct_json, JsonStringArray(inputs), JsonStringArray(outputs),
+      (model.chat || model.speech) ? "true" : "false", (model.chat && model.tools) ? "true" : "false",
+      (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
+      model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
+      JsonStringArray(decision_layouts), JsonStringArray(endpoints), context_json, max_comp_json,
+      JsonStringArray(supported_params), default_params_json);
   if (!model.hugging_face_id.empty()) {
     out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
+  }
+  if (!effective_repo.empty()) {
+    out += ",\"source_repo\":" + Quoted(effective_repo);
+  }
+  if (!effective_hf_url.empty()) {
+    out += ",\"huggingface_url\":" + Quoted(effective_hf_url);
   }
   out += std::format(R"(,"tools":{},"thinking":{})", model.tools ? "true" : "false",
                      model.thinking ? "true" : "false");

@@ -22,6 +22,7 @@
 #include "base/work_pulse.h"
 #include "chat/fim.h"
 #include "chat/mp4_encode.h"
+#include "runtime/api_openapi.h"
 #include "runtime/engine_decision_llm.h"
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
@@ -47,7 +48,11 @@ NodeBackend::NodeBackend(Server& server, const config::NodeConfig& config,
 api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 
 std::string_view NodeBackend::ResolveModelName(std::string_view requested) const {
-  std::string_view current = requested.empty() && !config_.client.default_model.empty()
+  const bool use_default =
+      requested.empty() ||
+      (requested == "default" && !config_.client.aliases.contains("default") &&
+       server_.Find("default") == nullptr);
+  std::string_view current = use_default && !config_.client.default_model.empty()
                                  ? std::string_view(config_.client.default_model)
                                  : requested;
   constexpr int kMaxAliasHops = 8;
@@ -63,6 +68,7 @@ std::string_view NodeBackend::ResolveModelName(std::string_view requested) const
 
 std::vector<api::ModelInfo> NodeBackend::Models() const {
   std::vector<api::ModelInfo> models;
+  const std::string_view effective_default = ResolveModelName("");
   for (const config::ModelEntry& entry : config_.models) {
     if (!entry.enabled) continue;
     const std::string artifact_id =
@@ -78,7 +84,15 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.display_name = entry.name;
       info.artifact_id = artifact_id;
       info.architecture = l.architecture();
-      info.format = "llmp";
+      const std::string_view cat_fmt = api::LookupCatalogFormatForModel(entry.name);
+      info.format = cat_fmt.empty() ? std::string("llmp") : std::string(cat_fmt);
+      if (const std::string_view cat_repo = api::LookupCatalogRepoForModel(entry.name);
+          !cat_repo.empty()) {
+        info.source_repo = std::string(cat_repo);
+        info.huggingface_url = api::HuggingFaceUrlForRepo(info.source_repo);
+        info.hugging_face_id = info.source_repo;
+      }
+      info.max_slots = l.slots();
       info.size_bytes = l.weight_read_bytes();
       info.max_completion_tokens = l.usable_context();
       info.default_parameters = l.sampling_defaults();
@@ -112,29 +126,67 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.name = entry.name;
       info.display_name = entry.name;
       info.artifact_id = artifact_id;
-      info.format = "llmp";
+      const std::string_view cat_fmt = api::LookupCatalogFormatForModel(entry.name);
+      info.format = cat_fmt.empty() ? std::string("llmp") : std::string(cat_fmt);
+      if (const std::string_view cat_repo = api::LookupCatalogRepoForModel(entry.name);
+          !cat_repo.empty()) {
+        info.source_repo = std::string(cat_repo);
+        info.huggingface_url = api::HuggingFaceUrlForRepo(info.source_repo);
+        info.hugging_face_id = info.source_repo;
+      }
       info.chat = false;
       info.tools = false;
       info.image = is_image;
       info.video = is_video;
+      if (img_served != nullptr) {
+        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(img_served->batch_capacity(), 1));
+      }
+      const auto* dec = m != nullptr ? dynamic_cast<const EngineDecision*>(m) : nullptr;
       const auto* dec_llm = m != nullptr ? dynamic_cast<const LlmDecisionModel*>(m) : nullptr;
-      info.decision =
-          m != nullptr && (dynamic_cast<const EngineDecision*>(m) != nullptr || dec_llm != nullptr);
+      info.decision = dec != nullptr || dec_llm != nullptr;
       if (dec_llm != nullptr) {
         info.context = dec_llm->max_input_tokens();
+        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(dec_llm->batch_capacity(), 1));
+      } else if (dec != nullptr) {
+        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(dec->batch_capacity(), 1));
       }
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       info.speech = speech != nullptr && speech->serves();
+      if (speech != nullptr && speech->serves()) {
+        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(speech->batch_capacity(), 1));
+      }
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
         info.embedding = true;
         info.context = emb->max_input_tokens();
+        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
       }
       info.transcription = speech != nullptr && speech->serves_transcription();
       if (m != nullptr) {
         info.size_bytes = m->weight_read_bytes();
       }
       models.push_back(std::move(info));
+    }
+  }
+  std::string_view chosen_default = effective_default;
+  if (chosen_default.empty()) {
+    for (const api::ModelInfo& m : models) {
+      if (api::IsChatOnlyModel(m)) {
+        chosen_default = m.name;
+        break;
+      }
+    }
+    if (chosen_default.empty() && !models.empty()) {
+      chosen_default = models.front().name;
+    }
+  }
+  for (api::ModelInfo& info : models) {
+    info.is_default = !chosen_default.empty() && info.name == chosen_default;
+    for (const auto& [alias, target] : config_.client.aliases) {
+      (void)target;
+      if (ResolveModelName(alias) == info.name) {
+        info.aliases.push_back(alias);
+      }
     }
   }
   return models;

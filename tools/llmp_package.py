@@ -796,7 +796,8 @@ VERBATIM = {"usr/share/doc/llmp/LICENSE": "LICENSE", "usr/share/doc/llmp/NOTICE"
             "usr/lib/systemd/system/llmp-update.timer": "packaging/llmp-update.timer",
             "usr/lib/sysusers.d/llmp.conf": "packaging/llmp.sysusers",
             "usr/lib/tmpfiles.d/llmp.conf": "packaging/llmp.tmpfiles",
-            "usr/share/doc/llmp/examples/llmp.toml": "packaging/llmp.example.toml"}
+            "usr/share/doc/llmp/examples/llmp.toml": "packaging/llmp.example.toml",
+            "usr/share/man/man1/llmp.1": "packaging/llmp.1"}
 MAINTAINER_SCRIPTS = ("postinst", "prerm", "postrm")
 CONTROL_FILES = {"conffiles": 0o644}
 
@@ -976,9 +977,10 @@ def tarball_entries(build: pathlib.Path, doc: pathlib.Path, receipt: dict,
                     repo: pathlib.Path = REPO) -> list[tuple[str, pathlib.Path, int]]:
     """Files packed into the relocatable tarball: (archive-relative path, source path, mode).
 
-    The layout mirrors /usr (bin/, libexec/llmp/, lib/llmp/, share/doc/llmp/) so
-    llmp-runtime's `$ORIGIN/../../lib/llmp` RPATH finds bundled cuBLAS and FFmpeg
-    shared libraries untouched from any install directory (no CUDA Toolkit needed).
+    The layout mirrors /usr (bin/, libexec/llmp/, lib/llmp/, share/doc/llmp/,
+    share/man/man1/) so llmp-runtime's `$ORIGIN/../../lib/llmp` RPATH finds
+    bundled cuBLAS and FFmpeg shared libraries untouched from any install
+    directory (no CUDA Toolkit needed).
     """
     cuda = bool(receipt["cuda"])
     modules = receipt["modules"]

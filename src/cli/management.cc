@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "cli/catalog.h"
 #include "cli/cli.h"
 #include "config/node_config.h"
 #include "platform/files.h"
@@ -392,6 +393,94 @@ bool IsProtectedStoreEntry(std::string_view name) {
   return name == "native-import.lock" || name.starts_with("replace-backup-");
 }
 
+struct ModelMeta {
+  std::string format = "unknown";
+  std::string repo;
+  std::string huggingface_url;
+  std::string modality_tag = "chat";
+  std::vector<std::string> modalities;
+  std::vector<std::string> supported_parameters;
+};
+
+ModelMeta InspectModelMeta(const std::filesystem::path& store_dir, std::string_view artifact_id,
+                           std::string_view model_name) {
+  ModelMeta meta;
+  if (!store_dir.empty() && !artifact_id.empty()) {
+    const std::filesystem::path spec_path = store_dir / artifact_id / "spec.json";
+    if (auto spec_text = platform::ReadSmallFile(spec_path, 1024 * 1024)) {
+      if (auto doc = base::json::Parse(*spec_text); doc && doc->root().is_object()) {
+        const auto& root = doc->root();
+        if (const auto f = root.find("format"); f && f->is_string()) {
+          meta.format = std::string(f->string());
+        } else if (const auto a = root.find("architecture"); a && a->is_string()) {
+          meta.format = std::string(a->string());
+        }
+        if (const auto u = root.find("huggingface_url"); u && u->is_string()) {
+          meta.huggingface_url = std::string(u->string());
+        }
+        if (const auto r = root.find("repo"); r && r->is_string()) {
+          meta.repo = std::string(r->string());
+        } else if (const auto s = root.find("source"); s && s->is_string()) {
+          const std::string_view sv = s->string();
+          if (sv.find('/') != std::string_view::npos && !sv.starts_with('/')) {
+            meta.repo = std::string(sv);
+          }
+        } else if (const auto src = root.find("source"); src && src->is_object()) {
+          if (const auto sr = src->find("repo"); sr && sr->is_string()) {
+            meta.repo = std::string(sr->string());
+          }
+        }
+        if (const auto m = root.find("modality"); m && m->is_string()) {
+          meta.modality_tag = std::string(m->string());
+        } else if (const auto ms = root.find("modalities"); ms && ms->is_array()) {
+          for (std::size_t i = 0; i < ms->size(); ++i) {
+            if (ms->at(i).is_string()) {
+              meta.modalities.emplace_back(ms->at(i).string());
+            }
+          }
+        }
+      }
+    }
+  }
+  std::optional<CatalogEntry> cat;
+  if (!meta.repo.empty()) {
+    cat = FindCatalogByRepo(meta.repo);
+  }
+  if (!cat && !model_name.empty()) {
+    cat = ResolveCatalogShortName(model_name);
+  }
+  if (cat) {
+    if (meta.repo.empty()) meta.repo = std::string(cat->repo);
+    if (meta.modality_tag == "chat" && !cat->modality.empty()) {
+      meta.modality_tag = std::string(cat->modality);
+    }
+    if (meta.format == "unknown" && !cat->format.empty()) {
+      meta.format = std::string(cat->format);
+    }
+  }
+  if (meta.huggingface_url.empty() && !meta.repo.empty()) {
+    meta.huggingface_url = HuggingFaceUrl(meta.repo);
+  }
+  if (meta.modalities.empty()) {
+    for (std::string_view mod : CatalogModalities(meta.modality_tag)) {
+      meta.modalities.emplace_back(mod);
+    }
+  }
+  for (std::string_view param : CatalogSupportedParameters(meta.modality_tag)) {
+    meta.supported_parameters.emplace_back(param);
+  }
+  return meta;
+}
+
+void AppendStringArrayJson(const std::vector<std::string>& items, std::string& out) {
+  out.push_back('[');
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    base::json::AppendQuoted(items[i], out);
+  }
+  out.push_back(']');
+}
+
 }  // namespace
 
 std::expected<ManagementHttpResponse, std::string> PostManagementJson(std::string_view base_url,
@@ -541,12 +630,27 @@ int Ls(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
     for (std::size_t i = 0; i < rows.size(); ++i) {
       if (i > 0) j.push_back(',');
       const auto& r = rows[i];
+      const ModelMeta meta = InspectModelMeta(store_dir, r.id, r.name);
       j.append("{\"name\":");
       base::json::AppendQuoted(r.name, j);
       j.append(",\"id\":");
       base::json::AppendQuoted(r.id, j);
-      j.append(std::format(",\"enabled\":{},\"default\":{},\"bytes\":{}}}",
-                           r.enabled ? "true" : "false", r.is_default ? "true" : "false", r.bytes));
+      bool imported = false;
+      if (!store_dir.empty() && !r.id.empty()) {
+        std::error_code dir_ec;
+        imported = std::filesystem::is_directory(store_dir / r.id, dir_ec) && !dir_ec;
+      }
+      j.append(std::format(",\"enabled\":{},\"active\":{},\"imported\":{},\"default\":{},\"bytes\":{}",
+                           r.enabled ? "true" : "false", r.enabled ? "true" : "false",
+                           imported ? "true" : "false",
+                           r.is_default ? "true" : "false", r.bytes));
+      j.append(",\"huggingface_url\":");
+      base::json::AppendQuoted(meta.huggingface_url, j);
+      j.append(",\"modalities\":");
+      AppendStringArrayJson(meta.modalities, j);
+      j.append(",\"supported_parameters\":");
+      AppendStringArrayJson(meta.supported_parameters, j);
+      j.push_back('}');
     }
     j.append("]}\n");
     return WriteText(out, j) ? kExitOk : kExitFailure;
@@ -645,22 +749,12 @@ int Info(std::span<const std::string_view> args, std::FILE* out, std::FILE* err)
   std::filesystem::path artifact_dir;
   bool on_disk = false;
   std::uint64_t bytes = 0;
-  std::string format = "unknown";
   if (!store_dir.empty() && !artifact_id.empty()) {
     artifact_dir = store_dir / artifact_id;
     std::error_code ec;
     on_disk = std::filesystem::is_directory(artifact_dir, ec) && !ec;
     if (on_disk) {
       bytes = PathSizeBytes(artifact_dir);
-      if (auto spec_text = platform::ReadSmallFile(artifact_dir / "spec.json", 1024 * 1024)) {
-        if (auto doc = base::json::Parse(*spec_text); doc && doc->root().is_object()) {
-          if (const auto f = doc->root().find("format"); f && f->is_string()) {
-            format = std::string(f->string());
-          } else if (const auto a = doc->root().find("architecture"); a && a->is_string()) {
-            format = std::string(a->string());
-          }
-        }
-      }
     }
   }
 
@@ -672,6 +766,8 @@ int Info(std::span<const std::string_view> args, std::FILE* out, std::FILE* err)
   const bool enabled = found ? found->enabled : false;
   const bool is_default = found && cfg && cfg->client.default_model == found->name;
   const std::string name = found ? found->name : artifact_id;
+  const ModelMeta meta = InspectModelMeta(store_dir, artifact_id, name);
+  const std::string& format = meta.format;
   const std::string drafter = (found && found->drafter) ? *found->drafter : "";
   const std::optional<std::int64_t> ctx = found ? found->Integer("context") : std::nullopt;
   const std::optional<std::int64_t> slots = found ? found->Integer("max_slots") : std::nullopt;
@@ -683,8 +779,15 @@ int Info(std::span<const std::string_view> args, std::FILE* out, std::FILE* err)
     base::json::AppendQuoted(artifact_id, j);
     j.append(",\"format\":");
     base::json::AppendQuoted(format, j);
-    j.append(std::format(",\"on_disk\":{},\"bytes\":{},\"enabled\":{},\"default\":{}",
-                         on_disk ? "true" : "false", bytes, enabled ? "true" : "false",
+    j.append(",\"huggingface_url\":");
+    base::json::AppendQuoted(meta.huggingface_url, j);
+    j.append(",\"modalities\":");
+    AppendStringArrayJson(meta.modalities, j);
+    j.append(",\"supported_parameters\":");
+    AppendStringArrayJson(meta.supported_parameters, j);
+    j.append(std::format(",\"on_disk\":{},\"imported\":{},\"bytes\":{},\"enabled\":{},\"active\":{},\"default\":{}",
+                         on_disk ? "true" : "false", on_disk ? "true" : "false", bytes,
+                         enabled ? "true" : "false", enabled ? "true" : "false",
                          is_default ? "true" : "false"));
     if (ctx) j.append(std::format(",\"context\":{}", *ctx));
     if (slots) j.append(std::format(",\"max_slots\":{}", *slots));

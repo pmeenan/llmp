@@ -759,6 +759,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       }
       options.default_model = client.default_model;
       options.model_aliases = client.aliases;
+      options.store_dir = config.storage.installed;
+      options.archive_dir = config.storage.checkpoints;
       for (const std::string& origin : client.cors_allowed_origins) {
         options.hosts.AddCorsOrigin(origin);
       }

@@ -1144,6 +1144,75 @@ std::string HandleImportStatus(std::string_view id_raw, const base::json::Value&
   return MakeToolBody(id_raw, resp->body);
 }
 
+bool IsValidArchiveRepoPath(std::string_view repo) {
+  if (repo.empty() || repo.size() > 256) return false;
+  if (repo.starts_with('/') || repo.ends_with('/') || repo.find("..") != std::string_view::npos ||
+      repo.find('\\') != std::string_view::npos) {
+    return false;
+  }
+  return std::ranges::all_of(repo, [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-' || c == '.' || c == '/' || c == '@';
+  });
+}
+
+std::string HandleGetModelInfo(std::string_view id_raw, const base::json::Value& args,
+                               const McpToolContext& ctx) {
+  auto model_v = args.find("model");
+  if (!model_v || !model_v->is_string() || model_v->string().empty()) {
+    model_v = args.find("id");
+  }
+  if (!model_v || !model_v->is_string() || !IsValidArtifactIdForPath(model_v->string())) {
+    return MakeToolText(id_raw, "valid model id is required", true);
+  }
+  const std::string id(model_v->string());
+  auto resp = CallUpstream(ctx, "GET", "/llmp/v1/models/" + id);
+  if (!resp) return MakeToolText(id_raw, "HTTP request failed: " + resp.error(), true);
+  if (resp->status == 404) {
+    auto fallback = CallUpstream(ctx, "GET", "/v1/models/" + id);
+    if (fallback && fallback->status == 200) {
+      return MakeToolBody(id_raw, fallback->body);
+    }
+  }
+  if (resp->status != 200) {
+    return MakeToolText(id_raw,
+                        std::format("HTTP {}: {}", resp->status, ExtractUpstreamError(resp->body)),
+                        true);
+  }
+  return MakeToolBody(id_raw, resp->body);
+}
+
+std::string HandleListArchive(std::string_view id_raw, const McpToolContext& ctx) {
+  auto resp = CallUpstream(ctx, "GET", "/llmp/v1/archive");
+  if (!resp) return MakeToolText(id_raw, "HTTP request failed: " + resp.error(), true);
+  if (resp->status != 200) {
+    return MakeToolText(id_raw,
+                        std::format("HTTP {}: {}", resp->status, ExtractUpstreamError(resp->body)),
+                        true);
+  }
+  return MakeToolBody(id_raw, resp->body);
+}
+
+std::string HandleGetArchiveInfo(std::string_view id_raw, const base::json::Value& args,
+                                 const McpToolContext& ctx) {
+  auto repo_v = args.find("repo");
+  if (!repo_v || !repo_v->is_string() || repo_v->string().empty()) {
+    repo_v = args.find("id");
+  }
+  if (!repo_v || !repo_v->is_string() || !IsValidArchiveRepoPath(repo_v->string())) {
+    return MakeToolText(id_raw, "valid archive repo or id is required", true);
+  }
+  auto resp = CallUpstream(ctx, "GET", "/llmp/v1/archive/" + std::string(repo_v->string()));
+  if (!resp) return MakeToolText(id_raw, "HTTP request failed: " + resp.error(), true);
+  if (resp->status != 200) {
+    return MakeToolText(id_raw,
+                        std::format("HTTP {}: {}", resp->status, ExtractUpstreamError(resp->body)),
+                        true);
+  }
+  return MakeToolBody(id_raw, resp->body);
+}
+
 std::string HandleRemoveModel(std::string_view id_raw, const base::json::Value& args,
                               const McpToolContext& ctx) {
   if (ctx.auth_scope != AuthScope::kAdmin) {
@@ -1407,6 +1476,9 @@ std::string BuildToolsListJson(AuthScope scope) {
   std::string out = R"({"tools":[)";
   // Discovery (readOnly, idempotent)
   out += R"({"name":"list_models","description":"List all installed models on this llmpalooza node with modalities, context windows, reasoning support, and voices. Call first before invoking any model.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"List Models","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},)";
+  out += R"({"name":"get_model_info","description":"Inspect metadata, modalities, supported parameters, and Hugging Face URL for an active or imported model via GET /llmp/v1/models/{id} (falling back to /v1/models/{id}). Provide either model or id.","inputSchema":{"type":"object","properties":{"model":{"type":"string","description":"Model name or artifact ID."},"id":{"type":"string","description":"Alias for model."}}},"annotations":{"title":"Get Model Info","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},)";
+  out += R"({"name":"list_archive","description":"List models stored in the local checkpoint archive available to import via GET /llmp/v1/archive.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"List Archive","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},)";
+  out += R"({"name":"get_archive_info","description":"Inspect files, variants, formats, Hugging Face URL, and import status of an archived checkpoint via GET /llmp/v1/archive/{repo}. Provide either repo or id.","inputSchema":{"type":"object","properties":{"repo":{"type":"string","description":"Archive repo (org/name) or repo@commit ID."},"id":{"type":"string","description":"Alias for repo."}}},"annotations":{"title":"Get Archive Info","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},)";
   out += R"({"name":"list_media_models","description":"List installed image, video, speech (TTS), and transcription (STT) models and supported voices.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"List Media Models","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},)";
   // Chat / subagent
   out += R"({"name":"ask_model","description":"Run chat, vision/audio/video/PDF, tool-calling, reasoning, or structured JSON inference on an installed model. Pass a stable conversation_id to reuse KV/continuation state across turns; call close_continuation when done. Example: {\"model\":\"<id>\",\"conversation_id\":\"task-1\",\"messages\":[{\"role\":\"user\",\"content\":\"Summarize.\"}],\"reasoning_effort\":\"medium\"}","inputSchema":{"type":"object","properties":{"model":{"type":"string","description":"Exact installed model ID from list_models."},"conversation_id":{"type":"string","description":"Optional logical conversation ID for stateful multi-turn KV/continuation reuse."},"system":{"type":"string","description":"Optional system prompt."},"messages":{"type":"array","description":"OpenAI-style chat messages; content may be a string or multimodal array referencing data URIs, base64, or art_... handles."},"prompt":{"type":"string","description":"Convenience single user prompt when messages is omitted."},"reasoning_effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":"Optional reasoning effort control."},"json_schema":{"type":"object","description":"Optional JSON Schema for grammar-constrained structured output."},"max_tokens":{"type":"integer","description":"Maximum tokens to generate."},"temperature":{"type":"number","description":"Sampling temperature."},"top_p":{"type":"number","description":"Nucleus sampling p."},"seed":{"type":"integer","description":"Optional RNG seed."},"tools":{"type":"array","description":"Optional OpenAI-style function tool definitions."},"tool_choice":{"description":"Optional tool choice directive."}},"required":["model"]},"annotations":{"title":"Ask Model","readOnlyHint":true,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},)";
@@ -1545,6 +1617,9 @@ std::optional<std::string> HandleMcpMessage(std::string_view body, const McpTool
     }
 
     if (name == "list_models") return HandleListModels(id_raw, ctx, false);
+    if (name == "get_model_info") return HandleGetModelInfo(id_raw, args, ctx);
+    if (name == "list_archive") return HandleListArchive(id_raw, ctx);
+    if (name == "get_archive_info") return HandleGetArchiveInfo(id_raw, args, ctx);
     if (name == "list_media_models") return HandleListModels(id_raw, ctx, true);
     if (name == "ask_model") return HandleAskModel(id_raw, args, ctx);
     if (name == "generate_image") return HandleGenerateImage(id_raw, args, ctx);

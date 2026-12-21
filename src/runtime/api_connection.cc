@@ -48,6 +48,7 @@
 #include "platform/event_loop.h"
 #include "platform/memory_pressure.h"
 #include "platform/sockets.h"
+#include "runtime/api_openapi.h"
 #include "runtime/api_server.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/metrics.h"
@@ -306,6 +307,30 @@ std::string LowerAscii(std::string_view sv) {
   return out;
 }
 
+std::string UrlDecodeBasic(std::string_view in) {
+  const auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      const int hi = hex_val(in[i + 1]);
+      const int lo = hex_val(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
 bool ContainsFold(std::string_view haystack, std::string_view needle) {
   if (needle.empty() || haystack.size() < needle.size()) return false;
   return !std::ranges::search(haystack, needle, [](char a, char b) {
@@ -496,6 +521,154 @@ std::string ResolveConfiguredModelAlias(std::string_view name,
     ++hops;
   }
   return current;
+}
+
+bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
+  switch (route) {
+    case Route::kChat:
+    case Route::kChatImage:
+    case Route::kCompletion:
+    case Route::kMessages:
+    case Route::kCountTokens:
+    case Route::kResponses:
+    case Route::kGeminiGenerate:
+    case Route::kGeminiGenerateImage:
+    case Route::kGeminiStreamGenerate:
+    case Route::kGeminiCountTokens:
+      return m.chat;
+    case Route::kFimCompletions:
+    case Route::kInfill:
+      return m.chat && m.fim;
+    case Route::kSystemOne:
+      return m.decision;
+    case Route::kEmbeddings:
+      return m.embedding;
+    case Route::kImageGeneration:
+    case Route::kImageEdit:
+    case Route::kSdTxt2Img:
+    case Route::kSdImg2Img:
+      return m.image;
+    case Route::kAudioSpeech:
+      return m.speech;
+    case Route::kAudioTranscription:
+      return m.transcription;
+    case Route::kVideoJob:
+      return m.video;
+  }
+  return false;
+}
+
+std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route route) {
+  switch (route) {
+    case Route::kChat:
+    case Route::kChatImage:
+    case Route::kCompletion:
+    case Route::kMessages:
+    case Route::kCountTokens:
+    case Route::kResponses:
+    case Route::kGeminiGenerate:
+    case Route::kGeminiGenerateImage:
+    case Route::kGeminiStreamGenerate:
+    case Route::kGeminiCountTokens:
+      for (const ModelInfo& m : models) {
+        if (IsChatOnlyModel(m)) return m.name;
+      }
+      for (const ModelInfo& m : models) {
+        if (m.chat) return m.name;
+      }
+      return {};
+    case Route::kFimCompletions:
+    case Route::kInfill:
+      for (const ModelInfo& m : models) {
+        if (m.chat && m.fim) return m.name;
+      }
+      return {};
+    case Route::kSystemOne:
+      for (const ModelInfo& m : models) {
+        if (m.decision) return m.name;
+      }
+      return {};
+    case Route::kEmbeddings:
+      for (const ModelInfo& m : models) {
+        if (m.embedding) return m.name;
+      }
+      return {};
+    case Route::kImageGeneration:
+    case Route::kImageEdit:
+    case Route::kSdTxt2Img:
+    case Route::kSdImg2Img:
+      for (const ModelInfo& m : models) {
+        if (m.image) return m.name;
+      }
+      return {};
+    case Route::kAudioSpeech:
+      for (const ModelInfo& m : models) {
+        if (m.speech) return m.name;
+      }
+      return {};
+    case Route::kAudioTranscription:
+      for (const ModelInfo& m : models) {
+        if (m.transcription) return m.name;
+      }
+      return {};
+    case Route::kVideoJob:
+      for (const ModelInfo& m : models) {
+        if (m.video) return m.name;
+      }
+      return {};
+  }
+  return {};
+}
+
+std::string EffectiveDefaultModel(std::span<const ModelInfo> models,
+                                  std::string_view configured_default,
+                                  const std::map<std::string, std::string>& aliases) {
+  if (!configured_default.empty()) {
+    return ResolveConfiguredModelAlias(configured_default, aliases);
+  }
+  const std::string_view first_chat = DefaultModelForRoute(models, Route::kChat);
+  if (!first_chat.empty()) return std::string(first_chat);
+  return models.empty() ? std::string() : models.front().name;
+}
+
+ModelInfo EnrichModelView(const ModelInfo& src, std::string_view effective_default,
+                          const std::map<std::string, std::string>& aliases) {
+  ModelInfo view = src;
+  view.is_default = !effective_default.empty() && src.name == effective_default;
+  if (view.source_repo.empty()) {
+    if (!view.hugging_face_id.empty()) {
+      view.source_repo = view.hugging_face_id;
+    } else if (const std::string_view repo = LookupCatalogRepoForModel(view.name); !repo.empty()) {
+      view.source_repo = std::string(repo);
+    }
+  }
+  if (view.huggingface_url.empty() && !view.source_repo.empty()) {
+    view.huggingface_url = HuggingFaceUrlForRepo(view.source_repo);
+  }
+  if (view.format.empty() || view.format == "llmp") {
+    if (const std::string_view fmt = LookupCatalogFormatForModel(view.name); !fmt.empty()) {
+      view.format = std::string(fmt);
+    }
+  }
+  for (const auto& [alias, target] : aliases) {
+    (void)target;
+    if (ResolveConfiguredModelAlias(alias, aliases) == src.name &&
+        std::ranges::find(view.aliases, alias) == view.aliases.end()) {
+      view.aliases.push_back(alias);
+    }
+  }
+  return view;
+}
+
+std::vector<ModelInfo> EnrichModelList(std::span<const ModelInfo> models,
+                                       std::string_view effective_default,
+                                       const std::map<std::string, std::string>& aliases) {
+  std::vector<ModelInfo> out;
+  out.reserve(models.size());
+  for (const ModelInfo& m : models) {
+    out.push_back(EnrichModelView(m, effective_default, aliases));
+  }
+  return out;
 }
 
 class ChunkedDecoder {
@@ -795,14 +968,15 @@ std::string Server::BaseUrlForRequest(const Connection& c, const http::Request& 
 }
 
 void Server::SendControlReply(const std::shared_ptr<Channel>& channel,
-                              const std::expected<std::string, Error>& reply, int ok_status) {
+                              const std::expected<std::string, Error>& reply, int ok_status,
+                              std::vector<std::string> extra_headers) {
   {
     const std::scoped_lock lock(mutex_);
     if (!channel->gone && !channel->ended) {
       if (!reply) {
         channel->PutError(reply.error());
       } else {
-        channel->PutHead(ok_status, kJson, reply->size());
+        channel->PutHead(ok_status, kJson, reply->size(), std::move(extra_headers));
         channel->PutBody(*reply);
         channel->PutEnd();
       }
@@ -1872,13 +2046,15 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   }
   // Unauthenticated liveness, probe & discovery routes (D-041, D-045, D-144,
   // D-145).
-  if (request.path == "/" || request.path == "/healthz" || request.path == "/readyz") {
+  if (request.path == "/" || request.path == "/llms.txt" || request.path == "/healthz" ||
+      request.path == "/readyz") {
     if (request.method != "GET" && request.method != "HEAD") {
       return method_not_allowed("GET, HEAD");
     }
     return std::nullopt;
   }
   if (request.path == "/api/version" || request.path == "/llmp/v1/discovery" ||
+      request.path == "/llmp/v1/openapi.json" ||
       request.path == "/.well-known/mcp/server-card.json" ||
       request.path == "/.well-known/llmp-skill.md" || request.path == "/llmp/v1/skill.md") {
     if (request.method != "GET") {
@@ -1894,11 +2070,12 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   }
   // DELETE /llmp/v1/models/{id} is strictly admin-key-gated ONLY (403 for
   // anonymous or inference-scoped callers; 401 only when an invalid key was
-  // presented).
+  // presented). GET /llmp/v1/models/{id} falls through to the standard
+  // optional AuthConfigured() gate below.
   if (request.path.starts_with("/llmp/v1/models/") &&
-      request.path != "/llmp/v1/models/install") {
+      request.path != "/llmp/v1/models/install" && request.method != "GET") {
     if (request.method != "DELETE") {
-      return method_not_allowed("DELETE");
+      return method_not_allowed("GET, DELETE");
     }
     bool invalid = false;
     const AuthScope scope = ResolveAuthScope(request, invalid);
@@ -1930,7 +2107,12 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
                     {"WWW-Authenticate: Bearer"});
     }
   }
-  if (request.path == "/llmp/v1/client-config" || request.path == "/llmp/v1/status" ||
+  if (request.path == "/llmp/v1/models" ||
+      (request.path.starts_with("/llmp/v1/models/") &&
+       request.path != "/llmp/v1/models/install") ||
+      request.path == "/llmp/v1/catalog" || request.path.starts_with("/llmp/v1/catalog/") ||
+      request.path == "/llmp/v1/archive" || request.path.starts_with("/llmp/v1/archive/") ||
+      request.path == "/llmp/v1/client-config" || request.path == "/llmp/v1/status" ||
       request.path == "/llmp/v1/jobs" || request.path.starts_with("/llmp/v1/jobs/")) {
     if (request.method != "GET") {
       return method_not_allowed("GET");
@@ -2195,16 +2377,175 @@ void Server::OnRequest(Connection& c, http::Request request) {
     Flush(c);
   };
   if (request.path == "/") {
-    constexpr std::string_view kRunning = "llmpalooza is running";
+    const std::string base_url = BaseUrlForRequest(c, request);
+    const std::string_view version = base::GetBuildInfo().version;
+    const bool auth_required = AuthConfigured();
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    const std::string* accept = request.Find("accept");
+    const RootFormat fmt =
+        NegotiateRootFormat(request.target, accept != nullptr ? std::string_view(*accept) : "");
+    std::string body;
+    std::string_view content_type = "text/markdown; charset=utf-8";
+    if (fmt == RootFormat::kJson) {
+      content_type = kJson;
+      body = RootDiscoveryJson(base_url, version, auth_required, eff_default, models_.size());
+    } else if (fmt == RootFormat::kHtml) {
+      content_type = "text/html; charset=utf-8";
+      body = RootDiscoveryHtml(base_url, version, auth_required, eff_default, models_.size());
+    } else {
+      const std::vector<ModelInfo> enriched =
+          EnrichModelList(models_, eff_default, options_.model_aliases);
+      body = RootDiscoveryMarkdown(base_url, version, auth_required, eff_default, enriched);
+    }
     {
       const std::scoped_lock lock(mutex_);
-      channel->PutHead(200, "text/plain; charset=utf-8", kRunning.size());
+      channel->PutHead(200, content_type, body.size(),
+                       {"Vary: Accept", "Cache-Control: no-store"});
       if (request.method != "HEAD") {
-        channel->PutBody(kRunning);
+        channel->PutBody(body);
       }
       channel->PutEnd();
     }
     Flush(c);
+    return;
+  }
+  if (request.path == "/llms.txt") {
+    const std::string base_url = BaseUrlForRequest(c, request);
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    const std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::string body = LlmsTxtMarkdown(base_url, base::GetBuildInfo().version,
+                                             AuthConfigured(), eff_default, enriched);
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, "text/markdown; charset=utf-8", body.size(),
+                       {"Cache-Control: no-store"});
+      if (request.method != "HEAD") {
+        channel->PutBody(body);
+      }
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/llmp/v1/openapi.json") {
+    const std::string base_url = BaseUrlForRequest(c, request);
+    const std::string body =
+        OpenApiJson(base_url, base::GetBuildInfo().version, AuthConfigured());
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, kJson, body.size(), {"Cache-Control: no-store"});
+      channel->PutBody(body);
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/llmp/v1/models") {
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path store_dir = options_.store_dir;
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, enriched = std::move(enriched), store_dir](const std::stop_token&) {
+          SendControlReply(channel, LlmpModelsJson(enriched, store_dir), 200,
+                           {"Cache-Control: no-store"});
+        });
+    return;
+  }
+  if (request.path.starts_with("/llmp/v1/models/") &&
+      request.path != "/llmp/v1/models/install" && request.method == "GET") {
+    const std::string model_id = UrlDecodeBasic(std::string_view(request.path).substr(16));
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path store_dir = options_.store_dir;
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, model_id, enriched = std::move(enriched),
+         store_dir](const std::stop_token&) {
+          SendControlReply(channel, LlmpModelByIdJson(model_id, enriched, store_dir), 200,
+                           {"Cache-Control: no-store"});
+        });
+    return;
+  }
+  if (request.path == "/llmp/v1/catalog") {
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path archive_dir = options_.archive_dir;
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, enriched = std::move(enriched), archive_dir](const std::stop_token&) {
+          SendControlReply(channel, CatalogJson(enriched, archive_dir), 200,
+                           {"Cache-Control: no-store"});
+        });
+    return;
+  }
+  if (request.path.starts_with("/llmp/v1/catalog/")) {
+    const std::string cat_id = UrlDecodeBasic(std::string_view(request.path).substr(17));
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path archive_dir = options_.archive_dir;
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, cat_id, enriched = std::move(enriched),
+         archive_dir](const std::stop_token&) {
+          SendControlReply(channel, CatalogByIdJson(cat_id, enriched, archive_dir), 200,
+                           {"Cache-Control: no-store"});
+        });
+    return;
+  }
+  if (request.path == "/llmp/v1/archive") {
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path archive_dir = options_.archive_dir;
+    const std::filesystem::path store_dir = options_.store_dir;
+    if (const auto repo_q = QueryParam(request.target, "repo"); repo_q && !repo_q->empty()) {
+      const std::string decoded = UrlDecodeBasic(*repo_q);
+      SpawnControlWorker(
+          c, channel,
+          [this, channel, decoded, archive_dir, enriched = std::move(enriched),
+           store_dir](const std::stop_token&) {
+            SendControlReply(channel, ArchiveEntryJson(decoded, archive_dir, enriched, store_dir),
+                             200, {"Cache-Control: no-store"});
+          });
+      return;
+    }
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, archive_dir, enriched = std::move(enriched),
+         store_dir](const std::stop_token&) {
+          SendControlReply(channel, ArchiveListJson(archive_dir, enriched, store_dir), 200,
+                           {"Cache-Control: no-store"});
+        });
+    return;
+  }
+  if (request.path.starts_with("/llmp/v1/archive/")) {
+    const std::string selector = UrlDecodeBasic(std::string_view(request.path).substr(17));
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
+    const std::filesystem::path archive_dir = options_.archive_dir;
+    const std::filesystem::path store_dir = options_.store_dir;
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, selector, archive_dir, enriched = std::move(enriched),
+         store_dir](const std::stop_token&) {
+          SendControlReply(channel, ArchiveEntryJson(selector, archive_dir, enriched, store_dir),
+                           200, {"Cache-Control: no-store"});
+        });
     return;
   }
   if (request.path == "/healthz" || request.path == "/readyz") {
@@ -2713,27 +3054,38 @@ void Server::OnRequest(Connection& c, http::Request request) {
       }
       limit = val;
     }
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    const std::vector<ModelInfo> enriched =
+        EnrichModelList(models_, eff_default, options_.model_aliases);
     const bool claude_code = IsClaudeCodeClient(request);
     const bool chat_only = WantsChatOnlyModels(request);
     if (claude_code) {
-      const std::vector<ModelInfo> aliased = ClaudeAliasModels(models_);
+      const std::vector<ModelInfo> aliased = ClaudeAliasModels(enriched);
       answer(anthropic_client ? AnthropicModelsJson(aliased, created_, limit)
                               : ModelsJson(aliased, created_));
       return;
     }
     if (chat_only) {
-      const std::vector<ModelInfo> filtered = FilterChatModels(models_);
+      const std::vector<ModelInfo> filtered = FilterChatModels(enriched);
       answer(anthropic_client ? AnthropicModelsJson(filtered, created_, limit)
                               : ModelsJson(filtered, created_));
       return;
     }
-    answer(anthropic_client ? AnthropicModelsJson(models_, created_, limit)
-                            : ModelsJson(models_, created_));
+    answer(anthropic_client ? AnthropicModelsJson(enriched, created_, limit)
+                            : ModelsJson(enriched, created_));
     return;
   }
   if (request.path.starts_with("/v1/models/")) {
     const std::string_view id = std::string_view(request.path).substr(11);
-    const std::string alias_target = ResolveConfiguredModelAlias(id, options_.model_aliases);
+    const std::string eff_default =
+        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+    std::string alias_target = ResolveConfiguredModelAlias(id, options_.model_aliases);
+    if (id == "default" && alias_target == "default" &&
+        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
+        !eff_default.empty()) {
+      alias_target = eff_default;
+    }
     const auto resolved = ResolveClaudeLocalAlias(models_, alias_target);
     if (!resolved) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
@@ -2744,8 +3096,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
       return;
     }
-    ModelInfo view = *it;
-    if (*resolved != id) {
+    ModelInfo view = EnrichModelView(*it, eff_default, options_.model_aliases);
+    if (*resolved != id && id != "default") {
       const std::string real_name = view.name;
       const std::string real_display =
           view.display_name.empty() ? real_name : view.display_name;
@@ -2842,7 +3194,18 @@ void Server::OnRequest(Connection& c, http::Request request) {
   } else {
     parse->default_model = DefaultSdModel();
   }
-  parse->client_default_model = options_.default_model;
+  if (!options_.default_model.empty()) {
+    const std::string resolved_default =
+        ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
+    const auto it = std::ranges::find(models_, resolved_default, &ModelInfo::name);
+    if (it != models_.end() && !ModelCompatibleWithRoute(*it, route)) {
+      parse->client_default_model = std::string(DefaultModelForRoute(models_, route));
+    } else {
+      parse->client_default_model = options_.default_model;
+    }
+  } else {
+    parse->client_default_model = std::string(DefaultModelForRoute(models_, route));
+  }
   parse->model_aliases = options_.model_aliases;
   if (const auto gem = MatchGeminiPath(request.path)) {
     parse->gemini_model = std::string(gem->model);
@@ -3037,6 +3400,12 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
     }
     if (gone || stopping || unhealthy) {
       return;
+    }
+    if (p.parsed->model == "default" &&
+        !p.model_aliases.contains("default") &&
+        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
+        !p.client_default_model.empty()) {
+      p.parsed->model = p.client_default_model;
     }
     p.parsed->model = ResolveConfiguredModelAlias(p.parsed->model, p.model_aliases);
     if (p.route == Route::kCountTokens) {
@@ -3275,7 +3644,13 @@ void Server::OnParsed(Connection& c, Parse& parse) {
                     base::Printable(name)));
   }
   {
-    const std::string resolved = ResolveConfiguredModelAlias(parsed->model, parse.model_aliases);
+    std::string target_model = parsed->model;
+    if (target_model == "default" && !parse.model_aliases.contains("default") &&
+        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
+        !parse.client_default_model.empty()) {
+      target_model = parse.client_default_model;
+    }
+    const std::string resolved = ResolveConfiguredModelAlias(target_model, parse.model_aliases);
     if (resolved != parsed->model) {
       parsed->model = resolved;
       if (literal) literal->options.model = resolved;

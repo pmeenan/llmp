@@ -17,7 +17,9 @@
 
 namespace llmp::cli {
 
-// Returns the list of supported `llmp help <topic>` topic names.
+// Returns the list of supported `llmp help <topic>` topic names
+// (run, batch, models, config, service, tailscale, tls, mcp, clients, auth,
+// env, exit-codes).
 std::span<const std::string_view> HelpTopics();
 
 // Returns the help text for a topic or subcommand name, or empty if unknown.

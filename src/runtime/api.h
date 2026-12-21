@@ -978,12 +978,17 @@ struct ModelInfo {
   std::string tokenizer = {};        // e.g. "BPE", "SentencePiece"
   std::string instruct_type = {};    // chat template family if known
   std::string hugging_face_id = {};  // upstream HF repo ID when known (D-046)
+  std::string source_repo = {};      // upstream `<org>/<repo>` slug (M3.11)
+  std::string huggingface_url = {};  // direct https://huggingface.co/<org>/<repo> URL (M3.11)
   std::string format = {};           // artifact container/format (e.g. "llmp", "gguf")
   std::string parameter_size = {};   // e.g. "8B" when known
   std::string quantization = {};     // e.g. "Q4_K_M", "BF16" when known
+  std::vector<std::string> aliases = {};  // configured `[client.aliases]` targeting this model
   // NOLINTEND(readability-redundant-member-init)
   std::uint64_t size_bytes = 0;             // artifact weight size in bytes (0: unknown)
   std::uint32_t max_completion_tokens = 0;  // 0: defaults to context for chat models
+  std::uint32_t max_slots = 0;              // concurrent slots / batch capacity (0: unknown)
+  bool is_default = false;                  // true: resolves for `"model": "default"`
   SamplingDefaults default_parameters = {};
   bool has_default_parameters = false;
   bool image = false;          // true: an image generation pipeline

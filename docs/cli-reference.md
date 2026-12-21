@@ -12,9 +12,14 @@ Defined in `src/cli/cli.h`:
 
 | Code | Constant | Meaning |
 | --- | --- | --- |
-| `0` | `kExitOk` | Command succeeded |
-| `1` | `kExitFailure` | Runtime error, refused request, I/O failure, or `llmp doctor` found a problem |
-| `2` | `kExitUsage` | Invalid command, missing/unknown flag, or bad argument |
+| `0` | `kExitOk` | Command (or all batch frames) succeeded |
+| `1` | `kExitFailure` | Runtime error, transport/I/O failure, non-auth/non-404 HTTP error, or `llmp doctor` found a problem |
+| `2` | `kExitUsage` | Invalid command, missing/unknown flag, bad JSON schema, or malformed NDJSON frame |
+| `3` | `kExitLockBusy` | Exclusive GPU lockfile busy or `--lock-timeout` elapsed |
+| `4` | `kExitNotFound` | Missing input file, model, runtime binary, or HTTP 404 |
+| `5` | `kExitAuth` | Authentication or authorization failure (HTTP 401/403) |
+
+*(The `llmp-runtime` daemon also uses `75` for temporary driver/device-not-ready startup failures and `78` for non-retriable configuration, storage-role, or lock refusals.)*
 
 ## Environment variables
 
@@ -22,12 +27,13 @@ Verified across `src/cli/` and `src/mcp/main.cc`:
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `LLMP_CONFIG` | `config`, `model`, `init`, `chat`, `bench`, `top`, `service`, `client` | Override default config file (`/etc/llmp/llmp.toml`) when `--config` is omitted |
-| `LLMP_ENDPOINT` | `chat`, `bench`, `top`, `mcp-media` | Default HTTP/HTTPS front-door URL (default `http://127.0.0.1:8114`) |
+| `LLMP_CONFIG` | `config`, `model`, `init`, `chat`, `run`, `mcp`, `describe`, `skill`, `bench`, `top`, `service`, `client`, `archive` | Override default config file (`/etc/llmp/llmp.toml`) when `--config` is omitted |
+| `LLMP_ENDPOINT` | `chat`, `run`, `mcp`, `bench`, `top`, `mcp-media` | Default HTTP/HTTPS front-door URL (default `http://127.0.0.1:8114`) |
 | `LLMP_URL` | `warm`, `unload`, `ps` | Default inference front-door URL when `--url` is omitted |
 | `LLMP_MANAGEMENT_URL` | `health`, `models`, `ls`, `jobs`, `rm`, `prune`, `install`, `warm`, `unload`, `ps`, `top` | Default management API URL (default `http://127.0.0.1:8115` or `[management] port`) |
-| `LLMP_API_KEY` | `chat`, `bench`, `top`, `mcp-media`, management CLI calls | Optional bearer API key (`Authorization: Bearer ...`) |
+| `LLMP_API_KEY` | `chat`, `run`, `mcp`, `bench`, `top`, `mcp-media`, management CLI calls | Optional bearer API key (`Authorization: Bearer ...`) |
 | `LLMP_CA_CERT` | `mcp-media` | Optional PEM CA bundle path for `https://` endpoints |
+| `XDG_RUNTIME_DIR` | `run`, `mcp` | Directory for the default exclusive GPU `flock` mutex (`$XDG_RUNTIME_DIR/llmp-gpu.lock`, falling back to `/tmp/llmp-gpu-<uid>.lock`) |
 | `HF_TOKEN` | `auth hf set` | Hugging Face token read when setting credentials via environment |
 | `XDG_CONFIG_HOME` / `HOME` | `auth`, `init` | Default user config directory (`~/.config/llmp/...`) |
 | `XDG_STATE_HOME` / `HOME` | `init` | Default non-root persistent data directory (`~/.local/state/llmp`), separate from replaceable binaries in `~/.local/share/llmp` |
@@ -170,7 +176,13 @@ llmp install <short-name|org/repo[@rev]|local-path> [--store DIRECTORY]
              [--config FILE] [--endpoint URL]
 llmp download <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]
 llmp archive  <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]
+llmp archive ls|list [--json] [--config FILE] [--archive DIR] [--store DIR]
+llmp archive info <repo|id> [--json] [--config FILE] [--archive DIR] [--store DIR]
 ```
+
+- `archive ls|list` and `archive info` inspect local `llmp-archive.json`
+  manifests, listing `id`, `repo`, `commit`, `huggingface_url`, sizes,
+  `formats`, `imported` status, and (for `info`) `files`, `variants`, and `hub`.
 
 - `--quant PATTERN` — Glob/substring filter for quantization files.
 - `--archive-only` — Stop after downloading/archiving without importing.
@@ -266,9 +278,110 @@ llmp tls ca-install [--config FILE] [--ca-file PATH] [--os windows|macos|linux|a
 
 ---
 
+## Self-discovery & skills (`llmp describe`, `llmp skill`)
+
+### `llmp describe`
+
+Emit a self-describing CLI manifest (Markdown by default, structured JSON with
+`--json`) containing build version, configured `default_model` and `aliases`,
+GPU `flock` lockfile path and behavior, NDJSON request/response schema, exit
+codes `0`–`5`, commands, installed models, and curated catalog entries with
+Hugging Face model card URLs.
+
+```text
+llmp describe [--json] [--config FILE]
+```
+
+### `llmp skill`
+
+Emit agent `SKILL.md` instructions directly to stdout in CLI mode (default) or
+HTTP mode (matching `GET /llmp/v1/skill.md`).
+
+```text
+llmp skill [cli|http] [--url URL] [--config FILE]
+```
+
+---
+
+## Scriptable, batch & standalone inference (`llmp run`)
+
+Invoke any llmp HTTP inference endpoint in single-shot, batch NDJSON, or
+persistent `--keepalive` mode (`src/cli/run_cmd.{h,cc}`). Routing is
+**daemon-first**: `llmp run` probes `GET /healthz` on the configured local
+`llmp.service` endpoint and routes there with zero GPU contention. If no
+daemon responds (or `--standalone` is set), it acquires an exclusive `flock`
+GPU mutex (`$XDG_RUNTIME_DIR/llmp-gpu.lock`, falling back to
+`/tmp/llmp-gpu-<uid>.lock`) and spawns an ephemeral loopback `llmp-runtime`
+with `--anchor <temp_dir>/enrollment`, copied drop-ins (`llmp.d/*.toml`),
+loopback-only config (`[tls]` disabled), stdin bound to `/dev/null`, and
+stdout redirected to stderr so stdout carries spotless JSON/NDJSON. It waits
+for `GET /readyz` (200 OK) before dispatching requests and cleans up the child
+and temp directory on exit, `SIGINT`, or `SIGTERM`. Explicit `--endpoint` or
+`LLMP_ENDPOINT` without `--standalone` never falls back to a standalone
+runtime.
+
+```text
+llmp run [OPTIONS] [PROMPT|@FILE]
+```
+
+- **Operations:** `--op` (`chat` default, `responses`, `messages`, `embed`,
+  `decide`, `image`, `image-edit`, `speech`, `transcribe`, `video`, `raw`),
+  `--endpoint-path PATH` (must start with `/`), `--method METHOD` (default
+  `POST`), `--body JSON|@FILE`.
+  - `--op decide` requires a `/v1/systemone` JSON payload with `state` and
+    `questions` (via `--body` or `--input <file.json>`); `--model` and
+    `--decision-layout` (`state_sees_own_question`, `state_sees_no_questions`,
+    `state_sees_all_questions`) are merged as `model` and
+    `decision_attention_layout`.
+  - `--op speech` requires `--output-dir` so synthesized audio bytes are saved
+    rather than discarded (exits `2` otherwise).
+  - `--op video` polls `GET /v1/videos/{id}` until terminal status and fetches
+    `GET /v1/videos/{id}/content` into `--output-dir` when completed.
+- **Prompt & parameters:** `-m`/`--model NAME|default` (`default` is passed
+  through to the server for route-compatible fallback), `-p`/`--prompt TEXT`
+  (positional `@FILE` reads from a file), `--prompt-file PATH`, `--system TEXT`,
+  `--input PATH`, `--json-schema S|@FILE`, `--decision-layout L`,
+  `--voice VOICE`, `--max-tokens N`, `--temperature F`, `--output-dir DIR`.
+  Existing artifact files are never overwritten (`-2`, `-3`, ... suffix).
+- **Batch & keepalive:** `--batch FILE`, `--stdin`, `--keepalive[=SEC]` (default
+  idle timeout `300` s), `--fail-fast`, `--dry-run`. Command-level `--op`,
+  `--endpoint-path`, `--method`, and `--model` apply as defaults for frames
+  that omit them.
+- **Routing & locking:** `--endpoint URL` (mutually exclusive with
+  `--standalone`), `--api-key KEY` (default `$LLMP_API_KEY`), `--ca-cert PATH`,
+  `--standalone`, `--config FILE`, `--runtime-bin PATH`, `--lock-file PATH`,
+  `--lock-timeout SEC` (default `0`; exits `3` if busy), `--timeout SEC`.
+
+**NDJSON framing:**
+- Request line keys: `id`, `op`, `path`, `method`, `model`, `prompt`, `system`,
+  `body`, `output_dir`, `json_schema`, `decision_layout`, `input`, `voice`,
+  `max_tokens`, `temperature`.
+- Response line keys (flushed one JSON line per frame on stdout): `id`, `ok`,
+  `status`, `body`, `artifacts` (`[{path, mime, sha256, bytes}]`), `elapsed_ms`,
+  and optional `error`.
+- When `--output-dir` is set, binary or base64 media responses (PNG/WAV/MP4) are
+  written to disk and JSON base64 fields are replaced with
+  `"[saved to artifact]"`.
+
+---
+
 ## MCP adapters
 
-### `llmp mcp-media` (stdio)
+### `llmp mcp` (full-capability stdio MCP)
+
+Full-capability MCP JSON-RPC 2.0 server over stdio (`src/cli/mcp_cmd.{h,cc}`),
+reusing `llmp_mcp_lib` for parity with remote Streamable HTTP `/mcp` (21 default
+tools including `get_model_info`, `list_archive`, and `get_archive_info`, plus
+`remove_model` when `--admin` is passed). Uses daemon-first auto-routing with
+exclusive GPU `flock` standalone fallback; logs go strictly to stderr.
+
+```text
+llmp mcp [--endpoint URL] [--api-key KEY] [--ca-cert PATH] [--standalone]
+         [--admin] [--config FILE] [--runtime-bin PATH]
+         [--lock-file PATH] [--lock-timeout SEC] [--timeout SEC]
+```
+
+### `llmp mcp-media` (legacy media-only stdio)
 
 Run an MCP JSON-RPC 2.0 media server over stdio (supports `http://` and
 `https://` endpoints, local file-path I/O, `list_media_models`, and
@@ -407,8 +520,8 @@ llmp completion <bash|zsh|fish>
 
 ### `llmp help`
 
-Show focused built-in help for a topic (`models`, `config`, `service`,
-`tailscale`, `tls`, `mcp`, `clients`, `auth`, `env`, `exit-codes`):
+Show focused built-in help for a topic (`run`, `batch`, `models`, `config`,
+`service`, `tailscale`, `tls`, `mcp`, `clients`, `auth`, `env`, `exit-codes`):
 
 ```text
 llmp help [topic]

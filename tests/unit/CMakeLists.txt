@@ -33,6 +33,12 @@ target_compile_definitions(cli_test PRIVATE "LLMP_TEST_PROJECT_VERSION=\"${PROJE
 llmp_gtest(cli_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+add_executable(cli_run_mcp_test cli_run_mcp_test.cc)
+target_link_libraries(cli_run_mcp_test PRIVATE llmp_cli llmp_mcp_lib llmp_platform llmp_json
+                                               llmp_base)
+llmp_gtest(cli_run_mcp_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 add_executable(cli_service_doctor_test cli_service_doctor_test.cc)
 target_link_libraries(cli_service_doctor_test PRIVATE llmp_cli llmp_json llmp_base)
 target_compile_definitions(cli_service_doctor_test PRIVATE "LLMP_TEST_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")

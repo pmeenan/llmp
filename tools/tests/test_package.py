@@ -547,6 +547,12 @@ class TarballAndChecksums(unittest.TestCase):
                 for soname in package.FFMPEG_SONAMES:
                     self.assertIn(f"{stem}/lib/llmp/{soname}", members)
                 self.assertIn(f"{stem}/share/doc/llmp/llmp.spdx.json", members)
+                self.assertIn(f"{stem}/share/man/man1/llmp.1", members)
+                self.assertEqual(members[f"{stem}/share/man/man1/llmp.1"].mode, 0o644)
+                self.assertEqual(
+                    tar.extractfile(f"{stem}/share/man/man1/llmp.1").read(),
+                    (TOOLS.parent / "packaging" / "llmp.1").read_bytes(),
+                )
                 self.assertIn(f"{stem}/lib/systemd/system/llmp-update.timer", members)
                 self.assertEqual(members[f"{stem}/bin/llmp"].uid, 0)
                 self.assertEqual(members[f"{stem}/bin/llmp"].mtime, 0)

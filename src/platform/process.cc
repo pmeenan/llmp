@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -75,6 +78,18 @@ void ReleasePid(pid_t pid) {
   if (pid <= 0) return;
   const std::scoped_lock lock(g_claims_mutex);
   g_claims.erase(pid);
+}
+
+void SetParentDeathSignal(int sig, pid_t expected_ppid) noexcept {
+#if defined(__linux__)
+  (void)::prctl(PR_SET_PDEATHSIG, sig);
+  if (expected_ppid > 0 && ::getppid() != expected_ppid) {
+    (void)::kill(::getpid(), sig);
+  }
+#else
+  (void)sig;
+  (void)expected_ppid;
+#endif
 }
 
 ScopedChildClaim::ScopedChildClaim(pid_t pid) : pid_(pid) {

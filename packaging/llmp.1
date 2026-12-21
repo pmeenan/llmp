@@ -15,7 +15,8 @@ llmp \- command-line interface for the llmpalooza inference engine
 .SH DESCRIPTION
 .B llmp
 manages models, configuration, TLS certificates, Tailscale integration,
-API authentication, client integration snippets, diagnostics, and the
+API authentication, client integration snippets, diagnostics, single-shot and
+batch NDJSON inference, full stdio MCP, self-discovery, and the
 .BR llmp.service (8)
 systemd unit for llmpalooza.
 .SH COMMANDS
@@ -30,6 +31,166 @@ Exits 1 if this host cannot run this build.
 Run the interactive (or non-interactive with
 .BR --yes )
 first-run onboarding wizard.
+.TP
+.B run \fR[\fIOPTIONS\fR] [\fIPROMPT\fR|\fB@\fIFILE\fR]
+Invoke any llmp HTTP inference endpoint from the CLI in single-shot, batch
+NDJSON, or persistent
+.B --keepalive
+mode. Routing is
+.BR daemon-first :
+probes
+.I GET /healthz
+on the configured local
+.B llmp.service
+endpoint, and if none is running (or
+.B --standalone
+is set) acquires an exclusive
+.BR flock (2)
+GPU lockfile
+.RI ( $XDG_RUNTIME_DIR/llmp-gpu.lock ,
+or
+.IR /tmp/llmp-gpu-<uid>.lock )
+and spawns an ephemeral loopback
+.B llmp-runtime
+(passing a temporary
+.B --anchor
+and drop-in config copies with
+.I [tls]
+disabled, waiting for
+.IR "GET /readyz" ,
+and terminating/reaping the child and removing the temp directory on exit or
+.BR SIGINT / SIGTERM )
+whose stdin is bound to
+.I /dev/null
+and stdout is redirected to stderr so stdout carries clean JSON/NDJSON only.
+.RS
+.TP
+.B --op \fIOP\fR
+Operation:
+.BR chat " (default), " responses , " messages" , " embed" , " decide" ,
+.BR image , " image-edit" , " speech" , " transcribe" , " video" , " raw" .
+.TP
+.B --endpoint-path \fIPATH\fR, \fB--method\fR \fIMETHOD\fR, \fB--body\fR \fIJSON|@FILE\fR
+Explicit HTTP path (must start with
+.BR / ),
+HTTP method (default
+.BR POST ),
+or raw JSON request body.
+.TP
+.B -m\fR, \fB--model\fR \fINAME|default\fR
+Model ID, configured alias, or
+.B default
+(resolves to
+.IR client.default_model ,
+or falls back server-side to the first compatible installed model).
+.TP
+.B -p\fR, \fB--prompt\fR \fITEXT\fR, \fB--prompt-file\fR \fIPATH\fR, \fB--system\fR \fITEXT\fR
+Prompt text (positional
+.BI @ FILE
+reads from a file) and optional system prompt.
+.TP
+.B --input \fIPATH\fR, \fB--json-schema\fR \fIS|@FILE\fR, \fB--decision-layout\fR \fIL\fR, \fB--voice\fR \fIV\fR
+Multimodal input file (image/audio/video/PDF, or JSON object containing
+.IR state " and " questions
+for
+.BR decide ;
+.BR --model " and " --decision-layout
+are merged onto the parsed object),
+JSON Schema for structured output,
+.I decision_attention_layout
+.RI ( state_sees_own_question ", " state_sees_no_questions ", " state_sees_all_questions ),
+or TTS voice name.
+.BR --op\ speech
+requires
+.BR --output-dir .
+.BR --op\ video
+polls
+.I GET /v1/videos/{id}
+until terminal status and saves the completed MP4 into
+.B --output-dir
+when set.
+.TP
+.B --max-tokens \fIN\fR, \fB--temperature\fR \fIF\fR, \fB--output-dir\fR \fIDIR\fR
+Sampling overrides and directory where binary or base64 media payloads
+(PNG/WAV/MP4) are written as files recorded in
+.I artifacts[]
+with
+.IR path ", " mime ", " sha256 ", and " bytes
+(JSON base64 fields are replaced with
+.IR "[saved to artifact]" ).
+.TP
+.B --batch \fIFILE\fR, \fB--stdin\fR, \fB--keepalive\fR[\fB=\fISEC\fR], \fB--fail-fast\fR, \fB--dry-run\fR
+Process NDJSON request frames from
+.I FILE
+or stdin.
+.B --keepalive
+holds the session (and standalone runtime) open across frames until EOF or idle
+timeout (default
+.BR 300
+seconds).
+Request frame fields:
+.IR id ", " op ", " path ", " method ", " model ", " prompt ", " system ", "
+.IR body ", " output_dir ", " json_schema ", " decision_layout ", " input ", "
+.IR voice ", " max_tokens ", " temperature .
+Response frame fields (flushed one JSON line per request on stdout):
+.IR id ", " ok ", " status ", " body ", " artifacts ", " elapsed_ms ,
+and optional
+.IR error .
+.TP
+.B --endpoint \fIURL\fR, \fB--api-key\fR \fIKEY\fR, \fB--ca-cert\fR \fIPATH\fR, \fB--standalone\fR
+Connect to an explicit HTTP/HTTPS endpoint (mutually exclusive with
+.BR --standalone ;
+neither
+.B --endpoint
+nor
+.B LLMP_ENDPOINT
+falls back to starting a local standalone runtime),
+supply bearer token (default
+.BR $LLMP_API_KEY )
+or CA PEM bundle, or force an ephemeral local runtime.
+.TP
+.B --config \fIFILE\fR, \fB--runtime-bin\fR \fIPATH\fR, \fB--lock-file\fR \fIPATH\fR, \fB--lock-timeout\fR \fISEC\fR, \fB--timeout\fR \fISEC\fR
+Override config path, runtime binary, GPU lockfile path, lock wait seconds
+(default
+.BR 0 ;
+exits
+.BR 3
+when busy), or per-request HTTP timeout.
+.RE
+.TP
+.B mcp \fR[\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--standalone\fR] [\fB--admin\fR] [\fB--config\fR \fIFILE\fR] [\fB--runtime-bin\fR \fIPATH\fR] [\fB--lock-file\fR \fIPATH\fR] [\fB--lock-timeout\fR \fISEC\fR] [\fB--timeout\fR \fISEC\fR]
+Run the full-capability MCP JSON-RPC 2.0 server over stdio, reusing
+.B llmp_mcp_lib
+for parity with remote Streamable HTTP
+.I /mcp
+(21 default tools including
+.BR get_model_info , " list_archive" , " get_archive_info" ,
+plus
+.B remove_model
+when
+.B --admin
+is passed). Uses daemon-first routing with exclusive GPU
+.BR flock (2)
+standalone fallback; logs go strictly to stderr.
+.TP
+.B describe \fR[\fB--json\fR] [\fB--config\fR \fIFILE\fR]
+Emit a self-describing CLI manifest (Markdown by default, JSON with
+.BR --json )
+listing version, configured default model and aliases, GPU lockfile path and
+behavior, NDJSON request/response schema, exit codes 0\(en5, commands,
+installed models, and curated catalog entries with Hugging Face model card URLs.
+.TP
+.B skill \fR[\fBcli\fR|\fBhttp\fR] [\fB--url\fR \fIURL\fR] [\fB--config\fR \fIFILE\fR]
+Print the agent
+.I SKILL.md
+document in
+.B cli
+mode (default; documents
+.BR describe , " run" , " --batch" , " --keepalive" , " mcp" ,
+and exit codes 0\(en5) or
+.B http
+mode (matching
+.IR "GET /llmp/v1/skill.md" ).
 .TP
 .B chat \fR[\fIMODEL\fR] [\fB-p\fR|\fB--prompt\fR \fITEXT\fR] [\fB--system\fR \fITEXT\fR] [\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--max-tokens\fR \fIN\fR] [\fB--temperature\fR \fIF\fR] [\fB--no-stream\fR] [\fB--json\fR]
 Open a terminal chat session against a running node with streaming SSE output
@@ -93,8 +254,8 @@ into agent skill directories.
 .TP
 .B help \fR[\fItopic\fR]
 Show documentation for topics:
-.BR models , " config" , " service" , " tailscale" , " tls" , " mcp" ,
-.BR clients , " auth" , " env" , " exit-codes" .
+.BR run , " batch" , " models" , " config" , " service" , " tailscale" ,
+.BR tls , " mcp" , " clients" , " auth" , " env" , " exit-codes" .
 .TP
 .B completion \fIbash|zsh|fish\fR
 Print a shell completion script for stdout.
@@ -107,6 +268,10 @@ Download and import a checkpoint into the artifact store.
 .TP
 .B download|archive \fI<source>\fR [\fB--archive\fR \fIDIR\fR] [\fB--quant\fR \fIPAT\fR]
 Download checkpoint files without importing.
+.TP
+.B archive ls|list|info \fR[\fIrepo|id\fR] [\fB--json\fR] [\fB--config\fR \fIFILE\fR] [\fB--archive\fR \fIDIR\fR] [\fB--store\fR \fIDIR\fR]
+List archived checkpoints ready to import or inspect files, variants, formats,
+Hugging Face URL, and import status for a specific archived checkpoint.
 .TP
 .B import \fISOURCE\fR --store \fIDIR\fR [\fB--metadata-mib\fR \fIN\fR] [\fB--target\fR \fIID\fR] [\fB--component\fR \fINAME\fR]
 Verify a checkpoint and publish a native v1 artifact.
@@ -133,8 +298,9 @@ Rename pre-D-138 artifacts to their stable IDs.
 .B verify \fR[\fB--confine\fR] [\fB--allow-hardlinks\fR] \fIARTIFACT_OR_STORE\fR
 Deep-verify prepared artifacts.
 .TP
-.B mcp-media \fR[\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--timeout\fR \fISECONDS\fR]
-Run the stdio MCP JSON-RPC 2.0 media server.
+.B mcp-media \fR[\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--timeout\fR \fISECONDS\fR]
+Run the media-only stdio MCP JSON-RPC 2.0 server (superseded for general use by
+.BR "llmp mcp" ).
 .SH FILES
 .TP
 .I /etc/llmp/llmp.toml
@@ -149,6 +315,17 @@ Default data directory containing
 .TP
 .I /var/lib/llmp/state/update-status.json
 Last update check / auto-update outcome.
+.TP
+.I $XDG_RUNTIME_DIR/llmp-gpu.lock
+Default exclusive GPU
+.BR flock (2)
+mutex for standalone
+.BR "llmp run" " and " "llmp mcp"
+(falls back to
+.I /tmp/llmp-gpu-<uid>.lock
+when
+.B XDG_RUNTIME_DIR
+is unset or relative).
 .TP
 .I /usr/libexec/llmp/llmp-runtime
 Node runtime daemon.
@@ -200,20 +377,35 @@ Optional Hugging Face token fallback for checkpoint downloads.
 .SH EXIT CODES
 .TP
 .B 0
-Success, or clean no-op / deferred busy state during
-.BR "service update --auto" .
+Success (all batch frames succeeded, or clean no-op / deferred busy state during
+.BR "service update --auto" ).
 .TP
 .B 1
-Runtime, probe, I/O, or update failure.
+Runtime, probe, I/O, transport, update, or non-auth/non-404 HTTP failure.
 .TP
 .B 2
-Command-line usage error.
+Command-line usage error, invalid JSON schema, or malformed NDJSON frame.
+.TP
+.B 3
+Exclusive GPU lockfile busy or
+.B --lock-timeout
+elapsed.
+.TP
+.B 4
+Missing input file, model, runtime binary, or HTTP 404.
+.TP
+.B 5
+Authentication or authorization failure (HTTP 401/403).
 .TP
 .B 75
-Temporary failure (driver or device not ready at boot; systemd retries).
+Temporary failure (driver or device not ready at boot in
+.BR llmp-runtime ;
+systemd retries).
 .TP
 .B 78
-Configuration, storage role, or lock error (systemd does not retry).
+Configuration, storage role, or lock error (in
+.BR llmp-runtime ;
+systemd does not retry).
 .SH SEE ALSO
 .BR systemctl (1),
 .BR journalctl (1),

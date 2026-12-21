@@ -12,6 +12,7 @@
 // headers, and the progress watchdog and scaled deadlines (watchdog.h).
 
 #include "runtime/api.h"
+#include "runtime/api_openapi.h"
 
 #include <arpa/inet.h>
 #include <gmock/gmock.h>
@@ -11145,13 +11146,17 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
     EXPECT_THAT(disc_body, HasSubstr(std::format(R"("{}")", route))) << route;
   }
 
-  // Read-only Ollama discovery routes.
+  // Read-only discovery root (Markdown by default; JSON/HTML via Accept or ?format=).
   const std::string root_get = Exchange("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_THAT(root_get, StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_EQ(BodyOf(root_get), "llmpalooza is running");
-  const std::string root_head = Exchange("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(root_get, HasSubstr("text/markdown"));
+  EXPECT_THAT(BodyOf(root_get), HasSubstr("llmpalooza"));
+  EXPECT_THAT(BodyOf(root_get), HasSubstr("/llmp/v1/openapi.json"));
+  const std::string root_head =
+      Exchange("HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   EXPECT_THAT(root_head, StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_THAT(root_head, HasSubstr("Content-Length: 21\r\n"));
+  EXPECT_THAT(root_head,
+              HasSubstr(std::format("Content-Length: {}\r\n", BodyOf(root_get).size())));
   EXPECT_TRUE(BodyOf(root_head).empty());
 
   const std::string ver = Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -13171,4 +13176,672 @@ TEST(WarmJobs, IsolatesConversationHandlesAcrossPrincipalsAndWarmsBoth) {
   ASSERT_EQ(node.warmed.size(), 2U);
   EXPECT_EQ(node.warmed[0], (std::pair<std::string, std::string>{"scope-a", "ch-a"}));
   EXPECT_EQ(node.warmed[1], (std::pair<std::string, std::string>{"scope-b", "ch-b"}));
+}
+
+TEST_F(ServerTest, RootDiscoveryNegotiationAndNoSecretLeak) {
+  const std::string secret = "sk-w5a-root-secret-never-leak";
+  api::ServerOptions opts;
+  opts.api_keys = {secret};
+  opts.default_model = "alpha";
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "alpha", .chat = true, .context = 8192},
+      {.name = "beta", .chat = true, .context = 4096},
+  };
+  Stop();
+  Start(std::move(opts));
+
+  const auto get = [&](std::string_view target, std::string_view extra = "") {
+    return Exchange(
+        std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", target, port_, extra));
+  };
+
+  // Default (no Accept): Markdown with live URL, auth placeholder, and links.
+  const std::string md_resp = get("/");
+  EXPECT_THAT(md_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(md_resp, HasSubstr("Content-Type: text/markdown; charset=utf-8\r\n"));
+  EXPECT_THAT(md_resp, HasSubstr("Vary: Accept\r\n"));
+  const std::string md_body = BodyOf(md_resp);
+  EXPECT_THAT(md_body, HasSubstr(std::format("http://127.0.0.1:{}", port_)));
+  EXPECT_THAT(md_body, HasSubstr("$LLMP_API_KEY"));
+  EXPECT_THAT(md_body, HasSubstr("/llmp/v1/openapi.json"));
+  EXPECT_THAT(md_body, HasSubstr("/v1/models"));
+  EXPECT_THAT(md_body, HasSubstr("/llmp/v1/catalog"));
+  EXPECT_THAT(md_body, HasSubstr("/llmp/v1/skill.md"));
+  EXPECT_THAT(md_body, HasSubstr("/.well-known/mcp/server-card.json"));
+  EXPECT_EQ(md_body.find(secret), std::string::npos);
+  // Auth required: unauthenticated root discovery hides default model name and count.
+  EXPECT_EQ(md_body.find("alpha"), std::string::npos);
+  EXPECT_EQ(md_body.find("Installed models:"), std::string::npos);
+
+  // Explicit Accept: text/markdown
+  EXPECT_THAT(get("/", "Accept: text/markdown\r\n"),
+              HasSubstr("Content-Type: text/markdown; charset=utf-8\r\n"));
+
+  // curl-like Accept: */* defaults to Markdown
+  EXPECT_THAT(get("/", "Accept: */*\r\n"),
+              HasSubstr("Content-Type: text/markdown; charset=utf-8\r\n"));
+
+  // RFC 9110 Accept negotiation: explicit q=0 overrides less-specific wildcard.
+  EXPECT_EQ(api::NegotiateRootFormat("/", "application/*;q=1, application/json;q=0, text/html;q=0.5"),
+            api::RootFormat::kHtml);
+  EXPECT_EQ(api::NegotiateRootFormat("/", "application/json;q=0, application/*;q=1, text/html;q=0.5"),
+            api::RootFormat::kHtml);
+  EXPECT_THAT(get("/", "Accept: application/*;q=1, application/json;q=0, text/html;q=0.5\r\n"),
+              HasSubstr("Content-Type: text/html; charset=utf-8\r\n"));
+
+  // Accept: application/json and ?format=json return structured JSON.
+  for (const auto& [target, hdr] : std::vector<std::pair<std::string_view, std::string_view>>{
+           {"/", "Accept: application/json\r\n"},
+           {"/?format=json", ""},
+       }) {
+    const std::string json_resp = get(target, hdr);
+    EXPECT_THAT(json_resp, StartsWith("HTTP/1.1 200 OK\r\n")) << target;
+    EXPECT_THAT(json_resp, HasSubstr("Content-Type: application/json\r\n")) << target;
+    const std::string body = BodyOf(json_resp);
+    EXPECT_EQ(body.find(secret), std::string::npos);
+    EXPECT_EQ(body.find("alpha"), std::string::npos);
+    auto doc = llmp::base::json::Parse(body, {.max_depth = 32});
+    ASSERT_TRUE(doc.has_value()) << body;
+    const auto& root = doc->root();
+    EXPECT_EQ(root.find("name")->string(), "llmpalooza");
+    EXPECT_TRUE(root.find("version")->is_string());
+    EXPECT_EQ(root.find("base_url")->string(), std::format("http://127.0.0.1:{}", port_));
+    EXPECT_TRUE(root.find("auth_required")->boolean());
+    EXPECT_FALSE(root.find("default_model").has_value());
+    EXPECT_FALSE(root.find("installed_models_count").has_value());
+    ASSERT_TRUE(root.find("endpoints")->is_object());
+    const auto ep = *root.find("endpoints");
+    EXPECT_EQ(ep.find("llms_txt")->string(), "/llms.txt");
+    EXPECT_EQ(ep.find("openapi")->string(), "/llmp/v1/openapi.json");
+    EXPECT_EQ(ep.find("skill")->string(), "/llmp/v1/skill.md");
+    EXPECT_EQ(ep.find("models")->string(), "/v1/models");
+    EXPECT_EQ(ep.find("catalog")->string(), "/llmp/v1/catalog");
+    EXPECT_EQ(ep.find("mcp_server_card")->string(), "/.well-known/mcp/server-card.json");
+    EXPECT_EQ(ep.find("mcp")->string(), "/mcp");
+    EXPECT_EQ(ep.find("chat_completions")->string(), "/v1/chat/completions");
+    EXPECT_EQ(ep.find("responses")->string(), "/v1/responses");
+    EXPECT_EQ(ep.find("messages")->string(), "/v1/messages");
+    EXPECT_EQ(ep.find("embeddings")->string(), "/v1/embeddings");
+    EXPECT_EQ(ep.find("systemone")->string(), "/v1/systemone");
+    EXPECT_EQ(ep.find("images_generations")->string(), "/v1/images/generations");
+    EXPECT_EQ(ep.find("audio_speech")->string(), "/v1/audio/speech");
+    EXPECT_EQ(ep.find("audio_transcriptions")->string(), "/v1/audio/transcriptions");
+    EXPECT_EQ(ep.find("videos")->string(), "/v1/videos");
+    EXPECT_EQ(ep.find("healthz")->string(), "/healthz");
+    EXPECT_EQ(ep.find("readyz")->string(), "/readyz");
+    EXPECT_EQ(ep.find("metrics")->string(), "/metrics");
+  }
+
+  // Accept: text/html returns minimal HTML landing page with links.
+  const std::string html_resp = get("/", "Accept: text/html,application/xhtml+xml\r\n");
+  EXPECT_THAT(html_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(html_resp, HasSubstr("Content-Type: text/html; charset=utf-8\r\n"));
+  const std::string html_body = BodyOf(html_resp);
+  EXPECT_THAT(html_body, HasSubstr("href=\"/llms.txt\""));
+  EXPECT_THAT(html_body, HasSubstr("href=\"/llmp/v1/openapi.json\""));
+  EXPECT_THAT(html_body, HasSubstr("href=\"/llmp/v1/skill.md\""));
+  EXPECT_THAT(html_body, HasSubstr("href=\"/v1/models\""));
+  EXPECT_THAT(html_body, HasSubstr("href=\"/llmp/v1/catalog\""));
+  EXPECT_THAT(html_body, HasSubstr("href=\"/.well-known/mcp/server-card.json\""));
+  EXPECT_EQ(html_body.find(secret), std::string::npos);
+  EXPECT_EQ(html_body.find("alpha"), std::string::npos);
+  EXPECT_EQ(html_body.find("Installed models:"), std::string::npos);
+
+  // Unauthenticated /llms.txt hides default_model and model count when auth is enabled.
+  const std::string llms_auth_body = BodyOf(get("/llms.txt"));
+  EXPECT_EQ(llms_auth_body.find(secret), std::string::npos);
+  EXPECT_EQ(llms_auth_body.find("alpha"), std::string::npos);
+  EXPECT_EQ(llms_auth_body.find("Models installed:"), std::string::npos);
+
+  // HEAD / returns empty body with matching content type.
+  const std::string head_json = Exchange(std::format(
+      "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n"
+      "Connection: close\r\n\r\n",
+      port_));
+  EXPECT_THAT(head_json, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(head_json, HasSubstr("Content-Type: application/json\r\n"));
+  EXPECT_TRUE(BodyOf(head_json).empty());
+
+  // When auth is disabled, root discovery JSON and /llms.txt include default_model and count.
+  api::ServerOptions open_opts;
+  open_opts.default_model = "alpha";
+  Stop();
+  Start(std::move(open_opts));
+  const std::string open_json = BodyOf(get("/", "Accept: application/json\r\n"));
+  auto open_doc = llmp::base::json::Parse(open_json, {.max_depth = 32});
+  ASSERT_TRUE(open_doc.has_value());
+  EXPECT_FALSE(open_doc->root().find("auth_required")->boolean());
+  EXPECT_EQ(open_doc->root().find("default_model")->string(), "alpha");
+  EXPECT_EQ(open_doc->root().find("installed_models_count")->int64(), 2);
+  EXPECT_THAT(BodyOf(get("/llms.txt")), HasSubstr("Default: `alpha`"));
+}
+
+TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
+  const std::string llms_resp =
+      Exchange(std::format("GET /llms.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  EXPECT_THAT(llms_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(llms_resp, HasSubstr("Content-Type: text/markdown; charset=utf-8\r\n"));
+  const std::string llms_body = BodyOf(llms_resp);
+  EXPECT_THAT(llms_body, HasSubstr("/v1/models"));
+  EXPECT_THAT(llms_body, HasSubstr("/llmp/v1/catalog"));
+  EXPECT_THAT(llms_body, HasSubstr("/llmp/v1/openapi.json"));
+  EXPECT_THAT(llms_body, HasSubstr("/llmp/v1/skill.md"));
+  EXPECT_THAT(llms_body, HasSubstr("/.well-known/mcp/server-card.json"));
+  EXPECT_THAT(llms_body, HasSubstr("/mcp"));
+
+  const std::string oa_resp = Exchange(
+      std::format("GET /llmp/v1/openapi.json HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  EXPECT_THAT(oa_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(oa_resp, HasSubstr("Content-Type: application/json\r\n"));
+  const std::string oa_body = BodyOf(oa_resp);
+  auto doc = llmp::base::json::Parse(oa_body, {.max_depth = 64});
+  ASSERT_TRUE(doc.has_value()) << "OpenAPI JSON failed to parse";
+  const auto& root = doc->root();
+  EXPECT_EQ(root.find("openapi")->string(), "3.1.0");
+  ASSERT_TRUE(root.find("paths")->is_object());
+  const auto paths = *root.find("paths");
+  for (const std::string_view required_path : {
+           "/",
+           "/llms.txt",
+           "/v1/models",
+           "/v1/models/{id}",
+           "/v1/chat/completions",
+           "/v1/responses",
+           "/v1/messages",
+           "/v1/messages/count_tokens",
+           "/v1/completions",
+           "/v1/fim/completions",
+           "/infill",
+           "/v1/embeddings",
+           "/v1/systemone",
+           "/v1/images/generations",
+           "/v1/images/edits",
+           "/sdapi/v1/txt2img",
+           "/sdapi/v1/img2img",
+           "/v1/audio/speech",
+           "/v1/audio/transcriptions",
+           "/v1/videos",
+           "/v1/videos/{id}",
+           "/v1/videos/{id}/content",
+           "/v1beta/models",
+           "/v1beta/models/{model}:generateContent",
+           "/v1beta/models/{model}:countTokens",
+           "/api/tags",
+           "/api/show",
+           "/api/version",
+           "/llmp/v1/catalog",
+           "/llmp/v1/catalog/{id}",
+           "/llmp/v1/models",
+           "/llmp/v1/models/{id}",
+           "/llmp/v1/archive",
+           "/llmp/v1/archive/{repo}",
+           "/llmp/v1/status",
+           "/llmp/v1/warm",
+           "/llmp/v1/release",
+           "/llmp/v1/continuations/close",
+           "/llmp/v1/memory/release",
+           "/llmp/v1/models/install",
+           "/llmp/v1/jobs",
+           "/llmp/v1/jobs/{id}",
+           "/llmp/v1/skill.md",
+           "/llmp/v1/client-config",
+           "/.well-known/mcp/server-card.json",
+           "/.well-known/llmp-ca.pem",
+           "/mcp",
+           "/healthz",
+           "/readyz",
+           "/metrics",
+       }) {
+    EXPECT_TRUE(paths.find(required_path).has_value()) << "Missing path: " << required_path;
+  }
+  const auto sysone_q = root.find("components")
+                            ->find("schemas")
+                            ->find("SystemOneRequest")
+                            ->find("properties")
+                            ->find("questions");
+  ASSERT_TRUE(sysone_q.has_value());
+  ASSERT_TRUE(sysone_q->find("oneOf") && sysone_q->find("oneOf")->is_array());
+  EXPECT_EQ(sysone_q->find("oneOf")->size(), 2U);
+  EXPECT_THAT(oa_body, HasSubstr("\\\"model\\\": \\\"default\\\""));
+}
+
+TEST_F(ServerTest, CatalogEndpointCrossReferencesInstalledModels) {
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "clef-flash", .chat = false, .decision = true},
+      {.name = "my-custom-dec",
+       .chat = false,
+       .source_repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+       .decision = true},
+  };
+  api::ServerOptions opts;
+  opts.api_keys = {"sk-cat-key"};
+  Stop();
+  Start(std::move(opts));
+
+  // Catalog obeys optional auth gate like /v1/models.
+  EXPECT_THAT(
+      Exchange(std::format("GET /llmp/v1/catalog HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_)),
+      StartsWith("HTTP/1.1 401 "));
+
+  const std::string resp =
+      Exchange(std::format("GET /llmp/v1/catalog HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                           "Authorization: Bearer sk-cat-key\r\n\r\n",
+                           port_));
+  EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto doc = llmp::base::json::Parse(BodyOf(resp), {.max_depth = 32});
+  ASSERT_TRUE(doc.has_value());
+  const auto data = doc->root().find("data");
+  ASSERT_TRUE(data && data->is_array() && data->size() > 10);
+  bool saw_clef_installed = false;
+  bool saw_nemotron_installed = false;
+  bool saw_uninstalled = false;
+  for (std::size_t i = 0; i < data->size(); ++i) {
+    const auto e = data->at(i);
+    const std::string_view sn = e.find("short_name")->string();
+    const std::string_view hf = e.find("huggingface_url")->string();
+    EXPECT_THAT(std::string(hf), StartsWith("https://huggingface.co/"));
+    if (sn == "clef-flash") {
+      saw_clef_installed = e.find("installed")->boolean();
+    } else if (sn == "nemotron-3.5-decision-8b-nvfp4") {
+      saw_nemotron_installed = e.find("installed")->boolean();
+    } else if (sn == "flux.2-klein-9b") {
+      saw_uninstalled = !e.find("installed")->boolean();
+    }
+  }
+  EXPECT_TRUE(saw_clef_installed);
+  EXPECT_TRUE(saw_nemotron_installed);
+  EXPECT_TRUE(saw_uninstalled);
+}
+
+TEST_F(ServerTest, EnrichedModelsAndModelByIdMetadata) {
+  EXPECT_EQ(api::HuggingFaceUrlForRepo("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"),
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+  EXPECT_TRUE(api::HuggingFaceUrlForRepo("invalid-single-segment").empty());
+  EXPECT_TRUE(api::HuggingFaceUrlForRepo("org/repo/extra").empty());
+  EXPECT_TRUE(api::HuggingFaceUrlForRepo("../evil").empty());
+
+  api::ModelInfo dec;
+  dec.name = "nemotron-3.5-decision-8b-nvfp4";
+  dec.chat = false;
+  dec.decision = true;
+  dec.context = 8192;
+  dec.max_slots = 4;
+  api::ModelInfo chat;
+  chat.name = "qwen4-35b-a3b-q4_k_m";
+  chat.chat = true;
+  chat.context = 32768;
+  chat.max_slots = 8;
+  chat.tools = true;
+  chat.thinking = true;
+  chat.vision = true;
+  chat.fim = true;
+  backend_.custom_models = {dec, chat};
+
+  api::ServerOptions opts;
+  opts.default_model = "fast";
+  opts.model_aliases = {{"fast", "qwen4-35b-a3b-q4_k_m"}};
+  Stop();
+  Start(std::move(opts));
+
+  const std::string list_resp =
+      Exchange(std::format("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  EXPECT_THAT(list_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto list_doc = llmp::base::json::Parse(BodyOf(list_resp), {.max_depth = 32});
+  ASSERT_TRUE(list_doc.has_value());
+  const auto data = list_doc->root().find("data");
+  ASSERT_TRUE(data && data->is_array() && data->size() == 2);
+
+  const auto dec_obj = data->at(0);
+  EXPECT_FALSE(dec_obj.find("default")->boolean());
+  EXPECT_EQ(dec_obj.find("max_slots")->int64(), 4);
+  EXPECT_EQ(dec_obj.find("source_repo")->string(), "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+  EXPECT_EQ(dec_obj.find("huggingface_url")->string(),
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+  EXPECT_EQ(dec_obj.find("format")->string(), "nvfp4");
+  ASSERT_TRUE(dec_obj.find("capabilities")->is_object());
+  ASSERT_TRUE(dec_obj.find("capabilities")->find("decision_layouts")->is_array());
+  EXPECT_EQ(dec_obj.find("capabilities")->find("decision_layouts")->size(), 3U);
+
+  const auto chat_obj = data->at(1);
+  EXPECT_TRUE(chat_obj.find("default")->boolean());
+  EXPECT_EQ(chat_obj.find("max_slots")->int64(), 8);
+  ASSERT_TRUE(chat_obj.find("aliases")->is_array());
+  ASSERT_EQ(chat_obj.find("aliases")->size(), 1U);
+  EXPECT_EQ(chat_obj.find("aliases")->at(0).string(), "fast");
+  EXPECT_EQ(chat_obj.find("huggingface_url")->string(),
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF");
+  const auto caps = *chat_obj.find("capabilities");
+  EXPECT_TRUE(caps.find("streaming")->boolean());
+  EXPECT_TRUE(caps.find("tools")->boolean());
+  EXPECT_TRUE(caps.find("reasoning")->boolean());
+  EXPECT_TRUE(caps.find("json_schema")->boolean());
+  EXPECT_TRUE(caps.find("vision")->boolean());
+  EXPECT_TRUE(caps.find("fim")->boolean());
+  ASSERT_TRUE(caps.find("endpoints")->is_array());
+  ASSERT_TRUE(chat_obj.find("supported_parameters")->is_array());
+
+  // GET /v1/models/default resolves to the configured default model.
+  const std::string def_resp = Exchange(
+      std::format("GET /v1/models/default HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  EXPECT_THAT(def_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto def_doc = llmp::base::json::Parse(BodyOf(def_resp), {.max_depth = 32});
+  ASSERT_TRUE(def_doc.has_value());
+  EXPECT_EQ(def_doc->root().find("id")->string(), "qwen4-35b-a3b-q4_k_m");
+  EXPECT_TRUE(def_doc->root().find("default")->boolean());
+}
+
+TEST_F(ServerTest, DefaultModelResolvesConfiguredAndFallsBackPerRoute) {
+  const auto post = [&](std::string_view path, std::string_view body) {
+    return Exchange(std::format(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+        "Content-Length: {}\r\n\r\n{}",
+        path, port_, body.size(), body));
+  };
+
+  // Case 1: client.default_model configured (chasing alias chain).
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "chat-a", .chat = true, .context = 4096},
+      {.name = "emb-a", .chat = false, .embedding = true},
+      {.name = "dec-a", .chat = false, .decision = true},
+  };
+  api::ServerOptions opts;
+  opts.default_model = "primary";
+  opts.model_aliases = {{"primary", "chat-a"}};
+  Stop();
+  Start(std::move(opts));
+  EXPECT_THAT(post("/v1/chat/completions",
+                   R"({"model":"default","messages":[{"role":"user","content":"hi"}]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/responses", R"({"model":"default","input":"hi"})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/messages",
+                   R"({"model":"default","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  // Incompatible default_model (chat-a) falls back to the first compatible model per route.
+  EXPECT_THAT(post("/v1/embeddings", R"({"model":"default","input":["hello"]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(
+      post("/v1/systemone",
+           R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
+      StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Case 2: client.default_model UNSET -> falls back to first compatible model per route.
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "chat-only", .chat = true, .context = 4096},
+      {.name = "emb-only", .chat = false, .embedding = true},
+      {.name = "dec-only", .chat = false, .decision = true},
+      {.name = "img-only", .chat = false, .image = true},
+      {.name = "tts-only", .chat = false, .speech = true},
+  };
+  Stop();
+  Start({});
+  EXPECT_THAT(post("/v1/chat/completions",
+                   R"({"model":"default","messages":[{"role":"user","content":"hi"}]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/embeddings", R"({"model":"default","input":["hello"]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(
+      post("/v1/systemone",
+           R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
+      StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/images/generations", R"({"model":"default","prompt":"a lighthouse"})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/audio/speech", R"({"model":"default","input":"hello world"})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  // No video model installed -> clean 404.
+  EXPECT_THAT(post("/v1/videos", R"({"model":"default","prompt":"waves"})"),
+              StartsWith("HTTP/1.1 404 "));
+  // Omitted model also falls back cleanly to compatible model when unset.
+  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST_F(ServerTest, InventoryCatalogDetailAndArchiveDiscovery) {
+  namespace fs = std::filesystem;
+  const fs::path tmp =
+      fs::temp_directory_path() / std::format("llmp-w5a-test-{}", static_cast<long>(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  const fs::path store_dir = tmp / "store";
+  const fs::path archive_dir = tmp / "archive";
+
+  const std::string art_a = std::string(60, 'a') + "0001";
+  const std::string art_b = std::string(60, 'a') + "0002";
+  const std::string art_active(64, 'c');
+  const std::string sha_qwen(64, '1');
+  const std::string sha_match(64, '2');
+  const std::string sha_other(64, '3');
+
+  // Seed store_dir with two imported artifacts sharing prefix "aaa...a000".
+  fs::create_directories(store_dir / art_a);
+  fs::create_directories(store_dir / art_b);
+  {
+    std::ofstream f(store_dir / art_a / "manifest.json");
+    f << std::format(
+        R"({{"format":"llmp-artifact","format_version":1,"model":{{"architecture":"qwen4_moe","container":"gguf"}},"source":[{{"name":"Qwen4-35B-A3B-Q4_K_M.gguf","bytes":21000000,"sha256":"{}"}}],"files":[{{"bytes":12345}}]}})",
+        sha_qwen);
+  }
+  {
+    std::ofstream f(store_dir / art_b / "manifest.json");
+    f << std::format(
+        R"({{"format":"llmp-artifact","format_version":1,"model":{{"architecture":"gemma4","container":"safetensors"}},"source":[{{"name":"model.safetensors","bytes":6789,"sha256":"{}"}}],"files":[{{"bytes":6789}}]}})",
+        sha_match);
+  }
+
+  // Case 1: unmounted/missing archive dir returns 200 OK with available: false.
+  api::ServerOptions opts;
+  opts.api_keys = {"sk-inv-key"};
+  opts.admin_api_keys = {"sk-inv-admin"};
+  opts.store_dir = store_dir;
+  opts.archive_dir = archive_dir;  // does not exist yet
+  opts.default_model = "fast";
+  opts.model_aliases = {{"fast", "qwen4-35b-a3b-q4_k_m"}};
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "qwen4-35b-a3b-q4_k_m",
+       .chat = true,
+       .context = 32768,
+       .artifact_id = art_active,
+       .architecture = "qwen4_moe",
+       .size_bytes = 99999},
+  };
+  Stop();
+  Start(std::move(opts));
+
+  const std::string auth = "Authorization: Bearer sk-inv-key\r\n";
+  const auto get = [&](std::string_view target, std::string_view extra = "") {
+    return Exchange(
+        std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", target, port_, extra));
+  };
+
+  // Auth gate enforced on new endpoints; DELETE remains strictly admin-only.
+  EXPECT_THAT(get("/llmp/v1/models"), StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(get("/llmp/v1/catalog/clef-flash"), StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(get("/llmp/v1/archive"), StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(Exchange(std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                   "{}\r\n",
+                                   art_a, port_, auth)),
+              StartsWith("HTTP/1.1 403 "));
+
+  // GET /llmp/v1/models returns active + imported artifacts.
+  const std::string inv_resp = get("/llmp/v1/models", auth);
+  EXPECT_THAT(inv_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto inv_doc = llmp::base::json::Parse(BodyOf(inv_resp), {.max_depth = 32});
+  ASSERT_TRUE(inv_doc.has_value());
+  const auto inv_data = inv_doc->root().find("data");
+  ASSERT_TRUE(inv_data && inv_data->is_array() && inv_data->size() == 3);
+  EXPECT_EQ(inv_data->at(0).find("status")->string(), "active");
+  EXPECT_EQ(inv_data->at(0).find("alias")->string(), "qwen4-35b-a3b-q4_k_m");
+  EXPECT_TRUE(inv_data->at(0).find("default")->boolean());
+  EXPECT_FALSE(inv_data->at(0).find("resident").has_value());
+  EXPECT_TRUE(inv_data->at(0).find("capabilities").has_value());
+  EXPECT_EQ(inv_data->at(1).find("status")->string(), "imported");
+  EXPECT_EQ(inv_data->at(1).find("artifact_id")->string(), art_a);
+  EXPECT_EQ(inv_data->at(1).find("bytes")->int64(), 12345);
+  EXPECT_FALSE(inv_data->at(1).find("resident").has_value());
+  EXPECT_FALSE(inv_data->at(1).find("capabilities").has_value());
+  EXPECT_EQ(inv_data->at(2).find("artifact_id")->string(), art_b);
+  EXPECT_FALSE(inv_data->at(2).find("capabilities").has_value());
+
+  // GET /llmp/v1/models/{id}: default, alias, URL-encoded id, exact artifact, unique prefix, ambiguous prefix.
+  {
+    const std::string def_resp = get("/llmp/v1/models/default", auth);
+    EXPECT_THAT(def_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+    auto ddoc = llmp::base::json::Parse(BodyOf(def_resp), {.max_depth = 32});
+    ASSERT_TRUE(ddoc.has_value());
+    EXPECT_EQ(ddoc->root().find("alias")->string(), "qwen4-35b-a3b-q4_k_m");
+    EXPECT_TRUE(ddoc->root().find("default")->boolean());
+  }
+  EXPECT_THAT(get("/llmp/v1/models/fast", auth), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get("/llmp/v1/models/qwen4%2D35b%2Da3b%2Dq4_k_m", auth),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get(std::format("/llmp/v1/models/{}", art_a), auth),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get(std::format("/llmp/v1/models/{}", art_active.substr(0, 8)), auth),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get(std::format("/llmp/v1/models/{}", std::string(60, 'a')), auth),
+              StartsWith("HTTP/1.1 409 "));
+  EXPECT_THAT(get("/llmp/v1/models/nonexistent-id", auth), StartsWith("HTTP/1.1 404 "));
+
+  // Unmounted archive returns 200 OK with available: false and omits server host path.
+  const std::string arch_unavail = get("/llmp/v1/archive", auth);
+  EXPECT_THAT(arch_unavail, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(BodyOf(arch_unavail), HasSubstr(R"("available":false)"));
+  EXPECT_THAT(BodyOf(arch_unavail), HasSubstr(R"("data":[])"));
+  EXPECT_EQ(BodyOf(arch_unavail).find("archive_dir"), std::string::npos);
+
+  // Case 2: populate checkpoint archive and verify list, detail, ?repo=, and catalog/{id}.
+  const std::string commit = "0123456789abcdef0123456789abcdef01234567";
+  const fs::path rev_dir = archive_dir / "hf" / "unsloth" / ("Qwen4-35B-A3B-GGUF@" + commit);
+  const fs::path incomplete_dir = archive_dir / "hf" / "Cloudflare" / ("clef-flash@" + commit);
+  const fs::path match_dir = archive_dir / "hf" / "org1" / ("ModelA@" + commit);
+  const fs::path other_dir = archive_dir / "hf" / "org2" / ("ModelB@" + commit);
+  fs::create_directories(rev_dir);
+  fs::create_directories(incomplete_dir);  // missing llmp-archive.json -> must be skipped
+  fs::create_directories(match_dir);
+  fs::create_directories(other_dir);
+  {
+    std::ofstream f(archive_dir / "llmp-archive-root.json");
+    f << R"({"format":"llmp-archive-root","format_version":1})";
+  }
+  {
+    std::ofstream f(rev_dir / "llmp-archive.json");
+    f << std::format(
+        R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf",)"
+        R"("repo":"unsloth/Qwen4-35B-A3B-GGUF","commit":"{}",)"
+        R"("updated":"2026-12-21T00:00:00Z",)"
+        R"("hub":{{"license":"apache-2.0","pipeline_tag":"text-generation","gated":false,"base_models":[{{"repo":"Qwen/Qwen4-35B-A3B"}}]}},)"
+        R"("files":[{{"path":"Qwen4-35B-A3B-Q4_K_M.gguf","size":21000000,"present":true,"sha256":"{}"}}],)"
+        R"("variants":[{{"id":"Q4_K_M","role":"weights","present":true,"bytes":21000000,"detected":{{"container":"gguf","scheme":"gguf:Q4_K_M"}}}}]}})",
+        commit, sha_qwen);
+  }
+  {
+    std::ofstream f(match_dir / "llmp-archive.json");
+    f << std::format(
+        R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf",)"
+        R"("repo":"org1/ModelA","commit":"{}",)"
+        R"("files":[{{"path":"model.safetensors","size":6789,"present":true,"sha256":"{}"}}]}})",
+        commit, sha_match);
+  }
+  {
+    std::ofstream f(other_dir / "llmp-archive.json");
+    f << std::format(
+        R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf",)"
+        R"("repo":"org2/ModelB","commit":"{}",)"
+        R"("files":[{{"path":"model.safetensors","size":6789,"present":true,"sha256":"{}"}}]}})",
+        commit, sha_other);
+  }
+
+  const std::string arch_list = get("/llmp/v1/archive", auth);
+  EXPECT_THAT(arch_list, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(arch_list).find("archive_dir"), std::string::npos);
+  auto arch_doc = llmp::base::json::Parse(BodyOf(arch_list), {.max_depth = 32});
+  ASSERT_TRUE(arch_doc.has_value());
+  EXPECT_TRUE(arch_doc->root().find("available")->boolean());
+  const auto arch_data = arch_doc->root().find("data");
+  ASSERT_TRUE(arch_data && arch_data->is_array() && arch_data->size() == 3);
+  bool saw_qwen = false;
+  bool saw_match = false;
+  bool saw_other = false;
+  for (std::size_t i = 0; i < arch_data->size(); ++i) {
+    const auto item = arch_data->at(i);
+    const std::string_view repo = item.find("repo")->string();
+    EXPECT_NE(repo, "Cloudflare/clef-flash");
+    if (repo == "unsloth/Qwen4-35B-A3B-GGUF") {
+      saw_qwen = true;
+      EXPECT_EQ(item.find("id")->string(), "unsloth/Qwen4-35B-A3B-GGUF@" + commit);
+      EXPECT_EQ(item.find("huggingface_url")->string(),
+                "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF");
+      EXPECT_EQ(item.find("total_bytes")->int64(), 21000000);
+      EXPECT_EQ(item.find("files_count")->int64(), 1);
+      EXPECT_TRUE(item.find("imported")->boolean());
+      ASSERT_EQ(item.find("active_aliases")->size(), 1U);
+      EXPECT_EQ(item.find("active_aliases")->at(0).string(), "qwen4-35b-a3b-q4_k_m");
+      ASSERT_EQ(item.find("artifact_ids")->size(), 2U);  // both art_a (by sha256+bytes) and art_active!
+    } else if (repo == "org1/ModelA") {
+      saw_match = true;
+      EXPECT_TRUE(item.find("imported")->boolean());
+      ASSERT_EQ(item.find("artifact_ids")->size(), 1U);
+      EXPECT_EQ(item.find("artifact_ids")->at(0).string(), art_b);
+    } else if (repo == "org2/ModelB") {
+      saw_other = true;
+      EXPECT_FALSE(item.find("imported")->boolean());
+      EXPECT_EQ(item.find("artifact_ids")->size(), 0U);
+    }
+  }
+  EXPECT_TRUE(saw_qwen);
+  EXPECT_TRUE(saw_match);
+  EXPECT_TRUE(saw_other);
+
+  // Detail via path (with and without @commit) and ?repo= query param.
+  for (const std::string_view target : {
+           std::string_view("/llmp/v1/archive/unsloth/Qwen4-35B-A3B-GGUF"),
+           std::string_view("/llmp/v1/archive?repo=unsloth/Qwen4-35B-A3B-GGUF"),
+           std::string_view("/llmp/v1/archive?repo=unsloth%2FQwen4-35B-A3B-GGUF"),
+       }) {
+    const std::string det = get(target, auth);
+    EXPECT_THAT(det, StartsWith("HTTP/1.1 200 OK\r\n")) << target;
+    auto ddoc = llmp::base::json::Parse(BodyOf(det), {.max_depth = 32});
+    ASSERT_TRUE(ddoc.has_value()) << target;
+    ASSERT_TRUE(ddoc->root().find("variants")->is_array());
+    ASSERT_EQ(ddoc->root().find("variants")->size(), 1U);
+    ASSERT_TRUE(ddoc->root().find("files")->is_array());
+    ASSERT_EQ(ddoc->root().find("files")->size(), 1U);
+  }
+  EXPECT_THAT(get(std::format("/llmp/v1/archive/unsloth/Qwen4-35B-A3B-GGUF@{}", commit), auth),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get("/llmp/v1/archive/../secret", auth), StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(get("/llmp/v1/archive/missing/repo", auth), StartsWith("HTTP/1.1 404 "));
+
+  // GET /llmp/v1/catalog/{id} reports both installed and archived.
+  const std::string cat_det = get("/llmp/v1/catalog/qwen4-35b-a3b-q4_k_m", auth);
+  EXPECT_THAT(cat_det, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto cdoc = llmp::base::json::Parse(BodyOf(cat_det), {.max_depth = 32});
+  ASSERT_TRUE(cdoc.has_value());
+  EXPECT_TRUE(cdoc->root().find("installed")->boolean());
+  EXPECT_TRUE(cdoc->root().find("archived")->boolean());
+  EXPECT_EQ(cdoc->root().find("huggingface_url")->string(),
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF");
+  ASSERT_TRUE(cdoc->root().find("capabilities")->is_object());
+  ASSERT_TRUE(cdoc->root().find("variants")->is_array());
+  // Incomplete archive dir (missing llmp-archive.json) is not reported as archived,
+  // and catalog sizes match real checkpoints.
+  {
+    const std::string clef_resp = get("/llmp/v1/catalog/clef-flash", auth);
+    EXPECT_THAT(clef_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+    auto cfdoc = llmp::base::json::Parse(BodyOf(clef_resp), {.max_depth = 32});
+    ASSERT_TRUE(cfdoc.has_value());
+    EXPECT_FALSE(cfdoc->root().find("archived")->boolean());
+    EXPECT_EQ(cfdoc->root().find("approx_gib")->number(), "17.8");
+
+    const std::string omni_resp = get("/llmp/v1/catalog/clef-omni", auth);
+    EXPECT_THAT(omni_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+    auto codoc = llmp::base::json::Parse(BodyOf(omni_resp), {.max_depth = 32});
+    ASSERT_TRUE(codoc.has_value());
+    EXPECT_EQ(codoc->root().find("approx_gib")->number(), "65.9");
+  }
+  EXPECT_THAT(get("/llmp/v1/catalog/does-not-exist", auth), StartsWith("HTTP/1.1 404 "));
+
+  fs::remove_all(tmp, ec);
 }

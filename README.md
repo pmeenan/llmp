@@ -32,11 +32,19 @@ to one HTTPS front door supporting:
 - Remote Streamable HTTP MCP (`/mcp`, `/.well-known/mcp/server-card.json`),
   live `SKILL.md` (`GET /llmp/v1/skill.md`), and client config generation
   (`GET /llmp/v1/client-config`)
+- Self-discovery & inventory: content-negotiated `GET /` (Markdown, JSON, or
+  HTML), `GET /llms.txt`, OpenAPI 3.1.0 (`GET /llmp/v1/openapi.json`),
+  `GET /llmp/v1/catalog[/{id}]`, `GET /llmp/v1/models[/{id}]`,
+  `GET /llmp/v1/archive[/{repo...}]`, enriched `GET /v1/models`
+  (`capabilities`, `supported_parameters`, `default`, `aliases`,
+  `huggingface_url`), and `"model": "default"` routing
 - Operations: `/healthz`, `/readyz`, Prometheus `/metrics`, and `/llmp/v1/*`
 
 > **Status: `0.x-beta` (single-node CLI beta, M3.11 in progress).** M0 through
 > M3.10, M5, and M6 are complete, along with `NVIDIA-Nemotron-3.5-Decision-8B`
-> (M3.11 step 0) and Wave 1–2 CLI, TLS, `/mcp`, and packaging automation. Two-Spark
+> (M3.11 step 0) and Wave 1–5 CLI, web root discovery, OpenAPI/catalog/archive
+> routes, `llmp run`/`llmp mcp`/`llmp describe`/`llmp skill`, TLS, `/mcp`, and
+> packaging automation. Two-Spark
 > fast swap (M4), configured cluster placement (M6a), and demand-paged MoE (M7)
 > follow the single-node beta. See [docs/plan.md](docs/plan.md) and
 > [CHANGELOG.md](CHANGELOG.md).
@@ -83,10 +91,15 @@ llmp catalog
 llmp install qwen4-35b-a3b-nvfp4
 ```
 
-### 3. Chat, monitor, and connect your clients
+### 3. Chat, script, monitor, and connect your clients
 
 ```sh
 llmp chat                    # Interactive terminal chat (default model)
+llmp run "Summarize this."   # Single-shot JSON envelope (daemon-first or --standalone)
+llmp run --batch jobs.ndjson --output-dir ./out   # One model load across NDJSON frames
+llmp describe --json         # Self-describing CLI manifest & exit codes 0-5
+llmp skill cli               # CLI-mode SKILL.md for shell-capable agents
+llmp mcp                     # Full-capability stdio MCP server (21 default tools)
 llmp top                     # Live console monitor (GPU, VMM, queues, tok/s)
 llmp client opencode         # Emit ready-to-run CLI & config for your client
 llmp client skill claude-code
