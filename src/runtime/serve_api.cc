@@ -1,8 +1,17 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -44,6 +53,7 @@
 #include "platform/host_probe.h"
 #include "platform/interfaces.h"
 #include "platform/job.h"
+#include "platform/process.h"
 #include "platform/sd_notify.h"
 #include "platform/sockets.h"
 #include "runtime/api.h"
@@ -65,9 +75,160 @@
 #include "tls/context.h"
 #include "tokenizer/tokenizer.h"
 
+extern char** environ;  // NOLINT(readability-redundant-declaration)
+
 namespace llmp::runtime {
 namespace {
 using service_detail::Say;
+
+std::optional<std::filesystem::path> FindMcpBinary() {
+  std::error_code ec;
+  if (const auto self = platform::RunningExecutablePath()) {
+    const std::filesystem::path beside = self->parent_path() / "llmp-mcp";
+    if (std::filesystem::is_regular_file(beside, ec) && ::access(beside.c_str(), X_OK) == 0) {
+      return beside;
+    }
+    const std::filesystem::path dev = self->parent_path().parent_path() / "mcp/llmp-mcp";
+    if (std::filesystem::is_regular_file(dev, ec) && ::access(dev.c_str(), X_OK) == 0) {
+      return dev;
+    }
+  }
+  const std::filesystem::path packaged = "/usr/libexec/llmp/llmp-mcp";
+  if (std::filesystem::is_regular_file(packaged, ec) && ::access(packaged.c_str(), X_OK) == 0) {
+    return packaged;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint16_t> PickLoopbackPort() {
+  const int fd = platform::OpenStreamSocket(AF_INET);
+  if (fd < 0) return std::nullopt;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  std::optional<std::uint16_t> port;
+  if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+      port = ntohs(addr.sin_port);
+    }
+  }
+  (void)::close(fd);
+  return port;
+}
+
+class ScopedMcpProcess {
+ public:
+  ScopedMcpProcess() = default;
+  ScopedMcpProcess(const ScopedMcpProcess&) = delete;
+  ScopedMcpProcess& operator=(const ScopedMcpProcess&) = delete;
+  ScopedMcpProcess(ScopedMcpProcess&& other) noexcept
+      : pid_(std::exchange(other.pid_, -1)) {}
+  ScopedMcpProcess& operator=(ScopedMcpProcess&& other) noexcept {
+    if (this != &other) {
+      Stop();
+      pid_ = std::exchange(other.pid_, -1);
+    }
+    return *this;
+  }
+  ~ScopedMcpProcess() { Stop(); }
+
+  bool Start(const std::filesystem::path& binary, std::uint16_t listen_port,
+             const std::string& upstream_url, const std::filesystem::path& ca_cert_path,
+             std::FILE* log) {
+    Stop();
+    std::vector<std::string> args = {
+        binary.string(),
+        "--listen",
+        std::format("127.0.0.1:{}", listen_port),
+        "--upstream",
+        upstream_url,
+    };
+    if (!ca_cert_path.empty()) {
+      args.emplace_back("--ca-cert");
+      args.push_back(ca_cert_path.string());
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    if (::posix_spawn_file_actions_init(&actions) != 0) {
+      Say(log, "mcp: posix_spawn_file_actions_init failed");
+      return false;
+    }
+    (void)::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+
+    posix_spawnattr_t attr;
+    if (::posix_spawnattr_init(&attr) != 0) {
+      (void)::posix_spawn_file_actions_destroy(&actions);
+      Say(log, "mcp: posix_spawnattr_init failed");
+      return false;
+    }
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    (void)::posix_spawnattr_setsigmask(&attr, &empty_mask);
+    (void)::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+
+    pid_t child = -1;
+    const int rc = ::posix_spawn(&child, binary.c_str(), &actions, &attr, argv.data(), environ);
+    (void)::posix_spawnattr_destroy(&attr);
+    (void)::posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0 || child <= 0) {
+      Say(log, std::format("mcp: failed to start {} (errno {})", binary.string(), rc));
+      return false;
+    }
+    platform::ClaimPid(child);
+    int start_status = 0;
+    pid_t exited = 0;
+    do {
+      exited = ::waitpid(child, &start_status, WNOHANG);
+    } while (exited < 0 && errno == EINTR);
+    if (exited == child || (exited < 0 && errno == ECHILD)) {
+      platform::ReleasePid(child);
+      Say(log, std::format("mcp: {} exited immediately after start", binary.string()));
+      return false;
+    }
+    pid_ = child;
+    return true;
+  }
+
+  void Stop() noexcept {
+    if (pid_ <= 0) return;
+    const pid_t pid = pid_;
+    pid_ = -1;
+    (void)::kill(pid, SIGTERM);
+    int status = 0;
+    bool reaped = false;
+    for (int i = 0; i < 80; ++i) {
+      pid_t r = 0;
+      do {
+        r = ::waitpid(pid, &status, WNOHANG);
+      } while (r < 0 && errno == EINTR);
+      if (r == pid || (r < 0 && errno == ECHILD)) {
+        reaped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (!reaped) {
+      (void)::kill(pid, SIGKILL);
+      pid_t r = 0;
+      do {
+        r = ::waitpid(pid, &status, 0);
+      } while (r < 0 && errno == EINTR);
+    }
+    platform::ReleasePid(pid);
+  }
+
+  pid_t pid() const noexcept { return pid_; }
+
+ private:
+  pid_t pid_ = -1;
+};
 // D-105 at the process's end. A hang's last resort writes the conversation
 // records already queued for at most this long (best effort, bounded:
 // recovery comes first). A graceful stop keeps conversations for at most
@@ -453,6 +614,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     std::vector<management::ArtifactLeaseTracker::Lease> active_artifact_leases;
     std::optional<management::JobManager> mgmt_jobs;
     std::optional<management::ManagementServer> mgmt_server;
+    ScopedMcpProcess mcp_child;
     const std::filesystem::path config_path = serving.config_path;
     const std::filesystem::path anchor_path = serving.anchor_path;
     const bool config_optional = serving.config_optional;
@@ -855,6 +1017,26 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             return std::format("{{\"removed\":{}}}\n", quoted_id);
           };
         }
+        std::optional<std::filesystem::path> spawn_mcp_bin;
+        std::uint16_t spawn_mcp_port = 0;
+        std::filesystem::path spawn_mcp_ca;
+        if (const char* env_mcp = std::getenv("LLMP_MCP_UPSTREAM");  // NOLINT(concurrency-mt-unsafe)
+            env_mcp != nullptr && env_mcp[0] != '\0') {
+          options.mcp_upstream_url = env_mcp;
+          Say(log, std::format("mcp: using configured upstream {}", options.mcp_upstream_url));
+        } else if (auto bin = FindMcpBinary()) {
+          if (auto port = PickLoopbackPort()) {
+            spawn_mcp_bin = std::move(bin);
+            spawn_mcp_port = *port;
+            options.mcp_upstream_url = std::format("http://127.0.0.1:{}", spawn_mcp_port);
+            if (options.tls) {
+              const std::filesystem::path ca = options.tls->LocalCaCertPath();
+              if (!ca.empty()) spawn_mcp_ca = ca;
+            }
+          }
+        }
+        const bool has_tls = options.tls != nullptr;
+        const bool tls_on_loopback = options.tls_on_loopback;
         const std::string accepted_hosts = HostNames(options.hosts);
         http.emplace(*backend, std::move(options));
         if (auto ports = http->Listen(); !ports) {
@@ -871,6 +1053,35 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                                where, accepted_hosts));
           for (const std::string& line : unauthenticated) {
             Say(log, line);
+          }
+          if (spawn_mcp_bin && !ports->empty()) {
+            std::size_t selected = 0;
+            for (std::size_t i = 0; i < endpoints.size() && i < ports->size(); ++i) {
+              if (api::IsLoopbackHost(endpoints[i].address)) {
+                selected = i;
+                break;
+              }
+            }
+            const auto& ep = endpoints[selected];
+            const bool selected_loopback = api::IsLoopbackHost(ep.address);
+            const bool selected_tls = has_tls && (tls_on_loopback || !selected_loopback);
+            std::string up_addr = ep.address;
+            if (up_addr == "0.0.0.0") up_addr = "127.0.0.1";
+            if (up_addr == "::" || up_addr == "[::]") up_addr = "::1";
+            const bool needs_brackets =
+                (up_addr.find(':') != std::string::npos) && !up_addr.starts_with('[');
+            const std::string up_host =
+                needs_brackets ? std::format("[{}]", up_addr) : up_addr;
+            const std::uint16_t up_port = (*ports)[selected];
+            const std::string self_url =
+                std::format("{}://{}:{}", selected_tls ? "https" : "http", up_host, up_port);
+            const std::filesystem::path mcp_ca =
+                selected_tls ? spawn_mcp_ca : std::filesystem::path{};
+            if (mcp_child.Start(*spawn_mcp_bin, spawn_mcp_port, self_url, mcp_ca, log)) {
+              Say(log, std::format("mcp: started {} (pid {}) on 127.0.0.1:{} -> {}",
+                                   spawn_mcp_bin->string(), mcp_child.pid(), spawn_mcp_port,
+                                   self_url));
+            }
           }
         }
       }
@@ -996,6 +1207,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         }
         mgmt_jobs.reset();
         active_artifact_leases.clear();
+        mcp_child.Stop();
         if (auto notified = platform::NotifyServiceManager("STOPPING=1"); !notified) {
           Say(log, notified.error());
         }
@@ -1029,6 +1241,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     }
     mgmt_jobs.reset();
     active_artifact_leases.clear();
+    mcp_child.Stop();
     http.reset();
     for (const auto& model : server.models())
       if (model->llm())

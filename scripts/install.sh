@@ -290,6 +290,11 @@ main() {
             if [ ! -d "$dir" ]; then
                 err "refusing to replace non-directory '${dir}'"
             fi
+            for storage_sub in models installed spill checkpoints; do
+                if [ -e "${dir}/${storage_sub}" ]; then
+                    err "refusing to replace '${dir}': contains persistent storage directory '${storage_sub}'"
+                fi
+            done
             if [ -n "$(ls -A "$dir")" ]; then
                 if [ ! -f "${dir}/.llmp-install-marker" ] && [ ! -f "${dir}/bin/llmp" ]; then
                     err "refusing to replace non-empty directory '${dir}': not an existing llmp installation (missing .llmp-install-marker or bin/llmp)"
@@ -335,12 +340,13 @@ main() {
     STAGE_DIR="${TMP_DIR}/stage"
     mkdir -p "$STAGE_DIR"
     tar -xzf "${TMP_DIR}/${ASSET}" --strip-components=1 -C "$STAGE_DIR"
-    printf 'llmpalooza\nversion=%s\n' "$VER" > "${STAGE_DIR}/.llmp-install-marker"
 
     mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
     INSTALL_DIR=$(resolve_abs_path "$INSTALL_DIR")
     BIN_DIR=$(resolve_abs_path "$BIN_DIR")
     validate_install_dir "$INSTALL_DIR"
+    printf 'llmpalooza\nversion=%s\nchannel=%s\nrepo=%s\ninstall_dir=%s\n' \
+        "$VER" "$CHANNEL" "$REPO" "$INSTALL_DIR" > "${STAGE_DIR}/.llmp-install-marker"
 
     PREV_DIR=""
     if [ -e "$INSTALL_DIR" ]; then

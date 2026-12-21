@@ -35,6 +35,7 @@ install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/NOTICE" "${
               "${package_doc}/copyright" "${package_doc}/THIRD-PARTY-NOTICES" "${package_doc}/llmp.spdx.json"
         DESTINATION share/doc/llmp)
 install(FILES llmp.example.toml DESTINATION share/doc/llmp/examples RENAME llmp.toml)
+install(FILES llmp.1 DESTINATION share/man/man1)
 # Minimal default configuration installed as a Debian conffile so dpkg preserves
 # user edits across upgrades (M3.11). Full annotated keys live in examples/llmp.toml.
 set(default_llmp_toml "${CMAKE_CURRENT_BINARY_DIR}/default-llmp.toml")

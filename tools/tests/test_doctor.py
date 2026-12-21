@@ -123,5 +123,18 @@ class ToolLibraryChecks(unittest.TestCase):
         self.assertIn("bin/llvm-profdata: missing", report.problems[0])
 
 
+class ManPageSpdx(unittest.TestCase):
+    def test_packaging_man_page_has_valid_spdx_header(self):
+        import llmp_headers
+        man = TOOLS.parent / "packaging" / "llmp.1"
+        self.assertTrue(man.is_file())
+        data = man.read_bytes()
+        style = llmp_headers.style_of("packaging/llmp.1", data.split(b"\n", 1)[0])
+        self.assertIsNotNone(style)
+        tags = llmp_headers.header_tags(style, data.decode("utf-8").splitlines()[:10])
+        self.assertTrue(tags[0])  # SPDX-FileCopyrightText
+        self.assertIn("Apache-2.0", tags[1])  # SPDX-License-Identifier
+
+
 if __name__ == "__main__":
     unittest.main()

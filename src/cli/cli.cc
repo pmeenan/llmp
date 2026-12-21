@@ -14,15 +14,22 @@
 #include "base/build_info.h"
 #include "base/report.h"
 #include "cli/auth.h"
+#include "cli/bench_cmd.h"
 #include "cli/catalog.h"
+#include "cli/chat_cmd.h"
+#include "cli/client_cmd.h"
 #include "cli/config_cmd.h"
 #include "cli/doctor.h"
+#include "cli/help.h"
 #include "cli/import.h"
+#include "cli/init.h"
 #include "cli/install.h"
 #include "cli/management.h"
 #include "cli/mcp_media.h"
+#include "cli/service.h"
 #include "cli/store.h"
 #include "cli/tls.h"
+#include "cli/top.h"
 #include "cli/verify.h"
 
 namespace llmp::cli {
@@ -30,10 +37,23 @@ namespace {
 
 constexpr std::string_view kUsage =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp doctor [--config FILE] --json\n"
+    "       llmp init [--yes] [--config FILE] [--store DIR] [--model SHORT_NAME] [--tailscale] "
+    "[--no-start] [--skip-model]\n"
+    "       llmp chat [MODEL] [-p|--prompt TEXT] [--system TEXT] [--endpoint URL] [--api-key KEY] "
+    "[--ca-cert PATH] [--max-tokens N] [--temperature F] [--no-stream] [--json]\n"
+    "       llmp bench [MODEL] [--prompt-tokens N] [--max-tokens N] [--repeats N] [--endpoint URL] "
+    "[--api-key KEY] [--ca-cert PATH] [--json]\n"
+    "       llmp top [--endpoint URL] [--management-url URL] [--api-key KEY] [--ca-cert PATH] "
+    "[--interval MS] [--once] [--json] [--no-color]\n"
     "       llmp catalog [--json] [--all] [--budget-gib N]\n"
     "       llmp auth hf [set|status|clear] [--stdin] | key [create|revoke|list]\n"
+    "       llmp client <target|config|skill|list> [--url URL] [--json]\n"
+    "       llmp completion <bash|zsh|fish>\n"
     "       llmp config [show|get|set|unset|check|reset|tailscale]\n"
+    "       llmp help [topic]\n"
     "       llmp model [enable|disable|set|default|alias]\n"
+    "       llmp service [install|start|stop|restart|reload|status|enable|disable|logs|update]\n"
     "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
     "       llmp install <short-name|org/repo[@rev]|local-path> [--store DIRECTORY] [--archive "
@@ -54,14 +74,28 @@ constexpr std::string_view kUsage =
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
     "       llmp warm <MODEL> [--conversation HANDLE] [--url URL]\n"
     "       llmp --version\n"
+    "       llmp --version --json\n"
     "       llmp --help\n";
 
 constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp doctor [--config FILE] --json\n"
+    "       llmp init [--yes] [--config FILE] [--store DIR] [--model SHORT_NAME] [--tailscale] "
+    "[--no-start] [--skip-model]\n"
+    "       llmp chat [MODEL] [-p|--prompt TEXT] [--system TEXT] [--endpoint URL] [--api-key KEY] "
+    "[--ca-cert PATH] [--max-tokens N] [--temperature F] [--no-stream] [--json]\n"
+    "       llmp bench [MODEL] [--prompt-tokens N] [--max-tokens N] [--repeats N] [--endpoint URL] "
+    "[--api-key KEY] [--ca-cert PATH] [--json]\n"
+    "       llmp top [--endpoint URL] [--management-url URL] [--api-key KEY] [--ca-cert PATH] "
+    "[--interval MS] [--once] [--json] [--no-color]\n"
     "       llmp catalog [--json] [--all] [--budget-gib N]\n"
     "       llmp auth hf [set|status|clear] [--stdin] | key [create|revoke|list]\n"
+    "       llmp client <target|config|skill|list> [--url URL] [--json]\n"
+    "       llmp completion <bash|zsh|fish>\n"
     "       llmp config [show|get|set|unset|check|reset|tailscale]\n"
+    "       llmp help [topic]\n"
     "       llmp model [enable|disable|set|default|alias]\n"
+    "       llmp service [install|start|stop|restart|reload|status|enable|disable|logs|update]\n"
     "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
     "       llmp install <short-name|org/repo[@rev]|local-path> [--store DIRECTORY] [--archive "
@@ -81,19 +115,30 @@ constexpr std::string_view kHelp =
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
     "       llmp warm <MODEL> [--conversation HANDLE] [--url URL]\n"
     "       llmp --version\n"
+    "       llmp --version --json\n"
     "       llmp --help\n"
     "\n"
     "llmpalooza, a just-in-time LLM inference engine.\n"
     "\n"
     "  auth       manage Hugging Face token (hf) and role-scoped API keys (key)\n"
+    "  bench      run a quick local prefill/decode benchmark over streaming chat\n"
     "  catalog    list curated checkpoints sized to detected VRAM/memory budget\n"
+    "  chat       terminal chat client with streaming SSE and continuation reuse\n"
+    "  client     generate client CLI commands, config snippets, and skill install\n"
+    "             commands (no raw secrets)\n"
+    "  completion generate shell completion scripts (bash, zsh, fish)\n"
     "  config     inspect, edit, validate, reset config and Tailscale integration\n"
     "  doctor     report this build, the host, the node's configuration and\n"
-    "             storage, the GPU driver and devices, and RDMA; exit 1 if\n"
-    "             this host cannot run this build\n"
+    "             storage, the GPU driver and devices, RDMA, memory budget,\n"
+    "             ports, firewall, service, and Tailscale; exit 1 if this host\n"
+    "             cannot run this build (supports --json)\n"
     "    --config FILE  the node's configuration (default\n"
     "             /etc/llmp/llmp.toml and /etc/llmp/llmp.d/)\n"
+    "    --json         emit machine-readable JSON output\n"
     "  health     query the local management API health endpoint\n"
+    "  help       show focused help for a topic (models, config, service,\n"
+    "             tailscale, tls, mcp, clients, auth, env, exit-codes)\n"
+    "  service    manage llmp.service lifecycle and idle-only auto-updates\n"
     "  import     verify a checkpoint and publish a native v1 artifact\n"
     "    --store DIRECTORY  destination artifact store (required)\n"
     "    --metadata-mib N   normalization and writer metadata budget (4096)\n"
@@ -101,6 +146,7 @@ constexpr std::string_view kHelp =
     "    --component NAME  select a registered component mapping (a drafter's: mtp,\n"
     "                       dflash2, eagle3; transformer, vae)\n"
     "    --draft-head IDS   selected draft head token IDs (requires mtp)\n"
+    "  init       run the first-run onboarding wizard (supports --yes)\n"
     "  install    download a Hugging Face checkpoint into the archive and import it\n"
     "    --store DIRECTORY    destination artifact store\n"
     "    --archive DIRECTORY  destination checkpoints archive\n"
@@ -120,10 +166,12 @@ constexpr std::string_view kHelp =
     "  tls export-ca  export the node's local name-constrained CA certificate PEM\n"
     "    --config FILE  the node's configuration (default /etc/llmp/llmp.toml)\n"
     "    --out FILE     write the CA PEM to FILE instead of standard output\n"
+    "  top        live console monitor of telemetry, memory, and model throughput\n"
     "  verify     deep-verify a prepared artifact or every artifact in a store\n"
     "    --confine          confine the verifier read-only to the target tree\n"
     "    --allow-hardlinks  permit hard-linked files inside the artifact\n"
     "  --version  print the version, commit, license profile, SDK and target\n"
+    "    --json         emit machine-readable JSON with device capabilities\n"
     "  --help     print this help\n";
 
 // Writes all of text and flushes it; false if either fails.
@@ -162,11 +210,13 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   }
   const std::string_view command = args.front();
   if (command != "import" && command != "install" && command != "download" &&
-      command != "archive" && command != "catalog" && command != "auth" && command != "config" &&
-      command != "model" && command != "health" && command != "models" && command != "ls" &&
-      command != "info" && command != "jobs" && command != "rm" && command != "prune" &&
-      command != "warm" && command != "unload" && command != "ps" && command != "doctor" &&
-      command != "mcp-media" && command != "store" && command != "tls" && command != "verify" &&
+      command != "archive" && command != "catalog" && command != "auth" && command != "client" &&
+      command != "completion" && command != "config" && command != "help" && command != "model" &&
+      command != "health" && command != "models" && command != "ls" && command != "info" &&
+      command != "jobs" && command != "rm" && command != "prune" && command != "warm" &&
+      command != "unload" && command != "ps" && command != "doctor" && command != "mcp-media" &&
+      command != "service" && command != "store" && command != "tls" && command != "verify" &&
+      command != "init" && command != "chat" && command != "bench" && command != "top" &&
       command != "--version" && command != "--help" && command != "-h") {
     return UsageError(err, std::format("unknown command or option '{}'", command));
   }
@@ -175,8 +225,16 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   if (command == "download" || command == "archive") return Install(args.subspan(1), out, err, true);
   if (command == "catalog") return Catalog(args.subspan(1), out, err);
   if (command == "auth") return Auth(args.subspan(1), out, err);
+  if (command == "client") return ClientCmd(args.subspan(1), out, err);
+  if (command == "completion") return CompletionCmd(args.subspan(1), out, err);
   if (command == "config") return Config(args.subspan(1), out, err);
+  if (command == "help") return HelpCmd(args.subspan(1), out, err);
   if (command == "model") return ModelCmd(args.subspan(1), out, err);
+  if (command == "service") return Service(args.subspan(1), out, err);
+  if (command == "init") return RunInit(args.subspan(1), out, err);
+  if (command == "chat") return RunChat(args.subspan(1), out, err);
+  if (command == "bench") return RunBench(args.subspan(1), out, err);
+  if (command == "top") return RunTop(args.subspan(1), out, err);
   if (command == "health") return Health(args.subspan(1), out, err);
   if (command == "models") return Models(args.subspan(1), out, err);
   if (command == "ls") return Ls(args.subspan(1), out, err);
@@ -192,13 +250,27 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   if (command == "verify") return Verify(args.subspan(1), out, err);
   if (command == "mcp-media") return RunMcpMedia(args.subspan(1), stdin, out, err);
   DoctorOptions options;
+  bool doctor_json = false;
+  bool version_json = false;
   std::size_t used = 1;
-  if (command == "doctor" && args.size() > 1 && args[1] == "--config") {
-    if (args.size() < 3 || args[2].empty()) {
-      return UsageError(err, "--config needs a file");
+  if (command == "doctor") {
+    while (used < args.size()) {
+      if (args[used] == "--config") {
+        if (used + 1 >= args.size() || args[used + 1].empty()) {
+          return UsageError(err, "--config needs a file");
+        }
+        options.config = std::filesystem::path(args[used + 1]);
+        used += 2;
+      } else if (args[used] == "--json") {
+        doctor_json = true;
+        used += 1;
+      } else {
+        break;
+      }
     }
-    options.config = std::filesystem::path(args[2]);
-    used = 3;
+  } else if (command == "--version" && args.size() > 1 && args[1] == "--json") {
+    version_json = true;
+    used = 2;
   }
   if (args.size() > used) {
     return UsageError(err, std::format("unexpected argument '{}' after {}", args[used], command));
@@ -209,6 +281,14 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
     // has started a thread yet.
     (void)::setenv("CUDA_CACHE_DISABLE", "1", 1);  // NOLINT(concurrency-mt-unsafe)
     base::Report report;
+    if (doctor_json) {
+      (void)Doctor("/", options, report, [](std::string_view) { return true; });
+      if (!WriteAll(out, DoctorJson(report))) {
+        WriteAll(err, "llmp: cannot write to standard output\n");
+        return kExitFailure;
+      }
+      return report.problems.empty() ? kExitOk : kExitFailure;
+    }
     if (!Doctor("/", options, report,
                 [out](std::string_view text) { return WriteAll(out, text); })) {
       WriteAll(err, "llmp: cannot write to standard output\n");
@@ -217,6 +297,9 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
     return report.problems.empty() ? kExitOk : kExitFailure;
   }
   if (command == "--version") {
+    if (version_json) {
+      return Print(out, err, VersionJson(base::GetBuildInfo()));
+    }
     return Print(out, err, VersionText(base::GetBuildInfo()));
   }
   return Print(out, err, kHelp);

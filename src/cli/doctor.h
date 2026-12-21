@@ -54,6 +54,9 @@ bool Doctor(const std::filesystem::path& root, const DoctorOptions& options, bas
 // report's text are escaped (\xNN), so a value cannot forge a line.
 std::string DoctorText(const base::Report& report);
 
+// The report as structured JSON for `llmp doctor --json`.
+std::string DoctorJson(const base::Report& report);
+
 // DoctorText()'s parts: the sections from `first` on, and the rest.
 std::string SectionsText(const base::Report& report, std::size_t first);
 std::string SummaryText(const base::Report& report);

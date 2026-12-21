@@ -747,6 +747,7 @@ EXPECTED_FILES = {
     "usr/share/doc/llmp/THIRD-PARTY-NOTICES": 0o644,
     "usr/share/doc/llmp/llmp.spdx.json": 0o644,
     "usr/share/doc/llmp/examples/llmp.toml": 0o644,
+    "usr/share/man/man1/llmp.1": 0o644,
 }
 # Files installed unchanged from the repository.
 VERBATIM = {"usr/share/doc/llmp/LICENSE": "LICENSE", "usr/share/doc/llmp/NOTICE": "NOTICE",

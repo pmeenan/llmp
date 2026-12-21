@@ -39,6 +39,65 @@ one Spark and on two.
 
 ---
 
+## D-152: M3.11 public CLI, config, HTTPS `/mcp` parity, and release surface  (2026-12-21, status: accepted — M3.11 beta)
+
+**Decision.** Standardize the single-node `0.x-beta` public surface across
+configuration, role-scoped auth, HTTPS control/MCP parity, discovery, and
+distribution:
+
+- **Role-scoped front-door auth:** `[client] api_key_file` supports
+  `inference` and `admin` roles (`admin` satisfies `inference`), checked in
+  constant time; empty key files fail closed. Destructive
+  `DELETE /llmp/v1/models/{id}` requires an `admin` key (`403` for anonymous or
+  `inference`); `/llmp/v1/memory/release` remains loopback-only.
+- **Separate-process Streamable HTTP `/mcp` with proxy-injected scope:** Keep
+  MCP out of `llmp-runtime` (D-005) in `llmp-mcp` (runs on a supervised
+  ephemeral loopback port, or `LLMP_MCP_UPSTREAM`),
+  proxied at `/mcp` on the same HTTPS listener as `/v1/*`. The proxy strips
+  client-supplied `X-Llmp-Auth-Scope` and injects the verified scope. Non-destructive
+  introspection/lifecycle tools and `llmp://` resources are enabled by default;
+  `remove_model` is exposed only under `admin` scope. Every `/mcp` capability
+  mirrors an HTTPS route on `/v1/*` or `/llmp/v1/*`, complemented by
+  `/.well-known/mcp/server-card.json`, `GET /llmp/v1/skill.md`, and
+  `GET /llmp/v1/client-config`.
+- **Client-aware discovery without hijacking names:** `GET /v1/models` emits
+  truthful `claude-local-<id>` aliases for Claude Code (never impersonating real
+  Anthropic IDs, D-045) and omits non-chat models for OpenCode or when
+  `X-Llmp-Models-Filter: chat` / `?filter=chat` is set.
+- **TLS & Tailscale ergonomics:** Expand `local_ca` SAN/`NameConstraints` to
+  cover discovered hostnames, FQDNs, local IPs, and `[tls] extra_names`, serve
+  only the public CA PEM at `/.well-known/llmp-ca.pem`, and verify exact SHA-256
+  fingerprints in `llmp tls ca-install`. Support both `tailscale serve` (default)
+  and direct `tailscale cert` modes via `[tailscale]`.
+- **Release & updates:** Ship signed Debian/Ubuntu `apt` repositories (`beta` /
+  `stable` suites, `arm64` + `amd64`), relocatable `.tar.gz` archives installed
+  via `scripts/install.sh` (no `sudo` or CUDA Toolkit), and `.deb`-derived
+  multi-arch OCI images with `llmp-seccomp.json` (D-098) from tag-triggered
+  GitHub Actions (`.github/workflows/release.yml`). Idle-only daily updates run
+  from a separate `llmp-update.timer` (`service.auto_update = true` default,
+  no-op in containers) so `llmp-runtime` stays unprivileged.
+
+**Context.** M5 and M6 delivered the single-node front door, concurrency, and
+retention, but users still had to hand-edit TOML, wire clients manually, and
+run local builds. M3.11 turns that runtime into an installable, self-describing
+single-node CLI beta without weakening D-005, D-014, D-045, D-065, or D-098.
+
+**Consequences.**
+- New config keys (`[client]` `default_model`/`aliases`/`allowed_hosts`,
+  `[models.<name>].enabled`, `[tls].extra_names`, `[tailscale]`, `[service]`)
+  remain additive under schema version 2.
+- Live `SIGHUP` reload updates TLS certs, API keys, CORS, `allowed_hosts`,
+  `default_model`, and `client.aliases` without dropping in-flight requests.
+- Release automation verifies the copyleft-disabled core profile (`--modules ''`,
+  D-080) on every release run.
+
+**Reopen if.** Multi-node conductor routing (M6a) replaces single-node
+`[client.aliases]` or `/llmp/v1/*` proxy semantics, or client discovery
+conventions change in a way that breaks `claude-local-` or
+`X-Llmp-Models-Filter`.
+
+---
+
 ## D-151: Universal reference-spread rule for quality and agreement gates  (2026-12-19, status: accepted — owner ruling 2026-12-19)
 
 **Decision.** Across all quality and agreement gates — not only when explicitly

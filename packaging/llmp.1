@@ -1,0 +1,220 @@
+.\" SPDX-FileCopyrightText: 2026 llmpalooza contributors
+.\" SPDX-License-Identifier: Apache-2.0
+.TH LLMP 1 "2026-12-21" "llmpalooza" "User Commands"
+.SH NAME
+llmp \- command-line interface for the llmpalooza inference engine
+.SH SYNOPSIS
+.B llmp
+.I command
+.RI [ arguments ]
+.br
+.B llmp --version
+.RB [ --json ]
+.br
+.B llmp --help
+.SH DESCRIPTION
+.B llmp
+manages models, configuration, TLS certificates, Tailscale integration,
+API authentication, client integration snippets, diagnostics, and the
+.BR llmp.service (8)
+systemd unit for llmpalooza.
+.SH COMMANDS
+.TP
+.B doctor \fR[\fB--config\fR \fIFILE\fR] [\fB--json\fR]
+Probe this build, host, memory/VRAM budget, configuration, storage roles,
+GPU devices, RDMA, listening ports (8114/8115), active firewall rules,
+systemd unit / cgroup delegation / update timer status, and Tailscale status.
+Exits 1 if this host cannot run this build.
+.TP
+.B init \fR[\fB--yes\fR] [\fB--config\fR \fIFILE\fR] [\fB--store\fR \fIDIR\fR] [\fB--model\fR \fISHORT_NAME\fR] [\fB--tailscale\fR] [\fB--no-start\fR] [\fB--skip-model\fR]
+Run the interactive (or non-interactive with
+.BR --yes )
+first-run onboarding wizard.
+.TP
+.B chat \fR[\fIMODEL\fR] [\fB-p\fR|\fB--prompt\fR \fITEXT\fR] [\fB--system\fR \fITEXT\fR] [\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--max-tokens\fR \fIN\fR] [\fB--temperature\fR \fIF\fR] [\fB--no-stream\fR] [\fB--json\fR]
+Open a terminal chat session against a running node with streaming SSE output
+and multi-turn continuation reuse.
+.TP
+.B bench \fR[\fIMODEL\fR] [\fB--prompt-tokens\fR \fIN\fR] [\fB--max-tokens\fR \fIN\fR] [\fB--repeats\fR \fIN\fR] [\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--json\fR]
+Run a quick local prefill/decode benchmark over streaming
+.IR /v1/chat/completions .
+.TP
+.B top \fR[\fB--endpoint\fR \fIURL\fR] [\fB--management-url\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--ca-cert\fR \fIPATH\fR] [\fB--interval\fR \fIMS\fR] [\fB--once\fR] [\fB--json\fR] [\fB--no-color\fR]
+Display a live console monitor of device telemetry, memory pressure, and model
+throughput.
+.TP
+.B service install \fR[\fB--user\fR] [\fB--config\fR \fIFILE\fR] [\fB--dry-run\fR]
+Idempotently install the systemd unit for llmpalooza and enable
+.B llmp-update.timer
+when
+.I service.auto_update
+is true (system mode).
+.TP
+.B service start|stop|restart|reload|enable|disable \fR[\fB--user\fR]
+Control
+.B llmp.service
+via
+.BR systemctl (1).
+.TP
+.B service status \fR[\fB--user\fR] [\fB--config\fR \fIFILE\fR] [\fB--json\fR]
+Show systemd unit state, auto-update timer state, and the last update check
+recorded in
+.IR <state>/update-status.json .
+.TP
+.B service logs \fR[\fB--user\fR] [\fB-f\fR] [\fB-n\fR \fIN\fR] [\fB--since\fR \fISPEC\fR]
+View service logs via
+.BR journalctl (1).
+.TP
+.B service update \fR[\fB--auto\fR] [\fB--check\fR] [\fB--dry-run\fR] [\fB--json\fR] [\fB--config\fR \fIFILE\fR]
+Check for or apply updates via apt (GPG-verified) or tarball
+(SHA256SUMS-verified with automatic rollback on failed
+.I /readyz
+health check). With
+.BR --auto ,
+exits 0 cleanly inside containers, when
+.I service.auto_update = false ,
+or when active requests, streams, or jobs exist.
+.TP
+.B client \fI<target>\fR [\fB--url\fR \fIBASE_URL\fR] [\fB--model\fR \fIMODEL\fR] [\fB--config\fR \fIFILE\fR] [\fB--json\fR]
+Generate ready-to-run CLI commands and config snippets for
+.BR opencode , " claude-code" , " codex" , " gemini" , " antigravity" ,
+.BR cursor , " openai" , " ollama" ,
+or
+.BR env .
+Never embeds raw API keys.
+.TP
+.B client config --client \fI<target>\fR [\fB--url\fR \fIBASE_URL\fR] [\fB--json\fR]
+Alias for emitting structured client configuration snippets.
+.TP
+.B client skill \fR[\fItarget\fR] [\fB--url\fR \fIBASE_URL\fR] [\fB--os\fR \fIlinux|macos|windows|all\fR] [\fB--json\fR]
+Generate copy/paste commands to install the live
+.I SKILL.md
+into agent skill directories.
+.TP
+.B help \fR[\fItopic\fR]
+Show documentation for topics:
+.BR models , " config" , " service" , " tailscale" , " tls" , " mcp" ,
+.BR clients , " auth" , " env" , " exit-codes" .
+.TP
+.B completion \fIbash|zsh|fish\fR
+Print a shell completion script for stdout.
+.TP
+.B catalog \fR[\fB--json\fR] [\fB--all\fR] [\fB--budget-gib\fR \fIN\fR] [\fB--modality\fR \fIKIND\fR]
+List curated checkpoints sized to the detected memory/VRAM budget.
+.TP
+.B install \fI<source>\fR [\fB--store\fR \fIDIR\fR] [\fB--archive\fR \fIDIR\fR] [\fB--quant\fR \fIPAT\fR] [\fB--background\fR]
+Download and import a checkpoint into the artifact store.
+.TP
+.B download|archive \fI<source>\fR [\fB--archive\fR \fIDIR\fR] [\fB--quant\fR \fIPAT\fR]
+Download checkpoint files without importing.
+.TP
+.B import \fISOURCE\fR --store \fIDIR\fR [\fB--metadata-mib\fR \fIN\fR] [\fB--target\fR \fIID\fR] [\fB--component\fR \fINAME\fR]
+Verify a checkpoint and publish a native v1 artifact.
+.TP
+.B auth hf set|status|clear \fR|\fB key create|list|revoke
+Manage Hugging Face tokens and role-scoped API keys without passing secrets
+on the command line.
+.TP
+.B config show|get|set|unset|check|reset|tailscale
+Inspect, edit, validate, or reset node configuration and Tailscale integration.
+.TP
+.B model enable|disable|set|default|alias
+Manage served models, settings, defaults, and aliases.
+.TP
+.B tls export-ca|ca-install
+Export or print verified install commands for the node's local name-constrained CA.
+.TP
+.B ls|info|ps|warm|unload|prune|health|models|jobs|rm
+Inspect and control the running node and artifact store.
+.TP
+.B store reseal \fR--store \fIDIR\fR --map \fIFILE\fR [\fB--dry-run\fR] [\fB--events\fR \fIDIR\fR]
+Rename pre-D-138 artifacts to their stable IDs.
+.TP
+.B verify \fR[\fB--confine\fR] [\fB--allow-hardlinks\fR] \fIARTIFACT_OR_STORE\fR
+Deep-verify prepared artifacts.
+.TP
+.B mcp-media \fR[\fB--endpoint\fR \fIURL\fR] [\fB--api-key\fR \fIKEY\fR] [\fB--timeout\fR \fISECONDS\fR]
+Run the stdio MCP JSON-RPC 2.0 media server.
+.SH FILES
+.TP
+.I /etc/llmp/llmp.toml
+Main node configuration file (strict TOML 1.1, schema_version = 2).
+.TP
+.I /etc/llmp/llmp.d/*.toml
+Drop-in configuration fragments merged in bytewise order.
+.TP
+.I /var/lib/llmp
+Default data directory containing
+.IR models/ , " spill/" , " state/" , " checkpoints/" .
+.TP
+.I /var/lib/llmp/state/update-status.json
+Last update check / auto-update outcome.
+.TP
+.I /usr/libexec/llmp/llmp-runtime
+Node runtime daemon.
+.TP
+.I /usr/libexec/llmp/llmp-mcp
+Separate-process Streamable HTTP
+.I /mcp
+server supervised by
+.BR llmp-runtime .
+.SH ENVIRONMENT
+.TP
+.B LLMP_CONFIG
+Override the default configuration file path.
+.TP
+.B LLMP_API_KEY
+API key environment variable referenced by generated client snippets and skills.
+.TP
+.B LLMP_MANAGEMENT_URL
+Override the local management API URL (default
+.IR http://127.0.0.1:8115 ).
+.TP
+.B LLMP_CLIENT_URL
+Override the client API URL for lifecycle commands.
+.TP
+.B LLMP_ENDPOINT
+Override the default inference HTTP/HTTPS endpoint for
+.BR chat , " bench" , " top" ,
+and
+.BR mcp-media .
+.TP
+.B LLMP_MCP_UPSTREAM
+Explicit loopback upstream URL for the
+.I /mcp
+reverse proxy inside
+.BR llmp-runtime .
+.TP
+.B LLMP_UPSTREAM
+Upstream
+.B llmp-runtime
+URL for
+.BR llmp-mcp .
+.TP
+.B LLMP_PUBLIC_URL
+Public base URL advertised by
+.BR llmp-mcp .
+.TP
+.B HF_TOKEN
+Optional Hugging Face token fallback for checkpoint downloads.
+.SH EXIT CODES
+.TP
+.B 0
+Success, or clean no-op / deferred busy state during
+.BR "service update --auto" .
+.TP
+.B 1
+Runtime, probe, I/O, or update failure.
+.TP
+.B 2
+Command-line usage error.
+.TP
+.B 75
+Temporary failure (driver or device not ready at boot; systemd retries).
+.TP
+.B 78
+Configuration, storage role, or lock error (systemd does not retry).
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR tailscale (1)

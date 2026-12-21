@@ -4371,6 +4371,70 @@ every activation is a swap; measured numbers, not gates):
   up to 100 ms: the default (`WarmJobs::kChunkBytes`), a judgement between
   an idle gap's warm finishing sooner and a request's wait.
 
+## M3.11 configuration, HTTPS parity & live reload (D-152)
+
+### New configuration keys (`src/config/node_config.{h,cc}`)
+
+- `[client]`:
+  - `default_model` — optional model or alias name used when a request omits or
+    requests the default model.
+  - `[client.aliases]` — map of short alias names to target model names
+    (validated for cycle freedom and collisions with `[models.<name>]`).
+  - `allowed_hosts` — optional extra `Host` header allowlist entries accepted by
+    the front-door client listener (merged with `[tls] extra_names` on live reload).
+- `[models.<name>]`:
+  - `enabled` — boolean (default `true`); disables serving a configured model
+    without deleting its table.
+- `[tls]`:
+  - `extra_names` — optional array (up to 64 entries) of extra DNS names or IP
+    addresses added as SANs on `local_ca` certificates and accepted as `Host`
+    headers.
+- `[tailscale]`:
+  - `mode` — `"off"` (default), `"serve"` (`tailscale serve` TLS termination to
+    loopback), or `"cert"` (direct tailnet bind with `llmp-tailscale-cert.timer`).
+  - `https_port` — HTTPS port for `serve` mode (`1`–`65535`, default `443`).
+  - `service` — optional Tailscale Service name matching
+    `[a-z0-9][a-z0-9-]{0,62}` (`serve --service=svc:<name>`).
+- `[service]`:
+  - `auto_update` — boolean (default `true`); controls daily idle-only updates
+    via `llmp-update.timer` (`llmp service update --auto`).
+  - `update_channel` — `"beta"` (default) or `"stable"`.
+
+### Public discovery, `/llmp/v1/*` front-door parity & key scoping
+
+- **Unauthenticated discovery & CA bootstrap:** `GET`/`HEAD /.well-known/llmp-ca.pem`
+  serves only the public name-constrained `local_ca` X.509 certificate (no
+  private key). `GET /.well-known/mcp/server-card.json`,
+  `GET /llmp/v1/skill.md` (alias `/.well-known/llmp-skill.md`),
+  `GET /llmp/v1/discovery`, and `GET /api/version` are readable without a key.
+- **Role-scoped API keys (`src/config/api_keys.{h,cc}`):** `[client] api_key_file`
+  supports `<id>:<role>:<secret> [# <label>]`, `<role>:<secret>`, and legacy
+  `<secret>` (defaults to `inference`). Roles are `inference` and `admin`
+  (`admin` also satisfies `inference`). Key comparison is constant-time.
+  An empty `api_key_file` fails closed (deny-all) rather than allowing anonymous
+  access.
+- **Front-door `/llmp/v1/*` routes:**
+  - `GET /llmp/v1/client-config`, `GET /llmp/v1/status`, `GET /llmp/v1/jobs`,
+    `GET /llmp/v1/jobs/{id}`
+  - `POST /llmp/v1/warm`, `POST /llmp/v1/release`, `POST /llmp/v1/models/install`
+    (JSON only; `Content-Type: application/json`)
+  - `DELETE /llmp/v1/models/{id}` — **admin key only** (`403 admin_required`
+    for anonymous or `inference`-scoped callers; `401 invalid_api_key` only when
+    an invalid credential is presented).
+  - `POST /llmp/v1/memory/release` — restricted to loopback (`403` otherwise).
+  - `GET`/`POST`/`DELETE /mcp` — reverse-proxied to loopback `llmp-mcp`; strips
+    any caller-supplied `X-Llmp-Auth-Scope` and injects the verified scope
+    (`anonymous`, `inference`, or `admin`).
+
+### Live `SIGHUP` reload (`src/runtime/serve_api.cc`)
+
+Sending `SIGHUP` (or `systemctl reload llmp`) reloads the on-disk node
+configuration (falling back to the previous config on validation error without
+dropping requests), refreshes TLS certificates (`ReloadTls()`), reloads API keys
+from `[client] api_keys` / `api_key_file`, and updates CORS origins,
+`allowed_hosts` (merged with `tls.extra_names`), `default_model`, and
+`client.aliases` atomically via `ReloadDynamicOptions`.
+
 ## Limits
 
 - One process, one model active at a time; inactive models keep what

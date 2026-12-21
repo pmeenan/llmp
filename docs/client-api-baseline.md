@@ -86,14 +86,37 @@ llmpalooza requirements informed by the linked protocol references.
 | `POST /v1/messages/count_tokens` | From M3.5, with Messages. Count supported input using the selected model's actual tokenizer and prompt rendering, including system/tool overhead. No decode or weight residency is needed. Counts describe the local model, not Claude tokenization. |
 | Gemini API: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` | Added by D-101 for Gemini CLI and the google-genai SDKs. Text and tool turns, image `inlineData` in and out. Gemini CLI requires HTTPS off loopback. |
 | Fill-in-the-middle: `suffix` on `POST /v1/completions`, `POST /v1/fim/completions`, `POST /infill` | Added by D-101 for code-completion clients (Continue, Tabby, Twinny, llama.vscode, Zed). Only on models whose tokenizers carry FIM tokens; others refuse explicitly. |
+| Remote MCP (`GET`/`POST`/`DELETE /mcp`) & `GET /.well-known/mcp/server-card.json` | Added in M3.11 (D-152): separate-process Streamable HTTP MCP adapter (`llmp-mcp`, D-005) behind the front-door `/mcp` reverse proxy (strips client-supplied `X-Llmp-Auth-Scope` and injects verified `anonymous`/`inference`/`admin` scope). Exposes live-capability `initialize` instructions, `llmp://models`, `llmp://status`, and `llmp://guide` resources, 18 default tools (`list_models`, `list_media_models`, `ask_model`, `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, `get_video_status`, `cancel_video`, `decide`, `embed`, `get_artifact`, `warm_model`, `release_model`, `close_continuation`, `install_model`, `import_status`) plus admin-only `remove_model` when `X-Llmp-Auth-Scope: admin`. Server card advertises `protocolVersion: "2025-11-25"`, `streamable-http` transport, auth schemes, and capabilities. |
+| `GET /llmp/v1/skill.md` (alias `/.well-known/llmp-skill.md`) | Added in M3.11 (D-152): serves a live-configured `SKILL.md` (YAML frontmatter + concise `curl` recipes for `/v1/*` and `/llmp/v1/*`, pre-filled with the request's base URL and `$LLMP_API_KEY` env-var placeholder — never raw secrets) for zero-MCP agent integration. |
+| `GET /llmp/v1/client-config?client=<name>` | Added in M3.11 (D-152): returns ready-to-run CLI commands and config snippets (`opencode`, `claude-code`, `codex`, `gemini`, `antigravity`, `cursor`, `openai`, `ollama`, `env`) without embedding raw secrets. |
 
 Token counting follows the [Messages count contract](https://platform.claude.com/docs/en/api/messages/count_tokens).
 Its inclusion is our usability choice; Claude Code can estimate when absent.
 Unknown model IDs fail explicitly; never silently map a Claude/OpenAI name to a
 different model. Owner-configured aliases identify their actual model, and the
 response echoes the requested alias while the resolved artifact identity
-travels in an extension header (D-045). Aliases meant to appear in Claude
-Code's picker contain `claude`, because its discovery filter drops the rest.
+travels in an extension header (D-045).
+
+### Client-aware `/v1/models` discovery (M3.11, D-152)
+
+- **Claude Code `claude-local-<id>` aliasing:** When `GET /v1/models` detects
+  Claude Code (`User-Agent: claude-cli/...`, `x-app: cli`, or
+  `x-claude-code-session-id` with `anthropic-version`), non-chat models are
+  omitted and chat models whose IDs lack `claude` or `anthropic` are exposed
+  under truthful `claude-local-<id>` aliases (never hijacking real Anthropic
+  model names per D-045). Requests referencing `claude-local-<id>` resolve back
+  to the real `<id>` (`ResolveClaudeLocalAlias`).
+- **OpenCode chat-only `/v1/models` filtering:** When `GET /v1/models` detects
+  OpenCode (`User-Agent`, `X-Title`, `Referer`, or `HTTP-Referer` containing
+  `opencode`), or receives `X-Llmp-Models-Filter: chat` or `?filter=chat`,
+  non-chat models (image, video, speech, transcription, embedding, decision)
+  are omitted so chat pickers stay clean while the full catalog remains
+  available via unfiltered `/v1/models` and `/mcp` (`list_models`,
+  `llmp://models`). Generated `opencode.jsonc` snippets send `"X-Title": "opencode"`
+  and can add `"X-Llmp-Models-Filter": "chat"` for generic fetch user agents;
+  OpenCode's `experimental.image_generate` integration targets
+  `POST /v1/images/generations` (live client verification tracked in M3.11
+  Step 7).
 
 ### Chat Completions
 
