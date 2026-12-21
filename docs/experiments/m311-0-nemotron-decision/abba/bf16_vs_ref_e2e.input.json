@@ -1,0 +1,397 @@
+{
+  "model": "nemotron-3.5-decision-8b-bf16",
+  "reference": "PyTorch BF16 e2e_ms",
+  "equiv_bound": 0.01,
+  "provenance": {
+    "host": "spark-b (GB10)",
+    "schedule": [
+      [
+        "ref",
+        "bf16",
+        "nvfp4"
+      ],
+      [
+        "nvfp4",
+        "bf16",
+        "ref"
+      ],
+      [
+        "bf16",
+        "ref",
+        "nvfp4"
+      ]
+    ],
+    "warmup": 1,
+    "repeats_per_block": 2,
+    "warm_turns": 3,
+    "llmp_commit": "3adb00e49",
+    "ref_image": "llmp-hf-reference:20261207",
+    "ref_metric": "e2e_ms",
+    "llmp_metric": "http_e2e_ms"
+  },
+  "cells": [
+    {
+      "name": "1k_8q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            498.47029196098447
+          ],
+          "ref": [
+            568.9325766870752
+          ]
+        },
+        {
+          "llmp": [
+            503.2233635429293
+          ],
+          "ref": [
+            573.9835053682327
+          ]
+        },
+        {
+          "llmp": [
+            505.07788150571287
+          ],
+          "ref": [
+            577.1124728489667
+          ]
+        }
+      ]
+    },
+    {
+      "name": "8k_16q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            2661.912140552886
+          ],
+          "ref": [
+            3180.2856699796394
+          ]
+        },
+        {
+          "llmp": [
+            2659.0019890572876
+          ],
+          "ref": [
+            3161.713793524541
+          ]
+        },
+        {
+          "llmp": [
+            2659.9533220287412
+          ],
+          "ref": [
+            3161.4849637262523
+          ]
+        }
+      ]
+    },
+    {
+      "name": "19k_4q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flash_attention_2)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            6673.673322889954
+          ],
+          "ref": [
+            7654.472932568751
+          ]
+        },
+        {
+          "llmp": [
+            6652.908867457882
+          ],
+          "ref": [
+            7551.5496886800975
+          ]
+        },
+        {
+          "llmp": [
+            6660.723029985093
+          ],
+          "ref": [
+            7536.8368834024295
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1k_8q_own_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (sdpa)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            2020.5803755670786
+          ],
+          "ref": [
+            2528.0477926135063
+          ]
+        },
+        {
+          "llmp": [
+            2022.317980416119
+          ],
+          "ref": [
+            2516.592082218267
+          ]
+        },
+        {
+          "llmp": [
+            2010.8897265745327
+          ],
+          "ref": [
+            2539.5420748973265
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4k_warm_8q_no_q",
+      "phase": "warm",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            253.05248657241464
+          ],
+          "ref": [
+            1478.8702891673893
+          ]
+        },
+        {
+          "llmp": [
+            251.0531870648265
+          ],
+          "ref": [
+            1480.0488831242546
+          ]
+        },
+        {
+          "llmp": [
+            251.17698207031935
+          ],
+          "ref": [
+            1476.465719169937
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c1_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            502.62042705435306
+          ],
+          "ref": [
+            572.5898594828323
+          ]
+        },
+        {
+          "llmp": [
+            503.74720990657806
+          ],
+          "ref": [
+            565.844421624206
+          ]
+        },
+        {
+          "llmp": [
+            500.2098294207826
+          ],
+          "ref": [
+            572.3398554837331
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c2_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            924.652362591587
+          ],
+          "ref": [
+            1141.6312790242955
+          ]
+        },
+        {
+          "llmp": [
+            959.5969044603407
+          ],
+          "ref": [
+            1141.2882879376411
+          ]
+        },
+        {
+          "llmp": [
+            923.3825744595379
+          ],
+          "ref": [
+            1148.2090610079467
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c4_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            1809.5872635021806
+          ],
+          "ref": [
+            2282.394891488366
+          ]
+        },
+        {
+          "llmp": [
+            1793.9807178918272
+          ],
+          "ref": [
+            2280.684851226397
+          ]
+        },
+        {
+          "llmp": [
+            1801.5868960646912
+          ],
+          "ref": [
+            2301.898729521781
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c1_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            237.1516734128818
+          ],
+          "ref": [
+            573.229001602158
+          ]
+        },
+        {
+          "llmp": [
+            236.0254320083186
+          ],
+          "ref": [
+            572.1573343034834
+          ]
+        },
+        {
+          "llmp": [
+            237.49291361309588
+          ],
+          "ref": [
+            576.5292474534363
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c2_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            487.4442893778905
+          ],
+          "ref": [
+            1146.3817580370232
+          ]
+        },
+        {
+          "llmp": [
+            481.4889499684796
+          ],
+          "ref": [
+            1141.7161737335846
+          ]
+        },
+        {
+          "llmp": [
+            486.44252540543675
+          ],
+          "ref": [
+            1153.9769895607606
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c4_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 e2e_ms (flex_attention)",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            916.8859680648893
+          ],
+          "ref": [
+            2295.646071084775
+          ]
+        },
+        {
+          "llmp": [
+            886.7790636140853
+          ],
+          "ref": [
+            2271.866399445571
+          ]
+        },
+        {
+          "llmp": [
+            939.5726844668388
+          ],
+          "ref": [
+            2308.8243338279426
+          ]
+        }
+      ]
+    }
+  ]
+}

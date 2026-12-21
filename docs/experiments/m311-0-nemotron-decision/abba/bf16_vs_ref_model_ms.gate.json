@@ -1,0 +1,415 @@
+{
+  "model": "nemotron-3.5-decision-8b-bf16 (vs ref model_ms)",
+  "verdict": "QUALIFIED",
+  "failing_cells": [],
+  "reasons": [],
+  "cells": [
+    {
+      "name": "1k_8q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.110689130228619,
+        1.0970654860226066,
+        1.1035874848445952
+      ],
+      "block_log_ratios": [
+        0.1049806607278335,
+        0.0926388750652647,
+        0.098566222996398
+      ],
+      "ratio": 1.1037666814608786,
+      "ci_low": 1.0869713595451183,
+      "ci_high": 1.1208215160452817,
+      "ci_low_one_sided": 1.0923405183346995,
+      "ratio_min": 1.0970654860226066,
+      "ratio_max": 1.110689130228619,
+      "spread": 0.013623644206012475,
+      "llmp_range": [
+        498.47029196098447,
+        505.07788150571287
+      ],
+      "ref_range": [
+        552.0689839031547,
+        557.3976289015263
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.0870x, 1.1208x] > 1.0000x"
+    },
+    {
+      "name": "8k_16q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.1805344632018302,
+        1.1712901283324015,
+        1.1709401079385588
+      ],
+      "block_log_ratios": [
+        0.1659672708503219,
+        0.1581058150998409,
+        0.1578069372260709
+      ],
+      "ratio": 1.1742465106826887,
+      "ci_low": 1.1608254103581175,
+      "ci_high": 1.1878227815715112,
+      "ci_low_one_sided": 1.1651214996247565,
+      "ratio_min": 1.1709401079385588,
+      "ratio_max": 1.1805344632018302,
+      "spread": 0.009594355263271348,
+      "llmp_range": [
+        2659.0019890572876,
+        2661.912140552886
+      ],
+      "ref_range": [
+        3114.4627809990197,
+        3142.479019938037
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.1608x, 1.1878x] > 1.0000x"
+    },
+    {
+      "name": "19k_4q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flash_attention_2)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.1427311516541012,
+        1.1305132944627883,
+        1.1269142570710122
+      ],
+      "block_log_ratios": [
+        0.1334211442447319,
+        0.12267177247460372,
+        0.11948315148102569
+      ],
+      "ratio": 1.1333660642226688,
+      "ci_low": 1.1129909055906362,
+      "ci_high": 1.1541142241857953,
+      "ci_low_one_sided": 1.119498247325111,
+      "ratio_min": 1.1269142570710122,
+      "ratio_max": 1.1427311516541012,
+      "spread": 0.015816894583088992,
+      "llmp_range": [
+        6652.908867457882,
+        6673.673322889954
+      ],
+      "ref_range": [
+        7506.063744891435,
+        7626.214402029291
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.1130x, 1.1541x] > 1.0000x"
+    },
+    {
+      "name": "1k_8q_own_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (sdpa)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.2422829328348794,
+        1.2351907273142204,
+        1.2525669486864848
+      ],
+      "block_log_ratios": [
+        0.2169507617827256,
+        0.21122539322831563,
+        0.22519500459347078
+      ],
+      "ratio": 1.243326422342921,
+      "ci_low": 1.2218247036365044,
+      "ci_high": 1.2652065291323038,
+      "ci_low_one_sided": 1.2286934705738461,
+      "ratio_min": 1.2351907273142204,
+      "ratio_max": 1.2525669486864848,
+      "spread": 0.017376221372264355,
+      "llmp_range": [
+        2010.8897265745327,
+        2022.317980416119
+      ],
+      "ref_range": [
+        2497.948417090811,
+        2518.774008960463
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.2218x, 1.2652x] > 1.0000x"
+    },
+    {
+      "name": "4k_warm_8q_no_q",
+      "phase": "warm",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        5.768150784287815,
+        5.806390205694363,
+        5.7976721515001595
+      ],
+      "block_log_ratios": [
+        1.752351541161043,
+        1.7589590706631704,
+        1.7574564837989974
+      ],
+      "ratio": 5.790714570366775,
+      "ci_low": 5.7411051614489335,
+      "ci_high": 5.840752658673683,
+      "ci_low_one_sided": 5.757000737229872,
+      "ratio_min": 5.768150784287815,
+      "ratio_max": 5.806390205694363,
+      "spread": 0.03823942140654868,
+      "llmp_range": [
+        251.0531870648265,
+        253.05248657241464
+      ],
+      "ref_range": [
+        1456.2417940469459,
+        1459.644898888655
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [5.7411x, 5.8408x] > 1.0000x"
+    },
+    {
+      "name": "c1_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.1057176689133705,
+        1.095084991517606,
+        1.1149439089197533
+      ],
+      "block_log_ratios": [
+        0.10049459828241583,
+        0.09083197808065437,
+        0.1088040977451312
+      ],
+      "ratio": 1.1052190581987944,
+      "ci_low": 1.0807982281614399,
+      "ci_high": 1.1301916812759358,
+      "ci_low_one_sided": 1.0885864974306305,
+      "ratio_min": 1.095084991517606,
+      "ratio_max": 1.1149439089197533,
+      "spread": 0.01985891740214729,
+      "llmp_range": [
+        500.2098294207826,
+        503.74720990657806
+      ],
+      "ref_range": [
+        551.6460090875626,
+        557.7059024944901
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.0808x, 1.1302x] > 1.0000x"
+    },
+    {
+      "name": "c2_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.1972610748334356,
+        1.1484827097171606,
+        1.203615980251699
+      ],
+      "block_log_ratios": [
+        0.18003651042409685,
+        0.13844168836861762,
+        0.18533034273089394
+      ],
+      "ratio": 1.182861118643053,
+      "ci_low": 1.1097603881796239,
+      "ci_high": 1.2607770478207312,
+      "ci_low_one_sided": 1.1327449497118633,
+      "ratio_min": 1.1484827097171606,
+      "ratio_max": 1.203615980251699,
+      "spread": 0.055133270534538426,
+      "llmp_range": [
+        923.3825744595379,
+        959.5969044603407
+      ],
+      "ref_range": [
+        1102.080453070812,
+        1111.3980225054547
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.1098x, 1.2608x] > 1.0000x"
+    },
+    {
+      "name": "c4_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.2230872021142611,
+        1.2295402012599836,
+        1.2355896559216992
+      ],
+      "block_log_ratios": [
+        0.2013781559736981,
+        0.20664027938233534,
+        0.21154831032256816
+      ],
+      "ratio": 1.229395086182556,
+      "ci_low": 1.2139599047778316,
+      "ci_high": 1.2450265218655798,
+      "ci_low_one_sided": 1.218898786012008,
+      "ratio_min": 1.2230872021142611,
+      "ratio_max": 1.2355896559216992,
+      "spread": 0.012502453807438085,
+      "llmp_range": [
+        1793.9807178918272,
+        1809.5872635021806
+      ],
+      "ref_range": [
+        2205.7714129332453,
+        2226.0221330216154
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.2140x, 1.2450x] > 1.0000x"
+    },
+    {
+      "name": "c1_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        2.337238202608161,
+        2.3420375789273167,
+        2.3446013271779935
+      ],
+      "block_log_ratios": [
+        0.8489699770241524,
+        0.8510213107032073,
+        0.852115377712751
+      ],
+      "ratio": 2.3412903799740823,
+      "ci_low": 2.332021683580357,
+      "ci_high": 2.3505959151045333,
+      "ci_low_one_sided": 2.3349961919728375,
+      "ratio_min": 2.337238202608161,
+      "ratio_max": 2.3446013271779935,
+      "spread": 0.007363124569832458,
+      "llmp_range": [
+        236.0254320083186,
+        237.49291361309588
+      ],
+      "ref_range": [
+        552.7804313460365,
+        556.8262004526332
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [2.3320x, 2.3506x] > 1.0000x"
+    },
+    {
+      "name": "c2_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        2.2774605787637254,
+        2.287134121877512,
+        2.2900208141109886
+      ],
+      "block_log_ratios": [
+        0.8230610410071028,
+        0.8272995586544852,
+        0.8285609066562785
+      ],
+      "ratio": 2.2848655189719653,
+      "ci_low": 2.268570982889874,
+      "ci_high": 2.3012770943303824,
+      "ci_low_one_sided": 2.2737945575675114,
+      "ratio_min": 2.2774605787637254,
+      "ratio_max": 2.2900208141109886,
+      "spread": 0.012560235347263138,
+      "llmp_range": [
+        481.4889499684796,
+        487.4442893778905
+      ],
+      "ref_range": [
+        1101.2298067798838,
+        1113.9635080471635
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [2.2686x, 2.3013x] > 1.0000x"
+    },
+    {
+      "name": "c4_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "PyTorch BF16 model_ms (flex_attention)",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        2.4274432838085143,
+        2.4880109368197383,
+        2.3739909662632486
+      ],
+      "block_log_ratios": [
+        0.8868385568768319,
+        0.9114835706951405,
+        0.8645724908993805
+      ],
+      "ratio": 2.429368967544072,
+      "ci_low": 2.2918051441309926,
+      "ci_high": 2.575189952592593,
+      "ci_low_one_sided": 2.3351402836695887,
+      "ratio_min": 2.3739909662632486,
+      "ratio_max": 2.4880109368197383,
+      "spread": 0.11401997055648971,
+      "llmp_range": [
+        886.7790636140853,
+        939.5726844668388
+      ],
+      "ref_range": [
+        2206.3160088146105,
+        2230.537065071985
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [2.2918x, 2.5752x] > 1.0000x"
+    }
+  ]
+}

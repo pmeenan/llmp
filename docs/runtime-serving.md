@@ -464,6 +464,52 @@ larger error). Clef-Flash's image records run 1.3 to 1.6 times slower than the
 references, the encoder up to half of a record (owed). The fit is llama.cpp mtmd's, so a record
 equals upstream's only for 32-aligned images of 64 to 2,304 cells.
 
+### Standalone `lm_head` decision models on `/v1/systemone`
+
+Decision checkpoints that ship `decision.json` and `decision_template.jinja`
+without a separate joint head (such as `NVIDIA-Nemotron-3.5-Decision-8B` BF16
+and NVFP4 on the `ministral3` mapping, [M3.11 step 0](experiments/m311-0-nemotron-decision/README.md))
+serve directly on `/v1/systemone` as standalone model artifacts (`artifact =
+"<id>"`, not `composition = "<id>"`) via `LlmDecisionModel`. Rather than
+running a separate MLP decision head, `LlmDecisionModel` reads candidate-label
+logits directly from the backbone's `lm_head` at each question's readout mark
+(`mask_token_id`, using selected-row sparse `kLabelIds` gathers with
+non-finite rejection), preserving exact `sanitize_control_tokens=True` prompt
+sanitization (`Tokenizer::AddedTokenSpans`).
+
+Requests may select `decision_attention_layout` (omitting it uses the
+checkpoint's `decision.json` default, which is **`state_sees_own_question`** in
+both archived `NVIDIA-Nemotron-3.5-Decision-8B` checkpoints — clients must
+explicitly pass `"decision_attention_layout": "state_sees_no_questions"` to
+enable shared-state KV reuse):
+
+- **`state_sees_no_questions`** (opt-in per request for
+  Nemotron-3.5-Decision-8B): the shared state prefix attends only to itself,
+  while each question attends to the state and its own tokens (isolated from
+  other questions). Executed with zero dense masks via `MaskKind::kDecision` (1D
+  `q_tags`/`cell_tags` and analytical FA2 tile classification shared across
+  layers; the small-step fallback when `rows < 64 && read_cells < 2048`
+  materializes a tiny GPU F16 mask via `llmp.decision.mask`). Because the state
+  KV depends only on the state text, `LlmDecisionModel` maintains a bounded LRU
+  shared-state KV cache: repeated turns over the same state (even with new
+  question IDs or wording) reuse the cached state KV in a single suffix pass
+  (`4k_warm_8q_no_q`: `5.87×` BF16 / `10.69×` NVFP4 vs PyTorch on GB10),
+  splitting into multiple waves when suffix tokens exceed
+  `min(max_step, ctx - state_len)` or `512` outputs. Concurrent requests
+  sharing a state deduplicate the state prefill after a `750 µs` idle
+  micro-wait within the `50 ms` default `/v1/systemone` coalescing window
+  (`systemone_coalesce_window`). Packed distinct cold states run on scratch
+  slot `0` without caching.
+- **`state_sees_own_question`** (checkpoint `decision.json` default): each
+  question runs with its own copy of the state under full bidirectional
+  attention (`state_end_token_id` separating state and question suffix; no
+  cross-question visibility or shared-state KV reuse).
+- **`state_sees_all_questions`**: packed single-pass attention where the state
+  sees all questions while questions remain isolated from each other.
+
+`LlmDecisionModel` advertises `max_input_tokens = min(decision.json
+max_input_tokens, context, prefill_chunk)`.
+
 ### Several encoders (AUDIO-3)
 
 `encoder` may be an array of encoder IDs, one model taking each one's

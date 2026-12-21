@@ -1,0 +1,988 @@
+{
+  "format": "llmp-m311-0-clef-h2h/1",
+  "job": "m311-b3b-clef3",
+  "host": "spark",
+  "note": "Non-interleaved comparison: Clef arms ran on spark (m311-b3b-clef3, --no-send-layout, warmup=1, repeats=3); Nemotron arms ran separately on spark-b (m311-b3b-abba2, n=3 blocks).",
+  "commit": "3adb00e49",
+  "memory_gib": {
+    "clef-flash-q8_0": {
+      "weights_gib": 9.04,
+      "workspace_gib": 1.59,
+      "total_resident_gib": 10.63
+    },
+    "clef-q4_k_m": {
+      "weights_gib": 17.98,
+      "workspace_gib": 2.17,
+      "total_resident_gib": 20.15
+    },
+    "clef-2": {
+      "weights_gib": 65.52,
+      "workspace_gib": 3.5,
+      "total_resident_gib": 69.02
+    },
+    "nemotron-3.5-decision-8b-nvfp4": {
+      "weights_gib": 6.65,
+      "workspace_gib": 0.96,
+      "total_resident_gib": 7.61
+    }
+  },
+  "models": {
+    "clef-2": {
+      "mode": "llmp_http",
+      "llmp_url": "http://127.0.0.1:18141",
+      "model": "clef-2",
+      "send_layout": false,
+      "paragraphs_map": {
+        "1024": 9,
+        "4096": 38,
+        "8192": 76,
+        "19456": 181
+      },
+      "warmup": 1,
+      "repeats": 3,
+      "cells": {
+        "1k_8q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 1969,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 938.4844402472178,
+            "median": 939.1706918831915,
+            "min": 934.1312358155847,
+            "max": 942.1513930428773,
+            "stdev": 4.0538791877078735
+          },
+          "e2e_tok_s": 2098.063553916058,
+          "req_s": 1.0655477673519846,
+          "sample_answers": {
+            "c1_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.99486
+            },
+            "c1_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00083,
+                "db_contention": 0.99683,
+                "dns_failure": 0.00119,
+                "quota_limit": 0.00115
+              }
+            },
+            "c1_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.00216,
+                "1": 0.006,
+                "2": 0.11671,
+                "3": 0.87513
+              },
+              "score": 2.86482
+            },
+            "c1_rollback_needed": {
+              "type": "noul",
+              "noul": 0.08159
+            }
+          }
+        },
+        "8k_16q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 10035,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 4377.255816245452,
+            "median": 4375.9545718785375,
+            "min": 4369.089582934976,
+            "max": 4386.723293922842,
+            "stdev": 8.88858079097642
+          },
+          "e2e_tok_s": 2292.5322213878335,
+          "req_s": 0.22845363441831926,
+          "sample_answers": {
+            "c2_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.99182
+            },
+            "c2_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00061,
+                "db_contention": 0.99578,
+                "dns_failure": 0.0009,
+                "quota_limit": 0.00271
+              }
+            },
+            "c2_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.00418,
+                "1": 0.00581,
+                "2": 0.09353,
+                "3": 0.89648
+              },
+              "score": 2.88231
+            },
+            "c2_rollback_needed": {
+              "type": "noul",
+              "noul": 0.04739
+            }
+          }
+        },
+        "19k_4q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 16384,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 7000.300361231591,
+            "median": 6997.868890874088,
+            "min": 6997.811279958114,
+            "max": 7005.220912862569,
+            "stdev": 4.261420070734145
+          },
+          "e2e_tok_s": 2340.471001892481,
+          "req_s": 0.14285101329910163,
+          "sample_answers": {
+            "c3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.99531
+            },
+            "c3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00048,
+                "db_contention": 0.99775,
+                "dns_failure": 0.00067,
+                "quota_limit": 0.0011
+              }
+            },
+            "c3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.0033,
+                "1": 0.00512,
+                "2": 0.08377,
+                "3": 0.90781
+              },
+              "score": 2.89608
+            },
+            "c3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.01994
+            }
+          }
+        },
+        "4k_warm_8q_no_q": {
+          "kind": "warm",
+          "layout": "state_sees_no_questions",
+          "input_tokens_per_turn": 5023,
+          "num_turns": 4,
+          "cold_e2e_ms": {
+            "n": 3,
+            "mean": 2329.3647883304707,
+            "median": 2331.5551499836147,
+            "min": 2316.6662349831313,
+            "max": 2339.8729800246656,
+            "stdev": 11.757402646178601
+          },
+          "warm_e2e_ms": {
+            "n": 9,
+            "mean": 2325.026862168064,
+            "median": 2320.834116078913,
+            "min": 2317.5981449894607,
+            "max": 2342.6952590234578,
+            "stdev": 9.196749501799207
+          },
+          "warm_e2e_tok_s": 2160.405147025314,
+          "warm_req_s": 0.4301025576399191,
+          "sample_answers": {
+            "w3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.9926
+            },
+            "w3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00084,
+                "db_contention": 0.99645,
+                "dns_failure": 0.0012,
+                "quota_limit": 0.00152
+              }
+            },
+            "w3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.00501,
+                "1": 0.00879,
+                "2": 0.11557,
+                "3": 0.87063
+              },
+              "score": 2.85182
+            },
+            "w3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.03975
+            }
+          }
+        },
+        "c1_distinct": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1985,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 942.8899544291198,
+            "median": 944.5242751389742,
+            "min": 938.911461038515,
+            "max": 945.2341271098703,
+            "stdev": 3.4637089513209904
+          },
+          "per_req_e2e_ms": 942.8899544291198,
+          "e2e_tok_s": 2105.2297679869057,
+          "req_s": 1.0605691526382397
+        },
+        "c2_distinct": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3948,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 1814.1913937094312,
+            "median": 1813.7735261116177,
+            "min": 1689.558651065454,
+            "max": 1939.2420039512217,
+            "stdev": 124.84220094610112
+          },
+          "per_req_e2e_ms": 907.0956968547156,
+          "e2e_tok_s": 2176.176126559406,
+          "req_s": 1.1024195170007123
+        },
+        "c4_distinct": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7899,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 3683.663805713877,
+            "median": 3646.337134996429,
+            "min": 3551.0839091148227,
+            "max": 3853.5703730303794,
+            "stdev": 154.6592236925135
+          },
+          "per_req_e2e_ms": 920.9159514284693,
+          "e2e_tok_s": 2144.332495204244,
+          "req_s": 1.0858754248407363
+        },
+        "c1_shared": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1977,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 930.7257054218402,
+            "median": 930.3306061774492,
+            "min": 930.1949280779809,
+            "max": 931.6515820100904,
+            "stdev": 0.8046972903963382
+          },
+          "per_req_e2e_ms": 930.7257054218402,
+          "e2e_tok_s": 2124.1489178639895,
+          "req_s": 1.0744304086312542
+        },
+        "c2_shared": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3954,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 1703.7620379899938,
+            "median": 1658.8822309859097,
+            "min": 1653.3795210998505,
+            "max": 1799.0243618842214,
+            "stdev": 82.54545850208278
+          },
+          "per_req_e2e_ms": 851.8810189949969,
+          "e2e_tok_s": 2320.7466253120156,
+          "req_s": 1.173872850436022
+        },
+        "c4_shared": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7908,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 3289.9006313333907,
+            "median": 3266.5086837951094,
+            "min": 3120.664718095213,
+            "max": 3482.52849210985,
+            "stdev": 182.0624484709967
+          },
+          "per_req_e2e_ms": 822.4751578333477,
+          "e2e_tok_s": 2403.7200165510476,
+          "req_s": 1.2158421935007828
+        }
+      },
+      "load_seconds": 11.013,
+      "mem_lines": [
+        "llmp-runtime: model clef-2: set up in 7.39 s, 33545 weight extents (71.35 GB read a load); workspace 3.34 GiB of activations and 0.16 GiB of pool, 69.02 GiB resident while active",
+        "llmp-runtime: workspace: resident for the node's life (3.34 GiB of activations and 0.16 GiB of pool shared); the whole of it beside the largest weights needs 76.43 GiB of the 108.49 GiB available",
+        "llmp-runtime: memory: host before the start: MemFree 105.8 GiB, Cached 6.8 GiB, MemAvailable 105.7 GiB",
+        "llmp-runtime: memory: host after the start: MemFree 27.3 GiB, Cached 6.8 GiB, MemAvailable 27.3 GiB",
+        "llmp-runtime: serving 1 models; budget 110.20 GiB (11.75 GiB fixed; the workspace 3.50 GiB resident, in the fixed memory; host-built chunk inputs 0.29 GiB, a step's plans 0.87 GiB and 0.25 GiB of request memory beside it); conversation state room 32.94 GiB beside the largest weights and workspace; 105.86 GiB available; idle conversations spill, kept 168 h within 128 GiB",
+        "llmp-runtime: the chat route's limits: request memory 268435456 bytes set apart, growing within the budget to 35632709632 bytes (bodies, parses, renderings, unread output, responses); bodies up to 2227044352 bytes; a stream pauses past 4194304 unread bytes; 499744 connections; queue at most 256; stalls reported after 120 s; a hang confirmed after 600 s without progress is recovered (cancel, reset the model, restart)",
+        "llmp-runtime: swap (nothing) -> clef-2: ready in 5.517 s (evict 0.020, restore 0.000, page-in 5.330, setup 0.167; 0 graphs reclaimed for it; displaced nothing; reloaded 33545 extents (65.518 GiB)); backing released 0.000 s later"
+      ]
+    },
+    "clef-flash-q8_0": {
+      "mode": "llmp_http",
+      "llmp_url": "http://127.0.0.1:18141",
+      "model": "clef-flash-q8_0",
+      "send_layout": false,
+      "paragraphs_map": {
+        "1024": 9,
+        "4096": 38,
+        "8192": 76,
+        "19456": 181
+      },
+      "warmup": 1,
+      "repeats": 3,
+      "cells": {
+        "1k_8q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 1969,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 479.24209168801707,
+            "median": 477.5057309307158,
+            "min": 472.4266491830349,
+            "max": 487.79389495030046,
+            "stdev": 7.829385169188392
+          },
+          "e2e_tok_s": 4108.570666371693,
+          "req_s": 2.0866280682436225,
+          "sample_answers": {
+            "c1_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.97409
+            },
+            "c1_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00643,
+                "db_contention": 0.98254,
+                "dns_failure": 0.00482,
+                "quota_limit": 0.00621
+              }
+            },
+            "c1_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.01989,
+                "1": 0.04068,
+                "2": 0.52874,
+                "3": 0.41069
+              },
+              "score": 2.33024
+            },
+            "c1_rollback_needed": {
+              "type": "noul",
+              "noul": 0.16262
+            }
+          }
+        },
+        "8k_16q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 10035,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 2382.5689422277114,
+            "median": 2382.0997648872435,
+            "min": 2376.3730069622397,
+            "max": 2389.2340548336506,
+            "stdev": 6.443348013283675
+          },
+          "e2e_tok_s": 4211.840346838919,
+          "req_s": 0.4197150320716411,
+          "sample_answers": {
+            "c2_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98522
+            },
+            "c2_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00482,
+                "db_contention": 0.98687,
+                "dns_failure": 0.00252,
+                "quota_limit": 0.00579
+              }
+            },
+            "c2_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.02392,
+                "1": 0.03557,
+                "2": 0.42617,
+                "3": 0.51434
+              },
+              "score": 2.43093
+            },
+            "c2_rollback_needed": {
+              "type": "noul",
+              "noul": 0.08416
+            }
+          }
+        },
+        "19k_4q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 16384,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 3972.8630863440535,
+            "median": 3976.64750716649,
+            "min": 3964.0195148531348,
+            "max": 3977.9222370125353,
+            "stdev": 7.685232695328154
+          },
+          "e2e_tok_s": 4123.978008785861,
+          "req_s": 0.2517076421378089,
+          "sample_answers": {
+            "c3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.96401
+            },
+            "c3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.01184,
+                "db_contention": 0.95964,
+                "dns_failure": 0.01555,
+                "quota_limit": 0.01297
+              }
+            },
+            "c3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.03127,
+                "1": 0.04379,
+                "2": 0.37719,
+                "3": 0.54775
+              },
+              "score": 2.44142
+            },
+            "c3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.07477
+            }
+          }
+        },
+        "4k_warm_8q_no_q": {
+          "kind": "warm",
+          "layout": "state_sees_no_questions",
+          "input_tokens_per_turn": 5023,
+          "num_turns": 4,
+          "cold_e2e_ms": {
+            "n": 3,
+            "mean": 1268.6387770809233,
+            "median": 1268.2729810476303,
+            "min": 1267.1185391955078,
+            "max": 1270.5248109996319,
+            "stdev": 1.732347238394317
+          },
+          "warm_e2e_ms": {
+            "n": 9,
+            "mean": 1271.8201833259727,
+            "median": 1273.6850699875504,
+            "min": 1265.3106099460274,
+            "max": 1277.6710039470345,
+            "stdev": 4.112745838157237
+          },
+          "warm_e2e_tok_s": 3949.4576873785813,
+          "warm_req_s": 0.7862746739754294,
+          "sample_answers": {
+            "w3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98034
+            },
+            "w3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00389,
+                "db_contention": 0.98898,
+                "dns_failure": 0.00263,
+                "quota_limit": 0.00451
+              }
+            },
+            "w3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.02201,
+                "1": 0.03226,
+                "2": 0.41349,
+                "3": 0.53224
+              },
+              "score": 2.45596
+            },
+            "w3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.07634
+            }
+          }
+        },
+        "c1_distinct": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1985,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 491.2121296705057,
+            "median": 493.10579104349017,
+            "min": 485.5022388510406,
+            "max": 495.0283591169864,
+            "stdev": 5.037480211074362
+          },
+          "per_req_e2e_ms": 491.2121296705057,
+          "e2e_tok_s": 4041.02398963864,
+          "req_s": 2.035780347425008
+        },
+        "c2_distinct": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3948,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 1019.732344041889,
+            "median": 976.3741029892117,
+            "min": 974.6694229543209,
+            "max": 1108.1535061821342,
+            "stdev": 76.57971610798118
+          },
+          "per_req_e2e_ms": 509.8661720209445,
+          "e2e_tok_s": 3871.6041744360145,
+          "req_s": 1.961298973878427
+        },
+        "c4_distinct": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7899,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 2044.6631956535082,
+            "median": 1946.3405220303684,
+            "min": 1945.6454659812152,
+            "max": 2242.0035989489406,
+            "stdev": 170.90215579486068
+          },
+          "per_req_e2e_ms": 511.16579891337705,
+          "e2e_tok_s": 3863.2279471707066,
+          "req_s": 1.9563124178608464
+        },
+        "c1_shared": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1977,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 494.6355246938765,
+            "median": 492.655246052891,
+            "min": 491.3226740900427,
+            "max": 499.9286539386958,
+            "stdev": 4.632153917003754
+          },
+          "per_req_e2e_ms": 494.6355246938765,
+          "e2e_tok_s": 3996.882353372293,
+          "req_s": 2.0216906188023738
+        },
+        "c2_shared": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3954,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 977.9264791092525,
+            "median": 978.7169620394707,
+            "min": 975.7136311382055,
+            "max": 979.3488441500813,
+            "stdev": 1.942251491865157
+          },
+          "per_req_e2e_ms": 488.9632395546262,
+          "e2e_tok_s": 4043.2487354279574,
+          "req_s": 2.045143518172968
+        },
+        "c4_shared": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7908,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 2002.0744546782225,
+            "median": 1951.6788611654192,
+            "min": 1948.9791840314865,
+            "max": 2105.565318837762,
+            "stdev": 89.63588169657862
+          },
+          "per_req_e2e_ms": 500.51861366955563,
+          "e2e_tok_s": 3949.9030525670382,
+          "req_s": 1.9979276947734135
+        }
+      },
+      "load_seconds": 5.041,
+      "mem_lines": [
+        "llmp-runtime: model clef-flash-q8_0: set up in 2.64 s, 4627 weight extents (10.76 GB read a load); workspace 1.50 GiB of activations and 0.09 GiB of pool, 10.63 GiB resident while active",
+        "llmp-runtime: workspace: resident for the node's life (1.50 GiB of activations and 0.09 GiB of pool shared); the whole of it beside the largest weights needs 17.74 GiB of the 114.72 GiB available",
+        "llmp-runtime: memory: host before the start: MemFree 113.7 GiB, Cached 0.7 GiB, MemAvailable 113.6 GiB",
+        "llmp-runtime: memory: host after the start: MemFree 92.0 GiB, Cached 0.7 GiB, MemAvailable 91.9 GiB",
+        "llmp-runtime: serving 1 models; budget 110.13 GiB (3.22 GiB fixed; the workspace 1.59 GiB resident, in the fixed memory; host-built chunk inputs 0.28 GiB, a step's plans 0.57 GiB and 0.25 GiB of request memory beside it); conversation state room 97.87 GiB beside the largest weights and workspace; 114.01 GiB available; idle conversations spill, kept 168 h within 128 GiB",
+        "llmp-runtime: the chat route's limits: request memory 268435456 bytes set apart, growing within the budget to 105354625024 bytes (bodies, parses, renderings, unread output, responses); bodies up to 4294967295 bytes; a stream pauses past 4194304 unread bytes; 499744 connections; queue at most 256; stalls reported after 120 s; a hang confirmed after 600 s without progress is recovered (cancel, reset the model, restart)",
+        "llmp-runtime: swap (nothing) -> clef-flash-q8_0: ready in 0.956 s (evict 0.002, restore 0.000, page-in 0.729, setup 0.225; 0 graphs reclaimed for it; displaced nothing; reloaded 4627 extents (9.037 GiB)); backing released 0.000 s later"
+      ]
+    },
+    "clef-q4_k_m": {
+      "mode": "llmp_http",
+      "llmp_url": "http://127.0.0.1:18141",
+      "model": "clef-q4_k_m",
+      "send_layout": false,
+      "paragraphs_map": {
+        "1024": 9,
+        "4096": 38,
+        "8192": 76,
+        "19456": 181
+      },
+      "warmup": 1,
+      "repeats": 3,
+      "cells": {
+        "1k_8q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 1969,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 1531.0286777094007,
+            "median": 1526.9384409766644,
+            "min": 1523.7474930472672,
+            "max": 1542.4000991042703,
+            "stdev": 9.97634480041694
+          },
+          "e2e_tok_s": 1286.063434778933,
+          "req_s": 0.6531556296490265,
+          "sample_answers": {
+            "c1_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98261
+            },
+            "c1_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00319,
+                "db_contention": 0.99049,
+                "dns_failure": 0.00337,
+                "quota_limit": 0.00295
+              }
+            },
+            "c1_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.01266,
+                "1": 0.02019,
+                "2": 0.22716,
+                "3": 0.74
+              },
+              "score": 2.69449
+            },
+            "c1_rollback_needed": {
+              "type": "noul",
+              "noul": 0.0546
+            }
+          }
+        },
+        "8k_16q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 10035,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 7566.546077374369,
+            "median": 7559.80566306971,
+            "min": 7557.266517076641,
+            "max": 7582.566051976755,
+            "stdev": 13.93167273838132
+          },
+          "e2e_tok_s": 1326.2325897950782,
+          "req_s": 0.1321606965416122,
+          "sample_answers": {
+            "c2_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98775
+            },
+            "c2_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00256,
+                "db_contention": 0.99131,
+                "dns_failure": 0.00307,
+                "quota_limit": 0.00307
+              }
+            },
+            "c2_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.01375,
+                "1": 0.01549,
+                "2": 0.15178,
+                "3": 0.81898
+              },
+              "score": 2.77599
+            },
+            "c2_rollback_needed": {
+              "type": "noul",
+              "noul": 0.05573
+            }
+          }
+        },
+        "19k_4q_no_q": {
+          "kind": "single",
+          "layout": "state_sees_no_questions",
+          "input_tokens": 16384,
+          "e2e_ms": {
+            "n": 3,
+            "mean": 12587.497144394243,
+            "median": 12597.5648581516,
+            "min": 12562.138624954969,
+            "max": 12602.787950076163,
+            "stdev": 22.115855249733787
+          },
+          "e2e_tok_s": 1301.6090341117974,
+          "req_s": 0.07944391077342514,
+          "sample_answers": {
+            "c3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98752
+            },
+            "c3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00142,
+                "db_contention": 0.99545,
+                "dns_failure": 0.00165,
+                "quota_limit": 0.00148
+              }
+            },
+            "c3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.01569,
+                "1": 0.01812,
+                "2": 0.18046,
+                "3": 0.78572
+              },
+              "score": 2.73622
+            },
+            "c3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.04218
+            }
+          }
+        },
+        "4k_warm_8q_no_q": {
+          "kind": "warm",
+          "layout": "state_sees_no_questions",
+          "input_tokens_per_turn": 5023,
+          "num_turns": 4,
+          "cold_e2e_ms": {
+            "n": 3,
+            "mean": 3930.827997624874,
+            "median": 3931.0768239665776,
+            "min": 3925.038270885125,
+            "max": 3936.36889802292,
+            "stdev": 5.669410352512756
+          },
+          "warm_e2e_ms": {
+            "n": 9,
+            "mean": 3929.814501820753,
+            "median": 3931.1519109178334,
+            "min": 3915.488856146112,
+            "max": 3942.676488077268,
+            "stdev": 9.308654375667066
+          },
+          "warm_e2e_tok_s": 1278.1773790271156,
+          "warm_req_s": 0.2544649370947871,
+          "sample_answers": {
+            "w3_has_p1_impact": {
+              "type": "noul",
+              "noul": 0.98698
+            },
+            "w3_primary_root_cause": {
+              "type": "choice",
+              "probs": {
+                "bad_cert": 0.00309,
+                "db_contention": 0.98954,
+                "dns_failure": 0.00358,
+                "quota_limit": 0.00378
+              }
+            },
+            "w3_operational_risk": {
+              "type": "score",
+              "probs": {
+                "0": 0.01474,
+                "1": 0.01776,
+                "2": 0.18961,
+                "3": 0.7779
+              },
+              "score": 2.73067
+            },
+            "w3_rollback_needed": {
+              "type": "noul",
+              "noul": 0.09509
+            }
+          }
+        },
+        "c1_distinct": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1985,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 1557.9157328854005,
+            "median": 1559.34569099918,
+            "min": 1554.0091218426824,
+            "max": 1560.392385814339,
+            "stdev": 3.423463142540797
+          },
+          "per_req_e2e_ms": 1557.9157328854005,
+          "e2e_tok_s": 1274.1382336024046,
+          "req_s": 0.6418832411095238
+        },
+        "c2_distinct": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3948,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 3170.0029647133,
+            "median": 3109.4634670298547,
+            "min": 3106.3106139190495,
+            "max": 3294.2348131909966,
+            "stdev": 107.5994853743435
+          },
+          "per_req_e2e_ms": 1585.00148235665,
+          "e2e_tok_s": 1245.4247027359052,
+          "req_s": 0.6309142364416946
+        },
+        "c4_distinct": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7899,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 6312.19569624712,
+            "median": 6328.403426799923,
+            "min": 6188.816684996709,
+            "max": 6419.36697694473,
+            "stdev": 116.12655672404806
+          },
+          "per_req_e2e_ms": 1578.04892406178,
+          "e2e_tok_s": 1251.3870577074003,
+          "req_s": 0.6336939145245729
+        },
+        "c1_shared": {
+          "kind": "concurrent",
+          "concurrency": 1,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 1977,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 1557.1185455967982,
+            "median": 1557.193802902475,
+            "min": 1556.2735709827393,
+            "max": 1557.8882629051805,
+            "stdev": 0.8099723746168418
+          },
+          "per_req_e2e_ms": 1557.1185455967982,
+          "e2e_tok_s": 1269.6528505106678,
+          "req_s": 0.6422118616644753
+        },
+        "c2_shared": {
+          "kind": "concurrent",
+          "concurrency": 2,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 3954,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 3106.369244012361,
+            "median": 3105.8722340967506,
+            "min": 3105.4252919275314,
+            "max": 3107.8102060128003,
+            "stdev": 1.2677609950971425
+          },
+          "per_req_e2e_ms": 1553.1846220061805,
+          "e2e_tok_s": 1272.868641621236,
+          "req_s": 0.64383846313669
+        },
+        "c4_shared": {
+          "kind": "concurrent",
+          "concurrency": 4,
+          "layout": "state_sees_no_questions",
+          "executed": "http_concurrent_threads",
+          "total_input_tokens_per_wave": 7908,
+          "wave_e2e_ms": {
+            "n": 3,
+            "mean": 6271.885781005646,
+            "median": 6222.2562758252025,
+            "min": 6218.606850132346,
+            "max": 6374.794217059389,
+            "stdev": 89.13999795401837
+          },
+          "per_req_e2e_ms": 1567.9714452514115,
+          "e2e_tok_s": 1260.864798263596,
+          "req_s": 0.6377667163700536
+        }
+      },
+      "load_seconds": 6.004,
+      "mem_lines": [
+        "llmp-runtime: model clef-q4_k_m: set up in 3.42 s, 9205 weight extents (20.29 GB read a load); workspace 2.06 GiB of activations and 0.11 GiB of pool, 20.15 GiB resident while active",
+        "llmp-runtime: workspace: resident for the node's life (2.06 GiB of activations and 0.11 GiB of pool shared); the whole of it beside the largest weights needs 27.85 GiB of the 114.53 GiB available",
+        "llmp-runtime: memory: host before the start: MemFree 113.2 GiB, Cached 0.8 GiB, MemAvailable 113.1 GiB",
+        "llmp-runtime: memory: host after the start: MemFree 78.0 GiB, Cached 0.8 GiB, MemAvailable 77.9 GiB",
+        "llmp-runtime: serving 1 models; budget 109.81 GiB (4.25 GiB fixed; the workspace 2.18 GiB resident, in the fixed memory; host-built chunk inputs 0.32 GiB, a step's plans 1.13 GiB and 0.25 GiB of request memory beside it); conversation state room 87.58 GiB beside the largest weights and workspace; 113.26 GiB available; idle conversations spill, kept 168 h within 128 GiB",
+        "llmp-runtime: the chat route's limits: request memory 268435456 bytes set apart, growing within the budget to 94306828288 bytes (bodies, parses, renderings, unread output, responses); bodies up to 4294967295 bytes; a stream pauses past 4194304 unread bytes; 499744 connections; queue at most 256; stalls reported after 120 s; a hang confirmed after 600 s without progress is recovered (cancel, reset the model, restart)",
+        "llmp-runtime: swap (nothing) -> clef-q4_k_m: ready in 1.654 s (evict 0.002, restore 0.000, page-in 1.486, setup 0.166; 0 graphs reclaimed for it; displaced nothing; reloaded 9205 extents (17.979 GiB)); backing released 0.000 s later"
+      ]
+    }
+  }
+}

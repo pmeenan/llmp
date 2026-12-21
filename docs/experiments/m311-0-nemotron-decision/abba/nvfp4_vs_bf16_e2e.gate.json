@@ -1,0 +1,415 @@
+{
+  "model": "nemotron-3.5-decision-8b-nvfp4 vs bf16",
+  "verdict": "QUALIFIED",
+  "failing_cells": [],
+  "reasons": [],
+  "cells": [
+    {
+      "name": "1k_8q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        2.0754879114716744,
+        2.1096835137908103,
+        2.1127171072990505
+      ],
+      "block_log_ratios": [
+        0.7301962641006794,
+        0.7465379427737596,
+        0.7479748476543823
+      ],
+      "ratio": 2.0992280561535717,
+      "ci_low": 2.048354402771975,
+      "ci_high": 2.1513652255580245,
+      "ci_low_one_sided": 2.0645668724132067,
+      "ratio_min": 2.0754879114716744,
+      "ratio_max": 2.1127171072990505,
+      "spread": 0.03722919582737605,
+      "llmp_range": [
+        238.53026307187974,
+        240.17017357982695
+      ],
+      "ref_range": [
+        498.47029196098447,
+        505.07788150571287
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [2.0484x, 2.1514x] > 1.0000x"
+    },
+    {
+      "name": "8k_16q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.6777499246382652,
+        1.672726166509275,
+        1.6737224837204487
+      ],
+      "block_log_ratios": [
+        0.5174535651378767,
+        0.5144547304903738,
+        0.515050177989945
+      ],
+      "ratio": 1.6747314507947317,
+      "ci_low": 1.6681394071548723,
+      "ci_high": 1.681349544439263,
+      "ci_low_one_sided": 1.670254940938694,
+      "ratio_min": 1.672726166509275,
+      "ratio_max": 1.6777499246382652,
+      "spread": 0.005023758128990252,
+      "llmp_range": [
+        1586.596489418298,
+        1589.6218055859208
+      ],
+      "ref_range": [
+        2659.0019890572876,
+        2661.912140552886
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.6681x, 1.6813x] > 1.0000x"
+    },
+    {
+      "name": "19k_4q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.430782656166406,
+        1.4297358162889937,
+        1.4323529823331047
+      ],
+      "block_log_ratios": [
+        0.35822160655570734,
+        0.3574896833507175,
+        0.3593185342059667
+      ],
+      "ratio": 1.4309567474334441,
+      "ci_low": 1.4276884750018093,
+      "ci_high": 1.4342325016125852,
+      "ci_low_one_sided": 1.4287379269267784,
+      "ratio_min": 1.4297358162889937,
+      "ratio_max": 1.4323529823331047,
+      "spread": 0.0026171660441109967,
+      "llmp_range": [
+        4650.196642964147,
+        4664.351565996185
+      ],
+      "ref_range": [
+        6652.908867457882,
+        6673.673322889954
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.4277x, 1.4342x] > 1.0000x"
+    },
+    {
+      "name": "1k_8q_own_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.897445124905548,
+        1.9046828712161288,
+        1.8960396994245372
+      ],
+      "block_log_ratios": [
+        0.6405083101885952,
+        0.6443155229181387,
+        0.6397673421286737
+      ],
+      "ratio": 1.8993854599937008,
+      "ci_low": 1.8879062216507614,
+      "ci_high": 1.9109344967786515,
+      "ci_low_one_sided": 1.8915875155509816,
+      "ratio_min": 1.8960396994245372,
+      "ratio_max": 1.9046828712161288,
+      "spread": 0.008643171791591575,
+      "llmp_range": [
+        1060.5736405123025,
+        1064.8952894844115
+      ],
+      "ref_range": [
+        2010.8897265745327,
+        2022.317980416119
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.8879x, 1.9109x] > 1.0000x"
+    },
+    {
+      "name": "4k_warm_8q_no_q",
+      "phase": "warm",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.824095860801377,
+        1.814041548570781,
+        1.822396618954738
+      ],
+      "block_log_ratios": [
+        0.601084445535073,
+        0.5955572558246791,
+        0.6001524584383935
+      ],
+      "ratio": 1.8201726998226595,
+      "ci_low": 1.8068424285415259,
+      "ci_high": 1.833601317329021,
+      "ci_low_one_sided": 1.8111154613884954,
+      "ratio_min": 1.814041548570781,
+      "ratio_max": 1.824095860801377,
+      "spread": 0.010054312230596052,
+      "llmp_range": [
+        137.82783586066216,
+        138.72762501705438
+      ],
+      "ref_range": [
+        251.0531870648265,
+        253.05248657241464
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.8068x, 1.8336x] > 1.0000x"
+    },
+    {
+      "name": "c1_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        2.1122312500902196,
+        2.1353516694462917,
+        2.1189993040280006
+      ],
+      "block_log_ratios": [
+        0.7477448532639784,
+        0.7586313494846229,
+        0.7509439508425029
+      ],
+      "ratio": 2.122171912316427,
+      "ci_low": 2.092878702164886,
+      "ci_high": 2.151875128150617,
+      "ci_low_one_sided": 2.102247780104829,
+      "ratio_min": 2.1122312500902196,
+      "ratio_max": 2.1353516694462917,
+      "spread": 0.02312041935607212,
+      "llmp_range": [
+        235.90831295587122,
+        237.95710201375186
+      ],
+      "ref_range": [
+        500.2098294207826,
+        503.74720990657806
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [2.0929x, 2.1519x] > 1.0000x"
+    },
+    {
+      "name": "c2_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.9843034978449392,
+        2.053454649369497,
+        1.9898090042319059
+      ],
+      "block_log_ratios": [
+        0.6852679698676525,
+        0.7195235696171621,
+        0.6880386563573282
+      ],
+      "ratio": 2.008945716444254,
+      "ci_low": 1.9161951445702756,
+      "ci_high": 2.1061857416013843,
+      "ci_low_one_sided": 1.9455240524399016,
+      "ratio_min": 1.9843034978449392,
+      "ratio_max": 2.053454649369497,
+      "spread": 0.06915115152455797,
+      "llmp_range": [
+        464.0558829996735,
+        467.3085450194776
+      ],
+      "ref_range": [
+        923.3825744595379,
+        959.5969044603407
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.9162x, 2.1062x] > 1.0000x"
+    },
+    {
+      "name": "c4_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.956008184630288,
+        1.9659324785102266,
+        1.98764857993858
+      ],
+      "block_log_ratios": [
+        0.670905755975184,
+        0.6759666765320453,
+        0.6869523219539708
+      ],
+      "ratio": 1.9698188512080526,
+      "ci_low": 1.9300826613003377,
+      "ci_high": 2.0103731225482577,
+      "ci_low_one_sided": 1.9427637835059741,
+      "ratio_min": 1.956008184630288,
+      "ratio_max": 1.98764857993858,
+      "spread": 0.03164039530829199,
+      "llmp_range": [
+        906.3910563709214,
+        925.1429915893823
+      ],
+      "ref_range": [
+        1793.9807178918272,
+        1809.5872635021806
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.9301x, 2.0104x] > 1.0000x"
+    },
+    {
+      "name": "c1_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.7662571195731984,
+        1.7334644535049257,
+        1.7574110437896673
+      ],
+      "block_log_ratios": [
+        0.568862685906253,
+        0.5501219803110803,
+        0.5638417282237772
+      ],
+      "ratio": 1.752322641173225,
+      "ci_low": 1.710598877412766,
+      "ci_high": 1.7950641025864331,
+      "ci_low_one_sided": 1.7238974208839581,
+      "ratio_min": 1.7334644535049257,
+      "ratio_max": 1.7662571195731984,
+      "spread": 0.03279266606827269,
+      "llmp_range": [
+        134.26792214158922,
+        136.15821860730648
+      ],
+      "ref_range": [
+        236.0254320083186,
+        237.49291361309588
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.7106x, 1.7951x] > 1.0000x"
+    },
+    {
+      "name": "c2_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.632114774782659,
+        1.6029351784893553,
+        1.624124689778361
+      ],
+      "block_log_ratios": [
+        0.48987658175449234,
+        0.4718364351861845,
+        0.4849690182122704
+      ],
+      "ratio": 1.6196779692184329,
+      "ci_low": 1.5825808188505468,
+      "ci_high": 1.657644710920313,
+      "ci_low_one_sided": 1.5944084738338118,
+      "ratio_min": 1.6029351784893553,
+      "ratio_max": 1.632114774782659,
+      "spread": 0.02917959629330369,
+      "llmp_range": [
+        298.65809495095164,
+        300.37955148145556
+      ],
+      "ref_range": [
+        481.4889499684796,
+        487.4442893778905
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.5826x, 1.6576x] > 1.0000x"
+    },
+    {
+      "name": "c4_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": 3,
+      "block_ratios": [
+        1.8057226440048224,
+        1.6993625107495547,
+        1.8631139942249049
+      ],
+      "block_log_ratios": [
+        0.5909608684528241,
+        0.5302531870577268,
+        0.6222492782740289
+      ],
+      "ratio": 1.7881015037852932,
+      "ci_low": 1.59194690189518,
+      "ci_high": 2.008425647886182,
+      "ci_low_one_sided": 1.6525140725404701,
+      "ratio_min": 1.6993625107495547,
+      "ratio_max": 1.8631139942249049,
+      "spread": 0.16375148347535018,
+      "llmp_range": [
+        504.3023064499721,
+        521.8304264126346
+      ],
+      "ref_range": [
+        886.7790636140853,
+        939.5726844668388
+      ],
+      "ranges_overlap": false,
+      "equiv_bound": 0.01,
+      "status": "faster",
+      "reason": "reproducibly faster: 95% CI [1.5919x, 2.0084x] > 1.0000x"
+    }
+  ]
+}

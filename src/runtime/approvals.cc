@@ -2630,6 +2630,62 @@ constexpr std::array kClef2Sources{
                   "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a", 471ULL},
 };
 
+// NVIDIA-Nemotron-3.5-Decision-8B BF16 & NVFP4 (M3.11 step 0,
+// docs/experiments/m311-0-nemotron-decision/README.md).
+constexpr std::array kNemotronDecision8bBf16Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc", 10498ULL},
+    SourceReceipt{"config.json", "5a1132b6eaa1476b613a368d2a5e2f90c0026c287b5234d119434ecc36c8404c",
+                  1210ULL},
+    SourceReceipt{"decision.json",
+                  "8d28caeb579e0f123a3ee482ed15ef0988d78de777a3c285e4cbdaf5166c7f2b", 6455ULL},
+    SourceReceipt{"decision_template.jinja",
+                  "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8", 474ULL},
+    SourceReceipt{"model-00001-of-00004.safetensors",
+                  "ac1ec6b8189f867d27614747c03dbcc537b47fe6b0c0d7377e0e37b0e96d1cb7",
+                  4999723728ULL},
+    SourceReceipt{"model-00002-of-00004.safetensors",
+                  "165a2e1be3da6ce8e32feb0e30506bbb605f59eabb3d003e1910d5d94ac9137b",
+                  4999819336ULL},
+    SourceReceipt{"model-00003-of-00004.safetensors",
+                  "d79962cd5fb59efe2e18ff2b024877c270950877785af9edf55463a6506b9248",
+                  4915916168ULL},
+    SourceReceipt{"model-00004-of-00004.safetensors",
+                  "48624310c2c413eff054fda2bd1cdb0dc27ce65b820d31c1c554879332499c55",
+                  2063684560ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "e56b1de8393a8e0da1109c92730d58c25642ec54350dd1af124a8fd24e987d21", 25436ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53", 420ULL},
+    SourceReceipt{"tokenizer.json",
+                  "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7", 17077484ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb", 177328ULL},
+};
+constexpr std::array kNemotronDecision8bNvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc", 10498ULL},
+    SourceReceipt{"config.json", "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194",
+                  35249ULL},
+    SourceReceipt{"decision.json",
+                  "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc", 6455ULL},
+    SourceReceipt{"decision_template.jinja",
+                  "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8", 474ULL},
+    SourceReceipt{"model.safetensors",
+                  "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443",
+                  7090089840ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53", 420ULL},
+    SourceReceipt{"tokenizer.json",
+                  "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7", 17077484ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb", 177328ULL},
+};
+constexpr std::array kNemotronDecision8bNvfp4Relayouts{
+    ApprovedTransform{"split", 417,
+                      "e79ef05fecaf240b154faf60f239cb06d5bc3209a82c702afff420d617560423"},
+};
+
 // GLM-5.3-Flash EXL3 2.5 bpw (Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw@f286c77a) and its DFlash2
 // drafter (incoai/GLM-5.3-Flash-DFlash2@bf582e4e).
 constexpr std::array<std::string_view, 1> kGlm53TrellisFolds{"ssm.a_neg_exp"};
@@ -4773,6 +4829,41 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kMappingOrNone,
              .mapping = &spec::mappings::Qwen38Mapping,
+             .performance = PerformanceStatus::kQualified},
+    // M3.11 step 0 /v1/systemone (nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16@23d5cfcf, artifact
+    // 7bb0180e..., spark-b m311-b3b-abba2 n=3 counterbalanced ABBA, --equiv-bound 0.01): QUALIFIED
+    // 11/11 faster vs fastest PyTorch/Transformers BF16 reference (1.1355x-5.8725x e2e,
+    // 1.1038x-5.7907x vs ref model_ms; 0/69 flips across noul/choice/score, worst |dp|=0.0143).
+    Approval{.name = "nemotron-3.5-decision-8b-bf16",
+             .label = "Nemotron 3.5 Decision 8B BF16",
+             .architecture = "ministral3",
+             .container = "safetensors",
+             .sources = kNemotronDecision8bBf16Sources,
+             .tensors = 309,
+             .inventory = "bc56ac25402f7645cd4ca72e0e78a0046fda3dd19e5296b836c668a93358c896",
+             .spec = "c9fe48d3b5a6f1bde50ef42807624a704d41db1ed17ba1be05ce5f09e01238f3",
+             .max_context = 25344,
+             .max_slots = 6,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.11 step 0 /v1/systemone (nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4@ef1a265d, artifact
+    // 8d9d0345..., spark-b m311-b3b-abba2 n=3 counterbalanced ABBA, --equiv-bound 0.01): QUALIFIED
+    // 11/11 faster vs fastest PyTorch/Transformers BF16 reference (1.6282x-10.6890x e2e,
+    // 1.6218x-10.5401x vs ref model_ms) and 11/11 faster vs llmp BF16 (1.4310x-2.1222x; 0/69
+    // noul/choice flips vs nvfp4_fp32, 1 score argmax flip on bimodal q09_financial_risk under
+    // W4A4+W8A8; see docs/experiments/m311-0-nemotron-decision/README.md).
+    Approval{.name = "nemotron-3.5-decision-8b-nvfp4",
+             .label = "Nemotron 3.5 Decision 8B NVFP4",
+             .architecture = "ministral3",
+             .container = "safetensors",
+             .sources = kNemotronDecision8bNvfp4Sources,
+             .relayouts = kNemotronDecision8bNvfp4Relayouts,
+             .tensors = 686,
+             .inventory = "81d7fb0a895d456ef7cb92338fd71769ecdc63e8fb88ba4d8557e2df8e3018f1",
+             .spec = "becb3c882c33d99e596e9f7a0a083aa1388931a0248298659225ae1c324afa45",
+             .max_context = 25344,
+             .max_slots = 6,
+             .policy = ApprovedPolicy::kMappingOrNone,
              .performance = PerformanceStatus::kQualified},
     // GLM-5.3-Flash EXL3 2.5 bpw (Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw@f286c77a): D-126 quality
     // gates PASS (docs/experiments/glm53-w75-exl3-fp8-prefill-qgate.md,

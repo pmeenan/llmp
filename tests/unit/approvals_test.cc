@@ -330,6 +330,8 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
            "nemotron-3.5-bolt-74b-a9b-24gb-gguf",
            "lilicorr-nemotron-3.5-bolt-74b-a9b-24gb-gguf",
            "clef-2",
+           "nemotron-3.5-decision-8b-bf16",
+           "nemotron-3.5-decision-8b-nvfp4",
        }) {
     const rt::Approval* entry = rt::FindApprovalNamed(name);
     ASSERT_NE(entry, nullptr) << name;

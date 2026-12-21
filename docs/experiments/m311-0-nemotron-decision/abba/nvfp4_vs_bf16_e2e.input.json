@@ -1,0 +1,397 @@
+{
+  "model": "nemotron-3.5-decision-8b-nvfp4 vs bf16",
+  "reference": "llmp BF16 e2e_ms",
+  "equiv_bound": 0.01,
+  "provenance": {
+    "host": "spark-b (GB10)",
+    "schedule": [
+      [
+        "ref",
+        "bf16",
+        "nvfp4"
+      ],
+      [
+        "nvfp4",
+        "bf16",
+        "ref"
+      ],
+      [
+        "bf16",
+        "ref",
+        "nvfp4"
+      ]
+    ],
+    "warmup": 1,
+    "repeats_per_block": 2,
+    "warm_turns": 3,
+    "llmp_commit": "3adb00e49",
+    "ref_image": "llmp-hf-reference:20261207",
+    "ref_metric": "e2e_ms",
+    "llmp_metric": "http_e2e_ms"
+  },
+  "cells": [
+    {
+      "name": "1k_8q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            240.17017357982695
+          ],
+          "ref": [
+            498.47029196098447
+          ]
+        },
+        {
+          "llmp": [
+            238.53026307187974
+          ],
+          "ref": [
+            503.2233635429293
+          ]
+        },
+        {
+          "llmp": [
+            239.0655520139262
+          ],
+          "ref": [
+            505.07788150571287
+          ]
+        }
+      ]
+    },
+    {
+      "name": "8k_16q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            1586.596489418298
+          ],
+          "ref": [
+            2661.912140552886
+          ]
+        },
+        {
+          "llmp": [
+            1589.6218055859208
+          ],
+          "ref": [
+            2659.0019890572876
+          ]
+        },
+        {
+          "llmp": [
+            1589.2439445015043
+          ],
+          "ref": [
+            2659.9533220287412
+          ]
+        }
+      ]
+    },
+    {
+      "name": "19k_4q_no_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            4664.351565996185
+          ],
+          "ref": [
+            6673.673322889954
+          ]
+        },
+        {
+          "llmp": [
+            4653.243481530808
+          ],
+          "ref": [
+            6652.908867457882
+          ]
+        },
+        {
+          "llmp": [
+            4650.196642964147
+          ],
+          "ref": [
+            6660.723029985093
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1k_8q_own_q",
+      "phase": "cold",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            1064.8952894844115
+          ],
+          "ref": [
+            2020.5803755670786
+          ]
+        },
+        {
+          "llmp": [
+            1061.760994954966
+          ],
+          "ref": [
+            2022.317980416119
+          ]
+        },
+        {
+          "llmp": [
+            1060.5736405123025
+          ],
+          "ref": [
+            2010.8897265745327
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4k_warm_8q_no_q",
+      "phase": "warm",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            138.72762501705438
+          ],
+          "ref": [
+            253.05248657241464
+          ]
+        },
+        {
+          "llmp": [
+            138.394397450611
+          ],
+          "ref": [
+            251.0531870648265
+          ]
+        },
+        {
+          "llmp": [
+            137.82783586066216
+          ],
+          "ref": [
+            251.17698207031935
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c1_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            237.95710201375186
+          ],
+          "ref": [
+            502.62042705435306
+          ]
+        },
+        {
+          "llmp": [
+            235.90831295587122
+          ],
+          "ref": [
+            503.74720990657806
+          ]
+        },
+        {
+          "llmp": [
+            236.0594590427354
+          ],
+          "ref": [
+            500.2098294207826
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c2_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            465.9833355108276
+          ],
+          "ref": [
+            924.652362591587
+          ]
+        },
+        {
+          "llmp": [
+            467.3085450194776
+          ],
+          "ref": [
+            959.5969044603407
+          ]
+        },
+        {
+          "llmp": [
+            464.0558829996735
+          ],
+          "ref": [
+            923.3825744595379
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c4_distinct",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            925.1429915893823
+          ],
+          "ref": [
+            1809.5872635021806
+          ]
+        },
+        {
+          "llmp": [
+            912.5342490151525
+          ],
+          "ref": [
+            1793.9807178918272
+          ]
+        },
+        {
+          "llmp": [
+            906.3910563709214
+          ],
+          "ref": [
+            1801.5868960646912
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c1_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            134.26792214158922
+          ],
+          "ref": [
+            237.1516734128818
+          ]
+        },
+        {
+          "llmp": [
+            136.15821860730648
+          ],
+          "ref": [
+            236.0254320083186
+          ]
+        },
+        {
+          "llmp": [
+            135.13794308528304
+          ],
+          "ref": [
+            237.49291361309588
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c2_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            298.65809495095164
+          ],
+          "ref": [
+            487.4442893778905
+          ]
+        },
+        {
+          "llmp": [
+            300.37955148145556
+          ],
+          "ref": [
+            481.4889499684796
+          ]
+        },
+        {
+          "llmp": [
+            299.51057850848883
+          ],
+          "ref": [
+            486.44252540543675
+          ]
+        }
+      ]
+    },
+    {
+      "name": "c4_shared",
+      "phase": "concurrent",
+      "metric": "latency",
+      "reference": "llmp BF16 e2e_ms",
+      "required": true,
+      "blocks": [
+        {
+          "llmp": [
+            507.7667775331065
+          ],
+          "ref": [
+            916.8859680648893
+          ]
+        },
+        {
+          "llmp": [
+            521.8304264126346
+          ],
+          "ref": [
+            886.7790636140853
+          ]
+        },
+        {
+          "llmp": [
+            504.3023064499721
+          ],
+          "ref": [
+            939.5726844668388
+          ]
+        }
+      ]
+    }
+  ]
+}
