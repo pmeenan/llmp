@@ -195,10 +195,10 @@ struct Node {
   OpKey key{};
   std::array<std::byte, kMaxParamBytes> params{};
   std::array<TensorId, kMaxSources> src{};
-  std::uint8_t nsrc = 0;  // positions, an absent optional one included
   std::array<TensorId, kMaxOutputs> out{};
-  std::uint8_t nout = 0;
   std::uint16_t component = 0;  // the spec component that emitted it
+  std::uint8_t nsrc = 0;        // positions, an absent optional one included
+  std::uint8_t nout = 0;
   Batch batch = Batch::kJoined;
   // Optional concurrent branch tag within a component (0 = untagged; 1 = main
   // stream branch inside the region, 2..kMaxLanes+1 = secondary lane branch).

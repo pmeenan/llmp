@@ -186,13 +186,46 @@ class PackageError(Exception):
     pass
 
 
-def extract(spec: dict, sdk_root: pathlib.Path) -> str:
+def resolve_sdk_notice(rel: str, sdk_root: pathlib.Path, host_root: pathlib.Path = pathlib.Path("/")) -> pathlib.Path:
+    """Resolves a provenance.toml `sdk:` notice path across cross and native SDKs.
+
+    `toolchains/provenance.toml` writes cross-SDK paths under `sysroot/<triple>/`.
+    On native `aarch64` or `x86_64` SDKs, GCC headers live under `gcc/<triple>/`
+    and glibc's copyright file lives on the host at `/usr/share/doc/libc6/copyright`.
+    Returns the primary path when nothing matches so callers fail closed.
+    """
+    primary = sdk_root / rel
+    if primary.is_file():
+        return primary
+    match = re.fullmatch(r"sysroot/([^/]+)/(.+)", rel)
+    if match:
+        triple, inner = match.groups()
+        candidates: list[pathlib.Path] = []
+        if inner.startswith("opt/gcc/"):
+            suffix = inner.removeprefix("opt/gcc/")
+            candidates.append(sdk_root / "gcc" / triple / suffix)
+            gcc_dir = sdk_root / "gcc"
+            if gcc_dir.is_dir():
+                for child in sorted(gcc_dir.iterdir()):
+                    if child.is_dir() and child.name != triple:
+                        candidates.append(child / suffix)
+        elif inner == "usr/share/doc/libc6/copyright" and not (sdk_root / "sysroot").is_dir():
+            candidates.append(host_root / "usr/share/doc/libc6/copyright")
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+    return primary
+
+
+def extract(spec: dict, sdk_root: pathlib.Path, host_root: pathlib.Path = pathlib.Path("/")) -> str:
     """A notice's text as provenance.toml's `extract` locates it."""
     kind, _, rel = spec["file"].partition(":")
-    base = {"sdk": sdk_root, "repo": REPO}.get(kind)
-    if base is None:
+    if kind == "sdk":
+        path = resolve_sdk_notice(rel, sdk_root, host_root=host_root)
+    elif kind == "repo":
+        path = REPO / rel
+    else:
         raise PackageError(f"notice file {spec['file']!r} is neither sdk: nor repo:")
-    path = base / rel
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as e:

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -53,6 +54,63 @@ class Extract(unittest.TestCase):
         self.assertEqual(srclib.notice_range("LICENSE"), ("LICENSE", None))
         self.assertEqual(srclib.notice_range("a/b.h:3-9"), ("a/b.h", (3, 9)))
         self.assertEqual(srclib.notice_range("a/b.h:9-3"), ("a/b.h:9-3", None))
+
+    def test_native_sdk_notice_fallback_and_fail_closed(self):
+        sdk = self.root / "native-sdk"
+        host = self.root / "host"
+        gcc_rel = "sysroot/aarch64-linux-gnu/opt/gcc/include/c++/16/bits/stl_vector.h"
+        native_gcc = sdk / "gcc/aarch64-linux-gnu/include/c++/16/bits/stl_vector.h"
+        native_gcc.parent.mkdir(parents=True)
+        native_gcc.write_text("/* Copyright (c) 1994 native */\n")
+        self.assertEqual(
+            package.extract({"file": f"sdk:{gcc_rel}"}, sdk, host_root=host),
+            "/* Copyright (c) 1994 native */\n",
+        )
+        # Native x86_64 SDK layout (no aarch64 gcc dir, only x86_64 gcc dir).
+        native_gcc.unlink()
+        x86_gcc = sdk / "gcc/x86_64-linux-gnu/include/c++/16/bits/stl_vector.h"
+        x86_gcc.parent.mkdir(parents=True)
+        x86_gcc.write_text("/* Copyright (c) 1994 x86-native */\n")
+        self.assertEqual(
+            package.extract({"file": f"sdk:{gcc_rel}"}, sdk, host_root=host),
+            "/* Copyright (c) 1994 x86-native */\n",
+        )
+        # Cross sysroot copy takes precedence when present.
+        cross_gcc = sdk / gcc_rel
+        cross_gcc.parent.mkdir(parents=True)
+        cross_gcc.write_text("/* Copyright (c) 1994 cross */\n")
+        self.assertEqual(
+            package.extract({"file": f"sdk:{gcc_rel}"}, sdk, host_root=host),
+            "/* Copyright (c) 1994 cross */\n",
+        )
+        # Missing everywhere fails closed.
+        cross_gcc.unlink()
+        x86_gcc.unlink()
+        with self.assertRaises(package.PackageError):
+            package.extract({"file": f"sdk:{gcc_rel}"}, sdk, host_root=host)
+
+        libc_rel = "sysroot/aarch64-linux-gnu/usr/share/doc/libc6/copyright"
+        host_libc = host / "usr/share/doc/libc6/copyright"
+        host_libc.parent.mkdir(parents=True)
+        host_libc.write_text("All code incorporated from 4.4 BSD\nSUCH DAMAGE.\n")
+        # With sysroot/ present (cross SDK), missing libc6/copyright fails closed (no host fallback).
+        with self.assertRaises(package.PackageError):
+            package.extract({"file": f"sdk:{libc_rel}"}, sdk, host_root=host)
+        # On a native SDK (no sysroot/), falls back to host_root /usr/share/doc/libc6/copyright.
+        shutil.rmtree(sdk / "sysroot")
+        self.assertEqual(
+            package.extract({"file": f"sdk:{libc_rel}", "from": "4.4 BSD", "to": "SUCH DAMAGE."},
+                            sdk, host_root=host),
+            "All code incorporated from 4.4 BSD\nSUCH DAMAGE.\n",
+        )
+        cross_libc = sdk / libc_rel
+        cross_libc.parent.mkdir(parents=True)
+        cross_libc.write_text("All code incorporated from 4.4 BSD cross\nSUCH DAMAGE.\n")
+        self.assertIn(
+            "cross",
+            package.extract({"file": f"sdk:{libc_rel}", "from": "4.4 BSD", "to": "SUCH DAMAGE."},
+                            sdk, host_root=host),
+        )
 
 
 class ReadDeb(unittest.TestCase):

@@ -230,10 +230,9 @@ def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool,
     return args + (["--fresh"] if fresh else [])
 
 
-def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
-          targets: list[str] | None = None, modules: str = "default") -> None:
+def configure_build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
+                    modules: str = "default") -> tuple[dict, bool]:
     cmake = sdk.root / "bin" / "cmake"
-    jobs = build_jobs(sdk)
     env = sdk_env(sdk)
     limited_cuda = sdk.arch in HOST_BUILD_JOBS and cuda_preset(preset)
     if limited_cuda:
@@ -263,12 +262,24 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
             raise
         log(f"build/{preset}'s CUDA host compiler changed; configuring it afresh")
         configure(True)
+    return env, limited_cuda
+
+
+def run_build(sdk: sdklib.Sdk, preset: str, env: dict, targets: list[str] | None = None) -> None:
+    cmake = sdk.root / "bin" / "cmake"
+    jobs = build_jobs(sdk)
     build_cmd = [cmake, "--build", "--preset", preset]
     if jobs and (os.environ.get("LLMP_BUILD_JOBS") or not os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL")):
         build_cmd += ["--parallel", jobs]
     if targets:
         build_cmd += ["--target", *targets]
     run(build_cmd, env)
+
+
+def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
+          targets: list[str] | None = None, modules: str = "default") -> None:
+    env, _ = configure_build(sdk, preset, fresh, locked=locked, modules=modules)
+    run_build(sdk, preset, env, targets=targets)
 
 
 def ssh_control_path() -> str | None:
@@ -322,7 +333,12 @@ def package_preset(sdk: sdklib.Sdk, preset: str | None, arch: str | None) -> str
 def package(sdk: sdklib.Sdk, fresh: bool, preset: str = "cross", modules: str = "default",
             fmt: str = "both") -> list[pathlib.Path]:
     """Builds a release preset --locked and writes .deb, relocatable .tar.gz, and SHA256SUMS.txt."""
-    build(sdk, preset, fresh, locked=True, modules=modules)
+    env, _ = configure_build(sdk, preset, fresh, locked=True, modules=modules)
+    try:
+        targets = [pathlib.PurePosixPath(built).name for built, _ in packagelib.build_executables(build_dir(preset))]
+    except packagelib.PackageError as e:
+        raise SdkError(str(e)) from None
+    run_build(sdk, preset, env, targets=targets)
     out = build_dir(preset) / "package"
     shutil.rmtree(out, ignore_errors=True)
     try:
