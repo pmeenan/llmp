@@ -12,15 +12,17 @@ case "$1" in
     systemd-sysusers ${DPKG_ROOT:+--root="$DPKG_ROOT"} llmp.conf
     systemd-tmpfiles ${DPKG_ROOT:+--root="$DPKG_ROOT"} --create llmp.conf || true
     if [ -z "$DPKG_ROOT" ]; then
-      if deb-systemd-helper debian-installed llmp.service; then
-        if deb-systemd-helper --quiet was-enabled llmp.service; then
-          deb-systemd-helper enable llmp.service >/dev/null || true
+      for unit in llmp.service llmp-update.timer; do
+        if deb-systemd-helper debian-installed "$unit"; then
+          if deb-systemd-helper --quiet was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null || true
+          else
+            deb-systemd-helper update-state "$unit" >/dev/null || true
+          fi
         else
-          deb-systemd-helper update-state llmp.service >/dev/null || true
+          deb-systemd-helper enable "$unit" >/dev/null || true
         fi
-      else
-        deb-systemd-helper enable llmp.service >/dev/null || true
-      fi
+      done
       if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
         if [ -n "$2" ]; then
@@ -28,6 +30,7 @@ case "$1" in
         else
           deb-systemd-invoke start llmp.service >/dev/null || true
         fi
+        deb-systemd-invoke start llmp-update.timer >/dev/null || true
       fi
     fi
     ;;

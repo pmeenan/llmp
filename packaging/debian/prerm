@@ -2,11 +2,19 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The llmp package's prerm: stop the runtime (which drains) before its
-# files go away.
+# The llmp package's prerm: gracefully drain active requests (SIGTERM via
+# systemctl stop with TimeoutStopSec=90s) before binaries are replaced or
+# removed on upgrade or removal.
 set -e
 
-if [ -z "$DPKG_ROOT" ] && [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-  deb-systemd-invoke stop llmp.service >/dev/null || true
+if [ -z "$DPKG_ROOT" ] && [ -d /run/systemd/system ]; then
+  case "$1" in
+    remove)
+      deb-systemd-invoke stop llmp-update.timer llmp-update.service llmp.service >/dev/null || true
+      ;;
+    upgrade|deconfigure)
+      deb-systemd-invoke stop llmp.service >/dev/null || true
+      ;;
+  esac
 fi
 exit 0

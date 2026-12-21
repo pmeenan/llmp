@@ -2780,6 +2780,12 @@ add_executable(api_responses_grammar_test api_responses_grammar_test.cc)
 target_link_libraries(api_responses_grammar_test PRIVATE llmp_runtime llmp_grammar llmp_json llmp_base)
 llmp_gtest(api_responses_grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# M3.11 Step 7: separate-process Streamable HTTP /mcp server (llmp-mcp),
+# bounded artifact handles, client config snippets, and SKILL.md generator.
+add_executable(mcp_test mcp_test.cc)
+target_link_libraries(mcp_test PRIVATE llmp_mcp_lib llmp_base llmp_json)
+llmp_gtest(mcp_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

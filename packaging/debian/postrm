@@ -23,8 +23,8 @@ if [ "$1" = purge ] && [ -z "$DPKG_ROOT" ]; then
     /usr/sbin/runuser -u llmp -- rm -rf --one-file-system /var/lib/llmp/spill/conversations
   fi
   if [ -x /usr/bin/deb-systemd-helper ]; then
-    deb-systemd-helper purge llmp.service >/dev/null || true
-    deb-systemd-helper unmask llmp.service >/dev/null || true
+    deb-systemd-helper purge llmp.service llmp-update.service llmp-update.timer >/dev/null || true
+    deb-systemd-helper unmask llmp.service llmp-update.service llmp-update.timer >/dev/null || true
   fi
 fi
 exit 0

@@ -19,8 +19,13 @@ if(TARGET llmp-pdf)
   # The pdf module's confined extractor (DocIn-2), beside the runtime that starts it.
   install(TARGETS llmp-pdf RUNTIME DESTINATION libexec/llmp)
 endif()
+if(TARGET llmp-mcp)
+  # The separate-process Streamable HTTP MCP adapter (D-005).
+  install(TARGETS llmp-mcp RUNTIME DESTINATION libexec/llmp)
+endif()
 install(FILES llmp.service llmp-tailscale-cert.service llmp-tailscale-cert.timer
               llmp-tls-reload.path llmp-tls-reload.service
+              llmp-update.service llmp-update.timer
         DESTINATION lib/systemd/system)
 install(PROGRAMS certbot-deploy-hook DESTINATION libexec/llmp)
 install(PROGRAMS llmp-tailscale-cert DESTINATION libexec/llmp RENAME tailscale-cert)
@@ -30,6 +35,21 @@ install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/NOTICE" "${
               "${package_doc}/copyright" "${package_doc}/THIRD-PARTY-NOTICES" "${package_doc}/llmp.spdx.json"
         DESTINATION share/doc/llmp)
 install(FILES llmp.example.toml DESTINATION share/doc/llmp/examples RENAME llmp.toml)
+# Minimal default configuration installed as a Debian conffile so dpkg preserves
+# user edits across upgrades (M3.11). Full annotated keys live in examples/llmp.toml.
+set(default_llmp_toml "${CMAKE_CURRENT_BINARY_DIR}/default-llmp.toml")
+# Split SPDX tag names so REUSE does not read the embedded template as a second header.
+set(_spdx_prefix "SPDX")
+file(WRITE "${default_llmp_toml}"
+  "# ${_spdx_prefix}-FileCopyrightText: 2026 llmpalooza contributors\n"
+  "# ${_spdx_prefix}-License-Identifier: Apache-2.0\n"
+  "#\n"
+  "# llmpalooza node configuration (preserved across package upgrades).\n"
+  "# See /usr/share/doc/llmp/examples/llmp.toml for all documented keys.\n"
+  "\n"
+  "schema_version = 2\n")
+install(FILES "${default_llmp_toml}" DESTINATION /etc/llmp RENAME llmp.toml
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 if(LLMP_CUDA)
   # cuBLAS (D-076): the SDK's two shared libraries, as the build tree's
   # lib/llmp links them, in the runtime's private directory, which its run
@@ -77,7 +97,8 @@ set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/pmeenan/llmp")
 # The owner's address (2026-09-24, D-074).
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Patrick Meenan <pmeenan@llmpalooza.com>")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
-set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst"
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${CMAKE_CURRENT_SOURCE_DIR}/debian/conffiles"
+                                       "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst"
                                        "${CMAKE_CURRENT_SOURCE_DIR}/debian/prerm"
                                        "${CMAKE_CURRENT_SOURCE_DIR}/debian/postrm")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)

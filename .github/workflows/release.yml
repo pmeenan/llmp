@@ -1,0 +1,427 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tag-triggered release pipeline for llmpalooza (M3.11, D-062, D-080, D-098).
+# Builds universal CUDA arm64 (DGX Spark) and amd64 (discrete NVIDIA) .deb
+# packages and relocatable .tar.gz archives, verifies the copyleft-disabled
+# core profile (--modules ''), publishes GitHub Releases with SHA256SUMS.txt,
+# builds and GPG-signs the apt repository metadata, and pushes a multi-arch
+# OCI manifest built from the exact .deb packages.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag override (e.g. v0.2.0-beta.1); defaults to ref/short-sha on dry run'
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: 'Publish GitHub Release, signed apt repo, and OCI image (false = dry run)'
+        required: true
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as prerelease (auto-enabled for -beta. / -rc. tags)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      suite: ${{ steps.meta.outputs.suite }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            tag_name="${REF_NAME}"
+            should_publish="true"
+            is_prerelease="false"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              tag_name="${INPUT_VERSION}"
+            else
+              tag_name="v0.0.0-dev.${SHA:0:7}"
+            fi
+            should_publish="${INPUT_PUBLISH}"
+            is_prerelease="${INPUT_PRERELEASE}"
+          fi
+
+          if [[ "${tag_name}" =~ -(beta|rc)\.[0-9]+$ ]]; then
+            is_prerelease="true"
+          fi
+
+          if [[ "${should_publish}" == "true" ]]; then
+            if [[ ! "${tag_name}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+              echo "::error::Release tag '${tag_name}' must match vX.Y.Z or vX.Y.Z-(beta|rc).N"
+              exit 1
+            fi
+          fi
+
+          version="${tag_name#v}"
+          suite="stable"
+          if [[ "${is_prerelease}" == "true" ]]; then
+            suite="beta"
+          fi
+
+          echo "tag_name=${tag_name}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${should_publish}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "suite=${suite}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            preset: spark-native
+          - arch: amd64
+            os: ubuntu-24.04
+            preset: native
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (full history for D-062 version derivation)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure annotated release tags are fetched
+        if: ${{ github.event_name == 'push' }}
+        run: git fetch --tags --force
+
+      - name: Install host prerequisites and mise
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates git xz-utils zstd python3
+          curl -fsSL https://mise.run | sh
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Provision pinned SDK and locked sources
+        run: |
+          mise trust
+          mise run setup
+
+      - name: Build .deb and relocatable tarball
+        env:
+          LLMP_BUILD_JOBS: "4"
+        run: |
+          python3 tools/build package --preset "${{ matrix.preset }}" --format both
+
+      - name: Verify derived version matches release tag
+        if: ${{ github.event_name == 'push' || needs.prepare.outputs.should_publish == 'true' }}
+        env:
+          EXPECTED_VER: ${{ needs.prepare.outputs.version }}
+          PRESET: ${{ matrix.preset }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          receipt = json.loads((pathlib.Path("build") / os.environ["PRESET"] / "llmp-receipt.json").read_text())
+          derived = receipt["version"]["product"]
+          expected = os.environ["EXPECTED_VER"]
+          if derived != expected:
+              sys.exit(f"derived version {derived!r} does not match release tag version {expected!r}")
+          print(f"Verified derived version: {derived}")
+          PY
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llmp-${{ matrix.arch }}
+          path: |
+            build/${{ matrix.preset }}/package/*.deb
+            build/${{ matrix.preset }}/package/*.tar.gz
+            build/${{ matrix.preset }}/package/doc/llmp.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  license-check:
+    name: copyleft-disabled core profile (D-080)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (full history for D-062 version derivation)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure annotated release tags are fetched
+        if: ${{ github.event_name == 'push' }}
+        run: git fetch --tags --force
+
+      - name: Install host prerequisites and mise
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates git xz-utils zstd python3
+          curl -fsSL https://mise.run | sh
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Provision pinned SDK and locked sources
+        run: |
+          mise trust
+          mise run setup
+
+      - name: Verify copyleft-disabled core package
+        env:
+          LLMP_BUILD_JOBS: "4"
+        run: |
+          python3 tools/build package --preset native --modules '' --format deb
+
+  release:
+    needs: [prepare, build, license-check]
+    if: ${{ needs.prepare.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag_name }}
+      VER: ${{ needs.prepare.outputs.version }}
+      SUITE: ${{ needs.prepare.outputs.suite }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout (full history for changelog)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./downloaded
+
+      - name: Stage release assets and checksums
+        run: |
+          mkdir -p release
+          find downloaded -type f \( -name '*.deb' -o -name '*.tar.gz' \) -exec cp -v {} release/ \;
+          cp -v packaging/oci/llmp-seccomp.json release/llmp-seccomp.json
+          cp -v packaging/oci/docker-compose.yml release/docker-compose.yml
+          (cd release && sha256sum *.deb *.tar.gz llmp-seccomp.json docker-compose.yml | sort -k2 > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: Generate release notes
+        run: |
+          prev_tag=$(git tag --list 'v*' --sort=-v:refname | grep -vxF "${TAG}" | head -n 1 || true)
+          if [[ -n "${prev_tag}" ]]; then
+            changelog=$(git log --no-merges --pretty=format:'- %h %s' -n 60 "${prev_tag}..HEAD")
+          else
+            changelog=$(git log --no-merges --pretty=format:'- %h %s' -n 30 HEAD)
+          fi
+
+          cat > release-notes.md <<EOF
+          ## Install
+
+          ### One-line Linux binary install (no \`sudo\`, no \`apt\`, no CUDA Toolkit)
+          \`\`\`sh
+          curl -LsSf https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sh -s -- --version ${TAG}
+          \`\`\`
+
+          ### Direct Debian / Ubuntu package
+          - \`arm64\` (DGX Spark, Ubuntu 24.04): \`llmp_${VER}~..._arm64.deb\`
+          - \`amd64\` (Ubuntu 24.04/26.04 discrete NVIDIA): \`llmp_${VER}~..._amd64.deb\`
+
+          ### Container (OCI, built from the \`.deb\`, D-098)
+          \`\`\`sh
+          docker run --rm --gpus all --ulimit memlock=-1:-1 \\
+            --security-opt seccomp=./llmp-seccomp.json --network host \\
+            -v /var/lib/llmp:/var/lib/llmp -v /etc/llmp:/etc/llmp:ro \\
+            ${GHCR_IMAGE}:${VER}
+          \`\`\`
+
+          ### Verification
+          All assets are checksummed in [SHA256SUMS.txt](https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt).
+
+          ## Changes
+          ${changelog}
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          prerelease_flag=""
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TAG}" --notes-file release-notes.md
+            gh release upload "${TAG}" release/* --clobber
+          else
+            gh release create "${TAG}" release/* \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --notes-file release-notes.md \
+              ${prerelease_flag}
+          fi
+
+  apt-repo:
+    needs: [prepare, build, release]
+    if: ${{ needs.prepare.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SUITE: ${{ needs.prepare.outputs.suite }}
+      VER: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./downloaded
+
+      - name: Import APT signing key and build signed repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          LLMP_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" || -z "${APT_GPG_KEY_ID}" ]]; then
+            echo "::error::APT_GPG_PRIVATE_KEY and APT_GPG_KEY_ID secrets must be set to publish the signed apt repository"
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          key_file="${GNUPGHOME}/import.key"
+          (umask 077 && printf '%s' "${APT_GPG_PRIVATE_KEY}" > "${key_file}")
+          if [[ -n "${LLMP_GPG_PASSPHRASE}" ]]; then
+            printf '%s\n' "${LLMP_GPG_PASSPHRASE}" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --import "${key_file}"
+          else
+            gpg --batch --import "${key_file}"
+          fi
+          rm -f "${key_file}"
+          python3 tools/build_apt_repo.py \
+            --out apt-repo \
+            --suite "${SUITE}" \
+            --version "${VER}" \
+            --arches arm64,amd64 \
+            --input-dir downloaded \
+            --gpg-key "${APT_GPG_KEY_ID}" \
+            --export-pubkey apt-repo/llmp-archive-keyring.asc
+
+      - name: Upload signed apt repository artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llmp-apt-repo-${{ needs.prepare.outputs.suite }}
+          path: apt-repo/
+          if-no-files-found: error
+          retention-days: 30
+
+  oci:
+    needs: [prepare, build, release]
+    if: ${{ needs.prepare.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VER: ${{ needs.prepare.outputs.version }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./downloaded
+
+      - name: Stage OCI build context with .deb packages
+        run: |
+          mkdir -p oci-ctx/debs
+          find downloaded -type f -name '*.deb' -exec cp -v {} oci-ctx/debs/ \;
+          ls -la oci-ctx/debs/
+
+      - name: Set up QEMU and Docker Buildx
+        uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check Docker Hub credentials
+        id: check_docker
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Log in to Docker Hub (when configured)
+        if: ${{ steps.check_docker.outputs.enabled == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.check_docker.outputs.enabled }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          channel_tag="latest"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            channel_tag="beta"
+          fi
+          tags="${GHCR_IMAGE}:${VER},${GHCR_IMAGE}:${channel_tag}"
+          if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DOCKERHUB_USERNAME}" ]]; then
+            tags="${tags},${DOCKERHUB_USERNAME}/llmp:${VER},${DOCKERHUB_USERNAME}/llmp:${channel_tag}"
+          fi
+          echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push multi-arch OCI image (D-098)
+        uses: docker/build-push-action@v6
+        with:
+          context: oci-ctx
+          file: packaging/oci/Dockerfile
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            LLMP_VERSION=${{ needs.prepare.outputs.version }}

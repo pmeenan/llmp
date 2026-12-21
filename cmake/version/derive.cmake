@@ -7,12 +7,15 @@
 #
 # sets, in the caller's scope:
 #   <prefix>_VERSION   SemVer 2.0.0: X.Y.Z for a clean checkout of the release
-#                      tag vX.Y.Z; otherwise X.Y.Z-dev.N+g<sha> (N commits
-#                      since the last release tag, or since the root with no
-#                      tag), +g<sha>.dirty for a modified tree, and
-#                      X.Y.Z-dev+unknown for a tree with no Git metadata
+#                      tag vX.Y.Z, or X.Y.Z-(beta|rc).K for a clean checkout of
+#                      that prerelease tag; otherwise X.Y.Z-dev.N+g<sha> (or
+#                      X.Y.Z-(beta|rc).K.dev.N+g<sha> after a prerelease tag
+#                      when project(VERSION) is still X.Y.Z), +g<sha>.dirty for
+#                      a modified tree, and X.Y.Z-dev+unknown for a tree with
+#                      no Git metadata
 #   <prefix>_DEBIAN    the Debian package version: SemVer's `-` as `~`, so a
-#                      dev build sorts before its release, and revision -1
+#                      prerelease or dev build sorts before its release, and
+#                      revision -1
 #   <prefix>_COMMIT    the full commit ID, or empty with no Git metadata
 #   <prefix>_DIRTY     TRUE when tracked files differ from the commit or
 #                      untracked files Git does not ignore exist
@@ -24,19 +27,63 @@
 # gives those values as the build receipt's `version` object.
 #
 # X.Y.Z is project(VERSION), the next release. A release tag is an annotated
-# tag named vX.Y.Z, without leading zeros, on a commit HEAD contains; any
-# other tag is ignored. With N > 0, X.Y.Z must be above the highest release
-# tag, so no dev build sorts below a release; a clean release checkout must
-# carry that tag's version. A modified release checkout may raise it before
-# committing, so the next version can pass the pre-commit checks. Either
-# failure, a shallow clone (whose N and tags are
-# unknowable) or a Git error stops with FATAL_ERROR. A tree whose SOURCE_DIR
-# has no .git (an exported copy, such as the reference build's) reports no
-# commit; a .git that Git cannot read is an error, never a fallback.
+# tag named vX.Y.Z or vX.Y.Z-(beta|rc).K, without leading zeros, on a commit
+# HEAD contains; any other tag is ignored. With N > 0 after a final release
+# tag vX.Y.Z, project(VERSION) must be above X.Y.Z so no dev build sorts below
+# a release; after a prerelease tag vX.Y.Z-(beta|rc).K, project(VERSION) may
+# remain X.Y.Z (yielding X.Y.Z-(beta|rc).K.dev.N+g<sha>) or rise above it. A
+# clean release or prerelease checkout must carry that tag's core version. A
+# modified release checkout may keep it or raise it before committing, so the
+# next version can pass the pre-commit checks. Either failure, a shallow clone
+# (whose N and tags are unknowable) or a Git error stops with FATAL_ERROR. A
+# tree whose SOURCE_DIR has no .git (an exported copy, such as the reference
+# build's) reports no commit; a .git that Git cannot read is an error, never a
+# fallback.
 
 include_guard(GLOBAL)
 
 set(_LLMP_SEMVER_CORE "(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
+set(_LLMP_SEMVER_PRE "(beta|rc)\\.(0|[1-9][0-9]*)")
+
+# Sets <out> to TRUE when SemVer tag <a> (X.Y.Z or X.Y.Z-(beta|rc).K) has
+# strictly higher precedence than <b>.
+function(_llmp_semver_gt out a b)
+  if(a MATCHES "^(${_LLMP_SEMVER_CORE})(-(${_LLMP_SEMVER_PRE}))?$")
+    set(a_core "${CMAKE_MATCH_1}")
+    set(a_kind "${CMAKE_MATCH_7}")
+    set(a_num "${CMAKE_MATCH_8}")
+  else()
+    message(FATAL_ERROR "internal error: invalid SemVer tag ${a}")
+  endif()
+  if(b MATCHES "^(${_LLMP_SEMVER_CORE})(-(${_LLMP_SEMVER_PRE}))?$")
+    set(b_core "${CMAKE_MATCH_1}")
+    set(b_kind "${CMAKE_MATCH_7}")
+    set(b_num "${CMAKE_MATCH_8}")
+  else()
+    message(FATAL_ERROR "internal error: invalid SemVer tag ${b}")
+  endif()
+  if(a_core VERSION_GREATER b_core)
+    set(${out} TRUE PARENT_SCOPE)
+  elseif(a_core VERSION_LESS b_core)
+    set(${out} FALSE PARENT_SCOPE)
+  elseif(a_kind STREQUAL "" AND NOT b_kind STREQUAL "")
+    set(${out} TRUE PARENT_SCOPE)
+  elseif(NOT a_kind STREQUAL "" AND b_kind STREQUAL "")
+    set(${out} FALSE PARENT_SCOPE)
+  elseif(a_kind STREQUAL b_kind)
+    if(a_kind STREQUAL "")
+      set(${out} FALSE PARENT_SCOPE)
+    elseif(a_num GREATER b_num)
+      set(${out} TRUE PARENT_SCOPE)
+    else()
+      set(${out} FALSE PARENT_SCOPE)
+    endif()
+  elseif(a_kind STREQUAL "rc")
+    set(${out} TRUE PARENT_SCOPE)
+  else()
+    set(${out} FALSE PARENT_SCOPE)
+  endif()
+endfunction()
 
 # Runs git on the checkout alone: no repository, index, work tree or shallow
 # file named in the environment, and no replacement objects or grafts (the
@@ -103,18 +150,31 @@ function(llmp_version_derive prefix)
   _llmp_git(commit rev-parse --verify "HEAD^{commit}")
   _llmp_git(short rev-parse --short=12 "${commit}")
 
-  # The highest release tag HEAD contains. Lightweight tags peel to a commit,
-  # annotated ones are tag objects. A tag name may hold `;`, CMake's list
-  # separator, so it becomes `,` first: `v1.0.0;x` must not read as v1.0.0.
+  # The highest release or prerelease tag HEAD contains. Lightweight tags peel
+  # to a commit, annotated ones are tag objects. A tag name may hold `;`,
+  # CMake's list separator, so it becomes `,` first: `v1.0.0;x` must not read
+  # as v1.0.0.
   _llmp_git(tags for-each-ref "--merged=${commit}" "--format=%(objecttype) %(refname)" refs/tags/)
   string(REPLACE ";" "," tags "${tags}")
   string(REPLACE "\n" ";" tags "${tags}")
   set(last "")
+  set(last_core "")
+  set(last_pre "")
   foreach(tag IN LISTS tags)
-    if(tag MATCHES "^tag refs/tags/v(${_LLMP_SEMVER_CORE})$")
+    if(tag MATCHES "^tag refs/tags/v((${_LLMP_SEMVER_CORE})(-(${_LLMP_SEMVER_PRE}))?)$")
       set(candidate "${CMAKE_MATCH_1}")
-      if(last STREQUAL "" OR candidate VERSION_GREATER last)
+      set(candidate_core "${CMAKE_MATCH_2}")
+      set(candidate_pre "${CMAKE_MATCH_7}")
+      set(is_higher FALSE)
+      if(last STREQUAL "")
+        set(is_higher TRUE)
+      else()
+        _llmp_semver_gt(is_higher "${candidate}" "${last}")
+      endif()
+      if(is_higher)
         set(last "${candidate}")
+        set(last_core "${candidate_core}")
+        set(last_pre "${candidate_pre}")
       endif()
     endif()
   endforeach()
@@ -135,21 +195,31 @@ function(llmp_version_derive prefix)
     set(at_release TRUE)
   endif()
   if(at_release)
-    if(dirty AND version VERSION_LESS last)
+    if(dirty AND version VERSION_LESS last_core)
       message(FATAL_ERROR "project(VERSION) is ${version}, below the release tag v${last}; "
                           "a modified release checkout may keep its version or raise it (D-062)")
-    elseif(NOT dirty AND NOT version VERSION_EQUAL last)
+    elseif(NOT dirty AND NOT version VERSION_EQUAL last_core)
       message(FATAL_ERROR "HEAD is the release tag v${last}, but project(VERSION) is ${version}; "
                           "a release commit carries its own version (D-062)")
     endif()
-  elseif(NOT last STREQUAL "" AND NOT version VERSION_GREATER last)
-    message(FATAL_ERROR "project(VERSION) is ${version}, not above the last release tag v${last}; "
-                        "the first commit after a release raises it, so no dev build sorts below "
-                        "that release (D-062)")
+  elseif(NOT last STREQUAL "")
+    if(last_pre STREQUAL "" AND NOT version VERSION_GREATER last_core)
+      message(FATAL_ERROR "project(VERSION) is ${version}, not above the last release tag v${last}; "
+                          "the first commit after a release raises it, so no dev build sorts below "
+                          "that release (D-062)")
+    elseif(NOT last_pre STREQUAL "" AND version VERSION_LESS last_core)
+      message(FATAL_ERROR "project(VERSION) is ${version}, below the last prerelease tag v${last}; "
+                          "a checkout after a prerelease may keep ${last_core} or raise it (D-062)")
+    endif()
   endif()
 
   if(at_release AND NOT dirty)
-    set(semver "${version}")
+    set(semver "${last}")
+  elseif(NOT last_pre STREQUAL "" AND version VERSION_EQUAL last_core)
+    set(semver "${last}.dev.${distance}+g${short}")
+    if(dirty)
+      string(APPEND semver ".dirty")
+    endif()
   else()
     set(semver "${version}-dev.${distance}+g${short}")
     if(dirty)

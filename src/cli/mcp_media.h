@@ -18,16 +18,18 @@ namespace llmp::cli {
 struct McpMediaOptions {
   std::string endpoint = "http://127.0.0.1:8114";
   std::string api_key;
+  std::string ca_cert_path;
   int timeout_seconds = 0;
 };
 
-// Transport function for HTTP calls:
+// Transport function for HTTP/HTTPS calls:
 // Signature: (method, path, content_type, body) -> expected<pair<status_code, body>, error_string>
 using HttpPostFn = std::function<std::expected<std::pair<int, std::string>, std::string>(
     std::string_view method, std::string_view path, std::string_view content_type,
     std::string_view body)>;
 
-// Default HTTP transport over portable POSIX sockets.
+// Default HTTP/HTTPS transport using libcurl (supports http:// and https:// with
+// system trust or options.ca_cert_path).
 std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     const McpMediaOptions& options, std::string_view method, std::string_view path,
     std::string_view content_type, std::string_view body);

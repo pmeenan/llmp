@@ -290,6 +290,7 @@ bool IsSameHostDeadOwner(const std::filesystem::path& owner_json_path, std::stri
 
 }  // namespace
 
+// Simple wildcard matcher supporting `*` and `?`.
 bool GlobMatch(std::string_view pattern, std::string_view text) {
   std::size_t p = 0;
   std::size_t t = 0;
@@ -313,6 +314,39 @@ bool GlobMatch(std::string_view pattern, std::string_view text) {
     ++p;
   }
   return p == pattern.size();
+}
+
+std::vector<ArchiveVariant> ListArchiveVariants(const HfRevisionInfo& rev) {
+  const bool is_diffusers = std::ranges::any_of(
+      rev.files, [](const HfFileEntry& f) { return f.path == "model_index.json"; });
+  std::map<std::string, ArchiveVariant> variants;
+  for (const HfFileEntry& f : rev.files) {
+    if (EndsWithInsensitive(f.path, ".gguf")) {
+      const std::string vid = GgufVariantId(f.path);
+      auto& v = variants[vid];
+      v.id = vid;
+      const std::string fname = std::filesystem::path(f.path).filename().string();
+      if (LowerAscii(fname).starts_with("mmproj")) {
+        v.role = "projector";
+      }
+      v.files.push_back(f.path);
+      v.bytes += f.size;
+    } else if (EndsWithInsensitive(f.path, ".safetensors")) {
+      const std::filesystem::path parent = std::filesystem::path(f.path).parent_path();
+      const std::string vid = (is_diffusers || parent.empty()) ? "*" : parent.generic_string();
+      auto& v = variants[vid];
+      v.id = vid;
+      v.files.push_back(f.path);
+      v.bytes += f.size;
+    }
+  }
+  std::vector<ArchiveVariant> out;
+  out.reserve(variants.size());
+  for (auto& [vid, v] : variants) {
+    std::ranges::sort(v.files);
+    out.push_back(std::move(v));
+  }
+  return out;
 }
 
 std::filesystem::path ArchiveWriterMutexPath(const std::filesystem::path& archive_root,
@@ -548,7 +582,9 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
   }
 
   HfClient client(req.client_options);
-  auto rev = client.FetchRevision(req.repo, req.revision);
+  std::expected<HfRevisionInfo, std::string> rev =
+      req.prefetched_revision ? std::expected<HfRevisionInfo, std::string>(*req.prefetched_revision)
+                              : client.FetchRevision(req.repo, req.revision);
   if (!rev) {
     return std::unexpected(rev.error());
   }

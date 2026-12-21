@@ -50,8 +50,8 @@ import unicodedata
 HEADER_LINES = 10
 SIDECAR = ".license"
 
-HASH, SLASH, HTML, PERCENT = "#", "//", "<!--", "%"
-STYLE_LABELS = {HASH: "#", SLASH: "// or /* */", HTML: "<!-- -->", PERCENT: "%"}
+HASH, SLASH, HTML, PERCENT, ROFF = "#", "//", "<!--", "%", '.\\"'
+STYLE_LABELS = {HASH: "#", SLASH: "// or /* */", HTML: "<!-- -->", PERCENT: "%", ROFF: '.\\"'}
 # Comment style by path or file-name pattern (fnmatch), then by suffix.
 STYLE_BY_PATH = {"toolchains/prerequisites/*.txt": HASH}
 STYLE_BY_NAME = {
@@ -64,6 +64,7 @@ STYLE_BY_SUFFIX = {
     **dict.fromkeys((".cc", ".cpp", ".cxx", ".c", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc", ".cu", ".cuh",
                      ".mjs"), SLASH),
     ".ps": PERCENT,
+    ".1": ROFF,
     **dict.fromkeys((".md", ".html", ".xml", ".svg"), HTML),
 }
 # Files that take a sidecar: formats without comments, and files whose exact
@@ -71,7 +72,7 @@ STYLE_BY_SUFFIX = {
 # chat templates, .jinja), and binary images and tensors (committed inputs
 # and goldens, audio inputs). Checked after the styles above, so CMakeLists.txt
 # is still commentable.
-SIDECAR_NAMES = ("NOTICE", "mise.lock")
+SIDECAR_NAMES = ("NOTICE", "mise.lock", "conffiles")
 SIDECAR_SUFFIXES = (".i32", ".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav",
                     ".aac", ".avif", ".bmp", ".f32", ".flac", ".gif", ".heic", ".ico", ".jp2", ".m4a", ".mkv",
                     ".mp3", ".mp4", ".ogg", ".pdf", ".ppm", ".rgb", ".tiff", ".webm", ".webp")
@@ -98,6 +99,7 @@ _LINE = {
     HASH: r"^\s*#\s*{tag}:\s*(\S.*?)\s*$",
     SLASH: r"^\s*(?://|/\*|\*)\s*{tag}:\s*(\S.*?)\s*(?:\*/\s*)?$",
     PERCENT: r"^\s*%\s*{tag}:\s*(\S.*?)\s*$",
+    ROFF: r"^\s*[.']\\\"\s*{tag}:\s*(\S.*?)\s*$",
     HTML: r"^\s*<!--\s*{tag}:\s*(\S.*?)\s*-->\s*$",
 }
 _PATTERNS = {style: [re.compile(line.format(tag=tag)) for tag in _TAGS] for style, line in _LINE.items()}

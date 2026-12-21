@@ -14,7 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <expected>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -166,7 +168,7 @@ TEST(McpMedia, ToolsListCompleteness) {
   ASSERT_TRUE(result.has_value());
   auto tools = result->find("tools");
   ASSERT_TRUE(tools.has_value() && tools->is_array());
-  EXPECT_EQ(tools->size(), 6U);
+  EXPECT_EQ(tools->size(), 8U);
 
   std::vector<std::string> names;
   for (std::size_t i = 0; i < tools->size(); ++i) {
@@ -178,13 +180,15 @@ TEST(McpMedia, ToolsListCompleteness) {
     EXPECT_TRUE(schema->find("properties")->is_object());
   }
 
-  EXPECT_THAT(names, ::testing::UnorderedElementsAre("generate_image", "edit_image",
-                                                     "generate_speech", "transcribe_audio",
-                                                     "generate_video", "get_video_status"));
+  EXPECT_THAT(names, ::testing::UnorderedElementsAre("list_media_models", "generate_image",
+                                                     "edit_image", "generate_speech",
+                                                     "transcribe_audio", "generate_video",
+                                                     "get_video_status", "cancel_video"));
 }
 
 TEST(McpMedia, ToolsCallWithCustomTransport) {
-  llmp::cli::McpMediaOptions options{.endpoint = "http://127.0.0.1:8080", .api_key = "secret_key"};
+  llmp::cli::McpMediaOptions options{
+      .endpoint = "http://127.0.0.1:8080", .api_key = "secret_key", .ca_cert_path = {}};
 
   // 1. generate_image
   bool image_called = false;
@@ -484,6 +488,7 @@ TEST(McpMedia, LiveLoopbackSocketTransport) {
   llmp::cli::McpMediaOptions options{
       .endpoint = std::format("http://127.0.0.1:{}", port),
       .api_key = "test_auth_token",
+      .ca_cert_path = {},
   };
 
   const std::string req =
@@ -557,8 +562,9 @@ TEST(Cli, McpMediaArgumentHandling) {
   // --help
   const Result help_res = RunWith({"mcp-media", "--help"});
   EXPECT_EQ(help_res.status, llmp::cli::kExitOk);
-  EXPECT_THAT(help_res.out,
-              HasSubstr("llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]"));
+  EXPECT_THAT(
+      help_res.out,
+      HasSubstr("llmp mcp-media [--endpoint URL] [--api-key KEY] [--ca-cert PATH] [--timeout SECONDS]"));
   EXPECT_THAT(help_res.out, HasSubstr("8114"));
 
   // Missing argument to --endpoint
@@ -708,9 +714,52 @@ TEST(McpMedia, TruncatedHttpBodyOnPrematureEofReturnsError) {
   auto res = llmp::cli::HandleMcpMediaMessage(req, options, nullptr);
   ASSERT_TRUE(res.has_value());
   EXPECT_THAT(*res, HasSubstr(R"("isError":true)"));
-  EXPECT_THAT(*res, HasSubstr("truncated HTTP response body"));
+  EXPECT_THAT(*res, HasSubstr("HTTP request failed:"));
 
   server_thread.join();
+}
+
+TEST(McpMedia, RejectsSymlinkInputAndOutputPaths) {
+  const auto base =
+      std::filesystem::temp_directory_path() / std::format("llmp-mcp-symlink-test-{}", ::getpid());
+  std::filesystem::create_directories(base);
+  const auto target = base / "real.bin";
+  std::ofstream(target) << "secret";
+  const auto link_in = base / "in_link.bin";
+  const auto link_out = base / "out_link.bin";
+  std::filesystem::create_symlink(target, link_in);
+  std::filesystem::create_symlink(target, link_out);
+
+  llmp::cli::McpMediaOptions options;
+  llmp::cli::HttpPostFn mock =
+      [](std::string_view, std::string_view, std::string_view,
+         std::string_view) -> std::expected<std::pair<int, std::string>, std::string> {
+    return std::pair{200, std::string(R"({"data":[{"b64_json":"AA=="}]})")};
+  };
+
+  // Symlink input must be rejected.
+  const std::string read_req = std::format(
+      R"({{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{{"name":"edit_image","arguments":{{"prompt":"p","image_path":"{}"}}}}}})",
+      link_in.string());
+  auto read_res = llmp::cli::HandleMcpMediaMessage(read_req, options, mock);
+  ASSERT_TRUE(read_res.has_value());
+  EXPECT_THAT(*read_res, HasSubstr(R"("isError":true)"));
+
+  // Symlink output must be rejected without overwriting target.
+  const std::string write_req = std::format(
+      R"({{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{{"name":"generate_image","arguments":{{"prompt":"p","output_path":"{}"}}}}}})",
+      link_out.string());
+  auto write_res = llmp::cli::HandleMcpMediaMessage(write_req, options, mock);
+  ASSERT_TRUE(write_res.has_value());
+  EXPECT_THAT(*write_res, HasSubstr(R"("isError":true)"));
+  EXPECT_THAT(*write_res, HasSubstr("symlink"));
+
+  std::ifstream check(target);
+  std::string contents;
+  check >> contents;
+  EXPECT_EQ(contents, "secret");
+
+  std::filesystem::remove_all(base);
 }
 
 }  // namespace

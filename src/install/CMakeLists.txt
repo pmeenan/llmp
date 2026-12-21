@@ -5,6 +5,7 @@
 # Linked ONLY into the `llmp` CLI and install job — NEVER into `llmp-runtime`!
 add_library(llmp_install STATIC
   archive_writer.cc
+  hf_cache.cc
   hf_client.cc
   token.cc)
 target_include_directories(llmp_install PUBLIC "${PROJECT_SOURCE_DIR}/src")

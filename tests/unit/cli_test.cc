@@ -24,9 +24,14 @@
 #include <vector>
 
 #include "base/build_info.h"
+#include "base/json.h"
 #include "base/report.h"
+#include "base/sha256.h"
 #include "base/surface_versions.h"
+#include "cli/catalog.h"
 #include "cli/doctor.h"
+#include "install/hf_cache.h"
+#include "tls/local_ca.h"
 
 namespace {
 
@@ -453,6 +458,497 @@ TEST(Cli, ImportTranscodeRejectsUnknownFormat) {
   const Result accepted =
       RunWith({"import", "absent", "--store", "/tmp/llmp-absent-store", "--transcode", "q4_1"});
   EXPECT_EQ(accepted.status, llmp::cli::kExitFailure);
+}
+
+TEST(Catalog, BudgetSizingJsonAndShortNameResolution) {
+  const auto resolved = llmp::cli::ResolveCatalogShortName("Qwen4-35B-A3B-NVFP4");
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(resolved->repo, "RadixArk/Qwen4-35B-A3B-NVFP4");
+  EXPECT_EQ(resolved->drafter, "qwen4-35b-a3b-dflash2");
+  EXPECT_EQ(resolved->format, "NVFP4");
+
+  const Result small = RunWith({"catalog", "--budget-gib", "16", "--json"});
+  ASSERT_EQ(small.status, llmp::cli::kExitOk) << small.err;
+  const auto doc = llmp::base::json::Parse(small.out);
+  ASSERT_TRUE(doc.has_value()) << small.out;
+  const auto models = doc->root().find("models");
+  ASSERT_TRUE(models && models->is_array());
+  EXPECT_GT(models->size(), 0U);
+  bool saw_decision = false;
+  for (std::size_t i = 0; i < models->size(); ++i) {
+    const auto m = models->at(i);
+    const auto vram = m.find("approx_vram_gib");
+    ASSERT_TRUE(vram && vram->uint64());
+    EXPECT_LE(*vram->uint64(), 16U);
+    EXPECT_NE(m.find("short_name")->string(), "deepseek-v4-flash");
+    if (m.find("short_name")->string() == "nemotron-decision-8b-nvfp4") {
+      saw_decision = true;
+    }
+  }
+  EXPECT_TRUE(saw_decision);
+
+  const Result all = RunWith({"catalog", "--budget-gib", "16", "--all", "--json"});
+  ASSERT_EQ(all.status, llmp::cli::kExitOk);
+  EXPECT_THAT(all.out, HasSubstr("deepseek-v4-flash"));
+
+  const Result decision_only = RunWith({"catalog", "--modality", "decision", "--json"});
+  ASSERT_EQ(decision_only.status, llmp::cli::kExitOk);
+  const auto ddoc = llmp::base::json::Parse(decision_only.out);
+  ASSERT_TRUE(ddoc.has_value());
+  const auto dmodels = ddoc->root().find("models");
+  ASSERT_TRUE(dmodels && dmodels->is_array() && dmodels->size() > 0U);
+  for (std::size_t i = 0; i < dmodels->size(); ++i) {
+    EXPECT_EQ(dmodels->at(i).find("modality")->string(), "decision");
+  }
+
+  const Result table = RunWith({"catalog", "--budget-gib", "128"});
+  ASSERT_EQ(table.status, llmp::cli::kExitOk);
+  EXPECT_THAT(table.out, HasSubstr("SHORT NAME"));
+  EXPECT_THAT(table.out, HasSubstr("llmp install <short-name>"));
+}
+
+TEST(HfCache, SnapshotLookupMaterializeAndEscapeRejection) {
+  const Scratch scratch;
+  const std::filesystem::path cache_dir = scratch.path() / "hub";
+  const std::filesystem::path model_dir = cache_dir / "models--acme--demo";
+  const std::string commit(40, 'a');
+  const std::filesystem::path snap_dir = model_dir / "snapshots" / commit;
+  const std::filesystem::path blobs_dir = model_dir / "blobs";
+  std::filesystem::create_directories(snap_dir);
+  std::filesystem::create_directories(blobs_dir);
+
+  const std::string config_bytes = "{\"model_type\":\"demo\"}\n";
+  const std::string weights_bytes = "fake-weights-payload";
+  const std::string weights_sha =
+      llmp::base::ToHex(llmp::base::Sha256().Update(weights_bytes).Finish());
+  std::ofstream(blobs_dir / "cfgblob") << config_bytes;
+  std::ofstream(blobs_dir / weights_sha) << weights_bytes;
+  std::filesystem::create_symlink("../../blobs/cfgblob", snap_dir / "config.json");
+  std::filesystem::create_symlink("../../blobs/" + weights_sha, snap_dir / "model.safetensors");
+  std::filesystem::create_directories(model_dir / "refs");
+  std::ofstream(model_dir / "refs" / "main") << commit << "\n";
+
+  const auto snap = llmp::install::FindHfCacheSnapshot("acme/demo", "main", cache_dir);
+  ASSERT_TRUE(snap.has_value());
+  EXPECT_EQ(snap->commit, commit);
+  ASSERT_EQ(snap->files.size(), 2U);
+  EXPECT_EQ(snap->files[0].rel_path, "config.json");
+  EXPECT_EQ(snap->files[1].rel_path, "model.safetensors");
+  ASSERT_TRUE(snap->files[1].sha256.has_value());
+  EXPECT_EQ(*snap->files[1].sha256, weights_sha);
+
+  const std::filesystem::path dest = scratch.path() / "dest";
+  const auto mat = llmp::install::MaterializeHfCacheSnapshot(*snap, dest);
+  ASSERT_TRUE(mat.has_value()) << mat.error();
+  EXPECT_EQ(mat->files_copied, 2U);
+  EXPECT_EQ(mat->files_reused, 0U);
+  EXPECT_FALSE(std::filesystem::is_symlink(dest / "model.safetensors"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dest / "model.safetensors"));
+
+  // Second materialize reuses existing verified copies.
+  const auto mat2 = llmp::install::MaterializeHfCacheSnapshot(*snap, dest);
+  ASSERT_TRUE(mat2.has_value()) << mat2.error();
+  EXPECT_EQ(mat2->files_copied, 0U);
+  EXPECT_EQ(mat2->files_reused, 2U);
+
+  // Symlink escaping the repo's cache subtree must be rejected.
+  const std::filesystem::path outside = scratch.path() / "outside.safetensors";
+  std::ofstream(outside) << "secret";
+  std::filesystem::remove(snap_dir / "model.safetensors");
+  std::filesystem::create_symlink(outside, snap_dir / "model.safetensors");
+  const auto escaped = llmp::install::FindHfCacheSnapshot("acme/demo", "main", cache_dir);
+  EXPECT_FALSE(escaped.has_value());
+
+  // Symlinked snapshots/<commit> escaping model_dir must be rejected.
+  std::filesystem::remove(snap_dir / "model.safetensors");
+  std::filesystem::create_symlink("../../blobs/" + weights_sha, snap_dir / "model.safetensors");
+  const std::filesystem::path ext_snap = scratch.path() / "ext_snap";
+  std::filesystem::create_directories(ext_snap);
+  std::ofstream(ext_snap / "config.json") << config_bytes;
+  const std::string ext_commit(40, 'c');
+  std::filesystem::create_symlink(ext_snap, model_dir / "snapshots" / ext_commit);
+  std::ofstream(model_dir / "refs" / "escaped") << ext_commit << "\n";
+  EXPECT_FALSE(llmp::install::FindHfCacheSnapshot("acme/demo", "escaped", cache_dir).has_value());
+  std::filesystem::remove(model_dir / "snapshots" / ext_commit);
+  std::filesystem::remove(model_dir / "refs" / "escaped");
+
+  // When refs/main is absent, a sole snapshot must NOT be silently picked.
+  std::filesystem::remove(model_dir / "refs" / "main");
+  EXPECT_FALSE(llmp::install::FindHfCacheSnapshot("acme/demo", "main", cache_dir).has_value());
+}
+
+TEST(Auth, HfTokenRefusesArgvWrites0600AndNeverEchoes) {
+  const Scratch scratch;
+  const std::filesystem::path tok_file = scratch.path() / "creds" / "hf_token";
+  const std::string argv_secret = "hf_super_secret_argv_value";
+
+  const Result refused = RunWith({"auth", "hf", "set", argv_secret, "--file", tok_file.c_str()});
+  EXPECT_EQ(refused.status, llmp::cli::kExitUsage);
+  EXPECT_THAT(refused.err, HasSubstr("refusing token on command line"));
+  EXPECT_THAT(refused.err, Not(HasSubstr(argv_secret)));
+  EXPECT_THAT(refused.out, Not(HasSubstr(argv_secret)));
+  EXPECT_FALSE(std::filesystem::exists(tok_file));
+
+  // Feed secret via stdin pipe.
+  const std::string stdin_secret = "hf_stdin_secret_token_12345";
+  int fds[2]{-1, -1};
+  ASSERT_EQ(::pipe(fds), 0);
+  const std::string payload = stdin_secret + "\n";
+  ASSERT_EQ(::write(fds[1], payload.data(), payload.size()), static_cast<ssize_t>(payload.size()));
+  ::close(fds[1]);
+  const int saved_stdin = ::dup(STDIN_FILENO);
+  ASSERT_GE(saved_stdin, 0);
+  ASSERT_EQ(::dup2(fds[0], STDIN_FILENO), STDIN_FILENO);
+  ::close(fds[0]);
+  const Result saved = RunWith({"auth", "hf", "set", "--stdin", "--file", tok_file.c_str()});
+  ASSERT_EQ(::dup2(saved_stdin, STDIN_FILENO), STDIN_FILENO);
+  ::close(saved_stdin);
+
+  ASSERT_EQ(saved.status, llmp::cli::kExitOk) << saved.err;
+  EXPECT_THAT(saved.out, Not(HasSubstr(stdin_secret)));
+  EXPECT_THAT(saved.err, Not(HasSubstr(stdin_secret)));
+  struct stat st{};
+  ASSERT_EQ(::stat(tok_file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+  struct stat new_dir_st{};
+  ASSERT_EQ(::stat(tok_file.parent_path().c_str(), &new_dir_st), 0);
+  EXPECT_EQ(new_dir_st.st_mode & 0777, 0700);
+
+  // Pre-existing parent directory must NOT have its permissions changed.
+  const std::filesystem::path existing_dir = scratch.path() / "existing_dir";
+  std::filesystem::create_directories(existing_dir);
+  ASSERT_EQ(::chmod(existing_dir.c_str(), 0755), 0);
+  const std::filesystem::path existing_tok = existing_dir / "hf_token";
+  {
+    int fds2[2]{-1, -1};
+    ASSERT_EQ(::pipe(fds2), 0);
+    ASSERT_EQ(::write(fds2[1], payload.data(), payload.size()), static_cast<ssize_t>(payload.size()));
+    ::close(fds2[1]);
+    const int saved_in2 = ::dup(STDIN_FILENO);
+    ASSERT_GE(saved_in2, 0);
+    ASSERT_EQ(::dup2(fds2[0], STDIN_FILENO), STDIN_FILENO);
+    ::close(fds2[0]);
+    const Result saved2 = RunWith({"auth", "hf", "set", "--stdin", "--file", existing_tok.c_str()});
+    ASSERT_EQ(::dup2(saved_in2, STDIN_FILENO), STDIN_FILENO);
+    ::close(saved_in2);
+    ASSERT_EQ(saved2.status, llmp::cli::kExitOk) << saved2.err;
+  }
+  struct stat ex_dir_st{};
+  ASSERT_EQ(::stat(existing_dir.c_str(), &ex_dir_st), 0);
+  EXPECT_EQ(ex_dir_st.st_mode & 0777, 0755);
+  struct stat ex_tok_st{};
+  ASSERT_EQ(::stat(existing_tok.c_str(), &ex_tok_st), 0);
+  EXPECT_EQ(ex_tok_st.st_mode & 0777, 0600);
+
+  const Result status =
+      RunWith({"auth", "hf", "status", "--file", tok_file.c_str(), "--json"});
+  ASSERT_EQ(status.status, llmp::cli::kExitOk);
+  EXPECT_THAT(status.out, HasSubstr("\"configured\":true"));
+  EXPECT_THAT(status.out, HasSubstr("\"mode\":\"0600\""));
+  EXPECT_THAT(status.out, Not(HasSubstr(stdin_secret)));
+
+  const Result cleared = RunWith({"auth", "hf", "clear", "--file", tok_file.c_str()});
+  ASSERT_EQ(cleared.status, llmp::cli::kExitOk);
+  EXPECT_FALSE(std::filesystem::exists(tok_file));
+}
+
+TEST(Auth, ApiKeyCreateListAndRevoke) {
+  const Scratch scratch;
+  const std::filesystem::path key_file = scratch.path() / "api_keys";
+
+  const Result created = RunWith({"auth", "key", "create", "--role", "admin", "--label", "laptop",
+                                  "--file", key_file.c_str(), "--json"});
+  ASSERT_EQ(created.status, llmp::cli::kExitOk) << created.err;
+  const auto doc = llmp::base::json::Parse(created.out);
+  ASSERT_TRUE(doc.has_value()) << created.out;
+  const std::string id(doc->root().find("id")->string());
+  const std::string secret(doc->root().find("secret")->string());
+  EXPECT_EQ(doc->root().find("role")->string(), "admin");
+  EXPECT_EQ(doc->root().find("label")->string(), "laptop");
+  EXPECT_THAT(secret, StartsWith("llmp_adm_"));
+
+  const Result listed = RunWith({"auth", "key", "list", "--file", key_file.c_str(), "--json"});
+  ASSERT_EQ(listed.status, llmp::cli::kExitOk) << listed.err;
+  EXPECT_THAT(listed.out, HasSubstr(id));
+  EXPECT_THAT(listed.out, HasSubstr("laptop"));
+  EXPECT_THAT(listed.out, Not(HasSubstr(secret)));
+
+  const Result revoked = RunWith({"auth", "key", "revoke", id, "--file", key_file.c_str()});
+  ASSERT_EQ(revoked.status, llmp::cli::kExitOk) << revoked.err;
+
+  const Result listed2 = RunWith({"auth", "key", "list", "--file", key_file.c_str(), "--json"});
+  ASSERT_EQ(listed2.status, llmp::cli::kExitOk);
+  EXPECT_THAT(listed2.out, HasSubstr("\"keys\":[]"));
+}
+
+TEST(ConfigCmd, ConfigCrudModelSettingsAliasesAndTailscaleStatus) {
+  const Scratch scratch;
+  const std::filesystem::path cfg = scratch.path() / "llmp.toml";
+  const std::string art_id(64, 'b');
+
+  ASSERT_EQ(RunWith({"config", "reset", "--config", cfg.c_str()}).status, llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"config", "set", "client.port", "8120", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+
+  const Result got =
+      RunWith({"config", "get", "client.port", "--config", cfg.c_str(), "--json"});
+  ASSERT_EQ(got.status, llmp::cli::kExitOk) << got.err;
+  EXPECT_THAT(got.out, HasSubstr("8120"));
+
+  // Invalid port must fail without overwriting valid config.
+  EXPECT_EQ(RunWith({"config", "set", "client.port", "99999", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitFailure);
+  EXPECT_THAT(RunWith({"config", "get", "client.port", "--config", cfg.c_str()}).out,
+              HasSubstr("8120"));
+
+  EXPECT_EQ(RunWith({"config", "check", "--config", cfg.c_str(), "--json"}).status,
+            llmp::cli::kExitOk);
+  EXPECT_EQ(RunWith({"config", "show", "--config", cfg.c_str(), "--json"}).status,
+            llmp::cli::kExitOk);
+
+  // Model enable/disable/set/default/alias.
+  const std::string quoted_art = "\"" + art_id + "\"";
+  ASSERT_EQ(RunWith({"config", "set", "models.main.artifact", quoted_art, "--config", cfg.c_str()})
+                .status,
+            llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"model", "disable", "main", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"model", "enable", "main", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"model", "set", "main", "--context", "8192", "--slots", "4", "--kv-encoding",
+                     "f16", "--config", cfg.c_str()})
+                .status,
+            llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"model", "default", "main", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+  ASSERT_EQ(RunWith({"model", "alias", "set", "fast", "main", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+
+  const Result alias_ls =
+      RunWith({"model", "alias", "ls", "--config", cfg.c_str(), "--json"});
+  ASSERT_EQ(alias_ls.status, llmp::cli::kExitOk);
+  EXPECT_THAT(alias_ls.out, HasSubstr("\"fast\":\"main\""));
+  ASSERT_EQ(RunWith({"model", "alias", "rm", "fast", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+
+  EXPECT_EQ(RunWith({"config", "unset", "client.port", "--config", cfg.c_str()}).status,
+            llmp::cli::kExitOk);
+
+  const Result ts = RunWith({"config", "tailscale", "status", "--config", cfg.c_str(), "--json"});
+  ASSERT_EQ(ts.status, llmp::cli::kExitOk) << ts.err;
+  EXPECT_THAT(ts.out, HasSubstr("\"mode\":\"off\""));
+
+  // Setting client.api_keys must redact the secret value from confirmation output.
+  const std::string secret_key = "llmp_inf_supersecret_redacted_test";
+  const Result set_key = RunWith({"config", "set", "client.api_keys",
+                                  std::format("[\"{}\"]", secret_key), "--config", cfg.c_str()});
+  ASSERT_EQ(set_key.status, llmp::cli::kExitOk) << set_key.err;
+  EXPECT_THAT(set_key.out, Not(HasSubstr(secret_key)));
+  EXPECT_THAT(set_key.out, HasSubstr("<redacted>"));
+}
+
+TEST(TlsCli, CaInstallFingerprintInlineAndUninstall) {
+  const Scratch scratch;
+  const std::filesystem::path state_dir = scratch.path() / "state";
+  llmp::tls::LocalCa ca(state_dir);
+  const std::vector<std::string> dns = {"spark.local"};
+  const std::vector<std::string> ips = {"127.0.0.1"};
+  const auto info = ca.Ensure(dns, ips);
+  ASSERT_TRUE(info.has_value()) << info.error();
+  const auto fp = llmp::tls::CertSha256FingerprintHex(ca.CaCertPem());
+  ASSERT_TRUE(fp.has_value()) << fp.error();
+
+  const std::filesystem::path cfg = scratch.path() / "llmp.toml";
+  std::ofstream(cfg) << std::format("schema_version = 2\n[storage]\ndata_dir = \"{}\"\nstate = "
+                                    "\"{}\"\n",
+                                    (scratch.path() / "data").string(), state_dir.string());
+
+  const Result install_all = RunWith(
+      {"tls", "ca-install", "--config", cfg.c_str(), "--os", "all", "--url",
+       "https://spark.local:8114"});
+  ASSERT_EQ(install_all.status, llmp::cli::kExitOk) << install_all.err;
+  EXPECT_THAT(install_all.out, HasSubstr(fp->colon_upper));
+  EXPECT_THAT(install_all.out, HasSubstr(fp->hex_lower));
+  EXPECT_THAT(install_all.out, HasSubstr("Cert:\\CurrentUser\\Root"));
+  EXPECT_THAT(install_all.out, HasSubstr("login.keychain-db"));
+  EXPECT_THAT(install_all.out, HasSubstr("/usr/local/share/ca-certificates/llmp-local-ca.crt"));
+  EXPECT_THAT(install_all.out, HasSubstr("update-ca-certificates"));
+  EXPECT_THAT(install_all.out, HasSubstr("NODE_EXTRA_CA_CERTS"));
+  EXPECT_THAT(install_all.out, HasSubstr("https://spark.local:8114/.well-known/llmp-ca.pem"));
+  // Verify DER X.509 certificate SHA-256 fingerprint commands (not raw PEM file hash).
+  EXPECT_THAT(install_all.out,
+              HasSubstr("openssl x509 -in \"$CA\" -noout -fingerprint -sha256 | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]'"));
+  EXPECT_THAT(install_all.out,
+              HasSubstr("X509Certificate2]::new($ca)).GetCertHashString('SHA256').ToLowerInvariant()"));
+  EXPECT_THAT(install_all.out, Not(HasSubstr("sha256sum")));
+  EXPECT_THAT(install_all.out, Not(HasSubstr("shasum -a 256")));
+  EXPECT_THAT(install_all.out, Not(HasSubstr("Get-FileHash")));
+
+  // --inline must emit only the clean BEGIN..END CERTIFICATE block.
+  const std::filesystem::path dirty_ca = scratch.path() / "dirty_ca.pem";
+  std::ofstream(dirty_ca) << "# leading comment\n" << ca.CaCertPem() << "\n# trailing junk\n";
+  const Result inline_linux = RunWith(
+      {"tls", "ca-install", "--config", cfg.c_str(), "--ca-file", dirty_ca.c_str(),
+       "--os", "linux", "--inline"});
+  ASSERT_EQ(inline_linux.status, llmp::cli::kExitOk) << inline_linux.err;
+  EXPECT_THAT(inline_linux.out, HasSubstr("-----BEGIN CERTIFICATE-----"));
+  EXPECT_THAT(inline_linux.out, HasSubstr("-----END CERTIFICATE-----"));
+  EXPECT_THAT(inline_linux.out, Not(HasSubstr("leading comment")));
+  EXPECT_THAT(inline_linux.out, Not(HasSubstr("trailing junk")));
+  EXPECT_THAT(inline_linux.out, Not(HasSubstr("PRIVATE KEY")));
+  EXPECT_THAT(inline_linux.out, Not(HasSubstr("curl -fsSLk")));
+
+  const Result uninstall_all =
+      RunWith({"tls", "ca-install", "--config", cfg.c_str(), "--os", "all", "--uninstall"});
+  ASSERT_EQ(uninstall_all.status, llmp::cli::kExitOk) << uninstall_all.err;
+  EXPECT_THAT(uninstall_all.out, HasSubstr("Remove-Item"));
+  EXPECT_THAT(uninstall_all.out, HasSubstr("remove-trusted-cert"));
+  EXPECT_THAT(uninstall_all.out, HasSubstr("openssl x509 -in \"$CA\" -noout -fingerprint -sha256"));
+  EXPECT_THAT(uninstall_all.out, Not(HasSubstr("shasum -a 256")));
+  EXPECT_THAT(uninstall_all.out, HasSubstr("update-ca-certificates --fresh"));
+
+  const Result bad_url = RunWith(
+      {"tls", "ca-install", "--config", cfg.c_str(), "--url", "https://evil;rm -rf /"});
+  EXPECT_EQ(bad_url.status, llmp::cli::kExitUsage);
+}
+
+TEST(ManagementCli, PruneDryRunAndOfflineLsInfo) {
+  const Scratch scratch;
+  const std::filesystem::path data = scratch.path() / "data";
+  const std::filesystem::path store = data / "models";
+  const std::filesystem::path spill = data / "spill";
+  const std::string ref_id(64, '1');
+  const std::string pin_id(64, '2');
+  const std::string orphan_id(64, '3');
+
+  std::filesystem::create_directories(store / ".staging");
+  std::filesystem::create_directories(store / ref_id);
+  std::filesystem::create_directories(store / pin_id);
+  std::filesystem::create_directories(store / orphan_id);
+  std::filesystem::create_directories(spill);
+
+  std::ofstream(store / ".staging" / "partial.bin") << "staging";
+  std::ofstream(store / ref_id / "spec.json") << "{\"format\":\"nvfp4\"}";
+  std::ofstream(store / pin_id / ".llmp-keep") << "keep";
+  std::ofstream(store / orphan_id / "blob.bin") << "orphan";
+  std::ofstream(spill / "expired.spill") << "old";
+  std::ofstream(spill / "fresh.spill") << "new";
+  const auto old_time =
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(200);
+  std::filesystem::last_write_time(spill / "expired.spill", old_time);
+
+  const std::filesystem::path cfg = scratch.path() / "llmp.toml";
+  std::ofstream(cfg) << std::format(
+      "schema_version = 2\n"
+      "[storage]\ndata_dir = \"{}\"\n"
+      "[memory]\nretention_hours = 168\n"
+      "[models.primary]\nartifact = \"{}\"\n",
+      data.string(), ref_id);
+
+  const Result dry = RunWith({"prune", "--dry-run", "--json", "--config", cfg.c_str()});
+  ASSERT_EQ(dry.status, llmp::cli::kExitOk) << dry.err;
+  EXPECT_THAT(dry.out, HasSubstr("\"dry_run\":true"));
+  EXPECT_THAT(dry.out, HasSubstr("partial.bin"));
+  EXPECT_THAT(dry.out, HasSubstr(orphan_id));
+  EXPECT_THAT(dry.out, HasSubstr("expired.spill"));
+  EXPECT_THAT(dry.out, Not(HasSubstr(ref_id)));
+  EXPECT_THAT(dry.out, Not(HasSubstr(pin_id)));
+  EXPECT_THAT(dry.out, Not(HasSubstr("fresh.spill")));
+  // Dry-run must leave everything on disk.
+  EXPECT_TRUE(std::filesystem::exists(store / orphan_id));
+  EXPECT_TRUE(std::filesystem::exists(spill / "expired.spill"));
+
+  const Result ls =
+      RunWith({"ls", "--store", store.c_str(), "--config", cfg.c_str(), "--json"});
+  ASSERT_EQ(ls.status, llmp::cli::kExitOk) << ls.err;
+  EXPECT_THAT(ls.out, HasSubstr("primary"));
+  EXPECT_THAT(ls.out, HasSubstr(ref_id));
+
+  const Result info =
+      RunWith({"info", "primary", "--store", store.c_str(), "--config", cfg.c_str(), "--json"});
+  ASSERT_EQ(info.status, llmp::cli::kExitOk) << info.err;
+  EXPECT_THAT(info.out, HasSubstr("\"format\":\"nvfp4\""));
+  EXPECT_THAT(info.out, HasSubstr("\"enabled\":true"));
+
+  const Result real_prune = RunWith({"prune", "--json", "--config", cfg.c_str()});
+  ASSERT_EQ(real_prune.status, llmp::cli::kExitOk) << real_prune.err;
+  EXPECT_FALSE(std::filesystem::exists(store / ".staging" / "partial.bin"));
+  EXPECT_FALSE(std::filesystem::exists(store / orphan_id));
+  EXPECT_FALSE(std::filesystem::exists(spill / "expired.spill"));
+  EXPECT_TRUE(std::filesystem::exists(store / ref_id));
+  EXPECT_TRUE(std::filesystem::exists(store / pin_id));
+  EXPECT_TRUE(std::filesystem::exists(spill / "fresh.spill"));
+}
+
+TEST(ManagementCli, PruneFailsClosedProtectsCompositionsStagingSymlinksAndSpillDirs) {
+  const Scratch scratch;
+  const std::filesystem::path data = scratch.path() / "data";
+  const std::filesystem::path store = data / "models";
+  const std::filesystem::path spill = data / "spill";
+  const std::string comp_id(64, 'a');
+  const std::string comp_child_id(64, 'b');
+  const std::string orphan_id(64, 'c');
+
+  std::filesystem::create_directories(store / comp_id);
+  std::filesystem::create_directories(store / comp_child_id);
+  std::filesystem::create_directories(store / orphan_id);
+  std::filesystem::create_directories(spill / "conversations");
+  std::filesystem::create_directories(spill / "entries");
+  std::ofstream(spill / "write-budget") << "{}";
+  std::ofstream(spill / "conversations" / "conv.rec") << "keep";
+  std::ofstream(spill / "entries" / "slab-0.spill") << "keep";
+  std::ofstream(store / "native-import.lock") << "lock";
+  std::filesystem::create_directories(store / "replace-backup-123");
+  std::ofstream(store / comp_id / "composition.json")
+      << std::format(R"({{"id":"{}","components":[{{"artifact":"{}"}}]}})", comp_id, comp_child_id);
+
+  // Symlinked .staging must not be followed.
+  const std::filesystem::path outside_dir = scratch.path() / "outside";
+  std::filesystem::create_directories(outside_dir);
+  std::ofstream(outside_dir / "precious.bin") << "do-not-delete";
+  std::filesystem::create_symlink(outside_dir, store / ".staging");
+
+  const auto old_time =
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(200);
+  std::filesystem::last_write_time(spill / "conversations", old_time);
+  std::filesystem::last_write_time(spill / "entries", old_time);
+  std::filesystem::last_write_time(spill / "write-budget", old_time);
+
+  // 1. Corrupt config must fail closed without deleting orphan_id.
+  const std::filesystem::path bad_cfg = scratch.path() / "bad.toml";
+  std::ofstream(bad_cfg) << "not valid = [ toml\n";
+  const Result bad_res = RunWith({"prune", "--config", bad_cfg.c_str(), "--store", store.c_str(),
+                                  "--spill", spill.c_str()});
+  EXPECT_NE(bad_res.status, llmp::cli::kExitOk);
+  EXPECT_TRUE(std::filesystem::exists(store / orphan_id));
+
+  // 2. Missing explicit config must fail closed.
+  const Result missing_res =
+      RunWith({"prune", "--config", (scratch.path() / "nope.toml").c_str(), "--store",
+               store.c_str(), "--spill", spill.c_str()});
+  EXPECT_NE(missing_res.status, llmp::cli::kExitOk);
+  EXPECT_TRUE(std::filesystem::exists(store / orphan_id));
+
+  // 3. Valid config referencing composition protects component, skips symlinked .staging,
+  //    protected store entries, and top-level spill dirs/write-budget.
+  const std::filesystem::path cfg = scratch.path() / "llmp.toml";
+  std::ofstream(cfg) << std::format(
+      "schema_version = 2\n"
+      "[storage]\ndata_dir = \"{}\"\n"
+      "[memory]\nretention_hours = 168\n"
+      "[models.media]\ncomposition = \"{}\"\n",
+      data.string(), comp_id);
+  const Result ok_res = RunWith({"prune", "--json", "--config", cfg.c_str()});
+  ASSERT_EQ(ok_res.status, llmp::cli::kExitOk) << ok_res.err;
+  EXPECT_FALSE(std::filesystem::exists(store / orphan_id));
+  EXPECT_TRUE(std::filesystem::exists(store / comp_id));
+  EXPECT_TRUE(std::filesystem::exists(store / comp_child_id));
+  EXPECT_TRUE(std::filesystem::exists(outside_dir / "precious.bin"));
+  EXPECT_TRUE(std::filesystem::exists(store / "native-import.lock"));
+  EXPECT_TRUE(std::filesystem::exists(store / "replace-backup-123"));
+  EXPECT_TRUE(std::filesystem::exists(spill / "conversations" / "conv.rec"));
+  EXPECT_TRUE(std::filesystem::exists(spill / "entries" / "slab-0.spill"));
+  EXPECT_TRUE(std::filesystem::exists(spill / "write-budget"));
 }
 
 }  // namespace

@@ -3,22 +3,20 @@
 
 #include "cli/mcp_media.h"
 
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#include <curl/curl.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,21 +29,65 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "cli/cli.h"
-#include "platform/sockets.h"
 
 namespace llmp::cli {
 namespace {
 
+constexpr std::size_t kMaxLocalFileBytes = std::size_t{64} << 20U;  // 64 MiB
+constexpr std::size_t kMaxHttpResponseBytes = std::size_t{64} << 20U;
+
 constexpr std::string_view kMcpMediaHelp =
-    "Usage: llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
+    "Usage: llmp mcp-media [--endpoint URL] [--api-key KEY] [--ca-cert PATH] [--timeout SECONDS]\n"
     "\n"
     "Run an MCP (Model Context Protocol) JSON-RPC 2.0 media server over stdio.\n"
+    "Supports both http:// and https:// endpoints, local file-path I/O, list_media_models,\n"
+    "and cancel_video.\n"
     "\n"
     "Options:\n"
-    "  --endpoint URL       llmp HTTP endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
+    "  --endpoint URL       llmp HTTP/HTTPS endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
     "  --api-key KEY        optional API key for bearer authorization (default $LLMP_API_KEY)\n"
+    "  --ca-cert PATH       optional PEM CA bundle for https:// verification\n"
     "  --timeout SECONDS    request timeout in seconds (0 for unlimited, default 0)\n"
     "  --help, -h           print this help\n";
+
+class CurlGlobalInit {
+ public:
+  CurlGlobalInit() { (void)curl_global_init(CURL_GLOBAL_DEFAULT); }
+};
+
+void EnsureCurlInit() {
+  static CurlGlobalInit init;
+  (void)init;
+}
+
+struct CurlDeleter {
+  void operator()(CURL* h) const noexcept {
+    if (h != nullptr) curl_easy_cleanup(h);
+  }
+};
+struct SlistDeleter {
+  void operator()(curl_slist* l) const noexcept {
+    if (l != nullptr) curl_slist_free_all(l);
+  }
+};
+using CurlHandle = std::unique_ptr<CURL, CurlDeleter>;
+using CurlSlist = std::unique_ptr<curl_slist, SlistDeleter>;
+
+struct CurlBuffer {
+  std::string body;
+  bool overflow = false;
+};
+
+std::size_t CurlWriteCallback(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
+  auto* buf = static_cast<CurlBuffer*>(userdata);
+  const std::size_t bytes = size * nmemb;
+  if (buf->body.size() + bytes > kMaxHttpResponseBytes) {
+    buf->overflow = true;
+    return 0;
+  }
+  buf->body.append(ptr, bytes);
+  return bytes;
+}
 
 std::string MakeJsonRpcError(std::string_view id_raw, int code, std::string_view message) {
   std::string out = R"({"jsonrpc":"2.0","id":)";
@@ -86,6 +128,15 @@ std::string MakeMcpTextError(std::string_view id_raw, std::string_view message) 
   return MakeMcpToolResult(id_raw, content, true);
 }
 
+std::string LowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char ch : s) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
 std::string ExtractUpstreamErrorMessage(std::string_view body) {
   auto doc = base::json::Parse(body);
   if (doc && doc->root().is_object()) {
@@ -114,67 +165,196 @@ std::string ResponseError(std::string_view id_raw, int status, std::string_view 
                           std::format("HTTP {}: {}", status, ExtractUpstreamErrorMessage(body)));
 }
 
-std::expected<std::string, std::string> DecodeChunkedBody(std::string_view raw_body) {
-  std::string out;
-  std::size_t pos = 0;
-  while (pos < raw_body.size()) {
-    auto line_end = raw_body.find("\r\n", pos);
-    std::size_t sep_len = 2;
-    if (line_end == std::string_view::npos) {
-      line_end = raw_body.find('\n', pos);
-      sep_len = 1;
-    }
-    if (line_end == std::string_view::npos) {
-      return std::unexpected("malformed chunked response: missing chunk size line terminator");
-    }
-    std::string_view size_line = raw_body.substr(pos, line_end - pos);
-    if (auto semi = size_line.find(';'); semi != std::string_view::npos) {
-      size_line = size_line.substr(0, semi);
-    }
-    while (!size_line.empty() && (size_line.front() == ' ' || size_line.front() == '\t')) {
-      size_line.remove_prefix(1);
-    }
-    while (!size_line.empty() && (size_line.back() == ' ' || size_line.back() == '\t')) {
-      size_line.remove_suffix(1);
-    }
-    if (size_line.empty()) {
-      return std::unexpected("malformed chunked response: empty chunk size");
-    }
-    std::size_t chunk_size = 0;
-    auto [ptr, ec] =
-        std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
-    if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
-      return std::unexpected("malformed chunked response: invalid hex chunk size");
-    }
-    pos = line_end + sep_len;
-    if (chunk_size == 0) {
-      return out;
-    }
-    if (chunk_size > raw_body.size() - pos) {
-      return std::unexpected("malformed chunked response: truncated chunk payload");
-    }
-    out.append(raw_body.substr(pos, chunk_size));
-    pos += chunk_size;
-    if (pos + 2 <= raw_body.size() && raw_body.substr(pos, 2) == "\r\n") {
-      pos += 2;
-    } else if (pos + 1 <= raw_body.size() && raw_body[pos] == '\n') {
-      pos += 1;
-    } else {
-      return std::unexpected("malformed chunked response: missing trailing CRLF after chunk");
+bool IsValidVideoJobId(std::string_view raw_job_id) {
+  if (raw_job_id.empty() || raw_job_id.size() > 128) return false;
+  for (const char ch : raw_job_id) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                       c == '_' || c == '-' || c == '.';
+    if (!valid) return false;
+  }
+  return raw_job_id != "." && raw_job_id != "..";
+}
+
+// Validates a local file path for stdio input/output (rejects empty paths,
+// NUL bytes, and parent-directory traversal segments).
+std::expected<std::filesystem::path, std::string> ValidateLocalPath(std::string_view raw) {
+  if (raw.empty()) return std::unexpected("file path must not be empty");
+  if (raw.find('\0') != std::string_view::npos) {
+    return std::unexpected("file path contains NUL byte");
+  }
+  std::filesystem::path p(raw);
+  for (const auto& part : p) {
+    if (part == "..") {
+      return std::unexpected("parent traversal ('..') is not allowed in local file paths");
     }
   }
-  return std::unexpected("malformed chunked response: missing terminal zero chunk");
+  return p;
+}
+
+std::expected<std::string, std::string> ReadLocalFileAsBase64(std::string_view raw_path) {
+  auto p = ValidateLocalPath(raw_path);
+  if (!p) return std::unexpected(p.error());
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(*p, ec);
+  if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+    return std::unexpected(std::format("input file '{}' is not a readable regular file", raw_path));
+  }
+  const auto sz = std::filesystem::file_size(*p, ec);
+  if (ec || sz > kMaxLocalFileBytes) {
+    return std::unexpected(std::format("input file '{}' exceeds max size ({} bytes)", raw_path,
+                                       kMaxLocalFileBytes));
+  }
+  std::ifstream in(*p, std::ios::binary);
+  if (!in) {
+    return std::unexpected(std::format("failed to open input file '{}'", raw_path));
+  }
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+  if (sz > 0) {
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));
+    if (!in) {
+      return std::unexpected(std::format("failed to read input file '{}'", raw_path));
+    }
+  }
+  return base::Base64Encode(bytes);
+}
+
+std::expected<void, std::string> WriteLocalFileBytes(std::string_view raw_path,
+                                                     std::span<const std::uint8_t> bytes) {
+  auto p = ValidateLocalPath(raw_path);
+  if (!p) return std::unexpected(p.error());
+  if (bytes.size() > kMaxLocalFileBytes) {
+    return std::unexpected("output file exceeds maximum allowed size");
+  }
+  std::error_code ec;
+  const auto existing_st = std::filesystem::symlink_status(*p, ec);
+  if (!ec && std::filesystem::is_symlink(existing_st)) {
+    return std::unexpected(std::format("refusing symlink output path '{}'", raw_path));
+  }
+  if (!ec && !std::filesystem::is_regular_file(existing_st)) {
+    return std::unexpected(std::format("output path '{}' is not a regular file", raw_path));
+  }
+  if (ec && ec != std::errc::no_such_file_or_directory) {
+    return std::unexpected(
+        std::format("cannot inspect output path '{}': {}", raw_path, ec.message()));
+  }
+  ec.clear();
+  if (p->has_parent_path()) {
+    std::filesystem::create_directories(p->parent_path(), ec);
+    if (ec) {
+      return std::unexpected(std::format("failed to create output directory: {}", ec.message()));
+    }
+  }
+  std::ofstream out(*p, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    return std::unexpected(std::format("failed to open output file '{}'", raw_path));
+  }
+  if (!bytes.empty()) {
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    if (!out) {
+      return std::unexpected(std::format("failed to write output file '{}'", raw_path));
+    }
+  }
+  return {};
+}
+
+// Resolves a media argument from either inline value or optional `*_path`.
+std::expected<std::string, std::string> ResolveInputMedia(const base::json::Value& args,
+                                                          std::string_view inline_key,
+                                                          std::string_view path_key,
+                                                          bool required) {
+  if (auto p = args.find(path_key); p && p->is_string() && !p->string().empty()) {
+    return ReadLocalFileAsBase64(p->string());
+  }
+  if (auto v = args.find(inline_key); v && v->is_string() && !v->string().empty()) {
+    return std::string(v->string());
+  }
+  if (required) {
+    return std::unexpected(std::format("{} (or {}) is required", inline_key, path_key));
+  }
+  return std::string{};
 }
 
 constexpr std::string_view kToolsListJson =
     R"({"tools":[)"
-    R"({"name":"generate_image","description":"Generate an image using the llmp image generation pipeline.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired image."},"model":{"type":"string","description":"Image model name (default: 'image')."},"negative_prompt":{"type":"string","description":"Negative prompt to guide generation."},"size":{"type":"string","description":"Image dimensions in WxH (e.g. '1024x1024')."},"n":{"type":"integer","description":"Number of images to generate (1-16, default: 1)."},"num_inference_steps":{"type":"integer","description":"Denoising steps (1-200)."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed for reproducibility."}},"required":["prompt"]}},)"
-    R"({"name":"edit_image","description":"Edit an existing image using prompt guidance and an optional mask.","inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"Base64 or data-URI encoded input image."},"prompt":{"type":"string","description":"Description of the desired modification."},"model":{"type":"string","description":"Image model name (default: 'image')."},"mask":{"type":"string","description":"Optional base64 or data-URI encoded mask image."},"negative_prompt":{"type":"string","description":"Negative prompt."},"size":{"type":"string","description":"Target dimensions WxH."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed."}},"required":["image","prompt"]}},)"
-    R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI WAV reference audio for voice cloning; refused unless the model binds a speaker encoder."},"reference_text":{"type":"string","description":"Optional transcript of the reference audio (in-context cloning; needs reference_audio and a bound reference codec)."}},"required":["input"]}},)"
-    R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded WAV audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":["file"]}},)"
-    R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"duration_seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."}},"required":["prompt"]}},)"
-    R"({"name":"get_video_status","description":"Check the status of a video generation job and optionally retrieve video content.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."},"include_content":{"type":"boolean","description":"Fetch video MP4 content if completed (default: true)."}},"required":["id"]}})"
+    R"({"name":"list_media_models","description":"List installed image, video, speech (TTS), and transcription (STT) models and voices.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"List Media Models","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
+    R"({"name":"generate_image","description":"Generate an image using the llmp image generation pipeline.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired image."},"model":{"type":"string","description":"Image model name (default: 'image')."},"negative_prompt":{"type":"string","description":"Negative prompt to guide generation."},"size":{"type":"string","description":"Image dimensions in WxH (e.g. '1024x1024')."},"n":{"type":"integer","description":"Number of images to generate (1-16, default: 1)."},"num_inference_steps":{"type":"integer","description":"Denoising steps (1-200)."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed for reproducibility."},"output_path":{"type":"string","description":"Optional local file path to save the generated PNG."}},"required":["prompt"]},"annotations":{"title":"Generate Image","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
+    R"({"name":"edit_image","description":"Edit an existing image using prompt guidance and an optional mask.","inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"Base64 or data-URI encoded input image."},"image_path":{"type":"string","description":"Optional local file path to the input image."},"prompt":{"type":"string","description":"Description of the desired modification."},"model":{"type":"string","description":"Image model name (default: 'image')."},"mask":{"type":"string","description":"Optional base64 or data-URI encoded mask image."},"mask_path":{"type":"string","description":"Optional local file path to the mask image."},"negative_prompt":{"type":"string","description":"Negative prompt."},"size":{"type":"string","description":"Target dimensions WxH."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed."},"output_path":{"type":"string","description":"Optional local file path to save the edited PNG."}},"required":["prompt"]},"annotations":{"title":"Edit Image","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
+    R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI WAV reference audio for voice cloning; refused unless the model binds a speaker encoder."},"reference_audio_path":{"type":"string","description":"Optional local file path to WAV reference audio."},"reference_text":{"type":"string","description":"Optional transcript of the reference audio (in-context cloning; needs reference_audio and a bound reference codec)."},"output_path":{"type":"string","description":"Optional local file path to save the synthesized WAV."}},"required":["input"]},"annotations":{"title":"Generate Speech","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
+    R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded WAV audio."},"file_path":{"type":"string","description":"Optional local file path to the WAV audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":[]},"annotations":{"title":"Transcribe Audio","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
+    R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"duration_seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."},"image_path":{"type":"string","description":"Optional local file path to initial frame."}},"required":["prompt"]},"annotations":{"title":"Generate Video","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
+    R"({"name":"get_video_status","description":"Check the status of a video generation job and optionally retrieve or save video content.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."},"include_content":{"type":"boolean","description":"Fetch video MP4 content if completed (default: true)."},"output_path":{"type":"string","description":"Optional local file path to save the completed MP4."}},"required":["id"]},"annotations":{"title":"Get Video Status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
+    R"({"name":"cancel_video","description":"Cancel and delete a queued or running video generation job.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."}},"required":["id"]},"annotations":{"title":"Cancel Video","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})"
     R"(]})";
+
+std::string HandleListMediaModels(std::string_view id_raw, const McpMediaOptions& options,
+                                  const HttpPostFn& http) {
+  auto resp = http ? http("GET", "/v1/models", "", "")
+                   : DefaultHttpTransport(options, "GET", "/v1/models", "", "");
+  if (!resp) {
+    return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
+  }
+  if (resp->first != 200) {
+    return ResponseError(id_raw, resp->first, resp->second);
+  }
+  auto doc = base::json::Parse(resp->second);
+  if (!doc || !doc->root().is_object()) {
+    return MakeMcpTextError(id_raw, "invalid JSON from /v1/models");
+  }
+  auto data = doc->root().find("data");
+  std::string out = R"({"models":[)";
+  bool first = true;
+  if (data && data->is_array()) {
+    for (std::size_t i = 0; i < data->size(); ++i) {
+      const auto item = data->at(i);
+      if (!item.is_object()) continue;
+      bool is_media = false;
+      if (auto kind = item.find("kind"); kind && kind->is_string()) {
+        const std::string k = LowerAscii(kind->string());
+        if (k.find("image") != std::string::npos || k.find("video") != std::string::npos ||
+            k.find("speech") != std::string::npos || k.find("tts") != std::string::npos ||
+            k.find("stt") != std::string::npos || k.find("transcription") != std::string::npos ||
+            k.find("audio") != std::string::npos) {
+          is_media = true;
+        }
+      }
+      if (!is_media) {
+        if (auto arch = item.find("architecture"); arch && arch->is_object()) {
+          if (auto out_m = arch->find("output_modalities"); out_m && out_m->is_array()) {
+            for (std::size_t j = 0; j < out_m->size(); ++j) {
+              if (!out_m->at(j).is_string()) continue;
+              const std::string om = LowerAscii(out_m->at(j).string());
+              if (om == "image" || om == "video" || om == "audio") is_media = true;
+            }
+          }
+        }
+      }
+      if (!is_media) {
+        if (auto mods = item.find("modalities"); mods && mods->is_array()) {
+          for (std::size_t j = 0; j < mods->size(); ++j) {
+            if (!mods->at(j).is_string()) continue;
+            const std::string m = LowerAscii(mods->at(j).string());
+            if (m == "image_gen" || m == "video_gen" || m == "tts" || m == "stt" ||
+                m == "speech" || m == "transcription" || m == "image_generation" ||
+                m == "video_generation") {
+              is_media = true;
+            }
+          }
+        }
+      }
+      if (!is_media) continue;
+      if (!first) out += ",";
+      first = false;
+      base::json::AppendValue(item, out);
+    }
+  }
+  out += "]}";
+  std::string content = R"([{"type":"text","text":)";
+  base::json::AppendQuoted(out, content);
+  content += "}]";
+  return MakeMcpToolResult(id_raw, content, false);
+}
 
 std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value& args,
                                 const McpMediaOptions& options, const HttpPostFn& http) {
@@ -240,7 +420,23 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
     return MakeMcpTextError(id_raw, "missing data array in response: " + resp->second);
   }
 
-  std::string summary = "Generated " + std::to_string(data_val->size()) + " image(s).";
+  std::string saved_note;
+  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
+      !out_path->string().empty() && data_val->size() > 0) {
+    if (auto b64 = data_val->at(0).find("b64_json"); b64 && b64->is_string()) {
+      auto decoded = base::Base64Decode(b64->string(), kMaxLocalFileBytes);
+      if (!decoded) {
+        return MakeMcpTextError(id_raw, "failed to decode generated image: " + decoded.error());
+      }
+      auto wrote = WriteLocalFileBytes(out_path->string(), *decoded);
+      if (!wrote) {
+        return MakeMcpTextError(id_raw, wrote.error());
+      }
+      saved_note = std::format(" Saved to {}.", out_path->string());
+    }
+  }
+
+  std::string summary = "Generated " + std::to_string(data_val->size()) + " image(s)." + saved_note;
   if (auto adj = doc->root().find("size_adjustment_log");
       adj && adj->is_string() && !adj->string().empty()) {
     summary += " Note: " + std::string(adj->string());
@@ -265,9 +461,9 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
 
 std::string HandleEditImage(std::string_view id_raw, const base::json::Value& args,
                             const McpMediaOptions& options, const HttpPostFn& http) {
-  auto img_val = args.find("image");
-  if (!img_val || !img_val->is_string() || img_val->string().empty()) {
-    return MakeMcpTextError(id_raw, "image is required");
+  auto img_res = ResolveInputMedia(args, "image", "image_path", true);
+  if (!img_res) {
+    return MakeMcpTextError(id_raw, img_res.error());
   }
   auto prompt_val = args.find("prompt");
   if (!prompt_val || !prompt_val->is_string() || prompt_val->string().empty()) {
@@ -275,7 +471,7 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   }
 
   std::string body = "{\"image\":";
-  base::json::AppendQuoted(img_val->string(), body);
+  base::json::AppendQuoted(*img_res, body);
   body += ",\"prompt\":";
   base::json::AppendQuoted(prompt_val->string(), body);
 
@@ -287,9 +483,13 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   base::json::AppendQuoted(model, body);
   body += R"(,"response_format":"b64_json")";
 
-  if (auto mask = args.find("mask"); mask && mask->is_string()) {
+  auto mask_res = ResolveInputMedia(args, "mask", "mask_path", false);
+  if (!mask_res) {
+    return MakeMcpTextError(id_raw, mask_res.error());
+  }
+  if (!mask_res->empty()) {
     body += ",\"mask\":";
-    base::json::AppendQuoted(mask->string(), body);
+    base::json::AppendQuoted(*mask_res, body);
   }
   if (auto np = args.find("negative_prompt"); np && np->is_string()) {
     body += ",\"negative_prompt\":";
@@ -334,7 +534,24 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
     return MakeMcpTextError(id_raw, "missing data array in response: " + resp->second);
   }
 
-  std::string summary = "Edited image (" + std::to_string(data_val->size()) + " result(s)).";
+  std::string saved_note;
+  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
+      !out_path->string().empty() && data_val->size() > 0) {
+    if (auto b64 = data_val->at(0).find("b64_json"); b64 && b64->is_string()) {
+      auto decoded = base::Base64Decode(b64->string(), kMaxLocalFileBytes);
+      if (!decoded) {
+        return MakeMcpTextError(id_raw, "failed to decode edited image: " + decoded.error());
+      }
+      auto wrote = WriteLocalFileBytes(out_path->string(), *decoded);
+      if (!wrote) {
+        return MakeMcpTextError(id_raw, wrote.error());
+      }
+      saved_note = std::format(" Saved to {}.", out_path->string());
+    }
+  }
+
+  std::string summary =
+      "Edited image (" + std::to_string(data_val->size()) + " result(s))." + saved_note;
   std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(summary, content);
   content += "}";
@@ -387,6 +604,15 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
     body += std::format(",\"{}\":", field);
     base::json::AppendQuoted(ref->string(), body);
   }
+  if (!args.find("reference_audio")) {
+    if (auto ref_p = args.find("reference_audio_path");
+        ref_p && ref_p->is_string() && !ref_p->string().empty()) {
+      auto b64 = ReadLocalFileAsBase64(ref_p->string());
+      if (!b64) return MakeMcpTextError(id_raw, b64.error());
+      body += ",\"reference_audio\":";
+      base::json::AppendQuoted(*b64, body);
+    }
+  }
   body += "}";
 
   auto resp =
@@ -399,9 +625,19 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
     return ResponseError(id_raw, resp->first, resp->second);
   }
 
-  std::string b64 = base::Base64Encode(std::span<const std::uint8_t>(
-      reinterpret_cast<const std::uint8_t*>(resp->second.data()), resp->second.size()));
-  std::string summary = std::format("Synthesized audio ({} bytes).", resp->second.size());
+  const std::span<const std::uint8_t> audio_bytes(
+      reinterpret_cast<const std::uint8_t*>(resp->second.data()), resp->second.size());
+  std::string saved_note;
+  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
+      !out_path->string().empty()) {
+    auto wrote = WriteLocalFileBytes(out_path->string(), audio_bytes);
+    if (!wrote) return MakeMcpTextError(id_raw, wrote.error());
+    saved_note = std::format(" Saved to {}.", out_path->string());
+  }
+
+  std::string b64 = base::Base64Encode(audio_bytes);
+  std::string summary =
+      std::format("Synthesized audio ({} bytes).{}", resp->second.size(), saved_note);
 
   std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(summary, content);
@@ -413,13 +649,13 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
 
 std::string HandleTranscribeAudio(std::string_view id_raw, const base::json::Value& args,
                                   const McpMediaOptions& options, const HttpPostFn& http) {
-  auto file_val = args.find("file");
-  if (!file_val || !file_val->is_string() || file_val->string().empty()) {
-    return MakeMcpTextError(id_raw, "file is required");
+  auto file_res = ResolveInputMedia(args, "file", "file_path", true);
+  if (!file_res) {
+    return MakeMcpTextError(id_raw, file_res.error());
   }
 
   std::string body = "{\"file\":";
-  base::json::AppendQuoted(file_val->string(), body);
+  base::json::AppendQuoted(*file_res, body);
 
   std::string model = "whisper";
   if (auto m = args.find("model"); m && m->is_string() && !m->string().empty()) {
@@ -500,9 +736,11 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
     }
     body += ",\"seed\":" + std::to_string(*u);
   }
-  if (auto img = args.find("image"); img && img->is_string()) {
+  auto img_res = ResolveInputMedia(args, "image", "image_path", false);
+  if (!img_res) return MakeMcpTextError(id_raw, img_res.error());
+  if (!img_res->empty()) {
     body += ",\"image\":";
-    base::json::AppendQuoted(img->string(), body);
+    base::json::AppendQuoted(*img_res, body);
   }
   body += "}";
 
@@ -524,22 +762,10 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
 std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Value& args,
                                  const McpMediaOptions& options, const HttpPostFn& http) {
   auto job_id_val = args.find("id");
-  if (!job_id_val || !job_id_val->is_string() || job_id_val->string().empty()) {
-    return MakeMcpTextError(id_raw, "id is required");
-  }
-  const std::string_view raw_job_id = job_id_val->string();
-  if (raw_job_id.size() > 128) {
+  if (!job_id_val || !job_id_val->is_string() || !IsValidVideoJobId(job_id_val->string())) {
     return MakeMcpTextError(id_raw, "invalid video job id");
   }
-  for (const char ch : raw_job_id) {
-    const auto c = static_cast<unsigned char>(ch);
-    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                       c == '_' || c == '-' || c == '.';
-    if (!valid) {
-      return MakeMcpTextError(id_raw, "invalid video job id");
-    }
-  }
-  std::string job_id(raw_job_id);
+  std::string job_id(job_id_val->string());
 
   bool include_content = true;
   if (auto inc = args.find("include_content"); inc && inc->is_bool()) {
@@ -573,9 +799,15 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
     auto content_resp = http ? http("GET", content_path, "", "")
                              : DefaultHttpTransport(options, "GET", content_path, "", "");
     if (content_resp && content_resp->first == 200) {
-      std::string b64 = base::Base64Encode(std::span<const std::uint8_t>(
+      const std::span<const std::uint8_t> vbytes(
           reinterpret_cast<const std::uint8_t*>(content_resp->second.data()),
-          content_resp->second.size()));
+          content_resp->second.size());
+      if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
+          !out_path->string().empty()) {
+        auto wrote = WriteLocalFileBytes(out_path->string(), vbytes);
+        if (!wrote) return MakeMcpTextError(id_raw, wrote.error());
+      }
+      std::string b64 = base::Base64Encode(vbytes);
       std::string content = R"([{"type":"text","text":)";
       base::json::AppendQuoted(resp->second, content);
       content += R"(},{"type":"resource","resource":{"uri":)";
@@ -593,13 +825,26 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   return MakeMcpToolResult(id_raw, content, false);
 }
 
-// ASCII case-insensitive prefix test (strncasecmp over a sized view).
-bool HasPrefixNoCase(std::string_view text, std::string_view prefix) {
-  return text.size() >= prefix.size() &&
-         std::ranges::equal(text.substr(0, prefix.size()), prefix, [](char a, char b) {
-           return std::tolower(static_cast<unsigned char>(a)) ==
-                  std::tolower(static_cast<unsigned char>(b));
-         });
+std::string HandleCancelVideo(std::string_view id_raw, const base::json::Value& args,
+                              const McpMediaOptions& options, const HttpPostFn& http) {
+  auto job_id_val = args.find("id");
+  if (!job_id_val || !job_id_val->is_string() || !IsValidVideoJobId(job_id_val->string())) {
+    return MakeMcpTextError(id_raw, "invalid video job id");
+  }
+  const std::string path = "/v1/videos/" + std::string(job_id_val->string());
+  auto resp =
+      http ? http("DELETE", path, "", "") : DefaultHttpTransport(options, "DELETE", path, "", "");
+  if (!resp) {
+    return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
+  }
+  if (resp->first != 200 && resp->first != 204) {
+    return ResponseError(id_raw, resp->first, resp->second);
+  }
+  const std::string out = resp->second.empty() ? R"({"status":"cancelled"})" : resp->second;
+  std::string content = R"([{"type":"text","text":)";
+  base::json::AppendQuoted(out, content);
+  content += "}]";
+  return MakeMcpToolResult(id_raw, content, false);
 }
 
 }  // namespace
@@ -618,229 +863,75 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
       has_ctl_or_space(options.api_key, false)) {
     return std::unexpected("HTTP request header or target contains control characters");
   }
-  std::string_view ep = options.endpoint;
-  if (ep.starts_with("http://")) {
-    ep.remove_prefix(7);
-  } else if (ep.starts_with("https://")) {
-    return std::unexpected("https endpoints are not supported by the local mcp transport");
-  }
-  std::string_view host_port = ep;
-  std::string_view base_path;
-  if (auto slash = ep.find('/'); slash != std::string_view::npos) {
-    host_port = ep.substr(0, slash);
-    base_path = ep.substr(slash);
-    while (base_path.ends_with('/')) {
-      base_path.remove_suffix(1);
-    }
+  if (!options.endpoint.starts_with("http://") && !options.endpoint.starts_with("https://")) {
+    return std::unexpected("endpoint must start with http:// or https://");
   }
 
-  std::string host;
-  std::string port = "80";
-  if (host_port.starts_with('[')) {
-    auto close_bracket = host_port.find(']');
-    if (close_bracket == std::string_view::npos) {
-      return std::unexpected("malformed ipv6 address in endpoint");
-    }
-    host = std::string(host_port.substr(1, close_bracket - 1));
-    if (close_bracket + 1 < host_port.size() && host_port[close_bracket + 1] == ':') {
-      port = std::string(host_port.substr(close_bracket + 2));
-    }
-  } else {
-    auto colon = host_port.rfind(':');
-    if (colon != std::string_view::npos) {
-      host = std::string(host_port.substr(0, colon));
-      port = std::string(host_port.substr(colon + 1));
-    } else {
-      host = std::string(host_port);
-    }
+  EnsureCurlInit();
+  CurlHandle curl(curl_easy_init());
+  if (!curl) {
+    return std::unexpected("curl_easy_init failed");
   }
 
-  std::string req_path;
-  if (!base_path.empty()) {
-    req_path.append(base_path);
+  std::string url = options.endpoint;
+  while (url.size() > 1 && url.ends_with('/')) {
+    url.pop_back();
   }
   if (!path.starts_with('/')) {
-    req_path.push_back('/');
+    url.push_back('/');
   }
-  req_path.append(path);
+  url.append(path);
 
-  struct addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
-
-  struct addrinfo* res = nullptr;
-  int gai = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
-  if (gai != 0 || res == nullptr) {
-    return std::unexpected(
-        std::format("failed to resolve endpoint host {}: {}", host, ::gai_strerror(gai)));
-  }
-
-  int fd = -1;
-  for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-    fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) continue;
-
-    if (options.timeout_seconds > 0) {
-      struct timeval tv{};
-      tv.tv_sec = options.timeout_seconds;
-      tv.tv_usec = 0;
-      (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    }
-
-    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-      break;
-    }
-    ::close(fd);
-    fd = -1;
-  }
-  ::freeaddrinfo(res);
-
-  if (fd < 0) {
-    return std::unexpected(std::format("failed to connect to {}:{}", host, port));
-  }
-
-  const std::string host_header = host.find(':') != std::string::npos
-                                      ? std::format("[{}]:{}", host, port)
-                                      : std::format("{}:{}", host, port);
-  std::string req = std::format(
-      "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: llmp-mcp-media\r\nConnection: close\r\n", method,
-      req_path, host_header);
+  CurlSlist headers;
   if (!content_type.empty()) {
-    req.append(std::format("Content-Type: {}\r\n", content_type));
+    const std::string h = std::format("Content-Type: {}", content_type);
+    headers.reset(curl_slist_append(headers.release(), h.c_str()));
   }
-  req.append(std::format("Content-Length: {}\r\n", body.size()));
   if (!options.api_key.empty()) {
-    req.append(std::format("Authorization: Bearer {}\r\n", options.api_key));
-  }
-  req.append("\r\n");
-  req.append(body);
-
-  std::size_t total_sent = 0;
-  while (total_sent < req.size()) {
-    ssize_t n = platform::SendNoSignal(fd, req.data() + total_sent, req.size() - total_sent,
-                                       /*wait=*/true);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      const int err = errno;
-      ::close(fd);
-      return std::unexpected("socket send error: " +
-                             std::error_code(err, std::generic_category()).message());
-    }
-    if (n == 0) {
-      ::close(fd);
-      return std::unexpected("socket send error: connection closed");
-    }
-    total_sent += static_cast<std::size_t>(n);
+    const std::string h = std::format("Authorization: Bearer {}", options.api_key);
+    headers.reset(curl_slist_append(headers.release(), h.c_str()));
   }
 
-  std::string raw;
-  std::array<char, 8192> buf{};
-  while (true) {
-    ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      const int err = errno;
-      ::close(fd);
-      return std::unexpected("socket recv error: " +
-                             std::error_code(err, std::generic_category()).message());
-    }
-    if (n == 0) break;
-    raw.append(buf.data(), static_cast<std::size_t>(n));
-  }
-  ::close(fd);
+  CurlBuffer buf;
+  std::array<char, CURL_ERROR_SIZE> errbuf{};
 
-  auto head_end = raw.find("\r\n\r\n");
-  std::size_t body_start = head_end != std::string::npos ? head_end + 4 : std::string::npos;
-  if (head_end == std::string::npos) {
-    head_end = raw.find("\n\n");
-    if (head_end != std::string::npos) {
-      body_start = head_end + 2;
-    }
+  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+  curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+  curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, std::string(method).c_str());
+  if (!body.empty() || method == "POST" || method == "PUT") {
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.data());
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
+                     static_cast<curl_off_t>(body.size()));
   }
-  if (head_end == std::string::npos) {
-    return std::unexpected("malformed HTTP response (no header terminator)");
+  if (headers) {
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
   }
+  curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "llmp-mcp-media");
+  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 30L);
+  if (options.timeout_seconds > 0) {
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, static_cast<long>(options.timeout_seconds));
+  }
+  if (!options.ca_cert_path.empty()) {
+    curl_easy_setopt(curl.get(), CURLOPT_CAINFO, options.ca_cert_path.c_str());
+  }
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, CurlWriteCallback);
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &buf);
+  curl_easy_setopt(curl.get(), CURLOPT_ERRORBUFFER, errbuf.data());
 
-  std::string_view headers = std::string_view(raw).substr(0, head_end);
-  std::string_view resp_body = std::string_view(raw).substr(body_start);
-
-  auto first_line_end = headers.find("\r\n");
-  if (first_line_end == std::string_view::npos) first_line_end = headers.find('\n');
-  std::string_view first_line = headers.substr(0, first_line_end);
-  auto space1 = first_line.find(' ');
-  if (space1 == std::string_view::npos) {
-    return std::unexpected("malformed status line in HTTP response");
+  const CURLcode rc = curl_easy_perform(curl.get());
+  if (buf.overflow) {
+    return std::unexpected("HTTP response exceeded maximum allowed size");
   }
-  std::string_view status_part = first_line.substr(space1 + 1);
-  int status_code = 0;
-  auto [p, ec] =
-      std::from_chars(status_part.data(), status_part.data() + status_part.size(), status_code);
-  if (ec != std::errc() || status_code < 100 || status_code > 599) {
-    return std::unexpected("invalid status code in HTTP response");
+  if (rc != CURLE_OK) {
+    const std::string msg =
+        errbuf[0] != '\0' ? std::string(errbuf.data()) : std::string(curl_easy_strerror(rc));
+    return std::unexpected(msg);
   }
-
-  bool is_chunked = false;
-  for (std::size_t i = 0; i + 18 <= headers.size(); ++i) {
-    if ((i == 0 && HasPrefixNoCase(headers, "transfer-encoding:")) ||
-        (headers[i] == '\n' && i + 19 <= headers.size() &&
-         HasPrefixNoCase(headers.substr(i + 1), "transfer-encoding:"))) {
-      std::size_t val_start = i + (i == 0 ? 18 : 19);
-      auto line_end = headers.find('\n', val_start);
-      std::string_view val =
-          headers.substr(val_start, line_end == std::string_view::npos ? std::string_view::npos
-                                                                       : line_end - val_start);
-      for (std::size_t j = 0; j + 7 <= val.size(); ++j) {
-        if (HasPrefixNoCase(val.substr(j), "chunked")) {
-          is_chunked = true;
-          break;
-        }
-      }
-      if (is_chunked) break;
-    }
-  }
-  if (is_chunked) {
-    auto decoded = DecodeChunkedBody(resp_body);
-    if (!decoded) {
-      return std::unexpected(decoded.error());
-    }
-    return std::pair<int, std::string>{status_code, std::move(*decoded)};
-  }
-
-  for (std::size_t i = 0; i + 15 < headers.size(); ++i) {
-    if (HasPrefixNoCase(headers.substr(i), "\ncontent-length:") ||
-        (i == 0 && HasPrefixNoCase(headers, "content-length:"))) {
-      std::size_t val_start = i + (headers[i] == '\n' ? 16 : 15);
-      auto line_end = headers.find('\n', val_start);
-      std::size_t val_end = line_end == std::string_view::npos ? headers.size() : line_end;
-      while (val_start < val_end && (headers[val_start] == ' ' || headers[val_start] == '\t')) {
-        ++val_start;
-      }
-      while (val_end > val_start && (headers[val_end - 1] == '\r' || headers[val_end - 1] == ' ' ||
-                                     headers[val_end - 1] == '\t')) {
-        --val_end;
-      }
-      std::size_t length = 0;
-      auto [ptr, err] =
-          std::from_chars(headers.data() + val_start, headers.data() + val_end, length);
-      if (err != std::errc() || ptr != headers.data() + val_end) {
-        return std::unexpected("invalid Content-Length in HTTP response");
-      }
-      if (method != "HEAD" && status_code != 204 && status_code != 304) {
-        if (resp_body.size() < length) {
-          return std::unexpected(std::format(
-              "truncated HTTP response body: received {} of {} bytes", resp_body.size(), length));
-        }
-        if (resp_body.size() > length) {
-          resp_body = resp_body.substr(0, length);
-        }
-      }
-      break;
-    }
-  }
-
-  return std::pair<int, std::string>{status_code, std::string(resp_body)};
+  long http_code = 0;
+  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_code);
+  return std::pair<int, std::string>{static_cast<int>(http_code), std::move(buf.body)};
 }
 
 std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
@@ -922,13 +1013,14 @@ std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
     }
     std::string_view name = name_val->string();
 
-    base::json::Value args = params->member(0);  // placeholder
+    base::json::Value args = *params;
     if (auto a = params->find("arguments"); a && a->is_object()) {
       args = *a;
-    } else {
-      args = *params;  // empty fallback
     }
 
+    if (name == "list_media_models") {
+      return HandleListMediaModels(id_raw, options, transport);
+    }
     if (name == "generate_image") {
       return HandleGenerateImage(id_raw, args, options, transport);
     }
@@ -946,6 +1038,9 @@ std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
     }
     if (name == "get_video_status") {
       return HandleGetVideoStatus(id_raw, args, options, transport);
+    }
+    if (name == "cancel_video") {
+      return HandleCancelVideo(id_raw, args, options, transport);
     }
 
     return MakeMcpTextError(id_raw, std::format("unknown tool: {}", name));
@@ -970,6 +1065,10 @@ int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE
   if (const char* env_key = std::getenv("LLMP_API_KEY"); env_key && *env_key) {
     options.api_key = env_key;
   }
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  if (const char* env_ca = std::getenv("LLMP_CA_CERT"); env_ca && *env_ca) {
+    options.ca_cert_path = env_ca;
+  }
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     if (args[i] == "--help" || args[i] == "-h") {
@@ -989,6 +1088,12 @@ int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE
         return kExitUsage;
       }
       options.api_key = std::string(args[++i]);
+    } else if (args[i] == "--ca-cert") {
+      if (i + 1 >= args.size() || args[i + 1].empty()) {
+        (void)std::fwrite("llmp: --ca-cert needs a PATH\n", 1, 30, err);
+        return kExitUsage;
+      }
+      options.ca_cert_path = std::string(args[++i]);
     } else if (args[i] == "--timeout") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
         (void)std::fwrite(

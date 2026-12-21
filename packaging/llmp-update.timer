@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs llmp-update.service once a day with randomized jitter (M3.11).
+# Automatic no-op inside Docker/OCI containers. Disable with:
+#   llmp config set service.auto_update false
+# or: systemctl disable --now llmp-update.timer
+
+[Unit]
+Description=Daily idle-only automatic update check for llmpalooza
+Documentation=https://github.com/pmeenan/llmp
+ConditionVirtualization=!container
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

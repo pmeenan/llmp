@@ -125,6 +125,30 @@ std::expected<TokenLoadResult, std::string> LoadHfToken(
     if (std::filesystem::is_regular_file(*dotenv_path, ec) && !ec) {
       result.warning = CheckModeWarning(*dotenv_path);
       result.token = ReadDotenvToken(*dotenv_path);
+      if (result.token) {
+        return result;
+      }
+    }
+  }
+  // Fallback to XDG default token path written by `llmp auth hf set`.
+  std::optional<std::filesystem::path> xdg_token_path;
+  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] != '\0') {
+    xdg_token_path = std::filesystem::path(xdg) / "llmp" / "hf_token";
+  } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+    xdg_token_path = std::filesystem::path(home) / ".config" / "llmp" / "hf_token";
+  }
+  if (xdg_token_path) {
+    struct stat st{};
+    if (::lstat(xdg_token_path->c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+      if ((st.st_mode & 0077) != 0) {
+        result.warning = CheckModeWarning(*xdg_token_path);
+        return result;
+      }
+      auto tok = ReadTokenFile(*xdg_token_path);
+      if (!tok) {
+        return std::unexpected(tok.error());
+      }
+      result.token = std::move(*tok);
     }
   }
   return result;

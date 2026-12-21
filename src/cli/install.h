@@ -10,9 +10,14 @@
 
 namespace llmp::cli {
 
-// `llmp install <hf-repo>[@rev] [--store DIR] [--archive DIR] [--quant GLOB]
-//               [--init-root] [--config FILE] [--endpoint URL] [--archive-only]`
-int Install(std::span<const std::string_view> args, std::FILE* out, std::FILE* err);
+// `llmp install <short-name|hf-repo[@rev]|local-path> [--store DIR] [--archive DIR]
+//               [--quant GLOB] [--init-root] [--config FILE] [--endpoint URL]
+//               [--archive-only] [--no-cache] [--hf-cache DIR] [--background]
+//               [--management-url URL] [--yes]`
+// When `archive_only_default` is true (used by `llmp download` / `llmp archive`),
+// skips native import and only downloads/archives.
+int Install(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
+            bool archive_only_default = false);
 
 }  // namespace llmp::cli
 

@@ -193,10 +193,50 @@ class Derive(Case):
         repo.git("checkout", "-q", "main")
         repo.commit()
         repo.tag("v0.5.0", annotated=False)  # lightweight
-        for name in ("v0.2.0-rc.1", "v01.0.0", "v1.0", "v1.0.0.0", "0.4.0", "release/v0.3.0", "v1.0.0+build",
+        for name in ("v0.2.0-alpha.1", "v0.2.0-beta", "v0.2.0-rc.01", "v0.2.0-rc.1+build", "v01.0.0", "v1.0",
+                     "v1.0.0.0", "0.4.0", "release/v0.3.0", "v1.0.0+build",
                      "v9.1.0;x"):  # `;` is CMake's list separator
             repo.tag(name)
         self.assertEqual(self.derive(repo.path, "0.1.0"), self.dev(repo, "0.1.0", 2))
+
+    def test_prerelease_tags(self):
+        repo = self.repo()
+        repo.commit()
+        repo.tag("v0.2.0-beta.1")
+        self.assertEqual(self.derive(repo.path, "0.2.0"), {
+            "product": "0.2.0-beta.1", "debian": "0.2.0~beta.1-1",
+            "commit": repo.head(), "modified": False, "origin": "git"})
+        self.refuse(repo.path, "0.1.0", "HEAD is the release tag v0.2.0-beta.1, but project(VERSION) is 0.1.0")
+        (repo.path / "file.txt").write_text("edited\n")
+        self.assertEqual(self.derive(repo.path, "0.2.0"), {
+            "product": f"0.2.0-beta.1.dev.0+g{repo.short()}.dirty",
+            "debian": f"0.2.0~beta.1.dev.0+g{repo.short()}.dirty-1",
+            "commit": repo.head(), "modified": True, "origin": "git"})
+        repo.git("reset", "-q", "--hard")
+        repo.commit()
+        self.assertEqual(self.derive(repo.path, "0.2.0"), {
+            "product": f"0.2.0-beta.1.dev.1+g{repo.short()}",
+            "debian": f"0.2.0~beta.1.dev.1+g{repo.short()}-1",
+            "commit": repo.head(), "modified": False, "origin": "git"})
+        self.assertEqual(self.derive(repo.path, "0.3.0"), self.dev(repo, "0.3.0", 1))
+        self.refuse(repo.path, "0.1.9", "below the last prerelease tag v0.2.0-beta.1")
+
+    def test_prerelease_precedence(self):
+        repo = self.repo()
+        repo.commit()
+        repo.tag("v0.2.0-beta.2")
+        repo.commit()
+        repo.tag("v0.2.0-beta.10")
+        self.assertEqual(self.derive(repo.path, "0.2.0")["debian"], "0.2.0~beta.10-1")
+        repo.commit()
+        repo.tag("v0.2.0-rc.1")
+        repo.commit()
+        repo.tag("v0.2.0-beta.99")  # lower precedence than rc.1 on a later commit
+        self.assertEqual(self.derive(repo.path, "0.2.0")["product"],
+                         f"0.2.0-rc.1.dev.1+g{repo.short()}")
+        repo.commit()
+        repo.tag("v0.2.0")
+        self.assertEqual(self.derive(repo.path, "0.2.0")["debian"], "0.2.0-1")
 
     def test_highest_release_tag_counts(self):
         repo = self.repo()
@@ -272,7 +312,11 @@ class Derive(Case):
     @unittest.skipUnless(shutil.which("dpkg"), "needs dpkg")
     def test_debian_versions_sort_as_releases_do(self):
         ordered = ["0.1.0~dev+unknown-1", "0.1.0~dev.0+g0123456789ab.dirty-1", "0.1.0~dev.9+gffffffffffff-1",
-                   "0.1.0~dev.10+g000000000000-1", "0.1.0-1", "0.1.1~dev.1+g0123456789ab-1", "0.1.1-1"]
+                   "0.1.0~dev.10+g000000000000-1", "0.1.0-1",
+                   "0.2.0~beta.1-1", "0.2.0~beta.1.dev.0+g0123456789ab.dirty-1",
+                   "0.2.0~beta.1.dev.1+g0123456789ab-1", "0.2.0~beta.2-1", "0.2.0~beta.10-1",
+                   "0.2.0~rc.1-1", "0.2.0~rc.1.dev.1+g0123456789ab-1", "0.2.0-1",
+                   "0.2.1~dev.1+g0123456789ab-1", "0.2.1-1"]
         for lower, higher in zip(ordered, ordered[1:]):
             result = subprocess.run(["dpkg", "--compare-versions", lower, "lt", higher])
             self.assertEqual(result.returncode, 0, f"{lower} < {higher}")

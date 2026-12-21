@@ -77,8 +77,20 @@ struct ArchiveInstallRequest {
   HfClientOptions client_options;
   std::uint64_t reserve_bytes = kDefaultArchiveReserveBytes;
   std::optional<std::uint64_t> available_space_override;  // for deterministic testing
+  std::optional<HfRevisionInfo> prefetched_revision;      // skip duplicate API fetch if set
   std::function<void(std::string_view file, std::uint64_t done, std::uint64_t total)> progress;
 };
+
+struct ArchiveVariant {
+  std::string id;
+  std::string role = "weights";
+  std::vector<std::string> files;
+  std::uint64_t bytes = 0;
+};
+
+// Groups selectable weight/projector variants in `rev` (GGUF per-variant,
+// safetensors under `*` or parent directory).
+std::vector<ArchiveVariant> ListArchiveVariants(const HfRevisionInfo& rev);
 
 struct ArchiveInstallResult {
   std::string repo;

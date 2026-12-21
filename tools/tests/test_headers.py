@@ -69,6 +69,10 @@ class Check(unittest.TestCase):
             "exp/requirements-extra.txt": HASH_HEADER + "pkg==1\n",
             "toolchains/prerequisites/ubuntu.txt": HASH_HEADER,
             ".clang-tidy": HASH_HEADER,
+            "packaging/llmp.1": f'.\\" {COPYRIGHT}\n.\\" {LICENSE}\n.TH LLMP 1\n',
+            "packaging/llmp-update.service": HASH_HEADER,
+            "packaging/llmp-update.timer": HASH_HEADER,
+            ".github/workflows/release.yml": HASH_HEADER,
         }), [])
 
     def test_a_missing_tag_is_named(self):
@@ -91,12 +95,18 @@ class Check(unittest.TestCase):
 
     def test_a_file_that_cannot_hold_a_comment_needs_a_sidecar(self):
         files = {"data.json": "{}", "fix.patch": "--- a\n", "NOTICE": "text\n", "mise.lock": "[tools]\n",
-                 "notes.txt": "text\n"}
+                 "notes.txt": "text\n", "conffiles": "/etc/llmp/llmp.toml\n"}
         problems = self.check(files)
-        self.assertEqual(len(problems), 5)
+        self.assertEqual(len(problems), 6)
         self.assertTrue(all("needs a" in p and "sidecar" in p for p in problems))
         sidecars = {f"{n}.license": f"{COPYRIGHT}\n{LICENSE}\n" for n in files}
         self.assertEqual(self.check({**files, **sidecars}), [])
+
+    def test_roff_man_page_requires_roff_comment_header(self):
+        problems = self.check({"llmp.1": HASH_HEADER + ".TH LLMP 1\n"})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("llmp.1: no SPDX-FileCopyrightText or SPDX-License-Identifier tag on a .\\\" comment line",
+                      problems[0])
 
     def test_a_sidecar_may_not_replace_a_possible_header_or_outlive_its_file(self):
         problems = self.check({"a.py": HASH_HEADER, "a.py.license": "x\n", "gone.json.license": "x\n"})

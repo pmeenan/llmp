@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Docker Compose configuration for llmpalooza (D-098, M3.11).
+# Keeps the host NVIDIA driver, uses the io_uring-enabled seccomp profile
+# (never seccomp=unconfined), lifts memlock for CUDA/RDMA, and bind-mounts
+# /var/lib/llmp from a local ext4/XFS/Btrfs filesystem (not overlayfs).
+
+services:
+  llmp:
+    image: ghcr.io/pmeenan/llmp:beta
+    container_name: llmp
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - seccomp=./llmp-seccomp.json
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - /var/lib/llmp:/var/lib/llmp
+      - /etc/llmp:/etc/llmp:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

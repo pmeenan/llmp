@@ -406,6 +406,7 @@ std::optional<LoopbackUpstream> ParseLoopbackUpstream(std::string_view url) {
 
 bool IsSafeMcpForwardHeader(std::string_view lower_name) {
   return lower_name == "content-type" || lower_name == "accept" ||
+         lower_name == "authorization" || lower_name == "x-api-key" ||
          lower_name == "mcp-session-id" || lower_name == "last-event-id" ||
          lower_name == "mcp-protocol-version";
 }
@@ -923,7 +924,7 @@ void Server::HandleMcpProxy(Connection& c, std::shared_ptr<Channel> channel,
                        std::array<char, 8192> chunk{};
                        std::size_t head_end = std::string::npos;
                        const auto header_deadline =
-                           std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                           std::chrono::steady_clock::now() + std::chrono::seconds(300);
                        bool header_timed_out = false;
                        while (head_end == std::string::npos) {
                          if (stop.stop_requested() || is_gone()) return;

@@ -13,6 +13,9 @@
 
 #include "base/build_info.h"
 #include "base/report.h"
+#include "cli/auth.h"
+#include "cli/catalog.h"
+#include "cli/config_cmd.h"
 #include "cli/doctor.h"
 #include "cli/import.h"
 #include "cli/install.h"
@@ -27,37 +30,64 @@ namespace {
 
 constexpr std::string_view kUsage =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp catalog [--json] [--all] [--budget-gib N]\n"
+    "       llmp auth hf [set|status|clear] [--stdin] | key [create|revoke|list]\n"
+    "       llmp config [show|get|set|unset|check|reset|tailscale]\n"
+    "       llmp model [enable|disable|set|default|alias]\n"
     "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
-    "       llmp install <org>/<repo>[@<rev>] [--store DIRECTORY] [--archive DIRECTORY] [--quant "
-    "PATTERN]\n"
+    "       llmp install <short-name|org/repo[@rev]|local-path> [--store DIRECTORY] [--archive "
+    "DIRECTORY] [--quant PATTERN] [--background]\n"
+    "       llmp download <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp archive <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
     "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
+    "       llmp ls [--json] [--config FILE]\n"
+    "       llmp info <MODEL> [--json] [--config FILE]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "       llmp models [ARTIFACT_ID] [--management-url URL]\n"
+    "       llmp prune [--dry-run] [--json] [--config FILE]\n"
+    "       llmp ps [--json] [--url URL]\n"
     "       llmp rm <ARTIFACT_ID> [--management-url URL]\n"
     "       llmp store reseal --store DIRECTORY --map FILE [--dry-run] [--events DIRECTORY]\n"
-    "       llmp tls export-ca [--config FILE] [--out FILE]\n"
+    "       llmp tls [export-ca|ca-install] [--config FILE]\n"
+    "       llmp unload <MODEL> [--url URL]\n"
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
+    "       llmp warm <MODEL> [--conversation HANDLE] [--url URL]\n"
     "       llmp --version\n"
     "       llmp --help\n";
 
 constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp catalog [--json] [--all] [--budget-gib N]\n"
+    "       llmp auth hf [set|status|clear] [--stdin] | key [create|revoke|list]\n"
+    "       llmp config [show|get|set|unset|check|reset|tailscale]\n"
+    "       llmp model [enable|disable|set|default|alias]\n"
     "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
-    "       llmp install <org>/<repo>[@<rev>] [--store DIRECTORY] [--archive DIRECTORY] [--quant "
-    "PATTERN]\n"
+    "       llmp install <short-name|org/repo[@rev]|local-path> [--store DIRECTORY] [--archive "
+    "DIRECTORY] [--quant PATTERN] [--background]\n"
+    "       llmp download <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp archive <short-name|org/repo[@rev]> [--archive DIRECTORY] [--quant PATTERN]\n"
     "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
+    "       llmp ls [--json] [--config FILE]\n"
+    "       llmp info <MODEL> [--json] [--config FILE]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "       llmp models [ARTIFACT_ID] [--management-url URL]\n"
+    "       llmp prune [--dry-run] [--json] [--config FILE]\n"
+    "       llmp ps [--json] [--url URL]\n"
     "       llmp rm <ARTIFACT_ID> [--management-url URL]\n"
-    "       llmp tls export-ca [--config FILE] [--out FILE]\n"
+    "       llmp tls [export-ca|ca-install] [--config FILE]\n"
+    "       llmp unload <MODEL> [--url URL]\n"
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
+    "       llmp warm <MODEL> [--conversation HANDLE] [--url URL]\n"
     "       llmp --version\n"
     "       llmp --help\n"
     "\n"
     "llmpalooza, a just-in-time LLM inference engine.\n"
     "\n"
+    "  auth       manage Hugging Face token (hf) and role-scoped API keys (key)\n"
+    "  catalog    list curated checkpoints sized to detected VRAM/memory budget\n"
+    "  config     inspect, edit, validate, reset config and Tailscale integration\n"
     "  doctor     report this build, the host, the node's configuration and\n"
     "             storage, the GPU driver and devices, and RDMA; exit 1 if\n"
     "             this host cannot run this build\n"
@@ -131,18 +161,32 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
     return UsageError(err, "no command or option given");
   }
   const std::string_view command = args.front();
-  if (command != "import" && command != "install" && command != "health" && command != "models" &&
-      command != "jobs" && command != "rm" && command != "doctor" && command != "mcp-media" &&
-      command != "store" && command != "tls" && command != "verify" && command != "--version" &&
-      command != "--help" && command != "-h") {
+  if (command != "import" && command != "install" && command != "download" &&
+      command != "archive" && command != "catalog" && command != "auth" && command != "config" &&
+      command != "model" && command != "health" && command != "models" && command != "ls" &&
+      command != "info" && command != "jobs" && command != "rm" && command != "prune" &&
+      command != "warm" && command != "unload" && command != "ps" && command != "doctor" &&
+      command != "mcp-media" && command != "store" && command != "tls" && command != "verify" &&
+      command != "--version" && command != "--help" && command != "-h") {
     return UsageError(err, std::format("unknown command or option '{}'", command));
   }
   if (command == "import") return Import(args.subspan(1), out, err);
-  if (command == "install") return Install(args.subspan(1), out, err);
+  if (command == "install") return Install(args.subspan(1), out, err, false);
+  if (command == "download" || command == "archive") return Install(args.subspan(1), out, err, true);
+  if (command == "catalog") return Catalog(args.subspan(1), out, err);
+  if (command == "auth") return Auth(args.subspan(1), out, err);
+  if (command == "config") return Config(args.subspan(1), out, err);
+  if (command == "model") return ModelCmd(args.subspan(1), out, err);
   if (command == "health") return Health(args.subspan(1), out, err);
   if (command == "models") return Models(args.subspan(1), out, err);
+  if (command == "ls") return Ls(args.subspan(1), out, err);
+  if (command == "info") return Info(args.subspan(1), out, err);
   if (command == "jobs") return Jobs(args.subspan(1), out, err);
   if (command == "rm") return Remove(args.subspan(1), out, err);
+  if (command == "prune") return Prune(args.subspan(1), out, err);
+  if (command == "warm") return Warm(args.subspan(1), out, err);
+  if (command == "unload") return Unload(args.subspan(1), out, err);
+  if (command == "ps") return Ps(args.subspan(1), out, err);
   if (command == "store") return Store(args.subspan(1), out, err);
   if (command == "tls") return Tls(args.subspan(1), out, err);
   if (command == "verify") return Verify(args.subspan(1), out, err);

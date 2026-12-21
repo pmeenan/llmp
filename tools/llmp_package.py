@@ -30,6 +30,7 @@ query stops the package.
 from __future__ import annotations
 
 import datetime
+import gzip
 import hashlib
 import io
 import json
@@ -52,7 +53,8 @@ HOMEPAGE = "https://github.com/pmeenan/llmp"
 # The executables the package installs: (build-tree path, installed path).
 EXECUTABLES = (("src/cli/llmp", "usr/bin/llmp"),
                ("src/runtime/llmp-runtime", "usr/libexec/llmp/llmp-runtime"),
-               ("src/artifact/llmp-verify", "usr/libexec/llmp/llmp-verify"))
+               ("src/artifact/llmp-verify", "usr/libexec/llmp/llmp-verify"),
+               ("src/mcp/llmp-mcp", "usr/libexec/llmp/llmp-mcp"))
 # The pdf module's extractor (DocIn-2): a separate executable, static but for glibc, with no private
 # libraries and no run path; installed beside the runtime only in builds with the module.
 PDF_EXECUTABLE = ("src/pdf/llmp-pdf", "usr/libexec/llmp/llmp-pdf")
@@ -722,9 +724,11 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
 # Every path the package installs (under ./), with its type and mode; the
 # owner is always root.
 EXPECTED_FILES = {
+    "etc/llmp/llmp.toml": 0o644,
     "usr/bin/llmp": 0o755,
     "usr/libexec/llmp/llmp-runtime": 0o755,
     "usr/libexec/llmp/llmp-verify": 0o755,
+    "usr/libexec/llmp/llmp-mcp": 0o755,
     "usr/libexec/llmp/certbot-deploy-hook": 0o755,
     "usr/libexec/llmp/tailscale-cert": 0o755,
     "usr/lib/systemd/system/llmp.service": 0o644,
@@ -732,6 +736,8 @@ EXPECTED_FILES = {
     "usr/lib/systemd/system/llmp-tailscale-cert.timer": 0o644,
     "usr/lib/systemd/system/llmp-tls-reload.path": 0o644,
     "usr/lib/systemd/system/llmp-tls-reload.service": 0o644,
+    "usr/lib/systemd/system/llmp-update.service": 0o644,
+    "usr/lib/systemd/system/llmp-update.timer": 0o644,
     "usr/lib/sysusers.d/llmp.conf": 0o644,
     "usr/lib/tmpfiles.d/llmp.conf": 0o644,
     "usr/share/doc/llmp/LICENSE": 0o644,
@@ -752,10 +758,13 @@ VERBATIM = {"usr/share/doc/llmp/LICENSE": "LICENSE", "usr/share/doc/llmp/NOTICE"
             "usr/lib/systemd/system/llmp-tailscale-cert.timer": "packaging/llmp-tailscale-cert.timer",
             "usr/lib/systemd/system/llmp-tls-reload.path": "packaging/llmp-tls-reload.path",
             "usr/lib/systemd/system/llmp-tls-reload.service": "packaging/llmp-tls-reload.service",
+            "usr/lib/systemd/system/llmp-update.service": "packaging/llmp-update.service",
+            "usr/lib/systemd/system/llmp-update.timer": "packaging/llmp-update.timer",
             "usr/lib/sysusers.d/llmp.conf": "packaging/llmp.sysusers",
             "usr/lib/tmpfiles.d/llmp.conf": "packaging/llmp.tmpfiles",
             "usr/share/doc/llmp/examples/llmp.toml": "packaging/llmp.example.toml"}
 MAINTAINER_SCRIPTS = ("postinst", "prerm", "postrm")
+CONTROL_FILES = {"conffiles": 0o644}
 
 
 def read_deb(path: pathlib.Path) -> dict[str, dict[str, tuple[tarfile.TarInfo, bytes | None]]]:
@@ -807,6 +816,12 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
         want = (REPO / "packaging" / "debian" / script).read_bytes()
         if entry is None or entry[1] != want or entry[0].mode & 0o777 != 0o755:
             problems.append(f"control: {script} is missing, differs from packaging/debian/{script} or is not 0755")
+    for ctrl_name, ctrl_mode in CONTROL_FILES.items():
+        entry = control.get(ctrl_name)
+        want = (REPO / "packaging" / "debian" / ctrl_name).read_bytes()
+        if entry is None or entry[1] != want or entry[0].mode & 0o777 != ctrl_mode:
+            problems.append(f"control: {ctrl_name} is missing, differs from packaging/debian/{ctrl_name} "
+                            f"or is not {ctrl_mode:04o}")
     md5sums = dict(line.split("  ", 1)[::-1] for line in (control.get("md5sums", (None, b""))[1] or b"")
                    .decode().splitlines() if "  " in line)
 
@@ -833,6 +848,8 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
         # holds links to those files.
         if name in PRIVATE_LIBRARIES and content != (build / PRIVATE_LIBRARIES[name]).read_bytes():
             problems.append(f"data: {name} is not the build's {pathlib.PurePosixPath(name).name}, unmodified")
+        if name == "etc/llmp/llmp.toml" and b"schema_version = 2" not in (content or b""):
+            problems.append("data: etc/llmp/llmp.toml does not declare schema_version = 2")
     for name, (info, _) in data.items():
         if info.isdir() and (info.mode & 0o7777 != 0o755 or info.uid != 0):
             problems.append(f"data: directory {name or '.'} is not root's with mode 0755")
@@ -909,3 +926,90 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
             if extract(provenance["notices"][notice]["extract"], sdk.root).strip() not in notices:
                 problems.append(f"notices: {notice} ({name}) is missing")
     return problems
+
+
+# Relocatable tarball & checksums (M3.11) -----------------------------------------
+
+
+def tarball_name(version: str, arch: str) -> str:
+    """Canonical GitHub Releases tarball filename for a product version and Debian arch."""
+    if arch not in DEBIAN_ARCH.values():
+        raise PackageError(f"unsupported tarball architecture {arch!r}")
+    return f"{PACKAGE}-{version}-linux-{arch}.tar.gz"
+
+
+def tarball_entries(build: pathlib.Path, doc: pathlib.Path, receipt: dict,
+                    repo: pathlib.Path = REPO) -> list[tuple[str, pathlib.Path, int]]:
+    """Files packed into the relocatable tarball: (archive-relative path, source path, mode).
+
+    The layout mirrors /usr (bin/, libexec/llmp/, lib/llmp/, share/doc/llmp/) so
+    llmp-runtime's `$ORIGIN/../../lib/llmp` RPATH finds bundled cuBLAS and FFmpeg
+    shared libraries untouched from any install directory (no CUDA Toolkit needed).
+    """
+    cuda = bool(receipt["cuda"])
+    modules = receipt["modules"]
+    media = "media" in modules
+    entries: list[tuple[str, pathlib.Path, int]] = []
+    for built, installed in executables_for(modules):
+        entries.append((installed.removeprefix("usr/"), build / built, 0o755))
+    for installed, built in sorted(private_libraries(cuda, media).items()):
+        entries.append((installed.removeprefix("usr/"), (build / built).resolve(), 0o644))
+    for installed, rel in sorted(VERBATIM.items()):
+        mode = 0o755 if installed.startswith("usr/libexec/") else 0o644
+        entries.append((installed.removeprefix("usr/"), repo / rel, mode))
+    for name in ("copyright", "THIRD-PARTY-NOTICES", "llmp.spdx.json"):
+        entries.append((f"share/doc/llmp/{name}", doc / name, 0o644))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def build_tarball(build: pathlib.Path, out_dir: pathlib.Path, doc: pathlib.Path | None = None,
+                  repo: pathlib.Path = REPO) -> pathlib.Path:
+    """Packs a self-contained relocatable `.tar.gz` archive from `build` into `out_dir`."""
+    try:
+        receipt = json.loads((build / "llmp-receipt.json").read_text())
+    except (OSError, ValueError) as e:
+        raise PackageError(f"cannot read {build / 'llmp-receipt.json'}: {e}; build first") from None
+    arch = DEBIAN_ARCH.get(receipt["target"])
+    if arch is None:
+        raise PackageError(f"no release architecture for {receipt['target']}")
+    version = receipt["version"]["product"]
+    doc_dir = doc or (build / "package" / "doc")
+    entries = tarball_entries(build, doc_dir, receipt, repo=repo)
+    for rel, src, _ in entries:
+        if not src.is_file():
+            raise PackageError(f"tarball input missing for {rel}: {src}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{PACKAGE}-{version}-linux-{arch}"
+    dest = out_dir / tarball_name(version, arch)
+    with dest.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for rel, src, mode in entries:
+                info = tarfile.TarInfo(name=f"{stem}/{rel}")
+                info.size = src.stat().st_size
+                info.mode = mode
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = 0
+                with src.open("rb") as fh:
+                    tar.addfile(info, fh)
+    return dest
+
+
+def write_sha256sums(paths: list[pathlib.Path], out_path: pathlib.Path) -> pathlib.Path:
+    """Writes a standard sorted SHA256SUMS.txt covering the given release artifacts."""
+    rows: list[tuple[str, str]] = []
+    for path in paths:
+        if not path.is_file():
+            raise PackageError(f"cannot checksum missing file: {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        rows.append((path.name, digest.hexdigest()))
+    rows.sort(key=lambda item: item[0])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("".join(f"{h}  {name}\n" for name, h in rows), encoding="utf-8")
+    return out_path

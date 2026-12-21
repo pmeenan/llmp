@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// `llmp tls` subcommand (D-065): export the node's local name-constrained CA.
+// `llmp tls` subcommand (D-065):
+// - `llmp tls export-ca [--config FILE] [--out FILE]`
+// - `llmp tls ca-install [--config FILE] [--ca-file PATH] [--os windows|macos|linux|all]
+//                       [--inline] [--uninstall] [--url BASE_URL]`
 #ifndef LLMP_CLI_TLS_H_
 #define LLMP_CLI_TLS_H_
 

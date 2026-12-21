@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The arm64 install test (D-074), run as root in the install-test image with
-# no network and /in holding llmp_<version>_arm64.deb, the version it must
+# The package install test (D-074, M3.11), run as root in the install-test image
+# with no network and /in holding llmp_<version>_<arch>.deb, the version it must
 # report and the CUDA driver stub (libcuda.so.1), and a volume at
 # /var/lib/llmp, since the container's own overlay filesystem is one the
-# storage roles refuse. It installs the package
-# over a stand-in for the driver's libcuda.so.1, checks the installed layout
-# (D-063), runs both executables, reinstalls it as an upgrade, then removes
+# storage roles refuse. It installs the package over a stand-in for the
+# driver's libcuda.so.1, checks the installed layout (D-063) and conffile
+# preservation, runs the executables, reinstalls it as an upgrade, then removes
 # and purges it and checks what stays. The unit is not started: there is no
 # service manager here and no GPU; the runtime is run directly as `llmp`
 # instead, and refuses this host at its platform step (exit 75).
@@ -18,21 +18,25 @@ fail() { echo "install-test: FAILED: $*" >&2; exit 1; }
 check() { desc=$1; shift; "$@" || fail "$desc"; echo "install-test: ok: $desc"; }
 stat_is() { [ "$(stat -c '%a %U:%G' "$1")" = "$2" ] || { echo "$1 is $(stat -c '%a %U:%G' "$1"), not $2" >&2; return 1; }; }
 
-check "this is arm64" [ "$(uname -m)" = aarch64 ]
+case "$(uname -m)" in
+  aarch64) arch=arm64; libdir=/usr/lib/aarch64-linux-gnu ;;
+  x86_64)  arch=amd64; libdir=/usr/lib/x86_64-linux-gnu ;;
+  *) fail "unsupported architecture $(uname -m)" ;;
+esac
 check "there is no network" [ "$(ls /sys/class/net)" = lo ]
 check "/var/lib/llmp is a volume, not the overlay" sh -c '! stat -f -c %T /var/lib/llmp | grep -q overlay'
 echo "install-test: systemd $(dpkg-query -W -f '${Version}' systemd)"
-deb=$(ls /in/llmp_*_arm64.deb)
+deb=$(ls /in/llmp_*_"${arch}".deb)
 version=$(cat /in/version)
 
 # A stand-in for the NVIDIA driver's package: it provides libcuda.so.1 with
 # NVIDIA's stub, which binaries load but whose cuInit fails.
-mkdir -p /tmp/driver/DEBIAN /tmp/driver/usr/lib/aarch64-linux-gnu
-cp /in/libcuda.so.1 /tmp/driver/usr/lib/aarch64-linux-gnu/libcuda.so.1
+mkdir -p /tmp/driver/DEBIAN "/tmp/driver${libdir}"
+cp /in/libcuda.so.1 "/tmp/driver${libdir}/libcuda.so.1"
 cat > /tmp/driver/DEBIAN/control <<CONTROL
 Package: llmp-test-driver
 Version: 580.0-1
-Architecture: arm64
+Architecture: ${arch}
 Provides: libcuda.so.1 (= 580.0-1)
 Maintainer: llmpalooza install test <test@llmp.invalid>
 Description: stand-in for libcuda.so.1 in the llmpalooza install test
@@ -49,9 +53,15 @@ check "/var/lib/llmp is llmp's, 0755" stat_is /var/lib/llmp "755 llmp:llmp"
 check "the checkpoint store is llmp's, 1777" stat_is /var/lib/llmp/checkpoints "1777 llmp:llmp"
 check "the executables are root's, 0755" sh -c 'stat_is() { [ "$(stat -c "%a %U:%G" "$1")" = "$2" ]; };
   stat_is /usr/bin/llmp "755 root:root" && stat_is /usr/libexec/llmp/llmp-runtime "755 root:root"'
-check "no configuration file is shipped" sh -c '! ls /etc/llmp/llmp.toml /etc/llmp/llmp.d 2>/dev/null'
+check "default /etc/llmp/llmp.toml is installed as a conffile" \
+  sh -c 'test -f /etc/llmp/llmp.toml && dpkg-query -W -f "\${Conffiles}\n" llmp | grep -q "^ /etc/llmp/llmp.toml "'
+check "/etc/llmp/llmp.toml is root's, 0644" stat_is /etc/llmp/llmp.toml "644 root:root"
 check "the unit is enabled" test -L /etc/systemd/system/multi-user.target.wants/llmp.service
-check "systemd accepts the unit" systemd-analyze verify --man=no /usr/lib/systemd/system/llmp.service
+check "the auto-update timer is enabled" test -L /etc/systemd/system/timers.target.wants/llmp-update.timer
+check "systemd accepts the units" systemd-analyze verify --man=no \
+  /usr/lib/systemd/system/llmp.service \
+  /usr/lib/systemd/system/llmp-update.service \
+  /usr/lib/systemd/system/llmp-update.timer
 check "llmp --version reports $version" sh -c "llmp --version | head -1 | grep -qxF 'llmp $version'"
 
 set +e
@@ -74,9 +84,12 @@ check "the runtime made its roles" sh -c 'stat_is() { [ "$(stat -c "%a %U:%G" "$
   stat_is /var/lib/llmp/state "700 llmp:llmp" && stat_is /var/lib/llmp/enrollment.lock "600 llmp:llmp"'
 check "doctor now finds the roles" sh -c 'llmp doctor 2>&1 | grep -q "^  installed: /var/lib/llmp/models, owner uid"'
 
-check "the package reinstalls as an upgrade" dpkg -i "$deb"
+printf '# local-edit-marker\n' >> /etc/llmp/llmp.toml
+check "the package reinstalls as an upgrade" dpkg -i --force-confold "$deb"
+check "user edits in /etc/llmp/llmp.toml survive upgrade" grep -q '^# local-edit-marker$' /etc/llmp/llmp.toml
 check "the package removes" dpkg -r llmp
 check "its files are gone" sh -c '! test -e /usr/bin/llmp && ! test -e /usr/libexec/llmp/llmp-runtime'
+check "/etc/llmp/llmp.toml stays on remove" test -f /etc/llmp/llmp.toml
 check "the data directory and user stay" sh -c 'test -d /var/lib/llmp/models && getent passwd llmp >/dev/null'
 check "a kept conversation stands in" setpriv --reuid=llmp --regid=llmp --init-groups \
   sh -c 'umask 077 && mkdir -p /var/lib/llmp/spill/conversations/a && : > /var/lib/llmp/spill/conversations/a/slot-0.record'
@@ -84,4 +97,5 @@ check "the package purges" dpkg -P llmp
 check "the data directory and user still stay" sh -c 'test -d /var/lib/llmp/models && getent passwd llmp >/dev/null'
 check "the kept conversations are gone (D-105)" sh -c '! test -e /var/lib/llmp/spill/conversations && test -d /var/lib/llmp/spill'
 check "the unit is no longer enabled" sh -c '! test -e /etc/systemd/system/multi-user.target.wants/llmp.service'
+check "the auto-update timer is no longer enabled" sh -c '! test -e /etc/systemd/system/timers.target.wants/llmp-update.timer'
 echo "install-test: passed"

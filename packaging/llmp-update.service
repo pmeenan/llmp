@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Checks for and applies idle-only llmpalooza updates (M3.11). Runs as a
+# separate privileged oneshot so llmp.service stays unprivileged (D-005).
+# `llmp service update --auto` honors `service.auto_update = false`,
+# `service.update_channel`, and defers cleanly whenever requests, streams,
+# or jobs are active. Automatic no-op inside containers.
+
+[Unit]
+Description=Idle-only automatic update for llmpalooza
+Documentation=https://github.com/pmeenan/llmp
+After=network-online.target
+Wants=network-online.target
+ConditionVirtualization=!container
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/llmp service update --auto
+TimeoutStartSec=15min
+LimitCORE=0
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

@@ -447,5 +447,281 @@ class Purge(unittest.TestCase):
         self.assertTrue((self.victim / "conversations" / "keep").exists())
 
 
+class TarballAndChecksums(unittest.TestCase):
+    """Self-contained relocatable tarballs and SHA256SUMS.txt (M3.11)."""
+
+    def test_tarball_layout_preserves_origin_rpath_and_private_libs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            build = root / "build"
+            doc = root / "doc"
+            for rel in ("src/cli/llmp", "src/runtime/llmp-runtime", "src/artifact/llmp-verify",
+                        "src/mcp/llmp-mcp",
+                        "lib/llmp/libcublas.so.13", "lib/llmp/libcublasLt.so.13",
+                        *(f"lib/llmp/{s}" for s in package.FFMPEG_SONAMES)):
+                path = build / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(f"bytes:{rel}".encode())
+            doc.mkdir(parents=True)
+            for name in ("copyright", "THIRD-PARTY-NOTICES", "llmp.spdx.json"):
+                (doc / name).write_text(f"doc:{name}\n")
+            receipt = {
+                "target": "aarch64-linux-gnu",
+                "cuda": True,
+                "modules": ["media"],
+                "version": {"product": "0.2.0-beta.1"},
+            }
+            (build / "llmp-receipt.json").write_text(json.dumps(receipt))
+            out_dir = root / "out"
+            tarball = package.build_tarball(build, out_dir, doc=doc)
+            self.assertEqual(tarball.name, "llmp-0.2.0-beta.1-linux-arm64.tar.gz")
+            stem = "llmp-0.2.0-beta.1-linux-arm64"
+            with tarfile.open(tarball, "r:gz") as tar:
+                members = {m.name: m for m in tar.getmembers()}
+                self.assertIn(f"{stem}/bin/llmp", members)
+                self.assertEqual(members[f"{stem}/bin/llmp"].mode, 0o755)
+                self.assertIn(f"{stem}/libexec/llmp/llmp-runtime", members)
+                self.assertIn(f"{stem}/libexec/llmp/llmp-mcp", members)
+                self.assertEqual(members[f"{stem}/libexec/llmp/llmp-mcp"].mode, 0o755)
+                self.assertIn("usr/libexec/llmp/llmp-mcp", package.EXPECTED_FILES)
+                self.assertIn(f"{stem}/lib/llmp/libcublas.so.13", members)
+                self.assertEqual(members[f"{stem}/lib/llmp/libcublas.so.13"].mode, 0o644)
+                for soname in package.FFMPEG_SONAMES:
+                    self.assertIn(f"{stem}/lib/llmp/{soname}", members)
+                self.assertIn(f"{stem}/share/doc/llmp/llmp.spdx.json", members)
+                self.assertIn(f"{stem}/lib/systemd/system/llmp-update.timer", members)
+                self.assertEqual(members[f"{stem}/bin/llmp"].uid, 0)
+                self.assertEqual(members[f"{stem}/bin/llmp"].mtime, 0)
+
+            sums = package.write_sha256sums([tarball], out_dir / "SHA256SUMS.txt")
+            line = sums.read_text().strip()
+            self.assertTrue(line.endswith(f"  {tarball.name}"))
+            self.assertEqual(len(line.split()[0]), 64)
+
+
+class AptRepo(unittest.TestCase):
+    """Signed and unsigned Debian/Ubuntu apt repository generation (tools/build_apt_repo.py)."""
+
+    @staticmethod
+    def _make_deb(path: pathlib.Path, pkg: str, ver: str, arch: str, extra: str = "") -> pathlib.Path:
+        stage = path.parent / f"stage-{pkg}-{arch}-{ver}"
+        (stage / "DEBIAN").mkdir(parents=True, exist_ok=True)
+        (stage / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+        (stage / "usr" / "bin" / pkg).write_text("#!/bin/sh\n")
+        (stage / "DEBIAN" / "control").write_text(
+            f"Package: {pkg}\nVersion: {ver}\nArchitecture: {arch}\n"
+            f"Maintainer: Test <t@llmp.invalid>\nDescription: test package{extra}\n"
+        )
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", str(stage), str(path)],
+                       check=True, capture_output=True)
+        return path
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/dpkg-deb"), "needs dpkg-deb")
+    def test_unsigned_repo_and_fail_closed(self):
+        import build_apt_repo as aptrepo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            arm_deb = self._make_deb(root / "llmp_0.2.0~beta.1-1_arm64.deb", "llmp", "0.2.0~beta.1-1", "arm64")
+            amd_deb = self._make_deb(root / "llmp_0.2.0~beta.1-1_amd64.deb", "llmp", "0.2.0~beta.1-1", "amd64")
+
+            with self.assertRaisesRegex(aptrepo.RepoError, "unsigned"):
+                aptrepo.build_repo([arm_deb], root / "refused")
+
+            out = root / "repo"
+            release = aptrepo.build_repo([arm_deb, amd_deb], out, suite="beta", no_sign=True)
+            self.assertEqual(release, out / "dists" / "beta" / "Release")
+            self.assertTrue((out / "pool/main/l/llmp" / arm_deb.name).is_file())
+            self.assertTrue((out / "pool/main/l/llmp" / amd_deb.name).is_file())
+            for arch in ("arm64", "amd64"):
+                pkgs = (out / f"dists/beta/main/binary-{arch}/Packages").read_text()
+                self.assertIn(f"Architecture: {arch}", pkgs)
+                self.assertIn("SHA256:", pkgs)
+                self.assertTrue((out / f"dists/beta/main/binary-{arch}/Packages.gz").is_file())
+            release_text = release.read_text()
+            self.assertIn("Suite: beta", release_text)
+            self.assertIn("Architectures: arm64 amd64", release_text)
+            self.assertIn("main/binary-arm64/Packages", release_text)
+            self.assertIn("main/binary-amd64/Packages.gz", release_text)
+
+            conflict_deb = self._make_deb(
+                root / "llmp_0.2.0~beta.1-1_arm64_conflict.deb", "llmp", "0.2.0~beta.1-1", "arm64", extra=" v2"
+            )
+            with self.assertRaisesRegex(aptrepo.RepoError, "conflicting duplicate"):
+                aptrepo.build_repo([arm_deb, conflict_deb], root / "conflict-out", no_sign=True)
+
+            second_deb = self._make_deb(
+                root / "llmp-extra_0.2.0~beta.1-1_arm64.deb", "llmp-extra", "0.2.0~beta.1-1", "arm64"
+            )
+            multi_out = root / "multi-repo"
+            aptrepo.build_repo([arm_deb, second_deb], multi_out, suite="beta", no_sign=True)
+            multi_pkgs = (multi_out / "dists/beta/main/binary-arm64/Packages").read_text()
+            stanzas = [s for s in multi_pkgs.rstrip("\n").split("\n\n") if s.strip()]
+            self.assertEqual(len(stanzas), 2, f"expected 2 stanzas separated by blank line, got:\n{multi_pkgs!r}")
+            self.assertIn("Package: llmp\n", stanzas[0])
+            self.assertIn("Package: llmp-extra\n", stanzas[1])
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/dpkg-deb") and os.path.exists("/usr/bin/gpg"),
+                         "needs dpkg-deb and gpg")
+    def test_signed_repo_verifies_with_gpg(self):
+        import build_apt_repo as aptrepo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gpghome = root / "gnupg"
+            gpghome.mkdir(mode=0o700)
+            env = dict(os.environ, GNUPGHOME=str(gpghome))
+            batch = (
+                "%no-protection\n"
+                "Key-Type: eddsa\n"
+                "Key-Curve: ed25519\n"
+                "Name-Real: llmp test key\n"
+                "Name-Email: test@llmp.invalid\n"
+                "Expire-Date: 0\n"
+                "%commit\n"
+            )
+            subprocess.run(["gpg", "--batch", "--gen-key"], input=batch, text=True,
+                           env=env, check=True, capture_output=True)
+            fpr = subprocess.run(
+                ["gpg", "--batch", "--with-colons", "--list-keys", "test@llmp.invalid"],
+                env=env, check=True, capture_output=True, text=True,
+            ).stdout
+            key_fpr = next(line.split(":")[9] for line in fpr.splitlines() if line.startswith("fpr:"))
+
+            arm_deb = self._make_deb(root / "llmp_0.2.0~beta.1-1_arm64.deb", "llmp", "0.2.0~beta.1-1", "arm64")
+            out = root / "repo"
+            pubkey = out / "llmp-archive-keyring.asc"
+            old_gnupghome = os.environ.get("GNUPGHOME")
+            os.environ["GNUPGHOME"] = str(gpghome)
+            try:
+                release = aptrepo.build_repo([arm_deb], out, suite="beta", gpg_key=key_fpr, export_pubkey=pubkey)
+            finally:
+                if old_gnupghome is None:
+                    os.environ.pop("GNUPGHOME", None)
+                else:
+                    os.environ["GNUPGHOME"] = old_gnupghome
+
+            self.assertTrue(pubkey.is_file())
+            self.assertTrue(release.with_name("Release.gpg").is_file())
+            self.assertTrue(release.with_name("InRelease").is_file())
+            verify_sig = subprocess.run(
+                ["gpg", "--batch", "--verify", str(release.with_name("Release.gpg")), str(release)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(verify_sig.returncode, 0, verify_sig.stderr)
+            verify_in = subprocess.run(
+                ["gpg", "--batch", "--verify", str(release.with_name("InRelease"))],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(verify_in.returncode, 0, verify_in.stderr)
+
+
+class InstallScriptAndOci(unittest.TestCase):
+    """scripts/install.sh, systemd update units, conffiles, and OCI seccomp profile (M3.11)."""
+
+    def test_install_script_syntax_and_dry_run(self):
+        script = TOOLS.parent / "scripts" / "install.sh"
+        syntax = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        dry = subprocess.run(
+            ["sh", str(script), "--version", "v0.2.0-beta.1", "--dir", "/tmp/llmp-test", "--dry-run"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("llmp-0.2.0-beta.1-linux-", dry.stdout)
+        self.assertIn("SHA256SUMS.txt", dry.stdout)
+        self.assertIn("Install dir: /tmp/llmp-test", dry.stdout)
+
+    def test_install_script_refuses_foreign_dir_and_resolves_relative_dir(self):
+        script = TOOLS.parent / "scripts" / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            foreign = root / "foreign"
+            foreign.mkdir()
+            sentinel = foreign / "important.txt"
+            sentinel.write_text("keep me")
+            bin_dir = root / "bin"
+            refused = subprocess.run(
+                ["sh", str(script), "--version", "v0.2.0-beta.1", "--dir", str(foreign),
+                 "--bin-dir", str(bin_dir), "--skip-checksum"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("not an existing llmp installation", refused.stderr)
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(), "keep me")
+
+            # Build a fake release tarball and a curl shim to test relative --dir resolution & marker.
+            payload_dir = root / "payload" / "llmp-0.2.0-beta.1-linux-amd64" / "bin"
+            payload_dir.mkdir(parents=True)
+            fake_bin = payload_dir / "llmp"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            tar_path = root / "fake.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tar:
+                tar.add(root / "payload" / "llmp-0.2.0-beta.1-linux-amd64",
+                        arcname="llmp-0.2.0-beta.1-linux-amd64")
+            shim_dir = root / "shim"
+            shim_dir.mkdir()
+            curl_shim = shim_dir / "curl"
+            curl_shim.write_text(
+                "#!/bin/sh\n"
+                "dest=''\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then dest=\"$2\"; shift 2; else shift; fi\n"
+                "done\n"
+                f"cp {tar_path} \"$dest\"\n"
+            )
+            curl_shim.chmod(0o755)
+            env = dict(os.environ, PATH=f"{shim_dir}:{os.environ['PATH']}")
+            rel_dir = "rel-install"
+            ok = subprocess.run(
+                ["sh", str(script), "--version", "v0.2.0-beta.1", "--dir", rel_dir,
+                 "--bin-dir", str(bin_dir), "--skip-checksum"],
+                cwd=str(root), env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+            installed = (root / rel_dir).resolve()
+            self.assertTrue((installed / ".llmp-install-marker").is_file())
+            link_target = os.readlink(bin_dir / "llmp")
+            self.assertTrue(os.path.isabs(link_target), f"symlink target not absolute: {link_target}")
+            self.assertEqual(link_target, str(installed / "bin" / "llmp"))
+
+            # Reinstall into the marked directory succeeds.
+            reinstall = subprocess.run(
+                ["sh", str(script), "--version", "v0.2.0-beta.1", "--dir", rel_dir,
+                 "--bin-dir", str(bin_dir), "--skip-checksum"],
+                cwd=str(root), env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(reinstall.returncode, 0, reinstall.stderr + reinstall.stdout)
+
+    def test_seccomp_profile_allows_io_uring_and_defaults_to_errno(self):
+        profile = json.loads((TOOLS.parent / "packaging" / "oci" / "llmp-seccomp.json").read_text())
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
+        arches = {entry["architecture"] for entry in profile["archMap"]}
+        self.assertIn("SCMP_ARCH_X86_64", arches)
+        self.assertIn("SCMP_ARCH_AARCH64", arches)
+        allowed = {
+            name for rule in profile["syscalls"] if rule["action"] == "SCMP_ACT_ALLOW"
+            for name in rule["names"]
+        }
+        for syscall in ("io_uring_setup", "io_uring_enter", "io_uring_register"):
+            self.assertIn(syscall, allowed)
+
+    def test_update_units_conffiles_and_prerm(self):
+        service = (TOOLS.parent / "packaging" / "llmp-update.service").read_text()
+        timer = (TOOLS.parent / "packaging" / "llmp-update.timer").read_text()
+        conffiles = (TOOLS.parent / "packaging" / "debian" / "conffiles").read_text()
+        prerm = (TOOLS.parent / "packaging" / "debian" / "prerm").read_text()
+        self.assertIn("ConditionVirtualization=!container", service)
+        self.assertIn("ExecStart=/usr/bin/llmp service update --auto", service)
+        self.assertIn("ConditionVirtualization=!container", timer)
+        self.assertIn("RandomizedDelaySec=6h", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertEqual(conffiles.strip(), "/etc/llmp/llmp.toml")
+        self.assertIn("upgrade|deconfigure", prerm)
+        self.assertIn("remove", prerm)
+
+
 if __name__ == "__main__":
     unittest.main()
