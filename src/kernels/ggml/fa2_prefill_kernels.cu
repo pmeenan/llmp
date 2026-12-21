@@ -108,6 +108,16 @@ __device__ __forceinline__ bool AnalyticalMaskVisibleFromVals(AnalyticalMask am,
 }
 
 __device__ __forceinline__ bool AnalyticalMaskVisibleInline(AnalyticalMask am, int row, int cell) {
+  if (am.kind == AnalyticalMaskKind::kDecision) {
+    if (row >= am.rows) return false;
+    const int owner_r = am.q_tags[(2 * row) + 0];
+    if (owner_r < 0) return false;
+    const int owner_c = am.cell_tags[(2 * cell) + 0];
+    if (owner_r != owner_c) return false;
+    const int q_r = am.q_tags[(2 * row) + 1];
+    const int q_c = am.cell_tags[(2 * cell) + 1];
+    return q_r == -2 || q_c < 0 || q_r == q_c;
+  }
   int q_pos_val = -1;
   int q_end_val = -1;
   int c_pos_val = cell;
@@ -354,6 +364,61 @@ __global__ void __launch_bounds__(256)
   hole = __syncthreads_or(hole);
   if (threadIdx.x == 0) {
     classes[static_cast<std::int64_t>(mb) * n_blocks + nb] = hole != 0 ? kMixed : BandEntry(lo, hi);
+  }
+}
+
+// Analytical tile classification for structured decision attention
+// (AnalyticalMaskKind::kDecision) directly from 1D (owner_id, q_id) tag pairs.
+// Marks each (query tile, key tile) as kHidden (skipped O(1)), kOpen (unmasked
+// Tensor Core MMA), or kMixed (register-level 3-instruction predicate).
+template <int kBlockM, int kBlockN>
+__global__ void __launch_bounds__(256)
+    ClassifyDecisionTiles(const __grid_constant__ AnalyticalMask am, int rows, int cells,
+                          int n_blocks, std::uint32_t* __restrict__ classes) {
+  const int nb = blockIdx.x;
+  const int mb = blockIdx.y;
+  const int row0 = mb * kBlockM;
+  const int col0 = nb * kBlockN;
+  const int r_end = min(kBlockM, rows - row0);
+  const int c_end = min(kBlockN, cells - col0);
+
+  __shared__ int s_owner_r[kBlockM];
+  __shared__ int s_q_r[kBlockM];
+  __shared__ int s_owner_c[kBlockN];
+  __shared__ int s_q_c[kBlockN];
+
+  for (int r = threadIdx.x; r < r_end; r += blockDim.x) {
+    const int row = row0 + r;
+    s_owner_r[r] = row < am.rows ? am.q_tags[(2 * row) + 0] : -1;
+    s_q_r[r] = row < am.rows ? am.q_tags[(2 * row) + 1] : -1;
+  }
+  for (int c = threadIdx.x; c < kBlockN; c += blockDim.x) {
+    const int col = col0 + c;
+    s_owner_c[c] = col < cells ? am.cell_tags[(2 * col) + 0] : -1;
+    s_q_c[c] = col < cells ? am.cell_tags[(2 * col) + 1] : -1;
+  }
+  __syncthreads();
+
+  int any_vis = 0;
+  int all_vis = 1;
+  const int total = r_end * kBlockN;
+  for (int i = threadIdx.x; i < total; i += blockDim.x) {
+    const int r = i / kBlockN;
+    const int c = i % kBlockN;
+    const int owner_r = s_owner_r[r];
+    const int owner_c = s_owner_c[c];
+    const int q_r = s_q_r[r];
+    const int q_c = s_q_c[c];
+    const bool vis = (c < c_end) && (owner_r >= 0) && (owner_r == owner_c) &&
+                     (q_r == -2 || q_c < 0 || q_r == q_c);
+    any_vis |= static_cast<int>(vis);
+    all_vis &= static_cast<int>(vis);
+  }
+  any_vis = __syncthreads_or(any_vis);
+  all_vis = __syncthreads_and(all_vis);
+  if (threadIdx.x == 0) {
+    classes[static_cast<std::int64_t>(mb) * n_blocks + nb] =
+        any_vis == 0 ? kHidden : (all_vis != 0 ? kOpen : kMixed);
   }
 }
 
@@ -1478,7 +1543,11 @@ void QueueSplitD512(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + SplitD512Traits::kBlockM - 1) / SplitD512Traits::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
     const int n_blocks = (args.cells + SplitD512Traits::kBlockN - 1) / SplitD512Traits::kBlockN;
-    if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
+    if (args.analytical_mask.kind == AnalyticalMaskKind::kDecision) {
+      ClassifyDecisionTiles<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
+             stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);
+    } else if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
       ClassifyMaskFromPositions<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
              stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);
@@ -1545,7 +1614,11 @@ void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
     const int n_blocks = (args.cells + KT::kBlockN - 1) / KT::kBlockN;
-    if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
+    if (args.analytical_mask.kind == AnalyticalMaskKind::kDecision) {
+      ClassifyDecisionTiles<KT::kBlockM, KT::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
+             stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);
+    } else if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
       ClassifyMaskFromPositions<KT::kBlockM, KT::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
              stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);

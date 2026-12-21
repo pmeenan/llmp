@@ -4,6 +4,7 @@
 #include "kernels/ggml/validate.h"
 
 #include <algorithm>
+#include <format>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -225,7 +226,13 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
              : Span(weights) <= kInt32 && Span(input) <= kInt32 && Span(out) <= kInt32;
   if (!spans_fit || !element_strides_fit(weights) || !element_strides_fit(input) ||
       !element_strides_fit(out) || out->ne[2] > 65535 || out->ne[3] > 65535) {
-    return Rejected("mul_mat operands beyond the selected implementation's indexing or grid");
+    return Rejected(std::format(
+        "mul_mat operands beyond the selected implementation's indexing or grid (cublas={} "
+        "w=[{},{},{},{}]/t={} x=[{},{},{},{}]/t={} o=[{},{},{},{}]/t={} sw={} sx={} so={})",
+        cublas, weights->ne[0], weights->ne[1], weights->ne[2], weights->ne[3],
+        static_cast<int>(weights->type), input->ne[0], input->ne[1], input->ne[2], input->ne[3],
+        static_cast<int>(input->type), out->ne[0], out->ne[1], out->ne[2], out->ne[3],
+        static_cast<int>(out->type), Span(weights), Span(input), Span(out)));
   }
   // MMVF/MMF load element pairs from weights and input (float2/half2,
   // mmvf.cu:100-210), but both write the output one float at a time, its

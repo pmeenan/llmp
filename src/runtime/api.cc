@@ -290,7 +290,8 @@ std::uint64_t RequestBytes(const CompletionRequest& request) {
 
 std::uint64_t RequestBytes(const SystemOneRequest& request) {
   std::uint64_t bytes =
-      sizeof(SystemOneRequest) + request.model.capacity() + request.state.capacity();
+      sizeof(SystemOneRequest) + request.model.capacity() + request.state.capacity() +
+      (request.decision_attention_layout ? request.decision_attention_layout->capacity() : 0);
   bytes += request.images.capacity() * sizeof(SystemOneImage);
   for (const SystemOneImage& image : request.images)
     bytes += image.media_type.capacity() + image.bytes.capacity();

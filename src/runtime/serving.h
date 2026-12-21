@@ -498,6 +498,10 @@ class Served {
     DropPlans();
     return {};
   }
+  // Releases cached non-conversation KV state (e.g. LlmDecisionModel's
+  // shared-state LRU cache) on eviction or deactivation. When clear_slots is
+  // true, live runner slots are cleared before eviction.
+  virtual void ReleaseCachedState(bool clear_slots) { (void)clear_slots; }
   virtual double plan_seconds() const { return 0; }
   // What a model reads on demand during its chunks (Qwen3.8's n-gram rows).
   virtual double demand_seconds() const { return 0; }

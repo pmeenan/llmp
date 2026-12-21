@@ -421,6 +421,10 @@ enum class InputKind : std::uint8_t {
   // I32 [2, rows], joined: each step row's owning sequence [start, end)
   // token range (for fused packed stateless self-attention).
   kSequenceBounds,
+  // I32 [2, segment rows] and I32 [2, read_cells]: structured decision
+  // attention (owner_id, q_id) tag pairs (MaskKind::kDecision).
+  kQueryTags,
+  kCellTags,
 };
 // NOLINTBEGIN(readability-redundant-member-init)
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
@@ -469,6 +473,7 @@ struct SegmentRows {
   bool spans = false;    // planner::Segment::spans
   bool sampled = false;  // planner::Segment::sampled
   bool packed = false;   // planner::Segment::packed
+  bool decision = false;  // planner::Segment::decision
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -609,6 +614,14 @@ class StepContext {
   // Joined per-row sequence bounds, I32 [2, rows] (kSequenceBounds): for each
   // step row, its owning sequence's [start, end) range in [0, rows].
   ir::TensorId SequenceBounds();
+  // Segment s's structured decision attention tag pairs: I32 [2, seg.rows]
+  // and I32 [2, read] (MaskKind::kDecision).
+  ir::TensorId QueryTags(std::size_t segment);
+  ir::TensorId CellTags(std::size_t segment, std::uint64_t read);
+  // Cached shared decision mask tensor for (segment, read) so all layers
+  // share one mask root and FA2 classifies decision tiles once per step.
+  ir::TensorId FindDecisionMask(std::size_t segment, std::uint64_t read) const;
+  void CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask);
   // Request physical owner-column preservation for an ordinary product.
   // Finish proves its lineage; no caller supplies an expansion factor.
   void EnableOwnerProducts(bool enabled) { prove_owner_products_ = enabled; }
@@ -684,7 +697,9 @@ class StepContext {
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, sample_rows_{}, features_{}, state_row_{},
       embed_rows_{}, sequence_bounds_{};
-  std::map<std::size_t, ir::TensorId> embeds_, span_ends_, layer_embeds_;
+  std::map<std::size_t, ir::TensorId> embeds_, span_ends_, layer_embeds_, query_tags_;
+  std::map<std::pair<std::size_t, std::uint64_t>, ir::TensorId> cell_tags_;
+  std::map<std::pair<std::size_t, std::uint64_t>, ir::TensorId> decision_masks_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;
   std::map<std::uint8_t, ir::TensorId> sectioned_;

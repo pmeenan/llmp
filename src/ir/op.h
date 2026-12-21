@@ -101,6 +101,14 @@
 //       kBidirectional (slice EMB): cell >= 0 and (window == 0 or
 //       |p - c| < window): a bidirectional encoder's rows see every position
 //       within their symmetric window (or every position when window == 0).
+//       kDecision (q_tags I32 [2, R], cell_tags I32 [2, C]): structured
+//       decision attention via 1D (owner_id, q_id) pairs; query row r sees
+//       KV cell c iff (owner_r >= 0) && (owner_r == owner_c) &&
+//       (q_r == -2 || q_c < 0 || q_r == q_c). Unused/padding cells use
+//       owner_id = -1; state_sees_no_questions state rows use (b, -1);
+//       state_sees_all_questions state rows use (b, -2); question q rows use
+//       (b, q >= 0); state_sees_own_question read (b, q) uses
+//       (unique_read_id(b, q), -2).
 //   kRelativeBias (table F32 [E, H, R], q_pos I32 [R], cell_pos I32 [C]):
 //       F32 [C, R, H] (added 2026-11-21, slice INK-3): out[c, r, h] =
 //       table[q_pos[r] - cell_pos[c], h, r] where cell_pos[c] >= 0 and 0 <=
@@ -510,7 +518,7 @@ struct FwhtParams {
   std::array<std::uint8_t, 3> reserved{};
 };
 
-enum class MaskKind : std::uint8_t { kCausal, kWindow, kBlock, kAhead, kBidirectional };
+enum class MaskKind : std::uint8_t { kCausal, kWindow, kBlock, kAhead, kBidirectional, kDecision };
 struct MaskParams {
   MaskKind kind = MaskKind::kCausal;
   // The mask has exactly the segment's rows (an attention that reads masks

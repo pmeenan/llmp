@@ -262,6 +262,7 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .embeds = p.embeds,
                                    .spans = p.spans,
                                    .packed = p.packed,
+                                   .decision = p.decision,
                                    .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                        ? std::optional(p.phase)
                                                        : std::nullopt});
@@ -337,6 +338,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .embeds = p.embeds,
                               .spans = p.spans,
                               .packed = p.packed,
+                              .decision = p.decision,
                               .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                   ? std::optional(p.phase)
                                                   : std::nullopt});

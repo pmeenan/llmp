@@ -22,6 +22,7 @@
 #include "base/work_pulse.h"
 #include "chat/fim.h"
 #include "chat/mp4_encode.h"
+#include "runtime/engine_decision_llm.h"
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
@@ -100,7 +101,12 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.tools = false;
       info.image = is_image;
       info.video = is_video;
-      info.decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
+      const auto* dec_llm = m != nullptr ? dynamic_cast<const LlmDecisionModel*>(m) : nullptr;
+      info.decision =
+          m != nullptr && (dynamic_cast<const EngineDecision*>(m) != nullptr || dec_llm != nullptr);
+      if (dec_llm != nullptr) {
+        info.context = dec_llm->max_input_tokens();
+      }
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       info.speech = speech != nullptr && speech->serves();
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
@@ -843,8 +849,18 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
 }
 
 std::size_t NodeBackend::DecisionBatchCapacity(std::string_view model) {
-  auto* decision = dynamic_cast<EngineDecision*>(server_.Find(model));
-  return decision != nullptr ? std::max<std::size_t>(decision->batch_capacity(), 1) : 1;
+  Served* m = server_.Find(model);
+  if (auto* decision = dynamic_cast<EngineDecision*>(m); decision != nullptr) {
+    return std::max<std::size_t>(decision->batch_capacity(), 1);
+  }
+  if (auto* dec_llm = dynamic_cast<LlmDecisionModel*>(m); dec_llm != nullptr) {
+    return std::max<std::size_t>(dec_llm->batch_capacity(), 1);
+  }
+  return 1;
+}
+
+bool NodeBackend::SupportsDecisionAttentionLayout(std::string_view model) const {
+  return dynamic_cast<const LlmDecisionModel*>(server_.Find(model)) != nullptr;
 }
 
 // One decision batch (rule 11: requests to one decision model batch): each
@@ -870,12 +886,108 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     return out;
   }
   auto* decision = dynamic_cast<EngineDecision*>(m);
-  if (decision == nullptr) {
+  auto* dec_llm = dynamic_cast<LlmDecisionModel*>(m);
+  if (decision == nullptr && dec_llm == nullptr) {
     for (auto& r : out)
       r = std::unexpected(
           Failure(400, std::format("model '{}' does not support schema decisions", model),
                   "invalid_model_type", "model"));
     return out;
+  }
+  if (dec_llm != nullptr) {
+    std::uint64_t swap_bytes = 0;
+    if (server_.resident() != m) {
+      swap_bytes = m->weight_read_bytes();
+      if (auto* resident = server_.resident(); resident != nullptr && resident->llm())
+        swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+    }
+    std::vector<std::optional<LlmDecisionModel::PreparedRequest>> prepared(requests.size());
+    std::vector<std::size_t> live;
+    std::uint64_t rows = 0;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      if (requests[i]->model != model) {
+        out[i] = std::unexpected(Failure(500, "a decision batch spans two models"));
+        continue;
+      }
+      auto one = dec_llm->Prepare(*requests[i]);
+      if (!one) {
+        out[i] = std::unexpected(one.error());
+        continue;
+      }
+      rows += one->input_tokens;
+      prepared[i] = std::move(*one);
+      live.push_back(i);
+    }
+    const auto work = static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>(rows, 1, std::numeric_limits<std::uint32_t>::max()));
+    std::erase_if(live, [&](std::size_t i) {
+      if (exchanges[i]->Admit(
+              {.prompt_tokens = work, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = {}}))
+        return false;
+      out[i] = std::unexpected(Failure(499, "decision cancelled at admission", "cancelled"));
+      return true;
+    });
+    const auto drop_cancelled = [&](std::string_view when) {
+      std::erase_if(live, [&](std::size_t i) {
+        if (exchanges[i]->Continue()) return false;
+        out[i] =
+            std::unexpected(Failure(499, std::format("decision cancelled {}", when), "cancelled"));
+        return true;
+      });
+    };
+    if (live.empty()) return out;
+    if (server_.resident() != m) {
+      for (const auto i : live) (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+      drop_cancelled("before model swap");
+      if (live.empty()) return out;
+    }
+    if (auto refused = ActivateFor(*m, "the decision model"); refused) {
+      for (const auto i : live) out[i] = std::unexpected(*refused);
+      return out;
+    }
+    for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, work);
+    drop_cancelled("after model swap");
+    if (live.empty()) return out;
+    std::vector<const api::SystemOneRequest*> batch;
+    std::vector<const LlmDecisionModel::PreparedRequest*> records;
+    for (const auto i : live) {
+      if (!prepared[i]) continue;
+      batch.push_back(requests[i]);
+      records.push_back(&*prepared[i]);
+    }
+    const auto go_on = [&] {
+      return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
+    };
+    auto decided = dec_llm->Decide(batch, records, go_on);
+    if (!decided) {
+      std::optional<api::Error> hung;
+      if (server_.node().TakeHangCancelled())
+        hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+      for (const auto i : live) out[i] = std::unexpected(hung ? *hung : decided.error());
+      return out;
+    }
+    bool served = false;
+    for (std::size_t k = 0; k < live.size(); ++k) {
+      const auto i = live[k];
+      if (exchanges[i]->Continue()) {
+        out[i] = Result(std::move((*decided)[k]));
+        served = true;
+      } else {
+        out[i] = Result(
+            std::unexpected(Failure(499, "decision cancelled during execution", "cancelled")));
+      }
+    }
+    if (served && ladder_ != nullptr) {
+      ladder_->Served(m->name());
+    }
+    return out;
+  }
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    if (requests[i]->decision_attention_layout) {
+      Say(log_, std::format(
+          "model '{}': ignoring unsupported decision_attention_layout '{}'", model,
+          *requests[i]->decision_attention_layout));
+    }
   }
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {

@@ -135,17 +135,29 @@ std::expected<void, std::string> WriteLayerEmbeds(
 std::expected<void, std::string> WritePositions(
     const kn::InputSlot& in, const pl::StepShape& shape,
     std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,
-    std::span<const std::span<const std::uint32_t>> packed_lengths) {
+    std::span<const std::span<const std::uint32_t>> packed_lengths,
+    std::span<const std::span<const std::int32_t>> explicit_positions) {
   const bool joined = in.segment == ir::kJoinedSegment;
   if (!joined && in.segment >= shape.segments.size()) return Error("an input names no segment");
   if (rotary.size() != shape.segments.size()) return Error("rotary maps of other segments");
   if (!packed_lengths.empty() && packed_lengths.size() != shape.segments.size())
     return Error("packed lengths of other segments");
+  if (!explicit_positions.empty() && explicit_positions.size() != shape.segments.size())
+    return Error("explicit positions of other segments");
   llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
   for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
     for (std::size_t i = 0; i < shape.segments.size(); ++i) {
       if (!joined && i != in.segment) continue;
       const pl::Segment& s = shape.segments[i];
+      if (!explicit_positions.empty() && !explicit_positions[i].empty()) {
+        if (explicit_positions[i].size() != s.rows)
+          return Error("explicit positions length does not match segment rows");
+        for (const std::int32_t p : explicit_positions[i]) {
+          if (p < 0) return Error("explicit position is negative");
+          values.push_back(p);
+        }
+        continue;
+      }
       if (s.packed) {
         if (packed_lengths.empty() || packed_lengths[i].empty())
           return Error("a packed segment requires sub-sequence lengths");
@@ -233,6 +245,48 @@ std::expected<void, std::string> WriteSequenceBounds(
     }
   }
   return values.Finish();
+}
+
+std::expected<void, std::string> WriteOutputRows(
+    const pl::StepShape& shape,
+    std::span<const std::span<const std::int32_t>> explicit_output_rows, std::span<std::byte> out) {
+  if (explicit_output_rows.size() != shape.segments.size())
+    return Error("explicit output rows of other segments");
+  llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
+  std::int64_t first = 0;
+  for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+    const pl::Segment& s = shape.segments[i];
+    if (!explicit_output_rows[i].empty()) {
+      if (explicit_output_rows[i].size() != s.outputs)
+        return Error("explicit output rows length does not match segment outputs");
+      for (const std::int32_t r : explicit_output_rows[i]) {
+        if (r < 0 || static_cast<std::uint32_t>(r) >= s.rows)
+          return Error("explicit output row out of segment bounds");
+        values.push_back(first + r);
+      }
+    } else {
+      for (std::uint32_t r = s.rows - s.outputs; r < s.rows; ++r) values.push_back(first + r);
+    }
+    first += s.rows;
+  }
+  return values.Finish();
+}
+
+std::expected<void, std::string> WriteDecisionTags(std::span<const std::int32_t> tags,
+                                                   std::uint64_t expected_pairs,
+                                                   std::span<std::byte> out) {
+  const std::uint64_t needed = expected_pairs * 2ULL;
+  if (out.size() < needed * sizeof(std::int32_t))
+    return Error("decision tags slot is smaller than expected pairs");
+  if (tags.size() != needed)
+    return Error("decision tags length does not match expected [2, count] pairs");
+  if (needed != 0) std::memcpy(out.data(), tags.data(), needed * sizeof(std::int32_t));
+  // Pad any trailing bytes with -1 (owner_id = -1 -> always hidden).
+  if (out.size() > needed * sizeof(std::int32_t)) {
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(needed * sizeof(std::int32_t)), out.end(),
+              std::byte{0xFF});
+  }
+  return {};
 }
 
 std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl::StepShape& shape,

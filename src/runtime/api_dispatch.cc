@@ -516,6 +516,12 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
       if (!member->systemone) continue;
+      if (member->systemone->decision_attention_layout &&
+          !backend_.SupportsDecisionAttentionLayout(member->systemone->model)) {
+        if (!std::ranges::contains(member->systemone->ignored, "decision_attention_layout")) {
+          member->systemone->ignored.emplace_back("decision_attention_layout");
+        }
+      }
       starts.push_back(member->started.value_or(started));
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
       requests.push_back(&*member->systemone);

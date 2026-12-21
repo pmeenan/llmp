@@ -353,6 +353,10 @@ struct SystemOneRequest {
   // record.
   std::vector<SystemOneImage> images;
   std::vector<SystemOneAudio> audio;
+  // Optional layout override for LM-head decision models (e.g.
+  // "state_sees_own_question", "state_sees_no_questions",
+  // "state_sees_all_questions"). Empty uses meta/decision.json's default.
+  std::optional<std::string> decision_attention_layout;
   std::vector<std::string> ignored;
 };
 
@@ -362,6 +366,9 @@ struct SystemOneAnswer {
   double confidence = 0.0;
   double top_probability = 0.0;
   std::vector<double> probabilities;
+  // True when `probabilities` are already aligned with request.questions[i].options
+  // (LM-head decision models). False for Clef's sorted option order.
+  bool probabilities_in_request_order = false;
   std::optional<bool> noul_true;
   std::optional<double> noul_probability;  // P(true)
   std::optional<std::string> choice_answer;

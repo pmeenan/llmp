@@ -73,6 +73,10 @@ struct Segment {
   // resetting RoPE positions to 0 per sequence and bounding stateless
   // self-attention to each sequence's [start, end) range.
   bool packed = false;
+  // Structured decision attention segment (MaskKind::kDecision): carries
+  // optional explicit positions, sparse output_rows, and 1D (owner_id, q_id)
+  // tag pairs (q_tags [2, rows], cell_tags [2, read_cells]).
+  bool decision = false;
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
@@ -84,7 +88,8 @@ struct Segment {
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
            greedy == other.greedy && sampled == other.sampled && hidden == other.hidden &&
            hidden_logits == other.hidden_logits && embeds == other.embeds && spans == other.spans &&
-           packed == other.packed && origin_phase == other.origin_phase;
+           packed == other.packed && decision == other.decision &&
+           origin_phase == other.origin_phase;
   }
 };
 
@@ -186,6 +191,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     if (s.embeds) mix(0x400U);
     if (s.spans) mix(0x800U);
     if (s.packed) mix(0x4000U);
+    if (s.decision) mix(0x8000U);
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));
   }
   for (const std::uint64_t p : key.parameters) mix(p);

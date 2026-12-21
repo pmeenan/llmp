@@ -1011,10 +1011,12 @@ Out InferMaskBuild(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Bool(c, 2));
   LLMP_TRY(Zero(c, 3, 1));
-  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(MaskKind::kBidirectional) ||
+  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(MaskKind::kDecision) ||
       (p.kind == MaskKind::kWindow && p.window == 0) ||
       (p.chunked && p.kind != MaskKind::kWindow) ||
-      ((p.kind == MaskKind::kCausal || p.kind == MaskKind::kBlock) && p.window != 0) ||
+      ((p.kind == MaskKind::kCausal || p.kind == MaskKind::kBlock ||
+        p.kind == MaskKind::kDecision) &&
+       p.window != 0) ||
       (p.kind == MaskKind::kBlock) != (p.block != 0)) {
     return Fail(GraphError::kParams, c,
                 "a window for kWindow (kAhead/kBidirectional optional), a block for kBlock, only");
@@ -1024,6 +1026,20 @@ Out InferMaskBuild(const Ctx& c) {
   const TensorDesc* r = c.req(0);
   if (r == nullptr) {
     return Fail(GraphError::kArity, c, "a mask needs its rows and encoding");
+  }
+  if (p.kind == MaskKind::kDecision) {
+    LLMP_TRY(Want(qp.ne(0) == 2 && qp.ne(2) == 1 && qp.ne(3) == 1 && cp.ne(0) == 2 &&
+                      cp.ne(2) == 1 && cp.ne(3) == 1,
+                  c, "decision tags are I32 [2, rows] and I32 [2, cells]"));
+    LLMP_TRY(Want(c.src(2) == nullptr, c, "decision mask takes no third source"));
+    const Encoding e = r->format.encoding;
+    LLMP_TRY(Want(e == Encoding::kF16 || e == Encoding::kF32, c, "a mask is F16 or F32"));
+    LLMP_TRY(Want(r->ne(0) == cp.ne(1) && r->ne(1) >= qp.ne(1) &&
+                      (!p.exact_rows || r->ne(1) == qp.ne(1)) && r->ne(2) == 1 && r->ne(3) == 1,
+                  c,
+                  std::format("a decision mask {} for {} cells and {} rows", Text(r->shape()),
+                              cp.ne(1), qp.ne(1))));
+    return One(Fresh(S(cp.ne(1), r->ne(1)), e), false);
   }
   LLMP_TRY(Want(Elements(qp.shape()) == qp.ne(0) && Elements(cp.shape()) == cp.ne(0), c,
                 "positions are vectors"));

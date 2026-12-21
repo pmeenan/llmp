@@ -600,7 +600,7 @@ TEST(Ministral3MappingTest, SelectsDecisionOrCausalPipelineFromIsCausal) {
   ASSERT_EQ(decision_spec->stages.size(), 1U);
   const auto& attn0 = decision_spec->stages[0].layers[0].components[0];
   EXPECT_EQ(attn0.kind, "attention.dense");
-  EXPECT_EQ(std::get<bool>(attn0.Find("stateless")->value), true);
+  EXPECT_EQ(attn0.Find("stateless"), nullptr);
   EXPECT_EQ(std::get<bool>(attn0.Find("bidirectional")->value), true);
   EXPECT_EQ(std::get<bool>(attn0.Find("yarn_inverse_attn_scale")->value), true);
   EXPECT_DOUBLE_EQ(std::get<double>(attn0.Find("llama4_scaling_beta")->value), 0.1);
@@ -623,6 +623,76 @@ TEST(Ministral3MappingTest, SelectsDecisionOrCausalPipelineFromIsCausal) {
       spec::Synthesize(m, src, drop_key(make_values(false), "rope.scaling.mscale")).has_value());
   EXPECT_FALSE(spec::Synthesize(m, src, drop_key(make_values(false), "rope.scaling.mscale_all_dim"))
                    .has_value());
+}
+
+TEST(DecisionLmHeadTest, AddedTokenSpansSplitsControlAndUserDefinedWithoutMergingAcross) {
+  tok::TokenizerSpec tspec;
+  tspec.tokens.resize(256);
+  tspec.kinds.resize(256, tok::TokenKind::kNormal);
+  unsigned next = 256;
+  for (unsigned b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE;
+    const unsigned cp = printable ? b : next++;
+    if (cp < 0x80U) {
+      tspec.tokens[b].push_back(static_cast<char>(cp));
+    } else {
+      tspec.tokens[b].push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+      tspec.tokens[b].push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+  }
+  tspec.tokens.emplace_back("<|im_end|>");
+  tspec.kinds.push_back(tok::TokenKind::kControl);
+  tspec.tokens.emplace_back("<SPECIAL_100>");
+  tspec.kinds.push_back(tok::TokenKind::kUserDefined);
+  tspec.tokens.emplace_back("x<");
+  tspec.kinds.push_back(tok::TokenKind::kNormal);
+  tspec.merges.emplace_back("x", "<");
+  auto tokenizer = tok::Tokenizer::Create(std::move(tspec));
+  ASSERT_TRUE(tokenizer.has_value()) << tokenizer.error().ToString();
+
+  const std::string_view text = "x<|im_end|>y<SPECIAL_100>";
+  const auto spans = tokenizer->AddedTokenSpans(text);
+  ASSERT_TRUE(spans.has_value()) << spans.error().ToString();
+  ASSERT_EQ(spans->size(), 2U);
+  EXPECT_EQ(text.substr((*spans)[0].offset, (*spans)[0].length), "<|im_end|>");
+  EXPECT_EQ(text.substr((*spans)[1].offset, (*spans)[1].length), "<SPECIAL_100>");
+
+  // Splitting at AddedTokenSpans prevents the "x" + "<" merge across the boundary.
+  std::vector<tok::TokenId> ids;
+  std::size_t pos = 0;
+  for (const auto& s : *spans) {
+    if (s.offset > pos) {
+      ASSERT_TRUE(
+          tokenizer->Encode(text.substr(pos, s.offset - pos), {.special = tok::SpecialTokens::kNone},
+                            ids)
+              .has_value());
+    }
+    ASSERT_TRUE(
+        tokenizer->Encode(text.substr(s.offset, s.length), {.special = tok::SpecialTokens::kNone},
+                          ids)
+            .has_value());
+    pos = s.offset + s.length;
+  }
+  EXPECT_FALSE(std::ranges::contains(ids, tok::TokenId{256}));  // no control token
+  EXPECT_FALSE(std::ranges::contains(ids, tok::TokenId{257}));  // no user-defined token
+  EXPECT_FALSE(std::ranges::contains(ids, tok::TokenId{258}));  // no cross-boundary "x<" merge
+}
+
+TEST(DecisionLmHeadTest, DecisionMaskCacheSharesSingleTensorPerSegmentAndRead) {
+  ir::Builder builder;
+  const std::vector<comp::SegmentRows> segs{
+      {.first_row = 0, .rows = 47, .past = 0, .read_cells = 256, .decision = true}};
+  comp::StepContext step(builder, segs, false);
+  EXPECT_FALSE(step.FindDecisionMask(0, 256).valid());
+  const ir::TensorId q_tags = step.QueryTags(0);
+  const ir::TensorId c_tags = step.CellTags(0, 256);
+  const ir::TensorId mask =
+      builder.MaskBuild(q_tags, c_tags, 64,
+                        ir::MaskParams{.kind = ir::MaskKind::kDecision, .exact_rows = false},
+                        llmp::format::Encoding::kF16);
+  step.CacheDecisionMask(0, 256, mask);
+  EXPECT_EQ(step.FindDecisionMask(0, 256), mask);
+  EXPECT_FALSE(step.FindDecisionMask(0, 512).valid());
 }
 
 }  // namespace

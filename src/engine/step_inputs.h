@@ -54,7 +54,8 @@ std::expected<void, std::string> WriteLayerEmbeds(
 std::expected<void, std::string> WritePositions(
     const kernels::InputSlot& input, const planner::StepShape& shape,
     std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,
-    std::span<const std::span<const std::uint32_t>> packed_lengths = {});
+    std::span<const std::span<const std::uint32_t>> packed_lengths = {},
+    std::span<const std::span<const std::int32_t>> explicit_positions = {});
 
 // A block-positions input (kernels::InputKind::kBlockPositions): its `sections`
 // copies one after another, each the `read` blocks' first cells
@@ -72,6 +73,18 @@ std::expected<void, std::string> WriteBlockPositions(
 std::expected<void, std::string> WriteSequenceBounds(
     const planner::StepShape& shape, std::span<const std::span<const std::uint32_t>> packed_lengths,
     std::span<std::byte> out);
+
+// Explicit sparse readout row indices (kernels::InputKind::kOutputRows):
+// segment-local indices in [0, segment.rows) mapped into joined step rows.
+std::expected<void, std::string> WriteOutputRows(
+    const planner::StepShape& shape,
+    std::span<const std::span<const std::int32_t>> explicit_output_rows, std::span<std::byte> out);
+
+// Decision attention 1D tag pairs (I32 [2, count]), padded with -1 owner_id
+// for trailing unused elements if the slot is wider than `tags`.
+std::expected<void, std::string> WriteDecisionTags(std::span<const std::int32_t> tags,
+                                                   std::uint64_t expected_pairs,
+                                                   std::span<std::byte> out);
 
 }  // namespace llmp::engine::step_inputs
 

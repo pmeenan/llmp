@@ -123,6 +123,10 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
     }
     bytes(std::as_bytes(work.spans));
     bytes(std::as_bytes(work.packed_lengths));
+    bytes(std::as_bytes(work.positions));
+    bytes(std::as_bytes(work.output_rows));
+    bytes(std::as_bytes(work.q_tags));
+    bytes(std::as_bytes(work.cell_tags));
     bytes(std::as_bytes(work.rotary));
     bytes(std::as_bytes(work.sample));
     const std::array<std::int64_t, 4> samp_meta{work.draft_stash_row, work.sampled_verify ? 1 : 0,
@@ -223,6 +227,28 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
                        segment.slot);
     } else if (!w.packed_lengths.empty()) {
       return Refused("packed sub-sequence lengths on an unpacked segment", true, segment.slot);
+    }
+    if (const auto& w = request.work[segment_index]; !w.positions.empty()) {
+      if (w.positions.size() != segment.rows)
+        return Refused("explicit positions do not match segment rows", true, segment.slot);
+      for (const std::int32_t p : w.positions)
+        if (p < 0) return Refused("explicit position is negative", true, segment.slot);
+    }
+    if (const auto& w = request.work[segment_index]; !w.output_rows.empty()) {
+      if (w.output_rows.size() != segment.outputs)
+        return Refused("explicit output_rows do not match segment outputs", true, segment.slot);
+      for (const std::int32_t r : w.output_rows)
+        if (r < 0 || static_cast<std::uint32_t>(r) >= segment.rows)
+          return Refused("explicit output row out of segment bounds", true, segment.slot);
+    }
+    if (const auto& w = request.work[segment_index]; segment.decision) {
+      if (w.q_tags.size() != std::size_t{segment.rows} * 2U)
+        return Refused("decision segment requires q_tags of length 2 * rows", true, segment.slot);
+      if (w.cell_tags.size() != std::size_t{segment.read_cells} * 2U)
+        return Refused("decision segment requires cell_tags of length 2 * read_cells", true,
+                       segment.slot);
+    } else if (!w.q_tags.empty() || !w.cell_tags.empty()) {
+      return Refused("decision tags on a non-decision segment", true, segment.slot);
     }
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
@@ -814,10 +840,11 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
     const pl::Segment& seg = cur_shape.segments[i];
     const SegmentWork& w = cur_request.work[i];
     if (seg.rows != 1 || seg.outputs != 1 || !seg.want_head || !seg.greedy || seg.hidden ||
-        seg.hidden_logits || seg.embeds || seg.spans || seg.packed ||
+        seg.hidden_logits || seg.embeds || seg.spans || seg.packed || seg.decision ||
         seg.origin_phase.has_value() || !w.rotary.empty() || !w.bytes.empty() ||
         !w.injected.empty() || !w.side.empty() || !w.writes.empty() || !w.spans.empty() ||
-        !w.packed_lengths.empty()) {
+        !w.packed_lengths.empty() || !w.positions.empty() || !w.output_rows.empty() ||
+        !w.q_tags.empty() || !w.cell_tags.empty()) {
       return false;
     }
     if (seg.sampled && cur_request.pipeline.next_sample[i].size() != execution::kSampleRowWords) {
@@ -915,6 +942,8 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
       case kn::InputKind::kSpanEnds:
       case kn::InputKind::kLayerEmbeds:
       case kn::InputKind::kSequenceBounds:
+      case kn::InputKind::kQueryTags:
+      case kn::InputKind::kCellTags:
       case kn::InputKind::kSegmentBytes:
       case kn::InputKind::kStepBytes:
         return false;
@@ -1101,7 +1130,9 @@ bool MatchesPipelinedWork(const StepRequest& request, bool has_expected_tokens,
     const pl::Segment& seg = request.shape.segments[i];
     const SegmentWork& w = request.work[i];
     if (!w.rotary.empty() || !w.bytes.empty() || !w.injected.empty() || !w.side.empty() ||
-        !w.writes.empty() || !w.spans.empty() || !w.packed_lengths.empty()) {
+        !w.writes.empty() || !w.spans.empty() || !w.packed_lengths.empty() ||
+        !w.positions.empty() || !w.output_rows.empty() || !w.q_tags.empty() ||
+        !w.cell_tags.empty()) {
       return false;
     }
     if (w.tokens.size() != 1) return false;
@@ -1833,18 +1864,44 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         }
         return values.Finish();
       case kn::InputKind::kPositions: {
-        // Each segment's rotary positions under its rotary map (M-RoPE's), or
-        // per-sub-sequence positions for packed stateless segments.
+        // Each segment's rotary positions under its rotary map (M-RoPE's),
+        // per-sub-sequence positions for packed stateless segments, or
+        // explicit positions (e.g. restarted decision question positions).
         std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
         std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
+        std::array<std::span<const std::int32_t>, Frame::kOwners> explicit_pos{};
         for (std::size_t i = 0; i < shape.segments.size(); ++i) {
           rotary[i] = request.work[i].rotary;
           packed[i] = request.work[i].packed_lengths;
+          explicit_pos[i] = request.work[i].positions;
         }
-        return step_inputs::WritePositions(in, shape,
-                                           std::span(rotary).first(shape.segments.size()), out,
-                                           std::span(packed).first(shape.segments.size()));
+        return step_inputs::WritePositions(
+            in, shape, std::span(rotary).first(shape.segments.size()), out,
+            std::span(packed).first(shape.segments.size()),
+            std::span(explicit_pos).first(shape.segments.size()));
       }
+      case kn::InputKind::kOutputRows: {
+        bool any_explicit = false;
+        std::array<std::span<const std::int32_t>, Frame::kOwners> explicit_out{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+          explicit_out[i] = request.work[i].output_rows;
+          if (!explicit_out[i].empty()) any_explicit = true;
+        }
+        if (any_explicit) {
+          return step_inputs::WriteOutputRows(
+              shape, std::span(explicit_out).first(shape.segments.size()), out);
+        }
+        return step_inputs::WriteComputed(in, shape, out);
+      }
+      case kn::InputKind::kQueryTags:
+        if (joined || !shape.segments[segment].decision)
+          return Error("decision query tags of no decision segment");
+        return step_inputs::WriteDecisionTags(request.work[segment].q_tags,
+                                              shape.segments[segment].rows, out);
+      case kn::InputKind::kCellTags:
+        if (joined || !shape.segments[segment].decision)
+          return Error("decision cell tags of no decision segment");
+        return step_inputs::WriteDecisionTags(request.work[segment].cell_tags, in.read, out);
       case kn::InputKind::kSequenceBounds: {
         if (!joined) return Error("sequence bounds are the step's");
         std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
@@ -1931,7 +1988,6 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         return step_inputs::WriteBlockPositions(
             in, shape, std::span(rotary).first(shape.segments.size()), out);
       }
-      case kn::InputKind::kOutputRows:
       case kn::InputKind::kStoreCells:
       case kn::InputKind::kMask:
       case kn::InputKind::kMaskF32:
@@ -4016,8 +4072,10 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
       const auto& w = passes[p].work[s];
       if (seg.slot != passes[0].shape.segments[s].slot || !seg.want_head || !seg.greedy ||
           seg.outputs != 1 || seg.hidden || seg.hidden_logits || seg.embeds || seg.spans ||
-          seg.packed || seg.origin_phase.has_value() || !w.injected.empty() || !w.spans.empty() ||
-          !w.side.empty() || !w.packed_lengths.empty() || !w.writes.empty() || w.sampled_verify ||
+          seg.packed || seg.decision || seg.origin_phase.has_value() || !w.injected.empty() ||
+          !w.spans.empty() || !w.side.empty() || !w.packed_lengths.empty() ||
+          !w.positions.empty() || !w.output_rows.empty() || !w.q_tags.empty() ||
+          !w.cell_tags.empty() || !w.writes.empty() || w.sampled_verify ||
           !w.sampled_verify_drafts.empty()) {
         return fallback();
       }
@@ -4140,6 +4198,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         case kn::InputKind::kSpanEnds:
         case kn::InputKind::kLayerEmbeds:
         case kn::InputKind::kSequenceBounds:
+        case kn::InputKind::kQueryTags:
+        case kn::InputKind::kCellTags:
           return fallback();
         case kn::InputKind::kSampleRows:
           if (!any_sampled || in.segment != ir::kJoinedSegment) return fallback();

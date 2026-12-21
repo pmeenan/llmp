@@ -360,7 +360,8 @@ std::expected<void, std::string> CheckComponentAdmission(
     return Refused("source container is not in the artifact schema");
   if (!OriginsWellFormed(origins)) return Refused("source origins are empty or duplicate");
   if ((model.pipeline != spec::PipelineKind::kLlm &&
-       model.pipeline != spec::PipelineKind::kEmbedding) ||
+       model.pipeline != spec::PipelineKind::kEmbedding &&
+       model.pipeline != spec::PipelineKind::kDecision) ||
       model.stages.size() != 1 || model.stages[0].role != spec::StageRole::kTarget ||
       model.stages[0].artifact != 0 || model.stages[0].context == 0)
     return Refused("the stored pipeline is not a standalone target");
@@ -372,6 +373,38 @@ std::expected<void, std::string> CheckComponentAdmission(
   const std::array<std::span<const spec::SourceTensor>, 1> tables{source.tensors};
   if (const auto valid = components::ValidateSpec(model, tables); !valid)
     return Refused(valid.error());
+  if (model.pipeline == spec::PipelineKind::kDecision) {
+    std::expected<void, std::string> checked;
+    spec::EachComponent(model.stages[0], [&](const spec::ComponentRef& ref, const std::string&) {
+      if (!checked || !ref.kind.starts_with("attention.")) return;
+      if (const auto* stateless = ref.Find("stateless")) {
+        if (const auto* flag = std::get_if<bool>(&stateless->value); flag && *flag) {
+          checked = Refused(
+              "standalone decision artifact uses stateless attention; re-import the checkpoint "
+              "with stateful bidirectional attention");
+          return;
+        }
+      }
+      const auto* bidirectional = ref.Find("bidirectional");
+      const auto* bidi_flag =
+          bidirectional != nullptr ? std::get_if<bool>(&bidirectional->value) : nullptr;
+      if (bidi_flag == nullptr || !*bidi_flag) {
+        checked = Refused(
+            "standalone decision artifact uses non-bidirectional attention; re-import the "
+            "checkpoint with bidirectional attention");
+        return;
+      }
+      if (const auto* window = ref.Find("window")) {
+        if (const auto* win = std::get_if<std::int64_t>(&window->value); win && *win != 0) {
+          checked = Refused(
+              "standalone decision artifact uses windowed attention; re-import the checkpoint "
+              "without sliding-window attention");
+          return;
+        }
+      }
+    });
+    if (!checked) return checked;
+  }
   return {};
 }
 

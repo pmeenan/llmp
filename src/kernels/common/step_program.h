@@ -159,6 +159,10 @@ enum class InputKind : std::uint8_t {
   // I32 [2, rows], joined: per-row sequence [start, end) token bounds for
   // fused stateless self-attention (components/step.h kSequenceBounds).
   kSequenceBounds,
+  // I32 [2, segment rows] and I32 [2, read_cells]: structured decision
+  // attention (owner_id, q_id) tag pairs (components/step.h kQueryTags / kCellTags).
+  kQueryTags,
+  kCellTags,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h

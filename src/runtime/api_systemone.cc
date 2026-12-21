@@ -167,6 +167,37 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       // empty list is no video.
       if (v.is_null() || (v.is_array() && v.size() == 0)) continue;
       return Bad("videos are not supported on /v1/systemone yet", "videos", "unsupported_media");
+    } else if (key == "decision_attention_layout") {
+      if (!v.is_null()) {
+        if (!v.is_string() || v.string().empty()) {
+          return Bad("decision_attention_layout must be a non-empty string",
+                     "decision_attention_layout");
+        }
+        request.decision_attention_layout = std::string(v.string());
+      }
+    } else if (key == "read_kwargs") {
+      if (!v.is_null()) {
+        if (!v.is_object()) {
+          return Bad("read_kwargs must be an object", "read_kwargs");
+        }
+        for (std::size_t ri = 0; ri < v.size(); ++ri) {
+          const std::string_view rkey = v.key(ri);
+          const json::Value rval = v.member(ri);
+          if (rkey == "decision_attention_layout") {
+            if (!rval.is_null()) {
+              if (!rval.is_string() || rval.string().empty()) {
+                return Bad("read_kwargs.decision_attention_layout must be a non-empty string",
+                           "read_kwargs");
+              }
+              if (!request.decision_attention_layout) {
+                request.decision_attention_layout = std::string(rval.string());
+              }
+            }
+          } else {
+            ignored.Add("read_kwargs.", rkey);
+          }
+        }
+      }
     } else if (key == "stream") {
       if (!v.is_bool()) {
         return Bad("stream must be a boolean", "stream");

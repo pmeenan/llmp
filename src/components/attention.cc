@@ -728,8 +728,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("borrowed attention does not admit dense-only state or rope options");
   }
   if (d.bare && !d.stateless) return std::unexpected("bare placement requires stateless attention");
-  if (d.bidirectional && (!d.stateless || d.chunked_attention)) {
-    return std::unexpected("bidirectional attention requires stateless non-chunked attention");
+  if (d.bidirectional && d.chunked_attention) {
+    return std::unexpected("bidirectional attention does not support chunked attention");
   }
   if (d.llama4_scaling_beta > 0.0F && d.llama4_scaling_orig_ctx == 0) {
     return std::unexpected("llama4_scaling_beta > 0 requires llama4_scaling_orig_ctx > 0");
@@ -1908,6 +1908,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                       part_sinks, scale, d.vd, d.heads, part.rows, rel_proj);
   };
   const bool biased_scores = rel_states.valid() || row_sink_logits.valid();
+  const bool any_decision =
+      std::ranges::any_of(f.step.segments(), [](const SegmentRows& seg) { return seg.decision; });
+  if (any_decision && d.stateless) {
+    return std::unexpected(
+        "decision attention segments require stateful (non-stateless) bidirectional attention");
+  }
   ir::TensorId joined{};
   if (d.stateless && f.stream_needed && !d.explicit_scores && !d.sinks && !d.chunked_attention &&
       !biased_scores) {
@@ -2026,8 +2032,48 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         return std::unexpected(std::format("{} rows and a window of {} in a ring of {} cells",
                                            seg.rows, d.window, cells.capacity));
       }
-      auto mask = f.step.Mask(s, cells, d.window, d.injected && !d.injected_causal, false,
-                              d.chunked_attention);
+      std::expected<ir::TensorId, std::string> mask;
+      if (seg.decision) {
+        if (d.stateless) {
+          return std::unexpected(
+              "decision attention segments require stateful (non-stateless) attention");
+        }
+        if (!d.bidirectional) {
+          return std::unexpected(
+              "decision attention segments require bidirectional attention");
+        }
+        if (d.window != 0) {
+          return std::unexpected(
+              "decision attention segments do not support windowed attention");
+        }
+        if (const ir::TensorId cached = f.step.FindDecisionMask(s, read); cached.valid()) {
+          mask = cached;
+        } else {
+          const ir::TensorId q_tags = f.step.QueryTags(s);
+          const ir::TensorId c_tags = f.step.CellTags(s, read);
+          const std::uint64_t mask_rows = ((std::uint64_t{seg.rows} + 31U) / 32U) * 32U;
+          b.SetOwner(static_cast<std::uint8_t>(s));
+          const ir::TensorId built = b.MaskBuild(
+              q_tags, c_tags, mask_rows,
+              ir::MaskParams{.kind = ir::MaskKind::kDecision, .exact_rows = false}, Encoding::kF16);
+          b.SetJoined();
+          f.step.CacheDecisionMask(s, read, built);
+          mask = built;
+        }
+      } else if (d.bidirectional) {
+        const ir::TensorId held = f.step.HeldPositions(s, cells);
+        const ir::TensorId seg_pos = f.step.SegmentPositions(s);
+        b.SetOwner(static_cast<std::uint8_t>(s));
+        mask = b.MaskBuild(seg_pos, held, seg.rows,
+                           ir::MaskParams{.kind = ir::MaskKind::kBidirectional,
+                                          .exact_rows = true,
+                                          .window = d.window != 0 ? d.window + 1 : 0U},
+                           Encoding::kF16);
+        b.SetJoined();
+      } else {
+        mask = f.step.Mask(s, cells, d.window, d.injected && !d.injected_causal, false,
+                           d.chunked_attention);
+      }
       if (!mask) return std::unexpected(mask.error());
       b.SetOwner(static_cast<std::uint8_t>(s));
       // A chunked ring's segment reads its own chunk's cells (ReadFirst).

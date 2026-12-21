@@ -2163,11 +2163,19 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
     }
   }
   if (const auto* mask = node->src[3]) {
-    if (!Bound(mask) || mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
-        mask->nb[0] != sizeof(ggml_fp16_t) || !Aligned(mask, 16) || mask->nb[1] % 16 != 0 ||
+    const ggml_tensor* mroot = mask;
+    while (mroot->view_src != nullptr) mroot = mroot->view_src;
+    const bool elided_decision =
+        LlmpOpOf(mroot) == LlmpOp::kDecisionMask && mask->data == nullptr &&
+        DecisionMaskFits(mroot) && mroot->src[0] != nullptr && mroot->src[1] != nullptr &&
+        Bound(mroot->src[0]) && Bound(mroot->src[1]) &&
+        AllCurrent({mroot->src[0], mroot->src[1]}) && Disjoint(node, mroot->src[0], false) &&
+        Disjoint(node, mroot->src[1], false);
+    if (mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
+        mask->nb[0] != sizeof(ggml_fp16_t) || mask->nb[1] % 16 != 0 ||
         mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
         (mask->ne[3] != 1 && (mask->ne[3] != q->ne[3] || mask->nb[3] % 16 != 0)) ||
-        !Disjoint(node, mask, false))
+        (!elided_decision && (!Bound(mask) || !Aligned(mask, 16) || !Disjoint(node, mask, false))))
       return Rejected("FA2 prefill needs a current disjoint F16 mask at 16-byte rows");
   }
   if (!AllCurrent(operands)) {
@@ -2252,6 +2260,9 @@ bool FlashAttnFa2AnalyticalMaskEligible(const ggml_tensor* mask) {
   while (root->view_src != nullptr) {
     byte_offs += root->view_offs;
     root = root->view_src;
+  }
+  if (LlmpOpOf(root) == LlmpOp::kDecisionMask) {
+    return byte_offs == 0 && DecisionMaskFits(root);
   }
   if (LlmpOpOf(root) != LlmpOp::kCausalMask || !CausalMaskFits(root)) return false;
   if (mask->type != root->type || mask->ne[0] != root->ne[0] || mask->nb[0] != root->nb[0] ||

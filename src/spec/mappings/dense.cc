@@ -496,7 +496,8 @@ constexpr std::array kMinistral3Params{
             Transform::kNone, {}, true),
     FromKey("attention", "llama4_scaling_orig_ctx", "rope.scaling.original_context_length", kInt,
             Transform::kNone, {}, true),
-    FromKey("attention", "stateless", "is_causal", kBool, Transform::kNot, {}, true),
+    // Keep KV cache slots allocated for non-causal NemotronForDecision so
+    // state_sees_no_questions can reuse [0, S) State KV across warm queries.
     FromKey("attention", "bidirectional", "is_causal", kBool, Transform::kNot, {}, true),
 };
 constexpr std::array kMinistral3Dialects{

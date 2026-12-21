@@ -39,6 +39,11 @@ struct DeviceChoices {
   // XM2: the FA2-class prefill attention where its measured band selects it
   // (ops_ext.h FlashAttnFa2Selected). Empty keeps GGML's kernels.
   std::function<bool(const ggml_tensor*)> flash_attn_fa2 = nullptr;
+  // Exact IR-level decision-mask FA2 selection predicate (ops_ext.h
+  // FlashAttnFa2DecisionSelected), guarding mask elision in PlacePhysical.
+  std::function<bool(std::int64_t head_dim, std::int64_t q_rows, std::int64_t cells,
+                     std::int64_t heads)>
+      flash_attn_fa2_decision = nullptr;
   // ops.h MulMatVecFusible: the MMVF fusion gates' device condition.
   std::function<bool(const ggml_tensor*)> vector_fusible;
   // ops_ext.h SelectMulMatQ: the family upstream routes a quantized

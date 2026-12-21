@@ -497,13 +497,16 @@ std::string DecisionJson(std::string_view model, const api::SystemOneRequest& re
         // Keys in the request's order, as upstream lists them.
         std::vector<std::string> keys = q.options;
         std::vector<std::string> sorted = keys;
-        std::ranges::sort(sorted);
+        if (!a.probabilities_in_request_order) std::ranges::sort(sorted);
         out += ",\"probabilities\":{";
         for (std::size_t k = 0; k < keys.size(); ++k) {
           if (k > 0) out += ',';
-          const auto index = std::ranges::find(sorted, keys[k]) - sorted.begin();
+          const auto index = a.probabilities_in_request_order
+                                 ? k
+                                 : static_cast<std::size_t>(std::ranges::find(sorted, keys[k]) -
+                                                            sorted.begin());
           json::AppendQuoted(keys[k], out);
-          out += std::format(":{}", a.probabilities[static_cast<std::size_t>(index)]);
+          out += std::format(":{}", a.probabilities[index]);
         }
         out += '}';
         break;

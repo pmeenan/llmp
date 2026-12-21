@@ -233,6 +233,7 @@ enum class LlmpOp : std::uint8_t {
   kKdaOwnersCommitStep,
   kSinkhornCorridor,
   kKdaDecayGate,
+  kDecisionMask,
 };
 
 class LaunchContext;
@@ -550,6 +551,24 @@ bool CausalMaskFits(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckCausalMask(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunCausalMask(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunCausalMaskElided(LaunchContext& launch, ggml_tensor* node);
+
+// Structured decision mask (ir::MaskKind::kDecision) from 1D (owner_id, q_id)
+// tag pairs: q_tags I32 [2, rows], cell_tags I32 [2, cells] -> F16/F32
+// [cells, rows]. When rows >= kDecisionMaskFa2MinRows or cells >=
+// kDecisionMaskFa2MinCells, FA2 runs analytically from the 1D tag pairs and
+// the 2D mask is elided (0 bytes allocated).
+inline constexpr const char* kDecisionMaskName = "llmp.decision.mask";
+inline constexpr const char* kDecisionMaskElidedName = "llmp.decision.mask.elided";
+inline constexpr std::int64_t kDecisionMaskFa2MinRows = 64;
+inline constexpr std::int64_t kDecisionMaskFa2MinCells = 2048;
+ggml_tensor* DecisionMask(ggml_context* context, ggml_tensor* q_tags, ggml_tensor* cell_tags,
+                          std::int64_t rows, std::int64_t cells,
+                          ggml_type output_type = GGML_TYPE_F16);
+bool DecisionMaskFits(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckDecisionMask(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckDecisionMaskElided(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDecisionMask(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunDecisionMaskElided(LaunchContext& launch, ggml_tensor* node);
 
 // The operation a GGML_OP_CUSTOM node names, or kNone.
 LlmpOp LlmpOpOf(const ggml_tensor* node);

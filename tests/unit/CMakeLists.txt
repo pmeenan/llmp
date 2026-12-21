@@ -2064,6 +2064,14 @@ if(LLMP_CUDA)
                                                      llmp_cuda_device_memory)
   llmp_gpu_gtest(biased_attn_gpu_test)
 
+  add_executable(decision_mask_gpu_test decision_mask_gpu_test.cc)
+  target_include_directories(decision_mask_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(decision_mask_gpu_test PRIVATE llmp_components llmp_planner
+                                                       llmp_reference_kernels llmp_ggml_kernels
+                                                       llmp_cuda_device_memory)
+  llmp_gpu_gtest(decision_mask_gpu_test)
+
   # Inkling 2's components on real weights against the INK-3 goldens (the
   # PR #51050 module classes' FP32 truth and BF16 spread).
   add_executable(inkling_golden_gpu_test inkling_golden_gpu_test.cc)

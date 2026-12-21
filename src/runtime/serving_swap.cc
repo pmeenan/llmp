@@ -356,6 +356,8 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
         Log(std::format("evicting {}: {}", m.name(), collected.error()));
       }
     }
+  } else {
+    m.ReleaseCachedState(/*clear_slots=*/true);
   }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
   // What nothing wrote since its spill file last held it is released

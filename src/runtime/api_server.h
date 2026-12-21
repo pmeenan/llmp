@@ -518,6 +518,11 @@ class Backend {
     (void)model;
     return 1;
   }
+  // Whether `model` honors decision_attention_layout on /v1/systemone.
+  virtual bool SupportsDecisionAttentionLayout(std::string_view model) const {
+    (void)model;
+    return false;
+  }
   // Several decision requests to one model (each with its exchange), as
   // one batch: a result each, in order. By default each alone.
   virtual std::vector<std::expected<SystemOneResult, Error>> DecideBatch(

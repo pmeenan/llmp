@@ -2585,7 +2585,8 @@ bool AcceptsMask(const ex::CapabilityQuery& q) {
   const auto m = ParamsOf<ir::MaskParams>(q);
   return Built(q) && m &&
          (m->kind == ir::MaskKind::kCausal || m->kind == ir::MaskKind::kWindow ||
-          m->kind == ir::MaskKind::kAhead || m->kind == ir::MaskKind::kBidirectional);
+          m->kind == ir::MaskKind::kAhead || m->kind == ir::MaskKind::kBidirectional ||
+          m->kind == ir::MaskKind::kDecision);
 }
 
 // CheckFlashAttnOwners' contract (fattn_owner.h), over the node's extents:
@@ -8975,7 +8976,7 @@ const std::array kEntries = {
           "; compiled common-head group-one MMA; integral GQA from actual KV heads; "
           "equal-width physical carriers, finite supported F32 softcap and checked byte bounds"},
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
-          "; selectable for the build's SASS architectures: causal, window and ahead masks"},
+          "; selectable for the build's SASS architectures: causal, window, ahead, bidirectional and decision masks"},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},
     Entry{"llmp.sample", Cap(P(Op::kSample), kSampleRules, &AcceptsSample, true), kBuilt},
     Entry{"llmp.mqa.lid_mask",

@@ -199,6 +199,7 @@ constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
+constinit std::array kTagDecisionMask = std::to_array("llmp.decision.mask");
 constinit std::array kTagFlashAttnOwners = std::to_array("llmp.flash_attn.owner_roots");
 constinit std::array kTagSsmScan = std::to_array("llmp.ssm.scan");
 constinit std::array kTagSsmDt = std::to_array("llmp.ssm.dt");
@@ -404,6 +405,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
       {kTagDsv4SparseMask.data(), LlmpOp::kDsv4SparseMask},
       {kTagCausalMask.data(), LlmpOp::kCausalMask},
+      {kTagDecisionMask.data(), LlmpOp::kDecisionMask},
       {kTagFlashAttnOwners.data(), LlmpOp::kFlashAttnOwners},
       {kTagQsaPool.data(), LlmpOp::kQsaPool},
       {kTagQsaTopK.data(), LlmpOp::kQsaTopK},
@@ -8102,6 +8104,55 @@ std::expected<void, KernelFailure> CheckCausalMask(const ggml_tensor* node) {
       !Aligned(node, node->type == GGML_TYPE_F16 ? 2 : 4) || !Aligned(node->src[0], 4) ||
       !Disjoint(node, node->src[0], false))
     return Rejected("packed F16/F32 causal/ring mask from current disjoint I32 positions");
+  return {};
+}
+
+ggml_tensor* DecisionMask(ggml_context* context, ggml_tensor* q_tags, ggml_tensor* cell_tags,
+                          std::int64_t rows, std::int64_t cells, ggml_type output_type) {
+  return Custom(context, output_type, {cells, rows, 1, 1}, {q_tags, cell_tags},
+                kTagDecisionMask.data());
+}
+
+bool DecisionMaskFits(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kDecisionMask || node->src[0] == nullptr ||
+      node->src[1] == nullptr ||
+      std::ranges::any_of(std::span(node->src).subspan(2),
+                          [](const auto* parent) { return parent != nullptr; }))
+    return false;
+  if (node->type != GGML_TYPE_F16 && node->type != GGML_TYPE_F32) return false;
+  constexpr std::int64_t max = std::numeric_limits<std::int32_t>::max();
+  const auto* q_tags = node->src[0];
+  const auto* c_tags = node->src[1];
+  const std::int64_t elem = node->type == GGML_TYPE_F16 ? 2 : 4;
+  if (q_tags->type != GGML_TYPE_I32 || c_tags->type != GGML_TYPE_I32 || q_tags->ne[0] != 2 ||
+      c_tags->ne[0] != 2 || q_tags->ne[1] < 1 || c_tags->ne[1] < 1 || q_tags->ne[2] != 1 ||
+      q_tags->ne[3] != 1 || c_tags->ne[2] != 1 || c_tags->ne[3] != 1 ||
+      q_tags->ne[1] > max / 8 || c_tags->ne[1] > max / 8 || node->ne[0] != c_tags->ne[1] ||
+      node->ne[1] < q_tags->ne[1] || node->ne[1] > max || node->ne[2] != 1 || node->ne[3] != 1 ||
+      node->ne[0] > max / elem)
+    return false;
+  return !AnyEmpty({q_tags, c_tags}) && AllSane({node, q_tags, c_tags}) && Packed(q_tags) &&
+         Packed(c_tags) && Packed(node);
+}
+
+std::expected<void, KernelFailure> CheckDecisionMask(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDecisionMask, 2); !checked) return checked;
+  if (!DecisionMaskFits(node) || !AllCurrent({node, node->src[0], node->src[1]}) ||
+      !Aligned(node, node->type == GGML_TYPE_F16 ? 2 : 4) || !Aligned(node->src[0], 4) ||
+      !Aligned(node->src[1], 4) || !Disjoint(node, node->src[0], false) ||
+      !Disjoint(node, node->src[1], false))
+    return Rejected("packed F16/F32 decision mask from current disjoint I32 [2, n] tag pairs");
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckDecisionMaskElided(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kDecisionMask) {
+    return Rejected("elided decision mask node expected");
+  }
+  if (!DecisionMaskFits(node) || !Bound(node->src[0]) || !Bound(node->src[1]) ||
+      !AllCurrent({node->src[0], node->src[1]}) || !Aligned(node->src[0], 4) ||
+      !Aligned(node->src[1], 4))
+    return Rejected("elided decision mask needs current bound I32 [2, n] tag pairs");
   return {};
 }
 

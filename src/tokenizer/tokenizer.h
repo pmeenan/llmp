@@ -263,6 +263,11 @@ class Tokenizer {
   // leftmost-longest matches, where a longer user-defined match hides a
   // control one, as EncodeMarked's spans. Fails only when cancelled.
   std::expected<std::vector<SpecialSpan>, Error> ControlSpans(std::string_view text) const;
+  // All added tokens (control and user-defined) SpecialTokens::kParse encoding
+  // finds in text, in order (leftmost-longest). Used to isolate untrusted text
+  // at added-token boundaries before pure-BPE encoding so merges never cross
+  // them. Fails only when cancelled.
+  std::expected<std::vector<SpecialSpan>, Error> AddedTokenSpans(std::string_view text) const;
   // True when some substring of text is the text of a control token the
   // matcher knows (in its normalized spelling for normalized added tokens),
   // wherever it starts. O(text bytes * longest special token); fails only

@@ -39,7 +39,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
     bool injected_prompts, bool device_sampling, bool side_steps, bool all_outputs,
-    bool bidirectional_spans) {
+    bool bidirectional_spans, bool decision_prompts) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -162,7 +162,10 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                       .hidden_logits = hidden_logits,
                       .embeds = injected,
                       .spans = injected && bidirectional_spans,
-                      .packed = packed});
+                      .packed = packed,
+                      .decision = decision_prompts && stage == 0 &&
+                                  phase == planner::Phase::kPrefill && !greedy && !sampled &&
+                                  !hidden && !hidden_logits && !injected && !packed});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {
@@ -181,6 +184,14 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     if (batching.front().max_step_rows != 0) rows = std::min(rows, batching.front().max_step_rows);
     return rows;
   }();
+  if (decision_prompts) {
+    // Standalone decision models execute only plain target prefill steps with
+    // structured MaskKind::kDecision masks and sparse readout (never decode).
+    const std::uint32_t max_out = std::min(chunk, 512U);
+    if (auto result = add(0, planner::Phase::kPrefill, 1U, chunk, max_out, false); !result)
+      return Error(result.error());
+    return shapes;
+  }
   for (const auto width : {1U, std::min(owners, batching.front().max_segments)}) {
     for (const bool greedy : {false, true}) {
       if (greedy && !device_tokens) continue;
@@ -466,7 +477,8 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     return mode.kind == engine::DecodingMode::Kind::kPlain && mode.drafters.empty();
   }();
   if ((model_spec.pipeline != spec::PipelineKind::kLlm &&
-       model_spec.pipeline != spec::PipelineKind::kEmbedding) ||
+       model_spec.pipeline != spec::PipelineKind::kEmbedding &&
+       model_spec.pipeline != spec::PipelineKind::kDecision) ||
       model_spec.stages.empty() || model_spec.stages.size() > std::uint64_t{UINT16_MAX} + 1 ||
       model_spec.stages.size() != layouts.size() || batching.size() != layouts.size() ||
       slots == 0 || slots > engine::kMaxRequestSlots || !mode_ok || !allowance)

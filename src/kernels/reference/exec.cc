@@ -1154,6 +1154,31 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
     }
     case Op::kMaskBuild: {
       const auto p = node.Params<ir::MaskParams>();
+      if (p.kind == ir::MaskKind::kDecision) {
+        const auto q_tags = LoadInts(node.src[0]);
+        if (!q_tags) return std::unexpected(q_tags.error());
+        const auto c_tags = LoadInts(node.src[1]);
+        if (!c_tags) return std::unexpected(c_tags.error());
+        const std::uint64_t rows = graph().tensor(node.src[0]).ne(1);
+        const std::uint64_t cells = graph().tensor(node.src[1]).ne(1);
+        if (q_tags->size() != 2 * rows || c_tags->size() != 2 * cells)
+          return Fail(ExecError::kGraph, "decision tag dimensions disagree");
+        const Ne& on = out_ne();
+        const double inf = std::numeric_limits<double>::infinity();
+        Vec r(Count(on), -inf);
+        for (std::uint64_t row = 0; row < rows; ++row) {
+          const std::int64_t owner_r = (*q_tags)[(2 * row) + 0];
+          const std::int64_t q_r = (*q_tags)[(2 * row) + 1];
+          for (std::uint64_t c = 0; c < cells; ++c) {
+            const std::int64_t owner_c = (*c_tags)[(2 * c) + 0];
+            const std::int64_t q_c = (*c_tags)[(2 * c) + 1];
+            const bool seen = (owner_r >= 0) && (owner_r == owner_c) &&
+                              (q_r == -2 || q_c < 0 || q_r == q_c);
+            r[Ix(on, c, row, 0, 0)] = seen ? 0.0 : -inf;
+          }
+        }
+        return Store(out, r);
+      }
       LLMP_LOAD(qp, node.src[0]);
       LLMP_LOAD(cp, node.src[1]);
       // A query's last seen position (q_end): its own without one.

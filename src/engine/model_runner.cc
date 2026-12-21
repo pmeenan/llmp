@@ -236,6 +236,12 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
       return Error(std::format(
           "slot {}'s packed sequences require a stateless target prefill segment", s.slot));
     }
+    if (s.decision && (shape.stage != 0 || shape.phase != pl::Phase::kPrefill || s.greedy ||
+                       s.sampled || s.hidden || s.hidden_logits || s.embeds || s.spans ||
+                       s.packed || s.origin_phase)) {
+      return Error(
+          std::format("slot {}'s decision segment requires a plain target prefill segment", s.slot));
+    }
     // A stage that reads frozen reads the cells before its rows only.
     const std::uint64_t covers = Frozen(shape.stage) ? s.past : std::uint64_t{s.past} + s.rows;
     if (s.read_cells < covers || s.read_cells > context) {
@@ -2201,7 +2207,7 @@ bool ModelRunner::CanPipelineConditional(const pl::StepShape& shape) const noexc
   if (seg_count > 1 && StageHasInPlaceState(shape.stage)) return false;
   for (const pl::Segment& seg : shape.segments) {
     if (seg.rows != 1 || seg.outputs != 1 || !seg.want_head || !seg.greedy || seg.hidden ||
-        seg.hidden_logits || seg.embeds || seg.spans || seg.packed ||
+        seg.hidden_logits || seg.embeds || seg.spans || seg.packed || seg.decision ||
         seg.origin_phase.has_value()) {
       return false;
     }

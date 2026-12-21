@@ -2648,6 +2648,18 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckCausalMask(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunCausalMaskElided(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(
+    kDecisionMaskName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
+    "packed F16/F32 structured decision mask from 1D (owner_id, q_id) tag pairs", 1,
+    ([](ConstNodes n) { return CheckDecisionMask(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunDecisionMask(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(
+    kDecisionMaskElidedName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
+    "elided decision mask whose only consumers classify analytically from 1D tag pairs", 1,
+    ([](ConstNodes n) { return CheckDecisionMaskElided(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunDecisionMaskElided(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kDsv4SparseMaskName, llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "SparseMaskKernel: a block a row, the window's mask copied, -inf, then the "
                  "selected rows 0",

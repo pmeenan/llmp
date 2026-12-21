@@ -7525,4 +7525,55 @@ std::expected<void, KernelFailure> RunCausalMaskElided(LaunchContext& /*launch*/
   return CheckCausalMask(node);
 }
 
+namespace {
+
+template <typename Bits>
+__global__ void DecisionMaskKernel(const std::int32_t* __restrict__ q_tags,
+                                   const std::int32_t* __restrict__ cell_tags,
+                                   Bits* __restrict__ out, std::int64_t elements, int cells,
+                                   int q_rows) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elements) return;
+  const int row = static_cast<int>(i / cells);
+  const int col = static_cast<int>(i - static_cast<std::int64_t>(row) * cells);
+  const int owner_r = (row < q_rows) ? q_tags[(2 * row) + 0] : -1;
+  const int q_r = (row < q_rows) ? q_tags[(2 * row) + 1] : -1;
+  const int owner_c = cell_tags[(2 * col) + 0];
+  const int q_c = cell_tags[(2 * col) + 1];
+  const bool visible =
+      (owner_r >= 0) && (owner_r == owner_c) && (q_r == -2 || q_c < 0 || q_r == q_c);
+  if constexpr (sizeof(Bits) == 2) {
+    out[i] = visible ? static_cast<Bits>(0x0000U) : static_cast<Bits>(0xFC00U);  // 0 / -inf F16
+  } else {
+    out[i] = visible ? static_cast<Bits>(0x00000000U)
+                     : static_cast<Bits>(0xFF800000U);  // 0 / -inf F32
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunDecisionMask(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDecisionMask(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto elements = ggml_nelements(node);
+    constexpr int threads = 256;
+    const auto grid = static_cast<unsigned>((elements + threads - 1) / threads);
+    const auto queue = [&]<typename Bits>() {
+      DecisionMaskKernel<<<grid, threads, 0, context.stream()>>>(
+          static_cast<const std::int32_t*>(node->src[0]->data),
+          static_cast<const std::int32_t*>(node->src[1]->data), static_cast<Bits*>(node->data),
+          elements, static_cast<int>(node->ne[0]), static_cast<int>(node->src[0]->ne[1]));
+    };
+    if (node->type == GGML_TYPE_F16)
+      queue.template operator()<std::uint16_t>();
+    else
+      queue.template operator()<std::uint32_t>();
+  });
+}
+
+std::expected<void, KernelFailure> RunDecisionMaskElided(LaunchContext& /*launch*/,
+                                                         ggml_tensor* node) {
+  return CheckDecisionMaskElided(node);
+}
+
 }  // namespace llmp::kernels::ggml

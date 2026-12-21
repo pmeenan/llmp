@@ -150,7 +150,8 @@ class StepBuilder {
                      .embeds = s.embeds,
                      .spans = s.spans,
                      .sampled = s.sampled,
-                     .packed = s.packed});
+                     .packed = s.packed,
+                     .decision = s.decision});
       first += s.rows;
     }
     return out;
@@ -1357,6 +1358,36 @@ ir::TensorId StepContext::SequenceBounds() {
               ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, rows_})), {}, 0, "sequence_bounds");
   }
   return sequence_bounds_;
+}
+
+ir::TensorId StepContext::QueryTags(std::size_t segment) {
+  if (const auto at = query_tags_.find(segment); at != query_tags_.end()) return at->second;
+  const ir::TensorId id =
+      Input(InputKind::kQueryTags, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, segments_.at(segment).rows})), {}, 0,
+            std::format("q_tags.{}", segment));
+  query_tags_.emplace(segment, id);
+  return id;
+}
+
+ir::TensorId StepContext::CellTags(std::size_t segment, std::uint64_t read) {
+  const auto key = std::pair{segment, read};
+  if (const auto at = cell_tags_.find(key); at != cell_tags_.end()) return at->second;
+  const ir::TensorId id =
+      Input(InputKind::kCellTags, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, read})), {}, read,
+            std::format("cell_tags.{}.{}", segment, read));
+  cell_tags_.emplace(key, id);
+  return id;
+}
+
+ir::TensorId StepContext::FindDecisionMask(std::size_t segment, std::uint64_t read) const {
+  const auto at = decision_masks_.find(std::pair{segment, read});
+  return at == decision_masks_.end() ? ir::TensorId{} : at->second;
+}
+
+void StepContext::CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask) {
+  decision_masks_.emplace(std::pair{segment, read}, mask);
 }
 
 ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) {
@@ -3642,7 +3673,9 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
     case InputKind::kEmbedRows:
     case InputKind::kSpanEnds:
     case InputKind::kLayerEmbeds:
-      return Refused("injected rows and their spans are the caller's");
+    case InputKind::kQueryTags:
+    case InputKind::kCellTags:
+      return Refused("injected rows, spans and decision tags are the caller's");
     case InputKind::kSideRows:
       return Refused("a side table's rows are the caller's (its source's lookup)");
     case InputKind::kSampleRows:

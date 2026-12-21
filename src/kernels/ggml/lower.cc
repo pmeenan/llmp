@@ -711,6 +711,8 @@ class Lowering {
   // physical buffer (D-126 kBf16ResidualCarry), while the IR stays F32.
   std::set<std::uint32_t> sinkhorn_bf16_h_out_;
   std::set<const ggml_tensor*> bf16_hc_residuals_;
+  std::set<const ggml_tensor*> decision_elided_masks_;
+  std::vector<bool> decision_elided_tensors_;
   // Pre-quantized MXFP8 producer elisions: kNormGate nodes writing MXFP8
   // RowsLayout directly (GGML_TYPE_I8), SinkhornCorridor nodes writing
   // MXFP8-only (1U) or Dual F32+MXFP8 (2U), and the Dual-mode MXFP8 view by
@@ -931,7 +933,8 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
     }
     if (options_.device_masks && n.key == ir::Primitive(Op::kMaskBuild) &&
         n.Params<ir::MaskParams>().exact_rows &&
-        n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional && !n.source(2).valid()) {
+        n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
+        n.Params<ir::MaskParams>().kind != ir::MaskKind::kDecision && !n.source(2).valid()) {
       const auto mp = n.Params<ir::MaskParams>();
       const co::StepInput* held = input(n.src[1]);
       const ir::TensorDesc& out = p_.tensor(n.out[0]);
@@ -1535,6 +1538,23 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         slot.kind = InputKind::kSequenceBounds;
         break;
       }
+      case co::InputKind::kQueryTags:
+      case co::InputKind::kCellTags: {
+        const bool is_query = input.kind == co::InputKind::kQueryTags;
+        if (input.segment == ir::kJoinedSegment ||
+            input.segment >= in_.token->shape.segments.size() ||
+            d.format.encoding != Encoding::kI32 || d.ne(0) != 2 || d.ne(2) != 1 || d.ne(3) != 1) {
+          return Refused("decision tags disagree with their segment");
+        }
+        const std::uint64_t want = is_query ? in_.token->shape.segments[input.segment].rows
+                                            : input.read;
+        if (want == 0 || d.ne(1) != want) {
+          return Refused("decision tags length disagrees with segment rows or read cells");
+        }
+        slot.kind = is_query ? InputKind::kQueryTags : InputKind::kCellTags;
+        slot.read = is_query ? 0 : input.read;
+        break;
+      }
       case co::InputKind::kOutputCells: {
         // A target's tap rows' cells: its segment's last rows' store cells.
         const auto outputs = static_cast<std::uint32_t>(d.ne(0));
@@ -1869,7 +1889,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                                                           const Resolve& resolve) {
   const auto p = n.Params<ir::MaskParams>();
   if (p.kind != ir::MaskKind::kCausal && p.kind != ir::MaskKind::kWindow &&
-      p.kind != ir::MaskKind::kAhead && p.kind != ir::MaskKind::kBidirectional)
+      p.kind != ir::MaskKind::kAhead && p.kind != ir::MaskKind::kBidirectional &&
+      p.kind != ir::MaskKind::kDecision)
     return Refused("a block mask");
   const ir::TensorDesc& out = graph.tensor(n.out[0]);
   const ir::TensorDesc& rows = graph.tensor(n.src[0]);
@@ -1877,6 +1898,15 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
     return Refused("a mask not in F16 or F32");
   const bool f32 = out.format.encoding == Encoding::kF32;
   const ggml_type mask_type = f32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+  if (p.kind == ir::MaskKind::kDecision) {
+    ggml_tensor* q_tags = resolve(n.src[0]);
+    ggml_tensor* c_tags = resolve(n.src[1]);
+    if (q_tags == nullptr || c_tags == nullptr) {
+      return Refused("a decision mask's tag inputs were not made");
+    }
+    return DecisionMask(c_, q_tags, c_tags, static_cast<std::int64_t>(out.ne(1)),
+                        static_cast<std::int64_t>(out.ne(0)), mask_type);
+  }
   // A stateless bidirectional mask (e.g., an embedding encoder's self-attention)
   // reads the segment's own positions directly, with no KV cache cell input.
   if (p.kind == ir::MaskKind::kBidirectional) {
@@ -3557,13 +3587,42 @@ std::expected<void, KernelFailure> Lowering::Bind(bool provisional) {
         return Refused("a planned root alignment is malformed");
       const auto* tensor = made_.at(fact.root.v);
       if (tensor == nullptr && !needed_.at(p_.producer(fact.root).v)) continue;
+      if (tensor != nullptr && tensor->data == nullptr &&
+          LlmpOpOf(tensor) == LlmpOp::kDecisionMask &&
+          (decision_elided_masks_.contains(tensor) ||
+           (provisional &&
+            [&] {
+              for (std::size_t tid = 0; tid < decision_elided_tensors_.size() && tid < made_.size();
+                   ++tid) {
+                if (decision_elided_tensors_[tid] && made_[tid] == tensor) return true;
+              }
+              return false;
+            }()))) {
+        continue;
+      }
       if (tensor == nullptr || tensor->data == nullptr ||
           reinterpret_cast<std::uintptr_t>(tensor->data) % fact.alignment != 0)
-        return Refused("a bound root breaks its physical alignment promise");
+        return Refused(std::format(
+            "a bound root breaks its physical alignment promise (root={}, op={}, data={}, align={})",
+            fact.root.v, tensor ? ggml_op_desc(tensor) : "null",
+            tensor ? reinterpret_cast<std::uintptr_t>(tensor->data) : 0, fact.alignment));
     }
   }
+  const auto is_elided_decision = [&](const ggml_tensor* t) {
+    if (t == nullptr || t->data != nullptr || LlmpOpOf(t) != LlmpOp::kDecisionMask) return false;
+    if (decision_elided_masks_.contains(t)) return true;
+    if (provisional) {
+      for (std::size_t tid = 0; tid < decision_elided_tensors_.size() && tid < made_.size(); ++tid) {
+        if (decision_elided_tensors_[tid] && made_[tid] == t) return true;
+      }
+    }
+    return false;
+  };
   for (const ggml_tensor* t : out_.nodes) {
     if (t->data == nullptr) {
+      if (is_elided_decision(t)) {
+        continue;
+      }
       return Refused(std::format("{} {} ({}) [{}, {}, {}, {}] is not bound", ggml_op_desc(t),
                                  ggml_get_name(t),
                                  t->op == GGML_OP_CUSTOM ? static_cast<int>(LlmpOpOf(t)) : -1,
@@ -4561,6 +4620,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     std::uint8_t segment = ir::kJoinedSegment;
     std::uint64_t mask_rows = 0;
     std::uint64_t first = 0;
+    if (mp.kind == ir::MaskKind::kDecision) {
+      return false;
+    }
     if (mp.kind == ir::MaskKind::kBidirectional) {
       if (!positions || positions->segment != ir::kJoinedSegment || node.nsrc != 2 ||
           cell_root != position_root)
@@ -9137,8 +9199,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     std::map<const ggml_tensor*, QEdge> q_edges;
     for (std::size_t si = 0; si < gp.steps.size(); ++si) {
       const auto& st = gp.steps[si];
-      if (st.implementation == kCausalMaskName && st.nodes.size() == 1 && st.nodes[0] != nullptr) {
+      if ((st.implementation == kCausalMaskName || st.implementation == kDecisionMaskName) &&
+          st.nodes.size() == 1 && st.nodes[0] != nullptr) {
         const ggml_tensor* root = storage(st.nodes[0]);
+        if (LlmpOpOf(root) == LlmpOp::kDecisionMask) {
+          gp.steps[si].implementation = kDecisionMaskName;
+        }
         if (root == st.nodes[0] && !is_kept_root(root)) {
           mask_edges.emplace(root,
                              MaskEdge{.producer_step = si, .valid = true, .has_consumer = false});
@@ -9193,7 +9259,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       for (const auto& [root, edge] : mask_edges) {
         if (edge.valid && edge.has_consumer) {
-          gp.steps[edge.producer_step].implementation = kCausalMaskElidedName;
+          if (LlmpOpOf(root) == LlmpOp::kDecisionMask) {
+            gp.steps[edge.producer_step].implementation = kDecisionMaskElidedName;
+            decision_elided_masks_.insert(root);
+          } else {
+            gp.steps[edge.producer_step].implementation = kCausalMaskElidedName;
+          }
         }
       }
       for (const auto& [root, edge] : q_edges) {
@@ -9451,6 +9522,10 @@ std::expected<void, KernelFailure> Lowering::Slots() {
     }
     const ggml_tensor* root = t;
     while (root->view_src != nullptr) root = root->view_src;
+    if (root->data == nullptr && LlmpOpOf(root) == LlmpOp::kDecisionMask &&
+        decision_elided_masks_.contains(root)) {
+      return;
+    }
     ir::Role role = ir::Role::kActivation;
     if (state_tensors_.contains(root)) {
       role = ir::Role::kState;
@@ -9727,6 +9802,7 @@ void Lowering::Needed() {
       if (n.key == ir::Primitive(Op::kMaskBuild) && i == 0 &&
           n.Params<ir::MaskParams>().exact_rows &&
           n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
+          n.Params<ir::MaskParams>().kind != ir::MaskKind::kDecision &&
           options_.device_masks && !n.source(2).valid()) {
         need(exact_mask_positions_.at(n.out[0].v));
         continue;
@@ -9828,10 +9904,51 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
   if (physical.materialized.empty()) {
     physical.materialized.resize(p_.tensor_count(), false);
     physical.reads.resize(p_.nodes().size());
+    std::vector<bool> elided_decision_tensors(p_.tensor_count(), false);
+    for (std::uint32_t i = 0; i < p_.nodes().size(); ++i) {
+      const auto& n = p_.nodes()[i];
+      if (!needed_[i] || !device_.flash_attn_fa2_decision ||
+          n.key != ir::Primitive(Op::kMaskBuild) ||
+          n.Params<ir::MaskParams>().kind != ir::MaskKind::kDecision) {
+        continue;
+      }
+      const TensorId m = n.out[0];
+      const auto& md = p_.tensor(m);
+      const auto& qd = p_.tensor(n.src[0]);
+      if ((qd.ne(1) < static_cast<std::uint64_t>(kDecisionMaskFa2MinRows) &&
+           md.ne(0) < static_cast<std::uint64_t>(kDecisionMaskFa2MinCells)) ||
+          (md.ne(0) % 256U) != 0U || std::ranges::contains(p_.outputs(), m) ||
+          std::ranges::contains(p_.keep(), m)) {
+        continue;
+      }
+      const auto& readers = readers_.at(m.v);
+      if (readers.empty()) continue;
+      bool all_fa2 = true;
+      for (const NodeId rid : readers) {
+        const auto& rn = p_.node(rid);
+        if (rn.key != ir::Primitive(Op::kAttention) || rn.nsrc < 4 || rn.src[3] != m) {
+          all_fa2 = false;
+          break;
+        }
+        const auto& q_ten = p_.tensor(rn.src[0]);
+        if (!device_.flash_attn_fa2_decision(
+                static_cast<std::int64_t>(q_ten.ne(0)), static_cast<std::int64_t>(qd.ne(1)),
+                static_cast<std::int64_t>(md.ne(0)), static_cast<std::int64_t>(q_ten.ne(2)))) {
+          all_fa2 = false;
+          break;
+        }
+      }
+      if (all_fa2) elided_decision_tensors[m.v] = true;
+    }
+    decision_elided_tensors_ = elided_decision_tensors;
     for (std::uint32_t i = 0; i < p_.nodes().size(); ++i) {
       const auto& n = p_.nodes()[i];
       if (!needed_[i]) continue;
-      for (const auto t : n.outputs()) physical.materialized[t.v] = true;
+      const bool elide_decision =
+          n.key == ir::Primitive(Op::kMaskBuild) && elided_decision_tensors[n.out[0].v];
+      for (const auto t : n.outputs()) {
+        if (!elide_decision) physical.materialized[t.v] = true;
+      }
       auto& reads = physical.reads[i];
       if (scheduled_ && physical_no_launch_[i]) continue;
       if (const auto folded = folded_.find(i); folded != folded_.end()) {
@@ -9849,8 +9966,17 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
         if (n.key == ir::Primitive(Op::kMaskBuild) && j == 0 &&
             n.Params<ir::MaskParams>().exact_rows &&
             n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
+            n.Params<ir::MaskParams>().kind != ir::MaskKind::kDecision &&
             options_.device_masks && !n.source(2).valid()) {
           reads.push_back(exact_mask_positions_.at(n.out[0].v));
+          continue;
+        }
+        if (elided_decision_tensors[p_.root(t).v]) {
+          // Analytical FlashAttnFa2 reads the elided decision mask producer's
+          // 1D tag inputs directly; keep them live instead of the 2D mask.
+          const auto& made = p_.node(p_.producer(p_.root(t)));
+          if (made.source(0).valid()) reads.push_back(p_.root(made.src[0]));
+          if (made.source(1).valid()) reads.push_back(p_.root(made.src[1]));
           continue;
         }
         reads.push_back(t);
@@ -9885,18 +10011,31 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
           for (const auto extra : made.sources())
             if (extra.valid()) reads.push_back(extra);
         }
-        // Analytical FlashAttnFa2 reads the mask producer's 1D positions input
-        // directly; keep it live until every FA2 attention consumer finishes.
-        if (device_.flash_attn_fa2 && n.key == ir::Primitive(Op::kAttention) && j == 3 &&
-            n.source(0).valid() &&
-            p_.tensor(n.src[0]).ne(1) >= static_cast<std::uint64_t>(kFlashAttnFa2MinRows) &&
-            made.key == ir::Primitive(Op::kMaskBuild) && options_.device_masks &&
-            !made.source(2).valid()) {
-          if (const auto exact = exact_mask_positions_.find(made.out[0].v);
-              exact != exact_mask_positions_.end()) {
-            reads.push_back(exact->second);
-          } else if (made.source(0).valid()) {
-            reads.push_back(p_.root(made.src[0]));
+        // Analytical FlashAttnFa2 reads the mask producer's 1D positions or
+        // decision tag inputs directly; keep them live until every FA2
+        // attention consumer finishes.
+        if (n.key == ir::Primitive(Op::kAttention) && j == 3 &&
+            n.source(0).valid() && made.key == ir::Primitive(Op::kMaskBuild)) {
+          if (made.Params<ir::MaskParams>().kind == ir::MaskKind::kDecision) {
+            if (device_.flash_attn_fa2_decision &&
+                device_.flash_attn_fa2_decision(
+                    static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(0)),
+                    static_cast<std::int64_t>(p_.tensor(made.src[0]).ne(1)),
+                    static_cast<std::int64_t>(p_.tensor(made.out[0]).ne(0)),
+                    static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(2)))) {
+              if (made.source(0).valid()) reads.push_back(p_.root(made.src[0]));
+              if (made.source(1).valid()) reads.push_back(p_.root(made.src[1]));
+            }
+          } else if (device_.flash_attn_fa2 &&
+                     p_.tensor(n.src[0]).ne(1) >=
+                         static_cast<std::uint64_t>(kFlashAttnFa2MinRows) &&
+                     options_.device_masks && !made.source(2).valid()) {
+            if (const auto exact = exact_mask_positions_.find(made.out[0].v);
+                exact != exact_mask_positions_.end()) {
+              reads.push_back(exact->second);
+            } else if (made.source(0).valid()) {
+              reads.push_back(p_.root(made.src[0]));
+            }
           }
         }
       }
@@ -14025,8 +14164,17 @@ std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std
       return refuse(
           std::format("a descriptor ({}) did not follow its rebound state", ggml_op_desc(t)));
   }
-  for (const ggml_tensor* t : step.nodes)
-    if (t->data == nullptr) return refuse("a rebound node is not bound");
+  for (const ggml_tensor* t : step.nodes) {
+    if (t->data == nullptr) {
+      const bool elided_decision =
+          LlmpOpOf(t) == LlmpOp::kDecisionMask &&
+          std::ranges::any_of(step.plan.steps, [t](const auto& st) {
+            return st.implementation == kDecisionMaskElidedName && st.nodes.size() == 1 &&
+                   st.nodes[0] == t;
+          });
+      if (!elided_decision) return refuse("a rebound node is not bound");
+    }
+  }
   if (auto checked = CheckBoundLaunches(step.plan, false); !checked)
     return refuse(checked.error().detail);
   for (const ggml_tensor* node : r.bank_attentions)

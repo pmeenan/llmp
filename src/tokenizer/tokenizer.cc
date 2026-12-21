@@ -1605,6 +1605,32 @@ std::expected<std::vector<SpecialSpan>, Error> Tokenizer::ControlSpans(
   return out;
 }
 
+std::expected<std::vector<SpecialSpan>, Error> Tokenizer::AddedTokenSpans(
+    std::string_view text) const {
+  std::vector<SpecialSpan> out;
+  std::size_t work = 0;
+  for (std::size_t p = 0; p < text.size();) {
+    if ((++work & 0xFFFFU) == 0 && !base::Pulse())
+      return std::unexpected(Error{Rule::kCancelled, "the span search was asked to stop", p});
+    std::size_t length = 0;
+    const auto id = impl_->MatchSpecial(text, p, SpecialTokens::kParse, &length);
+    if (id < 0) {
+      ++p;
+      continue;
+    }
+    out.push_back({.offset = p, .length = length});
+    p += length;
+    if (!impl_->rstrip.empty() && impl_->rstrip[static_cast<std::size_t>(id)]) {
+      while (p < text.size() && AsciiSpace(text[p])) {
+        if ((++work & 0xFFFFU) == 0 && !base::Pulse())
+          return std::unexpected(Error{Rule::kCancelled, "the span search was asked to stop", p});
+        ++p;
+      }
+    }
+  }
+  return out;
+}
+
 std::expected<bool, Error> Tokenizer::ContainsControlText(std::string_view text) const {
   std::size_t work = 0;
   const auto search = [&](std::string_view bytes, unsigned phase) -> std::expected<bool, Error> {

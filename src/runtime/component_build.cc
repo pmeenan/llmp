@@ -1512,7 +1512,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
         options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
         pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding,
-        options.bidirectional_spans);
+        options.bidirectional_spans,
+        pre_admitted->model.pipeline == spec::PipelineKind::kDecision);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     const std::uint64_t fixed_catalog_bytes =

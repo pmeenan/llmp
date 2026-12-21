@@ -432,6 +432,19 @@ struct SegmentWork {
   // 0 per sub-sequence and populates kSequenceBounds with each sequence's
   // [start, end) token range.
   std::span<const std::uint32_t> packed_lengths{};
+  // Optional explicit per-row positions (length == Segment::rows), overriding
+  // monotonic past..past+rows-1 (e.g. restarted question positions in a
+  // packed decision forward pass).
+  std::span<const std::int32_t> positions{};
+  // Optional sparse readout row indices in [0, Segment::rows) (length ==
+  // Segment::outputs), overriding the trailing `outputs` rows so lm_head runs
+  // only on selected readout rows.
+  std::span<const std::int32_t> output_rows{};
+  // Structured decision attention tags (Segment::decision): interleaved
+  // (owner_id, q_id) I32 pairs for query rows (2 * rows) and read KV cells
+  // (2 * read_cells). Unused/padding cells carry owner_id = -1.
+  std::span<const std::int32_t> q_tags{};
+  std::span<const std::int32_t> cell_tags{};
   // Device-native sampled drafting (Phase::kDraft): when >= 0, async D2D-stash
   // this segment's retained F32 logits into draft_logits_[slot, row].
   std::int32_t draft_stash_row = -1;

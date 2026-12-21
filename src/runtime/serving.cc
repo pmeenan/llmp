@@ -56,6 +56,7 @@
 #include "runtime/component_build_pipeline.h"
 #include "runtime/component_build_vision.h"
 #include "runtime/component_image_build.h"
+#include "runtime/engine_decision_llm.h"
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
@@ -423,6 +424,33 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             ComponentLlmBuild(node_, roles_.installed, entry, index, std::move(build_options)),
             startup_reader_);
         models_.push_back(std::move(emb));
+        return {};
+      }
+      case spec::PipelineKind::kDecision: {
+        if (AutomaticStartup() && !compiler_)
+          compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
+        ComponentBuildOptions build_options{
+            .target_policy = options_.diagnostic_target_policy,
+            .prompts_alone = false,
+            .joined_prompt_rows = options_.diagnostic_joined_prompt_rows,
+            .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+            .automatic_device_budget_cap = AutomaticStartup() ? device_startup_cap_ : 0,
+            .residency_cap = startup_cap_,
+            .shared_compiler = compiler_,
+            .prefill_lookahead = false,
+            .prepare_state = false,
+            .state_only_prefill = false,
+            .autotune = options_.autotune,
+            .prepared = std::move(opened),
+            .chat_assets = true,
+            .chat_reader = startup_reader_,
+            .state_dir = roles_.state,
+        };
+        auto dec = std::make_unique<LlmDecisionModel>(
+            node_, entry, settings, roles_, index,
+            ComponentLlmBuild(node_, roles_.installed, entry, index, std::move(build_options)),
+            startup_reader_);
+        models_.push_back(std::move(dec));
         return {};
       }
       case spec::PipelineKind::kImage:
@@ -2078,6 +2106,7 @@ Status Server::OpenLane(Served& m) {
 }
 
 void Server::Deactivate(Served& m) {
+  m.ReleaseCachedState(/*clear_slots=*/false);
   m.residency_.active = false;
   m.residency_.pressure = false;  // its residency ends
   std::erase(active_, &m);

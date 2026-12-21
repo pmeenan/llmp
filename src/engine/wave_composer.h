@@ -77,6 +77,8 @@ struct PendingWork {
   bool spans = false;
   // Packed stateless sequences (planner::Segment::packed).
   bool packed = false;
+  // Structured decision attention segment (planner::Segment::decision).
+  bool decision = false;
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)

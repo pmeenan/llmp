@@ -31,6 +31,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -40,9 +41,11 @@
 #include "artifact_writer.h"
 #include "components/spatial.h"
 #include "components/step.h"
+#include "engine/step_inputs.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "runtime/engine_decision_llm.h"
 #include "llm_fixture.h"
 #include "providers/fake/fake_device_execution.h"
 #include "runtime/component_admission.h"
@@ -1159,5 +1162,163 @@ TEST(EnginePipelineTypedTest, DFlash2Bf16DraftHasNoMissingNumericalQualification
           << "rows=" << rows << " unexpected missing_numerical=" << plan->missing_numerical.size();
     }
   }
+}
+
+TEST(LlmDecisionModelTest, RequestRulesEnforcePerReadCapsOptionsAndRejectStringCriteria) {
+  llmp::spec::DecisionLmHeadConfig cfg;
+  cfg.max_questions = 4;
+  cfg.max_options_per_question = 4;
+  cfg.max_total_options = 5;
+
+  rt::api::SystemOneRequest two_choice;
+  two_choice.questions.resize(2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    two_choice.questions[i].id = "q" + std::to_string(i);
+    two_choice.questions[i].type = rt::api::SystemOneQuestionType::kChoice;
+    two_choice.questions[i].options = {"a", "b", "c"};
+  }
+  // state_sees_own_question enforces max_candidates_per_read PER READ (3 <= 5 passes).
+  EXPECT_TRUE(rt::LlmDecisionModel::ValidateRequestRules(
+                  two_choice, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesOwnQuestion)
+                  .has_value());
+  // Shared-state layouts enforce max_candidates_per_read across all questions (6 > 5 fails).
+  EXPECT_FALSE(rt::LlmDecisionModel::ValidateRequestRules(
+                   two_choice, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesNoQuestions)
+                   .has_value());
+  EXPECT_FALSE(rt::LlmDecisionModel::ValidateRequestRules(
+                   two_choice, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesAllQuestions)
+                   .has_value());
+
+  // max_options_per_question enforced even on state_sees_own_question.
+  rt::api::SystemOneRequest too_many_opts;
+  too_many_opts.questions.resize(1);
+  too_many_opts.questions[0].id = "c";
+  too_many_opts.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
+  too_many_opts.questions[0].options = {"a", "b", "c", "d", "e"};
+  EXPECT_FALSE(rt::LlmDecisionModel::ValidateRequestRules(
+                   too_many_opts, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesOwnQuestion)
+                   .has_value());
+
+  // String-valued criteria rejected on noul and choice.
+  rt::api::SystemOneRequest noul_str;
+  noul_str.questions.resize(1);
+  noul_str.questions[0].id = "n";
+  noul_str.questions[0].type = rt::api::SystemOneQuestionType::kNoul;
+  noul_str.questions[0].criteria = "bad string criteria";
+  EXPECT_FALSE(rt::LlmDecisionModel::ValidateRequestRules(
+                   noul_str, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesNoQuestions)
+                   .has_value());
+
+  rt::api::SystemOneRequest noul_false_only;
+  noul_false_only.questions.resize(1);
+  noul_false_only.questions[0].id = "n";
+  noul_false_only.questions[0].type = rt::api::SystemOneQuestionType::kNoul;
+  noul_false_only.questions[0].false_json = R"("nope")";
+  EXPECT_TRUE(rt::LlmDecisionModel::ValidateRequestRules(
+                  noul_false_only, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesNoQuestions)
+                  .has_value());
+
+  rt::api::SystemOneRequest choice_str;
+  choice_str.questions.resize(1);
+  choice_str.questions[0].id = "c";
+  choice_str.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
+  choice_str.questions[0].options = {"a", "b"};
+  choice_str.questions[0].criteria = "bad string criteria";
+  EXPECT_FALSE(rt::LlmDecisionModel::ValidateRequestRules(
+                   choice_str, cfg, llmp::spec::DecisionAttentionLayout::kStateSeesNoQuestions)
+                   .has_value());
+}
+
+TEST(LlmDecisionModelTest, ScoreCandidateLogitsRejectsNonFiniteAndReportsZeroOutputTokens) {
+  llmp::spec::DecisionLmHeadConfig cfg;
+  cfg.temperature.noul = 1.0;
+  cfg.temperature.choice = 1.0;
+  cfg.temperature.score = 1.0;
+
+  rt::api::SystemOneRequest req;
+  req.questions.resize(1);
+  req.questions[0].id = "q0";
+  req.questions[0].type = rt::api::SystemOneQuestionType::kNoul;
+
+  rt::LlmDecisionModel::PreparedRequest prep;
+  prep.input_tokens = 123;
+  prep.question_ids = {"q0"};
+  prep.question_types = {rt::api::SystemOneQuestionType::kNoul};
+  prep.candidate_ids = {{32, 33}};
+  prep.option_keys = {{"false", "true"}};
+
+  const std::array<float, 2> good_vals{0.0F, 0.0F};
+  const std::array<std::span<const float>, 1> good_view{good_vals};
+  auto ok =
+      rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, good_view);
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+  EXPECT_EQ(ok->usage.prompt_tokens, 123U);
+  EXPECT_EQ(ok->usage.completion_tokens, 0U);
+  ASSERT_EQ(ok->answers.size(), 1U);
+  EXPECT_NEAR(ok->answers[0].noul_probability.value_or(-1.0), 0.5, 1e-6);
+
+  for (const float bad : {std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity(),
+                          -std::numeric_limits<float>::infinity()}) {
+    const std::array<float, 2> bad_vals{0.0F, bad};
+    const std::array<std::span<const float>, 1> bad_view{bad_vals};
+    auto res =
+        rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, bad_view);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 500);
+  }
+}
+
+TEST(LlmDecisionModelTest, StepInputsValidateOutputRowsPositionsAndDecisionTags) {
+  llmp::planner::StepShape shape{};
+  shape.segments.push_back({.slot = 0, .rows = 10, .past = 0, .read_cells = 16, .outputs = 2});
+
+  // Valid sparse output_rows.
+  std::vector<std::byte> out_buf(2 * sizeof(std::int32_t));
+  const std::array<std::int32_t, 2> valid_rows{3, 9};
+  const std::array<std::span<const std::int32_t>, 1> valid_out{valid_rows};
+  EXPECT_TRUE(llmp::engine::step_inputs::WriteOutputRows(shape, valid_out, out_buf).has_value());
+  std::array<std::int32_t, 2> read_back{};
+  std::memcpy(read_back.data(), out_buf.data(), sizeof(read_back));
+  EXPECT_EQ(read_back, valid_rows);
+
+  // Out-of-bounds and wrong-length output_rows rejected.
+  const std::array<std::int32_t, 2> oob_rows{3, 10};
+  const std::array<std::span<const std::int32_t>, 1> oob_out{oob_rows};
+  EXPECT_FALSE(llmp::engine::step_inputs::WriteOutputRows(shape, oob_out, out_buf).has_value());
+  const std::array<std::int32_t, 1> short_rows{3};
+  const std::array<std::span<const std::int32_t>, 1> short_out{short_rows};
+  EXPECT_FALSE(llmp::engine::step_inputs::WriteOutputRows(shape, short_out, out_buf).has_value());
+
+  // Explicit positions validation (non-monotonic allowed, negative / wrong length rejected).
+  llmp::kernels::InputSlot pos_slot{};
+  pos_slot.kind = llmp::kernels::InputKind::kPositions;
+  pos_slot.segment = 0;
+  pos_slot.sections = 1;
+  pos_slot.bytes = 10 * sizeof(std::int32_t);
+  std::vector<std::byte> pos_buf(pos_slot.bytes);
+  const std::array<std::span<const llmp::engine::RotaryGrid>, 1> no_rot{};
+  const std::array<std::span<const std::uint32_t>, 1> no_pack{};
+  const std::array<std::int32_t, 10> good_pos{0, 1, 2, 3, 4, 2, 3, 2, 3, 4};
+  const std::array<std::span<const std::int32_t>, 1> good_pos_span{good_pos};
+  EXPECT_TRUE(llmp::engine::step_inputs::WritePositions(pos_slot, shape, no_rot, pos_buf, no_pack,
+                                                        good_pos_span)
+                  .has_value());
+  auto neg_pos = good_pos;
+  neg_pos[4] = -1;
+  const std::array<std::span<const std::int32_t>, 1> neg_pos_span{neg_pos};
+  EXPECT_FALSE(llmp::engine::step_inputs::WritePositions(pos_slot, shape, no_rot, pos_buf, no_pack,
+                                                         neg_pos_span)
+                   .has_value());
+
+  // Decision tags padding and validation.
+  const std::array<std::int32_t, 4> tags{0, -1, 0, 1};
+  std::vector<std::byte> tag_buf(4 * 2 * sizeof(std::int32_t));
+  EXPECT_TRUE(llmp::engine::step_inputs::WriteDecisionTags(tags, 2, tag_buf).has_value());
+  std::array<std::int32_t, 8> tag_back{};
+  std::memcpy(tag_back.data(), tag_buf.data(), sizeof(tag_back));
+  EXPECT_EQ(tag_back[4], -1);
+  EXPECT_EQ(tag_back[7], -1);
+  EXPECT_FALSE(llmp::engine::step_inputs::WriteDecisionTags(tags, 3, tag_buf).has_value());
 }
 }  // namespace

@@ -69,6 +69,37 @@ bool ExtractCausalRingMask(const ggml_tensor* mask, fa2::AnalyticalMask* out) {
   return true;
 }
 
+bool ExtractDecisionMask(const ggml_tensor* mask, fa2::AnalyticalMask* out) {
+  if (mask == nullptr || mask->ne[3] != 1) return false;
+  const ggml_tensor* root = mask;
+  while (root->view_src != nullptr) {
+    if (root->view_offs != 0) return false;
+    root = root->view_src;
+  }
+  if (LlmpOpOf(root) != LlmpOp::kDecisionMask || !DecisionMaskFits(root)) return false;
+  if (out != nullptr) {
+    if (root->src[0] == nullptr || root->src[0]->data == nullptr || root->src[1] == nullptr ||
+        root->src[1]->data == nullptr) {
+      return false;
+    }
+    out->kind = fa2::AnalyticalMaskKind::kDecision;
+    out->q_tags = static_cast<const std::int32_t*>(root->src[0]->data);
+    out->cell_tags = static_cast<const std::int32_t*>(root->src[1]->data);
+    out->rows = static_cast<int>(root->src[0]->ne[1]);
+  }
+  return true;
+}
+
+bool DecisionMaskUsesFa2(const ggml_tensor* node) {
+  if (node == nullptr || node->src[0] == nullptr || node->src[1] == nullptr ||
+      node->src[3] == nullptr) {
+    return false;
+  }
+  if (!ExtractDecisionMask(node->src[3], nullptr)) return false;
+  return node->src[0]->ne[1] >= kDecisionMaskFa2MinRows ||
+         node->src[1]->ne[1] >= kDecisionMaskFa2MinCells;
+}
+
 std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* node) {
   if (auto checked = CheckFlashAttnFa2(node); !checked) return std::unexpected(checked.error());
   const int cc = Capability(device);
@@ -136,10 +167,36 @@ Fa2Policy PolicyFromEnvironment() {
 bool FlashAttnFa2Selected(const LaunchContext& launch, const ggml_tensor* node) {
   const Fa2Policy policy = PolicyFromEnvironment();
   if (policy == Fa2Policy::kOff || node->src[0] == nullptr || node->src[1] == nullptr ||
-      node->src[0]->ne[1] < kFlashAttnFa2MinRows || !TileOf(launch.device(), node))
+      !TileOf(launch.device(), node))
     return false;
+  if (DecisionMaskUsesFa2(node)) return true;
+  if (node->src[0]->ne[1] < kFlashAttnFa2MinRows) return false;
   if (policy == Fa2Policy::kOn) return true;
   return Fa2MeasuredBand(Capability(launch.device()), node);
+}
+
+bool FlashAttnFa2DecisionSelected(const LaunchContext& launch, std::int64_t head_dim,
+                                  std::int64_t q_rows, std::int64_t cells, std::int64_t heads) {
+  if (PolicyFromEnvironment() == Fa2Policy::kOff) return false;
+  if (head_dim != 64 && head_dim != 96 && head_dim != 128 && head_dim != 256 && head_dim != 512) {
+    return false;
+  }
+  if (q_rows < kDecisionMaskFa2MinRows && cells < kDecisionMaskFa2MinCells) return false;
+  if (cells <= 0 || (cells % 128) != 0 || heads <= 0 || heads > 65535 ||
+      q_rows <= 0 || (q_rows + 63) / 64 > 65535) {
+    return false;
+  }
+  const int device = launch.device();
+  const int cc = Capability(device);
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(cc));
+  if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) ||
+      (features & execution::kF16Mma) == 0U) {
+    return false;
+  }
+  const fa2::Tile tile =
+      fa2::TileFor(static_cast<int>(head_dim), cc, ggml_cuda_info().devices[device].nsm,
+                   static_cast<int>(q_rows), static_cast<int>(heads), /*has_mask=*/true);
+  return tile.block_m != 0 && (cells % tile.block_n == 0);
 }
 
 std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext& launch,
@@ -236,7 +293,8 @@ std::expected<void, KernelFailure> FlashAttnFa2Impl(LaunchContext& launch, ggml_
     }
     args.k = k->data;
     args.v = v->data;
-    const bool analytical_mask = ExtractCausalRingMask(mask, &args.analytical_mask);
+    const bool analytical_mask = ExtractCausalRingMask(mask, &args.analytical_mask) ||
+                                 ExtractDecisionMask(mask, &args.analytical_mask);
     args.mask = (mask != nullptr && !analytical_mask) ? mask->data : nullptr;
     args.sinks = node->src[4] != nullptr ? static_cast<const float*>(node->src[4]->data) : nullptr;
     const ggml_tensor* o_dst = out_conv != nullptr ? out_conv : node;

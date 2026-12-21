@@ -489,6 +489,12 @@ inline constexpr std::int64_t kFlashAttnFa2MinRows = 128;
 // Lowering's choice: the check takes the node and its measured band (or the
 // LLMP_DIAGNOSTIC_FA2_PREFILL arm) selects it.
 bool FlashAttnFa2Selected(const LaunchContext& launch, const ggml_tensor* node);
+// Shape/policy check matching FlashAttnFa2Selected for MaskKind::kDecision
+// before lowering produces ggml_tensor nodes, so PlacePhysical only elides
+// the 2D mask when FA2 will actually be selected (e.g. not under
+// LLMP_DIAGNOSTIC_FA2_PREFILL=off).
+bool FlashAttnFa2DecisionSelected(const LaunchContext& launch, std::int64_t head_dim,
+                                  std::int64_t q_rows, std::int64_t cells, std::int64_t heads);
 // The absorbed MLA shapes (head 576, value 512, V a view of K; head 320, value
 // 256, a GQA ratio that is a multiple of 32; fattn_mma_mla.cu, validate_ext.h
 // CheckFlashAttnMmaMla): upstream's `case 576` and `case 320` tiles, stream-k

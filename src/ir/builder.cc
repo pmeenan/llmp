@@ -289,7 +289,9 @@ TensorId Builder::MaskBuild(TensorId q_pos, TensorId cell_pos, std::uint64_t row
     return {};
   }
   TensorDesc r;
-  r.format = Dense(encoding, ShapeOf({tensor(cell_pos).ne(0), rows}));
+  const std::uint64_t cells =
+      params.kind == MaskKind::kDecision ? tensor(cell_pos).ne(1) : tensor(cell_pos).ne(0);
+  r.format = Dense(encoding, ShapeOf({cells, rows}));
   return One(Primitive(Op::kMaskBuild), B(params), std::array{q_pos, cell_pos}, std::span(&r, 1));
 }
 

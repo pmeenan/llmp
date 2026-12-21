@@ -86,6 +86,11 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
           [&launch](const ggml_tensor* node) { return FlashAttnVec256Selected(launch, node); },
       .flash_attn_fa2 =
           [&launch](const ggml_tensor* node) { return FlashAttnFa2Selected(launch, node); },
+      .flash_attn_fa2_decision =
+          [&launch](std::int64_t head_dim, std::int64_t q_rows, std::int64_t cells,
+                    std::int64_t heads) {
+            return FlashAttnFa2DecisionSelected(launch, head_dim, q_rows, cells, heads);
+          },
       .vector_fusible =
           [&launch](const ggml_tensor* node) { return MulMatVecFusible(launch, node); },
       .quant = [&launch](const ggml_tensor* node) { return SelectMulMatQ(launch, node); },

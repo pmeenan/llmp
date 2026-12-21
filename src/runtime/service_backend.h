@@ -365,6 +365,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override;
   std::size_t DecisionBatchCapacity(std::string_view model) override;
+  bool SupportsDecisionAttentionLayout(std::string_view model) const override;
   std::vector<std::expected<api::SystemOneResult, api::Error>> DecideBatch(
       std::span<const api::SystemOneRequest* const> requests,
       std::span<api::Exchange* const> exchanges) override;

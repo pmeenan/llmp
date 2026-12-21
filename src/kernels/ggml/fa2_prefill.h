@@ -26,7 +26,12 @@ namespace llmp::kernels::ggml::fa2 {
 
 enum class OutputType : std::uint8_t { kF32 = 0, kBf16 = 1, kF16 = 2 };
 
-enum class AnalyticalMaskKind : std::uint8_t { kNone = 0, kCausalRing = 1, kPositions = 2 };
+enum class AnalyticalMaskKind : std::uint8_t {
+  kNone = 0,
+  kCausalRing = 1,
+  kPositions = 2,
+  kDecision = 3,
+};
 
 enum class PositionMaskMode : std::uint8_t {
   kCausal = 0,
@@ -43,6 +48,8 @@ struct AnalyticalMask {
   const std::int32_t* q_pos = nullptr;
   const std::int32_t* cell_pos = nullptr;
   const std::int32_t* q_end = nullptr;
+  const std::int32_t* q_tags = nullptr;     // kDecision: I32 [2, rows] (owner_id, q_id)
+  const std::int32_t* cell_tags = nullptr;  // kDecision: I32 [2, cells] (owner_id, q_id)
   int first = 0;       // kCausalRing: base index into positions
   int row_offset = 0;  // kCausalRing: view row offset into mask
   int rows = 0;        // valid query rows in mask
