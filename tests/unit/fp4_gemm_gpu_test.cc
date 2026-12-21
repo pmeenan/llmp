@@ -378,7 +378,9 @@ TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
   constexpr std::string_view kGlu = "llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms";
   EXPECT_TRUE(accepts(kGlu, 17408, 256));
   EXPECT_TRUE(accepts(kGlu, 16384, 128));
-  EXPECT_FALSE(accepts(kGlu, 16320, 8192));  // the two-pass quantization's K
+  EXPECT_TRUE(accepts(kGlu, 14336, 128));  // unlocked via kGluOnePassMinK
+  EXPECT_TRUE(accepts(kGlu, 16320, 8192));
+  EXPECT_FALSE(accepts(kGlu, 448, 128));   // below kGluOnePassMinK (512)
   EXPECT_TRUE(accepts(kGlu, 32768, 8192));
   EXPECT_FALSE(accepts(kGlu, 32832, 512));
   // The residual form matches the plain form's long-K rule (one-pass

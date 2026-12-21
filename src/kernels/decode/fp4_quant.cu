@@ -852,10 +852,10 @@ int Launch(const Src& src, std::uint32_t rows, std::uint32_t k, const float* ten
     }
   }
   const std::uint32_t nblocks = k / kBlock;
-  // One pass only over the measured long rows (fp4_gemm.h kOnePassMinK):
-  // at shorter k a row's second read hits the cache and the two-pass
-  // kernel's 128-thread rows ran faster.
-  if (k >= kOnePassMinK && nblocks <= kOnePassThreads * kOnePassMaxPer) {
+  // One pass for Plain over the measured long rows (fp4_gemm.h kOnePassMinK),
+  // and for GLU sources from kGluOnePassMinK so each GLU value is computed once.
+  const std::uint32_t min_k = std::is_same_v<Src, Plain> ? kOnePassMinK : kGluOnePassMinK;
+  if (k >= min_k && nblocks <= kOnePassThreads * kOnePassMaxPer) {
     if (nblocks <= kOnePassThreads)
       return LaunchOnePass<Src, 1>(src, rows, k, tensor_scale, codes, scales, out, stream);
     return LaunchOnePass<Src, kOnePassMaxPer>(src, rows, k, tensor_scale, codes, scales, out,

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -24,6 +25,7 @@
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/ops_ext.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 
@@ -498,6 +500,97 @@ TEST(DecisionMaskGpuTest, Llama4QueryScaleMatchesCpuAcross16kBoundary) {
     for (std::size_t i = 0; i < kHeads * kD; ++i) {
       const std::size_t idx = (r * kHeads * kD) + i;
       EXPECT_NEAR(got[idx], q[idx] * scale, 1e-6f) << "row=" << r << " pos=" << pos[r];
+    }
+  }
+  ggml_free(ctx);
+}
+
+TEST(DecisionMaskGpuTest, FusedRopeLlama4QueryScaleMatchesCpuF32AndF16) {
+  auto& gpu = GpuCtx::Get();
+  const std::vector<std::int32_t> pos{0, 100, 16383, 16384, 19234, 32767, 32768, 65536};
+  constexpr std::size_t kD = 128;
+  constexpr std::size_t kHeads = 4;
+  constexpr float kBeta = 0.1f;
+  constexpr std::int32_t kOrigCtx = 16384;
+  const std::size_t rows = pos.size();
+
+  std::vector<float> x(rows * kHeads * kD);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    x[i] = static_cast<float>(static_cast<int>(i % 97U) - 48) * 0.03125f;
+  }
+
+  DeviceBuf<float> d_x(x.size());
+  DeviceBuf<std::int32_t> d_pos(pos.size());
+  DeviceBuf<float> d_out_f32(x.size());
+  DeviceBuf<float> d_out_f16_raw(x.size());
+  d_x.Upload(x);
+  d_pos.Upload(pos);
+
+  std::vector<std::byte> arena(1ULL << 16U);
+  ggml_init_params init{.mem_size = arena.size(), .mem_buffer = arena.data(), .no_alloc = true};
+  ggml_context* ctx = ggml_init(init);
+  ggml_tensor* t_x =
+      ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                         static_cast<std::int64_t>(kHeads), static_cast<std::int64_t>(rows));
+  ggml_tensor* t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<std::int64_t>(rows));
+  t_x->data = d_x.ptr;
+  t_pos->data = d_pos.ptr;
+
+  ggml_tensor* rope_f32 = ggml_rope_ext(ctx, t_x, t_pos, nullptr, static_cast<int>(kD),
+                                        GGML_ROPE_TYPE_NEOX, kOrigCtx, 1000000.0f, 1.0f, 0.0f,
+                                        1.0f, 32.0f, 1.0f);
+  std::memcpy(&rope_f32->op_params[13], &kBeta, sizeof(float));
+  rope_f32->op_params[14] = kOrigCtx;
+  rope_f32->data = d_out_f32.ptr;
+  ASSERT_TRUE(kg::RopeExt(*gpu.launch, rope_f32).has_value());
+
+  // Compare against the exact CPU formula (matching ScaledRopeKernel's non-fast-math
+  // powf/cosf/sinf; ggml_cuda_op_rope uses -use_fast_math __sinf/__cosf).
+  std::vector<float> expected_f32(x.size(), 0.0f);
+  constexpr int kHalf = static_cast<int>(kD / 2);
+  for (std::size_t r = 0; r < rows; ++r) {
+    const float pf = static_cast<float>(pos[r]);
+    const float scale = static_cast<float>(Llama4ScaleCpu(pos[r], kBeta, kOrigCtx));
+    for (std::size_t h = 0; h < kHeads; ++h) {
+      for (int pr = 0; pr < kHalf; ++pr) {
+        const float base_theta = std::pow(1000000.0f, (2.0f * static_cast<float>(pr)) /
+                                                          static_cast<float>(kD));
+        const float freq = 1.0f / base_theta;
+        const float theta = pf * freq;
+        const float c_val = std::cos(theta);
+        const float s_val = std::sin(theta);
+        const std::size_t idx0 = ((r * kHeads) + h) * kD + static_cast<std::size_t>(pr);
+        const std::size_t idx1 = idx0 + static_cast<std::size_t>(kHalf);
+        const float x0 = x[idx0];
+        const float x1 = x[idx1];
+        expected_f32[idx0] = (x0 * c_val - x1 * s_val) * scale;
+        expected_f32[idx1] = (x0 * s_val + x1 * c_val) * scale;
+      }
+    }
+  }
+
+  ggml_tensor* rope_f16 = ggml_rope_ext(ctx, t_x, t_pos, nullptr, static_cast<int>(kD),
+                                        GGML_ROPE_TYPE_NEOX, kOrigCtx, 1000000.0f, 1.0f, 0.0f,
+                                        1.0f, 32.0f, 1.0f);
+  std::memcpy(&rope_f16->op_params[13], &kBeta, sizeof(float));
+  rope_f16->op_params[14] = kOrigCtx;
+  rope_f16->data = d_out_f16_raw.ptr;
+  ASSERT_TRUE(kg::RopeScaledF16(*gpu.launch, rope_f16).has_value());
+  gpu.Sync();
+
+  const auto got_f32 = d_out_f32.Download();
+  const auto got_f16_words = d_out_f16_raw.Download();
+  const auto* got_f16 = reinterpret_cast<const ggml_fp16_t*>(got_f16_words.data());
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t h = 0; h < kHeads; ++h) {
+      for (std::size_t d = 0; d < kD; ++d) {
+        const std::size_t idx = ((r * kHeads) + h) * kD + d;
+        const float expected = expected_f32[idx];
+        // Allow small libdevice-vs-libm powf/trig drift scaled by position (<= 2.5e-4 at pos=65536).
+        EXPECT_NEAR(got_f32[idx], expected, 2.5e-4f) << "r=" << r << " pos=" << pos[r];
+        EXPECT_NEAR(ggml_fp16_to_fp32(got_f16[idx]), expected, 2e-3f)
+            << "f16 r=" << r << " pos=" << pos[r];
+      }
     }
   }
   ggml_free(ctx);

@@ -32,6 +32,10 @@ struct StageExecutionFacts {
   bool uses_side_rows = false;
   bool uses_non_token_side_rows = false;
   bool runtime_keep_commit = false;
+  // Output head weight rows (0: unknown) and whether decision label gathering
+  // (Op::kGetRows on head.linear weight with prefix == 0) is supported.
+  std::uint32_t head_rows = 0;
+  bool head_supports_label_gather = false;
   std::function<std::expected<std::vector<CommitBuffer>, std::string>(std::uint32_t max_rows)>
       commit_buffers;
 };

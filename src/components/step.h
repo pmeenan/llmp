@@ -425,6 +425,8 @@ enum class InputKind : std::uint8_t {
   // attention (owner_id, q_id) tag pairs (MaskKind::kDecision).
   kQueryTags,
   kCellTags,
+  // I32 [label_count]: selected candidate label token IDs for decision head.linear.
+  kLabelIds,
 };
 // NOLINTBEGIN(readability-redundant-member-init)
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
@@ -474,6 +476,7 @@ struct SegmentRows {
   bool sampled = false;  // planner::Segment::sampled
   bool packed = false;   // planner::Segment::packed
   bool decision = false;  // planner::Segment::decision
+  std::uint32_t label_count = 0;  // planner::Segment::label_count
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -618,10 +621,15 @@ class StepContext {
   // and I32 [2, read] (MaskKind::kDecision).
   ir::TensorId QueryTags(std::size_t segment);
   ir::TensorId CellTags(std::size_t segment, std::uint64_t read);
-  // Cached shared decision mask tensor for (segment, read) so all layers
-  // share one mask root and FA2 classifies decision tiles once per step.
-  ir::TensorId FindDecisionMask(std::size_t segment, std::uint64_t read) const;
-  void CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask);
+  // Cached shared decision mask tensor for (segment, read, q_rows) so all layers
+  // with the same query row count share one mask root and FA2 classifies decision
+  // tiles once per step (while narrowed final-layer queries get their own mask).
+  ir::TensorId FindDecisionMask(std::size_t segment, std::uint64_t read,
+                                std::uint64_t q_rows = 0) const;
+  void CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask,
+                         std::uint64_t q_rows = 0);
+  // Optional candidate label token IDs for a decision segment, I32 [label_count].
+  ir::TensorId LabelIds(std::size_t segment);
   // Request physical owner-column preservation for an ordinary product.
   // Finish proves its lineage; no caller supplies an expansion factor.
   void EnableOwnerProducts(bool enabled) { prove_owner_products_ = enabled; }
@@ -699,7 +707,8 @@ class StepContext {
       embed_rows_{}, sequence_bounds_{};
   std::map<std::size_t, ir::TensorId> embeds_, span_ends_, layer_embeds_, query_tags_;
   std::map<std::pair<std::size_t, std::uint64_t>, ir::TensorId> cell_tags_;
-  std::map<std::pair<std::size_t, std::uint64_t>, ir::TensorId> decision_masks_;
+  std::map<std::tuple<std::size_t, std::uint64_t, std::uint64_t>, ir::TensorId> decision_masks_;
+  std::map<std::size_t, ir::TensorId> label_ids_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;
   std::map<std::uint8_t, ir::TensorId> sectioned_;

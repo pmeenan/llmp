@@ -1367,6 +1367,13 @@ std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
     if (active < 0 || active % 2 != 0 || active > n_dims || ext_factor != 0.0F)
       return Rejected("invalid proportional RoPE dimensions or frequency scaling");
   }
+  if (!multi && (node->op_params[13] != 0 || node->op_params[14] != 0)) {
+    float llama4_beta = 0.0f;
+    std::memcpy(&llama4_beta, &node->op_params[13], sizeof(float));
+    if (!std::isfinite(llama4_beta) || llama4_beta < 0.0f || node->op_params[14] <= 0) {
+      return Rejected("invalid Llama4 query scaling parameters on RoPE");
+    }
+  }
   if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX && !multi) {
     return Rejected("normal, NEOX, MROPE, IMROPE or vision rotation");
   }
@@ -3655,7 +3662,9 @@ bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
   const bool llama3 = ext_factor < 0.0f && rope->op_params[4] > 0;
   const bool proportional = rope->op_params[11] != 0;
   const bool unrounded_yarn = rope->op_params[12] != 0;
-  if (unrounded_yarn || (!llama3 && !proportional && ext_factor > 0.0f)) return false;
+  if (unrounded_yarn || (!llama3 && !proportional && ext_factor > 0.0f) ||
+      rope->op_params[13] != 0 || rope->op_params[14] != 0)
+    return false;
   const ggml_tensor* x = norm->src[0];
   const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
   if (x == nullptr || w == nullptr || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
@@ -3688,6 +3697,19 @@ std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* 
                              rope->nb[2] == x->nb[2] && rope->nb[3] == x->nb[3];
   if (detail::Overlap(rope, w) || (detail::Overlap(rope, x) && !exact_inplace))
     return Rejected("llmp.rms_norm_mul_rope_scaled output overlaps an operand");
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckRopeScaledF16(const ggml_tensor* rope) {
+  if (auto checked = CheckRopeExt(rope); !checked) return checked;
+  const int mode = rope->op_params[2];
+  if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX)
+    return Rejected("llmp.rope_scaled.f16 requires NORMAL or NEOX rotation");
+  const ggml_tensor* x = rope->src[0];
+  if (rope->type != GGML_TYPE_F32 || rope->nb[0] != sizeof(float) || (rope->nb[1] & 3U) != 0U ||
+      (rope->nb[2] & 3U) != 0U || (rope->nb[3] & 3U) != 0U || detail::Overlap(rope, x)) {
+    return Rejected("llmp.rope_scaled.f16 requires disjoint F32 output descriptor");
+  }
   return {};
 }
 

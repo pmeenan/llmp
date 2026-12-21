@@ -2749,6 +2749,12 @@ LLMP_GGML_RECIPE(
     ([](LaunchContext& launch, Nodes n) { return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]); }))
 
 LLMP_GGML_RECIPE(
+    kRopeScaledF16Name, llmp::ir::Primitive(llmp::ir::Op::kRope),
+    "ScaledRopeKernel<half>: scaled/query-scaled RoPE writing packed F16 for FA2",
+    1, ([](ConstNodes n) { return CheckRopeScaledF16(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RopeScaledF16(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(
     kRmsNormMulRopeScaledF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
     "ScaledNormRopeKernel<half>: F32 RMS norm times 1-D weight fused with scaled/proportional "
     "RoPE writing packed F16 for FA2",

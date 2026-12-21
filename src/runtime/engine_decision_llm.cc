@@ -109,7 +109,66 @@ std::expected<std::vector<std::int32_t>, std::string> EncodeUserText(
   return ids;
 }
 
+// Canonical row bucket rounding to maximize plan cache reuse across request
+// lengths while keeping padding bounded.
+std::uint32_t PadDecisionRows(std::uint32_t actual, std::uint32_t cap) {
+  std::uint32_t step = 512U;
+  if (actual <= 512U) {
+    step = 64U;
+  } else if (actual <= 2048U) {
+    step = 128U;
+  } else if (actual <= 8192U) {
+    step = 256U;
+  }
+  const std::uint64_t rounded = ((std::uint64_t{actual} + step - 1U) / step) * step;
+  if (cap > 0U && rounded > cap) {
+    return std::max(actual, cap);
+  }
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(rounded, UINT32_MAX));
+}
+
+// Canonical selected candidate label row count for head.linear.
+std::uint32_t PickDecisionLabelBucket(std::size_t unique_count) {
+  if (unique_count == 0U) return 0U;
+  if (unique_count <= 64U) return 64U;
+  if (unique_count <= 128U) return 128U;
+  if (unique_count <= 256U) return 256U;
+  return 0U;
+}
+
+// Pad a packed wave's vectors to a 64-row (FA2 kBlockM) boundary with owner_id = -1
+// dummy rows so no query tile straddles two independent owners.
+std::size_t PackedOwnerAlignPad(std::size_t current_rows) {
+  constexpr std::size_t kTileM = 64U;
+  const std::size_t rem = current_rows % kTileM;
+  return rem == 0U ? 0U : (kTileM - rem);
+}
+
+void AppendPaddingRows(std::size_t count, std::vector<std::int32_t>& tokens,
+                       std::vector<std::int32_t>& positions, std::vector<std::int32_t>& q_tags) {
+  for (std::size_t i = 0; i < count; ++i) {
+    tokens.push_back(0);
+    positions.push_back(0);
+    q_tags.push_back(-1);
+    q_tags.push_back(-1);
+  }
+}
+
 }  // namespace
+
+// Canonical output readout bucket rounding (also ensures outputs >= 16 when
+// rows >= 16 so narrowed attention stays tile-friendly), capped by rows so
+// outputs <= rows always holds.
+std::uint32_t LlmDecisionModel::PadDecisionOutputs(std::uint32_t actual, std::uint32_t rows) {
+  std::uint32_t padded = actual;
+  for (const std::uint32_t b : {16U, 32U, 64U, 128U, 256U, 512U}) {
+    if (actual <= b) {
+      padded = b;
+      break;
+    }
+  }
+  return std::min(padded, rows);
+}
 
 LlmDecisionModel::LlmDecisionModel(engine::PagedNode& node, const config::ModelEntry& entry,
                                    const ModelSettings& settings, const config::RuntimeRoles& roles,
@@ -641,22 +700,107 @@ void LlmDecisionModel::InvalidateSlot(std::uint32_t slot) {
 }
 
 std::expected<std::vector<std::vector<float>>, api::Error> LlmDecisionModel::RunDecisionStep(
-    std::uint32_t slot, std::uint32_t past, std::span<const std::int32_t> tokens,
-    std::span<const std::int32_t> positions, std::span<const std::int32_t> output_rows,
-    std::span<const std::int32_t> q_tags, std::span<const std::int32_t> cell_tags,
-    std::uint32_t read_cells, std::span<const std::span<const std::int32_t>> wave_candidates) {
-  const auto rows = static_cast<std::uint32_t>(tokens.size());
-  const auto outputs = static_cast<std::uint32_t>(output_rows.size());
+    std::uint32_t slot, std::uint32_t past, std::span<const std::int32_t> state_history,
+    std::span<const std::int32_t> tokens, std::span<const std::int32_t> positions,
+    std::span<const std::int32_t> output_rows, std::span<const std::int32_t> q_tags,
+    std::span<const std::int32_t> cell_tags, std::uint32_t read_cells,
+    std::span<const std::span<const std::int32_t>> wave_candidates, std::uint32_t row_cap) {
+  const auto actual_rows = static_cast<std::uint32_t>(tokens.size());
+  const auto actual_outputs = static_cast<std::uint32_t>(output_rows.size());
   const std::uint32_t vocab = logit_width();
-  if (rows == 0 || outputs == 0 || vocab == 0 || wave_candidates.size() != outputs) {
+  if (actual_rows == 0 || actual_outputs == 0 || vocab == 0 ||
+      wave_candidates.size() != actual_outputs) {
     return std::unexpected(
         DecisionError(500, "decision step has invalid rows/outputs/vocab/candidates", "server_error"));
   }
-  if (outputs > kMaxDecisionOutputRows) {
+  if (actual_outputs > kMaxDecisionOutputRows) {
     return std::unexpected(DecisionError(
         500,
-        std::format("decision step output count {} exceeds cap {}", outputs, kMaxDecisionOutputRows),
+        std::format("decision step output count {} exceeds cap {}", actual_outputs,
+                    kMaxDecisionOutputRows),
         "server_error"));
+  }
+
+  // Canonical (rows, outputs) padding (dummy rows carry owner_id = -1;
+  // dummy readout rows repeat output_rows[0] and are ignored on extraction).
+  const std::uint32_t max_rows_cap =
+      row_cap > 0U ? std::min(row_cap, read_cells > past ? read_cells - past : actual_rows)
+                   : (read_cells > past ? read_cells - past : actual_rows);
+  const std::uint32_t rows = PadDecisionRows(actual_rows, max_rows_cap);
+  const std::uint32_t outputs = PadDecisionOutputs(actual_outputs, rows);
+
+  std::vector<std::int32_t> padded_tokens;
+  std::vector<std::int32_t> padded_positions;
+  std::vector<std::int32_t> padded_q_tags;
+  std::span<const std::int32_t> run_tokens = tokens;
+  std::span<const std::int32_t> run_positions = positions;
+  std::span<const std::int32_t> run_q_tags = q_tags;
+  if (rows > actual_rows) {
+    const std::size_t pad = rows - actual_rows;
+    padded_tokens.assign(tokens.begin(), tokens.end());
+    padded_positions.assign(positions.begin(), positions.end());
+    padded_q_tags.assign(q_tags.begin(), q_tags.end());
+    AppendPaddingRows(pad, padded_tokens, padded_positions, padded_q_tags);
+    run_tokens = padded_tokens;
+    run_positions = padded_positions;
+    run_q_tags = padded_q_tags;
+  }
+
+  std::vector<std::int32_t> padded_output_rows;
+  std::span<const std::int32_t> run_output_rows = output_rows;
+  if (outputs > actual_outputs) {
+    padded_output_rows.assign(output_rows.begin(), output_rows.end());
+    padded_output_rows.resize(outputs, output_rows.front());
+    run_output_rows = padded_output_rows;
+  }
+
+  // Deduplicate candidate label token IDs across all questions in this wave so
+  // head.linear gathers only unique label rows instead of streaming the full
+  // vocabulary matrix.
+  std::vector<std::int32_t> unique_labels;
+  std::vector<std::vector<std::uint32_t>> cand_label_indices(actual_outputs);
+  bool label_ids_ok = true;
+  for (std::uint32_t r = 0; r < actual_outputs; ++r) {
+    const auto cands = wave_candidates[r];
+    cand_label_indices[r].reserve(cands.size());
+    for (const std::int32_t tok_id : cands) {
+      if (tok_id < 0 || static_cast<std::uint32_t>(tok_id) >= vocab) {
+        return std::unexpected(DecisionError(
+            500, std::format("candidate label token id {} outside [0, {})", tok_id, vocab),
+            "server_error"));
+      }
+      const auto it = std::ranges::find(unique_labels, tok_id);
+      if (it != unique_labels.end()) {
+        cand_label_indices[r].push_back(static_cast<std::uint32_t>(it - unique_labels.begin()));
+      } else {
+        cand_label_indices[r].push_back(static_cast<std::uint32_t>(unique_labels.size()));
+        unique_labels.push_back(tok_id);
+      }
+    }
+  }
+  const std::uint32_t label_count =
+      runner().head_supports_label_gather(0) ? PickDecisionLabelBucket(unique_labels.size()) : 0U;
+  if (label_count == 0U) label_ids_ok = false;
+  std::vector<std::int32_t> padded_labels;
+  if (label_ids_ok) {
+    padded_labels = unique_labels;
+    padded_labels.resize(label_count, 0);
+  }
+
+  // Bug #1 fix: on warm hits (past > 0), step_transaction.cc requires
+  // work[0].history to hold the owner's full [0, past + rows) token sequence.
+  std::vector<std::int32_t> full_history;
+  std::span<const std::int32_t> run_history = run_tokens;
+  if (past > 0U) {
+    if (state_history.size() < past) {
+      return std::unexpected(
+          DecisionError(500, "decision warm hit missing cached state token history", "server_error"));
+    }
+    full_history.reserve(std::size_t{past} + run_tokens.size());
+    full_history.insert(full_history.end(), state_history.begin(),
+                        state_history.begin() + static_cast<std::ptrdiff_t>(past));
+    full_history.insert(full_history.end(), run_tokens.begin(), run_tokens.end());
+    run_history = full_history;
   }
 
   engine::PagedNode* const node = paged_node();
@@ -675,40 +819,42 @@ std::expected<std::vector<std::vector<float>>, api::Error> LlmDecisionModel::Run
     }
   } guard{node, stream};
 
-  const std::array<std::uint32_t, 1> active_slots{slot};
-  if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
-    return std::unexpected(DecisionError(
-        500, std::format("failed to select decision slot {}: {}", slot, selected.error()),
-        "server_error"));
-  }
-  if (node != nullptr) {
-    if (node->InRequest(stream)) {
-      if (auto refreshed = node->RefreshRequest(stream, request_closure()); !refreshed) {
-        return std::unexpected(DecisionError(
-            500, std::format("failed to refresh decision request: {}", refreshed.error()),
-            "server_error"));
-      }
-    } else {
-      if (auto begun =
-              node->BeginRequest(stream, request_closure(), std::format("{} decision", name()));
-          !begun) {
-        return std::unexpected(DecisionError(
-            500, std::format("failed to begin decision request: {}", begun.error()),
-            "server_error"));
-      }
-      guard.opened = true;
+  const auto prepare_request = [&]() -> std::expected<void, api::Error> {
+    const std::array<std::uint32_t, 1> active_slots{slot};
+    if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
+      return std::unexpected(DecisionError(
+          500, std::format("failed to select decision slot {}: {}", slot, selected.error()),
+          "server_error"));
     }
-  }
-
-  if (past == 0) {
-    if (runner().slots().positions(slot) != 0) {
+    if (node != nullptr) {
+      if (node->InRequest(stream)) {
+        if (auto refreshed = node->RefreshRequest(stream, request_closure()); !refreshed) {
+          return std::unexpected(DecisionError(
+              500, std::format("failed to refresh decision request: {}", refreshed.error()),
+              "server_error"));
+        }
+      } else {
+        if (auto begun =
+                node->BeginRequest(stream, request_closure(), std::format("{} decision", name()));
+            !begun) {
+          return std::unexpected(DecisionError(
+              500, std::format("failed to begin decision request: {}", begun.error()),
+              "server_error"));
+        }
+        guard.opened = true;
+      }
+    }
+    if (past == 0U && runner().slots().positions(slot) != 0U) {
       if (auto cleared = runner().slots().Clear(slot); !cleared) {
         return std::unexpected(DecisionError(
             500, std::format("failed to clear decision slot {}: {}", slot, cleared.error()),
             "server_error"));
       }
     }
-  }
+    return {};
+  };
+
+  if (auto ok = prepare_request(); !ok) return std::unexpected(ok.error());
 
   planner::StepShape shape{};
   shape.stage = 0;
@@ -721,18 +867,81 @@ std::expected<std::vector<std::vector<float>>, api::Error> LlmDecisionModel::Run
                             .outputs = outputs,
                             .want_head = true,
                             .greedy = false,
-                            .decision = true});
+                            .decision = true,
+                            .label_count = label_ids_ok ? label_count : 0U});
 
   std::array<engine::SegmentWork, 1> work{};
-  work[0].tokens = tokens;
-  work[0].history = tokens;
-  work[0].positions = positions;
-  work[0].output_rows = output_rows;
-  work[0].q_tags = q_tags;
+  work[0].tokens = run_tokens;
+  work[0].history = run_history;
+  work[0].positions = run_positions;
+  work[0].output_rows = run_output_rows;
+  work[0].q_tags = run_q_tags;
   work[0].cell_tags = cell_tags;
+  if (label_ids_ok) {
+    work[0].label_ids = padded_labels;
+  }
 
   const engine::StepRequest req{.shape = shape, .work = work, .advance = false, .ahead = {}};
+
+  // Bug #2 fix: if VRAM is tight on discrete GPUs (12/16 GiB) and RunStep fails
+  // with capacity_refused, evict LRU cached states (clearing their KV backing)
+  // and retry cleanly instead of failing with HTTP 500.
+  std::vector<std::uint32_t> evicted_victims;
+  auto already_evicted = [&](std::uint32_t s) {
+    return std::ranges::find(evicted_victims, s) != evicted_victims.end();
+  };
+  auto evict_one_lru = [&]() -> std::expected<bool, api::Error> {
+    auto close_and_clear = [&](std::uint32_t victim) -> std::expected<void, api::Error> {
+      if (guard.opened && node != nullptr && node->InRequest(stream)) {
+        if (auto ended = node->EndRequest(stream); !ended) {
+          return std::unexpected(DecisionError(
+              500,
+              std::format("failed to end decision request before evicting slot {}: {}", victim,
+                          ended.error()),
+              "server_error"));
+        }
+        guard.opened = false;
+      }
+      if (auto cleared = runner().slots().ClearIdle(victim, /*may_write=*/false); !cleared) {
+        if (auto forced = runner().slots().Clear(victim); !forced) {
+          return std::unexpected(DecisionError(
+              500,
+              std::format("failed to clear evicted decision slot {}: {} (idle: {})", victim,
+                          forced.error(), cleared.error()),
+              "server_error"));
+        }
+      }
+      return {};
+    };
+    for (auto it = state_cache_.end(); it != state_cache_.begin();) {
+      --it;
+      if (it->slot == slot || already_evicted(it->slot)) continue;
+      const std::uint32_t victim = it->slot;
+      state_cache_.erase(it);
+      evicted_victims.push_back(victim);
+      if (auto ok = close_and_clear(victim); !ok) return std::unexpected(ok.error());
+      return true;
+    }
+    const std::uint32_t total = runner().slots().slots();
+    for (std::uint32_t s = 0; s < total; ++s) {
+      if (s == slot || already_evicted(s)) continue;
+      if (runner().slots().positions(s) == 0U && runner().slots().used_bytes(s) == 0U) continue;
+      evicted_victims.push_back(s);
+      if (auto ok = close_and_clear(s); !ok) return std::unexpected(ok.error());
+      return true;
+    }
+    return false;
+  };
+
   auto ran = runner().RunStep(req);
+  while (!ran && ran.error().clean &&
+         (ran.error().capacity_refused || ran.error().state_refused)) {
+    auto evicted = evict_one_lru();
+    if (!evicted) return std::unexpected(evicted.error());
+    if (!*evicted) break;
+    if (auto ok = prepare_request(); !ok) return std::unexpected(ok.error());
+    ran = runner().RunStep(req);
+  }
   if (!ran) {
     return std::unexpected(
         DecisionError(500, std::format("decision forward pass failed: {}", ran.error().what),
@@ -742,31 +951,26 @@ std::expected<std::vector<std::vector<float>>, api::Error> LlmDecisionModel::Run
     return std::unexpected(
         DecisionError(500, "decision forward pass returned no outputs", "server_error"));
   }
+  const std::uint32_t out_width = label_ids_ok ? label_count : vocab;
   const engine::HostBuffer& buf = ran->outputs[0];
-  const std::size_t expected_bytes = static_cast<std::size_t>(outputs) * vocab * sizeof(float);
+  const std::size_t expected_bytes = static_cast<std::size_t>(outputs) * out_width * sizeof(float);
   if (buf.size() < expected_bytes) {
     return std::unexpected(DecisionError(
         500, std::format("decision output buffer too small: {} < {}", buf.size(), expected_bytes),
         "server_error"));
   }
-  // Extract ONLY each question's candidate label logits immediately so the
-  // full [outputs, vocab] buffer is released right after this wave.
-  std::vector<std::vector<float>> cand_out(outputs);
-  for (std::uint32_t r = 0; r < outputs; ++r) {
+  // Extract ONLY each question's candidate label logits immediately.
+  std::vector<std::vector<float>> cand_out(actual_outputs);
+  for (std::uint32_t r = 0; r < actual_outputs; ++r) {
     const auto cands = wave_candidates[r];
     cand_out[r].resize(cands.size());
     const std::byte* row_bytes =
-        buf.data() + (static_cast<std::size_t>(r) * vocab * sizeof(float));
+        buf.data() + (static_cast<std::size_t>(r) * out_width * sizeof(float));
     for (std::size_t ci = 0; ci < cands.size(); ++ci) {
-      const std::int32_t tok_id = cands[ci];
-      if (tok_id < 0 || static_cast<std::uint32_t>(tok_id) >= vocab) {
-        return std::unexpected(DecisionError(
-            500, std::format("candidate label token id {} outside [0, {})", tok_id, vocab),
-            "server_error"));
-      }
+      const std::size_t col = label_ids_ok ? cand_label_indices[r][ci]
+                                           : static_cast<std::size_t>(cands[ci]);
       float val = 0.0F;
-      std::memcpy(&val, row_bytes + (static_cast<std::size_t>(tok_id) * sizeof(float)),
-                  sizeof(float));
+      std::memcpy(&val, row_bytes + (col * sizeof(float)), sizeof(float));
       if (!std::isfinite(val)) {
         return std::unexpected(
             DecisionError(500, "decision forward pass produced non-finite logits", "server_error"));
@@ -1038,8 +1242,8 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
           cell_tags[(c * 2U) + 1U] = q_tags[(k * 2U) + 1U];
         }
         const auto wave_cands = build_wave_cands(wave_refs);
-        auto ran = RunDecisionStep(slot, state_len, tokens, positions, output_rows, q_tags,
-                                   cell_tags, read_cells, wave_cands);
+        auto ran = RunDecisionStep(slot, state_len, state_ids, tokens, positions, output_rows,
+                                   q_tags, cell_tags, read_cells, wave_cands, warm_row_cap);
         if (!ran) return std::unexpected(ran.error());
         for (std::size_t w = 0; w < wave_refs.size(); ++w) {
           collected[wave_refs[w].first][wave_refs[w].second] = std::move((*ran)[w]);
@@ -1117,8 +1321,8 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
     std::vector<std::int32_t> cell_tags(std::size_t{read_cells} * 2U, -1);
     std::copy(q_tags.begin(), q_tags.end(), cell_tags.begin());
     const auto wave_cands = build_wave_cands(wave_refs);
-    auto ran = RunDecisionStep(slot, 0U, tokens, positions, output_rows, q_tags, cell_tags,
-                               read_cells, wave_cands);
+    auto ran = RunDecisionStep(slot, 0U, {}, tokens, positions, output_rows, q_tags, cell_tags,
+                               read_cells, wave_cands, max_step);
     if (!ran) return std::unexpected(ran.error());
     for (std::size_t w = 0; w < wave_refs.size(); ++w) {
       collected[wave_refs[w].first][wave_refs[w].second] = std::move((*ran)[w]);
@@ -1164,7 +1368,8 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
       return std::unexpected(ok.error());
     }
   } else if (cold_multi.size() > 1) {
-    // Pack distinct cold states into one joined forward pass (owner_id = 0..B-1).
+    // Pack distinct cold states into one joined forward pass (owner_id = 0..B-1)
+    // on scratch slot 0 so weights stream once across the batch.
     std::size_t next_g = 0;
     while (next_g < cold_multi.size()) {
       if (auto ok = check_cancelled(); !ok) return std::unexpected(ok.error());
@@ -1183,10 +1388,12 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
           g_q += prepared[ri]->suffix_ids.size();
           for (const auto& sfx : prepared[ri]->suffix_ids) g_len += sfx.size();
         }
-        if (owner_id > 0 && (tokens.size() + g_len > max_step ||
+        const std::size_t align_pad = owner_id > 0 ? PackedOwnerAlignPad(tokens.size()) : 0U;
+        if (owner_id > 0 && (tokens.size() + align_pad + g_len > max_step ||
                              output_rows.size() + g_q > kMaxDecisionOutputRows)) {
           break;
         }
+        AppendPaddingRows(align_pad, tokens, positions, q_tags);
         const auto state_len = static_cast<std::uint32_t>(state_ids.size());
         for (std::uint32_t i = 0; i < state_len; ++i) {
           tokens.push_back(state_ids[i]);
@@ -1226,8 +1433,8 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
       std::vector<std::int32_t> cell_tags(std::size_t{read_cells} * 2U, -1);
       std::copy(q_tags.begin(), q_tags.end(), cell_tags.begin());
       const auto wave_cands = build_wave_cands(wave_refs);
-      auto ran = RunDecisionStep(slot, 0U, tokens, positions, output_rows, q_tags, cell_tags,
-                                 read_cells, wave_cands);
+      auto ran = RunDecisionStep(slot, 0U, {}, tokens, positions, output_rows, q_tags, cell_tags,
+                                 read_cells, wave_cands, max_step);
       if (!ran) return std::unexpected(ran.error());
       for (std::size_t w = 0; w < wave_refs.size(); ++w) {
         collected[wave_refs[w].first][wave_refs[w].second] = std::move((*ran)[w]);
@@ -1272,10 +1479,12 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
       std::int32_t owner_id = 0;
       while (next_u < units.size()) {
         const Unit& u = units[next_u];
-        if (owner_id > 0 && (tokens.size() + u.len > max_step ||
+        const std::size_t align_pad = owner_id > 0 ? PackedOwnerAlignPad(tokens.size()) : 0U;
+        if (owner_id > 0 && (tokens.size() + align_pad + u.len > max_step ||
                              output_rows.size() + u.outputs > kMaxDecisionOutputRows)) {
           break;
         }
+        AppendPaddingRows(align_pad, tokens, positions, q_tags);
         if (u.len > max_step) {
           return std::unexpected(DecisionError(
               400, std::format("decision read length {} exceeds max_rows {}", u.len, max_step),
@@ -1345,8 +1554,8 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> LlmDecisionModel::D
       std::vector<std::int32_t> cell_tags(std::size_t{read_cells} * 2U, -1);
       std::copy(q_tags.begin(), q_tags.end(), cell_tags.begin());
       const auto wave_cands = build_wave_cands(wave_refs);
-      auto ran = RunDecisionStep(slot, 0U, tokens, positions, output_rows, q_tags, cell_tags,
-                                 read_cells, wave_cands);
+      auto ran = RunDecisionStep(slot, 0U, {}, tokens, positions, output_rows, q_tags, cell_tags,
+                                 read_cells, wave_cands, max_step);
       if (!ran) return std::unexpected(ran.error());
       for (std::size_t w = 0; w < wave_refs.size(); ++w) {
         collected[wave_refs[w].first][wave_refs[w].second] = std::move((*ran)[w]);

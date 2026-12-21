@@ -151,7 +151,8 @@ class StepBuilder {
                      .spans = s.spans,
                      .sampled = s.sampled,
                      .packed = s.packed,
-                     .decision = s.decision});
+                     .decision = s.decision,
+                     .label_count = s.label_count});
       first += s.rows;
     }
     return out;
@@ -1381,13 +1382,26 @@ ir::TensorId StepContext::CellTags(std::size_t segment, std::uint64_t read) {
   return id;
 }
 
-ir::TensorId StepContext::FindDecisionMask(std::size_t segment, std::uint64_t read) const {
-  const auto at = decision_masks_.find(std::pair{segment, read});
+ir::TensorId StepContext::FindDecisionMask(std::size_t segment, std::uint64_t read,
+                                          std::uint64_t q_rows) const {
+  const auto at = decision_masks_.find(std::tuple{segment, read, q_rows});
   return at == decision_masks_.end() ? ir::TensorId{} : at->second;
 }
 
-void StepContext::CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask) {
-  decision_masks_.emplace(std::pair{segment, read}, mask);
+void StepContext::CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask,
+                                    std::uint64_t q_rows) {
+  decision_masks_.emplace(std::tuple{segment, read, q_rows}, mask);
+}
+
+ir::TensorId StepContext::LabelIds(std::size_t segment) {
+  if (const auto at = label_ids_.find(segment); at != label_ids_.end()) return at->second;
+  const std::uint32_t count = segments_.at(segment).label_count;
+  const ir::TensorId id =
+      Input(InputKind::kLabelIds, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({count})), {}, count,
+            std::format("label_ids.{}", segment));
+  label_ids_.emplace(segment, id);
+  return id;
 }
 
 ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) {
@@ -3675,7 +3689,8 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
     case InputKind::kLayerEmbeds:
     case InputKind::kQueryTags:
     case InputKind::kCellTags:
-      return Refused("injected rows, spans and decision tags are the caller's");
+    case InputKind::kLabelIds:
+      return Refused("injected rows, spans, decision tags and label ids are the caller's");
     case InputKind::kSideRows:
       return Refused("a side table's rows are the caller's (its source's lookup)");
     case InputKind::kSampleRows:

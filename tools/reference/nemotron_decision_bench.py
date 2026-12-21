@@ -259,10 +259,10 @@ def build_questions(count: int, *, turn_tag: str = "t0") -> dict[str, dict[str, 
 # In PyTorch mode we calibrate precisely against the checkpoint tokenizer; in HTTP
 # mode we use the calibrated constants so both modes send identical prompt bytes!
 _DEFAULT_PARAGRAPHS = {
-    1024: 10,
-    4096: 43,
-    8192: 86,
-    19456: 204,
+    1024: 9,
+    4096: 38,
+    8192: 76,
+    19456: 181,
 }
 
 

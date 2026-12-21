@@ -445,6 +445,8 @@ TEST(Ministral3AttentionTest, YarnInverseAttnScaleAndLlama4QueryScaleMatchRefere
   const float expected_attn_factor =
       1.0F / (1.0F + (0.1F * std::log(static_cast<float>(kFactor))));
   int rope_nodes = 0;
+  int q_rope_scaled = 0;
+  int k_rope_scaled = 0;
   int llama4_nodes = 0;
   for (const auto& node : graph->nodes()) {
     if (node.key.op == ir::Op::kRope) {
@@ -453,16 +455,23 @@ TEST(Ministral3AttentionTest, YarnInverseAttnScaleAndLlama4QueryScaleMatchRefere
       EXPECT_NEAR(rp.attn_factor, expected_attn_factor, 1e-6F);
       EXPECT_EQ(rp.ext_factor, 1.0F);
       EXPECT_EQ(rp.original_context, static_cast<std::uint32_t>(kOrigCtx));
+      if (rp.llama4_scaling_beta > 0.0F) {
+        ++q_rope_scaled;
+        EXPECT_FLOAT_EQ(rp.llama4_scaling_beta, static_cast<float>(kBeta));
+        EXPECT_EQ(rp.llama4_scaling_orig_ctx, static_cast<std::uint32_t>(kOrigCtx));
+      } else {
+        ++k_rope_scaled;
+        EXPECT_EQ(rp.llama4_scaling_orig_ctx, 0U);
+      }
     }
     if (node.key == ir::Fused(ir::FusedKind::kLlama4QueryScale)) {
       ++llama4_nodes;
-      const auto lp = node.Params<ir::Llama4QueryScaleParams>();
-      EXPECT_FLOAT_EQ(lp.beta, static_cast<float>(kBeta));
-      EXPECT_EQ(lp.orig_ctx, static_cast<std::uint32_t>(kOrigCtx));
     }
   }
-  EXPECT_EQ(rope_nodes, 2);    // Q and K
-  EXPECT_EQ(llama4_nodes, 1);  // Q only
+  EXPECT_EQ(rope_nodes, 2);     // Q and K
+  EXPECT_EQ(q_rope_scaled, 1);  // fused into Q RoPE
+  EXPECT_EQ(k_rope_scaled, 1);  // K unscaled
+  EXPECT_EQ(llama4_nodes, 0);   // no separate node emitted
 
   // Run IR graph in reference executor and compare against attention.dense Ref.
   std::vector<float> norm_w(kWidth, 1.0F);
@@ -693,6 +702,67 @@ TEST(DecisionLmHeadTest, DecisionMaskCacheSharesSingleTensorPerSegmentAndRead) {
   step.CacheDecisionMask(0, 256, mask);
   EXPECT_EQ(step.FindDecisionMask(0, 256), mask);
   EXPECT_FALSE(step.FindDecisionMask(0, 512).valid());
+}
+
+TEST(DecisionLmHeadTest, HeadEmitRefusesDecisionLabelSelectionWithPrefixOrMultiPartWeight) {
+  const auto* def = comp::Find("head.linear", 1);
+  ASSERT_NE(def, nullptr);
+  constexpr std::uint64_t kWidth = 64;
+  constexpr std::uint64_t kVocab = 16;
+
+  auto run_head = [&](std::int64_t rows_prefix, const llmp::format::TensorFormat& wfmt) {
+    std::vector<spec::Param> pvec{{"gather", true}};
+    if (rows_prefix > 0) pvec.push_back({"rows", rows_prefix});
+    spec::ComponentRef head_ref{
+        .kind = "head.linear",
+        .version = 1,
+        .params = std::move(pvec),
+        .weights = {},
+    };
+    auto params = comp::Params::Of(def->params, head_ref);
+    EXPECT_TRUE(params.has_value());
+    comp::Instance inst{
+        .def = def, .params = std::move(*params), .stage = {.width = kWidth}, .layer = 0};
+    ir::Builder builder;
+    const ir::TensorId x =
+        builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, 4})), "x");
+    const ir::TensorId w = builder.Weight(wfmt, ir::WeightRef{.role = 0}, "weight");
+    EXPECT_TRUE(builder.ok()) << builder.error()->detail;
+    const std::vector<comp::SegmentRows> segs{{.first_row = 0,
+                                               .rows = 4,
+                                               .past = 0,
+                                               .read_cells = 16,
+                                               .outputs = 1,
+                                               .decision = true,
+                                               .label_count = 4}};
+    comp::StepContext step(builder, segs, false);
+    comp::Fragment frag{
+        .b = builder,
+        .instance = inst,
+        .step = step,
+        .stream = x,
+        .weight = [&](std::uint16_t) { return w; },
+        .stream_needed = true,
+    };
+    return def->emit(frag);
+  };
+
+  // Single-part BF16 with prefix == 0 succeeds.
+  const auto single_fmt = ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kWidth, kVocab}));
+  EXPECT_TRUE(run_head(0, single_fmt).has_value());
+  // prefix != 0 must fail when label_count > 0.
+  EXPECT_FALSE(run_head(8, single_fmt).has_value());
+  // Valid multi-part split format (ir::UnitBytes == 0) must fail when label_count > 0.
+  const llmp::format::TensorFormat multipart_fmt{
+      .encoding = llmp::format::Encoding::kMxfp8,
+      .layout = llmp::format::Layout::kSplit,
+      .shape = ir::ShapeOf({kWidth, kVocab}),
+  };
+  ASSERT_TRUE(llmp::format::Validate(multipart_fmt));
+  EXPECT_EQ(ir::UnitBytes(multipart_fmt), 0U);
+  const auto res = run_head(0, multipart_fmt);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("single-part"), std::string::npos) << res.error();
 }
 
 }  // namespace

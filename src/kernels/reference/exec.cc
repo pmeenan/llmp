@@ -1668,6 +1668,24 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           }
         }
       }
+      if (p.llama4_scaling_beta > 0.0f && p.llama4_scaling_orig_ctx > 0) {
+        const auto beta = static_cast<double>(p.llama4_scaling_beta);
+        const auto orig_ctx = static_cast<std::int64_t>(p.llama4_scaling_orig_ctx);
+        for (std::uint64_t i3 = 0; i3 < xn[3]; ++i3) {
+          for (std::uint64_t t = 0; t < t_count; ++t) {
+            const auto position = static_cast<std::int64_t>(pos[static_cast<std::size_t>(t)]);
+            if (position < orig_ctx) continue;
+            const double bucket =
+                std::floor(static_cast<double>(position) / static_cast<double>(orig_ctx));
+            const double qscale = 1.0 + (beta * std::log1p(bucket));
+            for (std::uint64_t h = 0; h < xn[1]; ++h) {
+              for (std::uint64_t d = 0; d < xn[0]; ++d) {
+                r[Ix(xn, d, h, t, i3)] *= qscale;
+              }
+            }
+          }
+        }
+      }
       return Store(out, r);
     }
 

@@ -1731,6 +1731,7 @@ std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor*
 // ops.cu's (compiled without -use_fast_math): the unrounded-YaRN rotation
 // every rope node and rope-store share.
 void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows);
+void LaunchScaledRopeF16Exact(cudaStream_t stream, const ggml_tensor* rope);
 void LaunchScaledNormRopeExact(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,
                                ggml_tensor* rope);
 void LaunchScaledNormRopeExactF16(cudaStream_t stream, const ggml_tensor* norm,
@@ -1742,7 +1743,7 @@ std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* n
   const bool single = node->op_params[2] == 0 || node->op_params[2] == GGML_ROPE_TYPE_NEOX;
   if (single && IsScaledRope(node)) {
     return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-      if (IsUnroundedYarnRope(node)) {
+      if (IsUnroundedYarnRope(node) || IsLlama4QueryScaleRope(node)) {
         LaunchUnroundedYarnRope(context.stream(), node, nullptr);
       } else {
         LaunchScaledRope(context.stream(), node, nullptr);
@@ -1753,6 +1754,14 @@ std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* n
   return RunChecked(
       launch, node, checked,
       checked && node->op == GGML_OP_ROPE_BACK ? &ggml_cuda_op_rope_back : &ggml_cuda_op_rope);
+}
+
+std::expected<void, KernelFailure> RopeScaledF16(LaunchContext& launch, ggml_tensor* rope) {
+  if (auto checked = CheckRopeScaledF16(rope); !checked) return checked;
+  return launch.Run(base::Bytes(0), [rope](ggml_backend_cuda_context& context) {
+    LaunchScaledRopeF16Exact(context.stream(), rope);
+    CUDA_CHECK(cudaGetLastError());
+  });
 }
 
 std::expected<void, KernelFailure> RmsNormMulRopeScaled(LaunchContext& launch, ggml_tensor* norm,

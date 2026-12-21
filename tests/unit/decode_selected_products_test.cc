@@ -1107,10 +1107,10 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
     EXPECT_TRUE(fused(rows, true, true).empty());
   }
   // Below the FP8 vector row cap (<= 4, or row-invariant verify at <= 16), the
-  // zero-SMEM register vector_add epilogue fuses the residual; in the GEMM
-  // band below kFp8AddMinRows (8..256), the separate GLU, quantization, GEMM
-  // and add stay; from kFp8AddMinRows (512) below kFp8FusedMinRows (1024),
-  // fp8_gemm_add takes the residual adds while the GLU stays separate.
+  // zero-SMEM register vector_add epilogue fuses the residual; from
+  // kFp8FusedMinRows (16), fp8_glu_gemm fuses every GLU consistently across
+  // row counts (eliminating the F32<->BF16 rounding cliff), while fp8_gemm_add
+  // joins at kFp8AddMinRows (512).
   EXPECT_EQ(fused(4, true, false),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
@@ -1119,9 +1119,11 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
   for (const std::uint64_t rows : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{256}})
-    EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
+    EXPECT_EQ(fused(rows, true, false),
+              (std::vector<std::string>{"glu_mul_mat/4 llmp.decode.fp8_glu_gemm.fp8_scaled.split"}))
+        << rows;
   EXPECT_EQ(fused(512, true, false),
-            (std::vector<std::string>{"mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split",
+            (std::vector<std::string>{"glu_mul_mat/4 llmp.decode.fp8_glu_gemm.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split"}));
 }
 
@@ -2551,12 +2553,11 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
         EXPECT_EQ(created->at(glu_cands.front()).name, glu_w8a8);
       }
 
-      // P2 #3 (re-review): Ada's dense and fused-GLU W8A8 crossover at
-      // kDequantGemmMinRows (512) must apply identically to F32 and BF16 input
-      // storage: rows 17, 64, 511 must NOT select .w8a8; row 512 MUST select .w8a8.
+      // Ada's dense W8A8 crossover at kFp8W8A8MinRows (128) applies
+      // identically to F32 and BF16 input storage.
       for (const std::uint64_t rows :
-           {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{511}, std::uint64_t{512}}) {
-        const bool expect_w8a8 = w8a8_built && rows >= de::kDequantGemmMinRows;
+           {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{127}, std::uint64_t{128}}) {
+        const bool expect_w8a8 = w8a8_built && rows >= de::kFp8W8A8MinRows;
         for (const bool bf16_x : {false, true}) {
           SCOPED_TRACE(std::format("rows={} bf16_x={}", rows, bf16_x));
           auto dense_ops = fp8_matmul_ops;

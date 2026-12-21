@@ -445,6 +445,9 @@ struct SegmentWork {
   // (2 * read_cells). Unused/padding cells carry owner_id = -1.
   std::span<const std::int32_t> q_tags{};
   std::span<const std::int32_t> cell_tags{};
+  // Optional selected candidate label token IDs for decision segments
+  // (length == Segment::label_count), gathered before head.linear.
+  std::span<const std::int32_t> label_ids{};
   // Device-native sampled drafting (Phase::kDraft): when >= 0, async D2D-stash
   // this segment's retained F32 logits into draft_logits_[slot, row].
   std::int32_t draft_stash_row = -1;
@@ -864,6 +867,12 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // block keys, which place blocks by cell): its steps refuse a rotary
   // map, so a media prompt placed by grids is refused before any work.
   bool reads_block_positions() const { return reads_block_positions_; }
+  std::uint32_t head_rows(std::uint16_t stage = 0) const {
+    return stage < stage_facts_.size() ? stage_facts_[stage].head_rows : 0U;
+  }
+  bool head_supports_label_gather(std::uint16_t stage = 0) const {
+    return stage < stage_facts_.size() && stage_facts_[stage].head_supports_label_gather;
+  }
   bool graphs() const { return programs_.runs().graphs(); }
   void set_graphs(bool on) { programs_.runs().set_graphs(on); }
   // Its counts, as one JSON object (the runtime's report).

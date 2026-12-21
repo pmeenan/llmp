@@ -1555,6 +1555,20 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         slot.read = is_query ? 0 : input.read;
         break;
       }
+      case co::InputKind::kLabelIds: {
+        if (input.segment == ir::kJoinedSegment ||
+            input.segment >= in_.token->shape.segments.size() ||
+            d.format.encoding != Encoding::kI32 || d.ne(1) != 1 || d.ne(2) != 1 || d.ne(3) != 1) {
+          return Refused("decision label ids disagree with their segment");
+        }
+        const std::uint64_t want = in_.token->shape.segments[input.segment].label_count;
+        if (want == 0 || d.ne(0) != want) {
+          return Refused("decision label ids length disagrees with segment label_count");
+        }
+        slot.kind = InputKind::kLabelIds;
+        slot.read = want;
+        break;
+      }
       case co::InputKind::kOutputCells: {
         // A target's tap rows' cells: its segment's last rows' store cells.
         const auto outputs = static_cast<std::uint32_t>(d.ne(0));
@@ -2391,6 +2405,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       // YaRN's correction range is unrounded (the owned launcher's,
       // rope_scaled.cuh; upstream's rounds it).
       if (p.yarn_unrounded) result->op_params[12] = 1;
+      // Words 13 and 14, likewise unused by the one-dimensional modes:
+      // Llama4 / Ministral3 query scaling (beta as float bits, orig_ctx as int32).
+      if (p.llama4_scaling_beta > 0.0F && p.llama4_scaling_orig_ctx > 0U) {
+        std::memcpy(&result->op_params[13], &p.llama4_scaling_beta, sizeof(float));
+        result->op_params[14] = static_cast<int>(p.llama4_scaling_orig_ctx);
+      }
       return result;
     }
     case Op::kCacheStore:
@@ -9218,6 +9238,19 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             x != nullptr && storage(rope) != storage(x) && !is_kept_root(rope)) {
           q_edges.emplace(rope, QEdge{.producer_step = si, .valid = true, .consumer_steps = {}});
         }
+      } else if ((st.implementation == "ggml.rope.ext" || st.implementation == "ggml.rope.neox") &&
+                 st.nodes.size() == 1 && st.nodes[0] != nullptr &&
+                 st.nodes[0]->op == GGML_OP_ROPE &&
+                 (st.nodes[0]->op_params[2] == 0 ||
+                  st.nodes[0]->op_params[2] == GGML_ROPE_TYPE_NEOX) &&
+                 (st.nodes[0]->op_params[13] != 0 || st.nodes[0]->op_params[14] != 0)) {
+        const ggml_tensor* rope = st.nodes[0];
+        const ggml_tensor* x = rope->src[0];
+        if (storage(rope) == rope && rope->type == GGML_TYPE_F32 && rope->nb[0] == sizeof(float) &&
+            (rope->nb[1] & 3U) == 0U && (rope->nb[2] & 3U) == 0U && (rope->nb[3] & 3U) == 0U &&
+            x != nullptr && storage(rope) != storage(x) && !is_kept_root(rope)) {
+          q_edges.emplace(rope, QEdge{.producer_step = si, .valid = true, .consumer_steps = {}});
+        }
       }
     }
     if (!mask_edges.empty() || !q_edges.empty()) {
@@ -9269,7 +9302,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       for (const auto& [root, edge] : q_edges) {
         if (!edge.valid || edge.consumer_steps.empty()) continue;
-        gp.steps[edge.producer_step].implementation = kRmsNormMulRopeScaledF16Name;
+        gp.steps[edge.producer_step].implementation =
+            gp.steps[edge.producer_step].implementation == kRmsNormMulRopeScaledName
+                ? kRmsNormMulRopeScaledF16Name
+                : kRopeScaledF16Name;
         for (const std::size_t ci : edge.consumer_steps) {
           auto& cimpl = gp.steps[ci].implementation;
           if (cimpl == kFlashAttnFa2Name) {
@@ -12712,6 +12748,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("a norm/MoE-quantize step without its three nodes");
       if (!measuring)
         valid = CheckRmsNormMulMoeQuantize(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRopeScaledF16Name) {
+      if (step.nodes.size() != 1) return Refused("an F16 scaled-RoPE step without its node");
+      if (!measuring) valid = CheckRopeScaledF16(step.nodes[0]);
     } else if (step.implementation == kRmsNormMulRopeScaledName) {
       if (step.nodes.size() != 3) return Refused("a norm/scaled-RoPE step without its three nodes");
       if (!measuring)

@@ -1321,4 +1321,61 @@ TEST(LlmDecisionModelTest, StepInputsValidateOutputRowsPositionsAndDecisionTags)
   EXPECT_EQ(tag_back[7], -1);
   EXPECT_FALSE(llmp::engine::step_inputs::WriteDecisionTags(tags, 3, tag_buf).has_value());
 }
+
+TEST(LlmDecisionModelTest, PadDecisionOutputsCappedByRows) {
+  // When ctx - state_len < 16 or rows < next bucket, outputs must never exceed rows.
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(1, 10), 10U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(10, 10), 10U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(17, 20), 20U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(33, 50), 50U);
+  // Normal bucket rounding when rows has headroom.
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(1, 64), 16U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(17, 64), 32U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(512, 1024), 512U);
+  EXPECT_EQ(rt::LlmDecisionModel::PadDecisionOutputs(600, 600), 600U);
+}
+
+TEST_F(EnginePipelineTest, DecisionLabelIdsRejectedOutsideVocab) {
+  head_rows_ = 100U;
+  Start(false, false);
+
+  llmp::planner::StepShape shape{};
+  shape.stage = 0;
+  shape.phase = llmp::planner::Phase::kPrefill;
+  shape.read_align = 256U;
+  shape.segments.push_back({.slot = 0,
+                            .rows = 2,
+                            .past = 0,
+                            .read_cells = 16,
+                            .outputs = 1,
+                            .want_head = true,
+                            .greedy = false,
+                            .decision = true,
+                            .label_count = 4});
+
+  const std::array<std::int32_t, 2> tokens{1, 2};
+  const std::array<std::int32_t, 4> q_tags{0, -1, 0, 0};
+  const std::array<std::int32_t, 32> cell_tags{};
+  const std::array<std::int32_t, 1> out_rows{1};
+
+  for (const auto& bad_labels : std::array<std::array<std::int32_t, 4>, 3>{{
+           {0, -1, 2, 3},
+           {0, 100, 2, 3},
+           {0, 1, 2, 500},
+       }}) {
+    std::array<llmp::engine::SegmentWork, 1> work{};
+    work[0].tokens = tokens;
+    work[0].history = tokens;
+    work[0].output_rows = out_rows;
+    work[0].q_tags = q_tags;
+    work[0].cell_tags = cell_tags;
+    work[0].label_ids = bad_labels;
+    const llmp::engine::StepRequest req{
+        .shape = shape, .work = work, .advance = false, .ahead = {}};
+    auto ran = llm_->runner().RunStep(req);
+    ASSERT_FALSE(ran.has_value());
+    EXPECT_TRUE(ran.error().clean);
+    EXPECT_NE(ran.error().what.find("vocabulary range"), std::string::npos) << ran.error().what;
+  }
+}
 }  // namespace

@@ -163,6 +163,8 @@ enum class InputKind : std::uint8_t {
   // attention (owner_id, q_id) tag pairs (components/step.h kQueryTags / kCellTags).
   kQueryTags,
   kCellTags,
+  // I32 [label_count]: selected candidate label token IDs for decision head.linear.
+  kLabelIds,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h

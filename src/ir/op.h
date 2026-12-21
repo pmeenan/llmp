@@ -435,7 +435,7 @@ std::string OpKeyName(OpKey key);
 // ---------------------------------------------------------------- parameters
 
 // The largest parameter block: BlockPoolParams (8 + RopeParams).
-inline constexpr std::size_t kMaxParamBytes = 72;
+inline constexpr std::size_t kMaxParamBytes = 80;
 
 enum class QueryRounding : std::uint8_t { kF16 };
 struct RoundedIndexScoreParams {
@@ -505,6 +505,10 @@ struct RopeParams {
   // pairs with the full dims denominator and pairing span; other values pass
   // through unchanged (proportional RoPE, including zero active pairs).
   std::uint32_t rotated_dims = UINT32_MAX;
+  // Llama4 / Ministral3 query scaling fused into RoPE (Q only):
+  // x[d, h, t] *= 1 + beta * log1p(floor(pos[t] / orig_ctx)) for pos[t] >= orig_ctx.
+  float llama4_scaling_beta = 0.0f;
+  std::uint32_t llama4_scaling_orig_ctx = 0;
 };
 
 // Block-wise normalized Sylvester Walsh-Hadamard transform along axis 0:
@@ -1272,7 +1276,7 @@ static_assert(sizeof(SinkhornPreParams) == 20 && sizeof(SpatialNormParams) == 12
               sizeof(SplitModulateParams) == 8);
 
 // No implicit padding: each struct's size is the sum of its fields'.
-static_assert(sizeof(RopeParams) == 4 + 4 + (4 * 4) + (6 * 4) + 16);
+static_assert(sizeof(RopeParams) == 4 + 4 + (4 * 4) + (6 * 4) + 16 + 8);
 static_assert(sizeof(MaskParams) == 4 + 4 + 4);
 static_assert(sizeof(ProductParams) == 8);
 static_assert(sizeof(AttnParams) == (4 * 4) + 4 + 4);

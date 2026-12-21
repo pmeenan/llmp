@@ -1288,7 +1288,8 @@ std::expected<void, KernelFailure> CheckRope(const ggml_tensor* rope) {
   if (auto checked = CheckRopeInput(rope); !checked) {
     return checked;
   }
-  if (rope->op_params[11] != 0 || rope->op_params[12] != 0) {
+  if (rope->op_params[11] != 0 || rope->op_params[12] != 0 || rope->op_params[13] != 0 ||
+      rope->op_params[14] != 0) {
     return CheckRopeExt(rope);
   }
   const ggml_tensor* x = rope->src[0];
@@ -1311,8 +1312,8 @@ std::expected<void, KernelFailure> CheckRopeSetRows(const ggml_tensor* rope,
   if (auto checked = CheckRopeInput(rope); !checked) {
     return checked;
   }
-  if (rope->op_params[11] != 0)
-    return Rejected("proportional RoPE uses separate rotation and cache store");
+  if (rope->op_params[11] != 0 || rope->op_params[13] != 0 || rope->op_params[14] != 0)
+    return Rejected("proportional/query-scaled RoPE uses separate rotation and cache store");
   if (set_rows == nullptr || set_rows->op != GGML_OP_SET_ROWS || !Bound(set_rows) ||
       !Bound(set_rows->src[1])) {
     return Rejected("not a bound set_rows node");

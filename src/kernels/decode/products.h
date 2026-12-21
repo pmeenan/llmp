@@ -289,7 +289,13 @@ inline constexpr std::uint32_t kFp8GemmMinRows = 16;
 // (measured, docs/experiments/m35-xm4 screen, GB10): at 1024 rows and above
 // each form is 1.08-1.76x the separate operations with disjoint ranges on all
 // six shapes; below it MiMo shared down GLU is 0.905x at 512.
-inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
+// Lowered from 1024 to kFp8GemmMinRows (16) so FP8 MLP layers consistently
+// use kFp8GluGemm + bf16_glu_inputs across all prefill/warm-hit row counts
+// without crossing an F32<->BF16 rounding cliff at 1024 rows.
+inline constexpr std::uint32_t kFp8FusedMinRows = kFp8GemmMinRows;
+// Row threshold for dequant_gemm.fp8_scaled.split.w8a8 on kHwFp8 GPUs without
+// TMA (e.g. sm_89), independent of affine kDequantGemmMinRows.
+inline constexpr std::uint32_t kFp8W8A8MinRows = 128;
 // The residual-only epilogue fusion (Template::kFp8GemmAdd) wins with disjoint
 // ranges on all three measured o_proj+add shapes from 512 rows on GB10
 // (dsv3 1.131x, mimo 1.048x, qwen27 1.103x at 512; 0.926-1.016x at 32-256).

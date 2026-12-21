@@ -289,6 +289,7 @@ class LlmFixture : public ::testing::Test {
         };
       }
       o.spec = spec_;
+      o.head_rows = head_rows_;
       o.execution_identity = [this] { return execution_identity_; };
       if (private_score_) {
         auto allowance = en::ExecutionMetadataAllowance::Admit(node_->catalog(), node_->domain(),
@@ -678,6 +679,7 @@ class LlmFixture : public ::testing::Test {
   bool extent_layouts_ = false;     // StageStates' by_extent
   bool snapshot_contract_ = false;  // StageStates' snapshot (KV + fixed recurrent)
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
+  std::uint32_t head_rows_ = 0;
   fs::path root_;
   llmp::config::RuntimeRoles roles_;
   llmp::config::ModelEntry entry_;

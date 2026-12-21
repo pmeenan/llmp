@@ -306,8 +306,9 @@ std::optional<Match> NormRopeSectionsMatch(const MatchContext& c, NodeId anchor)
     // config) or a Llama 3 or unrounded-YaRN one is not that fusion's.
     if ((p.mode != ir::RopeMode::kNormal && p.mode != ir::RopeMode::kNeox) || p.inverse ||
         p.rotated_dims != UINT32_MAX || p.llama3 || p.yarn_unrounded || p.table ||
-        p.offset != covered || p.dims == 0 || p.scale != 1.0F || p.ext_factor != 0.0F ||
-        p.attn_factor != 1.0F || p.sections != std::array<std::uint32_t, 4>{} ||
+        p.llama4_scaling_beta != 0.0F || p.offset != covered || p.dims == 0 || p.scale != 1.0F ||
+        p.ext_factor != 0.0F || p.attn_factor != 1.0F ||
+        p.sections != std::array<std::uint32_t, 4>{} ||
         (params.sections != 0 && (p.mode != params.mode || p.base != params.base)))
       return std::nullopt;
     params.mode = p.mode;

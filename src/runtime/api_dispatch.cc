@@ -491,19 +491,35 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         }
       };
       collect_peers();
+      // Catch concurrent TCP bursts whose subsequent connections haven't
+      // completed accept/head read yet without arming the full coalesce wait
+      // on truly solo C1 requests (preserves coalesce_state().armed == 0).
       if (capacity > 1 && 1 + peers.size() < capacity &&
-          options_.systemone_coalesce_window > std::chrono::milliseconds::zero() &&
-          (systemone_inflight_ > 0 || reading_head_ > 0)) {
-        const auto deadline = Clock::now() + options_.systemone_coalesce_window;
-        ++coalesce_armed_;
-        while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
-               (systemone_inflight_ > 0 || reading_head_ > 0)) {
-          if (Clock::now() >= deadline) {
-            ++coalesce_expired_;
-            break;
+          options_.systemone_coalesce_window > std::chrono::milliseconds::zero()) {
+        const auto wait_start = Clock::now();
+        const auto coalesce_deadline = wait_start + options_.systemone_coalesce_window;
+        if (systemone_inflight_ == 0 && reading_head_ == 0) {
+          const auto micro_deadline =
+              std::min(wait_start + std::chrono::microseconds(750), coalesce_deadline);
+          while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
+                 systemone_inflight_ == 0 && reading_head_ == 0) {
+            if (Clock::now() >= micro_deadline) break;
+            drained_.wait_until(lock, micro_deadline);
+            collect_peers();
           }
-          drained_.wait_until(lock, deadline);
-          collect_peers();
+        }
+        if (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
+            (systemone_inflight_ > 0 || reading_head_ > 0)) {
+          ++coalesce_armed_;
+          while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
+                 (systemone_inflight_ > 0 || reading_head_ > 0)) {
+            if (Clock::now() >= coalesce_deadline) {
+              ++coalesce_expired_;
+              break;
+            }
+            drained_.wait_until(lock, coalesce_deadline);
+            collect_peers();
+          }
         }
       }
     }

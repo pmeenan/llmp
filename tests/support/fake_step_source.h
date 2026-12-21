@@ -201,6 +201,8 @@ struct FakeSourceOptions {
   // each.
   std::function<std::vector<kernels::InputSlot>(const planner::StepShape&)> extra_inputs;
   bool side_rows_are_token_ids = false;
+  std::uint32_t head_rows = 0;
+  bool head_supports_label_gather = false;
   std::shared_ptr<std::vector<std::vector<std::byte>>> seen_inputs =
       std::make_shared<std::vector<std::vector<std::byte>>>();
   base::Sha256Digest spec{};
@@ -228,6 +230,12 @@ class FakeStepSource final : public engine::StepSource {
       const engine::SpecializationRequest& request) const override {
     return options_.specialization ? options_.specialization(request)
                                    : engine::SpecializationChange{};
+  }
+  engine::StageExecutionFacts StageFacts(std::uint16_t stage) const override {
+    auto facts = StepSource::StageFacts(stage);
+    facts.head_rows = options_.head_rows;
+    facts.head_supports_label_gather = options_.head_supports_label_gather;
+    return facts;
   }
   bool UsesSideRows(std::uint16_t /*stage*/) const override { return bool(options_.side_rows); }
   bool UsesNonTokenSideRows(std::uint16_t stage) const override {

@@ -77,6 +77,9 @@ struct Segment {
   // optional explicit positions, sparse output_rows, and 1D (owner_id, q_id)
   // tag pairs (q_tags [2, rows], cell_tags [2, read_cells]).
   bool decision = false;
+  // When decision && label_count > 0, head.linear gathers only these candidate
+  // label rows (I32 [label_count]) instead of computing the full vocabulary.
+  std::uint32_t label_count = 0;
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
@@ -89,7 +92,7 @@ struct Segment {
            greedy == other.greedy && sampled == other.sampled && hidden == other.hidden &&
            hidden_logits == other.hidden_logits && embeds == other.embeds && spans == other.spans &&
            packed == other.packed && decision == other.decision &&
-           origin_phase == other.origin_phase;
+           label_count == other.label_count && origin_phase == other.origin_phase;
   }
 };
 
@@ -192,6 +195,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     if (s.spans) mix(0x800U);
     if (s.packed) mix(0x4000U);
     if (s.decision) mix(0x8000U);
+    if (s.label_count != 0) mix(0x10000U ^ (std::uint64_t{s.label_count} << 20U));
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));
   }
   for (const std::uint64_t p : key.parameters) mix(p);

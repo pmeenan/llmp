@@ -455,7 +455,7 @@ std::expected<void, KernelFailure> Rope(LaunchContext& launch, ggml_tensor* rope
   }
   if (rope->op_params[11] != 0) return RopeExt(launch, rope);
   return launch.Run(base::Bytes(0), [rope](ggml_backend_cuda_context& context) {
-    if (IsLlama3Rope(rope) || IsUnroundedYarnRope(rope)) {
+    if (IsLlama3Rope(rope) || IsUnroundedYarnRope(rope) || IsLlama4QueryScaleRope(rope)) {
       LaunchScaledRope(context.stream(), rope, nullptr);
       CUDA_CHECK(cudaGetLastError());
       return;
@@ -469,6 +469,10 @@ std::expected<void, KernelFailure> Rope(LaunchContext& launch, ggml_tensor* rope
 // rope-store's keys rotate a position alike (rope_scaled.cuh).
 void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows) {
   LaunchScaledRope(stream, rope, set_rows);
+}
+
+void LaunchScaledRopeF16Exact(cudaStream_t stream, const ggml_tensor* rope) {
+  LaunchScaledRope<half>(stream, rope, nullptr);
 }
 
 void LaunchScaledNormRopeExact(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,

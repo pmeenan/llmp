@@ -4563,7 +4563,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                   bound->gate == decode::DecoderId::kPq2_0Blocks ||
                   bound->gate == decode::DecoderId::kFp8ScaledSplit);
       EXPECT_EQ(impl.capability->shape.min_rows,
-                bound->fp8_w8a8 ? decode::kDequantGemmMinRows : 1U);
+                bound->fp8_w8a8 ? decode::kFp8W8A8MinRows : 1U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     EXPECT_EQ(
@@ -13231,8 +13231,8 @@ TEST_F(DecodeGpuTest, Fp8W8A8AdaCrossoverMatchesAcrossInputStorage) {
   const std::array<std::string_view, 1> fp8_opts{execution::kDeclaredFp8Inputs};
 
   for (const std::uint64_t rows :
-       {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{511}, std::uint64_t{512}}) {
-    const bool expect_w8a8 = rows >= decode::kDequantGemmMinRows;
+       {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{127}, std::uint64_t{128}}) {
+    const bool expect_w8a8 = rows >= decode::kFp8W8A8MinRows;
     const float expected_val = expect_w8a8 ? 0.0F : 1.0F;
 
     std::vector<float> x_f32(rows * kK, 0.0F);

@@ -1433,12 +1433,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
     const auto rotate = [&](ir::TensorId product, std::uint64_t head_count,
-                            std::uint16_t norm_role) {
+                            std::uint16_t norm_role, bool apply_llama4_scaling) {
       ir::TensorId t = b.Reshape(product, Shape({d.kd, head_count, rows}));
       if (d.qk_norm || d.qk_norm_unweighted) {
         const ir::TensorId qw = d.qk_norm ? w(norm_role) : ir::TensorId{};
         t = qw.valid() ? b.Mul(b.RmsNorm(t, d.eps), qw) : b.RmsNorm(t, d.eps);
       }
+      const bool fuse_llama4 = apply_llama4_scaling && d.llama4_scaling() && !multi_section &&
+                               axes == 1U && d.rope_axes[0] != 0;
       if (multi_section) {
         const ir::TensorId pos = b.Reshape(pos_src, Shape({4 * rows}));
         ir::RopeParams rp = Rotation(f.instance, d);
@@ -1455,6 +1457,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           ir::RopeParams rp = Rotation(f.instance, d);
           rp.dims = dims;
           rp.offset = offset;
+          if (fuse_llama4) {
+            rp.llama4_scaling_beta = d.llama4_scaling_beta;
+            rp.llama4_scaling_orig_ctx = static_cast<std::uint32_t>(d.llama4_scaling_orig_ctx);
+          }
           t = b.Rope(t, pos, freqs, rp);
           offset += dims;
         }
@@ -1464,8 +1470,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId q_in =
         d.output_gate ? EmitInterleavedHeadSlice(b, q_product, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : q_product;
-    ir::TensorId q = rotate(q_in, d.heads, kQNorm);
-    if (d.llama4_scaling()) {
+    ir::TensorId q = rotate(q_in, d.heads, kQNorm, /*apply_llama4_scaling=*/true);
+    if (d.llama4_scaling() && (multi_section || axes != 1U || d.rope_axes[0] == 0)) {
       const ir::TensorId row_pos =
           axes == 1U ? b.Reshape(pos_src, Shape({rows}))
                      : b.Cont(b.View(pos_src, Shape({rows}), {4, rows * 4, rows * 4, rows * 4}, 0));
@@ -1481,7 +1487,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                          : b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
     if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
     if (d.v_norm) v = b.RmsNorm(v, d.eps);
-    ir::TensorId k = rotate(k_product, d.kv_heads, kKNorm);
+    ir::TensorId k = rotate(k_product, d.kv_heads, kKNorm, /*apply_llama4_scaling=*/false);
     // [dim, heads, rows] to the attention's [dim, rows, heads, images].
     const auto per_image = [&](ir::TensorId t, std::uint64_t dim, std::uint64_t heads) {
       if (images == 1) return b.Permute(t, {0, 2, 1, 3});
@@ -1629,10 +1635,33 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   } else if (d.freqs) {
     freqs = w(kRopeFreqs);
   }
+  const bool narrow_q =
+      f.narrow && f.stream_needed && !d.stateless && !d.borrowed && !d.shared &&
+      d.kv_conv == 0 && !d.kv_conv_dynamic && !d.conv.enabled() && !d.sinks && !d.row_sinks &&
+      !d.relative_bias && !d.hidden_norm && !d.qkv_fused && !d.output_gate &&
+      !d.separate_output_gate && !d.longrope && !MultiSection(d) && !d.parallel &&
+      !d.attn_temp_tuning && !d.injected && !f.step.row_invariant() &&
+      f.step.segments().size() == 1 && f.step.segments()[0].decision && f.step.outputs() > 0 &&
+      f.step.outputs() < rows;
+  const std::uint64_t q_rows = narrow_q ? std::uint64_t{f.step.outputs()} : rows;
+  const ir::TensorId q_input =
+      narrow_q ? b.GetRows(normalized, f.step.OutputRows()) : normalized;
+  const ir::TensorId q_positions =
+      narrow_q ? b.Reshape(b.GetRows(b.Reshape(positions, Shape({1, rows})), f.step.OutputRows()),
+                           Shape({q_rows}))
+               : positions;
   const auto emit_norm_rope = [&](ir::TensorId t, std::uint64_t head_count,
-                                  ir::TensorId norm_weight) {
-    if (!d.longrope || longrope_uniform || f.step.segments().empty() || rope.dims == 0) {
-      return EmitHeadNormRope(b, t, d.eps, norm_weight, positions, freqs, rope,
+                                  ir::TensorId norm_weight, ir::TensorId pos_in,
+                                  bool apply_llama4_scaling) {
+    ir::RopeParams rp = rope;
+    const bool fuse_llama4 = apply_llama4_scaling && d.llama4_scaling() && !MultiSection(d) &&
+                             rp.dims != 0 && (!d.longrope || longrope_uniform);
+    if (fuse_llama4) {
+      rp.llama4_scaling_beta = d.llama4_scaling_beta;
+      rp.llama4_scaling_orig_ctx = static_cast<std::uint32_t>(d.llama4_scaling_orig_ctx);
+    }
+    if (!d.longrope || longrope_uniform || f.step.segments().empty() || rp.dims == 0) {
+      return EmitHeadNormRope(b, t, d.eps, norm_weight, pos_in, freqs, rp,
                               d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
     }
     if (d.qk_norm || d.qk_norm_unweighted) {
@@ -1656,10 +1685,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           b.Cont(b.View(t, run_shape, ViewStrides(td.nb[0], td.nb[1], td.nb[2], run_shape),
                         run_first_row * td.nb[2]));
       const ir::TensorId piece_pos =
-          b.Cont(b.View(positions, Shape({run_rows}), {4, run_rows * 4, run_rows * 4, run_rows * 4},
+          b.Cont(b.View(pos_in, Shape({run_rows}), {4, run_rows * 4, run_rows * 4, run_rows * 4},
                         run_first_row * 4));
       const ir::TensorId piece_freqs = w(use_long ? kRopeFreqsLong : kRopeFreqsShort);
-      const ir::TensorId rotated = b.Rope(piece_t, piece_pos, piece_freqs, rope);
+      const ir::TensorId rotated = b.Rope(piece_t, piece_pos, piece_freqs, rp);
       acc = acc.valid() ? b.Concat(acc, rotated, 2) : rotated;
     }
     return acc.valid() ? acc : t;
@@ -1701,7 +1730,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       ir::TensorId q_raw{};
       ir::TensorId v_raw{};
       ir::TensorId k_raw{};
-      if (f.stream_needed) q_raw = raw_projection(kQ);
+      if (f.stream_needed) q_raw = raw_projection(kQ, q_input);
       if (has_kv) {
         v_raw = raw_projection(d.kv_tie ? kK : kV, v_input);
         if (!d.kv_tie) k_raw = raw_projection(kK, k_input);
@@ -1717,7 +1746,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       }
     } else {
       if (f.stream_needed) {
-        q_full = finish_projection(raw_projection(kQ), kQ, kQBias, d.heads * q_stride);
+        q_full = finish_projection(raw_projection(kQ, q_input), kQ, kQBias, d.heads * q_stride);
       }
       if (has_kv) {
         const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
@@ -1730,14 +1759,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
   }
   if (f.stream_needed) {
-    q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
-                      : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
-    q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
-    if (d.llama4_scaling()) {
+    q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, q_rows, 0)
+                      : b.Reshape(q_full, Shape({d.kd, d.heads, q_rows}));
+    q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{}, q_positions,
+                       /*apply_llama4_scaling=*/true);
+    if (d.llama4_scaling() && (MultiSection(d) || rope.dims == 0 || (d.longrope && !longrope_uniform))) {
       const ir::TensorId row_pos =
           MultiSection(d)
-              ? b.Cont(b.View(positions, Shape({rows}), {4, 4 * rows, 4 * rows, 4 * rows}, 0))
-              : positions;
+              ? b.Cont(b.View(q_positions, Shape({q_rows}), {4, 4 * q_rows, 4 * q_rows, 4 * q_rows}, 0))
+              : q_positions;
       q = b.Fused(ir::FusedKind::kLlama4QueryScale, std::array{q, row_pos},
                   ir::Llama4QueryScaleParams{
                       .beta = d.llama4_scaling_beta,
@@ -1805,7 +1835,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.v_norm) v = EmitHeadNorm(b, v, d.eps, {}, d.layer_norm);
     if (d.kv_rotate) v = EmitHadamardRows(b, f.step, v, d.rot_v);
     k = b.Reshape(k_product, Shape({d.kd, d.kv_heads, rows}));
-    k = emit_norm_rope(k, d.kv_heads, d.qk_norm ? w(kKNorm) : ir::TensorId{});
+    k = emit_norm_rope(k, d.kv_heads, d.qk_norm ? w(kKNorm) : ir::TensorId{}, positions,
+                       /*apply_llama4_scaling=*/false);
     if (d.k_clip > 0.0F) k = EmitL2Clip(b, k, d.k_clip);
     if (d.kv_rotate) k = EmitHadamardRows(b, f.step, k, d.rot_k);
   }
@@ -2046,18 +2077,20 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           return std::unexpected(
               "decision attention segments do not support windowed attention");
         }
-        if (const ir::TensorId cached = f.step.FindDecisionMask(s, read); cached.valid()) {
+        if (const ir::TensorId cached = f.step.FindDecisionMask(s, read, q_rows); cached.valid()) {
           mask = cached;
         } else {
-          const ir::TensorId q_tags = f.step.QueryTags(s);
+          const ir::TensorId q_tags_raw = f.step.QueryTags(s);
+          const ir::TensorId q_tags =
+              narrow_q ? b.GetRows(q_tags_raw, f.step.OutputRows()) : q_tags_raw;
           const ir::TensorId c_tags = f.step.CellTags(s, read);
-          const std::uint64_t mask_rows = ((std::uint64_t{seg.rows} + 31U) / 32U) * 32U;
+          const std::uint64_t mask_rows = ((q_rows + 31U) / 32U) * 32U;
           b.SetOwner(static_cast<std::uint8_t>(s));
           const ir::TensorId built = b.MaskBuild(
               q_tags, c_tags, mask_rows,
               ir::MaskParams{.kind = ir::MaskKind::kDecision, .exact_rows = false}, Encoding::kF16);
           b.SetJoined();
-          f.step.CacheDecisionMask(s, read, built);
+          f.step.CacheDecisionMask(s, read, built, q_rows);
           mask = built;
         }
       } else if (d.bidirectional) {
@@ -2115,10 +2148,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         b.SetJoined();
         continue;
       }
-      const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
-      outputs.push_back(biased_scores ? biased(s, seg, 0, 0, queries, keys, values, *mask, scale)
+      SegmentRows q_seg = seg;
+      if (narrow_q) {
+        q_seg.first_row = 0;
+        q_seg.rows = static_cast<std::uint32_t>(q_rows);
+      }
+      const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, q_seg);
+      outputs.push_back(biased_scores ? biased(s, q_seg, 0, 0, queries, keys, values, *mask, scale)
                                       : EmitSegmentAttention(b, queries, keys, values, *mask, sinks,
-                                                             attn_params, d.vd, d.heads, seg.rows,
+                                                             attn_params, d.vd, d.heads, q_seg.rows,
                                                              d.explicit_scores));
       b.SetJoined();
     }
@@ -2147,7 +2185,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto narrowed = [&](ir::TensorId t) {
     return f.narrow ? b.GetRows(t, f.step.OutputRows()) : t;
   };
-  projected = narrowed(projected);
+  projected = (f.narrow && !narrow_q) ? narrowed(projected) : projected;
   const auto scale_res = [&](ir::TensorId t) {
     return d.residual_scale == 1.0F ? t : b.Scale(t, d.residual_scale);
   };

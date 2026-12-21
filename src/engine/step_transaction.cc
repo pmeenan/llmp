@@ -127,6 +127,7 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
     bytes(std::as_bytes(work.output_rows));
     bytes(std::as_bytes(work.q_tags));
     bytes(std::as_bytes(work.cell_tags));
+    bytes(std::as_bytes(work.label_ids));
     bytes(std::as_bytes(work.rotary));
     bytes(std::as_bytes(work.sample));
     const std::array<std::int64_t, 4> samp_meta{work.draft_stash_row, work.sampled_verify ? 1 : 0,
@@ -247,8 +248,21 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
       if (w.cell_tags.size() != std::size_t{segment.read_cells} * 2U)
         return Refused("decision segment requires cell_tags of length 2 * read_cells", true,
                        segment.slot);
-    } else if (!w.q_tags.empty() || !w.cell_tags.empty()) {
-      return Refused("decision tags on a non-decision segment", true, segment.slot);
+      if (segment.label_count != 0 && w.label_ids.size() != segment.label_count)
+        return Refused("decision segment label_ids length disagrees with label_count", true,
+                       segment.slot);
+      if (segment.label_count == 0 && !w.label_ids.empty())
+        return Refused("decision label_ids provided without label_count", true, segment.slot);
+      if (!w.label_ids.empty()) {
+        const std::uint32_t vocab = runner_.head_rows(shape.stage);
+        for (const std::int32_t id : w.label_ids) {
+          if (id < 0 || (vocab != 0 && static_cast<std::uint32_t>(id) >= vocab))
+            return Refused("decision label_id is out of vocabulary range", true, segment.slot);
+        }
+      }
+    } else if (!w.q_tags.empty() || !w.cell_tags.empty() || segment.label_count != 0 ||
+               !w.label_ids.empty()) {
+      return Refused("decision tags or label_ids on a non-decision segment", true, segment.slot);
     }
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
@@ -944,6 +958,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
       case kn::InputKind::kSequenceBounds:
       case kn::InputKind::kQueryTags:
       case kn::InputKind::kCellTags:
+      case kn::InputKind::kLabelIds:
       case kn::InputKind::kSegmentBytes:
       case kn::InputKind::kStepBytes:
         return false;
@@ -1902,6 +1917,11 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         if (joined || !shape.segments[segment].decision)
           return Error("decision cell tags of no decision segment");
         return step_inputs::WriteDecisionTags(request.work[segment].cell_tags, in.read, out);
+      case kn::InputKind::kLabelIds:
+        if (joined || !shape.segments[segment].decision)
+          return Error("decision label ids of no decision segment");
+        return step_inputs::WriteLabelIds(request.work[segment].label_ids,
+                                          shape.segments[segment].label_count, out);
       case kn::InputKind::kSequenceBounds: {
         if (!joined) return Error("sequence bounds are the step's");
         std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
@@ -4200,6 +4220,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         case kn::InputKind::kSequenceBounds:
         case kn::InputKind::kQueryTags:
         case kn::InputKind::kCellTags:
+        case kn::InputKind::kLabelIds:
           return fallback();
         case kn::InputKind::kSampleRows:
           if (!any_sampled || in.segment != ir::kJoinedSegment) return fallback();

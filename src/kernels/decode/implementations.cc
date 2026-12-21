@@ -291,7 +291,7 @@ bool Fp8DeclaredGemmTakes(const execution::CapabilityQuery& q, const execution::
   f.stacked = w.stacked;
   return Fp8GemmFits(f, 0U, w.ne[1]);
 }
-bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
+bool AcceptsDequantGemmImpl(const execution::CapabilityQuery& q, std::uint64_t non_pipe_min_rows) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* y = Operand(q, execution::kOutputOperand);
@@ -320,7 +320,7 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
       (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
       !w->params.f16_activations && (w->ne[0] == 0 || (w->ne[0] % 64) == 0);
   constexpr std::uint64_t kNvfp4Bf16PipeMinRows = 32;
-  const std::uint64_t min_rows = nvfp4_bf16_pipe ? kNvfp4Bf16PipeMinRows : kDequantGemmMinRows;
+  const std::uint64_t min_rows = nvfp4_bf16_pipe ? kNvfp4Bf16PipeMinRows : non_pipe_min_rows;
   const bool bf16_y_ok =
       w != nullptr && ((w->encoding == Encoding::kAffine &&
                         (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
@@ -356,17 +356,21 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   return AcceptsProduct(q);
 }
+bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
+  return AcceptsDequantGemmImpl(q, kDequantGemmMinRows);
+}
 bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch, execution::kHwFp8)) return false;
-  if (q.rows < kDequantGemmMinRows) return false;
-  if ((fp8::Available() && Fp8NativeGemmTakes(q)) || !AcceptsDequantGemm(q)) return false;
+  if (q.rows < kFp8W8A8MinRows) return false;
+  if ((fp8::Available() && Fp8NativeGemmTakes(q)) || !AcceptsDequantGemmImpl(q, kFp8W8A8MinRows))
+    return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
   const auto* w = Operand(q, 0);
   return w != nullptr && w->params.fp8_inputs && (w->ne[0] == 0U || (w->ne[0] & 127U) == 0U);
 }
-bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
+bool AcceptsDequantGemmGluImpl(const execution::CapabilityQuery& q, std::uint64_t fp8_min_rows) {
   if (q.op != ir::Fused(ir::FusedKind::kMatMulGlu)) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
@@ -395,7 +399,7 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
       q.rows >= 32 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
       (q.features & execution::kBf16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
-      q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
+      q.rows >= fp8_min_rows && Fp8Sm86DequantPipeFits(*gate) &&
       Fp8Sm86DequantPipeFits(*up) && gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
   if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe && !is_nvfp4_pipe) return false;
@@ -428,9 +432,13 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
     return false;
   return true;
 }
+bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
+  return AcceptsDequantGemmGluImpl(q, kDequantGemmMinRows);
+}
 bool AcceptsDequantGemmGluFp8W8A8(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch, execution::kHwFp8)) return false;
-  if (!AcceptsDequantGemmGlu(q)) return false;
+  if (q.rows < kFp8W8A8MinRows) return false;
+  if (!AcceptsDequantGemmGluImpl(q, kFp8W8A8MinRows)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
@@ -679,10 +687,10 @@ bool AcceptsFp4GemmAdd(const execution::CapabilityQuery& q) {
          (q.rows >= kFp4LongKUntil && k <= fp4::kOnePassMaxK);
 }
 bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
-  // Measured only over the one-pass quantization; the two-pass GLU form ran
-  // 0.87x to 0.99x the separate operations (NV4P).
+  // Unlocked across the full one-pass GLU quantization range (kGluOnePassMinK
+  // to kOnePassMaxK, e.g. K = 14,336 on Nemotron-3.5-Decision-8B-NVFP4).
   const std::uint64_t k = Fp4QueryK(q);
-  return AcceptsDeclaredGemm<&AcceptsFp4Plain>(q) && k >= fp4::kOnePassMinK &&
+  return AcceptsDeclaredGemm<&AcceptsFp4Plain>(q) && k >= fp4::kGluOnePassMinK &&
          k <= fp4::kOnePassMaxK;
 }
 bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
@@ -2493,7 +2501,7 @@ Implementation Declaration(const Declared& d) {
       c.row_invariant = false;
       c.priority = static_cast<std::uint16_t>(c.priority + 2U);
     } else {
-      c.shape.min_rows = kDequantGemmMinRows;
+      c.shape.min_rows = kFp8W8A8MinRows;
       c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
                                                          : &AcceptsDequantGemmGluFp8W8A8;
       c.priority = static_cast<std::uint16_t>(c.priority + 1U);

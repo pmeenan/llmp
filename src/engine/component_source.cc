@@ -449,9 +449,39 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
       }
     }
   }
+  std::uint32_t head_rows = 0;
+  bool head_supports_label_gather = false;
+  if (stage == o_.stage && o_.spec != nullptr) {
+    if (auto instances = components::InstancesOf(*o_.spec, stage);
+        instances && instances->output && instances->output->def->kind == "head.linear") {
+      const auto prefix = static_cast<std::uint64_t>(instances->output->params.Int("rows"));
+      if (const auto& out_ref = o_.spec->stages[stage].heads.output) {
+        for (const auto& b : out_ref->weights) {
+          if (b.role != "weight") continue;
+          const auto* holder = spec::HoldingStage(*o_.spec, o_.spec->stages[stage], b);
+          std::span<const components::BoundTensor> table = o_.bindings.tensors;
+          if (holder != nullptr && holder->artifact < o_.bindings.artifacts.size()) {
+            table = o_.bindings.artifacts[holder->artifact];
+          }
+          for (const auto& t : table) {
+            if (t.name == b.tensor && t.part == format::PartRole::kData) {
+              const std::uint64_t rows = prefix != 0 ? prefix : t.format.shape.ne[1];
+              if (rows <= UINT32_MAX) head_rows = static_cast<std::uint32_t>(rows);
+              head_supports_label_gather =
+                  prefix == 0 && ir::UnitBytes(t.format) != 0 && head_rows != 0;
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
   return {.uses_side_rows = UsesSideRows(stage),
           .uses_non_token_side_rows = UsesNonTokenSideRows(stage),
           .runtime_keep_commit = runtime_keep_commit,
+          .head_rows = head_rows,
+          .head_supports_label_gather = head_supports_label_gather,
           .commit_buffers = [this, stage](std::uint32_t max_rows) {
             return CommitBuffers(stage, max_rows);
           }};

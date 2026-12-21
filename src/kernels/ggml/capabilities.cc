@@ -997,7 +997,8 @@ bool PlainRope(const ir::RopeParams& r) {
 bool AcceptsRopeNeox(const ex::CapabilityQuery& q) {
   const auto r = ParamsOf<ir::RopeParams>(q);
   return Built(q) && r && PlainRope(*r) && r->mode == ir::RopeMode::kNeox && !r->inverse &&
-         r->offset == 0 && !Has(q, 2);
+         r->offset == 0 && !Has(q, 2) && r->llama4_scaling_beta == 0.0F &&
+         r->llama4_scaling_orig_ctx == 0U;
 }
 bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
   const auto r = ParamsOf<ir::RopeParams>(q);
@@ -1013,7 +1014,8 @@ bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
   // positive frequency base, scale and attention factor, and no YaRN or
   // Llama 3 scaling in a multi-section mode (the lowering passes Llama 3 as
   // ext_factor -1), so the planner falls back instead of failing to lower.
-  if (r->llama3 || r->ext_factor != 0.0F || !std::isfinite(r->base) || !std::isfinite(r->scale) ||
+  if (r->llama3 || r->ext_factor != 0.0F || r->llama4_scaling_beta != 0.0F ||
+      r->llama4_scaling_orig_ctx != 0U || !std::isfinite(r->base) || !std::isfinite(r->scale) ||
       !std::isfinite(r->attn_factor) || !std::isfinite(r->beta_fast) ||
       !std::isfinite(r->beta_slow) || !(r->base > 0.0F) || !(r->scale > 0.0F) ||
       !(r->attn_factor > 0.0F))
@@ -1094,7 +1096,8 @@ bool AcceptsNormRope(const ex::CapabilityQuery& q) {
   const std::array values = {r.base,        r.scale,     r.ext_factor,
                              r.attn_factor, r.beta_fast, r.beta_slow};
   return r.mode == ir::RopeMode::kNeox && !r.inverse && !r.table && !r.llama3 &&
-         !r.yarn_unrounded && r.rotated_dims == UINT32_MAX && r.ext_factor >= 0.0F &&
+         !r.yarn_unrounded && r.rotated_dims == UINT32_MAX && r.llama4_scaling_beta == 0.0F &&
+         r.llama4_scaling_orig_ctx == 0U && r.ext_factor >= 0.0F &&
          r.offset == 0 && r.dims == q.k && r.original_context > 0 &&
          std::ranges::all_of(values, [](float v) { return std::isfinite(v); }) && r.base > 1.0F &&
          r.scale > 0.0F && r.beta_fast > 0.0F && r.beta_slow > 0.0F && r.attn_factor > 0.0F &&

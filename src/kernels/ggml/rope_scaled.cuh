@@ -53,7 +53,8 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
                                  float freq_base, float freq_scale, float attn_factor,
                                  float beta_fast, float beta_slow, bool neox, bool inverse,
                                  bool llama3, int rotated_dims, float ext_factor, float corr_lo,
-                                 float corr_hi) {
+                                 float corr_hi, float llama4_beta = 0.0f,
+                                 int llama4_orig_ctx = 0) {
   const std::int64_t flat = blockIdx.x;
   const std::int64_t i1 = flat % ne1;
   const std::int64_t rem = flat / ne1;
@@ -73,15 +74,23 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
   }
   const int pairs = n_dims / 2;
   const int active_pairs = rotated_dims >= 0 ? rotated_dims / 2 : pairs;
+  const std::int32_t pos_i = pos_data[i2];
+  const float qscale =
+      (llama4_beta > 0.0f && llama4_orig_ctx > 0 && pos_i >= llama4_orig_ctx)
+          ? static_cast<float>(
+                1.0 + (static_cast<double>(llama4_beta) *
+                       log1p(floor(static_cast<double>(pos_i) /
+                                   static_cast<double>(llama4_orig_ctx)))))
+          : 1.0f;
   for (int c = static_cast<int>(threadIdx.x); c < static_cast<int>(ne0);
        c += static_cast<int>(blockDim.x)) {
     const int relative = c - n_offs;
     if (relative < 0 || relative >= n_dims ||
         (neox ? relative % pairs : relative / 2) >= active_pairs) {
-      dst_row[c] = ScaledRopeOut<DstT>(x_row[c]);
+      dst_row[c] = ScaledRopeOut<DstT>(x_row[c] * qscale);
     }
   }
-  const float pos = static_cast<float>(pos_data[i2]);
+  const float pos = static_cast<float>(pos_i);
   const float old_ctx = static_cast<float>(n_ctx_orig);
   const float low_freq_wavelen = old_ctx / beta_slow;
   const float high_freq_wavelen = old_ctx / beta_fast;
@@ -121,8 +130,8 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
     const float s_val = (inverse ? -sinf(theta) : sinf(theta)) * magnitude;
     const float x0 = x_row[idx0];
     const float x1 = x_row[idx1];
-    dst_row[idx0] = ScaledRopeOut<DstT>(x0 * c_val - x1 * s_val);
-    dst_row[idx1] = ScaledRopeOut<DstT>(x0 * s_val + x1 * c_val);
+    dst_row[idx0] = ScaledRopeOut<DstT>((x0 * c_val - x1 * s_val) * qscale);
+    dst_row[idx1] = ScaledRopeOut<DstT>((x0 * s_val + x1 * c_val) * qscale);
   }
 }
 
@@ -277,13 +286,23 @@ bool IsUnroundedYarnRope(const ggml_tensor* rope) {
   return rope->op_params[12] != 0 && ext_factor > 0.0f;
 }
 
+// Llama4 / Ministral3 query scaling fused into RoPE (lower.cc words 13 and 14).
+bool IsLlama4QueryScaleRope(const ggml_tensor* rope) {
+  float beta = 0.0f;
+  std::memcpy(&beta, rope->op_params + 13, sizeof(float));
+  return beta > 0.0f && rope->op_params[14] > 0;
+}
+
 // The rotations only this launcher computes.
 bool IsScaledRope(const ggml_tensor* rope) {
-  return IsLlama3Rope(rope) || rope->op_params[11] != 0 || rope->op_params[12] != 0;
+  return IsLlama3Rope(rope) || rope->op_params[11] != 0 || rope->op_params[12] != 0 ||
+         IsLlama4QueryScaleRope(rope);
 }
 
 // `rope`'s rotation of its source into `rope` itself (set_rows null) or
-// into set_rows's F16 cache rows at its row ids.
+// into set_rows's F16 cache rows at its row ids. When DstT is half and
+// set_rows is null, writes packed F16 rows directly (rope->nb divided by 2).
+template <typename DstT = float>
 void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows) {
   const ggml_tensor* x = rope->src[0];
   const auto* pos = static_cast<const std::int32_t*>(rope->src[1]->data);
@@ -300,6 +319,9 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
   std::memcpy(&attn_factor, rope->op_params + 8, sizeof(float));
   std::memcpy(&beta_fast, rope->op_params + 9, sizeof(float));
   std::memcpy(&beta_slow, rope->op_params + 10, sizeof(float));
+  float llama4_beta = 0.0f;
+  std::memcpy(&llama4_beta, rope->op_params + 13, sizeof(float));
+  const int llama4_orig_ctx = rope->op_params[14];
   const bool neox = (mode & GGML_ROPE_TYPE_NEOX) != 0;
   const bool inverse = rope->op == GGML_OP_ROPE_BACK;
   const bool llama3 = IsLlama3Rope(rope);
@@ -332,13 +354,15 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
         static_cast<const char*>(x->data), pos, ff, ids, static_cast<char*>(set_rows->data),
         x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], set_rows->nb[1], 0, 0, n_dims,
         n_offs, n_ctx_orig, freq_base, freq_scale, attn_factor, beta_fast, beta_slow, neox, inverse,
-        llama3, rotated_dims, ext_factor, corr[0], corr[1]);
+        llama3, rotated_dims, ext_factor, corr[0], corr[1], llama4_beta, llama4_orig_ctx);
   } else {
-    ScaledRopeKernel<float, false><<<blocks, 128, 0, stream>>>(
+    constexpr std::size_t kDiv = std::is_same_v<DstT, half> ? 2U : 1U;
+    ScaledRopeKernel<DstT, false><<<blocks, 128, 0, stream>>>(
         static_cast<const char*>(x->data), pos, ff, nullptr, static_cast<char*>(rope->data),
-        x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], rope->nb[1], rope->nb[2],
-        rope->nb[3], n_dims, n_offs, n_ctx_orig, freq_base, freq_scale, attn_factor, beta_fast,
-        beta_slow, neox, inverse, llama3, rotated_dims, ext_factor, corr[0], corr[1]);
+        x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], rope->nb[1] / kDiv,
+        rope->nb[2] / kDiv, rope->nb[3] / kDiv, n_dims, n_offs, n_ctx_orig, freq_base, freq_scale,
+        attn_factor, beta_fast, beta_slow, neox, inverse, llama3, rotated_dims, ext_factor, corr[0],
+        corr[1], llama4_beta, llama4_orig_ctx);
   }
 }
 

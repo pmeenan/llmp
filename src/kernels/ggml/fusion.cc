@@ -369,6 +369,7 @@ std::optional<RopeSetRowsNodes> RopeQuantStoreFusionAt(GraphNodes graph, std::si
       set_rows->src[1] == nullptr || set_rows->src[1]->type != GGML_TYPE_I64 ||
       !ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1] ||
       rope->op_params[2] != GGML_ROPE_TYPE_NEOX || rope->op_params[12] != 0 ||
+      rope->op_params[13] != 0 || rope->op_params[14] != 0 ||
       !RopeMemoryClear(graph, index)) {
     return std::nullopt;
   }

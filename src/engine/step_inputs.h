@@ -86,6 +86,11 @@ std::expected<void, std::string> WriteDecisionTags(std::span<const std::int32_t>
                                                    std::uint64_t expected_pairs,
                                                    std::span<std::byte> out);
 
+// Selected candidate label token IDs (I32 [expected_count]).
+std::expected<void, std::string> WriteLabelIds(std::span<const std::int32_t> ids,
+                                               std::uint64_t expected_count,
+                                               std::span<std::byte> out);
+
 }  // namespace llmp::engine::step_inputs
 
 #endif  // LLMP_ENGINE_STEP_INPUTS_H_

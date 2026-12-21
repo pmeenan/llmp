@@ -66,6 +66,10 @@ class LlmDecisionModel final : public Llm {
   const spec::DecisionLmHeadConfig& decision_config() const { return config_; }
   const spec::ResolvedDecisionLabels& resolved_labels() const { return labels_; }
 
+  // Canonical output readout bucket rounding, capped by the padded row count
+  // so outputs <= rows always holds even when ctx - state_len < 16 or rows < next bucket.
+  static std::uint32_t PadDecisionOutputs(std::uint32_t actual, std::uint32_t rows);
+
   // Validates per-request / per-question schema rules (max_questions,
   // max_options_per_question, max_candidates_per_read scoped per-read on
   // state_sees_own_question, and rejection of string criteria on noul/choice).
@@ -119,14 +123,15 @@ class LlmDecisionModel final : public Llm {
   void StoreCachedState(std::uint32_t slot, std::vector<std::int32_t> state_ids);
   void InvalidateSlot(std::uint32_t slot);
 
-  // Runs one packed decision forward pass and immediately extracts only the
-  // candidate label logits for each readout row (checking std::isfinite),
-  // releasing the full [outputs, vocab] buffer before returning.
+  // Runs one packed decision forward pass with canonical (rows, outputs) bucket
+  // padding, selected candidate label rows (when unique labels fit), warm-hit
+  // full token history, and LRU VRAM eviction retry on capacity_refused.
   std::expected<std::vector<std::vector<float>>, api::Error> RunDecisionStep(
-      std::uint32_t slot, std::uint32_t past, std::span<const std::int32_t> tokens,
-      std::span<const std::int32_t> positions, std::span<const std::int32_t> output_rows,
-      std::span<const std::int32_t> q_tags, std::span<const std::int32_t> cell_tags,
-      std::uint32_t read_cells, std::span<const std::span<const std::int32_t>> wave_candidates);
+      std::uint32_t slot, std::uint32_t past, std::span<const std::int32_t> state_history,
+      std::span<const std::int32_t> tokens, std::span<const std::int32_t> positions,
+      std::span<const std::int32_t> output_rows, std::span<const std::int32_t> q_tags,
+      std::span<const std::int32_t> cell_tags, std::uint32_t read_cells,
+      std::span<const std::span<const std::int32_t>> wave_candidates, std::uint32_t row_cap = 0);
 
   std::filesystem::path artifact_dir_;
   mutable std::mutex load_mu_;

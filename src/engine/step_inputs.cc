@@ -289,6 +289,22 @@ std::expected<void, std::string> WriteDecisionTags(std::span<const std::int32_t>
   return {};
 }
 
+std::expected<void, std::string> WriteLabelIds(std::span<const std::int32_t> ids,
+                                               std::uint64_t expected_count,
+                                               std::span<std::byte> out) {
+  if (out.size() < expected_count * sizeof(std::int32_t))
+    return Error("label ids slot is smaller than expected count");
+  if (ids.size() != expected_count)
+    return Error("label ids length does not match segment label_count");
+  if (expected_count != 0)
+    std::memcpy(out.data(), ids.data(), expected_count * sizeof(std::int32_t));
+  if (out.size() > expected_count * sizeof(std::int32_t)) {
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(expected_count * sizeof(std::int32_t)),
+              out.end(), std::byte{0});
+  }
+  return {};
+}
+
 std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl::StepShape& shape,
                                                std::span<std::byte> out,
                                                std::span<const RowSpan> spans) {
