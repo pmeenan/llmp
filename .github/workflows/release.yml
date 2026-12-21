@@ -131,6 +131,20 @@ jobs:
           curl -fsSL https://mise.run | sh
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache pinned SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/llmp/sdk
+          key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
+
+      - name: Cache compiler objects (ccache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llmp/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
+
       - name: Provision pinned SDK and locked sources
         run: |
           mise trust
@@ -141,6 +155,7 @@ jobs:
           LLMP_BUILD_JOBS: "4"
         run: |
           python3 tools/build package --preset "${{ matrix.preset }}" --format both
+          "$(tools/setup-toolchain --print-root)/bin/ccache" --dir ~/.cache/llmp/ccache --max-size 3G --cleanup --show-stats
 
       - name: Verify derived version matches release tag
         if: ${{ github.event_name == 'push' || needs.prepare.outputs.should_publish == 'true' }}
@@ -191,6 +206,21 @@ jobs:
           curl -fsSL https://mise.run | sh
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache pinned SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/llmp/sdk
+          key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
+
+      - name: Cache compiler objects (ccache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llmp/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-core-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-core-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
+
       - name: Provision pinned SDK and locked sources
         run: |
           mise trust
@@ -201,6 +231,7 @@ jobs:
           LLMP_BUILD_JOBS: "4"
         run: |
           python3 tools/build package --preset native --modules '' --format deb
+          "$(tools/setup-toolchain --print-root)/bin/ccache" --dir ~/.cache/llmp/ccache --max-size 3G --cleanup --show-stats
 
   release:
     needs: [prepare, build, license-check]
