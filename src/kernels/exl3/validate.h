@@ -67,8 +67,8 @@ inline constexpr int kGemmSharedMemory = 90 * 1024;                       // SME
 inline constexpr int kGemvMaxRows = 8;                                    // EXL3_GEMV_MAX_M
 // The device context's lock slots: MAX_TILES_C split-K locks, then
 // 2 * MAX_BARRIERS barrier counters and sense words, then MOE_SCHED_INTS,
-// 2 grid-barrier ints, and EXL3_SLOT_FLOATS partial-sum slots (v1.7.0).
-inline constexpr std::uint64_t kLockBytes = 8'397'072;
+// 2 grid-barrier ints, and EXL3_SLOT_FLOATS partial-sum slots (v1.7.5).
+inline constexpr std::uint64_t kLockBytes = 12'591'376;
 // The rows each 128-point Hadamard block covers, and upstream's r_scale
 // (hadamard.cu, had_r_128 with scale 1.0: 1/sqrt(128) as a float literal).
 inline constexpr int kHadamardBlock = 128;

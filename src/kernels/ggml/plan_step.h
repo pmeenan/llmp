@@ -67,6 +67,10 @@ struct DeviceChoices {
   // The device condition for ungated IQ2_XXS relu2 Q8_1 write-back: ops_ext.h
   // MulMatIdQCompactRelu2Q8Supported.
   std::function<bool(const ggml_tensor*)> compact_relu2_q8_fits = nullptr;
+  // Whether a Q2_K prequantized consumer will read D2S6 on this device/shape:
+  // ops_ext.h MulMatQ2kPrequantD2s6Fits. Without it, Q2_K down weights skip
+  // prequantized D2S6 fusion.
+  std::function<bool(const ggml_tensor*)> q2k_prequant_d2s6_fits = nullptr;
   // A speculative verify's plan (D-092): every matrix product of up to
   // kRowsMaxColumns columns (tokens) runs a row-invariant implementation
   // (the quantized ones llmp.mul_mat*.mmvq_rows, or llmp.vecq one token at

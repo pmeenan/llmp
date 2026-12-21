@@ -801,7 +801,7 @@ cudaError_t DispatchDense(const mmq_args& args, cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>(m_tiles * n_tiles),
                   static_cast<unsigned>(args.nchannels_y * args.nsamples_y), 1);
   kernel<<<grid, kThreads, kSmemBytes, stream>>>(
-      args.x, args.y, args.dst, args.add, static_cast<int>(args.nrows_x),
+      args.x, args.y, static_cast<float*>(args.dst), args.add, static_cast<int>(args.nrows_x),
       static_cast<int>(args.ncols_dst), blocks_per_row, args.stride_row_x, args.stride_channel_x,
       args.stride_sample_x, total_x_bytes, args.ncols_y, args.stride_channel_y,
       args.stride_sample_y, args.nrows_dst, args.stride_channel_dst, args.stride_sample_dst,
@@ -831,7 +831,7 @@ cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu
   const int64_t total_x_bytes = (chan_span + row_span) * kBlockBytes;
   const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1);
   kernel<<<grid, kThreads, kSmemBytes, stream>>>(
-      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, args.add, gate, glu_op, glu_limit,
+      args.x, args.y, args.ids_dst, args.tile_spec, static_cast<float*>(args.dst), args.add, gate, glu_op, glu_limit,
       mxfp8_out, static_cast<int>(args.nrows_x), blocks_per_row, args.stride_row_x,
       args.stride_channel_x, total_x_bytes, args.ncols_y, args.nrows_dst, args.stride_col_add);
   return cudaGetLastError();

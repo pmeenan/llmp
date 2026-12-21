@@ -226,10 +226,11 @@ void QueuePartial(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   if (scoped.bytes == 0 || !scoped.ready) {
     const ggml_cuda_kernel_launch_params mask_launch(dim3(1, static_cast<unsigned>(owners), 1),
                                                      dim3(FATTN_KQ_STRIDE / 2, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<Columns>, mask_launch,
-                            static_cast<const half2*>(in.mask->data), range_ptr,
-                            cells / FATTN_KQ_STRIDE, in.mask->nb[1] / sizeof(half2),
-                            in.mask->nb[3] / sizeof(half2));
+    const uint3 ne33_fd = init_fastdiv_values(static_cast<std::uint64_t>(in.mask->ne[3]));
+    launch_fattn_mask_to_KV_max<Columns>(mask_launch, static_cast<const half2*>(in.mask->data),
+                                         range_ptr, cells / FATTN_KQ_STRIDE,
+                                         in.mask->nb[1] / sizeof(half2), ne33_fd,
+                                         in.mask->nb[3] / sizeof(half2));
     CUDA_CHECK(cudaGetLastError());
   }
   if (tiles % plan.original.blocks != 0)

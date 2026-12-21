@@ -7,10 +7,10 @@ lanes, but it adds work to register-bound kernels: with it, the D512 sparse
 flash-attention kernels spill more. Keep the v0.6.0 index for 16-row tiles.
 
 diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
-index 0fc60e7..4de686e 100644
+index 93b0373..d4a2260 100644
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
-@@ -952,7 +952,10 @@ namespace ggml_cuda_mma {
+@@ -955,7 +955,10 @@ namespace ggml_cuda_mma {
          static_assert(I == 8 || I == 16, "bad tile width");
          static_assert(J ==  8, "bad tile height");
          const int i = threadIdx.x % t.I;

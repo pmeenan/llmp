@@ -102,7 +102,7 @@ class ExllamaV3Component(unittest.TestCase):
     none exists.
     """
 
-    COMMIT = "56e52987512477e61531ea52b9faaf2b885b0f8f"
+    COMMIT = "030a1bd4e710207af7d1020d59dfc69eece2b337"
     EXT = "exllamav3/exllamav3_ext/"
     # The compilation units the build compiles: all three codebooks (cb0, cb1, cb2)
     # at integer rates 1..8, the mul1 half-bit units h1..h3, and llmpalooza's instance unit.
@@ -182,8 +182,8 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertEqual(comp["archive"]["urls"],
                          [f"https://github.com/turboderp-org/exllamav3/archive/{self.COMMIT}.tar.gz"])
         self.assertEqual(comp["archive"]["sha256"],
-                         "a3fe6f13fb9d64361ab85c2ebf4ae04785c5bef774814f659afe824be1b223a4")
-        self.assertEqual(comp["archive"]["size"], 9768137)
+                         "9faeaa211e11a51ea11a988302fbc4f66170a1642fef016f74940c0768d775f0")
+        self.assertEqual(comp["archive"]["size"], 10158647)
         self.assertEqual((comp["category"], comp["tier"], comp["use"]), ("implementation", "core", "product"))
         self.assertNotIn("module", comp)
         self.assertEqual(comp["license"]["expression"], "MIT")
@@ -260,6 +260,7 @@ class ExllamaV3Component(unittest.TestCase):
         "rocm/ptx_rocm.cuh",
         "../rocm/quant/exl3_gemm_inner_rdna.cuh",
         "../rocm/quant/exl3_moe_inner_rdna.cuh",
+        "../rocm/quant/exl3_moe_inner_i8_rdna.cuh",
         "../../rocm/quant/exl3_moe_pipe_instances_rdna.cuh",
     }
     ROCM_IF = re.compile(r"^\s*#\s*(?:if\s+defined\s*\(\s*USE_ROCM\s*\)|ifdef\s+USE_ROCM)\s*(?://.*)?$")
@@ -410,7 +411,7 @@ class ExllamaV3Component(unittest.TestCase):
                          "add_kernel_hhh", "exl3_gemm_kernel_2cta", "exl3_mgemm_kernel_2cta",
                          "exl3_moe_coop_a_fused_kernel", "exl3_gemv_128_pdl_kernel",
                          "exl3_gemv_128_pdl_rot_kernel"} <= kernels, kernels)
-        self.assertEqual(len(kernels), 33, sorted(kernels))
+        self.assertEqual(len(kernels), 39, sorted(kernels))
         contract = (REPO / self.CONTRACT).read_text()
         for kernel in kernels:
             self.assertRegex(contract, rf"\b{kernel}\b")

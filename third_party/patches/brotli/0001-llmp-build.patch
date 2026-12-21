@@ -5,7 +5,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -17,8 +17,8 @@ index 0000000..0000001
 +#
 +#   llmp_brotli_dec  static, position-independent library; its include
 +#                    directory holds brotli/decode.h (PDFium includes it as
-+#                    "third_party/brotli/include/brotli/decode.h", so a generated
-+#                    include directory also holds that path, a link to c/).
++#                    "third_party/brotli/src/c/include/brotli/decode.h", so a
++#                    generated include directory also holds that path).
 +cmake_minimum_required(VERSION 4.4.3)
 +project(llmp_brotli LANGUAGES C)
 +
@@ -26,8 +26,9 @@ index 0000000..0000001
 +file(GLOB common_sources CONFIGURE_DEPENDS "${root}/c/common/*.c")
 +file(GLOB dec_sources CONFIGURE_DEPENDS "${root}/c/dec/*.c")
 +set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
-+file(MAKE_DIRECTORY "${gen}/third_party")
-+file(CREATE_LINK "${root}/c" "${gen}/third_party/brotli" SYMBOLIC)
++file(MAKE_DIRECTORY "${gen}/third_party/brotli")
++file(CREATE_LINK "${root}/c/include" "${gen}/third_party/brotli/include" SYMBOLIC)
++file(CREATE_LINK "${root}" "${gen}/third_party/brotli/src" SYMBOLIC)
 +add_library(llmp_brotli_dec STATIC ${common_sources} ${dec_sources})
 +target_include_directories(llmp_brotli_dec PRIVATE "${root}/c/include")
 +target_include_directories(llmp_brotli_dec INTERFACE "${root}/c/include" "${gen}")

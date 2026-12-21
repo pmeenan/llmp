@@ -6,9 +6,10 @@ kernel alone (the launcher's own fallback, unchanged): F32 arithmetic, no
 pool draw. ggml.conv2d.f32 selects it; ggml_cuda_op_conv2d is unchanged.
 
 diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
+index 23c20b9..f26fa2e 100644
 --- a/ggml/src/ggml-cuda/conv2d.cu
 +++ b/ggml/src/ggml-cuda/conv2d.cu
-@@ -341,6 +341,34 @@
+@@ -346,6 +346,34 @@ static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, c
      conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
  }
  
@@ -44,6 +45,7 @@ diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
      const ggml_tensor * kernel = dst->src[0];
      const ggml_tensor * input  = dst->src[1];
 diff --git a/ggml/src/ggml-cuda/conv2d.cuh b/ggml/src/ggml-cuda/conv2d.cuh
+index d3c2c7e..133a627 100644
 --- a/ggml/src/ggml-cuda/conv2d.cuh
 +++ b/ggml/src/ggml-cuda/conv2d.cuh
 @@ -3,3 +3,8 @@

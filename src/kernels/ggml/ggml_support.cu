@@ -46,6 +46,11 @@
 // ggml_cuda_stream_context, which the launch context holds by pointer.
 #include "graph.cuh"
 
+// Upstream b13581 added std::unique_ptr<ggml_cuda_internal_async> to
+// ggml_backend_cuda_context; llmpalooza never runs GGML's internal async
+// cache-fill/host-call scheduler, so an empty definition satisfies unique_ptr.
+struct ggml_cuda_internal_async {};
+
 namespace {
 
 // The first CUDA failure a launcher recorded on this thread and not yet
@@ -232,4 +237,11 @@ bool HoldsCublasWorkspace(const ggml_backend_cuda_context& context) {
 
 bool ggml_llmp_measured_profile(int device) {
   return llmp::kernels::ggml::internal::IntegratedBlockScaledDevice(device);
+}
+
+// Llmpalooza owns its own fusion and never compiles GGML's fusion.cu; returning
+// nullptr makes mmvq.cu take its normal local Q8_1 quantization path.
+const void* ggml_cuda_convert_lookup(const ggml_backend_cuda_context& /*ctx*/,
+                                     const ggml_tensor* /*src1*/, ggml_type /*type*/) {
+  return nullptr;
 }

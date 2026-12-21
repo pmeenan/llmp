@@ -341,7 +341,7 @@ std::expected<void, KernelFailure> MulMatVecF(LaunchContext& launch, ggml_tensor
     return checked;
   }
   const ggml_tensor* weights = node->src[0];
-  if (!ggml_cuda_should_use_mmvf(weights, node->src[1]->type, Device(launch).cc,
+  if (!ggml_cuda_should_use_mmvf(weights, node->src[1]->type, node->type, Device(launch).cc,
                                  Device(launch).warp_size, node->src[1]->ne[1],
                                  /*mul_mat_id=*/false)) {
     return Rejected("upstream does not select MMVF for these operands");
@@ -391,7 +391,7 @@ std::expected<MulMatPath, KernelFailure> SelectMulMat(const LaunchContext& launc
   }
   const auto& device = Device(launch);
   const std::int64_t ne11 = src1->ne[1];
-  if (ggml_cuda_should_use_mmvf(src0, src1->type, device.cc, device.warp_size, ne11,
+  if (ggml_cuda_should_use_mmvf(src0, src1->type, node->type, device.cc, device.warp_size, ne11,
                                 /*mul_mat_id=*/false)) {
     return MulMatPath::kVector;
   }
@@ -400,7 +400,7 @@ std::expected<MulMatPath, KernelFailure> SelectMulMat(const LaunchContext& launc
   if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && node->ne[2] == 1 && node->ne[3] == 1 &&
       src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
       ggml_is_contiguous(node) &&
-      ggml_cuda_should_use_mmvf(src1, src0->type, device.cc, device.warp_size,
+      ggml_cuda_should_use_mmvf(src1, src0->type, node->type, device.cc, device.warp_size,
                                 /*ne11=*/1, /*mul_mat_id=*/false)) {
     return MulMatPath::kCublas;
   }
@@ -426,7 +426,7 @@ bool MulMatVecFusible(const LaunchContext& launch, const ggml_tensor* mul_mat) {
                       weights->type == GGML_TYPE_BF16) &&
                      mul_mat->src[1]->type == GGML_TYPE_F32 && mul_mat->type == GGML_TYPE_F32;
   return types && mul_mat->ne[1] == 1 &&
-         ggml_cuda_should_use_mmvf(weights, mul_mat->src[1]->type, Device(launch).cc,
+         ggml_cuda_should_use_mmvf(weights, mul_mat->src[1]->type, mul_mat->type, Device(launch).cc,
                                    Device(launch).warp_size, mul_mat->src[1]->ne[1],
                                    /*mul_mat_id=*/false);
 }

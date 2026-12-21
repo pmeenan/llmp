@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 62eb61c..6f15403 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
-@@ -16,6 +16,419 @@
+@@ -19,6 +19,419 @@
  #endif
  
  
@@ -421,7 +422,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
  template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
  static __global__ void lightning_indexer_kernel_mma(
          const float * Q, const char * K, const float * W, const half * M, float * dst,
-@@ -549,9 +962,45 @@
+@@ -555,9 +968,45 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
  
      const int device = ggml_cuda_get_device();
      const int cc     = ggml_cuda_info().devices[device].cc;
@@ -468,7 +469,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
              constexpr int K_VECS_PER_BLOCK = 32;
              constexpr int WARPS_PER_BLOCK  = 4;
  
-@@ -587,7 +1036,38 @@
+@@ -595,7 +1044,38 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
              GGML_ABORT("fatal error");
          }
      } else if (n_embd == 128 && n_head == 32) {
@@ -508,7 +509,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
              constexpr int K_VECS_PER_BLOCK = 32;
              constexpr int WARPS_PER_BLOCK  = 4;
  
-@@ -623,7 +1103,38 @@
+@@ -633,7 +1113,38 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
              GGML_ABORT("fatal error");
          }
      } else if (n_embd == 128 && n_head == 16) {
@@ -548,7 +549,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
              constexpr int K_VECS_PER_BLOCK = 32;
              constexpr int WARPS_PER_BLOCK  = 4;
  
-@@ -702,7 +1213,6 @@
+@@ -716,7 +1227,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
  }
  
  bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
@@ -556,7 +557,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
  
      const ggml_tensor * q = dst->src[0];
      const ggml_tensor * k = dst->src[1];
-@@ -720,6 +1230,10 @@
+@@ -734,6 +1244,10 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
      GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
      GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
  
@@ -567,7 +568,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
      if (neq0 != 128) {
          return false;
      }
-@@ -740,6 +1254,21 @@
+@@ -754,6 +1268,21 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
          }
      }
  

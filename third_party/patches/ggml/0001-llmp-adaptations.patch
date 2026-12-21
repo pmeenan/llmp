@@ -6,10 +6,10 @@ native dispatch packs FP4 weights' activations to FP4 only on an explicit Q4
 request (an undefined request keeps Q8_1; D-130).
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 811a8b4..74728f4 100644
+index b589e1f..151325a 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -114,7 +114,9 @@
+@@ -107,7 +107,9 @@
  #define GGML_CUDA_CC_IS_QY2(cc)      (cc >= GGML_CUDA_CC_QY2 && cc < GGML_CUDA_CC_PH1)
  #define GGML_CUDA_CC_IS_PH1(cc)      (cc >= GGML_CUDA_CC_PH1)
  
@@ -20,7 +20,7 @@ index 811a8b4..74728f4 100644
  #    define GGML_CUDA_USE_CUB
  #endif  // !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
  
-@@ -207,7 +209,11 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
+@@ -141,7 +143,11 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
  
  #define GGML_CUDA_MAX_STREAMS 8
  
@@ -31,13 +31,28 @@ index 811a8b4..74728f4 100644
 +#endif
  void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
  
- #define CUDA_CHECK_GEN(err, success, error_fn)                                      \
+ void ggml_cuda_set_device(int device);
+@@ -277,3 +283,14 @@ static __device__ int no_device_code(
+ #else
+ #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
+ #endif // __CUDA_ARCH__
++
++#if defined(GGML_LLMP) && !defined(GGML_LLMP_COMMON_SPLIT_INCLUDED)
++#define GGML_LLMP_COMMON_SPLIT_INCLUDED
++#include "common-arch.cuh"
++#include "common-float.cuh"
++#include "common-math.cuh"
++#include "common-fastdiv.cuh"
++#include "common-reduce.cuh"
++#include "common-launch.cuh"
++#include "common-context.cuh"
++#endif // defined(GGML_LLMP) && !defined(GGML_LLMP_COMMON_SPLIT_INCLUDED)
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index e7ba229..62ee6d4 100644
+index 316a1c0..3ff2dcd 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -5,71 +5,138 @@
- 
+@@ -7,77 +7,150 @@
+ #include <climits>
  #include <cstdint>
  
 +// Llmpalooza compiles only the MMQ instance types named by its locked build.
@@ -49,6 +64,8 @@ index e7ba229..62ee6d4 100644
 +#define GGML_LLMP_MMQ_Q5_0
 +#define GGML_LLMP_MMQ_Q5_1
 +#define GGML_LLMP_MMQ_Q8_0
++#define GGML_LLMP_MMQ_TQ1_0
++#define GGML_LLMP_MMQ_TQ2_0
 +#define GGML_LLMP_MMQ_Q2_K
 +#define GGML_LLMP_MMQ_Q3_K
 +#define GGML_LLMP_MMQ_Q4_K
@@ -101,6 +118,16 @@ index e7ba229..62ee6d4 100644
 +#if defined(GGML_LLMP_MMQ_Q8_0)
          case GGML_TYPE_Q8_0:
              mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
+             break;
++#endif
++#if defined(GGML_LLMP_MMQ_TQ1_0)
+         case GGML_TYPE_TQ1_0:
+             mul_mat_q_case<GGML_TYPE_TQ1_0, GGML_PREC_Q8>(ctx, args, stream);
+             break;
++#endif
++#if defined(GGML_LLMP_MMQ_TQ2_0)
+         case GGML_TYPE_TQ2_0:
+             mul_mat_q_case<GGML_TYPE_TQ2_0, GGML_PREC_Q8>(ctx, args, stream);
              break;
  // -----------------------------------------------------------------------
 +#endif
@@ -175,7 +202,7 @@ index e7ba229..62ee6d4 100644
          case GGML_TYPE_MXFP4:
              // src1 at Q4 uses the native FP4 instructions, which are Blackwell-only
              if (prec_src1 == GGML_PREC_Q4) {
-@@ -78,6 +145,8 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
+@@ -86,6 +159,8 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
              }
              mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
              break;
@@ -184,7 +211,7 @@ index e7ba229..62ee6d4 100644
          case GGML_TYPE_NVFP4:
              if (prec_src1 == GGML_PREC_Q4) {
                  mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q4>(ctx, args, stream);
-@@ -85,6 +154,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
+@@ -93,6 +168,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
              }
              mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q8>(ctx, args, stream);
              break;
@@ -192,7 +219,7 @@ index e7ba229..62ee6d4 100644
          default:
              GGML_ABORT("fatal error");
      }
-@@ -92,6 +162,10 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
+@@ -100,6 +176,10 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
  
  // overrides the src1 precision requested by the graph, "auto" keeps the requested one
  static ggml_prec ggml_cuda_mmq_get_prec_env() {
@@ -203,7 +230,7 @@ index e7ba229..62ee6d4 100644
      const char * env_c = getenv("GGML_CUDA_MMQ_PREC");
      if (env_c == nullptr) {
          return GGML_PREC_UNDEFINED;
-@@ -110,6 +184,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
+@@ -118,6 +198,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
          GGML_LOG_WARN("%s: Unknown value for GGML_CUDA_MMQ_PREC: '%s'. Available: 'q4', 'q8', 'auto'.\n", __func__, env_cpp.c_str());
      }
      return GGML_PREC_UNDEFINED;
@@ -211,7 +238,7 @@ index e7ba229..62ee6d4 100644
  }
  
  // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
-@@ -131,9 +206,17 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
+@@ -139,9 +220,17 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
  
      // Q4 only for the FP4 types on Blackwell
      const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
@@ -229,7 +256,7 @@ index e7ba229..62ee6d4 100644
      return GGML_PREC_Q4;
  }
  
-@@ -220,7 +303,13 @@ void ggml_cuda_mul_mat_q(
+@@ -228,7 +317,13 @@ void ggml_cuda_mul_mat_q(
  
      // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
      for (const ggml_tensor * t : { src0, gate }) {
@@ -243,7 +270,7 @@ index e7ba229..62ee6d4 100644
              const size_t size_data  = ggml_nbytes(t);
              const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
              if (size_alloc > size_data) {
-@@ -405,33 +494,77 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -417,38 +512,88 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
      bool mmq_supported;
  
      switch (type) {
@@ -318,14 +345,25 @@ index e7ba229..62ee6d4 100644
              mmq_supported = true;
              break;
 +#endif
++#if defined(GGML_LLMP_MMQ_TQ1_0)
+         case GGML_TYPE_TQ1_0:
++            mmq_supported = !GGML_CUDA_CC_IS_AMD(cc);
++            break;
++#endif
++#if defined(GGML_LLMP_MMQ_TQ2_0)
+         case GGML_TYPE_TQ2_0:
+             // MMQ configs exist for NVIDIA only.
+             mmq_supported = !GGML_CUDA_CC_IS_AMD(cc);
+             break;
++#endif
          default:
              mmq_supported = false;
              break;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index b1d560c..9660ee3 100644
+index b2b1c9b..01fd89c 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1660,7 +1660,13 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1713,7 +1713,13 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      // If src0 is a temporary compute buffer, clear any potential padding.
@@ -339,8 +377,92 @@ index b1d560c..9660ee3 100644
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index b21118b..b8887aa 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -733,7 +733,7 @@ template <typename src_t>
+ static void quantize_mmq_q8_1_cuda(
+         const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
+         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, bool force_d2s6 = false) {
+     GGML_ASSERT(ne00 % 4 == 0);
+     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+ 
+@@ -742,7 +742,7 @@ static void quantize_mmq_q8_1_cuda(
+     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    switch (mmq_get_q8_1_ds_layout(type_src0, cc)) {
++    switch (force_d2s6 ? MMQ_Q8_1_DS_LAYOUT_D2S6 : mmq_get_q8_1_ds_layout(type_src0, cc)) {
+         case MMQ_Q8_1_DS_LAYOUT_D4:
+             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, false>
+                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+@@ -763,9 +763,9 @@ static void quantize_mmq_q8_1_cuda(
+ void quantize_mmq_q8_1_cuda(
+         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, const ggml_type type_src0,
+         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, bool force_d2s6) {
+     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+-        quantize_mmq_q8_1_cuda(x_t, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
++        quantize_mmq_q8_1_cuda(x_t, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream, force_d2s6);
+     });
+ }
+ 
+@@ -1375,7 +1375,7 @@ template <typename src_t>
+ static void quantize_scatter_mmq_q8_1_cuda(
+         const src_t * x, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
+         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
+-        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
++        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream, bool force_d2s6 = false) {
+     GGML_ASSERT(ne00 % 4 == 0);
+     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+ 
+@@ -1383,7 +1383,7 @@ static void quantize_scatter_mmq_q8_1_cuda(
+     const dim3 num_blocks(n_tokens, block_num_y, 1);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    switch (mmq_get_q8_1_ds_layout(type_src0, cc)) {
++    switch (force_d2s6 ? MMQ_Q8_1_DS_LAYOUT_D2S6 : mmq_get_q8_1_ds_layout(type_src0, cc)) {
+         case MMQ_Q8_1_DS_LAYOUT_D4:
+             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
+                 x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+@@ -1404,9 +1404,9 @@ static void quantize_scatter_mmq_q8_1_cuda(
+ void quantize_scatter_mmq_q8_1_cuda(
+         const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
+         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
+-        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
++        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream, bool force_d2s6) {
+     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+-        quantize_scatter_mmq_q8_1_cuda(x_t, ids_src1_inv, vy, type_src0, ne00, stride_token, ne0, n_tokens, nrows_dst, n_expert_used, stream);
++        quantize_scatter_mmq_q8_1_cuda(x_t, ids_src1_inv, vy, type_src0, ne00, stride_token, ne0, n_tokens, nrows_dst, n_expert_used, stream, force_d2s6);
+     });
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index c273ad8..fb4ba2d 100644
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -21,7 +21,7 @@ void quantize_row_q8_1_cuda(
+ void quantize_mmq_q8_1_cuda(
+         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
+         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream, bool force_d2s6 = false);
+ 
+ // src1 of the few-row MMQ in the layout of the MMA fragments. Per channel, 256 values and group of MMQ_FEW_NCOLS columns:
+ //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.
+@@ -135,4 +135,5 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
+                                     int64_t         n_tokens,
+                                     int64_t         nrows_dst,
+                                     int             n_expert_used,
+-                                    cudaStream_t    stream);
++                                    cudaStream_t    stream,
++                                    bool            force_d2s6 = false);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index dff1f319..1e05006c 100644
+index 741da34..c82a8ed 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -158,6 +158,10 @@ static void ggml_print_backtrace_symbols(void) {
@@ -362,7 +484,7 @@ index dff1f319..1e05006c 100644
  }
  #else
  void ggml_print_backtrace(void) {
-@@ -3402,11 +3407,13 @@ struct ggml_tensor * ggml_mul_mat(
+@@ -3437,11 +3442,13 @@ struct ggml_tensor * ggml_mul_mat(
          struct ggml_context * ctx,
          struct ggml_tensor  * a,
          struct ggml_tensor  * b) {
@@ -376,7 +498,7 @@ index dff1f319..1e05006c 100644
  
      return ggml_mul_mat_ext(ctx, a, b, NULL, NULL);
  }
-@@ -3419,7 +3426,9 @@ struct ggml_tensor * ggml_mul_mat_ext(
+@@ -3454,7 +3461,9 @@ struct ggml_tensor * ggml_mul_mat_ext(
          struct ggml_tensor  * scale_b) {
      GGML_ASSERT(ggml_can_mul_mat(a, b));
      GGML_ASSERT(!ggml_is_transposed(a));
@@ -386,7 +508,7 @@ index dff1f319..1e05006c 100644
      if (ggml_needs_scale(b->type)) {
          GGML_LOG_ERROR("%s: tensor type %s is currently not supported as operand b\n",
                  __func__, ggml_type_name(b->type));
-@@ -3479,11 +3488,13 @@ struct ggml_tensor * ggml_mul_mat_id(
+@@ -3514,11 +3523,13 @@ struct ggml_tensor * ggml_mul_mat_id(
          struct ggml_tensor  * as,
          struct ggml_tensor  * b,
          struct ggml_tensor  * ids) {
@@ -400,7 +522,7 @@ index dff1f319..1e05006c 100644
  
      return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
  }
-@@ -3502,7 +3513,9 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
+@@ -3537,7 +3548,9 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
                  __func__, ggml_type_name(b->type));
          GGML_ABORT("fatal error");
      }

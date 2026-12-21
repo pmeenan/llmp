@@ -43,11 +43,11 @@ Event Launch(std::string_view name, std::array<unsigned, 3> grid, std::array<uns
 
 TEST(PlanRecordTest, TheWriterProducesTheSample) {
   constexpr std::string_view kNorm =
-      "_Z12rms_norm_f32IfLi256ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_"
-      "lllS6_S6_S6_S6_f";
+      "_Z12rms_norm_f32IfLi256ELi1ELb1ELb1ELb0ELb0EfvEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_"
+      "lllS6_S6_S6_S6_f20rms_norm_convert_dstIT7_E";
   constexpr std::string_view kMmvf =
-      "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_"
-      "devicePfi5uint3iiiSB_iiiSB_iiii";
+      "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0EffEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_"
+      "devicePT6_i5uint3iiiSC_iiiSC_iiii";
   constexpr std::string_view kRope =
       "_Z9rope_neoxILb1ELb0EffEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
   constexpr std::string_view kRopeHalf =
@@ -55,7 +55,7 @@ TEST(PlanRecordTest, TheWriterProducesTheSample) {
   constexpr std::string_view kSetRows =
       "_Z10k_set_rowsIfl6__halfEvPKT_PKT0_PT1_llllllllllllll5uint3S9_S9_S9_S9_";
   const std::vector<Event> events = {
-      Launch(kNorm, {1, 1, 1}, {256, 1, 1}, 128, 33),
+      Launch(kNorm, {1, 1, 1}, {256, 1, 1}, 128, 37),
       Launch(kMmvf, {896, 1, 1}, {224, 1, 1}, 256, 40),
       Launch(kRope, {14, 1, 1}, {1, 256, 1}, 0, 18),
       Launch(kMmvf, {128, 1, 1}, {224, 1, 1}, 256, 40),

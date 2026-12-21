@@ -257,6 +257,11 @@ std::expected<void, KernelFailure> MulMatIdQCompactRelu2Q8(LaunchContext& launch
                                                            ggml_tensor* act);
 std::expected<void, KernelFailure> MulMatIdQCompactPrequant(LaunchContext& launch,
                                                             ggml_tensor* down);
+// Whether a Q2_K prequantized consumer (`MulMatQPrequant` or
+// `MulMatIdQCompactPrequant`) will read the D2S6 layout emitted by
+// `MulMatQGluQ8` / `MulMatIdQPairGluQ8` on this device and shape. Returns true
+// for non-Q2_K weights, pre-Turing GPUs, or when Q2KInt8MmaKernel is selected.
+bool MulMatQ2kPrequantD2s6Fits(const LaunchContext& launch, const ggml_tensor* down);
 // Experimental: two dense products of one quantized type and one
 // activation, sharing its Q8_1 quantization (validate_ext.h
 // MulMatQPairDenseFits).

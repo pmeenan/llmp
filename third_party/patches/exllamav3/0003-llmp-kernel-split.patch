@@ -237,11 +237,14 @@ index 6bac5ac..75013b2 100644
 -}
 +// llmpalooza: the ATen host wrappers moe_bias_add_gr and moe_bias_add_weighted_gr are removed.
 diff --git a/exllamav3/exllamav3_ext/quant/hadamard.cu b/exllamav3/exllamav3_ext/quant/hadamard.cu
-index f65bc88..7d4a6b0 100644
+index 19180b2..3b4a83a 100644
 --- a/exllamav3/exllamav3_ext/quant/hadamard.cu
 +++ b/exllamav3/exllamav3_ext/quant/hadamard.cu
-@@ -1,10 +1,5 @@
+@@ -1,32 +1,10 @@
  #include <cuda_fp16.h>
+-#include <atomic>
+-#include <cstring>
+-#include <type_traits>
 -#include "quantize.cuh"
 -#include "hadamard.cuh"
 -#include <c10/cuda/CUDAGuard.h>
@@ -252,8 +255,50 @@ index f65bc88..7d4a6b0 100644
  #include "../util.h"
  #include "../util.cuh"
  #include "hadamard_inner.cuh"
-@@ -120,923 +115,7 @@ void had_ff_r_128_batch_kernel
-     had_ff_r_128_inner<pre_scale, post_scale>(input_ptr + off, output_ptr + off, scale, r_scale);
+ 
+ #if !defined(USE_ROCM)
+-static bool had_device_supports_mma(int dev)
+-{
+-    static std::atomic<int> cached[64];
+-    if (dev < 0 || dev >= 64) return false;
+-    int v = cached[dev].load(std::memory_order_relaxed);
+-    if (v == 0)
+-    {
+-        auto* prop = at::cuda::getDeviceProperties(dev);
+-        v = (prop && prop->major >= 8) ? 1 : -1;
+-        cached[dev].store(v, std::memory_order_relaxed);
+-    }
+-    return v > 0;
+-}
+-
+ template <bool pre_scale, bool post_scale, bool even_blocks, int Warps>
+ __global__ __launch_bounds__(Warps * 32)
+ void had_hf_r_128_mma_kernel
+@@ -271,22 +249,6 @@ void had_hf_r_128_batch_mma_kernel
+ // Reshapes 2x128 elements (256 halves) as 16x16 (rows 0..7 = block 0, rows 8..15 = block 1):
+ //   Stage 1: 1 WMMA applies H_16 / 4 along columns into FP32 accumulators.
+ //   Stage 2: 3 DPP/shfl_xor stages (d = 1, 2, 4) apply H_8 along rows 0..7 and 8..15 in full FP32.
+-static bool had_device_supports_rdna_wmma(int dev)
+-{
+-    static std::atomic<int> cached[64];
+-    if (dev < 0 || dev >= 64) return false;
+-    int v = cached[dev].load(std::memory_order_relaxed);
+-    if (v == 0)
+-    {
+-        auto* prop = at::cuda::getDeviceProperties(dev);
+-        bool ok = prop && (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0 ||
+-                           std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
+-        v = ok ? 1 : -1;
+-        cached[dev].store(v, std::memory_order_relaxed);
+-    }
+-    return v > 0;
+-}
+-
+ #if defined(__GFX11__) || defined(__GFX12__)
+ typedef _Float16 had_rdna_half8_t  __attribute__((ext_vector_type(8)));
+ typedef _Float16 had_rdna_half16_t __attribute__((ext_vector_type(16)));
+@@ -871,1402 +833,33 @@ void had_ff_r_128_batch_kernel
+     had_ff_r_128_vec<pre_scale, post_scale>(input_ptr + off, output_ptr + off, sc, r_scale, lane);
  }
  
 -/*
@@ -281,38 +326,107 @@ index f65bc88..7d4a6b0 100644
 -
 -    int blocks = cols / 128;
 -    float r_scale = scale * 0.088388347648f; // scale / sqrt(128)
--
--    dim3 blockDim(32);
--    dim3 gridDim(rows, blocks);
+-    int64_t num_vecs = (int64_t) rows * blocks;
 -
 -    if (input.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output, kHalf);
 -        if (!rows || !blocks) return;
--        if (pre_scale.has_value())
--            had_hf_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input.data_ptr(),
--                (half*) output.data_ptr(),
--                (const half*) OPTPTR(pre_scale),
--                r_scale
--            );
--        else if (post_scale.has_value())
--            had_hf_r_128_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input.data_ptr(),
--                (half*) output.data_ptr(),
--                (const half*) OPTPTR(post_scale),
--                r_scale
--            );
--        else
--            had_hf_r_128_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input.data_ptr(),
--                (half*) output.data_ptr(),
--                (const half*) nullptr,
--                r_scale
--            );
+-        const bool has_pre = pre_scale.has_value();
+-        const bool has_post = !has_pre && post_scale.has_value();
+-        const half* sc_ptr = has_pre ? (const half*) OPTPTR(pre_scale)
+-                           : (has_post ? (const half*) OPTPTR(post_scale) : nullptr);
+-#if !defined(USE_ROCM)
+-        const bool aligned16 = (((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) sc_ptr) & 15u) == 0u;
+-        if (aligned16 && had_device_supports_mma(input.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const bool even_blocks = (blocks & 1) == 0;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_mma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                {
+-                    int grid = (int) ((total_tiles + 15) >> 4);
+-                    if (even_blocks)
+-                        had_hf_r_128_mma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_mma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                }
+-                else
+-                {
+-                    int grid = (int) total_tiles;
+-                    if (even_blocks)
+-                        had_hf_r_128_mma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_mma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                }
+-            };
+-            if (has_pre)       launch_mma(std::true_type{}, std::false_type{});
+-            else if (has_post) launch_mma(std::false_type{}, std::true_type{});
+-            else               launch_mma(std::false_type{}, std::false_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#else
+-        const bool aligned16 = (((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) sc_ptr) & 15u) == 0u;
+-        if (aligned16 && had_device_supports_rdna_wmma(input.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const bool even_blocks = (blocks & 1) == 0;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                {
+-                    int grid = (int) ((total_tiles + 15) >> 4);
+-                    if (even_blocks)
+-                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                }
+-                else
+-                {
+-                    int grid = (int) total_tiles;
+-                    if (even_blocks)
+-                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+-                }
+-            };
+-            if (has_pre)       launch_wmma(std::true_type{}, std::false_type{});
+-            else if (has_post) launch_wmma(std::false_type{}, std::true_type{});
+-            else               launch_wmma(std::false_type{}, std::false_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#endif
+-        auto launch_simt = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_hf_r_128_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const half*) input.data_ptr(), (half*) output.data_ptr(), sc_ptr, num_vecs, blocks, r_scale);
+-            else
+-                had_hf_r_128_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const half*) input.data_ptr(), (half*) output.data_ptr(), sc_ptr, num_vecs, blocks, r_scale);
+-        };
+-        if (has_pre)       launch_simt(std::true_type{}, std::false_type{});
+-        else if (has_post) launch_simt(std::false_type{}, std::true_type{});
+-        else               launch_simt(std::false_type{}, std::false_type{});
 -        cuda_check(cudaPeekAtLastError());
 -    }
 -
@@ -320,30 +434,24 @@ index f65bc88..7d4a6b0 100644
 -    {
 -        TORCH_CHECK_DTYPE(output, kFloat);
 -        if (!rows || !blocks) return;
--        if (pre_scale.has_value())
--            had_ff_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input.data_ptr(),
--                (float*) output.data_ptr(),
--                (const half*) OPTPTR(pre_scale),
--                r_scale
--            );
--        else if (post_scale.has_value())
--            had_ff_r_128_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input.data_ptr(),
--                (float*) output.data_ptr(),
--                (const half*) OPTPTR(post_scale),
--                r_scale
--            );
--        else
--            had_ff_r_128_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input.data_ptr(),
--                (float*) output.data_ptr(),
--                (const half*) nullptr,
--                r_scale
--            );
+-        const bool has_pre = pre_scale.has_value();
+-        const bool has_post = !has_pre && post_scale.has_value();
+-        const half* sc_ptr = has_pre ? (const half*) OPTPTR(pre_scale)
+-                           : (has_post ? (const half*) OPTPTR(post_scale) : nullptr);
+-        auto launch_f32 = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_ff_r_128_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const float*) input.data_ptr(), (float*) output.data_ptr(), sc_ptr, num_vecs, blocks, r_scale);
+-            else
+-                had_ff_r_128_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const float*) input.data_ptr(), (float*) output.data_ptr(), sc_ptr, num_vecs, blocks, r_scale);
+-        };
+-        if (has_pre)       launch_f32(std::true_type{}, std::false_type{});
+-        else if (has_post) launch_f32(std::false_type{}, std::true_type{});
+-        else               launch_f32(std::false_type{}, std::false_type{});
 -        cuda_check(cudaPeekAtLastError());
 -    }
 -
@@ -382,47 +490,135 @@ index f65bc88..7d4a6b0 100644
 -
 -    int blocks = cols / 128;
 -    float r_scale = scale * 0.088388347648f; // scale / sqrt(128)
--
--    dim3 blockDim(32);
--    dim3 gridDim(rows, blocks);
+-    int64_t num_vecs = (int64_t) rows * blocks;
 -
 -    if (input1.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output1, kHalf);
 -        if (!rows || !blocks) return;
--        if (pre_scale1.has_value())
--            had_hf_r_128_dual_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input1.data_ptr(),
--                (half*) output1.data_ptr(),
--                (const half*) OPTPTR(pre_scale1),
--                (const half*) input2.data_ptr(),
--                (half*) output2.data_ptr(),
--                (const half*) OPTPTR(pre_scale2),
--                r_scale
--            );
--        else if (post_scale1.has_value())
--            had_hf_r_128_dual_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input1.data_ptr(),
--                (half*) output1.data_ptr(),
--                (const half*) OPTPTR(post_scale1),
--                (const half*) input2.data_ptr(),
--                (half*) output2.data_ptr(),
--                (const half*) OPTPTR(post_scale2),
--                r_scale
--            );
--        else
--            had_hf_r_128_dual_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const half*) input1.data_ptr(),
--                (half*) output1.data_ptr(),
--                (const half*) nullptr,
--                (const half*) input2.data_ptr(),
--                (half*) output2.data_ptr(),
--                (const half*) nullptr,
--                r_scale
--            );
+-        const bool has_pre = pre_scale1.has_value();
+-        const bool has_post = !has_pre && post_scale1.has_value();
+-        const half* sc1 = has_pre ? (const half*) OPTPTR(pre_scale1)
+-                        : (has_post ? (const half*) OPTPTR(post_scale1) : nullptr);
+-        const half* sc2 = has_pre ? (const half*) OPTPTR(pre_scale2)
+-                        : (has_post ? (const half*) OPTPTR(post_scale2) : nullptr);
+-#if !defined(USE_ROCM)
+-        const bool aligned16 = (
+-            ((uintptr_t) input1.data_ptr() | (uintptr_t) output1.data_ptr() |
+-             (uintptr_t) input2.data_ptr() | (uintptr_t) output2.data_ptr() |
+-             (uintptr_t) sc1 | (uintptr_t) sc2) & 15u
+-        ) == 0u;
+-        if (aligned16 && had_device_supports_mma(input1.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const bool even_blocks = (blocks & 1) == 0;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_mma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                {
+-                    int grid = (int) ((total_tiles + 7) >> 3);
+-                    if (even_blocks)
+-                        had_hf_r_128_dual_mma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_dual_mma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                }
+-                else
+-                {
+-                    int grid = (int) total_tiles;
+-                    if (even_blocks)
+-                        had_hf_r_128_dual_mma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_dual_mma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                }
+-            };
+-            if (has_pre)       launch_mma(std::true_type{}, std::false_type{});
+-            else if (has_post) launch_mma(std::false_type{}, std::true_type{});
+-            else               launch_mma(std::false_type{}, std::false_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#else
+-        const bool aligned16 = (
+-            ((uintptr_t) input1.data_ptr() | (uintptr_t) output1.data_ptr() |
+-             (uintptr_t) input2.data_ptr() | (uintptr_t) output2.data_ptr() |
+-             (uintptr_t) sc1 | (uintptr_t) sc2) & 15u
+-        ) == 0u;
+-        if (aligned16 && had_device_supports_rdna_wmma(input1.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const bool even_blocks = (blocks & 1) == 0;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                {
+-                    int grid = (int) ((total_tiles + 7) >> 3);
+-                    if (even_blocks)
+-                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                }
+-                else
+-                {
+-                    int grid = (int) total_tiles;
+-                    if (even_blocks)
+-                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                    else
+-                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+-                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+-                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+-                         num_vecs, blocks, mma_scale);
+-                }
+-            };
+-            if (has_pre)       launch_wmma(std::true_type{}, std::false_type{});
+-            else if (has_post) launch_wmma(std::false_type{}, std::true_type{});
+-            else               launch_wmma(std::false_type{}, std::false_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#endif
+-        auto launch_simt = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_hf_r_128_dual_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const half*) input1.data_ptr(), (half*) output1.data_ptr(), sc1,
+-                 (const half*) input2.data_ptr(), (half*) output2.data_ptr(), sc2, num_vecs, blocks, r_scale);
+-            else
+-                had_hf_r_128_dual_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const half*) input1.data_ptr(), (half*) output1.data_ptr(), sc1,
+-                 (const half*) input2.data_ptr(), (half*) output2.data_ptr(), sc2, num_vecs, blocks, r_scale);
+-        };
+-        if (has_pre)       launch_simt(std::true_type{}, std::false_type{});
+-        else if (has_post) launch_simt(std::false_type{}, std::true_type{});
+-        else               launch_simt(std::false_type{}, std::false_type{});
 -        cuda_check(cudaPeekAtLastError());
 -    }
 -
@@ -430,39 +626,28 @@ index f65bc88..7d4a6b0 100644
 -    {
 -        TORCH_CHECK_DTYPE(output1, kFloat);
 -        if (!rows || !blocks) return;
--        if (pre_scale1.has_value())
--            had_ff_r_128_dual_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input1.data_ptr(),
--                (float*) output1.data_ptr(),
--                (const half*) OPTPTR(pre_scale1),
--                (const float*) input2.data_ptr(),
--                (float*) output2.data_ptr(),
--                (const half*) OPTPTR(pre_scale2),
--                r_scale
--            );
--        else if (post_scale1.has_value())
--            had_ff_r_128_dual_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input1.data_ptr(),
--                (float*) output1.data_ptr(),
--                (const half*) OPTPTR(post_scale1),
--                (const float*) input2.data_ptr(),
--                (float*) output2.data_ptr(),
--                (const half*) OPTPTR(post_scale2),
--                r_scale
--            );
--        else
--            had_ff_r_128_dual_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
--            (
--                (const float*) input1.data_ptr(),
--                (float*) output1.data_ptr(),
--                (const half*) nullptr,
--                (const float*) input2.data_ptr(),
--                (float*) output2.data_ptr(),
--                (const half*) nullptr,
--                r_scale
--            );
+-        const bool has_pre = pre_scale1.has_value();
+-        const bool has_post = !has_pre && post_scale1.has_value();
+-        const half* sc1 = has_pre ? (const half*) OPTPTR(pre_scale1)
+-                        : (has_post ? (const half*) OPTPTR(post_scale1) : nullptr);
+-        const half* sc2 = has_pre ? (const half*) OPTPTR(pre_scale2)
+-                        : (has_post ? (const half*) OPTPTR(post_scale2) : nullptr);
+-        auto launch_f32 = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_ff_r_128_dual_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const float*) input1.data_ptr(), (float*) output1.data_ptr(), sc1,
+-                 (const float*) input2.data_ptr(), (float*) output2.data_ptr(), sc2, num_vecs, blocks, r_scale);
+-            else
+-                had_ff_r_128_dual_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const float*) input1.data_ptr(), (float*) output1.data_ptr(), sc1,
+-                 (const float*) input2.data_ptr(), (float*) output2.data_ptr(), sc2, num_vecs, blocks, r_scale);
+-        };
+-        if (has_pre)       launch_f32(std::true_type{}, std::false_type{});
+-        else if (has_post) launch_f32(std::false_type{}, std::true_type{});
+-        else               launch_f32(std::false_type{}, std::false_type{});
 -        cuda_check(cudaPeekAtLastError());
 -    }
 -
@@ -506,41 +691,307 @@ index f65bc88..7d4a6b0 100644
 -
 -    int blocks = cols / 128;
 -    float r_scale = scale * 0.088388347648f;
--    dim3 blockDim(32);
--    dim3 gridDim(rows, blocks);
+-    int64_t num_vecs = (int64_t) rows * blocks;
 -    bool pre = pre_table.has_value();
 -
 -    if (input.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output, kHalf);
 -        if (!rows || !blocks) return;
--        if (pre)
--            had_hf_r_128_batch_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const half*) table.data_ptr(),
--             (const int64_t*) ids.data_ptr(), rows_per_expert, r_scale);
--        else
--            had_hf_r_128_batch_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const half*) table.data_ptr(),
--             (const int64_t*) ids.data_ptr(), rows_per_expert, r_scale);
+-#if !defined(USE_ROCM)
+-        const bool aligned16 = (
+-            ((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) table.data_ptr()) & 15u
+-        ) == 0u;
+-        if (aligned16 && had_device_supports_mma(input.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_mma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                    had_hf_r_128_batch_mma_kernel<Pre, Post, 8><<<(int) ((total_tiles + 15) >> 4), 256, 0, stream>>>
+-                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+-                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+-                else
+-                    had_hf_r_128_batch_mma_kernel<Pre, Post, 1><<<(int) total_tiles, 32, 0, stream>>>
+-                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+-                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+-            };
+-            if (pre) launch_mma(std::true_type{}, std::false_type{});
+-            else     launch_mma(std::false_type{}, std::true_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#else
+-        const bool aligned16 = (
+-            ((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) table.data_ptr()) & 15u
+-        ) == 0u;
+-        if (aligned16 && had_device_supports_rdna_wmma(input.get_device()))
+-        {
+-            const int64_t total_tiles = (num_vecs + 1) >> 1;
+-            const float mma_scale = r_scale * 4.0f;
+-            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+-            {
+-                constexpr bool Pre = decltype(pre_tag)::value;
+-                constexpr bool Post = decltype(post_tag)::value;
+-                if (total_tiles >= 64)
+-                    had_hf_r_128_batch_rdna_wmma_kernel<Pre, Post, 8><<<(int) ((total_tiles + 15) >> 4), 256, 0, stream>>>
+-                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+-                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+-                else
+-                    had_hf_r_128_batch_rdna_wmma_kernel<Pre, Post, 1><<<(int) total_tiles, 32, 0, stream>>>
+-                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+-                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+-            };
+-            if (pre) launch_wmma(std::true_type{}, std::false_type{});
+-            else     launch_wmma(std::false_type{}, std::true_type{});
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#endif
+-        auto launch_simt = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_hf_r_128_batch_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const half*) table.data_ptr(),
+-                 (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, r_scale);
+-            else
+-                had_hf_r_128_batch_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const half*) table.data_ptr(),
+-                 (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, r_scale);
+-        };
+-        if (pre) launch_simt(std::true_type{}, std::false_type{});
+-        else     launch_simt(std::false_type{}, std::true_type{});
 -    }
 -    else if (input.dtype() == at::kFloat)
 -    {
 -        TORCH_CHECK_DTYPE(output, kFloat);
 -        if (!rows || !blocks) return;
--        if (pre)
--            had_ff_r_128_batch_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
--             (const int64_t*) ids.data_ptr(), rows_per_expert, r_scale);
--        else
--            had_ff_r_128_batch_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
--             (const int64_t*) ids.data_ptr(), rows_per_expert, r_scale);
+-        auto launch_f32 = [&](auto pre_tag, auto post_tag)
+-        {
+-            constexpr bool Pre = decltype(pre_tag)::value;
+-            constexpr bool Post = decltype(post_tag)::value;
+-            if (num_vecs >= 64)
+-                had_ff_r_128_batch_kernel<Pre, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-                ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
+-                 (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, r_scale);
+-            else
+-                had_ff_r_128_batch_kernel<Pre, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-                ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
+-                 (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, r_scale);
+-        };
+-        if (pre) launch_f32(std::true_type{}, std::false_type{});
+-        else     launch_f32(std::false_type{}, std::true_type{});
 -    }
 -    else TORCH_CHECK(false, "unsupported datatype");
 -    cuda_check(cudaPeekAtLastError());
 -}
 -
 -#if !defined(USE_ROCM)
+-template <bool pre_scale>
+-__global__ __launch_bounds__(256)
+-void had_r_128_quant_int8_smem_mma_kernel
+-(
+-    const uint4* __restrict__ input_ptr,
+-    int8_t* __restrict__ output_ptr,
+-    float* __restrict__ row_scales,
+-    const uint4* __restrict__ scale_ptr,
+-    const int cols,
+-    const float mma_scale
+-)
+-{
+-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+-    extern __shared__ half s_row[];
+-    __shared__ float s_amax[8];
+-    __shared__ float s_inv_scale;
+-
+-    const int row = blockIdx.x;
+-    const int t = threadIdx.x;
+-    const int lane = t & 31;
+-    const int warp = t >> 5;
+-    const int blocks = cols >> 7;
+-    const int num_tiles = (blocks + 1) >> 1;
+-
+-    const uint2 h0_ps = had_sylvester_mma_ps_128<true>(lane);
+-    const uint2 h1_ps = had_sylvester_mma_ps_128<false>(lane);
+-
+-    const uint4* x_row = input_ptr + (size_t) row * (cols >> 3);
+-    uint4* s_u4 = (uint4*) s_row;
+-    int8_t* xq_row = output_ptr + (size_t) row * cols;
+-
+-    float local_amax = 0.0f;
+-    for (int tile = warp; tile < num_tiles; tile += 8)
+-    {
+-        const int blk = tile * 2 + (lane >> 4);
+-        const bool valid = blk < blocks;
+-        const int u4_off = tile * 32 + lane;
+-        uint4 raw = valid ? x_row[u4_off] : make_uint4(0u, 0u, 0u, 0u);
+-        if constexpr (pre_scale)
+-        {
+-            if (valid)
+-                raw = had_mul_u4_h2(raw, scale_ptr[u4_off]);
+-        }
+-        uint4 out = had_mma_128_tile_amax(raw, h0_ps, h1_ps, mma_scale, local_amax, valid);
+-        if (valid)
+-            s_u4[u4_off] = out;
+-    }
+-
+-    #pragma unroll
+-    for (int d = 16; d >= 1; d >>= 1)
+-        local_amax = fmaxf(local_amax, __shfl_xor_sync(0xFFFFFFFFu, local_amax, d));
+-    if (lane == 0) s_amax[warp] = local_amax;
+-    __syncthreads();
+-
+-    if (t == 0)
+-    {
+-        float am = s_amax[0];
+-        #pragma unroll
+-        for (int w = 1; w < 8; ++w) am = fmaxf(am, s_amax[w]);
+-        row_scales[row] = am * (1.0f / 127.0f);
+-        s_inv_scale = (am > 0.0f) ? (127.0f / am) : 0.0f;
+-    }
+-    __syncthreads();
+-
+-    const float inv_scale = s_inv_scale;
+-    const int vecs8 = cols >> 3;
+-    auto pack4 = [&](const __half2 h01, const __half2 h23) -> uint32_t
+-    {
+-        int q0 = __float2int_rn(__half2float(__low2half(h01))  * inv_scale);
+-        int q1 = __float2int_rn(__half2float(__high2half(h01)) * inv_scale);
+-        int q2 = __float2int_rn(__half2float(__low2half(h23))  * inv_scale);
+-        int q3 = __float2int_rn(__half2float(__high2half(h23)) * inv_scale);
+-        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+-        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+-        q2 = q2 < -127 ? -127 : (q2 > 127 ? 127 : q2);
+-        q3 = q3 < -127 ? -127 : (q3 > 127 ? 127 : q3);
+-        uint32_t p01 = __byte_perm((uint32_t) q0, (uint32_t) q1, 0x0040u);
+-        uint32_t p23 = __byte_perm((uint32_t) q2, (uint32_t) q3, 0x0040u);
+-        return __byte_perm(p01, p23, 0x5410u);
+-    };
+-    for (int i = t; i < vecs8; i += 256)
+-    {
+-        uint4 v = s_u4[i];
+-        uint2 packed;
+-        packed.x = pack4(*reinterpret_cast<const __half2*>(&v.x), *reinterpret_cast<const __half2*>(&v.y));
+-        packed.y = pack4(*reinterpret_cast<const __half2*>(&v.z), *reinterpret_cast<const __half2*>(&v.w));
+-        ((uint2*) xq_row)[i] = packed;
+-    }
+-#endif
+-}
+-#else
+-template <bool pre_scale>
+-__global__ __launch_bounds__(256)
+-void had_r_128_quant_int8_smem_rdna_wmma_kernel
+-(
+-    const uint4* __restrict__ input_ptr,
+-    int8_t* __restrict__ output_ptr,
+-    float* __restrict__ row_scales,
+-    const uint4* __restrict__ scale_ptr,
+-    const int cols,
+-    const float mma_scale
+-)
+-{
+-#if defined(__GFX11__) || defined(__GFX12__)
+-    extern __shared__ half s_row[];
+-    __shared__ float s_amax[8];
+-    __shared__ float s_inv_scale;
+-
+-    const int row = blockIdx.x;
+-    const int t = threadIdx.x;
+-    const int lane = t & 31;
+-    const int warp = t >> 5;
+-    const int blocks = cols >> 7;
+-    const int num_tiles = (blocks + 1) >> 1;
+-
+-    const had_rdna_frag_t h16_b = had_rdna_make_h16_b(lane);
+-    const int row16 = lane & 15;
+-    const int sub = (lane >> 3) & 1;
+-    const int col_half = lane >> 4;
+-    const int u4_lane = row16 * 2 + col_half;
+-
+-    const uint4* x_row = input_ptr + (size_t) row * (cols >> 3);
+-    uint4* s_u4 = (uint4*) s_row;
+-    int8_t* xq_row = output_ptr + (size_t) row * cols;
+-
+-    float local_amax = 0.0f;
+-    for (int tile = warp; tile < num_tiles; tile += 8)
+-    {
+-        const int blk = tile * 2 + sub;
+-        const bool valid = blk < blocks;
+-        const int tile_base = tile * 32;
+-        uint4 raw0, raw1;
+-#if defined(__GFX12__)
+-        raw0 = valid ? x_row[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+-        raw1 = make_uint4(0u, 0u, 0u, 0u);
+-        if constexpr (pre_scale)
+-        {
+-            if (valid)
+-                raw0 = had_rdna_mul_u4_h2(raw0, scale_ptr[tile_base + u4_lane]);
+-        }
+-#else
+-        raw0 = valid ? x_row[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+-        raw1 = valid ? x_row[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+-        if constexpr (pre_scale)
+-        {
+-            if (valid)
+-            {
+-                raw0 = had_rdna_mul_u4_h2(raw0, scale_ptr[tile_base + row16 * 2 + 0]);
+-                raw1 = had_rdna_mul_u4_h2(raw1, scale_ptr[tile_base + row16 * 2 + 1]);
+-            }
+-        }
+-#endif
+-        uint4 out = had_rdna_wmma_128_step<true>(raw0, raw1, h16_b, mma_scale, lane, local_amax, valid);
+-        if (valid)
+-            s_u4[tile_base + u4_lane] = out;
+-    }
+-
+-    #pragma unroll
+-    for (int d = 16; d >= 1; d >>= 1)
+-        local_amax = fmaxf(local_amax, __shfl_xor_sync(0xFFFFFFFFu, local_amax, d));
+-    if (lane == 0) s_amax[warp] = local_amax;
+-    __syncthreads();
+-
+-    if (t == 0)
+-    {
+-        float am = s_amax[0];
+-        #pragma unroll
+-        for (int w = 1; w < 8; ++w) am = fmaxf(am, s_amax[w]);
+-        row_scales[row] = am * (1.0f / 127.0f);
+-        s_inv_scale = (am > 0.0f) ? (127.0f / am) : 0.0f;
+-    }
+-    __syncthreads();
+-
+-    const float inv_scale = s_inv_scale;
+-    const int vecs8 = cols >> 3;
+-    auto pack4 = [&](const __half2 h01, const __half2 h23) -> uint32_t
+-    {
+-        int q0 = __float2int_rn(__half2float(__low2half(h01))  * inv_scale);
+-        int q1 = __float2int_rn(__half2float(__high2half(h01)) * inv_scale);
+-        int q2 = __float2int_rn(__half2float(__low2half(h23))  * inv_scale);
+-        int q3 = __float2int_rn(__half2float(__high2half(h23)) * inv_scale);
+-        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+-        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+-        q2 = q2 < -127 ? -127 : (q2 > 127 ? 127 : q2);
+-        q3 = q3 < -127 ? -127 : (q3 > 127 ? 127 : q3);
+-        uint32_t p01 = __byte_perm((uint32_t) q0, (uint32_t) q1, 0x0040u);
+-        uint32_t p23 = __byte_perm((uint32_t) q2, (uint32_t) q3, 0x0040u);
+-        return __byte_perm(p01, p23, 0x5410u);
+-    };
+-    for (int i = t; i < vecs8; i += 256)
+-    {
+-        uint4 v = s_u4[i];
+-        uint2 packed;
+-        packed.x = pack4(*reinterpret_cast<const __half2*>(&v.x), *reinterpret_cast<const __half2*>(&v.y));
+-        packed.y = pack4(*reinterpret_cast<const __half2*>(&v.z), *reinterpret_cast<const __half2*>(&v.w));
+-        ((uint2*) xq_row)[i] = packed;
+-    }
+-#endif
+-}
+-#endif
 -
 -template <bool pre_scale>
 -__global__ __launch_bounds__(256)
@@ -631,8 +1082,12 @@ index f65bc88..7d4a6b0 100644
 -
 -__global__ __launch_bounds__(256)
 -void quant_rows_int8_kernel
--(
--    const half* __restrict__ input_ptr,
++// llmpalooza: 2D-grid 1-warp overloads matching src/kernels/exl3/launch.cc (4 args).
++template <bool pre_scale, bool post_scale>
++__global__ __launch_bounds__(32)
++void had_hf_r_128_kernel
+ (
+     const half* __restrict__ input_ptr,
 -    int8_t* __restrict__ output_ptr,
 -    float* __restrict__ row_scales,
 -    const int cols
@@ -721,6 +1176,74 @@ index f65bc88..7d4a6b0 100644
 -    if (cols <= 24576)
 -    {
 -        size_t smem = (size_t) cols * sizeof(half);
+-        const half* sc = pre_scale.has_value() ? (const half*) OPTPTR(pre_scale) : nullptr;
+-#if !defined(USE_ROCM)
+-        const bool aligned = ((((uintptr_t) input.data_ptr() | (uintptr_t) sc) & 15u) == 0u) &&
+-                             (((uintptr_t) output.data_ptr() & 7u) == 0u);
+-        if (aligned && had_device_supports_mma(input.get_device()))
+-        {
+-            const float mma_scale = r_scale * 4.0f;
+-            if (pre_scale.has_value())
+-            {
+-                had_r_128_quant_int8_smem_mma_kernel<true><<<rows, 256, smem, stream>>>
+-                (
+-                    (const uint4*) input.data_ptr(),
+-                    (int8_t*) output.data_ptr(),
+-                    (float*) row_scales.data_ptr(),
+-                    (const uint4*) sc,
+-                    cols,
+-                    mma_scale
+-                );
+-            }
+-            else
+-            {
+-                had_r_128_quant_int8_smem_mma_kernel<false><<<rows, 256, smem, stream>>>
+-                (
+-                    (const uint4*) input.data_ptr(),
+-                    (int8_t*) output.data_ptr(),
+-                    (float*) row_scales.data_ptr(),
+-                    nullptr,
+-                    cols,
+-                    mma_scale
+-                );
+-            }
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#else
+-        const bool aligned = ((((uintptr_t) input.data_ptr() | (uintptr_t) sc) & 15u) == 0u) &&
+-                             (((uintptr_t) output.data_ptr() & 7u) == 0u);
+-        if (aligned && had_device_supports_rdna_wmma(input.get_device()))
+-        {
+-            const float mma_scale = r_scale * 4.0f;
+-            if (pre_scale.has_value())
+-            {
+-                had_r_128_quant_int8_smem_rdna_wmma_kernel<true><<<rows, 256, smem, stream>>>
+-                (
+-                    (const uint4*) input.data_ptr(),
+-                    (int8_t*) output.data_ptr(),
+-                    (float*) row_scales.data_ptr(),
+-                    (const uint4*) sc,
+-                    cols,
+-                    mma_scale
+-                );
+-            }
+-            else
+-            {
+-                had_r_128_quant_int8_smem_rdna_wmma_kernel<false><<<rows, 256, smem, stream>>>
+-                (
+-                    (const uint4*) input.data_ptr(),
+-                    (int8_t*) output.data_ptr(),
+-                    (float*) row_scales.data_ptr(),
+-                    nullptr,
+-                    cols,
+-                    mma_scale
+-                );
+-            }
+-            cuda_check(cudaPeekAtLastError());
+-            return;
+-        }
+-#endif
 -        if (pre_scale.has_value())
 -        {
 -            had_r_128_quant_int8_smem_kernel<true><<<rows, 256, smem, stream>>>
@@ -728,7 +1251,7 @@ index f65bc88..7d4a6b0 100644
 -                (const half*) input.data_ptr(),
 -                (int8_t*) output.data_ptr(),
 -                (float*) row_scales.data_ptr(),
--                (const half*) OPTPTR(pre_scale),
+-                sc,
 -                cols,
 -                r_scale
 -            );
@@ -802,9 +1325,11 @@ index f65bc88..7d4a6b0 100644
 -    const half* __restrict__ scale_ptr,
 -    const int cols,
 -    const float act_limit,
--    const float r_scale
--)
--{
++    half* __restrict__ output_ptr,
++    const half* __restrict__ scale,
+     const float r_scale
+ )
+ {
 -    extern __shared__ half s_row[];
 -    __shared__ float s_amax[8];
 -    __shared__ float s_inv_scale;
@@ -898,21 +1423,29 @@ index f65bc88..7d4a6b0 100644
 -        uint32_t p23 = __byte_perm((uint32_t) q2, (uint32_t) q3, 0x0040u);
 -        ((uint32_t*) xq_row)[i] = __byte_perm(p01, p23, 0x5410u);
 -    }
--}
--
++    input_ptr += (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
++    output_ptr += (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
++    had_hf_r_128_inner<pre_scale, post_scale>(input_ptr, output_ptr, scale, r_scale);
+ }
+ 
 -// Fallback pass 1 when cols > max SMEM: fused act_mul + had_r_128 -> tmp half buffer
 -template <int act_type, bool input_fp32, bool pre_scale>
--__global__ __launch_bounds__(32)
++template <bool pre_scale, bool post_scale>
+ __global__ __launch_bounds__(32)
 -void act_mul_had_r_128_tmp_kernel
--(
++void had_ff_r_128_kernel
+ (
 -    const void* __restrict__ g_ptr,
 -    const void* __restrict__ u_ptr,
 -    half* __restrict__ out_ptr,
 -    const half* __restrict__ scale_ptr,
 -    const float act_limit,
--    const float r_scale
--)
--{
++    const float* __restrict__ input_ptr,
++    float* __restrict__ output_ptr,
++    const half* __restrict__ scale,
+     const float r_scale
+ )
+ {
 -    int lane = threadIdx.x & 31;
 -    size_t off = (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
 -    float v0, v1, v2, v3;
@@ -991,14 +1524,15 @@ index f65bc88..7d4a6b0 100644
 -    const half* pre_ptr = has_pre ? (const half*) OPTPTR(pre_scale) : nullptr;
 -    size_t smem = (size_t) cols * sizeof(half);
 -
--    // Single-pass SMEM up to 48 KB (cols <= 24576), extended to 96 KB (cols <= 49152) where supported
+-    // Single-pass SMEM up to 48 KB (cols <= 24576), extended to 96 KB (cols <= 49152) where supported.
+-    // Reserve 64 B for static shared memory (s_amax[8] + s_inv_scale) so RDNA's 64 KB LDS cap is never exceeded.
 -    int max_smem = 49152;
 -    if (smem > 49152 && smem <= 98304)
 -    {
 -        int dev = g.get_device();
 -        int optin = 0;
 -        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
--        if (optin >= (int) smem) max_smem = optin;
+-        if (optin >= (int) smem + 64) max_smem = optin - 64;
 -    }
 -
 -    auto dispatch_smem = [&](auto fn)
@@ -1054,22 +1588,27 @@ index f65bc88..7d4a6b0 100644
 -    cuda_check(cudaPeekAtLastError());
 -}
 -
--template <bool out_fp32, bool post_scale>
--__global__ __launch_bounds__(32)
+-template <bool out_fp32, bool post_scale, int Warps>
+-__global__ __launch_bounds__(Warps * 32)
 -void had_r_128_dequant_int32_kernel
 -(
 -    const int32_t* __restrict__ input_ptr,
 -    void* __restrict__ output_ptr,
 -    const float* __restrict__ row_scales,
 -    const half* __restrict__ scale_ptr,
+-    const int64_t num_vecs,
+-    const int blocks,
 -    const int64_t in_stride,
 -    const int64_t out_stride,
 -    const float w_scale_r
 -)
 -{
--    int row = blockIdx.x;
--    int col_blk = blockIdx.y;
--    int t = threadIdx.x & 31;
+-    const int warp = (Warps == 1) ? 0 : (threadIdx.x >> 5);
+-    const int t = threadIdx.x & 31;
+-    const int64_t vec = (int64_t) blockIdx.x * Warps + warp;
+-    if (vec >= num_vecs) return;
+-    const int row = (int) (vec / blocks);
+-    const int col_blk = (int) (vec - (int64_t) row * blocks);
 -
 -    int4 vi = ((const int4*) (input_ptr + (size_t) row * in_stride + col_blk * 128))[t];
 -    float v0 = (float) vi.x;
@@ -1141,47 +1680,45 @@ index f65bc88..7d4a6b0 100644
 -    if (!rows || !cols) return;
 -
 -    int blocks = cols / 128;
+-    int64_t num_vecs = (int64_t) rows * blocks;
 -    float w_scale_r = w_scale * 0.088388347648f;
--    dim3 blockDim(32);
--    dim3 gridDim(rows, blocks);
 -    bool has_post = post_scale.has_value();
 -    const half* ps_ptr = has_post ? (const half*) OPTPTR(post_scale) : nullptr;
 -    int64_t in_stride = input.stride(0);
 -    int64_t out_stride = output.stride(0);
 -
+-    auto launch_dq = [&](auto out_f32_tag, auto post_tag)
+-    {
+-        constexpr bool OutF32 = decltype(out_f32_tag)::value;
+-        constexpr bool Post = decltype(post_tag)::value;
+-        if (num_vecs >= 64)
+-            had_r_128_dequant_int32_kernel<OutF32, Post, 8><<<(int) ((num_vecs + 7) >> 3), 256, 0, stream>>>
+-            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
+-             ps_ptr, num_vecs, blocks, in_stride, out_stride, w_scale_r);
+-        else
+-            had_r_128_dequant_int32_kernel<OutF32, Post, 1><<<(int) num_vecs, 32, 0, stream>>>
+-            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
+-             ps_ptr, num_vecs, blocks, in_stride, out_stride, w_scale_r);
+-    };
+-
 -    if (output.dtype() == at::kHalf)
 -    {
--        if (has_post)
--            had_r_128_dequant_int32_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
--            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
--             ps_ptr, in_stride, out_stride, w_scale_r);
--        else
--            had_r_128_dequant_int32_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
--            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
--             nullptr, in_stride, out_stride, w_scale_r);
+-        if (has_post) launch_dq(std::false_type{}, std::true_type{});
+-        else          launch_dq(std::false_type{}, std::false_type{});
 -    }
 -    else if (output.dtype() == at::kFloat)
 -    {
--        if (has_post)
--            had_r_128_dequant_int32_kernel<true, true><<<gridDim, blockDim, 0, stream>>>
--            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
--             ps_ptr, in_stride, out_stride, w_scale_r);
--        else
--            had_r_128_dequant_int32_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
--            ((const int32_t*) input.data_ptr(), output.data_ptr(), (const float*) row_scales.data_ptr(),
--             nullptr, in_stride, out_stride, w_scale_r);
+-        if (has_post) launch_dq(std::true_type{}, std::true_type{});
+-        else          launch_dq(std::true_type{}, std::false_type{});
 -    }
 -    else TORCH_CHECK(false, "had_r_128_dequant_int32: unsupported output dtype");
 -    cuda_check(cudaPeekAtLastError());
--}
--
--#endif
-+// llmpalooza: the ATen host wrappers (had_r_128, had_r_128_dual, the
-+// batched variants, and int8 quant/dequant helpers) are removed. Llmpalooza's
-+// launchers (src/kernels/exl3/) replace them, and llmpalooza instantiates
-+// the kernels it launches itself.
++    input_ptr += (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
++    output_ptr += (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
++    had_ff_r_128_inner<pre_scale, post_scale>(input_ptr, output_ptr, scale, r_scale);
+ }
 diff --git a/exllamav3/exllamav3_ext/quant/reconstruct.cu b/exllamav3/exllamav3_ext/quant/reconstruct.cu
-index 867cd654..479256e7 100644
+index 54ab0bb..f80d7dd 100644
 --- a/exllamav3/exllamav3_ext/quant/reconstruct.cu
 +++ b/exllamav3/exllamav3_ext/quant/reconstruct.cu
 @@ -1,7 +1,5 @@
@@ -1202,7 +1739,7 @@ index 867cd654..479256e7 100644
      dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id << 3, frag[0], frag[1]);
  
      // Shuffle from tensor core layout to row major tile
-@@ -135,68 +133,7 @@ constexpr auto reconstruct_kernel_instances = std::array
+@@ -135,69 +133,6 @@ constexpr auto reconstruct_kernel_instances = std::array
  };
  #undef __
  
@@ -1268,11 +1805,29 @@ index 867cd654..479256e7 100644
 -    cuda_check(cudaPeekAtLastError());
 -}
 -
-+// llmpalooza: ATen host wrapper reconstruct_slice removed (llmp_exl3_kernels.cu instantiates the kernels directly).
- 
+-
  // Fused reconstruct + both-side Hadamard: emits W = diag(suh) . H128 . W_hat . H128 . diag(svh)
  // (per 128x128 tile, 1/sqrt(128) per side), i.e. the ORIGINAL-basis weights, so the hgemm
-@@ -260,7 +197,7 @@ void reconstruct_had_tile
+ // prefill path can run on the raw input with no standalone input/output had_r_128 launches.
+@@ -265,7 +200,7 @@ void reconstruct_had_tile
+     #pragma unroll
+     for (int j = 0; j < 8; ++j)
+     {
+-        register FragB frag[2];
++        FragB frag[2];
+         dq_dispatch_pre<K, cb, HALF>(smem.packed[j][wn], dq_meta, frag[0], frag[1]);
+ 
+         const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&frag[0][0]);
+@@ -449,7 +384,7 @@ void reconstruct_had_tile
+     #pragma unroll
+     for (int j = 0; j < 8; ++j)
+     {
+-        register FragB frag[2];
++        FragB frag[2];
+         dq_dispatch_pre<K, cb, HALF>(smem.p1.packed[j][wn], dq_meta, frag[0], frag[1]);
+ 
+         // FragB is already column-major (consecutive rows per column): write W^T to wave-private LDS
+@@ -649,7 +584,7 @@ void reconstruct_had_tile
      for (int jj = 0; jj < 8 * 8 / (RH_THREADS / 32); ++jj)
      {
          int j = (warp_id >> 3) * (8 / (RH_THREADS / 256)) + jj;
@@ -1281,7 +1836,7 @@ index 867cd654..479256e7 100644
          dq_dispatch_pre<K, cb, HALF>(s_packed[j][wn], dq_meta, frag[0], frag[1]);
  
          half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0][0], 4, 32);
-@@ -406,381 +343,7 @@ void reconstruct_had_batch_kernel
+@@ -796,392 +731,3 @@ void reconstruct_had_batch_kernel
      );
  }
  
@@ -1350,7 +1905,6 @@ index 867cd654..479256e7 100644
 -    if (unpacked.numel() == 0)
 -        return;
 -
--    dim3 blockDim(256);
 -    dim3 gridDim(unpacked.size(1) / 128, unpacked.size(0) / 128);
 -
 -    int cbi = K - 1;
@@ -1511,8 +2065,6 @@ index 867cd654..479256e7 100644
 -    cuda_check(cudaPeekAtLastError());
 -}
 -
--#if !defined(USE_ROCM)
--
 -// Global weight scale for mul1 reconstruct_int8_slice:
 -// exact codebook is (byte_sum - 510.2683) * K_INV with K_INV = 1774 / 262144.
 -// q = (byte_sum - 509) >> 2 maps [0, 1020] -> [-128, 127] with bin center 4*q + 510.5, zero clipping.
@@ -1520,10 +2072,26 @@ index 867cd654..479256e7 100644
 -
 -__device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
 -{
+-#if defined(USE_ROCM)
+-    uint32_t prod;
+-#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+-    // Full-rate 16x32 multiply on RDNA (replaces quarter-rate v_mul_lo_u32)
+-    constexpr uint32_t k_hi = 0x83DC0000u;
+-    constexpr uint32_t c_lo = 0xD12Du;
+-    uint32_t r;
+-    asm ("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(w), "s"(k_hi));
+-    asm ("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(prod) : "v"(w), "s"(c_lo), "v"(r));
+-#else
+-    prod = w * 0x83DCD12Du;
+-#endif
+-    int s = (int) __builtin_amdgcn_sad_u8(prod, 0u, 0u) - 509;
+-    return (uint32_t) (s >> 2);
+-#else
 -    uint32_t prod = w * 0x83DCD12Du;
 -    int s;
 -    asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(s) : "r"(prod), "r"(0x01010101u), "r"(-509));
 -    return (uint32_t) (s >> 2);
+-#endif
 -}
 -
 -// Reconstruct a 128 (K) x 32 (N) mul1 block directly into transposed [N_slice, K] int8 (row-major).
@@ -1661,9 +2229,3 @@ index 867cd654..479256e7 100644
 -    cuda_check(cudaPeekAtLastError());
 -    return RECON_INT8_SCALE_MUL1;
 -}
--
--#endif
-+// llmpalooza: the instance tables and the ATen host wrappers
-+// (reconstruct_had_slice, reconstruct, reconstruct_had_batch, reconstruct_batch,
-+// reconstruct_int8_slice) are removed. Llmpalooza's launchers (src/kernels/exl3/)
-+// replace them, and llmpalooza instantiates the kernels it launches itself.

@@ -301,7 +301,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
       args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 16 ||
       args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
-      args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
+      args.J_best != kJ || args.ntj != ggml_cuda_mm_ids_n_tiles(args.nchannels_x, args.ncols_dst, kJ) ||
       args.ntj > 65535 || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) ||
       (kQ8 && (q8_layout < 0 || q8_layout > 2))) {
     return cudaErrorInvalidValue;
@@ -335,7 +335,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   // its expert's row tiles read it.
   const dim3 grid(nty, static_cast<unsigned>(args.ntj), 1);
   Iq2PairGluUpKernel<kType, kQ8, kJ><<<grid, block_dims, nbytes_shared, stream>>>(
-      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, glu_op, limit,
+      args.x, args.y, args.ids_dst, args.tile_spec, static_cast<float*>(args.dst), gate, glu_op, limit,
       blocks_per_ne00_fd, static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
       static_cast<int>(args.ncols_y), static_cast<int>(args.nrows_dst), channel_ratio_fd,
       static_cast<int>(args.stride_channel_x), q8, static_cast<int>(args.ncols_y), q8_layout);
@@ -505,7 +505,7 @@ cudaError_t LaunchRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, 
       args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 1 ||
       args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.tile_spec == nullptr || args.J_best != kJ ||
-      args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x || args.ntj > 65535 ||
+      args.ntj != ggml_cuda_mm_ids_n_tiles(args.nchannels_x, args.ncols_dst, kJ) || args.ntj > 65535 ||
       q8 == nullptr) {
     return cudaErrorInvalidValue;
   }
@@ -725,7 +725,7 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
       args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 16 ||
       args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
-      args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
+      args.J_best != kJ || args.ntj != ggml_cuda_mm_ids_n_tiles(args.nchannels_x, args.ncols_dst, kJ) ||
       args.ntj > 65535 || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP)) {
     return cudaErrorInvalidValue;
   }
@@ -746,7 +746,7 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
   const uint3 channel_ratio_fd = init_fastdiv_values(1);
   const dim3 grid(nty, static_cast<unsigned>(args.ntj), 1);
   Mxfp4PairGluUpKernel<kMxfp8><<<grid, block_dims, nbytes_shared, stream>>>(
-      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, glu_op, limit,
+      args.x, args.y, args.ids_dst, args.tile_spec, static_cast<float*>(args.dst), gate, glu_op, limit,
       blocks_per_ne00_fd, static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
       static_cast<int>(args.ncols_y), static_cast<int>(args.nrows_dst), channel_ratio_fd,
       static_cast<int>(args.stride_channel_x), mxfp8, static_cast<int>(args.ncols_y));
@@ -757,10 +757,12 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
 
 cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
                                const float* gate, ggml_glu_op glu_op, float limit, void* q8,
-                               int q8_layout, cudaStream_t stream) {
+                               int q8_layout, cudaStream_t stream, bool allow_q2k_int8_mma) {
   const int cc = ggml_cuda_info().devices[ctx.device].cc;
   if (gate != nullptr && (glu_op == GGML_GLU_OP_SWIGLU || glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
       (q8 == nullptr || (q8_layout >= 0 && q8_layout <= 2 && (args.nrows_x % QK8_1_MMQ) == 0)) &&
+      (args.type_x != GGML_TYPE_Q2_K ||
+       (allow_q2k_int8_mma && ggml_cuda_mmq_llmp_column_group_override == 0)) &&
       CanUseQ4KQ80Int8Mma(cc, args)) {
     // Translate PairGluQ8Layout (0=D2S6, 1=D4, 2=DS4) to mmq_q8_1_ds_layout.
     const int mmq_layout = (q8_layout == 0)   ? MMQ_Q8_1_DS_LAYOUT_D2S6

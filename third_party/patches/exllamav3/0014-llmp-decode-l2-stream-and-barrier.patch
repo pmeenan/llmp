@@ -44,10 +44,10 @@ index 58736f0..aaca7ff 100644
  
  __device__ inline void cp_async_fence()
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index e173d48..f1a5caa 100644
+index ebf8435..8c7d9a3 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -254,6 +254,15 @@ void exl3_gemm_kernel_inner
+@@ -256,6 +256,15 @@ void exl3_gemm_kernel_inner
          }
      };
  
@@ -63,7 +63,7 @@ index e173d48..f1a5caa 100644
      // Schedule load of the next A, B tiles to shared memory and advance the pipeline
      auto async_load_gl = [&] ()
      {
-@@ -284,7 +293,16 @@ void exl3_gemm_kernel_inner
+@@ -286,7 +295,16 @@ void exl3_gemm_kernel_inner
                  for (int i = 0; i < load_b_iters; ++i)
                  {
                      // cp_async_pred(sh + EXL3_GEMM_BASE_THREADS * i + t, gl + load_b_gl[i], pred_b_gl[i]);

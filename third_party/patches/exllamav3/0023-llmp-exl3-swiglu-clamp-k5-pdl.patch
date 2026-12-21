@@ -103,34 +103,36 @@ index abcee62..63a6c15 100644
                      exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
                  }
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
-index de79458..78fec40 100644
+index 025852f..8fb4c23 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
-@@ -9,6 +9,7 @@
+@@ -9,7 +9,8 @@
  #define MOE_ACT_RELU2_NOGATE 2  // non-gated relu2 (NemotronH): gate GEMM and staging skipped
  #define MOE_ACT_SILU_OAI 3      // gpt-oss clamped SwiGLU (llmp patch 0013)
  #define MOE_ACT_SOFTCAP 5       // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+-#define MOE_ACT_CLAMPED_RELU2_NOGATE 6  // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
 +#define MOE_ACT_SILU_CLAMP 6    // kSwiGluClamp: silu(min(g, limit)) * clamp(u, -limit, limit) (llmp patch 0023)
++#define MOE_ACT_CLAMPED_RELU2_NOGATE 7  // NemoChonk non-gated clamped relu2 (renumbered from 6 to avoid colliding with llmp MOE_ACT_SILU_CLAMP)
  
  #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
  #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-index 16f3667..701ff5c 100644
+index 3e8b39f..94a10a3 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-@@ -13,6 +13,7 @@
- #define MOE_COOP_ACT_RELU2 2
+@@ -14,6 +14,7 @@
  #define MOE_COOP_ACT_SILU_OAI 3
  #define MOE_COOP_ACT_SOFTCAP 4    // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+ #define MOE_COOP_ACT_CLAMPED_RELU2 5  // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
 +#define MOE_COOP_ACT_SILU_CLAMP 6 // kSwiGluClamp: silu(min(g, limit)) * clamp(u, -limit, limit) (llmp patch 0023)
  
  #define MOE_COOP_THREADS 512
  #define MOE_COOP_WNT 2                  // adjacent 16-column tiles per warp (32-column groups per block)
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index b1b991f..8b003ce 100644
+index 0eec183..c4f10de 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -124,12 +124,24 @@ __device__ __forceinline__ float act_softcap_swiglu(float g, float u, float limi
+@@ -155,12 +155,24 @@ __device__ __forceinline__ float act_softcap_swiglu(float g, float u, float limi
      return gc * (1.0f / (1.0f + __expf(-g))) * uc;
  }
  
@@ -153,22 +155,26 @@ index b1b991f..8b003ce 100644
      if (act == MOE_COOP_ACT_SILU_OAI) return act_oai_swiglu(g, u, limit);
 +    if (act == MOE_COOP_ACT_SILU_CLAMP) return act_clamp_swiglu(g, u, limit);
      if (act == MOE_COOP_ACT_SOFTCAP) return act_softcap_swiglu(g, u, limit, limit2);
-     float x;
-     if (!gated) x = fmaxf(0.0f, u);
+     if (act == MOE_COOP_ACT_CLAMPED_RELU2)
+     {
 diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
-index 926d1eb..659c02b 100644
+index ed46659..3e0ab06 100644
 --- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
-@@ -10,6 +10,8 @@
+@@ -10,8 +10,10 @@
  // Inkling2 softcapped swiglu: softcap(g, act_limit) * sigmoid(g) * softcap(u, act_limit2) with
  // softcap(x, c) = c * tanh(x / c); the limits are the softcaps, not clamps
  #define ACT_SOFTCAP 5
+-// NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
+-#define ACT_CLAMPED_RELU2_NOGATE 6
 +// kSwiGluClamp: silu(min(g, act_limit)) * clamp(u, -act_limit, act_limit) (llmp patch 0023)
 +#define ACT_SILU_CLAMP 6
++// NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2 (renumbered from 6 to avoid colliding with llmp ACT_SILU_CLAMP)
++#define ACT_CLAMPED_RELU2_NOGATE 7
  
  // Hadamard transform 128-element vector across one warp, with optional pre and post scales
  
-@@ -359,7 +361,8 @@ void had_hf_r_128_guad_inner
+@@ -440,7 +442,8 @@ void had_hf_r_128_guad_inner
      vu = had(vu);
  
      int i = blockIdx.y * 32 + t;
@@ -178,7 +184,7 @@ index 926d1eb..659c02b 100644
                            (logical_I > 0 && col_base + 128 > logical_I);
      if (llmp_ext)
      {
-@@ -408,6 +411,15 @@ void had_hf_r_128_guad_inner
+@@ -489,6 +492,15 @@ void had_hf_r_128_guad_inner
                  }
                  a = (uv + 1.0f) * (gv * (1.0f / (1.0f + __expf(-1.702f * gv))));
              }

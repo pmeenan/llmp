@@ -1,24 +1,29 @@
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index 6e128c7..fbd5293 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -365,6 +365,14 @@ struct mmq_args {
+     int64_t ntj;
+     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
+     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
++#if defined(GGML_LLMP)
++    const float * add = nullptr;
++    int64_t stride_col_add = 0;
++    int64_t stride_channel_add = 0;
++    int64_t stride_sample_add = 0;
++    void * q8_dst = nullptr;
++    int q8_dst_layout = -1;
++#endif // defined(GGML_LLMP)
+ };
+ 
+ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 38ada81..3d3fe94 100644
+index 889b264..76739ec 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -17,7 +17,12 @@ typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, const ch
- typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
- typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ ids_dst,
-     float * __restrict__ dst, const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
--    const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale);
-+    const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
-+#if defined(GGML_LLMP)
-+    , const float * __restrict__ add, const int stride_add, void * __restrict__ q8_dst, const int q8_dst_layout,
-+    int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
-+#endif // defined(GGML_LLMP)
-+    );
- 
- enum mmq_q8_1_ds_layout {
-     MMQ_Q8_1_DS_LAYOUT_D4,
-@@ -481,12 +486,19 @@ static __device__ __forceinline__ const block_t * ggml_cuda_mmq_x_row(
- template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a(
-         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, float * __restrict__ dst,
+@@ -21,13 +21,20 @@ typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int *
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type type_dst> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a(
+         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
          const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
 -        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
 +        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
@@ -28,6 +33,7 @@ index 38ada81..3d3fe94 100644
 +#endif // defined(GGML_LLMP)
 +        ) {
      GGML_UNUSED_VARS(glu_op, glu_limit, gate_scale);
+     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 +#if defined(GGML_LLMP)
 +    GGML_UNUSED_VARS(q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst);
 +#endif // defined(GGML_LLMP)
@@ -38,24 +44,24 @@ index 38ada81..3d3fe94 100644
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
      constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
      constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-@@ -518,7 +530,13 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
+@@ -59,7 +66,13 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type t
              } else {
                  GGML_UNUSED(y_scale_used);
              }
--            dst[ids_dst[j]*stride + i] = value * scale;
+-            dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale);
 +            value *= scale;
 +#if defined(GGML_LLMP)
 +            if (add != nullptr) {
 +                value += add[ids_dst[j]*stride_add + i];
 +            }
 +#endif // defined(GGML_LLMP)
-+            dst[ids_dst[j]*stride + i] = value;
++            dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value);
          }
      }
  }
-@@ -529,7 +547,12 @@ template<ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fus
+@@ -70,7 +83,12 @@ template<ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fus
  static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
-             const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
+             const float * __restrict__ sum, const int * __restrict__ ids_dst, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
              const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
 -            const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
 +            const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
@@ -64,10 +70,10 @@ index 38ada81..3d3fe94 100644
 +            int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
 +#endif // defined(GGML_LLMP)
 +            ) {
+     typedef ggml_cuda_float_type_t<type_dst> dst_t;
  
  #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
-@@ -540,6 +563,12 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
+@@ -82,6 +100,12 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
  
      constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
      constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
@@ -80,11 +86,11 @@ index 38ada81..3d3fe94 100644
  
      const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
  
-@@ -580,7 +609,15 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
+@@ -122,7 +146,15 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                          up   *= scale_up;
                          gate *= scale_gate;
                      }
--                    dst[ids_dst[j]*stride + i] = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit);
+-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit));
 +                    const float act = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit);
 +#if defined(GGML_LLMP)
 +                    if (q8_dst != nullptr) {
@@ -92,23 +98,23 @@ index 38ada81..3d3fe94 100644
 +                    } else
 +#endif // defined(GGML_LLMP)
 +                    {
-+                        dst[ids_dst[j]*stride + i] = act;
++                        dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(act);
 +                    }
                  } else {
                      float value = sum[(j0/tile_C::J + n)*tile_C::ne + l];
                      if constexpr (type == GGML_TYPE_NVFP4) {
-@@ -590,12 +627,101 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
+@@ -132,12 +164,101 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                      } else {
                          GGML_UNUSED(y_scale_used);
                      }
--                    dst[ids_dst[j]*stride + i] = value * scale_up;
+-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
 +                    value *= scale_up;
 +#if defined(GGML_LLMP)
 +                    if (add != nullptr) {
 +                        value += add[ids_dst[j]*stride_add + i];
 +                    }
 +#endif // defined(GGML_LLMP)
-+                    dst[ids_dst[j]*stride + i] = value;
++                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value);
                  }
              }
          }
@@ -200,12 +206,42 @@ index 38ada81..3d3fe94 100644
      GGML_UNUSED_VARS(y_scale_used, glu_op, glu_limit, x_scale, gate_scale, scale_up, scale_gate);
  }
  
-@@ -967,7 +1093,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+@@ -475,13 +596,26 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
+ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
+         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
+         const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
+-        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
++        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
++#if defined(GGML_LLMP)
++        , const float * __restrict__ add, const int stride_add, void * __restrict__ q8_dst, const int q8_dst_layout,
++        int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
++#endif // defined(GGML_LLMP)
++        ) {
+     if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma_data_layout()) {
+         ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion, type_dst>(
+-            sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale);
++            sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++            , add, stride_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++            );
+     } else {
+         ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1, type_dst>(
+-            sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale);
++            sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++            , add, stride_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++            );
+     }
+ }
+ 
+@@ -496,7 +630,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
          const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
          const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
          const int stride_row_x, const int ncols_y, const int stride_col_dst,
--        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
-+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop
+-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
++        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst
 +#if defined(GGML_LLMP)
 +        , const float * __restrict__ add = nullptr, const int stride_col_add = 0,
 +        void * __restrict__ q8_dst = nullptr, const int q8_dst_layout = -1,
@@ -215,29 +251,45 @@ index 38ada81..3d3fe94 100644
      static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
      static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
  
-@@ -1035,9 +1167,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
-     }
+@@ -564,7 +704,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
  
      if (fixup) {
--        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
-+        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale
+         ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
+-            sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
++            sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale
 +#if defined(GGML_LLMP)
-+                   , nullptr, 0, nullptr, -1, tile_y, 0, 0, 0
++            , nullptr, 0, nullptr, -1, tile_y, 0, 0, 0
 +#endif // defined(GGML_LLMP)
-+                   );
-     } else {
--        write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
-+        write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale
-+#if defined(GGML_LLMP)
-+                   , add, stride_col_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
-+#endif // defined(GGML_LLMP)
-+                   );
++            );
+         return;
      }
- }
  
-@@ -1089,7 +1229,10 @@ static __global__ void mul_mat_q(
+@@ -573,12 +717,20 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+         case GGML_TYPE_F32:
+             ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
+                 sum, ids_dst, (float *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+-                glu_op, glu_limit, x_scale, gate_scale);
++                glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++                , add, stride_col_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++                );
+             break;
+         case GGML_TYPE_BF16:
+             ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_BF16>(
+                 sum, ids_dst, (nv_bfloat16 *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+-                glu_op, glu_limit, x_scale, gate_scale);
++                glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++                , add, stride_col_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++                );
+             break;
+         default:
+             __trap(); // the host code allows F32 and BF16 results only
+@@ -659,7 +811,10 @@ static __global__ void mul_mat_q(
          const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-         const uint3 ntj
+         const uint3 ntj, const uint3 ntizw, const ggml_type type_dst
  #if defined(GGML_LLMP)
 -        , const int column_group = 0
 +        , const int column_group = 0,
@@ -247,7 +299,7 @@ index 38ada81..3d3fe94 100644
  #endif // defined(GGML_LLMP)
          ) {
  
-@@ -1203,10 +1346,17 @@ static __global__ void mul_mat_q(
+@@ -781,10 +936,17 @@ static __global__ void mul_mat_q(
          const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
  
          constexpr bool fixup = false;
@@ -255,10 +307,10 @@ index 38ada81..3d3fe94 100644
 +        const float * add_tile = (!ids_dst && add) ? (add + wt*stride_sample_add + zt*stride_channel_add + jt*J*stride_col_add + it*I_dst) : nullptr;
 +#endif // defined(GGML_LLMP)
          mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
-             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
               glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
--             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
-+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z
+-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
++             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst
 +#if defined(GGML_LLMP)
 +             , add_tile, stride_col_add, (!ids_dst ? q8_dst : nullptr), q8_dst_layout, it, col_low, ncols_dst
 +#endif // defined(GGML_LLMP)
@@ -266,7 +318,7 @@ index 38ada81..3d3fe94 100644
          return;
      }
  
-@@ -1294,10 +1444,17 @@ static __global__ void mul_mat_q(
+@@ -863,10 +1025,17 @@ static __global__ void mul_mat_q(
          const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
  
          constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
@@ -274,10 +326,10 @@ index 38ada81..3d3fe94 100644
 +        const float * add_tile = (!ids_dst && add) ? (add + wt*stride_sample_add + zt*stride_channel_add + jt*J*stride_col_add + it*I) : nullptr;
 +#endif // defined(GGML_LLMP)
          mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
-             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
               glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
--             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
-+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop
+-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
++             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst
 +#if defined(GGML_LLMP)
 +             , add_tile, stride_col_add
 +#endif // defined(GGML_LLMP)
@@ -285,27 +337,12 @@ index 38ada81..3d3fe94 100644
  
          kbc += blocks_per_ne00.z;
          kbc -= fastmodulo(kbc, blocks_per_ne00);
-@@ -1553,6 +1710,14 @@ struct mmq_args {
-     int64_t ntj;
-     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
-     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
-+#if defined(GGML_LLMP)
-+    const float * add = nullptr;
-+    int64_t stride_col_add = 0;
-+    int64_t stride_channel_add = 0;
-+    int64_t stride_sample_add = 0;
-+    void * q8_dst = nullptr;
-+    int q8_dst_layout = -1;
-+#endif // defined(GGML_LLMP)
- };
- 
- static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
-@@ -1721,7 +1886,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+@@ -1267,7 +1436,12 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
               blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
               channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
               sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
--             ntj_fd);
-+             ntj_fd
+-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
++             ntj_fd, make_uint3(0, 0, 0), args.type_dst
 +#if defined(GGML_LLMP)
 +             , 0, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
 +             args.q8_dst, args.q8_dst_layout
@@ -314,12 +351,12 @@ index 38ada81..3d3fe94 100644
          return;
      }
  
-@@ -1750,7 +1920,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+@@ -1299,7 +1473,12 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
               blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
               channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
               sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
--             ntj_fd);
-+             ntj_fd
+-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
++             ntj_fd, make_uint3(0, 0, 0), args.type_dst
 +#if defined(GGML_LLMP)
 +             , 0, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
 +             args.q8_dst, args.q8_dst_layout
@@ -327,10 +364,10 @@ index 38ada81..3d3fe94 100644
 +             );
          return;
      }
- 
-@@ -1793,7 +1968,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+ #endif // GGML_USE_HIP
+@@ -1365,7 +1544,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
           sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-          ntj_fd
+          ntj_fd, ntizw_fd, args.type_dst
  #if defined(GGML_LLMP)
 -         , column_group
 +         , column_group, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
@@ -339,10 +376,11 @@ index 38ada81..3d3fe94 100644
           );
  
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index 3b43d24..378e6c1 100644
+index 2186820..6503b4b 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -1,5 +1,8 @@
+@@ -7,6 +7,9 @@
+ #include "common-math.cuh"
  #include "quantize.cuh"
  #include "convert.cuh"
 +#if defined(GGML_LLMP)
@@ -350,8 +388,8 @@ index 3b43d24..378e6c1 100644
 +#endif // defined(GGML_LLMP)
  #include <cstdint>
  
- // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
-@@ -637,6 +640,131 @@ static __global__ void quantize_mmq_q8_1(
+ // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
+@@ -693,6 +696,132 @@ static __global__ void quantize_mmq_q8_1(
      GGML_UNUSED(n_expert_used);
  }
  
@@ -454,14 +492,15 @@ index 3b43d24..378e6c1 100644
 +        const int64_t ne00,
 +        const int64_t sg1, const int64_t sg2, const int64_t sg3,
 +        const int64_t su1, const int64_t su2, const int64_t su3,
-+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, bool force_d2s6) {
 +    GGML_ASSERT(ne00 % 4 == 0);
 +    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 +
 +    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
 +    const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
 +    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-+    switch (mmq_get_q8_1_ds_layout(type_src0)) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    switch (force_d2s6 ? MMQ_Q8_1_DS_LAYOUT_D2S6 : mmq_get_q8_1_ds_layout(type_src0, cc)) {
 +        case MMQ_Q8_1_DS_LAYOUT_D4:
 +            quantize_mmq_q8_1_glu<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(
 +                gate, up, vy, glu_op, glu_limit, ne00, sg1, sg2, sg3, su1, su2, su3, ne0, ne1, ne2);
@@ -484,10 +523,10 @@ index 3b43d24..378e6c1 100644
  // llmp: MXFP8 src1 (GGML_PREC_F8), quantize_mmq_q8_1's grid and block
  // layout. A 32-value block's E8M0 scale is 2^ceil(log2(amax / 448)), so no
 diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
-index d02650b..1f97ec4 100644
+index 91e0399..4479103 100644
 --- a/ggml/src/ggml-cuda/quantize.cuh
 +++ b/ggml/src/ggml-cuda/quantize.cuh
-@@ -131,6 +131,16 @@ void quantize_scatter_mmq_mxfp8_cuda(const float *   x,
+@@ -143,6 +143,16 @@ void quantize_scatter_mmq_mxfp8_cuda(const float *   x,
                                       int64_t         nrows_dst,
                                       int             n_expert_used,
                                       cudaStream_t    stream);
@@ -500,7 +539,7 @@ index d02650b..1f97ec4 100644
 +        int64_t ne00,
 +        int64_t sg1, int64_t sg2, int64_t sg3,
 +        int64_t su1, int64_t su2, int64_t su3,
-+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream, bool force_d2s6 = false);
  #endif // defined(GGML_LLMP)
  
  void quantize_scatter_mmq_q8_1_cuda(const void *    x,

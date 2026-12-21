@@ -83,10 +83,10 @@ static __device__ __forceinline__ void process_owner_tile(
     }
     const int eff_max = kb0_max >= 0 ? kb0_max : kb0_stop;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps,
-        use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, half2, half2, Common && use_logit_softcap>
+        use_logit_softcap, /*bias_indexed=*/false, V_is_K_view, use_sparse, needs_fixup, is_fixup, half2, half2, Common && use_logit_softcap>
         (Q, K, V, mask, indices, sinks, dst, meta, scale, slope, softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V,
-         stride_mask, jt, zt_gqa, kb0_start, kb0_stop, eff_max);
+         stride_mask, fattn_bias_indexed{}, jt, zt_gqa, kb0_start, kb0_stop, eff_max);
 }
 // clang-format on
 // clang-format off

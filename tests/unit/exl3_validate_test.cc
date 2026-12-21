@@ -161,7 +161,10 @@ TEST(Exl3ValidateTest, WeightsNeedACompiledRateAndAlignedTensors) {
   w.svh = 0;
   EXPECT_FALSE(exl3::CheckWeights(w).has_value());
   w = Q();
-  w.svh += 8;  // 8 bytes is the side vectors' minimum
+  w.svh += 8;  // 8-byte aligned: sm_80+ reconstruct_had loads 16-byte uint4 vectors
+  EXPECT_FALSE(exl3::CheckWeights(w).has_value());
+  w = Q();
+  w.suh += 8;  // 8 bytes is suh's minimum
   EXPECT_TRUE(exl3::CheckWeights(w).has_value());
 }
 

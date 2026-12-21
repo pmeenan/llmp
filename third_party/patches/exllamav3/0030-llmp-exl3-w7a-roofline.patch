@@ -179,10 +179,10 @@ index 182bfc5..a05d009 100644
      }
      __syncthreads();
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index 9e3d686..92137ea 100644
+index 176d6c8..29167bd 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -375,7 +375,8 @@ __device__ __forceinline__ void build_runs
+@@ -404,7 +404,8 @@ __device__ __forceinline__ void build_runs
      if (lane == 31) sh_scan[warp] = v;
      __syncthreads();
      int base = 0, total_runs = 0;
@@ -192,7 +192,7 @@ index 9e3d686..92137ea 100644
      {
          if (w < warp) base += sh_scan[w];
          total_runs += sh_scan[w];
-@@ -688,6 +689,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -734,6 +735,7 @@ __device__ __forceinline__ void gemv_tile
                  }
          };
  
@@ -200,7 +200,7 @@ index 9e3d686..92137ea 100644
          const uint2* bp_cur = bp2;
          const half2* a_cur = A2 + a_row0 + static_cast<size_t>(ks0) * 8 + (lane & 3);
          int rem = myn;
-@@ -701,7 +703,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -747,7 +749,7 @@ __device__ __forceinline__ void gemv_tile
                  pf[d][0] = v.x;
                  pf[d][1] = v.y;
                  vec2_slice(bw, a_cur + d * 8);
@@ -209,7 +209,7 @@ index 9e3d686..92137ea 100644
              }
              bp_cur += static_cast<size_t>(K_PF) * slice_stride2;
              a_cur += K_PF * 8;
-@@ -722,7 +724,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -768,7 +770,7 @@ __device__ __forceinline__ void gemv_tile
                      pf[d][1] = v.y;
                  }
                  vec2_slice(bw, a_cur + i * 8);
@@ -218,7 +218,7 @@ index 9e3d686..92137ea 100644
              }
          }
      }
-@@ -1123,8 +1125,8 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1229,8 +1231,8 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
  #endif
      if (p.prepare_inline)
      {
@@ -229,7 +229,7 @@ index 9e3d686..92137ea 100644
          const uint32_t experts = static_cast<uint32_t>(p.n_local);
          const bool has_bias = p.g_bias_base != 0 || p.u_bias_base != 0 || p.d_bias_base != 0;
          const uint64_t b_elem = p.bias_f32 ? 4ULL : 2ULL;
-@@ -1240,23 +1242,35 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1346,23 +1348,35 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      }
      if (!p.a_global)
      {
@@ -275,76 +275,77 @@ index 9e3d686..92137ea 100644
      if (item >= slots * chunks * nproj)
      {
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -1570,17 +1584,21 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+@@ -1654,15 +1668,18 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, nullptr, p.a_global);
      }
  
 +    const int nproj_ep = p.gated ? 2 : 1;
 +    const int ng_ep = p.I / TCOLS;
 +    const int group_ep = (static_cast<int>(blockIdx.x) / (nproj_ep * p.ksplit_a)) % ng_ep;
-     for (int r = 0; r < nrows; ++r)
-     for (int j = 0; j < CPB; ++j)
+     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, then warps 0..nrows-1
+     // execute the last-arrival epilogues simultaneously (ROWS <= WARPS).
+-    const int chunk = group / GPC;
++    const int chunk = group_ep / GPC;
+     __threadfence();
+     __syncthreads();
+     if (threadIdx.x < nrows)
      {
-         const int s = sh_rows[r];
--        const int chunk = (group * CPB + j) / GPC;
-+        const int chunk = (group_ep * CPB + j) / GPC;
+         const int s = sh_rows[threadIdx.x];
+-        const int expected = GPC * nproj * p.ksplit_a;
++        const int expected = GPC * nproj_ep * p.ksplit_a;
          int* const ctr_a_ptr = p.ctr_a + (size_t) s * (p.I / 128) + chunk;
--        if (!arrive_last(ctr_a_ptr, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
-+        if (!arrive_last(ctr_a_ptr, GPC * nproj_ep * p.ksplit_a, &sh_flag)) continue;
-         if (threadIdx.x == 0) *ctr_a_ptr = 0;
-         if (p.dbg & 1) continue;
-         if (warp == 0)
+         const bool last = (atomicAdd(ctr_a_ptr, 1) == expected - 1);
+         if (last) *ctr_a_ptr = 0;
+@@ -1673,6 +1690,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     {
+         __threadfence();
+         const int s = sh_rows[r];
++        const int local_ep = slot_info(p, sh_rows[0]).local;
+         const int col = chunk * 128 + lane * 4;
+         const size_t off = (size_t) s * p.I + col;
+         const size_t pstride = (size_t) (p.bsz * p.topk) * p.I;
+@@ -1693,16 +1711,16 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         float u0, u1, u2, u3;
+         load_sum(p.gu_u, u0, u1, u2, u3);
+         had128(u0, u1, u2, u3, lane);
+-        scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+-        if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
++        scale_h4(((const half*) p.u_svh[local_ep]) + col, u0, u1, u2, u3);
++        if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local_ep], p.bias_f32, col, I_lim, u0, u1, u2, u3);
+ 
+         float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
+         if (p.gated)
          {
-+            const int local_ep = slot_info(p, sh_rows[0]).local;
-             const int col = chunk * 128 + lane * 4;
-             const size_t off = (size_t) s * p.I + col;
-             const size_t pstride = (size_t) (p.bsz * p.topk) * p.I;
-@@ -1601,16 +1619,16 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-             float u0, u1, u2, u3;
-             load_sum(p.gu_u, u0, u1, u2, u3);
-             had128(u0, u1, u2, u3, lane);
--            scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
--            if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
-+            scale_h4(((const half*) p.u_svh[local_ep]) + col, u0, u1, u2, u3);
-+            if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local_ep], p.bias_f32, col, I_lim, u0, u1, u2, u3);
- 
-             float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
-             if (p.gated)
-             {
-                 load_sum(p.gu_g, g0, g1, g2, g3);
-                 had128(g0, g1, g2, g3, lane);
--                scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
--                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
-+                scale_h4(((const half*) p.g_svh[local_ep]) + col, g0, g1, g2, g3);
-+                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local_ep], p.bias_f32, col, I_lim, g0, g1, g2, g3);
-             }
- 
-             float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
-@@ -1625,7 +1643,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 if (col + 3 >= I_lim) a3 = 0.0f;
-             }
- 
--            scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
-+            scale_h4(((const half*) p.d_suh[local_ep]) + col, a0, a1, a2, a3);
-             had128(a0, a1, a2, a3, lane);
-             store_h4(p.act_out + off, a0, a1, a2, a3);
+             load_sum(p.gu_g, g0, g1, g2, g3);
+             had128(g0, g1, g2, g3, lane);
+-            scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
+-            if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
++            scale_h4(((const half*) p.g_svh[local_ep]) + col, g0, g1, g2, g3);
++            if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local_ep], p.bias_f32, col, I_lim, g0, g1, g2, g3);
          }
-@@ -1701,13 +1719,14 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+ 
+         float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
+@@ -1717,7 +1735,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+             if (col + 3 >= I_lim) a3 = 0.0f;
+         }
+ 
+-        scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
++        scale_h4(((const half*) p.d_suh[local_ep]) + col, a0, a1, a2, a3);
+         had128(a0, a1, a2, a3, lane);
+         store_h4(p.act_out + off, a0, a1, a2, a3);
+     }
+@@ -1792,9 +1810,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+                                   k_begin, k_end, p.Ho / 16, group, sh_red);
      }
  
 +    const int group_ep = (static_cast<int>(blockIdx.x) / p.ksplit_b) % (p.Ho / TCOLS);
-     bool did_write = false;
-     for (int r = 0; r < nrows; ++r)
-     for (int j = 0; j < CPB; ++j)
-     {
-         const int s = sh_rows[r];
-         const int row = s / p.topk;
--        const int chunk = (group * CPB + j) / GPC;
-+        const int chunk = (group_ep * CPB + j) / GPC;
- 
-         // Active slots of this token: the number of arrivals to expect for (row, chunk).
-         // arrive_last reads `expected` only on thread 0, so no shared broadcast or extra barrier is needed.
+     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, immediate exit if
+     // no row arrived last (the common case).
+-    const int chunk = group / GPC;
++    const int chunk = group_ep / GPC;
+     __threadfence();
+     __syncthreads();
+     if (threadIdx.x < nrows)
 diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
 index 0bce102..b75e6bf 100644
 --- a/llmp/llmp_exl3_kernels.cu

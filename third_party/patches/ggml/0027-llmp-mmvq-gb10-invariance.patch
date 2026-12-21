@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index d761c21..e05f08b 100644
+index 0922744..030bf0b 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -622,6 +622,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+@@ -651,6 +651,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
          }
      }
      if (table_id == MMVQ_PARAMETERS_GB10) {
@@ -17,7 +17,7 @@ index d761c21..e05f08b 100644
          const int generic = calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
          // Only worth the wider block when it actually retires the K loop in half the trips (Observation)
          if (ncols_dst == 1 && !small_k && halve_iters) {
-@@ -1287,30 +1295,41 @@ static void mul_mat_vec_q_moe_launch(
+@@ -1297,42 +1305,55 @@ static void mul_mat_vec_q_moe_launch(
          const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
          const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
          const uint32_t ncols_dst, const uint32_t ids_stride,
@@ -31,21 +31,9 @@ index d761c21..e05f08b 100644
 -    const dim3 block_dims(warp_size, ncols_dst);
 -    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 -
-     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
- 
--    if (has_fusion) {
--        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
--            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
--            stride_row_x, stride_col_y, stride_col_dst,
--            stride_channel_x, stride_channel_y, stride_channel_dst,
--            ncols_dst, ids_stride);
--    } else {
--        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
--            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
--            stride_row_x, stride_col_y, stride_col_dst,
--            stride_channel_x, stride_channel_y, stride_channel_dst,
--            ncols_dst, ids_stride);
+     const bool has_fusion = mmvq_has_fusion(fusion);
++    const size_t ts_dst = ggml_type_size(type_dst);
++
 +    const uint32_t max_batch = static_cast<uint32_t>(get_mmvq_mmid_max_batch(type, cc));
 +    GGML_ASSERT(max_batch > 0);
 +    for (uint32_t col = 0; col < ncols_dst; col += max_batch) {
@@ -54,28 +42,66 @@ index d761c21..e05f08b 100644
 +        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 +        const void * vy_chunk = ((const block_q8_1 *) vy) + static_cast<size_t>(col) * stride_col_y;
 +        const int32_t * ids_chunk = ids + static_cast<size_t>(col) * ids_stride;
-+        float * dst_chunk = dst + static_cast<size_t>(col) * stride_col_dst;
++        void * dst_chunk = static_cast<char *>(dst) + static_cast<size_t>(col) * stride_col_dst * ts_dst;
 +        ggml_cuda_mm_fusion_args_device fusion_chunk = fusion;
 +        if (fusion_chunk.shared_dst != nullptr) {
-+            fusion_chunk.shared_dst += static_cast<size_t>(col) * fusion_chunk.shared_stride_col_dst;
++            fusion_chunk.shared_dst = static_cast<char *>(fusion_chunk.shared_dst) + static_cast<size_t>(col) * fusion_chunk.shared_stride_col_dst * ts_dst;
 +        }
-+        if (has_fusion) {
-+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-+                vx, vy_chunk, ids_chunk, fusion_chunk, dst_chunk, ncols_x, nchannels_y, nrows_x,
+ 
+-    const auto launch = [&](auto kernel, auto * dst_d) {
+-        ggml_cuda_kernel_launch(kernel, launch_params,
+-            vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
+-            stride_row_x, stride_col_y, stride_col_dst,
+-            stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride);
+-    };
++        const auto launch = [&](auto kernel, auto * dst_d) {
++            ggml_cuda_kernel_launch(kernel, launch_params,
++                vx, vy_chunk, ids_chunk, fusion_chunk, dst_d, ncols_x, nchannels_y, nrows_x,
 +                stride_row_x, stride_col_y, stride_col_dst,
 +                stride_channel_x, stride_channel_y, stride_channel_dst,
 +                chunk, ids_stride);
-+        } else {
-+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-+                vx, vy_chunk, ids_chunk, fusion_chunk, dst_chunk, ncols_x, nchannels_y, nrows_x,
-+                stride_row_x, stride_col_y, stride_col_dst,
-+                stride_channel_x, stride_channel_y, stride_channel_dst,
-+                chunk, ids_stride);
++        };
+ 
+-    switch (type_dst) {
+-        case GGML_TYPE_F32:
+-            if (has_fusion) {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+-            } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+-            }
+-            break;
+-        case GGML_TYPE_BF16:
+-            if (has_fusion) {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            }
+-            break;
+-        default:
+-            GGML_ABORT("fatal error");
++        switch (type_dst) {
++            case GGML_TYPE_F32:
++                if (has_fusion) {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst_chunk);
++                } else {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst_chunk);
++                }
++                break;
++            case GGML_TYPE_BF16:
++                if (has_fusion) {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst_chunk);
++                } else {
++                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst_chunk);
++                }
++                break;
++            default:
++                GGML_ABORT("fatal error");
 +        }
      }
  }
  
-@@ -1326,7 +1345,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1348,7 +1369,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
          const int requested_device, ggml_cuda_mmvq_dispatch_record * record, const bool execute) {
  
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
@@ -87,7 +113,7 @@ index d761c21..e05f08b 100644
  
      const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
      const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
-@@ -1405,7 +1428,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1427,7 +1452,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
          return idle * 8 <= iters_wide * 2;
      };
  
@@ -102,8 +128,8 @@ index d761c21..e05f08b 100644
          // Multi-token MUL_MAT_ID path - dedicated MoE kernel
          if (record != nullptr) {
              return; // descriptor API is limited to the ordinary dense MMVQ family
-@@ -1414,7 +1444,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+@@ -1436,7 +1468,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+             vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
              stride_row_x, stride_col_y, stride_col_dst,
              stride_channel_x, stride_channel_y, stride_channel_dst,
 -            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
@@ -111,7 +137,7 @@ index d761c21..e05f08b 100644
          return;
      }
  
-@@ -1683,7 +1713,11 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1720,7 +1752,11 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -122,4 +148,4 @@ index d761c21..e05f08b 100644
 +#endif // defined(GGML_LLMP)
  
      const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
-     float         *  dst_d =       (float         *)  dst->data;
+     void          *  dst_d =                           dst->data;

@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 9def1c8..cb2b9b5 100644
+index 919024d..00b62c6 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -48,7 +48,7 @@

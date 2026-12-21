@@ -257,7 +257,7 @@ std::expected<void, KernelFailure> CheckWeights(const Weights& w) {
   }
   for (const auto& [range, alignment] :
        {std::pair{TrellisRange(w), std::uint64_t{16}}, std::pair{SuhRange(w), std::uint64_t{8}},
-        std::pair{SvhRange(w), std::uint64_t{8}}}) {
+        std::pair{SvhRange(w), std::uint64_t{16}}}) {
     if (auto checked = CheckRange(range, alignment); !checked) {
       return checked;
     }
@@ -710,9 +710,9 @@ std::expected<void, KernelFailure> CheckReconstruct(const ReconstructOperands& o
   const Range w{
       "w", o.w,
       Half(static_cast<std::uint64_t>(o.weights.k) * static_cast<std::uint64_t>(o.columns))};
-  // reconstruct_kernel stores 16-byte vectors, reconstruct_had_kernel
-  // 8-byte ones; the reconstruction GEMM reads w with 16-byte alignment
-  // (exl3-recon-pin.json), so both need 16.
+  // Both reconstruct_kernel and reconstruct_had_kernel (sm_80+) load/store
+  // 16-byte vectors (uint4) and the reconstruction GEMM reads w with 16-byte
+  // alignment (exl3-recon-pin.json), so both need 16.
   if (auto checked = CheckRange(w, 16); !checked) {
     return checked;
   }

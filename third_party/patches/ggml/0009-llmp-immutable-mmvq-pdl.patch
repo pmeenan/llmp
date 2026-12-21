@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 9660ee3..8b7eb63 100644
+index 01fd89c..eb7921a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -727,7 +727,7 @@ static __global__ void mul_mat_vec_q(
+@@ -776,7 +776,7 @@ static __global__ void mul_mat_vec_q(
          uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
          const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -11,7 +11,7 @@ index 9660ee3..8b7eb63 100644
      const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
      const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
      const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-@@ -760,6 +760,24 @@ static __global__ void mul_mat_vec_q(
+@@ -809,6 +809,24 @@ static __global__ void mul_mat_vec_q(
      uint32_t channel_y;
      uint32_t sample_dst;
  
@@ -36,7 +36,7 @@ index 9660ee3..8b7eb63 100644
      ggml_cuda_pdl_sync();
      sample_dst = blockIdx.z;
      if (ncols_dst == 1 && ids) {
-@@ -897,6 +915,13 @@ static __global__ void mul_mat_vec_q(
+@@ -983,6 +1001,13 @@ static __global__ void mul_mat_vec_q(
          }
      }
  
@@ -50,34 +50,7 @@ index 9660ee3..8b7eb63 100644
      __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
      [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
  
-@@ -1174,7 +1199,7 @@ static void mul_mat_vec_q_switch_fusion(
-         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
-         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
--        const uint32_t ids_stride, cudaStream_t stream) {
-+        const uint32_t ids_stride, cudaStream_t stream, const bool immutable_weights) {
- 
-     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
-@@ -1184,7 +1209,7 @@ static void mul_mat_vec_q_switch_fusion(
-             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
-                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
--                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, immutable_weights);
-             return;
-         }
-     }
-@@ -1195,7 +1220,7 @@ static void mul_mat_vec_q_switch_fusion(
-     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
-         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
--        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, immutable_weights);
- }
- 
- template <ggml_type type>
-@@ -1239,7 +1264,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1314,7 +1339,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -86,79 +59,16 @@ index 9660ee3..8b7eb63 100644
  
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
      GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
-@@ -1352,7 +1377,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
--                    stream);
-+                    stream, immutable_weights);
-             };
+@@ -1426,7 +1451,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         ggml_cuda_kernel_launch(kernel, launch_params,
+             vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+             channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, immutable_weights);
+     };
  
-             if (should_use_small_k(c_ncols_dst)) {
-@@ -1369,7 +1394,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 3: {
-             constexpr int c_ncols_dst = 3;
-@@ -1377,7 +1402,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 4: {
-             constexpr int c_ncols_dst = 4;
-@@ -1385,7 +1410,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 5: {
-             constexpr int c_ncols_dst = 5;
-@@ -1393,7 +1418,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 6: {
-             constexpr int c_ncols_dst = 6;
-@@ -1401,7 +1426,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 7: {
-             constexpr int c_ncols_dst = 7;
-@@ -1409,7 +1434,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         case 8: {
-             constexpr int c_ncols_dst = 8;
-@@ -1417,7 +1442,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
-             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
--                 dims.first, dims.second, 0, ids_stride, stream);
-+                 dims.first, dims.second, 0, ids_stride, stream, immutable_weights);
-         } break;
-         default:
-             GGML_ABORT("fatal error");
-@@ -1430,145 +1455,145 @@ static void mul_mat_vec_q_switch_type(
+     if (ncols_dst == 1) {
+@@ -1468,157 +1493,157 @@ static void mul_mat_vec_q_switch_type(
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -167,168 +77,182 @@ index 9660ee3..8b7eb63 100644
      switch (type_x) {
          case GGML_TYPE_Q1_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
+             break;
+         case GGML_TYPE_TQ1_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_TQ1_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
+             break;
+         case GGML_TYPE_TQ2_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_TQ2_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q2_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_0>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q4_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_0>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q4_1:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_1>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q5_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_0>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q5_1:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_1>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q8_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q8_0>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_MXFP4:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_MXFP4>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_NVFP4:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_NVFP4>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q2_K:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_K>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q3_K:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q3_K>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q4_K:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q5_K:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_K>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_Q6_K:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q6_K>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ2_XXS:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XXS>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ2_XS:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XS>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ2_S:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_S>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ3_XXS:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_XXS>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ1_S:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_S>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ1_M:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_M>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ4_NL:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_NL>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ4_XS:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_XS>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          case GGML_TYPE_IQ3_S:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_S>
-                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 -                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 +                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, immutable_weights);
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -1718,7 +1743,7 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1775,7 +1800,7 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
@@ -337,20 +261,20 @@ index 9660ee3..8b7eb63 100644
  
      const int64_t ne00 = src0->ne[0];
      const int64_t row_diff = row_high - row_low;
-@@ -1740,7 +1765,7 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1797,7 +1822,7 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
-         src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
+         src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, row_diff, stride_row_x, stride_col_y, nrows_dst,
 -        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 +        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream, immutable_weights);
  
      GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
  }
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 5605bf7..dc301f1 100644
+index 0fbe23d..ae673dc 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -15,4 +15,6 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -16,4 +16,6 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,

@@ -16,10 +16,10 @@ files llmpalooza compiles (third_party/patches/exllamav3/0002-llmp-build.patch):
   with GCC, which only warns).
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index f76d8c4..e173d48 100644
+index 77e2bed..ebf8435 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -228,11 +228,13 @@ void exl3_gemm_kernel_inner
+@@ -230,11 +230,13 @@ void exl3_gemm_kernel_inner
      // TILEBLOCKS_M == 1 (dense / decode): A fragments double-buffered across the fragment stages,
      // as before. TILEBLOCKS_M > 1 (fused MoE prefill tiles): one A fragment per 16-row block,
      // single-buffered, so the row fragments fit alongside the prefetched B fragments
@@ -38,12 +38,12 @@ index f76d8c4..e173d48 100644
  
      auto advance2 = [&] ()
 diff --git a/exllamav3/exllamav3_ext/util.cuh b/exllamav3/exllamav3_ext/util.cuh
-index 30370ed..09b8262 100644
+index ed6e732..bb966ff 100644
 --- a/exllamav3/exllamav3_ext/util.cuh
 +++ b/exllamav3/exllamav3_ext/util.cuh
-@@ -4,7 +4,8 @@
- #include <cuda_fp16.h>
+@@ -6,7 +6,8 @@
  #include <cuda_bf16.h>
+ #endif
  #include <cublas_v2.h>
 -#include <c10/util/Exception.h>
 +// llmpalooza: upstream's <c10/util/Exception.h> (Torch) is not included; it
@@ -51,7 +51,7 @@ index 30370ed..09b8262 100644
  
  typedef struct __align__(8) half4
  {
-@@ -90,18 +91,12 @@ union half_uint16
+@@ -94,18 +95,12 @@ union half_uint16
      __device__ half_uint16() : as_uint16(0) {}
  };
  
@@ -76,7 +76,7 @@ index 30370ed..09b8262 100644
  
  inline const char* cublasGetErrorString(cublasStatus_t status) {
      switch (status) {
-@@ -122,11 +117,8 @@ inline const char* cublasGetErrorString(cublasStatus_t status) {
+@@ -126,11 +121,8 @@ inline const char* cublasGetErrorString(cublasStatus_t status) {
      }
  }
  

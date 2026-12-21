@@ -396,8 +396,10 @@ TEST(PackagingManPage, ExistsWithSpdxHeaderAndCoreCommands) {
   ASSERT_TRUE(std::filesystem::is_regular_file(man));
   std::ifstream in(man);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // REUSE-IgnoreStart
   EXPECT_THAT(text, HasSubstr("SPDX-FileCopyrightText:"));
   EXPECT_THAT(text, HasSubstr("SPDX-License-Identifier: Apache-2.0"));
+  // REUSE-IgnoreEnd
   EXPECT_THAT(text, HasSubstr(".TH LLMP 1"));
   EXPECT_THAT(text, HasSubstr("service update"));
   EXPECT_THAT(text, HasSubstr("client skill"));

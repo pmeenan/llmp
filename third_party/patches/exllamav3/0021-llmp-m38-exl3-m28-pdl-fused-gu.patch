@@ -1,3 +1,5 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index 9232eb4..67e954b 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 @@ -4,15 +4,20 @@
@@ -40,7 +42,7 @@
  
  #include <cuda_fp16.h>
  #include <cstdint>
-@@ -44,6 +49,16 @@
+@@ -44,6 +49,16 @@ constexpr int kFold = 4;
  constexpr int kThreads = kWk * 32;  // 256
  constexpr float kRScale = 0.088388347648f;  // 1/sqrt(128)
  
@@ -57,7 +59,7 @@
  template <int cb>
  __device__ __forceinline__ void dq8_regs_8bits(uint32_t u0, uint32_t u1, uint32_t u2,
                                                 FragB& f0, FragB& f1)
-@@ -110,10 +125,13 @@
+@@ -110,10 +125,13 @@ __device__ __forceinline__ void store_h4(half* p, float v0, float v1, float v2,
      *reinterpret_cast<uint2*>(p) = u;
  }
  
@@ -72,7 +74,7 @@
      const int ks = blockIdx.x % p.ksplit;
      const int global_group = blockIdx.x / p.ksplit;
  
-@@ -147,24 +165,47 @@
+@@ -147,24 +165,47 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      const int myn = max(0, min(chunk, k_end - ks0));
  
      const int ntiles = sib_n >> 4;
@@ -104,7 +106,10 @@
 -            if (d < myn)
 +            #pragma unroll
 +            for (int d = 0; d < kPf; ++d)
-+            {
+             {
+-                const uint2* p0 = bp + (size_t)d * slice_stride2;
+-                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0));
+-                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + 32));
 +                if (d < myn)
 +                {
 +                    const uint2* p0 = bp2 + (size_t)d * slice_stride2;
@@ -120,10 +125,7 @@
 +        {
 +            #pragma unroll
 +            for (int d = 0; d < kPf; ++d)
-             {
--                const uint2* p0 = bp + (size_t)d * slice_stride2;
--                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0));
--                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + 32));
++            {
 +                if (d < myn)
 +                {
 +                    const uint32_t* p0 = bp32 + (size_t)d * slice_stride32;
@@ -132,17 +134,17 @@
              }
          }
      }
-@@ -174,21 +215,43 @@
+@@ -174,21 +215,43 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
  
      extern __shared__ uint32_t smem_dyn[];
      half* sh_A = reinterpret_cast<half*>(smem_dyn);
 -    __shared__ float sh_red[kWkk][128];
 +    __shared__ StageSmem<bits> sh_stage_box;
 +    __shared__ int sh_is_last;
++
++    const int m_rows = multi_row ? p.size_m : 1;
  
 -    // Rotate A with suh[sib] into CTA-local sh_A (zero A_had DRAM traffic).
-+    const int m_rows = multi_row ? p.size_m : 1;
-+
 +    // Rotate A[0..m_rows-1] with suh[sib] into CTA-local sh_A (zero A_had DRAM traffic).
      {
          const half* x_ptr = reinterpret_cast<const half*>(p.x);
@@ -185,7 +187,7 @@
          }
      }
      __syncthreads();
-@@ -198,94 +261,188 @@
+@@ -198,94 +261,188 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
  #endif
  
@@ -324,13 +326,7 @@
 +            return __ldcs(ptr);
 +#endif
 +        };
- 
--            const int a_col = (ks0 + i) * 8 + (lane & 3);
--            FragB a01, a23;
--            a01[0] = r0_ok ? sh_A2[a_col] : hzero;
--            a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
--            a01[1] = hzero;
--            a23[1] = hzero;
++
 +        uint32_t pf[kPf][3];
 +        #pragma unroll
 +        for (int d = 0; d < kPf; ++d)
@@ -338,7 +334,13 @@
 +                #pragma unroll
 +                for (int l = 0; l < 3; ++l)
 +                    pf[d][l] = ld_b32(d, l);
-+
+ 
+-            const int a_col = (ks0 + i) * 8 + (lane & 3);
+-            FragB a01, a23;
+-            a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+-            a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+-            a01[1] = hzero;
+-            a23[1] = hzero;
 +        const DqLaneMeta<6, false> dq_meta(lane);
 +        uint32_t* stage = sh_stage_box.data[warp];
  
@@ -432,7 +434,7 @@
          #pragma unroll
          for (int t = 0; t < kWnt; ++t)
              #pragma unroll
-@@ -302,55 +459,129 @@
+@@ -302,55 +459,129 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      cudaTriggerProgrammaticLaunchCompletion();
  #endif
  
@@ -595,38 +597,40 @@
          }
      }
  }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 88cbfe0..0eec183 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -394,7 +394,8 @@
+@@ -430,7 +430,8 @@ __device__ __forceinline__ void gemv_tile
+     int k_end,
      int ntiles,
      int group,                          // block column group of tile_cols<WIDE>() columns
-     float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (unused when WKK == 1)
--    uint32_t* __restrict__ sh_stage     // [CTA_WK][STAGE_WORDS], staged widths only
-+    uint32_t* __restrict__ sh_stage,    // [CTA_WK][STAGE_WORDS], staged widths only
+-    float* __restrict__ sh_red          // [WKK][ROWS][TCOLS] (also aliases double-buffered sh_stage)
++    float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (also aliases double-buffered sh_stage)
 +    float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
  )
  {
-     constexpr bool REG = HALF ? false : tile_reg<bits>();
-@@ -577,7 +578,8 @@
+     constexpr bool REG = HALF ? false : tile_reg<bits, WIDE>();
+@@ -674,7 +675,8 @@ __device__ __forceinline__ void gemv_tile
          {
              const int c0 = 2 * (lane & 3);
-             const int base_col = group * TCOLS + wn * COLS;
+             const int base_col = group * TCOLS + wn * WCOLS;
 -            const size_t row_off = TO_SMEM ? (size_t) r0 * TCOLS : (size_t) rows[r0] * c_stride;
 +            const bool to_smem_now = TO_SMEM && (sh_dst != nullptr);
 +            const size_t row_off = to_smem_now ? (size_t) r0 * TCOLS : (size_t) rows[r0] * c_stride;
              #pragma unroll
-             for (int t = 0; t < WNT; ++t)
+             for (int t = 0; t < WNT_; ++t)
                  #pragma unroll
-@@ -586,8 +588,21 @@
+@@ -683,8 +685,21 @@ __device__ __forceinline__ void gemv_tile
                      const int col = t * 16 + f * 8 + c0;
                      if constexpr (TO_SMEM)
                      {
--                        ((float*) C)[row_off + wn * COLS + col + 0] = acc0[t][f].x;
--                        ((float*) C)[row_off + wn * COLS + col + 1] = acc0[t][f].y;
+-                        ((float*) C)[row_off + wn * WCOLS + col + 0] = acc0[t][f].x;
+-                        ((float*) C)[row_off + wn * WCOLS + col + 1] = acc0[t][f].y;
 +                        if (sh_dst != nullptr)
 +                        {
-+                            sh_dst[row_off + wn * COLS + col + 0] = acc0[t][f].x;
-+                            sh_dst[row_off + wn * COLS + col + 1] = acc0[t][f].y;
++                            sh_dst[row_off + wn * WCOLS + col + 0] = acc0[t][f].x;
++                            sh_dst[row_off + wn * WCOLS + col + 1] = acc0[t][f].y;
 +                        }
 +                        else if (c_f32)
 +                        {
@@ -641,7 +645,7 @@
                      }
                      else if (c_f32)
                      {
-@@ -630,7 +645,16 @@
+@@ -727,7 +742,16 @@ __device__ __forceinline__ void gemv_tile
                  sum += sh_red[(j * ROWS + r) * TCOLS + c];
              if constexpr (TO_SMEM)
              {
@@ -659,7 +663,7 @@
              }
              else
              {
-@@ -821,12 +845,14 @@
+@@ -931,8 +955,10 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
          if (p.fused_gu)
          {
              const int item = blockIdx.x;
@@ -672,33 +676,29 @@
              int nrows = 0;
              if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
              {
--                if (!p.a_global && run_idx < p.bsz * p.topk && run_idx % p.topk == 0)
-+                if (!p.a_global && ks == 0 && run_idx < p.bsz * p.topk && run_idx % p.topk == 0)
-                 {
-                     const int row = run_idx / p.topk;
-                     if (token_active_slots(p, row) == 0)
-@@ -840,8 +866,14 @@
+@@ -943,8 +969,14 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
              }
              const int local = slot_info(p, sh_rows[0]).local;
              const int kslices_all = p.Hi / 16;
+-
+-            // Pass 1: gate -> sh_gate[ROWS][128]
 +            const int k_begin = kslices_all * ks / p.ksplit_a;
 +            const int k_end = kslices_all * (ks + 1) / p.ksplit_a;
 +            const int c_begin = k_begin >> 3;
 +            const int c_end = (k_end + 7) >> 3;
 +            const bool ksplit_multi = p.ksplit_a > 1;
 +            const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
- 
--            // Pass 1: gate -> sh_gate[ROWS][128]
++
 +            // Pass 1: gate -> sh_gate[ROWS][128] (ksplit_a == 1) or p.gu_g + part (ksplit_a > 1)
              {
                  const half2* A2;
                  size_t a_stride2;
-@@ -854,19 +886,21 @@
+@@ -957,19 +989,21 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
                  {
                      const SlotInfo si = slot_info(p, sh_rows[0]);
                      const half* suh = (const half*) p.g_suh[local];
--                    for (int c = warp; c < p.Hi / 128; c += WK)
-+                    for (int c = c_begin + warp; c < c_end; c += WK)
+-                    for (int c = warp; c < p.Hi / 128; c += WARPS)
++                    for (int c = c_begin + warp; c < c_end; c += WARPS)
                          rotate_chunk(p, si.row, suh, c, sh_A, lane);
                      __syncthreads();
                      A2 = (const half2*) sh_A;
@@ -706,10 +706,10 @@
                  }
                  const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
 -                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_gate, 128, true,
--                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
+-                                                      0, kslices_all, p.I / 16, group, sh_red);
 +                void* C_g = (void*) (((char*) p.gu_g) + part);
 +                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-+                                                      k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++                                                      k_begin, k_end, p.I / 16, group, sh_red,
 +                                                      ksplit_multi ? nullptr : sh_gate);
                  __syncthreads();
              }
@@ -719,12 +719,12 @@
              {
                  const half2* A2;
                  size_t a_stride2;
-@@ -879,33 +913,68 @@
+@@ -982,33 +1016,68 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
                  {
                      const SlotInfo si = slot_info(p, sh_rows[0]);
                      const half* suh = (const half*) p.u_suh[local];
--                    for (int c = warp; c < p.Hi / 128; c += WK)
-+                    for (int c = c_begin + warp; c < c_end; c += WK)
+-                    for (int c = warp; c < p.Hi / 128; c += WARPS)
++                    for (int c = c_begin + warp; c < c_end; c += WARPS)
                          rotate_chunk(p, si.row, suh, c, sh_A, lane);
                      __syncthreads();
                      A2 = (const half2*) sh_A;
@@ -732,27 +732,27 @@
                  }
                  const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
 -                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_red, 128, true,
--                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
+-                                                      0, kslices_all, p.I / 16, group, sh_red);
 -                __syncthreads();
 +                void* C_u = (void*) (((char*) p.gu_u) + part);
 +                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-+                                                      k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++                                                      k_begin, k_end, p.I / 16, group, sh_red,
 +                                                      ksplit_multi ? nullptr : sh_red);
 +                if (!ksplit_multi) __syncthreads();
-             }
- 
--            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16), zero DRAM gu_g/gu_u, zero atomics
++            }
++
 +            if (ksplit_multi)
 +            {
-+                if (!arrive_last(p.ctr_a + (size_t) sh_rows[0] * (p.I / 128) + group, p.ksplit_a, &sh_flag))
++                if (!arrive_last(p.ctr_a + (size_t) sh_rows[0] * (p.I / 128) + group, p.ksplit_a, &sh_last[0]))
 +                {
 +#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
 +                    cudaTriggerProgrammaticLaunchCompletion();
 +#endif
 +                    return;
 +                }
-+            }
-+
+             }
+ 
+-            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16), zero DRAM gu_g/gu_u, zero atomics
 +            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16)
              if (!(p.dbg & 1) && warp < nrows)
              {
@@ -797,53 +797,22 @@
                  had128(g0, g1, g2, g3, lane);
                  scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
                  if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
-@@ -974,7 +1043,9 @@
+@@ -1068,7 +1137,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
          // bsz 1: every run is a single slot; rotate its input into shared memory here. A zero
          // row stride makes the tile read it whatever the slot index (which still selects the C row)
          const SlotInfo si = slot_info(p, sh_rows[0]);
--        for (int c = warp; c < p.Hi / 128; c += WK)
+-        for (int c = warp; c < p.Hi / 128; c += WARPS)
 +        const int c_begin = k_begin >> 3;
 +        const int c_end = (k_end + 7) >> 3;
-+        for (int c = c_begin + warp; c < c_end; c += WK)
++        for (int c = c_begin + warp; c < c_end; c += WARPS)
              rotate_chunk(p, si.row, suh, c, sh_A, lane);
          __syncthreads();
          A2 = (const half2*) sh_A;
---- a/llmp/llmp_exl3_kernels.h
-+++ b/llmp/llmp_exl3_kernels.h
-@@ -66,12 +66,13 @@
- // (quant/exl3_gemv_kernel.cuh).
- int GemvMaxRows();
- 
--// Non-cooperative, PDL-enabled 128-column K = 8 decode GEMV kernel
--// (quant/exl3_gemv_128_pdl.cuh) for M == 1, size_k <= 16384, 1..4 siblings
-+// Non-cooperative, PDL-enabled 128-column K = 6 and K = 8 decode GEMV kernel
-+// (quant/exl3_gemv_128_pdl.cuh) for M = 1..8 (M * size_k * 2 <= 32768), 1..4 siblings
- // passed by value (zero PrepareSiblingTablesKernel, zero A_had DRAM traffic).
- struct Gemv128PdlArgs {
-   const void* x = nullptr;
-   void* locks = nullptr;
-+  int size_m = 1;
-   int size_k = 0;
-   int count = 0;
-   int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
-@@ -83,9 +84,12 @@
-   int size_n[4] = {};
-   int group_offset[4] = {};
- };
-+// Configures preferred shared-memory carveout for multi-row PDL GEMV kernels
-+// before any stream capture so 2 CTAs/SM fit up to M * size_k * 2 = 32 KiB.
-+void Gemv128PdlPrepare();
- // Launches exl3_gemv_128_pdl_kernel on `stream`. 0 when queued; 1 when
--// arguments or codebook are unsupported (nothing queued); 2 on launch failure.
--int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int codebook, bool fp32, int sms,
-+// arguments, rate or codebook are unsupported (nothing queued); 2 on launch failure.
-+int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int bits, int codebook, bool fp32, int sms,
-                      std::uint64_t lock_bytes, void* stream);
- 
- // The fused decode MoE of upstream's exl3_moe_coop (quant/exl3_moe_coop_kernel.cuh,
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 5a34907..7c07b9c 100644
 --- a/llmp/llmp_exl3_kernels.cu
 +++ b/llmp/llmp_exl3_kernels.cu
-@@ -197,34 +197,48 @@
+@@ -197,34 +197,48 @@ int GemvMaxRows() { return EXL3_GEMV_MAX_M; }
  
  namespace {
  
@@ -905,7 +874,7 @@
      const int max_ks_k = std::max(1, kslices / 10);
      const int max_ks = std::max(1, std::min(std::min(max_ks_k, max_ks_locks), 8));
      int best_ks = 1;
-@@ -277,12 +291,33 @@
+@@ -277,12 +291,33 @@ bool KernelSupportsPdl(const void* kernel) {
  
  }  // namespace
  
@@ -944,7 +913,7 @@
          return 1;
      }
      Gemv128PdlArgs p = in_args;
-@@ -298,13 +333,14 @@
+@@ -298,13 +333,14 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int codebook, bool fp32, int
      p.total_groups = total_groups;
      const int kslices = p.size_k / 16;
      if (p.ksplit <= 0) {
@@ -961,7 +930,7 @@
          if (p.ksplit > kslices || (p.ksplit > 1 && (p.locks == nullptr || need_bytes > lock_bytes))) {
              return 1;
          }
-@@ -312,7 +348,10 @@
+@@ -312,7 +348,10 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int codebook, bool fp32, int
      if (p.ksplit > 1 && p.locks == nullptr) p.ksplit = 1;
  
      const unsigned grid = static_cast<unsigned>(total_groups * p.ksplit);
@@ -973,9 +942,46 @@
      const auto stream = static_cast<cudaStream_t>(stream_handle);
      void* kargs[] = {static_cast<void*>(&p)};
      cudaError_t err = cudaSuccess;
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 4ca028c..e6e8ca7 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -66,12 +66,13 @@ int GemmShapeSharedMemory(int shape, int bits, bool half_bit = false, bool shmem
+ // (quant/exl3_gemv_kernel.cuh).
+ int GemvMaxRows();
+ 
+-// Non-cooperative, PDL-enabled 128-column K = 8 decode GEMV kernel
+-// (quant/exl3_gemv_128_pdl.cuh) for M == 1, size_k <= 16384, 1..4 siblings
++// Non-cooperative, PDL-enabled 128-column K = 6 and K = 8 decode GEMV kernel
++// (quant/exl3_gemv_128_pdl.cuh) for M = 1..8 (M * size_k * 2 <= 32768), 1..4 siblings
+ // passed by value (zero PrepareSiblingTablesKernel, zero A_had DRAM traffic).
+ struct Gemv128PdlArgs {
+   const void* x = nullptr;
+   void* locks = nullptr;
++  int size_m = 1;
+   int size_k = 0;
+   int count = 0;
+   int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
+@@ -83,9 +84,12 @@ struct Gemv128PdlArgs {
+   int size_n[4] = {};
+   int group_offset[4] = {};
+ };
++// Configures preferred shared-memory carveout for multi-row PDL GEMV kernels
++// before any stream capture so 2 CTAs/SM fit up to M * size_k * 2 = 32 KiB.
++void Gemv128PdlPrepare();
+ // Launches exl3_gemv_128_pdl_kernel on `stream`. 0 when queued; 1 when
+-// arguments or codebook are unsupported (nothing queued); 2 on launch failure.
+-int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int codebook, bool fp32, int sms,
++// arguments, rate or codebook are unsupported (nothing queued); 2 on launch failure.
++int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int bits, int codebook, bool fp32, int sms,
+                      std::uint64_t lock_bytes, void* stream);
+ 
+ // The fused decode MoE of upstream's exl3_moe_coop (quant/exl3_moe_coop_kernel.cuh,
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index e57e613..e212bbb 100644
 --- a/llmp/llmp_exl3_moe.cu
 +++ b/llmp/llmp_exl3_moe.cu
-@@ -216,7 +216,7 @@
+@@ -216,7 +216,7 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
    const int base_a_fused = slots * (p.I / 128);
    p.fused_gu = wide_a && p.gated && (base_a_fused > sms);
    const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));

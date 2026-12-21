@@ -78,7 +78,7 @@ struct RgbImage {
 // `stb` or `libjpeg-turbo` entry of third_party/sources.lock.json, the
 // orientation's reading or the fit's arithmetic (chat/image_preprocess.h).
 inline constexpr std::string_view kImagePixelsIdentity =
-    "png: stb_image v2.30 013ac3beddff3dbffafd5177e7972067cd2b5083; jpeg: libjpeg-turbo 3.2.1 "
+    "png: stb_image v2.31 1da9ade1e66195252114f5da497f244704a6c58d; jpeg: libjpeg-turbo 3.2.2 "
     "islow fancy; exif orientation (Pillow 12.3.0 exif_transpose); llmp fit v2";
 
 // Every bound is required (D-102: a decode is bounded by the caller's real

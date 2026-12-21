@@ -8389,7 +8389,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (down != nullptr && reads && reads->OnlyReader(want[2], down) &&
               MulMatQGluQ8Fits(want[0], want[1], want[2], down) &&
               CheckMulMatQPrequant(down, down_add)) {
-            const int layout = MulMatQGluQ8Layout(down);
+            int layout = MulMatQGluQ8Layout(down);
+            if (down->src[0]->type == GGML_TYPE_Q2_K && device_.q2k_prequant_d2s6_fits &&
+                !device_.q2k_prequant_d2s6_fits(down)) {
+              layout = 0;  // D4 for upstream Turing+ Q2_K MMQ
+            }
             const std::string_view q8_recipe =
                 layout == 2 ? kMulMatGluMmqFusedQ8D2s6
                             : (layout == 1 ? kMulMatGluMmqFusedQ8Ds4 : kMulMatGluMmqFusedQ8D4);
@@ -8436,19 +8440,24 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                 down && down->op == GGML_OP_MUL_MAT_ID
                     ? product(down)
                     : std::expected<std::string_view, KernelFailure>{kMulMatIdVecQ};
-            const bool quantized = products.pair_glu_q8 && !d2r && down &&
-                                   same_group(i + 3, kMulMatIdGroupName, s.lane) &&
-                                   down->op == GGML_OP_MUL_MAT_ID && down_name &&
-                                   (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
-                                   MulMatIdQCompactPrequantFits(down, glu) &&
-                                   CheckMulMatIdQCompact(down) && reads->OnlyReader(glu, down);
+            const bool quantized =
+                products.pair_glu_q8 && !d2r && down &&
+                same_group(i + 3, kMulMatIdGroupName, s.lane) &&
+                down->op == GGML_OP_MUL_MAT_ID && down_name &&
+                (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
+                MulMatIdQCompactPrequantFits(down, glu) && CheckMulMatIdQCompact(down) &&
+                reads->OnlyReader(glu, down);
             const std::array origins{i, i + 1, i + 2};
             std::string_view glu_step = kMulMatIdQPairGlu;
             if (quantized) {
               if (down->src[0]->type == GGML_TYPE_MXFP4 && down->op_params[3] == GGML_PREC_F8) {
                 glu_step = kMulMatIdQPairGluQ8;
               } else {
-                const int layout = MulMatIdQCompactPrequantLayout(down->src[0]->type);
+                int layout = MulMatIdQCompactPrequantLayout(down->src[0]->type);
+                if (down->src[0]->type == GGML_TYPE_Q2_K && device_.q2k_prequant_d2s6_fits &&
+                    !device_.q2k_prequant_d2s6_fits(down)) {
+                  layout = 1;  // D4 for upstream Turing+ Q2_K MMQ
+                }
                 glu_step = layout == 1   ? kMulMatIdQPairGluQ8D4
                            : layout == 2 ? kMulMatIdQPairGluQ8Ds4
                                          : kMulMatIdQPairGluQ8;

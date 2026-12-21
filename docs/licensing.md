@@ -100,7 +100,7 @@ a test fails when any of them lacks a record. Third-party source code is
 recorded in the [source lock](../third_party/README.md) instead: GoogleTest
 and Humming link into tests or benchmarks alone (`use: test`), and toml++ (MIT, D-073) and stb_image (MIT, its alternative A; the decoder of chat images, P3a) into the shipped binaries,
 whose notices then carry its MIT text and Bjoern Hoehrmann's copyright line
-from its UTF-8 decoder. libjpeg-turbo 3.2.1 (`BSD-3-Clause AND IJG AND
+from its UTF-8 decoder. libjpeg-turbo 3.2.2 (`BSD-3-Clause AND IJG AND
 Zlib`; its libjpeg API decodes chat JPEGs, P3a-3c; the latest release, which
 the lock tracks rather than the 3.1.4.1 Pillow 12.3.0 bundles, slice T9)
 links into the shipped runtime as `llmp_libjpeg`, compiled from upstream's
@@ -118,7 +118,7 @@ software is based in part on the work of the Independent JPEG Group (IJG
 clause 2); the per-file audit is the lock's `license.evidence`. No repository file declares these
 licenses, so LICENSES/ does not hold their texts. M5 adds four source-locked
 core (`use: product`) components to the shipped binaries:
-- **XGrammar** (`mlc-ai/xgrammar`, commit `614ab01d2af3fdfdde73ae3e4171a7f36db45c23`,
+- **XGrammar** (`mlc-ai/xgrammar`, tag `v0.2.9`, commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0`,
   `Apache-2.0 AND BSD-2-Clause`) links into `llmp-runtime` as static library
   `llmp_xgrammar` for constrained decoding (`src/grammar/`). Its C++ core is
   Apache-2.0 with vendored `3rdparty/picojson/picojson.h` under BSD-2-Clause
@@ -129,7 +129,7 @@ core (`use: product`) components to the shipped binaries:
   the C++ core under D-066. Packages carry XGrammar's `LICENSE`, `NOTICE` and
   PicoJSON's BSD-2-Clause header notice, and [NOTICE](../NOTICE) records the
   patch.
-- **DLPack** (`dmlc/dlpack`, commit `bbd2f4d32427e548797929af08cfe2a9cbb3cf12`,
+- **DLPack** (`dmlc/dlpack`, tag `v1.4`, commit `6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459`,
   `Apache-2.0`) provides the header-only `llmp_dlpack` target (`include/dlpack/dlpack.h`)
   required by `llmp_xgrammar`; packages carry its `LICENSE`.
 - **OpenSSL** 3.5.10 LTS (tag `openssl-3.5.10`, commit `938b2b47eb2a7c2d12fd0f23aa14b560249883ca`,
@@ -144,7 +144,7 @@ core (`use: product`) components to the shipped binaries:
   `llmp_openssl` and `llmp_zlib`) via a build-only CMake wrapper patch
   (`third_party/patches/curl/0001-llmp-build.patch`) into the `llmp` CLI only
   (`src/install/`), never `llmp-runtime`. Packages carry its `COPYING` notice.
-Humming (Apache-2.0, commit `3f2fa22`, v0.1.19 plus 6) headers are compiled into
+Humming (Apache-2.0, tag `v0.1.21.post1`, commit `4d4bbbf`) headers are compiled into
 the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
 GGML (MIT, D-077) links into the runtime's engine
 as well as tests and benchmarks (D-096); the package carries its MIT text
@@ -1217,7 +1217,7 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | FlashInfer `flashinfer/gemm/kernels/` CuTe-DSL kernels, `dense_blockscaled_gemm_sm120_b12x.py` among them | Block-scaled FP4 and FP8 GEMMs written in CUTLASS's Python DSL | BSD-3-Clause SPDX headers (NVIDIA); three cuTile files MIT. They compile through `nvidia-cutlass-dsl` 4.7.1, whose wheel is under NVIDIA's proprietary CUTLASS Python DSL license (PyPI "Other/Proprietary License"; [terms](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/license.html)). Those terms are proprietary, not permissive, so reusing a CuTe-DSL kernel would need a decision (D-091) |
 | CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.9.0's headers (v4.8.1 until 2026-12-07; v4.7.1 until D1, 2026-11-07) for its own grouped and MXFP8 GEMMs ([above](#what-builds-llmpalooza)) |
 | `humming-kernels` 0.1.12, the `b12x` extra | Other vLLM candidates | PyPI declares no license for `humming-kernels`; `b12x` not checked. Unknown until needed |
-| Humming `3f2fa22` (`vllm-project/humming@3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61`, v0.1.19 plus 6; screened at `5b500b4`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and 63 headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
+| Humming `v0.1.21.post1` (`vllm-project/humming@4d4bbbf72f855c312cf46f848ae736ddbb289918`; previously `3f2fa22`, screened at `5b500b4`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
 
 ### Still owed
 
@@ -1428,7 +1428,7 @@ obligations) are in the source lock. They are linked statically into one
 executable, the out-of-process extractor `llmp-pdf`, never into
 `llmp-runtime`.
 
-- **PDFium (commit 1f02bc7d, 2026-11-14): BSD-3-Clause**, plus **AGG 2.3**
+- **PDFium (commit f318eb2d, 2026-12-21): BSD-3-Clause**, plus **AGG 2.3**
   (`third_party/agg23`, 'Copyright (C) 2002-2005 Maxim Shemanarev'), whose
   `copying` text permits copying, use, modification, sale and distribution if
   the copyright notice appears in all copies, with no warranty. PDFium's
@@ -1453,12 +1453,12 @@ executable, the out-of-process extractor `llmp-pdf`, never into
   `fthash.h` adds an MIT notice, the PostScript hinter files Adobe's patent
   grant under the FTL.
 - **zlib 1.4 (Zlib), Brotli 1.2.1 (MIT), Little CMS 2.20 (MIT), OpenJPEG
-  2.5.4 (BSD-2-Clause), libyuv 4f559b66 (BSD-3-Clause, with Google's patent
+  2.5.4 (BSD-2-Clause), libyuv 21e4fed9 (BSD-3-Clause, with Google's patent
   grant `PATENTS`; the GitHub mirror lemenkov/libyuv, compared identical),
   Highway 1.4.0 (Apache-2.0 of its Apache-2.0-or-BSD-3-Clause), abseil
   20260817.0 (Apache-2.0; its `tzfile.h` is public domain), dragonbox 1.1.3
   (BSL-1.0 of its Apache-2.0-with-LLVM-exception-or-BSL-1.0), fast_float
-  8.3.3 (MIT of Apache-2.0, MIT or BSL-1.0), ICU 79.1 common library
+  9.0.1 (MIT of Apache-2.0, MIT or BSL-1.0), ICU 79.1 common library
   (`Unicode-3.0 AND ICU`: Unicode License v3, `Copyright (c) 1991-2026
   Unicode, Inc.`, `LICENSE:1-42`, and the IBM ICU License — ICU 1.8.1 to ICU
   57.1, `Copyright (c) 1995-2016 International Business Machines Corporation

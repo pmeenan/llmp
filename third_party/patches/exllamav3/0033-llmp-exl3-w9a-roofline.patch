@@ -1,5 +1,5 @@
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
-index b7209b29..d13989e4 100644
+index b7209b2..d13989e 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 @@ -203,8 +203,8 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
@@ -152,11 +152,11 @@ index b7209b29..d13989e4 100644
      #pragma unroll
      for (int s = 1; s < 4; ++s)
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index 92137eac..3e473d2d 100644
+index 29167bd..9657f9c 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -542,8 +542,9 @@ __device__ __forceinline__ void gemv_tile
-     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+@@ -587,8 +587,9 @@ __device__ __forceinline__ void gemv_tile
+     [[maybe_unused]] uint32_t* stage0 = ((uint32_t*) sh_red) + warp * (2 * GWORDS);
  
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
 -    uint64_t l2_evict_policy = 0;
@@ -167,7 +167,7 @@ index 92137eac..3e473d2d 100644
  #endif
  
      auto ld_b2 = [&] (int i) -> uint2
-@@ -1341,10 +1342,10 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+@@ -1442,10 +1443,10 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
  #endif
  
      const int item = blockIdx.x;
@@ -182,7 +182,7 @@ index 92137eac..3e473d2d 100644
      int nrows = 0;
      if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
      {
-@@ -1525,12 +1526,12 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -1618,12 +1619,12 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  #endif
  
      const int item = blockIdx.x;
@@ -199,17 +199,17 @@ index 92137eac..3e473d2d 100644
      int nrows = 0;
      if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
      {
-@@ -1586,7 +1587,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -1670,7 +1671,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  
      const int nproj_ep = p.gated ? 2 : 1;
      const int ng_ep = p.I / TCOLS;
 -    const int group_ep = (static_cast<int>(blockIdx.x) / (nproj_ep * p.ksplit_a)) % ng_ep;
 +    const int group_ep = static_cast<int>(blockIdx.x) % ng_ep;
-     for (int r = 0; r < nrows; ++r)
-     for (int j = 0; j < CPB; ++j)
-     {
-@@ -1694,10 +1695,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-     }
+     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, then warps 0..nrows-1
+     // execute the last-arrival epilogues simultaneously (ROWS <= WARPS).
+     const int chunk = group_ep / GPC;
+@@ -1785,10 +1786,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     write_empty_rows_grid(p, WARPS, warp, lane);
  
      const int item = blockIdx.x;
 -    const int ks = item % p.ksplit_b;
@@ -223,12 +223,12 @@ index 92137eac..3e473d2d 100644
      int nrows = 0;
      if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
      {
-@@ -1719,7 +1720,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+@@ -1810,7 +1811,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+                                   k_begin, k_end, p.Ho / 16, group, sh_red);
      }
  
 -    const int group_ep = (static_cast<int>(blockIdx.x) / p.ksplit_b) % (p.Ho / TCOLS);
 +    const int group_ep = static_cast<int>(blockIdx.x) % (p.Ho / TCOLS);
-     bool did_write = false;
-     for (int r = 0; r < nrows; ++r)
-     for (int j = 0; j < CPB; ++j)
+     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, immediate exit if
+     // no row arrived last (the common case).
+     const int chunk = group_ep / GPC;

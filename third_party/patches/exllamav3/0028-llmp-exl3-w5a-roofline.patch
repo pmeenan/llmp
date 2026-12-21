@@ -1,17 +1,17 @@
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index f779f77..ea6e66b 100644
+index 2d01df3..2c76c1e 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -595,7 +595,7 @@ __device__ __forceinline__ void gemv_tile
-     FragC_h ch[WNT][2] = {};
-     float2 acc0[WNT][2] = {};
+@@ -641,7 +641,7 @@ __device__ __forceinline__ void gemv_tile
+     float2 acc0[WNT_][2] = {};
+     [[maybe_unused]] float sa = 0.0f;
  
--    if constexpr (WIDE && VEC2_LOAD && K_PF == FOLD)
-+    if constexpr (WIDE && VEC2_LOAD && K_PF >= FOLD && K_PF % FOLD == 0)
+-    if constexpr (WIDE && VEC2_LOAD && K_PF == FOLD_)
++    if constexpr (WIDE && VEC2_LOAD && K_PF >= FOLD_ && K_PF % FOLD_ == 0)
      {
          const uint32_t lane_b = (lane < TWORDS) ? 1u : 0u;
          auto ld_b2_ptr = [&] (const uint2* p_slice) -> uint2
-@@ -701,8 +701,8 @@ __device__ __forceinline__ void gemv_tile
+@@ -747,8 +747,8 @@ __device__ __forceinline__ void gemv_tile
                  pf[d][0] = v.x;
                  pf[d][1] = v.y;
                  vec2_slice(bw, a_cur + d * 8);
@@ -21,7 +21,7 @@ index f779f77..ea6e66b 100644
              bp_cur += static_cast<size_t>(K_PF) * slice_stride2;
              a_cur += K_PF * 8;
              rem -= K_PF;
-@@ -722,7 +722,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -768,7 +768,7 @@ __device__ __forceinline__ void gemv_tile
                      pf[d][1] = v.y;
                  }
                  vec2_slice(bw, a_cur + i * 8);
@@ -30,7 +30,7 @@ index f779f77..ea6e66b 100644
              }
          }
      }
-@@ -1023,7 +1023,7 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+@@ -1111,7 +1111,7 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
          if (p.sh_gate_w)
          {
              float dot = 0.0f;
@@ -39,7 +39,7 @@ index f779f77..ea6e66b 100644
              {
                  const float* xr = p.x_f32 + (size_t) row * p.x_stride;
                  for (int i = lane * 2; i < p.H; i += 64)
-@@ -1069,7 +1069,7 @@ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, co
+@@ -1175,7 +1175,7 @@ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, co
  {
      const int col = c * 128 + lane * 4;
      float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
@@ -48,7 +48,7 @@ index f779f77..ea6e66b 100644
      {
          const float* xr = p.x_f32 + (size_t) row * p.x_stride;
          if (col + 3 < p.H)
-@@ -1165,31 +1165,6 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1271,31 +1271,6 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
                  for (uint32_t i = gtid; i < cb_cnt; i += gstride) p.ctr_b[i] = 0;
              }
          }
@@ -80,7 +80,7 @@ index f779f77..ea6e66b 100644
          if (!sparse_tables)
          {
              const uint32_t n_tbl = 9u * experts;
-@@ -1263,6 +1238,24 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1369,6 +1344,24 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      {
          if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
      }
@@ -105,10 +105,10 @@ index f779f77..ea6e66b 100644
      const int item = blockIdx.x * (THREADS / 32) + warp;
      if (item >= slots * chunks * nproj)
      {
-@@ -1490,7 +1483,10 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+@@ -1584,7 +1577,10 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
  }
  
- template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = tile_warps<WIDE>()>
 -__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : (HALF ? 2 : 1)))
 +__global__ __launch_bounds__(CTA_WK * 32,
 +                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
@@ -116,20 +116,20 @@ index f779f77..ea6e66b 100644
 +                                : (CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : (HALF ? 2 : 1))))
  void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  {
-     constexpr int CTA_THREADS = CTA_WK * 32;
-@@ -1573,7 +1569,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     constexpr int WARPS = CTA_WK;
+@@ -1657,7 +1653,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
          // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
          const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
          void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
--        constexpr int K_PF_A = PF;
-+        constexpr int K_PF_A = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
-         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+-        constexpr int K_PF_A = tile_pf<WIDE>();
++        constexpr int K_PF_A = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : tile_pf<WIDE>();
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, nullptr, p.a_global);
      }
  
-@@ -1650,7 +1646,10 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -1739,7 +1735,10 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  // expert and stores the trimmed row
  
- template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = tile_warps<WIDE>()>
 -__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : 2))
 +__global__ __launch_bounds__(CTA_WK * 32,
 +                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
@@ -137,30 +137,30 @@ index f779f77..ea6e66b 100644
 +                                : (CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : 2)))
  void exl3_moe_coop_b_kernel(const MoeCoopParams p)
  {
-     constexpr int CTA_THREADS = CTA_WK * 32;
-@@ -1703,7 +1702,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     constexpr int WARPS = CTA_WK;
+@@ -1794,7 +1793,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      {
          const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
          float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
--        constexpr int K_PF_B = PF;
-+        constexpr int K_PF_B = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
+-        constexpr int K_PF_B = tile_pf<WIDE>();
++        constexpr int K_PF_B = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : tile_pf<WIDE>();
          gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+                                   k_begin, k_end, p.Ho / 16, group, sh_red);
      }
-@@ -1738,13 +1737,25 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -1831,13 +1830,25 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
          // Shared-expert gate: sigmoid(x_row . w), fp32 across the block
          if (p.sh_gate_w)
          {
 -            const half* xr = p.x + (size_t) row * p.x_stride;
              float dot = 0.0f;
--            for (int i = threadIdx.x * 2; i < p.H; i += CTA_THREADS * 2)
+-            for (int i = threadIdx.x * 2; i < p.H; i += NTHR * 2)
 +            if (p.x_is_f32)
              {
 -                half2 xv = *((const half2*) (xr + i));
 -                half2 wv = *((const half2*) (p.sh_gate_w + i));
 -                dot += __low2float(xv) * __low2float(wv) + __high2float(xv) * __high2float(wv);
 +                const float* xr = p.x_f32 + (size_t) row * p.x_stride;
-+                for (int i = threadIdx.x * 2; i < p.H; i += CTA_THREADS * 2)
++                for (int i = threadIdx.x * 2; i < p.H; i += NTHR * 2)
 +                {
 +                    const half2 wv = *((const half2*) (p.sh_gate_w + i));
 +                    dot += xr[i] * __low2float(wv) + xr[i + 1] * __high2float(wv);
@@ -169,7 +169,7 @@ index f779f77..ea6e66b 100644
 +            else
 +            {
 +                const half* xr = p.x + (size_t) row * p.x_stride;
-+                for (int i = threadIdx.x * 2; i < p.H; i += CTA_THREADS * 2)
++                for (int i = threadIdx.x * 2; i < p.H; i += NTHR * 2)
 +                {
 +                    half2 xv = *((const half2*) (xr + i));
 +                    half2 wv = *((const half2*) (p.sh_gate_w + i));
@@ -178,15 +178,15 @@ index f779f77..ea6e66b 100644
              }
              #pragma unroll
              for (int o = 16; o > 0; o >>= 1)
-@@ -1760,27 +1771,108 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -1853,27 +1864,108 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
              __syncthreads();
          }
  
--        // Each warp takes slots warp, warp + CTA_WK, ...; per-warp partials are summed in warp order
+-        // Each warp takes slots warp, warp + WARPS, ...; per-warp partials are summed in warp order
 +        // Each warp takes slots warp, warp + CTA_WK, ...; preload d_out + d_svh to hide L2/DRAM latency
 +        // while preserving bit-exact ascending-k and ascending-q FP32 accumulation order.
          float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
--        for (int k = warp; k < p.topk; k += CTA_WK)
+-        for (int k = warp; k < p.topk; k += WARPS)
 +        const size_t slot_stride = static_cast<size_t>(p.bsz * p.topk) * p.Ho;
 +        if (p.ksplit_b == 1)
          {

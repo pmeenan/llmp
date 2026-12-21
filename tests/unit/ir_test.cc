@@ -44,10 +44,10 @@ namespace {
 using format::Encoding;
 using format::Layout;
 
-// The v4 digest of DigestIsStableAcrossBuilds' graph (72-byte node
+// The v4 digest of DigestIsStableAcrossBuilds' graph (80-byte node
 // parameters; operations by their trait names, not their table rows).
 constexpr std::string_view kGoldenDigest =
-    "d5403c8183bfaea63b59becd7106cc5bc1926f79bb4e3e5ead6a54d35515d79a";
+    "d5a4351e492187ff77cf3630709d576ca5d3c2d949ea945e885bc65ffccc93d2";
 
 format::TensorFormat F32(std::initializer_list<std::uint64_t> ne) {
   return Dense(Encoding::kF32, ShapeOf(ne));
@@ -1660,6 +1660,7 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kPreparedQ8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp8 &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp4 &&
+                  static_cast<FusedKind>(k) != FusedKind::kLlama4QueryScale &&
                   static_cast<FusedKind>(k) != FusedKind::kStatelessAttention &&
                   static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitHist &&
                   static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitStep)

@@ -3,11 +3,11 @@ Fix RFC 8259 JSON string escaping in XGrammar for basic strings, length-bounded 
    pairs (rejecting isolated surrogates), and reuse kBasicEscape in GenerateString minLength/maxLength while forbidding
    raw control characters (0x00-0x1f), unescaped '"', and unescaped '\\' so surrogate pairs count as 1 decoded character.
 2. Add RegexFSMBuilder::BuildForJsonString and use it for json_string=true regexes so matched control characters, '"',
-   '\\', and '/' are rewritten to valid JSON escape sequences instead of being dropped, and propagate json_string=true
-   into nested repeat subrules created for large bounded repetitions (> 128).
+   '\\', and '/' are rewritten to valid JSON escape sequences instead of being dropped. (Upstream v0.2.9 already
+   propagates json_string=true into nested repeat subrules in ParseRegexToIR.)
 
 diff --git a/cpp/fsm_builder.cc b/cpp/fsm_builder.cc
-index 45869c2..b990f8d 100644
+index bd9cef9..f920d0f 100644
 --- a/cpp/fsm_builder.cc
 +++ b/cpp/fsm_builder.cc
 @@ -14,6 +14,7 @@
@@ -18,33 +18,7 @@ index 45869c2..b990f8d 100644
  #include <unordered_set>
  #include <utility>
  #include <variant>
-@@ -1223,9 +1224,14 @@ size_t SkipCharacterClass(const std::string& regex, size_t pos) {
-  * \param builder If not null, large bounded repetitions are compiled into subrules added through
-  * this builder; see RegexFSMBuilder::Build.
-  * \param rule_hint Name hint for the created subrules.
-+ * \param json_string Whether the regex matches the body of a JSON string literal. Propagated to
-+ * any repeat subrules created for large bounded repetitions.
-  */
- Result<RegexIR> ParseRegexToIR(
--    const std::string& regex_with_flags, GrammarBuilder* builder, const std::string& rule_hint
-+    const std::string& regex_with_flags,
-+    GrammarBuilder* builder,
-+    const std::string& rule_hint,
-+    bool json_string = false
- ) {
-   RegexIR ir;
-   std::string regex = regex_with_flags;
-@@ -1468,7 +1474,8 @@ Result<RegexIR> ParseRegexToIR(
-           lower_bound = 0;
-         }
-         std::string name_hint = (rule_hint.empty() ? "regex" : rule_hint) + "_repeat";
--        int32_t inner_rule_id = builder->AddRuleWithHint(name_hint, builder->AddRegex(inner_regex));
-+        int32_t inner_rule_id =
-+            builder->AddRuleWithHint(name_hint, builder->AddRegex(inner_regex, json_string));
-         builder->UpdateLookaheadExact(inner_rule_id, true);
-         if (upper_bound == RegexIR::kRepeatNoUpperBound) {
-           // {n,} == {n}{0,}: a repeat edge for the mandatory part, then a starred rule
-@@ -1615,6 +1622,145 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
+@@ -1622,6 +1623,145 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
    return ResultOk(FSMWithStartEnd(new_fsm, fsm_wse.GetStart(), fsm_wse.GetEnds()));
  }
  
@@ -191,10 +165,10 @@ index 45869c2..b990f8d 100644
   public:
    TrieFSMBuilderImpl() = default;
 diff --git a/cpp/fsm_builder.h b/cpp/fsm_builder.h
-index 1858668..169512e 100644
+index fdfe12e..7266d24 100644
 --- a/cpp/fsm_builder.h
 +++ b/cpp/fsm_builder.h
-@@ -80,6 +80,19 @@ class RegexFSMBuilder {
+@@ -84,6 +84,19 @@ class RegexFSMBuilder {
        const std::string& rule_hint = ""
    );
  
@@ -215,7 +189,7 @@ index 1858668..169512e 100644
     * \brief Check whether the regex matches the empty string. Only parses the regex; no FSM is
     * built, so this is cheap even for regexes with huge bounded repetitions.
 diff --git a/cpp/grammar_functor.cc b/cpp/grammar_functor.cc
-index b6459ff..e5a0270 100644
+index 95e3d6e..c82183c 100644
 --- a/cpp/grammar_functor.cc
 +++ b/cpp/grammar_functor.cc
 @@ -1846,9 +1846,7 @@ void GrammarFSMBuilderImpl::BuildRegex(
@@ -243,7 +217,7 @@ index b6459ff..e5a0270 100644
      return build_result;
    }
 diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
-index 2dd5fe4..0f5d3eb 100644
+index 2dd5fe4..d12d571 100644
 --- a/cpp/json_schema_converter.cc
 +++ b/cpp/json_schema_converter.cc
 @@ -2019,14 +2019,36 @@ void JSONSchemaConverter::AddHelperRules() {
@@ -251,13 +225,6 @@ index 2dd5fe4..0f5d3eb 100644
    );
    int32_t hexadecimal_character = builder_.AddCharacterClass({{'A', 'F'}, {'a', 'f'}, {'0', '9'}});
 -  int32_t unicode_escape = Sequence(
--      {ByteString("u"),
--       hexadecimal_character,
--       hexadecimal_character,
--       hexadecimal_character,
--       hexadecimal_character}
--  );
--  builder_.UpdateRuleBody(kBasicEscape, Choice({escaped_character, unicode_escape}));
 +  int32_t non_d_hex =
 +      builder_.AddCharacterClass({{'0', '9'}, {'a', 'c'}, {'A', 'C'}, {'e', 'f'}, {'E', 'F'}});
 +  int32_t d_hex = builder_.AddCharacterClass({{'d', 'd'}, {'D', 'D'}});
@@ -265,7 +232,7 @@ index 2dd5fe4..0f5d3eb 100644
 +  int32_t high_surr = builder_.AddCharacterClass({{'8', '9'}, {'a', 'b'}, {'A', 'B'}});
 +  int32_t low_surr = builder_.AddCharacterClass({{'c', 'f'}, {'C', 'F'}});
 +  int32_t bmp_unicode_escape = Sequence(
-+      {ByteString("u"),
+       {ByteString("u"),
 +       Choice(
 +           {Sequence(
 +                {non_d_hex, hexadecimal_character, hexadecimal_character, hexadecimal_character}
@@ -277,14 +244,15 @@ index 2dd5fe4..0f5d3eb 100644
 +      {ByteString("u"),
 +       d_hex,
 +       high_surr,
-+       hexadecimal_character,
-+       hexadecimal_character,
+        hexadecimal_character,
+        hexadecimal_character,
 +       ByteString("\\u"),
 +       d_hex,
 +       low_surr,
-+       hexadecimal_character,
-+       hexadecimal_character}
-+  );
+        hexadecimal_character,
+        hexadecimal_character}
+   );
+-  builder_.UpdateRuleBody(kBasicEscape, Choice({escaped_character, unicode_escape}));
 +  builder_.UpdateRuleBody(
 +      kBasicEscape, Choice({escaped_character, bmp_unicode_escape, surrogate_pair_escape})
 +  );

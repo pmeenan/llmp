@@ -2549,7 +2549,10 @@ std::expected<void, KernelFailure> HcComb(LaunchContext& launch, ggml_tensor* no
 }
 
 std::expected<void, KernelFailure> HcPre(LaunchContext& launch, ggml_tensor* node) {
-  return RunChecked(launch, node, CheckHcPre(node), &ggml_cuda_op_dsv4_hc_pre);
+  return RunChecked(
+      launch, node, CheckHcPre(node), +[](ggml_backend_cuda_context& context, ggml_tensor* dst) {
+        ggml_cuda_op_dsv4_hc_pre(context, dst);
+      });
 }
 
 std::expected<void, KernelFailure> HcPost(LaunchContext& launch, ggml_tensor* node) {

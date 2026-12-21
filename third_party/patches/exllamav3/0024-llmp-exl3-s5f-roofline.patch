@@ -1,90 +1,3 @@
-diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
-index f6b7a41..c18d589 100644
---- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
-+++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
-@@ -42,17 +42,15 @@ EXL3_MOE_COOP_INST_DECL_H(3)
-     MoeCoopKernel exl3_moe_coop_kernel_a_h##K(int Hi, bool wide) \
-     { \
-         using namespace exl3_moe_coop_ns; \
--        const int smem = smem_a_bytes<K, true>(Hi); \
--        if (wide) return { (void*) exl3_moe_coop_a_kernel<K, 2, true, true>, smem, MOE_COOP_THREADS }; \
--        return { (void*) exl3_moe_coop_a_kernel<K, 2, false, true>, smem, MOE_COOP_THREADS }; \
-+        if (wide) return { (void*) exl3_moe_coop_a_kernel<K, 2, true, true, 8>, smem_a_bytes<K, true, 8>(Hi), 256 }; \
-+        return { (void*) exl3_moe_coop_a_kernel<K, 2, false, true, WK>, smem_a_bytes<K, true, WK>(Hi), MOE_COOP_THREADS }; \
-     } \
-     MoeCoopKernel exl3_moe_coop_kernel_b_h##K(bool wide, bool short_k) \
-     { \
-         using namespace exl3_moe_coop_ns; \
-         if (short_k && wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true, 4>, smem_b_bytes<K, true, 4>(), 128 }; \
--        const int smem = smem_b_bytes<K, true>(); \
--        if (wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true>, smem, MOE_COOP_THREADS }; \
--        return { (void*) exl3_moe_coop_b_kernel<K, 2, false, true>, smem, MOE_COOP_THREADS }; \
-+        if (wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true, 8>, smem_b_bytes<K, true, 8>(), 256 }; \
-+        return { (void*) exl3_moe_coop_b_kernel<K, 2, false, true, WK>, smem_b_bytes<K, true, WK>(), MOE_COOP_THREADS }; \
-     }
- 
- // Body of an instance file
-@@ -60,18 +58,22 @@ EXL3_MOE_COOP_INST_DECL_H(3)
-     MoeCoopKernel exl3_moe_coop_kernel_a_k##K(int cb, int Hi, bool wide) \
-     { \
-         using namespace exl3_moe_coop_ns; \
--        const int smem = smem_a_bytes<K>(Hi); \
--        if (wide) switch (cb) \
-+        if (wide) \
-         { \
--            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, true>, smem, MOE_COOP_THREADS }; \
--            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, true>, smem, MOE_COOP_THREADS }; \
--            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, true>, smem, MOE_COOP_THREADS }; \
-+            const int smem_w = smem_a_bytes<K, false, 8>(Hi); \
-+            switch (cb) \
-+            { \
-+                case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, true, false, 8>, smem_w, 256 }; \
-+                case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, true, false, 8>, smem_w, 256 }; \
-+                default: return { (void*) exl3_moe_coop_a_kernel<K, 2, true, false, 8>, smem_w, 256 }; \
-+            } \
-         } \
-+        const int smem = smem_a_bytes<K, false, WK>(Hi); \
-         switch (cb) \
-         { \
--            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, false>, smem, MOE_COOP_THREADS }; \
--            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, false>, smem, MOE_COOP_THREADS }; \
--            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, false>, smem, MOE_COOP_THREADS }; \
-+            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, false, false, WK>, smem, MOE_COOP_THREADS }; \
-+            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, false, false, WK>, smem, MOE_COOP_THREADS }; \
-+            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, false, false, WK>, smem, MOE_COOP_THREADS }; \
-         } \
-     } \
-     MoeCoopKernel exl3_moe_coop_kernel_b_k##K(int cb, bool wide, bool short_k) \
-@@ -87,17 +89,21 @@ EXL3_MOE_COOP_INST_DECL_H(3)
-                 default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true, false, 4>, smem_s, 128 }; \
-             } \
-         } \
--        const int smem = smem_b_bytes<K>(); \
--        if (wide) switch (cb) \
-+        if (wide) \
-         { \
--            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, true>, smem, MOE_COOP_THREADS }; \
--            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, true>, smem, MOE_COOP_THREADS }; \
--            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true>, smem, MOE_COOP_THREADS }; \
-+            const int smem_w = smem_b_bytes<K, false, 8>(); \
-+            switch (cb) \
-+            { \
-+                case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, true, false, 8>, smem_w, 256 }; \
-+                case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, true, false, 8>, smem_w, 256 }; \
-+                default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true, false, 8>, smem_w, 256 }; \
-+            } \
-         } \
-+        const int smem = smem_b_bytes<K, false, WK>(); \
-         switch (cb) \
-         { \
--            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, false>, smem, MOE_COOP_THREADS }; \
--            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, false>, smem, MOE_COOP_THREADS }; \
--            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, false>, smem, MOE_COOP_THREADS }; \
-+            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, false, false, WK>, smem, MOE_COOP_THREADS }; \
-+            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, false, false, WK>, smem, MOE_COOP_THREADS }; \
-+            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, false, false, WK>, smem, MOE_COOP_THREADS }; \
-         } \
-     }
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 index 63a6c15..ccdcd21 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
@@ -598,62 +511,52 @@ index 63a6c15..ccdcd21 100644
  }
  
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index 8b003ce..b9c28b8 100644
+index c4f10de..8ee5d27 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -60,24 +60,25 @@ constexpr bool tile_reg() { return bits == 2 || bits == 3 || bits == 4; }
- #endif
- // Shared-memory layout is sized on the host, which doesn't know the device arch: reserve the
- // staging area for every width some arch stages (unused on the others).
--// HALF: half-integer rate bits + 0.5 (mul1 only), kept on the coalesced 32-lane staged path
--// (LSTRIDE=32 instead of unaligned 20/28-lane loads).
-+// HALF: half-integer rate bits + 0.5 (bits in {1, 2, 3}, mul1 only) uses register-shuffle
-+// dequant (dq8_regs_half) with 0 B staging SMEM and 0 __syncwarp() barriers.
- template <int bits, bool HALF = false>
--constexpr bool tile_may_stage() { return HALF || !(bits == 2 || bits == 4); }
-+constexpr bool tile_may_stage() { return HALF ? false : !(bits == 2 || bits == 4); }
- 
- // Dynamic shared memory layout (bytes)
- template <int bits, bool HALF = false, int CTA_WK = WK>
- __host__ __device__ constexpr int smem_stage_bytes() { return tile_may_stage<bits, HALF>() ? CTA_WK * STAGE_WORDS * 4 : 0; }
--constexpr int smem_red_bytes() { return WK * ROWS * COLS * 4; }   // same for both geometries: wk x ROWS x cols
-+template <int CTA_WK = WK>
-+__host__ __device__ constexpr int smem_red_bytes() { return CTA_WK * ROWS * COLS * 4; }   // same for both geometries: wkk x ROWS x tcols
- constexpr int smem_fused_gate_bytes() { return ROWS * 128 * 4; }  // fused gate+up SMEM buffer (4 KiB)
- template <int CTA_WK = WK>
- __host__ __device__ constexpr int smem_part_bytes() { return CTA_WK * 128 * 4; }
--template <int bits, bool HALF = false>
--__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes() + smem_stage_bytes<bits, HALF>() + smem_fused_gate_bytes(); }
-+template <int bits, bool HALF = false, int CTA_WK = WK>
-+__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes<CTA_WK>() + smem_stage_bytes<bits, HALF, CTA_WK>() + smem_fused_gate_bytes(); }
+@@ -85,14 +85,7 @@ __host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_re
  template <int bits, bool HALF = false, int CTA_WK = WK>
  __host__ __device__ constexpr int smem_b_bytes()
  {
--    constexpr int red = (CTA_WK > 4) ? smem_red_bytes() : 0;
-+    constexpr int red = (CTA_WK > 4) ? smem_red_bytes<CTA_WK>() : 0;
-     return red + smem_stage_bytes<bits, HALF, CTA_WK>() + smem_part_bytes<CTA_WK>();
+-    if constexpr (CTA_WK <= 4)
+-    {
+-        constexpr int part = CTA_WK * 128 * 4;
+-        constexpr bool staged = HALF || !(bits == 2 || bits == 4);
+-        constexpr int gwords = 4 * (HALF ? 4 * (2 * bits + 1) : 8 * bits);
+-        constexpr int stage = staged ? 2 * CTA_WK * gwords * 4 : 0;
+-        return stage > part ? stage : part;
+-    }
++    if constexpr (CTA_WK <= 4) return smem_red_bytes() / 2;  // 8192 B: covers WKK=2 sh_red, 2x4x256 sh_stage, and 4x128 sh_part
+     return smem_red_bytes();
  }
  
-@@ -410,11 +411,15 @@ __device__ __forceinline__ void gemv_tile
+@@ -446,7 +439,7 @@ __device__ __forceinline__ void gemv_tile
      float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
  )
  {
--    constexpr bool REG = HALF ? false : tile_reg<bits>();
-+    constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits>();
+-    constexpr bool REG = HALF ? false : tile_reg<bits, WIDE>();
++    constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits, WIDE>();
      constexpr int TWORDS = HALF ? 4 * (2 * bits + 1) : 8 * bits;              // uint32 per 16x16 tile
-     constexpr int GWORDS = WNT * TWORDS;                                        // uint32 per warp per k-slice
--    constexpr int LOADS = REG ? (bits == 2 ? WNT / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);
+     constexpr int WARPS = CTA_WK;
+     constexpr int NTHR = CTA_WK * 32;
+@@ -459,9 +452,13 @@ __device__ __forceinline__ void gemv_tile
+     constexpr int PF_ = tile_pf<WIDE>();
+     constexpr int FOLD_ = tile_fold<WIDE>();
+     constexpr int GWORDS = WNT_ * TWORDS;                                     // uint32 per warp per k-slice
+-    constexpr int LOADS = REG ? (bits == 2 ? WNT_ / 2 : WNT_) : CEIL_DIVIDE(GWORDS, 32);
 -    constexpr int LSTRIDE = (REG && bits == 3) ? 24 : 32;
+-    static_assert(WKK == 1 || WKK * ROWS * TCOLS * 4 == smem_red_bytes(), "sh_red size mismatch");
 +    constexpr bool TWO_PER_LOAD = REG && (HALF ? (bits == 1) : (bits == 2));
 +    // Coalesced 64-bit (v2.b32) single-LDG load for 2.5 / 3.0 / 3.5 bpw (TWORDS in {20, 24, 28}):
 +    // lanes < TWORDS load 2 * TWORDS uint32 = 5/6/7 exact 32-byte sectors in one instruction.
-+    constexpr bool VEC2_LOAD = REG && (WNT == 2) && (TWORDS % 2 == 0) && (TWORDS > 16) && (TWORDS < 32);
-+    constexpr int LOADS = REG ? (TWO_PER_LOAD ? WNT / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);
++    constexpr bool VEC2_LOAD = REG && (WNT_ == 2) && (TWORDS % 2 == 0) && (TWORDS > 16) && (TWORDS < 32);
++    constexpr int LOADS = REG ? (TWO_PER_LOAD ? WNT_ / 2 : WNT_) : CEIL_DIVIDE(GWORDS, 32);
 +    constexpr int LSTRIDE = REG ? (TWO_PER_LOAD ? 2 * TWORDS : (TWORDS < 32 ? TWORDS : 32)) : 32;
-     constexpr int WN = tile_wn<WIDE>();
-     constexpr int WKK = CTA_WK / WN;
-     constexpr int CTA_THREADS = CTA_WK * 32;
-@@ -439,13 +444,31 @@ __device__ __forceinline__ void gemv_tile
++    static_assert(WKK * ROWS * TCOLS * 4 <= smem_red_bytes(), "sh_red size mismatch");
+     static_assert(REG || 2 * WARPS * GWORDS * 4 <= smem_red_bytes(), "double-buffered sh_stage exceeds sh_red");
+ 
+ #if !defined(USE_ROCM) && !EXL3_SM75
+@@ -492,13 +489,31 @@ __device__ __forceinline__ void gemv_tile
  
      [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
      [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
@@ -682,21 +585,21 @@ index 8b003ce..b9c28b8 100644
          x_src_b = i1;
          x_src_a = (i1 + 15) & 15;
      }
--    if constexpr (bits == 3)
+-    if constexpr (bits == 3 && REG)
 +    else if constexpr (bits == 3)
      {
          int t_offset = lane << 3;
          int b1 = (t_offset + 257) * 3;
-@@ -458,6 +481,8 @@ __device__ __forceinline__ void gemv_tile
+@@ -511,6 +526,8 @@ __device__ __forceinline__ void gemv_tile
      }
  
      const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
 +    const uint2* bp2 = reinterpret_cast<const uint2*>(B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS) + lane;
 +    const size_t slice_stride2 = slice_stride >> 1;
-     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+     [[maybe_unused]] uint32_t* stage0 = ((uint32_t*) sh_red) + warp * (2 * GWORDS);
  
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
-@@ -465,6 +490,20 @@ __device__ __forceinline__ void gemv_tile
+@@ -518,6 +535,20 @@ __device__ __forceinline__ void gemv_tile
      asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
  #endif
  
@@ -717,7 +620,7 @@ index 8b003ce..b9c28b8 100644
      auto ld_b = [&] (int i, int l) -> uint32_t
      {
          auto load_u32 = [&] (const uint32_t* ptr) -> uint32_t
-@@ -477,21 +516,32 @@ __device__ __forceinline__ void gemv_tile
+@@ -530,8 +561,8 @@ __device__ __forceinline__ void gemv_tile
              return __ldcs(ptr);
  #endif
          };
@@ -725,16 +628,12 @@ index 8b003ce..b9c28b8 100644
 -            return lane < 24 ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
 +        if constexpr (REG && LSTRIDE < 32)
 +            return lane < LSTRIDE ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
-         else if constexpr (!REG)
+         else if constexpr (!REG && (GWORDS % 32 != 0))
              return (l * 32 + lane < GWORDS) ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
          else
-             return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
-     };
- 
--    uint32_t pf[PF][LOADS];
-+    uint32_t pf[PF][VEC2_LOAD ? 2 : LOADS];
+@@ -542,9 +573,20 @@ __device__ __forceinline__ void gemv_tile
      #pragma unroll
-     for (int d = 0; d < PF; ++d)
+     for (int d = 0; d < PF_; ++d)
          if (d < myn)
 -            #pragma unroll
 -            for (int l = 0; l < LOADS; ++l)
@@ -754,9 +653,9 @@ index 8b003ce..b9c28b8 100644
 +            }
 +        }
  
-     FragC_h ch[WNT][2] = {};
-     float2 acc0[WNT][2] = {};
-@@ -504,16 +554,33 @@ __device__ __forceinline__ void gemv_tile
+     [[maybe_unused]] FragC_h ch[RAW_MUL1 ? 1 : WNT_][2] = {};
+     float2 acc0[WNT_][2] = {};
+@@ -558,16 +600,33 @@ __device__ __forceinline__ void gemv_tile
              const int i = ib + d;
              if (i >= myn) break;
  
@@ -765,7 +664,7 @@ index 8b003ce..b9c28b8 100644
 -            for (int l = 0; l < LOADS; ++l)
 -                bw[l] = pf[d][l];
 -
--            if (i + PF < myn)
+-            if (i + PF_ < myn)
 +            uint32_t bw[VEC2_LOAD ? 2 : LOADS];
 +            if constexpr (VEC2_LOAD)
 +            {
@@ -776,15 +675,15 @@ index 8b003ce..b9c28b8 100644
              {
                  #pragma unroll
                  for (int l = 0; l < LOADS; ++l)
--                    pf[d][l] = ld_b(i + PF, l);
+-                    pf[d][l] = ld_b(i + PF_, l);
 +                    bw[l] = pf[d][l];
 +            }
 +
-+            if (i + PF < myn)
++            if (i + PF_ < myn)
 +            {
 +                if constexpr (VEC2_LOAD)
 +                {
-+                    const uint2 v = ld_b2(i + PF);
++                    const uint2 v = ld_b2(i + PF_);
 +                    pf[d][0] = v.x;
 +                    pf[d][1] = v.y;
 +                }
@@ -792,14 +691,14 @@ index 8b003ce..b9c28b8 100644
 +                {
 +                    #pragma unroll
 +                    for (int l = 0; l < LOADS; ++l)
-+                        pf[d][l] = ld_b(i + PF, l);
++                        pf[d][l] = ld_b(i + PF_, l);
 +                }
              }
  
-             if constexpr (!REG)
-@@ -542,6 +609,39 @@ __device__ __forceinline__ void gemv_tile
+             [[maybe_unused]] uint32_t* stage = stage0 + (d & 1) * GWORDS;
+@@ -607,6 +666,39 @@ __device__ __forceinline__ void gemv_tile
                  {
-                     dq_dispatch_pre<bits, cb, HALF>(stage + t * TWORDS, dq_meta, f0, f1);
+                     dq_dispatch_pre<bits, DQ_CB, HALF>(stage + t * TWORDS, dq_meta, f0, f1);
                  }
 +                else if constexpr (VEC2_LOAD)
 +                {
@@ -813,14 +712,14 @@ index 8b003ce..b9c28b8 100644
 +                        uint32_t b7 = __shfl_sync(0xffffffffu, w, (x_pack >> 5) & 31u);
 +                        uint32_t a3 = __shfl_sync(0xffffffffu, w, (x_pack >> 15) & 31u);
 +                        uint32_t b3 = __shfl_sync(0xffffffffu, w, (x_pack >> 20) & 31u);
-+                        exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                        exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 +                            a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
 +                    }
 +                    else  // bits == 3
 +                    {
 +                        uint32_t awv = __shfl_sync(0xffffffffu, w, x_src_a);
 +                        uint32_t bwv = __shfl_sync(0xffffffffu, w, x_src_b);
-+                        exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1);
++                        exl3_gemv_ns::dq8_regs_3bits<DQ_CB>(awv, bwv, x_s2, f0, f1);
 +                    }
 +                }
 +                else if constexpr (HALF)
@@ -831,128 +730,36 @@ index 8b003ce..b9c28b8 100644
 +                    uint32_t b7 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 5) & 31u));
 +                    uint32_t a3 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 15) & 31u));
 +                    uint32_t b3 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 20) & 31u));
-+                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                    exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 +                        a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
 +                }
                  else if constexpr (bits == 4)
                  {
                      uint32_t aw = __shfl_sync(0xffffffffu, bw[t], (lane + 31) & 31);
-@@ -824,18 +924,19 @@ __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
- // Kernel A: gate/up GEMV per (expert run, group, projection) with the chunk epilogue (rotation,
+@@ -934,11 +1026,11 @@ __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
  // bias, activation, down-input rotation) by the last arrival per (slot, chunk)
  
--template <int bits, int cb, bool WIDE, bool HALF = false>
--__global__ __launch_bounds__(THREADS)
-+template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
-+__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 8 ? 3 : (HALF ? 2 : 1))
+ template <int bits, int cb, bool WIDE, bool HALF = false>
+-__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
++__global__ __launch_bounds__(tile_threads<WIDE>(), WIDE ? 3 : (HALF ? 2 : 1))
  void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  {
-+    constexpr int CTA_THREADS = CTA_WK * 32;
+-    constexpr int WARPS = CTA_WK;
+-    constexpr int NTHR = CTA_WK * 32;
++    constexpr int WARPS = tile_warps<WIDE>();
++    constexpr int NTHR = tile_threads<WIDE>();
      constexpr int TCOLS = tile_cols<WIDE>();
      constexpr int GPC = tile_gpc<WIDE>();
-     constexpr int CPB = tile_cpb<WIDE>();
-     extern __shared__ uint32_t smem_dyn[];
-     half* sh_A = (half*) smem_dyn;
-     float* sh_red = (float*) (smem_dyn + p.Hi / 2);
--    uint32_t* sh_stage = smem_dyn + p.Hi / 2 + WK * ROWS * COLS;
--    float* sh_gate = (float*) (sh_stage + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
-+    uint32_t* sh_stage = smem_dyn + p.Hi / 2 + CTA_WK * ROWS * COLS;
-+    float* sh_gate = (float*) (sh_stage + (tile_may_stage<bits, HALF>() ? CTA_WK * STAGE_WORDS : 0));
-     __shared__ int sh_flag;
-     __shared__ int sh_res[4];
-     __shared__ int sh_rows[ROWS];
-@@ -849,7 +950,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-     cudaGridDependencySynchronize();
- #endif
-     // Reset the down stage's counters for this call (its previous use finished in stream order)
--    for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
-+    for (int i = blockIdx.x * CTA_THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * CTA_THREADS)
-         p.ctr_b[i] = 0;
- 
-     if constexpr (WIDE)
-@@ -868,7 +969,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 {
-                     const int row = run_idx / p.topk;
-                     if (token_active_slots(p, row) == 0)
--                        for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
-+                        for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * CTA_WK)
-                             write_empty_row_chunk(p, row, oc, lane);
-                 }
- #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -898,7 +999,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 {
-                     const SlotInfo si = slot_info(p, sh_rows[0]);
-                     const half* suh = (const half*) p.g_suh[local];
--                    for (int c = c_begin + warp; c < c_end; c += WK)
-+                    for (int c = c_begin + warp; c < c_end; c += CTA_WK)
-                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
-                     __syncthreads();
-                     A2 = (const half2*) sh_A;
-@@ -906,7 +1007,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 }
-                 const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
-                 void* C_g = (void*) (((char*) p.gu_g) + part);
--                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-+                gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-                                                       k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
-                                                       ksplit_multi ? nullptr : sh_gate);
-                 __syncthreads();
-@@ -925,7 +1026,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 {
-                     const SlotInfo si = slot_info(p, sh_rows[0]);
-                     const half* suh = (const half*) p.u_suh[local];
--                    for (int c = c_begin + warp; c < c_end; c += WK)
-+                    for (int c = c_begin + warp; c < c_end; c += CTA_WK)
-                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
-                     __syncthreads();
-                     A2 = (const half2*) sh_A;
-@@ -933,7 +1034,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-                 }
-                 const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
-                 void* C_u = (void*) (((char*) p.gu_u) + part);
--                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-+                gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-                                                       k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
-                                                       ksplit_multi ? nullptr : sh_red);
-                 if (!ksplit_multi) __syncthreads();
-@@ -1029,7 +1130,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-         {
-             const int row = run_idx / p.topk;
-             if (token_active_slots(p, row) == 0)
--                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
-+                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * CTA_WK)
-                     write_empty_row_chunk(p, row, oc, lane);
-         }
- #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -1057,7 +1158,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-         const SlotInfo si = slot_info(p, sh_rows[0]);
-         const int c_begin = k_begin >> 3;
-         const int c_end = (k_end + 7) >> 3;
--        for (int c = c_begin + warp; c < c_end; c += WK)
-+        for (int c = c_begin + warp; c < c_end; c += CTA_WK)
-             rotate_chunk(p, si.row, suh, c, sh_A, lane);
-         __syncthreads();
-         A2 = (const half2*) sh_A;
-@@ -1069,7 +1170,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
-         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
-         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
--        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
-+        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
-     }
- 
-     for (int r = 0; r < nrows; ++r)
-@@ -1142,8 +1243,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
- // token's slots (rotation * svh, down bias, routing weight) in a fixed order, merges the shared
+     static_assert(tile_cpb<WIDE>() == 1, "expected 1 chunk per block");
+@@ -1241,7 +1333,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  // expert and stores the trimmed row
  
--template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = WK>
--__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 8 : 2)
-+template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = tile_warps<WIDE>()>
+-__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 8 : tile_min_blocks<WIDE>())
 +__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 8 : (CTA_WK == 8 ? 3 : 2))
  void exl3_moe_coop_b_kernel(const MoeCoopParams p)
  {
-     constexpr int CTA_THREADS = CTA_WK * 32;
+     constexpr int WARPS = CTA_WK;
 diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
 index 6d5c8f8..4711434 100644
 --- a/llmp/llmp_exl3_kernels.cu

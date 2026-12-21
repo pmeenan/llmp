@@ -18,7 +18,9 @@
 
 namespace llmp_fattn_q16 {
 // MmaShape over this namespace's configuration and kernels.
+#define LLMP_FATTN_SHAPE_NO_BIAS_INDEXED 1
 #include "kernels/ggml/fattn_mma_shape_body.cuh"
+#undef LLMP_FATTN_SHAPE_NO_BIAS_INDEXED
 }  // namespace llmp_fattn_q16
 
 template void llmp_fattn_q16::ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 8>(

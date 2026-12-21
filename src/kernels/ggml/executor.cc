@@ -111,6 +111,8 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
           },
       .compact_relu2_q8_fits =
           [&launch](const ggml_tensor* up) { return MulMatIdQCompactRelu2Q8Supported(launch, up); },
+      .q2k_prequant_d2s6_fits =
+          [&launch](const ggml_tensor* down) { return MulMatQ2kPrequantD2s6Fits(launch, down); },
       .quant_glu_fusible =
           [&launch](const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* glu) {
             return MulMatVecQGluFusible(launch, gate, up, glu);

@@ -418,8 +418,9 @@ TEST(BuildInfo, IsThisBuild) {
   const llmp::base::BuildInfo& info = llmp::base::GetBuildInfo();
   const std::string version(info.version);
   EXPECT_THAT(version, StartsWith(LLMP_TEST_PROJECT_VERSION));
-  EXPECT_THAT(version, MatchesRegex(R"([0-9]+\.[0-9]+\.[0-9]+)"
-                                    R"((-dev\.[0-9]+\+g[0-9a-f]{12,}(\.dirty)?|-dev\+unknown)?)"));
+  EXPECT_THAT(version,
+              MatchesRegex(R"([0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?)"
+                           R"(([-.]dev\.[0-9]+\+g[0-9a-f]{12,}(\.dirty)?|-dev\+unknown)?)"));
   if (info.commit.empty()) {
     EXPECT_THAT(version, testing::EndsWith("-dev+unknown"));
     EXPECT_FALSE(info.modified);

@@ -1,6 +1,8 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index 67e954b..abcee62 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
-@@ -220,37 +220,47 @@
+@@ -220,37 +220,47 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
  
      const int m_rows = multi_row ? p.size_m : 1;
  
@@ -58,7 +60,7 @@
              }
          }
      }
-@@ -265,7 +275,7 @@
+@@ -265,7 +275,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      const half2 hzero = __half2half2(__ushort_as_half(0));
      const int r0 = multi_row ? (lane >> 2) : 0;
      const bool r0_ok = multi_row ? (r0 < m_rows) : (lane < 4);
@@ -67,7 +69,7 @@
  
      FragC_h ch[kWnt][2] = {};
      float2 acc0[kWnt][2] = {};
-@@ -315,7 +325,7 @@
+@@ -315,7 +325,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
                          pf[d][t] = ld_b2(i + kPf, t);
                  }
  
@@ -76,7 +78,7 @@
                  FragB a01, a23;
                  a01[0] = r0_ok ? sh_A2[a_col] : hzero;
                  a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
-@@ -401,7 +411,7 @@
+@@ -401,7 +411,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
                  stage[lane + 64] = bw[2];
                  __syncwarp();
  
@@ -85,9 +87,11 @@
                  FragB a01, a23;
                  a01[0] = r0_ok ? sh_A2[a_col] : hzero;
                  a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 7c07b9c..4f0a1cf 100644
 --- a/llmp/llmp_exl3_kernels.cu
 +++ b/llmp/llmp_exl3_kernels.cu
-@@ -348,7 +348,16 @@
+@@ -348,7 +348,16 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool
      if (p.ksplit > 1 && p.locks == nullptr) p.ksplit = 1;
  
      const unsigned grid = static_cast<unsigned>(total_groups * p.ksplit);

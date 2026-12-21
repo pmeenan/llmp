@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/softmax.cu b/ggml/src/ggml-cuda/softmax.cu
-index 3d946539..f830650f 100644
+index 44867b6..2f81291 100644
 --- a/ggml/src/ggml-cuda/softmax.cu
 +++ b/ggml/src/ggml-cuda/softmax.cu
-@@ -138,7 +138,7 @@ static __global__ void soft_max_f32(
+@@ -141,7 +141,7 @@ static __global__ void soft_max_f32(
              return;
          }
  
@@ -11,7 +11,7 @@ index 3d946539..f830650f 100644
      }
  }
  
-@@ -195,7 +195,7 @@ static __global__ void soft_max_f32_short(
+@@ -198,7 +198,7 @@ static __global__ void soft_max_f32_short(
  #pragma unroll
      for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
          if (col < ncols) {
@@ -20,7 +20,7 @@ index 3d946539..f830650f 100644
          }
      }
  }
-@@ -270,7 +270,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
+@@ -273,7 +273,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
          for (int i = 0; i < n_elem_per_thread; i++) {
              const int idx = col_start + i * step_size;
              if (idx < p.ncols) {
@@ -29,7 +29,7 @@ index 3d946539..f830650f 100644
              }
          }
      } else {
-@@ -355,7 +355,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
+@@ -358,7 +358,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
              for (int i = 0; i < n_elem; i++) {
                  const int idx = col + i * step_size;
                  if (idx < p.ncols) {

@@ -207,8 +207,9 @@ void launch_fattn_q16(
 
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+        const uint3 ne33_fd = init_fastdiv_values(static_cast<uint64_t>(mask->ne[3]));
+        launch_fattn_mask_to_KV_max<ncols1>(launch_params,
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, ne33_fd, s33);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -405,7 +406,7 @@ void launch_fattn_q16(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+        launch_fattn_combine_results<DV>(launch_params,
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());

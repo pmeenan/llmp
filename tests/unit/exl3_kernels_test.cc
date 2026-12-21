@@ -51,7 +51,7 @@ constexpr std::array<RecordedKernel, 14> kRecorded{{
     {4, true, 2, 128},
     {4, true, 3, 128},
     {5, false, 3, 128},
-    {5, false, 4, 168},
+    {5, false, 4, 170},
     {5, true, 2, 128},
     {6, false, 2, 128},
     {6, false, 3, 128},

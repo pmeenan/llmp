@@ -512,7 +512,7 @@ index c8dd0f5..657b874 100644
    return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
  }
  
-diff --git a/b/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
+diff --git a/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
 new file mode 100644
 index 0000000..e228166
 --- /dev/null
@@ -675,7 +675,7 @@ index 0000000..e228166
 +}
 +
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
+diff --git a/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
 new file mode 100644
 index 0000000..25ab04b
 --- /dev/null
@@ -1539,7 +1539,7 @@ index 0000000..25ab04b
 +  }
 +
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_h1.cu b/llmp/llmp_exl3_prompt_moe_h1.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_h1.cu b/llmp/llmp_exl3_prompt_moe_h1.cu
 new file mode 100644
 index 0000000..a6a14a5
 --- /dev/null
@@ -1554,7 +1554,7 @@ index 0000000..a6a14a5
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_H(1)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_h2.cu b/llmp/llmp_exl3_prompt_moe_h2.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_h2.cu b/llmp/llmp_exl3_prompt_moe_h2.cu
 new file mode 100644
 index 0000000..de41817
 --- /dev/null
@@ -1569,7 +1569,7 @@ index 0000000..de41817
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_H(2)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_h3.cu b/llmp/llmp_exl3_prompt_moe_h3.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_h3.cu b/llmp/llmp_exl3_prompt_moe_h3.cu
 new file mode 100644
 index 0000000..75858bf
 --- /dev/null
@@ -1584,7 +1584,7 @@ index 0000000..75858bf
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_H(3)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k1.cu b/llmp/llmp_exl3_prompt_moe_k1.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k1.cu b/llmp/llmp_exl3_prompt_moe_k1.cu
 new file mode 100644
 index 0000000..c1cdc03
 --- /dev/null
@@ -1599,7 +1599,7 @@ index 0000000..c1cdc03
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(1)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k2.cu b/llmp/llmp_exl3_prompt_moe_k2.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k2.cu b/llmp/llmp_exl3_prompt_moe_k2.cu
 new file mode 100644
 index 0000000..b2469ac
 --- /dev/null
@@ -1614,7 +1614,7 @@ index 0000000..b2469ac
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(2)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k3.cu b/llmp/llmp_exl3_prompt_moe_k3.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k3.cu b/llmp/llmp_exl3_prompt_moe_k3.cu
 new file mode 100644
 index 0000000..62ff811
 --- /dev/null
@@ -1629,7 +1629,7 @@ index 0000000..62ff811
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(3)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k4.cu b/llmp/llmp_exl3_prompt_moe_k4.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k4.cu b/llmp/llmp_exl3_prompt_moe_k4.cu
 new file mode 100644
 index 0000000..cdcecb3
 --- /dev/null
@@ -1644,7 +1644,7 @@ index 0000000..cdcecb3
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(4)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k5.cu b/llmp/llmp_exl3_prompt_moe_k5.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k5.cu b/llmp/llmp_exl3_prompt_moe_k5.cu
 new file mode 100644
 index 0000000..be0c3fd
 --- /dev/null
@@ -1659,7 +1659,7 @@ index 0000000..be0c3fd
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(5)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k6.cu b/llmp/llmp_exl3_prompt_moe_k6.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k6.cu b/llmp/llmp_exl3_prompt_moe_k6.cu
 new file mode 100644
 index 0000000..73d8331
 --- /dev/null
@@ -1674,7 +1674,7 @@ index 0000000..73d8331
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(6)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k7.cu b/llmp/llmp_exl3_prompt_moe_k7.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k7.cu b/llmp/llmp_exl3_prompt_moe_k7.cu
 new file mode 100644
 index 0000000..96cd43d
 --- /dev/null
@@ -1689,7 +1689,7 @@ index 0000000..96cd43d
 +namespace llmp_exl3::prompt_moe {
 +LLMP_PROMPT_MOE_INST_K(7)
 +}  // namespace llmp_exl3::prompt_moe
-diff --git a/b/llmp/llmp_exl3_prompt_moe_k8.cu b/llmp/llmp_exl3_prompt_moe_k8.cu
+diff --git a/llmp/llmp_exl3_prompt_moe_k8.cu b/llmp/llmp_exl3_prompt_moe_k8.cu
 new file mode 100644
 index 0000000..8a898d8
 --- /dev/null

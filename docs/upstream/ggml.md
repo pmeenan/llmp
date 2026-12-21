@@ -6,16 +6,17 @@
 - **Repository:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp).
   GGML is developed there and synced with
   [ggml-org/ggml](https://github.com/ggml-org/ggml). MIT.
-- **Llmpalooza's pin:** build `b13046`, commit
-  `90cbf22e99562f00938dfbc679994686301a49ed` (2026-12-07, GGML `1.2.0`).
-  Before it build `b12318`, `7021f7e0993c2bae3860a9b7e6507bead16c90af`
+- **Llmpalooza's pin:** build `b13581`, commit
+  `50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb` (2026-12-21, GGML `1.3.0`).
+  Before it build `b13046`, `90cbf22e99562f00938dfbc679994686301a49ed`
+  (2026-12-07, GGML `1.2.0`), build `b12318`, `7021f7e0993c2bae3860a9b7e6507bead16c90af`
   (slice D3b, 2026-11-12), release `v0.9.0`, `cd959bae99ff4bed22bef2604f45241c09bbb8c8`
   (slice D3a, 2026-11-07), and `v0.6.0`
   ([sources.lock.json](../../third_party/sources.lock.json)). Llmpalooza compiles
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0035 rebased onto `b13046`
+  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0035 rebased onto `b13581`
   (29 patches; including `0015-llmp-mxfp8-activations.patch`:
   `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
   MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
@@ -38,8 +39,11 @@
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
   (tools/reference/images and the D3a report).
-- **Last upstream check:** 2026-12-07, build `b13046` (GGML `1.2.0`). Fixed
-  upstream since `b12318`: flash-attention empty-row 0/0 normalization (`fattn_normalize`,
+- **Last upstream check:** 2026-12-21, build `b13581` (GGML `1.3.0`; rebased
+  all 29 patches onto `b13581`, adding `common-*.cuh` umbrella includes and
+  `force_d2s6` on `quantize_mmq_q8_1*` so llmpalooza's exact `Q2_K` INT8 MMA and
+  ds4 D2R paths retain `D2S6` beside upstream's new `Q2_K`->`Q8_0` `D4` load).
+  Previously fixed upstream at `b13046` (2026-12-07, GGML `1.2.0`): flash-attention empty-row 0/0 normalization (`fattn_normalize`,
   dropping patch `0007`), native BF16 `SET_ROWS` (`#32387`, dropping patch `0011`),
   PDL `GGML_CUDA_RESTRICT` on `ggml_cuda_memcpy_1` (`#33384`, dropping patch `0017`),
   and NVFP4 `src1_scale` tail padding (`+ J_best - 1`, dropping patch `0020`).

@@ -1,18 +1,8 @@
 Llmpalooza's screening build of Humming's headers (D-053, D-057, D-085):
 adds llmp/CMakeLists.txt (interface target llmp_humming_headers over
-humming/include) and fixes the truncated `#pragma` line in
-humming/include/humming/utils/all.cuh so NVCC compiles without warning #161-D.
+humming/include). The truncated `#pragma` line in all.cuh was fixed upstream
+by v0.1.21.post1.
 
-diff --git a/humming/include/humming/utils/all.cuh b/humming/include/humming/utils/all.cuh
-index 4b64463..c3e8076 100644
---- a/humming/include/humming/utils/all.cuh
-+++ b/humming/include/humming/utils/all.cuh
-@@ -1,4 +1,4 @@
--#pragma
-+#pragma once
- 
- #include <humming/utils/base.cuh>
- #include <humming/utils/enum.cuh>
 diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 new file mode 100644
 index 0000000..f12a8e4

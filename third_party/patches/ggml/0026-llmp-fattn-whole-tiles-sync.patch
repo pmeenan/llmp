@@ -1,11 +1,14 @@
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 78133fc..ee87096 100644
+index 6c1ec0b..0b28615 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -1520,14 +1520,52 @@ void launch_fattn(
+@@ -957,15 +957,53 @@ void launch_fattn(
+     dim3 blocks_num;
      if (stream_k) {
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
 -        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+-
+-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
 +#if defined(GGML_LLMP)
 +        // llmp: upstream's GB10 test keyed on the GB10's profile (llmpalooza's capability probe).
 +        bool ggml_llmp_measured_profile(int device);
@@ -14,8 +17,6 @@ index 78133fc..ee87096 100644
 +        const bool gb10 = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10;
 +#endif
 +        const bool prefer_whole_tiles = gb10 && async_kv_preload && scan_mask;
--
--        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
 +#if defined(GGML_LLMP)
 +        // llmp: whole tiles for one-stage kernels (nstages < 2) on GB10 when the graph proves the
 +        // mask is strictly causal (op_params[9] == 1, kFlashAttnCausalMaskParam). A causal chunk of

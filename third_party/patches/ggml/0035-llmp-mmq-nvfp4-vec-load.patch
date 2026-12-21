@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index d594293..0ebe4e5 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1814,29 +1814,40 @@
+@@ -2099,29 +2099,40 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
          }
  
          const block_nvfp4 * bxi = ggml_cuda_mmq_x_row<block_nvfp4, has_fusion>(x, x_gate, kb0, i, stride) + kbx;
@@ -32,10 +33,9 @@ diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load
 -            x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
 -            x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
 -            x_df[i*sram_stride + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
--#else
 +            *reinterpret_cast<int4 *>(&x_qs[i * sram_stride + kqs + 4 * sub]) = make_int4(q0.x, q1.x, q0.y, q1.y);
 +        }
-+#else
+ #else
 +        const uint32_t * __restrict__ src_qs = reinterpret_cast<const uint32_t *>(bxi->qs);
 +#pragma unroll
 +        for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
@@ -47,8 +47,7 @@ diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load
              x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 3] = q1.y;
              x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
 -#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
--        }
-+        }
+         }
 +#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
      }
  }

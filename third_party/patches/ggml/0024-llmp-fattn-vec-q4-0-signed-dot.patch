@@ -1,8 +1,8 @@
-diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index b54802f..78133fc 100644
---- a/ggml/src/ggml-cuda/fattn-common.cuh
-+++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -224,12 +224,18 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
+diff --git a/ggml/src/ggml-cuda/fattn-vec-quant.cuh b/ggml/src/ggml-cuda/fattn-vec-quant.cuh
+index 34f0c46..77d8b3d 100644
+--- a/ggml/src/ggml-cuda/fattn-vec-quant.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec-quant.cuh
+@@ -119,12 +119,18 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
          int v;
          ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
          v = (v >> shift) & 0x0F0F0F0F;
@@ -23,14 +23,13 @@ index b54802f..78133fc 100644
  
      return sum;
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index f097b1e..5a05a44 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -8,6 +8,47 @@
- 
- static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+@@ -14,6 +14,47 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
      return 128;
-+}
-+
+ }
+ 
 +static __device__ __forceinline__ float fattn_vec_q4_0_nibble(const uint16_t v, const int shift) {
 +    // Set the exponent so that the low bit of this nibble has value 1.
 +    const float x = __int_as_float(((127 + 23 - shift) << 23) | (v & (15 << shift)));
@@ -70,10 +69,12 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
 +        sum += d * dot;
 +    }
 +    return sum;
- }
- 
++}
++
  // Currently llvm with the amdgcn target does not support unrolling loops
-@@ -73,6 +114,12 @@
+ // that contain a break that can not be resolved at compile time.
+ #ifdef __clang__
+@@ -77,6 +118,12 @@ static __global__ void flash_attn_ext_vec(
      constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
      constexpr int cpy_ne = cpy_nb / 4;
  
@@ -86,7 +87,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
  #ifdef GGML_USE_HIP
  #ifdef RDNA
      constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : 2;
-@@ -81,7 +128,7 @@
+@@ -85,7 +132,7 @@ static __global__ void flash_attn_ext_vec(
  #endif // RDNA
      constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
  #else
@@ -95,7 +96,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
      constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
  #endif // GGML_USE_HIP
  
-@@ -95,8 +142,8 @@
+@@ -99,8 +146,8 @@ static __global__ void flash_attn_ext_vec(
      constexpr int V_rows_per_thread = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 2*cpy_ne : 4;
      constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
  
@@ -106,7 +107,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
  #ifdef V_DOT2_F32_F16_AVAILABLE
      constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
  #else
-@@ -140,7 +187,7 @@
+@@ -144,7 +191,7 @@ static __global__ void flash_attn_ext_vec(
          KQ_sum[j] = 0.0f;
      }
  
@@ -115,7 +116,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
  #ifdef V_DOT2_F32_F16_AVAILABLE
      half2  Q_reg[ncols][(D/2)/nthreads_KQ]; // Will be initialized completely.
  #else
-@@ -204,7 +251,7 @@
+@@ -208,7 +255,7 @@ static __global__ void flash_attn_ext_vec(
          }
  
          __syncthreads();
@@ -124,7 +125,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
  #pragma unroll
          for (int j = 0; j < ncols; ++j) {
              const float * Q_j = (const float *) (Q + j*s01);
-@@ -213,7 +260,13 @@
+@@ -217,7 +264,13 @@ static __global__ void flash_attn_ext_vec(
                  const int i = i0 + (threadIdx.x % nthreads_KQ)*4;
                  float4 tmp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                  if (ncols == 1 || ic0 + j < int(ne01.z)) {
@@ -139,7 +140,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
                  }
  #ifdef V_DOT2_F32_F16_AVAILABLE
                  const half2 scale_h2 = make_half2(scale, scale);
-@@ -398,8 +451,17 @@
+@@ -402,8 +455,17 @@ static __global__ void flash_attn_ext_vec(
  #pragma unroll
              for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                  float2 tmp[V_rows_per_thread/2];
@@ -159,7 +160,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
  #pragma unroll
                  for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
  #pragma unroll
-@@ -507,8 +569,14 @@
+@@ -511,8 +573,14 @@ static __global__ void flash_attn_ext_vec(
          for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
              const int i_VKQ = i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*(V_rows_per_thread/2);
  

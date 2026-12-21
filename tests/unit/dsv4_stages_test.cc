@@ -1133,7 +1133,10 @@ TEST_F(Dsv4StagesTest, TheIq2PairWritesItsActivationAndTheDownProductsInputExact
     Poison(glu);
     Poison(down);
     launch().ResetScratchPeak();
-    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu), "quantizing write-back");
+    const auto down_layout = kg::MulMatQ2kPrequantD2s6Fits(launch(), down)
+                                 ? kg::PairGluQ8Layout::kD2S6
+                                 : kg::PairGluQ8Layout::kD4;
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, down_layout), "quantizing write-back");
     EXPECT_LE(launch().scratch_peak().value(), *pair_scratch);
     const auto down_scratch = kg::PlanMulMatIdQCompact(launch(), down);
     ASSERT_TRUE(down_scratch.has_value());

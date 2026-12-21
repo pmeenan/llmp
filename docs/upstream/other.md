@@ -219,8 +219,8 @@ status are recorded per entry below.
 ## XGrammar: JSON string escaping for basic strings, length-bounded strings, and `pattern` regexes
 
 - **Status:** patched locally (`third_party/patches/xgrammar/0002-llmp-json-string-escapes.patch`).
-- **Project:** [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar), pinned at `0.1-614ab01`.
-- **Found:** M5-R10 / M5-R14 / M5-R16 (2026-12-12).
+- **Project:** [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar), pinned at `0.2.9` (`8f9a1279`; previously `0.1-614ab01`).
+- **Found:** M5-R10 / M5-R14 / M5-R16 (2026-12-12); rechecked at `v0.2.9` (2026-12-21): upstream adopted `ParseRegexToIR`'s `json_string` propagation into repeat subrules (dropped from `0002`), while `kBasicEscape` surrogate/control handling and `RegexFSMBuilder::BuildForJsonString` remain patched locally.
 - **Problem:**
   1. `kBasicEscape` allowed any 4 hex digits after `\u` (`u[0-9a-fA-F]{4}`), accepting isolated UTF-16 surrogates (`\uD83D`, `\uDE00`) in plain/unbounded strings (`{"type":"string"}`, `{"type":"string","minLength":0}`), and `JSONSchemaConverter::GenerateString` for `minLength`/`maxLength` only excluded `"`, `\`, `\r`, and `\n`, allowing raw control characters (`0x00`-`0x1f`, e.g. `0x09` tab) that are invalid RFC 8259 JSON while disallowing valid JSON escape sequences (`\t`, `\n`, `\"`, `\\`, `\uXXXX`) and counting valid surrogate pairs (`\uD83D\uDE00`) as 2 characters instead of 1.
   2. `GrammarFSMBuilderImpl::Regex` / `BuildRegex` with `json_string=true` called `RegexFSMBuilder::BuildWithForbiddenChars`, which deleted all transitions for `0x00`-`0x1f`, `"`, and `\` instead of rewriting them to JSON escape sequences. Additionally, `ParseRegexToIR` emitted large bounded repetition subrules (`> 128`) without propagating `json_string=true`, so the inner repeated rule allowed raw quotes and control bytes.

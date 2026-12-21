@@ -76,7 +76,10 @@
 // only where a kept file does so itself: reconstruct_batch_kernel,
 // reconstruct_had_batch_kernel, had_hf_r_128_dual_kernel,
 // had_ff_r_128_dual_kernel, had_hf_r_128_batch_kernel,
-// had_ff_r_128_batch_kernel, copy2d_kernel, moe_bias_add_kernel,
+// had_ff_r_128_batch_kernel, had_hf_r_128_mma_kernel,
+// had_hf_r_128_dual_mma_kernel, had_hf_r_128_batch_mma_kernel,
+// had_hf_r_128_rdna_wmma_kernel, had_hf_r_128_dual_rdna_wmma_kernel,
+// had_hf_r_128_batch_rdna_wmma_kernel, copy2d_kernel, moe_bias_add_kernel,
 // moe_bias_add_weighted_kernel and add.cu's other seven adds
 // (add_kernel_hhf, add_kernel_hfh, add_kernel_hff, add_kernel_fhh,
 // add_kernel_fhf, add_kernel_ffh, add_kernel_fff).

@@ -1,8 +1,8 @@
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-index 701ff5c..08c5e39 100644
+index 94a10a3..e4d96e8 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-@@ -80,6 +80,29 @@ struct MoeCoopParams
+@@ -81,6 +81,29 @@ struct MoeCoopParams
      // Shared expert (nullable): out += gate * sh_out, gate = sigmoid(x . sh_gate_w) or 1
      const float* sh_out;        // (bsz, H), row stride H
      const half* sh_gate_w;      // (H,) or null
@@ -33,10 +33,10 @@ index 701ff5c..08c5e39 100644
  
  // Length of the int32 scratch for a module: completion counters + run table (slots_max =
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index 51c2688..f779f77 100644
+index e24457c..2d01df3 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -285,6 +285,32 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
+@@ -314,6 +314,32 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
  // run table (p.runs: [n_runs, -, run_start[0..], order[0..]]), read by every block of A and B.
  // At bsz 1 top-k picks are distinct, so runs are the slots themselves and no table is built
  
@@ -69,7 +69,7 @@ index 51c2688..f779f77 100644
  __device__ __forceinline__ void build_runs
  (
      const MoeCoopParams& p, int16_t* sh_order, int16_t* sh_local, int* sh_scan, int* sh_res
-@@ -297,8 +323,8 @@ __device__ __forceinline__ void build_runs
+@@ -326,8 +352,8 @@ __device__ __forceinline__ void build_runs
      int* run_start = p.runs + 2;
      int* order = p.runs + 2 + p.slots_max + 1;
  
@@ -80,26 +80,26 @@ index 51c2688..f779f77 100644
      {
          const SlotInfo si = slot_info(p, t);
          sh_local[t] = si.active ? (int16_t) si.local : (int16_t) -1;
-@@ -395,7 +421,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
+@@ -424,7 +450,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
  // 2/3/4 bpw; other widths stage each k-slice's tile words in shared memory and decode with
  // dq_dispatch
  
--template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = WK>
-+template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = WK, int K_PF_ARG = PF>
+-template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = tile_warps<WIDE>()>
++template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = tile_warps<WIDE>(), int K_PF_ARG = tile_pf<WIDE>()>
  __device__ __forceinline__ void gemv_tile
  (
      const uint32_t* __restrict__ B32,
-@@ -412,7 +438,8 @@ __device__ __forceinline__ void gemv_tile
+@@ -440,7 +466,8 @@ __device__ __forceinline__ void gemv_tile
+     int ntiles,
      int group,                          // block column group of tile_cols<WIDE>() columns
-     float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (unused when WKK == 1)
-     uint32_t* __restrict__ sh_stage,    // [CTA_WK][STAGE_WORDS], staged widths only
+     float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (also aliases double-buffered sh_stage)
 -    float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
 +    float* sh_dst = nullptr,            // non-null when TO_SMEM writes to SMEM instead of global C
 +    bool a_global = true                // true when A2 is in global memory (safe for __ldg)
  )
  {
-     constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits>();
-@@ -448,8 +475,8 @@ __device__ __forceinline__ void gemv_tile
+     constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits, WIDE>();
+@@ -493,8 +520,8 @@ __device__ __forceinline__ void gemv_tile
  
      [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
      [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
@@ -110,7 +110,7 @@ index 51c2688..f779f77 100644
      [[maybe_unused]] uint32_t x_pack = 0;
      if constexpr (HALF && REG)
      {
-@@ -464,7 +491,31 @@ __device__ __forceinline__ void gemv_tile
+@@ -509,7 +536,31 @@ __device__ __forceinline__ void gemv_tile
          const uint32_t hi3 = ((e3 - 1) / 32) % TWORDS;
          const uint32_t lo3 = ((e3 - gspan) / 32) % TWORDS;
          const uint32_t s3 = ((e3 - 1) / 32 + 1) * 32 - e3;
@@ -143,7 +143,7 @@ index 51c2688..f779f77 100644
      }
      else if constexpr (bits == 2)
      {
-@@ -498,7 +549,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -543,7 +594,7 @@ __device__ __forceinline__ void gemv_tile
      {
          if (lane >= TWORDS) return make_uint2(0u, 0u);
          const uint2* ptr = bp2 + (size_t) i * slice_stride2;
@@ -152,25 +152,25 @@ index 51c2688..f779f77 100644
      };
  
      auto ld_b = [&] (int i, int l) -> uint32_t
-@@ -521,9 +572,10 @@ __device__ __forceinline__ void gemv_tile
+@@ -566,9 +617,10 @@ __device__ __forceinline__ void gemv_tile
              return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
      };
  
--    uint32_t pf[PF][VEC2_LOAD ? 2 : LOADS];
+-    uint32_t pf[PF_][LOADS];
 +    constexpr int K_PF = K_PF_ARG;
 +    uint32_t pf[K_PF][VEC2_LOAD ? 2 : LOADS];
      #pragma unroll
--    for (int d = 0; d < PF; ++d)
+-    for (int d = 0; d < PF_; ++d)
 +    for (int d = 0; d < K_PF; ++d)
          if (d < myn)
          {
              if constexpr (VEC2_LOAD)
-@@ -543,10 +595,143 @@ __device__ __forceinline__ void gemv_tile
-     FragC_h ch[WNT][2] = {};
-     float2 acc0[WNT][2] = {};
+@@ -589,10 +641,143 @@ __device__ __forceinline__ void gemv_tile
+     float2 acc0[WNT_][2] = {};
+     [[maybe_unused]] float sa = 0.0f;
  
--    for (int ib = 0; ib < myn; ib += PF)
-+    if constexpr (WIDE && VEC2_LOAD && K_PF == FOLD)
+-    for (int ib = 0; ib < myn; ib += PF_)
++    if constexpr (WIDE && VEC2_LOAD && K_PF == FOLD_)
 +    {
 +        const uint32_t lane_b = (lane < TWORDS) ? 1u : 0u;
 +        auto ld_b2_ptr = [&] (const uint2* p_slice) -> uint2
@@ -218,7 +218,7 @@ index 51c2688..f779f77 100644
 +                    const uint32_t u = odd ? o : e;
 +                    const uint32_t v = odd ? e : o;
 +                    const uint32_t b3 = (x_pack & (1u << 21)) ? u : v;
-+                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                    exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 +                        u, v, (x_pack >> 10) & 31u, u, b3, (x_pack >> 15) & 31u, f0, f1);
 +                }
 +                else if constexpr (HALF)
@@ -232,7 +232,7 @@ index 51c2688..f779f77 100644
 +                    const uint32_t b7 = (x_pack & (1u << 27)) ? a7 : ((x_pack & (1u << 26)) ? e7 : o7);
 +                    const uint32_t a3 = (x_pack & (1u << 28)) ? o3 : e3;
 +                    const uint32_t b3 = (x_pack & (1u << 29)) ? a3 : ((x_pack & (1u << 28)) ? e3 : o3);
-+                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                    exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 +                        a7, b7, (x_pack >> 16) & 31u, a3, b3, (x_pack >> 21) & 31u, f0, f1);
 +                }
 +                else  // bits == 3
@@ -243,7 +243,7 @@ index 51c2688..f779f77 100644
 +                    const uint32_t w = (lane & 1) ? uy : ux;
 +                    uint32_t awv = __shfl_sync(0xffffffffu, w, x_src_a);
 +                    uint32_t bwv = __shfl_sync(0xffffffffu, w, x_src_b);
-+                    exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1);
++                    exl3_gemv_ns::dq8_regs_3bits<DQ_CB>(awv, bwv, x_s2, f0, f1);
 +                }
 +                exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
 +                exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
@@ -306,35 +306,35 @@ index 51c2688..f779f77 100644
 +    for (int ib = 0; ib < myn; ib += K_PF)
      {
          #pragma unroll
--        for (int d = 0; d < PF; ++d)
+-        for (int d = 0; d < PF_; ++d)
 +        for (int d = 0; d < K_PF; ++d)
          {
              const int i = ib + d;
              if (i >= myn) break;
-@@ -564,11 +749,11 @@ __device__ __forceinline__ void gemv_tile
+@@ -610,11 +795,11 @@ __device__ __forceinline__ void gemv_tile
                      bw[l] = pf[d][l];
              }
  
--            if (i + PF < myn)
+-            if (i + PF_ < myn)
 +            if (i + K_PF < myn)
              {
                  if constexpr (VEC2_LOAD)
                  {
--                    const uint2 v = ld_b2(i + PF);
+-                    const uint2 v = ld_b2(i + PF_);
 +                    const uint2 v = ld_b2(i + K_PF);
                      pf[d][0] = v.x;
                      pf[d][1] = v.y;
                  }
-@@ -576,7 +761,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -622,7 +807,7 @@ __device__ __forceinline__ void gemv_tile
                  {
                      #pragma unroll
                      for (int l = 0; l < LOADS; ++l)
--                        pf[d][l] = ld_b(i + PF, l);
+-                        pf[d][l] = ld_b(i + PF_, l);
 +                        pf[d][l] = ld_b(i + K_PF, l);
                  }
              }
  
-@@ -610,25 +795,31 @@ __device__ __forceinline__ void gemv_tile
+@@ -665,25 +850,31 @@ __device__ __forceinline__ void gemv_tile
                  }
                  else if constexpr (VEC2_LOAD)
                  {
@@ -363,7 +363,7 @@ index 51c2688..f779f77 100644
 +                        const uint32_t u = odd ? o : e;
 +                        const uint32_t v = odd ? e : o;
 +                        const uint32_t b3 = (x_pack & (1u << 21)) ? u : v;
-                         exl3_gemv_ns::dq8_regs_half<bits, cb>(
+                         exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 -                            a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
 +                            u, v, (x_pack >> 10) & 31u, u, b3, (x_pack >> 15) & 31u, f0, f1);
 +                    }
@@ -378,24 +378,23 @@ index 51c2688..f779f77 100644
 +                        const uint32_t b7 = (x_pack & (1u << 27)) ? a7 : ((x_pack & (1u << 26)) ? e7 : o7);
 +                        const uint32_t a3 = (x_pack & (1u << 28)) ? o3 : e3;
 +                        const uint32_t b3 = (x_pack & (1u << 29)) ? a3 : ((x_pack & (1u << 28)) ? e3 : o3);
-+                        exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                        exl3_gemv_ns::dq8_regs_half<bits, DQ_CB>(
 +                            a7, b7, (x_pack >> 16) & 31u, a3, b3, (x_pack >> 21) & 31u, f0, f1);
                      }
                      else  // bits == 3
                      {
-@@ -690,6 +881,7 @@ __device__ __forceinline__ void gemv_tile
+@@ -758,6 +949,7 @@ __device__ __forceinline__ void gemv_tile
              }
          }
      }
 +    }
  
-     // Cross-warp reduction over the k splits. Lane l holds row l/4, cols
-     // tile*16 + frag*8 + 2*(l%4) (+1)
-@@ -803,7 +995,13 @@ __device__ __forceinline__ bool arrive_last(int* counter, int expected, int* sh_
+     if constexpr (RAW_MUL1)
+     {
+@@ -890,6 +1082,14 @@ __device__ __forceinline__ bool arrive_last(int* counter, int expected, int* sh_
      return last;
  }
  
--// Number of active slots of a token
 +__device__ __forceinline__ int token_active_slots_rot(const MoeCoopParams& p, int row)
 +{
 +    int n = 0;
@@ -403,10 +402,11 @@ index 51c2688..f779f77 100644
 +        n += slot_info_rot(p, row * p.topk + k).active ? 1 : 0;
 +    return n;
 +}
- __device__ __forceinline__ int token_active_slots(const MoeCoopParams& p, int row)
++
+ // Whether a token has zero active slots on this rank
+ __device__ __forceinline__ bool token_is_empty(const MoeCoopParams& p, int row)
  {
-     int n = 0;
-@@ -824,13 +1022,25 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+@@ -910,13 +1110,25 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
          float gv = 1.0f;
          if (p.sh_gate_w)
          {
@@ -437,7 +437,7 @@ index 51c2688..f779f77 100644
              }
              #pragma unroll
              for (int o = 16; o > 0; o >>= 1)
-@@ -858,15 +1068,33 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+@@ -962,15 +1174,33 @@ __device__ __forceinline__ void write_empty_rows_grid(const MoeCoopParams& p, in
  __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, const half* suh, int c, half* dst, int lane)
  {
      const int col = c * 128 + lane * 4;
@@ -477,7 +477,7 @@ index 51c2688..f779f77 100644
      }
      scale_h4(suh + col, v0, v1, v2, v3);
      had128(v0, v1, v2, v3, lane);
-@@ -893,7 +1121,148 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -997,7 +1227,148 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      cudaGridDependencySynchronize();
      asm volatile("" ::: "memory");
  #endif
@@ -627,7 +627,7 @@ index 51c2688..f779f77 100644
      const int item = blockIdx.x * (THREADS / 32) + warp;
      if (item >= slots * chunks * nproj)
      {
-@@ -906,12 +1275,12 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1010,7 +1381,7 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      const int rem = item % (chunks * nproj);
      const int c = rem / nproj;
      const bool is_gate = p.gated && (rem % nproj) == 0;
@@ -635,14 +635,8 @@ index 51c2688..f779f77 100644
 +    const SlotInfo si = slot_info_rot(p, s);
      if (!si.active)
      {
-         // Empty token row (no active slot on this rank): its first slot's warps write the output
-         // chunks c, c + chunks, ... (Hi chunks vs Ho chunks may differ)
--        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
-+        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots_rot(p, si.row) == 0)
-             for (int oc = c; oc < p.Ho / 128; oc += chunks)
-                 write_empty_row_chunk(p, si.row, oc, lane);
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -919,7 +1288,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -1018,7 +1389,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
  #endif
          return;
      }
@@ -653,52 +647,58 @@ index 51c2688..f779f77 100644
      half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
      rotate_chunk(p, si.row, suh, c, dst, lane);
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -1012,9 +1383,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+@@ -1104,9 +1477,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
          }
          const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
          void* C_g = (void*) (((char*) p.gu_g) + part);
 -        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-+        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, tile_pf<WIDE>()>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red,
 -                                              ksplit_multi ? nullptr : sh_gate);
 +                                              ksplit_multi ? nullptr : sh_gate, p.a_global);
          __syncthreads();
      }
  
-@@ -1039,9 +1410,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+@@ -1131,9 +1504,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
          }
          const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
          void* C_u = (void*) (((char*) p.gu_u) + part);
 -        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-+        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, tile_pf<WIDE>()>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red,
 -                                              ksplit_multi ? nullptr : sh_red);
 +                                              ksplit_multi ? nullptr : sh_red, p.a_global);
          if (!ksplit_multi) __syncthreads();
      }
  
-@@ -1202,7 +1573,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -1284,7 +1657,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
          // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
          const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
          void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
--        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
-+        constexpr int K_PF_A = PF;
-+        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+-        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red);
++        constexpr int K_PF_A = tile_pf<WIDE>();
++        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, nullptr, p.a_global);
      }
  
-     for (int r = 0; r < nrows; ++r)
-@@ -1210,7 +1582,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, then warps 0..nrows-1
+@@ -1296,10 +1670,13 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      {
-         const int s = sh_rows[r];
-         const int chunk = (group * CPB + j) / GPC;
--        if (!arrive_last(p.ctr_a + (size_t) s * (p.I / 128) + chunk, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
+         const int s = sh_rows[threadIdx.x];
+         const int expected = GPC * nproj * p.ksplit_a;
+-        sh_last[threadIdx.x] = (atomicAdd(p.ctr_a + (size_t) s * (p.I / 128) + chunk, 1) == expected - 1) ? 1 : 0;
 +        int* const ctr_a_ptr = p.ctr_a + (size_t) s * (p.I / 128) + chunk;
-+        if (!arrive_last(ctr_a_ptr, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
-+        if (threadIdx.x == 0) *ctr_a_ptr = 0;
-         if (p.dbg & 1) continue;
-         if (warp == 0)
-         {
-@@ -1301,8 +1675,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
++        const bool last = (atomicAdd(ctr_a_ptr, 1) == expected - 1);
++        if (last) *ctr_a_ptr = 0;
++        sh_last[threadIdx.x] = last ? 1 : 0;
+     }
+     __syncthreads();
+-    if (!(p.dbg & 1) && warp < nrows && sh_last[warp])
++    if (!(p.dbg & 1)) for (int r = warp; r < nrows; r += WARPS) if (sh_last[r])
+     {
+         __threadfence();
+-        const int s = sh_rows[warp];
++        const int s = sh_rows[r];
+@@ -1387,8 +1764,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      cudaGridDependencySynchronize();
      asm volatile("" ::: "memory");
  #endif
@@ -707,55 +707,23 @@ index 51c2688..f779f77 100644
 +    // Reset the gate/up stage's counters for the next call (skipped when pre-zeroed/reset by rot/A or fused_gu)
 +    if (!p.ctr_a_prezeroed && (!p.fused_gu || p.ksplit_a > 1))
      {
-         for (int i = blockIdx.x * CTA_THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * CTA_THREADS)
+         for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * NTHR)
              p.ctr_a[i] = 0;
-@@ -1329,10 +1703,12 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -1417,7 +1794,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      {
          const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
          float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
 -        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-+        constexpr int K_PF_B = PF;
++        constexpr int K_PF_B = tile_pf<WIDE>();
 +        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+                                   k_begin, k_end, p.Ho / 16, group, sh_red);
      }
  
-+    bool did_write = false;
-     for (int r = 0; r < nrows; ++r)
-     for (int j = 0; j < CPB; ++j)
-     {
-@@ -1344,10 +1720,18 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-         // arrive_last reads `expected` only on thread 0, so no shared broadcast or extra barrier is needed.
-         const int n_active = threadIdx.x == 0 ? token_active_slots(p, row) : 0;
-         int* const ctr_b_ptr = p.ctr_b + (size_t) row * (p.Ho / 128) + chunk;
--        if (!arrive_last(ctr_b_ptr, n_active * GPC * p.ksplit_b, &sh_flag)) continue;
-+        if (!arrive_last(ctr_b_ptr, n_active * GPC * p.ksplit_b, &sh_flag))
-+        {
-+            did_write = false;
-+            continue;
-+        }
-         // Last arriving CTA owns the completed counter slot: reset it for the next call.
-         if (threadIdx.x == 0) *ctr_b_ptr = 0;
--        if (p.dbg & 2) continue;
-+        if (p.dbg & 2)
-+        {
-+            did_write = false;
-+            continue;
-+        }
- 
-         const int col = chunk * 128 + lane * 4;
- 
-@@ -1431,9 +1815,14 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-                 if (col + 2 < p.H_out) dst[2] = o2;
-             }
-         }
-+        did_write = true;
-         if (r + 1 < nrows || j + 1 < CPB)
-+        {
-+            did_write = false;
+@@ -1533,6 +1911,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+         if (r + 1 < nrows)
              __syncthreads();
-+        }
      }
-+    if (did_write) __syncthreads();
++    __syncthreads();
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
      cudaTriggerProgrammaticLaunchCompletion();
  #endif

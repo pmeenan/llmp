@@ -1,11 +1,11 @@
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index ea6e66b..9e3d686 100644
+index 2c76c1e..176d6c8 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -1483,10 +1483,7 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+@@ -1577,10 +1577,7 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
  }
  
- template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = tile_warps<WIDE>()>
 -__global__ __launch_bounds__(CTA_WK * 32,
 -                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
 -                                ? 2
@@ -13,20 +13,20 @@ index ea6e66b..9e3d686 100644
 +__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : (HALF ? 2 : 1)))
  void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  {
-     constexpr int CTA_THREADS = CTA_WK * 32;
-@@ -1569,7 +1566,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     constexpr int WARPS = CTA_WK;
+@@ -1653,7 +1650,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
          // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
          const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
          void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
--        constexpr int K_PF_A = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
-+        constexpr int K_PF_A = PF;
-         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+-        constexpr int K_PF_A = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : tile_pf<WIDE>();
++        constexpr int K_PF_A = tile_pf<WIDE>();
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, nullptr, p.a_global);
      }
  
-@@ -1646,10 +1643,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -1735,10 +1732,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
  // expert and stores the trimmed row
  
- template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = tile_warps<WIDE>()>
 -__global__ __launch_bounds__(CTA_WK * 32,
 -                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
 -                                ? 2
@@ -34,15 +34,15 @@ index ea6e66b..9e3d686 100644
 +__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : 2))
  void exl3_moe_coop_b_kernel(const MoeCoopParams p)
  {
-     constexpr int CTA_THREADS = CTA_WK * 32;
-@@ -1702,7 +1696,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     constexpr int WARPS = CTA_WK;
+@@ -1793,7 +1787,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      {
          const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
          float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
--        constexpr int K_PF_B = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
-+        constexpr int K_PF_B = PF;
+-        constexpr int K_PF_B = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : tile_pf<WIDE>();
++        constexpr int K_PF_B = tile_pf<WIDE>();
          gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+                                   k_begin, k_end, p.Ho / 16, group, sh_red);
      }
 diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
 index b75e6bf..0bce102 100644

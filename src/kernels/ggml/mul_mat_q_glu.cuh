@@ -20,7 +20,8 @@ namespace llmp::kernels::ggml {
 // each sorted column (`q8_layout`: 0 = D2S6, 1 = D4, 2 = DS4).
 cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
                                const float* gate, ggml_glu_op glu_op, float limit, void* q8,
-                               int q8_layout, cudaStream_t stream);
+                               int q8_layout, cudaStream_t stream,
+                               bool allow_q2k_int8_mma = true);
 
 // The occupancy-two J64 compact IQ2_XXS product of `args`, whose write-back
 // applies relu2(x) = max(x, 0)^2 and quantizes directly into `q8` as the

@@ -152,10 +152,10 @@ index 98cac3c..dc3a8d2 100644
 +#endif
  }
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index a6e9d2b..087e023 100644
+index da767b4..ff17a61 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -693,9 +693,18 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -802,9 +802,18 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      const int nproj = p.gated ? 2 : 1;
      const int chunks = p.Hi / 128;
      const int slots = p.bsz * p.topk;
@@ -175,7 +175,7 @@ index a6e9d2b..087e023 100644
      const int s = item / (chunks * nproj);
      const int rem = item % (chunks * nproj);
      const int c = rem / nproj;
-@@ -713,6 +722,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -814,6 +823,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
      half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
      rotate_chunk(p, si.row, suh, c, dst, lane);
@@ -185,7 +185,7 @@ index a6e9d2b..087e023 100644
  }
  #else
  __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
-@@ -742,6 +754,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -844,6 +856,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      const int nproj = p.gated ? 2 : 1;
      const int ng = p.I / TCOLS;
  
@@ -193,11 +193,11 @@ index a6e9d2b..087e023 100644
 +    cudaGridDependencySynchronize();
 +#endif
      // Reset the down stage's counters for this call (its previous use finished in stream order)
-     for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
+     for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * NTHR)
          p.ctr_b[i] = 0;
-@@ -860,6 +875,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-         if (r + 1 < nrows || j + 1 < CPB)
-             __syncthreads();
+@@ -954,6 +969,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         had128(a0, a1, a2, a3, lane);
+         store_h4(p.act_out + off, a0, a1, a2, a3);
      }
 +#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
 +    cudaTriggerProgrammaticLaunchCompletion();
@@ -205,7 +205,7 @@ index a6e9d2b..087e023 100644
  }
  
  // ---------------------------------------------------------------------------------------------
-@@ -887,6 +905,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -983,6 +1001,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      const int lane = threadIdx.x % 32;
      const int ng = p.Ho / TCOLS;
  
@@ -213,10 +213,10 @@ index a6e9d2b..087e023 100644
 +    cudaGridDependencySynchronize();
 +#endif
      // Reset the gate/up stage's counters for the next call
-     for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * THREADS)
+     for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * NTHR)
          p.ctr_a[i] = 0;
-@@ -1008,6 +1029,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-         if (r + 1 < nrows || j + 1 < CPB)
+@@ -1117,6 +1138,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+         if (r + 1 < nrows)
              __syncthreads();
      }
 +#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)

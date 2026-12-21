@@ -1,6 +1,8 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index d13989e..08dd5a5 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
-@@ -134,6 +134,17 @@
+@@ -134,6 +134,17 @@ __device__ __forceinline__ void load_h4(const half* p, float& v0, float& v1, flo
      v3 = __high2float(b);
  }
  
@@ -18,7 +20,7 @@
  __device__ __forceinline__ void scale_h4(const half* p, float& v0, float& v1, float& v2, float& v3)
  {
      float s0, s1, s2, s3;
-@@ -175,13 +186,15 @@
+@@ -175,13 +186,15 @@ void exl3_gemv_128_pdl_rot_kernel(const llmp_exl3::Gemv128PdlArgs p)
          const int m = rem / chunks;
          const int c = rem % chunks;
          const int col = c * 128 + lane * 4;
@@ -37,7 +39,7 @@
          scale_h4(suh_ptr, v0, v1, v2, v3);
          had128(v0, v1, v2, v3, lane);
          store_h4(dst, v0, v1, v2, v3);
-@@ -193,7 +206,7 @@
+@@ -193,7 +206,7 @@ void exl3_gemv_128_pdl_rot_kernel(const llmp_exl3::Gemv128PdlArgs p)
  
  // M_MODE: 0 -> M=1, 1 -> M=2..8, 2 -> M=9..16 (1x m16), 3 -> M=17..32 (2x m16).
  template <int bits, int cb, bool c_fp32, int M_MODE>
@@ -46,7 +48,7 @@
  void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
  {
      static_assert(bits == 8 || bits == 6 || bits == 5,
-@@ -322,6 +335,7 @@
+@@ -322,6 +335,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      if (!p.a_global)
      {
          const half* x_ptr = reinterpret_cast<const half*>(p.x);
@@ -54,7 +56,7 @@
          const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);
          if constexpr (kMultiRow)
          {
-@@ -336,7 +350,10 @@
+@@ -336,7 +350,10 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
                  const size_t x_row_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k);
                  const size_t sh_row_off = static_cast<size_t>(m) * static_cast<size_t>(my_k);
                  float v0, v1, v2, v3;
@@ -66,7 +68,7 @@
                  scale_h4(suh_ptr + col, v0, v1, v2, v3);
                  had128(v0, v1, v2, v3, lane);
                  store_h4(sh_A + sh_row_off + sh_col, v0, v1, v2, v3);
-@@ -350,7 +367,10 @@
+@@ -350,7 +367,10 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
                  const int col = c * 128 + lane * 4;
                  const int sh_col = lc * 128 + lane * 4;
                  float v0, v1, v2, v3;
@@ -78,7 +80,7 @@
                  scale_h4(suh_ptr + col, v0, v1, v2, v3);
                  had128(v0, v1, v2, v3, lane);
                  store_h4(sh_A + sh_col, v0, v1, v2, v3);
-@@ -627,7 +647,7 @@
+@@ -627,7 +647,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
      }
      else  // bits == 6
      {
@@ -87,9 +89,11 @@
          const size_t stride2_k6 = (size_t)ntiles * 24u;
          const uint2* bp2_k6 = reinterpret_cast<const uint2*>(sib_trellis)
                               + (size_t)ks0 * stride2_k6
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 9657f9c..b107a1b 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -311,6 +311,49 @@
+@@ -340,6 +340,49 @@ __device__ __forceinline__ SlotInfo slot_info_rot(const MoeCoopParams& p, int s)
      return si;
  }
  
@@ -139,7 +143,7 @@
  __device__ __forceinline__ void build_runs
  (
      const MoeCoopParams& p, int16_t* sh_order, int16_t* sh_local, int* sh_scan, int* sh_res
-@@ -603,24 +646,22 @@
+@@ -649,24 +692,22 @@ __device__ __forceinline__ void gemv_tile
          auto ld_b2_ptr = [&] (const uint2* p_slice) -> uint2
          {
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
@@ -179,7 +183,7 @@
          };
          auto vec2_slice = [&] (const uint32_t (&bw)[2], const half2* ap)
          {
-@@ -1124,21 +1165,8 @@
+@@ -1230,21 +1271,8 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
      cudaGridDependencySynchronize();
      asm volatile("" ::: "memory");
  #endif
@@ -202,7 +206,7 @@
          if (!p.fused_gu || p.ksplit_a > 1)
          {
              const uint32_t ca_cnt = static_cast<uint32_t>(slots * (p.I / 128));
-@@ -1168,81 +1196,43 @@
+@@ -1274,81 +1302,43 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
                  for (uint32_t i = gtid; i < cb_cnt; i += gstride) p.ctr_b[i] = 0;
              }
          }
@@ -315,7 +319,7 @@
          const int nwarps_cta = static_cast<int>(blockDim.x >> 5);
          if (p.bsz == 1)
          {
-@@ -1271,7 +1261,24 @@
+@@ -1377,7 +1367,24 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
  #endif
          return;
      }
@@ -341,7 +345,7 @@
      if (item >= slots * chunks * nproj)
      {
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -1296,9 +1303,7 @@
+@@ -1397,9 +1404,7 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
  #endif
          return;
      }
@@ -352,7 +356,7 @@
      half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
      rotate_chunk(p, si.row, suh, c, dst, lane);
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
-@@ -1382,14 +1387,14 @@
+@@ -1476,14 +1481,14 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
          else
          {
              const SlotInfo si = slot_info(p, sh_rows[0]);
@@ -367,9 +371,9 @@
 -        const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
 +        const uint32_t* B32 = moe_trellis_ptr(p, 0, local);
          void* C_g = (void*) (((char*) p.gu_g) + part);
-         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
-                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
-@@ -1409,14 +1414,14 @@
+         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, tile_pf<WIDE>()>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red,
+@@ -1503,14 +1508,14 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
          else
          {
              const SlotInfo si = slot_info(p, sh_rows[0]);
@@ -384,9 +388,9 @@
 -        const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
 +        const uint32_t* B32 = moe_trellis_ptr(p, 1, local);
          void* C_u = (void*) (((char*) p.gu_u) + part);
-         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
-                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
-@@ -1470,12 +1475,12 @@
+         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, tile_pf<WIDE>()>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red,
+@@ -1564,12 +1569,12 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
              g0 = gg[0]; g1 = gg[1]; g2 = gg[2]; g3 = gg[3];
          }
          had128(u0, u1, u2, u3, lane);
@@ -403,7 +407,7 @@
  
          float a0 = act_gate(p.act, true, g0, u0, p.act_limit, p.act_limit2);
          float a1 = act_gate(p.act, true, g1, u1, p.act_limit, p.act_limit2);
-@@ -1488,7 +1493,7 @@
+@@ -1582,7 +1587,7 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
              if (col + 2 >= I_lim) a2 = 0.0f;
              if (col + 3 >= I_lim) a3 = 0.0f;
          }
@@ -412,7 +416,7 @@
          had128(a0, a1, a2, a3, lane);
          store_h4(p.act_out + off, a0, a1, a2, a3);
      }
-@@ -1554,7 +1559,7 @@
+@@ -1638,7 +1643,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      const int k_begin = kslices_all * ks / p.ksplit_a;
      const int k_end = kslices_all * (ks + 1) / p.ksplit_a;
  
@@ -421,7 +425,7 @@
      const half2* A2;
      size_t a_stride2;
      if (p.a_global)
-@@ -1577,7 +1582,7 @@
+@@ -1661,7 +1666,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      }
  
      {
@@ -430,46 +434,46 @@
          // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
          const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
          void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
-@@ -1620,16 +1625,16 @@
-             float u0, u1, u2, u3;
-             load_sum(p.gu_u, u0, u1, u2, u3);
-             had128(u0, u1, u2, u3, lane);
--            scale_h4(((const half*) p.u_svh[local_ep]) + col, u0, u1, u2, u3);
--            if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local_ep], p.bias_f32, col, I_lim, u0, u1, u2, u3);
-+            scale_h4(moe_svh_ptr(p, 1, local_ep) + col, u0, u1, u2, u3);
-+            if (const void* u_bp = moe_bias_ptr(p, 1, local_ep)) add_bias4_bounded(u_bp, p.bias_f32, col, I_lim, u0, u1, u2, u3);
+@@ -1712,16 +1717,16 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         float u0, u1, u2, u3;
+         load_sum(p.gu_u, u0, u1, u2, u3);
+         had128(u0, u1, u2, u3, lane);
+-        scale_h4(((const half*) p.u_svh[local_ep]) + col, u0, u1, u2, u3);
+-        if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local_ep], p.bias_f32, col, I_lim, u0, u1, u2, u3);
++        scale_h4(moe_svh_ptr(p, 1, local_ep) + col, u0, u1, u2, u3);
++        if (const void* u_bp = moe_bias_ptr(p, 1, local_ep)) add_bias4_bounded(u_bp, p.bias_f32, col, I_lim, u0, u1, u2, u3);
  
-             float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
-             if (p.gated)
-             {
-                 load_sum(p.gu_g, g0, g1, g2, g3);
-                 had128(g0, g1, g2, g3, lane);
--                scale_h4(((const half*) p.g_svh[local_ep]) + col, g0, g1, g2, g3);
--                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local_ep], p.bias_f32, col, I_lim, g0, g1, g2, g3);
-+                scale_h4(moe_svh_ptr(p, 0, local_ep) + col, g0, g1, g2, g3);
-+                if (const void* g_bp = moe_bias_ptr(p, 0, local_ep)) add_bias4_bounded(g_bp, p.bias_f32, col, I_lim, g0, g1, g2, g3);
-             }
- 
-             float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
-@@ -1644,7 +1649,7 @@
-                 if (col + 3 >= I_lim) a3 = 0.0f;
-             }
- 
--            scale_h4(((const half*) p.d_suh[local_ep]) + col, a0, a1, a2, a3);
-+            scale_h4(moe_suh_ptr(p, 2, local_ep) + col, a0, a1, a2, a3);
-             had128(a0, a1, a2, a3, lane);
-             store_h4(p.act_out + off, a0, a1, a2, a3);
+         float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
+         if (p.gated)
+         {
+             load_sum(p.gu_g, g0, g1, g2, g3);
+             had128(g0, g1, g2, g3, lane);
+-            scale_h4(((const half*) p.g_svh[local_ep]) + col, g0, g1, g2, g3);
+-            if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local_ep], p.bias_f32, col, I_lim, g0, g1, g2, g3);
++            scale_h4(moe_svh_ptr(p, 0, local_ep) + col, g0, g1, g2, g3);
++            if (const void* g_bp = moe_bias_ptr(p, 0, local_ep)) add_bias4_bounded(g_bp, p.bias_f32, col, I_lim, g0, g1, g2, g3);
          }
-@@ -1713,7 +1718,7 @@
+ 
+         float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
+@@ -1736,7 +1741,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+             if (col + 3 >= I_lim) a3 = 0.0f;
+         }
+ 
+-        scale_h4(((const half*) p.d_suh[local_ep]) + col, a0, a1, a2, a3);
++        scale_h4(moe_suh_ptr(p, 2, local_ep) + col, a0, a1, a2, a3);
+         had128(a0, a1, a2, a3, lane);
+         store_h4(p.act_out + off, a0, a1, a2, a3);
+     }
+@@ -1804,7 +1809,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      const int k_end = kslices_all * (ks + 1) / p.ksplit_b;
  
      {
 -        const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
 +        const uint32_t* B32 = moe_trellis_ptr(p, 2, local);
          float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
-         constexpr int K_PF_B = PF;
+         constexpr int K_PF_B = tile_pf<WIDE>();
          gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-@@ -1804,14 +1809,14 @@
+@@ -1897,14 +1902,14 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                  if (sj0.active)
                  {
                      load_f4_cg(p.d_out + static_cast<size_t>(sk0) * p.Ho + col, a0, a1, a2, a3);
@@ -486,7 +490,7 @@
                  }
                  if (sj0.active)
                  {
-@@ -1822,7 +1827,7 @@
+@@ -1915,7 +1920,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                      a1 *= __high2float(s01);
                      a2 *= __low2float(s23);
                      a3 *= __high2float(s23);
@@ -495,7 +499,7 @@
                      o0 += sj0.w * a0;
                      o1 += sj0.w * a1;
                      o2 += sj0.w * a2;
-@@ -1837,7 +1842,7 @@
+@@ -1930,7 +1935,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                      b1 *= __high2float(s01);
                      b2 *= __low2float(s23);
                      b3 *= __high2float(s23);
@@ -504,7 +508,7 @@
                      o0 += sj1.w * b0;
                      o1 += sj1.w * b1;
                      o2 += sj1.w * b2;
-@@ -1852,7 +1857,7 @@
+@@ -1945,7 +1950,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                  const int sk = row * p.topk + k;
                  const SlotInfo sj = slot_info(p, sk);
                  if (!sj.active) continue;
@@ -513,7 +517,7 @@
                  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
                  const float* base_ptr = p.d_out + static_cast<size_t>(sk) * p.Ho + col;
                  for (int q = 0; q < p.ksplit_b; q += 4)
-@@ -1881,7 +1886,7 @@
+@@ -1974,7 +1979,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                  v1 *= __high2float(s01);
                  v2 *= __low2float(s23);
                  v3 *= __high2float(s23);
@@ -522,9 +526,11 @@
                  o0 += sj.w * v0;
                  o1 += sj.w * v1;
                  o2 += sj.w * v2;
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index c3dc8bb..5244418 100644
 --- a/llmp/llmp_exl3_kernels.cu
 +++ b/llmp/llmp_exl3_kernels.cu
-@@ -375,7 +375,8 @@
+@@ -375,7 +375,8 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool
                       std::uint64_t lock_bytes, void* stream_handle) {
      if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 32 ||
          in_args.size_k < 128 || (in_args.size_k % 128) != 0 ||
@@ -534,9 +540,11 @@
          return 1;
      }
      const int m_mode = in_args.size_m == 1 ? 0
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index f66809c..8c5b41f 100644
 --- a/llmp/llmp_exl3_kernels.h
 +++ b/llmp/llmp_exl3_kernels.h
-@@ -79,6 +79,7 @@
+@@ -79,6 +79,7 @@ struct Gemv128PdlArgs {
    int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
    int total_groups = 0;  // computed by launcher if <= 0
    bool a_global = false; // true: pre-rotated A2 in a_had (0 B sh_A SMEM, L2-streamed)
@@ -544,9 +552,11 @@
    const void* trellis[4] = {};
    const void* suh[4] = {};
    const void* svh[4] = {};
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index c6f7000..0fc12fd 100644
 --- a/llmp/llmp_exl3_moe.cu
 +++ b/llmp/llmp_exl3_moe.cu
-@@ -367,7 +367,8 @@
+@@ -367,7 +367,8 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
      const int rot_threads = tiny_rot ? 256 : MOE_COOP_THREADS;
      const int rot_items = slots * (p.Hi / 128) * nproj;
      const int rot_grid =

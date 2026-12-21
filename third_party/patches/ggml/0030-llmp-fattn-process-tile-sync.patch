@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 0000000..1111111 100644
+index 9903188..bb3a44f 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -2096,9 +2096,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -2173,9 +2173,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  }
              }
          }

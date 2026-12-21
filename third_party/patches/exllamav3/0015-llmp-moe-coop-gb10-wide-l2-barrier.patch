@@ -20,12 +20,12 @@ models, rates and codebooks):
      the final (r, j) iteration.
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index a99d07c..a6e9d2b 100644
+index 05c5283..da767b4 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -439,14 +439,29 @@ __device__ __forceinline__ void gemv_tile
+@@ -487,14 +487,29 @@ __device__ __forceinline__ void gemv_tile
      const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
-     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+     [[maybe_unused]] uint32_t* stage0 = ((uint32_t*) sh_red) + warp * (2 * GWORDS);
  
 +#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
 +    uint64_t l2_evict_policy = 0;
@@ -47,7 +47,7 @@ index a99d07c..a6e9d2b 100644
          if constexpr (REG && bits == 3)
 -            return lane < 24 ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
 +            return lane < 24 ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
-         else if constexpr (!REG)
+         else if constexpr (!REG && (GWORDS % 32 != 0))
 -            return (l * 32 + lane < GWORDS) ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
 +            return (l * 32 + lane < GWORDS) ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
          else
@@ -55,8 +55,8 @@ index a99d07c..a6e9d2b 100644
 +            return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
      };
  
-     uint32_t pf[PF][LOADS];
-@@ -575,7 +590,6 @@ __device__ __forceinline__ void gemv_tile
+     uint32_t pf[PF_][LOADS];
+@@ -667,7 +682,6 @@ __device__ __forceinline__ void gemv_tile
          if (c_f32) ((float*) C)[idx] = sum;
          else       ((half*) C)[idx] = __float2half_rn(sum);
      }
@@ -64,51 +64,12 @@ index a99d07c..a6e9d2b 100644
  }
  
  // Completion counter: every thread fences its own stores, then one thread arrives. Returns true
-@@ -843,7 +857,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
-             had128(a0, a1, a2, a3, lane);
-             store_h4(p.act_out + off, a0, a1, a2, a3);
-         }
--        __syncthreads();
-+        if (r + 1 < nrows || j + 1 < CPB)
-+            __syncthreads();
-     }
- }
- 
-@@ -864,7 +879,6 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-     uint32_t* sh_stage = smem_dyn + WK * ROWS * COLS;
-     float* sh_part = (float*) (smem_dyn + WK * ROWS * COLS + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
-     __shared__ int sh_flag;
--    __shared__ int sh_n_active;
-     __shared__ float sh_gate;
-     __shared__ int sh_res[4];
-     __shared__ int sh_rows[ROWS];
-@@ -903,16 +917,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
-         const int row = s / p.topk;
-         const int chunk = (group * CPB + j) / GPC;
- 
--        // Active slots of this token: the number of arrivals to expect for (row, chunk)
--        if (threadIdx.x == 0)
--        {
--            int n = 0;
--            for (int k = 0; k < p.topk; ++k)
--                n += slot_info(p, row * p.topk + k).active ? 1 : 0;
--            sh_n_active = n;
--        }
--        __syncthreads();
--        if (!arrive_last(p.ctr_b + (size_t) row * (p.Ho / 128) + chunk, sh_n_active * GPC * p.ksplit_b, &sh_flag)) continue;
-+        // Active slots of this token: the number of arrivals to expect for (row, chunk).
-+        // arrive_last reads `expected` only on thread 0, so no shared broadcast or extra barrier is needed.
-+        const int n_active = threadIdx.x == 0 ? token_active_slots(p, row) : 0;
-+        if (!arrive_last(p.ctr_b + (size_t) row * (p.Ho / 128) + chunk, n_active * GPC * p.ksplit_b, &sh_flag)) continue;
-         if (p.dbg & 2) continue;
- 
-         const int col = chunk * 128 + lane * 4;
-@@ -997,7 +1005,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -1100,7 +1114,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                  if (col + 2 < p.H_out) dst[2] = o2;
              }
          }
 -        __syncthreads();
-+        if (r + 1 < nrows || j + 1 < CPB)
++        if (r + 1 < nrows)
 +            __syncthreads();
      }
  }

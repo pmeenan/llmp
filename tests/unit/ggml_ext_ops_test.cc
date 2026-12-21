@@ -2864,9 +2864,10 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       EXPECT_LE(launch().scratch_peak().value(), *compact_pair_scratch);
       // Compact pair for Q2_K broadcast selects J=64 (GluPair), which on GB10
       // dispatches to Q2KInt8MmaKernel (exact INT32 sub-block scales + FP32
-      // dmin*m) while the separate MulMatQ reference at J<32 uses legacy MMQ
-      // (which rounds Q2_K sub-block d*sc and dmin*m to FP16 in SMEM).
-      const double pair_compact_nmse = (type == GGML_TYPE_Q2_K && broadcast) ? 2e-6 : kCompactNmse;
+      // dmin*m) while the separate MulMatQ reference at J<32 uses upstream MMQ
+      // (which as of GGML b13581 re-quantizes Q2_K to Q8_0 with power-of-2
+      // scales on tile load, adding ~9e-5 NMSE vs exact Q2_K).
+      const double pair_compact_nmse = (type == GGML_TYPE_Q2_K && broadcast) ? 2e-4 : kCompactNmse;
       ExpectNmse(Download(first), compact_want_first, pair_compact_nmse, what);
       ExpectNmse(Download(second), compact_want_second, pair_compact_nmse, what);
       const auto enc = format::EncodingOfGgmlType(ggml_type_name(type));

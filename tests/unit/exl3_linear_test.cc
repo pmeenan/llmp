@@ -2018,8 +2018,10 @@ TEST_F(Exl3LinearTest, MoeCoopAndFusedHalfBitSwiGluClampMatchReference) {
     return ref;
   };
 
-  // 1. MoeCoop (decode, tokens = 1 and 2) with large x so gate/up span < -10 and > +10.
-  for (const int tokens : {1, 2}) {
+  // 1. MoeCoop (decode, tokens = 1, 2, and 6) with large x so gate/up span < -10 and > +10.
+  //    tokens = 6 routes all 6 tokens onto shared experts 0..5, exercising rows 5-6 in the
+  //    4-warp (CTA_WK = 4) epilogue loop.
+  for (const int tokens : {1, 2, 6}) {
     const auto x_vals = Halves(static_cast<std::size_t>(tokens * kHi),
                                static_cast<std::uint64_t>(71 + tokens), 40.0F);
     const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, x_vals);

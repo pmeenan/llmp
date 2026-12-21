@@ -5,15 +5,20 @@
 
 - **Repository:** [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3),
   MIT.
-- **Llmpalooza's pin:** release v1.7.0, `56e52987512477e61531ea52b9faaf2b885b0f8f`
-  (2026-12-04; [sources.lock.json](../../third_party/sources.lock.json); before
-  it, v1.6.6 `bd1f519172` and `6b84a21b`).
+- **Llmpalooza's pin:** release v1.7.5, `030a1bd4e710207af7d1020d59dfc69eece2b337`
+  (2026-12-21; [sources.lock.json](../../third_party/sources.lock.json); before
+  it, v1.7.0 `56e5298751`, v1.6.6 `bd1f519172`, and `6b84a21b`).
   Llmpalooza compiles only the kernels its native EXL3 linear launches, from its
   own launchers (`src/kernels/exl3/`, D-053, D-080), and links that same audited kept set into the production backend, tests
   and benchmarks (`use: product`, R6). Its changes are in
   [third_party/patches/exllamav3/](../../third_party/patches/exllamav3/),
-  all rebased onto v1.7.0. v1.7.0 keeps the same 119-file kept set (105
-  unchanged, 14 modified) and adds `DqLaneMeta` / K=5..8 dequantization
+  all 37 patches rebased onto v1.7.5 (expanding `kLockBytes` from 8,397,072 to
+  12,591,376 bytes for upstream's doubled `EXL3_SLOT_ROWS` (8->16) and
+  `EXL3_SLOT_FLOATS` (1M->2M), renumbering
+  upstream `MOE_ACT_CLAMPED_RELU2_NOGATE` to `7` beside llmpalooza's
+  `MOE_ACT_SILU_CLAMP = 6`, and dropping C++20-invalid `register` qualifiers in
+  `reconstruct.cu`). Earlier, v1.7.0 kept the same 119-file kept set (105
+  unchanged, 14 modified) and added `DqLaneMeta` / K=5..8 dequantization
   optimizations (`exl3_dq.cuh`, `exl3_gemm_inner.cuh`, `exl3_moe_coop_kernel.cuh`,
   `reconstruct.cu`), slot-based parallel split-K reduction (`EXL3_SLOT_ARGS`,
   `EXL3_SLOT_OFFSET`/`EXL3_SLOT_FLOATS` in `exl3_devctx.cuh`, expanding
@@ -256,8 +261,8 @@
   code), and upstream marks them unvalidated elsewhere. Worth suggesting
   upstream key them on a property (half-rate FP32-accumulate HMMA) rather
   than one architecture.
-- **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
-  (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
+- **Last upstream check:** 2026-12-21, release v1.7.5 = `030a1bd4e710`
+  (rebased all 37 patches onto v1.7.5 and verified build and EXL3 tests).
 
 ## The `register` storage class breaks NVCC with a Clang host compiler
 
@@ -274,8 +279,8 @@
   `0003-llmp-kernel-split.patch` drop the keyword. The kernels' SASS was
   unchanged at the earlier pin (checked against the reference build's hashes,
   [licensing.md](../licensing.md)). Cost: two small hunks to rebase.
-- **Upstream master:** all six are still there at v1.7.0 (`56e52987`):
-  the four in `exl3_gemm_inner.cuh` and the two in `quant/reconstruct.cu`.
+- **Upstream master:** still there at v1.7.5 (`030a1bd4`):
+  the four in `exl3_gemm_inner.cuh` and four in `quant/reconstruct.cu`.
 - **Upstream refs:** none found.
 - **Proposed action:** a tiny PR removing `register` from those arrays
   (about 6 lines), noting the Clang-host failure and the unchanged SASS.

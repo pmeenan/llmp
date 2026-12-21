@@ -13,10 +13,10 @@ M3.7 Wave 9 Slice 4 dense EXL3 prefill optimization (D-107, shared across all EX
 4. Expose exact per-shape dynamic SMEM via llmp_exl3::GemmShapeSharedMemory().
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index f0ccb7d..a818a6e 100644
+index 0c2cd03..abf5b09 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -40,7 +40,9 @@ void exl3_gemm_kernel_inner
+@@ -42,7 +42,9 @@ void exl3_gemm_kernel_inner
      // partial sums of blocks sharing a column (null: they hand a running sum from one to the next), and the
      // slot of this grid's first block
      float* slots = nullptr,
@@ -27,7 +27,7 @@ index f0ccb7d..a818a6e 100644
  )
  {
      const int TILEBLOCKS_M = TILESIZE_M / 16;
-@@ -111,8 +113,30 @@ void exl3_gemm_kernel_inner
+@@ -113,8 +115,30 @@ void exl3_gemm_kernel_inner
  
      // Start and end index of current slice, must span at least one tile
      int num_slices = gridDim.x;
@@ -60,7 +60,7 @@ index f0ccb7d..a818a6e 100644
      int slice_len = slice_end - slice_beg;
      if (slice_len < 1) return;
  
-@@ -907,10 +931,10 @@ void exl3_gemm_kernel_inner
+@@ -936,10 +960,10 @@ void exl3_gemm_kernel_inner
          // free to proceed to the next column right away
          int lock_i = tiles_k - slice2_k - 1;
          int lock_d = slice2_k - slice2_k0 + 1;
@@ -73,7 +73,7 @@ index f0ccb7d..a818a6e 100644
  
          // With slots, the blocks of a column do not wait on one another: each stores its partial sum and
          // counts its k-tiles in, in any order, and the block holding the head of the column, once the
-@@ -926,7 +950,14 @@ void exl3_gemm_kernel_inner
+@@ -955,7 +979,14 @@ void exl3_gemm_kernel_inner
              }
          }
  
@@ -89,7 +89,7 @@ index f0ccb7d..a818a6e 100644
  
          if constexpr (TILEBLOCKS_M == 1)
          {
-@@ -972,7 +1003,14 @@ void exl3_gemm_kernel_inner
+@@ -1001,7 +1032,14 @@ void exl3_gemm_kernel_inner
                  output_had_sh_gl();
          }
  
@@ -105,7 +105,7 @@ index f0ccb7d..a818a6e 100644
  
          clear_frag_c();
      };
-@@ -1015,11 +1053,12 @@ void exl3_gemm_kernel_inner
+@@ -1044,11 +1082,12 @@ void exl3_gemm_kernel_inner
          }
      };
  
@@ -123,7 +123,7 @@ index f0ccb7d..a818a6e 100644
      {
          async_load_gl();
          async_load_gl();
-@@ -1055,6 +1094,7 @@ void exl3_gemm_kernel_inner
+@@ -1084,6 +1123,7 @@ void exl3_gemm_kernel_inner
                  FSTAGE_1BAR(0, 2);
              }
          }

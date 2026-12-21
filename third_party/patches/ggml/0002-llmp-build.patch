@@ -4,7 +4,7 @@ project. It compiles only the files it names, with GGML_LLMP defined.
 
 diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 new file mode 100644
-index 0000000..0634eee
+index 0000000..e85a7dd
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
 @@ -0,0 +1,125 @@
@@ -55,10 +55,10 @@ index 0000000..0634eee
 +# ggml.c's version header, which GGML's CMake would generate: its version
 +# (ggml/CMakeLists.txt) and the pinned commit.
 +set(GGML_VERSION_MAJOR 1)
-+set(GGML_VERSION_MINOR 2)
++set(GGML_VERSION_MINOR 3)
 +set(GGML_VERSION_PATCH 0)
-+set(GGML_VERSION 1.2.0)
-+set(GGML_BUILD_COMMIT 90cbf22e99562f00938dfbc679994686301a49ed)
++set(GGML_VERSION 1.3.0)
++set(GGML_BUILD_COMMIT 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb)
 +configure_file("${ggml}/src/ggml-version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h" @ONLY)
 +target_include_directories(llmp_ggml_base PUBLIC "${ggml}/include" "${ggml}/src"
 +                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

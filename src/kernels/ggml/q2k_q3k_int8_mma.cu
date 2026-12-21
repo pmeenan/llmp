@@ -882,7 +882,7 @@ cudaError_t DispatchQ2K(const mmq_args& args, const float* gate_f32, ggml_glu_op
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
+      static_cast<float*>(args.dst), args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
       static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
       args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes, args.ncols_y,
       args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,
@@ -925,7 +925,7 @@ cudaError_t DispatchQ3K(const mmq_args& args, const float* gate_f32, ggml_glu_op
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
+      static_cast<float*>(args.dst), args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
       static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
       args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes, args.ncols_y,
       args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,

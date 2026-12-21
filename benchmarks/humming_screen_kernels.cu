@@ -41,6 +41,7 @@
 #define HUMMING_NUM_EXPERTS 512
 
 #include <humming/kernel/humming.cuh>
+#include <humming/utils/storage.cuh>
 
 namespace case1 {
 class MmaOpClass {
@@ -91,6 +92,8 @@ class LayerConfig {
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1280u;
   static constexpr auto kShapeK = 2560u;
+  static constexpr auto kWeightShapeN = kShapeN;
+  static constexpr auto kWeightShapeK = kShapeK;
   static constexpr auto kPadShapeN = 0u;
   static constexpr auto kPadShapeK = 0u;
   static constexpr auto kNumExperts = 512u;
@@ -236,6 +239,8 @@ class LayerConfig {
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1024u;
   static constexpr auto kShapeK = 2048u;
+  static constexpr auto kWeightShapeN = kShapeN;
+  static constexpr auto kWeightShapeK = kShapeK;
   static constexpr auto kPadShapeN = 0u;
   static constexpr auto kPadShapeK = 0u;
   static constexpr auto kNumExperts = 64u;
@@ -381,6 +386,8 @@ class LayerConfig {
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1024u;
   static constexpr auto kShapeK = 2048u;
+  static constexpr auto kWeightShapeN = kShapeN;
+  static constexpr auto kWeightShapeK = kShapeK;
   static constexpr auto kPadShapeN = 0u;
   static constexpr auto kPadShapeK = 0u;
   static constexpr auto kNumExperts = 64u;
@@ -517,6 +524,8 @@ class LayerConfig {
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1280u;
   static constexpr auto kShapeK = 2560u;
+  static constexpr auto kWeightShapeN = kShapeN;
+  static constexpr auto kWeightShapeK = kShapeK;
   static constexpr auto kPadShapeN = 0u;
   static constexpr auto kPadShapeK = 0u;
   static constexpr auto kNumExperts = 512u;

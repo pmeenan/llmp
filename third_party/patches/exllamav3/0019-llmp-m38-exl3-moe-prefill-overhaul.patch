@@ -1,6 +1,8 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+index b0a2212..025852f 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
-@@ -62,7 +62,7 @@
+@@ -63,7 +63,7 @@
                                                  \
      int* __restrict__ locks,                    \
                                                  \
@@ -9,9 +11,11 @@
      const int64_t* __restrict__ fused_base,     \
                                                  \
      const int count_lo,                         \
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+index 6a5c04c..1a861d0 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
-@@ -186,17 +186,38 @@
+@@ -243,17 +243,38 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
      int end = 0;
      int expert_idx = 0;
      int expert_idx_assign = 0;
@@ -56,7 +60,7 @@
          }
          else
          {
-@@ -410,8 +431,8 @@
+@@ -539,8 +560,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
                  int token_off = warp_idx % warps_per_token;
                  if (output_scratch)
                  {
@@ -67,9 +71,11 @@
                      (
                          temp_state_g + 128 * warp_idx,
                          out_ptr,
+diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+index 213a1f4..ed46659 100644
 --- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
-@@ -613,3 +613,79 @@
+@@ -708,3 +708,79 @@ void had_hf_r_128_d_inner
          output_ptr[96 + t] = sh[96 + t];
      }
  }
@@ -149,9 +155,11 @@
 +    ((half4*) output_ptr)[t] = o;
 +#endif
 +}
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 53d6748..8f39856 100644
 --- a/llmp/llmp_exl3_kernels.h
 +++ b/llmp/llmp_exl3_kernels.h
-@@ -151,8 +151,9 @@
+@@ -151,8 +151,9 @@ struct MoeFusedArgs {
    void* state_u = nullptr;       // half (groups, rows_max, H)
    void* interm_g = nullptr;      // half (groups, rows_max, I)
    void* interm_u = nullptr;      // half (groups, rows_max, I)
@@ -162,7 +170,7 @@
    // Experts above this many rows are left to the caller's heavy-expert tier (slice D2f-2e):
    // every row tier's upper bound is clamped to it. 0: no bound (every expert fused).
    int count_max = 0;
-@@ -171,8 +172,9 @@
+@@ -171,8 +172,9 @@ int MoeFusedLaunch(const MoeFusedArgs& args, int k2_g, int k2_u, int k2_d, int c
                     int sms, void* stream);
  // out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
  // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
@@ -174,9 +182,11 @@
                     int H, void* stream, int H_out = 0);
  
  }  // namespace llmp_exl3
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 61392b7..9771d64 100644
 --- a/llmp/llmp_exl3_moe_fused.cu
 +++ b/llmp/llmp_exl3_moe_fused.cu
-@@ -128,7 +128,7 @@
+@@ -128,7 +128,7 @@ int Tiers(int cb, Tier* out) {
  // Upstream's exl3_moe_gather_kernel with every slot weighted by the fused
  // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
  constexpr int kGatherMaxTopk = 32;
@@ -185,7 +195,7 @@
                               const int* __restrict__ slot_of, int topk, int H, int H_out) {
    __shared__ int slots[kGatherMaxTopk];
    __shared__ int nslots;
-@@ -143,27 +143,57 @@
+@@ -143,27 +143,57 @@ __global__ void GatherKernel(float* __restrict__ out, const float* __restrict__
    }
    __syncthreads();
    const int n = nslots;
@@ -251,7 +261,7 @@
        out[static_cast<long long>(token) * H_out + col] = sum;
      }
    }
-@@ -260,8 +290,8 @@
+@@ -260,8 +290,8 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
    int* locks = a.locks;
    void* output_scratch = a.scratch;
    const void* fused_base = a.slot_base;
@@ -262,7 +272,7 @@
    Tier tiers[3];
    const int n = Tiers(codebook, tiers);
    for (int t = 0; t < n; ++t) {
-@@ -302,7 +332,7 @@
+@@ -302,7 +332,7 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
    return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
  }
  
@@ -271,7 +281,7 @@
                     int H, void* stream_handle, int H_out) {
    const int out_w = H_out > 0 ? H_out : H;
    if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
-@@ -310,7 +340,7 @@
+@@ -310,7 +340,7 @@ int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tok
      return 1;
    const int threads = ((H & 3) == 0 && (out_w & 3) == 0) ? 256 : std::max(std::min(out_w, 1024), 32);
    GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(

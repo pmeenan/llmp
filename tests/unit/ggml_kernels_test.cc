@@ -700,7 +700,8 @@ TEST_F(GgmlKernelsTest, WhatDoesNotFitIsRefusedAndALaunchErrorIsAFault) {
   ASSERT_FALSE(failed.has_value());
   EXPECT_EQ(failed.error().error, KernelError::kUnknown);
   // The detail names the failed CUDA call and where GGML made it.
-  EXPECT_NE(failed.error().detail.find("common.cuh"), std::string::npos) << failed.error().detail;
+  EXPECT_NE(failed.error().detail.find("common-launch.cuh"), std::string::npos)
+      << failed.error().detail;
   EXPECT_TRUE(launch->faulted());
   EXPECT_EQ(FailedCode(launch->Run(Bytes(0), [](ggml_backend_cuda_context&) {})),
             KernelError::kRejected);

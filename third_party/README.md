@@ -112,7 +112,7 @@ in the package's `/usr/lib/llmp`.
 [licensing.md](../docs/licensing.md) records their audits.
 
 The optional module `pdf` (DocIn-2, `"default": true`) is PDFium at commit
-1f02bc7d and the third-party code its GN build takes from Chromium's DEPS,
+f318eb2d and the third-party code its GN build takes from Chromium's DEPS,
 at each project's latest release, compiled by CMake into one static library
 (`llmp_pdfium`) that the out-of-process extractor `llmp-pdf` (src/pdf) links;
 libjpeg-turbo comes from the core. PDFium has no CMake build, so the pdfium

@@ -8,80 +8,11 @@ guarded GB10 bridge for DeepSeek V4's gate/up experts over 256 to 4,096
 tokens. The caller builds the tile list for J = 64. Generic MMQ
 configuration rows are unchanged.
 
-diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 16b905a..57e1c81 100644
---- a/ggml/src/ggml-cuda/mmq.cuh
-+++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -1060,8 +1060,8 @@ static __device__ __forceinline__ void mmq_llmp_tile_coords(
- // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
- // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
- 
--template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false>
--__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
-+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, bool iq2_occ2 = false>
-+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), iq2_occ2 ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
- static __global__ void mul_mat_q(
-         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
-         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst, float * __restrict__ tmp_fixup,
-@@ -1076,6 +1076,8 @@ static __global__ void mul_mat_q(
- #endif // defined(GGML_LLMP)
-         ) {
- 
-+    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
-+
- #ifdef TURING_MMA_AVAILABLE
-     constexpr bool fusion_available = true;
- #else
-@@ -1652,8 +1654,9 @@ static int mmq_llmp_column_group(const int device, const int ncols, const int J,
- }
- #endif // defined(GGML_LLMP)
- 
--template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
-+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool iq2_occ2 = false>
- static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-+    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
-     const int id = ggml_cuda_get_device();
-     const int cc = ggml_cuda_info().devices[id].cc;
-     const int nsm = ggml_cuda_info().devices[id].nsm;
-@@ -1666,7 +1669,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
- 
-     const dim3 block_dims(warp_size, nwarps, 1);
- 
--    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
-+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2>), nbytes_shared);
- 
-     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
-     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
-@@ -1695,7 +1698,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
- 
-     if (has_fusion || !config.stream_k) {
-         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
--        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-+        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
-              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
-              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-@@ -1723,8 +1726,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
- 
-     if (force_tiling) {
-         GGML_ASSERT(nti <= 65535);
--        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
--        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, iq2_occ2>), nbytes_shared);
-+        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
-              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
-              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-@@ -1765,7 +1768,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
-         mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
-             mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
- #endif // defined(GGML_LLMP)
--    mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-+    mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
-          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
-          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-@@ -1899,6 +1902,13 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index d56bd72..1e673ce 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -389,6 +389,13 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
  // -----------------------------------------
  extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
  extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
@@ -95,8 +26,107 @@ index 16b905a..57e1c81 100644
  extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
  extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
  extern DECL_MMQ_CASE(GGML_TYPE_IQ3_XXS);
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 8c81062..889b264 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -647,8 +647,8 @@ static __device__ __forceinline__ void mmq_llmp_tile_coords(
+ // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
+ // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
+ 
+-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
+-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ, bool iq2_occ2 = false>
++__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), iq2_occ2 ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+ static __global__ void mul_mat_q(
+         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,
+@@ -663,6 +663,8 @@ static __global__ void mul_mat_q(
+ #endif // defined(GGML_LLMP)
+         ) {
+ 
++    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
++
+ #ifdef TURING_MMA_AVAILABLE
+     constexpr bool fusion_available = true;
+ #else
+@@ -1215,8 +1217,9 @@ static int mmq_llmp_column_group(const int device, const int ncols, const int J,
+                                       ggml_cuda_mmq_llmp_column_group_override);
+ }
+ #endif // defined(GGML_LLMP)
+-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool iq2_occ2 = false>
+ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
++    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
+     const int id = ggml_cuda_get_device();
+     const int cc = ggml_cuda_info().devices[id].cc;
+     const int nsm = ggml_cuda_info().devices[id].nsm;
+@@ -1229,7 +1232,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+ 
+     const dim3 block_dims(warp_size, nwarps, 1);
+ 
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
++    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2>), nbytes_shared);
+ 
+     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
+     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
+@@ -1258,7 +1261,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+ 
+     if (has_fusion || !config.stream_k) {
+         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+@@ -1289,8 +1292,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+          k_chunks <= config.occupancy * tiles_nwaves);
+ 
+     if (force_tiling && block_nums_xy_tiling.y <= 65535) {
+-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, MMQ_ITER_ORDER_IWZJ, iq2_occ2>), nbytes_shared);
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, MMQ_ITER_ORDER_IWZJ, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+@@ -1340,17 +1343,17 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+         mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
+             mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
+ #endif // defined(GGML_LLMP)
+-    auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;
++    auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2>;
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #ifdef __CUDA_ARCH_LIST__
+     constexpr bool has_gb10 = ggml_cuda_has_arch(GGML_CUDA_CC_GB10);
+ #else
+     constexpr bool has_gb10 = true;
+ #endif
+-    if constexpr (has_gb10 && !has_fusion && J == 128) {
++    if constexpr (has_gb10 && !has_fusion && J == 128 && !iq2_occ2) {
+         if (iter_order == MMQ_ITER_ORDER_JIWZ) {
+-            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
+-            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>;
++            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ, false>), nbytes_shared);
++            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ, false>;
+         }
+     }
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -1411,10 +1414,10 @@ static constexpr bool mmq_has_config(ggml_type type, int J, bool fallback, ggml_
+ #endif
+ }
+ 
+-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool iq2_occ2 = false>
+ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+     if constexpr (mmq_has_config(type, J, fallback, prec_src1)) {
+-        launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion>(ctx, args, stream);
++        launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, iq2_occ2>(ctx, args, stream);
+     } else {
+         GGML_ABORT("unsupported MMQ tile width: %d", J);
+     }
 diff --git a/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu b/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
-index 233d934..78ebf68 100644
+index 233d934..663ad84 100644
 --- a/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
 +++ b/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
 @@ -3,3 +3,21 @@

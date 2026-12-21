@@ -1,6 +1,8 @@
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 103fce0..f66809c 100644
 --- a/llmp/llmp_exl3_kernels.h
 +++ b/llmp/llmp_exl3_kernels.h
-@@ -218,6 +218,7 @@
+@@ -218,6 +218,7 @@ struct MoeFusedArgs {
    int* prompt_counts = nullptr;   // int[4]
    int prompt_item_cap = 0;
    bool fp8_prefill = false;       // opt-in FP8 E4M3 m16n8k32 PromptMoE (requires hw_fp8)
@@ -8,7 +10,7 @@
  };
  // Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
  int MoeFusedGroups(int sms);
-@@ -235,9 +236,10 @@
+@@ -235,9 +236,10 @@ int MoeFusedLaunch(const MoeFusedArgs& args, int k2_g, int k2_u, int k2_d, int c
  // out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
  // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
  // int32, -1 for a dropped assignment; scratch fp16 (assignments, H), accumulated in fp32;
@@ -21,9 +23,11 @@
  
  }  // namespace llmp_exl3
  
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index e2e5833..b9b527e 100644
 --- a/llmp/llmp_exl3_moe_fused.cu
 +++ b/llmp/llmp_exl3_moe_fused.cu
-@@ -132,7 +132,7 @@
+@@ -132,7 +132,7 @@ int Tiers(int cb, Tier* out) {
  // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
  constexpr int kGatherMaxTopk = 32;
  __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, const int* slot_of,
@@ -32,7 +36,7 @@
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
    cudaGridDependencySynchronize();
    asm volatile("" ::: "memory");
-@@ -178,6 +178,18 @@
+@@ -178,6 +178,18 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, con
            s6 += f3.x;
            s7 += f3.y;
          }
@@ -51,7 +55,7 @@
          out4[2 * v] = make_float4(s0, s1, s2, s3);
          out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
        }
-@@ -200,6 +212,18 @@
+@@ -200,6 +212,18 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, con
            s6 += f3.x;
            s7 += f3.y;
          }
@@ -70,7 +74,7 @@
          out4[2 * v] = make_float4(s0, s1, s2, s3);
          out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
        }
-@@ -221,6 +245,13 @@
+@@ -221,6 +245,13 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, con
          s2 += f1.x;
          s3 += f1.y;
        }
@@ -84,7 +88,7 @@
        out4[v] = make_float4(s0, s1, s2, s3);
      }
    } else {
-@@ -228,6 +259,9 @@
+@@ -228,6 +259,9 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, con
        float sum = 0.0f;
        for (int k = 0; k < n; ++k)
          sum += __half2float(__ldcs(scratch + static_cast<long long>(slots[k]) * H + col));
@@ -94,7 +98,7 @@
        out[static_cast<long long>(token) * H_out + col] = sum;
      }
    }
-@@ -514,7 +548,7 @@
+@@ -514,7 +548,7 @@ int TryLaunchPromptMoe(const llmp_exl3::MoeFusedArgs& a, int k2_g, int k2_u, int
      return 0;
    }
    int logical_H = a.H_logical > 0 ? a.H_logical : a.H;
@@ -103,7 +107,7 @@
      if (cudaMemsetAsync(a.out, 0,
                          static_cast<std::size_t>(a.tokens) * static_cast<std::size_t>(logical_H) *
                              sizeof(float),
-@@ -822,14 +856,15 @@
+@@ -822,14 +856,15 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
  }
  
  int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,

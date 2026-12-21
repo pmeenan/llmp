@@ -40,18 +40,33 @@ int TailGuardColumns(ggml_type type, bool fallback, int cc) {
   return 0;
 }
 // The expert bounds the ds4 launcher takes (bounds[e]..bounds[e + 1], the
-// expert's sorted columns), read from upstream's expert tile list
-// (mmid.cu mm_ids_helper, llama.cpp 69ee2ecc0): its last `experts` entries
-// are each expert's tile between seams, whose col_high is the end of that
-// expert's columns (col_low == col_high == the start for an unused expert).
+// expert's sorted columns), read from upstream's column-ordered expert tile
+// list (mmid.cu mm_ids_helper, both seam+expert and tiles_by_col layouts):
+// each expert's end column is the maximum col_high among tiles tagged with
+// that expert, propagated across unused experts via prefix max.
 __global__ void BoundsFromTileList(const ggml_cuda_mm_id_tile_spec* __restrict__ spec,
-                                   const int seams, const int experts,
+                                   const int n_tiles, const int experts,
                                    std::int32_t* __restrict__ bounds) {
-  for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
-    bounds[e + 1] = spec[seams + e].col_high;
+  for (int e = static_cast<int>(threadIdx.x); e <= experts; e += static_cast<int>(blockDim.x)) {
+    bounds[e] = 0;
   }
+  __syncthreads();
+  for (int i = static_cast<int>(threadIdx.x); i < n_tiles; i += static_cast<int>(blockDim.x)) {
+    const ggml_cuda_mm_id_tile_spec tile = spec[i];
+    if (tile.expert >= 0 && tile.expert < experts) {
+      atomicMax(&bounds[tile.expert + 1], tile.col_high);
+    }
+  }
+  __syncthreads();
   if (threadIdx.x == 0) {
-    bounds[0] = 0;
+    std::int32_t cur = 0;
+    for (int e = 0; e < experts; ++e) {
+      if (bounds[e + 1] < cur) {
+        bounds[e + 1] = cur;
+      } else {
+        cur = bounds[e + 1];
+      }
+    }
   }
 }
 }  // namespace
@@ -75,7 +90,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
   Draws draws;
   draws.Add(static_cast<std::uint64_t>(rows) * sizeof(std::int32_t));
   draws.Add(static_cast<std::uint64_t>(rows + j) * sizeof(std::int32_t));
-  draws.Add(static_cast<std::uint64_t>((rows + j - 1) / j + w->ne[2]) *
+  draws.Add(static_cast<std::uint64_t>(ggml_cuda_mm_ids_n_tiles(w->ne[2], rows, j)) *
             sizeof(ggml_cuda_mm_id_tile_spec));
   draws.Add(static_cast<std::uint64_t>(w->ne[2] + 1) * sizeof(std::int32_t));
   draws.Add(static_cast<std::uint64_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ +
@@ -108,17 +123,17 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
     const auto stream = c.stream();
     ggml_cuda_pool_alloc<std::int32_t> src(c.pool(), static_cast<std::size_t>(rows));
     ggml_cuda_pool_alloc<std::int32_t> dst(c.pool(), static_cast<std::size_t>(rows + j));
-    const auto seams = static_cast<int>((rows + j - 1) / j);
+    const auto n_tiles = static_cast<int>(ggml_cuda_mm_ids_n_tiles(w->ne[2], rows, j));
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> spec(
-        c.pool(), static_cast<std::size_t>(seams + w->ne[2]));
+        c.pool(), static_cast<std::size_t>(n_tiles));
     ggml_cuda_pool_alloc<std::int32_t> bounds(c.pool(), static_cast<std::size_t>(w->ne[2] + 1));
     ggml_cuda_launch_mm_ids_helper(
         static_cast<const std::int32_t*>(ids->data), src.get(), dst.get(), spec.get(),
         static_cast<int>(w->ne[2]), static_cast<int>(tokens), static_cast<int>(used),
         static_cast<int>(x->ne[1]), j, static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-        static_cast<int>(x->nb[2] / x->nb[1]), false, nullptr, 0, 0, 0, stream);
+        static_cast<int>(x->nb[2] / x->nb[1]), false, nullptr, 0, 0, 0, GGML_TYPE_F32, stream);
     CUDA_CHECK(cudaGetLastError());
-    BoundsFromTileList<<<1, 256, 0, stream>>>(spec.get(), seams, static_cast<int>(w->ne[2]),
+    BoundsFromTileList<<<1, 256, 0, stream>>>(spec.get(), n_tiles, static_cast<int>(w->ne[2]),
                                               bounds.get());
     CUDA_CHECK(cudaGetLastError());
     if (internal::CudaErrorPending()) return;
@@ -130,7 +145,8 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
         static_cast<const float*>(x->data), GGML_TYPE_F32, src.get(), quant.get(), w->type,
         x->ne[0], static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
         static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
-        static_cast<std::int64_t>(x->nb[3] / sizeof(float)), padded, rows, 1, 1, stream);
+        static_cast<std::int64_t>(x->nb[3] / sizeof(float)), padded, rows, 1, 1, stream,
+        /*force_d2s6=*/true);
     CUDA_CHECK(cudaGetLastError());
     if (internal::CudaErrorPending()) return;
     const auto work_bytes = ds4_mmq_q2_K_moe_d2r_scratch_bytes(rows, static_cast<int>(w->ne[2]));

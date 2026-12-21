@@ -101,7 +101,7 @@
       "verification": "Pinned to the batched-serving branch head 1be6f1f26fc1027063862ec3ff37263a50184d7e (git ls-remote, 2026-11-07), a descendant of the earlier pin 76d51ef82a81b70b78e51a3a6ea11946286de976; the branch has no release tag holding either. Codeload and github.com archives of the commit have the same SHA-256 and size (2026-11-07), and every kept file's Git blob id equals the commit's tree entry. The 16 kept files are byte-identical to 76d51ef's, whose checkout matched selected original file SHA-256s 9dd3be8c4af62a2ead319fe72e7ff6881472ce8a6749d7b6885a6956f2cf79b9 (MMQ CUDA) and b4b6093f04ab59fa085ac230f83e11ed28cb0bbe6d85987f42da886f46c31575 (MMQ header). Patches 0001 and 0002 changed only their provenance comments (the pin and the ds4_cuda.cu line ranges); the prepared tree digest was recomputed with the shared source parser on the workstation and confirmed by preparation on spark. ds4_cuda.cu (not kept) is SHA-256 76709b24840cc4704bb8ceace22494364eba428409ba2093d8df4b3caa42f518 at the pin, 469 lines longer than 76d51ef's 8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3: every extracted range occurs byte for byte at its new lines (8339-8342 at 8440-8443; 9797-10066, 12313-12577 and 12844-13476 105 lines later), so the HCA extraction, ds4_product_original.cuh and ds4_attention_core.cuh (and their JSON provenance) keep their text with renumbered lines. History at 76d51ef: HCA lines 12313-12577 (8675 bytes, SHA-256 41eeb9ec3aeb0fd77e40212efbcea4e8cbede859226849c5333e49c9cec1b26c) and 12844-13476 (25074 bytes, SHA-256 d953dd3ccc968f1bbe605851366ab78af9f5ba1bb0cdaa6cb7e1fe4bb15f2719) each occur byte-for-byte once in the prepared HCA unit, the same bytes now at 12418-12681 and 12949-13581. D2R uses the isolated replay's O3, sm_121a SASS, use_fast_math and extended-lambda flags, plus configured discrete SASS. Raw versus original SoA product was bit exact on the captured real input; the different GGML approximation is reported separately. The HCA unit's original O3, use_fast_math and lineinfo flags retain the external replay's numerical flags and default O3 device optimization; the replay inherits native O2 host flags. Three unused original helpers suppress only diagnostic 177. Numerical sections, including helper names and attributes, are unmodified. Native F32-Q to F16 conversion and F16-cache/F32-accumulator approximation differ from GGML's ordinary weighted accumulator and are reported separately. Patch0004 adds only compilation guards and the native target definition. The raw launcher, down template, worklist and availability/scratch helper bodies remain byte-identical; unchanged original MIT comparison derivatives retain their separate header closure."
     },
     "ggml": {
-      "version": "b13046",
+      "version": "b13581",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -109,17 +109,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/ggml-org/llama.cpp",
-        "release": "https://github.com/ggml-org/llama.cpp/releases/tag/b13046",
-        "tag": "b13046",
-        "commit": "90cbf22e99562f00938dfbc679994686301a49ed"
+        "release": "https://github.com/ggml-org/llama.cpp/releases/tag/b13581",
+        "tag": "b13581",
+        "commit": "50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb"
       },
       "archive": {
-        "file": "llama.cpp-90cbf22e99562f00938dfbc679994686301a49ed.tar.gz",
+        "file": "llama.cpp-50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb.tar.gz",
         "urls": [
-          "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/90cbf22e99562f00938dfbc679994686301a49ed"
+          "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb"
         ],
-        "sha256": "814da17d0ceac76767f8f74c44b3a3556bafb815270c71b0aa6372ffab1a9236",
-        "size": 40465752,
+        "sha256": "1725391a585c7b2b77a3af955a3fb0ca126f82fc8aad2ed234a3a4fbec4c1ddc",
+        "size": 41733936,
         "keep": [
           "LICENSE",
           "ggml/include",
@@ -142,122 +142,122 @@
       "patches": [
         {
           "path": "patches/ggml/0001-llmp-adaptations.patch",
-          "sha256": "7fec343e09c681d75617701ea61874209d0f704b8efdb318deac230b13ca0195"
+          "sha256": "6524dcf7394d2c05a47a4f5cdd83010bc4adcaef534fed18c455768b5b9dd406"
         },
         {
           "path": "patches/ggml/0002-llmp-build.patch",
-          "sha256": "1c1007017e11830edbf7540b4ce1b5eac52cc4924742d8d4f0806ac2dd288651"
+          "sha256": "bfde38c8040a5a1ac4bd02b6959285da86261aee11b90cf4270f34a8f1bc7a60"
         },
         {
           "path": "patches/ggml/0003-llmp-wide-sparse-attention.patch",
-          "sha256": "edbc705048f7057bee1b637a58746becc7a3db7a0402f24c1935a79d1ee29aa1"
+          "sha256": "3125dc087496eda03a1299cd1ed20d8b2d804bb0c757d1794c96583b0e7ac552"
         },
         {
           "path": "patches/ggml/0006-llmp-softmax-empty-rows.patch",
-          "sha256": "3f306fcddbe363281d70da38114f54213e0ab73e80993311cf7a020e9ecfb974"
+          "sha256": "2bd626b370ba4d1a94d710b8c75b1ef24f1050311c6c8db5023a3c8761b318a7"
         },
         {
           "path": "patches/ggml/0008-llmp-fattn-d192.patch",
-          "sha256": "8ea435431950e2b2d5876468655cad1219bc198b4c1670cbcd4465584ba47d6f"
+          "sha256": "7f9525850f94c96ef37bcd5011221bf6ca7387d837d2d4b2c8742da0a333daef"
         },
         {
           "path": "patches/ggml/0009-llmp-immutable-mmvq-pdl.patch",
-          "sha256": "7522ccfca11e908c098fc577336c37f93f452b24775c4a522e5f8087dfefad1e"
+          "sha256": "ce91192268d043afb1af98b295bc5047fb1ebc001573e037cdd419f7bf763c8b"
         },
         {
           "path": "patches/ggml/0010-llmp-q8-dispatch-descriptors.patch",
-          "sha256": "a8bfc86f2ac7884c9b70fcf73d5fe72462ed6a1d86e2395949e094abb9d0fef2"
+          "sha256": "214da48fc8879c373cff4821716c23747e31734c7613fc76a2119b35f8936249"
         },
         {
           "path": "patches/ggml/0012-llmp-f32-f16-binbcast.patch",
-          "sha256": "25085723a3780168c57165b25797ef96d06a069bf206e7a7a5894edd6033cd00"
+          "sha256": "12f775512851305f2def3deaff213b8c5ddc8dee143bfc290dc1f26ba8236a94"
         },
         {
           "path": "patches/ggml/0013-llmp-fattn-post-mma-softcap.patch",
-          "sha256": "326034178f56075a069bf50a9a51985272b50aec40da2d861c81fb1f3a0ea8f2"
+          "sha256": "f1d3e9419fbc9b32a4bed55187c1454d6a175cef9ae16c21c97c940435121dd5"
         },
         {
           "path": "patches/ggml/0014-llmp-mmq-column-groups.patch",
-          "sha256": "362480c1592de450cab2a9f2fc8bbe9c2dbe2be872d78df92c367b269c786a7e"
+          "sha256": "afd6cd55fbd2434efd58c682e2ed2527cf39206921f4e8dbc0817f1de15a7236"
         },
         {
           "path": "patches/ggml/0015-llmp-mxfp8-activations.patch",
-          "sha256": "ea243aacc63d19847c8cf5a23725d9b7f053061a5496ecaa86c759af059edccb"
+          "sha256": "d6cf74f12d092e1718f7ff6e44d3ad552896bebb59686875f0f2a96065fbe320"
         },
         {
           "path": "patches/ggml/0016-llmp-mmq-expert-column-groups.patch",
-          "sha256": "2ce555313af3c3a435ead8acbbe3dbc57bea2063cb32c2e4dd916a47d64032dd"
+          "sha256": "6f530f8d62cc5acb67777074719d2f18799e915c768467bb29be73bb829f7999"
         },
         {
           "path": "patches/ggml/0018-llmp-fattn-dense-kv-rows.patch",
-          "sha256": "b392056622def81cf27567a4dd8f541f5461b888ceee83f4ef9228f33905c820"
+          "sha256": "7913526ef4135e0bbe430aa44e47bc7c33e03013be6da198133436c04a3cfe9b"
         },
         {
           "path": "patches/ggml/0019-llmp-ldmatrix-x4-index.patch",
-          "sha256": "80385586834e26472d545d814185961570c938a594379b39a8a05f895cba4dd6"
+          "sha256": "478837bdac65ddc4d56ca151e6c73cbe6796fd3449431357a29beeeea4d5023d"
         },
         {
           "path": "patches/ggml/0021-llmp-iq2-pair-occ2.patch",
-          "sha256": "72b842249235c78233e255d3309e2a479d1fc39c310a4a7ee6b8dc3129a24cc9"
+          "sha256": "3028422ef34aa0fc744990d86bd470dae294b3ad2606d915f1dbe0a3e7851cd5"
         },
         {
           "path": "patches/ggml/0022-llmp-fattn-f32-vkq.patch",
-          "sha256": "2ab0fa6a48340a0edfbfcade694827615d21079a693bcc82e7302ec1640f9249"
+          "sha256": "dca90d5bc243140b0d1ca77c9778f1b8be3a47157b986f10c701fe0e21b88dfc"
         },
         {
           "path": "patches/ggml/0023-llmp-max-src-12.patch",
-          "sha256": "58a56acece2fdf66511b2a02eea01489e967105ba35cff1888ae2cf97cc90dcc"
+          "sha256": "a78b7ae6ea83a3767f596bee36e04f09e8c8d3ee275118dadc6a3651b428b81d"
         },
         {
           "path": "patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch",
-          "sha256": "5032e9cae74eef6ba748b7b9e4cad9f368d140d82cd87fcd385d3533f5a7dfd3"
+          "sha256": "32c5c12cedfc728b93fdcfd4aaaa798872449989f919e078ef871472eb16970b"
         },
         {
           "path": "patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch",
-          "sha256": "9be753eba8fe16b60082156a8de27a58964d1efc6d3b38e1b9554ae9e1eddbc5"
+          "sha256": "77a56680f73c6a989b836bd066c0aa4f84e5147aca06ccc09aa3d461dfb53fc1"
         },
         {
           "path": "patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch",
-          "sha256": "49381ea4a9a489f94c106c3edffde130548651065c262862d78270ad50aa53aa"
+          "sha256": "3868fe8105150fe1f23737074a37af0e76f61c8c785b9206a64c1f13b61a086f"
         },
         {
           "path": "patches/ggml/0027-llmp-mmvq-gb10-invariance.patch",
-          "sha256": "fee9ea76389431208c9b3241b7cd37109d3e5b89301934ee95fc2b9fcdf67723"
+          "sha256": "022769d6bdac76c013fa803193ce02ba99e24279a2caf1cce5740cff04914af8"
         },
         {
           "path": "patches/ggml/0028-llmp-mxfp4-f8-occ2.patch",
-          "sha256": "53922dba5ed379b288ac46c614f8751f657d3cc21e47fd3545c4c61964034e15"
+          "sha256": "3e3216ea7ecd81ad60655998a88edc2e78e3bef1d64a481e8c4e5a12dbbfacb2"
         },
         {
           "path": "patches/ggml/0029-llmp-mmq-add-glu-q8.patch",
-          "sha256": "d7c21c61a46ab5e7534a78962caeea1dbf2c2c4daa31e7ae6b3d7e1f80f4bd5e"
+          "sha256": "983a38dee517c7e020d3225abee66a9dcc6b1bcad835c185fd9e0bec050be709"
         },
         {
           "path": "patches/ggml/0030-llmp-fattn-process-tile-sync.patch",
-          "sha256": "33edb27b7c96cf8fbffda76eee866e4a92ce18ec1d4d84f25a2f6eaf56122025"
+          "sha256": "ff400573c537ecc6a391755760ce25e38bb656f8f479e1f7fc8477c54698aa41"
         },
         {
           "path": "patches/ggml/0031-llmp-lightning-indexer-qtiled.patch",
-          "sha256": "9b4f7fb4045efe9cbbdccc51b847a81380d93ca1846171a9eee6d6a8db721d26"
+          "sha256": "9c32141e18ae5b8ce6b7a7d6fe900efa945a5d5a8756e68ccc33e94249032bc4"
         },
         {
           "path": "patches/ggml/0032-llmp-norm-rope-one-token-launch.patch",
-          "sha256": "58645c1f1556f32736eae52f5cacfe4c00717c7ae296bc1dbcf6aed2f6734e44"
+          "sha256": "00891de6307fc5378386760325db0c703b3109db575fe3b209423ac04373d7ae"
         },
         {
           "path": "patches/ggml/0033-llmp-conv2d-direct-f32.patch",
-          "sha256": "a63e2e9525c199e6f8c04af282879fd4cf1472de3a7ad62f723f97f6e1b71dde"
+          "sha256": "427cd2f76dbddc0113b7c04fae14c15b41940f6c361ca8a20fe86d19ca3e50f7"
         },
         {
           "path": "patches/ggml/0034-llmp-mmq-fused-expert-column-groups.patch",
-          "sha256": "f76eaf378895bd567e23ae7ca94efced92ae7c831dc4c4ce8cc8ff94def50051"
+          "sha256": "3b25c2d50a2182d4a42edfb5f496043a61ddc0b8ece1af7a889a897870b26147"
         },
         {
           "path": "patches/ggml/0035-llmp-mmq-nvfp4-vec-load.patch",
-          "sha256": "7815c4a8e149c605145093dcdf9206e6d5e3fb8d13c67382e844458265490794"
+          "sha256": "e4c90d221c108b1c5cbe51db111c5e787d2223b199e2c3f8158d0bfd09698df2"
         }
       ],
-      "tree_sha256": "f06b20a68e1a6464f207dea124927b2494dc21a819c30968f7afbd4cba0288ee",
+      "tree_sha256": "d293db7f19c3a28724b6ad65a3331ec08ff073906ceb7e0dc8940689e4ac213c",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -275,16 +275,16 @@
         ],
         "notices": [
           "LICENSE",
-          "ggml/src/ggml-cuda/rope.cu:20-21"
+          "ggml/src/ggml-cuda/rope.cu:24-25"
         ],
-        "scope": "Compiled, by llmp/CMakeLists.txt (added by patches/ggml/0002-llmp-build.patch) and never by GGML's own CMake: ggml/src/ggml.c, ggml-alloc.c, ggml-backend.cpp, ggml-backend-meta.cpp, ggml-quants.c and ggml-threading.cpp (target llmp_ggml_base, every profile), and in CUDA profiles ggml/src/ggml-cuda/add-id.cu, argsort.cu, binbcast.cu, clamp.cu, concat.cu, convert.cu, cpy.cu, dsv4-hc.cu, fill.cu, fwht.cu, gated_delta_net.cu, gated-delta-net-mma.cu (which gated_delta_net.cu calls since v0.9.0), getrows.cu, im2col.cu, lightning-indexer.cu, mmf.cu, mmid.cu, mmq.cu, mmvf.cu, mmvq.cu, moe-weighted-reduction.cu, norm.cu, pad.cu, pad_reflect_1d.cu, quantize.cu, rope.cu, scale.cu, set-rows.cu, softmax.cu, ssm-conv.cu, sumrows.cu, top-k.cu, topk-moe.cu, unary.cu, template-instances/mmf-instance-ncols_1.cu to _16.cu and the MMQ instance units of the types DeepSeek V4 Flash's GGUF uses, template-instances/mmq-instance-q8_0.cu, q2_k, q4_k, q5_k, q6_k, iq2_xxs, iq2_xs, iq3_xxs and mxfp4, Qwen3.8 Flash's NVFP4 experts', mmq-instance-nvfp4.cu, and the other types Qwen3.8's GGUF quantizations mix, mmq-instance-q4_0.cu, q2_0, q3_k, iq1_s, iq2_s, iq3_s, iq4_nl and iq4_xs, plus approved legacy mmq-instance-q4_1.cu, q5_0 and q5_1 (target llmp_ggml_cuda; M3 added all but binbcast, convert, cpy, getrows, mmf, mmid, mmvf, norm, rope, set-rows, softmax, unary and the MMF instances), with the headers they include from ggml/include, ggml/src (ggml-impl.h, ggml-common.h, ggml-quants.h, ggml-threading.h, ggml-backend-impl.h, ggml-cpu/ggml-cpu-impl.h) and ggml/src/ggml-cuda, and ggml-version.h generated from ggml/src/ggml-version.h.in; built without CUB (patches/ggml/0001), so no CCCL header beyond those CUDA's own headers reach. Llmpalooza's src/kernels/decode/decode_iq1.cu (MIT AND Apache-2.0) includes only ggml/src/ggml-common.h for the pinned IQ1 grid table and ports the Q1_0/IQ1_M block extraction from ggml-quants.c and ggml-cuda/dequantize.cuh into shared packed product templates, with no upstream dispatch, new upstream source files or pin change. Llmpalooza's src/kernels/ggml/ includes the same headers; its fattn.cu (MIT AND Apache-2.0) also includes ggml/src/ggml-cuda/fattn-vec.cuh and fattn-common.cuh and instantiates the D64 vector flash-attention case the EXL3 plan launches and the D256/F16 case used by checked Gemma local attention, as template-instances/fattn-vec-instance-f16-f16.cu does; its fattn_mma_d256.cu and fattn_mma_d512.cu (MIT AND Apache-2.0) include fattn-mma-f16.cuh and instantiate the tensor-core cases for head dimensions 256 and 512 with 8 query heads per KV head, as template-instances/fattn-mma-f16-instance-ncols1_*-ncols2_8.cu do; its fattn_mma_d256_gqa2.cu (MIT AND Apache-2.0) includes the same fattn-mma-f16.cuh and instantiates unchanged D256/group2 query tiles 4/8/16/32 for Gemma local attention; its fattn_mma_group4.cu (MIT AND Apache-2.0) includes the same header and instantiates the tensor-core cases with 4 query heads per KV head at head dimensions 64, 128, 256 and 512, as template-instances/fattn-mma-f16-instance-ncols1_*-ncols2_4.cu do (slice K2); its fattn_owner.cu and fattn_owner_kernel.cuh (MIT AND Apache-2.0) reuse that header's unchanged tile/fixup helpers and port only the outer stream-K controller to eight bounded independent K/V addresses for bounded real-owner cohorts and a checked native owner option that defaults off; its fattn_mma.cu (MIT AND Apache-2.0) copies from fattn.cu the sparse-mask compaction kernel and the two functions the D=512 case calls; its mul_mat_q.cu and ops_ext.cu (MIT AND Apache-2.0) include mmq.cuh and mmvq.cuh and copy host arithmetic from mmq.cu, mmq.cuh, top-k.cu and fattn-common.cuh. Llmpalooza's src/kernels/ggml/gemma2_graph.cc and gemma3_graph.cc (MIT AND Apache-2.0) ported the text graphs from exact release v0.6.0/d81235049384534c167caea52b85a694f6103d14 src/models/gemma2.cpp and src/models/gemma3.cpp and the GeGLU build_ffn arithmetic from src/llama-graph.cpp, including Gemma 2's attention and final logit softcaps; they were deleted in M3.6 (slice G1d) with the M3 Gemma runners, whose steps are now the shared components' (src/components), lowered onto GGML's kernels by src/kernels/ggml/lower.cc. Under the owner's rule of 2026-10-10 (a port of upstream code into llmpalooza's own classes carries the MIT notice; an independent implementation that only reproduces the same operations or results does not; docs/licensing.md), the M3.6 files that port llama.cpp or GGML code carry MIT AND Apache-2.0 and the GGML authors' copyright: src/components/moe.cc (gemma4.cpp's router input, build_moe_ffn's expert products and gate-up halves, build_lora_mm_id's per-expert scale gather), attention.cc (the Gemma graphs' Q, K and V sequence and build_attn_mha's cache store, view and permute steps) and blocks.cc (borderline, tagged: gemma4-assistant.cpp's projected input and head projection, the final softcap), src/ir/decompose.cc (build_moe_ffn's routing and reduce node sequences; deepseek4.cpp's build_hc_pre, build_hc_post and build_hc_sinkhorn), src/kernels/ggml/lower.cc (build_moe_ffn's GGML calls for the routing and reduce windows), capabilities.cc (mmvq.cu's ggml_cuda_should_use_mmvq tables), fusion.cc (ggml_can_fuse_ext, ggml_can_fuse_subgraph_ext, ggml_cuda_should_fuse_mul_mat and ggml_cuda_should_fuse_rope_set_rows), and src/kernels/reference/exec.cc with tests/unit/reference_exec_test.cc (rope.cu's YaRN and multi-section rotation, ggml.c's YaRN correction dims, the ALiBi slope), src/components/gdn.cc, qsa.cc, hc.cc and ple.cc (Qwen3.8's linear attention, sparse attention, hyper-connections and n-gram embedding from llama.cpp's qwen4exp graph), src/components/mqa.cc and inject.cc with hc.cc's, moe.cc's and blocks.cc's DeepSeek parts (DeepSeek V4's attention, compressors, lightning indexer, compressor plan, Sinkhorn hyper-connections, routing and clamped SwiGLU from llama.cpp's deepseek4 graph, and DSpark's injection and Markov head from its dflash graph); the other components, the planner's patterns, the format layer, the block decoders, the mappings and the importer's readers are independent and Apache-2.0 only; these are primary-source references, not additional prepared archive members; no backend runtime is incorporated. Llmpalooza's src/kernels/ggml/gemma4_graph.cc (MIT AND Apache-2.0) ported llama.cpp b10964/b29c606e28a01b1bc8c1351026a0fa6e616bf6c4 src/models/gemma4.cpp text graph and src/llama-graph.cpp build_ffn/build_moe_ffn arithmetic into its own segmented descriptor builder, and its gemma4_assistant_graph.cc (MIT AND Apache-2.0) similarly ported b10964/b29c606e28a01b1bc8c1351026a0fa6e616bf6c4 src/models/gemma4-assistant.cpp Q-only pre/post-projection, sandwich-norm, GeGLU and shared-cache attention graph into native segmented descriptors; both were deleted in M3.6 (slice G2d) with the M3 Gemma 4 runner, whose steps are now the shared components' (src/components), lowered onto GGML's kernels by src/kernels/ggml/lower.cc under the owner's rule of 2026-10-10 recorded above. Those llama.cpp files are primary-source references, not added prepared archive members. No assistant backend runtime is incorporated. Executed at configure: llmp/CMakeLists.txt only. archive.keep drops the rest of the archive (llama.cpp itself, GGML's CMake, CPU backend, other backends, ggml-cuda.cu's backend runtime is kept in ggml/src/ggml-cuda but not compiled). Not compiled from the kept tree: ggml-cuda.cu and every other ggml-cuda .cu file (fattn.cu, fattn-tile.cu and the other flash-attention instance units, the other MMQ instances, the other operations); src/kernels/ggml/ggml_support.cu is llmpalooza's adaptation of the ggml-cuda.cu functions the launchers need (MIT AND Apache-2.0). The F16-Q numerical derivative fattn_mma_q16.cuh is refreshed from d812 fattn-mma-f16.cuh and launch_fattn with only its existing half-Q representation substitutions; other graph ports retain their stated prior-pin origins. Source precision requests are admitted only when the owned quantized packer satisfies them: UNDEFINED/Q4 for FP4 weights, additionally Q8 for other compiled quant types; unsupported ranks refuse before planning. The unchanged pinned conv2d.cu and upscale.cu also compile for the shared F32 spatial convolution/nearest-upsample operations; their existing MIT notice and build flags remain unchanged. Patch0033 exposes conv2d.cu's direct kernel, unchanged, as ggml_cuda_op_conv2d_direct (F32 arithmetic, no pool draw) for ggml.conv2d.f32, because b13046's own launcher stages F32 operands as F16 wherever tensor-core MMA exists (RE-119). Patch0008 adds NVIDIA MMA configuration rows for full Q/K/V head192 at query columns8 and32: full96-half2 K/V/combine tiles, with neighboring192/128 geometry and runtime-queried occupancy. It also narrowly enables the explicitly instantiated group-one192/128 and192/192 query columns8/32 through the upstream compile-size pruning guard. A bound inside fattn-vec.cuh's final128-thread reduction loop prevents D192 from reading/writing indices192..255 in its second iteration. Existing configurations, group8/16 variants and valid-element arithmetic are unchanged; the derived geometry is not a measured tuning pin.",
-        "evidence": "Exact b13046 archive (90cbf22e99562f00938dfbc679994686301a49ed, GGML 1.2.0) audited 2026-12-07: codeload archive of the commit downloaded twice with identical SHA-256 and size (814da17d..., 40,465,752 bytes); refs/tags/b13046 resolves to that commit (git ls-remote); root LICENSE byte-identical to b12318's (SHA-256 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d); rope.cu YaRN MIT attribution unchanged at lines 20-21; kept tree holds 353 upstream files (+46 added: ggml-hrx.h, batch-copy.cu/.cuh, fusion.cu/.cuh, inkling2.cu/.cuh, internal-ops.cu/.cuh, mmq-few.cu/.cuh, sleep.cu/.cuh, 21 fattn-mma-f16-instance-f16-f16-*.cu and 12 fattn-tile-instance-f16-f16-*.cu; -37 removed: batch-get.cu/.cuh, diagmask.cu/.cuh and the renamed fattn-mma/fattn-tile instance files); automated scan of all 46 added files and every added line in all modified kept files found zero copyright, SPDX, copyleft or proprietary license headers \u2014 all fall under root MIT. Prepared patched tree has 354 files (+llmp/CMakeLists.txt). Earlier audit (b12318): Exact b12318 archive (7021f7e0993c2bae3860a9b7e6507bead16c90af, a published llama.cpp build tag that GitHub marks prerelease; pinned with the owner's approval, 2026-11-12, slice D3b, because no v0.x release yet holds 69ee2ecc0) audited 2026-11-12: codeload archive of the commit downloaded twice with identical SHA-256 and size (8e6e880c..., 38,894,410 bytes); the lightweight tag b12318 resolves to that commit (git ls-remote); root LICENSE byte-identical to v0.9.0's (SHA-256 94f29bbe...); no line added to the kept tree between v0.9.0 and b12318 carries a copyright, SPDX or license term. The kept tree adds 18 files, all MIT under the root LICENSE (each read: no file-level license, copyright or SPDX line): ggml/src/ggml-cuda/fp8.cu, fp8.cuh, graph.cuh and the 15 template-instances/fattn-vec-instance-*f8_e4m3*.cu units; of these only graph.cuh is compiled (included by src/kernels/ggml/ggml_support.cu for ggml_cuda_stream_context). Earlier audit (v0.9.0, D3a): Exact v0.9.0 archive (cd959bae, release 2026-11-04, annotated tag c4261a74) audited 2026-11-07 (slice D3a): downloaded twice from codeload with identical SHA-256 and size; root LICENSE unchanged (SHA-256 94f29bbe...); no added line in the kept tree between v0.6.0 and v0.9.0 carries a copyright, SPDX or license term; the only third-party notice in the compiled set remains rope.cu lines 20-21 (YaRN, MIT). The kept closure adds gated-delta-net-mma.cu/.cuh, batch-get.cu/.cuh and top-k-mask.cu/.cuh under the root MIT license; only gated-delta-net-mma.cu is compiled. Earlier audit: Whole exact d812 archive audited 2026-10-06: 3,687 regular files, 10 LICENSE/COPYING/NOTICE files, no retained unsafe paths or special members under the shared archive validator. The kept selected compile/header closure remains root MIT and rope.cu YaRN MIT attribution. Removed UI/vendor and uncompiled backend license declarations do not enter the shipped closure. Root LICENSE SHA-256 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d. Prior audit context: Root LICENSE (SHA-256 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d) is MIT, Copyright (c) 2023-2026 The ggml authors; no compiled or included file carries its own license header, so all fall under it. ggml/src/ggml-cuda/rope.cu lines 20-21 attribute its YaRN rotation to https://github.com/jquesnelle/yarn, 'MIT licensed. Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.' ggml/src/ggml-impl.h's FP16 conversion cites https://github.com/Maratyszcza/FP16 (MIT) by reference only, and its static_assert fallback cites a Stack Overflow answer for a one-line preprocessor idiom; neither retains a notice upstream. The archive's other trees (tools/ui's npm lock metadata names LGPL-3.0 packages; vendor/ holds MIT and public-domain code) are removed by archive.keep before patching and never built (checked 2026-09-26). The Q4_1/Q5_0/Q5_1 instance units are the same generated DECL_MMQ_CASE wrappers under the root MIT license, with no local notice or added header closure (checked 2026-10-04). The files M3 compiles (and the headers they add: mmq.cuh, mmq-config-*.cuh, mmq-load-tiles.cuh, mmq-vec-dot.cuh, mmvq.cuh, vecdotq.cuh, quantize.cuh, fattn-mma-f16.cuh, mma.cuh, cp-async.cuh, reduce_rows.cuh and the operations' own headers) carry no license header of their own; they cite upstream pull requests, CCCL issues and the stream-k paper (arXiv 2301.03598) by reference only (checked 2026-09-28).",
+        "scope": "Compiled, by llmp/CMakeLists.txt (added by patches/ggml/0002-llmp-build.patch) and never by GGML's own CMake: ggml/src/ggml.c, ggml-alloc.c, ggml-backend.cpp, ggml-backend-meta.cpp, ggml-quants.c and ggml-threading.cpp (target llmp_ggml_base, every profile), and in CUDA profiles ggml/src/ggml-cuda/add-id.cu, argsort.cu, binbcast.cu, clamp.cu, concat.cu, convert.cu, cpy.cu, dsv4-hc.cu, fill.cu, fwht.cu, gated_delta_net.cu, gated-delta-net-mma.cu (which gated_delta_net.cu calls since v0.9.0), getrows.cu, im2col.cu, lightning-indexer.cu, mmf.cu, mmid.cu, mmq.cu, mmvf.cu, mmvq.cu, moe-weighted-reduction.cu, norm.cu, pad.cu, pad_reflect_1d.cu, quantize.cu, rope.cu, scale.cu, set-rows.cu, softmax.cu, ssm-conv.cu, sumrows.cu, top-k.cu, topk-moe.cu, unary.cu, template-instances/mmf-instance-ncols_1.cu to _16.cu and the MMQ instance units of the types DeepSeek V4 Flash's GGUF uses, template-instances/mmq-instance-q8_0.cu, q2_k, q4_k, q5_k, q6_k, iq2_xxs, iq2_xs, iq3_xxs and mxfp4, Qwen3.8 Flash's NVFP4 experts', mmq-instance-nvfp4.cu, and the other types Qwen3.8's GGUF quantizations mix, mmq-instance-q4_0.cu, q2_0, q3_k, iq1_s, iq2_s, iq3_s, iq4_nl and iq4_xs, plus approved legacy mmq-instance-q4_1.cu, q5_0 and q5_1 (target llmp_ggml_cuda; M3 added all but binbcast, convert, cpy, getrows, mmf, mmid, mmvf, norm, rope, set-rows, softmax, unary and the MMF instances), with the headers they include from ggml/include, ggml/src (ggml-impl.h, ggml-common.h, ggml-quants.h, ggml-threading.h, ggml-backend-impl.h, ggml-cpu/ggml-cpu-impl.h) and ggml/src/ggml-cuda, and ggml-version.h generated from ggml/src/ggml-version.h.in; built without CUB (patches/ggml/0001), so no CCCL header beyond those CUDA's own headers reach. Llmpalooza's src/kernels/decode/decode_iq1.cu (MIT AND Apache-2.0) includes only ggml/src/ggml-common.h for the pinned IQ1 grid table and ports the Q1_0/IQ1_M block extraction from ggml-quants.c and ggml-cuda/dequantize.cuh into shared packed product templates, with no upstream dispatch, new upstream source files or pin change. Llmpalooza's src/kernels/ggml/ includes the same headers; its fattn.cu (MIT AND Apache-2.0) also includes ggml/src/ggml-cuda/fattn-vec.cuh and fattn-common.cuh and instantiates the D64 vector flash-attention case the EXL3 plan launches and the D256/F16 case used by checked Gemma local attention, as template-instances/fattn-vec-instance-f16-f16.cu does; its fattn_mma_d256.cu and fattn_mma_d512.cu (MIT AND Apache-2.0) include fattn-mma-f16.cuh and instantiate the tensor-core cases for head dimensions 256 and 512 with 8 query heads per KV head, as template-instances/fattn-mma-f16-instance-ncols1_*-ncols2_8.cu do; its fattn_mma_d256_gqa2.cu (MIT AND Apache-2.0) includes the same fattn-mma-f16.cuh and instantiates unchanged D256/group2 query tiles 4/8/16/32 for Gemma local attention; its fattn_mma_group4.cu (MIT AND Apache-2.0) includes the same header and instantiates the tensor-core cases with 4 query heads per KV head at head dimensions 64, 128, 256 and 512, as template-instances/fattn-mma-f16-instance-ncols1_*-ncols2_4.cu do (slice K2); its fattn_owner.cu and fattn_owner_kernel.cuh (MIT AND Apache-2.0) reuse that header's unchanged tile/fixup helpers and port only the outer stream-K controller to eight bounded independent K/V addresses for bounded real-owner cohorts and a checked native owner option that defaults off; its fattn_mma.cu (MIT AND Apache-2.0) copies from fattn.cu the sparse-mask compaction kernel and the two functions the D=512 case calls; its mul_mat_q.cu and ops_ext.cu (MIT AND Apache-2.0) include mmq.cuh and mmvq.cuh and copy host arithmetic from mmq.cu, mmq.cuh, top-k.cu and fattn-common.cuh. Llmpalooza's src/kernels/ggml/gemma2_graph.cc and gemma3_graph.cc (MIT AND Apache-2.0) ported the text graphs from exact release v0.6.0/d81235049384534c167caea52b85a694f6103d14 src/models/gemma2.cpp and src/models/gemma3.cpp and the GeGLU build_ffn arithmetic from src/llama-graph.cpp, including Gemma 2's attention and final logit softcaps; they were deleted in M3.6 (slice G1d) with the M3 Gemma runners, whose steps are now the shared components' (src/components), lowered onto GGML's kernels by src/kernels/ggml/lower.cc. Under the owner's rule of 2026-10-10 (a port of upstream code into llmpalooza's own classes carries the MIT notice; an independent implementation that only reproduces the same operations or results does not; docs/licensing.md), the M3.6 files that port llama.cpp or GGML code carry MIT AND Apache-2.0 and the GGML authors' copyright: src/components/moe.cc (gemma4.cpp's router input, build_moe_ffn's expert products and gate-up halves, build_lora_mm_id's per-expert scale gather), attention.cc (the Gemma graphs' Q, K and V sequence and build_attn_mha's cache store, view and permute steps) and blocks.cc (borderline, tagged: gemma4-assistant.cpp's projected input and head projection, the final softcap), src/ir/decompose.cc (build_moe_ffn's routing and reduce node sequences; deepseek4.cpp's build_hc_pre, build_hc_post and build_hc_sinkhorn), src/kernels/ggml/lower.cc (build_moe_ffn's GGML calls for the routing and reduce windows), capabilities.cc (mmvq.cu's ggml_cuda_should_use_mmvq tables), fusion.cc (ggml_can_fuse_ext, ggml_can_fuse_subgraph_ext, ggml_cuda_should_fuse_mul_mat and ggml_cuda_should_fuse_rope_set_rows), and src/kernels/reference/exec.cc with tests/unit/reference_exec_test.cc (rope.cu's YaRN and multi-section rotation, ggml.c's YaRN correction dims, the ALiBi slope), src/components/gdn.cc, qsa.cc, hc.cc and ple.cc (Qwen3.8's linear attention, sparse attention, hyper-connections and n-gram embedding from llama.cpp's qwen4exp graph), src/components/mqa.cc and inject.cc with hc.cc's, moe.cc's and blocks.cc's DeepSeek parts (DeepSeek V4's attention, compressors, lightning indexer, compressor plan, Sinkhorn hyper-connections, routing and clamped SwiGLU from llama.cpp's deepseek4 graph, and DSpark's injection and Markov head from its dflash graph); the other components, the planner's patterns, the format layer, the block decoders, the mappings and the importer's readers are independent and Apache-2.0 only; these are primary-source references, not additional prepared archive members; no backend runtime is incorporated. Llmpalooza's src/kernels/ggml/gemma4_graph.cc (MIT AND Apache-2.0) ported llama.cpp b10964/b29c606e28a01b1bc8c1351026a0fa6e616bf6c4 src/models/gemma4.cpp text graph and src/llama-graph.cpp build_ffn/build_moe_ffn arithmetic into its own segmented descriptor builder, and its gemma4_assistant_graph.cc (MIT AND Apache-2.0) similarly ported b10964/b29c606e28a01b1bc8c1351026a0fa6e616bf6c4 src/models/gemma4-assistant.cpp Q-only pre/post-projection, sandwich-norm, GeGLU and shared-cache attention graph into native segmented descriptors; both were deleted in M3.6 (slice G2d) with the M3 Gemma 4 runner, whose steps are now the shared components' (src/components), lowered onto GGML's kernels by src/kernels/ggml/lower.cc under the owner's rule of 2026-10-10 recorded above. Those llama.cpp files are primary-source references, not added prepared archive members. No assistant backend runtime is incorporated. Executed at configure: llmp/CMakeLists.txt only. archive.keep drops the rest of the archive (llama.cpp itself, GGML's CMake, CPU backend, other backends, ggml-cuda.cu's backend runtime is kept in ggml/src/ggml-cuda but not compiled). Not compiled from the kept tree: ggml-cuda.cu and every other ggml-cuda .cu file (fattn.cu, fattn-tile.cu and the other flash-attention instance units, the other MMQ instances, the other operations); src/kernels/ggml/ggml_support.cu is llmpalooza's adaptation of the ggml-cuda.cu functions the launchers need (MIT AND Apache-2.0). The F16-Q numerical derivative fattn_mma_q16.cuh is refreshed from d812 fattn-mma-f16.cuh and launch_fattn with only its existing half-Q representation substitutions; other graph ports retain their stated prior-pin origins. Source precision requests are admitted only when the owned quantized packer satisfies them: UNDEFINED/Q4 for FP4 weights, additionally Q8 for other compiled quant types; unsupported ranks refuse before planning. The unchanged pinned conv2d.cu and upscale.cu also compile for the shared F32 spatial convolution/nearest-upsample operations; their existing MIT notice and build flags remain unchanged. Patch0033 exposes conv2d.cu's direct kernel, unchanged, as ggml_cuda_op_conv2d_direct (F32 arithmetic, no pool draw) for ggml.conv2d.f32, because b13581's own launcher stages F32 operands as F16 wherever tensor-core MMA exists (RE-119). Patch0008 adds NVIDIA MMA configuration rows for full Q/K/V head192 at query columns8 and32: full96-half2 K/V/combine tiles, with neighboring192/128 geometry and runtime-queried occupancy. It also narrowly enables the explicitly instantiated group-one192/128 and192/192 query columns8/32 through the upstream compile-size pruning guard. A bound inside fattn-vec.cuh's final128-thread reduction loop prevents D192 from reading/writing indices192..255 in its second iteration. Existing configurations, group8/16 variants and valid-element arithmetic are unchanged; the derived geometry is not a measured tuning pin.",
+        "evidence": "Exact b13581 archive (50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb, GGML 1.3.0) audited 2026-12-21: codeload archive verified by SHA-256 (1725391a...) and size (41,733,936 bytes); refs/tags/b13581 resolves to that commit; root LICENSE byte-identical to b13046's (SHA-256 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d); rope.cu YaRN MIT attribution moved to lines 24-25; kept tree holds 386 upstream files (+33 added: common-{arch,context,fastdiv,float,launch,math,reduce}.cuh, device-pass.h, fattn-vec-quant.cuh, mm-small-k.{cu,cuh}, mm.{cu,cuh}, mmq-config.cuh, quantize-types.cuh, 16 fattn-tile-instance-{q4_0,q8_0}-*.cu, and 2 mmq-instance-tq{1,2}_0.cu; 0 removed); automated scan of all 33 added files and every added line in all modified kept files found zero copyright, SPDX, copyleft or proprietary license headers \u2014 all fall under root MIT. Prepared patched tree has 387 files (+llmp/CMakeLists.txt).",
         "obligations": "Shipped since D-096: llmp-runtime links the engine (src/engine/) and so these kernels in CUDA builds, as the tests and harnesses do. The package carries GGML's MIT notice (LICENSE) and the YaRN copyright and license line from ggml/src/ggml-cuda/rope.cu in its third-party notices; llmpalooza's ggml_support.cu, fattn.cu, fattn_mma.cu, fattn_mma_d256.cu, fattn_mma_d256_gqa2.cu, fattn_mma_d512.cu, fattn_mma_group4.cu, fattn_mma_shape.cuh, fattn_owner.cu, fattn_owner_kernel.cuh, mul_mat_q.cu and ops_ext.cu carry the same GGML notice in their headers, as do the DeepSeek stage mechanisms' copies: fattn_mma_q16.cuh and fattn_mma_d512_q16.cu (fattn-mma-f16.cuh and launch_fattn reading F16 Q), mul_mat_q_glu.cu (mmq.cuh's compact mul_mat_q and its tile processing, with a SwiGLU-clamp write-back) and hc_norm.cu (dsv4-hc.cu's HC post and norm.cu's rms_norm arithmetic). The unchanged pinned topk-moe.cu and moe-weighted-reduction.cu launchers now build for standalone checked Gemma routing and scaled reduction; their headers and original MIT notice are covered by the same packaged attribution. The bounded Gemma26 serving recipe dispatches its routing and scaled-reduction subgraphs to them through llmpalooza's graph plan. The own Gemma target and assistant graph ports carry the same retained GGML MIT copyright and license alongside llmpalooza's Apache-2.0 notice; the existing packaged GGML MIT notice covers this port. So do the M3.6 ports into llmpalooza's own classes (src/components/moe.cc, attention.cc, blocks.cc, gdn.cc, qsa.cc, hc.cc, ple.cc, mqa.cc and inject.cc, src/ir/decompose.cc, src/kernels/ggml/lower.cc, capabilities.cc and fusion.cc, src/kernels/reference/exec.cc; license.scope), which carry the same retained GGML MIT copyright and license beside llmpalooza's Apache-2.0 notice. No source offer is owed."
       },
-      "verification": "2026-12-07: pin moved from b12318 to b13046 (90cbf22e99562f00938dfbc679994686301a49ed, GGML 1.2.0). Four patches dropped as superseded upstream: 0007 (fattn empty rows, replaced by upstream fattn_normalize), 0011 (BF16 SET_ROWS, upstream #32387), 0017 (PDL ordered copies, upstream #33384 moved GGML_CUDA_RESTRICT to ggml_cuda_memcpy_1), and 0020 (NVFP4 scale-tail padding, upstream mmq.cu now pads + J_best - 1). All 23 remaining patches (0001-0003, 0006, 0008-0010, 0012-0016, 0018-0019, 0021-0029) were three-way rebased one commit per patch onto the b13046 kept tree (updating GGML_CUDA_CC_DGX_SPARK -> GGML_CUDA_CC_GB10, GGML_VERSION 1.2.0, fattn-mma-f16 type_K/type_V template params, mmq force_tiling and NVFP4 x_scale_tile, and quantize src1 void*/type_src1) and replayed cleanly through tools/llmp_sources.py with exact hunk positions. Earlier: 2026-11-14 (slice F4a): patch 0023 raises GGML_MAX_SRC from 10 to 12 (ggml_tensor must stay a multiple of 16 bytes, so the next even count) so the owner-root attention node carries its layer's sinks beside four owners' K and V (eleven sources); every GGML use of it is a bound or an array size. Earlier: 2026-11-13 (slice G4/G4b): patch 0022 makes the Turing-class tensor-core flash attention accumulate P.V in F32 (op.h's Accumulate::kF32; RE-068, D-134): float VKQ tiles, F32 rescales, F32 partial sums at the combine (llmp_fattn_mma_combine_bytes sizes it for every launcher); thin 8-column tiles for head sizes of 256 and up, with 256 threads at occupancy 1 for D256 at 64 columns; and at D512 with 8 columns the column's warps split DV (one shared running maximum, P published through shared memory, the slices gathered before the unchanged combine). LLMP_FATTN_VKQ_F32=0 rebuilds upstream's F16 accumulators. Evidence: docs/experiments/m35-g4-fa-accumulation/. Earlier: 2026-11-12 (slice D3b): pin moved from v0.9.0 to build b12318 (7021f7e0993c2bae3860a9b7e6507bead16c90af, GGML 0.29.0), the newest published build holding 69ee2ecc0 (expert tile list for MMQ/MMF) and 5ce06fc71; owner-approved although GitHub marks it prerelease, a later v0.x release being an ordinary refresh. The series was rebased one commit per patch onto the b12318 kept tree and replayed through tools/llmp_sources.py with exact hunk positions: 0004 (compact expert tiles) dropped, superseded by upstream's tile list, its NVFP4 scale-tail padding kept as 0020; 0005 re-derived on the list as 0021; 0010's quantize.cu/.cuh part dropped (no caller; upstream cd4ed902e changed that signature); 0014, 0015 and 0016 ported, 0016's expert group re-derived on the list; the others apply unchanged, 0002 naming the new commit. Evidence: docs/experiments/m35-d3b-ggml-mmq/. Earlier: 2026-11-07 (slice D3a): pin moved to release v0.9.0 (cd959bae99ff4bed22bef2604f45241c09bbb8c8, GGML 0.29.0). All 17 patches regenerated by a three-way rebase of the v0.6.0 stack and replayed through tools/llmp_sources.py with exact hunk positions; 0001 drops its top-k part (upstream 71ad0590f takes the radix select on CUDA without CUB); 0004 keeps compact expert tiles and the NVFP4 scale tail, the routed src1/ID padding now being upstream (fc9ce6b9d); 0005, 0014, 0015 and 0016 are ported unchanged in function onto the has_fusion launch. Quality and speed evidence: docs/experiments/m35-d3a-ggml-v090/. Earlier: 2026-10-13: patch 0007 guards only final zero-denominator normalizations in the existing MMA direct writeback, both stream-k fixups and parallel combine. Positive-denominator expressions and numerator behavior remain unchanged, including out-of-range nonfinite operands; no new dispatch, scratch or launches. Exact replay changes only fattn-mma-f16.cuh and fattn-common.cuh in the authenticated patch0006 tree. The prior actual small primitive arm passed after patch0006; its flash arm exposed nonfinite outputs before patch0007. New build and actual qualification are separate. 2026-10-13: patch 0006 guards the two existing CUDA SoftMax final stores so nonfinite row maxima or nonpositive/NaN normalization sums produce zero, matching the shared reference empty-row convention; finite-row arithmetic, dispatch and scratch are unchanged. Exact replay against the authenticated five-patch prepared tree changes only softmax.cu; the resulting 321-file tree was hashed on Spark B. CUDA build and actual regression evidence are recorded with the masked-attention slice; historical model results retain their original source identities. Latest official release v0.6.0 (published 2026-10-05T16:56:22Z), annotated tag 69ecae922d2b60c1fa8c590279f4e2099af75111 peeled to d81235049384534c167caea52b85a694f6103d14. Exact release archive authenticated by SHA-256/length; the original five patches replay through tools/llmp_sources.py with exact hunk positions, no fuzz or offsets, and the replay tree matches the migration tree. GGML version 0.26.0. Whole archive and selected compile/header closure audited 2026-10-06; focused native integration checks are recorded in docs/experiments/ggml-release-refresh; end-to-end model numerical/performance requalification remains separate. Patches preserve owned dispatch/build controls, compact expert worklists, padded routed scratch and the bounded IQ2 occupancy-two bridge; patch0003 now contains only D512 eight-query sparse eligibility because union/livecounts and D256 are upstream. Upstream FP4 accumulation and attention configurations changed, so earlier numerical/performance receipts are historical evidence and do not qualify this pin. Historical prior-pin verification: Pinned to llama.cpp tag b10964 (also v0.4.1), commit b29c606e28a01b1bc8c1351026a0fa6e616bf6c4, the revision of the FP16 reference and toolchain bridge (docs/experiments/first-slice/pins.json, docs/experiments/backend-proof-p0/). GitHub's archive of that commit was downloaded twice on 2026-09-26 with identical SHA-256 and size. tree_sha256 is the kept, patched tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build. Patches 0001/0002's adaptations are selected by GGML_LLMP and llmp/CMakeLists.txt. Patch 0004 adds default-off compact routed MMQ tile lists and corrects dummy-column scratch padding in the ordinary routed Q8/FP4 preparation; original MMQ arithmetic and raw strides are retained. Patch 0003 narrowly backports sparse query-tile unions/live counts from llama.cpp PRs 28770/29298 for llmpalooza's own flash-attention launchers; the original fattn.cu is not compiled. The build reproduces the bridge's flags for these files (-O3, sm_121a SASS, -use_fast_math, -extended-lambda, C11/C++17 host code, C++17 CUDA); the bridge's compile commands are the reference. The x86-64 native build also compiles them for its discrete GPUs' SASS (sm_86, D-082), beside and without changing sm_121a's. M3 (2026-09-28) widened the compiled set for DeepSeek V4 Flash and Qwen3.8 Flash; the operations' results were compared with FP64 references on a GB10 within upstream's test-backend-ops bounds (tests/unit/ggml_ext_ops_test.cc). The ds4 study (2026-09-29) adds IQ2_XXS/Q2_K instances and the sparse backport, checked on the same GB10 with random overlapping/disjoint masks, partial query tiles, empty sink rows and finite mask biases. Patch 0005 adds a separate IQ2_XXS/J64/nonfallback/compact occupancy-two specialization and a bridge in the existing O3 IQ2 instance unit; generic configuration rows and ordinary specializations remain unchanged. Native dispatch is restricted to GB10 paired compact chunks of 256-4,096 rows (widened on 2026-10-03 from the measured 4096-row geometry; partial-chunk rows equal the full chunk's byte for byte, docs/experiments/ds4-prefill-stages/README.md#partial-chunks-and-other-quant-types), with the J64 worklist funded and the original Q8/ID dummy guards retained. The legacy primitive slice (2026-10-04) adds unchanged Q4_1/Q5_0/Q5_1 MMQ instance units to patch 0002 and native ordinary/paired dispatch, with legacy row-invariant and joined-vector controls at K704/K2816. The Qwen3.8 GGUF work (2026-10-02) adds the MMQ instance units of Q4_0, Q2_0, Q3_K, IQ1_S, IQ2_S, IQ3_S, IQ4_NL and IQ4_XS to patch 0002's list (upstream's own units, unchanged; patch 0001 already gave each its case), checked on a GB10 with the existing random-weight product tests against FP64 references (tests/unit/ggml_ext_ops_test.cc), which iterate every compiled type. Patch0008 SHA-256 db938628b2da71ed5deb4d3f32493eef6681f3a710cb6513c48e49464210cd21 and resulting321-file GGML tree620c8c8bdcd84ba26cebca77093a0ebb3fb6ae315adea6ad32ffa6f266494d28 were derived on Spark streamB with the shared source patch parser and complete file manifest on2026-10-17; the basebadaed4ec8d9b3ac tree was first verified. No upstream pin or existing configuration changed. Patch 0010 exposes pointer-free MMVQ and Q8_1 dispatch records through the same actual host dispatch calculations used by execution; description returns before launch, while ordinary execution preserves the selected kernels and arithmetic. The record carries the actual selected geometry, row footprint, quantizer padded write extent, and distinct immutable-weight versus streaming prefetch facts. The prepared shared-Q8 comparison witness validates Q4_K/Q6_K products at rows 1, 2 and 8 against the independent CPU executor; it is validation-only and records no timings or ranks. Patch0018 specializes flash-attention kernels on presence of KV row maps: dense callers compile away nullable row-index gathering, indexed callers retain upstream behavior. All upstream correctness barriers and arithmetic are unchanged. Validation pending."
+      "verification": "2026-12-21: pin moved from b13046 to b13581 (50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb, GGML 1.3.0). All 29 patches (0001-0003, 0006, 0008-0010, 0012-0016, 0018-0019, 0021-0035) were three-way rebased one commit per patch onto the b13581 kept tree (adapting to GGML 1.3.0, common-*.cuh split, mmq-config.cuh split, mmvq/mmq type_dst void* dst, bias_indexed flash-attention template param, fattn-vec-quant.cuh split, TQ1_0/TQ2_0 guards, and norm-rope F32/BF16/F16 lambda) and replayed cleanly through tools/llmp_sources.py with exact hunk positions."
     },
     "exllamav3": {
-      "version": "1.7.0",
+      "version": "1.7.5",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -292,17 +292,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/turboderp-org/exllamav3",
-        "release": "https://github.com/turboderp-org/exllamav3/releases/tag/v1.7.0",
-        "tag": "v1.7.0",
-        "commit": "56e52987512477e61531ea52b9faaf2b885b0f8f"
+        "release": "https://github.com/turboderp-org/exllamav3/releases/tag/v1.7.5",
+        "tag": "v1.7.5",
+        "commit": "030a1bd4e710207af7d1020d59dfc69eece2b337"
       },
       "archive": {
-        "file": "exllamav3-56e52987512477e61531ea52b9faaf2b885b0f8f.tar.gz",
+        "file": "exllamav3-030a1bd4e710207af7d1020d59dfc69eece2b337.tar.gz",
         "urls": [
-          "https://github.com/turboderp-org/exllamav3/archive/56e52987512477e61531ea52b9faaf2b885b0f8f.tar.gz"
+          "https://github.com/turboderp-org/exllamav3/archive/030a1bd4e710207af7d1020d59dfc69eece2b337.tar.gz"
         ],
-        "sha256": "a3fe6f13fb9d64361ab85c2ebf4ae04785c5bef774814f659afe824be1b223a4",
-        "size": 9768137,
+        "sha256": "9faeaa211e11a51ea11a988302fbc4f66170a1642fef016f74940c0768d775f0",
+        "size": 10158647,
         "keep": [
           "LICENSE",
           "exllamav3/exllamav3_ext/add.cu",
@@ -428,7 +428,7 @@
       "patches": [
         {
           "path": "patches/exllamav3/0001-llmp-adaptations.patch",
-          "sha256": "d7d8abf5913322890deb631d415ec9a179bf08e07866f4594ad241d23aa1fa02"
+          "sha256": "dd7d8c6c6827dfea6c37e28c4e26432b03072e00f5ca0caffb58a136fd15da16"
         },
         {
           "path": "patches/exllamav3/0002-llmp-build.patch",
@@ -436,7 +436,7 @@
         },
         {
           "path": "patches/exllamav3/0003-llmp-kernel-split.patch",
-          "sha256": "c547f3486e9c58f41e2bf819d8dffe1fae2b2ff9c75c9258946e7adddd01b4c2"
+          "sha256": "f1b4415ebc2be67fa0531c136732dfde07db4f149d2033cb263ea60d1dc643ec"
         },
         {
           "path": "patches/exllamav3/0004-llmp-low-bit-instances.patch",
@@ -460,15 +460,15 @@
         },
         {
           "path": "patches/exllamav3/0009-llmp-moe-coop.patch",
-          "sha256": "fcdadb85c83021ccaeb5aad04aa0db25669e95a2524d9a205f1ae61739807632"
+          "sha256": "daf9f9dad95b50a1ffe2cc7ebcfe6e68738550a563c6d63aaf3368f284175378"
         },
         {
           "path": "patches/exllamav3/0010-llmp-moe-prefill.patch",
-          "sha256": "92a24c4dbe13d0805d10b2ff68242d53690a65ae278d443774b8b0e65eca5ef4"
+          "sha256": "ddc0dd9eec3a1a494f20bfef858ed5d5f28c38c4acb80b4d0bba7c04b27c96fa"
         },
         {
           "path": "patches/exllamav3/0011-llmp-moe-fused.patch",
-          "sha256": "2d4900987da1ade6b89ad00b9dc57ce4918a27779dc624b86a69dc3cd3640871"
+          "sha256": "dfefc2427348fa33301abacef25536666d71c980a1bb65db9875f420867ff3cf"
         },
         {
           "path": "patches/exllamav3/0012-llmp-moe-heavy.patch",
@@ -476,75 +476,75 @@
         },
         {
           "path": "patches/exllamav3/0013-llmp-moe-oai-bias-pad.patch",
-          "sha256": "6ad11942aa115e7ce51ce692917b443391f4ab01deb0848d4b66aedffb2751fc"
+          "sha256": "addc2cefda6d7f8c945e03779185e9df73040a6040fec6a173db7e537b1d8db4"
         },
         {
           "path": "patches/exllamav3/0014-llmp-decode-l2-stream-and-barrier.patch",
-          "sha256": "75d7ba86b39b3d2b2f265561059bd1c2ffa36608bf10c22757f4bd345b88890d"
+          "sha256": "4a9c37ffd45304464574c9a7ed84646d143584cc261c408a470738d097b18c01"
         },
         {
           "path": "patches/exllamav3/0015-llmp-moe-coop-gb10-wide-l2-barrier.patch",
-          "sha256": "bca8e50a59da48c2784daae2592f99b610e1e40688cb1b7817be708e5974d592"
+          "sha256": "3fbe4907c079a317f191b95134f3f7ea76e5fd147f40e04fe4ae4fb18ea52440"
         },
         {
           "path": "patches/exllamav3/0016-llmp-m37-exl3-moe-prefill-decode.patch",
-          "sha256": "3689c14e4877ef8a7da7aa54102434766a1f30ef183569b11c4029296e6ebdbc"
+          "sha256": "3e7aa55d3d6738702fed956e3cb34212cbfc492d7f4dcbec56d53f19ce2cb3dd"
         },
         {
           "path": "patches/exllamav3/0017-llmp-m37-exl3-wave5.patch",
-          "sha256": "7e03dcd042092a68db7de6fe87de8fbb23537d327d59bd5eebf187af71f2c15d"
+          "sha256": "1b2cde9a1252e28c53ee54e556221386f41b500633086703f086b812c6011a58"
         },
         {
           "path": "patches/exllamav3/0018-llmp-m37-exl3-dense-2cta.patch",
-          "sha256": "0454cbd6bd65328d13db9c0380932214d1f9192da57c9add9f24f146fd945544"
+          "sha256": "a0624f2c8b00093df3dbbe503a6d7b00ff82522a4f3475e5f7dd212b6024ba39"
         },
         {
           "path": "patches/exllamav3/0019-llmp-m38-exl3-moe-prefill-overhaul.patch",
-          "sha256": "05fc30f220403e3f9353163738ab25de1db1e11d79bddef1171ab1af40f2fb0a"
+          "sha256": "46f62623c2cd6c57b6727422f97a8e2bd3cd589afb80faede2a54c3abb6fd18d"
         },
         {
           "path": "patches/exllamav3/0020-llmp-m38-exl3-decode-roofline.patch",
-          "sha256": "d1698bed5b0d4c6ff0bba2ab22abbbfee9988fd02204036ba215101448f0c04a"
+          "sha256": "0d71f0da05ab83bf5348fb76a97f3f72b25eef0b6b97327da6b334c48be8392d"
         },
         {
           "path": "patches/exllamav3/0021-llmp-m38-exl3-m28-pdl-fused-gu.patch",
-          "sha256": "3687dbe039c381d81334bd92f7b3a0a5f9c9f9ae8daa4990f1be3e184e1d0e26"
+          "sha256": "07cb4e232d8868f012436805910647a679da39dbb0a3c4729d5ef1ac7c4386b4"
         },
         {
           "path": "patches/exllamav3/0022-llmp-m38-exl3-pdl-partial-k-rot.patch",
-          "sha256": "055a69cd8f40c7691db32501909f897e7e420253196a26e654b61b391114b334"
+          "sha256": "60296c1225490216c08b36514aba252eff12385741907afcb23d61a763452272"
         },
         {
           "path": "patches/exllamav3/0023-llmp-exl3-swiglu-clamp-k5-pdl.patch",
-          "sha256": "f6139b7d5942d2ddf59ca09f13ab24ebd4ca71567db3007965f37e4eaa803fbe"
+          "sha256": "c4d4399ef5e2f82a6a8b4741d9b5dab6fc7272a256db4cf72b0f90bf5e5c728a"
         },
         {
           "path": "patches/exllamav3/0024-llmp-exl3-s5f-roofline.patch",
-          "sha256": "28371172a6b9463b5af1c3151bd64b24a42129c93c8cc41cd1f5e65d232360cb"
+          "sha256": "47f628a564a997547efcf96d72dedc87172e6cc50738225dcf5e21f90bb546d7"
         },
         {
           "path": "patches/exllamav3/0025-llmp-exl3-prompt-moe.patch",
-          "sha256": "aacd8aa0a66be7d3fbd2d9c5e9e66369adc8862420fd13a825749474e31bce4e"
+          "sha256": "22d4378729277fe1c92c88f52181a9341afdaffd06a52c0348f8ad65ef2af6c5"
         },
         {
           "path": "patches/exllamav3/0026-llmp-exl3-w3-roofline.patch",
-          "sha256": "d96a324c18166fed97f3761bfbd3546fd5d2be449dce35e4f6ce423e2cffa729"
+          "sha256": "f1d753c656a71f8263358ea9d9af1e1018a3c82900e6d5ad817d9584d08f19d7"
         },
         {
           "path": "patches/exllamav3/0027-llmp-exl3-w4-roofline.patch",
-          "sha256": "47901e046274aa3952ffdfda53296c423e24ca4ff2c450fbe4ec9bd90ced7c8b"
+          "sha256": "d81574aced645a9f1fb29c90af39825603b2ab132d4d6e1b039d7890903cd72f"
         },
         {
           "path": "patches/exllamav3/0028-llmp-exl3-w5a-roofline.patch",
-          "sha256": "812c222476131bb9cb5928e3ea5a2c976fefcdc1099f13a7e00c48bc0f596044"
+          "sha256": "c5a87f409f57e80f92664933457f7fa6244862ecce189b779f557c04c45ec8ff"
         },
         {
           "path": "patches/exllamav3/0029-llmp-exl3-w6a-roofline.patch",
-          "sha256": "9610bb6914c9f278960ca04dd7ca17f4abcee91a982ab4a6ca39757f9676ec72"
+          "sha256": "f914524f026ecdbb0e11d56ede4e2bf4baf5818b80892d0f430bbc42a09709ac"
         },
         {
           "path": "patches/exllamav3/0030-llmp-exl3-w7a-roofline.patch",
-          "sha256": "a23e6d9ba19d697232cd0ded7a3282f68f8435b899ca4ed5951f5810bc732c5e"
+          "sha256": "57ddcacf3f270b97acdc09896183da2abc65dc822fea9ac575fe42c6150cbfd9"
         },
         {
           "path": "patches/exllamav3/0031-llmp-exl3-w75a-bsz1-fp8moe.patch",
@@ -556,26 +556,26 @@
         },
         {
           "path": "patches/exllamav3/0033-llmp-exl3-w9a-roofline.patch",
-          "sha256": "11f556df727e18f39cbcec78c5d4c41d72165049dbc6c1a204c55812a9eaa924"
+          "sha256": "131feb28bfaf514082485d9d38feafa724fa7d28a2838ae0954570e85184b702"
         },
         {
           "path": "patches/exllamav3/0034-llmp-exl3-w10a-pdl-sync.patch",
-          "sha256": "cddddaf1e26e86aae26a5ddb917c279725dfd93eb7d12565caee2190b5dfde84"
+          "sha256": "3b3f83edf211931ee7fcfe6bf8e36a4268399829c5bfbd8c170b92e121bcf9a3"
         },
         {
           "path": "patches/exllamav3/0035-llmp-exl3-w11a-prompt-accum.patch",
-          "sha256": "8d31950a5d21d6d93fc845b577abd9affe51447d79b9208cb12cea8a16373833"
+          "sha256": "2433900c85d685d9bef22da64c52d2a8aa8ac75932d7d5e01e88b16f8b9d23e4"
         },
         {
           "path": "patches/exllamav3/0036-llmp-exl3-w16c-m28-pdl-moe.patch",
-          "sha256": "bfae9fee5d7262e0456eb590a6b2de59c0120e63651b511a981ff958c0172a52"
+          "sha256": "dd41d280d9ec1dbaa97c408361c7c6ef3c6c67a25f499586575ffc9385fd40cb"
         },
         {
           "path": "patches/exllamav3/0037-llmp-exl3-capability-gating.patch",
-          "sha256": "14f9dfa4d097bf76092c02e4353232eeaeaf2001eb67611ce7494a23ec77f7b2"
+          "sha256": "5bb7baf0ae64a68a78c4809f2f8f8da38702959bbd1fada33fff793f4f4a791a"
         }
       ],
-      "tree_sha256": "1ede9e89c79999fc60887b8d403fd0bb65adeea35ad10f4b256dce1f06fdb027",
+      "tree_sha256": "5661d4c481d18a7577739ca401655a99ff5013348328859083f85e9c2a04ddb0",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -595,10 +595,10 @@
           "LICENSE"
         ],
         "scope": "Compiled, by llmp/CMakeLists.txt (added by patches/exllamav3/0002-llmp-build.patch) and never by upstream's setup.py or ext.py, in CUDA profiles only, into target llmp_exl3_cuda: exllamav3/exllamav3_ext/quant/comp_units/exl3_comp_unit_4_cb1.cu, _5_cb1.cu, _6_cb1.cu and _8_cb1.cu (exl3_gemm_kernel and exl3_mgemm_kernel for the mcg codebook at K = 4, 5, 6 and 8, FP16 and FP32 outputs, tile shapes 1 to 7), with the headers they include: quant/exl3_gemm_kernel.cuh, exl3_gemm_inner.cuh, exl3_dq.cuh, codebook.cuh, hadamard_inner.cuh, exl3_kernel_map.cuh, exl3_devctx.cuh and comp_units/exl3_comp_unit_<K>.cuh, and util.h, util.cuh, ptx.cuh, compat.cuh, arch.cuh and ptx_portable.cuh; and llmp/llmp_exl3_kernels.cu (also added by patch 0002, llmpalooza's own), which includes quant/exl3_gemv_kernel.cuh, quant/reconstruct.cu, quant/hadamard.cu and add.cu (the latter three reduced to their kernels by patches/exllamav3/0003-llmp-kernel-split.patch) and instantiates exl3_gemv_kernel for K = 4 mcg, reconstruct_kernel and reconstruct_had_kernel for K = 4, 5, 6 and 8 mcg, three had_*_r_128_kernel variants and, as add.cu defines them, its eight element-wise adds and two MoE bias adds. Target llmp_exl3_headers carries the include paths in every profile: llmpalooza includes exl3_devctx.cuh (which includes arch.cuh, macros only) for the device context's sizes and llmp/llmp_exl3_kernels.h, which declares the kernel lookups without CUDA types (every profile), and exl3_kernel_map.cuh for the kernel tables (CUDA profiles). Executed at configure: llmp/CMakeLists.txt only. archive.keep drops the rest of the archive: the Python package, upstream's build scripts, every ATen host wrapper that is not reduced by patch 0003 (exl3_gemm.cu, exl3_kernel_map.cu, exl3_devctx.cu, exl3_gemv.cu, hgemm.cu) and the headers that declare them, bits_k.cuh (which includes c10; retained since patch 0009, which removes the include), the other codebooks and rates, the half-integer GEMV instances (comp_units/exl3_gemv_half_inst.cu) and the int8 GEMV, the MoE kernels (but the fused decode MoE that patch 0009 retains) and their cooperative derivatives, the quantizer and the calibration corpora. U7d additionally compiles the upstream K2/K3 cb1 units and headers and instantiates their MCG GEMV, plain reconstruction and fused reconstruction kernels through patch 0004; all are under the same root MIT license, with no additional includes or executed scripts. U7d 3inst additionally retains and compiles the unchanged K2/K3/K4 cb0 units through patch 0005, with real K4 cb0 GEMV and K2/K3/K4 cb0 reconstruction. The units include the already audited headers and declare no additional license; root MIT applies. No upstream kernel body, pin, or license tier changes. U7d mul1 additionally retains the unchanged cb2 integer K1 through K8 units and K1/K7 rate headers through patch 0006; packed GEMM, multi-GEMM and both reconstructions cover all eight rates, GEMV K2/K3/K4 only. Patch 0007 additionally retains the remaining integer 3inst (K1, K5-K8), MCG (K1, K7) and half-integer mul1 (exl3_comp_unit_h1.cu, _h2.cu, _h3.cu for 1.5, 2.5 and 3.5 bpw) units and instantiates their packed GEMM, multi-GEMM and both reconstruction forms. These files contain includes and instance/extern macros only, with no additional license or dependency closure. At v1.6.6 (D2) the kept closure gains arch.cuh (architecture feature macros and the compile-time SMEM_MAX value) and ptx_portable.cuh (plain C++ forms of six integer PTX instructions, used only under USE_ROCM), which ptx.cuh, codebook.cuh, exl3_devctx.cuh and exl3_kernel_map.cuh now include; the ROCm headers the kept files name only under USE_ROCM (rocm/ptx_rocm.cuh, rocm/quant/exl3_gemm_inner_rdna.cuh) are not kept, and llmpalooza never defines USE_ROCM. The shape table grows from four to seven shapes (upstream 3bbc777: 32-, 48- and 64-row tiles, TILESIZE_K 32 and TILESIZE_N 128); the existing compilation units instantiate all seven, and patch 0008 updates llmp's comments for them. D2f-2 (patch 0009) additionally retains and compiles upstream's fused decode MoE: quant/exl3_moe_coop_kernel.cuh (its rotation, gate/up and down kernels) through the unchanged instance units comp_units/exl3_moe_coop_inst_k1.cu to _k8.cu and _h1.cu to _h3.cu with comp_units/exl3_moe_coop_instances.cuh, the parameter header quant/exl3_moe_coop.cuh (its ATen declarations removed, int32/fp32 routing) and quant/bits_k.cuh (its c10 check removed), launched by llmp/llmp_exl3_moe.cu (added by patch 0009; MIT AND Apache-2.0, a port of upstream's exl3_moe_coop_launch from quant/exl3_moe_coop.cu, which stays dropped with every other ATen host wrapper). The kernel includes only already kept headers (util.h, util.cuh, compat.cuh, exl3_gemv_kernel.cuh, hadamard_inner.cuh). Per-file audit (2026-11-14): none of the retained coop files carries a license, copyright or SPDX line of its own or names another source (no QTIP or third-party citation); root MIT applies. D2f-2b (patch 0010) additionally instantiates reconstruct_had_batch_kernel (quant/reconstruct.cu, already kept and audited) in llmp/llmp_exl3_kernels.cu; no new kept file. F8b (patch 0011) additionally retains and compiles upstream's fused prefill MoE: quant/exl3_moe_kernel.cuh (one change: an expert above the temp buffers' rows runs in row windows instead of being skipped) and quant/exl3_moe_common.cuh, through the unchanged instance units comp_units/exl3_moe_inst_k0_*.cu, _k1_*.cu to _k8_*.cu and _h1_*.cu to _h3_*.cu (MCG and mul1, N 128/256, the mul1 32- and 64-row tiles) with comp_units/exl3_moe_instances.cuh and exl3_moe_inst_common.cuh, launched by llmp/llmp_exl3_moe_fused.cu (added by patch 0011; MIT AND Apache-2.0, a port of exl3_moe and exl3_moe_gather from quant/exl3_moe.cu, which stays dropped). The kernel includes only already kept headers (util.h, util.cuh, ptx.cuh, exl3_kernel_map.cuh, hadamard_inner.cuh, exl3_gemm_inner.cuh, exl3_devctx.cuh) and, under USE_ROCM only, ROCm headers that are not kept. Per-file audit (2026-11-18): none of the retained files carries a license, copyright or SPDX line of its own or cites another source; root MIT applies. D2f-2e (patch 0012) changes llmpalooza's own files only: llmp/llmp_exl3_kernels.cu instantiates llmp_reconstruct_live_kernel (a port of upstream's reconstruct_batch_kernel from quant/reconstruct.cu, already kept and audited, behind a device-side matrix count; the file, which patch 0002 created as Apache-2.0, is now tagged MIT AND Apache-2.0 with Turboderp's copyright line, AGENTS.md rule 12) and llmp/llmp_exl3_moe_fused.cu clamps its row tiers to MoeFusedArgs::count_max; no new kept file. Patch 0014 adds a caller-hoisted L2::cache_hint cp.async helper in ptx.cuh, hoists L2::evict_first for 16-row decode weight B loads in quant/exl3_gemm_inner.cuh, and removes two dead grid/group barriers in quant/exl3_gemm_kernel.cuh; no new kept file, no license or dependency change.",
-        "evidence": "Root LICENSE (SHA-256 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff) is MIT, Copyright (c) 2025 Turboderp; no kept file carries a license or copyright line of its own, so all fall under it (D-080: a file's own license statement governs, and implications do not). Only quant/exl3_gemv_kernel.cuh cites another source: it describes a \"QTIP-style structure\" and names QTIP's qtip-kernels/src/inference.cu, an implication the owner judged not copyleft (D-080). A token-run comparison (comments removed) of every kept file with QTIP's qtip-kernels/src/*.cu, *.h and wrapper.cpp at e90c6688 found no shared run longer than 11 tokens (include lists, loop headers, a reinterpret_cast) except util.cuh's gpu_assert, 32 tokens shared with QTIP's inference.h gpuAssert: both copy the common CUDA error-check idiom posted on Stack Overflow, and patch 0001 removes it. Against the GEMV kernel (exl3_gemv_kernel.cuh at the pin), exl3_gemm_kernel.cuh shares a 103-token input-Hadamard prologue, exl3_dq.cuh 91 tokens of trellis extraction and codebook.cuh 62 tokens of mcg decoding; each run is already in those files' versions before the GEMV kernel's (df1a9690 of 2026-05-01, and 0f2da5d6 of 2025-10-12, against the GEMV's 377c8423 of 2025-10-22 and its rewrite 485fa6c0 of 2026-07-08), and the commits that added or rewrote the GEMV kernel changed none of the GEMM units' files, so the GEMV reuses them, not the reverse. The two later commits that changed both one of those files and the GEMV kernel added a missing `break;` to hadamard_inner.cuh (405028b7) and half-integer rates to every kernel (07b8a2e0). Against the gated exl3_moe_coop_kernel.cuh, hadamard_inner.cuh shares a 66-token Hadamard butterfly that it already held before that kernel arrived (58d4d73) (checked 2026-09-27; docs/licensing.md). The K2/K3 units and rate headers at this same pin have no independent license statements and use the already audited kernel headers; their bodies are only includes and the EXL3_KERNEL_INSTANCES_CB macro. The eight cb2 units and K1/K7 rate headers were inspected from the hash-verified pinned archive on 2026-10-30: no per-file license or copyright notice, only the same audited headers and macros. Root MIT applies. v1.6.6 (D2, 2026-11-07): the root LICENSE is byte-identical (same SHA-256), and no kept file, including the two new headers arch.cuh and ptx_portable.cuh (both by turboderp, commits da7983b to d68e8fb, 2026-09-26 to 10-06), carries a license, copyright or SPDX line of its own, so root MIT applies. The new kept text is ROCm dispatch under USE_ROCM, Turing (sm_75) fallbacks under EXL3_SM75, the shared-memory accounting exl3_gemm_smem_bytes() and the three row-tile shapes; none of it names another source. v1.7.0 (2026-12-07): the root LICENSE is byte-identical (sha256 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff); the kept set remains 119 files (105 unchanged, 14 modified in quant/ and hadamard/reconstruct), with zero per-file license, copyright, SPDX or third-party attribution notices across all 118 kept source files (root MIT applies). The new kept text is DqLaneMeta / K=5..8 dequantization optimizations, slot-based split-K reduction (EXL3_SLOT_OFFSET/EXL3_SLOT_FLOATS), softcapped SwiGLU (ACT_SOFTCAP / MOE_ACT_SOFTCAP), host-ordered MoE ticket dispatch, and int8 reconstruct/hadamard helpers (removed by patch 0003).",
+        "evidence": "Root LICENSE (SHA-256 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff) is MIT, Copyright (c) 2025 Turboderp; no kept file carries a license or copyright line of its own, so all fall under it (D-080: a file's own license statement governs, and implications do not). Only quant/exl3_gemv_kernel.cuh cites another source: it describes a \"QTIP-style structure\" and names QTIP's qtip-kernels/src/inference.cu, an implication the owner judged not copyleft (D-080). A token-run comparison (comments removed) of every kept file with QTIP's qtip-kernels/src/*.cu, *.h and wrapper.cpp at e90c6688 found no shared run longer than 11 tokens (include lists, loop headers, a reinterpret_cast) except util.cuh's gpu_assert, 32 tokens shared with QTIP's inference.h gpuAssert: both copy the common CUDA error-check idiom posted on Stack Overflow, and patch 0001 removes it. Against the GEMV kernel (exl3_gemv_kernel.cuh at the pin), exl3_gemm_kernel.cuh shares a 103-token input-Hadamard prologue, exl3_dq.cuh 91 tokens of trellis extraction and codebook.cuh 62 tokens of mcg decoding; each run is already in those files' versions before the GEMV kernel's (df1a9690 of 2026-05-01, and 0f2da5d6 of 2025-10-12, against the GEMV's 377c8423 of 2025-10-22 and its rewrite 485fa6c0 of 2026-07-08), and the commits that added or rewrote the GEMV kernel changed none of the GEMM units' files, so the GEMV reuses them, not the reverse. The two later commits that changed both one of those files and the GEMV kernel added a missing `break;` to hadamard_inner.cuh (405028b7) and half-integer rates to every kernel (07b8a2e0). Against the gated exl3_moe_coop_kernel.cuh, hadamard_inner.cuh shares a 66-token Hadamard butterfly that it already held before that kernel arrived (58d4d73) (checked 2026-09-27; docs/licensing.md). The K2/K3 units and rate headers at this same pin have no independent license statements and use the already audited kernel headers; their bodies are only includes and the EXL3_KERNEL_INSTANCES_CB macro. The eight cb2 units and K1/K7 rate headers were inspected from the hash-verified pinned archive on 2026-10-30: no per-file license or copyright notice, only the same audited headers and macros. Root MIT applies. v1.6.6 (D2, 2026-11-07): the root LICENSE is byte-identical (same SHA-256), and no kept file, including the two new headers arch.cuh and ptx_portable.cuh (both by turboderp, commits da7983b to d68e8fb, 2026-09-26 to 10-06), carries a license, copyright or SPDX line of its own, so root MIT applies. The new kept text is ROCm dispatch under USE_ROCM, Turing (sm_75) fallbacks under EXL3_SM75, the shared-memory accounting exl3_gemm_smem_bytes() and the three row-tile shapes; none of it names another source. v1.7.0 (2026-12-07): the root LICENSE is byte-identical (sha256 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff); the kept set remains 119 files (105 unchanged, 14 modified in quant/ and hadamard/reconstruct), with zero per-file license, copyright, SPDX or third-party attribution notices across all 118 kept source files (root MIT applies). The new kept text is DqLaneMeta / K=5..8 dequantization optimizations, slot-based split-K reduction (EXL3_SLOT_OFFSET/EXL3_SLOT_FLOATS), softcapped SwiGLU (ACT_SOFTCAP / MOE_ACT_SOFTCAP), host-ordered MoE ticket dispatch, and int8 reconstruct/hadamard helpers (removed by patch 0003). v1.7.5 (2026-12-21, commit 030a1bd4e710207af7d1020d59dfc69eece2b337): root LICENSE is byte-identical (same SHA-256) and all kept kernel sources remain MIT with no new third-party notices.",
         "obligations": "Linked into llmp-runtime through the engine and EXL3 kernel libraries in CUDA builds, as well as test and benchmark executables. The package carries ExLlamaV3's MIT notice (LICENSE) in its third-party notices. The owner cleared the GEMM kernels for the core on this audit and judged the GEMV MIT and core-eligible on 2026-09-27 (D-080, docs/licensing.md); the reconstruction, Hadamard and bias-add sources are MIT under the same rule. A shipped binary that links it must carry ExLlamaV3's MIT notice (LICENSE) in the package's third-party notices. Llmpalooza's src/kernels/reference/decode_exl3.cc (MIT AND Apache-2.0, Turboderp's copyright) ports codebook.cuh's decode_3inst, exl3_dq.cuh's trellis state extraction and reconstruct.cu's tile placement to the CPU reference (docs/licensing.md); its library, llmp_reference_kernels, links only into tests and the import fuzz harness, and a shipped binary that links it must carry the same notice. No source offer is owed."
       },
-      "verification": "Pinned to release v1.7.0, commit 56e52987512477e61531ea52b9faaf2b885b0f8f (2026-12-04, tag v1.7.0). GitHub's archive of that commit (9,768,137 bytes, 1,055 files; 119 kept files: 105 unchanged, 14 modified) was downloaded and hash-verified on 2026-12-07. tree_sha256 is the kept, patched tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build. All 18 patches in third_party/patches/exllamav3/ (0001 to 0018) were rebased onto v1.7.0 with zero-fuzz context matching: 0002, 0004-0008, and 0010 applied unchanged; 0001, 0012, 0015, and 0016 had exact line-offset refreshes; 0003, 0009, 0011, 0013, 0014, 0017, and 0018 were rebased for v1.7.0 changes (0003 drops the new int8 ATen wrappers and keeps v1.7.0 DqLaneMeta in reconstruct.cu; 0009/0011/0013/0017 integrate upstream act_limit2 / order / DqLaneMeta while preserving OAI SwiGLU, per-expert biases, 128-padded trellis widths, and M3.7 MoE optimizations; 0014 drops the trailing EXL3_GRID_SYNC hunk now upstream while keeping L2 evict_first hints and sliced multi-GEMM dead-barrier removal; 0018 preserves Wave 9 2-CTA/SM Shapes 8/9, parallel M-slabs, and GemmShapeSharedMemory alongside v1.7.0's EXL3_SLOT_ARGS decode reduction). src/kernels/exl3/validate.h kLockBytes was updated to 8,397,072 bytes ((EXL3_SLOT_OFFSET + EXL3_SLOT_FLOATS) * 4) to match v1.7.0's exl3_devctx.cuh."
+      "verification": "2026-12-21: updated from v1.7.0 to official release v1.7.5 (commit 030a1bd4e710207af7d1020d59dfc69eece2b337). Archive verified by SHA-256 and size; root LICENSE (SHA-256 27a32b62...) byte-identical (MIT), zero per-file license/copyright/SPDX notices across all 118 kept source files. All 37 patches three-way rebased onto v1.7.5 (integrating 8-warp WIDE coop geometry, SMEM aliasing, RAW_MUL1, batched arrival, PIPE_I8, and MMA Hadamard/reconstruct kernels while preserving llmpalooza's kernel split, capability-gating, PDL, fused MoE, and MOE_ACT_SILU_CLAMP=6 with upstream MOE_ACT_CLAMPED_RELU2_NOGATE renumbered to 7) and verified from scratch via tools/llmp_sources.py with exact hunk positions."
     },
     "cutlass": {
       "version": "4.9.0",
@@ -769,7 +769,7 @@
     },
     "humming": {
       "requires_cuda": true,
-      "version": "0.1.19+git20261105.3f2fa22",
+      "version": "0.1.21.post1",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -777,17 +777,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/vllm-project/humming",
-        "release": "https://github.com/vllm-project/humming/commit/3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61",
-        "tag": "none: commit 3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61 (v0.1.19 plus 6 commits)",
-        "commit": "3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61"
+        "release": "https://github.com/vllm-project/humming/releases/tag/v0.1.21.post1",
+        "tag": "v0.1.21.post1",
+        "commit": "4d4bbbf72f855c312cf46f848ae736ddbb289918"
       },
       "archive": {
-        "file": "humming-3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61.tar.gz",
+        "file": "humming-4d4bbbf72f855c312cf46f848ae736ddbb289918.tar.gz",
         "urls": [
-          "https://codeload.github.com/vllm-project/humming/tar.gz/3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61"
+          "https://codeload.github.com/vllm-project/humming/tar.gz/4d4bbbf72f855c312cf46f848ae736ddbb289918"
         ],
-        "sha256": "51c9a1aa8fac78b553898588f27ace261d70c01e2b164869227a33bde66bb40b",
-        "size": 424379,
+        "sha256": "b211259da8f31053f2a8ec691ae10da7295a667188684afd81bc3a637763c836",
+        "size": 479679,
         "keep": [
           "LICENSE",
           "humming/include/humming"
@@ -796,10 +796,10 @@
       "patches": [
         {
           "path": "patches/humming/0001-llmp-build.patch",
-          "sha256": "b724196681f8748797f87839bf0e3fa536feed389d570f0c162bb7199533c809"
+          "sha256": "6cd518a24e5c9f4683e05f7ce165644ece67c11fd81f32f2fc125039e4dddd59"
         }
       ],
-      "tree_sha256": "25993d60834bb1470a7a9806429b2d1f0115329c2f8ad4ed0e93e833e8d1f558",
+      "tree_sha256": "5a8b28075e27060fc7b0ae77fea4715c51e0473f9ca4614997f21a626d93b964",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -816,13 +816,13 @@
         ],
         "notices": [],
         "scope": "Header-only screening target (use: test): llmp/CMakeLists.txt (added by patches/humming/0001-llmp-build.patch) defines interface target llmp_humming_headers over humming/include. Compiled only into the benchmark harness llmp_humming_screen (benchmarks/humming_screen_kernels.cu, sm_121a only); never linked into llmp or llmp-runtime.",
-        "evidence": "Root LICENSE (SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f0fbe0a634f0c2ccefe2c) is standard Apache-2.0. None of the 63 kept headers under humming/include/humming carries a conflicting copyright or license line (checked 2026-10-31 at 5b500b4, and 2026-11-07 at 3f2fa22, where the same 63 paths are kept and 8 changed).",
+        "evidence": "Root LICENSE (SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c) is standard Apache-2.0. None of the 63 kept headers under humming/include/humming carries a conflicting copyright or license line (checked 2026-10-31 at 5b500b4, and 2026-11-07 at 3f2fa22, where the same 63 paths are kept and 8 changed). Rechecked 2026-12-21 at v0.1.21.post1 (4d4bbbf72f855c312cf46f848ae736ddbb289918): root LICENSE is unchanged Apache-2.0 and kept headers under humming/include/humming carry no conflicting notices.",
         "obligations": "Linked into benchmark executable llmp_humming_screen only (use: test), which is never shipped."
       },
-      "verification": "Pinned to commit 3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61, main's head on 2026-11-07 (git ls-remote), v0.1.19 (452e0bb15f72cc3db68af583d04425bc997dbaaa) plus 6 commits, a descendant of the earlier pin 5b500b407a716e9dfcede04a5eba97a6eece0508 (docs/humming-assessment.md). Archive SHA-256 and size equal from codeload.github.com and github.com (2026-11-07), and every kept file's Git blob id equals the commit's tree entry; tree_sha256 computed by tools/llmp_sources.py over the kept LICENSE and humming/include/humming tree with patch 0001 applied."
+      "verification": "2026-12-21: updated from 0.1.19+git20261105.3f2fa22 to release v0.1.21.post1 (commit 4d4bbbf72f855c312cf46f848ae736ddbb289918). LICENSE unchanged; dropped the truncated #pragma workaround hunk from patch 0001 because upstream fixed humming/include/humming/utils/all.cuh; tree_sha256 computed by tools/llmp_sources.py."
     },
     "stb": {
-      "version": "2.30+git20240531.013ac3b",
+      "version": "2.31+git20261119.1da9ade",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -830,17 +830,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/nothings/stb",
-        "release": "https://github.com/nothings/stb/commit/013ac3beddff3dbffafd5177e7972067cd2b5083",
-        "tag": "none: stb has no tags; commit 013ac3beddff3dbffafd5177e7972067cd2b5083 (2024-05-31), the last change to stb_image.h (v2.30)",
-        "commit": "013ac3beddff3dbffafd5177e7972067cd2b5083"
+        "release": "https://github.com/nothings/stb/commit/1da9ade1e66195252114f5da497f244704a6c58d",
+        "tag": "none: stb has no tags; commit 1da9ade1e66195252114f5da497f244704a6c58d (2026-11-19), the last change to stb_image.h (v2.31)",
+        "commit": "1da9ade1e66195252114f5da497f244704a6c58d"
       },
       "archive": {
-        "file": "stb-013ac3beddff3dbffafd5177e7972067cd2b5083.tar.gz",
+        "file": "stb-1da9ade1e66195252114f5da497f244704a6c58d.tar.gz",
         "urls": [
-          "https://github.com/nothings/stb/archive/013ac3beddff3dbffafd5177e7972067cd2b5083.tar.gz"
+          "https://github.com/nothings/stb/archive/1da9ade1e66195252114f5da497f244704a6c58d.tar.gz"
         ],
-        "sha256": "b01aa93e1a968aed55f43e072c98ee401d2f20e897aabdb1a166c7166886ed11",
-        "size": 1510118,
+        "sha256": "a7a4ea23658cf7ea7b2e7f7f499cb01bbd39d36b17eb4c08f988131405e5032a",
+        "size": 1617528,
         "keep": [
           "LICENSE",
           "stb_image.h"
@@ -852,7 +852,7 @@
           "sha256": "ae7a0d2319cdd550bff1a08d14ce653a0d484cb084c49eef12897c0ee676af0f"
         }
       ],
-      "tree_sha256": "b79abf7c9646c26d50d55ac80b3dc7ae7991c28b0c2d09579d97ba046ad1e083",
+      "tree_sha256": "56ef0878e113ddcb6ed2f82b5365808e53966a97461bad2100d3644e5a235fb9",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -871,13 +871,13 @@
           "LICENSE"
         ],
         "scope": "Compiled: stb_image.h's PNG and JPEG decoders only, by one llmpalooza translation unit (src/chat/image_decode.cc) with STB_IMAGE_IMPLEMENTATION, STBI_ONLY_PNG, STBI_ONLY_JPEG, STBI_NO_STDIO, STBI_NO_LINEAR, STBI_NO_HDR, STBI_NO_SIMD and STBI_MAX_DIMENSIONS set; llmp/CMakeLists.txt (added by patches/stb/0001-llmp-build.patch) defines interface target llmp_stb_image over the kept tree. Not used: every other stb library, the GIF, BMP, PSD, TGA, HDR, PIC and PNM decoders, tests/, tools/ and docs/ (not kept).",
-        "evidence": "Root LICENSE (SHA-256 bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63) offers two alternatives, A: MIT (Copyright (c) 2017 Sean Barrett) and B: the Unlicense (public domain dedication); stb_image.h ends with the same text. The file's other attributions (its zlib and PNG decoders by Sean Barrett, 'public domain'; the GIF loader by Jean-Marc Lienher, not compiled) carry no other terms. llmpalooza takes alternative A (MIT). The kept stb_image.h (SHA-256 594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3) is byte-identical to the vendor/stb/stb_image.h of the pinned llama.cpp reference (v0.6.0 d8123504), the decoder llama.cpp mtmd uses (checked 2026-11-04).",
+        "evidence": "Root LICENSE (SHA-256 eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7) offers two alternatives, A: MIT (Copyright (c) 2017 Sean Barrett) and B: the Unlicense (public domain dedication); stb_image.h (v2.31, SHA-256 dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020) ends with the same text. The file's other attributions (its zlib and PNG decoders by Sean Barrett, 'public domain'; the GIF loader by Jean-Marc Lienher, not compiled) carry no other terms. llmpalooza takes alternative A (MIT) (rechecked 2026-12-21 at 1da9ade).",
         "obligations": "Linked into the shipped llmp-runtime (chat image intake). Binary redistribution must include stb's MIT notice (alternative A: the copyright and permission notice) in the package's third-party notices. No source offer is owed."
       },
-      "verification": "Pinned to commit 013ac3beddff3dbffafd5177e7972067cd2b5083 (2024-05-31), the last commit touching stb_image.h (GitHub commits API, 2026-11-04), so the decoder is the one llama.cpp mtmd's reference build vendors byte for byte. GitHub's archive of that commit was downloaded twice on 2026-11-04 with identical SHA-256 and size. tree_sha256 is computed by tools/llmp_sources.py over the kept LICENSE and stb_image.h with patch 0001 applied."
+      "verification": "Updated to 2.31+git20261119.1da9ade (2026-12-21): LICENSE top two lines reworded (same dual MIT / Unlicense terms, SHA-256 eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7); stb_image.h updated to v2.31 (SHA-256 dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020)."
     },
     "libjpeg-turbo": {
-      "version": "3.2.1",
+      "version": "3.2.2",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -885,17 +885,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/libjpeg-turbo/libjpeg-turbo",
-        "release": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.2.1",
-        "tag": "3.2.1",
-        "commit": "7b4993786d856cbccabfc0ed2f923ba000e326cc"
+        "release": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.2.2",
+        "tag": "3.2.2",
+        "commit": "1c00544ba99ec151c3f4aa3c93c099f9079950cc"
       },
       "archive": {
-        "file": "libjpeg-turbo-3.2.1.tar.gz",
+        "file": "libjpeg-turbo-3.2.2.tar.gz",
         "urls": [
-          "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz"
+          "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz"
         ],
-        "sha256": "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f",
-        "size": 2549854,
+        "sha256": "6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a",
+        "size": 2559172,
         "keep": [
           "LICENSE.md",
           "README.ijg",
@@ -1091,7 +1091,7 @@
           "sha256": "380545181d185ddab565b7eac85cf288251d16f1e22588b06c258a25af999cd1"
         }
       ],
-      "tree_sha256": "c8f2e5c13fc2daf37d2ab922b532305ffe568130cc095b5f8f7a75069f91e241",
+      "tree_sha256": "4e7dd6bb01cf08091e916fc6983d987bafcd9dd6deddb412880bfc3233f39118",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -1112,10 +1112,10 @@
           "README.ijg:114-160"
         ],
         "scope": "Compiled: the sources of upstream's jpeg-static target (the libjpeg API library) with upstream's default options (8-, 12- and 16-bit sample wrappers under src/wrapper/, lossless and arithmetic coding, the in-memory source and destination managers, the libjpeg v6b API: JPEG_LIB_VERSION 62), and on aarch64 the 64-bit Arm Neon intrinsics SIMD (simd/arm/, with upstream's per-instance dispatcher simd/jsimd.c and CPU probe simd/arm/aarch64/jsimdcpu.c); x86-64 builds have no SIMD (upstream's x86 SIMD is NASM assembly, which the SDK lacks). llmp/CMakeLists.txt (added by patches/libjpeg-turbo/0001-llmp-build.patch) defines static library llmp_libjpeg over these files and generates jconfig.h, jconfigint.h, jversion.h and neon-compat.h from the kept .in templates with fixed values; upstream's CMake scripts are not kept and nothing runs at configure. Linked by src/chat (image intake), which decodes through the libjpeg API (jpeglib.h, with the generated jconfig.h public); the target compiles with -fstack-protector-strong and, outside a sanitizer build (LLMP_SANITIZE, whose ASan does not intercept glibc's checked functions), _FORTIFY_SOURCE=2. archive.keep is the include closure of the compiled files (headers and the .c files they include), less the headers named only under WITH_PROFILE (src/tjutil.h) or for AArch32 (simd/arm/aarch32/), which this configuration never reads. Not used: the TurboJPEG API library (src/turbojpeg*.c, transupp) and its BMP, PPM and PNG readers and writers with the in-tree zlib (src/spng's zlib) and libspng they bundle since 3.2, upstream's CMakeLists.txt and cmakescripts/, the shared libraries, the cjpeg/djpeg/jpegtran/tj* tools, simdcoverage, tests, fuzzers, JNA example, docs, test images, the x86, MIPS, PowerPC, RISC-V and AArch32 SIMD (not kept).",
-        "evidence": "LICENSE.md (SHA-256 ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579) states that the libjpeg API library and code inherited from libjpeg are under the IJG License (README.ijg); the TurboJPEG API library, libspng and the build/test system under the Modified (3-clause) BSD License, whose text and holders (D. R. Commander 2009-2026, Randy 2018-2023) it reproduces; and, under 'Component Licenses', the SIMD source and zlib under the zlib License, subsumed by the IJG License in the libjpeg API library. README.ijg (SHA-256 75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6, unchanged from 3.1.4.1) holds the IJG License text under LEGAL ISSUES (lines 114-160, Thomas G. Lane and Guido Vollbeding 1991-2020); it has no GPL or other terms. Of the 184 kept files under src/ and simd/, checked file by file (2026-11-07, slice T9): 156 point to README.ijg (IJG), 26 carry the zlib License text (the 20 Arm Neon sources and headers, simd/arm/neon-compat.h.in, and the dispatcher's simd/jsimd.c, jsimd.h, jsimdconst.h, jsimddct.h and jsimdint.h, which since 3.2 carry the text themselves), and 2 configuration templates carry no notice (src/jconfig.h.in and src/jconfigint.h.in: build system, which LICENSE.md puts under the 3-clause BSD License). No kept file carries GPL, LGPL, MPL, Apache, libpng-2.0 or PBMPLUS terms; the PBMPLUS-noticed PPM reader (src/rdppm.c) and the libspng and zlib sources are no longer compiled or kept.",
+        "evidence": "LICENSE.md (SHA-256 ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579) states that the libjpeg API library and code inherited from libjpeg are under the IJG License (README.ijg); the TurboJPEG API library, libspng and the build/test system under the Modified (3-clause) BSD License, whose text and holders (D. R. Commander 2009-2026, Randy 2018-2023) it reproduces; and, under 'Component Licenses', the SIMD source and zlib under the zlib License, subsumed by the IJG License in the libjpeg API library. README.ijg (SHA-256 357a81da5557c265bee5306722ca22836ce79b1e0a6486c58023873fa6ce7233; LEGAL ISSUES unchanged in 3.2.2, only http:// -> https:// URLs updated on lines 173-233) holds the IJG License text under LEGAL ISSUES (lines 114-160, Thomas G. Lane and Guido Vollbeding 1991-2020); it has no GPL or other terms. Of the 184 kept files under src/ and simd/, checked file by file (2026-11-07, slice T9): 156 point to README.ijg (IJG), 26 carry the zlib License text (the 20 Arm Neon sources and headers, simd/arm/neon-compat.h.in, and the dispatcher's simd/jsimd.c, jsimd.h, jsimdconst.h, jsimddct.h and jsimdint.h, which since 3.2 carry the text themselves), and 2 configuration templates carry no notice (src/jconfig.h.in and src/jconfigint.h.in: build system, which LICENSE.md puts under the 3-clause BSD License). No kept file carries GPL, LGPL, MPL, Apache, libpng-2.0 or PBMPLUS terms; the PBMPLUS-noticed PPM reader (src/rdppm.c) and the libspng and zlib sources are no longer compiled or kept.",
         "obligations": "Linked into the shipped llmp-runtime (chat image intake). Binary redistribution must state that 'this software is based in part on the work of the Independent JPEG Group' (IJG clause 2; NOTICE and the package's third-party notices carry it). The 3-clause BSD text (LICENSE.md) is owed only for the TurboJPEG API and programs, which llmpalooza does not build, and the zlib terms ask nothing of binaries; the package's third-party notices still reproduce LICENSE.md and README.ijg's LEGAL ISSUES. Neither the IJG nor the libjpeg-turbo Project names may be used to endorse llmpalooza. No source offer is owed."
       },
-      "verification": "Pinned to 3.2.1 (2026-10-27), the latest stable release (GitHub releases API, 2026-11-07: 3.2.1 and 3.2.0 are stable, 3.1.90 is the 3.2 beta), by the owner's direction of 2026-11-07 that libjpeg-turbo track its latest release for its security and performance fixes rather than match the version Pillow bundles (D-121 as amended). The official source tarball (the release notes say GitHub's generated 'Source code' archives are unsupported) was downloaded twice on 2026-11-07 with identical SHA-256 and size, equal to the digest GitHub's release API reports for the asset; its detached signature (libjpeg-turbo-3.2.1.tar.gz.sig) verifies with gpg against the libjpeg-turbo Project's signing key (fingerprint 0338 C8D8 D9FD A62C F9C4 21BD 7EC2 DBB6 F4DB F434, LJT-GPG-KEY from github.com/libjpeg-turbo/repo); and its unpacked tree is identical (diff -r) to GitHub's archive of the tag's commit 7b4993786d856cbccabfc0ed2f923ba000e326cc. The archive holds only regular files and directories. tree_sha256 is computed by tools/llmp_sources.py over the kept files with patch 0001 applied. Decoded pixels are gated against Pillow 12.3.0 (its bundled 3.1.4.1) by tests/unit/image_preprocess_test.cc (slice T9's report in docs/m35-record.md)."
+      "verification": "Updated to 3.2.2 (2026-12-21): LICENSE.md unchanged (SHA-256 ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579); README.ijg updated http:// -> https:// URLs on lines 173-233 (SHA-256 357a81da5557c265bee5306722ca22836ce79b1e0a6486c58023873fa6ce7233), with LEGAL ISSUES (lines 114-160) unchanged."
     },
     "dav1d": {
       "version": "1.5.5",
@@ -1353,10 +1353,10 @@
       "patches": [
         {
           "path": "patches/brotli/0001-llmp-build.patch",
-          "sha256": "737ce0b5e0bb21871f25468d70315ea982826cae70e7b4fb6f9a96fbddf91610"
+          "sha256": "b242afe2b2ca7190159a1c01b9c3a02ecff80fbbee5847b5b5426df172b5da44"
         }
       ],
-      "tree_sha256": "084733b2c42eaeb21c439cc6c31a8abd302ce017a5e572feee5084b8b4f2924e",
+      "tree_sha256": "b05cd1c89918a57d3ba2b9e9317b63f207afd21d5fc65656584714e8bdda4003",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -1671,7 +1671,7 @@
       "verification": "Pinned to 20260817.0 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (abseil-cpp-20260817.0.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the closure's files state Apache-2.0."
     },
     "libyuv": {
-      "version": "0+git20261113.4f559b6",
+      "version": "0+git20261217.21e4fed",
       "kind": "archive",
       "category": "implementation",
       "tier": "optional",
@@ -1680,16 +1680,16 @@
       "machine": "target",
       "upstream": {
         "repository": "https://chromium.googlesource.com/libyuv/libyuv",
-        "release": "https://github.com/lemenkov/libyuv/commit/4f559b66e4bc336dd519a9330a02d6d8b8ceff17",
-        "commit": "4f559b66e4bc336dd519a9330a02d6d8b8ceff17"
+        "release": "https://github.com/lemenkov/libyuv/commit/21e4fed99f7985967d2f41349e6492a20ef7eef0",
+        "commit": "21e4fed99f7985967d2f41349e6492a20ef7eef0"
       },
       "archive": {
-        "file": "libyuv-4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz",
+        "file": "libyuv-21e4fed99f7985967d2f41349e6492a20ef7eef0.tar.gz",
         "urls": [
-          "https://github.com/lemenkov/libyuv/archive/4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz"
+          "https://github.com/lemenkov/libyuv/archive/21e4fed99f7985967d2f41349e6492a20ef7eef0.tar.gz"
         ],
-        "sha256": "fe68e6f0b5e3c26e9af66911283e075c9d72ecd030346dfedaedd69b9728eced",
-        "size": 968197,
+        "sha256": "e29c3abcfdf3315b1864c6a744cfd77561e276f8782bc7e22dca421efadf42ca",
+        "size": 1227663,
         "keep": [
           "LICENSE",
           "PATENTS",
@@ -1703,7 +1703,7 @@
           "sha256": "495334edd75fc5f81a355525e0a3d63edbe4b9f4f2434fa386a426dfc8170f8a"
         }
       ],
-      "tree_sha256": "b1512fbc6073f8fc179c379251131c5a5577ffee48c27e73c985c93a9dfd09d3",
+      "tree_sha256": "e79279220ebafd4338d8e1be5b753d16453abb99864254c4f44d3888173f3b2a",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -1725,7 +1725,7 @@
         "evidence": "LICENSE (SHA-256 2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f) is the 3-clause BSD License, 'Copyright 2011 The LibYuv Project Authors'; PATENTS grants Google's patent license for the implementation. The compiled files (51 read on 2026-11-14) state that BSD-style license.",
         "obligations": "Binary redistribution must reproduce the copyright notice, the two conditions and the disclaimer, and the name of the LibYuv Project and its contributors may not endorse llmpalooza (the package's third-party notices carry LICENSE). PATENTS grants a license and ends it for a user who sues over the implementation."
       },
-      "verification": "Pinned to 0+git20261113.4f559b6 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest commit on 2026-11-14. The archive (libyuv-4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the commit's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the code at commit 4f559b66e4bc (2026-11-13) is taken from the lemenkov/libyuv GitHub mirror, whose tree was compared with the googlesource archive of the same commit (diff -r: identical); googlesource's own archives are not byte-stable, so the mirror's are locked. libyuv has no releases; DEPS pins 1e2e3a35 and the project follows the latest commit (D-121)."
+      "verification": "2026-12-21: updated from 0+git20261113.4f559b6 to latest GitHub mirror commit 21e4fed99f7985967d2f41349e6492a20ef7eef0 (2026-12-17). Archive verified by SHA-256 and size; LICENSE unchanged; patch 0001 applies cleanly without edits; tree_sha256 computed by tools/llmp_sources.py."
     },
     "icu": {
       "version": "79.1",
@@ -1859,7 +1859,7 @@
       "verification": "Pinned to 2.15.0 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (freetype-2.15.0.tar.xz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: FreeType 2.15.0 is the latest release on download.savannah.gnu.org; PDFium builds against Chromium's fork at a pinned snapshot, but only the public and internal headers it names are used, and the compile accepts 2.15.0 with PDFium's config."
     },
     "pdfium": {
-      "version": "0+git20261114.1f02bc7",
+      "version": "0+git20261221.f318eb2",
       "kind": "archive",
       "category": "implementation",
       "tier": "optional",
@@ -1868,16 +1868,16 @@
       "machine": "target",
       "upstream": {
         "repository": "https://pdfium.googlesource.com/pdfium",
-        "release": "https://github.com/lukas-w/pdfium/commit/1f02bc7d908ab301fa2a2babd87226a19311ff38",
-        "commit": "1f02bc7d908ab301fa2a2babd87226a19311ff38"
+        "release": "https://github.com/lukas-w/pdfium/commit/f318eb2d9bd1c8fa0d5630431fffe0fb02ce1d96",
+        "commit": "f318eb2d9bd1c8fa0d5630431fffe0fb02ce1d96"
       },
       "archive": {
-        "file": "pdfium-1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz",
+        "file": "pdfium-f318eb2d9bd1c8fa0d5630431fffe0fb02ce1d96.tar.gz",
         "urls": [
-          "https://github.com/lukas-w/pdfium/archive/1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz"
+          "https://github.com/lukas-w/pdfium/archive/f318eb2d9bd1c8fa0d5630431fffe0fb02ce1d96.tar.gz"
         ],
-        "sha256": "7e6995774e9583c3ce0284e770cccf89263c356cfa2dcd0987daa9750d476c24",
-        "size": 10633945,
+        "sha256": "9091c019f5556ad5cc35428ce8959f2e98fb3480be9a5e487e7e2a8cd0d9ec8a",
+        "size": 10663197,
         "keep": [
           "LICENSE",
           "constants",
@@ -1892,10 +1892,10 @@
       "patches": [
         {
           "path": "patches/pdfium/0001-llmp-build.patch",
-          "sha256": "a38d2beb4502ae689356c19134cab8f3c8aeb218dfead6134896581ea4cd27de"
+          "sha256": "5845a327d4cf0d4d2f90516f4124b5bdaf20dc25e0c8c78b8d74bc8fd548113e"
         }
       ],
-      "tree_sha256": "d8ef5e718917a53006a7e52e73401ecf80badc1a0016925c5c73e3993335ce78",
+      "tree_sha256": "c719e20774e2d0202585008becc1f0743c77fc9c70688cbeeb496c0c492fe9a8",
       "depends": [
         "abseil",
         "brotli",
@@ -1928,14 +1928,14 @@
           "LICENSE",
           "third_party/agg23/copying"
         ],
-        "scope": "Compiled: the 434 .c and .cpp sources of the GN targets of commit 1f02bc7d (core/fxcrt, fxcrt/css, fxge, fxcodec, fdrm, fpdfapi/{parser,page,font,render,cmaps,edit}, fpdfdoc, fpdftext, fpdfsdk with formfiller and pwl, and fxjs's V8-free sources; third_party/agg23's five sources), evaluated for 64-bit Linux with Clang and pdf_enable_v8=false, pdf_enable_xfa=false, pdf_use_skia=false, pdf_enable_fontations=false and the Rust decoders off, by llmp/CMakeLists.txt (added by patches/pdfium/0001-llmp-build.patch) into static library llmp_pdfium, with the 18 FreeType units of fx_freetype built from the freetype component with PDFium's own third_party/freetype/include config. The patch also writes the build/build_config.h PDFium includes (Chromium's, otherwise taken from //build) with fixed values. fpdfapi/edit's cpdf_fontsubsetter.cpp, the only HarfBuzz user, is left out. archive.keep is LICENSE, constants/, core/, fpdfsdk/, fxjs/, public/, third_party/agg23 and third_party/freetype/include. Not used: xfa/, skia/, fxbarcode/, testing/, samples/, tools/, docs, the test resources and the other third_party directories (their DEPS closure is replaced by the locked components of this module).",
+        "scope": "Compiled: the 436 .c and .cpp sources of the GN targets of commit f318eb2d (core/fxcrt, fxcrt/css, fxge, fxcodec, fdrm, fpdfapi/{parser,page,font,render,cmaps,edit}, fpdfdoc, fpdftext, fpdfsdk with formfiller and pwl, and fxjs's V8-free sources; third_party/agg23's five sources), evaluated for 64-bit Linux with Clang and pdf_enable_v8=false, pdf_enable_xfa=false, pdf_use_skia=false, pdf_enable_fontations=false and the Rust decoders off, by llmp/CMakeLists.txt (added by patches/pdfium/0001-llmp-build.patch) into static library llmp_pdfium, with the 18 FreeType units of fx_freetype built from the freetype component with PDFium's own third_party/freetype/include config. The patch also writes the build/build_config.h PDFium includes (Chromium's, otherwise taken from //build) with fixed values. fpdfapi/edit's cpdf_fontsubsetter.cpp, the only HarfBuzz user, is left out. archive.keep is LICENSE, constants/, core/, fpdfsdk/, fxjs/, public/, third_party/agg23 and third_party/freetype/include. Not used: xfa/, skia/, fxbarcode/, testing/, samples/, tools/, docs, the test resources and the other third_party directories (their DEPS closure is replaced by the locked components of this module).",
         "evidence": "LICENSE (SHA-256 1fe9dea718fbd75cf149adaf4d8a22a4335604d964ddb76d1b45383dec8668c9) is the 3-clause BSD License, 'Copyright 2014 The PDFium Authors'. Every compiled and included file under core/, fpdfsdk/, fxjs/, public/ and constants/ (922 files read on 2026-11-14) carries 'Copyright ... The PDFium Authors' or the Foxit Software original-code line under that license; fx_ucddata.inc holds generated Unicode property tables without a notice. third_party/agg23 (25 compiled or included files) is Anti-Grain Geometry 2.3, 'Copyright (C) 2002-2005 Maxim Shemanarev', whose 'copying' file (SHA-256 0e16f9c2285583269242e94c6f502de0c9910dfcbbc7b386e236cdf29ecd4333) permits copying, use, modification, sale and distribution if the copyright notice appears in all copies, and gives no warranty; PDFium's README.pdfium calls it MIT, but the text is the original AGG 2.3 permission notice, so it is recorded as LicenseRef-AGG-2.3 (permissive; read on 2026-11-14). agg_rasterizer_scanline_aa.cpp and agg_curves.cpp acknowledge the FreeType authors' algorithm in comments only. third_party/freetype/include's ftoption.h, ftmodule.h and pstables.h are FreeType's files under the FreeType License.",
         "obligations": "Binary redistribution must reproduce the 3-clause BSD copyright notice, conditions and disclaimer, and the PDFium Authors' and Foxit's names may not endorse llmpalooza; AGG's notice must appear in all copies (the package's third-party notices carry LICENSE and third_party/agg23/copying); the FreeType notice is carried with the freetype component's. No source offer is owed."
       },
-      "verification": "Pinned to 0+git20261114.1f02bc7 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest commit on 2026-11-14. The archive (pdfium-1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the commit's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: commit 1f02bc7d (2026-11-14, pdfium.googlesource.com main) is taken from the lukas-w/pdfium GitHub mirror, the only mirror of a live PDFium branch (chromium/pdfium is archived since 2025-11); the unpacked archive was compared with a clone of googlesource at the same commit (diff -r: identical), and googlesource's own +archive tarballs are not byte-stable, so the mirror's are locked. Its licenses were read from the tree as recorded. AGG 2.3's permissive but non-SPDX text is a license-tier question the owner may want to confirm; it is recorded as a LicenseRef and, as an optional module, is not in the core allowlist."
+      "verification": "2026-12-21: updated from 0+git20261114.1f02bc7 to latest GitHub mirror commit f318eb2d9bd1c8fa0d5630431fffe0fb02ce1d96 (2026-12-21). Archive verified by SHA-256 and size; LICENSE and agg23/copying unchanged; all 436 PDFium source files in patch 0001 verified present; tree_sha256 computed by tools/llmp_sources.py."
     },
     "fast-float": {
-      "version": "8.3.3",
+      "version": "9.0.1",
       "kind": "archive",
       "category": "implementation",
       "tier": "optional",
@@ -1944,17 +1944,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/fastfloat/fast_float",
-        "release": "https://github.com/fastfloat/fast_float/releases/tag/v8.3.3",
-        "tag": "v8.3.3",
-        "commit": "dbeabeeb3e6791cb96994c2a7a084c36e62ccfb2"
+        "release": "https://github.com/fastfloat/fast_float/releases/tag/v9.0.1",
+        "tag": "v9.0.1",
+        "commit": "dd25733fc73159330a883da357632ca517e17703"
       },
       "archive": {
-        "file": "fast_float-8.3.3.tar.gz",
+        "file": "fast_float-9.0.1.tar.gz",
         "urls": [
-          "https://github.com/fastfloat/fast_float/archive/refs/tags/v8.3.3.tar.gz"
+          "https://github.com/fastfloat/fast_float/archive/refs/tags/v9.0.1.tar.gz"
         ],
-        "sha256": "4dd695f051893c8218faf2ed9871fa4a4990aa6aee2d3190ed7bfa2e83092245",
-        "size": 156846,
+        "sha256": "d17f29096a4a05562eff5f9480deac1173ba860c39c44e46e974de7536a5ae8c",
+        "size": 182648,
         "keep": [
           "LICENSE-APACHE",
           "LICENSE-BOOST",
@@ -1968,7 +1968,7 @@
           "sha256": "a526e7b71be00ecfe9a557571cbfee4071fe3a2d211d4eb2bfbfb1fbbd0e103d"
         }
       ],
-      "tree_sha256": "bbf4a531160bbc3d8f54d6b3e2f488f0f5f5b66f87855417b6826db8c52888c5",
+      "tree_sha256": "691892f711e0a0e78176a107f8381f76b90807c6168d930fd39d24c51c07440e",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -1990,10 +1990,10 @@
         "evidence": "fast_float is licensed under Apache-2.0, MIT or the Boost Software License at the user's choice (LICENSE-APACHE, LICENSE-MIT, LICENSE-BOOST); LICENSE-MIT has SHA-256 e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6. llmpalooza takes the MIT License.",
         "obligations": "Binary redistribution must reproduce the copyright and permission notice (the package's third-party notices carry LICENSE-MIT). No source offer and no endorsement clause apply."
       },
-      "verification": "Pinned to 8.3.3 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (fast_float-8.3.3.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: three license texts are offered; MIT is chosen."
+      "verification": "2026-12-21: updated from 8.3.3 to official release v9.0.1 (commit dd25733fc73159330a883da357632ca517e17703). Archive verified by SHA-256 and size; LICENSE-MIT unchanged; patch 0001 applies cleanly without edits; tree_sha256 computed by tools/llmp_sources.py."
     },
     "dlpack": {
-      "version": "1.0-bbd2f4d",
+      "version": "1.4",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -2001,15 +2001,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/dmlc/dlpack",
-        "commit": "bbd2f4d32427e548797929af08cfe2a9cbb3cf12"
+        "commit": "6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459",
+        "release": "https://github.com/dmlc/dlpack/releases/tag/v1.4",
+        "tag": "v1.4"
       },
       "archive": {
-        "file": "dlpack-bbd2f4d32427e548797929af08cfe2a9cbb3cf12.tar.gz",
+        "file": "dlpack-6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459.tar.gz",
         "urls": [
-          "https://codeload.github.com/dmlc/dlpack/tar.gz/bbd2f4d32427e548797929af08cfe2a9cbb3cf12"
+          "https://codeload.github.com/dmlc/dlpack/tar.gz/6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459"
         ],
-        "sha256": "f5dcb30f8a3d1a41d48b5d5b3fe1631dfce11de76f9e7e5bd22c6dc75a758885",
-        "size": 190029,
+        "sha256": "58fa44204250cca71fb8617d2981458df9c18dedd21b31d0bebaa34dd83c16af",
+        "size": 220190,
         "keep": [
           "LICENSE",
           "include/dlpack/dlpack.h"
@@ -2021,7 +2023,7 @@
           "sha256": "3e42af6829663c3b00174c49f25d2baf9532fd993a4beafa44c1f83f5952fc4c"
         }
       ],
-      "tree_sha256": "31289ac8aa36156e0714534cc4128b25481b73aee65480f32541c6a771086f78",
+      "tree_sha256": "83f0b24d4a41c3d701a296c17985a325fc358f8c80cddb2b1d68fdc9132474ca",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -2040,13 +2042,13 @@
           "LICENSE"
         ],
         "scope": "Header-only C ABI struct definition include/dlpack/dlpack.h used by XGrammar's bitmask tensor API. Only patched llmp/CMakeLists.txt executes from the prepared component, defining interface target llmp_dlpack.",
-        "evidence": "Audited in docs/xgrammar-audit.md at XGrammar submodule commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12. Root LICENSE is Apache-2.0; include/dlpack/dlpack.h carries Apache-2.0 header terms.",
+        "evidence": "Audited in docs/xgrammar-audit.md at XGrammar submodule commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12. Root LICENSE is Apache-2.0; include/dlpack/dlpack.h carries Apache-2.0 header terms. Rechecked 2026-12-21 at v1.4 (6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459): root LICENSE and include/dlpack/dlpack.h remain Apache-2.0.",
         "obligations": "Binary redistribution reproduces the Apache-2.0 license notice in third-party notices. No source offer is owed."
       },
-      "verification": "Pinned to the exact DLPack submodule commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12 audited in docs/xgrammar-audit.md. Archive verified by SHA-256 and size; tree_sha256 computed by tools/llmp_sources.py over the kept header, LICENSE, and patch 0001."
+      "verification": "2026-12-21: updated from 1.0-bbd2f4d to official release v1.4 (commit 6eca9e643fcf7e870b7a1c99ee7fb166c5c2c459). LICENSE unchanged; patch 0001 applies cleanly without edits; tree_sha256 computed by tools/llmp_sources.py."
     },
     "xgrammar": {
-      "version": "0.1-614ab01",
+      "version": "0.2.9",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -2054,15 +2056,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/mlc-ai/xgrammar",
-        "commit": "614ab01d2af3fdfdde73ae3e4171a7f36db45c23"
+        "commit": "8f9a1279fdbed47739bd75b4099d1d059a1ce3e0",
+        "release": "https://github.com/mlc-ai/xgrammar/releases/tag/v0.2.9",
+        "tag": "v0.2.9"
       },
       "archive": {
-        "file": "xgrammar-614ab01d2af3fdfdde73ae3e4171a7f36db45c23.tar.gz",
+        "file": "xgrammar-8f9a1279fdbed47739bd75b4099d1d059a1ce3e0.tar.gz",
         "urls": [
-          "https://codeload.github.com/mlc-ai/xgrammar/tar.gz/614ab01d2af3fdfdde73ae3e4171a7f36db45c23"
+          "https://codeload.github.com/mlc-ai/xgrammar/tar.gz/8f9a1279fdbed47739bd75b4099d1d059a1ce3e0"
         ],
-        "sha256": "03283c5d3acd266b8a2d42b9cdaee5a010c385e5951404aa252cfaefd2bb43f2",
-        "size": 1323203,
+        "sha256": "da38659f0c564091849442e1d133542d23fc80aaacbf255f5a0446062d58eb1e",
+        "size": 1345729,
         "keep": [
           "3rdparty/picojson/picojson.h",
           "LICENSE",
@@ -2114,10 +2118,10 @@
         },
         {
           "path": "patches/xgrammar/0002-llmp-json-string-escapes.patch",
-          "sha256": "0be9b9d0ee72df58f741ec7fc50a9a0f4efb8650737df4a545375bf998a256c9"
+          "sha256": "cdd713796671a83372eab29b4e903694537ebe35c5033abc94045923afb2b599"
         }
       ],
-      "tree_sha256": "9686537513708617a3e041d79bd64a9ea5c9db4506ce82e5e70267773d880cd2",
+      "tree_sha256": "3e2cce654d916fd5d28d61d2ce8d77ccdf81fec413dbb73a16f347b1154bf31a",
       "depends": [
         "dlpack"
       ],
@@ -2142,10 +2146,10 @@
           "3rdparty/picojson/picojson.h:1-27"
         ],
         "scope": "C++ core static library llmp_xgrammar built by patched llmp/CMakeLists.txt under -fno-exceptions (D-066): cpp/*.cc (excluding cpp/tvm_ffi and cpp/lark_converter.cc), cpp/converter_ext/*.cc, cpp/support/*.cc, include/xgrammar/*.h, and vendored 3rdparty/picojson/picojson.h, linking llmp_dlpack. Python/nanobind/torch/CUDA bindings, GoogleTest, and cpptrace are excluded by archive.keep and never built.",
-        "evidence": "Audited in docs/xgrammar-audit.md at immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (2026-10-18). Root LICENSE is Apache-2.0 and NOTICE attributes XGrammar to its contributors. Vendored 3rdparty/picojson/picojson.h lines 1-27 carry BSD-2-Clause terms (Copyright 2009-2010 Cybozu Labs, Inc., Copyright 2011-2014 Kazuho Oku).",
+        "evidence": "Audited in docs/xgrammar-audit.md at immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (2026-10-18). Root LICENSE is Apache-2.0 and NOTICE attributes XGrammar to its contributors. Vendored 3rdparty/picojson/picojson.h lines 1-27 carry BSD-2-Clause terms (Copyright 2009-2010 Cybozu Labs, Inc., Copyright 2011-2014 Kazuho Oku). Rechecked 2026-12-21 at v0.2.9 (8f9a1279fdbed47739bd75b4099d1d059a1ce3e0): root LICENSE (Apache-2.0), NOTICE, and 3rdparty/picojson/picojson.h lines 1-27 (BSD-2-Clause) are unchanged.",
         "obligations": "Binary packages reproduce XGrammar's Apache-2.0 LICENSE and NOTICE and PicoJSON's BSD-2-Clause notice (3rdparty/picojson/picojson.h:1-27) in third-party notices. NOTICE records the reviewed -fno-exceptions patch. No source offer is owed."
       },
-      "verification": "Pinned to the audited immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (docs/xgrammar-audit.md). Archive verified by SHA-256 and size; patch 0001 applies cleanly with exact hunk positions via tools/llmp_sources.py and compiles cleanly under -fno-exceptions."
+      "verification": "2026-12-21: updated from 0.1-614ab01 to official release v0.2.9 (commit 8f9a1279fdbed47739bd75b4099d1d059a1ce3e0). LICENSE, NOTICE and picojson.h unchanged; patch 0001 applies cleanly without edits; patch 0002 rebased onto v0.2.9 dropping the ParseRegexToIR json_string propagation hunks that landed upstream; tree_sha256 computed by tools/llmp_sources.py."
     },
     "openssl": {
       "version": "3.5.10",

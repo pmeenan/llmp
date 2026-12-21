@@ -1,8 +1,8 @@
-diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 57e1c81..38ada81 100644
---- a/ggml/src/ggml-cuda/mmq.cuh
-+++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -255,6 +255,16 @@ static __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type ty
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index 1e673ce..6e128c7 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -163,6 +163,16 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
      if (blackwell_mma_available(cc)) {
          // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
          if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
@@ -19,7 +19,7 @@ index 57e1c81..38ada81 100644
              return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
          }
          return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
-@@ -289,6 +299,13 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
+@@ -197,6 +207,13 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
  #ifdef BLACKWELL_MMA_AVAILABLE
      // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
      if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {

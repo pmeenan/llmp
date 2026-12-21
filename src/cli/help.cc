@@ -309,9 +309,11 @@ constexpr std::string_view kTopicExitCodes =
     "  75  Temporary failure (driver/device not ready at boot; systemd retries)\n"
     "  78  Configuration, storage role, or lock error (systemd does not retry)\n";
 
+// REUSE-IgnoreStart
 constexpr std::string_view kBashCompletion =
     "# SPDX-FileCopyrightText: 2026 llmpalooza contributors\n"
     "# SPDX-License-Identifier: Apache-2.0\n"
+// REUSE-IgnoreEnd
     "_llmp_completions() {\n"
     "  local cur prev cmd\n"
     "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
@@ -411,10 +413,12 @@ constexpr std::string_view kBashCompletion =
     "}\n"
     "complete -F _llmp_completions llmp\n";
 
+// REUSE-IgnoreStart
 constexpr std::string_view kZshCompletion =
     "#compdef llmp\n"
     "# SPDX-FileCopyrightText: 2026 llmpalooza contributors\n"
     "# SPDX-License-Identifier: Apache-2.0\n"
+// REUSE-IgnoreEnd
     "_llmp() {\n"
     "  local -a commands topics\n"
     "  commands=(\n"
@@ -523,9 +527,11 @@ constexpr std::string_view kZshCompletion =
     "}\n"
     "_llmp \"$@\"\n";
 
+// REUSE-IgnoreStart
 constexpr std::string_view kFishCompletion =
     "# SPDX-FileCopyrightText: 2026 llmpalooza contributors\n"
     "# SPDX-License-Identifier: Apache-2.0\n"
+// REUSE-IgnoreEnd
     "set -l llmp_cmds auth bench catalog chat client completion config describe doctor download archive health help import info init install jobs ls mcp mcp-media model models prune ps rm run service skill store tls top unload verify warm\n"
     "complete -c llmp -f\n"
     "complete -c llmp -n '__fish_use_subcommand' -a \"$llmp_cmds\"\n"

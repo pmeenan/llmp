@@ -756,7 +756,8 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   if (Tf32Product(node) && ne11 >= 17) {
     return true;
   }
-  if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id=*/false)) {
+  if (ggml_cuda_should_use_mmvf(src0, src1->type, node->type, cc, warp_size, ne11,
+                                /*mul_mat_id=*/false)) {
     return false;
   }
   // When src0->ne[1] == 1 and ne11 > MMVF_MAX_BATCH_SIZE, upstream uses a

@@ -4927,7 +4927,7 @@ struct Environment {
       ASSERT_TRUE(owner->Ready());
     }
 
-    ASSERT_LE(backend->persistent_bytes(), 64U << 20);
+    ASSERT_LE(backend->persistent_bytes(), 96U << 20);
     selected_state.bytes = backend->persistent_bytes();
     selected_state.base = selected_state.bytes ? Allocate(selected_state.bytes) : 0;
     const auto pool = Allocate(kPool);

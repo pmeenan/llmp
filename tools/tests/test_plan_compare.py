@@ -353,12 +353,12 @@ class RecordingsConvert(unittest.TestCase):
         # register count GGML v0.9.0's float4 variants changed) and the F16
         # GEMV's (GGML b13046 added an output-type template parameter).
         mmv = '"name":"_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0E{}","api":"cudaLaunchKernelExC",'
-        mmv_current = mmv.format("fEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_devicePfi5uint3iiiSB_iiiSB_iiii")
+        mmv_current = mmv.format("ffEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_devicePT6_i5uint3iiiSC_iiiSC_iiii")
         mmv_historical = mmv.format("EvPKT_PKfPKi31ggml_cuda_mm_fusion_args_devicePfi5uint3iiiSA_iiiSA_iiii")
         launches = [
-            ('"name":"_Z12rms_norm_f32IfLi256ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_'
-             'S6_PKT6_lllS6_S6_S6_S6_f","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
-             '"shared":128,"registers":33,',
+            ('"name":"_Z12rms_norm_f32IfLi256ELi1ELb1ELb1ELb0ELb0EfvEvPKT_PS0_iiilllfPKflll5uint3S6_S6_'
+             'S6_PKT6_lllS6_S6_S6_S6_f20rms_norm_convert_dstIT7_E","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
+             '"shared":128,"registers":37,',
              '"name":"_Z12rms_norm_f32ILi256ELb1ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_'
              'lllS3_S3_S3_S3_","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
              '"shared":128,"registers":40,', 1),

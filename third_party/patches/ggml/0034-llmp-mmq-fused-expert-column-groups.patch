@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 76739ec..9017e00 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -1292,8 +1292,20 @@
+@@ -882,8 +882,20 @@ static __global__ void mul_mat_q(
          const int jt = ids_dst ? blockIdx.y : blockIdx.x;
          const int it = ids_dst ? blockIdx.x : blockIdx.y;
  #else
@@ -24,7 +25,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
  #endif // defined(GGML_USE_HIP)
  
          // Defaults for regular matrix multiplication:
-@@ -1878,9 +1890,33 @@
+@@ -1428,9 +1440,33 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
      const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
      const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
  
@@ -52,16 +53,16 @@ diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 +        const dim3 block_nums = column_group_tiling > 0 ? dim3(int(ntiles_dst), 1, 1) : block_nums_xy_tiling;
 +#else
          GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
--        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
 +        const dim3 block_nums = block_nums_xy_tiling;
 +#endif // defined(GGML_LLMP)
-+        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums, block_dims, nbytes_shared, stream>>>
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2><<<block_nums, block_dims, nbytes_shared, stream>>>
              (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
               args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
               blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-@@ -1888,17 +1924,12 @@
+@@ -1438,17 +1474,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
               sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-              ntj_fd
+              ntj_fd, make_uint3(0, 0, 0), args.type_dst
  #if defined(GGML_LLMP)
 -             , 0, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
 +             , column_group_tiling, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
@@ -71,25 +72,25 @@ diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
          return;
      }
 -
--    // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
+     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
 -    const int ntiles_dst = args.ntj * nti * ntzw;
--    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
--    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+-    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+-    const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
      // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
      const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
      const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
-@@ -1931,8 +1962,8 @@
+@@ -1485,8 +1517,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
  
      GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
  
 -    const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
--    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
 +    const int nwork = int(ntiles_dst) * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-+    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? int(ntiles_dst) : std::min(stream_k_blocks, nwork);
++    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? int(ntiles_dst) : std::min(stream_k_blocks, nwork);
      if (multi_block_cu && ntiles_dst < nsm) {
          // Use a 512-thread budget per CU when the tiles do not fill the device.
          nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
-@@ -1953,13 +1984,6 @@
+@@ -1515,13 +1547,6 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
      const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
      const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
  
@@ -100,6 +101,6 @@ diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 -        mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
 -            mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
 -#endif // defined(GGML_LLMP)
-     mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, iq2_occ2><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
-          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+     auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, MMQ_ITER_ORDER_IWZJ, iq2_occ2>;
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #ifdef __CUDA_ARCH_LIST__

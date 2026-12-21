@@ -1,4 +1,5 @@
 diff --git a/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
+index 6c1c521..44e528b 100644
 --- a/llmp/llmp_exl3_prompt_moe.cu
 +++ b/llmp/llmp_exl3_prompt_moe.cu
 @@ -125,6 +125,7 @@ __global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std:
@@ -26,6 +27,7 @@ diff --git a/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
  #endif
  }
 diff --git a/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
+index 8cc99aa..1bbdaab 100644
 --- a/llmp/llmp_exl3_prompt_moe.cuh
 +++ b/llmp/llmp_exl3_prompt_moe.cuh
 @@ -1216,6 +1216,7 @@ __global__ void __launch_bounds__(512, 1) PromptGuFp8Kernel(

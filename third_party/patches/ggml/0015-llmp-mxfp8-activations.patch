@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a223d69..9def1c8 100644
+index 9a824d4..919024d 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -276,6 +276,7 @@ extern "C" {
+@@ -277,6 +277,7 @@ extern "C" {
          GGML_PREC_BF16      = 15,
          GGML_PREC_F16       = 20,
          GGML_PREC_Q8        = 30,
@@ -11,10 +11,10 @@ index a223d69..9def1c8 100644
      };
  
 diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
-index 7a27624..0fc60e7 100644
+index 6d285a6..93b0373 100644
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
-@@ -1303,6 +1303,32 @@ namespace ggml_cuda_mma {
+@@ -1306,6 +1306,32 @@ namespace ggml_cuda_mma {
  #endif // BLACKWELL_MMA_AVAILABLE
      }
  
@@ -47,11 +47,33 @@ index 7a27624..0fc60e7 100644
      static __device__ __forceinline__ void mma(
              tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
  #ifdef TURING_MMA_AVAILABLE
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index c4eb3ef..d56bd72 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -367,6 +367,10 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
+ #define DECL_MMQ_CASE_W4A4(type)                                                   \
+     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+ 
++// llmp: MXFP4 weights with MXFP8 src1 on the E2M1 x E4M3 block-scaled MMA.
++#define DECL_MMQ_CASE_W4A8(type)                                                   \
++    template void mul_mat_q_case<type, GGML_PREC_F8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
++
+ extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
+ extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
+ extern DECL_MMQ_CASE(GGML_TYPE_TQ1_0);
+@@ -396,3 +400,6 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+ extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
++#if defined(GGML_LLMP)
++extern DECL_MMQ_CASE_W4A8(GGML_TYPE_MXFP4);
++#endif
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index 9a5a6a4..d032d95 100644
+index f176a36..d594293 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1723,6 +1723,67 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -2008,6 +2008,67 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
      }
  }
  
@@ -120,10 +142,10 @@ index 9a5a6a4..d032d95 100644
          const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
      constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-index a75dd04..f71ef5c 100644
+index 1fee379..871d82c 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-@@ -1169,6 +1169,70 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -980,6 +980,70 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  
  // ---------------------------------------------------------------------------------------------
  
@@ -195,10 +217,10 @@ index a75dd04..f71ef5c 100644
  // Both quantizations encode values as e2m1 (FP4) and produce one uint32 scale per
  // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 62ee6d4..bc1d6af 100644
+index 3ff2dcd..efdf6eb 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -143,6 +143,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
+@@ -157,6 +157,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
                  mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(ctx, args, stream);
                  break;
              }
@@ -211,7 +233,7 @@ index 62ee6d4..bc1d6af 100644
              mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
              break;
  #endif
-@@ -195,7 +201,11 @@ static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+@@ -209,7 +215,11 @@ static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
  
  bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
      const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
@@ -223,7 +245,7 @@ index 62ee6d4..bc1d6af 100644
  }
  
  // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-@@ -205,10 +215,16 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
+@@ -219,10 +229,16 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
      const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
  
      // Q4 only for the FP4 types on Blackwell
@@ -241,7 +263,7 @@ index 62ee6d4..bc1d6af 100644
      if (prec != GGML_PREC_Q4 || !can_use_q4) {
          return GGML_PREC_Q8;
      }
-@@ -381,6 +397,12 @@ void ggml_cuda_mul_mat_q(
+@@ -399,6 +415,12 @@ void ggml_cuda_mul_mat_q(
                  quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                          ne11, ne12, ne13, stream);
  
@@ -254,7 +276,7 @@ index 62ee6d4..bc1d6af 100644
              } else {
                  quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-@@ -459,6 +481,16 @@ void ggml_cuda_mul_mat_q(
+@@ -477,6 +499,16 @@ void ggml_cuda_mul_mat_q(
                  quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                          ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
              }
@@ -272,51 +294,29 @@ index 62ee6d4..bc1d6af 100644
              quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                      /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 570386a..aa95e0c 100644
+index 580feb5..bb2233f 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -753,6 +753,15 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
-                     ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>,
-                     ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
+@@ -298,6 +298,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+                     ggml_cuda_mmq_load_tiles_mxfp4_fp4<type, J, fallback>,
+                     ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>);
              }
 +#if defined(GGML_LLMP)
 +            if (prec_src1 == GGML_PREC_F8) {
 +                return ggml_cuda_mmq_util_funcs(
 +                    -1,
 +                    ggml_cuda_mmq_load_tiles_mxfp4_mxfp8<type, J, fallback>,
-+                    ggml_cuda_mmq_vec_dot_mxfp4_mxfp8_mma<type, J, fallback>,
-+                    ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
++                    ggml_cuda_mmq_vec_dot_mxfp4_mxfp8_mma<type, J, fallback>);
 +            }
 +#endif // defined(GGML_LLMP)
              break;
          case GGML_TYPE_NVFP4:
              if (prec_src1 == GGML_PREC_Q4) {
-@@ -1836,6 +1845,10 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
- #define DECL_MMQ_CASE_W4A4(type)                                                   \
-     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
- 
-+// llmp: MXFP4 weights with MXFP8 src1 on the E2M1 x E4M3 block-scaled MMA.
-+#define DECL_MMQ_CASE_W4A8(type)                                                   \
-+    template void mul_mat_q_case<type, GGML_PREC_F8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
-+
- extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
- extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
- extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
-@@ -1863,6 +1876,9 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
- extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
- extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
- extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
-+#if defined(GGML_LLMP)
-+extern DECL_MMQ_CASE_W4A8(GGML_TYPE_MXFP4);
-+#endif
- 
- // -------------------------------------------------------------------------------------------------------------------------
- 
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index 0e6723a..3b43d24 100644
+index b21118b..7455a03 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -637,6 +637,118 @@ static __global__ void quantize_mmq_q8_1(
+@@ -693,6 +693,118 @@ static __global__ void quantize_mmq_q8_1(
      GGML_UNUSED(n_expert_used);
  }
  
@@ -436,10 +436,10 @@ index 0e6723a..3b43d24 100644
  template <typename F>
  static void quantize_launch_typed(const void * x, const ggml_type type_src1, const F & launch) {
 diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
-index 6063410..d02650b 100644
+index c273ad8..de77b63 100644
 --- a/ggml/src/ggml-cuda/quantize.cuh
 +++ b/ggml/src/ggml-cuda/quantize.cuh
-@@ -112,6 +112,27 @@ void quantize_scatter_mmq_fp4_cuda(const void *    x,
+@@ -124,6 +124,27 @@ void quantize_scatter_mmq_fp4_cuda(const void *    x,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
  

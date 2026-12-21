@@ -613,7 +613,7 @@ TEST_F(GgmlExl3OpsTest, VectorAttentionMatchesTheRecordAndAnFp64Reference) {
     std::size_t e = 0;
     if (a.rows >= 1024) {
       ASSERT_GE(events.size(), 1U);
-      EXPECT_EQ(events[e].name, "_Z25flash_attn_mask_to_KV_maxILi2EEvPK7__half2Piill");
+      EXPECT_EQ(events[e].name, "_Z25flash_attn_mask_to_KV_maxILi2EEvPK7__half2Piil5uint3l");
       EXPECT_EQ(events[e].grid, (std::array<unsigned, 3>{tiles, 1, 1}));
       EXPECT_EQ(events[e].block, (std::array<unsigned, 3>{128, 1, 1}));
       ++e;
