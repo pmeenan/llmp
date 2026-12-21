@@ -397,10 +397,18 @@ class HostLimits(unittest.TestCase):
                 self.assertTrue(pathlib.Path(env["TMPDIR"]).is_dir())
 
     def test_spark_keeps_the_tools_defaults(self):
-        configure, command, env = self.build(arch="aarch64", preset="spark-native")
+        with mock.patch.object(build, "host_ram_gib", return_value=128.0):
+            configure, command, env = self.build(arch="aarch64", preset="spark-native")
         self.assertNotIn("-DLLMP_CUDA_THREADS=1", configure)
         self.assertNotIn("--parallel", command)
         self.assertNotIn("TMPDIR", env)
+
+    def test_low_ram_arm64_limits_cuda(self):
+        with mock.patch.object(build, "host_ram_gib", return_value=16.0):
+            configure, command, env = self.build(arch="aarch64", preset="spark-native")
+        self.assertIn("-DLLMP_CUDA_THREADS=1", configure)
+        self.assertNotIn("--parallel", command)
+        self.assertEqual(env["TMPDIR"], str(self.home / "llmp-scratch" / "tmp"))
 
     def test_cpu_presets_get_jobs_only(self):
         for preset in ("cpu", "cpu-asan"):

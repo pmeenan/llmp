@@ -123,6 +123,15 @@ jobs:
         if: ${{ github.event_name == 'push' }}
         run: git fetch --tags --force
 
+      - name: Free runner disk space and configure swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          if [[ "$(swapon --show --noheadings | wc -l)" -eq 0 ]]; then
+            sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          df -h /
+          free -h
+
       - name: Install host prerequisites and mise
         run: |
           sudo apt-get update
@@ -131,14 +140,23 @@ jobs:
           curl -fsSL https://mise.run | sh
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Cache pinned SDK
-        uses: actions/cache@v4
+      - name: Restore pinned SDK cache
+        id: cache-sdk
+        uses: actions/cache/restore@v4
         with:
           path: ~/.local/share/llmp/sdk
           key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
 
-      - name: Cache compiler objects (ccache)
-        uses: actions/cache@v4
+      - name: Restore prepared sources cache
+        id: cache-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: build/sources
+          key: sources-${{ hashFiles('third_party/sources.lock.json', 'third_party/patches/**', 'tools/prepare-sources') }}
+
+      - name: Restore compiler cache (ccache)
+        id: cache-ccache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/llmp/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
@@ -150,12 +168,40 @@ jobs:
           mise trust
           mise run setup
 
+      - name: Save pinned SDK cache
+        if: ${{ steps.cache-sdk.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/share/llmp/sdk
+          key: ${{ steps.cache-sdk.outputs.cache-primary-key }}
+
+      - name: Save prepared sources cache
+        if: ${{ steps.cache-sources.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/sources
+          key: ${{ steps.cache-sources.outputs.cache-primary-key }}
+
       - name: Build .deb and relocatable tarball
         env:
-          LLMP_BUILD_JOBS: "4"
+          LLMP_BUILD_JOBS: "3"
         run: |
           python3 tools/build package --preset "${{ matrix.preset }}" --format both
-          "$(tools/setup-toolchain --print-root)/bin/ccache" --dir ~/.cache/llmp/ccache --max-size 3G --cleanup --show-stats
+
+      - name: Prune compiler cache (ccache)
+        if: ${{ always() }}
+        run: |
+          sdk_root="$(tools/setup-toolchain --print-root 2>/dev/null || true)"
+          if [[ -n "${sdk_root}" && -x "${sdk_root}/bin/ccache" && -d "${HOME}/.cache/llmp/ccache" ]]; then
+            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --max-size 3G --cleanup --show-stats || true
+          fi
+
+      - name: Save compiler cache (ccache)
+        if: ${{ always() && steps.cache-ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/llmp/ccache
+          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
 
       - name: Verify derived version matches release tag
         if: ${{ github.event_name == 'push' || needs.prepare.outputs.should_publish == 'true' }}
@@ -198,6 +244,15 @@ jobs:
         if: ${{ github.event_name == 'push' }}
         run: git fetch --tags --force
 
+      - name: Free runner disk space and configure swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          if [[ "$(swapon --show --noheadings | wc -l)" -eq 0 ]]; then
+            sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          df -h /
+          free -h
+
       - name: Install host prerequisites and mise
         run: |
           sudo apt-get update
@@ -206,14 +261,23 @@ jobs:
           curl -fsSL https://mise.run | sh
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Cache pinned SDK
-        uses: actions/cache@v4
+      - name: Restore pinned SDK cache
+        id: cache-sdk
+        uses: actions/cache/restore@v4
         with:
           path: ~/.local/share/llmp/sdk
           key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
 
-      - name: Cache compiler objects (ccache)
-        uses: actions/cache@v4
+      - name: Restore prepared sources cache
+        id: cache-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: build/sources
+          key: sources-${{ hashFiles('third_party/sources.lock.json', 'third_party/patches/**', 'tools/prepare-sources') }}
+
+      - name: Restore compiler cache (ccache)
+        id: cache-ccache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/llmp/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-core-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
@@ -226,12 +290,40 @@ jobs:
           mise trust
           mise run setup
 
+      - name: Save pinned SDK cache
+        if: ${{ steps.cache-sdk.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/share/llmp/sdk
+          key: ${{ steps.cache-sdk.outputs.cache-primary-key }}
+
+      - name: Save prepared sources cache
+        if: ${{ steps.cache-sources.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/sources
+          key: ${{ steps.cache-sources.outputs.cache-primary-key }}
+
       - name: Verify copyleft-disabled core package
         env:
-          LLMP_BUILD_JOBS: "4"
+          LLMP_BUILD_JOBS: "3"
         run: |
           python3 tools/build package --preset native --modules '' --format deb
-          "$(tools/setup-toolchain --print-root)/bin/ccache" --dir ~/.cache/llmp/ccache --max-size 3G --cleanup --show-stats
+
+      - name: Prune compiler cache (ccache)
+        if: ${{ always() }}
+        run: |
+          sdk_root="$(tools/setup-toolchain --print-root 2>/dev/null || true)"
+          if [[ -n "${sdk_root}" && -x "${sdk_root}/bin/ccache" && -d "${HOME}/.cache/llmp/ccache" ]]; then
+            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --max-size 3G --cleanup --show-stats || true
+          fi
+
+      - name: Save compiler cache (ccache)
+        if: ${{ always() && steps.cache-ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/llmp/ccache
+          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
 
   release:
     needs: [prepare, build, license-check]

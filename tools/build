@@ -87,6 +87,7 @@ DEPLOY_EXCLUDES = ("CMakeFiles/", "*.o", "*.a", "/.ninja_*", "/build.ninja", "/C
 # Compile processes (and local CTest jobs) by host architecture; a host not
 # listed, a Spark, keeps Ninja's default. The workstation's limit is RE-095's.
 HOST_BUILD_JOBS = {"x86_64": 6}
+LOW_RAM_CUDA_LIMIT_GIB = 64.0
 # In a build directory: the host's LLMP_CUDA_THREADS default has been applied
 # once, so whatever its cache holds from then on is kept.
 CUDA_THREADS_MARKER = ".llmp-cuda-threads"
@@ -230,11 +231,25 @@ def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool,
     return args + (["--fresh"] if fresh else [])
 
 
+def host_ram_gib() -> float | None:
+    """Total host RAM in GiB from /proc/meminfo, or None if unreadable."""
+    try:
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) / (1024.0 * 1024.0)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def configure_build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
                     modules: str = "default") -> tuple[dict, bool]:
     cmake = sdk.root / "bin" / "cmake"
     env = sdk_env(sdk)
-    limited_cuda = sdk.arch in HOST_BUILD_JOBS and cuda_preset(preset)
+    ram = host_ram_gib()
+    limited_cuda = (sdk.arch in HOST_BUILD_JOBS or (ram is not None and ram < LOW_RAM_CUDA_LIMIT_GIB)) and cuda_preset(preset)
     if limited_cuda:
         env = scratch_env(env)
 
