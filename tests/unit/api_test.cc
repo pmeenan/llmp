@@ -78,6 +78,7 @@
 #include "runtime/pdf_extract.h"
 #include "runtime/retention_index.h"
 #include "runtime/retention_release.h"
+#include "runtime/warm_jobs.h"
 #include "runtime/watchdog.h"
 #include "spec/decision.h"
 #include "spec/mappings/clef.h"
@@ -12471,4 +12472,703 @@ TEST_F(ReleaseWireTest, AQueuedTurnCancelledLeavesNoRecord) {
   EXPECT_EQ(backend_.retention->Tracked(), 0U) << "no record outlives its request";
   EXPECT_FALSE(Continues({"a1", "ok", "a2"}));
   EXPECT_EQ(PublishedCount(), 3U) << "a1, x1 and c1 only";
+}
+
+// -----------------------------------------------------------------------------
+// M3.11 Wave 1 Lane C tests
+// -----------------------------------------------------------------------------
+
+TEST(Binding, LoopbackBindAllowsLocalMagicDnsTsNetAndAllowedHosts) {
+  auto client = Bind({"loopback"});
+  const api::Listening l =
+      api::ResolveListening(client, SparkAddresses(), "spark-56f5", SparkReverse);
+  // Only loopback listen endpoints are bound.
+  EXPECT_THAT(Endpoints(l), ElementsAre("127.0.0.1:8114", "[::1]:8114"));
+  // Local node's verified MagicDNS `.ts.net` name and short label are allowed
+  // (so `tailscale serve` proxying to 127.0.0.1:8114 is never 403'd).
+  EXPECT_TRUE(l.hosts.AllowsHost("spark-b.coati-puffin.ts.net"));
+  EXPECT_TRUE(l.hosts.AllowsHost("spark-b.coati-puffin.ts.net:8114"));
+  EXPECT_TRUE(l.hosts.AllowsHost("spark-b"));
+  // Unrelated `.ts.net` names remain rejected.
+  EXPECT_FALSE(l.hosts.AllowsHost("evil.coati-puffin.ts.net"));
+
+  api::HostGuard guard = l.hosts;
+  const std::vector<std::string> extra = {"proxy.internal.example", "10.0.0.42"};
+  guard.AddAllowedHosts(extra);
+  EXPECT_TRUE(guard.AllowsHost("proxy.internal.example:8114"));
+  EXPECT_TRUE(guard.AllowsHost("10.0.0.42"));
+  EXPECT_FALSE(guard.AllowsHost("evil.example"));
+
+  const std::vector<std::string> cors1 = {"https://app-a.example"};
+  guard.ReplaceCorsOrigins(cors1);
+  EXPECT_TRUE(guard.AllowsOrigin("https://app-a.example"));
+  const std::vector<std::string> cors2 = {"https://app-b.example"};
+  guard.ReplaceCorsOrigins(cors2);
+  EXPECT_FALSE(guard.AllowsOrigin("https://app-a.example"));
+  EXPECT_TRUE(guard.AllowsOrigin("https://app-b.example"));
+}
+
+namespace {
+class FakeConvWarmNode final : public rt::WarmNode {
+ public:
+  std::optional<api::Error> Refusal(std::string_view) override { return std::nullopt; }
+  std::expected<rt::WarmStepReport, std::string> Step(std::string_view,
+                                                      std::uint64_t chunk_bytes) override {
+    rt::WarmStepReport r;
+    r.weight_bytes = 200;
+    r.weight_extents = 2;
+    r.free_bytes = 1000;
+    if (resident_extents_ == 2) {
+      r.outcome = rt::WarmStepReport::Outcome::kResident;
+      r.resident_extents = 2;
+      r.resident_bytes = 200;
+      return r;
+    }
+    if (chunk_bytes == 0) {
+      r.outcome = rt::WarmStepReport::Outcome::kProgress;
+      r.resident_extents = resident_extents_;
+      r.resident_bytes = resident_extents_ * 100;
+      return r;
+    }
+    resident_extents_ = 2;
+    r.outcome = rt::WarmStepReport::Outcome::kResident;
+    r.resident_extents = 2;
+    r.resident_bytes = 200;
+    r.loaded_bytes = 200;
+    r.read = true;
+    return r;
+  }
+  std::expected<bool, std::string> WarmConversation(
+      std::string_view model, std::string_view handle,
+      std::string_view /*principal_scope*/ = {}) override {
+    last_model = std::string(model);
+    last_handle = std::string(handle);
+    ++conv_calls;
+    if (fail_conv) return std::unexpected("no free room for conversation state");
+    return found_conv;
+  }
+  std::size_t resident_extents_ = 0;
+  std::string last_model;
+  std::string last_handle;
+  int conv_calls = 0;
+  bool found_conv = true;
+  bool fail_conv = false;
+};
+}  // namespace
+
+TEST(WarmJobs, WarmsConversationStateAfterWeightsBecomeResident) {
+  rt::WarmJobs jobs;
+  FakeConvWarmNode node;
+  auto submitted = jobs.Answer("warm", R"({"model":"alpha","conversation_handle":"ch-123"})", node);
+  ASSERT_TRUE(submitted.has_value()) << submitted.error().message;
+  EXPECT_EQ(node.conv_calls, 0);
+  EXPECT_NE(submitted->find(R"("conversation_handle":"ch-123")"), std::string::npos);
+
+  // Step finishes weights and then warms conversation state.
+  jobs.Step(node, rt::WarmJobs::Clock::now());
+  EXPECT_EQ(node.conv_calls, 1);
+  EXPECT_EQ(node.last_model, "alpha");
+  EXPECT_EQ(node.last_handle, "ch-123");
+  auto listed = jobs.List();
+  ASSERT_EQ(listed.size(), 1U);
+  EXPECT_EQ(listed[0].status, rt::WarmStatus::kDone);
+  EXPECT_TRUE(listed[0].conversation_warmed);
+
+  // continuation_id alias works when weights are already resident.
+  node.fail_conv = true;
+  auto failed = jobs.Answer("warm", R"({"model":"alpha","continuation_id":"ch-456"})", node);
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_NE(failed->find(R"("status":"failed")"), std::string::npos);
+  EXPECT_NE(failed->find("no free room"), std::string::npos);
+
+  // Mismatched conversation_handle and continuation_id are refused.
+  auto bad = jobs.Answer(
+      "warm", R"({"model":"alpha","conversation_handle":"a","continuation_id":"b"})", node);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().status, 400);
+}
+
+TEST_F(ServerTest, FrontDoorWellKnownSkillConfigControlAndAdminDelete) {
+  const std::string inf_secret = "sk-inf-secret-value-never-leak";
+  const std::string adm_secret = "sk-adm-secret-value-never-leak";
+  const std::string art_id(64, 'a');
+  const std::string fake_pub_pem =
+      "-----BEGIN CERTIFICATE-----\nMIIBTESTCERT\n-----END CERTIFICATE-----\n";
+  bool serve_priv_key_bug = false;
+  bool ca_active = true;
+  bool unload_busy = false;
+  std::string deleted_id;
+
+  api::ServerOptions opts;
+  opts.api_keys = {inf_secret};
+  opts.admin_api_keys = {adm_secret};
+  opts.local_ca_pem_provider = [&]() -> std::string {
+    if (!ca_active) return {};
+    if (serve_priv_key_bug) {
+      return fake_pub_pem + "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n";
+    }
+    return fake_pub_pem;
+  };
+  opts.unload_model = [&](std::string_view model) -> std::expected<std::string, api::Error> {
+    if (unload_busy) {
+      return std::unexpected(api::Error{.status = 409,
+                                        .type = "conflict_error",
+                                        .message = "model has active requests",
+                                        .param = {},
+                                        .code = "busy"});
+    }
+    return std::format(R"({{"evicted_model":"{}"}})", model);
+  };
+  opts.submit_install_job = [](std::string_view) -> std::expected<std::string, api::Error> {
+    return std::string(R"({"id":"job-abc123","kind":"install","status":"queued"})");
+  };
+  opts.list_jobs = []() -> std::expected<std::string, api::Error> {
+    return std::string(R"({"jobs":[{"id":"job-abc123","status":"queued"}]})");
+  };
+  opts.get_job = [](std::string_view id) -> std::expected<std::string, api::Error> {
+    return std::format(R"({{"id":"{}","status":"running"}})", id);
+  };
+  opts.delete_model = [&](std::string_view id) -> std::expected<std::string, api::Error> {
+    deleted_id = std::string(id);
+    return std::format(R"({{"removed":"{}"}})", id);
+  };
+  Stop();
+  Start(std::move(opts));
+
+  const auto get = [&](std::string_view path, std::string_view extra = "") {
+    return Exchange(
+        std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", path, port_, extra));
+  };
+  const auto post = [&](std::string_view path, std::string_view body, std::string_view extra = "") {
+    return Exchange(std::format(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+        "Content-Length: {}\r\n{}\r\n{}",
+        path, port_, body.size(), extra, body));
+  };
+  const auto del = [&](std::string_view path, std::string_view extra = "") {
+    return Exchange(
+        std::format("DELETE {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", path, port_, extra));
+  };
+  const std::string inf_hdr = std::format("Authorization: Bearer {}\r\n", inf_secret);
+  const std::string adm_hdr = std::format("Authorization: Bearer {}\r\n", adm_secret);
+
+  // 1. /.well-known/llmp-ca.pem: public cert only with strict headers.
+  const std::string ca_resp = get("/.well-known/llmp-ca.pem");
+  EXPECT_THAT(ca_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(ca_resp.find("application/x-pem-file"), std::string::npos);
+  EXPECT_NE(ca_resp.find("X-Content-Type-Options: nosniff"), std::string::npos);
+  EXPECT_NE(ca_resp.find("Cache-Control: no-store"), std::string::npos);
+  EXPECT_EQ(BodyOf(ca_resp), fake_pub_pem);
+
+  serve_priv_key_bug = true;
+  EXPECT_THAT(get("/.well-known/llmp-ca.pem"), StartsWith("HTTP/1.1 404 "));
+  serve_priv_key_bug = false;
+  ca_active = false;
+  EXPECT_THAT(get("/.well-known/llmp-ca.pem"), StartsWith("HTTP/1.1 404 "));
+  ca_active = true;
+
+  // 2. /.well-known/mcp/server-card.json
+  const std::string card = get("/.well-known/mcp/server-card.json");
+  EXPECT_THAT(card, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(card.find("streamable-http"), std::string::npos);
+  EXPECT_NE(card.find("\"/mcp\""), std::string::npos);
+  EXPECT_NE(card.find("\"mcp_available\":false"), std::string::npos);
+
+  // 3. /llmp/v1/skill.md and /.well-known/llmp-skill.md (never leak raw secrets)
+  for (const std::string_view p : {"/llmp/v1/skill.md", "/.well-known/llmp-skill.md"}) {
+    const std::string md = get(p);
+    EXPECT_THAT(md, StartsWith("HTTP/1.1 200 OK\r\n"));
+    EXPECT_NE(md.find("name: llmpalooza"), std::string::npos);
+    EXPECT_NE(md.find("$LLMP_API_KEY"), std::string::npos);
+    EXPECT_NE(md.find("/v1/chat/completions"), std::string::npos);
+    EXPECT_NE(md.find("/v1/systemone"), std::string::npos);
+    EXPECT_EQ(md.find(inf_secret), std::string::npos);
+    EXPECT_EQ(md.find(adm_secret), std::string::npos);
+  }
+
+  // 4. /llmp/v1/client-config?client=<name> for all 9 clients (never leak secrets)
+  for (const std::string_view client : {"opencode", "claude-code", "codex", "gemini", "antigravity",
+                                        "cursor", "openai", "ollama", "env"}) {
+    const std::string resp =
+        get(std::format("/llmp/v1/client-config?client={}", client), inf_hdr);
+    EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n")) << client;
+    EXPECT_EQ(resp.find(inf_secret), std::string::npos) << client;
+    EXPECT_EQ(resp.find(adm_secret), std::string::npos) << client;
+  }
+  EXPECT_THAT(get("/llmp/v1/client-config?client=bogus", inf_hdr), StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(get("/llmp/v1/client-config", inf_hdr), StartsWith("HTTP/1.1 400 "));
+
+  // 5. /llmp/v1/status, /llmp/v1/warm, /llmp/v1/release, install, jobs
+  EXPECT_THAT(get("/llmp/v1/status"), StartsWith("HTTP/1.1 401 "));
+  const std::string status_resp = get("/llmp/v1/status", inf_hdr);
+  EXPECT_THAT(status_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(status_resp.find(R"("query":"status")"), std::string::npos);
+
+  const std::string warm_resp =
+      post("/llmp/v1/warm", R"({"model":"alpha","conversation_handle":"ch-1"})", inf_hdr);
+  EXPECT_THAT(warm_resp, StartsWith("HTTP/1.1 202 "));
+  EXPECT_NE(warm_resp.find(R"("query":"warm")"), std::string::npos);
+
+  const std::string rel_resp = post("/llmp/v1/release", R"({"model":"alpha"})", inf_hdr);
+  EXPECT_THAT(rel_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  unload_busy = true;
+  EXPECT_THAT(post("/llmp/v1/release", R"({"model":"alpha"})", inf_hdr),
+              StartsWith("HTTP/1.1 409 "));
+  unload_busy = false;
+
+  EXPECT_THAT(post("/llmp/v1/models/install", R"({"repo":"org/model"})", inf_hdr),
+              StartsWith("HTTP/1.1 202 "));
+  EXPECT_THAT(get("/llmp/v1/jobs", inf_hdr), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get("/llmp/v1/jobs/job-abc123", inf_hdr), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(get("/llmp/v1/jobs/../bad", inf_hdr), StartsWith("HTTP/1.1 400 "));
+
+  // 6. DELETE /llmp/v1/models/{id}: admin-key-gated ONLY.
+  const std::string del_path = std::format("/llmp/v1/models/{}", art_id);
+  EXPECT_THAT(del(del_path), StartsWith("HTTP/1.1 403 "));
+  EXPECT_THAT(del(del_path, inf_hdr), StartsWith("HTTP/1.1 403 "));
+  EXPECT_THAT(del(del_path, "Authorization: Bearer wrong-key\r\n"), StartsWith("HTTP/1.1 401 "));
+  const std::string del_ok = del(del_path, adm_hdr);
+  EXPECT_THAT(del_ok, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(deleted_id, art_id);
+
+  // 7. /mcp returns 503 when upstream is not configured.
+  const std::string mcp_resp = post("/mcp", R"({"jsonrpc":"2.0","id":1,"method":"ping"})", inf_hdr);
+  EXPECT_THAT(mcp_resp, StartsWith("HTTP/1.1 503 "));
+  EXPECT_NE(mcp_resp.find("mcp_unavailable"), std::string::npos);
+
+  // 8. Live DynamicOptions reload rotates API key without restart.
+  api::Server::DynamicOptions rotated;
+  rotated.api_keys = {"sk-rotated-key"};
+  rotated.admin_api_keys = {adm_secret};
+  rotated.cors_allowed_origins = {"https://new-origin.example"};
+  server_->ReloadDynamicOptions(std::move(rotated));
+  ASSERT_TRUE(WaitFor([&]() {
+    return get("/v1/models", "Authorization: Bearer sk-rotated-key\r\n")
+        .starts_with("HTTP/1.1 200 OK\r\n");
+  }));
+  EXPECT_THAT(get("/v1/models", inf_hdr), StartsWith("HTTP/1.1 401 "));
+}
+
+TEST_F(ServerTest, DeleteModelRejectsAnonymousEvenWhenNoKeysConfigured) {
+  const std::string art_id(64, 'b');
+  EXPECT_THAT(Exchange(std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                                   art_id, port_)),
+              StartsWith("HTTP/1.1 403 "));
+}
+
+TEST_F(ServerTest, McpReverseProxyForwardsToLoopbackUpstream) {
+  // Minimal mock loopback MCP HTTP server.
+  const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  int reuse = 1;
+  (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(0);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t len = sizeof(addr);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  const std::uint16_t mcp_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 4), 0);
+  std::jthread mock_mcp([lfd](const std::stop_token& st) {
+    while (!st.stop_requested()) {
+      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) <= 0) continue;
+      const int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      char buf[2048];
+      (void)::recv(cfd, buf, sizeof(buf), 0);
+      const std::string body = R"({"jsonrpc":"2.0","id":1,"result":{"ok":true}})";
+      const std::string resp = std::format(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s-42\r\n"
+          "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+          body.size(), body);
+      (void)llmp::runtime::http::WriteAll(cfd, resp);
+      ::close(cfd);
+    }
+    ::close(lfd);
+  });
+
+  api::ServerOptions opts;
+  opts.mcp_upstream_url = std::format("http://127.0.0.1:{}", mcp_port);
+  Stop();
+  Start(std::move(opts));
+  const std::string body = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
+  const std::string resp = Exchange(std::format(
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+      "Content-Length: {}\r\n\r\n{}",
+      port_, body.size(), body));
+  EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(resp.find(R"("ok":true)"), std::string::npos);
+  EXPECT_NE(resp.find("s-42"), std::string::npos);
+  mock_mcp.request_stop();
+}
+
+TEST_F(ServerTest, ClientAwareModelsFilteringAndClaudeLocalAliasing) {
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "qwen3-8b", .chat = true, .context = 4096, .display_name = "Qwen3 8B"},
+      {.name = "claude-custom-local", .chat = true, .context = 4096, .display_name = "Custom"},
+      {.name = "flux-img", .chat = false, .image = true},
+      {.name = "wan-vid", .chat = false, .video = true},
+      {.name = "kokoro-tts", .chat = false, .speech = true},
+      {.name = "whisper-stt", .chat = false, .transcription = true},
+      {.name = "bge-emb", .chat = false, .embedding = true},
+      {.name = "clef-dec", .chat = false, .decision = true},
+  };
+  Stop();
+  Start({});
+
+  const auto get_models = [&](std::string_view target, std::string_view extra = "") {
+    return Exchange(
+        std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", target, port_, extra));
+  };
+
+  // Unfiltered returns full catalog.
+  const std::string full = get_models("/v1/models");
+  EXPECT_NE(full.find("qwen3-8b"), std::string::npos);
+  EXPECT_NE(full.find("flux-img"), std::string::npos);
+  EXPECT_NE(full.find("wan-vid"), std::string::npos);
+  EXPECT_NE(full.find("kokoro-tts"), std::string::npos);
+  EXPECT_NE(full.find("whisper-stt"), std::string::npos);
+  EXPECT_NE(full.find("bge-emb"), std::string::npos);
+  EXPECT_NE(full.find("clef-dec"), std::string::npos);
+
+  // OpenCode chat-only filtering via User-Agent, X-Title, HTTP-Referer, header, query.
+  for (const auto& [target, hdr] : std::vector<std::pair<std::string_view, std::string_view>>{
+           {"/v1/models", "User-Agent: opencode/1.2.3\r\n"},
+           {"/v1/models", "X-Title: OpenCode\r\n"},
+           {"/v1/models", "Referer: https://opencode.ai/\r\n"},
+           {"/v1/models", "X-Llmp-Models-Filter: chat\r\n"},
+           {"/v1/models?filter=chat", ""},
+       }) {
+    const std::string resp = get_models(target, hdr);
+    EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n")) << hdr;
+    EXPECT_NE(resp.find("qwen3-8b"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("flux-img"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("wan-vid"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("kokoro-tts"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("whisper-stt"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("bge-emb"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("clef-dec"), std::string::npos) << hdr;
+  }
+
+  // Claude Code aliasing via User-Agent, x-app: cli, and session+anthropic-version.
+  for (const std::string_view hdr : {
+           "User-Agent: claude-cli/2.0.0\r\n",
+           "x-app: cli\r\n",
+           "x-claude-code-session-id: s1\r\nanthropic-version: 2023-06-01\r\n",
+       }) {
+    const std::string resp = get_models("/v1/models", hdr);
+    EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n")) << hdr;
+    EXPECT_NE(resp.find("claude-local-qwen3-8b"), std::string::npos) << hdr;
+    EXPECT_NE(resp.find("local llmp: qwen3-8b"), std::string::npos) << hdr;
+    // IDs already containing "claude" are NOT double-aliased.
+    EXPECT_NE(resp.find("claude-custom-local"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("claude-local-claude-custom-local"), std::string::npos) << hdr;
+    // Non-chat models are omitted.
+    EXPECT_EQ(resp.find("flux-img"), std::string::npos) << hdr;
+    EXPECT_EQ(resp.find("bge-emb"), std::string::npos) << hdr;
+  }
+
+  // Transparent resolution on GET /v1/models/{id}.
+  const std::string model_get = get_models("/v1/models/claude-local-qwen3-8b");
+  EXPECT_THAT(model_get, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(model_get.find("claude-local-qwen3-8b"), std::string::npos);
+  EXPECT_NE(model_get.find("local llmp: qwen3-8b"), std::string::npos);
+
+  // Non-chat models cannot be resolved via claude-local- prefix.
+  EXPECT_THAT(get_models("/v1/models/claude-local-flux-img"), StartsWith("HTTP/1.1 404 "));
+
+  // Transparent resolution on POST /v1/messages/count_tokens.
+  const std::string ct_body =
+      R"({"model":"claude-local-qwen3-8b","messages":[{"role":"user","content":"hello"}]})";
+  const std::string ct_resp = Exchange(std::format(
+      "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+      "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
+      "Content-Length: {}\r\n\r\n{}",
+      port_, ct_body.size(), ct_body));
+  EXPECT_THAT(ct_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Transparent resolution on POST /v1/messages.
+  const std::string msg_body =
+      R"({"model":"claude-local-qwen3-8b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})";
+  const std::string msg_resp = Exchange(std::format(
+      "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+      "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
+      "Content-Length: {}\r\n\r\n{}",
+      port_, msg_body.size(), msg_body));
+  EXPECT_THAT(msg_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST_F(ServerTest, InstallRejectsPrivilegedOverridesAndReleaseGuardsWholeNode) {
+  const std::string inf_secret = "sk-inf-wave1-guard";
+  const std::string adm_secret = "sk-adm-wave1-guard";
+  bool install_called = false;
+  api::ServerOptions opts;
+  opts.api_keys = {inf_secret};
+  opts.admin_api_keys = {adm_secret};
+  opts.submit_install_job = [&](std::string_view) -> std::expected<std::string, api::Error> {
+    install_called = true;
+    return std::string(R"({"id":"job-1","status":"queued"})");
+  };
+  Stop();
+  Start(std::move(opts));
+
+  const auto post = [&](std::string_view path, std::string_view body, std::string_view extra = "") {
+    return Exchange(std::format(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+        "Content-Length: {}\r\n{}\r\n{}",
+        path, port_, body.size(), extra, body));
+  };
+  const std::string inf_hdr = std::format("Authorization: Bearer {}\r\n", inf_secret);
+  const std::string adm_hdr = std::format("Authorization: Bearer {}\r\n", adm_secret);
+
+  // Front-door install MUST reject endpoint, archive, and config with 400.
+  for (const std::string_view payload : {
+           R"({"repo":"org/model","endpoint":"https://evil.example"})",
+           R"({"repo":"org/model","archive":"/tmp/evil"})",
+           R"({"repo":"org/model","config":"/etc/evil.toml"})",
+       }) {
+    const std::string resp = post("/llmp/v1/models/install", payload, adm_hdr);
+    EXPECT_THAT(resp, StartsWith("HTTP/1.1 400 ")) << payload;
+  }
+  EXPECT_FALSE(install_called);
+  // Allowed fields succeed.
+  EXPECT_THAT(
+      post("/llmp/v1/models/install",
+           R"({"repo":"org/model","quant":"q4_k_m","conflict_key":"ck1"})", inf_hdr),
+      StartsWith("HTTP/1.1 202 "));
+  EXPECT_TRUE(install_called);
+
+  // Whole-node release: unauthenticated fails with 401 when auth is configured,
+  // invalid key fails with 401, loopback authenticated succeeds.
+  EXPECT_THAT(post("/llmp/v1/release", "", ""), StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(post("/llmp/v1/release", "{}", "Authorization: Bearer wrong\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(post("/llmp/v1/release", "", adm_hdr), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/llmp/v1/release", "{}", inf_hdr), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/llmp/v1/release", "{ }", inf_hdr), StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST_F(ServerTest, DefaultModelAndConfiguredAliasesResolveAtApiLayer) {
+  backend_.custom_models = std::vector<api::ModelInfo>{
+      {.name = "qwen3-8b", .chat = true, .context = 4096, .display_name = "Qwen3 8B"},
+  };
+  api::ServerOptions opts;
+  opts.default_model = "fast";
+  opts.model_aliases = {{"fast", "mid"}, {"mid", "qwen3-8b"}};
+  Stop();
+  Start(std::move(opts));
+
+  const auto post_chat = [&](std::string_view body) {
+    return Exchange(std::format(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        port_, body.size(), body));
+  };
+
+  // Alias chain resolves on GET /v1/models/{alias}.
+  const std::string get_alias = Exchange(
+      std::format("GET /v1/models/fast HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  EXPECT_THAT(get_alias, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_NE(get_alias.find("qwen3-8b"), std::string::npos);
+
+  // Explicit alias resolves on POST /v1/chat/completions.
+  const std::string aliased =
+      post_chat(R"({"model":"fast","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_THAT(aliased, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Omitted model uses default_model -> resolves alias chain.
+  const std::string defaulted =
+      post_chat(R"({"messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_THAT(defaulted, StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST_F(ServerTest, HostGuardReplaceAllowedHostsRemovesOldEntries) {
+  api::HostGuard guard;
+  guard.AddName("base.local");
+  guard.AddAllowedHosts(std::vector<std::string>{"old.example", "keep.example"});
+  EXPECT_TRUE(guard.AllowsHost("base.local"));
+  EXPECT_TRUE(guard.AllowsHost("old.example"));
+  EXPECT_TRUE(guard.AllowsHost("keep.example"));
+
+  guard.ReplaceAllowedHosts(std::vector<std::string>{"keep.example", "new.example"});
+  EXPECT_TRUE(guard.AllowsHost("base.local"));
+  EXPECT_FALSE(guard.AllowsHost("old.example"));
+  EXPECT_TRUE(guard.AllowsHost("keep.example"));
+  EXPECT_TRUE(guard.AllowsHost("new.example"));
+
+  guard.ReplaceAllowedHosts({});
+  EXPECT_TRUE(guard.AllowsHost("base.local"));
+  EXPECT_FALSE(guard.AllowsHost("keep.example"));
+  EXPECT_FALSE(guard.AllowsHost("new.example"));
+}
+
+TEST_F(ServerTest, McpProxyDecodesChunkedStripsSpoofedScopeAndRejectsTraversal) {
+  const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  int reuse = 1;
+  (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(0);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t len = sizeof(addr);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  const std::uint16_t mcp_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 4), 0);
+
+  std::mutex seen_mu;
+  std::string last_req;
+  bool send_truncated = false;
+  std::jthread mock_mcp([&](const std::stop_token& st) {
+    while (!st.stop_requested()) {
+      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) <= 0) continue;
+      const int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      char buf[4096];
+      const ssize_t got = ::recv(cfd, buf, sizeof(buf), 0);
+      if (got > 0) {
+        const std::scoped_lock lk(seen_mu);
+        last_req.assign(buf, static_cast<std::size_t>(got));
+      }
+      bool trunc = false;
+      {
+        const std::scoped_lock lk(seen_mu);
+        trunc = send_truncated;
+      }
+      if (trunc) {
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Content-Length: 100\r\nConnection: close\r\n\r\n{\"partial\":1}";
+        (void)llmp::runtime::http::WriteAll(cfd, resp);
+      } else {
+        const std::string part1 = R"({"jsonrpc":"2.0",)";
+        const std::string part2 = R"("result":{"chunked":true}})";
+        const std::string resp = std::format(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.size(), part1, part2.size(), part2);
+        (void)llmp::runtime::http::WriteAll(cfd, resp);
+      }
+      ::close(cfd);
+    }
+    ::close(lfd);
+  });
+
+  api::ServerOptions opts;
+  opts.api_keys = {"sk-inf-mcp"};
+  opts.admin_api_keys = {"sk-adm-mcp"};
+  opts.mcp_upstream_url = std::format("http://127.0.0.1:{}", mcp_port);
+  Stop();
+  Start(std::move(opts));
+
+  // Traversal rejected with 400.
+  EXPECT_THAT(Exchange(std::format(
+                  "POST /mcp/../secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
+                  port_)),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange(std::format(
+                  "POST /mcp/%2e%2e/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
+                  port_)),
+              StartsWith("HTTP/1.1 400 "));
+
+  // Spoofed X-Llmp-Auth-Scope: admin is stripped; verified inference injected;
+  // Content-Length: 0 sent on empty POST; chunked upstream decoded cleanly.
+  const std::string resp = Exchange(std::format(
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+      "Authorization: Bearer sk-inf-mcp\r\n"
+      "X-Llmp-Auth-Scope: admin\r\nContent-Length: 0\r\n\r\n",
+      port_));
+  EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(resp), R"({"jsonrpc":"2.0","result":{"chunked":true}})");
+  {
+    const std::scoped_lock lk(seen_mu);
+    EXPECT_NE(last_req.find("X-Llmp-Auth-Scope: inference\r\n"), std::string::npos);
+    EXPECT_EQ(last_req.find("X-Llmp-Auth-Scope: admin"), std::string::npos);
+    EXPECT_NE(last_req.find("Content-Length: 0\r\n"), std::string::npos);
+  }
+
+  // Truncated Content-Length upstream returns 502.
+  {
+    const std::scoped_lock lk(seen_mu);
+    send_truncated = true;
+  }
+  const std::string trunc_resp = Exchange(std::format(
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+      "Authorization: Bearer sk-adm-mcp\r\nContent-Length: 0\r\n\r\n",
+      port_));
+  EXPECT_THAT(trunc_resp, StartsWith("HTTP/1.1 502 "));
+  mock_mcp.request_stop();
+}
+
+TEST(WarmJobs, IsolatesConversationHandlesAcrossPrincipalsAndWarmsBoth) {
+  struct RecordingWarmNode final : rt::WarmNode {
+    std::optional<api::Error> Refusal(std::string_view) override { return std::nullopt; }
+    std::expected<rt::WarmStepReport, std::string> Step(std::string_view,
+                                                        std::uint64_t chunk_bytes) override {
+      if (chunk_bytes > 0) resident = true;
+      return rt::WarmStepReport{
+          .outcome = resident ? rt::WarmStepReport::Outcome::kResident
+                              : rt::WarmStepReport::Outcome::kProgress,
+          .weight_bytes = 100,
+          .resident_bytes = resident ? 100U : 0U,
+          .weight_extents = 1,
+          .resident_extents = resident ? 1U : 0U,
+          .loaded_bytes = (chunk_bytes > 0 && resident) ? 100U : 0U,
+          .free_bytes = 100,
+          .next_bytes = resident ? 0U : 100U,
+          .seconds = 0.001,
+          .read = chunk_bytes > 0,
+      };
+    }
+    std::expected<bool, std::string> WarmConversation(std::string_view,
+                                                      std::string_view handle,
+                                                      std::string_view scope) override {
+      warmed.emplace_back(std::string(scope), std::string(handle));
+      return true;
+    }
+    bool resident = false;
+    std::vector<std::pair<std::string, std::string>> warmed;
+  };
+
+  rt::WarmJobs jobs;
+  RecordingWarmNode node;
+  auto sub_a =
+      jobs.Answer("warm", R"({"model":"alpha","conversation_handle":"ch-a"})", node, "scope-a");
+  ASSERT_TRUE(sub_a.has_value());
+  EXPECT_NE(sub_a->find(R"("conversation_handle":"ch-a")"), std::string::npos);
+
+  // Principal B listing/getting the job MUST NOT see Principal A's handle.
+  auto list_b = jobs.Answer("warm-jobs", "", node, "scope-b");
+  ASSERT_TRUE(list_b.has_value());
+  EXPECT_EQ(list_b->find("ch-a"), std::string::npos);
+  EXPECT_NE(list_b->find(R"("conversation_handle":null)"), std::string::npos);
+
+  auto get_b = jobs.Answer("warm-jobs/warm-1", "", node, "scope-b");
+  ASSERT_TRUE(get_b.has_value());
+  EXPECT_EQ(get_b->find("ch-a"), std::string::npos);
+
+  // Principal B submits its own conversation warm while the job is active.
+  auto sub_b =
+      jobs.Answer("warm", R"({"model":"alpha","conversation_handle":"ch-b"})", node, "scope-b");
+  ASSERT_TRUE(sub_b.has_value());
+  EXPECT_EQ(sub_b->find("ch-a"), std::string::npos);
+  EXPECT_NE(sub_b->find(R"("conversation_handle":"ch-b")"), std::string::npos);
+
+  // Stepping to resident warms BOTH Principal A and Principal B.
+  jobs.Step(node, rt::WarmJobs::Clock::now());
+  ASSERT_EQ(node.warmed.size(), 2U);
+  EXPECT_EQ(node.warmed[0], (std::pair<std::string, std::string>{"scope-a", "ch-a"}));
+  EXPECT_EQ(node.warmed[1], (std::pair<std::string, std::string>{"scope-b", "ch-b"}));
 }

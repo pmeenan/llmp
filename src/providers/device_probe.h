@@ -17,7 +17,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "base/report.h"
 
@@ -32,6 +34,28 @@ std::string DeviceIdentity(const std::filesystem::path& root);
 
 // The used device's L2 cache size in bytes, or 0 when unavailable / CPU-only.
 std::uint64_t DeviceL2CacheBytes(const std::filesystem::path& root);
+
+// Vendor-neutral live device telemetry snapshot for `llmp top` / diagnostics.
+// Metrics not supported by the device or driver (e.g. on unified-memory SoCs)
+// are left unset (std::nullopt).
+struct DeviceTelemetry {
+  std::uint32_t device_index = 0;
+  std::string name;
+  std::optional<double> gpu_utilization_pct;
+  std::optional<double> mem_utilization_pct;
+  std::optional<std::uint32_t> graphics_clock_mhz;
+  std::optional<std::uint32_t> mem_clock_mhz;
+  std::optional<double> power_watts;
+  std::optional<double> power_limit_watts;
+  std::optional<std::int32_t> temperature_c;
+  std::optional<std::uint64_t> mem_used_bytes;
+  std::optional<std::uint64_t> mem_total_bytes;
+  bool unified_memory = false;
+};
+
+// Queries live telemetry for each visible device. Best-effort: returns an
+// empty vector if no telemetry library or device is available.
+std::vector<DeviceTelemetry> ProbeDeviceTelemetry();
 
 }  // namespace llmp::providers
 

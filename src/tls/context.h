@@ -86,8 +86,13 @@ class ServerContext {
   // Creates a non-blocking server TLS session for an accepted socket fd.
   std::expected<std::unique_ptr<Session>, std::string> CreateSession(int fd) const;
 
-  // Returns the local CA certificate PEM if local_ca was initialized.
+  // Returns the public local CA certificate PEM if local_ca was initialized
+  // (for GET /.well-known/llmp-ca.pem; never returns the private key).
   std::string LocalCaPem() const;
+
+  // Returns the public local CA certificate path if local_ca was initialized
+  // (never returns the private key path).
+  std::filesystem::path LocalCaCertPath() const;
 
   // Returns true if the local CA was initialized.
   bool HasLocalCa() const;
@@ -110,6 +115,7 @@ class ServerContext {
   std::shared_ptr<SslCtxHolder> local_ca_leaf_;
   std::chrono::system_clock::time_point local_ca_leaf_not_after_{};
   std::string local_ca_pem_;
+  std::filesystem::path local_ca_cert_path_;
 };
 
 }  // namespace llmp::tls

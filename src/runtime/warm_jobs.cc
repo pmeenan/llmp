@@ -158,6 +158,7 @@ std::expected<WarmJob, api::Error> WarmJobs::Start(WarmJob& job, WarmNode& node)
   job.steps = 0;
   job.step_seconds = 0;
   job.yields = 0;
+  job.conversation_warmed = false;
   queue_.push_back(job.model);
   auto sized = node.Step(job.model, 0);
   if (!sized) {
@@ -166,21 +167,87 @@ std::expected<WarmJob, api::Error> WarmJobs::Start(WarmJob& job, WarmNode& node)
   }
   Apply(job, *sized);
   if (sized->outcome == WarmStepReport::Outcome::kResident) {
-    Finish(job, WarmStatus::kDone, "resident: every weight extent is in");
+    bool warmed_any = false;
+    bool found_any = true;
+    if (!job.conversation_handle.empty()) {
+      auto conv = node.WarmConversation(job.model, job.conversation_handle, job.principal_scope);
+      if (!conv) {
+        Finish(job, WarmStatus::kFailed, conv.error());
+        return job;
+      }
+      job.conversation_warmed = *conv;
+      warmed_any = true;
+      found_any = *conv;
+    }
+    while (!job.pending_conversations.empty()) {
+      const WarmJob::PendingConversation pending = std::move(job.pending_conversations.front());
+      job.pending_conversations.erase(job.pending_conversations.begin());
+      auto conv = node.WarmConversation(job.model, pending.handle, pending.principal_scope);
+      if (!conv) {
+        Finish(job, WarmStatus::kFailed, conv.error());
+        return job;
+      }
+      warmed_any = true;
+      found_any = found_any && *conv;
+    }
+    if (warmed_any) {
+      Finish(job, WarmStatus::kDone,
+             found_any ? "resident: every weight extent and conversation state are in"
+                       : "resident: every weight extent is in (conversation handle not found)");
+    } else {
+      Finish(job, WarmStatus::kDone, "resident: every weight extent is in");
+    }
   }
   return job;
 }
 
 std::expected<WarmJob, api::Error> WarmJobs::Submit(std::string_view model, WarmNode& node) {
-  if (auto refusal = node.Refusal(model)) return std::unexpected(std::move(*refusal));
-  auto found = jobs_.find(model);
+  return Submit(WarmRequest{.model = std::string(model),
+                            .conversation_handle = std::nullopt,
+                            .principal_scope = {}},
+                node);
+}
+
+std::expected<WarmJob, api::Error> WarmJobs::Submit(const WarmRequest& request, WarmNode& node) {
+  if (auto refusal = node.Refusal(request.model)) return std::unexpected(std::move(*refusal));
+  auto found = jobs_.find(request.model);
   if (found == jobs_.end()) {
     WarmJob job;
     job.id = std::format("warm-{}", next_id_++);
-    job.model = std::string(model);
+    job.model = request.model;
+    if (request.conversation_handle && !request.conversation_handle->empty()) {
+      job.conversation_handle = *request.conversation_handle;
+    }
+    job.principal_scope = request.principal_scope;
     found = jobs_.emplace(job.model, std::move(job)).first;
   } else if (found->second.active()) {
+    if (request.conversation_handle && !request.conversation_handle->empty()) {
+      const bool matches_primary = found->second.principal_scope == request.principal_scope &&
+                                   found->second.conversation_handle == *request.conversation_handle;
+      const bool matches_pending = std::ranges::any_of(
+          found->second.pending_conversations, [&](const WarmJob::PendingConversation& p) {
+            return p.principal_scope == request.principal_scope &&
+                   p.handle == *request.conversation_handle;
+          });
+      if (!matches_primary && !matches_pending) {
+        if (found->second.conversation_handle.empty() &&
+            found->second.pending_conversations.empty()) {
+          found->second.principal_scope = request.principal_scope;
+          found->second.conversation_handle = *request.conversation_handle;
+          found->second.conversation_warmed = false;
+        } else {
+          found->second.pending_conversations.push_back(
+              {.principal_scope = request.principal_scope,
+               .handle = *request.conversation_handle});
+        }
+      }
+    }
     return found->second;  // idempotent: the job under way, as it is
+  } else {
+    found->second.conversation_handle = request.conversation_handle.value_or(std::string{});
+    found->second.principal_scope = request.principal_scope;
+    found->second.conversation_warmed = false;
+    found->second.pending_conversations.clear();
   }
   return Start(found->second, node);
 }
@@ -227,9 +294,39 @@ void WarmJobs::Step(WarmNode& node, Clock::time_point now) {
   job.warmed_bytes += step->loaded_bytes;
   job.step_seconds += step->seconds;
   switch (step->outcome) {
-    case WarmStepReport::Outcome::kResident:
+    case WarmStepReport::Outcome::kResident: {
+      bool warmed_any = false;
+      bool found_any = true;
+      if (!job.conversation_handle.empty() && !job.conversation_warmed) {
+        auto conv = node.WarmConversation(job.model, job.conversation_handle, job.principal_scope);
+        if (!conv) {
+          Finish(job, WarmStatus::kFailed, conv.error());
+          return;
+        }
+        job.conversation_warmed = *conv;
+        warmed_any = true;
+        found_any = *conv;
+      }
+      while (!job.pending_conversations.empty()) {
+        const WarmJob::PendingConversation pending = std::move(job.pending_conversations.front());
+        job.pending_conversations.erase(job.pending_conversations.begin());
+        auto conv = node.WarmConversation(job.model, pending.handle, pending.principal_scope);
+        if (!conv) {
+          Finish(job, WarmStatus::kFailed, conv.error());
+          return;
+        }
+        warmed_any = true;
+        found_any = found_any && *conv;
+      }
+      if (warmed_any) {
+        Finish(job, WarmStatus::kDone,
+               found_any ? "resident: every weight extent and conversation state are in"
+                         : "resident: every weight extent is in (conversation handle not found)");
+        return;
+      }
       Finish(job, WarmStatus::kDone, "resident: every weight extent is in");
       return;
+    }
     case WarmStepReport::Outcome::kNoRoom:
       Finish(job, WarmStatus::kFailed,
              std::format("no free room: the next weight extent needs {} bytes, {} are free",
@@ -256,7 +353,7 @@ void WarmJobs::Yielded() {
   ++jobs_.at(queue_.front()).yields;
 }
 
-std::string WarmJobs::Render(const WarmJob& job) {
+std::string WarmJobs::Render(const WarmJob& job, std::string_view viewer_scope) {
   std::string out = "{\"id\":";
   base::json::AppendQuoted(job.id, out);
   out += ",\"model\":";
@@ -272,31 +369,52 @@ std::string WarmJobs::Render(const WarmJob& job) {
   out += std::format(
       ",\"attempts\":{},\"weight_bytes\":{},\"resident_bytes\":{},\"needed_bytes\":{},"
       "\"weight_extents\":{},\"resident_extents\":{},\"free_bytes\":{},\"warmed_bytes\":{},"
-      "\"steps\":{},\"step_seconds\":{:.6f},\"yields\":{}}}",
+      "\"steps\":{},\"step_seconds\":{:.6f},\"yields\":{},\"conversation_handle\":",
       job.attempts, job.weight_bytes, job.resident_bytes, needed, job.weight_extents,
       job.resident_extents, job.free_bytes, job.warmed_bytes, job.steps, job.step_seconds,
       job.yields);
+  std::string_view visible_handle;
+  bool visible_warmed = false;
+  if (!job.conversation_handle.empty() && viewer_scope == job.principal_scope) {
+    visible_handle = job.conversation_handle;
+    visible_warmed = job.conversation_warmed;
+  } else {
+    for (const WarmJob::PendingConversation& pending : job.pending_conversations) {
+      if (pending.principal_scope == viewer_scope && !pending.handle.empty()) {
+        visible_handle = pending.handle;
+        break;
+      }
+    }
+  }
+  if (visible_handle.empty()) {
+    out += "null";
+  } else {
+    base::json::AppendQuoted(visible_handle, out);
+  }
+  out += std::format(",\"conversation_warmed\":{}}}", visible_warmed ? "true" : "false");
   return out;
 }
 
-std::string WarmJobs::RenderList() const {
+std::string WarmJobs::RenderList(std::string_view viewer_scope) const {
   std::string out = "{\"jobs\":[";
   bool first = true;
   for (const WarmJob& job : List()) {
     if (!first) out += ',';
     first = false;
-    out += Render(job);
+    out += Render(job, viewer_scope);
   }
   out += "]}\n";
   return out;
 }
 
 std::expected<std::string, api::Error> WarmJobs::Answer(std::string_view query,
-                                                        std::string_view body, WarmNode& node) {
+                                                        std::string_view body, WarmNode& node,
+                                                        std::string_view principal_scope) {
   const auto rendered =
-      [](const std::expected<WarmJob, api::Error>& job) -> std::expected<std::string, api::Error> {
+      [principal_scope](
+          const std::expected<WarmJob, api::Error>& job) -> std::expected<std::string, api::Error> {
     if (!job) return std::unexpected(job.error());
-    return Render(*job) + "\n";
+    return Render(*job, principal_scope) + "\n";
   };
   if (query == kSubmit) {
     auto doc = base::json::Parse(body);
@@ -305,15 +423,39 @@ std::expected<std::string, api::Error> WarmJobs::Answer(std::string_view query,
     }
     const auto root = doc->root();
     for (std::size_t i = 0; i < root.size(); ++i) {
-      if (root.key(i) != "model") return std::unexpected(Refused(400, "unknown field in a warm"));
+      const std::string_view key = root.key(i);
+      if (key != "model" && key != "conversation_handle" && key != "continuation_id") {
+        return std::unexpected(Refused(400, "unknown field in a warm"));
+      }
     }
     const auto model = root.find("model");
     if (!model || !model->is_string() || model->string().empty()) {
       return std::unexpected(Refused(400, "a warm names its \"model\""));
     }
-    return rendered(Submit(model->string(), node));
+    WarmRequest req{.model = std::string(model->string()),
+                    .conversation_handle = std::nullopt,
+                    .principal_scope = std::string(principal_scope)};
+    const auto ch = root.find("conversation_handle");
+    const auto cid = root.find("continuation_id");
+    if (ch && !ch->is_null()) {
+      if (!ch->is_string() || ch->string().empty()) {
+        return std::unexpected(Refused(400, "\"conversation_handle\" must be a non-empty string"));
+      }
+      req.conversation_handle = std::string(ch->string());
+    }
+    if (cid && !cid->is_null()) {
+      if (!cid->is_string() || cid->string().empty()) {
+        return std::unexpected(Refused(400, "\"continuation_id\" must be a non-empty string"));
+      }
+      if (req.conversation_handle && *req.conversation_handle != cid->string()) {
+        return std::unexpected(
+            Refused(400, "\"conversation_handle\" and \"continuation_id\" must match"));
+      }
+      req.conversation_handle = std::string(cid->string());
+    }
+    return rendered(Submit(req, node));
   }
-  if (query == kJobs) return RenderList();
+  if (query == kJobs) return RenderList(principal_scope);
   if (!Handles(query)) return std::unexpected(Refused(404, "no such route"));
   std::string_view rest = query.substr(kJobs.size() + 1);
   const std::size_t slash = rest.find('/');
@@ -323,7 +465,7 @@ std::expected<std::string, api::Error> WarmJobs::Answer(std::string_view query,
   if (action.empty() && slash == std::string_view::npos) {
     auto job = Get(id);
     if (!job) return std::unexpected(Refused(404, "no such warm job"));
-    return Render(*job) + "\n";
+    return Render(*job, principal_scope) + "\n";
   }
   if (action == "cancel") return rendered(Cancel(id));
   if (action == "retry") return rendered(Retry(id, node));

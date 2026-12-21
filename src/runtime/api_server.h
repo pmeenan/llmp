@@ -664,6 +664,12 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<std::string, Error> DiagnoseScoped(
+      std::string_view query, std::string_view body, std::span<const ModelPriority> priorities,
+      std::string_view principal_scope) {
+    (void)principal_scope;
+    return Diagnose(query, body, priorities);
+  }
   // Explicit warm jobs (D-041, M6 W2; runtime/warm_jobs.h; their routes
   // are Diagnose's: "warm" and "warm-jobs..."), on Run's thread and only
   // while it is idle (no request queued or running): when a job's next step
@@ -709,6 +715,17 @@ class Backend {
   }
 };
 
+// Auth privilege scope for front-door API keys (M3.11; plugs into W1-A's
+// role-scoped api_keys). Anonymous callers always have kAnonymous; DELETE
+// /llmp/v1/models/{id} strictly requires kAdmin.
+enum class AuthScope : std::uint8_t {
+  kAnonymous = 0,
+  kInference,
+  kAdmin,
+};
+
+using KeyScopeResolver = std::function<std::optional<AuthScope>(std::string_view presented_key)>;
+
 // The server's limits, each from [client] (config/node_config.h): every
 // default permissive (D-102). An absent optional limit does not apply.
 struct ServerOptions {
@@ -735,6 +752,35 @@ struct ServerOptions {
   std::optional<std::size_t> max_queued{config::kDefaultMaxQueued};
   // Optional inference API keys (D-045, D-014); empty = anonymous access.
   std::vector<std::string> api_keys;
+  // Optional admin API keys (M3.11); superset of inference scope, required
+  // exclusively for DELETE /llmp/v1/models/{id}.
+  std::vector<std::string> admin_api_keys;
+  // Optional hook resolving a presented credential to its AuthScope (nullopt
+  // means invalid credential). When unset, checks `admin_api_keys` then
+  // `api_keys`.
+  KeyScopeResolver key_scope_resolver;
+  // Optional public CA PEM provider for GET /.well-known/llmp-ca.pem (falls
+  // back to `tls->LocalCaPem()` when unset). Must return ONLY the public X.509
+  // certificate PEM, never a private key.
+  std::function<std::string()> local_ca_pem_provider;
+  // Optional explicit live base URL for /.well-known/mcp/server-card.json,
+  // skill.md, and /llmp/v1/client-config (inferred from Host + scheme if empty).
+  std::string public_base_url;
+  // Optional local loopback MCP backend upstream URL (e.g. "http://127.0.0.1:8116")
+  // for the off-driver /mcp reverse proxy. Empty returns 503 cleanly.
+  std::string mcp_upstream_url;
+  // Optional configured default model (or alias) when a request omits `model`,
+  // and optional alias -> target model map from `[client.aliases]`.
+  std::string default_model;
+  std::map<std::string, std::string> model_aliases;
+  // Optional front-door control callbacks (run on off-driver control workers so
+  // `llmp-runtime` never links libcurl or blocks the driver/I/O thread).
+  std::function<std::expected<std::string, Error>(std::string_view model)> unload_model;
+  std::function<std::expected<std::string, Error>(std::string_view body)> submit_install_job;
+  std::function<std::expected<std::string, Error>()> list_jobs;
+  std::function<std::expected<std::string, Error>(std::string_view job_id)> get_job;
+  std::function<std::expected<std::string, Error>(std::string_view artifact_id)> delete_model;
+  std::function<std::expected<std::string, Error>()> reload_config;
   std::size_t max_connections = std::numeric_limits<std::size_t>::max();  // the process's limit
   // The request memory and what follows from it (intake_limits.h): the
   // pool every request's host memory is charged to, a body's most and a
@@ -896,7 +942,8 @@ class Server {
   // the driver has taken up is always answered by it, so none runs after its
   // asker was told it failed. Never on the driver's thread.
   static constexpr std::size_t kMaxNodeQueries = 16;
-  std::expected<std::string, Error> AskNode(std::string_view query, std::string_view body);
+  std::expected<std::string, Error> AskNode(std::string_view query, std::string_view body,
+                                            std::string_view principal_scope = {});
   // Refuses every node query waiting and every later one (503), so no
   // AskNode outlives the driver: before the management listener stops on a
   // path where Run never ran or has returned.
@@ -919,6 +966,25 @@ class Server {
 
   std::string DefaultSdModel() const;
   void SetSdModelCheckpoint(std::string checkpoint);
+
+  // Thread-safe live configuration reload (SIGHUP / POST /llmp/v1/reload, M3.11)
+  // applied without dropping in-flight connections or requests.
+  struct DynamicOptions {
+    std::vector<std::string> api_keys;
+    std::vector<std::string> admin_api_keys;
+    std::vector<std::string> cors_allowed_origins;
+    KeyScopeResolver key_scope_resolver;
+    std::optional<std::string> mcp_upstream_url;
+    std::optional<std::vector<std::string>> allowed_hosts;
+    std::optional<std::string> default_model;
+    std::optional<std::map<std::string, std::string>> model_aliases;
+  };
+  void ReloadDynamicOptions(DynamicOptions next);
+  // Checks and reloads TLS certificates immediately; returns a summary string.
+  std::string ReloadTls();
+  // Stops off-driver control workers and clears control callbacks before
+  // referenced management objects are destroyed at shutdown.
+  void ClearControlCallbacks();
 
   struct Channel;
   struct Connection;
@@ -1130,6 +1196,16 @@ class Server {
   void Log(std::string_view line) const;
   void WakeIo() const;
   void HealthChanged() const;  // on_health, if set, with the health as it is
+  void ApplyPendingDynamicOptions();
+  bool AuthConfigured() const;
+  AuthScope ResolveAuthScope(const http::Request& request, bool& invalid_presented) const;
+  std::string BaseUrlForRequest(const Connection& c, const http::Request& request) const;
+  void ReapControlWorkers(bool all);
+  bool SpawnControlWorker(Connection& c, std::shared_ptr<Channel> channel,
+                          std::function<void(const std::stop_token&)> fn);
+  void SendControlReply(const std::shared_ptr<Channel>& channel,
+                        const std::expected<std::string, Error>& reply, int ok_status = 200);
+  void HandleMcpProxy(Connection& c, std::shared_ptr<Channel> channel, http::Request request);
 
   Backend& backend_;
   ServerOptions options_;
@@ -1244,6 +1320,7 @@ class Server {
   struct NodeQuery {
     std::string query;
     std::string body;
+    std::string principal_scope;
     std::shared_ptr<NodeAnswer> answer;
   };
   std::vector<NodeQuery> node_queries_;
@@ -1274,6 +1351,24 @@ class Server {
   VideoJobStore video_jobs_;
   mutable std::mutex sd_mutex_;
   std::string sd_model_checkpoint_;
+
+  // Dynamic live-reload state (SIGHUP / POST /llmp/v1/reload, M3.11).
+  mutable std::mutex dynamic_options_mutex_;
+  std::optional<DynamicOptions> pending_dynamic_options_;
+  std::atomic<bool> dynamic_options_dirty_{false};
+  std::atomic<bool> tls_reload_now_{false};
+
+  // Off-driver control and /mcp reverse-proxy workers (bounded, joined before
+  // teardown so callbacks never outlive their targets).
+  static constexpr std::size_t kMaxControlWorkers = 16;
+  struct ControlWorker {
+    std::jthread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::mutex control_workers_mutex_;
+  std::vector<ControlWorker> control_workers_;
+  mutable std::mutex control_callbacks_mutex_;
+  std::atomic<bool> control_callbacks_cleared_{false};
 };
 
 }  // namespace llmp::runtime::api

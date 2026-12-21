@@ -158,7 +158,13 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!has_input || request.inputs.empty()) {
     return Bad("input is required", "input");

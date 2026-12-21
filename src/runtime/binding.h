@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +57,14 @@ class HostGuard {
   // Wildcard "*" is honored only when SetAllowWildcardOrigin(true) is set
   // (loopback-only binding with API-key auth configured, D-045).
   void AddCorsOrigin(std::string_view origin);
+  // Replaces all configured CORS allowed origins atomically (for live SIGHUP reload).
+  void ReplaceCorsOrigins(std::span<const std::string> origins);
+  // Adds extra allowed host names or IP literals (e.g. Tailscale MagicDNS names
+  // or configured allowed_hosts for reverse proxies such as `tailscale serve`).
+  void AddAllowedHosts(std::span<const std::string> hosts);
+  // Replaces all config-derived allowed hosts atomically while preserving
+  // auto-discovered base names and addresses (for live SIGHUP reload).
+  void ReplaceAllowedHosts(std::span<const std::string> hosts);
   void SetAllowWildcardOrigin(bool allow) { allow_wildcard_origin_ = allow; }
 
   // "name", "name:port", "1.2.3.4:port", "[::1]:port".
@@ -80,6 +89,8 @@ class HostGuard {
     bool ipv6 = false;
     std::array<std::uint8_t, 16> bytes{};
   };
+  std::vector<std::string> base_names_;
+  std::vector<Address> base_addresses_;
   std::vector<std::string> names_;
   std::vector<Address> addresses_;
   std::vector<std::uint16_t> ports_;

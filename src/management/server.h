@@ -7,7 +7,8 @@
 //   no Origin header, Sec-Fetch-Site none/same-origin only, no CORS headers,
 //   mutating requests require Content-Type: application/json)
 // - Routes: /llmp/v1/health, /llmp/v1/models, /llmp/v1/models/{id},
-//   POST /llmp/v1/models/import, DELETE /llmp/v1/models/{id},
+//   POST /llmp/v1/models/import, POST /llmp/v1/models/install,
+//   DELETE /llmp/v1/models/{id}, POST /llmp/v1/reload,
 //   /llmp/v1/jobs, /llmp/v1/jobs/{id}, /llmp/v1/jobs/{id}/cancel,
 //   /llmp/v1/jobs/{id}/retry; with a trace directory, the trace capture
 //   (management/trace.h): GET /llmp/v1/trace, POST /llmp/v1/trace/start,
@@ -80,6 +81,10 @@ struct ManagementServerConfig {
   std::chrono::milliseconds quiescence_timeout{std::chrono::seconds(5)};
   // Optional live health provider wired to runtime::Server / watchdog Health.
   std::function<ManagementHealth()> health_provider;
+  // Optional live config/TLS/key reload callback wired to POST /llmp/v1/reload.
+  // Returns a JSON object body on success or a NodeRefusal on failure.
+  // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers omit it
+  std::function<NodeReply()> reload_provider{};
   // The node's diagnostics and controls (M6 D1); empty: no node routes.
   // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers omit it
   NodeProvider node{};

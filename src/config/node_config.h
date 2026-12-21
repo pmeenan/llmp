@@ -229,6 +229,8 @@ struct ModelEntry {
   // as regular files, as it reads the configuration.
   std::optional<std::filesystem::path> tokenizer;
   std::optional<std::filesystem::path> chat_template;
+  // Whether this model is enabled for serving (default true).
+  bool enabled = true;
   // Every setting its table sets, by key (ModelKeys' settings): the
   // owner's overrides (D-103), each of its key's type and in its range.
   std::map<std::string, SettingValue, std::less<>> overrides;
@@ -336,6 +338,7 @@ inline constexpr std::size_t kMaxApiKeys = 64;
 inline constexpr std::size_t kMaxApiKeyBytes = 1024;
 inline constexpr std::size_t kMaxCorsOrigins = 64;
 inline constexpr std::size_t kMaxCorsOriginBytes = 256;
+inline constexpr std::size_t kMaxTlsExtraNames = 64;
 // A confirmed hang's least time: under it, a slow but healthy unit (a swap
 // from a slow disk) could pass for one.
 inline constexpr std::uint32_t kMinHangSeconds = 60;
@@ -392,6 +395,12 @@ struct ClientConfig {
   // Optional CORS allowed origins (D-045); loopback origins on listening ports
   // are always allowed by default.
   std::vector<std::string> cors_allowed_origins;
+  // Optional default model or alias name when a request omits/uses default.
+  std::string default_model;
+  // Optional alias -> target model name map (e.g. fast = "model-a").
+  std::map<std::string, std::string> aliases;
+  // Optional extra Host header allowlist entries for the client listener.
+  std::vector<std::string> allowed_hosts;
 };
 
 // Physical-memory mode for a node (features.md): dedicated node pool vs shared-machine mode.
@@ -484,7 +493,32 @@ struct TlsCertificateConfig {
 struct TlsConfig {
   bool local_ca = true;
   std::uint32_t expiry_warning_days = kDefaultTlsExpiryWarningDays;
+  std::vector<std::string> extra_names;
   std::vector<TlsCertificateConfig> certificates;
+};
+
+// Tailscale integration settings: `[tailscale]`.
+enum class TailscaleMode : std::uint8_t { kOff, kServe, kCert };
+std::string_view ToString(TailscaleMode mode);
+std::optional<TailscaleMode> TailscaleModeOf(std::string_view text);
+inline constexpr std::uint16_t kDefaultTailscaleHttpsPort = 443;
+
+struct TailscaleConfig {
+  TailscaleMode mode = TailscaleMode::kOff;
+  std::uint16_t https_port = kDefaultTailscaleHttpsPort;
+  // Optional Tailscale Service name for `serve --service=svc:<name>`.
+  // Validated as `[a-z0-9][a-z0-9-]{0,62}`.
+  std::string service;
+};
+
+// Service lifecycle & update settings: `[service]`.
+enum class UpdateChannel : std::uint8_t { kBeta, kStable };
+std::string_view ToString(UpdateChannel channel);
+std::optional<UpdateChannel> UpdateChannelOf(std::string_view text);
+
+struct ServiceConfig {
+  bool auto_update = true;
+  UpdateChannel update_channel = UpdateChannel::kBeta;
 };
 
 // Local management API listener (D-064): `[management]`.
@@ -529,6 +563,8 @@ struct NodeConfig {
   HubConfig hub;
   MemoryConfig memory;
   TlsConfig tls;
+  TailscaleConfig tailscale;
+  ServiceConfig service;
   std::string limits_profile{kLimitsProfile};
   Storage storage;
   // Sorted by name.

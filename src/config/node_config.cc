@@ -46,6 +46,9 @@ namespace llmp::config {
 constexpr std::array<std::string_view, 3> kSwitchingPolicies = {
     "priority_aware", "run_to_completion", "time_slicing"};
 
+constexpr std::array<std::string_view, 3> kTailscaleModes = {"off", "serve", "cert"};
+constexpr std::array<std::string_view, 2> kUpdateChannels = {"beta", "stable"};
+
 // `max_request_class`'s spellings (D-069's cap on D-042's classes).
 constexpr std::array<std::string_view, 2> kRequestClasses = {"interactive", "background"};
 
@@ -67,6 +70,44 @@ std::optional<SwitchingPolicy> SwitchingPolicyOf(std::string_view text) {
     return std::nullopt;
   }
   return static_cast<SwitchingPolicy>(it - kSwitchingPolicies.begin());
+}
+
+std::string_view ToString(TailscaleMode mode) {
+  switch (mode) {
+    case TailscaleMode::kOff:
+      return kTailscaleModes[0];
+    case TailscaleMode::kServe:
+      return kTailscaleModes[1];
+    case TailscaleMode::kCert:
+      return kTailscaleModes[2];
+  }
+  return kTailscaleModes[0];
+}
+
+std::optional<TailscaleMode> TailscaleModeOf(std::string_view text) {
+  const auto* const it = std::ranges::find(kTailscaleModes, text);
+  if (it == kTailscaleModes.end()) {
+    return std::nullopt;
+  }
+  return static_cast<TailscaleMode>(it - kTailscaleModes.begin());
+}
+
+std::string_view ToString(UpdateChannel channel) {
+  switch (channel) {
+    case UpdateChannel::kBeta:
+      return kUpdateChannels[0];
+    case UpdateChannel::kStable:
+      return kUpdateChannels[1];
+  }
+  return kUpdateChannels[0];
+}
+
+std::optional<UpdateChannel> UpdateChannelOf(std::string_view text) {
+  const auto* const it = std::ranges::find(kUpdateChannels, text);
+  if (it == kUpdateChannels.end()) {
+    return std::nullopt;
+  }
+  return static_cast<UpdateChannel>(it - kUpdateChannels.begin());
 }
 
 std::string_view ToString(MemoryMode mode) {
@@ -183,6 +224,9 @@ enum class Kind : std::uint8_t {
   kClientMidConversationSystemPolicy,  // [client] mid_conversation_system_policy
   kClientApiKeys,                      // [client] api_keys
   kClientCorsOrigins,                  // [client] cors_allowed_origins
+  kClientDefaultModel,                 // [client] default_model
+  kClientAliases,                      // [client] aliases
+  kClientAllowedHosts,                 // [client] allowed_hosts
   kMemoryHours,                        // [memory] retention_hours
   kMemoryGib,                          // [memory] spill_budget_gib
   kMemoryKeep,                         // [memory] keep_across_restart
@@ -191,7 +235,13 @@ enum class Kind : std::uint8_t {
   kMemoryStallPercent,                 // [memory] pressure_stall_percent
   kTlsLocalCa,                         // [tls] local_ca
   kTlsExpiryWarningDays,               // [tls] expiry_warning_days
+  kTlsExtraNames,                      // [tls] extra_names
   kTlsCertificate,                     // [[tls.certificate]]
+  kTailscaleMode,                      // [tailscale] mode
+  kTailscaleHttpsPort,                 // [tailscale] https_port
+  kTailscaleService,                   // [tailscale] service
+  kServiceAutoUpdate,                  // [service] auto_update
+  kServiceUpdateChannel,               // [service] update_channel
   kManagementBind,                     // [management] bind
   kManagementPort,                     // [management] port
   kManagementAllowedHosts,             // [management] allowed_hosts
@@ -322,6 +372,9 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"client", "cors_allowed_origins"},
        .kind = Kind::kClientCorsOrigins,
        .member = false},
+      {.path = {"client", "default_model"}, .kind = Kind::kClientDefaultModel, .member = false},
+      {.path = {"client", "aliases"}, .kind = Kind::kClientAliases, .member = false},
+      {.path = {"client", "allowed_hosts"}, .kind = Kind::kClientAllowedHosts, .member = false},
       {.path = {"memory", "retention_hours"}, .kind = Kind::kMemoryHours, .member = false},
       {.path = {"memory", "spill_budget_gib"}, .kind = Kind::kMemoryGib, .member = false},
       {.path = {"memory", "keep_across_restart"}, .kind = Kind::kMemoryKeep, .member = false},
@@ -357,7 +410,15 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"tls", "expiry_warning_days"},
        .kind = Kind::kTlsExpiryWarningDays,
        .member = false},
+      {.path = {"tls", "extra_names"}, .kind = Kind::kTlsExtraNames, .member = false},
       {.path = {"tls", "certificate"}, .kind = Kind::kTlsCertificate, .member = false},
+      {.path = {"tailscale", "mode"}, .kind = Kind::kTailscaleMode, .member = false},
+      {.path = {"tailscale", "https_port"}, .kind = Kind::kTailscaleHttpsPort, .member = false},
+      {.path = {"tailscale", "service"}, .kind = Kind::kTailscaleService, .member = false},
+      {.path = {"service", "auto_update"}, .kind = Kind::kServiceAutoUpdate, .member = false},
+      {.path = {"service", "update_channel"},
+       .kind = Kind::kServiceUpdateChannel,
+       .member = false},
       {.path = {"management", "bind"}, .kind = Kind::kManagementBind, .member = false},
       {.path = {"management", "port"}, .kind = Kind::kManagementPort, .member = false},
       {.path = {"management", "auth_token_file"}, .kind = Kind::kAbsolutePath, .member = false},
@@ -408,6 +469,58 @@ bool IsContentId(std::string_view text) {
          });
 }
 
+// A Tailscale Service name: `[a-z0-9][a-z0-9-]{0,62}`.
+bool IsTailscaleServiceName(std::string_view name) {
+  if (name.empty() || name.size() > 63) {
+    return false;
+  }
+  const auto is_alnum = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+  };
+  if (!is_alnum(name.front())) {
+    return false;
+  }
+  return std::ranges::all_of(name, [&](char c) { return is_alnum(c) || c == '-'; });
+}
+
+// Normalizes a TLS SAN DNS name or IP address; returns an error message if invalid.
+std::expected<std::string, std::string> NormalizeTlsName(std::string_view raw) {
+  if (raw.empty() || raw.size() > 253) {
+    return std::unexpected("must be a non-empty DNS name or IP address");
+  }
+  for (const char c : raw) {
+    const auto b = static_cast<unsigned char>(c);
+    if (b <= 0x20 || b >= 0x7F) {
+      return std::unexpected("contains whitespace or control characters");
+    }
+  }
+  const std::string owned(raw);
+  struct in_addr v4{};
+  struct in6_addr v6{};
+  if (::inet_pton(AF_INET, owned.c_str(), &v4) == 1) {
+    char buf[INET_ADDRSTRLEN]{};
+    ::inet_ntop(AF_INET, &v4, buf, sizeof(buf));
+    return std::string(buf);
+  }
+  if (::inet_pton(AF_INET6, owned.c_str(), &v6) == 1) {
+    char buf[INET6_ADDRSTRLEN]{};
+    ::inet_ntop(AF_INET6, &v6, buf, sizeof(buf));
+    return std::string(buf);
+  }
+  std::string normalized;
+  normalized.reserve(raw.size());
+  for (const char c : raw) {
+    normalized.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+  if (!normalized.empty() && normalized.back() == '.') {
+    normalized.pop_back();
+  }
+  if (normalized.empty()) {
+    return std::unexpected("is not a valid DNS name");
+  }
+  return normalized;
+}
+
 // Adds a file's values (leaves: everything but a table defined by a header
 // or dotted keys, so an inline table or an array is one value) and its
 // tables to the lists. It descends only into tables the schema has keys in,
@@ -419,7 +532,8 @@ void Flatten(const toml::table& table, KeyPath& path, std::size_t file, std::vec
     const toml::table* child = node.as_table();
     if (child != nullptr && !child->is_inline()) {
       tables.push_back({.path = path, .node = &node, .file = file});
-      if (IsSchemaTable(path) || path == KeyPath{"control", "peer_scopes"}) {
+      if (IsSchemaTable(path) || path == KeyPath{"control", "peer_scopes"} ||
+          path == KeyPath{"client", "aliases"}) {
         Flatten(*child, path, file, leaves, tables);
       }
     } else {
@@ -597,7 +711,7 @@ class Validator {
         NoteModel(table.path[1], table);  // even an empty [models.<name>]
       }
       if (const KeySpec* spec = FindSpec(table.path)) {
-        if (spec->kind == Kind::kPeerScopes) {
+        if (spec->kind == Kind::kPeerScopes || spec->kind == Kind::kClientAliases) {
           continue;  // written as a table: its entries are its keys
         }
         out_.At(table, std::format("{} must be {}, not a table", KeyText(table.path),
@@ -605,6 +719,9 @@ class Validator {
       } else if (IsPeerScopeEntry(table.path)) {
         out_.At(table,
                 std::format("{} must be a string selector, not a table", KeyText(table.path)));
+      } else if (IsClientAliasEntry(table.path)) {
+        out_.At(table,
+                std::format("{} must be a string model name, not a table", KeyText(table.path)));
       } else if (!IsSchemaTable(table.path)) {
         out_.At(table, std::format("unknown table {}", KeyText(table.path)));
       }
@@ -618,6 +735,10 @@ class Validator {
  private:
   static bool IsPeerScopeEntry(const KeyPath& path) {
     return path.size() == 3 && path[0] == "control" && path[1] == "peer_scopes";
+  }
+
+  static bool IsClientAliasEntry(const KeyPath& path) {
+    return path.size() == 3 && path[0] == "client" && path[1] == "aliases";
   }
 
   static const char* Expected(Kind kind) {
@@ -652,6 +773,12 @@ class Validator {
         return "an array of API key strings";
       case Kind::kClientCorsOrigins:
         return "an array of allowed origin strings";
+      case Kind::kClientDefaultModel:
+        return "a model or alias name string";
+      case Kind::kClientAliases:
+        return "a table of alias names to model names";
+      case Kind::kClientAllowedHosts:
+        return "an array of host name strings";
       case Kind::kMemoryHours:
         return "an integer of hours";
       case Kind::kMemoryGib:
@@ -668,8 +795,20 @@ class Validator {
         return "a boolean";
       case Kind::kTlsExpiryWarningDays:
         return "an integer of days";
+      case Kind::kTlsExtraNames:
+        return "an array of DNS names or IP addresses";
       case Kind::kTlsCertificate:
         return "an array of certificate tables";
+      case Kind::kTailscaleMode:
+        return R"("off", "serve" or "cert")";
+      case Kind::kTailscaleHttpsPort:
+        return "an integer port";
+      case Kind::kTailscaleService:
+        return "a Tailscale service name";
+      case Kind::kServiceAutoUpdate:
+        return "a boolean";
+      case Kind::kServiceUpdateChannel:
+        return R"("beta" or "stable")";
       case Kind::kManagementBind:
         return "a bind entry or an array of them";
       case Kind::kManagementPort:
@@ -686,6 +825,10 @@ class Validator {
     const std::string key = KeyText(leaf.path);
     if (IsPeerScopeEntry(leaf.path)) {
       PeerScope(leaf, leaf.path[2], *leaf.node);
+      return;
+    }
+    if (IsClientAliasEntry(leaf.path)) {
+      ClientAlias(leaf, leaf.path[2], *leaf.node);
       return;
     }
     if (leaf.path.size() == 3 && leaf.path.front() == "models") {
@@ -940,6 +1083,36 @@ class Validator {
         }
         break;
       }
+      case Kind::kClientDefaultModel: {
+        const auto* text = node.as_string();
+        if (text == nullptr || !IsModelName(text->get())) {
+          out_.At(leaf,
+                  std::format("{}: must be a valid model or alias name (1-{} characters of a-z, "
+                              "0-9, '.', '_' and '-', starting with a letter or digit)",
+                              key, kMaxModelName));
+          break;
+        }
+        client_default_model_ = text->get();
+        break;
+      }
+      case Kind::kClientAliases: {
+        const auto* table = node.as_table();
+        if (table == nullptr) {
+          out_.At(leaf, std::format("{} must be a table of alias names to model names, not {}", key,
+                                    TypeName(node)));
+          break;
+        }
+        for (const auto& [alias, value] : *table) {
+          ClientAlias(leaf, std::string(alias.str()), value);
+        }
+        break;
+      }
+      case Kind::kClientAllowedHosts: {
+        if (auto hosts = ParseAllowedHosts(leaf, key)) {
+          client_allowed_hosts_ = std::move(*hosts);
+        }
+        break;
+      }
       case Kind::kMemoryHours:
       case Kind::kMemoryGib: {
         const bool hours = spec->kind == Kind::kMemoryHours;
@@ -1031,9 +1204,101 @@ class Validator {
         }
         break;
       }
+      case Kind::kTlsExtraNames: {
+        const auto* array = node.as_array();
+        if (array == nullptr) {
+          out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
+          break;
+        }
+        if (array->size() > kMaxTlsExtraNames) {
+          out_.At(leaf, std::format("{} must hold at most {} names, not {}", key, kMaxTlsExtraNames,
+                                    array->size()));
+          break;
+        }
+        std::vector<std::string> names;
+        std::set<std::string> seen;
+        names.reserve(array->size());
+        bool ok = true;
+        for (std::size_t i = 0; i < array->size(); ++i) {
+          const toml::node& item = (*array)[i];
+          const auto* text = item.as_string();
+          if (text == nullptr) {
+            out_.At(leaf.file, item,
+                    std::format("{}[{}] must be a string, not {}", key, i, TypeName(item)));
+            ok = false;
+            continue;
+          }
+          auto normalized = NormalizeTlsName(text->get());
+          if (!normalized) {
+            out_.At(leaf.file, item, std::format("{}[{}] {}", key, i, normalized.error()));
+            ok = false;
+            continue;
+          }
+          if (!seen.insert(*normalized).second) {
+            out_.At(leaf.file, item, std::format("{} lists \"{}\" twice", key, *normalized));
+            ok = false;
+            continue;
+          }
+          names.push_back(std::move(*normalized));
+        }
+        if (ok) {
+          tls_extra_names_ = std::move(names);
+        }
+        break;
+      }
       case Kind::kTlsCertificate:
         TlsCertificates(leaf);
         break;
+      case Kind::kTailscaleMode: {
+        const auto* text = node.as_string();
+        const auto mode = text == nullptr ? std::nullopt : TailscaleModeOf(text->get());
+        if (!mode) {
+          out_.At(leaf, std::format(R"({} must be "off", "serve" or "cert")", key));
+        } else {
+          tailscale_mode_ = *mode;
+        }
+        break;
+      }
+      case Kind::kTailscaleHttpsPort: {
+        const auto* value = node.as_integer();
+        if (value == nullptr) {
+          out_.At(leaf, std::format("{} must be an integer, not {}", key, TypeName(node)));
+        } else if (value->get() < 1 || value->get() > 65535) {
+          out_.At(leaf, std::format("{} must be from 1 to 65535, not {}", key, value->get()));
+        } else {
+          tailscale_https_port_ = static_cast<std::uint16_t>(value->get());
+        }
+        break;
+      }
+      case Kind::kTailscaleService: {
+        const auto* text = node.as_string();
+        if (text == nullptr || !IsTailscaleServiceName(text->get())) {
+          out_.At(leaf,
+                  std::format("{} must match [a-z0-9][a-z0-9-]{{0,62}}", key));
+        } else {
+          tailscale_service_ = text->get();
+        }
+        break;
+      }
+      case Kind::kServiceAutoUpdate: {
+        const auto* value = node.as_boolean();
+        if (value == nullptr) {
+          out_.At(leaf, std::format("{} must be a boolean, not {}", key, TypeName(node)));
+        } else {
+          service_auto_update_ = value->get();
+        }
+        break;
+      }
+      case Kind::kServiceUpdateChannel: {
+        const auto* text = node.as_string();
+        const auto channel = text == nullptr ? std::nullopt : UpdateChannelOf(text->get());
+        if (!channel) {
+          out_.At(leaf, std::format(R"({} must be "beta" or "stable")", key));
+        } else {
+          service_update_channel_ = *channel;
+        }
+        break;
+      }
       case Kind::kManagementBind:
         ManagementBind(leaf);
         break;
@@ -1049,38 +1314,8 @@ class Validator {
         break;
       }
       case Kind::kManagementAllowedHosts: {
-        const auto* array = node.as_array();
-        if (array == nullptr) {
-          out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
-          break;
-        }
-        if (array->size() > kMaxCorsOrigins) {
-          out_.At(leaf, std::format("{} must hold at most {} hosts, not {}", key, kMaxCorsOrigins,
-                                    array->size()));
-          break;
-        }
-        std::vector<std::string> hosts;
-        hosts.reserve(array->size());
-        bool ok = true;
-        for (std::size_t i = 0; i < array->size(); ++i) {
-          const auto* text = (*array)[i].as_string();
-          if (text == nullptr) {
-            out_.At(leaf,
-                    std::format("{}[{}] must be a string, not {}", key, i, TypeName((*array)[i])));
-            ok = false;
-            continue;
-          }
-          const std::string& s = text->get();
-          if (s.empty() || s.size() > kMaxCorsOriginBytes || base::Printable(s) != s ||
-              s.find(' ') != std::string::npos || s.find('/') != std::string::npos) {
-            out_.At(leaf, std::format("{}[{}] must be a valid host name", key, i));
-            ok = false;
-            continue;
-          }
-          hosts.push_back(s);
-        }
-        if (ok) {
-          management_allowed_hosts_ = std::move(hosts);
+        if (auto hosts = ParseAllowedHosts(leaf, key)) {
+          management_allowed_hosts_ = std::move(*hosts);
         }
         break;
       }
@@ -1148,60 +1383,19 @@ class Validator {
                 std::format("{}.names[{}] must be a string, not {}", prefix, n, TypeName(item)));
             continue;
           }
-          std::string raw = text->get();
-          if (raw.empty() || raw.size() > 253) {
-            out_.At(
-                leaf.file, item,
-                std::format("{}.names[{}] must be a non-empty DNS name or IP address", prefix, n));
+          auto normalized = NormalizeTlsName(text->get());
+          if (!normalized) {
+            out_.At(leaf.file, item, std::format("{}.names[{}] {}", prefix, n, normalized.error()));
             continue;
           }
-          bool bad_char = false;
-          for (const char c : raw) {
-            const auto b = static_cast<unsigned char>(c);
-            if (b <= 0x20 || b >= 0x7F) {
-              bad_char = true;
-              break;
-            }
-          }
-          if (bad_char) {
-            out_.At(
-                leaf.file, item,
-                std::format("{}.names[{}] contains whitespace or control characters", prefix, n));
-            continue;
-          }
-          std::string normalized;
-          struct in_addr v4{};
-          struct in6_addr v6{};
-          if (::inet_pton(AF_INET, raw.c_str(), &v4) == 1) {
-            char buf[INET_ADDRSTRLEN]{};
-            ::inet_ntop(AF_INET, &v4, buf, sizeof(buf));
-            normalized = buf;
-          } else if (::inet_pton(AF_INET6, raw.c_str(), &v6) == 1) {
-            char buf[INET6_ADDRSTRLEN]{};
-            ::inet_ntop(AF_INET6, &v6, buf, sizeof(buf));
-            normalized = buf;
-          } else {
-            normalized.reserve(raw.size());
-            for (const char c : raw) {
-              normalized.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
-            }
-            if (!normalized.empty() && normalized.back() == '.') {
-              normalized.pop_back();
-            }
-            if (normalized.empty()) {
-              out_.At(leaf.file, item,
-                      std::format("{}.names[{}] is not a valid DNS name", prefix, n));
-              continue;
-            }
-          }
-          if (!seen_names.insert(normalized).second) {
+          if (!seen_names.insert(*normalized).second) {
             out_.At(leaf.file, item,
                     std::format("duplicate TLS certificate assignment for \"{}\"; each name may "
                                 "belong to at most one [[tls.certificate]] entry (D-065)",
-                                normalized));
+                                *normalized));
             continue;
           }
-          entry.names.push_back(std::move(normalized));
+          entry.names.push_back(std::move(*normalized));
         }
       }
 
@@ -1395,6 +1589,69 @@ class Validator {
     peer_scopes_[id] = text->get();
   }
 
+  void ClientAlias(const Entry& leaf, const std::string& alias, const toml::node& value) {
+    const std::string key = KeyText({"client", "aliases", alias});
+    if (!IsModelName(alias)) {
+      out_.At(leaf.file, value,
+              std::format("{}: alias name must be 1-{} characters of a-z, 0-9, '.', '_' and '-', "
+                          "starting with a letter or digit",
+                          key, kMaxModelName));
+      return;
+    }
+    const auto* text = value.as_string();
+    if (text == nullptr) {
+      out_.At(leaf.file, value, std::format("{} must be a string, not {}", key, TypeName(value)));
+      return;
+    }
+    if (!IsModelName(text->get())) {
+      out_.At(leaf.file, value,
+              std::format("{}: target must be 1-{} characters of a-z, 0-9, '.', '_' and '-', "
+                          "starting with a letter or digit",
+                          key, kMaxModelName));
+      return;
+    }
+    client_aliases_[alias] = text->get();
+  }
+
+  std::optional<std::vector<std::string>> ParseAllowedHosts(const Entry& leaf,
+                                                            const std::string& key) {
+    const toml::node& node = *leaf.node;
+    const auto* array = node.as_array();
+    if (array == nullptr) {
+      out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
+      return std::nullopt;
+    }
+    if (array->size() > kMaxCorsOrigins) {
+      out_.At(leaf, std::format("{} must hold at most {} hosts, not {}", key, kMaxCorsOrigins,
+                                array->size()));
+      return std::nullopt;
+    }
+    std::vector<std::string> hosts;
+    hosts.reserve(array->size());
+    bool ok = true;
+    for (std::size_t i = 0; i < array->size(); ++i) {
+      const auto* text = (*array)[i].as_string();
+      if (text == nullptr) {
+        out_.At(leaf,
+                std::format("{}[{}] must be a string, not {}", key, i, TypeName((*array)[i])));
+        ok = false;
+        continue;
+      }
+      const std::string& s = text->get();
+      if (s.empty() || s.size() > kMaxCorsOriginBytes || base::Printable(s) != s ||
+          s.find(' ') != std::string::npos || s.find('/') != std::string::npos) {
+        out_.At(leaf, std::format("{}[{}] must be a valid host name", key, i));
+        ok = false;
+        continue;
+      }
+      hosts.push_back(s);
+    }
+    if (!ok) {
+      return std::nullopt;
+    }
+    return hosts;
+  }
+
   // A model's table or key was seen: its entry (for problems about the
   // model as a whole, the first place it appears), and its name checked
   // once.
@@ -1458,6 +1715,10 @@ class Validator {
       return;
     }
     model.set.emplace_back(spec, &leaf);
+    if (spec->key == "enabled") {
+      model.entry.enabled = std::get<bool>(*value);
+      return;
+    }
     if (spec->type == ModelKeyType::kId || spec->type == ModelKeyType::kPath) {
       const std::string& text = std::get<std::string>(*value);
       if (spec->key == "artifact") {
@@ -1717,6 +1978,35 @@ class Validator {
     }
     config.client.port = client_port_.value_or(kDefaultClientPort);
     Client(config.client);
+    {
+      std::set<std::string, std::less<>> model_names;
+      for (const ModelEntry& m : config.models) {
+        model_names.insert(m.name);
+      }
+      for (const auto& [alias, target] : config.client.aliases) {
+        (void)target;
+        if (model_names.contains(alias)) {
+          KeyProblem({"client", "aliases", alias},
+                     std::format("client.aliases.{} collides with configured [models.{}]", alias,
+                                 alias));
+        }
+      }
+      for (const auto& [alias, target] : config.client.aliases) {
+        (void)target;
+        std::set<std::string, std::less<>> visiting;
+        std::string_view cur = alias;
+        for (auto it = config.client.aliases.find(std::string(cur));
+             it != config.client.aliases.end();
+             it = config.client.aliases.find(std::string(cur))) {
+          if (!visiting.insert(std::string(cur)).second) {
+            KeyProblem({"client", "aliases", alias},
+                       std::format("client.aliases.{} forms an alias cycle", alias));
+            break;
+          }
+          cur = it->second;
+        }
+      }
+    }
     for (ModelEntry& m : config.models) {
       m.switching = SwitchingOf(config.client.switching, m);
     }
@@ -1758,9 +2048,15 @@ class Validator {
     config.tls.local_ca = tls_local_ca_.value_or(true);
     config.tls.expiry_warning_days =
         tls_expiry_warning_days_.value_or(kDefaultTlsExpiryWarningDays);
+    config.tls.extra_names = tls_extra_names_;
     if (tls_certificates_) {
       config.tls.certificates = std::move(*tls_certificates_);
     }
+    config.tailscale.mode = tailscale_mode_;
+    config.tailscale.https_port = tailscale_https_port_.value_or(kDefaultTailscaleHttpsPort);
+    config.tailscale.service = tailscale_service_;
+    config.service.auto_update = service_auto_update_.value_or(true);
+    config.service.update_channel = service_update_channel_;
     if (management_bind_) {
       config.management.bind = std::move(*management_bind_);
     }
@@ -1878,6 +2174,9 @@ class Validator {
     client.api_keys = api_keys_;
     client.api_key_file = PathValue({"client", "api_key_file"});
     client.cors_allowed_origins = cors_allowed_origins_;
+    client.default_model = client_default_model_;
+    client.aliases = client_aliases_;
+    client.allowed_hosts = client_allowed_hosts_;
     if (std::ranges::find(client.cors_allowed_origins, "*") != client.cors_allowed_origins.end()) {
       const bool has_auth = !client.api_keys.empty() || client.api_key_file.has_value();
       const bool loopback_only = std::ranges::all_of(client.bind, [](const BindEntry& b) {
@@ -2012,6 +2311,9 @@ class Validator {
       MidConversationSystemPolicy::kRewrite;
   std::vector<std::string> api_keys_;
   std::vector<std::string> cors_allowed_origins_;
+  std::string client_default_model_;
+  std::map<std::string, std::string> client_aliases_;
+  std::vector<std::string> client_allowed_hosts_;
   std::optional<std::uint32_t> retention_hours_;
   std::optional<std::uint32_t> spill_budget_gib_;
   std::optional<bool> keep_across_restart_;
@@ -2020,7 +2322,13 @@ class Validator {
   std::optional<double> pressure_stall_percent_;
   std::optional<bool> tls_local_ca_;
   std::optional<std::uint32_t> tls_expiry_warning_days_;
+  std::vector<std::string> tls_extra_names_;
   std::optional<std::vector<TlsCertificateConfig>> tls_certificates_;
+  TailscaleMode tailscale_mode_ = TailscaleMode::kOff;
+  std::optional<std::uint16_t> tailscale_https_port_;
+  std::string tailscale_service_;
+  std::optional<bool> service_auto_update_;
+  UpdateChannel service_update_channel_ = UpdateChannel::kBeta;
   std::optional<std::vector<BindEntry>> management_bind_;
   std::optional<std::uint16_t> management_port_;
   std::vector<std::string> management_allowed_hosts_;
@@ -2066,6 +2374,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kPath,
      .setting = false,
      .summary = "a chat template overriding the artifact's own"},
+    {.key = "enabled",
+     .type = ModelKeyType::kBool,
+     .kinds = kArtifactModels | kCompositionModels,
+     .setting = false,
+     .summary = "whether this model is enabled for serving"},
     // Also a composite pipeline's: its token stage's (a decision model's
     // backbone), as its LLM artifact's would be.
     {.key = "context",

@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,15 +29,18 @@
 
 #include "base/build_info.h"
 #include "base/check.h"
+#include "base/json.h"
 #include "base/report.h"
 #include "base/sha256.h"
 #include "base/work_pulse.h"
 #include "chat/chat.h"
+#include "config/api_keys.h"
 #include "config/node_config.h"
 #include "config/storage_roles.h"
 #include "management/jobs.h"
 #include "management/server.h"
 #include "platform/event_loop.h"
+#include "platform/files.h"
 #include "platform/host_probe.h"
 #include "platform/interfaces.h"
 #include "platform/job.h"
@@ -176,6 +180,126 @@ std::expected<api::Listening, std::string> ResolveManagementBind(
     return std::unexpected("[management] bind resolves to no address to listen on");
   }
   return listening;
+}
+
+std::expected<std::vector<config::ApiKeyEntry>, std::string> LoadClientKeyEntries(
+    const config::ClientConfig& client) {
+  std::vector<config::ApiKeyEntry> entries;
+  entries.reserve(client.api_keys.size());
+  for (const std::string& inline_key : client.api_keys) {
+    if (entries.size() >= config::kMaxApiKeys) {
+      return std::unexpected(
+          std::format("[client] api_keys exceeds maximum of {} API keys", config::kMaxApiKeys));
+    }
+    entries.push_back(config::ApiKeyEntry{
+        .id = {}, .role = config::KeyRole::kInference, .secret = inline_key, .label = {}});
+  }
+  if (!client.api_key_file) {
+    return entries;
+  }
+  auto file_entries = config::LoadApiKeyEntries(*client.api_key_file);
+  if (!file_entries) {
+    return std::unexpected(
+        std::format("[client] api_key_file {}: {}", client.api_key_file->string(),
+                    file_entries.error()));
+  }
+  if (entries.size() + file_entries->size() > config::kMaxApiKeys) {
+    return std::unexpected(std::format("[client] api_key_file {} exceeds maximum of {} API keys",
+                                       client.api_key_file->string(), config::kMaxApiKeys));
+  }
+  for (config::ApiKeyEntry& entry : *file_entries) {
+    entries.push_back(std::move(entry));
+  }
+  return entries;
+}
+
+api::KeyScopeResolver MakeKeyScopeResolver(std::vector<config::ApiKeyEntry> entries,
+                                           bool auth_required) {
+  if (entries.empty()) {
+    if (!auth_required) {
+      return {};
+    }
+    // Keep auth enabled and reject every credential (e.g. after revoking the
+    // last key in api_key_file).
+    return [](std::string_view) -> std::optional<api::AuthScope> { return std::nullopt; };
+  }
+  auto shared = std::make_shared<const std::vector<config::ApiKeyEntry>>(std::move(entries));
+  return [shared](std::string_view presented_key) -> std::optional<api::AuthScope> {
+    const auto matched = config::MatchApiKey(*shared, presented_key);
+    if (!matched) {
+      return std::nullopt;
+    }
+    return *matched == config::KeyRole::kAdmin ? api::AuthScope::kAdmin
+                                               : api::AuthScope::kInference;
+  };
+}
+
+void AppendUnique(std::vector<std::string>& out, std::string_view value) {
+  if (value.empty()) return;
+  if (std::ranges::find(out, value) == out.end()) {
+    out.emplace_back(value);
+  }
+}
+
+std::optional<std::string> TailnetDomainFromNames(std::span<const std::string> names) {
+  constexpr std::string_view kTsNet = ".ts.net";
+  for (const std::string& raw : names) {
+    std::string lower = raw;
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+      return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    });
+    while (lower.ends_with('.')) lower.pop_back();
+    if (!lower.ends_with(kTsNet)) continue;
+    const std::string_view stem = std::string_view(lower).substr(0, lower.size() - kTsNet.size());
+    const std::size_t prev_dot = stem.rfind('.');
+    const std::string_view tailnet =
+        prev_dot == std::string_view::npos ? stem : stem.substr(prev_dot + 1);
+    if (!tailnet.empty()) {
+      return std::format("{}.ts.net", tailnet);
+    }
+  }
+  return std::nullopt;
+}
+
+std::expected<management::InstallJobRequest, api::Error> ParseInstallJobRequest(
+    std::string_view body) {
+  const auto bad = [](std::string message) -> api::Error {
+    return api::Error{.status = 400,
+                      .type = "invalid_request_error",
+                      .message = std::move(message),
+                      .param = {},
+                      .code = {}};
+  };
+  auto doc = base::json::Parse(body);
+  if (!doc || !doc->root().is_object()) {
+    return std::unexpected(bad("install request body must be a JSON object"));
+  }
+  const base::json::Value& root = doc->root();
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string_view key = root.key(i);
+    if (key == "endpoint" || key == "archive" || key == "config") {
+      return std::unexpected(
+          bad(std::format("field '{}' is not permitted on the front-door install route", key)));
+    }
+    if (key != "repo" && key != "quant" && key != "conflict_key") {
+      return std::unexpected(bad(std::format("unknown field '{}' in install request", key)));
+    }
+  }
+  const auto repo = root.find("repo");
+  if (!repo || !repo->is_string() || repo->string().empty()) {
+    return std::unexpected(bad("install request requires non-empty string 'repo'"));
+  }
+  management::InstallJobRequest req;
+  req.repo_spec = std::string(repo->string());
+  if (const auto q = root.find("quant"); q && !q->is_null()) {
+    if (!q->is_string()) return std::unexpected(bad("install 'quant' must be a string"));
+    req.quant = std::string(q->string());
+  }
+  if (const auto ck = root.find("conflict_key"); ck && !ck->is_null()) {
+    if (!ck->is_string()) return std::unexpected(bad("install 'conflict_key' must be a string"));
+    req.conflict_key = std::string(ck->string());
+  }
+  return req;
 }
 
 std::expected<std::string, std::string> ReadManagementAuthToken(const std::filesystem::path& path) {
@@ -329,6 +453,65 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     std::vector<management::ArtifactLeaseTracker::Lease> active_artifact_leases;
     std::optional<management::JobManager> mgmt_jobs;
     std::optional<management::ManagementServer> mgmt_server;
+    const std::filesystem::path config_path = serving.config_path;
+    const std::filesystem::path anchor_path = serving.anchor_path;
+    const bool config_optional = serving.config_optional;
+    std::mutex reload_mu;
+    const auto do_reload = [&reload_mu, &http, &config, config_path, anchor_path, config_optional,
+                            log]() -> management::NodeReply {
+      const std::scoped_lock lock(reload_mu);
+      if (!http.has_value()) {
+        return std::unexpected(
+            management::NodeRefusal{.status = 503, .message = "front-door server not running"});
+      }
+      const config::NodeConfig* active = &config;
+      std::optional<config::NodeConfig> reloaded;
+      if (!config_path.empty()) {
+        auto loaded = config::LoadNodeConfig(config::LoadOptions{
+            .main_file = config_path,
+            .main_file_optional = config_optional,
+            .anchor = anchor_path.empty() ? std::filesystem::path(config::kDefaultAnchor)
+                                          : anchor_path});
+        if (!loaded) {
+          std::string msg = "failed to reload node config";
+          if (!loaded.error().empty()) {
+            msg += ": " + config::FormatDiagnostic(loaded.error().front());
+          }
+          Say(log, std::format("reload warning: {} (keeping previous config)", msg));
+          return std::unexpected(management::NodeRefusal{.status = 400, .message = std::move(msg)});
+        }
+        reloaded = std::move(*loaded);
+        active = &*reloaded;
+      }
+      const std::string tls_summary = http->ReloadTls();
+      api::Server::DynamicOptions dyn;
+      auto keys = LoadClientKeyEntries(active->client);
+      if (!keys) {
+        Say(log, std::format("reload warning: {} (keeping previous API keys)", keys.error()));
+        return std::unexpected(
+            management::NodeRefusal{.status = 500, .message = keys.error()});
+      }
+      const bool auth_required =
+          !active->client.api_keys.empty() || active->client.api_key_file.has_value();
+      const std::size_t key_count = keys->size();
+      dyn.key_scope_resolver = MakeKeyScopeResolver(std::move(*keys), auth_required);
+      dyn.cors_allowed_origins = active->client.cors_allowed_origins;
+      std::vector<std::string> extra_hosts;
+      for (const std::string& h : active->client.allowed_hosts) AppendUnique(extra_hosts, h);
+      for (const std::string& h : active->tls.extra_names) AppendUnique(extra_hosts, h);
+      dyn.allowed_hosts = std::move(extra_hosts);
+      dyn.default_model = active->client.default_model;
+      dyn.model_aliases = active->client.aliases;
+      http->ReloadDynamicOptions(std::move(dyn));
+      Say(log, std::format("reloaded live configuration (tls: {}, api_keys_reloaded={}, "
+                           "cors_origins={})",
+                           tls_summary, key_count, active->client.cors_allowed_origins.size()));
+      std::string tls_quoted;
+      base::json::AppendQuoted(tls_summary, tls_quoted);
+      return std::format(
+          "{{\"status\":\"reloaded\",\"tls\":{},\"cors_origins\":{}}}\n", tls_quoted,
+          active->client.cors_allowed_origins.size());
+    };
     if (started) {
       if (!roles.spill.empty()) {
         if (auto key_ok = api::InitPersistentReasoningSigningKey(roles.spill); !key_ok) {
@@ -363,7 +546,6 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         unauthenticated = std::move(listening->unauthenticated);
       }
       const std::vector<config::ClientEndpoint> endpoints = options.bind;
-      const std::string names = HostNames(options.hosts);
       const config::ClientConfig& client = config.client;
       const auto seconds = [](std::optional<std::uint32_t> s) {
         return s ? std::optional<std::chrono::milliseconds>(std::chrono::seconds(*s))
@@ -398,54 +580,23 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             .starvation_bound = std::chrono::seconds(client.starvation_bound_seconds)};
       };
       options.switching = rules(client.switching);
+      std::vector<config::ModelEntry> enabled_models;
       for (const config::ModelEntry& model : config.models) {
+        if (!model.enabled) continue;
+        enabled_models.push_back(model);
         options.model_switching.insert_or_assign(model.name, rules(model.switching));
         if (model.background_only()) {
           options.background_models.insert(model.name);
         }
       }
-      options.api_keys = client.api_keys;
-      if (started && client.api_key_file) {
-        std::ifstream kf(*client.api_key_file);
-        if (!kf) {
-          started = std::unexpected(std::format("could not open [client] api_key_file {}",
-                                                client.api_key_file->string()));
-        } else {
-          std::size_t loaded = 0;
-          std::string line;
-          while (std::getline(kf, line)) {
-            while (!line.empty() &&
-                   (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-              line.pop_back();
-            }
-            std::size_t start = 0;
-            while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) {
-              ++start;
-            }
-            const std::string_view trimmed = std::string_view(line).substr(start);
-            if (!trimmed.empty() && trimmed.front() != '#') {
-              if (trimmed.size() > config::kMaxApiKeyBytes || base::Printable(trimmed) != trimmed) {
-                started =
-                    std::unexpected(std::format("[client] api_key_file {} contains an invalid key",
-                                                client.api_key_file->string()));
-                break;
-              }
-              if (options.api_keys.size() >= config::kMaxApiKeys) {
-                started = std::unexpected(
-                    std::format("[client] api_key_file {} exceeds maximum of {} API keys",
-                                client.api_key_file->string(), config::kMaxApiKeys));
-                break;
-              }
-              options.api_keys.emplace_back(trimmed);
-              ++loaded;
-            }
-          }
-          if (started && loaded == 0) {
-            started = std::unexpected(std::format("[client] api_key_file {} contains no API keys",
-                                                  client.api_key_file->string()));
-          }
-        }
+      const bool auth_required = !client.api_keys.empty() || client.api_key_file.has_value();
+      if (auto loaded_keys = LoadClientKeyEntries(client); !loaded_keys) {
+        started = std::unexpected(loaded_keys.error());
+      } else {
+        options.key_scope_resolver = MakeKeyScopeResolver(std::move(*loaded_keys), auth_required);
       }
+      options.default_model = client.default_model;
+      options.model_aliases = client.aliases;
       for (const std::string& origin : client.cors_allowed_origins) {
         options.hosts.AddCorsOrigin(origin);
       }
@@ -505,62 +656,90 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                            client.stall_seconds, fails ? " (and fail requests)" : "",
                            std::chrono::duration_cast<std::chrono::seconds>(hang).count()));
       options.log = log;
+      options.hosts.AddAllowedHosts(config.client.allowed_hosts);
+      options.hosts.AddAllowedHosts(config.tls.extra_names);
       for (const config::TlsCertificateConfig& cert_cfg : config.tls.certificates) {
         for (const std::string& cert_name : cert_cfg.names) {
           options.hosts.AddName(cert_name);
         }
       }
-      if (started) {
-        std::vector<std::string> non_loopback_ips;
-        bool has_non_loopback = false;
-        for (const config::ClientEndpoint& ep : options.bind) {
-          if (!api::IsLoopbackHost(ep.address)) {
-            has_non_loopback = true;
-            if (ep.address != "0.0.0.0" && ep.address != "::") {
-              non_loopback_ips.push_back(ep.address);
-            }
-          }
-        }
-        if (has_non_loopback) {
-          auto tls_log = [log](tls::LogSeverity sev, std::string_view msg) {
-            const char* tag = sev == tls::LogSeverity::kError
-                                  ? "TLS ERROR"
-                                  : (sev == tls::LogSeverity::kWarn ? "TLS WARN" : "TLS");
-            Say(log, std::format("{}: {}", tag, msg));
-          };
-          auto tls_ctx =
-              tls::ServerContext::Create(config.tls, config.storage.state, options.hosts.names(),
-                                         non_loopback_ips, std::move(tls_log));
-          if (!tls_ctx) {
-            started = std::unexpected(
-                std::format("front-door TLS initialization failed: {}", tls_ctx.error()));
+      std::vector<std::string> non_loopback_ips;
+      bool has_non_loopback = false;
+      bool has_wildcard = false;
+      for (const config::ClientEndpoint& ep : options.bind) {
+        if (!api::IsLoopbackHost(ep.address)) {
+          has_non_loopback = true;
+          if (ep.address == "0.0.0.0" || ep.address == "::") {
+            has_wildcard = true;
           } else {
-            options.tls = std::move(*tls_ctx);
+            AppendUnique(non_loopback_ips, ep.address);
           }
         }
       }
-      if (started) {
-        http.emplace(*backend, std::move(options));
-        if (auto ports = http->Listen(); !ports) {
-          started = std::unexpected(std::format("the chat route cannot listen: {}", ports.error()));
+      platform::NodeIdentity identity;
+      const bool need_identity = has_non_loopback || !config.tailscale.service.empty();
+      if (need_identity) {
+        identity = platform::DiscoverNodeIdentity(kLookupBudget);
+      }
+      std::optional<std::string> tailscale_service_fqdn;
+      if (!config.tailscale.service.empty()) {
+        auto tailnet = TailnetDomainFromNames(identity.tailscale_dns_names);
+        if (!tailnet) {
+          tailnet = TailnetDomainFromNames(options.hosts.names());
+        }
+        if (tailnet) {
+          tailscale_service_fqdn = std::format("{}.{}", config.tailscale.service, *tailnet);
+          options.hosts.AddName(*tailscale_service_fqdn);
+        }
+      }
+      if (started && has_non_loopback) {
+        if (has_wildcard) {
+          for (const std::string& ip : identity.non_loopback_ips) {
+            AppendUnique(non_loopback_ips, ip);
+          }
+        }
+        std::vector<std::string> local_ca_dns;
+        for (const std::string& name : options.hosts.names()) AppendUnique(local_ca_dns, name);
+        AppendUnique(local_ca_dns, identity.short_hostname);
+        AppendUnique(local_ca_dns, identity.canonical_fqdn);
+        for (const std::string& name : identity.ptr_fqdns) AppendUnique(local_ca_dns, name);
+        for (const std::string& name : identity.search_domain_fqdns) {
+          AppendUnique(local_ca_dns, name);
+        }
+        for (const std::string& name : identity.tailscale_dns_names) {
+          AppendUnique(local_ca_dns, name);
+        }
+        for (const std::string& name : config.tls.extra_names) AppendUnique(local_ca_dns, name);
+        if (tailscale_service_fqdn) AppendUnique(local_ca_dns, *tailscale_service_fqdn);
+        auto tls_log = [log](tls::LogSeverity sev, std::string_view msg) {
+          const char* tag = sev == tls::LogSeverity::kError
+                                ? "TLS ERROR"
+                                : (sev == tls::LogSeverity::kWarn ? "TLS WARN" : "TLS");
+          Say(log, std::format("{}: {}", tag, msg));
+        };
+        auto tls_ctx = tls::ServerContext::Create(config.tls, config.storage.state, local_ca_dns,
+                                                  non_loopback_ips, std::move(tls_log));
+        if (!tls_ctx) {
+          started = std::unexpected(
+              std::format("front-door TLS initialization failed: {}", tls_ctx.error()));
         } else {
-          std::string where;
-          for (std::size_t i = 0; i < endpoints.size() && i < ports->size(); ++i) {
-            const config::ClientEndpoint& e = endpoints[i];
-            where += std::format("{}{}{}{}:{}", where.empty() ? "" : ", ", e.ipv6 ? "[" : "",
-                                 e.address, e.ipv6 ? "]" : "", (*ports)[i]);
-          }
-          Say(log, std::format("the chat route listens on {} (/v1/chat/completions, /v1/models); "
-                               "Host names accepted besides loopback: {}",
-                               where, names));
-          for (const std::string& line : unauthenticated) {
-            Say(log, line);
-          }
+          options.tls = std::move(*tls_ctx);
+          const std::weak_ptr<tls::ServerContext> tls_weak = options.tls;
+          options.local_ca_pem_provider = [tls_weak]() -> std::string {
+            const auto ctx = tls_weak.lock();
+            if (!ctx) return {};
+            const std::filesystem::path ca_path = ctx->LocalCaCertPath();
+            if (ca_path.empty()) return {};
+            if (auto pem = platform::ReadSmallFile(ca_path, std::size_t{256} << 10U)) {
+              return *pem;
+            }
+            return ctx->LocalCaPem();
+          };
         }
       }
       if (started && !config.management.bind.empty()) {
         mgmt_leases.emplace();
-        if (auto leases = management::AcquireConfiguredArtifactLeases(config.models, *mgmt_leases,
+        if (auto leases = management::AcquireConfiguredArtifactLeases(enabled_models, *mgmt_leases,
                                                                       roles.installed);
             !leases) {
           started = std::unexpected(
@@ -586,6 +765,113 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         } else if (*recovered > 0) {
           Say(log,
               std::format("management: settled {} crashed job(s) on startup recovery", *recovered));
+        }
+      }
+      if (started) {
+        options.unload_model = [&http](std::string_view model)
+            -> std::expected<std::string, api::Error> {
+          if (!http) {
+            return std::unexpected(api::Error{.status = 503,
+                                              .type = "server_error",
+                                              .message = "front-door server not running",
+                                              .param = {},
+                                              .code = {}});
+          }
+          std::string body = "{\"model\":";
+          base::json::AppendQuoted(model, body);
+          body += "}";
+          return http->AskNode("unload", body);
+        };
+        options.reload_config = [do_reload]() -> std::expected<std::string, api::Error> {
+          auto reply = do_reload();
+          if (!reply) {
+            return std::unexpected(api::Error{.status = reply.error().status,
+                                              .type = reply.error().status >= 500
+                                                          ? "server_error"
+                                                          : "invalid_request_error",
+                                              .message = reply.error().message,
+                                              .param = {},
+                                              .code = {}});
+          }
+          return std::move(*reply);
+        };
+        if (mgmt_jobs && mgmt_leases) {
+          management::JobManager* const jobs_ptr = &*mgmt_jobs;
+          management::ArtifactLeaseTracker* const leases_ptr = &*mgmt_leases;
+          const std::filesystem::path installed_dir = roles.installed;
+          options.submit_install_job = [jobs_ptr](std::string_view body)
+              -> std::expected<std::string, api::Error> {
+            auto parsed = ParseInstallJobRequest(body);
+            if (!parsed) return std::unexpected(parsed.error());
+            auto submitted = jobs_ptr->SubmitInstallJob(*parsed);
+            if (!submitted) {
+              return std::unexpected(api::Error{.status = 400,
+                                                .type = "invalid_request_error",
+                                                .message = submitted.error(),
+                                                .param = {},
+                                                .code = {}});
+            }
+            return management::SerializeJobRecord(*submitted);
+          };
+          options.list_jobs = [jobs_ptr]() -> std::expected<std::string, api::Error> {
+            const auto all = jobs_ptr->ListJobs();
+            std::string out = "{\"jobs\":[";
+            for (std::size_t i = 0; i < all.size(); ++i) {
+              if (i > 0) out += ',';
+              std::string rec = management::SerializeJobRecord(all[i]);
+              if (!rec.empty() && rec.back() == '\n') rec.pop_back();
+              out += rec;
+            }
+            out += "]}\n";
+            return out;
+          };
+          options.get_job = [jobs_ptr](std::string_view job_id)
+              -> std::expected<std::string, api::Error> {
+            auto job = jobs_ptr->GetJob(job_id);
+            if (!job) {
+              return std::unexpected(api::Error{.status = 404,
+                                                .type = "not_found_error",
+                                                .message = "job not found",
+                                                .param = {},
+                                                .code = {}});
+            }
+            return management::SerializeJobRecord(*job);
+          };
+          options.delete_model = [installed_dir, leases_ptr](std::string_view artifact_id)
+              -> std::expected<std::string, api::Error> {
+            auto removed = management::RemoveArtifactQuiesced(
+                installed_dir, artifact_id, *leases_ptr, std::chrono::seconds(5));
+            if (!removed) {
+              const int code = removed.error().ends_with("not found in store") ? 404 : 409;
+              return std::unexpected(api::Error{.status = code,
+                                                .type = code == 404 ? "not_found_error"
+                                                                    : "conflict_error",
+                                                .message = removed.error(),
+                                                .param = {},
+                                                .code = {}});
+            }
+            std::string quoted_id;
+            base::json::AppendQuoted(artifact_id, quoted_id);
+            return std::format("{{\"removed\":{}}}\n", quoted_id);
+          };
+        }
+        const std::string accepted_hosts = HostNames(options.hosts);
+        http.emplace(*backend, std::move(options));
+        if (auto ports = http->Listen(); !ports) {
+          started = std::unexpected(std::format("the chat route cannot listen: {}", ports.error()));
+        } else {
+          std::string where;
+          for (std::size_t i = 0; i < endpoints.size() && i < ports->size(); ++i) {
+            const config::ClientEndpoint& e = endpoints[i];
+            where += std::format("{}{}{}{}:{}", where.empty() ? "" : ", ", e.ipv6 ? "[" : "",
+                                 e.address, e.ipv6 ? "]" : "", (*ports)[i]);
+          }
+          Say(log, std::format("the chat route listens on {} (/v1/chat/completions, /v1/models); "
+                               "Host names accepted besides loopback: {}",
+                               where, accepted_hosts));
+          for (const std::string& line : unauthenticated) {
+            Say(log, line);
+          }
         }
       }
       if (started && !config.management.bind.empty()) {
@@ -636,6 +922,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           // driver at its next unit boundary, however long the unit runs
           // (D-102), on a management worker of the query's own; refused
           // once the runtime stops (CloseNodeQueries below).
+          mgmt_cfg.reload_provider = do_reload;
           mgmt_cfg.node = [&http](std::string_view route,
                                   std::string_view body) -> management::NodeReply {
             auto answered = http->AskNode(route, body);
@@ -693,9 +980,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             if (signo == SIGCHLD) {
               (void)platform::ReapExited();
             } else if (signo == SIGHUP) {
-              Say(log,
-                  "the configuration is read only at startup; restart the runtime to apply a "
-                  "change");
+              (void)do_reload();
             } else {
               stop = true;
             }
@@ -703,8 +988,9 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           return stop;
         };
         auto ran = http->Run(signals.descriptor(), on_wake);
+        http->ClearControlCallbacks();
+        http->CloseNodeQueries();  // no node worker outlives the driver
         if (mgmt_server) {
-          http->CloseNodeQueries();  // no node worker outlives the driver
           mgmt_server->Stop();
           mgmt_server.reset();
         }
@@ -732,9 +1018,12 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         }
       }
     }
+    if (http) {
+      http->ClearControlCallbacks();
+      http->CloseNodeQueries();
+    }
     if (mgmt_server) {
       // A path where Run never ran (no signal watch): its node workers end.
-      if (http) http->CloseNodeQueries();
       mgmt_server->Stop();
       mgmt_server.reset();
     }

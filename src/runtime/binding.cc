@@ -140,7 +140,13 @@ bool InTailnetRange(const platform::InterfaceAddress& a) {
 
 void HostGuard::AddName(std::string_view name) {
   std::string lowered = Lowered(name);
-  if (IsHostName(lowered) && std::ranges::find(names_, lowered) == names_.end()) {
+  if (!IsHostName(lowered)) {
+    return;
+  }
+  if (std::ranges::find(base_names_, lowered) == base_names_.end()) {
+    base_names_.push_back(lowered);
+  }
+  if (std::ranges::find(names_, lowered) == names_.end()) {
     names_.push_back(std::move(lowered));
   }
 }
@@ -148,6 +154,11 @@ void HostGuard::AddName(std::string_view name) {
 void HostGuard::AddAddress(bool ipv6, const std::array<std::uint8_t, 16>& bytes) {
   Address address{.ipv6 = ipv6, .bytes = {}};
   std::ranges::copy_n(bytes.begin(), ipv6 ? 16 : 4, address.bytes.begin());
+  if (std::ranges::none_of(base_addresses_, [&](const Address& a) {
+        return a.ipv6 == address.ipv6 && a.bytes == address.bytes;
+      })) {
+    base_addresses_.push_back(address);
+  }
   if (std::ranges::none_of(addresses_, [&](const Address& a) {
         return a.ipv6 == address.ipv6 && a.bytes == address.bytes;
       })) {
@@ -195,6 +206,56 @@ void HostGuard::AddCorsOrigin(std::string_view origin) {
   if (std::ranges::find(cors_origins_, normalized) == cors_origins_.end()) {
     cors_origins_.push_back(std::move(normalized));
   }
+}
+
+void HostGuard::ReplaceCorsOrigins(std::span<const std::string> origins) {
+  cors_origins_.clear();
+  cors_wildcard_configured_ = false;
+  for (const std::string& origin : origins) {
+    AddCorsOrigin(origin);
+  }
+}
+
+void HostGuard::AddAllowedHosts(std::span<const std::string> hosts) {
+  for (const std::string& raw : hosts) {
+    std::string_view trimmed = raw;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+      trimmed.remove_prefix(1);
+    }
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) {
+      trimmed.remove_suffix(1);
+    }
+    if (trimmed.empty()) continue;
+    const auto auth = SplitAuthority(trimmed);
+    const std::string_view host = auth ? auth->host : trimmed;
+    const bool bracketed = auth ? auth->bracketed : false;
+    if (const auto addr = ParseAddress(host, bracketed)) {
+      Address address{.ipv6 = addr->first, .bytes = {}};
+      std::ranges::copy_n(addr->second.begin(), addr->first ? 16 : 4, address.bytes.begin());
+      const bool is_any =
+          addr->first ? (std::memcmp(addr->second.data(), &in6addr_any, 16) == 0)
+                      : (addr->second[0] == 0 && addr->second[1] == 0 && addr->second[2] == 0 &&
+                         addr->second[3] == 0);
+      if (!is_any && std::ranges::none_of(addresses_, [&](const Address& a) {
+            return a.ipv6 == address.ipv6 && a.bytes == address.bytes;
+          })) {
+        addresses_.push_back(address);
+      }
+      continue;
+    }
+    if (!bracketed) {
+      std::string lowered = Lowered(host);
+      if (IsHostName(lowered) && std::ranges::find(names_, lowered) == names_.end()) {
+        names_.push_back(std::move(lowered));
+      }
+    }
+  }
+}
+
+void HostGuard::ReplaceAllowedHosts(std::span<const std::string> hosts) {
+  names_ = base_names_;
+  addresses_ = base_addresses_;
+  AddAllowedHosts(hosts);
 }
 
 bool HostGuard::MatchesConfiguredCorsOrigin(std::string_view origin) const {
@@ -438,6 +499,19 @@ Listening ResolveListening(const config::ClientConfig& client,
       return w.ipv6 == e.ipv6 && w.port == e.port;
     });
   });
+  // Even on loopback-only bind (e.g. `tailscale serve` proxying to
+  // 127.0.0.1:<port>), allow this node's own verified MagicDNS `.ts.net` name
+  // and short label without adding tailnet listen endpoints.
+  if (!tailnet_named && !tailnet.empty()) {
+    for (const platform::InterfaceAddress& a : tailnet) {
+      if (auto name = lookup(a); name && name->ends_with(".ts.net")) {
+        out.hosts.AddName(*name);
+        out.hosts.AddName(std::string_view(*name).substr(0, name->find('.')));
+        tailnet_named = true;
+        break;
+      }
+    }
+  }
   return out;
 }
 

@@ -907,4 +907,280 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       any_decision ? "true" : "false", models.size());
 }
 
+namespace {
+
+bool ContainsCaseInsensitive(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  const auto lower = [](char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  };
+  return !std::ranges::search(haystack, needle, [&](char a, char b) {
+            return lower(a) == lower(b);
+          }).empty();
+}
+
+std::string_view FirstChatModelName(std::span<const ModelInfo> models) {
+  for (const ModelInfo& m : models) {
+    if (IsChatOnlyModel(m)) return m.name;
+  }
+  return {};
+}
+
+}  // namespace
+
+bool IsChatOnlyModel(const ModelInfo& model) {
+  return model.chat && !model.image && !model.video && !model.speech && !model.transcription &&
+         !model.embedding && !model.decision;
+}
+
+bool NeedsClaudeLocalAlias(std::string_view model_id) {
+  return !ContainsCaseInsensitive(model_id, "claude") &&
+         !ContainsCaseInsensitive(model_id, "anthropic");
+}
+
+std::string ClaudeLocalAliasFor(const ModelInfo& model) {
+  if (NeedsClaudeLocalAlias(model.name)) {
+    return std::string(kClaudeLocalAliasPrefix) + model.name;
+  }
+  return model.name;
+}
+
+std::vector<ModelInfo> FilterChatModels(std::span<const ModelInfo> models) {
+  std::vector<ModelInfo> out;
+  out.reserve(models.size());
+  for (const ModelInfo& m : models) {
+    if (IsChatOnlyModel(m)) {
+      out.push_back(m);
+    }
+  }
+  return out;
+}
+
+std::vector<ModelInfo> ClaudeAliasModels(std::span<const ModelInfo> models) {
+  std::vector<ModelInfo> out;
+  out.reserve(models.size());
+  for (const ModelInfo& m : models) {
+    if (!IsChatOnlyModel(m)) continue;
+    ModelInfo copy = m;
+    if (NeedsClaudeLocalAlias(copy.name)) {
+      const std::string real_name = copy.name;
+      const std::string real_display =
+          copy.display_name.empty() ? real_name : copy.display_name;
+      copy.name = std::string(kClaudeLocalAliasPrefix) + real_name;
+      copy.display_name = std::format("{} (local llmp: {})", real_display, real_name);
+    }
+    out.push_back(std::move(copy));
+  }
+  return out;
+}
+
+std::optional<std::string_view> ResolveClaudeLocalAlias(std::span<const ModelInfo> models,
+                                                        std::string_view requested_id) {
+  for (const ModelInfo& m : models) {
+    if (m.name == requested_id) return m.name;
+  }
+  if (!requested_id.starts_with(kClaudeLocalAliasPrefix)) {
+    return std::nullopt;
+  }
+  const std::string_view real_id = requested_id.substr(kClaudeLocalAliasPrefix.size());
+  for (const ModelInfo& m : models) {
+    if (m.name == real_id && IsChatOnlyModel(m) && NeedsClaudeLocalAlias(m.name)) {
+      return m.name;
+    }
+  }
+  return std::nullopt;
+}
+
+std::string McpServerCardJson(std::string_view base_url, std::string_view version,
+                              bool auth_required, bool mcp_available, std::size_t model_count) {
+  const std::string mcp_url = std::format("{}/mcp", base_url);
+  const std::string schemes = auth_required ? R"(["bearer"])" : "[]";
+  return std::format(
+      R"({{"serverInfo":{{"name":"llmpalooza","version":{}}},"protocolVersion":"2025-11-25",)"
+      R"("transport":{{"type":"streamable-http","url":{}}},"endpoint":"/mcp",)"
+      R"("authentication":{{"required":{},"schemes":{}}},)"
+      R"("capabilities":{{"tools":true,"resources":true,"prompts":false,"streaming":true}},)"
+      R"("mcp_available":{},"version":{},"models_count":{}}})",
+      Quoted(version), Quoted(mcp_url), auth_required ? "true" : "false", schemes,
+      mcp_available ? "true" : "false", Quoted(version), model_count);
+}
+
+std::string SkillMarkdown(std::string_view base_url, std::string_view version,
+                          std::span<const ModelInfo> models) {
+  const std::string_view chat_model = FirstChatModelName(models);
+  const std::string_view model_example = chat_model.empty() ? "<model>" : chat_model;
+  return std::format(
+      "---\n"
+      "name: llmpalooza\n"
+      "description: Live local inference and node control API for llmpalooza ({})\n"
+      "version: {}\n"
+      "---\n\n"
+      "# Llmpalooza API\n\n"
+      "Base URL: `{}`\n\n"
+      "Authentication: export `LLMP_API_KEY` (never embed raw keys in configs or prompts).\n\n"
+      "## Inference Routes\n\n"
+      "### List Models\n"
+      "```sh\n"
+      "curl -sS -H \"Authorization: Bearer $LLMP_API_KEY\" {}/v1/models\n"
+      "```\n\n"
+      "### Chat Completions\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}' \\\n"
+      "  {}/v1/chat/completions\n"
+      "```\n\n"
+      "### Responses API\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"{}\",\"input\":\"hello\"}}' \\\n"
+      "  {}/v1/responses\n"
+      "```\n\n"
+      "### Images\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<image-model>\",\"prompt\":\"a lighthouse\"}}' \\\n"
+      "  {}/v1/images/generations\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<image-model>\",\"prompt\":\"brighten sky\",\"image\":\"data:image/png;base64,...\"}}' \\\n"
+      "  {}/v1/images/edits\n"
+      "```\n\n"
+      "### Audio (Speech & Transcriptions)\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<tts-model>\",\"input\":\"hello\"}}' \\\n"
+      "  --output speech.wav {}/v1/audio/speech\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -F model=<stt-model> -F file=@clip.wav {}/v1/audio/transcriptions\n"
+      "```\n\n"
+      "### Video\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<video-model>\",\"prompt\":\"ocean waves\"}}' \\\n"
+      "  {}/v1/videos\n"
+      "```\n\n"
+      "### Decision (SystemOne)\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<decision-model>\",\"state\":\"...\",\"questions\":[]}}' \\\n"
+      "  {}/v1/systemone\n"
+      "```\n\n"
+      "### Embeddings\n"
+      "```sh\n"
+      "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
+      "  -H \"Content-Type: application/json\" \\\n"
+      "  -d '{{\"model\":\"<embedding-model>\",\"input\":[\"hello\"]}}' \\\n"
+      "  {}/v1/embeddings\n"
+      "```\n\n"
+      "## Control & Discovery (`/llmp/v1/*`)\n\n"
+      "- `GET {}/llmp/v1/status` — live node memory and residency status\n"
+      "- `POST {}/llmp/v1/warm` — warm model weights and optional conversation state\n"
+      "- `POST {}/llmp/v1/release` — unload a model or close a continuation\n"
+      "- `POST {}/llmp/v1/models/install` — submit an async model install job\n"
+      "- `GET {}/llmp/v1/jobs` / `GET {}/llmp/v1/jobs/{{id}}` — inspect jobs\n"
+      "- `GET {}/llmp/v1/client-config?client=<name>` — client setup snippet\n"
+      "- `DELETE {}/llmp/v1/models/{{id}}` — remove artifact (admin key required)\n",
+      base_url, version, base_url, base_url, model_example, base_url, model_example, base_url,
+      base_url, base_url, base_url, base_url, base_url, base_url, base_url, base_url, base_url,
+      base_url, base_url, base_url, base_url, base_url, base_url);
+}
+
+std::expected<std::string, Error> ClientConfigJson(std::string_view client,
+                                                   std::string_view base_url,
+                                                   std::span<const ModelInfo> models,
+                                                   bool auth_required) {
+  const std::string_view chat_model = FirstChatModelName(models);
+  const std::string_view model_name = chat_model.empty() ? "default" : chat_model;
+  std::string cli_cmd;
+  std::string config_json;
+  const std::string api_key_expr = auth_required ? "$LLMP_API_KEY" : "";
+  const std::string auth_placeholder = auth_required ? "env:LLMP_API_KEY" : "";
+
+  if (client == "opencode") {
+    cli_cmd = std::format(
+        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" opencode", base_url);
+    config_json = std::format(
+        R"({{"provider":{{"llmp":{{"npm":"@ai-sdk/openai-compatible","options":{{"baseURL":{},"apiKey":"{{env:LLMP_API_KEY}}"}}}}}}}})",
+        Quoted(std::format("{}/v1", base_url)));
+  } else if (client == "claude-code") {
+    std::string claude_model(model_name);
+    if (NeedsClaudeLocalAlias(claude_model)) {
+      claude_model = std::string(kClaudeLocalAliasPrefix) + claude_model;
+    }
+    cli_cmd = std::format(
+        "ANTHROPIC_BASE_URL={} ANTHROPIC_AUTH_TOKEN=\"${{LLMP_API_KEY}}\" claude --model {}",
+        base_url, claude_model);
+    config_json = std::format(
+        R"({{"env":{{"ANTHROPIC_BASE_URL":{},"ANTHROPIC_AUTH_TOKEN":"$LLMP_API_KEY","ANTHROPIC_MODEL":{}}}}})",
+        Quoted(base_url), Quoted(claude_model));
+  } else if (client == "codex") {
+    cli_cmd = std::format(
+        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" codex --model {}", base_url,
+        model_name);
+    config_json = std::format(
+        R"({{"model_provider":"llmp","model":{},"model_providers":{{"llmp":{{"name":"llmpalooza","base_url":{},"env_key":"LLMP_API_KEY","wire_api":"responses"}}}}}})",
+        Quoted(model_name), Quoted(std::format("{}/v1", base_url)));
+  } else if (client == "gemini") {
+    cli_cmd = std::format(
+        "GOOGLE_GEMINI_BASE_URL={} GEMINI_API_KEY=\"${{LLMP_API_KEY}}\" gemini --model {}",
+        base_url, model_name);
+    config_json = std::format(
+        R"({{"env":{{"GOOGLE_GEMINI_BASE_URL":{},"GEMINI_API_KEY":"$LLMP_API_KEY"}},"model":{}}})",
+        Quoted(base_url), Quoted(model_name));
+  } else if (client == "antigravity") {
+    cli_cmd = std::format(
+        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" agy", base_url);
+    config_json = std::format(
+        R"({{"endpoint":{},"mcp_url":{},"auth_env":"LLMP_API_KEY","model":{}}})",
+        Quoted(std::format("{}/v1", base_url)), Quoted(std::format("{}/mcp", base_url)),
+        Quoted(model_name));
+  } else if (client == "cursor") {
+    cli_cmd = std::format("Configure OpenAI Base URL: {}/v1 (API Key: $LLMP_API_KEY)", base_url);
+    config_json = std::format(
+        R"({{"openai_base_url":{},"api_key_env":"LLMP_API_KEY","model":{}}})",
+        Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
+  } else if (client == "openai") {
+    cli_cmd = std::format(
+        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" curl -sS {}/v1/models "
+        "-H \"Authorization: Bearer $LLMP_API_KEY\"",
+        base_url, base_url);
+    config_json = std::format(
+        R"({{"base_url":{},"api_key_env":"LLMP_API_KEY","default_model":{}}})",
+        Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
+  } else if (client == "ollama") {
+    cli_cmd = std::format("OLLAMA_HOST={} ollama list", base_url);
+    config_json = std::format(R"({{"host":{},"model":{}}})", Quoted(base_url), Quoted(model_name));
+  } else if (client == "env") {
+    cli_cmd = std::format(
+        "export LLMP_BASE_URL={} OPENAI_BASE_URL={}/v1 ANTHROPIC_BASE_URL={} "
+        "OPENAI_API_KEY=\"$LLMP_API_KEY\" ANTHROPIC_AUTH_TOKEN=\"$LLMP_API_KEY\"",
+        base_url, base_url, base_url);
+    config_json = std::format(
+        R"({{"LLMP_BASE_URL":{},"OPENAI_BASE_URL":{},"ANTHROPIC_BASE_URL":{},"LLMP_API_KEY":"$LLMP_API_KEY","auth_required":{}}})",
+        Quoted(base_url), Quoted(std::format("{}/v1", base_url)), Quoted(base_url),
+        auth_required ? "true" : "false");
+  } else {
+    return std::unexpected(Error{
+        .status = 400,
+        .type = "invalid_request_error",
+        .message = "unknown client; expected one of: opencode, claude-code, codex, gemini, "
+                   "antigravity, cursor, openai, ollama, env",
+        .param = "client",
+        .code = "invalid_client"});
+  }
+  (void)api_key_expr;
+  return std::format(
+      R"({{"client":{},"base_url":{},"auth_required":{},"auth_env":{},"model":{},"cli_command":{},"config":{}}})",
+      Quoted(client), Quoted(base_url), auth_required ? "true" : "false",
+      Quoted(auth_placeholder.empty() ? std::string_view("LLMP_API_KEY")
+                                      : std::string_view("LLMP_API_KEY")),
+      Quoted(model_name), Quoted(cli_cmd), config_json);
+}
+
 }  // namespace llmp::runtime::api

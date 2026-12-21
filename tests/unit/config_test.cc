@@ -15,11 +15,14 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
+#include "config/api_keys.h"
+#include "config/config_edit.h"
 #include "config/node_config.h"
 #include "config/storage_roles.h"
 #include "platform/direct_io.h"
@@ -1228,7 +1231,11 @@ TEST(NodeConfigTest, EveryModelKeyIsTableDriven) {
       } else if (spec.type == ModelKeyType::kReals) {
         EXPECT_EQ(m.Reals(spec.key), (std::vector<double>{spec.real_most, spec.real_most}));
       } else if (spec.type == ModelKeyType::kBool) {
-        EXPECT_EQ(m.Bool(spec.key), false);
+        if (spec.setting) {
+          EXPECT_EQ(m.Bool(spec.key), false);
+        } else if (spec.key == "enabled") {
+          EXPECT_FALSE(m.enabled);
+        }
       }
     }
     // Past its range, or of another type.
@@ -1832,6 +1839,406 @@ TEST(NodeConfigTest, ClientAuthCorsAndWriteInactivityZero) {
   EXPECT_THAT(
       Failures("schema_version = 2\n[client]\ncors_allowed_origins = [\"ftp://a.example\"]\n"),
       ElementsAre(HasSubstr("client.cors_allowed_origins[0]")));
+}
+
+TEST(NodeConfigTest, M311SchemaDefaultsAndValidValues) {
+  const NodeConfig defaults = Parsed("schema_version = 2\n");
+  EXPECT_TRUE(defaults.client.default_model.empty());
+  EXPECT_TRUE(defaults.client.aliases.empty());
+  EXPECT_TRUE(defaults.client.allowed_hosts.empty());
+  EXPECT_TRUE(defaults.tls.extra_names.empty());
+  EXPECT_EQ(defaults.tailscale.mode, llmp::config::TailscaleMode::kOff);
+  EXPECT_EQ(defaults.tailscale.https_port, llmp::config::kDefaultTailscaleHttpsPort);
+  EXPECT_TRUE(defaults.tailscale.service.empty());
+  EXPECT_TRUE(defaults.service.auto_update);
+  EXPECT_EQ(defaults.service.update_channel, llmp::config::UpdateChannel::kBeta);
+
+  const std::string id_a(64, 'a');
+  const std::string id_b(64, 'b');
+  const NodeConfig full = Parsed(std::format(R"(schema_version = 2
+[client]
+default_model = "fast"
+allowed_hosts = ["llm.local", "ai.internal:8443"]
+
+[client.aliases]
+fast = "qwen4-35b"
+code = "deepseek"
+
+[models.qwen4-35b]
+artifact = "{}"
+enabled = false
+
+[models.pipe]
+composition = "{}"
+enabled = true
+
+[tls]
+extra_names = ["LLM.Lan.", "192.168.1.10", "2001:0db8::0001"]
+
+[tailscale]
+mode = "serve"
+https_port = 8443
+service = "llmp-prod-1"
+
+[service]
+auto_update = false
+update_channel = "stable"
+)",
+                                             id_a, id_b));
+
+  EXPECT_EQ(full.client.default_model, "fast");
+  EXPECT_THAT(full.client.allowed_hosts, ElementsAre("llm.local", "ai.internal:8443"));
+  ASSERT_EQ(full.client.aliases.size(), 2U);
+  EXPECT_EQ(full.client.aliases.at("fast"), "qwen4-35b");
+  EXPECT_EQ(full.client.aliases.at("code"), "deepseek");
+  ASSERT_EQ(full.models.size(), 2U);
+  EXPECT_EQ(full.models[0].name, "pipe");
+  EXPECT_TRUE(full.models[0].enabled);
+  EXPECT_EQ(full.models[1].name, "qwen4-35b");
+  EXPECT_FALSE(full.models[1].enabled);
+  EXPECT_FALSE(full.models[1].overrides.contains("enabled"));
+  EXPECT_THAT(full.tls.extra_names, ElementsAre("llm.lan", "192.168.1.10", "2001:db8::1"));
+  EXPECT_EQ(full.tailscale.mode, llmp::config::TailscaleMode::kServe);
+  EXPECT_EQ(full.tailscale.https_port, 8443U);
+  EXPECT_EQ(full.tailscale.service, "llmp-prod-1");
+  EXPECT_FALSE(full.service.auto_update);
+  EXPECT_EQ(full.service.update_channel, llmp::config::UpdateChannel::kStable);
+
+  // Inline and dotted aliases work too.
+  const NodeConfig inline_aliases =
+      Parsed("schema_version = 2\n[client]\naliases = { fast = \"m1\", chat = \"m2\" }\n");
+  EXPECT_EQ(inline_aliases.client.aliases.at("fast"), "m1");
+  EXPECT_EQ(inline_aliases.client.aliases.at("chat"), "m2");
+  const NodeConfig dotted_alias =
+      Parsed("schema_version = 2\nclient.aliases.fast = \"m1\"\n");
+  EXPECT_EQ(dotted_alias.client.aliases.at("fast"), "m1");
+
+  // Enum helpers.
+  EXPECT_EQ(llmp::config::ToString(llmp::config::TailscaleMode::kCert), "cert");
+  EXPECT_EQ(llmp::config::TailscaleModeOf("cert"), llmp::config::TailscaleMode::kCert);
+  EXPECT_FALSE(llmp::config::TailscaleModeOf("funnel").has_value());
+  EXPECT_EQ(llmp::config::ToString(llmp::config::UpdateChannel::kStable), "stable");
+  EXPECT_EQ(llmp::config::UpdateChannelOf("beta"), llmp::config::UpdateChannel::kBeta);
+  EXPECT_FALSE(llmp::config::UpdateChannelOf("nightly").has_value());
+}
+
+TEST(NodeConfigTest, M311SchemaRejectsInvalidValues) {
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\ndefault_model = \"-bad\"\n"),
+              ElementsAre(HasSubstr("client.default_model")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\ndefault_model = 123\n"),
+              ElementsAre(HasSubstr("client.default_model")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases]\n\"-bad\" = \"good\"\n"),
+              ElementsAre(HasSubstr("client.aliases")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases]\nfast = \"\"\n"),
+              ElementsAre(HasSubstr("client.aliases.fast")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases]\nfast = 42\n"),
+              ElementsAre(HasSubstr("client.aliases.fast must be a string")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases.fast]\nx = 1\n"),
+              ElementsAre(HasSubstr("client.aliases.fast must be a string model name")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nallowed_hosts = [\"bad host\"]\n"),
+              ElementsAre(HasSubstr("client.allowed_hosts[0]")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nallowed_hosts = [\"a/b\"]\n"),
+              ElementsAre(HasSubstr("client.allowed_hosts[0]")));
+  EXPECT_THAT(Failures(std::format("schema_version = 2\n[models.m]\nartifact = \"{}\"\n"
+                                   "enabled = \"no\"\n",
+                                   std::string(64, 'a'))),
+              ElementsAre(HasSubstr("models.m.enabled must be a boolean")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tls]\nextra_names = [\"dup.local\", \"DUP.LOCAL\"]\n"),
+              ElementsAre(HasSubstr("lists \"dup.local\" twice")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tls]\nextra_names = [\"bad name\"]\n"),
+              ElementsAre(HasSubstr("tls.extra_names[0]")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tailscale]\nmode = \"funnel\"\n"),
+              ElementsAre(HasSubstr(R"(tailscale.mode must be "off", "serve" or "cert")")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tailscale]\nhttps_port = 0\n"),
+              ElementsAre(HasSubstr("tailscale.https_port must be from 1 to 65535")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tailscale]\nservice = \"-invalid\"\n"),
+              ElementsAre(HasSubstr("tailscale.service")));
+  EXPECT_THAT(Failures("schema_version = 2\n[tailscale]\nservice = \"UPPER\"\n"),
+              ElementsAre(HasSubstr("tailscale.service")));
+  EXPECT_THAT(Failures(std::format("schema_version = 2\n[tailscale]\nservice = \"{}\"\n",
+                                   std::string(64, 'a'))),
+              ElementsAre(HasSubstr("tailscale.service")));
+  EXPECT_THAT(Failures("schema_version = 2\n[service]\nauto_update = \"yes\"\n"),
+              ElementsAre(HasSubstr("service.auto_update must be a boolean")));
+  EXPECT_THAT(Failures("schema_version = 2\n[service]\nupdate_channel = \"nightly\"\n"),
+              ElementsAre(HasSubstr(R"(service.update_channel must be "beta" or "stable")")));
+}
+
+namespace {
+
+std::string ReadWholeFile(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+}  // namespace
+
+TEST(ConfigEditTest, RoundTripSetGetShowUnsetResetAndRedaction) {
+  Tree tree;
+  const fs::path cfg = tree / "llmp.toml";
+  const fs::path anchor = tree / "enrollment";
+
+  // Set typed values on a missing file (created atomically).
+  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "client.port", "9001", anchor).has_value());
+  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "service.auto_update", "false", anchor).has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "memory.pressure_stall_percent", "7.5", anchor)
+          .has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "client.default_model", "fast", anchor).has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "client.aliases.fast", "qwen4-35b", anchor).has_value());
+  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "client.bind", R"(["loopback"])", anchor)
+                  .has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "models.qwen4-35b.artifact", std::string(64, 'a'), anchor)
+          .has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "models.qwen4-35b.enabled", "false", anchor).has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "client.api_keys", R"(["llmp_inf_supersecret123"])", anchor)
+          .has_value());
+
+  // Get returns typed formatted values (TOML and JSON).
+  EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.port", false, anchor).value_or(""), "9001");
+  EXPECT_EQ(llmp::config::GetConfigValue(cfg, "service.auto_update", false, anchor).value_or(""),
+            "false");
+  EXPECT_EQ(
+      llmp::config::GetConfigValue(cfg, "memory.pressure_stall_percent", false, anchor).value_or(""),
+      "7.5");
+  EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.aliases.fast", false, anchor).value_or(""),
+            R"("qwen4-35b")");
+  EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.port", true, anchor).value_or(""), "9001\n");
+
+  // Inline api_keys are redacted in GetConfigValue and FormatConfigShow.
+  const auto got_keys = llmp::config::GetConfigValue(cfg, "client.api_keys", false, anchor);
+  ASSERT_TRUE(got_keys.has_value());
+  EXPECT_THAT(*got_keys, Not(HasSubstr("supersecret123")));
+  EXPECT_THAT(*got_keys, HasSubstr("<redacted>"));
+  const auto got_key0 = llmp::config::GetConfigValue(cfg, "client.api_keys.0", false, anchor);
+  ASSERT_TRUE(got_key0.has_value());
+  EXPECT_EQ(*got_key0, R"("<redacted>")");
+
+  const auto shown_toml = llmp::config::FormatConfigShow(cfg, false, anchor);
+  ASSERT_TRUE(shown_toml.has_value());
+  EXPECT_THAT(*shown_toml, HasSubstr("port = 9001"));
+  EXPECT_THAT(*shown_toml, Not(HasSubstr("supersecret123")));
+  EXPECT_THAT(*shown_toml, HasSubstr("<redacted>"));
+
+  const auto shown_json = llmp::config::FormatConfigShow(cfg, true, anchor);
+  ASSERT_TRUE(shown_json.has_value());
+  EXPECT_THAT(*shown_json, HasSubstr(R"("port": 9001)"));
+  EXPECT_THAT(*shown_json, Not(HasSubstr("supersecret123")));
+  EXPECT_THAT(*shown_json, HasSubstr("<redacted>"));
+
+  // Underlying file keeps the real secret and parses cleanly.
+  EXPECT_THAT(ReadWholeFile(cfg), HasSubstr("llmp_inf_supersecret123"));
+  const auto parsed = LoadNodeConfig({.main_file = cfg, .anchor = anchor});
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_THAT(parsed->client.api_keys, ElementsAre("llmp_inf_supersecret123"));
+
+  // Unset removes key and prunes empty parent sub-tables.
+  ASSERT_TRUE(
+      llmp::config::UnsetConfigValue(cfg, "client.aliases.fast", anchor).has_value());
+  EXPECT_FALSE(llmp::config::GetConfigValue(cfg, "client.aliases.fast", false, anchor).has_value());
+  EXPECT_THAT(ReadWholeFile(cfg), Not(HasSubstr("[client.aliases]")));
+  EXPECT_FALSE(llmp::config::UnsetConfigValue(cfg, "schema_version", anchor).has_value());
+
+  // Atomic rejection leaves original file byte-identical with no temp files left.
+  ASSERT_EQ(::chmod(cfg.c_str(), 0640), 0);
+  const std::string before = ReadWholeFile(cfg);
+  EXPECT_FALSE(llmp::config::SetConfigValue(cfg, "client.unknown_key", "1", anchor).has_value());
+  EXPECT_FALSE(llmp::config::SetConfigValue(cfg, "client.port", "not_a_port", anchor).has_value());
+  EXPECT_FALSE(llmp::config::SetConfigValue(cfg, "client.port", "99999", anchor).has_value());
+  EXPECT_FALSE(
+      llmp::config::ResetConfig(cfg, "schema_version = 2\nbogus = 1\n", anchor).has_value());
+  EXPECT_EQ(ReadWholeFile(cfg), before);
+  struct stat st{};
+  ASSERT_EQ(::stat(cfg.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0640U);
+
+  // Reset replaces cleanly with minimal default config.
+  ASSERT_TRUE(llmp::config::ResetConfig(cfg, llmp::config::kMinimalDefaultConfig, anchor)
+                  .has_value());
+  EXPECT_EQ(ReadWholeFile(cfg), "schema_version = 2\n");
+  ASSERT_EQ(::stat(cfg.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0640U);
+}
+
+TEST(ConfigEditTest, DropInAwareValidationAndMerging) {
+  Tree tree;
+  const fs::path main_cfg = tree / "llmp.toml";
+  const fs::path dropin = tree / "llmp.d/10-port.toml";
+  const fs::path anchor = tree / "enrollment";
+
+  tree.Write("llmp.toml", "schema_version = 2\n[service]\nauto_update = true\n");
+  tree.Write("llmp.d/10-port.toml", "schema_version = 2\n[client]\nport = 8222\n");
+
+  // Effective get/show merges main + drop-in.
+  EXPECT_EQ(llmp::config::GetConfigValue(main_cfg, "client.port", false, anchor).value_or(""),
+            "8222");
+  const auto shown = llmp::config::FormatConfigShow(main_cfg, false, anchor);
+  ASSERT_TRUE(shown.has_value());
+  EXPECT_THAT(*shown, AllOf(HasSubstr("auto_update = true"), HasSubstr("port = 8222")));
+
+  // Editing main to set a key already owned by a drop-in fails atomically.
+  const std::string main_before = ReadWholeFile(main_cfg);
+  EXPECT_FALSE(llmp::config::SetConfigValue(main_cfg, "client.port", "9000", anchor).has_value());
+  EXPECT_EQ(ReadWholeFile(main_cfg), main_before);
+
+  // Editing the drop-in itself works cleanly and validates against main.
+  ASSERT_TRUE(llmp::config::SetConfigValue(dropin, "client.port", "8333", anchor).has_value());
+  EXPECT_EQ(llmp::config::GetConfigValue(main_cfg, "client.port", false, anchor).value_or(""),
+            "8333");
+  EXPECT_FALSE(
+      llmp::config::SetConfigValue(dropin, "service.auto_update", "false", anchor).has_value());
+}
+
+TEST(ApiKeysTest, CreateLoadMatchListAndRevoke) {
+  Tree tree;
+  const fs::path keys_file = tree / "api_keys.txt";
+
+  // Create inference and admin keys on a new file -> mode 0600.
+  const auto inf = llmp::config::CreateApiKey(keys_file, llmp::config::KeyRole::kInference,
+                                              "laptop client");
+  ASSERT_TRUE(inf.has_value()) << inf.error();
+  EXPECT_TRUE(inf->secret.starts_with("llmp_inf_"));
+  EXPECT_EQ(inf->secret.size(), 9U + 43U);  // prefix + 256-bit base64url (unpadded)
+  EXPECT_EQ(inf->role, llmp::config::KeyRole::kInference);
+  EXPECT_EQ(inf->label, "laptop client");
+  EXPECT_TRUE(inf->prefix.ends_with("..."));
+  EXPECT_NE(inf->prefix, inf->secret);
+
+  struct stat st{};
+  ASSERT_EQ(::stat(keys_file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600U);
+
+  // Existing mode (e.g. 0640) is preserved on subsequent atomic appends.
+  ASSERT_EQ(::chmod(keys_file.c_str(), 0640), 0);
+  const auto adm =
+      llmp::config::CreateApiKey(keys_file, llmp::config::KeyRole::kAdmin, "ops console");
+  ASSERT_TRUE(adm.has_value()) << adm.error();
+  EXPECT_TRUE(adm->secret.starts_with("llmp_adm_"));
+  EXPECT_EQ(adm->role, llmp::config::KeyRole::kAdmin);
+  EXPECT_NE(adm->id, inf->id);
+  ASSERT_EQ(::stat(keys_file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0640U);
+
+  // Append comment, blank line, <role>:<secret>, and legacy plain lines.
+  {
+    std::ofstream out(keys_file, std::ios::app);
+    out << "# manual keys\n\n"
+        << "admin:manual-admin-secret-value\n"
+        << "legacy-plain-secret-key\n"
+        << "legacy:withcolon\n";
+  }
+
+  const auto loaded = llmp::config::LoadApiKeyEntries(keys_file);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  ASSERT_EQ(loaded->size(), 5U);
+
+  // MatchApiKey returns the right role and RoleSatisfies enforces kAdmin >= kInference.
+  EXPECT_EQ(llmp::config::MatchApiKey(*loaded, inf->secret), llmp::config::KeyRole::kInference);
+  EXPECT_EQ(llmp::config::MatchApiKey(*loaded, adm->secret), llmp::config::KeyRole::kAdmin);
+  EXPECT_EQ(llmp::config::MatchApiKey(*loaded, "manual-admin-secret-value"),
+            llmp::config::KeyRole::kAdmin);
+  EXPECT_EQ(llmp::config::MatchApiKey(*loaded, "legacy-plain-secret-key"),
+            llmp::config::KeyRole::kInference);
+  EXPECT_EQ(llmp::config::MatchApiKey(*loaded, "legacy:withcolon"),
+            llmp::config::KeyRole::kInference);
+  EXPECT_FALSE(llmp::config::MatchApiKey(*loaded, "").has_value());
+  EXPECT_FALSE(llmp::config::MatchApiKey(*loaded, "wrong-secret").has_value());
+  EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kAdmin,
+                                          llmp::config::KeyRole::kInference));
+  EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kAdmin,
+                                          llmp::config::KeyRole::kAdmin));
+  EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kInference,
+                                          llmp::config::KeyRole::kInference));
+  EXPECT_FALSE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kInference,
+                                           llmp::config::KeyRole::kAdmin));
+
+  // ListApiKeys NEVER exposes full secrets.
+  const auto listed = llmp::config::ListApiKeys(keys_file);
+  ASSERT_TRUE(listed.has_value()) << listed.error();
+  ASSERT_EQ(listed->size(), 5U);
+  for (const auto& s : *listed) {
+    EXPECT_NE(s.prefix, inf->secret);
+    EXPECT_NE(s.prefix, adm->secret);
+    EXPECT_THAT(s.prefix, Not(HasSubstr("manual-admin-secret-value")));
+    EXPECT_THAT(s.prefix, Not(HasSubstr("legacy-plain-secret-key")));
+  }
+  EXPECT_EQ((*listed)[0].id, inf->id);
+  EXPECT_EQ((*listed)[0].label, "laptop client");
+  EXPECT_EQ((*listed)[1].role, llmp::config::KeyRole::kAdmin);
+
+  // Revoke by exact ID, by masked prefix, and refuse missing/too-short queries.
+  EXPECT_FALSE(llmp::config::RevokeApiKey(keys_file, "llmp").has_value());
+  EXPECT_FALSE(llmp::config::RevokeApiKey(keys_file, "key_doesnotexist").has_value());
+  ASSERT_TRUE(llmp::config::RevokeApiKey(keys_file, inf->id).has_value());
+  ASSERT_TRUE(llmp::config::RevokeApiKey(keys_file, adm->prefix).has_value());
+
+  const auto remaining = llmp::config::LoadApiKeyEntries(keys_file);
+  ASSERT_TRUE(remaining.has_value());
+  EXPECT_EQ(remaining->size(), 3U);
+  EXPECT_FALSE(llmp::config::MatchApiKey(*remaining, inf->secret).has_value());
+  EXPECT_FALSE(llmp::config::MatchApiKey(*remaining, adm->secret).has_value());
+  EXPECT_EQ(llmp::config::MatchApiKey(*remaining, "legacy-plain-secret-key"),
+            llmp::config::KeyRole::kInference);
+}
+
+TEST(ApiKeysTest, RejectsMalformedLinesAndUpgradesDuplicateRole) {
+  Tree tree;
+  const fs::path bad_role = tree / "bad_role.txt";
+  tree.Write("bad_role.txt", "id1:superuser:secret123\n");
+  EXPECT_FALSE(llmp::config::LoadApiKeyEntries(bad_role).has_value());
+
+  const fs::path bad_id = tree / "bad_id.txt";
+  tree.Write("bad_id.txt", "bad id:admin:secret123\n");
+  EXPECT_FALSE(llmp::config::LoadApiKeyEntries(bad_id).has_value());
+
+  const std::vector<llmp::config::ApiKeyEntry> dup = {
+      {.id = "a", .role = llmp::config::KeyRole::kInference, .secret = "same-token", .label = ""},
+      {.id = "b", .role = llmp::config::KeyRole::kAdmin, .secret = "same-token", .label = ""},
+  };
+  EXPECT_EQ(llmp::config::MatchApiKey(dup, "same-token"), llmp::config::KeyRole::kAdmin);
+}
+
+TEST(NodeConfigTest, RejectsAliasModelCollisionAndCycles) {
+  const std::string art(64, 'a');
+  EXPECT_THAT(Failures(std::format("schema_version = 2\n"
+                                   "[models.fast]\nartifact = \"{}\"\n"
+                                   "[client.aliases]\nfast = \"other\"\n",
+                                   art)),
+              ElementsAre(HasSubstr("collides with configured [models.fast]")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases]\na = \"a\"\n"),
+              ElementsAre(HasSubstr("alias cycle")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client.aliases]\na = \"b\"\nb = \"a\"\n"),
+              Contains(HasSubstr("alias cycle")));
+}
+
+TEST(ConfigEditTest, ResetValidatesDropInsAndNewApiKeysFileIs0600) {
+  Tree tree;
+  const fs::path main_cfg = tree / "llmp.toml";
+  const fs::path secret_cfg = tree / "secret.toml";
+  const fs::path anchor = tree / "enrollment";
+
+  tree.Write("llmp.toml", "schema_version = 2\n[client]\nport = 8114\n");
+  tree.Write("llmp.d/10-port.toml", "schema_version = 2\n[client]\nport = 8222\n");
+  const std::string before = ReadWholeFile(main_cfg);
+  // Resetting main to re-introduce client.port conflicts with drop-in 10-port.toml.
+  EXPECT_FALSE(llmp::config::ResetConfig(main_cfg, "schema_version = 2\n[client]\nport = 8114\n",
+                                         anchor)
+                   .has_value());
+  EXPECT_EQ(ReadWholeFile(main_cfg), before);
+
+  // Creating a new config file containing client.api_keys sets mode 0600.
+  ASSERT_TRUE(llmp::config::SetConfigValue(secret_cfg, "client.api_keys", "[\"sk-test\"]", anchor)
+                  .has_value());
+  struct stat st{};
+  ASSERT_EQ(::stat(secret_cfg.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600U);
 }
 
 }  // namespace

@@ -18,7 +18,7 @@
 # run on (D-055).
 add_library(llmp_platform STATIC files.cc host_probe.cc paths.cc direct_io.cc crash_policy.cc
                                    lock_file.cc sd_notify.cc job.cc process.cc confine.cc io_uring.cc
-                                   interfaces.cc event_loop.cc sockets.cc memory_pressure.cc
-                                   kept_files.cc boot_clock.cc)
+                                   interfaces.cc diagnostics_probe.cc event_loop.cc sockets.cc
+                                   memory_pressure.cc kept_files.cc boot_clock.cc)
 target_include_directories(llmp_platform PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_platform PUBLIC llmp_report PRIVATE llmp_warnings)

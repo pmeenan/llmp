@@ -151,6 +151,8 @@ std::string_view StatusReason(int status) {
       return "Content Too Large";
     case 415:
       return "Unsupported Media Type";
+    case 501:
+      return "Not Implemented";
     case 503:
       return "Service Unavailable";
     case 507:
@@ -727,6 +729,96 @@ bool ManagementServer::HandleConnection(int client_fd) {
       return true;
     }
     SendResponse(client_fd, 202, SerializeJobRecord(*submitted));
+    return true;
+  }
+
+  // POST /llmp/v1/models/install
+  if (req.path == "/llmp/v1/models/install") {
+    if (req.method != "POST") {
+      SendError(client_fd, 405, "method not allowed");
+      return true;
+    }
+    auto doc = base::json::Parse(req.body);
+    if (!doc || !doc->root().is_object()) {
+      SendError(client_fd, 400, "install request body must be a JSON object");
+      return true;
+    }
+    const base::json::Value& root = doc->root();
+    for (std::size_t i = 0; i < root.size(); ++i) {
+      const std::string_view key = root.key(i);
+      if (key != "repo" && key != "quant" && key != "endpoint" && key != "conflict_key" &&
+          key != "archive" && key != "config") {
+        SendError(client_fd, 400, std::format("unknown field '{}' in install request", key));
+        return true;
+      }
+    }
+    const auto repo = root.find("repo");
+    if (!repo || !repo->is_string() || repo->string().empty()) {
+      SendError(client_fd, 400, "install request requires non-empty string 'repo'");
+      return true;
+    }
+    InstallJobRequest install_req;
+    install_req.repo_spec = std::string(repo->string());
+    if (const auto q = root.find("quant"); q && !q->is_null()) {
+      if (!q->is_string()) {
+        SendError(client_fd, 400, "install 'quant' must be a string");
+        return true;
+      }
+      install_req.quant = std::string(q->string());
+    }
+    if (const auto ep = root.find("endpoint"); ep && !ep->is_null()) {
+      if (!ep->is_string()) {
+        SendError(client_fd, 400, "install 'endpoint' must be a string");
+        return true;
+      }
+      install_req.endpoint = std::string(ep->string());
+    }
+    if (const auto ck = root.find("conflict_key"); ck && !ck->is_null()) {
+      if (!ck->is_string()) {
+        SendError(client_fd, 400, "install 'conflict_key' must be a string");
+        return true;
+      }
+      install_req.conflict_key = std::string(ck->string());
+    }
+    if (const auto ar = root.find("archive"); ar && !ar->is_null()) {
+      if (!ar->is_string()) {
+        SendError(client_fd, 400, "install 'archive' must be a string");
+        return true;
+      }
+      install_req.archive_dir = std::filesystem::path(ar->string());
+    }
+    if (const auto cf = root.find("config"); cf && !cf->is_null()) {
+      if (!cf->is_string()) {
+        SendError(client_fd, 400, "install 'config' must be a string");
+        return true;
+      }
+      install_req.config_path = std::filesystem::path(cf->string());
+    }
+    auto submitted = jobs_.SubmitInstallJob(install_req);
+    if (!submitted) {
+      SendError(client_fd, 400, submitted.error());
+      return true;
+    }
+    SendResponse(client_fd, 202, SerializeJobRecord(*submitted));
+    return true;
+  }
+
+  // POST /llmp/v1/reload
+  if (req.path == "/llmp/v1/reload") {
+    if (req.method != "POST") {
+      SendError(client_fd, 405, "method not allowed");
+      return true;
+    }
+    if (!config_.reload_provider) {
+      SendError(client_fd, 501, "live reload is not configured on this management server");
+      return true;
+    }
+    const NodeReply reply = config_.reload_provider();
+    if (!reply) {
+      SendError(client_fd, reply.error().status, reply.error().message);
+      return true;
+    }
+    SendResponse(client_fd, 200, *reply);
     return true;
   }
 

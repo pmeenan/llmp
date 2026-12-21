@@ -257,9 +257,11 @@ void Server::ProcessPendingCloses() {
   WakeIo();
 }
 
-std::expected<std::string, Error> Server::AskNode(std::string_view query, std::string_view body) {
+std::expected<std::string, Error> Server::AskNode(std::string_view query, std::string_view body,
+                                                   std::string_view principal_scope) {
   auto answer = std::make_shared<NodeAnswer>();
   answer->mutation = query == "priority" || query == "memory" || query == "warm" ||
+                     query == "unload" ||
                      (query.starts_with("warm-jobs/") &&
                       (query.ends_with("/cancel") || query.ends_with("/retry")));
   {
@@ -273,8 +275,10 @@ std::expected<std::string, Error> Server::AskNode(std::string_view query, std::s
       return std::unexpected(
           server_detail::Refusal(503, "node queries are waiting for the driver: retry"));
     }
-    node_queries_.push_back(
-        {.query = std::string(query), .body = std::string(body), .answer = answer});
+    node_queries_.push_back({.query = std::string(query),
+                             .body = std::string(body),
+                             .principal_scope = std::string(principal_scope),
+                             .answer = answer});
   }
   ready_.Signal();
   drained_.notify_all();  // a cohort paused for its readers answers it now
@@ -315,7 +319,7 @@ void Server::ProcessNodeQueries() {
                             .background = options_.background_models.contains(model.name),
                             .configured_background = configured_background_.contains(model.name)});
     }
-    q.answer->Put(backend_.Diagnose(q.query, q.body, priorities));
+    q.answer->Put(backend_.DiagnoseScoped(q.query, q.body, priorities, q.principal_scope));
   }
   const std::scoped_lock lock(mutex_);
   node_answering_.clear();

@@ -704,6 +704,7 @@ Status Server::Start(bool snapshot) {
   std::vector<ModelLifecycleRegistry::ArtifactTarget> lifecycle_targets;
   std::set<std::string> seen_lifecycle_ids;
   for (const config::ModelEntry& entry : config_.models) {
+    if (!entry.enabled) continue;
     if (entry.artifact) {
       lifecycle_targets.push_back(ModelLifecycleRegistry::ArtifactTarget{
           .alias = entry.name, .artifact_id = *entry.artifact});
@@ -746,6 +747,11 @@ Status Server::Start(bool snapshot) {
         telem.shallow_failures, telem.pruned_entries, telem.compact_metadata_bytes));
   }
   for (const config::ModelEntry& entry : config_.models) {
+    if (!entry.enabled) {
+      Log(std::format("model {}: disabled ([models.{}] enabled = false); skipping", entry.name,
+                      entry.name));
+      continue;
+    }
     auto opened = std::make_shared<OpenedModelArtifacts>();
     const StartupArtifactFunder funder = [this](const artifact::Artifact& target,
                                                 const artifact::Artifact* drafter)
@@ -890,16 +896,20 @@ Status Server::Start(bool snapshot) {
           "working set");
   }
   // Each model's stream and owner: its place among the registered.
+  std::size_t enabled_idx = 0;
   for (std::size_t i = 0; i < config_.models.size(); ++i) {
+    if (!config_.models[i].enabled) continue;
     const std::size_t before = models_.size();
-    if (auto r = Make(config_.models[i], settings[i], static_cast<int>(models_.size()),
-                      std::move(opened_artifacts[i]));
+    if (auto r = Make(config_.models[i], settings[enabled_idx], static_cast<int>(models_.size()),
+                      std::move(opened_artifacts[enabled_idx]));
         !r) {
       return r;
     }
     if (models_.size() > before && models_.back()->llm()) {
-      static_cast<Llm&>(*models_.back()).calibration_record() = std::move(calibrations[i]);
+      static_cast<Llm&>(*models_.back()).calibration_record() =
+          std::move(calibrations[enabled_idx]);
     }
+    ++enabled_idx;
   }
   std::vector<std::shared_ptr<OpenedModelArtifacts>>().swap(opened_artifacts);
   if (models_.empty()) {

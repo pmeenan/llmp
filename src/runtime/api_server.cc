@@ -184,6 +184,8 @@ Server::~Server() {
     stop_.Signal();
     io_.join();
   }
+  CloseNodeQueries();
+  ReapControlWorkers(/*all=*/true);
   if (parser_.joinable()) {
     parser_.request_stop();
     parser_.join();
@@ -245,7 +247,7 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
     ports.push_back(listener->port);
     options_.hosts.AddPort(listener->port);
   }
-  options_.hosts.SetAllowWildcardOrigin(loopback_only && !options_.api_keys.empty());
+  options_.hosts.SetAllowWildcardOrigin(loopback_only && AuthConfigured());
   return ports;
 }
 
@@ -408,6 +410,60 @@ std::string Server::DefaultSdModel() const {
 void Server::SetSdModelCheckpoint(std::string checkpoint) {
   const std::scoped_lock lock(sd_mutex_);
   sd_model_checkpoint_ = std::move(checkpoint);
+}
+
+void Server::ReloadDynamicOptions(DynamicOptions next) {
+  {
+    const std::scoped_lock lock(dynamic_options_mutex_);
+    pending_dynamic_options_ = std::move(next);
+    dynamic_options_dirty_.store(true, std::memory_order_release);
+  }
+  WakeIo();
+}
+
+std::string Server::ReloadTls() {
+  if (!options_.tls) {
+    return "tls not active";
+  }
+  tls_reload_now_.store(true, std::memory_order_release);
+  const tls::ReloadReport report = options_.tls->ReloadIfChanged();
+  tls_reload_now_.store(false, std::memory_order_release);
+  return std::format("reloaded={}, failed={}, expiry_warnings={}", report.reloaded, report.failed,
+                     report.expiry_warnings);
+}
+
+void Server::ClearControlCallbacks() {
+  {
+    const std::scoped_lock lock(control_workers_mutex_);
+    control_callbacks_cleared_.store(true, std::memory_order_release);
+  }
+  CloseNodeQueries();
+  ReapControlWorkers(/*all=*/true);
+  const std::scoped_lock lock(control_callbacks_mutex_);
+  options_.unload_model = {};
+  options_.submit_install_job = {};
+  options_.list_jobs = {};
+  options_.get_job = {};
+  options_.delete_model = {};
+  options_.reload_config = {};
+  options_.local_ca_pem_provider = {};
+}
+
+void Server::ReapControlWorkers(bool all) {
+  std::vector<std::jthread> to_join;
+  {
+    const std::scoped_lock lock(control_workers_mutex_);
+    for (auto it = control_workers_.begin(); it != control_workers_.end();) {
+      if (all || it->done->load(std::memory_order_acquire)) {
+        if (all) it->thread.request_stop();
+        to_join.push_back(std::move(it->thread));
+        it = control_workers_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  to_join.clear();
 }
 
 }  // namespace llmp::runtime::api

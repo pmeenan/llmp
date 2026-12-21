@@ -286,6 +286,9 @@ int Run(std::span<const std::string_view> args, std::FILE* log, ServeFunction se
   if (!started) {
     return started.error();
   }
+  options->command.serving.config_path = options->config;
+  options->command.serving.config_optional = !options->config_given;
+  options->command.serving.anchor_path = options->anchor;
   if (options->command.command != Command::kService) {
     // A serving command in this process: no readiness, no waiting. Run by
     // hand, it stops on SIGINT or SIGTERM at once (their default action,

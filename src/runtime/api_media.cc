@@ -227,7 +227,13 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!has_prompt) {
     return Bad("prompt is required", "prompt");
@@ -902,7 +908,13 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!has_input) {
     return Bad("input is required", "input");
@@ -1459,7 +1471,12 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   }
 
   if (model.empty()) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      model = std::string(fallback);
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (audio_bytes.empty()) {
     return Bad("audio file payload is missing or empty", "file");
@@ -1640,7 +1657,13 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!has_prompt) {
     return Bad("prompt is required", "prompt");

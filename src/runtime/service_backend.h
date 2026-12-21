@@ -420,6 +420,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<std::string, api::Error> Diagnose(
       std::string_view query, std::string_view body,
       std::span<const ModelPriority> priorities) override;
+  std::expected<std::string, api::Error> DiagnoseScoped(
+      std::string_view query, std::string_view body, std::span<const ModelPriority> priorities,
+      std::string_view principal_scope) override;
   // Explicit warm jobs (D-041, M6 W2; warm_jobs.h): their routes are
   // Diagnose's; the idle driver steps them (Server::Warm).
   std::optional<std::chrono::milliseconds> WarmDue() override;
@@ -643,6 +646,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     RetireRetention(frame.model, frame.branch, frame.rendered, frame.output_only, frame.retention,
                     publishes, yielded);
   }
+  std::string_view ResolveModelName(std::string_view requested) const;
   Server& server_;
   const config::NodeConfig& config_;
   // The warm jobs' node: a model's refusal and its steps, over server_.
@@ -652,6 +656,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     std::optional<api::Error> Refusal(std::string_view model) override;
     std::expected<WarmStepReport, std::string> Step(std::string_view model,
                                                     std::uint64_t chunk_bytes) override;
+    std::expected<bool, std::string> WarmConversation(
+        std::string_view model, std::string_view conversation_handle,
+        std::string_view principal_scope = {}) override;
 
    private:
     NodeBackend& backend_;

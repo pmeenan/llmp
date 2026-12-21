@@ -150,7 +150,13 @@ std::expected<CompletionRequest, Error> ParseFimCompletionRequest(std::string_vi
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      req.options.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!has_prompt) {
     return Bad("prompt is required", "prompt");

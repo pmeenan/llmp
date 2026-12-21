@@ -34,6 +34,26 @@ bool IsIpLiteral(std::string_view text) {
   return ::inet_pton(AF_INET, s.c_str(), &v4) == 1 || ::inet_pton(AF_INET6, s.c_str(), &v6) == 1;
 }
 
+std::string CleanToken(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                           text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                           text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return std::string(text);
+}
+
+std::string CleanDns(std::string_view text) {
+  std::string norm = detail::NormalizeName(CleanToken(text));
+  while (norm.ends_with('.')) {
+    norm.pop_back();
+  }
+  return norm;
+}
+
 }  // namespace
 
 Session::Session(ssl_st* ssl) noexcept : ssl_(ssl) {}
@@ -200,6 +220,7 @@ std::shared_ptr<SslCtxHolder> ServerContext::GetOrCreateLocalCaLeaf(std::string*
   local_ca_leaf_ = std::move(leaf->ssl_ctx);
   local_ca_leaf_not_after_ = leaf->not_after;
   local_ca_pem_ = std::move(leaf->ca_pem);
+  local_ca_cert_path_ = ca_info->ca_cert_path;
   if (ca_info->reissued && log_) {
     log_(LogSeverity::kInfo,
          std::format("issued local name-constrained CA at {}", ca_info->ca_cert_path.string()));
@@ -231,23 +252,32 @@ std::expected<std::unique_ptr<ServerContext>, std::string> ServerContext::Create
     std::set<std::string> all_dns;
     std::set<std::string> all_ips;
     for (const std::string& d : local_ca_dns) {
-      if (IsIpLiteral(d)) {
-        all_ips.insert(d);
-      } else if (!d.empty()) {
-        all_dns.insert(detail::NormalizeName(d));
+      const std::string clean = CleanDns(d);
+      if (clean.empty()) {
+        continue;
+      }
+      if (IsIpLiteral(clean)) {
+        all_ips.insert(clean);
+      } else {
+        all_dns.insert(clean);
       }
     }
     for (const std::string& ip : local_ca_ips) {
-      if (!ip.empty()) {
-        all_ips.insert(ip);
+      const std::string clean = CleanToken(ip);
+      if (!clean.empty()) {
+        all_ips.insert(clean);
       }
     }
     for (const config::TlsCertificateConfig& entry : tls_config.certificates) {
       for (const std::string& n : entry.names) {
-        if (IsIpLiteral(n)) {
-          all_ips.insert(n);
-        } else if (!n.empty()) {
-          all_dns.insert(detail::NormalizeName(n));
+        const std::string clean = CleanDns(n);
+        if (clean.empty()) {
+          continue;
+        }
+        if (IsIpLiteral(clean)) {
+          all_ips.insert(clean);
+        } else {
+          all_dns.insert(clean);
         }
       }
     }
@@ -260,14 +290,16 @@ std::expected<std::unique_ptr<ServerContext>, std::string> ServerContext::Create
     const auto invalid_assigned = ctx->store_.InvalidOrExpiredNames();
     bool has_uncovered = false;
     for (const std::string& d : local_ca_dns) {
-      if (!ctx->store_.IsAssigned(d)) {
+      const std::string clean = CleanDns(d);
+      if (!clean.empty() && !ctx->store_.IsAssigned(clean)) {
         has_uncovered = true;
         break;
       }
     }
     if (!has_uncovered) {
       for (const std::string& ip : local_ca_ips) {
-        if (!ctx->store_.IsAssigned(ip)) {
+        const std::string clean = CleanToken(ip);
+        if (!clean.empty() && !ctx->store_.IsAssigned(clean)) {
           has_uncovered = true;
           break;
         }
@@ -325,6 +357,11 @@ std::expected<std::unique_ptr<Session>, std::string> ServerContext::CreateSessio
 std::string ServerContext::LocalCaPem() const {
   std::lock_guard<std::mutex> lock(ca_mu_);
   return local_ca_pem_;
+}
+
+std::filesystem::path ServerContext::LocalCaCertPath() const {
+  std::lock_guard<std::mutex> lock(ca_mu_);
+  return local_ca_cert_path_;
 }
 
 bool ServerContext::HasLocalCa() const {

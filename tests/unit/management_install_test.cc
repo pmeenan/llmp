@@ -4391,4 +4391,115 @@ TEST(JobManagerTest, FailedSubmitAndRetryPersistLeaveNoQueuedJobOrMutatedRecord)
   EXPECT_EQ(recovered->status, llmp::management::JobStatus::kFailed);
 }
 
+TEST(ManagementServerTest, InstallJobAndReloadRoutes) {
+  TempDir tmp("mgmt-install-reload");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir);
+
+  std::string seen_target;
+  std::vector<std::string> seen_args;
+  llmp::management::JobManager jobs(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        seen_target = ctx.record.target;
+        seen_args = ctx.record.args;
+        return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'd')};
+      });
+
+  // Direct JobManager::SubmitInstallJob validation rejects option injection & bad specs.
+  auto make_install = [](std::string repo, std::optional<std::string> quant = std::nullopt,
+                         std::optional<std::string> endpoint = std::nullopt) {
+    llmp::management::InstallJobRequest r;
+    r.repo_spec = std::move(repo);
+    r.quant = std::move(quant);
+    r.endpoint = std::move(endpoint);
+    return r;
+  };
+  EXPECT_FALSE(jobs.SubmitInstallJob(make_install("--evil")).has_value());
+  EXPECT_FALSE(jobs.SubmitInstallJob(make_install("no-slash")).has_value());
+  EXPECT_FALSE(jobs.SubmitInstallJob(make_install("org/repo@../escape")).has_value());
+  EXPECT_FALSE(jobs.SubmitInstallJob(make_install("org/repo", "--bad")).has_value());
+  EXPECT_FALSE(
+      jobs.SubmitInstallJob(make_install("org/repo", std::nullopt, "file:///etc/passwd"))
+          .has_value());
+
+  // Round-trip serialization preserves `args`.
+  llmp::management::JobRecord sample;
+  sample.id = "job-install0001";
+  sample.kind = "install";
+  sample.status = llmp::management::JobStatus::kQueued;
+  sample.target = "org/model@main";
+  sample.args = {"--quant", "Q4_K_M"};
+  auto reparsed = llmp::management::ParseJobRecord(llmp::management::SerializeJobRecord(sample));
+  ASSERT_TRUE(reparsed.has_value());
+  EXPECT_EQ(reparsed->args, sample.args);
+
+  int reload_calls = 0;
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::ManagementServer server(
+      {.bind_address = "127.0.0.1",
+       .port = 0,
+       .endpoints = {},
+       .installed_dir = installed_dir,
+       .trace_dir = {},
+       .bearer_token = std::nullopt,
+       .allowed_hosts = {},
+       .quiescence_timeout = std::chrono::seconds(1),
+       .health_provider = {},
+       .reload_provider =
+           [&]() -> llmp::management::NodeReply {
+         ++reload_calls;
+         return std::string(R"({"status":"reloaded"})");
+       }},
+      jobs, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+
+  // POST /llmp/v1/models/install submits job and returns 202.
+  const std::string body =
+      R"({"repo":"acme/test-model@main","quant":"Q4_K_M","endpoint":"https://example.com"})";
+  const std::string resp = RawHttpExchange(
+      port, std::format("POST /llmp/v1/models/install HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        port, body.size(), body));
+  EXPECT_EQ(ParseStatusCode(resp), 202);
+  EXPECT_NE(resp.find(R"("kind":"install")"), std::string::npos);
+  jobs.WaitAll();
+  EXPECT_EQ(seen_target, "acme/test-model@main");
+  ASSERT_EQ(seen_args.size(), 4U);
+  EXPECT_EQ(seen_args[0], "--quant");
+  EXPECT_EQ(seen_args[1], "Q4_K_M");
+  EXPECT_EQ(seen_args[2], "--endpoint");
+  EXPECT_EQ(seen_args[3], "https://example.com");
+
+  // Unknown field rejected with 400.
+  const std::string bad_body = R"({"repo":"acme/test","bogus":true})";
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("POST /llmp/v1/models/install HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                  port, bad_body.size(), bad_body))),
+            400);
+
+  // POST /llmp/v1/reload triggers reload_provider.
+  const std::string reload_resp = RawHttpExchange(
+      port, std::format("POST /llmp/v1/reload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                        port));
+  EXPECT_EQ(ParseStatusCode(reload_resp), 200);
+  EXPECT_NE(reload_resp.find(R"("status":"reloaded")"), std::string::npos);
+  EXPECT_EQ(reload_calls, 1);
+
+  server.Stop();
+}
+
 }  // namespace

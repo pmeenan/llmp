@@ -35,6 +35,9 @@
 
 #include "cli/cli.h"
 #include "config/node_config.h"
+#include "platform/diagnostics_probe.h"
+#include "platform/interfaces.h"
+#include "providers/device_probe.h"
 #include "runtime/api_server.h"
 #include "tls/context.h"
 #include "tls/local_ca.h"
@@ -703,6 +706,217 @@ TEST(CertbotDeployHookTest, RejectsTraversalAndWritesAtomic0640CombinedPem) {
       .names = {"spark.example.test"}, .pem = target, .cert = std::nullopt, .key = std::nullopt};
   auto parsed = LoadCertificatePair(loaded_cfg);
   EXPECT_TRUE(parsed.has_value()) << parsed.error();
+}
+
+TEST(LocalCaTest, CertSha256FingerprintMatchesOpenSslAndSupportsPemOrPath) {
+  TempDir tmp("ca_fp");
+  LocalCa ca(tmp.path());
+  const std::vector<std::string> dns = {"spark", "spark.meenan.us"};
+  const std::vector<std::string> ips = {"192.168.1.50"};
+  auto info = ca.Ensure(dns, ips);
+  ASSERT_TRUE(info.has_value()) << info.error();
+
+  auto fp_path = CertSha256FingerprintHex(info->ca_cert_path.string());
+  ASSERT_TRUE(fp_path.has_value()) << fp_path.error();
+  auto fp_pem = CertSha256FingerprintHex(ca.CaCertPem());
+  ASSERT_TRUE(fp_pem.has_value()) << fp_pem.error();
+
+  EXPECT_EQ(fp_path->hex_lower, fp_pem->hex_lower);
+  EXPECT_EQ(fp_path->colon_upper, fp_pem->colon_upper);
+  EXPECT_EQ(fp_path->hex_lower.size(), 64U);
+  EXPECT_EQ(fp_path->colon_upper.size(), 95U);
+
+  X509* x = ParsePemX509(ca.CaCertPem());
+  ASSERT_NE(x, nullptr);
+  unsigned char md[EVP_MAX_MD_SIZE]{};
+  unsigned int md_len = 0;
+  ASSERT_EQ(X509_digest(x, EVP_sha256(), md, &md_len), 1);
+  ASSERT_EQ(md_len, 32U);
+  X509_free(x);
+  std::string expect_lower;
+  std::string expect_upper;
+  for (unsigned int i = 0; i < md_len; ++i) {
+    expect_lower += std::format("{:02x}", md[i]);
+    if (i > 0) expect_upper.push_back(':');
+    expect_upper += std::format("{:02X}", md[i]);
+  }
+  EXPECT_EQ(fp_path->hex_lower, expect_lower);
+  EXPECT_EQ(fp_path->colon_upper, expect_upper);
+
+  EXPECT_FALSE(CertSha256FingerprintHex("").has_value());
+  EXPECT_FALSE(CertSha256FingerprintHex((tmp.path() / "missing.crt").string()).has_value());
+  EXPECT_FALSE(CertSha256FingerprintHex("-----BEGIN CERTIFICATE-----\nbad\n").has_value());
+}
+
+TEST(LocalCaTest, MultiSanSearchDomainAndDeduplicatedNameConstraints) {
+  TempDir tmp("ca_multi_san");
+  LocalCa ca(tmp.path());
+  const std::vector<std::string> dns = {
+      "spark",
+      "SPARK.",
+      "  spark.meenan.us.. ",
+      "spark.tail1234.ts.net",
+      "extra.local",
+      "192.168.1.42",  // IP literal accidentally placed in dns list
+      "",
+      "   ",
+  };
+  const std::vector<std::string> ips = {
+      "192.168.1.42",
+      "100.64.0.42",
+      "fd7a:115c:a1e0::42",
+      "fd7a:115c:a1e0:0:0:0:0:42",
+      "",
+      "  ",
+  };
+  auto info = ca.Ensure(dns, ips);
+  ASSERT_TRUE(info.has_value()) << info.error();
+  EXPECT_TRUE(info->reissued);
+  EXPECT_EQ(info->permitted_dns,
+            (std::vector<std::string>{"extra.local", "spark", "spark.meenan.us",
+                                      "spark.tail1234.ts.net"}));
+  EXPECT_EQ(info->permitted_ips,
+            (std::vector<std::string>{"100.64.0.42", "192.168.1.42", "fd7a:115c:a1e0::42"}));
+
+  // Re-running with equivalent normalized set must NOT reissue.
+  const std::vector<std::string> dns_clean = {"spark", "spark.meenan.us", "spark.tail1234.ts.net",
+                                              "extra.local"};
+  const std::vector<std::string> ips_clean = {"100.64.0.42", "192.168.1.42", "fd7a:115c:a1e0::42"};
+  auto info2 = ca.Ensure(dns_clean, ips_clean);
+  ASSERT_TRUE(info2.has_value()) << info2.error();
+  EXPECT_FALSE(info2->reissued);
+
+  // Issue leaf with dirty duplicates/empties and verify SANs + CA chain.
+  auto leaf = ca.IssueLeaf(dns, ips);
+  ASSERT_TRUE(leaf.has_value()) << leaf.error();
+  EXPECT_EQ(ca.CaCertPem(), leaf->ca_pem);
+  EXPECT_EQ(LocalCa::CertPathFor(tmp.path()), ca.CertPath());
+
+  X509* leaf_x509 = ParsePemX509(leaf->cert_pem);
+  X509* ca_x509 = ParsePemX509(leaf->ca_pem);
+  ASSERT_NE(leaf_x509, nullptr);
+  ASSERT_NE(ca_x509, nullptr);
+
+  auto* sans = static_cast<GENERAL_NAMES*>(
+      X509_get_ext_d2i(leaf_x509, NID_subject_alt_name, nullptr, nullptr));
+  ASSERT_NE(sans, nullptr);
+  EXPECT_EQ(sk_GENERAL_NAME_num(sans), 7);  // 4 unique DNS + 3 unique IP
+  GENERAL_NAMES_free(sans);
+
+  X509_STORE* store = X509_STORE_new();
+  X509_STORE_add_cert(store, ca_x509);
+  X509_STORE_CTX* vctx = X509_STORE_CTX_new();
+  X509_STORE_CTX_init(vctx, store, leaf_x509, nullptr);
+  EXPECT_EQ(X509_verify_cert(vctx), 1)
+      << X509_verify_cert_error_string(X509_STORE_CTX_get_error(vctx));
+  X509_STORE_CTX_free(vctx);
+  X509_STORE_free(store);
+  X509_free(leaf_x509);
+  X509_free(ca_x509);
+
+  // ServerContext exposes public CA PEM and path (never ca.key).
+  config::TlsConfig tls_cfg;
+  tls_cfg.local_ca = true;
+  auto ctx = ServerContext::Create(tls_cfg, tmp.path(), dns_clean, ips_clean);
+  ASSERT_TRUE(ctx.has_value()) << ctx.error();
+  EXPECT_TRUE((*ctx)->HasLocalCa());
+  EXPECT_EQ((*ctx)->LocalCaCertPath(), ca.CertPath());
+  EXPECT_NE((*ctx)->LocalCaCertPath().filename(), "ca.key");
+  EXPECT_EQ((*ctx)->LocalCaPem(), ca.CaCertPem());
+}
+
+TEST(PlatformProbesTest, DiscoverNodeIdentityAndDiagnosticsSmoke) {
+  const platform::NodeIdentity id =
+      platform::DiscoverNodeIdentity(std::chrono::milliseconds(1500));
+  if (!id.short_hostname.empty()) {
+    EXPECT_EQ(id.short_hostname.find('.'), std::string::npos);
+    EXPECT_EQ(id.short_hostname.find(' '), std::string::npos);
+  }
+  const std::set<std::string> unique_ips(id.non_loopback_ips.begin(), id.non_loopback_ips.end());
+  EXPECT_EQ(unique_ips.size(), id.non_loopback_ips.size());
+  for (const std::string& ip : id.non_loopback_ips) {
+    EXPECT_NE(ip, "127.0.0.1");
+    EXPECT_NE(ip, "::1");
+    EXPECT_NE(ip, "0.0.0.0");
+    EXPECT_NE(ip, "::");
+    EXPECT_FALSE(ip.starts_with("fe80:"));
+  }
+  for (const std::string& fqdn : id.search_domain_fqdns) {
+    EXPECT_FALSE(fqdn.ends_with('.'));
+    EXPECT_NE(fqdn.find('.'), std::string::npos);
+  }
+
+  // Container probe & terminal helpers must run cleanly without crashing.
+  (void)platform::IsRunningInContainer();
+  const auto dims = platform::TerminalSize();
+  EXPECT_GT(dims.cols, 0U);
+  EXPECT_GT(dims.rows, 0U);
+
+  // ProbePort detects a live listening socket accurately and never leaks fds.
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(listen_fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(listen_fd, 1), 0);
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  const std::uint16_t bound_port = ntohs(addr.sin_port);
+  EXPECT_EQ(platform::ProbePort("127.0.0.1", bound_port).state, platform::PortState::kListening);
+  ::close(listen_fd);
+  EXPECT_EQ(platform::ProbePort("127.0.0.1", bound_port).state, platform::PortState::kFree);
+}
+
+TEST(DeviceTelemetryTest, ProbeDeviceTelemetrySmoke) {
+  const auto telemetry = providers::ProbeDeviceTelemetry();
+  for (const providers::DeviceTelemetry& d : telemetry) {
+    if (d.gpu_utilization_pct) {
+      EXPECT_GE(*d.gpu_utilization_pct, 0.0);
+      EXPECT_LE(*d.gpu_utilization_pct, 100.0);
+    }
+    if (d.mem_utilization_pct) {
+      EXPECT_GE(*d.mem_utilization_pct, 0.0);
+      EXPECT_LE(*d.mem_utilization_pct, 100.0);
+    }
+    if (d.mem_used_bytes && d.mem_total_bytes) {
+      EXPECT_LE(*d.mem_used_bytes, *d.mem_total_bytes);
+    }
+  }
+}
+
+TEST(LocalCaTest, WildcardDnsStripsLeadingStarDotInNameConstraints) {
+  TempDir tmp("ca_wildcard_nc");
+  LocalCa ca(tmp.path());
+  const std::vector<std::string> dns = {"*.spark.local", "spark.local"};
+  const std::vector<std::string> ips = {};
+  auto info = ca.Ensure(dns, ips);
+  ASSERT_TRUE(info.has_value()) << info.error();
+  EXPECT_TRUE(info->reissued);
+
+  X509* ca_x509 = ParsePemX509(ca.CaCertPem());
+  ASSERT_NE(ca_x509, nullptr);
+  int crit = 0;
+  auto* nc = static_cast<NAME_CONSTRAINTS*>(
+      X509_get_ext_d2i(ca_x509, NID_name_constraints, &crit, nullptr));
+  ASSERT_NE(nc, nullptr);
+  EXPECT_EQ(crit, 1);
+  ASSERT_NE(nc->permittedSubtrees, nullptr);
+  EXPECT_EQ(sk_GENERAL_SUBTREE_num(nc->permittedSubtrees), 1);
+  const GENERAL_SUBTREE* sub = sk_GENERAL_SUBTREE_value(nc->permittedSubtrees, 0);
+  ASSERT_NE(sub, nullptr);
+  ASSERT_EQ(sub->base->type, GEN_DNS);
+  const std::string nc_dns(reinterpret_cast<const char*>(ASN1_STRING_get0_data(sub->base->d.dNSName)),
+                           static_cast<std::size_t>(ASN1_STRING_length(sub->base->d.dNSName)));
+  EXPECT_EQ(nc_dns, "spark.local");
+  NAME_CONSTRAINTS_free(nc);
+  X509_free(ca_x509);
+
+  // Re-running with the same wildcard input must NOT reissue.
+  auto info2 = ca.Ensure(dns, ips);
+  ASSERT_TRUE(info2.has_value()) << info2.error();
+  EXPECT_FALSE(info2->reissued);
 }
 
 }  // namespace

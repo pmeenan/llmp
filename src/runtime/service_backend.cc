@@ -46,9 +46,25 @@ NodeBackend::NodeBackend(Server& server, const config::NodeConfig& config,
 
 api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 
+std::string_view NodeBackend::ResolveModelName(std::string_view requested) const {
+  std::string_view current = requested.empty() && !config_.client.default_model.empty()
+                                 ? std::string_view(config_.client.default_model)
+                                 : requested;
+  constexpr int kMaxAliasHops = 8;
+  for (int hop = 0; hop < kMaxAliasHops; ++hop) {
+    const auto it = config_.client.aliases.find(std::string(current));
+    if (it == config_.client.aliases.end() || it->second == current) {
+      break;
+    }
+    current = it->second;
+  }
+  return current;
+}
+
 std::vector<api::ModelInfo> NodeBackend::Models() const {
   std::vector<api::ModelInfo> models;
   for (const config::ModelEntry& entry : config_.models) {
+    if (!entry.enabled) continue;
     const std::string artifact_id =
         entry.artifact ? *entry.artifact : (entry.composition ? *entry.composition : std::string());
     Served* m = server_.Find(entry.name);
@@ -172,7 +188,7 @@ class TranscriptExchange final : public api::Exchange {
 
 std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::ChatRequest& request,
                                                                  api::Exchange& exchange) {
-  Served* m = server_.Find(request.model);
+  Served* m = server_.Find(ResolveModelName(request.model));
   if (m == nullptr || !m->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
@@ -195,7 +211,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::Chat
 std::expected<api::Completion, api::Error> NodeBackend::Resume(const api::ChatRequest& request,
                                                                api::Exchange& exchange,
                                                                const api::Yielded& from) {
-  Served* m = server_.Find(request.model);
+  Served* m = server_.Find(ResolveModelName(request.model));
   if (m == nullptr || !m->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
@@ -572,7 +588,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   // A request's activity, as a chat turn's (shared mode's idle release).
   server_.TouchActivity();
   const auto& controls = request.options;
-  Served* model = server_.Find(controls.model);
+  Served* model = server_.Find(ResolveModelName(controls.model));
   if (model == nullptr || !model->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
@@ -826,7 +842,7 @@ std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::Cha
   // the post-startup immutable `models_` table, and `PrepareChat()` invokes
   // only post-`Setup()` immutable `Llm` methods (`usable_context()`,
   // `tokenizer()`, `Defaults()`, `RenderChargeFor()`, `RenderChat()`).
-  Served* m = server_.Find(request.model);
+  Served* m = server_.Find(ResolveModelName(request.model));
   if (m == nullptr || !m->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
@@ -2741,11 +2757,57 @@ void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
 
 std::expected<std::string, api::Error> NodeBackend::Diagnose(
     std::string_view query, std::string_view body, std::span<const ModelPriority> priorities) {
+  return DiagnoseScoped(query, body, priorities, {});
+}
+
+std::expected<std::string, api::Error> NodeBackend::DiagnoseScoped(
+    std::string_view query, std::string_view body, std::span<const ModelPriority> priorities,
+    std::string_view principal_scope) {
   std::vector<std::string> names;
   for (const auto& served : server_.models()) names.push_back(served->name());
   if (query == "status") return RenderStatus(server_.DescribeNode(), priorities);
   if (query == "evictions") return RenderReclaimLog(server_.reclaim_log(), names);
-  if (WarmJobs::Handles(query)) return warm_.Answer(query, body, warm_node_);
+  if (WarmJobs::Handles(query)) return warm_.Answer(query, body, warm_node_, principal_scope);
+  if (query == "unload") {
+    auto doc = base::json::Parse(body);
+    if (!doc || !doc->root().is_object()) {
+      return std::unexpected(Failure(400, "the body must be a JSON object"));
+    }
+    const auto root = doc->root();
+    for (std::size_t i = 0; i < root.size(); ++i) {
+      if (root.key(i) != "model") {
+        return std::unexpected(Failure(400, "unknown field in an unload request"));
+      }
+    }
+    const auto model = root.find("model");
+    if (!model || !model->is_string() || model->string().empty()) {
+      return std::unexpected(Failure(400, "an unload names its \"model\""));
+    }
+    const std::string_view resolved = ResolveModelName(model->string());
+    auto unloaded = server_.UnloadModel(resolved);
+    if (!unloaded) {
+      if (unloaded.error() == "model not found") {
+        return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+      }
+      if (unloaded.error() == "busy") {
+        return std::unexpected(Failure(409, "server is busy with active work", "busy"));
+      }
+      return std::unexpected(Failure(500, unloaded.error()));
+    }
+    std::string quoted_model;
+    base::json::AppendQuoted(unloaded->evicted_model, quoted_model);
+    std::string evicted_models = "[";
+    for (std::size_t i = 0; i < unloaded->evicted_models.size(); ++i) {
+      if (i != 0) evicted_models += ',';
+      base::json::AppendQuoted(unloaded->evicted_models[i], evicted_models);
+    }
+    evicted_models += ']';
+    return std::format(
+        R"({{"evicted_model":{},"evicted_models":{},"spilled_bytes":{},"reclaimed_bytes":{},)"
+        R"("released_backings":{}}})",
+        quoted_model, evicted_models, unloaded->spilled_bytes, unloaded->reclaimed_bytes,
+        unloaded->released_backings);
+  }
   if (query != "what-if" && query != "memory")
     return std::unexpected(Failure(404, "no such route"));
   auto doc = base::json::Parse(body);
@@ -2788,7 +2850,7 @@ std::expected<std::string, api::Error> NodeBackend::Diagnose(
   if (!model || !model->is_string()) {
     return std::unexpected(Failure(400, "a what-if names its \"model\""));
   }
-  Served* const m = server_.Find(model->string());
+  Served* const m = server_.Find(ResolveModelName(model->string()));
   if (m == nullptr) return std::unexpected(Failure(404, "no such model"));
   if (const auto tokens = root.find("tokens"); tokens) {
     const auto count = tokens->uint64();
@@ -2824,8 +2886,9 @@ void NodeBackend::WarmYielded() { warm_.Yielded(); }
 std::optional<api::Error> NodeBackend::WarmOnNode::Refusal(std::string_view model) {
   // Never an implicit download (D-041): an alias the node does not serve,
   // still registering or whose artifact failed is refused as a request is.
-  if (auto refusal = backend_.server_.CheckRegistrationReady(model)) return refusal->error;
-  Served* const m = backend_.server_.Find(model);
+  const std::string_view resolved = backend_.ResolveModelName(model);
+  if (auto refusal = backend_.server_.CheckRegistrationReady(resolved)) return refusal->error;
+  Served* const m = backend_.server_.Find(resolved);
   if (m == nullptr) return Failure(404, "no such model");
   if (m->weights().empty()) return Failure(400, "the model has no paged weights to warm");
   return std::nullopt;
@@ -2835,7 +2898,8 @@ std::expected<WarmStepReport, std::string> NodeBackend::WarmOnNode::Step(
     std::string_view model, std::uint64_t chunk_bytes) {
   NodeBackend& b = backend_;
   if (!b.healthy()) return std::unexpected("the runtime is stopping");
-  Served* const m = b.server_.Find(model);
+  const std::string_view resolved = b.ResolveModelName(model);
+  Served* const m = b.server_.Find(resolved);
   if (m == nullptr) return std::unexpected("the model is no longer served");
   (void)b.server_.node().TakeHangCancelled();  // asked after the work (D-102)
   auto stepped = b.server_.Warm(*m, chunk_bytes);
@@ -2843,13 +2907,24 @@ std::expected<WarmStepReport, std::string> NodeBackend::WarmOnNode::Step(
   if (b.server_.node().TakeHangCancelled()) {
     Say(b.log_, std::format("hang recovery: {}'s warm read hung and was cancelled; the warm job "
                             "fails and the service goes on",
-                            model));
+                            resolved));
     if (!b.AwaitDrained()) {  // a read still in the drive: rung 3
-      b.Fail(std::format("{}'s hung warm read did not drain after its cancellation", model));
+      b.Fail(std::format("{}'s hung warm read did not drain after its cancellation", resolved));
     }
   }
-  if (!b.server_.NodeHealthy()) b.Fail(std::format("warming {}: {}", model, stepped.error()));
+  if (!b.server_.NodeHealthy()) b.Fail(std::format("warming {}: {}", resolved, stepped.error()));
   return stepped;
+}
+
+std::expected<bool, std::string> NodeBackend::WarmOnNode::WarmConversation(
+    std::string_view model, std::string_view conversation_handle,
+    std::string_view principal_scope) {
+  NodeBackend& b = backend_;
+  if (!b.healthy()) return std::unexpected("the runtime is stopping");
+  const std::string_view resolved = b.ResolveModelName(model);
+  Served* const m = b.server_.Find(resolved);
+  if (m == nullptr) return std::unexpected("the model is no longer served");
+  return b.server_.WarmConversation(*m, conversation_handle, principal_scope);
 }
 
 std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(

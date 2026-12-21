@@ -414,6 +414,22 @@ struct SystemOneRenderedPrompt {
   std::vector<std::vector<std::pair<std::size_t, std::size_t>>> option_spans;
 };
 
+// Scoped default model for request parsers when a request omits `model`
+// (populated from `[client] default_model` by `Server::Parse::Run`).
+class DefaultModelScope {
+ public:
+  explicit DefaultModelScope(std::string_view model);
+  ~DefaultModelScope();
+  DefaultModelScope(const DefaultModelScope&) = delete;
+  DefaultModelScope& operator=(const DefaultModelScope&) = delete;
+  DefaultModelScope(DefaultModelScope&&) = delete;
+  DefaultModelScope& operator=(DefaultModelScope&&) = delete;
+  static std::string_view Current();
+
+ private:
+  std::string_view prev_;
+};
+
 // Parses and checks a request body (JSON), before any model work. With
 // `memory`, the parse's working set (json::ParseWorkingBytes and the
 // request it builds) and the stop matcher's building are charged to it
@@ -1008,6 +1024,27 @@ struct DiscoveryInfo {
   std::uint32_t keepalive_ms = 0;
 };
 std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo>& models);
+// Client-aware /v1/models discovery helpers (D-045, M3.11):
+inline constexpr std::string_view kClaudeLocalAliasPrefix = "claude-local-";
+bool IsChatOnlyModel(const ModelInfo& model);
+bool NeedsClaudeLocalAlias(std::string_view model_id);
+std::string ClaudeLocalAliasFor(const ModelInfo& model);
+std::vector<ModelInfo> FilterChatModels(std::span<const ModelInfo> models);
+std::vector<ModelInfo> ClaudeAliasModels(std::span<const ModelInfo> models);
+// Resolves a truthful `claude-local-<id>` alias back to the real `<id>` in
+// `models`. Exact matches in `models` are returned unchanged; non-chat models
+// and IDs already containing "claude"/"anthropic" are never aliased.
+std::optional<std::string_view> ResolveClaudeLocalAlias(std::span<const ModelInfo> models,
+                                                        std::string_view requested_id);
+// Front-door discovery documents (M3.11; never embed raw secrets).
+std::string McpServerCardJson(std::string_view base_url, std::string_view version,
+                              bool auth_required, bool mcp_available, std::size_t model_count);
+std::string SkillMarkdown(std::string_view base_url, std::string_view version,
+                          std::span<const ModelInfo> models);
+std::expected<std::string, Error> ClientConfigJson(std::string_view client,
+                                                   std::string_view base_url,
+                                                   std::span<const ModelInfo> models,
+                                                   bool auth_required);
 // Streamed literal /v1/completions chunk and usage chunk (text_completion).
 std::string CompletionChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                                 std::string_view text, std::optional<Finish> finish = std::nullopt);

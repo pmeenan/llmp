@@ -113,6 +113,49 @@ bool IsValidArtifactId(std::string_view id) {
       id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
+bool HasControlOrWhitespace(std::string_view s) {
+  return std::ranges::any_of(s, [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return c <= 0x20 || c == 0x7F;
+  });
+}
+
+bool HasControl(std::string_view s) {
+  return std::ranges::any_of(s, [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return c < 0x20 || c == 0x7F;
+  });
+}
+
+bool IsValidInstallRepoSpec(std::string_view spec) {
+  if (spec.empty() || spec.size() > 256 || spec.front() == '-') return false;
+  if (HasControlOrWhitespace(spec)) return false;
+  if (spec.find('\\') != std::string_view::npos || spec.find('?') != std::string_view::npos ||
+      spec.find('#') != std::string_view::npos) {
+    return false;
+  }
+  std::string_view repo_part = spec;
+  if (const std::size_t at = spec.find('@'); at != std::string_view::npos) {
+    const std::string_view rev = spec.substr(at + 1);
+    if (rev.empty() || rev.find('/') != std::string_view::npos ||
+        rev.find('@') != std::string_view::npos || rev == "." || rev == ".." ||
+        rev.find("..") != std::string_view::npos) {
+      return false;
+    }
+    repo_part = spec.substr(0, at);
+  }
+  const std::size_t slash = repo_part.find('/');
+  if (slash == std::string_view::npos || slash == 0 || slash + 1 >= repo_part.size()) return false;
+  if (repo_part.find('/', slash + 1) != std::string_view::npos) return false;
+  const std::string_view org = repo_part.substr(0, slash);
+  const std::string_view repo = repo_part.substr(slash + 1);
+  if (org == "." || org == ".." || repo == "." || repo == "..") return false;
+  if (org.find(':') != std::string_view::npos || repo.find(':') != std::string_view::npos) {
+    return false;
+  }
+  return true;
+}
+
 std::atomic<bool> g_dir_sync_hook_active{false};
 std::mutex g_dir_sync_hook_mu;
 detail::DirSyncHook g_dir_sync_hook;
@@ -466,7 +509,12 @@ std::optional<JobStatus> ParseJobStatus(std::string_view text) {
 
 std::string SerializeJobRecord(const JobRecord& rec) {
   std::ostringstream out;
-  out << "{\"cgroup_path\":" << JsonEscape(rec.cgroup_path)
+  out << "{\"args\":[";
+  for (std::size_t i = 0; i < rec.args.size(); ++i) {
+    if (i > 0) out << ',';
+    out << JsonEscape(rec.args[i]);
+  }
+  out << "],\"cgroup_path\":" << JsonEscape(rec.cgroup_path)
       << ",\"completed_at\":" << JsonEscape(rec.completed_at)
       << ",\"conflict_key\":" << JsonEscape(rec.conflict_key)
       << ",\"created_at\":" << JsonEscape(rec.created_at) << ",\"error\":" << JsonEscape(rec.error)
@@ -519,6 +567,13 @@ std::expected<JobRecord, std::string> ParseJobRecord(std::string_view json_text)
   }
   rec.status = *status;
   rec.target = get_str("target");
+  if (const auto args = root.find("args"); args && args->is_array()) {
+    for (std::size_t i = 0; i < args->size(); ++i) {
+      if (const auto elem = args->at(i); elem.is_string()) {
+        rec.args.emplace_back(elem.string());
+      }
+    }
+  }
   rec.conflict_key = get_str("conflict_key");
   if (const auto gen = root.find("install_generation"); gen) {
     if (const auto v = gen->uint64()) rec.install_generation = *v;
@@ -1273,6 +1328,95 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
   return result;
 }
 
+std::expected<JobRecord, std::string> JobManager::SubmitInstallJob(
+    const InstallJobRequest& request) {
+  if (!IsValidInstallRepoSpec(request.repo_spec)) {
+    return std::unexpected(
+        "install request requires a valid <org>/<repo>[@<rev>] repository specification");
+  }
+  std::vector<std::string> extra_args;
+  if (request.quant && !request.quant->empty()) {
+    if (request.quant->front() == '-' || HasControl(*request.quant) ||
+        request.quant->size() > 128) {
+      return std::unexpected("invalid install 'quant' pattern");
+    }
+    extra_args.emplace_back("--quant");
+    extra_args.push_back(*request.quant);
+  }
+  if (request.endpoint && !request.endpoint->empty()) {
+    const std::string_view ep = *request.endpoint;
+    if (ep.front() == '-' || HasControlOrWhitespace(ep) ||
+        (!ep.starts_with("http://") && !ep.starts_with("https://")) || ep.size() > 512) {
+      return std::unexpected("invalid install 'endpoint' URL");
+    }
+    extra_args.emplace_back("--endpoint");
+    extra_args.emplace_back(ep);
+  }
+  if (request.archive_dir && !request.archive_dir->empty()) {
+    const std::string archive_str = request.archive_dir->string();
+    if (!request.archive_dir->is_absolute() || HasControl(archive_str)) {
+      return std::unexpected("install 'archive_dir' must be an absolute path");
+    }
+    extra_args.emplace_back("--archive");
+    extra_args.push_back(archive_str);
+  }
+  if (request.config_path && !request.config_path->empty()) {
+    const std::string cfg_str = request.config_path->string();
+    if (!request.config_path->is_absolute() || HasControl(cfg_str)) {
+      return std::unexpected("install 'config_path' must be an absolute path");
+    }
+    extra_args.emplace_back("--config");
+    extra_args.push_back(cfg_str);
+  }
+  if (!request.conflict_key.empty() && HasControl(request.conflict_key)) {
+    return std::unexpected("invalid install 'conflict_key'");
+  }
+
+  struct JoinGuard {
+    std::vector<std::thread> threads;
+    ~JoinGuard() {
+      for (auto& t : threads) {
+        if (t.joinable()) t.join();
+      }
+    }
+  } to_join;
+  JobRecord result;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    to_join.threads.swap(finished_workers_);
+    JobRecord rec;
+    rec.id = "job-" + RandomHex12();
+    rec.kind = "install";
+    rec.status = JobStatus::kQueued;
+    rec.target = request.repo_spec;
+    rec.args = std::move(extra_args);
+    rec.conflict_key = request.conflict_key.empty() ? rec.target : request.conflict_key;
+    const std::uint64_t gen = NextGenerationLocked();
+    rec.submit_generation = gen;
+    rec.install_generation = gen;
+    rec.created_at = UtcNowIso();
+    rec.updated_at = rec.created_at;
+    rec.progress.phase = "queued";
+    rec.lock_file = (jobs_dir_ / (rec.id + ".lock")).string();
+
+    if (auto saved = PersistLocked(rec); !saved) {
+      std::error_code rm_ec;
+      std::filesystem::remove(jobs_dir_ / (rec.id + ".json"), rm_ec);
+      (void)SyncDirectory(jobs_dir_);
+      return std::unexpected(saved.error());
+    }
+    jobs_[rec.id] = rec;
+
+    if (!active_by_key_.contains(rec.conflict_key)) {
+      LaunchLocked(rec.id);
+      result = jobs_[rec.id];
+    } else {
+      result = std::move(rec);
+    }
+  }
+  return result;
+}
+
 std::expected<void, std::string> JobManager::RequestPublishGrant(
     const std::string& job_id, const std::shared_ptr<ActiveRun>& run, std::string_view artifact_id,
     std::span<const std::string> referenced_artifacts) {
@@ -1570,31 +1714,56 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
     };
     outcome = executor_(ctx);
   } else {
-    // Default confined execution via `llmp import --strict-links --no-archive-event`:
-    // uses delegated cgroup if available, otherwise Landlock + seccomp
-    // confinement (D-074) for non-systemd runs.
+    // Default execution via `ResolveCliExecutable()` (never `llmp-runtime`,
+    // keeping it curl-free per D-005):
+    // - `import`: confined `llmp import --strict-links --no-archive-event`
+    // - `install`: delegated `llmp install <repo> --store <installed> ...`
     auto exe = ResolveCliExecutable();
     if (!exe) {
       outcome = std::unexpected(exe.error());
     } else {
-      const std::vector<std::string> argv = {exe->string(),
-                                             "import",
-                                             snapshot.target,
-                                             "--store",
-                                             config_.installed_dir.string(),
-                                             "--strict-links",
-                                             "--no-archive-event"};
+      const bool is_install = snapshot.kind == "install";
+      std::vector<std::string> argv;
+      if (is_install) {
+        argv = {exe->string(), "install", snapshot.target};
+        if (!config_.installed_dir.empty()) {
+          argv.emplace_back("--store");
+          argv.push_back(config_.installed_dir.string());
+        }
+        for (const std::string& extra : snapshot.args) {
+          argv.push_back(extra);
+        }
+      } else {
+        argv = {exe->string(),
+                "import",
+                snapshot.target,
+                "--store",
+                config_.installed_dir.string(),
+                "--strict-links",
+                "--no-archive-event"};
+      }
       const std::string cgroup_name = CgroupAttemptName(snapshot.id, snapshot.retries);
       platform::StartJobOptions start_opts{
           .claim_pid = true,
           .capture_output = true,
           .confinement = std::nullopt,
-          .grant_channel = true,
+          .grant_channel = !is_install,
       };
       std::expected<platform::ManagedJob, std::string> started;
       if (config_.jobs_cgroup_root) {
         started = platform::StartManagedJob(*config_.jobs_cgroup_root, cgroup_name,
                                             snapshot.lock_file, argv, start_opts);
+      } else if (is_install) {
+        // Install jobs download from Hugging Face Hub over HTTPS and write
+        // to the archive/installed stores; run them via the CLI subprocess
+        // without Landlock filesystem/network stripping when no delegated
+        // cgroup root is present.
+        std::error_code ec;
+        if (!config_.installed_dir.empty()) {
+          std::filesystem::create_directories(config_.installed_dir, ec);
+        }
+        started = platform::StartManagedJob(std::nullopt, cgroup_name, snapshot.lock_file, argv,
+                                            start_opts);
       } else {
         std::error_code ec;
         std::filesystem::create_directories(config_.installed_dir, ec);
@@ -1846,7 +2015,9 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             close_out();
             const auto parsed_id = ParsePublishedArtifactId(captured_output);
             const std::string art_id = parsed_id.value_or("");
-            RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            if (snapshot.kind != "install") {
+              RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            }
             outcome = JobExecutionResult{.result_artifact_id = art_id};
           } else {
             close_out();
@@ -1876,10 +2047,13 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             // Record the archive `import` catalog event from the unconfined
             // parent process so read-only archive confinement in the child
             // cannot fail an already-published import (Finding #12).
-            RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            if (snapshot.kind != "install") {
+              RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            }
             outcome = JobExecutionResult{.result_artifact_id = art_id};
           } else if (reaped && WIFEXITED(wstatus)) {
-            std::string msg = std::format("import job exited with status {}", WEXITSTATUS(wstatus));
+            std::string msg = std::format("{} job exited with status {}", snapshot.kind,
+                                          WEXITSTATUS(wstatus));
             if (!captured_output.empty()) {
               std::string_view excerpt(captured_output);
               while (!excerpt.empty() &&
@@ -1892,9 +2066,10 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             outcome = std::unexpected(std::move(msg));
           } else if (reaped && WIFSIGNALED(wstatus)) {
             outcome = std::unexpected(
-                std::format("import job terminated by signal {}", WTERMSIG(wstatus)));
+                std::format("{} job terminated by signal {}", snapshot.kind, WTERMSIG(wstatus)));
           } else {
-            outcome = std::unexpected("import job ended without a verified exit status");
+            outcome = std::unexpected(
+                std::format("{} job ended without a verified exit status", snapshot.kind));
           }
         }
         if (!started->cgroup.empty()) {

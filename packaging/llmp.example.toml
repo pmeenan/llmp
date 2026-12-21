@@ -47,6 +47,8 @@ schema_version = 2
 # and `llmp-runtime swap-table` by hand.
 # [models.deepseek]
 # artifact = "<64 hex digits>"
+# Whether this model is enabled for serving (default true).
+# enabled = true
 # A speculative drafter's artifact; speculation is then the default decode.
 # drafter = "<64 hex digits>"
 # A vision encoder's artifact (an mmproj import; D-129): the model takes chat
@@ -186,6 +188,15 @@ schema_version = 2
 # (D-102). 1 to 2592000 seconds; default 60.
 # starvation_bound_seconds = 60
 #
+# Optional default model or alias name when a request omits/uses the default.
+# default_model = "fast"
+# Optional extra Host header allowlist entries for the client listener.
+# allowed_hosts = ["llm.local"]
+# Optional model alias mappings ([client.aliases]).
+# [client.aliases]
+# fast = "qwen4-35b"
+# code = "deepseek"
+#
 # Limits (D-102): every default is permissive, each limit follows a real
 # resource (memory, descriptors, the model's context), and no time limit
 # stops work that is making progress. Set one to be stricter, for example
@@ -309,6 +320,29 @@ schema_version = 2
 # pressure_max_backoff_ms = 60000
 # pressure_log_interval_seconds: minimum interval in seconds between pressure trim log warnings.
 # pressure_log_interval_seconds = 60
+
+# Front-door TLS (D-065): local CA and custom certificate bindings.
+# [tls]
+# local_ca = true
+# expiry_warning_days = 14
+# Optional extra SAN DNS names or IP addresses included in local_ca certs.
+# extra_names = ["llm.lan", "192.168.1.10"]
+
+# Optional Tailscale integration.
+# [tailscale]
+# Mode: "off" (default), "serve", or "cert".
+# mode = "off"
+# HTTPS port used when mode is "serve" (1 to 65535, default 443).
+# https_port = 443
+# Optional Tailscale Service name for `serve --service=svc:<name>`
+# (matches [a-z0-9][a-z0-9-]{0,62}).
+# service = "llmp"
+
+# Service lifecycle and automatic update settings.
+# [service]
+# auto_update = true
+# Update channel: "beta" (default) or "stable".
+# update_channel = "beta"
 
 # A cluster member's keys (cluster_file, node_id, [credentials], [control])
 # are written by cluster enrollment, which arrives in M6a; this build

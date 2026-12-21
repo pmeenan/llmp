@@ -134,6 +134,10 @@ struct ServingOptions {
   // A JSON report of every number, written at the end (optional). It holds
   // prompts' token counts and the generated text only for chat.
   std::filesystem::path report;
+  // Configuration source metadata for live reload (SIGHUP / POST /llmp/v1/reload).
+  std::filesystem::path config_path;
+  std::filesystem::path anchor_path;
+  bool config_optional = true;
   // Conversations kept across a restart (D-105): the service keeps them;
   // the commands, which measure from a known start, leave what the service
   // kept alone and spill to unnamed files as before.

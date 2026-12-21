@@ -48,9 +48,10 @@ struct JobProgress {
 
 struct JobRecord {
   std::string id;
-  std::string kind;  // "import", "remove", ...
+  std::string kind;  // "import", "install", "remove", ...
   JobStatus status = JobStatus::kQueued;
-  std::string target;        // source path or artifact ID
+  std::string target;        // source path, repo spec, or artifact ID
+  std::vector<std::string> args;  // extra CLI arguments (e.g. install flags)
   std::string conflict_key;  // serializes conflicting jobs per model/artifact
   std::uint64_t submit_generation = 0;
   std::uint64_t install_generation = 0;
@@ -203,8 +204,20 @@ struct JobExecutionResult {
   std::string result_artifact_id;
 };
 
+// Request parameters for `JobManager::SubmitInstallJob` (spawns `llmp install`
+// in a separate delegated process so `llmp-runtime` never links libcurl, D-005).
+struct InstallJobRequest {
+  std::string repo_spec;                            // <org>/<repo>[@<rev>]
+  std::optional<std::string> quant;                 // optional --quant pattern
+  std::optional<std::string> endpoint;              // optional --endpoint URL
+  std::optional<std::filesystem::path> archive_dir; // optional --archive DIRECTORY
+  std::optional<std::filesystem::path> config_path; // optional --config FILE
+  std::string conflict_key;                         // defaults to repo_spec
+};
+
 // Custom executor callback (returns result artifact ID or error string).
-// When unset, the runner executes confined `llmp import --strict-links` jobs.
+// When unset, the runner executes confined `llmp import --strict-links` or
+// `llmp install` jobs in a separate CLI subprocess.
 using JobExecutor =
     std::function<std::expected<JobExecutionResult, std::string>(JobExecutionContext&)>;
 
@@ -226,6 +239,10 @@ class JobManager {
   // atomically, and either starts immediately or queues behind a conflicting job.
   std::expected<JobRecord, std::string> SubmitImportJob(const std::filesystem::path& source_path,
                                                         std::string conflict_key = {});
+
+  // Submits an install job spawning `llmp install ...` via ResolveCliExecutable()
+  // in a separate delegated process (keeping `llmp-runtime` curl-free, D-005).
+  std::expected<JobRecord, std::string> SubmitInstallJob(const InstallJobRequest& request);
 
   std::vector<JobRecord> ListJobs() const;
   std::optional<JobRecord> GetJob(std::string_view job_id) const;

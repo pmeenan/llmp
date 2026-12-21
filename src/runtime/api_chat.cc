@@ -1334,7 +1334,13 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
     }
   }
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!reasoning_checks.empty()) {
     const std::string conv_scope = MakeConversationScope(request.model);
@@ -1380,6 +1386,18 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
 }
 
 }  // namespace
+
+namespace {
+thread_local std::string_view g_default_model;
+}  // namespace
+
+DefaultModelScope::DefaultModelScope(std::string_view model) : prev_(g_default_model) {
+  g_default_model = model;
+}
+
+DefaultModelScope::~DefaultModelScope() { g_default_model = prev_; }
+
+std::string_view DefaultModelScope::Current() { return g_default_model; }
 
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory,
                                                    std::string_view principal_scope) {

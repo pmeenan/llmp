@@ -1221,6 +1221,11 @@ class Llm : public Served {
   // disk given back, its state kept (its next spill writes it whole).
   std::uint64_t RetainedSpillBytes(const Branch& branch) const;
   Status ReleaseRetainedSpill(Branch& branch);
+  // Explicit warm-job access to a branch's spilled size and restore path (M3.11).
+  std::uint64_t SpilledBytes(const Branch& branch) const { return SpilledBytesFor(branch); }
+  Status RestoreBranchIfSpilled(Branch& branch, bool& refused) {
+    return RestoreSpilled(branch, refused);
+  }
   // What a branch's state would hold once it has run through `positions`,
   // from empty, as ResidentStateBytes counts it: an admission's estimate
   // (docs/runtime-serving.md#request-slots). 0 when the model keeps no
@@ -3627,6 +3632,17 @@ class Server {
   // room (PressureTrim would take it back). Warming is not use: `m`'s
   // weight-use stamp (the reclaim order's LRU) is left as it was.
   std::expected<WarmStepReport, std::string> Warm(Served& m, std::uint64_t chunk_bytes);
+  // Restores a saved/spilled conversation state identified by
+  // `conversation_handle` into free room (never evicting for room, D-007).
+  // Returns true if the conversation state is resident/warmed, false if no
+  // matching entry exists on `m`, or an error on failure/insufficient room.
+  std::expected<bool, std::string> WarmConversation(Served& m, std::string_view conversation_handle,
+                                                    std::string_view principal_scope = {});
+  // Explicitly unloads an idle model's resident weights and state (spilling
+  // idle LLM conversations first when policy admits). Returns "busy" if the
+  // model has active requests in flight (409 Conflict), or "not found" if
+  // `alias` is not configured.
+  std::expected<api::ReleaseReport, std::string> UnloadModel(std::string_view alias);
   // `[memory] retained_state_gib` in force: the configuration's, or the
   // management API's override (nullopt: the configuration's again) until
   // the process ends. A lower cap trims the entries now (the sweep).

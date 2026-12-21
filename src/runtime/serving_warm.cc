@@ -5,6 +5,7 @@
 // model's absent weight extents read into the budget's free room through
 // the ordinary page-in path, never evicting anything for room (D-007).
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -12,10 +13,12 @@
 #include <format>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "platform/memory_pressure.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
 #include "runtime/warm_jobs.h"
@@ -105,6 +108,205 @@ std::expected<WarmStepReport, std::string> Server::Warm(Served& m, std::uint64_t
   report.loaded_bytes = report.resident_bytes > before ? report.resident_bytes - before : 0;
   report.read = true;
   // kResident, or kProgress while any is absent (sized only).
+  return report;
+}
+
+std::expected<bool, std::string> Server::WarmConversation(Served& m,
+                                                          std::string_view conversation_handle,
+                                                          std::string_view principal_scope) {
+  if (!started_ || torn_down_) return Error("the node is not serving");
+  if (conversation_handle.empty()) return false;
+  if (!m.llm()) return Error("only language models hold conversation state");
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr) return false;
+  auto lineage = retention->OpenHandle(principal_scope, conversation_handle);
+  if (!lineage && !principal_scope.empty()) {
+    return false;
+  }
+  if (!lineage) return false;
+  auto& l = static_cast<Llm&>(m);
+  std::vector<EntryId> entries = retention->index().LineageEntries(principal_scope, *lineage);
+  // Prefer the newest lineage entry rather than arbitrary map order.
+  std::ranges::sort(entries, [&](EntryId a, EntryId b) {
+    const RetainedEntry* ea = retention->index().Get(a);
+    const RetainedEntry* eb = retention->index().Get(b);
+    if (ea == nullptr || eb == nullptr) return ea != nullptr;
+    if (ea->last_refresh != eb->last_refresh) return ea->last_refresh > eb->last_refresh;
+    return a > b;
+  });
+  for (const EntryId entry_id : entries) {
+    const auto source = retention->SourceOf(entry_id);
+    if (!source || source->model != &m) continue;
+    auto branch = l.branch(source->slot);
+    if (!branch || !l.BranchIdle(**branch)) continue;
+    if (!(*branch)->spilled()) {
+      return true;  // Already resident and warm.
+    }
+    const std::uint64_t need = l.SpilledBytes(**branch);
+    const bool pressed = pressure_.pressed() || pool_pressed_;
+    std::uint64_t free_bytes = 0;
+    auto sized = node_.Call(
+        [&]() -> Status {
+          const catalog::Occupancy occ = node_.catalog().OccupancyOf(node_.domain());
+          const std::uint64_t total = occ.Total().value();
+          const std::uint64_t budget = node_.budget().value();
+          free_bytes = total < budget && !pressed ? budget - total : 0;
+          return {};
+        },
+        "sizing conversation warm");
+    if (!sized) return std::unexpected(sized.error());
+    if (need > free_bytes) {
+      return std::unexpected(std::format(
+          "no free room: conversation state needs {} bytes, {} are free", need, free_bytes));
+    }
+    if (pool_released_) {
+      pool_released_ = false;
+      if (!pool_pressed_) node_.RestorePool();
+    }
+    last_activity_ = Clock::now();
+    bool refused = false;
+    auto restored = l.RestoreBranchIfSpilled(**branch, refused);
+    if (!restored) {
+      if (refused) {
+        return std::unexpected(
+            std::format("no free room to restore conversation state for {}", m.name()));
+      }
+      return std::unexpected(restored.error());
+    }
+    m.StateWrittenBack(false);
+    ClearWrittenBack(m);
+    return true;
+  }
+  return false;
+}
+
+std::expected<api::ReleaseReport, std::string> Server::UnloadModel(std::string_view alias) {
+  if (!started_ || torn_down_) return Error("the node is not serving");
+  Served* const m = Find(alias);
+  if (m == nullptr) return std::unexpected("model not found");
+  if (reclaiming_ || (m->has_paged() && node_.InRequest(m->paged().stream()))) {
+    return std::unexpected("busy");
+  }
+  if (m->llm()) {
+    auto& l = static_cast<Llm&>(*m);
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      if (auto b = l.branch(i); b && (!l.BranchIdle(**b) || (*b)->HeldByContinuation())) {
+        return std::unexpected("busy");
+      }
+    }
+  }
+  if (deferred_prewarm_ == m) deferred_prewarm_ = nullptr;
+  if (deferred_drafter_ == m) CancelDeferredDrafter();
+
+  api::ReleaseReport report;
+  report.evicted_model = m->name();
+  report.evicted_models.push_back(m->name());
+
+  std::uint64_t before_occupancy = 0;
+  if (auto r = node_.Call(
+          [&]() -> Status {
+            before_occupancy = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+            return {};
+          },
+          "reading occupancy before model unload");
+      !r) {
+    return std::unexpected(r.error());
+  }
+  const std::uint64_t released_before = node_.ReleasedBackings();
+
+  struct Settle {
+    explicit Settle(Server& s) : server(s) {}
+    Settle(const Settle&) = delete;
+    Settle& operator=(const Settle&) = delete;
+    Settle(Settle&&) = delete;
+    Settle& operator=(Settle&&) = delete;
+    Server& server;
+    ~Settle() { server.DeactivateIdleModels(); }
+  } settle{*this};
+
+  m->DropPlans();
+
+  if (m->llm() && !m->residency().written_back) {
+    auto& l = static_cast<Llm&>(*m);
+    std::vector<Llm::Branch*> branches;
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      auto b = l.branch(i);
+      if (!b || !l.BranchIdle(**b) || (*b)->HeldByContinuation()) continue;
+      if ((*b)->history().empty()) {
+        if (l.ResidentStateBytes(**b) != 0) {
+          if (auto released = (*b)->ReleaseIdleState(); !released) {
+            return std::unexpected(
+                std::format("releasing state of {}: {}", m->name(), released.error()));
+          }
+        }
+        continue;
+      }
+      if (l.ResidentStateBytes(**b) != 0) {
+        branches.push_back(*b);
+      }
+    }
+    std::ranges::sort(branches,
+                      [&l](Llm::Branch* a, Llm::Branch* b) { return l.LastUsed(*a) > l.LastUsed(*b); });
+    for (Llm::Branch* branch : branches) {
+      const std::uint64_t held = l.ResidentStateBytes(*branch);
+      if (held == 0) continue;
+      if (l.SpillOntoStore(*branch)) {
+        report.spilled_bytes += held;
+        continue;
+      }
+      const engine::LiveState::SpillSizes sizes = l.SpillSizesOf(*branch);
+      const bool writable = SpillWriteAdmits(l, *branch, sizes.writes, sizes.restores);
+      if (spill_budget_ > 0 && sizes.file <= spill_budget_ && writable &&
+          KeepWithinSpillBudget(sizes.file, {.spilling = branch}, l.LastUsed(*branch))) {
+        if (auto spilled = l.SpillIdle(*branch, /*try_store=*/false); spilled) {
+          report.spilled_bytes += held;
+        } else if (l.ResidentStateBytes(*branch) != 0) {
+          if (auto released = branch->ReleaseIdleState(); !released) {
+            return std::unexpected(
+                std::format("releasing state of {}: {}", m->name(), released.error()));
+          }
+        }
+      } else if (auto released = writable ? branch->ReleaseIdleState() : branch->DropUnwritten();
+                 !released) {
+        return std::unexpected(
+            std::format("releasing state of {}: {}", m->name(), released.error()));
+      }
+    }
+  }
+
+  Deactivate(*m);
+  std::uint64_t moved = 0;
+  const auto evicted = EvictPaged(*m, true, &moved);
+  if (m->llm() && evicted) {
+    if (m->HasRetainedState()) {
+      WroteBack(*m);
+    } else {
+      m->StateWrittenBack(false);
+      ClearWrittenBack(*m);
+    }
+  }
+  if (!evicted) {
+    return std::unexpected(std::format("evicting {}: {}", m->name(), evicted.error()));
+  }
+
+  std::uint64_t after_occupancy = 0;
+  if (auto r = node_.Call(
+          [&]() -> Status {
+            after_occupancy = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+            return {};
+          },
+          "reading occupancy after model unload");
+      !r) {
+    return std::unexpected(r.error());
+  }
+  report.reclaimed_bytes =
+      before_occupancy > after_occupancy ? before_occupancy - after_occupancy : 0;
+  platform::ReleaseFreeHeap();
+  report.released_backings = static_cast<std::size_t>(node_.ReleasedBackings() - released_before);
+  Log(std::format(
+      "unloaded model {} [spilled={:.1f} MiB, reclaimed={:.1f} MiB, released_backings={}]",
+      m->name(), static_cast<double>(report.spilled_bytes) / (1ULL << 20U),
+      static_cast<double>(report.reclaimed_bytes) / (1ULL << 20U), report.released_backings));
   return report;
 }
 

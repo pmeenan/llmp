@@ -13,11 +13,22 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct ssl_ctx_st;
 
 namespace llmp::tls {
+
+// SHA-256 fingerprint of a DER-encoded X.509 certificate.
+struct CertFingerprint {
+  std::string hex_lower;    // 64 lowercase hex characters
+  std::string colon_upper;  // "AA:BB:...:FF" uppercase colon-separated
+};
+
+// Computes the SHA-256 fingerprint of the DER-encoded X.509 certificate given
+// either PEM contents directly or a path to a PEM certificate file.
+std::expected<CertFingerprint, std::string> CertSha256FingerprintHex(std::string_view pem_or_path);
 
 struct SslCtxHolder {
   ssl_ctx_st* ctx = nullptr;
@@ -66,6 +77,14 @@ class LocalCa {
   // Reads the persisted CA certificate PEM from `<state_dir>/tls/ca.crt`.
   static std::expected<std::string, std::string> ReadCaCertPem(
       const std::filesystem::path& state_dir);
+
+  // Public CA certificate path for `<state_dir>/tls/ca.crt` (never ca.key).
+  static std::filesystem::path CertPathFor(const std::filesystem::path& state_dir) {
+    return state_dir / "tls" / "ca.crt";
+  }
+
+  // Returns the in-memory public CA certificate PEM (never the private key).
+  const std::string& CaCertPem() const { return ca_cert_pem_; }
 
  private:
   std::filesystem::path state_dir_;

@@ -286,6 +286,13 @@ bool AddV3Ext(X509* cert, X509* issuer, int nid, const char* value) {
   return X509_add_ext(cert, ext.get(), -1) == 1;
 }
 
+std::string DnsConstraintName(std::string_view dns) {
+  if (dns.starts_with("*.")) {
+    dns.remove_prefix(2);
+  }
+  return std::string(dns);
+}
+
 // Builds RFC 5280 critical Name Constraints extension:
 // - Permitted DNS names: each entry in `dns_names`.
 // - Permitted IPs: exact /32 (IPv4) or /128 (IPv6) for each entry in `ips`.
@@ -343,7 +350,14 @@ std::expected<void, std::string> AddCriticalNameConstraints(
     return sub;
   };
 
+  std::set<std::string> constraint_dns;
   for (const std::string& dns : dns_names) {
+    std::string nc_dns = DnsConstraintName(dns);
+    if (!nc_dns.empty()) {
+      constraint_dns.insert(std::move(nc_dns));
+    }
+  }
+  for (const std::string& dns : constraint_dns) {
     auto sub = make_dns_subtree(dns);
     if (!sub || !push_subtree(&nc->permittedSubtrees, std::move(sub))) {
       return std::unexpected("failed to add permitted DNS Name Constraint");
@@ -371,7 +385,7 @@ std::expected<void, std::string> AddCriticalNameConstraints(
 
   // RFC 5280: a name type with no permitted subtree is unconstrained unless
   // explicitly excluded.
-  if (dns_names.empty()) {
+  if (constraint_dns.empty()) {
     auto sub = make_dns_subtree("");
     if (!sub || !push_subtree(&nc->excludedSubtrees, std::move(sub))) {
       return std::unexpected("failed to add excluded zero-length DNS Name Constraint");
@@ -456,7 +470,13 @@ bool CaMatchesConstraints(X509* cert, const std::vector<std::string>& want_dns,
     }
   }
 
-  const std::set<std::string> exp_dns(want_dns.begin(), want_dns.end());
+  std::set<std::string> exp_dns;
+  for (const std::string& dns : want_dns) {
+    std::string nc_dns = DnsConstraintName(dns);
+    if (!nc_dns.empty()) {
+      exp_dns.insert(std::move(nc_dns));
+    }
+  }
   std::set<std::string> exp_ips;
   for (const ParsedIp& ip : want_ips) {
     exp_ips.insert(ip.canonical);
@@ -500,7 +520,7 @@ bool CaMatchesConstraints(X509* cert, const std::vector<std::string>& want_dns,
       }
     }
   }
-  if (has_excl_dns_empty != want_dns.empty()) {
+  if (has_excl_dns_empty != exp_dns.empty()) {
     return false;
   }
   if (has_excl_v4_all != want_ips.empty() || has_excl_v6_all != want_ips.empty()) {
@@ -547,25 +567,57 @@ std::expected<detail::X509Ptr, std::string> BuildCaCert(EVP_PKEY* ca_key,
   return cert;
 }
 
-}  // namespace
-
-LocalCa::LocalCa(std::filesystem::path state_dir) : state_dir_(std::move(state_dir)) {}
-
-std::expected<LocalCaInfo, std::string> LocalCa::Ensure(std::span<const std::string> dns_names,
-                                                        std::span<const std::string> ip_addresses) {
-  std::set<std::string> sorted_dns;
-  for (const std::string& d : dns_names) {
-    const std::string norm = detail::NormalizeName(d);
-    if (!norm.empty()) {
-      sorted_dns.insert(norm);
-    }
+std::string TrimWhitespace(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                           text.front() == '\n')) {
+    text.remove_prefix(1);
   }
-  const std::vector<std::string> clean_dns(sorted_dns.begin(), sorted_dns.end());
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                           text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return std::string(text);
+}
 
+std::string CleanDnsToken(std::string_view raw) {
+  std::string norm = detail::NormalizeName(TrimWhitespace(raw));
+  while (norm.ends_with('.')) {
+    norm.pop_back();
+  }
+  return norm;
+}
+
+// Normalizes, deduplicates, and sorts DNS names and IP addresses. Empty or
+// whitespace-only entries are ignored; IP literals passed in `dns_names` are
+// classified into `clean_ips`.
+std::expected<void, std::string> CleanDnsAndIpLists(std::span<const std::string> dns_names,
+                                                    std::span<const std::string> ip_addresses,
+                                                    std::vector<std::string>& clean_dns,
+                                                    std::vector<ParsedIp>& clean_ips) {
+  std::set<std::string> sorted_dns;
   std::set<std::string> seen_ips;
-  std::vector<ParsedIp> clean_ips;
+  clean_ips.clear();
+
+  for (const std::string& d : dns_names) {
+    const std::string norm = CleanDnsToken(d);
+    if (norm.empty()) {
+      continue;
+    }
+    if (auto parsed_ip = ParseIp(norm); parsed_ip.has_value()) {
+      if (seen_ips.insert(parsed_ip->canonical).second) {
+        clean_ips.push_back(std::move(*parsed_ip));
+      }
+      continue;
+    }
+    sorted_dns.insert(norm);
+  }
+
   for (const std::string& ip_text : ip_addresses) {
-    auto parsed = ParseIp(ip_text);
+    const std::string trimmed = TrimWhitespace(ip_text);
+    if (trimmed.empty()) {
+      continue;
+    }
+    auto parsed = ParseIp(trimmed);
     if (!parsed) {
       return std::unexpected(parsed.error());
     }
@@ -573,8 +625,62 @@ std::expected<LocalCaInfo, std::string> LocalCa::Ensure(std::span<const std::str
       clean_ips.push_back(std::move(*parsed));
     }
   }
+
+  clean_dns.assign(sorted_dns.begin(), sorted_dns.end());
   std::ranges::sort(clean_ips,
                     [](const ParsedIp& a, const ParsedIp& b) { return a.canonical < b.canonical; });
+  return {};
+}
+
+}  // namespace
+
+std::expected<CertFingerprint, std::string> CertSha256FingerprintHex(
+    std::string_view pem_or_path) {
+  std::string pem_storage;
+  std::string_view pem = pem_or_path;
+  if (pem_or_path.find("-----BEGIN ") == std::string_view::npos) {
+    const std::string trimmed = TrimWhitespace(pem_or_path);
+    if (trimmed.empty()) {
+      return std::unexpected("certificate PEM or path is empty");
+    }
+    auto file_pem = ReadRegularFileNoFollow(trimmed, /*require_private_mode=*/false);
+    if (!file_pem) {
+      return std::unexpected(file_pem.error());
+    }
+    pem_storage = std::move(*file_pem);
+    pem = pem_storage;
+  }
+  auto cert = PemToCert(pem);
+  if (!cert) {
+    return std::unexpected(cert.error());
+  }
+  unsigned char md[EVP_MAX_MD_SIZE]{};
+  unsigned int md_len = 0;
+  if (X509_digest(cert->get(), EVP_sha256(), md, &md_len) != 1 || md_len != 32) {
+    return std::unexpected("X509_digest(SHA-256) failed: " + detail::LastOpenSslError());
+  }
+  CertFingerprint out;
+  out.hex_lower.reserve(64);
+  out.colon_upper.reserve(95);
+  for (unsigned int i = 0; i < md_len; ++i) {
+    out.hex_lower += std::format("{:02x}", md[i]);
+    if (i > 0) {
+      out.colon_upper.push_back(':');
+    }
+    out.colon_upper += std::format("{:02X}", md[i]);
+  }
+  return out;
+}
+
+LocalCa::LocalCa(std::filesystem::path state_dir) : state_dir_(std::move(state_dir)) {}
+
+std::expected<LocalCaInfo, std::string> LocalCa::Ensure(std::span<const std::string> dns_names,
+                                                        std::span<const std::string> ip_addresses) {
+  std::vector<std::string> clean_dns;
+  std::vector<ParsedIp> clean_ips;
+  if (auto cleaned = CleanDnsAndIpLists(dns_names, ip_addresses, clean_dns, clean_ips); !cleaned) {
+    return std::unexpected(cleaned.error());
+  }
 
   if (auto dir_res = EnsureSecureDir(Dir()); !dir_res) {
     return std::unexpected(dir_res.error());
@@ -690,11 +796,17 @@ std::expected<LeafCert, std::string> LocalCa::IssueLeaf(
     return std::unexpected("X509_set_pubkey(leaf) failed");
   }
 
+  std::vector<std::string> clean_dns;
+  std::vector<ParsedIp> clean_ips;
+  if (auto cleaned = CleanDnsAndIpLists(dns_names, ip_addresses, clean_dns, clean_ips); !cleaned) {
+    return std::unexpected(cleaned.error());
+  }
+
   std::string cn = "llmpalooza";
-  if (!dns_names.empty()) {
-    cn = detail::NormalizeName(dns_names.front());
-  } else if (!ip_addresses.empty()) {
-    cn = ip_addresses.front();
+  if (!clean_dns.empty()) {
+    cn = clean_dns.front();
+  } else if (!clean_ips.empty()) {
+    cn = clean_ips.front().canonical;
   }
   X509_NAME* subj = X509_get_subject_name(leaf.get());
   X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
@@ -717,12 +829,7 @@ std::expected<LeafCert, std::string> LocalCa::IssueLeaf(
   if (!sans) {
     return std::unexpected("GENERAL_NAMES_new failed");
   }
-  std::set<std::string> seen_dns;
-  for (const std::string& d : dns_names) {
-    const std::string norm = detail::NormalizeName(d);
-    if (norm.empty() || !seen_dns.insert(norm).second) {
-      continue;
-    }
+  for (const std::string& norm : clean_dns) {
     detail::GeneralNamePtr gn(GENERAL_NAME_new());
     ASN1_IA5STRING* ia5 = ASN1_IA5STRING_new();
     if (!gn || ia5 == nullptr ||
@@ -737,19 +844,11 @@ std::expected<LeafCert, std::string> LocalCa::IssueLeaf(
     }
     gn.release();
   }
-  std::set<std::string> seen_ips;
-  for (const std::string& ip_text : ip_addresses) {
-    auto parsed = ParseIp(ip_text);
-    if (!parsed) {
-      return std::unexpected(parsed.error());
-    }
-    if (!seen_ips.insert(parsed->canonical).second) {
-      continue;
-    }
+  for (const ParsedIp& parsed : clean_ips) {
     detail::GeneralNamePtr gn(GENERAL_NAME_new());
     ASN1_OCTET_STRING* oct = ASN1_OCTET_STRING_new();
-    const int len = parsed->ipv6 ? 16 : 4;
-    if (!gn || oct == nullptr || ASN1_OCTET_STRING_set(oct, parsed->bytes.data(), len) != 1) {
+    const int len = parsed.ipv6 ? 16 : 4;
+    if (!gn || oct == nullptr || ASN1_OCTET_STRING_set(oct, parsed.bytes.data(), len) != 1) {
       ASN1_OCTET_STRING_free(oct);
       return std::unexpected("failed to encode IP SAN");
     }

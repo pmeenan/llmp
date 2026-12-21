@@ -83,6 +83,14 @@ struct WarmPlan {
 WarmPlan PlanWarmStep(std::span<const WarmExtent> extents, std::uint64_t free_bytes,
                       std::uint64_t evicting_bytes, std::uint64_t chunk_bytes);
 
+// Request parameters for explicit warm jobs (M6 W2, D-041): warms the
+// model's weights and, when provided, saved/spilled conversation state.
+struct WarmRequest {
+  std::string model;
+  std::optional<std::string> conversation_handle;  // optional continuation/conversation ID
+  std::string principal_scope;  // caller scope for handle lookup (never rendered)
+};
+
 // The node's side of warm jobs.
 class WarmNode {
  public:
@@ -101,6 +109,18 @@ class WarmNode {
   // is the step's failure (the job fails with it).
   virtual std::expected<WarmStepReport, std::string> Step(std::string_view model,
                                                           std::uint64_t chunk_bytes) = 0;
+  // Restores saved/spilled conversation state identified by
+  // `conversation_handle` into free room (never evicting for room, D-007).
+  // Returns true if the conversation state is resident/warmed, false if the
+  // handle was not found, or an error on failure/insufficient room.
+  virtual std::expected<bool, std::string> WarmConversation(
+      std::string_view model, std::string_view conversation_handle,
+      std::string_view principal_scope = {}) {
+    (void)model;
+    (void)conversation_handle;
+    (void)principal_scope;
+    return false;
+  }
 };
 
 enum class WarmStatus : std::uint8_t { kQueued, kRunning, kDone, kFailed, kCancelled };
@@ -124,6 +144,14 @@ struct WarmJob {
   std::uint32_t steps = 0;
   double step_seconds = 0;
   std::uint32_t yields = 0;
+  std::string conversation_handle;  // optional requested continuation/conversation handle
+  std::string principal_scope;      // caller scope for handle lookup (never rendered)
+  bool conversation_warmed = false;
+  struct PendingConversation {
+    std::string principal_scope;
+    std::string handle;
+  };
+  std::vector<PendingConversation> pending_conversations;
   bool active() const { return status == WarmStatus::kQueued || status == WarmStatus::kRunning; }
 };
 
@@ -154,11 +182,13 @@ class WarmJobs {
   //                            one is returned as it is)
   // A JSON body (one object and a newline), or the refusal.
   std::expected<std::string, api::Error> Answer(std::string_view query, std::string_view body,
-                                                WarmNode& node);
+                                                WarmNode& node,
+                                                std::string_view principal_scope = {});
   // Whether `query` is one of the routes above.
   static bool Handles(std::string_view query);
 
   std::expected<WarmJob, api::Error> Submit(std::string_view model, WarmNode& node);
+  std::expected<WarmJob, api::Error> Submit(const WarmRequest& request, WarmNode& node);
   std::expected<WarmJob, api::Error> Retry(std::string_view id, WarmNode& node);
   std::expected<WarmJob, api::Error> Cancel(std::string_view id);
   std::optional<WarmJob> Get(std::string_view id) const;
@@ -180,8 +210,8 @@ class WarmJobs {
   // The driver took a request while a job was pending: it yielded to it.
   void Yielded();
 
-  static std::string Render(const WarmJob& job);
-  std::string RenderList() const;
+  static std::string Render(const WarmJob& job, std::string_view viewer_scope = {});
+  std::string RenderList(std::string_view viewer_scope = {}) const;
 
  private:
   WarmJob* Find(std::string_view id);

@@ -895,6 +895,8 @@ struct Server::Parse {
   std::shared_ptr<Channel> channel;
   Route route = Route::kChat;
   std::string default_model;
+  std::string client_default_model;
+  std::map<std::string, std::string> model_aliases;
   std::string gemini_model;
   std::string content_type;
   std::string principal_scope;
@@ -941,6 +943,7 @@ struct Server::Parse {
     const chat::PdfCancelScope pdf_cancel(cancelled ? &cancelled : nullptr);
     const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
     const chat::PdfImageScope pdf_image_scope(takes_images ? &takes_images : nullptr);
+    const DefaultModelScope default_model_scope(client_default_model);
     const auto& desc = server_detail::DescribeRoute(route);
     switch (route) {
       case Route::kVideoJob: {

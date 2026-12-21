@@ -48,6 +48,29 @@ std::optional<std::string> ReverseName(const InterfaceAddress& address,
 // gethostname's, lower case; empty if it fails.
 std::string HostName();
 
+// Complete discovered network identity for listeners, local CA SANs, and
+// RFC 5280 NameConstraints (D-065, D-097). All DNS names are normalized
+// (lowercase, no trailing dot) and deduplicated; all IPs are canonicalized
+// (inet_ntop) and deduplicated.
+struct NodeIdentity {
+  std::string short_hostname;
+  std::string canonical_fqdn;
+  std::vector<std::string> ptr_fqdns;
+  std::vector<std::string> search_domain_fqdns;
+  std::vector<std::string> non_loopback_ips;
+  std::vector<std::string> tailscale_ips;
+  std::vector<std::string> tailscale_dns_names;
+};
+
+// Discovers the node's short hostname, canonical FQDN (getaddrinfo
+// AI_CANONNAME / /etc/hosts), reverse-DNS PTR FQDNs for non-loopback
+// interfaces, search-domain FQDNs from /etc/resolv.conf that resolve to one of
+// this node's concrete local interface IPs, and all non-loopback IPv4/IPv6
+// interface addresses (excluding IPv6 link-local fe80::/10 and unspecified
+// addresses). Bounded by `lookup_budget`.
+NodeIdentity DiscoverNodeIdentity(
+    std::chrono::milliseconds lookup_budget = std::chrono::milliseconds(2000));
+
 // Raises the soft open-file limit (RLIMIT_NOFILE) toward `want`, as far as
 // the hard limit allows; the soft limit afterwards.
 std::uint64_t RaiseOpenFileLimit(std::uint64_t want);

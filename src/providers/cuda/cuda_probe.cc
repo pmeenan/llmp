@@ -11,10 +11,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/report.h"
 #include "platform/host_probe.h"
@@ -243,6 +245,178 @@ std::uint64_t DeviceL2CacheBytes(const std::filesystem::path& root) {
     }
   }
   return 0U;
+}
+
+namespace {
+
+// Minimal ABI-stable NVML declarations loaded dynamically via dlopen so
+// binaries have no hard link dependency on libnvidia-ml.so.1.
+using NvmlDevice = void*;
+using NvmlReturn = int;
+constexpr NvmlReturn kNvmlSuccess = 0;
+constexpr int kNvmlClockGraphics = 0;
+constexpr int kNvmlClockMem = 2;
+constexpr int kNvmlTempGpu = 0;
+
+struct NvmlUtilization {
+  unsigned int gpu = 0;
+  unsigned int memory = 0;
+};
+
+struct NvmlMemory {
+  unsigned long long total = 0;
+  unsigned long long free = 0;
+  unsigned long long used = 0;
+};
+
+template <typename Fn>
+Fn LoadSym(void* handle, const char* symbol) {
+  void* raw = ::dlsym(handle, symbol);
+  Fn fn = nullptr;
+  if (raw != nullptr) {
+    std::memcpy(&fn, &raw, sizeof(fn));
+  }
+  return fn;
+}
+
+struct NvmlApi {
+  void* handle = nullptr;
+  NvmlReturn (*init)() = nullptr;
+  NvmlReturn (*shutdown)() = nullptr;
+  NvmlReturn (*device_get_count)(unsigned int*) = nullptr;
+  NvmlReturn (*device_get_handle)(unsigned int, NvmlDevice*) = nullptr;
+  NvmlReturn (*device_get_name)(NvmlDevice, char*, unsigned int) = nullptr;
+  NvmlReturn (*device_get_utilization)(NvmlDevice, NvmlUtilization*) = nullptr;
+  NvmlReturn (*device_get_clock)(NvmlDevice, int, unsigned int*) = nullptr;
+  NvmlReturn (*device_get_power)(NvmlDevice, unsigned int*) = nullptr;
+  NvmlReturn (*device_get_power_limit)(NvmlDevice, unsigned int*) = nullptr;
+  NvmlReturn (*device_get_temp)(NvmlDevice, int, unsigned int*) = nullptr;
+  NvmlReturn (*device_get_mem)(NvmlDevice, NvmlMemory*) = nullptr;
+  bool initialized = false;
+
+  NvmlApi() {
+    handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (handle == nullptr) {
+      return;
+    }
+    init = LoadSym<decltype(init)>(handle, "nvmlInit_v2");
+    shutdown = LoadSym<decltype(shutdown)>(handle, "nvmlShutdown");
+    device_get_count = LoadSym<decltype(device_get_count)>(handle, "nvmlDeviceGetCount_v2");
+    device_get_handle =
+        LoadSym<decltype(device_get_handle)>(handle, "nvmlDeviceGetHandleByIndex_v2");
+    device_get_name = LoadSym<decltype(device_get_name)>(handle, "nvmlDeviceGetName");
+    device_get_utilization =
+        LoadSym<decltype(device_get_utilization)>(handle, "nvmlDeviceGetUtilizationRates");
+    device_get_clock = LoadSym<decltype(device_get_clock)>(handle, "nvmlDeviceGetClockInfo");
+    device_get_power = LoadSym<decltype(device_get_power)>(handle, "nvmlDeviceGetPowerUsage");
+    device_get_power_limit =
+        LoadSym<decltype(device_get_power_limit)>(handle, "nvmlDeviceGetPowerManagementLimit");
+    device_get_temp = LoadSym<decltype(device_get_temp)>(handle, "nvmlDeviceGetTemperature");
+    device_get_mem = LoadSym<decltype(device_get_mem)>(handle, "nvmlDeviceGetMemoryInfo");
+    if (init != nullptr && shutdown != nullptr && device_get_count != nullptr &&
+        device_get_handle != nullptr) {
+      initialized = (init() == kNvmlSuccess);
+    }
+  }
+
+  NvmlApi(const NvmlApi&) = delete;
+  NvmlApi& operator=(const NvmlApi&) = delete;
+
+  ~NvmlApi() {
+    if (initialized && shutdown != nullptr) {
+      (void)shutdown();
+    }
+    if (handle != nullptr) {
+      (void)::dlclose(handle);
+    }
+  }
+};
+
+}  // namespace
+
+std::vector<DeviceTelemetry> ProbeDeviceTelemetry() {
+  NvmlApi nvml;
+  if (!nvml.initialized) {
+    return {};
+  }
+  unsigned int count = 0;
+  if (nvml.device_get_count(&count) != kNvmlSuccess || count == 0) {
+    return {};
+  }
+  const unsigned int clamped = std::min(count, static_cast<unsigned int>(cuda::kMaxProbedDevices));
+  const bool cuda_ok = (cuInit(0) == CUDA_SUCCESS);
+
+  std::vector<DeviceTelemetry> out;
+  out.reserve(clamped);
+  for (unsigned int i = 0; i < clamped; ++i) {
+    NvmlDevice dev = nullptr;
+    if (nvml.device_get_handle(i, &dev) != kNvmlSuccess || dev == nullptr) {
+      continue;
+    }
+    DeviceTelemetry t;
+    t.device_index = i;
+    if (nvml.device_get_name != nullptr) {
+      std::array<char, 256> name{};
+      if (nvml.device_get_name(dev, name.data(), static_cast<unsigned int>(name.size() - 1)) ==
+          kNvmlSuccess) {
+        t.name = name.data();
+      }
+    }
+    if (nvml.device_get_utilization != nullptr) {
+      NvmlUtilization util{};
+      if (nvml.device_get_utilization(dev, &util) == kNvmlSuccess) {
+        t.gpu_utilization_pct = static_cast<double>(util.gpu);
+        t.mem_utilization_pct = static_cast<double>(util.memory);
+      }
+    }
+    if (nvml.device_get_clock != nullptr) {
+      unsigned int mhz = 0;
+      if (nvml.device_get_clock(dev, kNvmlClockGraphics, &mhz) == kNvmlSuccess) {
+        t.graphics_clock_mhz = static_cast<std::uint32_t>(mhz);
+      }
+      mhz = 0;
+      if (nvml.device_get_clock(dev, kNvmlClockMem, &mhz) == kNvmlSuccess) {
+        t.mem_clock_mhz = static_cast<std::uint32_t>(mhz);
+      }
+    }
+    if (nvml.device_get_power != nullptr) {
+      unsigned int mw = 0;
+      if (nvml.device_get_power(dev, &mw) == kNvmlSuccess) {
+        t.power_watts = static_cast<double>(mw) / 1000.0;
+      }
+    }
+    if (nvml.device_get_power_limit != nullptr) {
+      unsigned int mw = 0;
+      if (nvml.device_get_power_limit(dev, &mw) == kNvmlSuccess) {
+        t.power_limit_watts = static_cast<double>(mw) / 1000.0;
+      }
+    }
+    if (nvml.device_get_temp != nullptr) {
+      unsigned int temp_c = 0;
+      if (nvml.device_get_temp(dev, kNvmlTempGpu, &temp_c) == kNvmlSuccess) {
+        t.temperature_c = static_cast<std::int32_t>(temp_c);
+      }
+    }
+    if (nvml.device_get_mem != nullptr) {
+      NvmlMemory mem{};
+      if (nvml.device_get_mem(dev, &mem) == kNvmlSuccess) {
+        t.mem_total_bytes = static_cast<std::uint64_t>(mem.total);
+        t.mem_used_bytes = static_cast<std::uint64_t>(mem.used);
+      }
+    }
+    if (cuda_ok) {
+      CUdevice cu_dev = 0;
+      if (cuDeviceGet(&cu_dev, static_cast<int>(i)) == CUDA_SUCCESS) {
+        int integrated = 0;
+        if (cuDeviceGetAttribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, cu_dev) ==
+            CUDA_SUCCESS) {
+          t.unified_memory = (integrated != 0);
+        }
+      }
+    }
+    out.push_back(std::move(t));
+  }
+  return out;
 }
 
 }  // namespace llmp::providers

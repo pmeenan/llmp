@@ -925,7 +925,13 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   }
 
   if (!has_model) {
-    return Bad("model is required", "model");
+    const std::string_view fallback = DefaultModelScope::Current();
+    if (!fallback.empty()) {
+      request.model = std::string(fallback);
+      has_model = true;
+    } else {
+      return Bad("model is required", "model");
+    }
   }
   if (!thinking_checks.empty()) {
     const std::string conv_scope = MakeConversationScope(request.model, session_id);

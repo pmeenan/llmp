@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -125,43 +127,6 @@ std::size_t CountHeader(const http::Request& request, std::string_view lowercase
     if (h.name == lowercase) ++count;
   }
   return count;
-}
-
-// Validates inference API-key credentials when configured (D-045).
-// Constant-time comparison; never logs or echoes credentials.
-std::optional<Error> ValidateInferenceAuth(const http::Request& request,
-                                           std::span<const std::string> api_keys) {
-  if (api_keys.empty()) return std::nullopt;
-  const auto unauthorized = [](std::string msg) {
-    return Error{.status = 401,
-                 .type = "authentication_error",
-                 .message = std::move(msg),
-                 .param = {},
-                 .code = "invalid_api_key"};
-  };
-  if (CountHeader(request, "authorization") > 1 || CountHeader(request, "x-api-key") > 1) {
-    return unauthorized("duplicate authentication headers are not allowed");
-  }
-  const auto bearer = ExtractBearerToken(request);
-  const auto x_key = ExtractXApiKey(request);
-  if (!bearer && !x_key) {
-    return unauthorized("missing API key");
-  }
-  if (bearer && x_key) {
-    const bool bearer_ok = ConstantTimeKeyValid(*bearer, api_keys);
-    const bool x_key_ok = ConstantTimeKeyValid(*x_key, api_keys);
-    const base::Sha256Digest b_dig = base::Sha256().Update(*bearer).Finish();
-    const base::Sha256Digest x_dig = base::Sha256().Update(*x_key).Finish();
-    if (!bearer_ok || !x_key_ok || !ConstantTimeDigestEqual(b_dig, x_dig)) {
-      return unauthorized("invalid or mismatched API credentials");
-    }
-    return std::nullopt;
-  }
-  const std::string_view presented = bearer ? *bearer : *x_key;
-  if (!ConstantTimeKeyValid(presented, api_keys)) {
-    return unauthorized("invalid API key");
-  }
-  return std::nullopt;
 }
 
 // The caller's principal scope (D-019, D-042): the keyed hash of the API key
@@ -333,7 +298,980 @@ std::expected<ControlHeaders, Error> ControlHeadersOf(const http::Request& reque
   return control;
 }
 
+std::string LowerAscii(std::string_view sv) {
+  std::string out(sv);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+bool ContainsFold(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  return !std::ranges::search(haystack, needle, [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+          }).empty();
+}
+
+bool IsClaudeCodeClient(const http::Request& request) {
+  if (const std::string* ua = request.Find("user-agent")) {
+    if (ContainsFold(*ua, "claude-cli/")) return true;
+  }
+  if (const std::string* app = request.Find("x-app")) {
+    if (LowerAscii(TrimOws(*app)) == "cli") return true;
+  }
+  if (request.Find("x-claude-code-session-id") != nullptr &&
+      request.Find("anthropic-version") != nullptr) {
+    return true;
+  }
+  return false;
+}
+
+bool WantsChatOnlyModels(const http::Request& request) {
+  for (const std::string_view header : {"user-agent", "x-title", "referer", "http-referer"}) {
+    if (const std::string* val = request.Find(header)) {
+      if (ContainsFold(*val, "opencode")) return true;
+    }
+  }
+  if (const std::string* filt = request.Find("x-llmp-models-filter")) {
+    if (LowerAscii(TrimOws(*filt)) == "chat") return true;
+  }
+  if (const auto q = QueryParam(request.target, "filter")) {
+    if (LowerAscii(*q) == "chat") return true;
+  }
+  return false;
+}
+
+bool IsValidJobIdFrontDoor(std::string_view id) {
+  if (id.empty() || id.size() > 64) return false;
+  return std::ranges::all_of(id, [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+           c == '_';
+  });
+}
+
+bool IsValidArtifactIdFrontDoor(std::string_view id) {
+  if (id.size() != 64) return false;
+  return std::ranges::all_of(
+      id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+struct LoopbackUpstream {
+  std::string host;
+  std::uint16_t port = 0;
+  bool ipv6 = false;
+};
+
+std::optional<LoopbackUpstream> ParseLoopbackUpstream(std::string_view url) {
+  if (!url.starts_with("http://")) return std::nullopt;
+  std::string_view rest = url.substr(7);
+  if (const std::size_t slash = rest.find('/'); slash != std::string_view::npos) {
+    rest = rest.substr(0, slash);
+  }
+  if (rest.empty()) return std::nullopt;
+  LoopbackUpstream out;
+  std::string_view port_str;
+  if (rest.starts_with('[')) {
+    const std::size_t rb = rest.find(']');
+    if (rb == std::string_view::npos) return std::nullopt;
+    out.host = std::string(rest.substr(1, rb - 1));
+    out.ipv6 = true;
+    if (rb + 1 >= rest.size() || rest[rb + 1] != ':') return std::nullopt;
+    port_str = rest.substr(rb + 2);
+  } else {
+    const std::size_t colon = rest.rfind(':');
+    if (colon == std::string_view::npos) return std::nullopt;
+    out.host = std::string(rest.substr(0, colon));
+    port_str = rest.substr(colon + 1);
+  }
+  const std::string low = LowerAscii(out.host);
+  if (low != "127.0.0.1" && low != "localhost" && low != "::1") {
+    return std::nullopt;  // strictly loopback to prevent SSRF
+  }
+  if (low == "localhost") {
+    out.host = "127.0.0.1";
+    out.ipv6 = false;
+  }
+  std::uint32_t port = 0;
+  const auto [ptr, ec] =
+      std::from_chars(port_str.data(), port_str.data() + port_str.size(), port);
+  if (port_str.empty() || ec != std::errc{} || ptr != port_str.data() + port_str.size() ||
+      port == 0 || port > 65535) {
+    return std::nullopt;
+  }
+  out.port = static_cast<std::uint16_t>(port);
+  return out;
+}
+
+bool IsSafeMcpForwardHeader(std::string_view lower_name) {
+  return lower_name == "content-type" || lower_name == "accept" ||
+         lower_name == "mcp-session-id" || lower_name == "last-event-id" ||
+         lower_name == "mcp-protocol-version";
+}
+
+const char* AuthScopeHeaderValue(AuthScope scope) {
+  switch (scope) {
+    case AuthScope::kAdmin:
+      return "admin";
+    case AuthScope::kInference:
+      return "inference";
+    case AuthScope::kAnonymous:
+      break;
+  }
+  return "anonymous";
+}
+
+bool HasParentTraversal(std::string_view target) {
+  const std::size_t cut = target.find_first_of("?#");
+  const std::string_view path = cut == std::string_view::npos ? target : target.substr(0, cut);
+  if (path.find('\\') != std::string_view::npos) return true;
+  const auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  const auto decode_dots = [&](std::string_view seg) -> std::string {
+    std::string out;
+    out.reserve(seg.size());
+    for (std::size_t i = 0; i < seg.size(); ++i) {
+      if (seg[i] == '%' && i + 2 < seg.size()) {
+        const int hi = hex_val(seg[i + 1]);
+        const int lo = hex_val(seg[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+          out.push_back(static_cast<char>((hi << 4) | lo));
+          i += 2;
+          continue;
+        }
+      }
+      out.push_back(seg[i]);
+    }
+    return out;
+  };
+  std::size_t pos = 0;
+  while (pos <= path.size()) {
+    const std::size_t slash = path.find('/', pos);
+    const std::string_view seg =
+        slash == std::string_view::npos ? path.substr(pos) : path.substr(pos, slash - pos);
+    if (seg == ".." || decode_dots(seg) == "..") return true;
+    if (slash == std::string_view::npos) break;
+    pos = slash + 1;
+  }
+  return false;
+}
+
+bool HasHeaderToken(std::string_view value, std::string_view token_lower) {
+  std::size_t pos = 0;
+  while (pos <= value.size()) {
+    const std::size_t comma = value.find(',', pos);
+    const std::string_view part =
+        TrimOws(comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos));
+    if (LowerAscii(part) == token_lower) return true;
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return false;
+}
+
+std::optional<std::uint64_t> ParseContentLengthValue(std::string_view value) {
+  const std::string_view trimmed = TrimOws(value);
+  if (trimmed.empty()) return std::nullopt;
+  std::uint64_t out = 0;
+  const auto [ptr, ec] =
+      std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), out);
+  if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) return std::nullopt;
+  return out;
+}
+
+std::string ResolveConfiguredModelAlias(std::string_view name,
+                                        const std::map<std::string, std::string>& aliases) {
+  std::string current(name);
+  std::size_t hops = 0;
+  while (hops <= aliases.size()) {
+    const auto it = aliases.find(current);
+    if (it == aliases.end() || it->second == current) break;
+    current = it->second;
+    ++hops;
+  }
+  return current;
+}
+
+class ChunkedDecoder {
+ public:
+  bool Feed(std::string_view input, std::string& decoded_out, std::size_t max_total_bytes,
+            bool enforce_cap) {
+    if (state_ == State::kError) return false;
+    if (state_ == State::kDone) return true;
+    buf_.append(input);
+    std::size_t consumed = 0;
+    while (consumed < buf_.size()) {
+      const std::string_view rem(buf_.data() + consumed, buf_.size() - consumed);
+      if (state_ == State::kSizeLine) {
+        const std::size_t crlf = rem.find("\r\n");
+        if (crlf == std::string_view::npos) {
+          if (rem.size() > 16384) {
+            state_ = State::kError;
+            return false;
+          }
+          break;
+        }
+        std::string_view line = rem.substr(0, crlf);
+        if (const std::size_t semi = line.find(';'); semi != std::string_view::npos) {
+          line = line.substr(0, semi);
+        }
+        line = TrimOws(line);
+        if (line.empty()) {
+          state_ = State::kError;
+          return false;
+        }
+        std::uint64_t size = 0;
+        const auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), size, 16);
+        if (ec != std::errc{} || ptr != line.data() + line.size()) {
+          state_ = State::kError;
+          return false;
+        }
+        consumed += crlf + 2;
+        if (size == 0) {
+          state_ = State::kTrailers;
+        } else {
+          chunk_remaining_ = size;
+          state_ = State::kData;
+        }
+      } else if (state_ == State::kData) {
+        const std::size_t take =
+            static_cast<std::size_t>(std::min<std::uint64_t>(chunk_remaining_, rem.size()));
+        if (enforce_cap && (total_decoded_ > max_total_bytes ||
+                            take > max_total_bytes - total_decoded_)) {
+          overflowed_ = true;
+          state_ = State::kError;
+          return false;
+        }
+        decoded_out.append(rem.data(), take);
+        total_decoded_ += take;
+        chunk_remaining_ -= take;
+        consumed += take;
+        if (chunk_remaining_ == 0) {
+          state_ = State::kDataCrlf;
+        }
+      } else if (state_ == State::kDataCrlf) {
+        if (rem.size() < 2) break;
+        if (rem[0] != '\r' || rem[1] != '\n') {
+          state_ = State::kError;
+          return false;
+        }
+        consumed += 2;
+        state_ = State::kSizeLine;
+      } else if (state_ == State::kTrailers) {
+        const std::size_t crlf = rem.find("\r\n");
+        if (crlf == std::string_view::npos) {
+          if (rem.size() > 65536) {
+            state_ = State::kError;
+            return false;
+          }
+          break;
+        }
+        consumed += crlf + 2;
+        if (crlf == 0) {
+          state_ = State::kDone;
+          break;
+        }
+      }
+    }
+    if (consumed > 0) buf_.erase(0, consumed);
+    return true;
+  }
+
+  bool done() const { return state_ == State::kDone; }
+  bool error() const { return state_ == State::kError; }
+  bool overflowed() const { return overflowed_; }
+
+ private:
+  enum class State : std::uint8_t { kSizeLine, kData, kDataCrlf, kTrailers, kDone, kError };
+  State state_ = State::kSizeLine;
+  std::string buf_;
+  std::uint64_t chunk_remaining_ = 0;
+  std::size_t total_decoded_ = 0;
+  bool overflowed_ = false;
+};
+
+bool IsValidPemCertOnly(std::string_view pem) {
+  return pem.find("-----BEGIN CERTIFICATE-----") != std::string_view::npos &&
+         pem.find("PRIVATE KEY") == std::string_view::npos;
+}
+
+int ConnectLoopbackNonBlocking(const LoopbackUpstream& up, const std::stop_token& stop,
+                               const std::function<bool()>& cancelled) {
+  const int family = up.ipv6 ? AF_INET6 : AF_INET;
+  const int fd = ::socket(family, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+  int rc = -1;
+  if (up.ipv6) {
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = htons(up.port);
+    if (::inet_pton(AF_INET6, up.host.c_str(), &addr.sin6_addr) != 1) {
+      ::close(fd);
+      return -1;
+    }
+    rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+  } else {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(up.port);
+    if (::inet_pton(AF_INET, up.host.c_str(), &addr.sin_addr) != 1) {
+      ::close(fd);
+      return -1;
+    }
+    rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+  }
+  if (rc == 0) return fd;
+  if (errno != EINPROGRESS) {
+    ::close(fd);
+    return -1;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (stop.stop_requested() || cancelled()) {
+      ::close(fd);
+      return -1;
+    }
+    pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
+    const int pr = ::poll(&pfd, 1, 50);
+    if (pr > 0) {
+      int err = 0;
+      socklen_t len = sizeof(err);
+      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+        return fd;
+      }
+      ::close(fd);
+      return -1;
+    }
+    if (pr < 0 && errno != EINTR) {
+      ::close(fd);
+      return -1;
+    }
+  }
+  ::close(fd);
+  return -1;
+}
+
+enum class SendOutcome : std::uint8_t { kOk, kTimeout, kError };
+
+SendOutcome SendAllPoll(int fd, std::string_view data, std::chrono::steady_clock::time_point deadline,
+                        const std::stop_token& stop, const std::function<bool()>& cancelled) {
+  std::size_t off = 0;
+  while (off < data.size()) {
+    if (stop.stop_requested() || cancelled()) return SendOutcome::kError;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return SendOutcome::kTimeout;
+    const ssize_t n = platform::SendNoSignal(fd, data.data() + off, data.size() - off, false);
+    if (n > 0) {
+      off += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto left_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      const int wait_ms = static_cast<int>(std::clamp<std::int64_t>(left_ms, 1, 50));
+      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
+      const int pr = ::poll(&pfd, 1, wait_ms);
+      if (pr < 0 && errno != EINTR) return SendOutcome::kError;
+      continue;
+    }
+    return SendOutcome::kError;
+  }
+  return SendOutcome::kOk;
+}
+
 }  // namespace
+
+bool Server::AuthConfigured() const {
+  return !options_.api_keys.empty() || !options_.admin_api_keys.empty() ||
+         static_cast<bool>(options_.key_scope_resolver);
+}
+
+AuthScope Server::ResolveAuthScope(const http::Request& request, bool& invalid_presented) const {
+  invalid_presented = false;
+  if (CountHeader(request, "authorization") > 1 || CountHeader(request, "x-api-key") > 1) {
+    invalid_presented = true;
+    return AuthScope::kAnonymous;
+  }
+  const auto bearer = ExtractBearerToken(request);
+  const auto x_key = ExtractXApiKey(request);
+  if (!bearer && !x_key) {
+    return AuthScope::kAnonymous;
+  }
+  if (bearer && x_key) {
+    const base::Sha256Digest b_dig = base::Sha256().Update(*bearer).Finish();
+    const base::Sha256Digest x_dig = base::Sha256().Update(*x_key).Finish();
+    if (!ConstantTimeDigestEqual(b_dig, x_dig)) {
+      invalid_presented = true;
+      return AuthScope::kAnonymous;
+    }
+  }
+  const std::string_view presented = bearer ? *bearer : *x_key;
+  if (presented.empty()) {
+    invalid_presented = true;
+    return AuthScope::kAnonymous;
+  }
+  if (options_.key_scope_resolver) {
+    if (const auto scope = options_.key_scope_resolver(presented)) {
+      return *scope;
+    }
+    invalid_presented = true;
+    return AuthScope::kAnonymous;
+  }
+  if (!options_.admin_api_keys.empty() && ConstantTimeKeyValid(presented, options_.admin_api_keys)) {
+    return AuthScope::kAdmin;
+  }
+  if (!options_.api_keys.empty() && ConstantTimeKeyValid(presented, options_.api_keys)) {
+    return AuthScope::kInference;
+  }
+  if (AuthConfigured()) {
+    invalid_presented = true;
+  }
+  return AuthScope::kAnonymous;
+}
+
+void Server::ApplyPendingDynamicOptions() {
+  if (!dynamic_options_dirty_.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  std::optional<DynamicOptions> next;
+  {
+    const std::scoped_lock lock(dynamic_options_mutex_);
+    next.swap(pending_dynamic_options_);
+  }
+  if (!next) return;
+  options_.api_keys = std::move(next->api_keys);
+  options_.admin_api_keys = std::move(next->admin_api_keys);
+  options_.key_scope_resolver = std::move(next->key_scope_resolver);
+  options_.hosts.ReplaceCorsOrigins(next->cors_allowed_origins);
+  if (next->mcp_upstream_url) {
+    options_.mcp_upstream_url = std::move(*next->mcp_upstream_url);
+  }
+  if (next->allowed_hosts) {
+    options_.hosts.ReplaceAllowedHosts(*next->allowed_hosts);
+  }
+  if (next->default_model) {
+    options_.default_model = std::move(*next->default_model);
+  }
+  if (next->model_aliases) {
+    options_.model_aliases = std::move(*next->model_aliases);
+  }
+  bool loopback_only = true;
+  for (const config::ClientEndpoint& ep : options_.bind) {
+    if (ep.address != "127.0.0.1" && ep.address != "::1") {
+      loopback_only = false;
+    }
+  }
+  options_.hosts.SetAllowWildcardOrigin(loopback_only && AuthConfigured());
+}
+
+std::string Server::BaseUrlForRequest(const Connection& c, const http::Request& request) const {
+  if (!options_.public_base_url.empty()) {
+    std::string base = options_.public_base_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    return base;
+  }
+  const std::string_view scheme = c.tls != nullptr ? "https" : "http";
+  const std::string* host = request.Find("host");
+  if (host != nullptr && !host->empty()) {
+    return std::format("{}://{}", scheme, *host);
+  }
+  if (!options_.bind.empty()) {
+    const auto& ep = options_.bind.front();
+    return ep.ipv6 ? std::format("{}://[{}]:{}", scheme, ep.address, ep.port)
+                   : std::format("{}://{}:{}", scheme, ep.address, ep.port);
+  }
+  return std::format("{}://127.0.0.1:8114", scheme);
+}
+
+void Server::SendControlReply(const std::shared_ptr<Channel>& channel,
+                              const std::expected<std::string, Error>& reply, int ok_status) {
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!channel->gone && !channel->ended) {
+      if (!reply) {
+        channel->PutError(reply.error());
+      } else {
+        channel->PutHead(ok_status, kJson, reply->size());
+        channel->PutBody(*reply);
+        channel->PutEnd();
+      }
+      if (!channel->dirty) {
+        channel->dirty = true;
+        dirty_.push_back(channel->connection);
+      }
+    }
+  }
+  WakeIo();
+}
+
+bool Server::SpawnControlWorker(Connection& c, std::shared_ptr<Channel> channel,
+                                std::function<void(const std::stop_token&)> fn) {
+  ReapControlWorkers(/*all=*/false);
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  int refuse_status = 0;
+  std::string refuse_msg;
+  {
+    const std::scoped_lock lock(control_workers_mutex_);
+    if (control_callbacks_cleared_.load(std::memory_order_acquire)) {
+      refuse_status = 503;
+      refuse_msg = "the runtime is stopping";
+    } else if (control_workers_.size() >= kMaxControlWorkers) {
+      refuse_status = 503;
+      refuse_msg = "too many concurrent control or MCP requests; retry";
+    } else {
+      control_workers_.push_back(ControlWorker{
+          .thread = std::jthread([done, channel = std::move(channel),
+                                  fn = std::move(fn)](const std::stop_token& stop) {
+            fn(stop);
+            done->store(true, std::memory_order_release);
+          }),
+          .done = done});
+      return true;
+    }
+  }
+  Refuse(c, Refusal(refuse_status, std::move(refuse_msg)));
+  return false;
+}
+
+void Server::HandleMcpProxy(Connection& c, std::shared_ptr<Channel> channel,
+                            http::Request request) {
+  if (HasParentTraversal(request.target) || HasParentTraversal(request.path)) {
+    Refuse(c, Refusal(400, "invalid MCP request path"));
+    return;
+  }
+  const std::string upstream_url = options_.mcp_upstream_url;
+  if (upstream_url.empty()) {
+    Refuse(c, Refusal(503, "MCP backend is not configured", "mcp_unavailable"));
+    return;
+  }
+  const auto upstream = ParseLoopbackUpstream(upstream_url);
+  if (!upstream) {
+    Refuse(c, Refusal(503, "MCP upstream URL is invalid or not loopback", "mcp_unavailable"));
+    return;
+  }
+  bool invalid_auth = false;
+  const AuthScope auth_scope = ResolveAuthScope(request, invalid_auth);
+  const std::string_view scope_header =
+      invalid_auth ? "anonymous" : AuthScopeHeaderValue(auth_scope);
+  SpawnControlWorker(c, channel,
+                     [this, channel, up = *upstream, req = std::move(request),
+                      scope_str = std::string(scope_header)](const std::stop_token& stop) {
+                       const auto is_gone = [this, &channel] {
+                         const std::scoped_lock lock(mutex_);
+                         return channel->gone || stopping_;
+                       };
+                       const int fd = ConnectLoopbackNonBlocking(up, stop, is_gone);
+                       if (fd < 0) {
+                         SendControlReply(
+                             channel, std::unexpected(Refusal(503, "MCP backend is unavailable",
+                                                              "mcp_unavailable")));
+                         return;
+                       }
+                       struct FdCloser {
+                         int fd;
+                         ~FdCloser() {
+                           if (fd >= 0) ::close(fd);
+                         }
+                       } closer{fd};
+
+                       std::string wire =
+                           std::format("{} {} HTTP/1.1\r\nHost: {}{}{}:{}\r\nConnection: close\r\n",
+                                       req.method, req.target, up.ipv6 ? "[" : "", up.host,
+                                       up.ipv6 ? "]" : "", up.port);
+                       // Allowlist strips any client-supplied X-Llmp-Auth-Scope;
+                       // always inject the verified scope below.
+                       for (const http::Header& h : req.headers) {
+                         if (IsSafeMcpForwardHeader(h.name)) {
+                           wire += std::format("{}: {}\r\n", h.name, h.value);
+                         }
+                       }
+                       wire += std::format("X-Llmp-Auth-Scope: {}\r\n", scope_str);
+                       if (req.method == "POST" || !req.body.empty()) {
+                         wire += std::format("Content-Length: {}\r\n", req.body.size());
+                       }
+                       wire += "\r\n";
+                       wire += req.body;
+                       const auto write_deadline =
+                           std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                       const SendOutcome wrote =
+                           SendAllPoll(fd, wire, write_deadline, stop, is_gone);
+                       if (wrote == SendOutcome::kTimeout) {
+                         SendControlReply(
+                             channel, std::unexpected(Refusal(504, "MCP backend write timed out",
+                                                              "mcp_timeout")));
+                         return;
+                       }
+                       if (wrote != SendOutcome::kOk) {
+                         SendControlReply(
+                             channel, std::unexpected(Refusal(503, "MCP backend write failed",
+                                                              "mcp_unavailable")));
+                         return;
+                       }
+
+                       std::string buf;
+                       buf.reserve(4096);
+                       std::array<char, 8192> chunk{};
+                       std::size_t head_end = std::string::npos;
+                       const auto header_deadline =
+                           std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                       bool header_timed_out = false;
+                       while (head_end == std::string::npos) {
+                         if (stop.stop_requested() || is_gone()) return;
+                         const auto now = std::chrono::steady_clock::now();
+                         if (now >= header_deadline) {
+                           header_timed_out = true;
+                           break;
+                         }
+                         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  header_deadline - now)
+                                                  .count();
+                         pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+                         const int pr = ::poll(
+                             &pfd, 1, static_cast<int>(std::clamp<std::int64_t>(left_ms, 1, 50)));
+                         if (pr == 0) continue;
+                         if (pr < 0) {
+                           if (errno == EINTR) continue;
+                           break;
+                         }
+                         const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+                         if (n > 0) {
+                           buf.append(chunk.data(), static_cast<std::size_t>(n));
+                           head_end = buf.find("\r\n\r\n");
+                           if (head_end == std::string::npos && buf.size() > kMaxHeaderBytes) {
+                             SendControlReply(
+                                 channel,
+                                 std::unexpected(Refusal(502, "MCP response headers too large",
+                                                         "mcp_bad_gateway")));
+                             return;
+                           }
+                         } else if (n < 0 &&
+                                    (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                           continue;
+                         } else {
+                           break;
+                         }
+                       }
+                       if (header_timed_out) {
+                         SendControlReply(
+                             channel, std::unexpected(Refusal(504, "MCP response header timed out",
+                                                              "mcp_timeout")));
+                         return;
+                       }
+                       if (head_end == std::string::npos) {
+                         SendControlReply(
+                             channel, std::unexpected(Refusal(503, "MCP backend closed before headers",
+                                                              "mcp_unavailable")));
+                         return;
+                       }
+
+                       const std::string_view head(buf.data(), head_end);
+                       const std::size_t first_crlf = head.find("\r\n");
+                       const std::string_view status_line =
+                           first_crlf == std::string_view::npos ? head : head.substr(0, first_crlf);
+                       int status_code = 502;
+                       if (const std::size_t sp = status_line.find(' ');
+                           sp != std::string_view::npos && sp + 4 <= status_line.size()) {
+                         const std::string_view code_sv = status_line.substr(sp + 1, 3);
+                         int parsed_code = 0;
+                         const auto [ptr, ec] =
+                             std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(),
+                                             parsed_code);
+                         if (ec == std::errc{} && ptr == code_sv.data() + code_sv.size() &&
+                             parsed_code >= 200 && parsed_code <= 599) {
+                           status_code = parsed_code;
+                         }
+                       }
+                       std::string content_type = "application/json";
+                       std::vector<std::string> extra;
+                       bool is_chunked = false;
+                       std::optional<std::uint64_t> content_length;
+                       bool bad_framing = false;
+                       std::size_t pos =
+                           first_crlf == std::string_view::npos ? head.size() : first_crlf + 2;
+                       while (pos < head.size()) {
+                         const std::size_t next = head.find("\r\n", pos);
+                         const std::string_view line =
+                             next == std::string_view::npos ? head.substr(pos)
+                                                            : head.substr(pos, next - pos);
+                         if (const std::size_t colon = line.find(':');
+                             colon != std::string_view::npos) {
+                           const std::string hname = LowerAscii(TrimOws(line.substr(0, colon)));
+                           const std::string_view hval = TrimOws(line.substr(colon + 1));
+                           if (hname == "content-type") {
+                             content_type = std::string(hval);
+                           } else if (hname == "mcp-session-id" || hname == "cache-control") {
+                             extra.push_back(std::format("{}: {}", hname, hval));
+                           } else if (hname == "transfer-encoding") {
+                             if (HasHeaderToken(hval, "chunked")) {
+                               is_chunked = true;
+                             } else {
+                               bad_framing = true;
+                             }
+                           } else if (hname == "content-length") {
+                             const auto parsed_len = ParseContentLengthValue(hval);
+                             if (!parsed_len ||
+                                 (content_length.has_value() && *content_length != *parsed_len)) {
+                               bad_framing = true;
+                             } else {
+                               content_length = *parsed_len;
+                             }
+                           }
+                         }
+                         if (next == std::string_view::npos) break;
+                         pos = next + 2;
+                       }
+                       if (bad_framing || (is_chunked && content_length.has_value())) {
+                         SendControlReply(
+                             channel,
+                             std::unexpected(Refusal(502, "MCP response had invalid framing",
+                                                     "mcp_bad_gateway")));
+                         return;
+                       }
+
+                       const std::string initial_body = buf.substr(head_end + 4);
+                       const bool is_sse = ContainsFold(content_type, "text/event-stream");
+                       if (is_sse) {
+                         ChunkedDecoder decoder;
+                         std::string first_chunk;
+                         std::uint64_t forwarded = 0;
+                         if (is_chunked) {
+                           if (!decoder.Feed(initial_body, first_chunk, 0, false)) {
+                             SendControlReply(
+                                 channel,
+                                 std::unexpected(Refusal(502, "MCP chunked SSE response invalid",
+                                                         "mcp_bad_gateway")));
+                             return;
+                           }
+                         } else if (content_length.has_value()) {
+                           const std::size_t take = static_cast<std::size_t>(
+                               std::min<std::uint64_t>(*content_length, initial_body.size()));
+                           first_chunk.assign(initial_body.data(), take);
+                           forwarded += take;
+                         } else {
+                           first_chunk = initial_body;
+                         }
+                         {
+                           const std::scoped_lock lock(mutex_);
+                           if (channel->gone || channel->ended) return;
+                           channel->stream = true;
+                           channel->PutHead(status_code, content_type, std::nullopt,
+                                            std::move(extra));
+                           if (!first_chunk.empty()) {
+                             channel->PutBody(first_chunk);
+                           }
+                           if (!channel->dirty) {
+                             channel->dirty = true;
+                             dirty_.push_back(channel->connection);
+                           }
+                         }
+                         WakeIo();
+                         auto idle_deadline =
+                             std::chrono::steady_clock::now() + std::chrono::seconds(300);
+                         while (!stop.stop_requested() && !is_gone()) {
+                           if (is_chunked && (decoder.done() || decoder.error())) break;
+                           if (content_length.has_value() && forwarded >= *content_length) break;
+                           const auto now = std::chrono::steady_clock::now();
+                           if (now >= idle_deadline) break;
+                           const auto left_ms =
+                               std::chrono::duration_cast<std::chrono::milliseconds>(idle_deadline -
+                                                                                     now)
+                                   .count();
+                           pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+                           const int pr = ::poll(
+                               &pfd, 1, static_cast<int>(std::clamp<std::int64_t>(left_ms, 1, 50)));
+                           if (pr == 0) continue;
+                           if (pr < 0) {
+                             if (errno == EINTR) continue;
+                             break;
+                           }
+                           const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+                           if (n > 0) {
+                             idle_deadline =
+                                 std::chrono::steady_clock::now() + std::chrono::seconds(300);
+                             std::string_view raw(chunk.data(), static_cast<std::size_t>(n));
+                             std::string decoded;
+                             std::string_view out_view;
+                             if (is_chunked) {
+                               if (!decoder.Feed(raw, decoded, 0, false)) break;
+                               out_view = decoded;
+                             } else if (content_length.has_value()) {
+                               const std::uint64_t rem = *content_length - forwarded;
+                               const std::size_t take = static_cast<std::size_t>(
+                                   std::min<std::uint64_t>(rem, raw.size()));
+                               out_view = raw.substr(0, take);
+                               forwarded += take;
+                             } else {
+                               out_view = raw;
+                             }
+                             if (!out_view.empty()) {
+                               const std::scoped_lock lock(mutex_);
+                               if (channel->gone || channel->ended) return;
+                               channel->PutBody(out_view);
+                               if (!channel->dirty) {
+                                 channel->dirty = true;
+                                 dirty_.push_back(channel->connection);
+                               }
+                               WakeIo();
+                             }
+                           } else if (n < 0 &&
+                                      (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                             continue;
+                           } else {
+                             break;
+                           }
+                         }
+                         {
+                           const std::scoped_lock lock(mutex_);
+                           if (!channel->gone && !channel->ended) {
+                             channel->PutEnd();
+                             if (!channel->dirty) {
+                               channel->dirty = true;
+                               dirty_.push_back(channel->connection);
+                             }
+                           }
+                         }
+                         WakeIo();
+                         return;
+                       }
+
+                       constexpr std::size_t kMaxMcpBody = std::size_t{16} << 20U;
+                       if (content_length.has_value() && *content_length > kMaxMcpBody) {
+                         SendControlReply(
+                             channel,
+                             std::unexpected(Refusal(502, "MCP response too large",
+                                                     "mcp_bad_gateway")));
+                         return;
+                       }
+                       std::string body;
+                       ChunkedDecoder decoder;
+                       if (is_chunked) {
+                         if (!decoder.Feed(initial_body, body, kMaxMcpBody, true)) {
+                           SendControlReply(
+                               channel,
+                               std::unexpected(Refusal(502,
+                                                       decoder.overflowed()
+                                                           ? "MCP response too large"
+                                                           : "MCP chunked response invalid",
+                                                       "mcp_bad_gateway")));
+                           return;
+                         }
+                       } else if (content_length.has_value()) {
+                         const std::size_t take = static_cast<std::size_t>(
+                             std::min<std::uint64_t>(*content_length, initial_body.size()));
+                         body.assign(initial_body.data(), take);
+                       } else {
+                         if (initial_body.size() > kMaxMcpBody) {
+                           SendControlReply(
+                               channel,
+                               std::unexpected(Refusal(502, "MCP response too large",
+                                                       "mcp_bad_gateway")));
+                           return;
+                         }
+                         body = initial_body;
+                       }
+
+                       const auto body_deadline =
+                           std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                       bool body_timed_out = false;
+                       while (!stop.stop_requested() && !is_gone()) {
+                         if (is_chunked && decoder.done()) break;
+                         if (content_length.has_value() && body.size() >= *content_length) break;
+                         const auto now = std::chrono::steady_clock::now();
+                         if (now >= body_deadline) {
+                           body_timed_out = true;
+                           break;
+                         }
+                         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  body_deadline - now)
+                                                  .count();
+                         pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+                         const int pr = ::poll(
+                             &pfd, 1, static_cast<int>(std::clamp<std::int64_t>(left_ms, 1, 50)));
+                         if (pr == 0) continue;
+                         if (pr < 0) {
+                           if (errno == EINTR) continue;
+                           break;
+                         }
+                         const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+                         if (n > 0) {
+                           const std::string_view raw(chunk.data(), static_cast<std::size_t>(n));
+                           if (is_chunked) {
+                             if (!decoder.Feed(raw, body, kMaxMcpBody, true)) {
+                               SendControlReply(
+                                   channel,
+                                   std::unexpected(Refusal(502,
+                                                           decoder.overflowed()
+                                                               ? "MCP response too large"
+                                                               : "MCP chunked response invalid",
+                                                           "mcp_bad_gateway")));
+                               return;
+                             }
+                           } else if (content_length.has_value()) {
+                             const std::size_t rem =
+                                 static_cast<std::size_t>(*content_length) - body.size();
+                             body.append(raw.data(), std::min(rem, raw.size()));
+                           } else {
+                             if (body.size() + raw.size() > kMaxMcpBody) {
+                               SendControlReply(
+                                   channel,
+                                   std::unexpected(Refusal(502, "MCP response too large",
+                                                           "mcp_bad_gateway")));
+                               return;
+                             }
+                             body.append(raw);
+                           }
+                         } else if (n < 0 &&
+                                    (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                           continue;
+                         } else {
+                           break;
+                         }
+                       }
+                       if (stop.stop_requested() || is_gone()) return;
+                       if (body_timed_out) {
+                         SendControlReply(
+                             channel,
+                             std::unexpected(Refusal(504, "MCP response body timed out",
+                                                     "mcp_timeout")));
+                         return;
+                       }
+                       if ((is_chunked && !decoder.done()) ||
+                           (content_length.has_value() && body.size() < *content_length)) {
+                         SendControlReply(
+                             channel,
+                             std::unexpected(Refusal(502, "MCP upstream response was truncated",
+                                                     "mcp_bad_gateway")));
+                         return;
+                       }
+                       {
+                         const std::scoped_lock lock(mutex_);
+                         if (!channel->gone && !channel->ended) {
+                           channel->PutHead(status_code, content_type, body.size(),
+                                            std::move(extra));
+                           if (!body.empty()) {
+                             channel->PutBody(body);
+                           }
+                           channel->PutEnd();
+                           if (!channel->dirty) {
+                             channel->dirty = true;
+                             dirty_.push_back(channel->connection);
+                           }
+                         }
+                       }
+                       WakeIo();
+                     });
+}
+
 void Server::Watch(Connection& c) {
   if (c.dead) {
     return;
@@ -939,16 +1877,80 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
-  if (request.path == "/api/version" || request.path == "/llmp/v1/discovery") {
+  if (request.path == "/api/version" || request.path == "/llmp/v1/discovery" ||
+      request.path == "/.well-known/mcp/server-card.json" ||
+      request.path == "/.well-known/llmp-skill.md" || request.path == "/llmp/v1/skill.md") {
     if (request.method != "GET") {
       return method_not_allowed("GET");
     }
     return std::nullopt;
   }
+  if (request.path == "/.well-known/llmp-ca.pem") {
+    if (request.method != "GET" && request.method != "HEAD") {
+      return method_not_allowed("GET, HEAD");
+    }
+    return std::nullopt;
+  }
+  // DELETE /llmp/v1/models/{id} is strictly admin-key-gated ONLY (403 for
+  // anonymous or inference-scoped callers; 401 only when an invalid key was
+  // presented).
+  if (request.path.starts_with("/llmp/v1/models/") &&
+      request.path != "/llmp/v1/models/install") {
+    if (request.method != "DELETE") {
+      return method_not_allowed("DELETE");
+    }
+    bool invalid = false;
+    const AuthScope scope = ResolveAuthScope(request, invalid);
+    if (invalid) {
+      return refuse(Error{.status = 401,
+                          .type = "authentication_error",
+                          .message = "invalid API key",
+                          .param = {},
+                          .code = "invalid_api_key"},
+                    {"WWW-Authenticate: Bearer"});
+    }
+    if (scope != AuthScope::kAdmin) {
+      return refuse(Refusal(403, "admin API key required for DELETE /llmp/v1/models/{id}",
+                            "admin_required"));
+    }
+    return std::nullopt;
+  }
   // Inference API-key auth (D-045, D-014): optional by default; enforced when
-  // configured on all inference, catalog, and local control routes.
-  if (auto auth_err = ValidateInferenceAuth(request, options_.api_keys)) {
-    return refuse(std::move(*auth_err), {"WWW-Authenticate: Bearer"});
+  // configured on all inference, catalog, /mcp, and local control routes.
+  if (AuthConfigured()) {
+    bool invalid = false;
+    const AuthScope scope = ResolveAuthScope(request, invalid);
+    if (invalid || scope == AuthScope::kAnonymous) {
+      return refuse(Error{.status = 401,
+                          .type = "authentication_error",
+                          .message = invalid ? "invalid API key" : "missing API key",
+                          .param = {},
+                          .code = "invalid_api_key"},
+                    {"WWW-Authenticate: Bearer"});
+    }
+  }
+  if (request.path == "/llmp/v1/client-config" || request.path == "/llmp/v1/status" ||
+      request.path == "/llmp/v1/jobs" || request.path.starts_with("/llmp/v1/jobs/")) {
+    if (request.method != "GET") {
+      return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/llmp/v1/warm" || request.path == "/llmp/v1/release" ||
+      request.path == "/llmp/v1/models/install") {
+    if (request.method != "POST") {
+      return method_not_allowed("POST");
+    }
+    if (LowercaseMediaType(request.Find("content-type")) != kJson) {
+      return refuse(Refusal(415, "the body must be Content-Type: application/json"));
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/mcp" || request.path.starts_with("/mcp/")) {
+    if (request.method != "GET" && request.method != "POST" && request.method != "DELETE") {
+      return method_not_allowed("GET, POST, DELETE");
+    }
+    return std::nullopt;
   }
   if (request.path == "/llmp/v1/memory/release") {
     if (!c.peer_loopback) {
@@ -1280,7 +2282,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
       Refuse(c, Refusal(400, "model is required"));
       return;
     }
-    const auto it = std::ranges::find(models_, name, &ModelInfo::name);
+    const std::string resolved_show = ResolveConfiguredModelAlias(name, options_.model_aliases);
+    const auto it = std::ranges::find(models_, resolved_show, &ModelInfo::name);
     if (it == models_.end()) {
       const std::string err_body = OllamaErrorJson(std::format("model '{}' not found", name));
       {
@@ -1295,12 +2298,304 @@ void Server::OnRequest(Connection& c, http::Request request) {
     answer(OllamaShowJson(*it));
     return;
   }
+  if (request.path == "/.well-known/llmp-ca.pem") {
+    std::string pem;
+    if (options_.local_ca_pem_provider) {
+      pem = options_.local_ca_pem_provider();
+    } else if (options_.tls && options_.tls->HasLocalCa()) {
+      pem = options_.tls->LocalCaPem();
+    }
+    if (pem.empty() || !IsValidPemCertOnly(pem)) {
+      Refuse(c, Refusal(404, "local CA certificate is not active", "local_ca_unavailable"));
+      return;
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, "application/x-pem-file", pem.size(),
+                       {"X-Content-Type-Options: nosniff", "Cache-Control: no-store"});
+      if (request.method != "HEAD") {
+        channel->PutBody(pem);
+      }
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/.well-known/mcp/server-card.json") {
+    const std::string base_url = BaseUrlForRequest(c, request);
+    const std::string card =
+        McpServerCardJson(base_url, base::GetBuildInfo().version, AuthConfigured(),
+                          !options_.mcp_upstream_url.empty(), models_.size());
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, kJson, card.size(), {"Cache-Control: no-store"});
+      channel->PutBody(card);
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/llmp/v1/skill.md" || request.path == "/.well-known/llmp-skill.md") {
+    const std::string base_url = BaseUrlForRequest(c, request);
+    const std::string md = SkillMarkdown(base_url, base::GetBuildInfo().version, models_);
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, "text/markdown; charset=utf-8", md.size(), {"Cache-Control: no-store"});
+      channel->PutBody(md);
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/llmp/v1/client-config") {
+    const auto client_param = QueryParam(request.target, "client");
+    if (!client_param || client_param->empty()) {
+      Refuse(c, Refusal(400, "missing required query parameter 'client'", "invalid_client"));
+      return;
+    }
+    const std::string base_url = BaseUrlForRequest(c, request);
+    auto cfg = ClientConfigJson(*client_param, base_url, models_, AuthConfigured());
+    if (!cfg) {
+      Refuse(c, cfg.error());
+      return;
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, kJson, cfg->size(), {"Cache-Control: no-store"});
+      channel->PutBody(*cfg);
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/llmp/v1/status") {
+    SpawnControlWorker(c, channel, [this, channel](const std::stop_token&) {
+      SendControlReply(channel, AskNode("status", ""));
+    });
+    return;
+  }
+  if (request.path == "/llmp/v1/warm") {
+    std::string scope = PrincipalScope(request);
+    SpawnControlWorker(
+        c, channel,
+        [this, channel, body = std::move(request.body),
+         scope = std::move(scope)](const std::stop_token&) {
+          SendControlReply(channel, AskNode("warm", body, scope), 202);
+        });
+    return;
+  }
+  if (request.path == "/llmp/v1/release") {
+    const auto require_whole_node_release = [&]() -> bool {
+      bool invalid = false;
+      const AuthScope scope = ResolveAuthScope(request, invalid);
+      if (invalid) {
+        Refuse(c, Error{.status = 401,
+                        .type = "authentication_error",
+                        .message = "invalid API key",
+                        .param = {},
+                        .code = "invalid_api_key"},
+               {"WWW-Authenticate: Bearer"});
+        return false;
+      }
+      if (!c.peer_loopback && scope != AuthScope::kAdmin) {
+        Refuse(c, Refusal(403, "whole-node release requires loopback or admin API key",
+                          "admin_required"));
+        return false;
+      }
+      return true;
+    };
+    std::string_view trimmed_body = TrimOws(request.body);
+    if (trimmed_body.empty() || trimmed_body == "{}") {
+      if (!require_whole_node_release()) return;
+      {
+        const std::scoped_lock lock(mutex_);
+        pending_releases_.push_back({.connection = c.id, .channel = channel});
+      }
+      ready_.Signal();
+      return;
+    }
+    auto doc = base::json::Parse(request.body, {.max_depth = kMaxJsonDepth});
+    if (!doc || !doc->root().is_object()) {
+      Refuse(c, Refusal(400, "release body must be a JSON object"));
+      return;
+    }
+    if (const auto handle = doc->root().find("handle"); handle && handle->is_string()) {
+      bool stopping = false;
+      bool unhealthy = false;
+      {
+        const std::scoped_lock lock(mutex_);
+        stopping = stopping_;
+        unhealthy = options_.stall_fails && !watchdog_.health().healthy;
+        if (!stopping && !unhealthy) {
+          pending_closes_.emplace_back(PendingClose{.channel = channel,
+                                                    .scope = PrincipalScope(request),
+                                                    .handle = std::string(handle->string())});
+          drained_.notify_all();
+        }
+      }
+      if (stopping) {
+        Refuse(c, Refusal(503, "the runtime is stopping"));
+        return;
+      }
+      if (unhealthy) {
+        Refuse(c, Unresponsive(), {}, false);
+        return;
+      }
+      ready_.Signal();
+      return;
+    }
+    if (const auto model = doc->root().find("model"); model && model->is_string()) {
+      std::string model_name(model->string());
+      if (model_name.empty()) {
+        Refuse(c, Refusal(400, "release 'model' must not be empty"));
+        return;
+      }
+      SpawnControlWorker(c, channel,
+                         [this, channel, model_name = std::move(model_name)](
+                             const std::stop_token&) {
+                           std::function<std::expected<std::string, Error>(std::string_view)> fn;
+                           {
+                             const std::scoped_lock lock(control_callbacks_mutex_);
+                             fn = options_.unload_model;
+                           }
+                           if (!fn) {
+                             SendControlReply(
+                                 channel,
+                                 std::unexpected(Refusal(
+                                     501, "per-model unload is not wired on this backend",
+                                     "unload_unsupported")));
+                             return;
+                           }
+                           SendControlReply(channel, fn(model_name));
+                         });
+      return;
+    }
+    if (doc->root().size() == 0) {
+      if (!require_whole_node_release()) return;
+      {
+        const std::scoped_lock lock(mutex_);
+        pending_releases_.push_back({.connection = c.id, .channel = channel});
+      }
+      ready_.Signal();
+      return;
+    }
+    Refuse(c, Refusal(400, "release body must specify \"model\", \"handle\", or be empty"));
+    return;
+  }
+  if (request.path == "/llmp/v1/models/install") {
+    auto doc = base::json::Parse(request.body, {.max_depth = kMaxJsonDepth});
+    if (!doc || !doc->root().is_object()) {
+      Refuse(c, Refusal(400, "install request body must be a JSON object"));
+      return;
+    }
+    const base::json::Value& root = doc->root();
+    for (std::size_t i = 0; i < root.size(); ++i) {
+      const std::string_view key = root.key(i);
+      if (key == "endpoint" || key == "archive" || key == "config") {
+        Refuse(c, Refusal(400, std::format("field '{}' is not permitted on the front-door install "
+                                           "route",
+                                           key)));
+        return;
+      }
+      if (key != "repo" && key != "quant" && key != "conflict_key") {
+        Refuse(c, Refusal(400, std::format("unknown field '{}' in install request", key)));
+        return;
+      }
+    }
+    SpawnControlWorker(c, channel,
+                       [this, channel, body = std::move(request.body)](const std::stop_token&) {
+                         std::function<std::expected<std::string, Error>(std::string_view)> fn;
+                         {
+                           const std::scoped_lock lock(control_callbacks_mutex_);
+                           fn = options_.submit_install_job;
+                         }
+                         if (!fn) {
+                           SendControlReply(
+                               channel,
+                               std::unexpected(Refusal(
+                                   501, "model install jobs are not configured on this listener",
+                                   "install_unavailable")));
+                           return;
+                         }
+                         SendControlReply(channel, fn(body), 202);
+                       });
+    return;
+  }
+  if (request.path == "/llmp/v1/jobs") {
+    SpawnControlWorker(c, channel, [this, channel](const std::stop_token&) {
+      std::function<std::expected<std::string, Error>()> fn;
+      {
+        const std::scoped_lock lock(control_callbacks_mutex_);
+        fn = options_.list_jobs;
+      }
+      if (!fn) {
+        SendControlReply(channel,
+                         std::unexpected(Refusal(501, "job listing is not configured",
+                                                 "jobs_unavailable")));
+        return;
+      }
+      SendControlReply(channel, fn());
+    });
+    return;
+  }
+  if (request.path.starts_with("/llmp/v1/jobs/")) {
+    const std::string job_id(std::string_view(request.path).substr(14));
+    if (!IsValidJobIdFrontDoor(job_id)) {
+      Refuse(c, Refusal(400, "invalid job ID"));
+      return;
+    }
+    SpawnControlWorker(c, channel,
+                       [this, channel, job_id](const std::stop_token&) {
+                         std::function<std::expected<std::string, Error>(std::string_view)> fn;
+                         {
+                           const std::scoped_lock lock(control_callbacks_mutex_);
+                           fn = options_.get_job;
+                         }
+                         if (!fn) {
+                           SendControlReply(
+                               channel, std::unexpected(Refusal(501, "job lookup is not configured",
+                                                                "jobs_unavailable")));
+                           return;
+                         }
+                         SendControlReply(channel, fn(job_id));
+                       });
+    return;
+  }
+  if (request.path.starts_with("/llmp/v1/models/") &&
+      request.path != "/llmp/v1/models/install") {
+    const std::string artifact_id(std::string_view(request.path).substr(16));
+    if (!IsValidArtifactIdFrontDoor(artifact_id)) {
+      Refuse(c, Refusal(400, "invalid artifact ID"));
+      return;
+    }
+    SpawnControlWorker(c, channel,
+                       [this, channel, artifact_id](const std::stop_token&) {
+                         std::function<std::expected<std::string, Error>(std::string_view)> fn;
+                         {
+                           const std::scoped_lock lock(control_callbacks_mutex_);
+                           fn = options_.delete_model;
+                         }
+                         if (!fn) {
+                           SendControlReply(
+                               channel,
+                               std::unexpected(Refusal(501, "model deletion is not configured",
+                                                       "delete_unavailable")));
+                           return;
+                         }
+                         SendControlReply(channel, fn(artifact_id));
+                       });
+    return;
+  }
+  if (request.path == "/mcp" || request.path.starts_with("/mcp/")) {
+    HandleMcpProxy(c, channel, std::move(request));
+    return;
+  }
   if (request.path == "/llmp/v1/discovery") {
     DiscoveryInfo info;
     info.product_version = base::GetBuildInfo().version;
     info.inference_version = surface::kInferenceVersion;
     info.reasoning_signature_version = surface::kReasoningSignatureVersion;
-    info.auth_required = !options_.api_keys.empty();
+    info.auth_required = AuthConfigured();
     info.max_body_bytes = options_.intake.max_body;
     info.max_header_bytes = kMaxHeaderBytes;
     info.max_connections = options_.max_connections;
@@ -1417,18 +2712,46 @@ void Server::OnRequest(Connection& c, http::Request request) {
       }
       limit = val;
     }
+    const bool claude_code = IsClaudeCodeClient(request);
+    const bool chat_only = WantsChatOnlyModels(request);
+    if (claude_code) {
+      const std::vector<ModelInfo> aliased = ClaudeAliasModels(models_);
+      answer(anthropic_client ? AnthropicModelsJson(aliased, created_, limit)
+                              : ModelsJson(aliased, created_));
+      return;
+    }
+    if (chat_only) {
+      const std::vector<ModelInfo> filtered = FilterChatModels(models_);
+      answer(anthropic_client ? AnthropicModelsJson(filtered, created_, limit)
+                              : ModelsJson(filtered, created_));
+      return;
+    }
     answer(anthropic_client ? AnthropicModelsJson(models_, created_, limit)
                             : ModelsJson(models_, created_));
     return;
   }
   if (request.path.starts_with("/v1/models/")) {
     const std::string_view id = std::string_view(request.path).substr(11);
-    const auto it = std::ranges::find(models_, id, &ModelInfo::name);
+    const std::string alias_target = ResolveConfiguredModelAlias(id, options_.model_aliases);
+    const auto resolved = ResolveClaudeLocalAlias(models_, alias_target);
+    if (!resolved) {
+      Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
+      return;
+    }
+    const auto it = std::ranges::find(models_, *resolved, &ModelInfo::name);
     if (it == models_.end()) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
       return;
     }
-    answer(anthropic_client ? AnthropicModelJson(*it, created_) : ModelJson(*it, created_));
+    ModelInfo view = *it;
+    if (*resolved != id) {
+      const std::string real_name = view.name;
+      const std::string real_display =
+          view.display_name.empty() ? real_name : view.display_name;
+      view.name = std::string(id);
+      view.display_name = std::format("{} (local llmp: {})", real_display, real_name);
+    }
+    answer(anthropic_client ? AnthropicModelJson(view, created_) : ModelJson(view, created_));
     return;
   }
   if (request.path.starts_with("/v1/videos/")) {
@@ -1518,6 +2841,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   } else {
     parse->default_model = DefaultSdModel();
   }
+  parse->client_default_model = options_.default_model;
+  parse->model_aliases = options_.model_aliases;
   if (const auto gem = MatchGeminiPath(request.path)) {
     parse->gemini_model = std::string(gem->model);
   }
@@ -1588,8 +2913,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
     std::unique_lock lock(mutex_, std::try_to_lock);
     return lock.owns_lock() && (channel->gone || stopping_);
   };
-  parse->takes_images = [this](std::string_view name) {
-    const auto it = std::ranges::find(models_, name, &ModelInfo::name);
+  parse->takes_images = [this, aliases = parse->model_aliases](std::string_view name) {
+    const std::string resolved = ResolveConfiguredModelAlias(name, aliases);
+    const auto it = std::ranges::find(models_, resolved, &ModelInfo::name);
     return it != models_.end() && it->vision;
   };
   // A PDF's extraction runs a child process for as long as the document
@@ -1710,6 +3036,12 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
     }
     if (gone || stopping || unhealthy) {
       return;
+    }
+    p.parsed->model = ResolveConfiguredModelAlias(p.parsed->model, p.model_aliases);
+    if (p.route == Route::kCountTokens) {
+      if (const auto resolved = ResolveClaudeLocalAlias(models_, p.parsed->model)) {
+        p.parsed->model = std::string(*resolved);
+      }
     }
     const auto model = std::ranges::find(models_, p.parsed->model, &ModelInfo::name);
     if (model == models_.end() || !model->chat) {
@@ -1940,6 +3272,24 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         std::format("an unknown request field is ignored: {} (logged once; "
                     "GET /llmp/v1/ignored-fields counts them)",
                     base::Printable(name)));
+  }
+  {
+    const std::string resolved = ResolveConfiguredModelAlias(parsed->model, parse.model_aliases);
+    if (resolved != parsed->model) {
+      parsed->model = resolved;
+      if (literal) literal->options.model = resolved;
+      if (systemone) systemone->model = resolved;
+      if (embedding) embedding->model = resolved;
+      if (image_gen) image_gen->model = resolved;
+      if (audio_speech) audio_speech->model = resolved;
+      if (audio_transcription) audio_transcription->model = resolved;
+      if (video_job) video_job->model = resolved;
+    }
+  }
+  if (parse.route == Route::kMessages || parse.route == Route::kCountTokens) {
+    if (const auto resolved = ResolveClaudeLocalAlias(models_, parsed->model)) {
+      parsed->model = std::string(*resolved);
+    }
   }
   if (auto refusal = backend_.CheckRegistrationReady(parsed->model)) {
     if (refusal->retry_after_seconds > 0) {
@@ -2589,8 +3939,11 @@ void Server::Loop() {
   std::array<platform::ReadyEvent, 256> events{};
   Clock::time_point drain_by{};
   for (;;) {
+    ApplyPendingDynamicOptions();
+    ReapControlWorkers(/*all=*/false);
     const auto now = Clock::now();
-    if (options_.tls && now >= tls_reload_at_) {
+    if (options_.tls &&
+        (tls_reload_now_.exchange(false, std::memory_order_acq_rel) || now >= tls_reload_at_)) {
       (void)options_.tls->ReloadIfChanged();
       tls_reload_at_ = now + std::chrono::seconds(5);
     }
