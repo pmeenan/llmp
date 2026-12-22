@@ -55,6 +55,7 @@ using format::Encoding;
 constexpr std::string_view kConfigName = "config.json";
 constexpr std::string_view kParamsName = "params.json";
 constexpr std::string_view kHfQuantName = "hf_quant_config.json";
+constexpr std::string_view kQatSpecName = "qat_quantization_spec.json";
 // The weights' base names: HF layouts (transformers/diffusers) and Mistral's
 // consolidated layout.
 constexpr std::array<std::string_view, 2> kHfWeightBases = {"model", "diffusion_pytorch_model"};
@@ -1075,6 +1076,31 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   if (hf_text->has_value()) {
     hf = **hf_text;
   }
+  auto qat_text = document(kQatSpecName, kMaxConfigBytes);
+  if (!qat_text) {
+    return std::unexpected(qat_text.error());
+  }
+  bool qat_i8_inputs = false;
+  if (qat_text->has_value()) {
+    auto qat_doc = ParseConfigDocument(
+        **qat_text, "a qat_quantization_spec.json larger than its cap",
+        "qat_quantization_spec.json is not valid JSON within the reader's limits");
+    if (!qat_doc) {
+      return std::unexpected(qat_doc.error());
+    }
+    const json::Value qroot = qat_doc->root();
+    if (!qroot.is_object()) {
+      return Fail(Rule::kConfig, "qat_quantization_spec.json is not an object");
+    }
+    if (const auto act = qroot.find("activations"); act && act->is_object()) {
+      const auto fmt = act->find("format");
+      const auto gran = act->find("granularity");
+      const auto sym = act->find("symmetry");
+      qat_i8_inputs = fmt && fmt->is_string() && fmt->string() == "int8" && gran &&
+                      gran->is_string() && gran->string() == "dynamic_per_token" && sym &&
+                      sym->is_string() && sym->string() == "symmetric";
+    }
+  }
   auto config = ParseConfig(**config_text, hf);
   if (!config) {
     return std::unexpected(config.error());
@@ -1660,8 +1686,10 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
                    tensors.size() + skipped.size()) {
     return Fail(Rule::kShards, "the shard index names a tensor no shard holds");
   }
-  HfDirectory out{
-      .config = std::move(config->document), .hf_quant = std::move(config->hf), .mlx = mlx};
+  HfDirectory out{.config = std::move(config->document),
+                  .hf_quant = std::move(config->hf),
+                  .mlx = mlx,
+                  .qat_i8_inputs = qat_i8_inputs};
   Checkpoint& c = out.checkpoint;
   c.container = "safetensors";
   c.architecture = std::move(config->architecture);
@@ -1905,6 +1933,9 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
       *quantization =
           Quantization{.method = "fp8", .algorithm = "row_fp8", .scheme = QuantScheme::kFp8Row};
     }
+  }
+  if (*quantization && (*quantization)->scheme == QuantScheme::kFractionalQ4 && dir.qat_i8_inputs) {
+    (*quantization)->i8_inputs = true;
   }
   if (auto ok = ApplyQuantization(*quantization, c.tensors, c.skipped_tensors); !ok) {
     return std::unexpected(ok.error());

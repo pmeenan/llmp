@@ -440,6 +440,8 @@ struct Template {
   // and never emits them. Render-local keys may therefore project name-only
   // evidence without asserting a stable occurrence or changing caller IDs.
   bool tool_association_name_only = false;
+  std::expected<Rendered, Error> (*render_with_now)(
+      const Conversation& conversation, const std::optional<jinja::CivilTime>& now) = nullptr;
 };
 
 // The native renderer for a template hash, or nullptr.
@@ -633,6 +635,9 @@ std::expected<Rendered, Error> RenderGemma4April(const Conversation& conversatio
 std::expected<Rendered, Error> RenderMistralV15(const Conversation& conversation);
 std::expected<Rendered, Error> RenderMistralV15(const Conversation& conversation,
                                                 const tokenizer::TekkenModelSettings& settings);
+std::expected<Rendered, Error> RenderMuseGlimmer15(const Conversation& conversation);
+std::expected<Rendered, Error> RenderMuseGlimmer15(const Conversation& conversation,
+                                                   const std::optional<jinja::CivilTime>& now);
 
 // Returns true when every assistant tool call in `conversation` (whether given
 // as structured `tool_calls` or native `<|tool_call>call:NAME{...}<tool_call|>`

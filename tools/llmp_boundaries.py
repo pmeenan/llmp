@@ -460,6 +460,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
         0x43004300: "BF16 pair of 128.0 (the magic exponent a 4-bit code is ORed into)",
         0x000F000F: "4-bit code mask in each half of a pair",
+        0x0F0F0F0F: "4-bit packed nibble bitmask for fractional_q4 W4A8 dp4a unpack",
         0x7FFF: "IEEE-754 BF16 magnitude mask (clears sign bit)",
         0x3880: "IEEE-754 BF16 normal lower bound for exact F16 conversion (2^-14)",
         0x4580: "IEEE-754 BF16 upper bound so 8 * scale stays within finite F16",

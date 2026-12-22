@@ -157,6 +157,14 @@ struct EncodingParams {
   AffineScale scale = AffineScale::kNone;
   bool zero_point : 1 = false;
   bool symmetric : 1 = false;
+  // Affine: when true (with zero_point false), PartRole::kBiases holds a
+  // fractional zero-point offset_g of the scale element type and weights
+  // decode as (q + offset_g) * scale_g rather than scale_g * q + bias_g.
+  bool fractional_offset : 1 = false;
+  // Affine: the checkpoint declares dynamic per-token symmetric INT8
+  // activations (e.g. Muse Glimmer 1.5 INT4 QAT: s_x = fp16(max(amax/127,
+  // 2^-24)), q_x = clamp(rtne(x / s_x), -127, 127)).
+  bool i8_inputs : 1 = false;
   // Affine: the model computes in F16 (its config's `torch_dtype` or
   // `dtype` is float16, recorded at import), so the tile products round
   // their inputs and decoded weights to F16, not BF16 (F11-2a). The

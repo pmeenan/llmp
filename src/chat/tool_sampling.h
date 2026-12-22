@@ -107,6 +107,7 @@ class ToolSampling {
   struct Trigger {
     bool waiting = false;
     bool choice = false, reasoning_alive = false, prefix_alive = false;
+    bool post_reasoning_header = false;  // optional turn header right after reasoning_end
     std::size_t forced = 0;
     std::string tail;
   };

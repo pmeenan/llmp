@@ -2189,13 +2189,15 @@ TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
 // Mistral's [THINK] markers declare reasoning too, and their no-tools chats
 // keep the plain path unchanged (the route's branch is this predicate).
 TEST(ToolCalls, OnlyChannelReasoningFormatsInterpretAChatWithoutTools) {
-  const std::array<const c::ToolCallFormat*, 13> formats{
-      &c::QwenToolCalls(),  &c::DsmlToolCalls(), &c::GemmaToolCalls(),   &c::QwenJsonToolCalls(),
-      &c::JsonToolCalls(),  &c::GlmToolCalls(),  &c::MistralToolCalls(), &c::HarmonyToolCalls(),
-      &c::AtemToolCalls(),  &c::KimiToolCalls(), &c::InklingToolCalls(), &c::CommandRToolCalls(),
-      &c::Llama4ToolCalls()};
+  const std::array<const c::ToolCallFormat*, 14> formats{
+      &c::QwenToolCalls(),     &c::DsmlToolCalls(),    &c::GemmaToolCalls(),
+      &c::QwenJsonToolCalls(), &c::JsonToolCalls(),    &c::GlmToolCalls(),
+      &c::MistralToolCalls(),  &c::HarmonyToolCalls(), &c::AtemToolCalls(),
+      &c::Atem15ToolCalls(),   &c::KimiToolCalls(),    &c::InklingToolCalls(),
+      &c::CommandRToolCalls(), &c::Llama4ToolCalls()};
   for (const auto* format : formats) {
-    const bool channel = format == &c::HarmonyToolCalls() || format == &c::InklingToolCalls();
+    const bool channel = format == &c::HarmonyToolCalls() || format == &c::InklingToolCalls() ||
+                         format == &c::Atem15ToolCalls();
     EXPECT_EQ(c::NoToolsReasoningFormat(format), channel ? format : nullptr);
   }
   EXPECT_EQ(c::NoToolsReasoningFormat(nullptr), nullptr);
@@ -2208,6 +2210,12 @@ TEST(ToolCalls, OnlyChannelReasoningFormatsInterpretAChatWithoutTools) {
   EXPECT_FALSE(c::Llama4ToolCalls().channel_reasoning);
   EXPECT_TRUE(c::HarmonyToolCalls().channel_reasoning);
   EXPECT_TRUE(c::InklingToolCalls().channel_reasoning);
+  EXPECT_TRUE(c::Atem15ToolCalls().channel_reasoning);
+  EXPECT_FALSE(c::Atem15ToolCalls().trim_wrapping_newline);
+  EXPECT_TRUE(c::Atem15ToolCalls().repeat_reasoning);
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"),
+      &c::Atem15ToolCalls());
   EXPECT_TRUE(c::InklingToolCalls().rescue_stray_calls);
   EXPECT_FALSE(c::HarmonyToolCalls().rescue_stray_calls);
 }
@@ -2873,6 +2881,157 @@ TEST(ToolCalls, Llama4ScoutPythonicCallsStreamingAndProseDemotion) {
     EXPECT_EQ(out.text, bad);
     EXPECT_TRUE(out.calls.empty()) << bad;
   }
+}
+
+TEST(ToolCalls, Atem15StringArgsWhitespaceAndMultiMessageRecipients) {
+  auto def_file = c::ToolDefinition{
+      .name = "write_file",
+      .description = "Write a file",
+      .parameters_json =
+          R"({"type":"object","properties":{"path":{"type":"string"},"zip":{"type":"string"},"flag":{"type":"string"},"meta":{"type":"string"},"body":{"type":"string"}}})"};
+  auto def_info = c::ToolDefinition{
+      .name = "get_info",
+      .description = "Get info",
+      .parameters_json = R"({"type":"object","properties":{"zip":{"type":"string"}}})"};
+  const std::vector<c::ToolDefinition> defs{def_file, def_info};
+  auto req =
+      c::ToolRequest::Create(defs, {.kind = c::ToolChoiceKind::kAuto, .name = {}}, true, Limits());
+  ASSERT_TRUE(req.has_value()) << req.error();
+
+  const std::string reply =
+      " to=self<|message|>plan first<|eom|>"
+      "<|start|>assistant to=commentary<|message|>Checking files.<|eom|>"
+      "<|start|>assistant to=self<|message|>re-enter reasoning<|eom|>"
+      "<|start|>assistant to=write_file<|message|>"
+      "<atem:function_calls>\n"
+      "<atem:invoke name=\"write_file\">\n"
+      "<atem:parameter name=\"path\">package.json</atem:parameter>\n"
+      "<atem:parameter name=\"zip\">90210</atem:parameter>\n"
+      "<atem:parameter name=\"flag\">true</atem:parameter>\n"
+      "<atem:parameter name=\"meta\">{\"name\":\"app\"}</atem:parameter>\n"
+      "<atem:parameter name=\"body\">\n  line1\n  line2\n</atem:parameter>\n"
+      "</atem:invoke>\n"
+      "</atem:function_calls><|eom|>"
+      "<|start|>assistant to=get_info<|message|>"
+      "<atem:function_calls>\n"
+      "<atem:invoke name=\"get_info\">\n"
+      "<atem:parameter name=\"zip\">90210</atem:parameter>\n"
+      "</atem:invoke>\n"
+      "</atem:function_calls><|eot|>";
+
+  for (const std::size_t chunk : {reply.size(), std::size_t{1}, std::size_t{3}, std::size_t{7}}) {
+    std::string reasoning;
+    std::string content;
+    std::vector<c::ToolUsePart> calls;
+    bool thinking = false;
+    c::ToolInterpreter parser(c::Atem15ToolCalls(), *req, Limits());
+    const c::ToolInterpreter::Sink sink = [&](c::ToolEvent event) -> c::ToolInterpreter::Flow {
+      if (auto* t = std::get_if<c::TextPart>(&event)) {
+        (thinking ? reasoning : content) += t->text;
+      } else if (auto* call = std::get_if<c::ToolUsePart>(&event)) {
+        calls.push_back(std::move(*call));
+      } else {
+        thinking = std::holds_alternative<c::ToolReasoningBegin>(event);
+      }
+      return true;
+    };
+    for (std::size_t at = 0; at < reply.size(); at += chunk) {
+      const auto st = parser.Push(std::string_view(reply).substr(at, chunk), sink);
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk << " at=" << at;
+    }
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, sink)) << " chunk=" << chunk;
+    EXPECT_EQ(reasoning, "plan firstre-enter reasoning") << " chunk=" << chunk;
+    EXPECT_EQ(content, "Checking files.") << " chunk=" << chunk;
+    ASSERT_EQ(calls.size(), 2U) << " chunk=" << chunk;
+    EXPECT_EQ(calls[0].name, "write_file");
+    EXPECT_EQ(
+        calls[0].input_json,
+        R"({"path":"package.json","zip":"90210","flag":"true","meta":"{\"name\":\"app\"}","body":"\n  line1\n  line2\n"})")
+        << " chunk=" << chunk;
+    EXPECT_EQ(calls[1].name, "get_info");
+    EXPECT_EQ(calls[1].input_json, R"({"zip":"90210"})") << " chunk=" << chunk;
+  }
+}
+
+TEST(ToolCalls, Atem15NativeRendererIsEscCleanAndValidatesEffort) {
+  const auto* tmpl =
+      c::FindTemplate("ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3");
+  ASSERT_NE(tmpl, nullptr);
+  EXPECT_EQ(tmpl->tool_calls, &c::Atem15ToolCalls());
+
+  c::Conversation conv;
+  conv.reasoning_effort = "high";
+  conv.messages.push_back(
+      {.role = c::Role::kUser,
+       .content = c::Content("Keep <|eot|> and <image> and <video> intact in tokenizer.json")});
+  const auto rendered = c::RenderMuseGlimmer15(conv);
+  ASSERT_TRUE(rendered.has_value()) << rendered.error().ToString();
+  EXPECT_NE(rendered->text.find("Reasoning strength: 256."), std::string::npos);
+
+  ASSERT_NE(tmpl->render_with_now, nullptr);
+  const auto dated = tmpl->render_with_now(
+      conv, llmp::chat::jinja::CivilTime{.year = 2026, .month = 12, .day = 22});
+  ASSERT_TRUE(dated.has_value()) << dated.error().ToString();
+  EXPECT_NE(dated->text.find("Current date: 2026-12-22."), std::string::npos);
+  const std::string_view payload = "Keep <|eot|> and <image> and <video> intact in tokenizer.json";
+  const std::size_t pos = rendered->text.find(payload);
+  ASSERT_NE(pos, std::string::npos);
+  // Confirm the literal `<|eot|>` inside user text is NOT marked as a special span.
+  for (const auto& sp : rendered->specials) {
+    EXPECT_TRUE(sp.offset + sp.length <= pos || sp.offset >= pos + payload.size())
+        << "user payload overlapped special span at " << sp.offset;
+  }
+
+  c::Conversation none_effort = conv;
+  none_effort.reasoning_effort = "none";
+  const auto none_rendered = c::RenderMuseGlimmer15(none_effort);
+  ASSERT_TRUE(none_rendered.has_value()) << none_rendered.error().ToString();
+  EXPECT_NE(none_rendered->text.find("Reasoning strength: 512."), std::string::npos);
+
+  c::Conversation bad = conv;
+  bad.reasoning_effort = "invalid_effort";
+  EXPECT_FALSE(c::RenderMuseGlimmer15(bad).has_value());
+}
+
+TEST(ToolCalls, Atem15NamedAndEmptyRecipientEdgeCases) {
+  auto def_fn = c::ToolDefinition{
+      .name = "read_file",
+      .description = "Read a file",
+      .parameters_json = R"({"type":"object","properties":{"path":{"type":"string"}}})"};
+  const std::vector<c::ToolDefinition> defs{def_fn};
+  auto req_named = c::ToolRequest::Create(
+      defs, {.kind = c::ToolChoiceKind::kNamed, .name = "read_file"}, true, Limits());
+  ASSERT_TRUE(req_named.has_value()) << req_named.error();
+  const auto trigger = c::ToolTriggerFor(c::Atem15ToolCalls(), *req_named);
+  EXPECT_TRUE(trigger.required);
+  EXPECT_EQ(trigger.name, "read_file");
+
+  // An empty recipient header ` to=<|message|>` must not block scanning a real header after it.
+  auto req_auto =
+      c::ToolRequest::Create(defs, {.kind = c::ToolChoiceKind::kAuto, .name = {}}, true, Limits());
+  ASSERT_TRUE(req_auto.has_value()) << req_auto.error();
+  const std::string reply =
+      "literal to=<|message|> then"
+      "<|start|>assistant to=read_file<|message|>"
+      "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n"
+      "<atem:parameter name=\"path\">a.txt</atem:parameter>\n"
+      "</atem:invoke>\n</atem:function_calls><|eot|>";
+  std::string content;
+  std::vector<c::ToolUsePart> calls;
+  c::ToolInterpreter parser(c::Atem15ToolCalls(), *req_auto, Limits());
+  const c::ToolInterpreter::Sink sink = [&](c::ToolEvent event) -> c::ToolInterpreter::Flow {
+    if (auto* t = std::get_if<c::TextPart>(&event))
+      content += t->text;
+    else if (auto* call = std::get_if<c::ToolUsePart>(&event))
+      calls.push_back(std::move(*call));
+    return true;
+  };
+  ASSERT_TRUE(parser.Push(reply, sink)) << parser.error().value_or("");
+  ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, sink));
+  EXPECT_EQ(content, "literal to=<|message|> then");
+  ASSERT_EQ(calls.size(), 1U);
+  EXPECT_EQ(calls[0].name, "read_file");
+  EXPECT_EQ(calls[0].input_json, R"({"path":"a.txt"})");
 }
 
 }  // namespace

@@ -555,6 +555,7 @@ constexpr auto kQwenUnslothEfforts =
     std::to_array<std::string_view>({"xhigh", "high", "medium", "low"});
 // Gemma's templates read no reasoning effort: probes check it is ignored.
 constexpr auto kGemmaEfforts = std::to_array<std::string_view>({"high"});
+constexpr auto kMuse15Efforts = std::to_array<std::string_view>({"low", "medium", "high", "xhigh"});
 
 // The native renderers. Each hash is of the template's exact UTF-8 bytes
 // as the checkpoint ships it, pinned by that template's fixtures
@@ -562,7 +563,7 @@ constexpr auto kGemmaEfforts = std::to_array<std::string_view>({"high"});
 // still be recognized by probe equivalence. Unsloth's Qwen3.8 GGUF variant
 // and the Gemma 4 variants have no pinned hash: probe equivalence alone
 // selects them.
-const std::array<Template, 10> kTemplates = {{
+const std::array<Template, 11> kTemplates = {{
     {"e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645", "deepseek-v4-flash-0731",
      &RenderDeepSeekV4, StopRules{{"<｜end▁of▁sentence｜>"}}, kDeepSeekEfforts, false, true,
      &DsmlToolCalls()},
@@ -589,6 +590,9 @@ const std::array<Template, 10> kTemplates = {{
      kGemmaEfforts, true, true, &GemmaToolCalls(), true},
     {"", "gemma-4-2604", &RenderGemma4April, StopRules{{"<turn|>", "<|tool_response>"}},
      kGemmaEfforts, true, true, &GemmaToolCalls(), true},
+    {"ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3", "muse-glimmer-1.5",
+     &RenderMuseGlimmer15, StopRules{{"<|eot|>"}}, kMuse15Efforts, false, true, &Atem15ToolCalls(),
+     false, &RenderMuseGlimmer15},
 }};
 
 }  // namespace

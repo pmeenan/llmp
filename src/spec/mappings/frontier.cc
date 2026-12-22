@@ -1103,6 +1103,16 @@ constexpr std::array kMuseGlimmerParams = {
     Real(kHeadsSlot, "softcap", 20.0),
 };
 
+constexpr auto kMuseGlimmerGgufAuxiliary =
+    Concat(kNativeAuxiliary,
+           std::array{
+               AuxiliaryNamespace{"muse-glimmer.vocab_size", "matches token_embd.weight rows",
+                                  "token_embd.weight", 1},
+               AuxiliaryNamespace{"muse-glimmer.rope.freq_base_swa",
+                                  "SWA rotary base, matches rope.freq_base"},
+               AuxiliaryNamespace{"general.sampling.", "checkpoint recommended sampling defaults"},
+           });
+
 constexpr std::array kMuseGlimmerGgufOverrides{
     ParamOverride{.slot = "attention",
                   .param = "rotation",
@@ -1298,7 +1308,7 @@ constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
         .overrides = kMuseGlimmerGgufOverrides,
         .tensor_aliases = kMuseGlimmerTensorAliases,
         .key_aliases = kMuseGlimmerKeyAliases,
-        .auxiliary = kNativeAuxiliary,
+        .auxiliary = kMuseGlimmerGgufAuxiliary,
         .ignored_tensor_prefixes = kMuseGlimmerIgnoredPrefixes,
     };
   }
@@ -1571,7 +1581,7 @@ const Mapping& MuseGlimmerMapping() {
       .containers = kMuseContainers,
       .tensor_aliases = kMuseGlimmerTensorAliases,
       .key_aliases = kMuseGlimmerKeyAliases,
-      .auxiliary = kNativeAuxiliary,
+      .auxiliary = kMuseGlimmerGgufAuxiliary,
       .extended_components = true,
       .ignored_tensor_prefixes = kMuseGlimmerIgnoredPrefixes,
       .dialects = kMuseGlimmerDialects,

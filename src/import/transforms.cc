@@ -319,14 +319,14 @@ PermutableClass ClassOf(const format::TensorFormat& format) {
             format.layout == Layout::kDense;
   // This finite affine domain preserves the source code packing and both
   // BF16 parameter planes; no value decoding or implicit zero-point conversion.
-  c.affine =
-      format.encoding == Encoding::kAffine && format.layout == Layout::kSplit &&
-      format.shape.rank == 2 && (format.params.bits == 4 || format.params.bits == 8) &&
-      (format.params.group == 32 || format.params.group == 64 || format.params.group == 128) &&
-      (format.params.scale == format::AffineScale::kBF16 ||
-       format.params.scale == format::AffineScale::kF16 ||
-       format.params.scale == format::AffineScale::kF32) &&
-      !format.params.tensor_scale;
+  c.affine = format.encoding == Encoding::kAffine && format.layout == Layout::kSplit &&
+             format.shape.rank == 2 && (format.params.bits == 4 || format.params.bits == 8) &&
+             (format.params.group == 32 || format.params.group == 64 ||
+              format.params.group == 128 || format.params.group == 256) &&
+             (format.params.scale == format::AffineScale::kBF16 ||
+              format.params.scale == format::AffineScale::kF16 ||
+              format.params.scale == format::AffineScale::kF32) &&
+             !format.params.tensor_scale;
   // ModelOpt FP8's whole-matrix block: the codes are one byte an element, rows
   // and columns addressable, and the one scale belongs to every head.
   c.single_block_fp8 = format.encoding == Encoding::kFp8Scaled && format.layout == Layout::kSplit &&

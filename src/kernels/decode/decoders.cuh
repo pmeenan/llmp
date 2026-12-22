@@ -577,6 +577,7 @@ struct AffineSplit {
     }
 
     const bool zero_point = (p.scale_type & kAffineZeroPoint) != 0;
+    const bool fractional_offset = (p.scale_type & kAffineFractionalOffset) != 0;
     std::int32_t z = 0;
     float b = 0.0f;
     if (zero_point) {
@@ -631,6 +632,19 @@ struct AffineSplit {
           const std::uint32_t pair = (c.y >> (8 * i)) & 0xFFU;
           v[8 + (2 * i)] = s * static_cast<float>(static_cast<std::int32_t>(pair & 15U) - z);
           v[8 + (2 * i) + 1] = s * static_cast<float>(static_cast<std::int32_t>(pair >> 4U) - z);
+        }
+      } else if (fractional_offset) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t pair = (c.x >> (8 * i)) & 0xFFU;
+          v[2 * i] = (static_cast<float>(pair & 15U) + b) * s;
+          v[(2 * i) + 1] = (static_cast<float>(pair >> 4U) + b) * s;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t pair = (c.y >> (8 * i)) & 0xFFU;
+          v[8 + (2 * i)] = (static_cast<float>(pair & 15U) + b) * s;
+          v[8 + (2 * i) + 1] = (static_cast<float>(pair >> 4U) + b) * s;
         }
       } else {
 #pragma unroll

@@ -108,7 +108,14 @@ enum class QuantScheme : std::uint8_t {
   // packing "ggml", per module of a MIXED_PRECISION export): M.weight U8
   // [N, K / block_elements, block_bytes] holding raw GGML block bytes.
   kGgmlQ8_0,
-  kGgmlIQ2_XXS
+  kGgmlIQ2_XXS,
+  // Packed fractional Q4 (quant_method "fractional_q4", e.g. Muse Glimmer 1.5
+  // INT4): M.weight_packed U8 [N, K / 2] (low nibble = even col),
+  // M.weight_scale F16 [N, K / group], M.weight_offset F16 [N, K / group]
+  // decoded as (q + offset) * scale; optional vision PTQ int4_affine
+  // (M.weight_packed + M.weight_scale + M.weight_min, decoded as q * scale +
+  // weight_min).
+  kFractionalQ4,
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -156,6 +163,7 @@ struct Quantization {
   bool symmetric = false;
   bool desc_act = false;
   bool gptq_v2 = false;
+  bool i8_inputs = false;
   std::vector<CompressedPackGroup> pack_groups{};
   std::vector<CompressedMixedGroup> mixed_groups{};
   bool operator==(const Quantization&) const = default;

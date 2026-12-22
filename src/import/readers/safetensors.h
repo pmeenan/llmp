@@ -136,6 +136,9 @@ struct HfDirectory {
   // A shard's `__metadata__.format` is "mlx" (and none names another):
   // MLX wrote the arrays (readers/mlx.h).
   bool mlx = false;
+  // Sibling qat_quantization_spec.json declares dynamic per-token symmetric INT8
+  // activations for fractional_q4 linear layers.
+  bool qat_i8_inputs = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory);

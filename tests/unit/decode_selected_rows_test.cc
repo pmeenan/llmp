@@ -2582,3 +2582,31 @@ TEST(DecodeSelectedRows, Exl3RingRowsLoweringPagedAndResident) {
     }
   }
 }
+
+TEST(DecodeSelectedRows, Nvfp4RowsAcceptsMuse15HiddenSize6656) {
+  auto source = de::RowsSelectedSource();
+  ASSERT_TRUE(source);
+  auto implementations = kg::Implementations();
+  const auto native = (*source)->Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = llmp::execution::Registry::Create(implementations);
+  ASSERT_TRUE(registry.has_value());
+  const pl::DeviceFacts device{
+      .device_class = "sm_121", .arch = 121, .features = llmp::execution::kBf16Mma};
+  const fmt::TensorFormat f{.encoding = fmt::Encoding::kNvfp4,
+                            .params = {.tensor_scale = true},
+                            .layout = fmt::Layout::kRowInterleaved,
+                            .stacked = 1,
+                            .shape = ir::ShapeOf({6656, 128})};
+  ir::Builder builder;
+  builder.SetOwner(0);
+  const auto weight = builder.Weight(f, kWeight);
+  const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({4})));
+  builder.Output(builder.GetRows(weight, ids));
+  auto graph = std::move(builder).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  auto plan = pl::Plan(graph->Clone(), *registry, device, {});
+  ASSERT_TRUE(plan) << plan.error().detail;
+  ASSERT_EQ(plan->steps.size(), 1U);
+  EXPECT_EQ(registry->at(plan->steps[0].implementation).name, "llmp.nvfp4.get_rows");
+}

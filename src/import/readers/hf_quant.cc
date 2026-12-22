@@ -684,6 +684,34 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       };
       return std::optional<Quantization>(std::move(q));
     }
+    if (m == "fractional_q4") {
+      const auto b = object.find("bits");
+      if (!b || !b->int64() || *b->int64() != 4) {
+        return Refuse(Rule::kUnsupported, "fractional_q4 bits must be 4");
+      }
+      const auto g = object.find("group_size");
+      if (!g || !g->int64() || *g->int64() <= 0 || (*g->int64() % 8) != 0 || *g->int64() > 4096) {
+        return Refuse(Rule::kUnsupported,
+                      "fractional_q4 group_size must be a positive multiple of 8 up to 4096");
+      }
+      const auto fmt = StringMember(object, "format");
+      if (fmt && *fmt != "packed") {
+        return Refuse(Rule::kUnsupported, "fractional_q4 format must be packed");
+      }
+      auto exclude = Patterns(object);
+      if (!exclude) return std::unexpected(exclude.error());
+      Quantization q{
+          .method = "fractional_q4",
+          .algorithm = "packed",
+          .scheme = QuantScheme::kFractionalQ4,
+          .exclude = std::move(*exclude),
+          .bits = 4,
+          .group_size = static_cast<std::uint32_t>(*g->int64()),
+          .zero_point = false,
+          .symmetric = false,
+      };
+      return std::optional<Quantization>(std::move(q));
+    }
     if (m == "exl3") {
       return Refuse(Rule::kUnsupported, "an EXL3 quantization, which the EXL3 reader reads");
     }
@@ -1405,6 +1433,7 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
                                        (**from_hf).symmetric == from_config->symmetric &&
                                        (**from_hf).desc_act == from_config->desc_act &&
                                        (**from_hf).gptq_v2 == from_config->gptq_v2 &&
+                                       (**from_hf).i8_inputs == from_config->i8_inputs &&
                                        (**from_hf).pack_groups == from_config->pack_groups &&
                                        (**from_hf).mixed_groups == from_config->mixed_groups;
     if (!compatible_exclusions) {
@@ -1480,6 +1509,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
          find(std::string(name.substr(0, name.size() - 7)) + ".scale.nvfp4_csf_fixed"));
     const bool awq_gptq_part =
         name.ends_with(".weight_packed") || name.ends_with(".weight_global_scale") ||
+        name.ends_with(".weight_offset") || name.ends_with(".weight_min") ||
         name.ends_with(".qweight") || name.ends_with(".scales") || name.ends_with(".qzeros") ||
         name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx" ||
         name.ends_with(".weight_g_idx") || name.ends_with(".weight_shape") ||
@@ -2250,6 +2280,92 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     return apply_shared_fp8_scalar_shards(described);
   }
 
+  if (q.scheme == QuantScheme::kFractionalQ4) {
+    // Packed fractional_q4: M.weight_packed U8 [N, K / 2] (low nibble = even
+    // col), M.weight_scale F16 [N, K / group], and either:
+    //   - M.weight_offset F16 [N, K / group]: (q + offset) * scale (LLM QAT),
+    //   - M.weight_min F16 [N, K / group]: q * scale + min (vision PTQ int4_affine).
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kPacked = ".weight_packed";
+      if (!name.ends_with(kPacked) || name.size() <= kPacked.size()) continue;
+      const std::string module(name.substr(0, name.size() - kPacked.size()));
+      const auto scale_idx = find(module + ".weight_scale");
+      const auto offset_idx = find(module + ".weight_offset");
+      const auto min_idx = find(module + ".weight_min");
+      if (!scale_idx || (offset_idx.has_value() == min_idx.has_value())) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 weight must have weight_scale and exactly one of "
+                            "weight_offset or weight_min",
+                            tensors[i], i);
+      }
+      Tensor& w = tensors[i];
+      Tensor& s = tensors[*scale_idx];
+      const bool is_fractional = offset_idx.has_value();
+      Tensor& o = tensors[is_fractional ? *offset_idx : *min_idx];
+      if (w.dtype != "U8" || w.dims.size() != 2 || s.dtype != "F16" || s.dims.size() != 2 ||
+          o.dtype != "F16" || o.dims.size() != 2) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 parts must be U8 [N, K/2] and F16 [N, K/group]", w, i);
+      }
+      const std::uint64_t n = w.dims[0];
+      if (n == 0 || w.dims[1] == 0 || w.dims[1] > (std::numeric_limits<std::uint64_t>::max() / 2)) {
+        return RefuseTensor(Rule::kBounds, "fractional_q4 weight dimensions are invalid", w, i);
+      }
+      const std::uint64_t k = w.dims[1] * 2;
+      if (s.dims[0] != n || o.dims[0] != n || s.dims[1] == 0 || s.dims[1] != o.dims[1] ||
+          k % s.dims[1] != 0) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 scale/offset shape disagrees with weight shape", w, i);
+      }
+      const std::uint64_t group = k / s.dims[1];
+      if (group == 0 || (group % 8) != 0 || group > 4096) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 inferred group_size must be a multiple of 8 up to 4096",
+                            w, i);
+      }
+      if (is_fractional && group != q.group_size) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 group_size disagrees with quantization_config", w, i);
+      }
+      const bool is_embed = (module == "embed_tokens" || module.ends_with(".embed_tokens"));
+      format::TensorFormat f{
+          .encoding = Encoding::kAffine,
+          .params = {.bits = 4,
+                     .group = static_cast<std::uint32_t>(group),
+                     .scale = format::AffineScale::kF16,
+                     .zero_point = false,
+                     .symmetric = false,
+                     .fractional_offset = is_fractional,
+                     .i8_inputs = is_fractional && q.i8_inputs && !is_embed},
+          .layout = format::Layout::kSplit,
+          .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+      };
+      const auto parts = format::PartsOf(f);
+      if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+          parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes ||
+          parts->Find(PartRole::kBiases)->bytes != o.extent.bytes) {
+        return RefuseTensor(Rule::kQuantization,
+                            "fractional_q4 part byte extents disagree with format", w, i);
+      }
+      w.name = module + ".weight";
+      w.format = f;
+      w.part = PartRole::kCodes;
+      w.experts = false;
+
+      s.name = module + ".weight_scale";
+      s.format = f;
+      s.part = PartRole::kBlockScales;
+      s.experts = false;
+
+      o.name = module + ".weight_bias";
+      o.format = f;
+      o.part = PartRole::kBiases;
+      o.experts = false;
+    }
+    return {};
+  }
+
   if (q.scheme == QuantScheme::kAwq || q.scheme == QuantScheme::kGptq ||
       q.scheme == QuantScheme::kCompressedPack) {
     std::uint64_t budget = kMatchBudget;
@@ -2603,6 +2719,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     constexpr std::string_view kScaleMxfp4Csf = ".scale.mxfp4_csf_fixed";
     constexpr std::string_view kScaleNvfp4Csf = ".scale.nvfp4_csf_fixed";
 
+    constexpr std::string_view kWeightScaleInv = ".weight_scale_inv";
+    bool from_scale_inv = false;
     if (name.ends_with(kWeightScaleNvfp4Csf) && name.size() > kWeightScaleNvfp4Csf.size()) {
       is_csf = true;
       codec = CsfCodec::kNvfp4Csf;
@@ -2625,13 +2743,22 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       exc_name = module + ".scale.nvfp4_csf_exceptions";
     } else if (name.ends_with(kScale) && name.size() > kScale.size()) {
       module = std::string(name.substr(0, name.size() - kScale.size()));
+    } else if (q.scheme != QuantScheme::kFp8Scaled && q.method != "mistral_fp8" &&
+               name.ends_with(kWeightScaleInv) && name.size() > kWeightScaleInv.size() &&
+               (tensors[i].dtype == "U8" || tensors[i].dtype == "F8_E8M0")) {
+      // ModelOpt MIXED_PRECISION MXFP8 layers (e.g. Muse Glimmer 1.5 ViT)
+      // spell their E8M0 block scales `.weight_scale_inv` instead of
+      // `.weight_scale`; polarity is still multiplicative 2^(e - 127).
+      module = std::string(name.substr(0, name.size() - kWeightScaleInv.size()));
+      from_scale_inv = true;
     } else {
       continue;
     }
 
     if (!is_csf) {
-      const std::string_view competing =
-          q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale" : ".weight_scale_inv";
+      const std::string_view competing = (q.scheme == QuantScheme::kFp8Scaled || from_scale_inv)
+                                             ? ".weight_scale"
+                                             : ".weight_scale_inv";
       if (find(module + std::string(competing))) {
         return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
       }
@@ -2694,6 +2821,11 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if (!scheme) {
       return RefuseTensor(Rule::kQuantization,
                           "a scaled weight the quantization config does not describe",
+                          tensors[*weight], *weight);
+    }
+    if (from_scale_inv && *scheme != QuantScheme::kMxfp8) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a non-MXFP8 weight cannot use U8/E8M0 .weight_scale_inv scales",
                           tensors[*weight], *weight);
     }
 

@@ -1097,8 +1097,8 @@ bool AcceptsNormRope(const ex::CapabilityQuery& q) {
                              r.attn_factor, r.beta_fast, r.beta_slow};
   return r.mode == ir::RopeMode::kNeox && !r.inverse && !r.table && !r.llama3 &&
          !r.yarn_unrounded && r.rotated_dims == UINT32_MAX && r.llama4_scaling_beta == 0.0F &&
-         r.llama4_scaling_orig_ctx == 0U && r.ext_factor >= 0.0F &&
-         r.offset == 0 && r.dims == q.k && r.original_context > 0 &&
+         r.llama4_scaling_orig_ctx == 0U && r.ext_factor >= 0.0F && r.offset == 0 &&
+         r.dims == q.k && r.original_context > 0 &&
          std::ranges::all_of(values, [](float v) { return std::isfinite(v); }) && r.base > 1.0F &&
          r.scale > 0.0F && r.beta_fast > 0.0F && r.beta_slow > 0.0F && r.attn_factor > 0.0F &&
          std::isfinite(p->eps) && p->eps >= 0.0F;
@@ -4460,8 +4460,7 @@ bool AcceptsMxfp8Quantize(const ex::CapabilityQuery& q) {
          (q.features & (ex::kHwFp8 | ex::kBlockScaledMma)) == (ex::kHwFp8 | ex::kBlockScaledMma) &&
          Ne(q, 0, 0) % 128 == 0 && Ne(q, 0, 2) <= 1 && Ne(q, 0, 3) <= 1;
 }
-// llmp.nvfp4.get_rows: CheckNvfp4Rows' rows of 16 to 1,024 values (a
-// thread a value) and its grid of ids.
+// llmp.nvfp4.get_rows: CheckNvfp4Rows' rows of 16 to 2^20 values and its grid of ids.
 bool AcceptsNvfp4Rows(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 0);
   const auto* ids = Operand(q, 1);
@@ -4470,7 +4469,7 @@ bool AcceptsNvfp4Rows(const ex::CapabilityQuery& q) {
   return Built(q) && NativeRows(q) && table && ids && table->params.tensor_scale &&
          table->stacked == 1 &&
          (!table->memory || (!table->memory->is_view && table->memory->view_offset == 0)) &&
-         Ne(q, 0, 0) % 16 == 0 && Ne(q, 0, 0) >= 16 && Ne(q, 0, 0) <= 1024 &&
+         Ne(q, 0, 0) % 16 == 0 && Ne(q, 0, 0) >= 16 && Ne(q, 0, 0) <= (std::uint64_t{1} << 20U) &&
          Ne(q, 0, 1) <= static_cast<std::uint64_t>(INT32_MAX) &&
          Ne(q, 1, 0) <= std::uint64_t{65535} * 1024;
 }
@@ -8278,8 +8277,7 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
                                    output->encoding != Encoding::kBF16 && weight->ne[2] >= 32 &&
                                    q.rows <= 32;
     const bool vector_routed =
-        sparse_moe_verify ||
-        (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
+        sparse_moe_verify || (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
     if (!vector_routed) return unknown;
   }
   const auto& info = format::Info(weight->encoding);
@@ -8979,7 +8977,8 @@ const std::array kEntries = {
           "; compiled common-head group-one MMA; integral GQA from actual KV heads; "
           "equal-width physical carriers, finite supported F32 softcap and checked byte bounds"},
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
-          "; selectable for the build's SASS architectures: causal, window, ahead, bidirectional and decision masks"},
+          "; selectable for the build's SASS architectures: causal, window, ahead, bidirectional "
+          "and decision masks"},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},
     Entry{"llmp.sample", Cap(P(Op::kSample), kSampleRules, &AcceptsSample, true), kBuilt},
     Entry{"llmp.mqa.lid_mask",

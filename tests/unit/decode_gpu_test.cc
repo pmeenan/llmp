@@ -4562,8 +4562,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                   bound->gate == decode::DecoderId::kQ1_0Blocks ||
                   bound->gate == decode::DecoderId::kPq2_0Blocks ||
                   bound->gate == decode::DecoderId::kFp8ScaledSplit);
-      EXPECT_EQ(impl.capability->shape.min_rows,
-                bound->fp8_w8a8 ? decode::kFp8W8A8MinRows : 1U);
+      EXPECT_EQ(impl.capability->shape.min_rows, bound->fp8_w8a8 ? decode::kFp8W8A8MinRows : 1U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     EXPECT_EQ(
@@ -19451,6 +19450,206 @@ TEST_F(DecodeGpuTest, Nvfp4SplitOutsAllZeroRowAndCancellationExact) {
         EXPECT_TRUE(std::isnan(got[(r * kNOut) + 1U])) << "r=" << r << " row1";
         EXPECT_TRUE(std::isnan(got[(r * kNOut) + 2U])) << "r=" << r << " row2";
       }
+    }
+  }
+}
+
+TEST(DecodeGpu, FractionalQ4G256W4A8AndDequantRowsMatchReference) {
+  constexpr std::uint64_t kK = 512;
+  constexpr std::uint64_t kRowsOut = 16;
+  constexpr std::uint32_t kGroup = 256;
+  constexpr std::uint64_t kGroups = kK / kGroup;
+
+  // Deterministic packed 4-bit codes, F16 scales, and non-zero F16 fractional offsets.
+  std::vector<std::uint8_t> codes(kRowsOut * (kK / 2U));
+  std::vector<std::uint16_t> scales_h(kRowsOut * kGroups);
+  std::vector<std::uint16_t> offsets_h(kRowsOut * kGroups);
+  std::mt19937 rng(0xB151U);
+  std::uniform_int_distribution<int> byte_dist(0, 255);
+  std::uniform_real_distribution<float> scale_dist(0.02F, 0.15F);
+  std::uniform_real_distribution<float> offset_dist(-9.0F, -4.0F);
+  for (auto& b : codes) b = static_cast<std::uint8_t>(byte_dist(rng));
+  for (std::size_t i = 0; i < scales_h.size(); ++i) {
+    scales_h[i] = ref::F32ToF16(scale_dist(rng));
+    offsets_h[i] = ref::F32ToF16(offset_dist(rng));
+  }
+
+  auto make_part_bytes = [](const auto& vec) {
+    std::vector<std::byte> out(vec.size() * sizeof(vec[0]));
+    std::memcpy(out.data(), vec.data(), out.size());
+    return out;
+  };
+  const auto codes_bytes = make_part_bytes(codes);
+  const auto scales_bytes = make_part_bytes(scales_h);
+  const auto offsets_bytes = make_part_bytes(offsets_h);
+
+  const Buffer codes_dev(codes_bytes);
+  const Buffer scales_dev(scales_bytes);
+  const Buffer offsets_dev(offsets_bytes);
+
+  std::vector<float> x_h(kK);
+  std::uniform_real_distribution<float> x_dist(-1.5F, 1.5F);
+  for (float& v : x_h) v = x_dist(rng);
+  const Buffer x_dev(x_h);
+
+  auto check_case = [&](bool i8_inputs, std::uint64_t rows, bool check_w4a8_ref) {
+    format::TensorFormat f{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4,
+                   .group = kGroup,
+                   .scale = format::AffineScale::kF16,
+                   .zero_point = false,
+                   .symmetric = false,
+                   .fractional_offset = true,
+                   .i8_inputs = i8_inputs},
+        .layout = Layout::kSplit,
+        .shape = format::ShapeOf(std::array<std::uint64_t, 2>{kK, kRowsOut}).value(),
+    };
+    const std::array parts{
+        decode::DevicePart{PartRole::kCodes, codes_dev.as<void>(), codes_bytes.size()},
+        decode::DevicePart{PartRole::kBlockScales, scales_dev.as<void>(), scales_bytes.size()},
+        decode::DevicePart{PartRole::kBiases, offsets_dev.as<void>(), offsets_bytes.size()},
+    };
+    std::vector<float> x_mat(rows * kK);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      std::copy(x_h.begin(), x_h.end(), x_mat.begin() + static_cast<std::ptrdiff_t>(r * kK));
+    }
+    const Buffer x_mat_dev(x_mat);
+    const Buffer y_dev(rows * kRowsOut * sizeof(float));
+    const decode::Weight weight{.format = f, .parts = parts, .matrix = 0};
+    if (rows == 1U) {
+      auto ran = decode::RunVector({.weight = weight,
+                                    .first = 0,
+                                    .outputs = kRowsOut,
+                                    .x = x_mat_dev.as<float>(),
+                                    .rows = 1U,
+                                    .x_stride = kK,
+                                    .y = y_dev.as<float>(),
+                                    .y_stride = kRowsOut,
+                                    .vector_path = decode::VectorPath::kAutoRows},
+                                   nullptr);
+      ASSERT_TRUE(ran.has_value()) << ran.error();
+    } else {
+      const auto op = decode::OperandOf(weight);
+      ASSERT_TRUE(op.has_value()) << op.error();
+      const Buffer out_bf16(kRowsOut * kK * sizeof(std::uint16_t));
+      auto dq = decode::LaunchDequantRows({.decoder = DecoderId::kAffineSplit,
+                                           .w = *op,
+                                           .first = 0,
+                                           .rows = static_cast<std::uint32_t>(kRowsOut),
+                                           .out = out_bf16.as<void>(),
+                                           .f16 = false},
+                                          nullptr);
+      ASSERT_TRUE(dq.has_value()) << dq.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_bf16 = out_bf16.Get<std::uint16_t>();
+      for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+        for (std::uint64_t col = 0; col < kK; ++col) {
+          const std::uint64_t g = col / kGroup;
+          const std::uint8_t byte = codes[(r * (kK / 2U)) + (col / 2U)];
+          const std::uint32_t q = (col & 1U) != 0U ? (byte >> 4U) : (byte & 15U);
+          const float s = ref::F16ToF32(scales_h[(r * kGroups) + g]);
+          const float off = ref::F16ToF32(offsets_h[(r * kGroups) + g]);
+          const float expected = (static_cast<float>(q) + off) * s;
+          const float got = ref::Bf16ToF32(got_bf16[(r * kK) + col]);
+          EXPECT_NEAR(got, expected, 2e-2F) << "r=" << r << " col=" << col;
+        }
+      }
+      return;
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = y_dev.Get<float>();
+
+    float amax = 0.0F;
+    for (float v : x_h) amax = std::max(amax, std::fabs(v));
+    const float sx = ref::F16ToF32(ref::F32ToF16(std::max(amax / 127.0F, std::ldexp(1.0F, -24))));
+    for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+      float expected = 0.0F;
+      for (std::uint64_t g = 0; g < kGroups; ++g) {
+        const float sg = ref::F16ToF32(scales_h[(r * kGroups) + g]);
+        const float off = ref::F16ToF32(offsets_h[(r * kGroups) + g]);
+        std::int32_t dot = 0;
+        std::int32_t sum_xq = 0;
+        float g_acc = 0.0F;
+        for (std::uint64_t j = 0; j < kGroup; ++j) {
+          const std::uint64_t col = (g * kGroup) + j;
+          const std::uint8_t byte = codes[(r * (kK / 2U)) + (col / 2U)];
+          const std::int32_t q =
+              static_cast<std::int32_t>((col & 1U) != 0U ? (byte >> 4U) : (byte & 15U));
+          if (check_w4a8_ref) {
+            const std::int32_t qx =
+                std::clamp(static_cast<std::int32_t>(std::rintf(x_h[col] / sx)), -127, 127);
+            dot += q * qx;
+            sum_xq += qx;
+          } else {
+            g_acc += (static_cast<float>(q) + off) * sg * x_h[col];
+          }
+        }
+        if (check_w4a8_ref) {
+          expected += (sg * sx) * (static_cast<float>(dot) + (off * static_cast<float>(sum_xq)));
+        } else {
+          expected += g_acc;
+        }
+      }
+      EXPECT_NEAR(got[r], expected, check_w4a8_ref ? 1e-4F : 1e-3F)
+          << "i8=" << i8_inputs << " row=" << r;
+    }
+  };
+
+  check_case(/*i8_inputs=*/true, /*rows=*/1U, /*check_w4a8_ref=*/true);
+  check_case(/*i8_inputs=*/false, /*rows=*/1U, /*check_w4a8_ref=*/false);
+  check_case(/*i8_inputs=*/false, /*rows=*/64U, /*check_w4a8_ref=*/false);
+
+  // VectorPath::kAuto must stay row-invariant (never dispatch W4A8 at M=1 when M=2 uses F32).
+  {
+    format::TensorFormat f;
+    f.encoding = Encoding::kAffine;
+    f.layout = Layout::kSplit;
+    f.shape = format::ShapeOf(std::array<std::uint64_t, 2>{kK, kRowsOut}).value();
+    f.params.bits = 4;
+    f.params.group = kGroup;
+    f.params.scale = format::AffineScale::kF16;
+    f.params.fractional_offset = true;
+    f.params.i8_inputs = true;
+    const std::array<decode::DevicePart, 3> parts = {
+        decode::DevicePart{PartRole::kCodes, codes_dev.as<void>(), codes.size()},
+        decode::DevicePart{PartRole::kBlockScales, scales_dev.as<void>(), scales_bytes.size()},
+        decode::DevicePart{PartRole::kBiases, offsets_dev.as<void>(), offsets_bytes.size()},
+    };
+    const decode::Weight weight{.format = f, .parts = parts, .matrix = 0};
+    std::vector<float> x2(2U * kK);
+    std::copy(x_h.begin(), x_h.end(), x2.begin());
+    std::copy(x_h.begin(), x_h.end(), x2.begin() + static_cast<std::ptrdiff_t>(kK));
+    const Buffer x2_dev(x2);
+    const Buffer y1_dev(kRowsOut * sizeof(float));
+    const Buffer y2_dev(2U * kRowsOut * sizeof(float));
+    auto r1 = decode::RunVector({.weight = weight,
+                                 .first = 0,
+                                 .outputs = kRowsOut,
+                                 .x = x2_dev.as<float>(),
+                                 .rows = 1U,
+                                 .x_stride = kK,
+                                 .y = y1_dev.as<float>(),
+                                 .y_stride = kRowsOut,
+                                 .vector_path = decode::VectorPath::kAuto},
+                                nullptr);
+    ASSERT_TRUE(r1.has_value()) << r1.error();
+    auto r2 = decode::RunVector({.weight = weight,
+                                 .first = 0,
+                                 .outputs = kRowsOut,
+                                 .x = x2_dev.as<float>(),
+                                 .rows = 2U,
+                                 .x_stride = kK,
+                                 .y = y2_dev.as<float>(),
+                                 .y_stride = kRowsOut,
+                                 .vector_path = decode::VectorPath::kAuto},
+                                nullptr);
+    ASSERT_TRUE(r2.has_value()) << r2.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto y1 = y1_dev.Get<float>();
+    const auto y2 = y2_dev.Get<float>();
+    for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+      EXPECT_NEAR(y1[r], y2[r], 1e-5F) << "kAuto row-invariance mismatch at row=" << r;
     }
   }
 }

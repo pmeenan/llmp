@@ -43,9 +43,15 @@ ToolSampling::ToolSampling(const tokenizer::Tokenizer& tokenizer, ToolCallFormat
     context->prefix += text;
   };
   const auto trigger = ToolTriggerFor(context->format, context->request);
-  if (trigger.required) {
-    const auto& f = context->format;
+  const auto& f = context->format;
+  const bool dynamic_recipient = !f.recipient_prefix.empty() && !f.recipient_suffix.empty();
+  if (trigger.required && (!dynamic_recipient || trigger.name.has_value())) {
     context->prefix += reasoning ? spelling.after_reasoning : spelling.lead;
+    if (trigger.name && dynamic_recipient) {
+      marker(f.recipient_prefix);
+      context->prefix += *trigger.name;
+      marker(f.recipient_suffix);
+    }
     context->opener_at = context->prefix.size();
     marker(trigger.begin);
     if (!f.block_begin.empty()) context->prefix += spelling.inner;
@@ -64,10 +70,10 @@ ToolSampling::ToolSampling(const tokenizer::Tokenizer& tokenizer, ToolCallFormat
       }
     }
   }
-  const auto& f = context->format;
-  trigger_.waiting = trigger.required && reasoning && !f.reasoning_end.empty();
-  trigger_.choice = trigger.required && !reasoning && may_reason && !f.reasoning_begin.empty() &&
-                    !f.reasoning_end.empty();
+  const bool has_prefix = !context->prefix.empty();
+  trigger_.waiting = has_prefix && trigger.required && reasoning && !f.reasoning_end.empty();
+  trigger_.choice = has_prefix && trigger.required && !reasoning && may_reason &&
+                    !f.reasoning_begin.empty() && !f.reasoning_end.empty();
   trigger_.reasoning_alive = trigger_.prefix_alive = trigger_.choice;
   context_ = std::move(context);
   lexical_.Reasoning(reasoning);
@@ -96,7 +102,8 @@ bool ToolSampling::Preserves(const ToolCallFormat& f, const tokenizer::Tokenizer
   const auto text = tokenizer.Text(token);
   for (const auto* marker :
        {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.name_end, &f.reasoning_end,
-        &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end, &f.call_separator})
+        &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end, &f.call_separator,
+        &f.recipient_prefix, &f.recipient_suffix})
     if (!text.empty() && marker->contains(text)) return true;
   for (const auto& marker : f.call_begin_aliases)
     if (!text.empty() && marker.contains(text)) return true;
@@ -191,9 +198,26 @@ bool ToolSampling::Transition(std::string_view bytes, Trigger& next) const {
       } else if (!f.reasoning_end.empty() && next.tail.ends_with(f.reasoning_end)) {
         next.waiting = false;
         next.forced = 0;
+        next.post_reasoning_header = !f.recipient_prefix.empty() && !f.silent_headers.empty() &&
+                                     !f.silent_headers[0].starts_with(f.recipient_prefix) &&
+                                     f.silent_headers[0] != f.reasoning_end;
         next.tail.clear();
       } else if (next.tail.size() > held) {
         next.tail.erase(0, next.tail.size() - held);
+      }
+    } else if (next.post_reasoning_header) {
+      const std::string_view hdr = f.silent_headers[0];
+      if (next.forced < hdr.size() && byte == hdr[next.forced]) {
+        ++next.forced;
+        if (next.forced == hdr.size()) {
+          next.post_reasoning_header = false;
+          next.forced = 0;
+        }
+      } else if (next.forced == 0 && !prefix.empty() && byte == prefix[0]) {
+        next.post_reasoning_header = false;
+        next.forced = 1;
+      } else {
+        return false;
       }
     } else if (next.forced < prefix.size()) {
       if (byte != prefix[next.forced]) return false;
@@ -240,7 +264,8 @@ std::expected<ToolSampling::Selection, std::string> ToolSampling::PlanOnce(
   if (!Raw(selected, piece) || !Lexical(selected, decoder, bytes) || !Transition(piece, next) ||
       !lexical_.Allows(bytes))
     return std::unexpected("selected token violates the tool constraint");
-  if (next.waiting || next.choice || next.forced >= context_->prefix.size())
+  if (next.waiting || next.choice || next.post_reasoning_header ||
+      next.forced >= context_->prefix.size())
     return Selection{.tokens = {selected}};
   const auto forced = std::string_view(context_->prefix).substr(next.forced);
   const auto start = trigger_.waiting ? std::size_t{0} : trigger_.forced;
@@ -273,6 +298,7 @@ void ToolSampling::Extend(Selection& selection) const {
     tentative.Budget(tokens_left_ - selection.tokens.size(),
                      context_left_ - selection.tokens.size());
     if (tentative.trigger_.waiting || tentative.trigger_.choice ||
+        tentative.trigger_.post_reasoning_header ||
         tentative.trigger_.forced >= context_->prefix.size())
       return;
     auto step = tentative.Facts();
@@ -305,7 +331,8 @@ ToolSampling::Step ToolSampling::Facts() const {
   Step step;
   step.constrained = constrained();
   step.can_stop = lexical_.CanStop();
-  step.forcing = !trigger_.waiting && !trigger_.choice && trigger_.forced < context_->prefix.size();
+  step.forcing = !trigger_.waiting && !trigger_.choice && !trigger_.post_reasoning_header &&
+                 trigger_.forced < context_->prefix.size();
   if (step.forcing) {
     step.forced = std::string_view(context_->prefix).substr(trigger_.forced);
     step.spans = Spans(trigger_.forced, 0, 0);
@@ -329,9 +356,10 @@ bool ToolSampling::Judge(std::int32_t token, Step& step) const {
   if (!Raw(token, piece)) return false;
   // A hidden control cannot advance a forced prefix (or the choice of one).
   // Otherwise it could end without ever producing the opener.
-  if ((step.forcing || trigger_.choice) && piece.empty()) return false;
+  if ((step.forcing || trigger_.choice || trigger_.post_reasoning_header) && piece.empty())
+    return false;
   if (step.forcing && piece.front() != step.forced.front()) return false;
-  if (!step.forcing && !trigger_.choice) {
+  if (!step.forcing && !trigger_.choice && !trigger_.post_reasoning_header) {
     // The trigger is done or waits for reasoning's end (whose bytes attend):
     // it takes every plain token alike.
     if (!step.plain)
@@ -349,7 +377,9 @@ bool ToolSampling::Judge(std::int32_t token, Step& step) const {
     bytes = step.bytes;
   }
   if (!lexical_.Allows(bytes)) return false;
-  if (next.waiting || next.choice || next.forced >= context_->prefix.size()) return true;
+  if (next.waiting || next.choice || next.post_reasoning_header ||
+      next.forced >= context_->prefix.size())
+    return true;
   if (step.forcing && tokenizer.Kind(token) != tokenizer::TokenKind::kControl) {
     // A byte prefix of the forced text: the step's one plan answers for it.
     if (context_->error) return false;

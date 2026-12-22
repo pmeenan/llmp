@@ -2441,26 +2441,31 @@ __global__ void __launch_bounds__(kWarps * 32, (kWarps == 8 && kColumns <= 14) ?
                                              d.atoms != 0, row0);
 }
 
-// One block per id, one thread per value.
+// One block per id, striding across the row when values exceed blockDim.x.
 __global__ void Nvfp4RowsKernel(const std::uint8_t* __restrict__ table, std::int64_t rows,
                                 const std::int32_t* __restrict__ ids,
                                 const float* __restrict__ global, float* __restrict__ out,
                                 int values) {
-  const int j = static_cast<int>(threadIdx.x);
   const std::int64_t i = blockIdx.x;
   const std::int32_t id = ids[i];
-  float* dst = out + i * values + j;
+  float* dst_row = out + i * values;
   if (id < 0 || id >= rows) {
-    *dst = __uint_as_float(0x7fc00000u);
+    const float nan_val = __uint_as_float(0x7fc00000u);
+    for (int j = static_cast<int>(threadIdx.x); j < values; j += static_cast<int>(blockDim.x)) {
+      dst_row[j] = nan_val;
+    }
     return;
   }
   const int row_bytes = values / 2 + values / 16;
   const std::uint8_t* row = table + static_cast<std::int64_t>(id) * row_bytes;
-  const std::uint8_t byte = row[j / 2];
-  const std::uint8_t code = (j % 2 == 0) ? (byte & 0x0f) : (byte >> 4);
-  const std::uint8_t scale_code = row[values / 2 + j / 16];
-  const float scale = precision::Ue4m3(scale_code);
-  *dst = precision::E2m1(code) * scale * global[0];
+  const float gscale = global[0];
+  for (int j = static_cast<int>(threadIdx.x); j < values; j += static_cast<int>(blockDim.x)) {
+    const std::uint8_t byte = row[j / 2];
+    const std::uint8_t code = (j % 2 == 0) ? (byte & 0x0f) : (byte >> 4);
+    const std::uint8_t scale_code = row[values / 2 + j / 16];
+    const float scale = precision::Ue4m3(scale_code);
+    dst_row[j] = precision::E2m1(code) * scale * gscale;
+  }
 }
 
 // One value of a 32-value block type's row (llmp.qrows.get_rows): value
@@ -3046,9 +3051,8 @@ std::expected<void, KernelFailure> RunSampleRows(LaunchContext& launch, ggml_ten
     const auto* rows = static_cast<const std::int32_t*>(node->src[1]->data);
     auto* records = static_cast<std::int32_t*>(node->data);
     const auto count = static_cast<unsigned>(x->ne[1]);
-    CUDA_CHECK(
-        ::llmp::kernels::device::LaunchSampleRows(context.stream(), count, logits, n, stride, rows,
-                                                  records));
+    CUDA_CHECK(::llmp::kernels::device::LaunchSampleRows(context.stream(), count, logits, n, stride,
+                                                         rows, records));
   });
 }
 
@@ -3094,7 +3098,8 @@ std::expected<void, KernelFailure> RunNvfp4Rows(LaunchContext& launch, ggml_tens
     const ggml_tensor* table = node->src[0];
     const int values = static_cast<int>(node->ne[0]);
     const unsigned ids = static_cast<unsigned>(node->src[1]->ne[0]);
-    Nvfp4RowsKernel<<<ids, static_cast<unsigned>(values), 0, context.stream()>>>(
+    const unsigned threads = static_cast<unsigned>(values < 1024 ? values : 1024);
+    Nvfp4RowsKernel<<<ids, threads, 0, context.stream()>>>(
         static_cast<const std::uint8_t*>(table->data), table->ne[1],
         static_cast<const std::int32_t*>(node->src[1]->data),
         static_cast<const float*>(node->src[2]->data), static_cast<float*>(node->data), values);
@@ -6309,9 +6314,9 @@ std::expected<void, KernelFailure> RunLlama4QueryScale(LaunchContext& launch, gg
   if (auto checked = CheckLlama4QueryScale(node); !checked) return checked;
   const std::int64_t check_rows = node->src[0]->ne[2];
   if (check_rows <= 0 || check_rows > 2147483647LL) {
-    return std::unexpected(KernelFailure{
-        .error = KernelError::kRejected,
-        .detail = "llama4_query_scale rows must be in [1, INT32_MAX]"});
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kRejected,
+                      .detail = "llama4_query_scale rows must be in [1, INT32_MAX]"});
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* q = node->src[0];
@@ -6323,8 +6328,7 @@ std::expected<void, KernelFailure> RunLlama4QueryScale(LaunchContext& launch, gg
     const unsigned threads = row_elems <= 128 ? 128U : 256U;
     const dim3 grid(static_cast<unsigned>(rows));
     const auto params = ggml_cuda_kernel_launch_params(grid, dim3(threads), 0, context.stream());
-    ggml_cuda_kernel_launch(Llama4QueryScaleKernel, params,
-                            static_cast<const float*>(q->data),
+    ggml_cuda_kernel_launch(Llama4QueryScaleKernel, params, static_cast<const float*>(q->data),
                             static_cast<const std::int32_t*>(pos->data),
                             static_cast<float*>(node->data), row_elems, rows, beta, orig_ctx);
   });
@@ -7545,8 +7549,8 @@ __global__ void DecisionMaskKernel(const std::int32_t* __restrict__ q_tags,
   if constexpr (sizeof(Bits) == 2) {
     out[i] = visible ? static_cast<Bits>(0x0000U) : static_cast<Bits>(0xFC00U);  // 0 / -inf F16
   } else {
-    out[i] = visible ? static_cast<Bits>(0x00000000U)
-                     : static_cast<Bits>(0xFF800000U);  // 0 / -inf F32
+    out[i] =
+        visible ? static_cast<Bits>(0x00000000U) : static_cast<Bits>(0xFF800000U);  // 0 / -inf F32
   }
 }
 

@@ -1702,9 +1702,9 @@ std::expected<void, KernelFailure> CheckNvfp4Rows(const ggml_tensor* node) {
       !Matrix2d(table) || !Matrix2d(node) || ggml_nelements(scale) != 1 || ggml_nrows(ids) != 1) {
     return Rejected("a table of rows, one row of ids, one scale");
   }
-  if (values % 16 != 0 || values > 1024 || table->ne[0] != (values / 2) + (values / 16) ||
+  if (values % 16 != 0 || values > (1LL << 20) || table->ne[0] != (values / 2) + (values / 16) ||
       node->ne[1] != ids->ne[0]) {
-    return Rejected("rows of a multiple of 16 values (at most 1,024): codes then scales");
+    return Rejected("rows of a multiple of 16 values (at most 2^20): codes then scales");
   }
   if (!Packed(table) || !Packed(ids) || !Packed(node) || !Aligned(ids, 4) || !Aligned(scale, 4) ||
       !Aligned(node, 4) || std::cmp_greater(table->ne[1], kInt32Max) ||
@@ -8126,10 +8126,9 @@ bool DecisionMaskFits(const ggml_tensor* node) {
   const std::int64_t elem = node->type == GGML_TYPE_F16 ? 2 : 4;
   if (q_tags->type != GGML_TYPE_I32 || c_tags->type != GGML_TYPE_I32 || q_tags->ne[0] != 2 ||
       c_tags->ne[0] != 2 || q_tags->ne[1] < 1 || c_tags->ne[1] < 1 || q_tags->ne[2] != 1 ||
-      q_tags->ne[3] != 1 || c_tags->ne[2] != 1 || c_tags->ne[3] != 1 ||
-      q_tags->ne[1] > max / 8 || c_tags->ne[1] > max / 8 || node->ne[0] != c_tags->ne[1] ||
-      node->ne[1] < q_tags->ne[1] || node->ne[1] > max || node->ne[2] != 1 || node->ne[3] != 1 ||
-      node->ne[0] > max / elem)
+      q_tags->ne[3] != 1 || c_tags->ne[2] != 1 || c_tags->ne[3] != 1 || q_tags->ne[1] > max / 8 ||
+      c_tags->ne[1] > max / 8 || node->ne[0] != c_tags->ne[1] || node->ne[1] < q_tags->ne[1] ||
+      node->ne[1] > max || node->ne[2] != 1 || node->ne[3] != 1 || node->ne[0] > max / elem)
     return false;
   return !AnyEmpty({q_tags, c_tags}) && AllSane({node, q_tags, c_tags}) && Packed(q_tags) &&
          Packed(c_tags) && Packed(node);
@@ -8698,8 +8697,8 @@ std::expected<void, KernelFailure> CheckLlama4QueryScale(const ggml_tensor* node
     return Rejected("empty, unmeasurable or stale llama4_query_scale");
   }
   if (!IsF32(q) || !IsF32(node) || pos->type != GGML_TYPE_I32 || !Packed(q) || !Packed(pos) ||
-      !Packed(node) || !Aligned(q, 4) || !Aligned(pos, 4) || !Aligned(node, 4) ||
-      q->ne[0] < 1 || q->ne[1] < 1 || q->ne[2] < 1 || q->ne[2] > INT32_MAX || q->ne[3] != 1 ||
+      !Packed(node) || !Aligned(q, 4) || !Aligned(pos, 4) || !Aligned(node, 4) || q->ne[0] < 1 ||
+      q->ne[1] < 1 || q->ne[2] < 1 || q->ne[2] > INT32_MAX || q->ne[3] != 1 ||
       pos->ne[0] != q->ne[2] || pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 ||
       q->ne[0] != node->ne[0] || q->ne[1] != node->ne[1] || q->ne[2] != node->ne[2] ||
       q->ne[3] != node->ne[3] || !std::isfinite(beta) || beta < 0.0F || orig_ctx <= 0) {

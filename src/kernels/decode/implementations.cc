@@ -220,7 +220,8 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
       return false;
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
         (!AffineBitsSupported(o.params.bits) ||
-         (o.params.group != 32 && o.params.group != 64 && o.params.group != 128) ||
+         (o.params.group != 32 && o.params.group != 64 && o.params.group != 128 &&
+          o.params.group != 256) ||
          (o.params.scale != format::AffineScale::kBF16 &&
           o.params.scale != format::AffineScale::kF16 &&
           o.params.scale != format::AffineScale::kF32) ||
@@ -399,8 +400,8 @@ bool AcceptsDequantGemmGluImpl(const execution::CapabilityQuery& q, std::uint64_
       q.rows >= 32 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
       (q.features & execution::kBf16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
-      q.rows >= fp8_min_rows && Fp8Sm86DequantPipeFits(*gate) &&
-      Fp8Sm86DequantPipeFits(*up) && gate->params.block_rows == up->params.block_rows &&
+      q.rows >= fp8_min_rows && Fp8Sm86DequantPipeFits(*gate) && Fp8Sm86DequantPipeFits(*up) &&
+      gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
   if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe && !is_nvfp4_pipe) return false;
   if (!is_nvfp4_pipe && (gate->params.tensor_scale || up->params.tensor_scale)) return false;
@@ -1242,8 +1243,8 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
                         w0->params.scale == format::AffineScale::kF32;
   if (w0->encoding != Encoding::kAffine ||
       (w0->layout != Layout::kSplit && w0->layout != Layout::kPermutedSplit) ||
-      w0->params.bits != 4 || !ok_group(w0->params.group) || !ok_scale ||
-      (q.k % w0->params.group) != 0U || !WeightReadable(*w0) || w0->ne[0] != q.k ||
+      w0->params.bits != 4 || w0->params.fractional_offset || !ok_group(w0->params.group) ||
+      !ok_scale || (q.k % w0->params.group) != 0U || !WeightReadable(*w0) || w0->ne[0] != q.k ||
       w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 || w0->ne[3] != 1)
     return false;
   ir::ProductArithmetic arith = ir::ProductArithmetic::kImplementation;
@@ -1265,8 +1266,8 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   for (std::uint8_t i = 1; i < num_projs; ++i) {
     const auto* wi = Operand(q, i);
     if (!wi || !wi->memory || wi->encoding != Encoding::kAffine || wi->layout != w0->layout ||
-        wi->params.bits != 4 || wi->params.group != w0->params.group ||
-        wi->params.zero_point != w0->params.zero_point ||
+        wi->params.bits != 4 || wi->params.fractional_offset ||
+        wi->params.group != w0->params.group || wi->params.zero_point != w0->params.zero_point ||
         wi->params.f16_activations != w0->params.f16_activations ||
         wi->params.scale != w0->params.scale || !WeightReadable(*wi) || wi->ne[0] != q.k ||
         wi->ne[1] == 0 || wi->ne[1] >= (1ULL << 31) || wi->ne[2] != 1 || wi->ne[3] != 1)
@@ -1298,6 +1299,7 @@ bool AcceptsRows(const execution::CapabilityQuery& q) {
 bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kAffine &&
          w.layout == Layout::kSplit && !w.params.f16_activations && !w.params.zero_point &&
+         !w.params.fractional_offset &&
          (w.params.bits == 4 || w.params.bits == 5 || w.params.bits == 6 || w.params.bits == 8) &&
          (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);

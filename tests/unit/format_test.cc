@@ -712,4 +712,48 @@ TEST(FormatTest, BlockBytesAndTypeLookups) {
   EXPECT_FALSE(format::IsSinglePartBlockOrDense(Layout::kExl3Tiles));
 }
 
+TEST(FormatTest, FractionalOffsetAffineGroup256ValidatesAndSizes) {
+  TensorFormat f{
+      .encoding = Encoding::kAffine,
+      .params = {.bits = 4,
+                 .group = 256,
+                 .scale = format::AffineScale::kF16,
+                 .zero_point = false,
+                 .symmetric = false,
+                 .fractional_offset = true,
+                 .i8_inputs = true},
+      .layout = Layout::kSplit,
+      .shape = {.ne = {6656, 4096, 1, 1}, .rank = 2},
+  };
+  const auto parts = Parts(f);
+  ASSERT_EQ(parts.size(), 3U);
+  EXPECT_EQ(parts[0].role, PartRole::kCodes);
+  EXPECT_EQ(parts[0].bytes, 4096ULL * 3328ULL);
+  EXPECT_EQ(parts[1].role, PartRole::kBlockScales);
+  EXPECT_EQ(parts[1].bytes, 4096ULL * 26ULL * 2ULL);
+  EXPECT_EQ(parts[2].role, PartRole::kBiases);
+  EXPECT_EQ(parts[2].bytes, 4096ULL * 26ULL * 2ULL);
+
+  // fractional_offset is incompatible with zero_point/symmetric and non-affine encodings.
+  TensorFormat bad = f;
+  bad.params.zero_point = true;
+  EXPECT_EQ(Refusal(bad), FormatError::kParams);
+  TensorFormat bad2{.encoding = Encoding::kF16,
+                    .params = {.fractional_offset = true},
+                    .layout = Layout::kDense,
+                    .shape = {.ne = {16, 16, 1, 1}, .rank = 2}};
+  EXPECT_EQ(Refusal(bad2), FormatError::kParams);
+  TensorFormat bad3{.encoding = Encoding::kF16,
+                    .params = {.i8_inputs = true},
+                    .layout = Layout::kDense,
+                    .shape = {.ne = {16, 16, 1, 1}, .rank = 2}};
+  EXPECT_EQ(Refusal(bad3), FormatError::kParams);
+  TensorFormat bad4 = f;
+  bad4.params.bits = 8;
+  EXPECT_EQ(Refusal(bad4), FormatError::kParams);
+  TensorFormat bad5 = f;
+  bad5.params.fractional_offset = false;
+  EXPECT_EQ(Refusal(bad5), FormatError::kParams);
+}
+
 }  // namespace

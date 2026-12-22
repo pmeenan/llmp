@@ -924,5 +924,124 @@ TEST_F(ScratchTest, SafetensorsFlattensPreprocessorConfigIntoMetadata) {
   EXPECT_TRUE(std::ranges::is_sorted(c->metadata, {}, &MetaEntry::key));
 }
 
+TEST_F(ScratchTest, FractionalQ4AndMxfp8ScaleInvImportCorrectlyAndRefuseBadParts) {
+  // Valid fractional_q4 (g=256 weight_offset) + vision PTQ int4_affine (g=32 weight_min).
+  const auto fq4_dir = dir_ / "frac_q4_ok";
+  Write(
+      fq4_dir / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(
+      fq4_dir / "qat_quantization_spec.json",
+      R"({"activations":{"format":"int8","granularity":"dynamic_per_token","symmetry":"symmetric"}})");
+  Write(fq4_dir / "model.safetensors",
+        Shard({
+            E("model.language_model.embed_tokens.weight_packed", "U8", {4, 128}),
+            E("model.language_model.embed_tokens.weight_scale", "F16", {4, 1}),
+            E("model.language_model.embed_tokens.weight_offset", "F16", {4, 1}),
+            E("model.language_model.layers.0.self_attn.q_proj.weight_packed", "U8", {4, 128}),
+            E("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F16", {4, 1}),
+            E("model.language_model.layers.0.self_attn.q_proj.weight_offset", "F16", {4, 1}),
+            E("model.vision_tower.layers.0.attn.q_proj.weight_packed", "U8", {2, 32}),
+            E("model.vision_tower.layers.0.attn.q_proj.weight_scale", "F16", {2, 2}),
+            E("model.vision_tower.layers.0.attn.q_proj.weight_min", "F16", {2, 2}),
+        }));
+  const auto c_ok = ReadCheckpoint(fq4_dir);
+  ASSERT_TRUE(c_ok.has_value()) << c_ok.error().ToString();
+  const auto find_t = [&](const Checkpoint& cp, std::string_view name) -> const Tensor* {
+    for (const auto& t : cp.tensors) {
+      if (t.name == name) return &t;
+    }
+    return nullptr;
+  };
+  const auto* emb_w = find_t(*c_ok, "model.language_model.embed_tokens.weight");
+  ASSERT_NE(emb_w, nullptr);
+  EXPECT_TRUE(emb_w->format.params.fractional_offset);
+  EXPECT_FALSE(emb_w->format.params.i8_inputs);
+  const auto* llm_w = find_t(*c_ok, "model.language_model.layers.0.self_attn.q_proj.weight");
+  const auto* llm_b = find_t(*c_ok, "model.language_model.layers.0.self_attn.q_proj.weight_bias");
+  ASSERT_NE(llm_w, nullptr);
+  ASSERT_NE(llm_b, nullptr);
+  EXPECT_EQ(llm_w->format.encoding, format::Encoding::kAffine);
+  EXPECT_EQ(llm_w->format.layout, format::Layout::kSplit);
+  EXPECT_EQ(llm_w->format.params.bits, 4U);
+  EXPECT_EQ(llm_w->format.params.group, 256U);
+  EXPECT_EQ(llm_w->format.params.scale, format::AffineScale::kF16);
+  EXPECT_TRUE(llm_w->format.params.fractional_offset);
+  EXPECT_TRUE(llm_w->format.params.i8_inputs);
+  EXPECT_FALSE(llm_w->format.params.zero_point);
+  EXPECT_EQ(llm_w->part, format::PartRole::kCodes);
+  EXPECT_EQ(llm_b->part, format::PartRole::kBiases);
+
+  // Without qat_quantization_spec.json (e.g. W4A16 DFlash-2 assistant), i8_inputs stays false.
+  const auto fq4_w4a16 = dir_ / "frac_q4_w4a16";
+  Write(
+      fq4_w4a16 / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(fq4_w4a16 / "model.safetensors", Shard({
+                                             E("m.weight_packed", "U8", {4, 128}),
+                                             E("m.weight_scale", "F16", {4, 1}),
+                                             E("m.weight_offset", "F16", {4, 1}),
+                                         }));
+  const auto c_w4a16 = ReadCheckpoint(fq4_w4a16);
+  ASSERT_TRUE(c_w4a16.has_value()) << c_w4a16.error().ToString();
+  const auto* m_w = find_t(*c_w4a16, "m.weight");
+  ASSERT_NE(m_w, nullptr);
+  EXPECT_TRUE(m_w->format.params.fractional_offset);
+  EXPECT_FALSE(m_w->format.params.i8_inputs);
+
+  const auto* vit_w = find_t(*c_ok, "model.vision_tower.layers.0.attn.q_proj.weight");
+  ASSERT_NE(vit_w, nullptr);
+  EXPECT_EQ(vit_w->format.encoding, format::Encoding::kAffine);
+  EXPECT_EQ(vit_w->format.params.group, 32U);
+  EXPECT_FALSE(vit_w->format.params.fractional_offset);
+
+  // Refuse fractional_q4 with both weight_offset and weight_min.
+  const auto fq4_both = dir_ / "frac_q4_both";
+  Write(
+      fq4_both / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(fq4_both / "model.safetensors", Shard({
+                                            E("m.weight_packed", "U8", {2, 128}),
+                                            E("m.weight_scale", "F16", {2, 1}),
+                                            E("m.weight_offset", "F16", {2, 1}),
+                                            E("m.weight_min", "F16", {2, 1}),
+                                        }));
+  EXPECT_FALSE(ReadCheckpoint(fq4_both).has_value());
+
+  // Accept ModelOpt MIXED_PRECISION MXFP8 with U8 .weight_scale_inv.
+  const auto mx_dir = dir_ / "mxfp8_scale_inv_ok";
+  Write(mx_dir / "config.json", R"({"model_type":"muse_glimmer"})");
+  Write(
+      mx_dir / "hf_quant_config.json",
+      R"({"quantization":{"quant_algo":"MIXED_PRECISION","quantized_layers":{"model.vision_tower.layers.0.attn.q_proj":{"quant_algo":"MXFP8","group_size":32}}}})");
+  Write(mx_dir / "model.safetensors",
+        Shard({
+            E("model.vision_tower.layers.0.attn.q_proj.weight", "F8_E4M3", {4, 64}),
+            E("model.vision_tower.layers.0.attn.q_proj.weight_scale_inv", "U8", {4, 2}),
+        }));
+  const auto c_mx = ReadCheckpoint(mx_dir);
+  ASSERT_TRUE(c_mx.has_value()) << c_mx.error().ToString();
+  const auto* mx_w = find_t(*c_mx, "model.vision_tower.layers.0.attn.q_proj.weight");
+  const auto* mx_s = find_t(*c_mx, "model.vision_tower.layers.0.attn.q_proj.weight_scale_inv");
+  ASSERT_NE(mx_w, nullptr);
+  ASSERT_NE(mx_s, nullptr);
+  EXPECT_EQ(mx_w->format.encoding, format::Encoding::kMxfp8);
+  EXPECT_EQ(mx_w->part, format::PartRole::kCodes);
+  EXPECT_EQ(mx_s->part, format::PartRole::kBlockScales);
+
+  // Refuse MXFP8 with both .weight_scale and .weight_scale_inv.
+  const auto mx_dup = dir_ / "mxfp8_scale_inv_dup";
+  Write(mx_dup / "config.json", R"({"model_type":"muse_glimmer"})");
+  Write(
+      mx_dup / "hf_quant_config.json",
+      R"({"quantization":{"quant_algo":"MIXED_PRECISION","quantized_layers":{"m":{"quant_algo":"MXFP8","group_size":32}}}})");
+  Write(mx_dup / "model.safetensors", Shard({
+                                          E("m.weight", "F8_E4M3", {4, 64}),
+                                          E("m.weight_scale", "U8", {4, 2}),
+                                          E("m.weight_scale_inv", "U8", {4, 2}),
+                                      }));
+  EXPECT_FALSE(ReadCheckpoint(mx_dup).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::import

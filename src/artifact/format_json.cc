@@ -134,9 +134,9 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       }
       p.fitq_scale = *scale;
     } else if (key == "tensor_scale" || key == "zero_point" || key == "symmetric" ||
-               key == "half_bit" || key == "ring_signs" || key == "f16_activations" ||
-               key == "fp4_inputs" || key == "fp8_inputs" || key == "fitq_input_major" ||
-               key == "fitq_a16_only") {
+               key == "fractional_offset" || key == "i8_inputs" || key == "half_bit" ||
+               key == "ring_signs" || key == "f16_activations" || key == "fp4_inputs" ||
+               key == "fp8_inputs" || key == "fitq_input_major" || key == "fitq_a16_only") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
@@ -147,6 +147,10 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
         p.ring_signs = true;
       } else if (key == "symmetric") {
         p.symmetric = true;
+      } else if (key == "fractional_offset") {
+        p.fractional_offset = true;
+      } else if (key == "i8_inputs") {
+        p.i8_inputs = true;
       } else if (key == "f16_activations") {
         p.f16_activations = true;
       } else if (key == "fp4_inputs") {
@@ -308,12 +312,20 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     key("fp8_inputs");
     out += "true";
   }
+  if (p.fractional_offset) {
+    key("fractional_offset");
+    out += "true";
+  }
   if (p.group != 0) {
     key("group");
     out += std::to_string(p.group);
   }
   if (p.half_bit) {
     key("half_bit");
+    out += "true";
+  }
+  if (p.i8_inputs) {
+    key("i8_inputs");
     out += "true";
   }
   if (p.k_bits != 0) {

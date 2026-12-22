@@ -1879,7 +1879,7 @@ __global__ void __launch_bounds__(
     // Outs=4 instead of 64 floats), hoist format metadata out of the k loop,
     // and share each x float4 load across all Outs output rows. Exact same
     // fmaf sequence per (o, t), bit for bit.
-    if (a.w.bits == 4U) {
+    if (a.w.bits == 4U && (a.w.scale_type & kAffineFractionalOffset) == 0U) {
       const std::uint8_t scale_elem = a.w.scale_type & kAffineScaleElement;
       const bool zero_point = (a.w.scale_type & kAffineZeroPoint) != 0;
       const bool has_bias = !zero_point && a.w.biases != nullptr;

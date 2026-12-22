@@ -3654,7 +3654,8 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
 }
 
 bool AffineOffset(const Operand& p) {
-  return (p.scale_type & kAffineZeroPoint) == 0 && p.biases != nullptr;
+  return (p.scale_type & kAffineZeroPoint) == 0 && (p.scale_type & kAffineFractionalOffset) == 0 &&
+         p.biases != nullptr;
 }
 
 // Whether the weight's shape takes the tensor-core form by default: the
@@ -4189,6 +4190,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U) AffineBf16OffsetM1Kernel
 bool AffineBf16OffsetM1WeightFits4(const Operand& w) {
   return w.bits == 4U && (w.group == 64U || w.group == 32U) &&
          (w.scale_type & kAffineF16Tiles) == 0U && (w.scale_type & kAffineZeroPoint) == 0U &&
+         (w.scale_type & kAffineFractionalOffset) == 0U &&
          (w.scale_type & kAffineScaleElement) == 2U && w.biases != nullptr && w.k >= 64U &&
          (w.k % 64U) == 0U && (reinterpret_cast<std::uintptr_t>(w.data) & 15U) == 0U &&
          (w.row_bytes & 15U) == 0U;
@@ -4197,8 +4199,9 @@ bool AffineBf16OffsetM1WeightFits4(const Operand& w) {
 bool AffineBf16OffsetM1WeightFits(const Operand& w) {
   if ((w.bits != 4U && w.bits != 5U && w.bits != 6U && w.bits != 8U) ||
       (w.group != 64U && w.group != 32U) || (w.scale_type & kAffineF16Tiles) != 0U ||
-      (w.scale_type & kAffineZeroPoint) != 0U || (w.scale_type & kAffineScaleElement) != 2U ||
-      w.biases == nullptr || w.k < 64U || (w.k % 64U) != 0U) {
+      (w.scale_type & kAffineZeroPoint) != 0U || (w.scale_type & kAffineFractionalOffset) != 0U ||
+      (w.scale_type & kAffineScaleElement) != 2U || w.biases == nullptr || w.k < 64U ||
+      (w.k % 64U) != 0U) {
     return false;
   }
   const std::uintptr_t align_mask = (w.bits == 5U) ? 7U : 15U;
@@ -10336,8 +10339,147 @@ Status LaunchAffineBf16IoVec(const Args& a, cudaStream_t s) {
   return Launched("llmp.decode.affine_bf16_io_vec");
 }
 
+// Dynamic per-token symmetric INT8 activation quantization + W4A8 dp4a GEMV
+// for fractional_q4 (4-bit affine, group 256, F16 scale & fractional offset,
+// decoded as (q + offset) * scale; matches qat_quantization_spec.json).
+// Activation bytes are packed per 8 elements into (even_4, odd_4) int8x4 words
+// so each weight uint32_t needs only (w & 0x0F0F0F0F) and ((w >> 4) & 0x0F0F0F0F).
+__global__ void __launch_bounds__(256) FracQ4G256W4A8GemvKernel(const Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  extern __shared__ __align__(16) std::uint8_t frac_smem[];
+  const std::uint32_t k = a.w.k;
+  const std::uint32_t num_groups = k / 256U;
+  const std::uint32_t k_words = k / 8U;
+  auto* const x_packed = reinterpret_cast<std::int32_t*>(frac_smem);
+  auto* const sum_x_q = reinterpret_cast<std::int32_t*>(x_packed + (k_words * 2U));
+  __shared__ float s_reduce[8];
+  __shared__ float s_x_scale;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+
+  // Step 1: compute amax(x) and s_x = fp16(max(amax / 127.0f, 2^-24)).
+  float local_max = 0.0f;
+  for (std::uint32_t i = tid; i < k; i += blockDim.x) {
+    local_max = fmaxf(local_max, fabsf(a.x[i]));
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, off));
+  }
+  if (lane == 0U) s_reduce[warp] = local_max;
+  __syncthreads();
+  if (warp == 0U) {
+    float v = (lane < (blockDim.x >> 5U)) ? s_reduce[lane] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, off));
+    }
+    if (lane == 0U) {
+      const float raw_s = fmaxf(v / 127.0f, ldexpf(1.0f, -24));
+      s_x_scale = __half2float(__float2half_rn(raw_s));
+    }
+  }
+  __syncthreads();
+  const float sx = s_x_scale;
+
+  // Step 2: quantize x into (even_4, odd_4) int8x4 words in smem and sum per 256-group.
+  for (std::uint32_t g = warp; g < num_groups; g += (blockDim.x >> 5U)) {
+    std::int32_t gsum = 0;
+    const std::uint32_t wbase = g * 32U;
+    const std::uint32_t xbase = g * 256U;
+    const std::uint32_t wi = wbase + lane;
+    const std::uint32_t xi = xbase + (lane * 8U);
+    int q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float qf = sx > 0.0f ? rintf(a.x[xi + j] / sx) : 0.0f;
+      const int qi = max(-127, min(127, static_cast<int>(qf)));
+      q[j] = qi;
+      gsum += qi;
+    }
+    const std::uint32_t even_u = (static_cast<std::uint32_t>(q[0] & 0xFF)) |
+                                 (static_cast<std::uint32_t>(q[2] & 0xFF) << 8U) |
+                                 (static_cast<std::uint32_t>(q[4] & 0xFF) << 16U) |
+                                 (static_cast<std::uint32_t>(q[6] & 0xFF) << 24U);
+    const std::uint32_t odd_u = (static_cast<std::uint32_t>(q[1] & 0xFF)) |
+                                (static_cast<std::uint32_t>(q[3] & 0xFF) << 8U) |
+                                (static_cast<std::uint32_t>(q[5] & 0xFF) << 16U) |
+                                (static_cast<std::uint32_t>(q[7] & 0xFF) << 24U);
+    x_packed[wi * 2U] = static_cast<std::int32_t>(even_u);
+    x_packed[(wi * 2U) + 1U] = static_cast<std::int32_t>(odd_u);
+    for (int off = 16; off > 0; off >>= 1) {
+      gsum += __shfl_xor_sync(0xFFFFFFFFU, gsum, off);
+    }
+    if (lane == 0U) sum_x_q[g] = gsum;
+  }
+  __syncthreads();
+
+  // Step 3: 1 warp per output row (4 rows per CTA of 128 threads, 8 warps = 8 rows).
+  const std::uint32_t row_out = (blockIdx.x * (blockDim.x >> 5U)) + warp;
+  if (row_out >= a.outputs) return;
+  const std::uint32_t r = a.first + row_out;
+  const std::uint8_t* const w_row = a.w.data + (static_cast<std::uint64_t>(r) * a.w.row_bytes);
+  const auto* const s_row = reinterpret_cast<const unsigned short*>(
+      a.w.scales + (static_cast<std::uint64_t>(r) * a.w.scale_row_bytes));
+  const auto* const o_row = reinterpret_cast<const unsigned short*>(
+      a.w.biases + (static_cast<std::uint64_t>(r) * a.w.scale_row_bytes));
+  float acc = 0.0f;
+  for (std::uint32_t g = 0; g < num_groups; ++g) {
+    const std::uint32_t wi = (g * 32U) + lane;
+    std::uint32_t w_word = 0U;
+    memcpy(&w_word, w_row + (wi * 4U), 4U);
+    const std::int32_t q_even = static_cast<std::int32_t>(w_word & 0x0F0F0F0FU);
+    const std::int32_t q_odd = static_cast<std::int32_t>((w_word >> 4U) & 0x0F0F0F0FU);
+    std::int32_t dot = __dp4a(q_even, x_packed[wi * 2U], 0);
+    dot = __dp4a(q_odd, x_packed[(wi * 2U) + 1U], dot);
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_xor_sync(0xFFFFFFFFU, dot, off);
+    }
+    if (lane == 0U) {
+      const float sg = __half2float(__ushort_as_half(__ldg(s_row + g)));
+      const float og = __half2float(__ushort_as_half(__ldg(o_row + g)));
+      acc += (sg * sx) * (static_cast<float>(dot) + (og * static_cast<float>(sum_x_q[g])));
+    }
+  }
+  if (lane == 0U) {
+    float v = acc * RowScale(a.w, r);
+    if (a.c != nullptr) v += a.c[row_out];
+    a.y[row_out] = v;
+  }
+#else
+  (void)a;
+#endif
+}
+
 template <bool kGlu>
 Status LaunchAffineVector(const Args& a, Stream stream) {
+  if ((a.w.scale_type & kAffineFractionalOffset) != 0U ||
+      (kGlu && (a.w2.scale_type & kAffineFractionalOffset) != 0U)) {
+    if constexpr (!kGlu) {
+      const AffineDevice dev = AffineDeviceOf();
+      const bool w4a8_ok =
+          a.vector_path == VectorPath::kAutoRows && (a.w.scale_type & kAffineI8Inputs) != 0U &&
+          a.w.bits == 4U && a.w.group == 256U && (a.w.scale_type & kAffineScaleElement) == 1U &&
+          a.w.biases != nullptr && a.rows == 1U && a.outputs != 0U && a.x != nullptr &&
+          a.y != nullptr && a.x_bf16 == nullptr && a.y_bf16 == nullptr && a.order == nullptr &&
+          !a.relu2 && a.w.k > 0U && (a.w.k % 256U) == 0U && a.w.k <= 32768U &&
+          (reinterpret_cast<std::uintptr_t>(a.w.data) & 3U) == 0U && (a.w.row_bytes & 3U) == 0U &&
+          ((execution::FeaturesForArch(static_cast<std::uint32_t>(std::max(dev.arch, 0))) &
+            execution::kDp4a) != 0U);
+      if (w4a8_ok) {
+        const std::size_t smem_bytes =
+            (static_cast<std::size_t>(a.w.k)) + ((static_cast<std::size_t>(a.w.k) / 256U) * 4U);
+        constexpr std::uint32_t kThreads = 256U;
+        constexpr std::uint32_t kWarps = kThreads / 32U;
+        const std::uint32_t grid = (a.outputs + kWarps - 1U) / kWarps;
+        FracQ4G256W4A8GemvKernel<<<grid, kThreads, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
+            a);
+        return Launched("llmp.decode.frac_q4_w4a8_gemv");
+      }
+    }
+    Args fb = a;
+    if (auto ok = MaterializePermutedInput<kGlu>(fb, stream); !ok) return ok;
+    return LaunchAffineFallback<kGlu>(fb, stream, !(kGlu && a.order != nullptr));
+  }
   if constexpr (!kGlu) {
     if (a.x_bf16 != nullptr || a.y_bf16 != nullptr) {
       if (a.x_bf16 == nullptr || !AffineDensePipeFits(a.w) ||
@@ -15542,6 +15684,7 @@ bool TryLaunchAffineBiasVector(const Args& a, Stream stream) {
 bool AffineGroupedVectorFits(const Operand& w) {
   return (w.bits == 4U || w.bits == 5U || w.bits == 6U || w.bits == 8U) &&
          (w.scale_type & kAffineZeroPoint) == 0 && (w.scale_type & kAffineF16Tiles) == 0 &&
+         (w.scale_type & kAffineFractionalOffset) == 0 &&
          (w.group == 32U || (w.group >= 64U && (w.group % 64U) == 0U)) &&
          (w.k >= 64U && (w.k % 64U) == 0U) && (w.k % w.group) == 0U;
 }
@@ -16898,6 +17041,7 @@ __global__ void __launch_bounds__(256)
   const std::uint8_t scale_elem = a.w.scale_type & kAffineScaleElement;
   const std::uint32_t scale_stride = (scale_elem == 3U) ? 4U : 2U;
   const bool zero_point = (a.w.scale_type & kAffineZeroPoint) != 0U;
+  const bool fractional_offset = (a.w.scale_type & kAffineFractionalOffset) != 0U;
   T* const out = static_cast<T*>(a.out);
   for (std::uint32_t r = blockIdx.y; r < a.rows; r += gridDim.y) {
     const std::uint32_t row = a.first + r;
@@ -16937,9 +17081,11 @@ __global__ void __launch_bounds__(256)
         const std::uint32_t q0 = byte_val & 15U;
         const std::uint32_t q1 = byte_val >> 4U;
         const float v0 = zero_point ? (s * static_cast<float>(static_cast<std::int32_t>(q0) - z))
-                                    : fmaf(s, static_cast<float>(q0), b);
+                                    : (fractional_offset ? (static_cast<float>(q0) + b) * s
+                                                         : fmaf(s, static_cast<float>(q0), b));
         const float v1 = zero_point ? (s * static_cast<float>(static_cast<std::int32_t>(q1) - z))
-                                    : fmaf(s, static_cast<float>(q1), b);
+                                    : (fractional_offset ? (static_cast<float>(q1) + b) * s
+                                                         : fmaf(s, static_cast<float>(q1), b));
         p[i] = decode::PackPair<T>(FromFloat<T>(v0), FromFloat<T>(v1));
       }
       return make_uint4(p[0], p[1], p[2], p[3]);
@@ -17445,6 +17591,9 @@ namespace {
 
 bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, cudaStream_t s) {
   if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) return false;
+  for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+    if ((a.w[i].scale_type & kAffineFractionalOffset) != 0U) return false;
+  }
   const std::uint32_t groups = AffineGroupsPerChunk(a.w[0]);
   const bool offset = AffineOffset(a.w[0]);
   MultiArgs ma = a;
@@ -17614,12 +17763,14 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
 bool AffineGroupedPipeFits(const Operand& w) {
   return (w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8) &&
          (w.scale_type & kAffineZeroPoint) == 0 && (w.scale_type & kAffineF16Tiles) == 0 &&
+         (w.scale_type & kAffineFractionalOffset) == 0 &&
          (w.group == 32U || (w.group >= kAfPipeBK && (w.group % kAfPipeBK) == 0U)) &&
          (w.k % kAfPipeBK) == 0;
 }
 bool AffineDensePipeFits(const Operand& w) { return w.bits == 4 && AffineGroupedPipeFits(w); }
 bool AffineDensePipeBf16Fits(const Operand& w) {
   return w.bits == 4 && (w.scale_type & kAffineF16Tiles) == 0 &&
+         (w.scale_type & kAffineFractionalOffset) == 0 &&
          (w.group == 32U || (w.group >= kAfDenseBK && (w.group % kAfDenseBK) == 0U)) &&
          (w.k % kAfDenseBK) == 0;
 }

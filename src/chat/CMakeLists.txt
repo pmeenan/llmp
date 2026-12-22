@@ -22,7 +22,7 @@ add_custom_command(
   COMMENT "Generating Kokoro English IPA lexicon tables"
   VERBATIM)
 add_library(llmp_chat STATIC chat.cc deepseek_v4.cc fim.cc gemma.cc jinja_eval.cc jinja_parse.cc jinja_vars.cc
-                               audio.cc document_intake.cc image_decode.cc image_preprocess.cc jinja_value.cc kokoro_g2p.cc "${kokoro_lexicon_cc}" media_intake.cc media_sniff.cc mistral.cc mp4_encode.cc pycase.cc pyjson.cc qwen.cc speech_prompt.cc template.cc tool_calls.cc tool_sampling.cc video_sample.cc)
+                               audio.cc document_intake.cc image_decode.cc image_preprocess.cc jinja_value.cc kokoro_g2p.cc "${kokoro_lexicon_cc}" media_intake.cc media_sniff.cc mistral.cc mp4_encode.cc muse_glimmer.cc pycase.cc pyjson.cc qwen.cc speech_prompt.cc template.cc tool_calls.cc tool_sampling.cc video_sample.cc)
 target_include_directories(llmp_chat PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_chat PUBLIC llmp_json llmp_tokenizer PRIVATE llmp_base
                       llmp_stb_image llmp_libjpeg llmp_warnings)

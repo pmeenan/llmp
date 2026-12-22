@@ -203,9 +203,10 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
       return Refused(std::format("{}: affine decoder supports 2, 3, 4, 5, 6, or 8 bits, got {}",
                                  d.name, f.params.bits));
     }
-    if (f.params.group != 32 && f.params.group != 64 && f.params.group != 128) {
-      return Refused(std::format("{}: affine decoder supports group 32, 64, or 128, got {}", d.name,
-                                 f.params.group));
+    if (f.params.group != 32 && f.params.group != 64 && f.params.group != 128 &&
+        f.params.group != 256) {
+      return Refused(std::format("{}: affine decoder supports group 32, 64, 128, or 256, got {}",
+                                 d.name, f.params.group));
     }
     if (f.params.scale != format::AffineScale::kBF16 &&
         f.params.scale != format::AffineScale::kF16 &&
@@ -268,6 +269,12 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     }
     if (f.params.f16_activations) {
       op.scale_type |= kAffineF16Tiles;
+    }
+    if (f.params.fractional_offset) {
+      op.scale_type |= kAffineFractionalOffset;
+    }
+    if (f.params.i8_inputs) {
+      op.scale_type |= kAffineI8Inputs;
     }
     const std::uint64_t groups = k / f.params.group;
     const std::uint64_t scale_elem_bytes = f.params.scale == format::AffineScale::kF32 ? 4 : 2;
@@ -1060,6 +1067,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool affine_dense_bf16 =
       (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) && !f16 &&
       op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U &&
+      (op->scale_type & kAffineFractionalOffset) == 0U &&
       ((op->scale_type & kAffineZeroPoint) == 0U || p.rows >= 64U) &&
       (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
       // Every shape on the measured integrated profile; elsewhere BF16
@@ -2400,6 +2408,8 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     if (p.format.params.f16_activations) {
       a.w.scale_type |= kAffineF16Tiles;  // the launcher's tile element; each expert's own
     }
+    if (p.format.params.fractional_offset) a.w.scale_type |= kAffineFractionalOffset;
+    if (p.format.params.i8_inputs) a.w.scale_type |= kAffineI8Inputs;
   }
   if (p.format.encoding == Encoding::kFp8Scaled) {
     a.w.scale_row_bytes = p.format.params.block_rows;
@@ -2653,6 +2663,14 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       a.w.scale_type |= kAffineF16Tiles;  // the launcher's tile element, as RunGrouped's
       a.w2.scale_type |= kAffineF16Tiles;
     }
+    if (p.format.params.fractional_offset) {
+      a.w.scale_type |= kAffineFractionalOffset;
+      a.w2.scale_type |= kAffineFractionalOffset;
+    }
+    if (p.format.params.i8_inputs) {
+      a.w.scale_type |= kAffineI8Inputs;
+      a.w2.scale_type |= kAffineI8Inputs;
+    }
   }
   if (p.format.encoding == Encoding::kFp8Scaled) {
     a.w.scale_row_bytes = p.format.params.block_rows;
@@ -2811,6 +2829,8 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
     a.w.scale_type = static_cast<std::uint8_t>(p.format.params.scale);
     if (p.format.params.zero_point) a.w.scale_type |= kAffineZeroPoint;
     if (p.format.params.f16_activations) a.w.scale_type |= kAffineF16Tiles;
+    if (p.format.params.fractional_offset) a.w.scale_type |= kAffineFractionalOffset;
+    if (p.format.params.i8_inputs) a.w.scale_type |= kAffineI8Inputs;
   } else {
     a.w.scale_row_bytes = p.format.params.block_rows;
     a.w.pad = p.format.params.block_cols;

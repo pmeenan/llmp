@@ -1925,13 +1925,14 @@ std::string AutotuneWorkloadDigest(const base::Sha256Digest& policy,
                             static_cast<int>(s.output_encoding), static_cast<int>(s.output_layout),
                             s.k, s.n, static_cast<int>(s.glu_kind), s.experts, s.active_experts,
                             s.heads, s.kv_heads, s.kv_len));
-    hash.Update(std::format("|{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", p.k_bits,
+    hash.Update(std::format("|{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", p.k_bits,
                             static_cast<int>(p.codebook), p.tensor_scale, p.bits, p.group,
                             static_cast<int>(p.scale), static_cast<int>(p.zero_point),
                             static_cast<int>(p.symmetric), static_cast<int>(p.f16_activations),
                             static_cast<int>(p.fp4_inputs), static_cast<int>(p.fp8_inputs),
                             static_cast<int>(p.half_bit), static_cast<int>(p.ring_signs),
-                            static_cast<int>(p.mla_fp8_split), p.block_rows, p.block_cols));
+                            static_cast<int>(p.mla_fp8_split), p.block_rows, p.block_cols,
+                            static_cast<int>(p.fractional_offset), static_cast<int>(p.i8_inputs)));
   }
   return base::ToHex(hash.Finish());
 }

@@ -1429,7 +1429,9 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
                 .reason = "chat_template_kwargs need the template's interpreter"});
     }
   } else if (native_ != nullptr) {
-    auto rendered = native_->render(conversation);
+    auto rendered = native_->render_with_now != nullptr
+                        ? native_->render_with_now(conversation, now)
+                        : native_->render(conversation);
     // A case the native renderer does not implement is the template's to
     // render (or refuse), unless it reached the output bound, which the
     // interpreter shares.

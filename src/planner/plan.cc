@@ -1211,6 +1211,8 @@ void StreamNumericalProofs(const base::json::Stream& out, std::span<const Numeri
         if (tensor_format.params.f16_activations) out.Raw(",true");        // absent: as before
         if (tensor_format.params.fp4_inputs) out.Raw(R"(,"fp4_inputs")");  // NVFP4 only
         if (tensor_format.params.fp8_inputs) out.Raw(R"(,"fp8_inputs")");  // fp8_scaled only
+        if (tensor_format.params.fractional_offset) out.Raw(R"(,"fractional_offset")");
+        if (tensor_format.params.i8_inputs) out.Raw(R"(,"i8_inputs")");
         out.Raw("]");
         out.Raw(R"(,"shape":[)");
         for (std::size_t k = 0; k < 4; ++k) {

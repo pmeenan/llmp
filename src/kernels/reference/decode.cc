@@ -224,7 +224,9 @@ void AffineRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y)
             : 0;
     for (std::uint64_t j = g * a.group; j < (g + 1) * a.group; ++j) {
       const auto q = static_cast<std::int32_t>(Bits(codes, j * a.bits, a.bits));
-      y[j] = a.zero_point ? s * static_cast<float>(q - z) : std::fma(s, static_cast<float>(q), b);
+      y[j] = a.zero_point ? s * static_cast<float>(q - z)
+                          : (a.fractional_offset ? (static_cast<float>(q) + b) * s
+                                                 : std::fma(s, static_cast<float>(q), b));
     }
   }
 }

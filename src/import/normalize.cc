@@ -421,8 +421,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       }
       for (std::string_view suffix :
            {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight",
-            ".weight_bias", ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases",
-            ".zeros"}) {
+            ".weight_offset", ".weight_min", ".weight_bias", ".weight_zero", ".weight_input_order",
+            ".scales", ".scale", ".biases", ".zeros"}) {
         if (!stripped_name.ends_with(suffix)) continue;
         const std::string base =
             std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
@@ -588,8 +588,8 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   }
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight", ".weight_bias",
-        ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases", ".zeros", ".trellis",
-        ".suh", ".svh", ".mcg", ".mul1", ".signs"})
+        ".weight_offset", ".weight_min", ".weight_zero", ".weight_input_order", ".scales", ".scale",
+        ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);

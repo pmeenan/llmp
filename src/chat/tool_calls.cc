@@ -2011,8 +2011,9 @@ class Grammar {
     // tool_choice none: the same answer and reasoning grammar, with calls
     // refused (a bare envelope's opener is then only answer text).
     const bool none = request_.choice().kind == ToolChoiceKind::kNone;
-    const bool opens_reasoning =
-        !s.started && !s.reasoning_active && !s.reasoning_ended && !format_.reasoning_begin.empty();
+    const bool opens_reasoning = (format_.repeat_reasoning || (!s.started && !s.reasoning_ended)) &&
+                                 !s.reasoning_active && !s.in_block &&
+                                 !format_.reasoning_begin.empty();
     const bool allow_call_opener = allow_openers && (!format_.require_block || s.in_block) &&
                                    !(format_.bare_envelope && (s.content || none));
     // Markers: 0 call, 1 block, 2 block end, 3 reasoning end, 4 reasoning begin.
@@ -2028,7 +2029,7 @@ class Grammar {
     for (std::size_t i = 0; i < markers.size(); ++i) {
       if (markers[i].empty()) continue;
       std::size_t at = std::string::npos;
-      if (i == 4) {
+      if (i == 4 && !format_.repeat_reasoning) {
         // Only the output's very start opens reasoning; wait while it may.
         if (rest.starts_with(markers[i]))
           at = 0;
@@ -2061,7 +2062,9 @@ class Grammar {
         }
       }
     }
-    // Marker 5: a silent header, consumed as structure outside reasoning.
+    // Marker 5: a silent header (or dynamic recipient header), consumed as
+    // structure outside reasoning.
+    std::size_t recipient_hold = 0;
     if (!s.reasoning_active && !s.in_block) {
       for (const auto& header : format_.silent_headers) {
         if (header.empty()) continue;
@@ -2070,6 +2073,61 @@ class Grammar {
           found = at;
           marker = 5;
           found_len = header.size();
+        }
+      }
+      if (!format_.recipient_prefix.empty() && !format_.recipient_suffix.empty()) {
+        constexpr std::size_t kMaxRecipientLen = 256;
+        const std::string_view pfx = format_.recipient_prefix;
+        const std::string_view sfx = format_.recipient_suffix;
+        std::size_t pos = 0;
+        while (pos < rest.size()) {
+          const std::size_t at = rest.find(pfx, pos);
+          if (at == std::string::npos || at > found) break;
+          const std::size_t name_begin = at + pfx.size();
+          const std::size_t max_end = std::min(rest.size(), name_begin + kMaxRecipientLen);
+          bool valid = true;
+          std::size_t name_end = name_begin;
+          while (name_end < max_end) {
+            const auto tail = rest.substr(name_end);
+            if (tail.starts_with(sfx) ||
+                (!final && tail.size() < sfx.size() && PrefixOf(tail, sfx))) {
+              break;
+            }
+            const unsigned char ch = static_cast<unsigned char>(rest[name_end]);
+            if (ch <= 0x20 || ch == '<' || ch == '>') {
+              valid = false;
+              break;
+            }
+            ++name_end;
+          }
+          if (!valid) {
+            pos = name_begin;
+            continue;
+          }
+          if (name_end < rest.size() && rest.substr(name_end).starts_with(sfx)) {
+            if (name_end == name_begin) {
+              pos = name_begin;
+              continue;
+            }
+            const std::size_t total = (name_end + sfx.size()) - at;
+            if (at < found || (at == found && total > found_len)) {
+              found = at;
+              marker = 5;
+              found_len = total;
+            }
+            break;
+          }
+          if (!final && (name_end - name_begin) < kMaxRecipientLen) {
+            if (name_end == rest.size()) {
+              recipient_hold = rest.size() - at;
+            } else {
+              const auto tail = rest.substr(name_end);
+              if (tail.size() < sfx.size() && PrefixOf(tail, sfx)) {
+                recipient_hold = rest.size() - at;
+              }
+            }
+          }
+          break;
         }
       }
     }
@@ -2099,6 +2157,18 @@ class Grammar {
       }
       if (ambiguous) {
         if (found == 0) return Next::kMore;
+        if (!final && !s.reasoning_active && !s.in_block && recipient_hold > 0 &&
+            (rest.size() - recipient_hold) < found) {
+          const std::size_t cut = rest.size() - recipient_hold;
+          const auto prefix = rest.substr(0, cut);
+          if (!prefix.empty()) {
+            if (auto bytes = TextBytes(prefix, true); !bytes) return std::unexpected(bytes.error());
+            s.start += cut;
+            Answered(s, prefix);
+            return Emitted(out.Text(prefix));
+          }
+          return Next::kMore;
+        }
         const auto prefix = rest.substr(0, found);
         if (s.in_block) return Next::kMore;
         if (auto bytes = TextBytes(prefix, true); !bytes) return std::unexpected(bytes.error());
@@ -2122,7 +2192,8 @@ class Grammar {
       // The reasoning opener counts only at the output's start, which waited
       // above: holding its prefix later would make text depend on chunking.
       if (!final) {
-        for (std::size_t i = 0; i < 4; ++i) {
+        const std::size_t prefix_count = format_.repeat_reasoning ? 5 : 4;
+        for (std::size_t i = 0; i < prefix_count; ++i) {
           const auto token = markers[i];
           for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
             if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
@@ -2143,6 +2214,13 @@ class Grammar {
               if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
                 held = std::max(held, n);
           }
+          if (!format_.recipient_prefix.empty()) {
+            const std::string_view token = format_.recipient_prefix;
+            for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
+              if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
+                held = std::max(held, n);
+          }
+          held = std::max(held, recipient_hold);
         }
       }
       auto size = rest.size() - held;
@@ -2169,6 +2247,18 @@ class Grammar {
       if (!emitted || *emitted == Next::kPaused) return emitted;
       return Next::kMore;
     }
+    if (!final && !s.reasoning_active && !s.in_block && recipient_hold > 0 &&
+        (rest.size() - recipient_hold) < found) {
+      const std::size_t cut = rest.size() - recipient_hold;
+      const auto prefix = rest.substr(0, cut);
+      if (!prefix.empty()) {
+        if (auto bytes = TextBytes(prefix, true); !bytes) return std::unexpected(bytes.error());
+        s.start += cut;
+        Answered(s, prefix);
+        return Emitted(out.Text(prefix));
+      }
+      return Next::kMore;
+    }
     const auto prefix = rest.substr(0, found);
     if (s.in_block) {
       const bool allow_sep = marker == 0 && s.calls > s.block_calls;
@@ -2191,6 +2281,8 @@ class Grammar {
         return Emitted(out.ReasoningEnd());
       case 4:
         s.reasoning_active = true;
+        s.reasoning_ended = false;
+        s.started = true;
         return Emitted(out.ReasoningBegin());
       case 2:
         if (s.calls == s.block_calls) return Bad("empty tool call block");
@@ -2266,7 +2358,8 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
         &format.name_end, &format.name_key, &format.arguments_key, &format.parameter_begin,
         &format.parameter_name_end, &format.parameter_end, &format.string_suffix,
         &format.json_suffix, &format.quote, &format.null_word, &format.reasoning_end,
-        &format.reasoning_begin, &format.call_separator}) {
+        &format.reasoning_begin, &format.call_separator, &format.recipient_prefix,
+        &format.recipient_suffix}) {
     std::size_t owned = 0;
     if (__builtin_mul_overflow(field->size(), std::size_t{2}, &owned) ||
         __builtin_add_overflow(total, owned, &total))
@@ -2622,6 +2715,30 @@ const ToolCallFormat& AtemToolCalls() {
                                      .reasoning_begin = " to=self<|message|>"};
   return format;
 }
+const ToolCallFormat& Atem15ToolCalls() {
+  static const ToolCallFormat format{
+      .block_begin = "<atem:function_calls>",
+      .block_end = "</atem:function_calls>",
+      .call_begin = "<atem:invoke name=\"",
+      .call_end = "</atem:invoke>",
+      .name_end = "\">",
+      .arguments = ToolArguments::kTaggedParameters,
+      .parameter_begin = "<atem:parameter name=\"",
+      .parameter_name_end = "\">",
+      .parameter_end = "</atem:parameter>",
+      .trim_wrapping_newline = false,
+      .opener_ends_reasoning = true,
+      .reasoning_end = "<|eom|>",
+      .reasoning_begin = " to=self<|message|>",
+      .continued_route_stops = {"<|eom|>"},
+      .silent_headers = {"<|start|>assistant", " to=commentary<|message|>", " to=user<|message|>",
+                         "<|eom|>", "<|eot|>"},
+      .channel_reasoning = true,
+      .repeat_reasoning = true,
+      .recipient_prefix = " to=",
+      .recipient_suffix = "<|message|>"};
+  return format;
+}
 const ToolCallFormat& KimiToolCalls() {
   static const ToolCallFormat format{.block_begin = "<|tool_calls_section_begin|>",
                                      .block_end = "<|tool_calls_section_end|>",
@@ -2839,6 +2956,12 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678")
     return &AtemToolCalls();
 
+  // ATEM 1.5 (Muse Glimmer 1.5 30B: unstripped string params, channel_reasoning,
+  // multi-message recipient headers, `<|eom|>` intra-turn continue):
+  // - ea996e9c...: meta-models/Muse-Glimmer-1.5-30B* (chat_template.jinja & GGUF)
+  if (sha256 == "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3")
+    return &Atem15ToolCalls();
+
   // Kimi
   // (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>`):
   // - 75e3cd76...: moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a (chat-template corpus)
@@ -2915,6 +3038,13 @@ ToolOpenerSpelling ToolSpellingFor(const ChatTemplate& chat_template,
       if (const auto end = before.rfind(format.reasoning_end); end != std::string_view::npos) {
         before.remove_prefix(end + format.reasoning_end.size());
         reasoned = true;
+      }
+    }
+    if (!format.recipient_prefix.empty() && !format.recipient_suffix.empty()) {
+      const std::string header =
+          format.recipient_prefix + std::string(kName) + format.recipient_suffix;
+      if (before.ends_with(header)) {
+        before.remove_suffix(header.size());
       }
     }
     if (!space(before)) continue;
@@ -2998,6 +3128,8 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
       error_ = "incomplete tool format declaration";
     }
   }
+  if (format_.recipient_prefix.empty() != format_.recipient_suffix.empty())
+    error_ = "incomplete tool format declaration";
   for (const auto& marker : format_.continued_route_stops)
     if (marker.empty()) error_ = "empty continued route stop";
   // A marker can only begin at its first byte (one already begun is held,
@@ -3009,7 +3141,8 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
        {&format_.block_begin, &format_.block_end, &format_.call_begin, &format_.call_end,
         &format_.name_end, &format_.parameter_begin, &format_.parameter_name_end,
         &format_.parameter_end, &format_.string_suffix, &format_.json_suffix,
-        &format_.reasoning_end, &format_.reasoning_begin, &format_.quote, &format_.call_separator})
+        &format_.reasoning_end, &format_.reasoning_begin, &format_.quote, &format_.call_separator,
+        &format_.recipient_prefix, &format_.recipient_suffix})
     attend(*text);
   for (const auto& alias : format_.call_begin_aliases) attend(alias);
   for (const auto& alias : format_.name_end_aliases) attend(alias);

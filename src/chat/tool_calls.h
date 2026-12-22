@@ -186,6 +186,15 @@ struct ToolCallFormat {
   // When true on a no-tools request (tool_choice none with no declared tools),
   // stray tool-call markup is cleanly stripped instead of failing the reply.
   bool rescue_stray_calls = false;
+  // When true, reasoning_begin may reopen reasoning after earlier output or
+  // prior reasoning blocks (e.g. ATEM 1.5 re-entering ` to=self<|message|>`
+  // after `to=commentary<|message|>`).
+  bool repeat_reasoning = false;
+  // Optional dynamic recipient header consumed silently outside reasoning and
+  // call blocks when no whitespace/control marker occurs between prefix and
+  // suffix (e.g. ATEM 1.5 ` to=<func><|message|>` before `<atem:function_calls>`).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string recipient_prefix = {}, recipient_suffix = {};
 };
 
 // Declarations from the checked-in renderers and pinned templates, shared by
@@ -199,6 +208,7 @@ const ToolCallFormat& GlmToolCalls();
 const ToolCallFormat& MistralToolCalls();
 const ToolCallFormat& HarmonyToolCalls();
 const ToolCallFormat& AtemToolCalls();
+const ToolCallFormat& Atem15ToolCalls();
 const ToolCallFormat& KimiToolCalls();
 const ToolCallFormat& InklingToolCalls();
 const ToolCallFormat& CommandRToolCalls();

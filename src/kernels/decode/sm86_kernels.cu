@@ -6258,9 +6258,11 @@ std::optional<Status> TryLaunchAffineSm86Int8Pipe(const Args& a, Stream stream) 
   if (arch < 80 || arch >= 90 ||
       !KernelImageVersionAtLeast(QuantizeAffineSm86Int8Kernel<false, false>, 80) || a.rows < 64U ||
       a.outputs == 0U || a.w.k == 0U || a.w.bits != 4U ||
-      (a.w.scale_type & kAffineF16Tiles) != 0U || a.w.group < 64U || (a.w.group % 64U) != 0U ||
-      (a.w.k % kAffI8BK) != 0U || a.prepared == nullptr || a.c != nullptr || a.relu2 ||
-      (a.x == nullptr && a.x_bf16 == nullptr) || (a.y == nullptr && a.y_bf16 == nullptr) ||
+      (a.w.scale_type & kAffineF16Tiles) != 0U ||
+      (a.w.scale_type & kAffineFractionalOffset) != 0U || a.w.group < 64U ||
+      (a.w.group % 64U) != 0U || (a.w.k % kAffI8BK) != 0U || a.prepared == nullptr ||
+      a.c != nullptr || a.relu2 || (a.x == nullptr && a.x_bf16 == nullptr) ||
+      (a.y == nullptr && a.y_bf16 == nullptr) ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) != 0U ||
       QueryBlockSharedBytes() < AffineInt8PipeSharedBytes<kAffI8BMSmall, 3>()) {

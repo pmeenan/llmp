@@ -118,6 +118,7 @@ enum DeviceFeature : std::uint32_t {
   kClusters = 1U << 6U,
   kPdl = 1U << 7U,
   kTma = 1U << 8U,
+  kDp4a = 1U << 9U,
 };
 using Feature = DeviceFeature;
 
@@ -125,6 +126,7 @@ using Feature = DeviceFeature;
 // (major * 10 + minor; 0 for non-CUDA / unknown devices).
 constexpr std::uint32_t FeaturesForArch(std::uint32_t arch) {
   std::uint32_t features = 0U;
+  if (arch >= 70U) features |= kDp4a;
   if (arch >= 75U) features |= kInt8Mma;
   if (arch >= 80U) features |= kF16Mma | kBf16Mma;
   if (arch >= 89U) features |= kHwFp8;
