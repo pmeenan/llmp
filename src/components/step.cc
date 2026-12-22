@@ -538,6 +538,19 @@ std::expected<void, std::string> CheckRole(
     same = r.ne.at(d) == 0 || r.ne.at(d) == s.ne.at(d) ||
            (trellis_padded && d < 2 && Pad(r.ne.at(d), 128) == s.ne.at(d));
   }
+  if (!same && in.def->kind == "attention.mqa" && role.name == "out_a" && r.rank == 2 &&
+      s.rank == 3) {
+    // Sliced EXL3 checkpoints (e.g. DeepSeek-V4.1 wo_a.slice.{0..o_groups-1})
+    // store out_a as o_groups separate [per, o_rank] matrices stacked on dim 2
+    // (for kExl3Tiles, each slice is tiled independently rather than packed as
+    // a single [per, o_rank * o_groups] matrix).
+    const auto o_rank = static_cast<std::uint64_t>(in.params.Int("o_rank"));
+    const auto o_groups = static_cast<std::uint64_t>(in.params.Int("o_groups"));
+    const bool dim0_ok =
+        r.ne.at(0) == s.ne.at(0) || (trellis_padded && Pad(r.ne.at(0), 128) == s.ne.at(0));
+    const bool dim1_ok = s.ne.at(1) == o_rank || (trellis_padded && Pad(o_rank, 128) == s.ne.at(1));
+    same = dim0_ok && dim1_ok && s.ne.at(2) == o_groups && o_rank * o_groups == r.ne.at(1);
+  }
   if (!same) {
     return Refused(std::format("{} is [{}, {}, {}, {}], not the shape its parameters imply", what(),
                                s.ne[0], s.ne[1], s.ne[2], s.ne[3]));

@@ -1566,6 +1566,51 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .device_free = placement_device_free,
          .device_reserve = DeviceUncountedMargin(placement_device_total),
          .extent = kExtent});
+    // Tight-headroom single-domain cap (Pre-M4 E4): when resident non-table
+    // weights exceed 85% of the node budget (while still fitting <= budget),
+    // bound step rows at 1024 so workspace + CUDA graphs stay within headroom
+    // without lowering kUncountedMargin (6.0 GiB). External/paged row tables
+    // (kTable groups) are excluded so paged models are never throttled.
+    std::uint64_t artifact_weight_bytes = 0;
+    for (const auto& group : artifact->groups()) {
+      if (group.kind == ja::GroupKind::kTable) continue;
+      if (__builtin_add_overflow(artifact_weight_bytes, group.stored.value(),
+                                 &artifact_weight_bytes)) {
+        artifact_weight_bytes = std::numeric_limits<std::uint64_t>::max();
+        break;
+      }
+    }
+    const std::uint32_t media_floor = options.bidirectional_spans ? options.media_rows : 0U;
+    bool step_rows_capped = false;
+    for (auto& cap : setup_caps) {
+      const std::uint32_t next_step = SelectStepRowsCap(cap.max_step_rows, artifact_weight_bytes,
+                                                        residency.budget, media_floor);
+      const std::uint32_t next_prompt = SelectStepRowsCap(
+          cap.max_prompt_step_rows, artifact_weight_bytes, residency.budget, media_floor);
+      if (next_step != cap.max_step_rows || next_prompt != cap.max_prompt_step_rows) {
+        cap.max_step_rows = next_step;
+        cap.max_prompt_step_rows = next_prompt;
+        if (cap.max_segment_rows != 0 && next_step != 0) {
+          cap.max_segment_rows = std::min(cap.max_segment_rows, next_step);
+        }
+        step_rows_capped = true;
+      }
+    }
+    if (step_rows_capped) {
+      // Propagate the cap into serving_policy so runtime scheduling cannot
+      // submit steps larger than the capped workspace.
+      serving_policy->CapStepRows(setup_caps.front().max_step_rows,
+                                  setup_caps.front().max_prompt_step_rows);
+      auto capped_measured = ComponentSetupShapes(
+          hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
+          options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
+          options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
+          pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding,
+          options.bidirectional_spans,
+          pre_admitted->model.pipeline == spec::PipelineKind::kDecision);
+      if (!capped_measured) return Error(capped_measured.error());
+      setup = std::move(*capped_measured);
+    }
     std::uint64_t total_state_bytes = 0;
     for (const auto& layout : hold->layouts) {
       std::uint64_t stage_bytes = 0;

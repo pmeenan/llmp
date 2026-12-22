@@ -128,7 +128,9 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
     EXPECT_EQ(k::GemvKernel(cb, 4, false, 0, 0), nullptr);
     EXPECT_EQ(k::ReconstructKernel(cb, 4), nullptr);
   }
-  for (const int bits : {1, 5, 6, 7, 8}) EXPECT_EQ(k::GemvKernel(2, bits, false, 0, 0), nullptr);
+  // Pre-M4 E4 added mul1 1-bit (bits=1, cb=2, half_bit=false) to kGemvVariants.
+  EXPECT_NE(k::GemvKernel(2, 1, false, 0, 0), nullptr);
+  for (const int bits : {5, 6, 7, 8}) EXPECT_EQ(k::GemvKernel(2, bits, false, 0, 0), nullptr);
   for (const int bits : {0, 9}) EXPECT_EQ(k::GemmKernel(2, bits, 2, false), nullptr);
   EXPECT_EQ(k::GemvKernel(1, 4, false, 2, 0), nullptr);
   // The three Hadamard variants the linear launches, and no other.

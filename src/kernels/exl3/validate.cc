@@ -1254,4 +1254,226 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   return {};
 }
 
+bool IsValidMul1K2(int k2) {
+  switch (k2) {
+    case 2:
+    case 3:
+    case 4:
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+    case 14:
+    case 16:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::expected<void, KernelFailure> CheckMixedMul1Rates(std::span<const std::uint8_t> g,
+                                                       std::span<const std::uint8_t> u,
+                                                       std::span<const std::uint8_t> d,
+                                                       bool require_gu_equal) {
+  if (g.empty() || g.size() != u.size() || g.size() != d.size())
+    return Rejected("mixed EXL3 mul1: invalid or mismatched expert K2 span sizes");
+  for (std::size_t e = 0; e < g.size(); ++e) {
+    if (!IsValidMul1K2(g[e]) || !IsValidMul1K2(u[e]) || !IsValidMul1K2(d[e]))
+      return Rejected(std::format("mixed EXL3 mul1: unsupported K2 ({}, {}, {}) at expert {}", g[e],
+                                  u[e], d[e], e));
+    if (require_gu_equal && g[e] != u[e])
+      return Rejected(std::format(
+          "mixed EXL3 PromptMoE: unequal gate/up K2 ({} != {}) at expert {}", g[e], u[e], e));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMoeCoopMixed(const MoeCoopMixedOperands& o) {
+  if (o.experts < 1 || o.experts > kMaxRoutedExperts || o.tokens < 1 ||
+      o.tokens > kMoeCoopMaxTokens || o.used < 1 || o.used > 32)
+    return Rejected("mixed EXL3 MoeCoop: invalid expert/token/used count");
+  if (o.width < kHadamardBlock || o.hidden < kHadamardBlock || o.width > kMaxDimension ||
+      o.hidden > kMaxDimension || o.width % kHadamardBlock != 0 || o.hidden % kHadamardBlock != 0)
+    return Rejected("mixed EXL3 MoeCoop: width and hidden must be multiples of 128");
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
+  if (lw < 1 || lw > o.width || lw % 4 != 0 || lf < 1 || lf > o.hidden)
+    return Rejected("mixed EXL3 MoeCoop: invalid logical dimensions");
+  if (o.act != 0 && o.act != 1 && o.act != 3 && o.act != 6)
+    return Rejected("mixed EXL3 MoeCoop: unsupported activation");
+  const std::uint64_t slots =
+      static_cast<std::uint64_t>(o.tokens) * static_cast<std::uint64_t>(o.used);
+  if (o.slots_max < static_cast<int>(slots) || o.slots_max > kMoeCoopMaxSlots)
+    return Rejected("mixed EXL3 MoeCoop: invalid slots_max");
+  for (int j = 0; j < 3; ++j) {
+    if (o.trellis_ptrs[j] == 0 || o.suh_ptrs[j] == 0 || o.svh_ptrs[j] == 0 || o.expert_k2[j] == 0)
+      return Rejected("mixed EXL3 MoeCoop: missing per-expert pointer table or K2 array");
+    if (o.trellis_ptrs[j] % 8 != 0 || o.suh_ptrs[j] % 8 != 0 || o.svh_ptrs[j] % 8 != 0)
+      return Rejected("mixed EXL3 MoeCoop: pointer table alignment");
+  }
+  if (o.expert_k2_host[0].size() != static_cast<std::size_t>(o.experts) ||
+      o.expert_k2_host[1].size() != static_cast<std::size_t>(o.experts) ||
+      o.expert_k2_host[2].size() != static_cast<std::size_t>(o.experts))
+    return Rejected("mixed EXL3 MoeCoop: host K2 spans required and must match experts");
+  if (auto ok = CheckMixedMul1Rates(o.expert_k2_host[0], o.expert_k2_host[1], o.expert_k2_host[2],
+                                    /*require_gu_equal=*/false);
+      !ok)
+    return ok;
+  const std::uint64_t w = static_cast<std::uint64_t>(o.width);
+  const std::uint64_t f = static_cast<std::uint64_t>(o.hidden);
+  const std::uint64_t s = static_cast<std::uint64_t>(o.slots_max);
+  const std::uint64_t t = static_cast<std::uint64_t>(o.tokens);
+  const std::uint64_t e = static_cast<std::uint64_t>(o.experts);
+  const std::uint64_t min_ctr_bytes =
+      ((s * (f / 128U)) + (t * (w / 128U)) + 2U + (s + 1U) + s) * 4U;
+  if (o.ctr_bytes < min_ctr_bytes)
+    return Rejected(std::format("mixed EXL3 MoeCoop: counter scratch {} < {} bytes", o.ctr_bytes,
+                                min_ctr_bytes));
+  const Range x{"x", o.x, t * static_cast<std::uint64_t>(lw) * (o.x_is_f32 ? 4U : 2U)};
+  const Range ids{"ids", o.ids, slots * 4U};
+  const Range weights{"weights", o.weights, slots * 4U};
+  const Range y{"y", o.y, t * static_cast<std::uint64_t>(lw) * 4U};
+  const std::array<Range, 7> scratch{{
+      {"had_g", o.had_g, s * w * 2U},
+      {"had_u", o.had_u, s * w * 2U},
+      {"gu_g", o.gu_g, s * f * 4U},
+      {"gu_u", o.gu_u, s * f * 4U},
+      {"act_out", o.act_out, s * f * 2U},
+      {"d_out", o.d_out, s * w * 4U},
+      {"ctr", o.ctr, o.ctr_bytes},
+  }};
+  const std::array<Range, 12> meta{{
+      {"trellis_g", o.trellis_ptrs[0], e * 8U},
+      {"trellis_u", o.trellis_ptrs[1], e * 8U},
+      {"trellis_d", o.trellis_ptrs[2], e * 8U},
+      {"suh_g", o.suh_ptrs[0], e * 8U},
+      {"suh_u", o.suh_ptrs[1], e * 8U},
+      {"suh_d", o.suh_ptrs[2], e * 8U},
+      {"svh_g", o.svh_ptrs[0], e * 8U},
+      {"svh_u", o.svh_ptrs[1], e * 8U},
+      {"svh_d", o.svh_ptrs[2], e * 8U},
+      {"k2_g", o.expert_k2[0], e},
+      {"k2_u", o.expert_k2[1], e},
+      {"k2_d", o.expert_k2[2], e},
+  }};
+  for (const Range& r : {x, y}) {
+    if (auto ok = CheckRange(r, 16); !ok) return ok;
+  }
+  for (const Range& r : {ids, weights}) {
+    if (auto ok = CheckRange(r, 4); !ok) return ok;
+  }
+  for (const Range& r : scratch) {
+    if (auto ok = CheckRange(r, 16); !ok) return ok;
+  }
+  for (std::size_t i = 0; i < 9; ++i) {
+    if (auto ok = CheckRange(meta[i], 8); !ok) return ok;
+  }
+  for (std::size_t i = 9; i < 12; ++i) {
+    if (auto ok = CheckRange(meta[i], 1); !ok) return ok;
+  }
+  std::vector<Range> written(scratch.begin(), scratch.end());
+  written.push_back(y);
+  for (std::size_t i = 0; i < written.size(); ++i) {
+    for (std::size_t j = i + 1; j < written.size(); ++j)
+      if (Overlap(written[i], written[j]))
+        return Rejected(
+            std::format("mixed EXL3 MoeCoop: {} overlaps {}", written[i].name, written[j].name));
+    if (auto ok = Disjoint(written[i], {x, ids, weights}); !ok) return ok;
+    for (const Range& m : meta)
+      if (Overlap(written[i], m))
+        return Rejected(std::format("mixed EXL3 MoeCoop: {} overlaps {}", written[i].name, m.name));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMoeFusedMixed(const MoeFusedMixedOperands& o) {
+  if (o.experts < 1 || o.experts > kPromptMaxExperts || o.tokens < 1 || o.used < 1)
+    return Rejected("mixed EXL3 PromptMoE: invalid expert/token/used count");
+  if (o.width < kHadamardBlock || o.hidden < kHadamardBlock || o.width > kMaxDimension ||
+      o.hidden > kMaxDimension || o.width % kHadamardBlock != 0 || o.hidden % kHadamardBlock != 0)
+    return Rejected("mixed EXL3 PromptMoE: width and hidden must be multiples of 128");
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
+  if (lw < 1 || lw > o.width || lf < 1 || lf > o.hidden)
+    return Rejected("mixed EXL3 PromptMoE: invalid logical dimensions");
+  if (o.act != 0 && o.act != 1 && o.act != 3 && o.act != 6)
+    return Rejected("mixed EXL3 PromptMoE: unsupported activation");
+  const std::uint64_t a = static_cast<std::uint64_t>(o.tokens) * static_cast<std::uint64_t>(o.used);
+  const std::uint64_t e = static_cast<std::uint64_t>(o.experts);
+  if (a > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))
+    return Rejected("mixed EXL3 PromptMoE: assignment count exceeds limit");
+  const int min_items = static_cast<int>((a + (63U * std::min(a, e))) / 64U);
+  if (o.prompt_item_cap < min_items || o.prompt_item_cap > 65535)
+    return Rejected(std::format("mixed EXL3 PromptMoE: prompt_item_cap {} outside [{}, 65535]",
+                                o.prompt_item_cap, min_items));
+  for (int j = 0; j < 3; ++j) {
+    if (o.expert_k2[j] == 0) return Rejected("mixed EXL3 PromptMoE: missing expert_k2 array");
+  }
+  if (o.expert_k2_host[0].size() != static_cast<std::size_t>(o.experts) ||
+      o.expert_k2_host[1].size() != static_cast<std::size_t>(o.experts) ||
+      o.expert_k2_host[2].size() != static_cast<std::size_t>(o.experts))
+    return Rejected("mixed EXL3 PromptMoE: host K2 spans required and must match experts");
+  if (auto ok = CheckMixedMul1Rates(o.expert_k2_host[0], o.expert_k2_host[1], o.expert_k2_host[2],
+                                    /*require_gu_equal=*/true);
+      !ok)
+    return ok;
+  const std::uint64_t t = static_cast<std::uint64_t>(o.tokens);
+  const Range x{"x", o.x, t * static_cast<std::uint64_t>(o.width) * 2U};
+  const Range y{"y", o.y, t * static_cast<std::uint64_t>(lw) * 4U};
+  const Range count{"count", o.count, (e + 1U) * 8U};
+  const Range slot_base{"slot_base", o.slot_base, e * 8U};
+  const Range token_sorted{"token_sorted", o.token_sorted, a * 8U};
+  const Range weight_sorted{"weight_sorted", o.weight_sorted, a * 2U};
+  const Range tables{"tables", o.tables, 9U * e * 8U};
+  const Range order{"order", o.order, o.order != 0 ? e * 4U : 0U};
+  const std::array<Range, 3> k2_ranges{{
+      {"k2_g", o.expert_k2[0], e},
+      {"k2_u", o.expert_k2[1], e},
+      {"k2_d", o.expert_k2[2], e},
+  }};
+  const std::array<Range, 5> scratch{{
+      {"prompt_xgu", o.prompt_xgu, MoeFusedPromptXguBytes(o.tokens, o.used, o.width)},
+      {"prompt_xd", o.prompt_xd, MoeFusedPromptXdBytes(o.tokens, o.used, o.hidden)},
+      {"prompt_items", o.prompt_items, static_cast<std::uint64_t>(o.prompt_item_cap) * 16U},
+      {"prompt_waves", o.prompt_waves, 256U},
+      {"prompt_counts", o.prompt_counts, 256U},
+  }};
+  for (const Range& r : {x, y, tables}) {
+    if (auto ok = CheckRange(r, 16); !ok) return ok;
+  }
+  for (const Range& r : {count, slot_base, token_sorted}) {
+    if (auto ok = CheckRange(r, 8); !ok) return ok;
+  }
+  if (auto ok = CheckRange(weight_sorted, 2); !ok) return ok;
+  if (o.order != 0) {
+    if (auto ok = CheckRange(order, 4); !ok) return ok;
+  }
+  for (const Range& r : k2_ranges) {
+    if (auto ok = CheckRange(r, 1); !ok) return ok;
+  }
+  for (const Range& r : scratch) {
+    if (auto ok = CheckRange(r, 16); !ok) return ok;
+  }
+  std::vector<Range> written(scratch.begin(), scratch.end());
+  written.push_back(y);
+  for (std::size_t i = 0; i < written.size(); ++i) {
+    for (std::size_t j = i + 1; j < written.size(); ++j)
+      if (Overlap(written[i], written[j]))
+        return Rejected(
+            std::format("mixed EXL3 PromptMoE: {} overlaps {}", written[i].name, written[j].name));
+    if (auto ok = Disjoint(written[i], {x, count, slot_base, token_sorted, weight_sorted, tables});
+        !ok)
+      return ok;
+    if (o.order != 0 && Overlap(written[i], order))
+      return Rejected(std::format("mixed EXL3 PromptMoE: {} overlaps order", written[i].name));
+    for (const Range& k2 : k2_ranges)
+      if (Overlap(written[i], k2))
+        return Rejected(
+            std::format("mixed EXL3 PromptMoE: {} overlaps {}", written[i].name, k2.name));
+  }
+  return {};
+}
+
 }  // namespace llmp::kernels::exl3

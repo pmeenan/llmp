@@ -1680,6 +1680,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
   if (options_.selected_source != nullptr && d.format.encoding == Encoding::kExl3Trellis &&
       d.format.layout == format::Layout::kExl3Tiles && matrices >= 1 && slots == 0 &&
       (!w.ref.expert_array || !in_.addresses.expert_part)) {
+    if (w.ref.expert_array && options_.expert_stride &&
+        options_.expert_stride(w.ref) == std::numeric_limits<std::uint64_t>::max()) {
+      return Refused(
+          "heterogeneous variable-stride EXL3 expert arrays cannot use the uniform tiles "
+          "fallback");
+    }
     auto one = d.format;
     one.shape.rank = 2;
     one.shape.ne[2] = one.shape.ne[3] = 1;
@@ -1711,8 +1717,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
         return Refused("split expert part is missing or duplicated");
       const auto binding = in_.addresses.expert_part(w.ref.stage, named->first);
       std::uint64_t part_bytes = 0;
-      if (!binding || binding->format != one || binding->role != e.role ||
-          binding->pitch < e.readable || binding->pitch > INT64_MAX ||
+      if (!binding || !binding->slice_addresses.empty() ||
+          binding->pitch == std::numeric_limits<std::uint64_t>::max() || binding->format != one ||
+          binding->role != e.role || binding->pitch < e.readable || binding->pitch > INT64_MAX ||
           __builtin_mul_overflow(static_cast<std::uint64_t>(matrices - 1), binding->pitch,
                                  &part_bytes) ||
           __builtin_add_overflow(part_bytes, e.readable, &part_bytes) ||

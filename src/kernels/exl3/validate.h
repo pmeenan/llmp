@@ -116,9 +116,10 @@ inline constexpr std::array kCompiledVariants{
 inline constexpr std::array kGemvVariants{
     Variant{2, format::Codebook::kMcg},        Variant{3, format::Codebook::kMcg},
     Variant{4, format::Codebook::kMcg},        Variant{4, format::Codebook::k3Inst},
-    Variant{2, format::Codebook::kMul1},       Variant{3, format::Codebook::kMul1},
-    Variant{4, format::Codebook::kMul1},       Variant{1, format::Codebook::kMul1, true},
-    Variant{2, format::Codebook::kMul1, true}, Variant{3, format::Codebook::kMul1, true}};
+    Variant{1, format::Codebook::kMul1},       Variant{2, format::Codebook::kMul1},
+    Variant{3, format::Codebook::kMul1},       Variant{4, format::Codebook::kMul1},
+    Variant{1, format::Codebook::kMul1, true}, Variant{2, format::Codebook::kMul1, true},
+    Variant{3, format::Codebook::kMul1, true}};
 bool RateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
 bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
 // The format enum deliberately has no numeric relationship to upstream's cb.
@@ -353,6 +354,72 @@ struct MoeCoopOperands {
 inline constexpr int kMoeCoopMaxTokens = 32;
 inline constexpr int kMoeCoopMaxSlots = 256;
 std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& operands);
+
+// Mixed-K2 mul1 (cb=2) host-rate validation: only K2 = 2*bits+half in
+// {2,3,4,5,6,7,8,10,12,14,16} are instantiated in the mixed kernels.
+bool IsValidMul1K2(int k2);
+std::expected<void, KernelFailure> CheckMixedMul1Rates(std::span<const std::uint8_t> g,
+                                                       std::span<const std::uint8_t> u,
+                                                       std::span<const std::uint8_t> d,
+                                                       bool require_gu_equal);
+
+// Mixed-K2 mul1 (cb=2) decode MoE: heterogeneous per-expert pointer tables
+// (g/u/d x trellis/suh/svh in `tables`) and per-expert K2 = 2*bits+half arrays.
+struct MoeCoopMixedOperands {
+  // NOLINTBEGIN(modernize-avoid-c-arrays): mirrors MoeCoopOperands.
+  std::uint64_t trellis_ptrs[3]{}, suh_ptrs[3]{}, svh_ptrs[3]{};
+  std::uint64_t expert_k2[3]{};
+  // NOLINTEND(modernize-avoid-c-arrays)
+  // Optional host mirror of expert_k2 arrays; when non-empty, CheckMoeCoopMixed
+  // verifies size == experts and every K2 is a compiled mul1 rate.
+  std::array<std::span<const std::uint8_t>, 3> expert_k2_host{};
+  int experts = 0;
+  int width = 0;
+  int hidden = 0;
+  int logical_width = 0;
+  int logical_hidden = 0;
+  int used = 0, tokens = 0;
+  int act = 0;
+  float act_limit = 0.0F;
+  std::uint64_t x = 0;
+  bool x_is_f32 = false;
+  std::uint64_t ids = 0;      // int32 [tokens, used]
+  std::uint64_t weights = 0;  // fp32 [tokens, used]
+  std::uint64_t y = 0;
+  // Scratch.
+  std::uint64_t had_g = 0, had_u = 0, gu_g = 0, gu_u = 0, act_out = 0, d_out = 0, ctr = 0;
+  std::uint64_t ctr_bytes = 0;
+  int slots_max = 0;
+};
+std::expected<void, KernelFailure> CheckMoeCoopMixed(const MoeCoopMixedOperands& operands);
+
+// Mixed-K2 mul1 (cb=2) prefill PromptMoE: heterogeneous per-expert pointer
+// tables (`tables`: 9 * experts int64 entries) and per-expert K2 arrays.
+struct MoeFusedMixedOperands {
+  // NOLINTBEGIN(modernize-avoid-c-arrays): mirrors MoeFusedOperands.
+  std::uint64_t expert_k2[3]{};
+  // NOLINTEND(modernize-avoid-c-arrays)
+  // Optional host mirror of expert_k2 arrays; when non-empty, CheckMoeFusedMixed
+  // verifies size == experts, every K2 is valid, and g[e] == u[e].
+  std::array<std::span<const std::uint8_t>, 3> expert_k2_host{};
+  int experts = 0;
+  int width = 0;
+  int hidden = 0;
+  int logical_width = 0;
+  int logical_hidden = 0;
+  int used = 0, tokens = 0;
+  int act = 0;
+  float act_limit = 0.0F;
+  std::uint64_t x = 0;  // F16 [tokens, width]
+  std::uint64_t count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0, tables = 0;
+  std::uint64_t order = 0;
+  std::uint64_t prompt_xgu = 0, prompt_xd = 0, prompt_items = 0, prompt_waves = 0,
+                prompt_counts = 0;
+  int prompt_item_cap = 0;
+  std::uint64_t y = 0;
+  bool accumulate_out = false;
+};
+std::expected<void, KernelFailure> CheckMoeFusedMixed(const MoeFusedMixedOperands& operands);
 
 // ExLlamaV3's fused prefill MoE (llmp_exl3_kernels.h MoeFusedLaunch, patch
 // 0011) over the same weights and routing as MoeCoopOperands, for any token

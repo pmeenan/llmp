@@ -97,4 +97,22 @@ ResidencyBudget ResolveStartupResidencyBudget(const ResidencyBudgetInputs& input
   return {.budget = budget, .fixed_bytes = inputs.fixed_catalog_bytes};
 }
 
+std::uint32_t SelectStepRowsCap(std::uint32_t requested_rows, std::uint64_t weights_bytes,
+                                std::uint64_t node_budget, std::uint32_t min_rows) {
+  // Only cap tight-headroom resident fits (85% < weights <= budget). Paged /
+  // partial-eviction models whose stored weights exceed the domain budget are
+  // never throttled here.
+  if (node_budget == 0 || weights_bytes > node_budget) return requested_rows;
+  // Exact 85% check: weights_bytes > node_budget * 17 / 20 without overflow.
+  const std::uint64_t q = node_budget / 20U;
+  const std::uint64_t r = node_budget % 20U;
+  const std::uint64_t threshold = (q * 17U) + ((r * 17U) / 20U);
+  if (weights_bytes <= threshold) return requested_rows;
+  const std::uint32_t cap = std::max(kTightHeadroomStepRowsCap, min_rows);
+  if (requested_rows == 0 || requested_rows > cap) {
+    return cap;
+  }
+  return requested_rows;
+}
+
 }  // namespace llmp::runtime

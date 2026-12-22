@@ -415,7 +415,7 @@ const Mapping& DsparkMapping() { return kDsparkMapping; }
 
 namespace {
 
-constexpr std::array<std::string_view, 1> kSafetensorsContainers{"safetensors"};
+constexpr std::array<std::string_view, 2> kDsv41Containers{"safetensors", "exl3"};
 constexpr std::array<std::string_view, 1> kDsv41SourceArchitectures{"DeepseekV41ForCausalLM"};
 constexpr std::array kDsv41Codes = {
     LayerTypeCode{.value = 0, .type = 'w'},
@@ -522,13 +522,13 @@ constexpr std::array kDsv41Tensors = {
     Scales("layers.{layer}.attn.wo_a.scale", "attention", "out_a"),
     AnyPart("layers.{layer}.attn.wo_b.weight", "attention", "out_b"),
     Scales("layers.{layer}.attn.wo_b.scale", "attention", "out_b"),
-    OptionalPlain("layers.{layer}.attn.compressor.wkv.weight", "attention", "comp_kv", "cy"),
-    OptionalPlain("layers.{layer}.attn.compressor.wgate.weight", "attention", "comp_gate", "c"),
+    AnyPart("layers.{layer}.attn.compressor.wkv.weight", "attention", "comp_kv", "cy", true),
+    AnyPart("layers.{layer}.attn.compressor.wgate.weight", "attention", "comp_gate", "c", true),
     OptionalPlain("layers.{layer}.attn.compressor.norm.weight", "attention", "comp_norm", "cy"),
     AnyPart("layers.{layer}.attn.indexer.wq_b.weight", "attention", "idx_q", "cy", true),
     Scales("layers.{layer}.attn.indexer.wq_b.scale", "attention", "idx_q", "cy"),
     OptionalPlain("layers.{layer}.attn.indexer.weights_proj.weight", "attention", "idx_proj", "cy"),
-    OptionalPlain("layers.{layer}.attn.indexer.wk.weight", "attention", "idx_kv", "cy"),
+    AnyPart("layers.{layer}.attn.indexer.wk.weight", "attention", "idx_kv", "cy", true),
     OptionalPlain("layers.{layer}.attn.indexer.k_norm.weight", "attention", "idx_norm", "cy"),
     Plain("layers.{layer}.hc_ffn_fn", "ffn_mix", "fn"),
     Plain("layers.{layer}.hc_ffn_base", "ffn_mix", "base"),
@@ -556,7 +556,7 @@ constexpr std::array kDsv41Tensors = {
     AnyPart("layers.{layer}.ffn.shared_experts.w2.weight", "moe", "down"),
     Scales("layers.{layer}.ffn.shared_experts.w2.scale", "moe", "down"),
     Plain("norm.weight", "output_mix", "post_norm"),
-    Plain("head.weight", "output", "weight"),
+    AnyPart("head.weight", "output", "weight"),
 };
 
 constexpr std::array kDsv41Params = {
@@ -756,6 +756,10 @@ constexpr std::array kDsv41Auxiliary{
     AuxiliaryNamespace{"transformers_version", "checkpoint exporter provenance"},
     AuxiliaryNamespace{"quantization_config.", "HF quantization config"},
     AuxiliaryNamespace{"vision_config.", "on-demand vision tower stage"},
+    AuxiliaryNamespace{"eaq_external_engram", "Mia EXL3 external Engram flag"},
+    AuxiliaryNamespace{"eaq_mtp_included", "Mia EXL3 MTP inclusion flag"},
+    AuxiliaryNamespace{"eaq_text_only", "Mia EXL3 text-only flag"},
+    AuxiliaryNamespace{"eaq_vision_included", "Mia EXL3 vision inclusion flag"},
     AuxiliaryNamespace{"text_config.model_type", "text stage family identifier"},
     AuxiliaryNamespace{"text_config.vocab_size", "the vocabulary stated by embed.weight",
                        "embed.weight", 1},
@@ -819,6 +823,8 @@ constexpr std::array kDsv41Aliases{
     TensorAlias{"layers.{layer}.ffn.experts.{expert}.w1.scale", "blk.{layer}.ffn_gate_exps.scale"},
     TensorAlias{"layers.{layer}.ffn.experts.{expert}.w3.scale", "blk.{layer}.ffn_up_exps.scale"},
     TensorAlias{"layers.{layer}.ffn.experts.{expert}.w2.scale", "blk.{layer}.ffn_down_exps.scale"},
+    TensorAlias{"layers.{layer}.attn.wo_a.slice.{expert}.weight",
+                "layers.{layer}.attn.wo_a.weight"},
 };
 
 constexpr Mapping kDsv41Mapping{
@@ -836,7 +842,7 @@ constexpr Mapping kDsv41Mapping{
     .tensors = kDsv41Tensors,
     .params = kDsv41Params,
     .serving = &kServingV41,
-    .containers = kSafetensorsContainers,
+    .containers = kDsv41Containers,
     .tensor_aliases = kDsv41Aliases,
     .auxiliary = kDsv41Auxiliary,
     .lists = kDsv41Lists,
@@ -908,7 +914,11 @@ constexpr std::array kDsparkV41Tensors = {
     AnyPart("mtp.{layer}.ffn.shared_experts.w2.weight", "moe", "down"),
     Scales("mtp.{layer}.ffn.shared_experts.w2.scale", "moe", "down"),
     Plain("mtp.2.norm.weight", "output_mix", "post_norm"),
-    TensorRule{.pattern = "head.weight", .slot = "output", .role = "weight", .target = true},
+    TensorRule{.pattern = "head.weight",
+               .slot = "output",
+               .role = "weight",
+               .target = true,
+               .any_part = true},
     Plain("mtp.2.markov_head.embed.weight", "output", "markov_w1"),
     Plain("mtp.2.markov_head.head.weight", "output", "markov_w2"),
     TensorRule{.pattern = "mtp.2.confidence_head.proj.weight", .slot = "output", .unbound = true},
@@ -1012,6 +1022,9 @@ constexpr std::array kDsparkV41Aliases{
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w1.scale", "blk.{layer}.ffn_gate_exps.scale"},
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w3.scale", "blk.{layer}.ffn_up_exps.scale"},
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w2.scale", "blk.{layer}.ffn_down_exps.scale"},
+    TensorAlias{"mtp.{layer}.attn.wo_a.slice.{expert}.weight", "mtp.{layer}.attn.wo_a.weight"},
+    TensorAlias{"mtp.2.markov_head.markov_w1.weight", "mtp.2.markov_head.embed.weight"},
+    TensorAlias{"mtp.2.markov_head.markov_w2.weight", "mtp.2.markov_head.head.weight"},
 };
 
 constexpr std::array kDsparkV41Auxiliary{
@@ -1025,6 +1038,10 @@ constexpr std::array kDsparkV41Auxiliary{
     AuxiliaryNamespace{"transformers_version", "checkpoint exporter provenance"},
     AuxiliaryNamespace{"quantization_config.", "HF quantization config"},
     AuxiliaryNamespace{"vision_config.", "on-demand vision tower stage"},
+    AuxiliaryNamespace{"eaq_external_engram", "Mia EXL3 external Engram flag"},
+    AuxiliaryNamespace{"eaq_mtp_included", "Mia EXL3 MTP inclusion flag"},
+    AuxiliaryNamespace{"eaq_text_only", "Mia EXL3 text-only flag"},
+    AuxiliaryNamespace{"eaq_vision_included", "Mia EXL3 vision inclusion flag"},
     AuxiliaryNamespace{"text_config.model_type", "text stage family identifier"},
     AuxiliaryNamespace{"text_config.vocab_size", "target vocabulary size"},
     AuxiliaryNamespace{"text_config.num_hidden_layers", "target trunk layer count"},
@@ -1082,7 +1099,7 @@ constexpr Mapping kDsparkV41Mapping{
     .reads = kDsparkV41Reads,
     .policies = kDsparkV41Policies,
     .draft = &kDsparkV41Draft,
-    .containers = kSafetensorsContainers,
+    .containers = kDsv41Containers,
     .tensor_aliases = kDsparkV41Aliases,
     .auxiliary = kDsparkV41Auxiliary,
     .extended_components = true,

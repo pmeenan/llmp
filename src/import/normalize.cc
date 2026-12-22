@@ -2048,6 +2048,20 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         for (std::size_t d = 0; d < tensor.dims.size(); ++d)
           if (tensor.dims[d] != tensor.format.shape.ne[tensor.dims.size() - 1 - d])
             return Bad("EXL3 dense tensor shape disagrees with its format", ItemKind::kTensor, i);
+      } else if (tensor.external_row_table && tensor.format.encoding == format::Encoding::kMxfp8 &&
+                 tensor.format.layout == format::Layout::kSplit) {
+        const auto k = tensor.format.shape.ne[0];
+        const auto n = tensor.format.shape.ne[1];
+        const bool ok =
+            tensor.format.shape.rank == 2 && k % 32U == 0U &&
+            ((tensor.part == format::PartRole::kCodes && tensor.dtype == "F8_E4M3" &&
+              tensor.dims == std::vector<std::uint64_t>{n, k}) ||
+             (tensor.part == format::PartRole::kBlockScales && tensor.dtype == "F8_E8M0" &&
+              tensor.dims == std::vector<std::uint64_t>{n, k / 32U}));
+        if (!ok) {
+          return Bad("EXL3 external MXFP8 Engram table disagrees with its format",
+                     ItemKind::kTensor, i);
+        }
       } else {
         const auto bits = tensor.format.params.k_bits;
         const auto k = tensor.format.shape.ne[0];

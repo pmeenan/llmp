@@ -493,8 +493,9 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
          r.part != format::PartRole::kTensorScale && r.part != format::PartRole::kBiases &&
          r.part != format::PartRole::kZeros && r.part != format::PartRole::kInputOrder) ||
         (container == "exl3" && r.part != format::PartRole::kData &&
-         r.part != format::PartRole::kCodes && r.part != format::PartRole::kInputSigns &&
-         r.part != format::PartRole::kOutputSigns && r.part != format::PartRole::kCodebookMarker) ||
+         r.part != format::PartRole::kCodes && r.part != format::PartRole::kBlockScales &&
+         r.part != format::PartRole::kInputSigns && r.part != format::PartRole::kOutputSigns &&
+         r.part != format::PartRole::kCodebookMarker) ||
         (container == "fitq" && r.part != format::PartRole::kData &&
          r.part != format::PartRole::kCodes && r.part != format::PartRole::kBlockScales &&
          r.part != format::PartRole::kTensorScale && r.part != format::PartRole::kBiases &&
@@ -522,7 +523,12 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     } else if (a.stage_layer) {
       bad_alias = !a.source.contains(spec::kLayerField) || a.canonical.contains(spec::kLayerField);
     } else {
-      bad_alias = !SameShape(a.source, a.canonical);
+      const bool exl3_sliced_projection =
+          std::ranges::contains(table.containers, std::string_view("exl3")) &&
+          a.source.contains(".slice." + std::string(spec::kExpertField)) &&
+          a.source.contains(spec::kLayerField) == a.canonical.contains(spec::kLayerField) &&
+          !a.canonical.contains(spec::kExpertField) && !a.canonical.contains(spec::kShardField);
+      bad_alias = !SameShape(a.source, a.canonical) && !exl3_sliced_projection;
     }
     if (!nd::Pattern(a.source) || bad_alias) return Invalid();
     std::size_t matches = 0;

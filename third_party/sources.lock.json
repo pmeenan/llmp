@@ -573,9 +573,13 @@
         {
           "path": "patches/exllamav3/0037-llmp-exl3-capability-gating.patch",
           "sha256": "5bb7baf0ae64a68a78c4809f2f8f8da38702959bbd1fada33fff793f4f4a791a"
+        },
+        {
+          "path": "patches/exllamav3/0038-llmp-exl3-mixed-mul1-k1-gemv.patch",
+          "sha256": "bb26e7cdd6739c1bbd7c327c84d5db879f459e3cee2bdf5e70a52ac79677074e"
         }
       ],
-      "tree_sha256": "5661d4c481d18a7577739ca401655a99ff5013348328859083f85e9c2a04ddb0",
+      "tree_sha256": "d49a6f08d6a92897d488e9aed89ca254c871db26bb5dc6cd9ce9470b9927bc32",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

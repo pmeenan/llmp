@@ -280,6 +280,34 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       set(*marker, PartRole::kCodebookMarker);
     }
   }
+  // Pair external MXFP8 Engram embedding tables (`embed.weight` F8_E4M3 +
+  // `embed.scale` F8_E8M0, 1 scale per 32 inputs) attached via external_engram.json.
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (!tensors[i].external_row_table || !tensors[i].name.ends_with(".engram.embed.weight")) {
+      continue;
+    }
+    const std::string stem =
+        tensors[i].name.substr(0, tensors[i].name.size() - std::string_view(".weight").size());
+    const auto scale_idx = find(stem + ".scale");
+    if (!scale_idx) continue;
+    const Tensor& w = tensors[i];
+    const Tensor& s = tensors[*scale_idx];
+    if (!s.external_row_table) continue;
+    if (w.dtype == "F8_E4M3" && s.dtype == "F8_E8M0" && w.dims.size() == 2 && s.dims.size() == 2 &&
+        w.dims[0] == s.dims[0] && w.dims[1] % 32U == 0U && s.dims[1] == w.dims[1] / 32U) {
+      const format::TensorFormat f{.encoding = Encoding::kMxfp8,
+                                   .layout = format::Layout::kSplit,
+                                   .shape = {.ne = {w.dims[1], w.dims[0], 1, 1}, .rank = 2}};
+      if (const auto parts = format::PartsOf(f);
+          parts && parts->Find(PartRole::kCodes)->bytes == w.extent.bytes &&
+          parts->Find(PartRole::kBlockScales)->bytes == s.extent.bytes) {
+        tensors[i].format = f;
+        tensors[i].part = PartRole::kCodes;
+        tensors[*scale_idx].format = f;
+        tensors[*scale_idx].part = PartRole::kBlockScales;
+      }
+    }
+  }
   return {};
 }
 

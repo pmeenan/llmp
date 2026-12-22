@@ -286,9 +286,9 @@ constexpr std::string_view kAcceptsText =
     "1 to 65,536 rows, the trellis and "
     "rows times k and n within int";
 constexpr std::string_view kAcceptsGemvText =
-    "; selectable for the build's SASS architectures, mcg (CB=1) or mul1 (CB=2) at K = 2, 3 or 4 "
-    "or 3inst (CB=0) at K = 4, k and n from 128 to 2^19, 1 to 8 rows, the trellis and rows times k "
-    "and n within int";
+    "; selectable for the build's SASS architectures, mcg (CB=1) at K = 2, 3 or 4, mul1 (CB=2) at "
+    "K = 1, 1.5, 2, 2.5, 3, 3.5 or 4, or 3inst (CB=0) at K = 4, k and n from 128 to 2^19, 1 to 8 "
+    "rows, the trellis and rows times k and n within int";
 constexpr std::string_view kAcceptsMultiText =
     "; selectable for the build's SASS architectures, two trellises of one rate and codebook "
     "(mcg/CB=1, 3inst/CB=0 or mul1/CB=2 at K = 1 through 8), k and n from 128 "

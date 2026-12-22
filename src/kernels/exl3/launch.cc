@@ -1033,6 +1033,136 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   return {};
 }
 
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeCoopMixed(int width) {
+  if (width < kHadamardBlock || width > kMaxDimension || width % kHadamardBlock != 0)
+    return Rejected("mixed EXL3 MoeCoop: width must be a positive multiple of 128");
+  const int status = llmp_exl3::MoeCoopMixedPrepare(width);
+  if (status != 0) {
+    (void)cudaGetLastError();
+    return Rejected(
+        "the mixed-K2 mul1 MoeCoop kernels are not compiled or refused their shared memory");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchContext::MoeCoopMixed(const MoeCoopMixedOperands& o) {
+  if (auto checked = CheckMoeCoopMixed(o); !checked) return checked;
+  if ((features_ & execution::kF16Mma) == 0U)
+    return Rejected("mixed-K2 mul1 MoeCoop requires F16 MMA support");
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
+  llmp_exl3::MoeCoopArgs a;
+  // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
+  a.x = o.x_is_f32 ? nullptr : Pointer(o.x);
+  a.x_f32 = o.x_is_f32 ? static_cast<const float*>(Pointer(o.x)) : nullptr;
+  a.x_is_f32 = o.x_is_f32;
+  a.x_stride = lw;
+  a.sel = static_cast<const int*>(Pointer(o.ids));
+  a.rw = static_cast<const float*>(Pointer(o.weights));
+  a.bsz = o.tokens;
+  a.topk = o.used;
+  a.H = lw;
+  a.Hi = o.width;
+  a.I = o.hidden;
+  a.I_logical = lf;
+  a.Ho = o.width;
+  a.H_out = lw;
+  a.g_trellis = reinterpret_cast<const std::int64_t*>(o.trellis_ptrs[0]);
+  a.g_suh = reinterpret_cast<const std::int64_t*>(o.suh_ptrs[0]);
+  a.g_svh = reinterpret_cast<const std::int64_t*>(o.svh_ptrs[0]);
+  a.u_trellis = reinterpret_cast<const std::int64_t*>(o.trellis_ptrs[1]);
+  a.u_suh = reinterpret_cast<const std::int64_t*>(o.suh_ptrs[1]);
+  a.u_svh = reinterpret_cast<const std::int64_t*>(o.svh_ptrs[1]);
+  a.d_trellis = reinterpret_cast<const std::int64_t*>(o.trellis_ptrs[2]);
+  a.d_suh = reinterpret_cast<const std::int64_t*>(o.suh_ptrs[2]);
+  a.d_svh = reinterpret_cast<const std::int64_t*>(o.svh_ptrs[2]);
+  a.n_local = o.experts;
+  a.act = o.act;
+  a.act_limit = o.act_limit;
+  a.had_g = Pointer(o.had_g);
+  a.had_u = Pointer(o.had_u);
+  a.gu_g = static_cast<float*>(Pointer(o.gu_g));
+  a.gu_u = static_cast<float*>(Pointer(o.gu_u));
+  a.act_out = Pointer(o.act_out);
+  a.d_out = static_cast<float*>(Pointer(o.d_out));
+  a.ctr = static_cast<int*>(Pointer(o.ctr));
+  a.slots_max = o.slots_max;
+  a.rows_max = o.tokens;
+  a.out = static_cast<float*>(Pointer(o.y));
+  a.out_stride = lw;
+  a.expert_k2_g = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[0]));
+  a.expert_k2_u = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[1]));
+  a.expert_k2_d = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[2]));
+  // NOLINTEND(performance-no-int-to-ptr)
+  const MoeCoopChoices choices = MoeCoopChoicesFor(features_);
+  const int status = llmp_exl3::MoeCoopMixedLaunch(
+      a, sm_count_,
+      llmp_exl3::MoeCoopDevice{.narrow_short_k = choices.narrow_short_k, .pdl = choices.pdl},
+      *stream);
+  if (status == 1) return End(Rejected("the mixed-K2 mul1 MoeCoop refused its launch arguments"));
+  return End(status == 0 ? std::expected<void, KernelFailure>{}
+                         : Fault("the mixed-K2 mul1 MoeCoop launch failed"));
+}
+
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeFusedMixed(int width,
+                                                                       int hidden) const {
+  const int status = llmp_exl3::MoeFusedMixedPrepare(width, hidden);
+  if (status != 0) {
+    (void)cudaGetLastError();
+    return Rejected(
+        "the mixed-K2 mul1 PromptMoE kernels are not compiled or refused their shared memory");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchContext::MoeFusedMixed(const MoeFusedMixedOperands& o) {
+  if (auto checked = CheckMoeFusedMixed(o); !checked) return checked;
+  if ((features_ & execution::kF16Mma) == 0U)
+    return Rejected("mixed-K2 mul1 PromptMoE requires F16 MMA support");
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
+  llmp_exl3::MoeFusedArgs a;
+  // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
+  a.x = Pointer(o.x);
+  a.count = reinterpret_cast<const std::int64_t*>(o.count);
+  a.token_sorted = reinterpret_cast<const std::int64_t*>(o.token_sorted);
+  a.weight_sorted = Pointer(o.weight_sorted);
+  a.slot_base = reinterpret_cast<const std::int64_t*>(o.slot_base);
+  a.tables = reinterpret_cast<const std::int64_t*>(o.tables);
+  a.order = o.order != 0 ? reinterpret_cast<const int*>(o.order) : nullptr;
+  a.tokens = o.tokens;
+  a.topk = o.used;
+  a.experts = o.experts;
+  a.H = o.width;
+  a.I = o.hidden;
+  a.H_logical = lw;
+  a.I_logical = lf;
+  a.act = o.act;
+  a.act_limit = o.act_limit;
+  a.out = Pointer(o.y);
+  a.prompt_xgu = Pointer(o.prompt_xgu);
+  a.prompt_xd = Pointer(o.prompt_xd);
+  a.prompt_items = Pointer(o.prompt_items);
+  a.prompt_waves = Pointer(o.prompt_waves);
+  a.prompt_counts = static_cast<int*>(Pointer(o.prompt_counts));
+  a.prompt_item_cap = o.prompt_item_cap;
+  a.accumulate_out = o.accumulate_out;
+  a.expert_k2_g = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[0]));
+  a.expert_k2_u = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[1]));
+  a.expert_k2_d = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[2]));
+  // NOLINTEND(performance-no-int-to-ptr)
+  const bool has_pdl = (features_ & execution::kPdl) != 0U;
+  bool direct_out = false;
+  const int status = llmp_exl3::MoeFusedMixedLaunch(a, sm_count_, *stream, has_pdl, &direct_out);
+  if (status == 1) return End(Rejected("the mixed-K2 mul1 PromptMoE refused its launch arguments"));
+  return End(status == 0 ? std::expected<void, KernelFailure>{}
+                         : Fault("the mixed-K2 mul1 PromptMoE launch failed"));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;

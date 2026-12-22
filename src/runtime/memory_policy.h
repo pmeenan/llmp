@@ -123,6 +123,19 @@ struct ResidencyBudgetInputs {
 
 ResidencyBudget ResolveStartupResidencyBudget(const ResidencyBudgetInputs& inputs);
 
+// Tight-headroom step-row cap for single-domain high-weight checkpoints (e.g.
+// Mia DeepSeek-V4.1 EXL3 at 107.571 GiB on a 121.70 GiB Spark): when
+// `0.85 * node_budget < weights_bytes <= node_budget`, cap `requested_rows` at
+// `max(kTightHeadroomStepRowsCap, min_rows)` so transient workspace + CUDA
+// graphs stay bounded without lowering `kUncountedMargin` (6.0 GiB) and without
+// dropping below bidirectional vision media-span requirements (`min_rows`).
+// Returns `requested_rows` unchanged when `node_budget == 0`,
+// `weights_bytes <= 0.85 * node_budget`, or `weights_bytes > node_budget`
+// (paged/overflow models).
+inline constexpr std::uint32_t kTightHeadroomStepRowsCap = 1024;
+std::uint32_t SelectStepRowsCap(std::uint32_t requested_rows, std::uint64_t weights_bytes,
+                                std::uint64_t node_budget, std::uint32_t min_rows = 0);
+
 }  // namespace llmp::runtime
 
 #endif  // LLMP_RUNTIME_MEMORY_POLICY_H_

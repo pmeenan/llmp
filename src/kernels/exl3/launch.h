@@ -124,6 +124,9 @@ class LaunchContext {
   // kernels into their shared memory, before any capture.
   static std::expected<void, KernelFailure> PrepareMoeCoop(const MoeCoopOperands& operands);
   std::expected<void, KernelFailure> MoeCoop(const MoeCoopOperands& operands);
+  // Mixed-K2 mul1 (cb=2) fused decode MoE (Pre-M4 Stream E Chunk E4).
+  static std::expected<void, KernelFailure> PrepareMoeCoopMixed(int width);
+  std::expected<void, KernelFailure> MoeCoopMixed(const MoeCoopMixedOperands& operands);
   // ExLlamaV3's fused prefill MoE (exl3_moe, patch 0011): the per-call
   // preparation (routing, pointer tables, F16 input) on this stream, then
   // upstream's fused launches over the expert groups and the slot gather.
@@ -142,6 +145,9 @@ class LaunchContext {
   std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands) const;
   std::expected<void, KernelFailure> MoeFused(const MoeFusedOperands& operands,
                                               const HeavyTier* tier = nullptr);
+  // Mixed-K2 mul1 (cb=2) prefill PromptMoE (Pre-M4 Stream E Chunk E4).
+  std::expected<void, KernelFailure> PrepareMoeFusedMixed(int width, int hidden) const;
+  std::expected<void, KernelFailure> MoeFusedMixed(const MoeFusedMixedOperands& operands);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

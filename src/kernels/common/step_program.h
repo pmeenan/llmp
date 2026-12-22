@@ -282,6 +282,11 @@ struct ExpertPartBinding {
   std::uint64_t address = 0, bytes = 0, pitch = 0;
   format::TensorFormat format;
   format::PartRole role = format::PartRole::kData;
+  // Populated for heterogeneous variable-stride EXL3 expert arrays (pitch is
+  // set to UINT64_MAX so uniform consumers explicitly reject them).
+  std::vector<std::uint64_t> slice_addresses{};
+  std::vector<format::TensorFormat> slice_formats{};
+  std::vector<std::uint8_t> slice_k2{};  // 2 * k_bits + (half_bit ? 1 : 0)
 };
 struct Addresses {
   std::function<std::uint64_t(const ir::WeightRef&, format::PartRole)> weight;

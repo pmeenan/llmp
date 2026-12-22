@@ -437,9 +437,39 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
       const auto index = weights.artifact().FindExpertArray(name);
       if (!index) return std::nullopt;
       const auto& array = weights.artifact().expert_arrays()[*index];
-      if (!array.format || array.is_heterogeneous() || array.count == 0 ||
-          array.readable.value() == 0)
-        return std::nullopt;
+      if (array.count == 0) return std::nullopt;
+      if (array.is_heterogeneous()) {
+        // Expose heterogeneous variable-stride expert arrays with per-slice
+        // addresses, formats, and trellis K2 = 2*k_bits + half_bit.
+        // pitch = UINT64_MAX prevents any uniform-pitch consumer from
+        // misinterpreting the binding.
+        if (array.slices.size() != array.count) return std::nullopt;
+        kn::ExpertPartBinding binding{
+            .pitch = std::numeric_limits<std::uint64_t>::max(), .format = {}, .role = array.part};
+        binding.slice_addresses.reserve(array.count);
+        binding.slice_formats.reserve(array.count);
+        binding.slice_k2.reserve(array.count);
+        std::uint64_t total_bytes = 0;
+        for (std::uint32_t e = 0; e < array.count; ++e) {
+          const auto& sl = array.slices[e];
+          const auto& sf = sl.format;
+          const std::uint64_t group_addr = weights.group_address(array.first_group + e);
+          std::uint64_t addr = 0;
+          if (group_addr == 0 || __builtin_add_overflow(group_addr, sl.group_offset.value(), &addr))
+            return std::nullopt;
+          if (__builtin_add_overflow(total_bytes, sl.readable.value(), &total_bytes))
+            return std::nullopt;
+          const int k2 = (2 * static_cast<int>(sf.params.k_bits)) + (sf.params.half_bit ? 1 : 0);
+          binding.slice_addresses.push_back(addr);
+          binding.slice_formats.push_back(sf);
+          binding.slice_k2.push_back(static_cast<std::uint8_t>(k2));
+        }
+        binding.address = binding.slice_addresses.front();
+        binding.bytes = total_bytes;
+        binding.format = binding.slice_formats.front();
+        return binding;
+      }
+      if (!array.format || array.readable.value() == 0) return std::nullopt;
       const std::uint64_t base = weights.array_address(*index);
       if (base == 0) return std::nullopt;
       std::uint64_t pitch = array.readable.value();

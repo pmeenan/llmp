@@ -1952,11 +1952,30 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       const auto& ext_file = source.files[pair.data->extent.file];
       if (!ext_file.external || !ext_file.expected_sha256)
         return Bad("external_row_table file lacks external SHA-256 identity", Rule::kConfig);
-      const std::uint64_t rows = pair.data->format.shape.ne[1];
-      const std::uint64_t data_row_bytes = pair.data->format.shape.ne[0];
-      const std::uint64_t scale_row_bytes = pair.scale->format.shape.ne[0];
-      if (pair.scale->format.shape.ne[1] != rows || scale_row_bytes == 0 ||
-          data_row_bytes % scale_row_bytes != 0)
+      const bool raw_mxfp8_pair = pair.data->format.encoding == format::Encoding::kMxfp8 &&
+                                  pair.data->format.layout == format::Layout::kSplit &&
+                                  pair.scale->format.encoding == format::Encoding::kMxfp8 &&
+                                  pair.scale->format.layout == format::Layout::kSplit;
+      std::uint64_t rows = pair.data->format.shape.ne[1];
+      std::uint64_t data_row_bytes = pair.data->format.shape.ne[0];
+      std::uint64_t scale_row_bytes = pair.scale->format.shape.ne[0];
+      format::Encoding data_encoding = pair.data->format.encoding;
+      format::Encoding scale_encoding = pair.scale->format.encoding;
+      if (raw_mxfp8_pair) {
+        if (pair.data->dtype != "F8_E4M3" || pair.scale->dtype != "F8_E8M0" ||
+            pair.data->dims.size() != 2 || pair.scale->dims.size() != 2 ||
+            pair.data->dims[0] != pair.scale->dims[0]) {
+          return Bad("external_row_table MXFP8 pair has invalid raw dtype or dims", Rule::kConfig);
+        }
+        rows = pair.data->dims[0];
+        data_row_bytes = pair.data->dims[1];
+        scale_row_bytes = pair.scale->dims[1];
+        data_encoding = format::Encoding::kF8E4M3;
+        scale_encoding = format::Encoding::kE8M0;
+      } else if (pair.scale->format.shape.ne[1] != rows) {
+        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
+      }
+      if (scale_row_bytes == 0 || data_row_bytes % scale_row_bytes != 0)
         return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
       const std::uint64_t block_size = data_row_bytes / scale_row_bytes;
       if (block_size > UINT32_MAX)
@@ -1969,11 +1988,11 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
           .rows = rows,
           .row_data_offset = pair.data->extent.offset,
           .row_data_bytes = pair.data->extent.bytes,
-          .data_encoding = pair.data->format.encoding,
+          .data_encoding = data_encoding,
           .data_row_bytes = data_row_bytes,
           .scale_offset = pair.scale->extent.offset,
           .scale_bytes = pair.scale->extent.bytes,
-          .scale_encoding = pair.scale->format.encoding,
+          .scale_encoding = scale_encoding,
           .scale_row_bytes = scale_row_bytes,
           .block_size = static_cast<std::uint32_t>(block_size),
       };

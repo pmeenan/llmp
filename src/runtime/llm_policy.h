@@ -56,6 +56,13 @@ class LlmServingPolicy {
       const LlmPolicyRequest& request);
 
   const model::Batching& batching() const { return batching_; }
+  void CapStepRows(std::uint32_t max_step_rows, std::uint32_t max_prompt_step_rows) {
+    batching_.max_step_rows = max_step_rows;
+    batching_.max_prompt_step_rows = max_prompt_step_rows;
+    if (batching_.max_segment_rows != 0 && max_step_rows != 0) {
+      batching_.max_segment_rows = std::min(batching_.max_segment_rows, max_step_rows);
+    }
+  }
   const kernels::LaneConfiguration& lanes() const { return lanes_; }
   std::uint32_t owners() const { return owners_; }
   std::uint32_t read_align() const { return read_align_; }

@@ -526,6 +526,9 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
       return GemvPlan{.config = 1, .blocks = groups};
     }
   }
+  // Note: 1-bit mul1 (K2=2) wide GEMV kernel is instantiated in patch 0038,
+  // but default dispatch stays on the existing path until E5 records a matched
+  // GB10 operator A/B (AGENTS.md rule 11).
   // On Blackwell (sm_120+), half-integer mul1 rates (1.5/2.5/3.5 bpw) use the
   // 0-SMEM, 0-barrier wide GEMV path for large matrices (n >= 4096, e.g.
   // gemma-4-31b 5376/21504) when it fills at least half the device (single wave

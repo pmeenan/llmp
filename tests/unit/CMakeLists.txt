@@ -1842,6 +1842,12 @@ add_executable(exl3_validate_test exl3_validate_test.cc)
 target_link_libraries(exl3_validate_test PRIVATE llmp_exl3)
 llmp_gtest(exl3_validate_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(exl3_mixed_mul1_test exl3_mixed_mul1_test.cc)
+target_link_libraries(exl3_mixed_mul1_test PRIVATE llmp_exl3 llmp_import llmp_components
+                                                   llmp_reference_kernels llmp_artifact
+                                                   llmp_runtime llmp_format llmp_base)
+llmp_gtest(exl3_mixed_mul1_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   # The tables and instances alone (llmp_exl3_cuda), not the launchers:
   # this test runs in every CUDA profile, where CTest runs it to list its
@@ -1924,6 +1930,17 @@ if(LLMP_CUDA)
                                                     llmp_cuda_device_runtime)
   llmp_gpu_gtest(exl3_mxfp8_gpu_test
                  DISCRETE Exl3Mxfp8GpuTest.RefusesUnsupportedCapabilities)
+
+  add_executable(exl3_mixed_mul1_gpu_test exl3_mixed_mul1_gpu_test.cc)
+  target_link_libraries(exl3_mixed_mul1_gpu_test PRIVATE llmp_exl3_kernels llmp_reference_kernels
+                                                         llmp_cuda_device_memory
+                                                         llmp_cuda_device_runtime llmp_format
+                                                         llmp_artifact)
+  llmp_gpu_gtest(exl3_mixed_mul1_gpu_test
+                 DISCRETE Exl3MixedMul1GpuTest.GemvMul1OneBitMatchesReference
+                          Exl3MixedMul1GpuTest.MoeCoopMixedK2MatchesReferenceAndGraphCaptures
+                          Exl3MixedMul1GpuTest.PromptMoeMixedK2MatchesReferenceAndGraphCaptures
+                          Exl3MixedMul1GpuTest.RealMiaRoutedExpertK2TwoGemvMatchesReference)
   # On a discrete GPU too (`gpu-discrete`, D-082): the reconstruction GEMM runs
   # the GB10's pinned cuBLASLt algorithms there and cuBLASLt's own choice
   # elsewhere (RE-077).
