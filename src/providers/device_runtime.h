@@ -193,6 +193,7 @@ struct DeviceFacts {
   bool clusters = false;
   bool pdl = false;
   bool tma = false;
+  bool dp4a = false;
   // Its memory is the host's (an integrated GPU, the GB10's: one physical
   // budget, D-004), not a separate device memory (a discrete GPU, D-082).
   bool unified = false;

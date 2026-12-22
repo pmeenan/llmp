@@ -86,6 +86,8 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kAffinePermuted, Encoding::kAffine, Layout::kPermutedSplit, "affine.permuted_split",
      kSegment, "bf16", 8},
     {DecoderId::kExl3Ring, Encoding::kExl3Trellis, Layout::kSplit, "exl3.ring", 16, "f32", 2},
+    {DecoderId::kFitqTiles, Encoding::kFitqTrellis, Layout::kFitqTiles, "fitq.tiles", 4, "f32", 4},
+    {DecoderId::kFitqRows, Encoding::kFitqTrellis, Layout::kSplit, "fitq.rows", 32, "f32", 4},
 }};
 
 constexpr bool InIdOrder() {
@@ -203,8 +205,11 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
       return Refused(std::format("{}: affine decoder supports 2, 3, 4, 5, 6, or 8 bits, got {}",
                                  d.name, f.params.bits));
     }
-    if (f.params.group != 32 && f.params.group != 64 && f.params.group != 128 &&
-        f.params.group != 256) {
+    const bool int8_sym_row_group =
+        f.params.bits == 8 && f.params.zero_point && f.params.symmetric && f.params.group >= 16 &&
+        f.params.group <= 65535 && (f.params.group % 16 == 0) && (k % f.params.group == 0);
+    if (!int8_sym_row_group && f.params.group != 32 && f.params.group != 64 &&
+        f.params.group != 128 && f.params.group != 256) {
       return Refused(std::format("{}: affine decoder supports group 32, 64, 128, or 256, got {}",
                                  d.name, f.params.group));
     }
@@ -242,8 +247,13 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
         op.row_bytes = share / n;
         break;
       case PartRole::kBlockScales:
-      case PartRole::kInputSigns:
         op.scales = base;
+        break;
+      case PartRole::kInputSigns:
+        if (f.encoding != Encoding::kFitqTrellis) op.scales = base;
+        break;
+      case PartRole::kOutputSigns:
+        if (f.encoding != Encoding::kFitqTrellis) op.biases = base;
         break;
       case PartRole::kTensorScale:
         op.tensor_scale = reinterpret_cast<const float*>(base);
@@ -292,6 +302,25 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     op.group = static_cast<std::uint16_t>(f.params.group);
     op.bits = f.params.k_bits;
     op.scale_type = f.params.ring_signs ? 1U : 0U;
+  }
+  if (f.encoding == Encoding::kFitqTrellis) {
+    const std::uint64_t code_align =
+        (f.layout == Layout::kFitqTiles && f.params.fitq_code == format::FitqCode::kPlain8) ? 1 : 4;
+    const std::uint64_t scale_align = f.params.fitq_scale == format::AffineScale::kF32 ? 4 : 2;
+    for (const DevicePart& p : weight.parts) {
+      std::uint64_t req = 1;
+      if (p.role == PartRole::kCodes)
+        req = code_align;
+      else if (p.role == PartRole::kBlockScales)
+        req = scale_align;
+      else if (p.role == PartRole::kInputSigns || p.role == PartRole::kOutputSigns)
+        req = 4;
+      if (!Aligned(p.address, req)) {
+        return Refused(
+            std::format("{}: FITQ part {} misaligned", d.name, format::PartRoleName(p.role)));
+      }
+    }
+    return op;
   }
   // The decoder's loads: 16 bytes for 8-bit affine codes, 8 bytes for 4-bit
   // affine codes, 2 bytes for other affine bit widths (2*bits bytes per

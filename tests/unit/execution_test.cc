@@ -967,15 +967,16 @@ TEST(FormatCoverageTest, EnumeratesAllAcceptedFormatsAndGeneratesMarkdownTable) 
 
 TEST(CapabilityTest, CapabilityGatedDispatchCoversUntestedArchitectures) {
   EXPECT_EQ(ex::FeaturesForArch(0), 0U);
-  EXPECT_EQ(ex::FeaturesForArch(75), ex::kInt8Mma);
-  EXPECT_EQ(ex::FeaturesForArch(86), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma);
-  EXPECT_EQ(ex::FeaturesForArch(89), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8);
+  EXPECT_EQ(ex::FeaturesForArch(75), ex::kInt8Mma | ex::kDp4a);
+  EXPECT_EQ(ex::FeaturesForArch(86), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kDp4a);
+  EXPECT_EQ(ex::FeaturesForArch(89),
+            ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8 | ex::kDp4a);
   EXPECT_EQ(ex::FeaturesForArch(90), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8 |
-                                         ex::kClusters | ex::kPdl | ex::kTma);
+                                         ex::kClusters | ex::kPdl | ex::kTma | ex::kDp4a);
   for (const std::uint32_t arch : {100U, 120U, 121U, 130U}) {
     EXPECT_EQ(ex::FeaturesForArch(arch), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8 |
                                              ex::kHwFp4 | ex::kBlockScaledMma | ex::kClusters |
-                                             ex::kPdl | ex::kTma)
+                                             ex::kPdl | ex::kTma | ex::kDp4a)
         << "sm_" << arch;
   }
 

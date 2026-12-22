@@ -85,10 +85,28 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
             const auto& matrix = *array.format;
             // Parts are format facts. Resident grouped execution advertises
             // its own capabilities after these exact placements are bound.
-            const auto parts = format::PartsOf(matrix);
-            const auto part = parts ? parts->Find(role) : std::optional<format::PartExtent>{};
-            if (!part || part->bytes != array.slice_bytes.value())
-              return Refuse("stored expert part has no exact source slice extent");
+            if (array.is_heterogeneous()) {
+              if (array.slices.size() != array.count)
+                return Refuse("heterogeneous expert array slice count differs from expert count");
+              for (std::uint32_t e = 0; e < array.count; ++e) {
+                const auto& sfmt = array.slice_format_at(e);
+                const auto sbytes = array.slice_bytes_at(e).value();
+                const auto sread = array.slice_readable_at(e).value();
+                if (sfmt.encoding != matrix.encoding || sfmt.layout != matrix.layout ||
+                    sfmt.shape != matrix.shape || sread < sbytes)
+                  return Refuse("heterogeneous expert slice format or span is inconsistent");
+                const auto e_parts = format::PartsOf(sfmt);
+                const auto e_part =
+                    e_parts ? e_parts->Find(role) : std::optional<format::PartExtent>{};
+                if (!e_part || e_part->bytes != sbytes)
+                  return Refuse("stored expert part has no exact source slice extent");
+              }
+            } else {
+              const auto parts = format::PartsOf(matrix);
+              const auto part = parts ? parts->Find(role) : std::optional<format::PartExtent>{};
+              if (!part || part->bytes != array.slice_bytes.value())
+                return Refuse("stored expert part has no exact source slice extent");
+            }
           } else {
             const auto& resource = artifact.resources()[*index];
             const auto parts = format::PartsOf(weight.format);

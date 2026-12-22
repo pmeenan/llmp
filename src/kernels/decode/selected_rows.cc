@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "base/sha256.h"
+#include "kernels/decode/decode_fitq.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_weight.h"
@@ -285,15 +287,56 @@ class BoundCall final : public BoundSelectedCall {
     void* const ids = geometry_.ids.facts().data;
     void* const out = geometry_.out.facts().data;
     for (std::uint64_t matrix = 0; matrix < geometry_.batches; ++matrix) {
-      auto ran = RunRows(
-          {.weight = {geometry_.effective, std::span(*parts).first(geometry_.count), matrix},
-           .ids = static_cast<const std::int32_t*>(ids) + (matrix * geometry_.rows),
-           .count = geometry_.rows,
-           .out = static_cast<float*>(out) +
-                  (matrix * geometry_.rows * geometry_.effective.shape.ne[0]),
-           .out_stride = geometry_.effective.shape.ne[0],
-           .bad = nullptr},
-          stream.handle);
+      Status ran;
+      if (DecoderOf(geometry_.effective) == DecoderId::kFitqRows) {
+        const auto& f = geometry_.effective;
+        const auto extents = format::PartsOf(f);
+        if (!extents) {
+          runtime_.failed = true;
+          return std::unexpected(
+              Failure{.error = KernelError::kUnknown, .detail = "FITQ rows format parts invalid"});
+        }
+        const void* codes = nullptr;
+        const void* s_row = nullptr;
+        for (const auto& ext : extents->parts()) {
+          const auto it = std::ranges::find(std::span(*parts).first(geometry_.count), ext.role,
+                                            &DevicePart::role);
+          if (it == std::span(*parts).first(geometry_.count).end()) {
+            runtime_.failed = true;
+            return std::unexpected(
+                Failure{.error = KernelError::kUnknown, .detail = "FITQ rows part missing"});
+          }
+          const std::uint64_t share = ext.bytes / geometry_.batches;
+          const auto* ptr = static_cast<const std::uint8_t*>(it->address) + (matrix * share);
+          if (ext.role == Role::kCodes)
+            codes = ptr;
+          else if (ext.role == Role::kBlockScales)
+            s_row = ptr;
+        }
+        const FitqRowsOperands fop{
+            .code = f.params.fitq_code,
+            .d = f.shape.ne[0],
+            .table_rows = f.shape.ne[1],
+            .unit = std::bit_cast<float>(f.params.unit_bits),
+            .streams = codes,
+            .scale_f16 = s_row,
+            .indices = static_cast<const std::int32_t*>(ids) + (matrix * geometry_.rows),
+            .count = geometry_.rows,
+            .out = static_cast<float*>(out) + (matrix * geometry_.rows * f.shape.ne[0]),
+            .out_stride = f.shape.ne[0],
+        };
+        ran = RunFitqRows(fop, stream.handle);
+      } else {
+        ran = RunRows(
+            {.weight = {geometry_.effective, std::span(*parts).first(geometry_.count), matrix},
+             .ids = static_cast<const std::int32_t*>(ids) + (matrix * geometry_.rows),
+             .count = geometry_.rows,
+             .out = static_cast<float*>(out) +
+                    (matrix * geometry_.rows * geometry_.effective.shape.ne[0]),
+             .out_stride = geometry_.effective.shape.ne[0],
+             .bad = nullptr},
+            stream.handle);
+      }
       if (!ran) {
         runtime_.failed = true;
         return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = ran.error()});

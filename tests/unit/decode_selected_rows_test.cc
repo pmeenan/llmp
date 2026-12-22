@@ -114,7 +114,8 @@ TEST(DecodeSelectedRows, CompletePartsKeepOriginalLogicalShapeAndBoundedPhysical
   auto source = de::RowsSelectedSource();
   ASSERT_TRUE(source) << source.error();
   const auto impl = (*source)->Implementations();
-  ASSERT_EQ(impl.size(), static_cast<std::size_t>(de::DecoderId::kCount));
+  // Every decoder except kFitqTiles (MatMul-only; kFitqRows handles GetRows) has a rows impl.
+  ASSERT_EQ(impl.size(), static_cast<std::size_t>(de::DecoderId::kCount) - 1U);
   const auto at = std::ranges::find(impl, "llmp.decode.rows.nvfp4.split",
                                     &llmp::execution::Implementation::name);
   ASSERT_NE(at, impl.end());
@@ -308,15 +309,24 @@ TEST(DecodeSelectedRows, SharedLoweringRetainsFourthDimensionPartsForEveryDecode
   auto registry = llmp::execution::Registry::Create(source->Implementations()).value();
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
-    if (decoder == de::DecoderId::kExl3Ring) continue;  // Rows-only decoder (no MatMul).
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows)
+      continue;  // Rows-only decoder (no MatMul).
     SCOPED_TRACE(de::DecoderName(decoder));
-    fmt::TensorFormat f{.encoding = de::DecoderEncoding(decoder),
-                        .layout = de::DecoderLayout(decoder),
-                        .shape = ir::ShapeOf({256, 136, 1, 2})};
+    fmt::TensorFormat f{
+        .encoding = de::DecoderEncoding(decoder),
+        .layout = de::DecoderLayout(decoder),
+        .shape = ir::ShapeOf({256, decoder == de::DecoderId::kFitqTiles ? 128ULL : 136ULL, 1, 2})};
     if (f.encoding == fmt::Encoding::kAffine)
       f.params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16};
     if (f.encoding == fmt::Encoding::kNvfp4) f.params.tensor_scale = true;
     if (f.encoding == fmt::Encoding::kFp8Scaled) f.params = {.block_rows = 128, .block_cols = 128};
+    if (f.encoding == fmt::Encoding::kFitqTrellis) {
+      f.params = {.fitq_code = fmt::FitqCode::kT4,
+                  .fitq_scale = fmt::AffineScale::kF32,
+                  .rot_in = 128,
+                  .rot_out = 64,
+                  .unit_bits = 0x3D23D70AU};
+    }
     ir::Builder builder;
     builder.SetOwner(0);
     const auto weight = builder.Weight(f, kWeight);
@@ -330,8 +340,9 @@ TEST(DecodeSelectedRows, SharedLoweringRetainsFourthDimensionPartsForEveryDecode
     for (const auto& e : extents.parts())
       parts.emplace_back(std::format("part{}", parts.size()), e.role);
     const std::array weights{co::StepWeight{.tensor = weight, .ref = kWeight, .parts = parts}};
-    const pl::DeviceFacts device{
-        .device_class = "sm_121", .arch = 121, .features = llmp::execution::kBf16Mma};
+    const pl::DeviceFacts device{.device_class = "sm_121",
+                                 .arch = 121,
+                                 .features = llmp::execution::kBf16Mma | llmp::execution::kDp4a};
     auto plan = pl::Plan(graph->Clone(), registry, device, {});
     ASSERT_TRUE(plan) << plan.error().detail;
     const kn::Addresses addresses{};

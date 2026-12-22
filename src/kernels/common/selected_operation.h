@@ -36,9 +36,17 @@ struct KernelFailure {
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)
+struct SelectedExpertSlice {
+  std::uint64_t offset = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t readable = 0;
+  format::TensorFormat format{};
+};
 struct SelectedPart {
   format::PartRole role = format::PartRole::kData;
   TensorRef tensor{};
+  // Empty when uniform; size == expert count for heterogeneous variable-stride slabs.
+  std::vector<SelectedExpertSlice> expert_slices{};
 };
 struct SelectedRowRange {
   std::uint64_t matrix = 0;

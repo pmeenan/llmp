@@ -1192,6 +1192,7 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
   if (facts->clusters) features |= execution::kClusters;
   if (facts->pdl) features |= execution::kPdl;
   if (facts->tma) features |= execution::kTma;
+  if (facts->dp4a) features |= execution::kDp4a;
   backend->facts_ = {
       .device_class = std::format("sm_{}", arch),
       .arch = arch,

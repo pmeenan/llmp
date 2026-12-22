@@ -522,8 +522,12 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
   ckpt.metadata.push_back(
       MetaEntry{.key = "fitq.weights_sha256", .value = std::string(wsha_v->string())});
   std::uint16_t a8_block_size = 0;
-  if (const auto bs = meta.find("a8_block_size"); bs && bs->uint64()) {
-    const auto v = *bs->uint64();
+  if (const auto bs = meta.find("a8_block_size")) {
+    const auto u = bs->uint64();
+    if (!u) {
+      return Fail(Rule::kUnsupported, "FITQ a8_block_size must be an integer (0, 64, or 128)");
+    }
+    const auto v = *u;
     if (v != 0 && v != 64 && v != 128) {
       return Fail(Rule::kUnsupported, "FITQ a8_block_size must be 0, 64, or 128");
     }

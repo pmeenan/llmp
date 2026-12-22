@@ -437,39 +437,38 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
       const auto index = weights.artifact().FindExpertArray(name);
       if (!index) return std::nullopt;
       const auto& array = weights.artifact().expert_arrays()[*index];
-      if (array.count == 0) return std::nullopt;
+      if (!array.format || array.count == 0) return std::nullopt;
       if (array.is_heterogeneous()) {
-        // Expose heterogeneous variable-stride expert arrays with per-slice
-        // addresses, formats, and trellis K2 = 2*k_bits + half_bit.
-        // pitch = UINT64_MAX prevents any uniform-pitch consumer from
-        // misinterpreting the binding.
         if (array.slices.size() != array.count) return std::nullopt;
-        kn::ExpertPartBinding binding{
-            .pitch = std::numeric_limits<std::uint64_t>::max(), .format = {}, .role = array.part};
-        binding.slice_addresses.reserve(array.count);
-        binding.slice_formats.reserve(array.count);
-        binding.slice_k2.reserve(array.count);
-        std::uint64_t total_bytes = 0;
+        std::vector<kn::ExpertSliceBinding> slices;
+        slices.reserve(array.count);
+        std::uint64_t min_addr = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t max_end = 0;
         for (std::uint32_t e = 0; e < array.count; ++e) {
-          const auto& sl = array.slices[e];
-          const auto& sf = sl.format;
-          const std::uint64_t group_addr = weights.group_address(array.first_group + e);
+          const auto g_addr = weights.group_address(array.first_group + e);
+          const auto readable = array.slice_readable_at(e).value();
+          if (g_addr == 0 || readable == 0) return std::nullopt;
           std::uint64_t addr = 0;
-          if (group_addr == 0 || __builtin_add_overflow(group_addr, sl.group_offset.value(), &addr))
+          std::uint64_t end = 0;
+          if (__builtin_add_overflow(g_addr, array.slice_offset(e).value(), &addr) ||
+              __builtin_add_overflow(addr, readable, &end))
             return std::nullopt;
-          if (__builtin_add_overflow(total_bytes, sl.readable.value(), &total_bytes))
-            return std::nullopt;
-          const int k2 = (2 * static_cast<int>(sf.params.k_bits)) + (sf.params.half_bit ? 1 : 0);
-          binding.slice_addresses.push_back(addr);
-          binding.slice_formats.push_back(sf);
-          binding.slice_k2.push_back(static_cast<std::uint8_t>(k2));
+          min_addr = std::min(min_addr, addr);
+          max_end = std::max(max_end, end);
+          slices.push_back(kn::ExpertSliceBinding{.address = addr,
+                                                  .bytes = array.slice_bytes_at(e).value(),
+                                                  .readable = readable,
+                                                  .format = array.slice_format_at(e)});
         }
-        binding.address = binding.slice_addresses.front();
-        binding.bytes = total_bytes;
-        binding.format = binding.slice_formats.front();
-        return binding;
+        if (min_addr == 0 || max_end <= min_addr) return std::nullopt;
+        return kn::ExpertPartBinding{.address = min_addr,
+                                     .bytes = max_end - min_addr,
+                                     .pitch = std::numeric_limits<std::uint64_t>::max(),
+                                     .format = *array.format,
+                                     .role = array.part,
+                                     .slices = std::move(slices)};
       }
-      if (!array.format || array.readable.value() == 0) return std::nullopt;
+      if (array.readable.value() == 0) return std::nullopt;
       const std::uint64_t base = weights.array_address(*index);
       if (base == 0) return std::nullopt;
       std::uint64_t pitch = array.readable.value();
@@ -480,6 +479,7 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
         pitch = next - first;
       }
       if (pitch < array.readable.value()) return std::nullopt;
+      bool uniform_pitch = true;
       for (std::uint32_t e = 0; e < array.count; ++e) {
         std::uint64_t offset = 0;
         std::uint64_t expected = 0;
@@ -488,8 +488,40 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
             __builtin_add_overflow(base, offset, &expected) ||
             __builtin_add_overflow(weights.group_address(array.first_group + e),
                                    array.group_offset.value(), &actual) ||
-            actual != expected)
-          return std::nullopt;
+            actual != expected) {
+          uniform_pitch = false;
+          break;
+        }
+      }
+      if (!uniform_pitch) {
+        // Uniform expert array co-located in a variable-stride layer slab (e.g.
+        // uniform ffn_down sharing groups with heterogeneous ffn_gate_up).
+        std::vector<kn::ExpertSliceBinding> slices;
+        slices.reserve(array.count);
+        std::uint64_t min_addr = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t max_end = 0;
+        for (std::uint32_t e = 0; e < array.count; ++e) {
+          const auto g_addr = weights.group_address(array.first_group + e);
+          if (g_addr == 0) return std::nullopt;
+          std::uint64_t addr = 0;
+          std::uint64_t end = 0;
+          if (__builtin_add_overflow(g_addr, array.group_offset.value(), &addr) ||
+              __builtin_add_overflow(addr, array.readable.value(), &end))
+            return std::nullopt;
+          min_addr = std::min(min_addr, addr);
+          max_end = std::max(max_end, end);
+          slices.push_back(kn::ExpertSliceBinding{.address = addr,
+                                                  .bytes = array.slice_bytes.value(),
+                                                  .readable = array.readable.value(),
+                                                  .format = *array.format});
+        }
+        if (min_addr == 0 || max_end <= min_addr) return std::nullopt;
+        return kn::ExpertPartBinding{.address = min_addr,
+                                     .bytes = max_end - min_addr,
+                                     .pitch = 0,
+                                     .format = *array.format,
+                                     .role = array.part,
+                                     .slices = std::move(slices)};
       }
       std::uint64_t bytes = 0;
       std::uint64_t end = 0;
@@ -501,7 +533,8 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
                                    .bytes = bytes,
                                    .pitch = pitch,
                                    .format = *array.format,
-                                   .role = array.part};
+                                   .role = array.part,
+                                   .slices = {}};
     };
   // Only the state the step's stage may write (Admit's rule, which a
   // verify's saves and a failed step's quarantine follow): a target's step

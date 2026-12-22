@@ -550,8 +550,12 @@ std::expected<Checkpoint, Error> ReadFitq2(const std::filesystem::path& director
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.version", .value = std::int64_t{2}});
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.snapshot", .value = std::string("2.0-dev")});
   std::uint16_t a8_block_size = 0;
-  if (const auto bs = meta.find("a8_block_size"); bs && bs->uint64()) {
-    const auto v = *bs->uint64();
+  if (const auto bs = meta.find("a8_block_size")) {
+    const auto u = bs->uint64();
+    if (!u) {
+      return Fail(Rule::kUnsupported, "FITQ 2.0 a8_block_size must be an integer (0, 64, or 128)");
+    }
+    const auto v = *u;
     if (v != 0 && v != 64 && v != 128) {
       return Fail(Rule::kUnsupported, "FITQ 2.0 a8_block_size must be 0, 64, or 128");
     }

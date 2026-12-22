@@ -764,6 +764,8 @@ class Lowering {
   }
   // A multi-part weight's parts' tensors, by planned tensor.
   std::map<std::uint32_t, std::map<format::PartRole, ggml_tensor*>> parts_;
+  std::map<std::uint32_t, std::map<format::PartRole, std::vector<SelectedExpertSlice>>>
+      part_slices_;
   std::vector<std::tuple<ggml_tensor*, const co::StepWeight*, format::PartRole>> part_leaves_;
   std::map<const ggml_tensor*, ggml_tensor*> stores_;  // a cache leaf: its latest store
   std::map<const ggml_tensor*, ggml_tensor*> pools_;   // block keys: llmp.qsa.pool's node
@@ -1716,8 +1718,40 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
           std::ranges::count_if(w.parts, [&](const auto& p) { return p.second == e.role; }) != 1)
         return Refused("split expert part is missing or duplicated");
       const auto binding = in_.addresses.expert_part(w.ref.stage, named->first);
+      if (binding && binding->is_heterogeneous()) {
+        if (d.format.encoding != Encoding::kFitqTrellis ||
+            d.format.layout != format::Layout::kFitqTiles)
+          return Refused(
+              "heterogeneous variable-stride expert arrays are not supported for this encoding");
+        if (binding->role != e.role ||
+            binding->slices.size() != static_cast<std::size_t>(matrices) || binding->address == 0 ||
+            binding->bytes == 0 || binding->bytes > INT64_MAX)
+          return Refused("heterogeneous expert source binding is incomplete or oversized");
+        std::vector<SelectedExpertSlice> rel_slices;
+        rel_slices.reserve(binding->slices.size());
+        for (const auto& s : binding->slices) {
+          if (s.format.encoding != one.encoding || s.format.layout != one.layout ||
+              s.format.shape != one.shape || s.address < binding->address)
+            return Refused("heterogeneous expert slice format or span is inconsistent");
+          const std::uint64_t rel_off = s.address - binding->address;
+          if (rel_off > binding->bytes || s.readable == 0 || s.readable > binding->bytes - rel_off)
+            return Refused("heterogeneous expert slice format or span is inconsistent");
+          const auto e_extents = format::PartsOf(s.format);
+          const auto e_part =
+              e_extents ? e_extents->Find(e.role) : std::optional<format::PartExtent>{};
+          if (!e_part || e_part->bytes != s.bytes || s.readable < e_part->bytes)
+            return Refused("heterogeneous expert slice extent differs from its format");
+          rel_slices.push_back(SelectedExpertSlice{
+              .offset = rel_off, .bytes = s.bytes, .readable = s.readable, .format = s.format});
+        }
+        auto* t = ggml_new_tensor_1d(c_, GGML_TYPE_I8, static_cast<std::int64_t>(binding->bytes));
+        if (!t) return Refused("empty heterogeneous split expert part");
+        part_slices_[out.v][e.role] = std::move(rel_slices);
+        part(e.role, t);
+        continue;
+      }
       std::uint64_t part_bytes = 0;
-      if (!binding || !binding->slice_addresses.empty() ||
+      if (!binding || binding->is_heterogeneous() ||
           binding->pitch == std::numeric_limits<std::uint64_t>::max() || binding->format != one ||
           binding->role != e.role || binding->pitch < e.readable || binding->pitch > INT64_MAX ||
           __builtin_mul_overflow(static_cast<std::uint64_t>(matrices - 1), binding->pitch,
@@ -1733,6 +1767,31 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
       t->nb[1] = binding->pitch;
       t->nb[2] = t->nb[3] = part_bytes;
       part(e.role, t);
+    }
+  } else if (options_.selected_source != nullptr && d.format.encoding == Encoding::kFitqTrellis &&
+             ((d.format.layout == format::Layout::kFitqTiles && matrices >= 1) ||
+              (d.format.layout == format::Layout::kSplit && matrices == 1)) &&
+             !w.ref.expert_array && d.format.stacked == 1) {
+    auto one = d.format;
+    if (matrices > 1) {
+      one.shape.rank = 2;
+      one.shape.ne[2] = one.shape.ne[3] = 1;
+    }
+    const auto extents = format::PartsOf(one);
+    if (!extents || extents->size() != w.parts.size())
+      return Refused("invalid FITQ weight format or parts");
+    for (const auto& extent : extents->parts()) {
+      const auto count = std::ranges::count_if(
+          w.parts, [&](const auto& entry) { return entry.second == extent.role; });
+      if (count != 1 || extent.bytes == 0 || extent.bytes > static_cast<std::uint64_t>(INT64_MAX))
+        return Refused("missing, duplicate or oversized FITQ weight part");
+      if (d.format.layout == format::Layout::kSplit) {
+        const auto rb = format::RowBytes(d.format, extent.role);
+        if (!rb) return Refused("invalid FITQ packedrow row bytes");
+        part(extent.role, bytes(static_cast<std::int64_t>(*rb), rows, 1));
+      } else {
+        part(extent.role, bytes(static_cast<std::int64_t>(extent.bytes), matrices, 1));
+      }
     }
   } else if (options_.selected_source != nullptr &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
@@ -1814,6 +1873,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
                })))) {
     const std::uint64_t stride = options_.expert_stride ? options_.expert_stride(w.ref) : 0;
     if (stride == 0) return Refused("a CUTLASS expert slab without its stride");
+    if (stride == std::numeric_limits<std::uint64_t>::max())
+      return Refused(
+          "heterogeneous variable-stride expert arrays are not yet supported in "
+          "uniform GGML lowering");
     const bool ungated_moe = std::ranges::any_of(p_.nodes(), [&](const ir::Node& n) {
       return n.key == ir::Fused(FusedKind::kMoeExperts) &&
              n.Params<ir::MoeExpertsParams>().ungated_relu2 && (n.src[0] == out || n.src[1] == out);
@@ -3010,8 +3073,15 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     }
     const auto parts = parts_.find(tensor.v);
     if (parts != parts_.end()) {
+      const auto slices_it = part_slices_.find(tensor.v);
       for (const auto& [role, part] : parts->second) {
-        operand.parts.push_back({role, Ref(part)});
+        SelectedPart sp{.role = role, .tensor = Ref(part), .expert_slices = {}};
+        if (slices_it != part_slices_.end()) {
+          if (const auto rs = slices_it->second.find(role); rs != slices_it->second.end()) {
+            sp.expert_slices = rs->second;
+          }
+        }
+        operand.parts.push_back(std::move(sp));
         dependencies.push_back(part);
         if (part->op == GGML_OP_NONE && part->view_src == nullptr) leaf_parts.push_back(part);
       }
@@ -3475,7 +3545,10 @@ std::expected<void, KernelFailure> Lowering::Bind(bool provisional) {
                         (binding->format.encoding == Encoding::kAffine &&
                          binding->format.layout == format::Layout::kPermutedSplit) ||
                         (binding->format.encoding == Encoding::kExl3Trellis &&
-                         binding->format.layout == format::Layout::kExl3Tiles))) {
+                         binding->format.layout == format::Layout::kExl3Tiles) ||
+                        (binding->format.encoding == Encoding::kFitqTrellis &&
+                         (binding->format.layout == format::Layout::kFitqTiles ||
+                          binding->format.layout == format::Layout::kSplit)))) {
           if (address != 0 && address != binding->address)
             return Refused("split source binding differs from the ordinary weight address");
           address = binding->address;

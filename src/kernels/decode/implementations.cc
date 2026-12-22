@@ -65,19 +65,19 @@ constexpr std::size_t kDecoderCount = static_cast<std::size_t>(DecoderId::kCount
 
 // Each decoder's encoding and layout, for the operand rules' spans.
 constexpr std::array<Encoding, kDecoderCount> kEncodings = {
-    Encoding::kBF16,   Encoding::kF16,        Encoding::kQ8_0,      Encoding::kNvfp4,
-    Encoding::kNvfp4,  Encoding::kNvfp4,      Encoding::kNvfp4,     Encoding::kMxfp8,
-    Encoding::kMxfp8,  Encoding::kMxfp4,      Encoding::kMxfp4,     Encoding::kAffine,
-    Encoding::kQ1_0,   Encoding::kIQ1_M,      Encoding::kFp8Scaled, Encoding::kTQ1_0,
-    Encoding::kTQ2_0,  Encoding::kQ8_1,       Encoding::kQ8_K,      Encoding::kPq2_0,
-    Encoding::kAffine, Encoding::kExl3Trellis};
+    Encoding::kBF16,   Encoding::kF16,         Encoding::kQ8_0,        Encoding::kNvfp4,
+    Encoding::kNvfp4,  Encoding::kNvfp4,       Encoding::kNvfp4,       Encoding::kMxfp8,
+    Encoding::kMxfp8,  Encoding::kMxfp4,       Encoding::kMxfp4,       Encoding::kAffine,
+    Encoding::kQ1_0,   Encoding::kIQ1_M,       Encoding::kFp8Scaled,   Encoding::kTQ1_0,
+    Encoding::kTQ2_0,  Encoding::kQ8_1,        Encoding::kQ8_K,        Encoding::kPq2_0,
+    Encoding::kAffine, Encoding::kExl3Trellis, Encoding::kFitqTrellis, Encoding::kFitqTrellis};
 constexpr std::array<Layout, kDecoderCount> kLayouts = {
     Layout::kDense,         Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
     Layout::kScaleAtoms,    Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
     Layout::kScaleAtoms,    Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
     Layout::kGgmlBlocks,    Layout::kGgmlBlocks,     Layout::kSplit,           Layout::kGgmlBlocks,
     Layout::kGgmlBlocks,    Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks,
-    Layout::kPermutedSplit, Layout::kSplit};
+    Layout::kPermutedSplit, Layout::kSplit,          Layout::kFitqTiles,       Layout::kSplit};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
 constexpr std::array<Encoding, 2> kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array<Encoding, 1> kU8 = {Encoding::kU8};
@@ -218,10 +218,14 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
         q.op != ir::Fused(ir::FusedKind::kMatMulIdGlu) &&
         q.op != ir::Fused(ir::FusedKind::kMatMulIdCombine) && !WeightReadable(o))
       return false;
+    const bool int8_sym_row_group =
+        q.op == ir::Primitive(ir::Op::kGetRows) && o.params.bits == 8 && o.params.zero_point &&
+        o.params.symmetric && o.params.group >= 16 && o.params.group <= 65535 &&
+        (o.params.group % 16 == 0) && (q.k == 0 || q.k % o.params.group == 0);
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
         (!AffineBitsSupported(o.params.bits) ||
-         (o.params.group != 32 && o.params.group != 64 && o.params.group != 128 &&
-          o.params.group != 256) ||
+         (!int8_sym_row_group && o.params.group != 32 && o.params.group != 64 &&
+          o.params.group != 128 && o.params.group != 256) ||
          (o.params.scale != format::AffineScale::kBF16 &&
           o.params.scale != format::AffineScale::kF16 &&
           o.params.scale != format::AffineScale::kF32) ||
@@ -507,6 +511,9 @@ bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out
     return false;
   if (!w || !x || x->ne[0] == 0 || w->ne[0] == 0) return true;  // shape-only query
   if (!ProductRows(*x) || x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3])
+    return false;
+  if (w->encoding == Encoding::kFitqTrellis && w->layout == Layout::kFitqTiles &&
+      w->params.fitq_code != format::FitqCode::kPlain8 && (w->ne[0] % 16) != 0)
     return false;
   if (y && y->ne[0] && (y->ne != std::array{w->ne[1], x->ne[1], x->ne[2], x->ne[3]})) return false;
   const auto affine_bf16_vector = [](const execution::OperandFormat& o) {
@@ -954,8 +961,17 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
     }
     return true;
   }
-  if (!AcceptsProduct(q) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
+  const bool fitq_tiles =
+      w != nullptr && w->encoding == Encoding::kFitqTrellis && w->layout == Layout::kFitqTiles;
+  if (!AcceptsProduct(q)) return false;
+  if (fitq_tiles) {
+    // FITQ vector (GEMV) covers rows <= kMaxVectorRows unconditionally (closing
+    // the 9..16 gap when policy.vector_rows < 16) and extends to kMaxMatrixRows
+    // when row_invariant is required because matrix.fitq.tiles is not row-invariant.
+    if (!q.row_invariant && q.rows > kMaxVectorRows) return false;
+  } else if (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows) {
     return false;
+  }
   // An NVFP4 weight's vector kernels give way to the tiles past the
   // device's measured rows (launch.h Nvfp4VectorRows) wherever the plan
   // need not be row-invariant; a D-092 verify plan keeps them to 16 rows.
@@ -1998,6 +2014,16 @@ const std::vector<Declared>& Table() {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (id == DecoderId::kExl3Ring && static_cast<Template>(j) != Template::kRows) continue;
+        if (id == DecoderId::kFitqRows && static_cast<Template>(j) != Template::kRows) continue;
+        if (id == DecoderId::kFitqTiles) {
+          const auto tmpl = static_cast<Template>(j);
+          if (tmpl != Template::kVector && tmpl != Template::kMatrix &&
+              tmpl != Template::kGrouped) {
+            continue;
+          }
+          t.push_back(Declare({.tmpl = tmpl, .gate = id, .up = id}));
+          continue;
+        }
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
         // Q35PF: GGML's block_nvfp4 too; F9b-SPEED: Q1_0 and PQ2_0 (BF16);
         // NB-Bolt-74B-SPEED: split NVFP4 (W4A16_NVFP4, BF16 with tensor scale);
@@ -2145,6 +2171,11 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVector;
       c.priority = 3;
+      if (d.bound.gate == DecoderId::kFitqTiles) {
+        c.device.needs = execution::kDp4a;
+        c.shape.n_multiple = 16;
+        c.shape.max_rows = kMaxFitqRows;
+      }
       if (d.bound.gate == DecoderId::kQ8_0Blocks) c.priority_for = &Q8VectorPriority;
       if (d.bound.gate == DecoderId::kAffineSplit && d.bound.by_rows)
         c.product_arithmetic = &AffineVectorArithmetic;
@@ -2232,7 +2263,15 @@ Implementation Declaration(const Declared& d) {
     case Template::kMatrix:
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.shape.max_rows = kMaxMatrixRows;
-      c.device.needs = execution::kBf16Mma;
+      if (d.bound.gate == DecoderId::kFitqTiles) {
+        c.shape.min_rows = kMaxVectorRows + 1U;
+        c.shape.max_rows = kMaxFitqRows;
+        c.shape.n_multiple = 16;
+        c.row_invariant = false;
+        c.device.needs = execution::kInt8Mma | execution::kBf16Mma;
+      } else {
+        c.device.needs = execution::kBf16Mma;
+      }
       c.priority = 2;
       break;
     case Template::kMatrixFma:
@@ -2437,6 +2476,11 @@ Implementation Declaration(const Declared& d) {
     case Template::kGrouped:
       c.op = ir::Primitive(ir::Op::kMatMulId);
       c.accepts = &AcceptsGrouped;
+      if (d.bound.gate == DecoderId::kFitqTiles) {
+        c.shape.k_multiple = 16;
+        c.shape.n_multiple = 16;
+        c.device.needs = execution::kDp4a;
+      }
       if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
           d.bound.gate == DecoderId::kNvfp4Atoms) {
         c.product_arithmetic = &AffineGroupedArithmetic;

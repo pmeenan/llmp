@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 
 #include "format/fitq.h"
@@ -47,9 +48,10 @@ __device__ __forceinline__ std::int32_t WarpReduceSumMoe(std::int32_t v) {
 // back to `shared_in_signs`) and writes either `x_rot[p]` (for A16-only experts
 // or whole-vector staging) and/or `a_s8[p]`, `a_scale[p]`, `a_sum[p]` (for A8).
 __global__ void FitqMoePreparePerPairKernel(
-    std::uint32_t experts, std::uint64_t k, std::uint32_t rot_in,
+    std::uint32_t experts, std::uint32_t num_groups, std::uint64_t k, std::uint32_t rot_in,
     const std::uint32_t* __restrict__ shared_in_signs, std::uint32_t a8_block_size,
     bool global_use_a8, const FitqExpertDesc* __restrict__ descs,
+    const std::uint32_t* __restrict__ active_experts,
     const std::uint32_t* __restrict__ group_offsets, const std::int32_t* __restrict__ row_indices,
     const float* __restrict__ x, std::uint64_t x_rows, std::uint64_t x_stride,
     std::int8_t* __restrict__ a_s8, float* __restrict__ a_scale, std::int32_t* __restrict__ a_sum,
@@ -58,10 +60,12 @@ __global__ void FitqMoePreparePerPairKernel(
   __shared__ float smax[32];
   __shared__ std::int32_t ssum[32];
 
-  const std::uint32_t e = blockIdx.x;
+  const std::uint32_t g = blockIdx.x;
+  if (g >= num_groups) return;
+  const std::uint32_t e = active_experts ? active_experts[g] : g;
   if (e >= experts) return;
-  const std::uint32_t p_begin = group_offsets[e];
-  const std::uint32_t p_end = group_offsets[e + 1U];
+  const std::uint32_t p_begin = group_offsets[g];
+  const std::uint32_t p_end = group_offsets[g + 1U];
   if (p_begin >= p_end) return;
 
   const FitqExpertDesc desc = descs[e];
@@ -279,18 +283,21 @@ __device__ __forceinline__ float DotExpertA16Tile(const std::uint32_t* streams, 
 // Grid: (ceil(n / bn), experts). Empty experts exit immediately (group_offsets[e] == [e+1]).
 // Warp-uniform `switch (desc.code)` sits outside the K-loop!
 __global__ void FitqMoeGroupedKernel(
-    std::uint32_t experts, std::uint64_t n, std::uint64_t k, std::uint32_t rot_out,
-    const std::uint32_t* __restrict__ shared_out_signs, const FitqExpertDesc* __restrict__ descs,
+    std::uint32_t experts, std::uint32_t num_groups, std::uint64_t n, std::uint64_t k,
+    std::uint32_t rot_out, const std::uint32_t* __restrict__ shared_out_signs,
+    const FitqExpertDesc* __restrict__ descs, const std::uint32_t* __restrict__ active_experts,
     const std::uint32_t* __restrict__ group_offsets, const std::int32_t* __restrict__ row_indices,
-    std::uint64_t x_rows, bool use_a8, bool indexed_by_pair, std::uint32_t a8_block_size,
-    const std::int8_t* __restrict__ a_s8, const float* __restrict__ a_scale,
-    const std::int32_t* __restrict__ a_sum, const float* __restrict__ x_rot, float* __restrict__ y,
-    std::uint64_t y_stride) {
+    const std::int32_t* __restrict__ pair_out, std::uint64_t x_rows, bool use_a8,
+    bool indexed_by_pair, std::uint32_t a8_block_size, const std::int8_t* __restrict__ a_s8,
+    const float* __restrict__ a_scale, const std::int32_t* __restrict__ a_sum,
+    const float* __restrict__ x_rot, float* __restrict__ y, std::uint64_t y_stride) {
   extern __shared__ float smem[];  // [bn] when rot_out > 1
-  const std::uint32_t e = blockIdx.y;
+  const std::uint32_t g = blockIdx.y;
+  if (g >= num_groups) return;
+  const std::uint32_t e = active_experts ? active_experts[g] : g;
   if (e >= experts) return;
-  const std::uint32_t p_begin = group_offsets[e];
-  const std::uint32_t p_end = group_offsets[e + 1U];
+  const std::uint32_t p_begin = group_offsets[g];
+  const std::uint32_t p_end = group_offsets[g + 1U];
   if (p_begin >= p_end) return;
 
   const std::uint32_t bn = blockDim.x >> 1U;
@@ -401,13 +408,15 @@ __global__ void FitqMoeGroupedKernel(
       }
     }
 
+    const std::uint64_t out_row =
+        pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
     if (rot_out <= 1U) {
-      if (row_valid && c_half == 0U) y[static_cast<std::uint64_t>(p) * y_stride + n_idx] = out_val;
+      if (row_valid && c_half == 0U) y[out_row * y_stride + n_idx] = out_val;
     } else {
       if (c_half == 0U) smem[local_n] = out_val;
       __syncthreads();
       fitq_dev::ApplyRotOutEpilogueRow(smem, bn, n_base, n, rot_out, out_signs,
-                                       y + static_cast<std::uint64_t>(p) * y_stride);
+                                       y + out_row * y_stride);
       if (p + 1U < p_end) __syncthreads();
     }
   }
@@ -437,6 +446,7 @@ Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_feature
                                 (op.rot_in > 1U && op.rot_in % op.a8_block_size != 0U))) {
     return std::unexpected("FITQ MoE a8_block_size must be a multiple of 16 dividing K and rot_in");
   }
+  const std::uint32_t num_groups = op.num_groups > 0U ? op.num_groups : op.experts;
   const bool use_a8 = !op.a16_only && op.rot_in > 1U;
   const bool per_pair = op.per_expert_in_signs || op.mixed_a16;
   const std::uint64_t act_rows = per_pair ? op.pairs : op.x_rows;
@@ -477,11 +487,12 @@ Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_feature
     const std::uint32_t prep_threads =
         std::min<std::uint32_t>(256U, std::max<std::uint32_t>(64U, (span / 2U + 31U) & ~31U));
     const std::size_t prep_smem = span > 1U ? static_cast<std::size_t>(span) * sizeof(float) : 0;
-    FitqMoePreparePerPairKernel<<<op.experts, prep_threads, prep_smem,
+    FitqMoePreparePerPairKernel<<<num_groups, prep_threads, prep_smem,
                                   static_cast<cudaStream_t>(stream)>>>(
-        op.experts, op.k, op.rot_in, reinterpret_cast<const std::uint32_t*>(op.in_signs),
-        op.a8_block_size, use_a8, op.desc, op.group_offsets, op.row_indices, op.x, op.x_rows,
-        op.x_stride, mut_s8, mut_scale, mut_sum, mut_xrot);
+        op.experts, num_groups, op.k, op.rot_in,
+        reinterpret_cast<const std::uint32_t*>(op.in_signs), op.a8_block_size, use_a8, op.desc,
+        op.active_experts, op.group_offsets, op.row_indices, op.x, op.x_rows, op.x_stride, mut_s8,
+        mut_scale, mut_sum, mut_xrot);
     const cudaError_t prep_err = cudaGetLastError();
     if (prep_err != cudaSuccess) return std::unexpected(cudaGetErrorString(prep_err));
     a_s8 = mut_s8;
@@ -517,15 +528,55 @@ Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_feature
   const std::uint32_t bn = op.rot_out == 64U ? 64U : 128U;
   const std::uint32_t threads = bn * 2U;
   const std::size_t smem = op.rot_out > 1U ? static_cast<std::size_t>(bn) * sizeof(float) : 0;
-  dim3 grid(static_cast<unsigned>((op.n + bn - 1U) / bn), op.experts);
+  dim3 grid(static_cast<unsigned>((op.n + bn - 1U) / bn), num_groups);
 
   FitqMoeGroupedKernel<<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
-      op.experts, op.n, op.k, op.rot_out, reinterpret_cast<const std::uint32_t*>(op.out_signs),
-      op.desc, op.group_offsets, op.row_indices, op.x_rows, use_a8, per_pair, op.a8_block_size,
+      op.experts, num_groups, op.n, op.k, op.rot_out,
+      reinterpret_cast<const std::uint32_t*>(op.out_signs), op.desc, op.active_experts,
+      op.group_offsets, op.row_indices, op.pair_out, op.x_rows, use_a8, per_pair, op.a8_block_size,
       a_s8, a_scale, a_sum, x_rot, op.y, op.y_stride);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));
   return {};
+}
+
+Status CheckFitqStreamNotCapturing(int device, Stream stream) {
+  if (const cudaError_t err = cudaSetDevice(device); err != cudaSuccess) {
+    return std::unexpected(std::string("FITQ MoE cudaSetDevice failed: ") +
+                           cudaGetErrorString(err));
+  }
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (const cudaError_t err = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &status);
+      err != cudaSuccess) {
+    return std::unexpected(std::string("FITQ MoE cudaStreamIsCapturing failed: ") +
+                           cudaGetErrorString(err));
+  }
+  if (status != cudaStreamCaptureStatusNone) {
+    return std::unexpected(
+        "FITQ MoE descriptor table cannot be allocated or uploaded inside a CUDA graph capture");
+  }
+  return {};
+}
+
+std::expected<void*, std::string> AllocateFitqExpertDescsDevice(int device, std::size_t bytes) {
+  if (bytes == 0) return nullptr;
+  if (const cudaError_t err = cudaSetDevice(device); err != cudaSuccess) {
+    return std::unexpected(std::string("FITQ MoE cudaSetDevice failed: ") +
+                           cudaGetErrorString(err));
+  }
+  void* d_ptr = nullptr;
+  if (const cudaError_t err = cudaMalloc(&d_ptr, bytes); err != cudaSuccess) {
+    return std::unexpected(std::string("FITQ MoE descriptor cudaMalloc failed: ") +
+                           cudaGetErrorString(err));
+  }
+  return d_ptr;
+}
+
+void FreeFitqExpertDescsOnDevice(int device, void* device_ptr) {
+  if (device_ptr != nullptr) {
+    (void)cudaSetDevice(device);
+    cudaFree(device_ptr);
+  }
 }
 
 }  // namespace llmp::kernels::decode

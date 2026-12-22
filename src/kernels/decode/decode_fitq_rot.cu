@@ -36,147 +36,154 @@ __device__ __forceinline__ std::int32_t WarpReduceSum(std::int32_t v) {
   return v;
 }
 
-// Rotate one row of length `k` into `x_rot` (one CTA per (row, rot_block)).
-__global__ void FitqRotateF32Kernel(const float* __restrict__ x, std::uint64_t x_stride,
-                                    std::uint64_t k, std::uint32_t rot_in,
+// Rotate one row of length `k` into `x_rot` (grid-stride over rows so rows > 65535 work).
+__global__ void FitqRotateF32Kernel(const float* __restrict__ x, std::uint64_t rows,
+                                    std::uint64_t x_stride, std::uint64_t k, std::uint32_t rot_in,
                                     const std::uint32_t* __restrict__ in_signs,
                                     float* __restrict__ x_rot) {
   extern __shared__ float smem[];
-  const std::uint64_t row = blockIdx.y;
   const std::uint32_t blk = blockIdx.x;
   const std::uint64_t base = static_cast<std::uint64_t>(blk) * rot_in;
-  const float* src = x + row * x_stride + base;
-  float* dst = x_rot + row * k + base;
 
-  if (rot_in <= 1U) {
-    for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
-      dst[i] = x[row * x_stride + i];
+  for (std::uint64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const float* src = x + row * x_stride + base;
+    float* dst = x_rot + row * k + base;
+
+    if (rot_in <= 1U) {
+      for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
+        dst[i] = x[row * x_stride + i];
+      }
+      continue;
     }
-    return;
-  }
-  for (std::uint32_t i = threadIdx.x; i < rot_in; i += blockDim.x) {
-    smem[i] = src[i] * fitq_dev::LoadSign(in_signs, static_cast<std::uint32_t>(base + i));
-  }
-  __syncthreads();
-  fitq_dev::HadamardBlockSmem(smem, rot_in, threadIdx.x, blockDim.x);
-  for (std::uint32_t i = threadIdx.x; i < rot_in; i += blockDim.x) {
-    dst[i] = smem[i];
-  }
-}
-
-// Fused rotate + per-block A8 quantize (when rot_in % a8_block_size == 0 and a8_block_size > 0).
-// One CTA per (row, rot_block). Zero scratch memory!
-__global__ void FitqRotateQuantA8BlockKernel(
-    const float* __restrict__ x, std::uint64_t x_stride, std::uint64_t k, std::uint32_t rot_in,
-    const std::uint32_t* __restrict__ in_signs, std::uint32_t a8_block_size,
-    std::int8_t* __restrict__ a_s8, float* __restrict__ a_scale, std::int32_t* __restrict__ a_sum) {
-  extern __shared__ float smem[];
-  const std::uint64_t row = blockIdx.y;
-  const std::uint32_t rot_blk = blockIdx.x;
-  const std::uint32_t span = rot_in > 1U ? rot_in : a8_block_size;
-  const std::uint64_t base = static_cast<std::uint64_t>(rot_blk) * span;
-  const std::uint64_t n_blocks = k / a8_block_size;
-
-  const float* src = x + row * x_stride + base;
-  if (rot_in > 1U) {
     for (std::uint32_t i = threadIdx.x; i < rot_in; i += blockDim.x) {
       smem[i] = src[i] * fitq_dev::LoadSign(in_signs, static_cast<std::uint32_t>(base + i));
     }
     __syncthreads();
     fitq_dev::HadamardBlockSmem(smem, rot_in, threadIdx.x, blockDim.x);
-  } else {
-    for (std::uint32_t i = threadIdx.x; i < a8_block_size; i += blockDim.x) {
-      smem[i] = src[i];
+    for (std::uint32_t i = threadIdx.x; i < rot_in; i += blockDim.x) {
+      dst[i] = smem[i];
     }
-    __syncthreads();
+    if (row + gridDim.y < rows) __syncthreads();
   }
+}
 
+// Fused rotate + per-block A8 quantize (when rot_in % a8_block_size == 0 and a8_block_size > 0).
+// Grid-stride over rows so rows > 65535 do not exceed CUDA's gridDim.y limit. Zero scratch memory!
+__global__ void FitqRotateQuantA8BlockKernel(
+    const float* __restrict__ x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+    std::uint32_t rot_in, const std::uint32_t* __restrict__ in_signs, std::uint32_t a8_block_size,
+    std::int8_t* __restrict__ a_s8, float* __restrict__ a_scale, std::int32_t* __restrict__ a_sum) {
+  extern __shared__ float smem[];
+  const std::uint32_t rot_blk = blockIdx.x;
+  const std::uint32_t span = rot_in > 1U ? rot_in : a8_block_size;
+  const std::uint64_t base = static_cast<std::uint64_t>(rot_blk) * span;
+  const std::uint64_t n_blocks = k / a8_block_size;
   const std::uint32_t sub_blocks = span / a8_block_size;
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t nwarps = blockDim.x >> 5U;
 
-  // Each warp processes one or more a8_blocks independently.
-  for (std::uint32_t sb = warp; sb < sub_blocks; sb += nwarps) {
-    const std::uint32_t off = sb * a8_block_size;
-    float mx = 0.0F;
-    for (std::uint32_t i = lane; i < a8_block_size; i += 32U) {
-      mx = fmaxf(mx, fabsf(smem[off + i]));
+  for (std::uint64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const float* src = x + row * x_stride + base;
+    if (rot_in > 1U) {
+      for (std::uint32_t i = threadIdx.x; i < rot_in; i += blockDim.x) {
+        smem[i] = src[i] * fitq_dev::LoadSign(in_signs, static_cast<std::uint32_t>(base + i));
+      }
+      __syncthreads();
+      fitq_dev::HadamardBlockSmem(smem, rot_in, threadIdx.x, blockDim.x);
+    } else {
+      for (std::uint32_t i = threadIdx.x; i < a8_block_size; i += blockDim.x) {
+        smem[i] = src[i];
+      }
+      __syncthreads();
     }
-    mx = WarpReduceMax(mx);
-    const float m_b = fmaxf(1e-8F, mx);
-    const float s_x = m_b * (1.0F / 127.0F);
-    const float inv_s = 1.0F / s_x;
 
-    std::int32_t local_sum = 0;
-    const std::uint64_t g_base = base + off;
-    for (std::uint32_t i = lane; i < a8_block_size; i += 32U) {
-      const float r = rintf(smem[off + i] * inv_s);
-      std::int32_t q = static_cast<std::int32_t>(r);
-      q = q < -127 ? -127 : (q > 127 ? 127 : q);
-      a_s8[row * k + g_base + i] = static_cast<std::int8_t>(q);
-      local_sum += q;
+    // Each warp processes one or more a8_blocks independently.
+    for (std::uint32_t sb = warp; sb < sub_blocks; sb += nwarps) {
+      const std::uint32_t off = sb * a8_block_size;
+      float mx = 0.0F;
+      for (std::uint32_t i = lane; i < a8_block_size; i += 32U) {
+        mx = fmaxf(mx, fabsf(smem[off + i]));
+      }
+      mx = WarpReduceMax(mx);
+      const float m_b = fmaxf(1e-8F, mx);
+      const float s_x = m_b * (1.0F / 127.0F);
+      const float inv_s = 1.0F / s_x;
+
+      std::int32_t local_sum = 0;
+      const std::uint64_t g_base = base + off;
+      for (std::uint32_t i = lane; i < a8_block_size; i += 32U) {
+        const float r = rintf(smem[off + i] * inv_s);
+        std::int32_t q = static_cast<std::int32_t>(r);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        a_s8[row * k + g_base + i] = static_cast<std::int8_t>(q);
+        local_sum += q;
+      }
+      local_sum = WarpReduceSum(local_sum);
+      if (lane == 0U) {
+        const std::uint64_t b_idx = g_base / a8_block_size;
+        a_scale[row * n_blocks + b_idx] = s_x;
+        a_sum[row * n_blocks + b_idx] = local_sum;
+      }
     }
-    local_sum = WarpReduceSum(local_sum);
-    if (lane == 0U) {
-      const std::uint64_t b_idx = g_base / a8_block_size;
-      a_scale[row * n_blocks + b_idx] = s_x;
-      a_sum[row * n_blocks + b_idx] = local_sum;
-    }
+    if (row + gridDim.y < rows) __syncthreads();
   }
 }
 
 // Whole-vector A8 quantize from already-rotated `x_rot[rows, k]` (FITQ 1.0 §9.3).
-__global__ void FitqQuantA8WholeRowKernel(const float* __restrict__ x_rot, std::uint64_t k,
-                                          std::int8_t* __restrict__ a_s8,
+__global__ void FitqQuantA8WholeRowKernel(const float* __restrict__ x_rot, std::uint64_t rows,
+                                          std::uint64_t k, std::int8_t* __restrict__ a_s8,
                                           float* __restrict__ a_scale,
                                           std::int32_t* __restrict__ a_sum) {
   __shared__ float smax[32];
   __shared__ std::int32_t ssum[32];
-  const std::uint64_t row = blockIdx.x;
-  const float* src = x_rot + row * k;
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t nwarps = blockDim.x >> 5U;
 
-  float mx = 0.0F;
-  for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
-    mx = fmaxf(mx, fabsf(src[i]));
-  }
-  mx = WarpReduceMax(mx);
-  if (lane == 0U) smax[warp] = mx;
-  __syncthreads();
+  for (std::uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float* src = x_rot + row * k;
 
-  if (warp == 0U) {
-    float v = lane < nwarps ? smax[lane] : 0.0F;
-    v = WarpReduceMax(v);
-    if (lane == 0U) {
-      smax[0] = fmaxf(1e-8F, v) * (1.0F / 127.0F);
+    float mx = 0.0F;
+    for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
+      mx = fmaxf(mx, fabsf(src[i]));
     }
-  }
-  __syncthreads();
+    mx = WarpReduceMax(mx);
+    if (lane == 0U) smax[warp] = mx;
+    __syncthreads();
 
-  const float s_x = smax[0];
-  const float inv_s = 1.0F / s_x;
-  std::int32_t local_sum = 0;
-  for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
-    const float r = rintf(src[i] * inv_s);
-    std::int32_t q = static_cast<std::int32_t>(r);
-    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    a_s8[row * k + i] = static_cast<std::int8_t>(q);
-    local_sum += q;
-  }
-  local_sum = WarpReduceSum(local_sum);
-  if (lane == 0U) ssum[warp] = local_sum;
-  __syncthreads();
-
-  if (warp == 0U) {
-    std::int32_t v = lane < nwarps ? ssum[lane] : 0;
-    v = WarpReduceSum(v);
-    if (lane == 0U) {
-      a_scale[row] = s_x;
-      a_sum[row] = v;
+    if (warp == 0U) {
+      float v = lane < nwarps ? smax[lane] : 0.0F;
+      v = WarpReduceMax(v);
+      if (lane == 0U) {
+        smax[0] = fmaxf(1e-8F, v) * (1.0F / 127.0F);
+      }
     }
+    __syncthreads();
+
+    const float s_x = smax[0];
+    const float inv_s = 1.0F / s_x;
+    std::int32_t local_sum = 0;
+    for (std::uint64_t i = threadIdx.x; i < k; i += blockDim.x) {
+      const float r = rintf(src[i] * inv_s);
+      std::int32_t q = static_cast<std::int32_t>(r);
+      q = q < -127 ? -127 : (q > 127 ? 127 : q);
+      a_s8[row * k + i] = static_cast<std::int8_t>(q);
+      local_sum += q;
+    }
+    local_sum = WarpReduceSum(local_sum);
+    if (lane == 0U) ssum[warp] = local_sum;
+    __syncthreads();
+
+    if (warp == 0U) {
+      std::int32_t v = lane < nwarps ? ssum[lane] : 0;
+      v = WarpReduceSum(v);
+      if (lane == 0U) {
+        a_scale[row] = s_x;
+        a_sum[row] = v;
+      }
+    }
+    if (row + gridDim.x < rows) __syncthreads();
   }
 }
 
@@ -225,9 +232,10 @@ Status RunFitqRotateF32(const float* x, std::uint64_t rows, std::uint64_t k, std
   const std::uint32_t threads =
       rot_in > 1U ? std::min<std::uint32_t>(256U, std::max<std::uint32_t>(64U, rot_in / 2U)) : 256U;
   const std::size_t smem_bytes = rot_in > 1U ? static_cast<std::size_t>(rot_in) * sizeof(float) : 0;
-  dim3 grid(blocks_x, static_cast<unsigned>(rows));
+  const std::uint32_t grid_y = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, 65535ULL));
+  dim3 grid(blocks_x, grid_y);
   FitqRotateF32Kernel<<<grid, threads, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
-      x, x_stride, k, rot_in, reinterpret_cast<const std::uint32_t*>(in_signs), x_rot);
+      x, rows, x_stride, k, rot_in, reinterpret_cast<const std::uint32_t*>(in_signs), x_rot);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));
   return {};
@@ -255,10 +263,12 @@ Status RunFitqRotateAndQuantizeA8(const float* x, std::uint64_t rows, std::uint6
     const std::uint32_t threads =
         std::min<std::uint32_t>(256U, std::max<std::uint32_t>(64U, (span / a8_block_size) * 32U));
     const std::size_t smem_bytes = static_cast<std::size_t>(span) * sizeof(float);
-    dim3 grid(blocks_x, static_cast<unsigned>(rows));
+    const std::uint32_t grid_y =
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, 65535ULL));
+    dim3 grid(blocks_x, grid_y);
     FitqRotateQuantA8BlockKernel<<<grid, threads, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
-        x, x_stride, k, rot_in, reinterpret_cast<const std::uint32_t*>(in_signs), a8_block_size,
-        a_s8, a_scale, a_sum);
+        x, rows, x_stride, k, rot_in, reinterpret_cast<const std::uint32_t*>(in_signs),
+        a8_block_size, a_s8, a_scale, a_sum);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));
     return {};
@@ -273,9 +283,9 @@ Status RunFitqRotateAndQuantizeA8(const float* x, std::uint64_t rows, std::uint6
   const std::uint32_t raw_threads = std::min<std::uint32_t>(
       256U, std::max<std::uint32_t>(64U, static_cast<std::uint32_t>(k / 4)));
   const std::uint32_t threads = (raw_threads + 31U) & ~31U;
-  FitqQuantA8WholeRowKernel<<<static_cast<unsigned>(rows), threads, 0,
-                              static_cast<cudaStream_t>(stream)>>>(x_rot_scratch, k, a_s8, a_scale,
-                                                                   a_sum);
+  const std::uint32_t grid_x = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, 65535ULL));
+  FitqQuantA8WholeRowKernel<<<grid_x, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+      x_rot_scratch, rows, k, a_s8, a_scale, a_sum);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));
   return {};

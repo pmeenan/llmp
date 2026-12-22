@@ -435,6 +435,9 @@ Status StagedVideo::Setup() {
   for (std::size_t i = 0; i < 3; ++i) {
     auto s = en::ExpertSlabsOf(opened_weights[i]->artifact(), 16);
     if (!s) return Err(s.error());
+    if (std::ranges::any_of(s->variable_stride, [](bool v) { return v; })) {
+      return Err("video component does not support heterogeneous variable-stride expert slabs");
+    }
     slabs.push_back(std::move(*s));
   }
 

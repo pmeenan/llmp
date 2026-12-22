@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "base/sha256.h"
+#include "kernels/decode/decode_fitq.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
@@ -300,8 +302,13 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   if (tmpl == Template::kVector || tmpl == Template::kVectorAdd || tmpl == Template::kVectorRelu2 ||
       tmpl == Template::kVectorQ8 || tmpl == Template::kPreparedQ8Product ||
       tmpl == Template::kVectorI16 || tmpl == Template::kPreparedI16Product) {
-    if (g.rows < 1 || g.rows > kMaxVectorRows)
-      return Reject("vector product requires 1 to 16 rows");
+    const bool is_fitq_vec =
+        tmpl == Template::kVector && DecoderOf(g.weight.format) == DecoderId::kFitqTiles;
+    const std::uint64_t max_rows = is_fitq_vec ? kMaxFitqRows : kMaxVectorRows;
+    if (g.rows < 1 || g.rows > max_rows) {
+      return Reject(is_fitq_vec ? "FITQ vector product rows out of range"
+                                : "vector product requires 1 to 16 rows");
+    }
   } else {
     if (g.rows < 1 || g.rows > kMaxMatrixRows) return Reject("matrix product rows out of range");
   }
@@ -876,7 +883,59 @@ class BoundCall final : public BoundSelectedCall {
                 reinterpret_cast<const float*>(payload + ir::Fp4PreparedScalesOffset(g.k, g.rows));
           }
           Status status;
-          if (g.tmpl == Template::kVectorI16) {
+          if (DecoderOf(g.weight.format) == DecoderId::kFitqTiles) {
+            const auto& f = g.weight.stored_format;
+            const auto& fp = f.params;
+            const auto extents = format::PartsOf(f);
+            if (!extents) return Reject("FITQ linear format parts invalid");
+            const std::uint64_t matrices = format::Matrices(f);
+            const void* codes = nullptr;
+            const void* s_row = nullptr;
+            const void* in_signs = nullptr;
+            const void* out_signs = nullptr;
+            for (const auto& ext : extents->parts()) {
+              const auto it = std::ranges::find(std::span(*parts).first(g.weight.count), ext.role,
+                                                &DevicePart::role);
+              if (it == std::span(*parts).first(g.weight.count).end())
+                return Reject("FITQ linear weight part missing");
+              const std::uint64_t share = ext.bytes / matrices;
+              const auto* ptr =
+                  static_cast<const std::uint8_t*>(it->address) + (range.matrix * share);
+              if (ext.role == Role::kCodes)
+                codes = ptr;
+              else if (ext.role == Role::kBlockScales)
+                s_row = ptr;
+              else if (ext.role == Role::kInputSigns)
+                in_signs = ptr;
+              else if (ext.role == Role::kOutputSigns)
+                out_signs = ptr;
+            }
+            const float unit = fp.fitq_code == format::FitqCode::kPlain8
+                                   ? 1.0F
+                                   : std::bit_cast<float>(fp.unit_bits);
+            const FitqLinearOperands fop{
+                .code = fp.fitq_code,
+                .scale_dtype = fp.fitq_scale,
+                .input_major = fp.fitq_input_major,
+                .a16_only = fp.fitq_a16_only,
+                .a8_block_size = fp.fitq_a8_block_size,
+                .rot_in = fp.rot_in,
+                .rot_out = fp.rot_out,
+                .unit = unit,
+                .n = g.outputs,
+                .k = g.k,
+                .streams = codes,
+                .s_row = s_row,
+                .in_signs = in_signs,
+                .out_signs = out_signs,
+            };
+            const std::uint32_t dev_features = execution::FeaturesForArch(AffineDeviceArch());
+            // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+            status = RunFitqLinear(fop, p.x, p.rows, p.x_stride, p.y, p.y_stride,
+                                   reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
+                                   dev_features, stream.handle,
+                                   /*force_gemv=*/g.tmpl == Template::kVector);
+          } else if (g.tmpl == Template::kVectorI16) {
             // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
             status = i16::Run(p, reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
                               stream.handle);
@@ -1124,6 +1183,12 @@ class Call final : public SelectedCall {
     if (w4a8_)
       return std::visit([](const auto& g) { return Nvfp4W4A8Scratch(g.k, g.rows); }, geometry_);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && DecoderOf(g->weight.format) == DecoderId::kFitqTiles) {
+      const auto& fp = g->weight.stored_format.params;
+      const bool a16_only = fp.fitq_a16_only || fp.rot_in <= 1U;
+      return FitqLinearScratchBytes(g->rows, g->k, fp.fitq_a8_block_size, a16_only);
+    }
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorQ8)
       return VectorQ8Scratch(g->k, g->rows);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
@@ -1233,6 +1298,9 @@ class Call final : public SelectedCall {
     if (w4a8_)
       return 2 * std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && DecoderOf(g->weight.format) == DecoderId::kFitqTiles)
+      return 2 * g->batches2 * g->batches3;
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorQ8)
       return 2 * g->batches2 * g->batches3;
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
@@ -1309,12 +1377,14 @@ class Call final : public SelectedCall {
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
       // Prepared FP8 rows may leave no workspace (CUTLASS's alone) to need.
-      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kVectorQ8 ||
+      const bool fitq_tiles = DecoderOf(g.weight.format) == DecoderId::kFitqTiles;
+      if (fitq_tiles || g.tmpl == Template::kVectorI16 || g.tmpl == Template::kVectorQ8 ||
           (g.tmpl == Template::kDequantGemm && scratch_bytes() != 0) ||
           (GemmTemplate(g.tmpl) && (g.tmpl != Template::kPreparedFp8Gemm || scratch_bytes())) ||
           permuted() || affine_vector() || w4a8_) {
         const auto bytes = scratch_bytes();
         const auto workspace_kind = [&]() {
+          if (fitq_tiles) return "FITQ linear workspace";
           if (w4a8_) return "NVFP4 integer product workspace";
           if (g.tmpl == Template::kVectorQ8) return "Q8 vector product workspace";
           if (g.tmpl == Template::kDequantGemm) return "affine prefill GEMM workspace";

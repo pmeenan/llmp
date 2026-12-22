@@ -86,6 +86,8 @@ constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t features, std::uint64_t ou
 }
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
+// FITQ GEMV/MMA input rows: 65,535 tiles of 8 (CUDA's grid y).
+inline constexpr std::uint32_t kMaxFitqRows = kMaxMatrixRows / 8U;
 
 // The largest pairs-an-expert hint (the step's tokens) at which a grouped
 // product's `.rows` declaration (not row-invariant) runs GroupedVectorKernel

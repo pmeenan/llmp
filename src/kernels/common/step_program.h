@@ -278,15 +278,19 @@ struct TensorUse {
 // reference (its segment names the shape's segment, so the owner's slot),
 // and the activations' range. Activations at 0 mean a placeless
 // measurement: the program reports what it needs but never runs.
+struct ExpertSliceBinding {
+  std::uint64_t address = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t readable = 0;
+  format::TensorFormat format{};
+};
 struct ExpertPartBinding {
   std::uint64_t address = 0, bytes = 0, pitch = 0;
   format::TensorFormat format;
   format::PartRole role = format::PartRole::kData;
-  // Populated for heterogeneous variable-stride EXL3 expert arrays (pitch is
-  // set to UINT64_MAX so uniform consumers explicitly reject them).
-  std::vector<std::uint64_t> slice_addresses{};
-  std::vector<format::TensorFormat> slice_formats{};
-  std::vector<std::uint8_t> slice_k2{};  // 2 * k_bits + (half_bit ? 1 : 0)
+  // Empty when uniform; size == expert count when experts vary in width or format.
+  std::vector<ExpertSliceBinding> slices{};
+  bool is_heterogeneous() const { return !slices.empty(); }
 };
 struct Addresses {
   std::function<std::uint64_t(const ir::WeightRef&, format::PartRole)> weight;

@@ -13,6 +13,9 @@
 #define LLMP_KERNELS_DECODE_DECODE_FITQ_H_
 
 #include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
 
 #include "format/encoding.h"
 #include "format/fitq.h"
@@ -74,8 +77,11 @@ struct FitqMoeOperands {
   const FitqExpertDesc* desc = nullptr;          // device array [experts]
   const void* in_signs = nullptr;                // optional shared fallback U32[ceil(k/32)]
   const void* out_signs = nullptr;               // optional shared fallback U32[ceil(n/32)]
-  const std::uint32_t* group_offsets = nullptr;  // device [experts + 1]
+  const std::uint32_t* group_offsets = nullptr;  // device [num_groups + 1]
   const std::int32_t* row_indices = nullptr;     // device [pairs]
+  const std::int32_t* pair_out = nullptr;        // optional device [pairs]: scatter output row
+  const std::uint32_t* active_experts = nullptr;  // optional device [num_groups]: slot -> expert ID
+  std::uint32_t num_groups = 0;                   // 0 defaults to `experts`
   std::uint64_t pairs = 0;
   const float* x = nullptr;  // [x_rows, k]
   std::uint64_t x_rows = 0;
@@ -122,15 +128,18 @@ Status RunFitqRotateF32(const float* x, std::uint64_t rows, std::uint64_t k, std
                         std::uint16_t rot_in, const void* in_signs, float* x_rot,
                         std::uint32_t device_features, Stream stream);
 
-// Linear A8 (default when !a16_only and rot_in > 1) or A16 GEMV (M <= 16) / MMA (M > 16).
+// Linear A8 (default when !a16_only and rot_in > 1) or A16 GEMV (M <= 16 or force_gemv) /
+// MMA (M > 16 and !force_gemv).
 Status RunFitqLinear(const FitqLinearOperands& op, const float* x, std::uint64_t rows,
                      std::uint64_t x_stride, float* y, std::uint64_t y_stride, void* scratch,
-                     std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream);
+                     std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream,
+                     bool force_gemv = false);
 
 // Forced A16 linear path (for a16_only tensors, rot_in == 1, and BF16 MMA parity tests).
 Status RunFitqLinearA16(const FitqLinearOperands& op, const float* x, std::uint64_t rows,
                         std::uint64_t x_stride, float* y, std::uint64_t y_stride, void* scratch,
-                        std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream);
+                        std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream,
+                        bool force_gemv = false);
 
 // Internal GEMV and MMA launchers (used by RunFitqLinear and unit tests).
 Status RunFitqGemvA8(const FitqLinearOperands& op, const std::int8_t* a_s8, const float* a_scale,
@@ -150,6 +159,13 @@ Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_feature
 
 // packedrow gather (full + short-ring tail support).
 Status RunFitqRows(const FitqRowsOperands& op, Stream stream);
+
+// Persistent device descriptor table management owned by ResidentRuntime
+// (allocated at Bind() with zero queueing; uploaded once stream-ordered from
+// pinned host memory outside capture; freed only when ResidentRuntime retires).
+Status CheckFitqStreamNotCapturing(int device, Stream stream);
+std::expected<void*, std::string> AllocateFitqExpertDescsDevice(int device, std::size_t bytes);
+void FreeFitqExpertDescsOnDevice(int device, void* device_ptr);
 
 }  // namespace llmp::kernels::decode
 

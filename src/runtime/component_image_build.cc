@@ -3957,6 +3957,9 @@ EngineImageBuild ComponentImageGenerationBuild(
     for (std::size_t i = 0; i < comp_count; ++i) {
       auto slabs = en::ExpertSlabsOf(source->weights[i]->artifact(), 16);
       if (!slabs) return Error(slabs.error());
+      if (std::ranges::any_of(slabs->variable_stride, [](bool v) { return v; })) {
+        return Error("image component does not support heterogeneous variable-stride expert slabs");
+      }
       held->role_expert_pitches[i] = slabs->pitch;
       component_slabs.push_back(std::move(*slabs));
     }

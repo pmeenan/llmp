@@ -46,6 +46,8 @@ enum class DecoderId : std::uint8_t {
   kPq2_0Blocks,       // PrismML: F16 scale, 128 2-bit values in 34 bytes
   kAffinePermuted,    // affine split with its K axis permuted: input order[i] at stored column i
   kExl3Ring,          // EXL3 ring-trellis rows (ngram_embedding and rotated embed_tokens)
+  kFitqTiles,         // FITQ 1.0/2.0 16x16 trellis tiles or plain8 (linear & heterogeneous MoE)
+  kFitqRows,          // FITQ packedrow lookup rows (full + short rings)
   kCount
 };
 

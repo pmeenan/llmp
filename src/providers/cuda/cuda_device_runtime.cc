@@ -186,6 +186,7 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   facts.clusters = arch >= 90;
   facts.pdl = arch >= 90;
   facts.tma = arch >= 90;
+  facts.dp4a = arch >= 70;
   return facts;
 }
 

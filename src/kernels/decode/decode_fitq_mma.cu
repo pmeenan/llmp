@@ -552,11 +552,12 @@ Status RunFitqMmaA16(const FitqLinearOperands& op, const float* x_rot, std::uint
 
 Status RunFitqLinear(const FitqLinearOperands& op, const float* x, std::uint64_t rows,
                      std::uint64_t x_stride, float* y, std::uint64_t y_stride, void* scratch,
-                     std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream) {
+                     std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream,
+                     bool force_gemv) {
   if (rows == 0 || op.n == 0 || op.k == 0) return {};
   if (op.a16_only || op.rot_in <= 1U) {
     return RunFitqLinearA16(op, x, rows, x_stride, y, y_stride, scratch, scratch_bytes,
-                            device_features, stream);
+                            device_features, stream, force_gemv);
   }
   const std::uint64_t need = FitqLinearScratchBytes(rows, op.k, op.a8_block_size, false);
   if (!scratch || scratch_bytes < need) {
@@ -577,7 +578,7 @@ Status RunFitqLinear(const FitqLinearOperands& op, const float* x, std::uint64_t
       RunFitqRotateAndQuantizeA8(x, rows, op.k, x_stride, op.rot_in, op.in_signs, op.a8_block_size,
                                  a_s8, a_scale, a_sum, x_rot, device_features, stream);
   if (!st) return st;
-  if (rows <= 16ULL) {
+  if (force_gemv || rows <= 16ULL) {
     return RunFitqGemvA8(op, a_s8, a_scale, a_sum, rows, y, y_stride, device_features, stream);
   }
   return RunFitqMmaA8(op, a_s8, a_scale, a_sum, rows, y, y_stride, device_features, stream);
@@ -585,7 +586,8 @@ Status RunFitqLinear(const FitqLinearOperands& op, const float* x, std::uint64_t
 
 Status RunFitqLinearA16(const FitqLinearOperands& op, const float* x, std::uint64_t rows,
                         std::uint64_t x_stride, float* y, std::uint64_t y_stride, void* scratch,
-                        std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream) {
+                        std::uint64_t scratch_bytes, std::uint32_t device_features, Stream stream,
+                        bool force_gemv) {
   if (rows == 0 || op.n == 0 || op.k == 0) return {};
   const std::uint64_t need = FitqLinearScratchBytes(rows, op.k, op.a8_block_size, true);
   if (!scratch || scratch_bytes < need) {
@@ -595,7 +597,7 @@ Status RunFitqLinearA16(const FitqLinearOperands& op, const float* x, std::uint6
   auto st = RunFitqRotateF32(x, rows, op.k, x_stride, op.rot_in, op.in_signs, x_rot,
                              device_features, stream);
   if (!st) return st;
-  if (rows <= 16ULL) {
+  if (force_gemv || rows <= 16ULL) {
     return RunFitqGemvA16(op, x_rot, rows, y, y_stride, device_features, stream);
   }
   return RunFitqMmaA16(op, x_rot, rows, y, y_stride, device_features, stream);

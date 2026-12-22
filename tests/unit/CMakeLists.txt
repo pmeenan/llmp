@@ -1490,6 +1490,17 @@ if(LLMP_CUDA)
                                         FitqGpuTest.MoeDistinctPerExpertSignsAndMixedA16
                                         FitqGpuTest.RotOutSubBlocksAndLauncherValidation)
 
+  add_executable(fitq_e2e_test fitq_e2e_test.cc)
+  target_include_directories(fitq_e2e_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fitq_e2e_test PRIVATE llmp_decode_kernels llmp_reference_kernels
+                                              llmp_import llmp_artifact llmp_engine
+                                              llmp_format llmp_base llmp_cuda_device_memory)
+  llmp_gpu_gtest(fitq_e2e_test DISCRETE FitqE2eTest.RegistryContainsOnlyExpectedFitqDeclarations
+                                        FitqE2eTest.MixedCodeArtifactWriteReopenSlabAndPlannedExecution
+                                        FitqE2eTest.GroupedSharedInSignsMixedA16ValidationAndGraphCapture
+                                        FitqE2eTest.VectorMatrixRowInvarianceAndRowsThroughLowerBindRun)
+
   # A speculative verify's row-invariant products (D-092), the drafter's
   # argmax and the snapshot's range copies, against GGML's own one-column
   # launches bit for bit.
