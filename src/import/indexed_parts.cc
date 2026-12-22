@@ -124,6 +124,11 @@ std::expected<IndexedPartCost, Error> IndexedPartPlan::Bound(
       source.tensors.size() * ((2 * sizeof(std::uint32_t)) + sizeof(SourceDisposition) + 1);
   cost.metadata_bytes += outputs.size() * (sizeof(IndexedOutput) + sizeof(std::uint32_t) +
                                            (2 * (kMaxNameBytes + 1)) + 64);
+  for (const auto& out : outputs) {
+    if (!out.slice_formats.empty()) {
+      cost.metadata_bytes += out.slice_formats.size() * sizeof(format::TensorFormat) + 64;
+    }
+  }
   cost.metadata_bytes += cost.members * (sizeof(IndexedMember) + sizeof(std::uint32_t));
   // Name comparisons inspect at most512 bytes. Both source sorts and output
   // sort are comparison-bounded by a conservative64*n*bit_width(n) allowance;
@@ -382,6 +387,17 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if (auto bytes = format::RowBytes(out.format, format::PartRole::kData)) stride = *bytes;
       if (interleaved && (!stride || *stride == 0))
         return std::unexpected(Bad("invalid indexed row interleave"));
+      const std::uint64_t part_cap = [&]() -> std::uint64_t {
+        if (kind != PartAssemblyKind::kMatrices || out.slice_formats.empty())
+          return (*out_parts)[pi].bytes;
+        std::uint64_t sum = 0;
+        for (const auto& sf : out.slice_formats) {
+          const auto sp = format::PartsOf(sf);
+          const auto pe = sp ? sp->Find(assembly.part) : std::nullopt;
+          if (!pe || !Add(sum, pe->bytes)) return 0;
+        }
+        return sum;
+      }();
       for (auto si : assembly.sources) {
         if (si >= tensors.size() || (kvb ? (used[si] & (use | 1U)) != 0 : used[si] != 0) ||
             dispositions[si].kind != SourceDispositionKind::kRouted || dispositions[si].rule != 0)
@@ -391,6 +407,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // one matrix each (their tensor scales gathered elsewhere).
         // A fold's source becomes its F32 output, the shape unchanged.
         auto as_output = t.format;
+        const bool het_slice = kind == PartAssemblyKind::kMatrices && !out.slice_formats.empty();
+        if (het_slice) {
+          if (ordinal >= out.slice_formats.size() || t.format != out.slice_formats[ordinal])
+            return std::unexpected(Bad("heterogeneous expert slice format disagrees"));
+          as_output.params = out.format.params;
+        }
         // The output's W4A4 declaration (SameEncoding) is no source's.
         if (as_output.encoding == format::Encoding::kNvfp4 && !as_output.params.fp4_inputs)
           as_output.params.fp4_inputs = out.format.params.fp4_inputs;
@@ -663,7 +685,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // The output range it writes in (an interleaved lane's rows' span).
         const std::uint64_t span = route ? route->span() : 0;
         if (!route || route->input_bytes() != t.extent.bytes || route->output_bytes() != produced ||
-            destination > (*out_parts)[pi].bytes || span > (*out_parts)[pi].bytes - destination)
+            destination > part_cap || span > part_cap - destination)
           return std::unexpected(Bad("indexed assembly byte coverage mismatch"));
         plan.members_.push_back({.source = si,
                                  .output = static_cast<std::uint32_t>(oi),
@@ -685,7 +707,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         used[si] |= use;
         ++ordinal;
       }
-      if (destination != (*out_parts)[pi].bytes ||
+      if (destination != part_cap ||
           ((kind == PartAssemblyKind::kRows || interleaved) && rows != out.format.shape.ne[1]))
         return std::unexpected(Bad("indexed assembly does not cover output part"));
     }
@@ -693,7 +715,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                              .format = out.format,
                              .parts = *out_parts,
                              .relayout_from = out.relayout_from,
-                             .transcode_from = out.transcode_from});
+                             .transcode_from = out.transcode_from,
+                             .slice_formats = out.slice_formats});
   }
   for (std::size_t i = 0; i < dispositions.size(); ++i) {
     const auto& d = dispositions[i];

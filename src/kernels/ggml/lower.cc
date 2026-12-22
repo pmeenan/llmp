@@ -1626,6 +1626,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
       const std::uint64_t stride =
           options_.expert_stride ? options_.expert_stride(at->second->ref) : 0;
       if (stride != 0) {
+        if (stride == std::numeric_limits<std::uint64_t>::max())
+          return Refused(
+              "heterogeneous variable-stride expert arrays are not yet supported in "
+              "uniform GGML lowering");
         if (stride < t->nb[2]) return Refused("an expert array's pitch below an expert's bytes");
         t->nb[2] = stride;
         t->nb[3] = stride * static_cast<std::uint64_t>(t->ne[2]);

@@ -77,7 +77,7 @@ constexpr std::string_view kUnclassifiedConfig =
 // unless classified (the mapping's, or spec::HfProvenanceKeys).
 bool HfConfigSource(std::string_view container) {
   return container == "safetensors" || container == "mlx" || container == "exl3" ||
-         container == "pytorch_zip";
+         container == "fitq" || container == "pytorch_zip";
 }
 // A source value stated as JSON null: what the source states as "no value".
 bool IsNull(const MetaValue* value) {
@@ -90,7 +90,8 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   if ((container == "gguf" &&
        (key == "general.architecture" || key == "general.alignment" || key == "split.no" ||
         key == "split.count" || key == "split.tensors.count")) ||
-      ((container == "exl3" || container == "safetensors" || container == "mlx") &&
+      ((container == "exl3" || container == "fitq" || container == "safetensors" ||
+        container == "mlx") &&
        key == "model_type"))
     return Key{.kind = MetadataClass::kStructural, .canonical = key};
   std::string_view nested = key;
@@ -358,17 +359,17 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
     if (const auto match = nd::Match(rule.pattern, name, bound);
         match && AtOrPastBase(match->digits, layer_base)) {
       if (found && found->pattern != rule.pattern) return std::nullopt;
-      found = ResolvedName{
-          rule.pattern,
-          match->digits,
-          (rule.any_part || container == "safetensors" || container == "mlx" || container == "exl3")
-              ? source_part
-              : rule.part,
-          rule.experts,
-          match->index,
-          match->is_expert,
-          match->is_shard,
-          match->digits.empty() ? 0U : layer_base};
+      found = ResolvedName{rule.pattern,
+                           match->digits,
+                           (rule.any_part || container == "safetensors" || container == "mlx" ||
+                            container == "exl3" || container == "fitq")
+                               ? source_part
+                               : rule.part,
+                           rule.experts,
+                           match->index,
+                           match->is_expert,
+                           match->is_shard,
+                           match->digits.empty() ? 0U : layer_base};
     }
   }
   for (const auto& alias : t.tensor_aliases)
@@ -388,7 +389,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
               alias.canonical,
               resolved_digits,
               (rule.any_part || container == "safetensors" || container == "mlx" ||
-               container == "exl3")
+               container == "exl3" || container == "fitq")
                   ? source_part
                   : rule.part,
               rule.experts,
@@ -407,6 +408,30 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
           if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
+      }
+    }
+    if (container == "fitq") {
+      for (std::string_view suffix : {".streams", ".s_row", ".in_signs", ".out_signs", ".scale"}) {
+        if (!name.ends_with(suffix)) continue;
+        const std::string base = std::string(name.substr(0, name.size() - suffix.size()));
+        if (auto weight = TensorName(t, container, base, layers, source_part, false, layer_base)) {
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
+        const std::string with_weight = base + ".weight";
+        if (auto weight =
+                TensorName(t, container, with_weight, layers, source_part, false, layer_base)) {
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - with_weight.data()),
                             weight->digits.size());
           weight->part = source_part;
           return weight;
@@ -581,22 +606,45 @@ std::string PartName(std::string_view name, format::PartRole part, format::Encod
 }
 std::string WeightName(std::string_view name, format::PartRole part) {
   if (part == format::PartRole::kData) return std::string(name);
-  if (part == format::PartRole::kCodes && !name.ends_with(".trellis")) return std::string(name);
+  if (part == format::PartRole::kCodes && !name.ends_with(".trellis") &&
+      !name.ends_with(".streams"))
+    return std::string(name);
   std::string_view stripped = name;
   if (stripped.ends_with(".nvfp4_csf_fixed") || stripped.ends_with(".mxfp4_csf_fixed")) {
     stripped.remove_suffix(16);
   }
-  for (std::string_view suffix :
-       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight", ".weight_bias",
-        ".weight_offset", ".weight_min", ".weight_zero", ".weight_input_order", ".scales", ".scale",
-        ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"})
-    if (stripped.ends_with(suffix))
-      return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
+  for (std::string_view suffix : {".weight_scale_2",
+                                  ".weight_scale_inv",
+                                  ".weight_scale",
+                                  ".qscale_weight",
+                                  ".weight_bias",
+                                  ".weight_offset",
+                                  ".weight_min",
+                                  ".weight_zero",
+                                  ".weight_input_order",
+                                  ".scales",
+                                  ".scale",
+                                  ".biases",
+                                  ".zeros",
+                                  ".trellis",
+                                  ".suh",
+                                  ".svh",
+                                  ".mcg",
+                                  ".mul1",
+                                  ".signs",
+                                  ".streams",
+                                  ".s_row",
+                                  ".in_signs",
+                                  ".out_signs"})
+    if (stripped.ends_with(suffix)) {
+      const auto stem = stripped.substr(0, stripped.size() - suffix.size());
+      return stem.ends_with(".weight") ? std::string(stem) : std::string(stem) + ".weight";
+    }
   return std::string(name);
 }
 bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
   if (source.container == "safetensors" || source.container == "mlx" ||
-      source.container == "pytorch_zip")
+      source.container == "fitq" || source.container == "pytorch_zip")
     return true;
   if (source.container == "exl3") {
     return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
@@ -867,7 +915,28 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         if (is_scalar_fp8(group.output.format) && is_scalar_fp8(tensor.format))
           basis.params.block_rows = tensor.format.params.block_rows;
       }
-      if (basis != tensor.format)
+      const auto compatible_heterogeneous_expert = [](const format::TensorFormat& a,
+                                                      const format::TensorFormat& b) {
+        if (a.shape != b.shape || a.stacked != b.stacked || a.encoding != b.encoding ||
+            a.layout != b.layout)
+          return false;
+        if (a.encoding == format::Encoding::kFitqTrellis &&
+            a.layout == format::Layout::kFitqTiles) {
+          return a.params.fitq_scale == b.params.fitq_scale && a.params.rot_in == b.params.rot_in &&
+                 a.params.rot_out == b.params.rot_out &&
+                 a.params.fitq_input_major == b.params.fitq_input_major &&
+                 a.params.fitq_a16_only == b.params.fitq_a16_only &&
+                 a.params.fitq_a8_block_size == b.params.fitq_a8_block_size;
+        }
+        if (a.encoding == format::Encoding::kExl3Trellis &&
+            a.layout == format::Layout::kExl3Tiles) {
+          return a.params.ring_signs == b.params.ring_signs;
+        }
+        return false;
+      };
+      const bool allow_het = (group.experts && name->is_expert) &&
+                             compatible_heterogeneous_expert(basis, tensor.format);
+      if (basis != tensor.format && !allow_het)
         return Bad("paired tensor parts disagree on logical format", ItemKind::kTensor, ti);
       if (name->index && !group.experts && !group.shards) {
         if (std::ranges::any_of(group.members, [&](const auto& part) {
@@ -948,9 +1017,22 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         assembly_kind = PartAssemblyKind::kMatrices;
       PartAssembly assembly{.part = part.role, .kind = assembly_kind};
       std::uint32_t ordinal = 0;
+      bool heterogeneous_slices = false;
+      std::vector<format::TensorFormat> slice_formats;
+      if (group.experts && part.role == source_parts->parts().front().role) {
+        slice_formats.reserve(found->second.size());
+      }
       for (auto [index, ti] : found->second) {
         if (index != ordinal++) return Bad("gathered tensor indices are not contiguous from zero");
         assembly.sources.push_back(ti);
+        if (group.experts && part.role == source_parts->parts().front().role) {
+          const auto& sf = source.tensors[ti].format;
+          if (!slice_formats.empty() && sf != slice_formats.front()) heterogeneous_slices = true;
+          slice_formats.push_back(sf);
+        }
+      }
+      if (heterogeneous_slices) {
+        out.slice_formats = std::move(slice_formats);
       }
       out.parts.push_back(std::move(assembly));
     }
@@ -2012,6 +2094,14 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         if (!dims_ok)
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);
       }
+    } else if (s.container == "fitq") {
+      if (tensor.format.encoding == format::Encoding::kFitqTrellis) {
+        if (tensor.format.shape.rank != 2 || !format::Validate(tensor.format))
+          return Bad("FITQ trellis tensor disagrees with its role format", ItemKind::kTensor, i);
+      } else if (!SourceDescriptor(tensor, false)) {
+        return Bad("FITQ source physical descriptor disagrees with logical format",
+                   ItemKind::kTensor, i);
+      }
     } else if (IndexedSource(s, t)) {
       if (!SourceDescriptor(tensor, s.container == "gguf"))
         return Bad("source physical descriptor disagrees with logical format", ItemKind::kTensor,
@@ -2625,7 +2715,13 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       const auto& aux = table.auxiliary[key.auxiliary];
       if (!aux.equals_tensor.empty()) {
         const auto* value = std::get_if<std::int64_t>(&e.value);
-        const auto tensor = std::ranges::find(input.tensors, aux.equals_tensor, &Tensor::name);
+        auto tensor = std::ranges::find(input.tensors, aux.equals_tensor, &Tensor::name);
+        if (tensor == input.tensors.end()) {
+          tensor = std::ranges::find_if(input.tensors, [&](const Tensor& t) {
+            return (t.part == format::PartRole::kData || t.part == format::PartRole::kCodes) &&
+                   WeightName(t.name, t.part) == aux.equals_tensor;
+          });
+        }
         if (value == nullptr || tensor == input.tensors.end() || *value < 0 ||
             std::cmp_not_equal(*value, tensor->format.shape.ne[aux.equals_dim]))
           return Bad("auxiliary metadata disagrees with its tensor's extent", ItemKind::kKey, i);

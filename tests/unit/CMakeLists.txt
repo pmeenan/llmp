@@ -1462,6 +1462,20 @@ if(LLMP_CUDA)
   target_link_libraries(qwen38_ops_test PRIVATE llmp_decode_kernels llmp_ggml_kernels llmp_cuda_device_memory)
   llmp_gpu_gtest(qwen38_ops_test)
 
+  add_executable(fitq_gpu_test fitq_gpu_test.cc)
+  target_include_directories(fitq_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fitq_gpu_test PRIVATE llmp_decode_kernels llmp_reference_kernels
+                                              llmp_format llmp_engine)
+  llmp_gpu_gtest(fitq_gpu_test DISCRETE FitqGpuTest.AllCodesA8GemvAndMma
+                                        FitqGpuTest.A16GemvAndBf16MmaParity
+                                        FitqGpuTest.PackedRowsFullAndShortRings
+                                        FitqGpuTest.HeterogeneousMixedCodeMoeAndGraphCapture
+                                        FitqGpuTest.VariableSlabLayoutCoalescesAndAligns
+                                        FitqGpuTest.NonMultipleOf32BlockDimAndRotIn1BlockA8
+                                        FitqGpuTest.MoeDistinctPerExpertSignsAndMixedA16
+                                        FitqGpuTest.RotOutSubBlocksAndLauncherValidation)
+
   # A speculative verify's row-invariant products (D-092), the drafter's
   # argmax and the snapshot's range copies, against GGML's own one-column
   # launches bit for bit.

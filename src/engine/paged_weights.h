@@ -66,6 +66,8 @@ namespace llmp::engine {
 // A page of a slab: its read and the (at most kSlabPieces) pieces copied
 // from the slot into the page. Exposed for tests.
 inline constexpr std::size_t kSlabPieces = 4;  // at most kMaxDeviceCopies
+static_assert(kSlabPieces <= scheduler::kMaxDeviceCopies,
+              "kSlabPieces must not exceed scheduler::kMaxDeviceCopies");
 struct SlabPage {
   std::uint32_t shard = 0;
   std::uint64_t file_offset = 0;  // 4 KiB-aligned
@@ -86,8 +88,9 @@ inline constexpr std::uint64_t kSlabSlotBytes = kPagedExtent + (std::uint64_t{8}
 // consecutive in each shard, change shard more than once, or a stride is
 // below the stored bytes.
 struct SlabLayout {
-  std::uint64_t stride = 0;
+  std::uint64_t stride = 0;  // uniform stride, or 0 when variable
   std::uint64_t delta = 0;
+  std::vector<std::uint64_t> offsets;  // per-expert offset within slab VMM range (from 0)
   std::vector<SlabPage> pages;
   std::uint64_t bytes() const { return pages.size() * kPagedExtent; }
 };
@@ -95,15 +98,27 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
                                                   std::span<const std::uint64_t> file,
                                                   std::uint64_t stored, std::uint64_t stride,
                                                   std::uint64_t alignment = 256);
+// Variable-size slab layout: expert e has `stored[e]` file bytes (4 KiB-aligned)
+// and VMM stride `strides[e] >= stored[e]`. Consecutive experts with zero gap
+// coalesce into a single copy piece. Serves heterogeneous expert arrays (FITQ
+// mixed codes, EXL3 mixed k_bits, TFQ6) without widening or padding.
+std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t> shard,
+                                                  std::span<const std::uint64_t> file,
+                                                  std::span<const std::uint64_t> stored,
+                                                  std::span<const std::uint64_t> strides,
+                                                  std::uint64_t alignment = 256);
 
 // One layer's routed experts: `count` groups from `first_group`, each at
-// `stride` in the slab, the slab's offset in its first page a multiple of
-// `alignment` (LayOutSlab).
+// `stride` in the slab (or `strides[e]` when non-empty for heterogeneous
+// layers), the slab's offset in its first page a multiple of `alignment`
+// (LayOutSlab).
 struct SlabSpec {
   std::uint32_t first_group = 0;
   std::uint32_t count = 0;
   std::uint64_t stride = 0;
   std::uint64_t alignment = 256;
+  // Empty for uniform slabs; length `count` for heterogeneous slabs.
+  std::vector<std::uint64_t> strides{};
 };
 
 // ------------------------------------------------------------------ weights

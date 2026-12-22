@@ -96,7 +96,8 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   const bool is_fitq = f.encoding == Encoding::kFitqTrellis;
   if (!is_fitq) {
     if (p.fitq_code != FitqCode::kNone || p.fitq_scale != AffineScale::kNone || p.rot_in != 0 ||
-        p.rot_out != 0 || p.unit_bits != 0 || p.fitq_input_major || p.fitq_a16_only) {
+        p.rot_out != 0 || p.fitq_a8_block_size != 0 || p.unit_bits != 0 || p.fitq_input_major ||
+        p.fitq_a16_only) {
       return std::unexpected(FormatError::kParams);
     }
   } else {
@@ -121,6 +122,12 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
           p.rot_out > kFitqMaxRotOut) {
         return std::unexpected(FormatError::kParams);
       }
+      if (p.fitq_a8_block_size != 0 &&
+          ((p.fitq_a8_block_size != 64 && p.fitq_a8_block_size != 128) ||
+           f.shape.ne[0] % p.fitq_a8_block_size != 0 ||
+           (p.rot_in > 1 && p.rot_in % p.fitq_a8_block_size != 0))) {
+        return std::unexpected(FormatError::kParams);
+      }
       if (f.shape.ne[0] % p.rot_in != 0 || f.shape.ne[1] % p.rot_out != 0) {
         return std::unexpected(FormatError::kBlock);
       }
@@ -128,7 +135,7 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
     }
     if (f.layout == Layout::kSplit) {
       if (!IsFitqTrellisCode(p.fitq_code) || p.fitq_scale != AffineScale::kF16 || p.rot_in != 0 ||
-          p.rot_out != 0 || p.fitq_input_major || p.fitq_a16_only) {
+          p.rot_out != 0 || p.fitq_a8_block_size != 0 || p.fitq_input_major || p.fitq_a16_only) {
         return std::unexpected(FormatError::kParams);
       }
       if (f.shape.rank != 2 || f.stacked != 1) return std::unexpected(FormatError::kShape);

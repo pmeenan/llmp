@@ -180,8 +180,14 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
       bytes = add_sat(bytes, res.bytes.value());
     }
     for (const auto& arr : art.expert_arrays()) {
-      bytes =
-          add_sat(bytes, mul_sat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+      if (arr.is_heterogeneous()) {
+        for (std::uint32_t e = 0; e < arr.count; ++e) {
+          bytes = add_sat(bytes, arr.slice_bytes_at(e).value());
+        }
+      } else {
+        bytes =
+            add_sat(bytes, mul_sat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+      }
     }
     return bytes;
   };

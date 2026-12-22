@@ -32,9 +32,12 @@
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "import/archive_input.h"
+#include "import/normalize.h"
 #include "import/readers/fitq.h"
 #include "import/readers/fitq2.h"
+#include "import/writer.h"
 #include "kernels/reference/decode_fitq.h"
+#include "spec/mapping.h"
 
 namespace {
 
@@ -1170,6 +1173,142 @@ TEST(FitqNasCheckTest, RealCheckpointsWhenMounted) {
                   0x3DFCE181U, 28.5f);
   check_real_tile(d4 / "model-00001-of-00011.safetensors", "lm_head.weight", FitqCode::kFq6,
                   0x3D116618U, 120.0f);
+}
+
+TEST(FitqNasCheckTest, RealCheckpointsNormalizeWhenMounted) {
+  const std::filesystem::path hf = "/mnt/llm/checkpoints/hf";
+  if (!std::filesystem::exists(hf)) {
+    GTEST_SKIP() << "NAS /mnt/llm/checkpoints/hf not mounted";
+  }
+
+  auto normalize_ckpt =
+      [](import::Checkpoint ckpt, const std::string& label,
+         const import::NormalizationTarget* target = nullptr,
+         import::NormalizeOptions opts = {}) -> std::optional<import::NormalizedPlan> {
+    import::NormalizeBoundOptions bopts{.component = opts.component};
+    auto bound = import::NormalizationBound(ckpt, bopts);
+    EXPECT_TRUE(bound.has_value()) << label << " bound failed: " << bound.error().reason;
+    if (!bound) return std::nullopt;
+    auto plan = import::Normalize(std::move(ckpt), {bound->metadata_bytes, bound->work_units},
+                                  target, std::move(opts));
+    EXPECT_TRUE(plan.has_value()) << label << " normalize failed: " << plan.error().reason;
+    if (!plan) return std::nullopt;
+    auto placement = import::publication_detail::InspectPlacement(*plan, std::uint64_t{8} << 30U);
+    EXPECT_TRUE(placement.has_value())
+        << label << " placement failed: " << placement.error().reason;
+    return std::move(*plan);
+  };
+
+  auto check_a8_blk = [](const import::NormalizedPlan& plan, std::uint16_t expected_blk,
+                         const std::string& label) {
+    std::size_t fitq_tiles = 0;
+    for (const auto& t : plan.source().tensors) {
+      if (t.format.encoding == Encoding::kFitqTrellis && t.format.layout == Layout::kFitqTiles &&
+          t.format.params.rot_in > 1 && !t.format.params.fitq_a16_only) {
+        ++fitq_tiles;
+        EXPECT_EQ(t.format.params.fitq_a8_block_size, expected_blk) << label << ": " << t.name;
+      }
+    }
+    EXPECT_GT(fitq_tiles, 0U) << label << " had no rotated A8 FITQ tile tensors";
+  };
+
+  // 1. FITQ 1.0 Qwen4-35B-A3B (+ DFlash2 composed & MTP if present)
+  const std::filesystem::path qwen4_v1 =
+      hf /
+      "peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3cab7e63a905d47d64c5e72ac31d9f0b845/"
+      "Qwen4-35B-A3B-FITQ-4.0bpw/model.fitq";
+  std::optional<import::NormalizedPlan> qwen4_plan;
+  if (std::filesystem::exists(qwen4_v1)) {
+    auto ckpt = import::ReadFitq(qwen4_v1);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().reason;
+    // Check if MTP tensors exist in this checkpoint before attempting MTP extraction.
+    const bool has_mtp = std::ranges::any_of(
+        ckpt->tensors, [](const auto& t) { return t.name.find("mtp.") != std::string::npos; });
+    auto ckpt_mtp = has_mtp ? std::optional<import::Checkpoint>(*ckpt) : std::nullopt;
+    qwen4_plan = normalize_ckpt(std::move(*ckpt), "qwen4-fitq1");
+    if (qwen4_plan) check_a8_blk(*qwen4_plan, 0, "qwen4-fitq1");
+
+    if (ckpt_mtp && qwen4_plan) {
+      import::NormalizationTarget tgt{
+          .mapping = spec::FindMapping(qwen4_plan->canonical().architecture,
+                                       qwen4_plan->canonical().container),
+          .model = qwen4_plan->spec(),
+          .source = qwen4_plan->canonical()};
+      auto mtp_plan =
+          normalize_ckpt(std::move(*ckpt_mtp), "qwen4-fitq1-mtp", &tgt, {.component = "mtp"});
+      if (mtp_plan) check_a8_blk(*mtp_plan, 0, "qwen4-fitq1-mtp");
+    }
+  } else {
+    ADD_FAILURE() << "Missing expected NAS checkpoint: " << qwen4_v1;
+  }
+
+  // 2. FITQ 1.0 DFlash2 drafter
+  const std::filesystem::path dflash2 =
+      hf /
+      "peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3cab7e63a905d47d64c5e72ac31d9f0b845/"
+      "Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw/drafter.fitq";
+  if (std::filesystem::exists(dflash2)) {
+    auto ckpt = import::ReadFitq(dflash2);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().reason;
+    std::optional<import::NormalizationTarget> tgt;
+    if (qwen4_plan) {
+      tgt.emplace(import::NormalizationTarget{
+          .mapping = spec::FindMapping(qwen4_plan->canonical().architecture,
+                                       qwen4_plan->canonical().container),
+          .model = qwen4_plan->spec(),
+          .source = qwen4_plan->canonical()});
+    }
+    auto df_plan = normalize_ckpt(std::move(*ckpt), "dflash2-fitq1", tgt ? &*tgt : nullptr,
+                                  {.component = "dflash2"});
+    if (df_plan) {
+      EXPECT_GT(df_plan->source().tensors.size(), 0U);
+    }
+  } else {
+    ADD_FAILURE() << "Missing expected NAS checkpoint: " << dflash2;
+  }
+
+  // 3. FITQ 1.0 Qwen3.8-Flash-Next (+ MTP if present)
+  const std::filesystem::path qwen38_v1 = hf /
+                                          "karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@"
+                                          "2fbd974856d55cfc55bb94e1c61b958dbca27b9a/model.fitq";
+  if (std::filesystem::exists(qwen38_v1)) {
+    auto ckpt = import::ReadFitq(qwen38_v1);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().reason;
+    const bool has_mtp = std::ranges::any_of(
+        ckpt->tensors, [](const auto& t) { return t.name.find("mtp.") != std::string::npos; });
+    auto ckpt_mtp = has_mtp ? std::optional<import::Checkpoint>(*ckpt) : std::nullopt;
+    auto q38_plan = normalize_ckpt(std::move(*ckpt), "qwen38-fitq1");
+    if (q38_plan) check_a8_blk(*q38_plan, 0, "qwen38-fitq1");
+    if (ckpt_mtp && q38_plan) {
+      import::NormalizationTarget tgt{
+          .mapping = spec::FindMapping(q38_plan->canonical().architecture,
+                                       q38_plan->canonical().container),
+          .model = q38_plan->spec(),
+          .source = q38_plan->canonical()};
+      auto mtp_plan =
+          normalize_ckpt(std::move(*ckpt_mtp), "qwen38-fitq1-mtp", &tgt, {.component = "mtp"});
+      if (mtp_plan) check_a8_blk(*mtp_plan, 0, "qwen38-fitq1-mtp");
+    }
+  } else {
+    ADD_FAILURE() << "Missing expected NAS checkpoint: " << qwen38_v1;
+  }
+
+  // 4. FITQ 2.0 Qwen4-35B-A3B {4bpw, 3bpw, K3.5}
+  const std::array<std::pair<const char*, std::filesystem::path>, 3> v2_dirs = {{
+      {"qwen4-fitq2-4bpw",
+       hf / "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw@934a62a77cf777bbd188627cc8dd37e91f8d76dd"},
+      {"qwen4-fitq2-3bpw",
+       hf / "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw@06976b6ed0be5b9a54859c7e531f2021cedb2d4c"},
+      {"qwen4-fitq2-k3.5",
+       hf / "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5@7d4ab381d9967bb8944490ca83b31b3d14d2faa7"},
+  }};
+  for (const auto& [label, dir] : v2_dirs) {
+    ASSERT_TRUE(std::filesystem::exists(dir / "fitq_manifest.json")) << label << ": " << dir;
+    auto ckpt = import::ReadFitq2(dir);
+    ASSERT_TRUE(ckpt.has_value()) << label << ": " << ckpt.error().reason;
+    auto plan = normalize_ckpt(std::move(*ckpt), label);
+    if (plan) check_a8_blk(*plan, 128, label);
+  }
 }
 
 }  // namespace

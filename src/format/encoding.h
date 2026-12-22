@@ -197,6 +197,7 @@ struct EncodingParams {
   AffineScale fitq_scale = AffineScale::kNone;
   std::uint16_t rot_in = 0;
   std::uint16_t rot_out = 0;
+  std::uint16_t fitq_a8_block_size = 0;
   std::uint32_t unit_bits = 0;
   bool fitq_input_major : 1 = false;
   bool fitq_a16_only : 1 = false;

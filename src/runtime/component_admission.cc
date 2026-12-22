@@ -1569,9 +1569,19 @@ ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
   }
   for (const auto& arr : artifact.expert_arrays()) {
     std::uint64_t arr_bytes = 0;
-    if (__builtin_mul_overflow(arr.slice_bytes.value(), static_cast<std::uint64_t>(arr.count),
-                               &arr_bytes) ||
-        __builtin_add_overflow(weight_bytes, arr_bytes, &weight_bytes)) {
+    bool overflow = false;
+    if (arr.is_heterogeneous()) {
+      for (std::uint32_t e = 0; e < arr.count; ++e) {
+        if (__builtin_add_overflow(arr_bytes, arr.slice_bytes_at(e).value(), &arr_bytes)) {
+          overflow = true;
+          break;
+        }
+      }
+    } else {
+      overflow = __builtin_mul_overflow(arr.slice_bytes.value(),
+                                        static_cast<std::uint64_t>(arr.count), &arr_bytes);
+    }
+    if (overflow || __builtin_add_overflow(weight_bytes, arr_bytes, &weight_bytes)) {
       weight_bytes = std::numeric_limits<std::uint64_t>::max();
     }
     if (arr.format && arr.part == format::PartRole::kData) {

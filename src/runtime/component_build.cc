@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -189,6 +190,7 @@ struct ComponentHold {
   using Place = ComponentWeightPlace;
   ComponentWeightPlaces place;
   std::map<ir::WeightRef, std::uint64_t> pitch;
+  std::set<ir::WeightRef> variable_stride;
   std::unique_ptr<kernels::DeviceBackend> backend;
 };
 static_assert(sizeof(ComponentHold) <= 4096);  // StoredBindingBytes fixed owner inventory.
@@ -393,7 +395,14 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
   {
     logit_width = bindings.logit_width;
     for (const auto& [key, place] : hold.place)
-      if (place.array) hold.pitch[key.first] = placements.at(place.artifact).pitch.at(place.index);
+      if (place.array) {
+        const auto& sl = placements.at(place.artifact);
+        if (sl.variable_stride.at(place.index)) {
+          hold.variable_stride.insert(key.first);
+        } else {
+          hold.pitch[key.first] = sl.pitch.at(place.index);
+        }
+      }
     for (const auto& row : bindings.rows) {
       const auto art_idx = hold.spec.stages.at(row.weight.stage).artifact;
       const ja::Artifact& owner = art_idx == 0 ? artifact : *draft_artifact;
@@ -428,8 +437,14 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
             hold.place[{weight.ref, role}] = {.artifact = static_cast<std::uint16_t>(art_idx),
                                               .array = weight.ref.expert_array,
                                               .index = *found};
-            if (weight.ref.expert_array)
-              hold.pitch[weight.ref] = placements.at(art_idx).pitch.at(*found);
+            if (weight.ref.expert_array) {
+              const auto& sl = placements.at(art_idx);
+              if (sl.variable_stride.at(*found)) {
+                hold.variable_stride.insert(weight.ref);
+              } else {
+                hold.pitch[weight.ref] = sl.pitch.at(*found);
+              }
+            }
           }
           return {};
         });
@@ -1205,8 +1220,14 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           std::uint64_t bytes = 0;
           for (const auto& res : art.resources()) bytes = AddSat(bytes, res.bytes.value());
           for (const auto& arr : art.expert_arrays()) {
-            bytes = AddSat(bytes,
-                           MulSat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+            if (arr.is_heterogeneous()) {
+              for (std::uint32_t e = 0; e < arr.count; ++e) {
+                bytes = AddSat(bytes, arr.slice_bytes_at(e).value());
+              }
+            } else {
+              bytes = AddSat(
+                  bytes, MulSat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+            }
           }
           return bytes;
         };
@@ -1352,9 +1373,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     }
     if (speculate && depth != 0 && settings.draft_rows.source != SettingSource::kOverride) {
       if (max_verify <= 1U) {
-        return Error(std::format(
-            "a verify of {} rows exceeds the stage state contracts' {}-row bound", depth + 1U,
-            max_verify));
+        return Error(
+            std::format("a verify of {} rows exceeds the stage state contracts' {}-row bound",
+                        depth + 1U, max_verify));
       }
       if (depth > max_verify - 1U) {
         depth = max_verify - 1U;
@@ -1421,12 +1442,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                       settings.wave_form.value != config::WaveForm::kSpeculative,
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
-                  .device_sampling = !block && serving_policy->device_tokens() &&
-                                     serving_policy->device_sampling() && !selector_head &&
-                                     !has_markov && !has_selected &&
-                                     (!hold->draft_head_ids || hold->draft_head_ids->empty()) &&
-                                     (hold->draft_head_rows == 0 ||
-                                      hold->draft_head_rows >= choice_vocab),
+                  .device_sampling =
+                      !block && serving_policy->device_tokens() &&
+                      serving_policy->device_sampling() && !selector_head && !has_markov &&
+                      !has_selected && (!hold->draft_head_ids || hold->draft_head_ids->empty()) &&
+                      (hold->draft_head_rows == 0 || hold->draft_head_rows >= choice_vocab),
                   .draft_before_limit = true,
                   .head_ids = hold->draft_head_ids,
                   .head_rows = hold->draft_head_rows}},
@@ -1511,8 +1531,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
         options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
-        pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding,
-        options.bidirectional_spans,
+        pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding, options.bidirectional_spans,
         pre_admitted->model.pipeline == spec::PipelineKind::kDecision);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
@@ -1577,6 +1596,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   // construction pays (ServingConstructionBytes).
                   .index_scratch_limit = kServingReaderScratchBytes,
                   .expert_stride = [held](const ir::WeightRef& ref) -> std::uint64_t {
+                    if (held->variable_stride.contains(ref)) {
+                      return std::numeric_limits<std::uint64_t>::max();
+                    }
                     const auto at = held->pitch.find(ref);
                     return at == held->pitch.end() ? 0 : at->second;
                   }},

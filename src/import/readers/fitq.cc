@@ -521,6 +521,16 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.snapshot", .value = std::string(snapshot)});
   ckpt.metadata.push_back(
       MetaEntry{.key = "fitq.weights_sha256", .value = std::string(wsha_v->string())});
+  std::uint16_t a8_block_size = 0;
+  if (const auto bs = meta.find("a8_block_size"); bs && bs->uint64()) {
+    const auto v = *bs->uint64();
+    if (v != 0 && v != 64 && v != 128) {
+      return Fail(Rule::kUnsupported, "FITQ a8_block_size must be 0, 64, or 128");
+    }
+    a8_block_size = static_cast<std::uint16_t>(v);
+    ckpt.metadata.push_back(
+        MetaEntry{.key = "fitq.a8_block_size", .value = static_cast<std::int64_t>(v)});
+  }
   if (const auto ar = meta.find("activation_route"); ar && ar->is_string()) {
     ckpt.metadata.push_back(
         MetaEntry{.key = "fitq.activation_route", .value = std::string(ar->string())});
@@ -802,6 +812,8 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
                      .fitq_scale = format::AffineScale::kF16,
                      .rot_in = static_cast<std::uint16_t>(rot_in),
                      .rot_out = static_cast<std::uint16_t>(rot_out),
+                     .fitq_a8_block_size =
+                         (force_a16 || rot_in == 1) ? std::uint16_t{0} : a8_block_size,
                      .unit_bits = unit_bits,
                      .fitq_input_major = false,
                      .fitq_a16_only = force_a16 || (rot_in == 1)},
@@ -877,7 +889,7 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
                                     .part = PartRole::kBlockScales,
                                     .extent = *sc_ext,
                                     .dtype = "F16",
-                                    .dims = {rows}});
+                                    .dims = {rows, 1}});
     } else if (kind == "packedrow") {
       if (dims->size() != 2) return Fail(Rule::kContainer, "FITQ packedrow must be 2D");
       const std::uint64_t rows = (*dims)[0];
@@ -931,7 +943,7 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
                                     .part = PartRole::kBlockScales,
                                     .extent = *sc_ext,
                                     .dtype = "F16",
-                                    .dims = {rows}});
+                                    .dims = {rows, 1}});
     } else {
       return Fail(Rule::kUnsupported, "unknown FITQ tensor storage kind");
     }

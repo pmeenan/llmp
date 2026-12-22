@@ -28,9 +28,10 @@ namespace llmp::engine {
 // (GroupPlace::kNone), every other group on the device. Refused if an
 // expert group is in no slab.
 struct LayerSlabs {
-  std::vector<GroupPlace> places;    // by group
-  std::vector<SlabSpec> slabs;       // by layer with experts, ascending
-  std::vector<std::uint64_t> pitch;  // by expert array: its slab's
+  std::vector<GroupPlace> places;     // by group
+  std::vector<SlabSpec> slabs;        // by layer with experts, ascending
+  std::vector<std::uint64_t> pitch;   // by expert array: its slab's uniform stride (0 if variable)
+  std::vector<bool> variable_stride;  // by expert array: true for heterogeneous variable-stride
 };
 std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& artifact,
                                                      std::uint64_t alignment);

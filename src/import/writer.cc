@@ -752,6 +752,24 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   }
   layout.workspace.resize(static_cast<std::size_t>(PublicationWorkspaceBytes(plan)));
   layout.copies.reserve(plan.members());
+  std::vector<std::uint64_t> expected_part_bytes(tensors.size(), 0);
+  if (plan.parts) {
+    for (std::size_t i = 0; i < bound; ++i) {
+      const auto& b = plan.bindings[i];
+      if (b.output >= plan.parts->outputs().size()) continue;
+      const auto& output = plan.parts->outputs()[b.output];
+      if (!output.slice_formats.empty()) {
+        std::uint64_t sum = 0;
+        for (const auto& sf : output.slice_formats) {
+          const auto sp = format::PartsOf(sf);
+          const auto pe = sp ? sp->Find(tensors[i].part) : std::nullopt;
+          if (!pe) return Bad("heterogeneous expert slice lacks its part", Rule::kConfig);
+          sum += pe->bytes;
+        }
+        expected_part_bytes[i] = sum;
+      }
+    }
+  }
   const auto add = [&](std::uint32_t si, std::uint32_t ti, Extent extent, std::uint64_t destination,
                        const PartRoutePlan& route) -> std::expected<void, Error> {
     // A kv_b split's pair (route.kvb_split) both read their one source: the
@@ -766,10 +784,15 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
         route.input_bytes() != extent.bytes ||
         (plan.parts && plan.parts->dispositions()[si].kind != SourceDispositionKind::kRouted))
       return Bad("part publication source identity or duplicate", Rule::kConfig);
+    std::uint64_t part_bytes = expected_part_bytes[ti];
+    if (part_bytes == 0) {
+      const auto parts = format::PartsOf(tensors[ti].format);
+      const auto part = parts ? parts->Find(tensors[ti].part) : std::nullopt;
+      if (!part) return Bad("part publication route destination bounds", Rule::kConfig);
+      part_bytes = part->bytes;
+    }
     used[si] |= pair != 0 ? pair : 1U;
-    const auto parts = format::PartsOf(tensors[ti].format);
-    const auto part = parts ? parts->Find(tensors[ti].part) : std::nullopt;
-    if (!part || destination > part->bytes || route.span() > part->bytes - destination)
+    if (destination > part_bytes || route.span() > part_bytes - destination)
       return Bad("part publication route destination bounds", Rule::kConfig);
     auto cursor = route.Start(layout.workspace);
     if (!cursor) return std::unexpected(cursor.error());
@@ -858,12 +881,14 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     const auto parts = format::PartsOf(tensors[ti].format);
     const auto part = parts ? parts->Find(tensors[ti].part) : std::nullopt;
     if (!part) return Bad("part publication output format", Rule::kConfig);
+    const std::uint64_t expected_bytes =
+        expected_part_bytes[ti] > 0 ? expected_part_bytes[ti] : part->bytes;
     std::uint64_t at = 0;
     while (next < order.size() && layout.copies[order[next]].tensor == ti) {
       // Copies at one destination are lanes of one span (an interleaved
       // table's codes and scales), their writes covering it exactly.
       const auto& c = layout.copies[order[next++]];
-      if (c.destination != at || c.span > part->bytes - at)
+      if (c.destination != at || c.span > expected_bytes - at)
         return Bad("part publication output gap or overlap", Rule::kConfig);
       std::uint64_t written = c.output_bytes;
       while (next < order.size() && layout.copies[order[next]].tensor == ti &&
@@ -876,7 +901,7 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
       if (written != c.span) return Bad("part publication output gap or overlap", Rule::kConfig);
       at += c.span;
     }
-    if (at != part->bytes) return Bad("part publication incomplete output", Rule::kConfig);
+    if (at != expected_bytes) return Bad("part publication incomplete output", Rule::kConfig);
   }
   if (next != order.size()) return Bad("part publication extra output", Rule::kConfig);
   // Cursors that read one source run together (a fused projection's gate and
@@ -1275,8 +1300,20 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
         if (expert) {
           if (format.shape.rank != 3 || format.shape.ne[2] != layer_experts)
             return Bad("an expert array has inconsistent geometry", Rule::kConfig);
-          format.shape.rank = 2;
-          format.shape.ne[2] = 1;
+          if (plan.parts && i < plan.bindings.size()) {
+            const auto& out_info = plan.parts->outputs()[plan.bindings[i].output];
+            if (!out_info.slice_formats.empty()) {
+              if (*expert >= out_info.slice_formats.size())
+                return Bad("heterogeneous expert slice index out of range", Rule::kConfig);
+              format = out_info.slice_formats[*expert];
+            } else {
+              format.shape.rank = 2;
+              format.shape.ne[2] = 1;
+            }
+          } else {
+            format.shape.rank = 2;
+            format.shape.ne[2] = 1;
+          }
         }
         const auto parts = format::PartsOf(format);
         if (!parts) return Bad("an output format is invalid", Rule::kConfig);
@@ -1337,6 +1374,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     out.shards[s].header += ',' + Q(name) + ":{\"dtype\":" + Q(dtype) + ",\"shape\":" + A(dims) +
                             ",\"data_offsets\":[" + N(begin) + ',' + N(end) + "]}";
   };
+  std::vector<std::uint64_t> expert_cursor(tensors.size(), 0);
   for (const auto& g : out.groups) {
     auto at = g.offset;
     const auto pad = [&](std::uint64_t end) {
@@ -1350,7 +1388,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       entry(g.shard, t.name + (m.expert ? "#" + N(*m.expert) : ""), view.dtype, view.shape, target,
             target + m.bytes);
       at = target + m.bytes;
-      const auto begin = m.expert ? *m.expert * m.bytes : 0;
+      const auto begin = m.expert ? expert_cursor[m.tensor] : 0;
+      if (m.expert) expert_cursor[m.tensor] += m.bytes;
       out.destinations.push_back({m.tensor, g.shard, begin, begin + m.bytes, target});
       // A shared input order's aliases write the same bytes to the same range.
       for (const auto a : out.aliases[m.tensor])
@@ -1380,9 +1419,23 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
         return Bad("publication destination overlap or gap", Rule::kConfig);
       end = d.end;
     }
-    const auto parts = format::PartsOf(tensors[i].format);
-    const auto part = parts ? parts->Find(tensors[i].part) : std::nullopt;
-    if (!part || end != part->bytes)
+    std::uint64_t expected_bytes = 0;
+    if (plan.parts && i < plan.bindings.size() &&
+        !plan.parts->outputs()[plan.bindings[i].output].slice_formats.empty()) {
+      for (const auto& sf : plan.parts->outputs()[plan.bindings[i].output].slice_formats) {
+        const auto sp = format::PartsOf(sf);
+        const auto pe = sp ? sp->Find(tensors[i].part) : std::nullopt;
+        if (!pe) return Bad("heterogeneous expert slice lacks its part", Rule::kConfig);
+        expected_bytes += pe->bytes;
+      }
+    } else {
+      const auto parts = format::PartsOf(tensors[i].format);
+      const auto part = parts ? parts->Find(tensors[i].part) : std::nullopt;
+      if (!part)
+        return Bad("publication expert slices do not cover the logical part", Rule::kConfig);
+      expected_bytes = part->bytes;
+    }
+    if (end != expected_bytes)
       return Bad("publication expert slices do not cover the logical part", Rule::kConfig);
   }
   out.first_destination.back() = next;

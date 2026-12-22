@@ -549,9 +549,15 @@ std::expected<Checkpoint, Error> ReadFitq2(const std::filesystem::path& director
   }
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.version", .value = std::int64_t{2}});
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.snapshot", .value = std::string("2.0-dev")});
+  std::uint16_t a8_block_size = 0;
   if (const auto bs = meta.find("a8_block_size"); bs && bs->uint64()) {
+    const auto v = *bs->uint64();
+    if (v != 0 && v != 64 && v != 128) {
+      return Fail(Rule::kUnsupported, "FITQ 2.0 a8_block_size must be 0, 64, or 128");
+    }
+    a8_block_size = static_cast<std::uint16_t>(v);
     ckpt.metadata.push_back(
-        MetaEntry{.key = "fitq.a8_block_size", .value = static_cast<std::int64_t>(*bs->uint64())});
+        MetaEntry{.key = "fitq.a8_block_size", .value = static_cast<std::int64_t>(v)});
   }
   ckpt.metadata.push_back(MetaEntry{.key = "fitq.weights_sha256",
                                     .value = std::string(meta.find("weights_sha256")->string())});
@@ -700,7 +706,9 @@ std::expected<Checkpoint, Error> ReadFitq2(const std::filesystem::path& director
                      .part = PartRole::kBlockScales,
                      .extent = sc_it->second.extent,
                      .dtype = format::DtypeOfEncoding(*sc_enc).value_or("BF16"),
-                     .dims = sc_it->second.shape,
+                     .dims = sc_it->second.shape.size() == 1
+                                 ? std::vector<std::uint64_t>{sc_it->second.shape[0], 1}
+                                 : sc_it->second.shape,
                      .scalar_storage = sc_enc == Encoding::kF32 ? std::nullopt : sc_enc});
         }
         continue;
@@ -821,6 +829,7 @@ std::expected<Checkpoint, Error> ReadFitq2(const std::filesystem::path& director
                      .fitq_scale = format::AffineScale::kF32,
                      .rot_in = static_cast<std::uint16_t>(rot_in),
                      .rot_out = static_cast<std::uint16_t>(rot_out),
+                     .fitq_a8_block_size = rot_in == 1 ? std::uint16_t{0} : a8_block_size,
                      .unit_bits = unit_bits,
                      .fitq_input_major = true,
                      .fitq_a16_only = (rot_in == 1)},

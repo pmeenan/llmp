@@ -30,18 +30,15 @@ Status PartPages(const PagedWeights& weights, std::string_view name,
   const auto& artifact = weights.artifact();
   if (const auto array = artifact.FindExpertArray(name)) {
     const auto& a = artifact.expert_arrays()[*array];
-    if (a.is_heterogeneous()) {
-      return Error("heterogeneous expert arrays are not yet supported by routed execution");
-    }
     if (a.count == 0 || (expert && *expert >= a.count)) return Error("invalid expert slice");
     const std::uint32_t begin = expert.value_or(0);
     const std::uint32_t end = expert ? begin + 1 : a.count;
     for (std::uint32_t e = begin; e < end; ++e) {
       std::uint64_t address = 0;
-      if (__builtin_add_overflow(weights.group_address(a.first_group + e), a.group_offset.value(),
-                                 &address))
+      if (__builtin_add_overflow(weights.group_address(a.first_group + e),
+                                 a.slice_offset(e).value(), &address))
         return Error("expert slice address overflow");
-      const auto n = weights.ExtentsTouching(address, a.readable.value(), temporary);
+      const auto n = weights.ExtentsTouching(address, a.slice_readable_at(e).value(), temporary);
       if (!n) return Error(n.error());
       for (const auto id : temporary.first(*n))
         if (auto result = visit(id); !result) return result;
@@ -285,14 +282,11 @@ Status ModelRunner::CheckRoutingBindings(const kn::StepProgram& program) const {
       const auto array = weights.artifact().FindExpertArray(name);
       if (!array) return Error("dynamic part lost its source array");
       const auto& part = weights.artifact().expert_arrays()[*array];
-      if (part.is_heterogeneous()) {
-        return Error("heterogeneous expert arrays are not yet supported by routed execution");
-      }
       for (std::uint32_t expert = 0; expert != part.count; ++expert) {
         std::uint64_t address = 0;
         if (__builtin_add_overflow(weights.group_address(part.first_group + expert),
-                                   part.group_offset.value(), &address) ||
-            node_.Covered(address, part.readable.value(), owner_, false) !=
+                                   part.slice_offset(expert).value(), &address) ||
+            node_.Covered(address, part.slice_readable_at(expert).value(), owner_, false) !=
                 catalog::MemoryClass::kWeights)
           return Error("dynamic expert part lacks owned catalog reservation coverage");
       }

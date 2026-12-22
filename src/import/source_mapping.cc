@@ -369,7 +369,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return Invalid();
   if (table.stage_recipe != nullptr) {
     if ((container != "gguf" && container != "safetensors" && container != "mlx" &&
-         container != "exl3" && container != "pytorch_zip") ||
+         container != "exl3" && container != "fitq" && container != "pytorch_zip") ||
         !std::ranges::contains(table.containers, container) || !spec::ValidateMapping(table) ||
         !table.slots.empty() || !table.tensors.empty() || !table.params.empty() ||
         !table.tensor_aliases.empty() || !table.key_aliases.empty() ||
@@ -384,13 +384,14 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       if (!nd::Pattern(pattern)) return Invalid();
     return {};
   }
-  if ((container != "gguf" && container != "exl3" && container != "safetensors" &&
-       container != "mlx") ||
+  if ((container != "gguf" && container != "exl3" && container != "fitq" &&
+       container != "safetensors" && container != "mlx") ||
       table.version == 0 || !std::ranges::contains(table.containers, container) ||
       table.tensor_aliases.size() > nd::kRuleLimit || table.key_aliases.size() > nd::kRuleLimit ||
       table.auxiliary.size() > nd::kRuleLimit || table.requirements.size() > 16 ||
       table.ignored_tensor_prefixes.size() > 8 || table.tensor_presence.size() > 8 ||
-      ((container == "exl3" || container == "safetensors" || container == "mlx") &&
+      ((container == "exl3" || container == "fitq" || container == "safetensors" ||
+        container == "mlx") &&
        table.auxiliary.empty()))
     return Invalid();
   const auto& m = table;
@@ -493,7 +494,12 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
          r.part != format::PartRole::kZeros && r.part != format::PartRole::kInputOrder) ||
         (container == "exl3" && r.part != format::PartRole::kData &&
          r.part != format::PartRole::kCodes && r.part != format::PartRole::kInputSigns &&
-         r.part != format::PartRole::kOutputSigns && r.part != format::PartRole::kCodebookMarker))
+         r.part != format::PartRole::kOutputSigns && r.part != format::PartRole::kCodebookMarker) ||
+        (container == "fitq" && r.part != format::PartRole::kData &&
+         r.part != format::PartRole::kCodes && r.part != format::PartRole::kBlockScales &&
+         r.part != format::PartRole::kTensorScale && r.part != format::PartRole::kBiases &&
+         r.part != format::PartRole::kZeros && r.part != format::PartRole::kInputSigns &&
+         r.part != format::PartRole::kOutputSigns))
       return Invalid();
   const auto count = m.tensors.size() + table.tensor_aliases.size();
   const auto spelling = [&](std::size_t i,

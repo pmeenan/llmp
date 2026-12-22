@@ -617,7 +617,7 @@ constexpr std::array kDflash2Slots = {
 
 constexpr TensorRule Dflash2Tensor(std::string_view pattern, std::string_view slot,
                                    std::string_view role) {
-  return {.pattern = pattern, .slot = slot, .role = role};
+  return {.pattern = pattern, .slot = slot, .role = role, .any_part = true};
 }
 
 constexpr std::array kDflash2Tensors = {
@@ -927,7 +927,7 @@ constexpr std::array<std::string_view, 8> kDflash2HfNulls{
     "dflash_config.projector_type",
     "dflash_config.attention_value_scale",
 };
-constexpr std::array<std::string_view, 1> kDflash2HfContainers{"safetensors"};
+constexpr std::array<std::string_view, 2> kDflash2HfContainers{"safetensors", "fitq"};
 constexpr std::array<std::string_view, 1> kDflash2HfSourceArchitectures{"qwen3"};
 
 // The same canonical architecture as the GGUF mapping (`dflash2`), told

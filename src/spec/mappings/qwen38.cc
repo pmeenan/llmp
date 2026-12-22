@@ -405,9 +405,12 @@ constexpr std::array kNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "exl3", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "fitq", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "fitq", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "fitq", .imported = true},
 };
 // MLX Qwen4 MoE checkpoints (qwen4_moe / qwen4_moe_text) keep HF zero-centered
-// (gamma - 1) norms; fold +1 at import alongside safetensors and EXL3.
+// (gamma - 1) norms; fold +1 at import alongside safetensors, EXL3, and FITQ.
 constexpr std::array kQwen4MoeNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "safetensors", .imported = true},
@@ -418,6 +421,9 @@ constexpr std::array kQwen4MoeNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "exl3", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "fitq", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "fitq", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "fitq", .imported = true},
 };
 
 constexpr Mapping kMapping{
@@ -807,6 +813,12 @@ constexpr auto kNativeTensorAliases = Aliases(
     names::kAttnQkv, names::kAttnGate, names::kSsmNorm, names::kSsmOut, names::kFfnDownExps,
     names::kFfnGateExps, names::kFfnUpExps, names::kFfnGateUpExpsFused,
     names::kFfnGateUpExpsFusedWeight, names::kFfnDownExpsFused, names::kFfnDownExpsFusedWeight,
+    TensorAlias{"model.layers.{layer}.mlp.experts.{expert}.gate_up",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.experts.{expert}.gate_up.weight",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.experts.{expert}.down", names::kFfnDownExps.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.experts.{expert}.down.weight", names::kFfnDownExps.gguf},
     names::kFfnDownExpsSwitch, names::kFfnGateExpsSwitch, names::kFfnUpExpsSwitch,
     names::kFfnGateInp, names::kFfnDownShexp, names::kFfnGateShexp, names::kFfnUpShexp,
     names::kFfnGateInpShexp,
@@ -994,13 +1006,15 @@ constexpr std::array kMtpNativeFolds = {
     // MLX Qwen3.8 / qwen4_exp conversion stores the RMS scale itself; HF stores gamma - 1.
     FoldRule{.fold = "norm.plus_one", .container = "mlx"},
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "fitq", .imported = true},
 };
 constexpr std::array kQwen4MoeMtpNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
     // MLX Qwen4 MoE checkpoints (qwen4_moe / qwen4_moe_text) keep HF zero-centered
-    // (gamma - 1) norms; fold +1 at import alongside safetensors and EXL3.
+    // (gamma - 1) norms; fold +1 at import alongside safetensors, EXL3, and FITQ.
     FoldRule{.fold = "norm.plus_one", .container = "mlx", .imported = true},
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "fitq", .imported = true},
 };
 
 constexpr Mapping kMtpMapping{
@@ -1343,6 +1357,11 @@ constexpr std::array kMtpNativeTensorAliases = {
                 "blk.{layer}.ffn_down_shexp.weight"},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.gate_up_proj", names::kFfnGateUpExpsFused.gguf},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.down_proj", names::kFfnDownExps.gguf},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.gate_up", names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.gate_up.weight",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.down", names::kFfnDownExps.gguf},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.down.weight", names::kFfnDownExps.gguf},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.gate_proj.weight",
                 "blk.{layer}.ffn_gate_exps.weight"},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.up_proj.weight",
@@ -1491,27 +1510,34 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .explicit_source_semantics = true,
           .semantic_tensors = kNativeSemanticTensors};
 }
-constexpr std::array<SourceDialect, 16> kTargetDialects = {
+constexpr std::array<SourceDialect, 21> kTargetDialects = {
     kGgufTargetDialect,
     NativeTargetDialect("qwen3_8_flash_next", "safetensors"),
     NativeTargetDialect("qwen3_8_flash_next", "mlx"),
     NativeTargetDialect("qwen3_8_flash_next", "exl3"),
+    NativeTargetDialect("qwen3_8_flash_next", "fitq"),
     NativeTargetDialect("qwen4_exp", "safetensors"),
     NativeTargetDialect("qwen4_exp", "mlx"),
     NativeTargetDialect("qwen4_exp", "exl3"),
+    NativeTargetDialect("qwen4_exp", "fitq"),
     NativeTargetDialect("qwen4_moe", "safetensors"),
     NativeTargetDialect("qwen4_moe", "mlx"),
     NativeTargetDialect("qwen4_moe", "exl3"),
+    NativeTargetDialect("qwen4_moe", "fitq"),
     NativeTargetDialect("qwen4_moe_text", "safetensors"),
     NativeTargetDialect("qwen4_moe_text", "mlx"),
     NativeTargetDialect("qwen4_moe_text", "exl3"),
+    NativeTargetDialect("qwen4_moe_text", "fitq"),
     NativeTargetDialect("qwen4exp", "safetensors"),
     NativeTargetDialect("qwen4exp", "mlx"),
-    NativeTargetDialect("qwen4exp", "exl3")};
+    NativeTargetDialect("qwen4exp", "exl3"),
+    NativeTargetDialect("qwen4exp", "fitq")};
 constexpr auto kQwenAllTensors = WithNewIdentities<kTensors, kNativeTensors>();
 constexpr auto kQwenAllParams = WithNewIdentities<kParams, kNativeParams>();
-constexpr std::array<std::string_view, 4> kQwenContainers{"gguf", "safetensors", "mlx", "exl3"};
-constexpr std::array<std::string_view, 4> kMtpContainers{"gguf", "safetensors", "mlx", "exl3"};
+constexpr std::array<std::string_view, 5> kQwenContainers{"gguf", "safetensors", "mlx", "exl3",
+                                                          "fitq"};
+constexpr std::array<std::string_view, 5> kMtpContainers{"gguf", "safetensors", "mlx", "exl3",
+                                                         "fitq"};
 constexpr Mapping kQwenCanonicalMapping = [] {
   auto mapping = kMapping;
   mapping.source_architectures = kNativeSourceArchitectures;
@@ -1677,22 +1703,27 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .explicit_source_semantics = true,
           .draft_values = kMtpValues};
 }
-constexpr std::array<SourceDialect, 17> kMtpDialects = {
+constexpr std::array<SourceDialect, 22> kMtpDialects = {
     NativeMtpDialect("qwen3_8_flash_next", "safetensors"),
     NativeMtpDialect("qwen3_8_flash_next", "mlx"),
     NativeMtpDialect("qwen3_8_flash_next", "exl3"),
+    NativeMtpDialect("qwen3_8_flash_next", "fitq"),
     NativeMtpDialect("qwen4_exp", "safetensors"),
     NativeMtpDialect("qwen4_exp", "mlx"),
     NativeMtpDialect("qwen4_exp", "exl3"),
+    NativeMtpDialect("qwen4_exp", "fitq"),
     NativeMtpDialect("qwen4_moe", "safetensors"),
     NativeMtpDialect("qwen4_moe", "mlx"),
     NativeMtpDialect("qwen4_moe", "exl3"),
+    NativeMtpDialect("qwen4_moe", "fitq"),
     NativeMtpDialect("qwen4_moe_text", "safetensors"),
     NativeMtpDialect("qwen4_moe_text", "mlx"),
     NativeMtpDialect("qwen4_moe_text", "exl3"),
+    NativeMtpDialect("qwen4_moe_text", "fitq"),
     NativeMtpDialect("qwen4exp-mtp", "safetensors"),
     NativeMtpDialect("qwen4exp-mtp", "mlx"),
     NativeMtpDialect("qwen4exp-mtp", "exl3"),
+    NativeMtpDialect("qwen4exp-mtp", "fitq"),
     GgufMtpDialect("qwen4exp"),
     GgufMtpDialect("qwen4exp-mtp")};
 constexpr auto kMtpTensorsWithNative = WithNewIdentities<kMtpTensors, kMtpNativeTensors>();

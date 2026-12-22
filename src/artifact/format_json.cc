@@ -107,10 +107,16 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
       (key == "block_rows" ? p.block_rows : p.block_cols) = static_cast<std::uint32_t>(*n);
-    } else if (key == "rot_in" || key == "rot_out") {
+    } else if (key == "rot_in" || key == "rot_out" || key == "fitq_a8_block_size") {
       auto n = Positive(value, std::numeric_limits<std::uint16_t>::max());
       if (!n) return std::unexpected(n.error());
-      (key == "rot_in" ? p.rot_in : p.rot_out) = static_cast<std::uint16_t>(*n);
+      if (key == "rot_in") {
+        p.rot_in = static_cast<std::uint16_t>(*n);
+      } else if (key == "rot_out") {
+        p.rot_out = static_cast<std::uint16_t>(*n);
+      } else {
+        p.fitq_a8_block_size = static_cast<std::uint16_t>(*n);
+      }
     } else if (key == "unit_bits") {
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
@@ -291,6 +297,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.fitq_a16_only) {
     key("fitq_a16_only");
     out += "true";
+  }
+  if (p.fitq_a8_block_size != 0) {
+    key("fitq_a8_block_size");
+    out += std::to_string(p.fitq_a8_block_size);
   }
   if (p.fitq_code != format::FitqCode::kNone) {
     key("fitq_code");

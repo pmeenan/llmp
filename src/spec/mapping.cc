@@ -688,9 +688,10 @@ std::optional<std::string> CompanionStem(std::string_view name, format::PartRole
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
         ".weight_input_order", ".scales", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg",
-        ".mul1"}) {
+        ".mul1", ".streams", ".s_row", ".in_signs", ".out_signs"}) {
     if (name.size() > suffix.size() && name.ends_with(suffix)) {
-      return std::format("{}.weight", name.substr(0, name.size() - suffix.size()));
+      const auto stem = name.substr(0, name.size() - suffix.size());
+      return stem.ends_with(".weight") ? std::string(stem) : std::format("{}.weight", stem);
     }
   }
   if (name.ends_with(".weight")) {
@@ -1901,6 +1902,7 @@ constexpr std::array kHfProvenance{
     AuxiliaryNamespace{"_attn_implementation", "transformers attention kernel choice"},
     AuxiliaryNamespace{"_attn_implementation_autoset", "transformers attention kernel choice"},
     AuxiliaryNamespace{"_torchspec_version", "training tool version provenance"},
+    AuxiliaryNamespace{"fitq.", "FITQ container provenance metadata"},
     AuxiliaryNamespace{"is_multimodal",
                        "whether the release carries media components "
                        "(their tensors are the mapping's to exclude)"},

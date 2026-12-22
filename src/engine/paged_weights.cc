@@ -54,21 +54,28 @@ WeightGroupKey GroupKeyFor(const artifact::Group& group) {
 
 std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t> shard,
                                                   std::span<const std::uint64_t> file,
-                                                  std::uint64_t stored, std::uint64_t stride,
+                                                  std::span<const std::uint64_t> stored,
+                                                  std::span<const std::uint64_t> strides,
                                                   std::uint64_t alignment) {
   const std::size_t n = file.size();
-  if (n == 0 || shard.size() != n || stored == 0 || stride < stored ||
-      stored % kFileAlignment != 0) {
-    return Error("not a slab: no groups, or a stride below the groups' stored bytes");
+  if (n == 0 || shard.size() != n || stored.size() != n || strides.size() != n) {
+    return Error("not a slab: empty or mismatched span lengths");
   }
   if (alignment < 16 || alignment > kFileAlignment || (alignment & (alignment - 1)) != 0) {
     return Error("a slab's alignment is a power of two from 16 to 4,096");
+  }
+  for (std::size_t e = 0; e < n; ++e) {
+    if (stored[e] == 0 || strides[e] < stored[e] || stored[e] % kFileAlignment != 0 ||
+        strides[e] % 16 != 0) {
+      return Error(std::format("expert {} has invalid stored ({}) or stride ({}) bytes", e,
+                               stored[e], strides[e]));
+    }
   }
   // Consecutive in the file within a shard, changing shard at most once.
   std::optional<std::size_t> change;
   for (std::size_t e = 1; e < n; ++e) {
     if (shard[e] == shard[e - 1]) {
-      if (file[e] != file[e - 1] + stored) {
+      if (file[e] != file[e - 1] + stored[e - 1]) {
         return Error(
             std::format("expert {}'s group does not follow expert {}'s in the file", e, e - 1));
       }
@@ -78,14 +85,22 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
       change = e;
     }
   }
+  // Prefix sums of strides (before delta).
+  std::vector<std::uint64_t> rel(n, 0);
+  bool uniform = true;
+  for (std::size_t e = 1; e < n; ++e) {
+    if (strides[e] != strides[0]) uniform = false;
+    if (__builtin_add_overflow(rel[e - 1], strides[e - 1], &rel[e])) {
+      return Error("slab virtual offset overflow");
+    }
+  }
   SlabLayout out;
-  out.stride = stride;
-  const std::uint64_t gap = stride - stored;
+  out.stride = uniform ? strides[0] : 0;
   if (change) {
     // A page boundary in the gap before the group that starts the second
-    // shard: δ ≡ -e·S (mod 2 MiB), rounded up to the alignment within the
-    // gap.
-    const std::uint64_t at = (*change * stride) % kExtent;
+    // shard: δ ≡ -rel[change] (mod 2 MiB), rounded up to alignment within gap.
+    const std::uint64_t gap = strides[*change - 1] - stored[*change - 1];
+    const std::uint64_t at = rel[*change] % kExtent;
     const std::uint64_t r = (kExtent - at) % kExtent;
     const std::uint64_t delta = Round(r, alignment);
     if (delta - r > gap) {
@@ -93,39 +108,59 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
     }
     out.delta = delta % kExtent;
   }
-  const std::uint64_t end = out.delta + ((n - 1) * stride) + stored;
-  const std::uint64_t pages = (end + kExtent - 1) / kExtent;
+  out.offsets.resize(n);
+  for (std::size_t e = 0; e < n; ++e) {
+    if (__builtin_add_overflow(out.delta, rel[e], &out.offsets[e])) {
+      return Error("slab offset overflow");
+    }
+  }
+  std::uint64_t end = 0;
+  if (__builtin_add_overflow(out.offsets[n - 1], stored[n - 1], &end)) {
+    return Error("slab end overflow");
+  }
+  const std::uint64_t pages = (end / kExtent) + ((end % kExtent) != 0 ? 1ULL : 0ULL);
   out.pages.reserve(pages);
+  std::size_t cursor = 0;
   for (std::uint64_t p = 0; p < pages; ++p) {
     const std::uint64_t lo = p * kExtent;
     const std::uint64_t hi = lo + kExtent;
     SlabPage page;
     std::uint64_t first = 0;  // the first piece's file position
     std::uint64_t last = 0;   // the last piece's file end
-    // Experts whose groups overlap [lo, hi): from the one containing lo.
-    std::size_t e = lo > out.delta ? static_cast<std::size_t>((lo - out.delta) / stride) : 0;
-    for (; e < n && out.delta + (e * stride) < hi; ++e) {
-      const std::uint64_t start = out.delta + (e * stride);
+    while (cursor < n && out.offsets[cursor] + stored[cursor] <= lo) {
+      ++cursor;
+    }
+    for (std::size_t e = cursor; e < n && out.offsets[e] < hi; ++e) {
+      const std::uint64_t start = out.offsets[e];
       const std::uint64_t piece_lo = std::max(lo, start);
-      const std::uint64_t piece_hi = std::min(hi, start + stored);
+      const std::uint64_t piece_hi = std::min(hi, start + stored[e]);
       if (piece_lo >= piece_hi) {
         continue;  // the page starts in the gap after this group
       }
       const std::uint64_t position = file[e] + (piece_lo - start);
+      const std::uint64_t len = piece_hi - piece_lo;
       if (page.pieces == 0) {
         page.shard = shard[e];
         first = position;
       } else if (shard[e] != page.shard || position != last) {
         return Error(std::format("page {} needs bytes that are not one range of one file", p));
       }
+      // Coalesce contiguous pieces (when there is no VMM gap between consecutive experts).
+      if (page.pieces > 0 &&
+          page.page_offset.at(page.pieces - 1) + page.bytes.at(page.pieces - 1) == piece_lo - lo &&
+          page.slot_offset.at(page.pieces - 1) + page.bytes.at(page.pieces - 1) == position) {
+        page.bytes.at(page.pieces - 1) += len;
+        last = position + len;
+        continue;
+      }
       if (page.pieces == kSlabPieces) {
         return Error(std::format("page {} needs more than {} pieces", p, kSlabPieces));
       }
       page.page_offset.at(page.pieces) = piece_lo - lo;
-      page.bytes.at(page.pieces) = piece_hi - piece_lo;
+      page.bytes.at(page.pieces) = len;
       page.slot_offset.at(page.pieces) = position;  // made relative below
       ++page.pieces;
-      last = position + (piece_hi - piece_lo);
+      last = position + len;
     }
     if (page.pieces == 0) {
       return Error(std::format("page {} holds no group's bytes", p));
@@ -141,6 +176,20 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
     out.pages.push_back(page);
   }
   return out;
+}
+
+std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t> shard,
+                                                  std::span<const std::uint64_t> file,
+                                                  std::uint64_t stored, std::uint64_t stride,
+                                                  std::uint64_t alignment) {
+  const std::size_t n = file.size();
+  if (n == 0 || shard.size() != n || stored == 0 || stride < stored ||
+      stored % kFileAlignment != 0) {
+    return Error("not a slab: no groups, or a stride below the groups' stored bytes");
+  }
+  std::vector<std::uint64_t> stored_vec(n, stored);
+  std::vector<std::uint64_t> stride_vec(n, stride);
+  return LayOutSlab(shard, file, stored_vec, stride_vec, alignment);
 }
 
 // ------------------------------------------------------------------ weights
@@ -199,15 +248,21 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
     if (spec.count == 0 || std::uint64_t{spec.first_group} + spec.count > groups.size()) {
       return Error(std::format("slab {} names groups the artifact does not have", s));
     }
-    const std::uint64_t stored = groups[spec.first_group].stored.value();
+    const bool variable = !spec.strides.empty();
+    if (variable && spec.strides.size() != spec.count) {
+      return Error(std::format("slab {} variable strides length does not match count", s));
+    }
+    const std::uint64_t stored0 = groups[spec.first_group].stored.value();
     const auto slab_layer = groups[spec.first_group].layer;
     std::vector<std::uint32_t> shard(spec.count);
     std::vector<std::uint64_t> file(spec.count);
+    std::vector<std::uint64_t> stored(spec.count);
     for (std::uint32_t e = 0; e < spec.count; ++e) {
       const std::uint32_t g = spec.first_group + e;
-      if (groups[g].kind != artifact::GroupKind::kExpert || groups[g].stored.value() != stored ||
-          groups[g].layer != slab_layer || place[g] != GroupPlace::kNone || slab_of[g] >= 0) {
-        return Error(std::format("slab {}'s expert groups are not uniform", s));
+      if (groups[g].kind != artifact::GroupKind::kExpert ||
+          (!variable && groups[g].stored.value() != stored0) || groups[g].layer != slab_layer ||
+          place[g] != GroupPlace::kNone || slab_of[g] >= 0) {
+        return Error(std::format("slab {}'s expert groups are not valid for this slab spec", s));
       }
       const auto range = artifact::ChunkRangeOf(artifact.layout(), {.group = g, .chunk = 0});
       if (!range) {
@@ -215,14 +270,19 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
       }
       shard[e] = range->shard;
       file[e] = range->file_offset.value();
+      stored[e] = groups[g].stored.value();
       slab_of[g] = static_cast<std::int64_t>(s);
     }
-    auto layout = LayOutSlab(shard, file, stored, spec.stride, spec.alignment);
+    auto layout = variable ? LayOutSlab(shard, file, stored, spec.strides, spec.alignment)
+                           : LayOutSlab(shard, file, stored0, spec.stride, spec.alignment);
     if (!layout) {
       return Error(std::format("slab {}: {}", s, layout.error()));
     }
     layouts[s] = std::move(*layout);
-    slab_padding_ += (spec.stride - stored) * spec.count;
+    for (std::uint32_t e = 0; e < spec.count; ++e) {
+      const std::uint64_t stride_e = variable ? spec.strides[e] : spec.stride;
+      slab_padding_ += (stride_e - stored[e]);
+    }
   }
   for (std::size_t g = 0; g < groups.size(); ++g) {
     if (place[g] != GroupPlace::kNone && groups[g].kind == artifact::GroupKind::kExpert) {
@@ -276,8 +336,8 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
   for (std::uint32_t g = 0; g < groups.size(); ++g) {
     if (slab_of[g] >= 0) {
       const auto s = static_cast<std::size_t>(slab_of[g]);
-      group_address_[g] = base + slab_region[s] + layouts[s].delta +
-                          (std::uint64_t{g - slabs[s].first_group} * slabs[s].stride);
+      const std::uint32_t e = g - slabs[s].first_group;
+      group_address_[g] = base + slab_region[s] + layouts[s].offsets[e];
     } else if (place[g] == GroupPlace::kDevice) {
       group_address_[g] = base + region[g];
     } else if (place[g] == GroupPlace::kHost) {
@@ -479,9 +539,7 @@ std::uint64_t PagedWeights::resource_address(std::uint32_t resource) const {
 
 std::uint64_t PagedWeights::array_address(std::uint32_t array) const {
   const auto& a = artifact_->expert_arrays()[array];
-  base::Check(!a.is_heterogeneous(),
-              "PagedWeights::array_address does not yet support heterogeneous expert arrays");
-  return group_address_.at(a.first_group) + a.group_offset.value();
+  return group_address_.at(a.first_group) + a.slice_offset(0).value();
 }
 
 std::vector<ExtentId> PagedWeights::ExtentsWhere(

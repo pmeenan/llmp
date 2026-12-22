@@ -126,6 +126,9 @@ struct TensorAssembly {
   // (`kBF16`, `kF16`, or `kF32`) quantized row-wise into `format.encoding`
   // (`kQ4_K`, `kQ4_0`, or `kQ4_1`, `kGgmlBlocks`).
   std::optional<format::Encoding> transcode_from{};
+  // Empty for uniform tensors; length `format.shape.ne[2]` for heterogeneous
+  // expert arrays whose experts differ only in trellis width/code parameters.
+  std::vector<format::TensorFormat> slice_formats{};
 };
 struct IndexedPartCost {
   std::uint64_t metadata_bytes = 0;
@@ -141,6 +144,8 @@ struct IndexedOutput {
   std::optional<format::Layout> relayout_from{};
   // The dense source encoding when explicitly transcoded (D-108 Clause 4).
   std::optional<format::Encoding> transcode_from{};
+  // Empty for uniform tensors; per-expert 2D formats when heterogeneous.
+  std::vector<format::TensorFormat> slice_formats{};
 };
 struct IndexedMember {
   std::uint32_t source = 0;
