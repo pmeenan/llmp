@@ -1092,4 +1092,210 @@ TEST(ChatTemplates, Gemma4AliasedMessagesPrefixEndBoundary) {
             &chat::GlmToolCalls());
 }
 
+TEST(ChatTemplate, NemotronNanoAndCascade3ThinkAndKwargsSemantics) {
+  // Synthetic Apache-2.0 ChatML + <think> fixture matching Nemotron-3-Nano
+  // defaults: truncate_history_thinking=True, tool results rendered as user,
+  // `<think>\n` opener.
+  const std::string nano_tmpl = R"jinja(
+{%- set enable_thinking = enable_thinking if enable_thinking is defined else True -%}
+{%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True -%}
+{%- set ns = namespace(last_user_idx = -1) -%}
+{%- for m in messages -%}
+  {%- if m["role"] == "user" -%}{%- set ns.last_user_idx = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+  {%- if message.role == "assistant" -%}
+    {%- set content = message.content | default('', true) | string -%}
+    {%- if message.reasoning_content is defined and message.reasoning_content | trim | length > 0 -%}
+      {%- set content = "<think>\n" ~ message.reasoning_content ~ "\n</think>\n" ~ content -%}
+    {%- endif -%}
+    {%- if truncate_history_thinking and loop.index0 < ns.last_user_idx and '<think>' in content and '</think>' in content -%}
+      {%- set content = "<think></think>" ~ content.split('</think>')[-1] -%}
+    {%- endif -%}
+    {{- '<|im_start|>assistant\n' ~ (content | trim) -}}
+    {%- if message.tool_calls is defined -%}
+      {%- for tc in message.tool_calls -%}
+        {{- '\n<tool_call>\n<function=' ~ tc.function.name ~ '>\n</function>\n</tool_call>' -}}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+  {%- elif message.role == "tool" -%}
+    {{- '<|im_start|>user\n<tool_response>\n' ~ message.content ~ '\n</tool_response>\n<|im_end|>\n' -}}
+  {%- else -%}
+    {{- '<|im_start|>' ~ message.role ~ '\n' ~ message.content ~ '<|im_end|>\n' -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {%- if enable_thinking -%}
+    {{- '<|im_start|>assistant\n<think>\n' -}}
+  {%- else -%}
+    {{- '<|im_start|>assistant\n<think></think>' -}}
+  {%- endif -%}
+{%- endif -%}
+)jinja";
+
+  // Synthetic Apache-2.0 ChatML + <think> fixture matching Cascade-3 defaults:
+  // truncate_history_thinking=False, render_tool_as_user=False, bare `<think>` opener.
+  const std::string cascade_tmpl = R"jinja(
+{%- set enable_thinking = enable_thinking if enable_thinking is defined else True -%}
+{%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else False -%}
+{%- set render_tool_as_user = render_tool_as_user if render_tool_as_user is defined else False -%}
+{%- set ns = namespace(last_user_idx = -1) -%}
+{%- for m in messages -%}
+  {%- if m["role"] == "user" -%}{%- set ns.last_user_idx = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+  {%- if message.role == "assistant" -%}
+    {%- set content = message.content | default('', true) | string -%}
+    {%- if message.reasoning_content is defined and message.reasoning_content | trim | length > 0 -%}
+      {%- set content = "<think>" ~ message.reasoning_content ~ "</think>" ~ content -%}
+    {%- endif -%}
+    {%- if truncate_history_thinking and loop.index0 < ns.last_user_idx and '<think>' in content and '</think>' in content -%}
+      {%- set content = content.split('</think>')[-1] -%}
+    {%- endif -%}
+    {{- '<|im_start|>assistant\n' ~ (content | trim) -}}
+    {%- if message.tool_calls is defined -%}
+      {%- for tc in message.tool_calls -%}
+        {{- '\n<tool_call>\n<function=' ~ tc.function.name ~ '>\n</function>\n</tool_call>' -}}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+  {%- elif message.role == "tool" -%}
+    {{- '<|im_start|>' ~ ('user' if render_tool_as_user else 'tool') ~ '\n<tool_response>\n' ~ message.content ~ '\n</tool_response>\n<|im_end|>\n' -}}
+  {%- else -%}
+    {{- '<|im_start|>' ~ message.role ~ '\n' ~ message.content ~ '<|im_end|>\n' -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {%- if enable_thinking -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+  {%- else -%}
+    {{- '<|im_start|>assistant\n<think></think>' -}}
+  {%- endif -%}
+{%- endif -%}
+)jinja";
+
+  auto nano_ct = chat::ChatTemplate::ForText(nano_tmpl, QwenFacts());
+  ASSERT_TRUE(nano_ct.has_value()) << nano_ct.error();
+  EXPECT_EQ(nano_ct->how(), chat::ChatTemplate::How::kInterpreted);
+  EXPECT_TRUE(nano_ct->ReadsVariable("enable_thinking"));
+  EXPECT_TRUE(nano_ct->ReadsVariable("truncate_history_thinking"));
+  ASSERT_FALSE(nano_ct->stop().empty());
+  EXPECT_EQ(nano_ct->stop()[0], "<|im_end|>");
+
+  auto cascade_ct = chat::ChatTemplate::ForText(cascade_tmpl, QwenFacts());
+  ASSERT_TRUE(cascade_ct.has_value()) << cascade_ct.error();
+  EXPECT_EQ(cascade_ct->how(), chat::ChatTemplate::How::kInterpreted);
+  EXPECT_TRUE(cascade_ct->ReadsVariable("enable_thinking"));
+  EXPECT_TRUE(cascade_ct->ReadsVariable("truncate_history_thinking"));
+  EXPECT_TRUE(cascade_ct->ReadsVariable("render_tool_as_user"));
+  ASSERT_FALSE(cascade_ct->stop().empty());
+  EXPECT_EQ(cascade_ct->stop()[0], "<|im_end|>");
+
+  // enable_thinking = true vs false generation prompt on both shapes.
+  {
+    chat::Conversation conv;
+    conv.messages.push_back({chat::Role::kUser, "Hello", std::nullopt, {}});
+    conv.enable_thinking = true;
+    const auto r_nano_think = nano_ct->Render(conv);
+    ASSERT_TRUE(r_nano_think.has_value()) << r_nano_think.error().ToString();
+    EXPECT_TRUE(r_nano_think->text.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    const auto r_casc_think = cascade_ct->Render(conv);
+    ASSERT_TRUE(r_casc_think.has_value()) << r_casc_think.error().ToString();
+    EXPECT_TRUE(r_casc_think->text.ends_with("<|im_start|>assistant\n<think>"));
+
+    conv.enable_thinking = false;
+    const auto r_nano_nothink = nano_ct->Render(conv);
+    ASSERT_TRUE(r_nano_nothink.has_value()) << r_nano_nothink.error().ToString();
+    EXPECT_TRUE(r_nano_nothink->text.ends_with("<|im_start|>assistant\n<think></think>"));
+
+    const auto r_casc_nothink = cascade_ct->Render(conv);
+    ASSERT_TRUE(r_casc_nothink.has_value()) << r_casc_nothink.error().ToString();
+    EXPECT_TRUE(r_casc_nothink->text.ends_with("<|im_start|>assistant\n<think></think>"));
+  }
+
+  // Nano truncates history thinking by default; Cascade preserves by default.
+  {
+    chat::Conversation conv;
+    conv.messages.push_back({chat::Role::kUser, "First", std::nullopt, {}});
+    chat::Message asst{chat::Role::kAssistant, "Answer1", std::nullopt, {}};
+    asst.reasoning_content = "step1";
+    conv.messages.push_back(std::move(asst));
+    conv.messages.push_back({chat::Role::kUser, "Second", std::nullopt, {}});
+
+    const auto r_nano_default = nano_ct->Render(conv);
+    ASSERT_TRUE(r_nano_default.has_value()) << r_nano_default.error().ToString();
+    EXPECT_FALSE(r_nano_default->text.contains("step1"));
+    EXPECT_TRUE(r_nano_default->text.contains("<think></think>"));
+
+    const auto r_casc_default = cascade_ct->Render(conv);
+    ASSERT_TRUE(r_casc_default.has_value()) << r_casc_default.error().ToString();
+    EXPECT_TRUE(r_casc_default->text.contains("<think>step1</think>Answer1"));
+
+    auto kwargs_keep = chat::ParseTemplateKwargs(R"({"truncate_history_thinking":false})", 16);
+    ASSERT_TRUE(kwargs_keep.has_value()) << kwargs_keep.error();
+    auto nano_conv = conv;
+    auto applied = chat::ApplyTemplateKwargs(
+        *nano_ct, {}, *kwargs_keep, [](std::string_view) { return false; }, 16, nano_conv);
+    ASSERT_TRUE(applied.has_value()) << applied.error().message;
+    const auto r_nano_keep = nano_ct->Render(nano_conv);
+    ASSERT_TRUE(r_nano_keep.has_value()) << r_nano_keep.error().ToString();
+    EXPECT_TRUE(r_nano_keep->text.contains("step1"));
+
+    auto kwargs_trunc = chat::ParseTemplateKwargs(R"({"truncate_history_thinking":true})", 16);
+    ASSERT_TRUE(kwargs_trunc.has_value()) << kwargs_trunc.error();
+    auto casc_conv = conv;
+    auto applied_casc = chat::ApplyTemplateKwargs(
+        *cascade_ct, {}, *kwargs_trunc, [](std::string_view) { return false; }, 16, casc_conv);
+    ASSERT_TRUE(applied_casc.has_value()) << applied_casc.error().message;
+    const auto r_casc_trunc = cascade_ct->Render(casc_conv);
+    ASSERT_TRUE(r_casc_trunc.has_value()) << r_casc_trunc.error().ToString();
+    EXPECT_FALSE(r_casc_trunc->text.contains("step1"));
+  }
+
+  // Tool call serialization + render_tool_as_user override on Cascade.
+  {
+    auto kwargs_user = chat::ParseTemplateKwargs(R"({"render_tool_as_user":true})", 16);
+    ASSERT_TRUE(kwargs_user.has_value()) << kwargs_user.error();
+    auto args = json::Parse("{}");
+    ASSERT_TRUE(args.has_value());
+    auto args_doc = std::make_shared<const json::Document>(std::move(*args));
+    chat::Conversation conv;
+    conv.messages.push_back({chat::Role::kUser, "Run tool", std::nullopt, {}});
+    chat::Message asst{chat::Role::kAssistant, std::nullopt, std::nullopt, {}};
+    asst.tool_calls.push_back(chat::ToolCall{
+        .name = "ping", .arguments = args_doc->root(), .id = "call_1", .owner = args_doc});
+    conv.messages.push_back(std::move(asst));
+    chat::Message tool{chat::Role::kTool, "ok", std::nullopt, {}};
+    tool.tool_call_id = "call_1";
+    conv.messages.push_back(std::move(tool));
+
+    const auto r_nano_tool = nano_ct->Render(conv);
+    ASSERT_TRUE(r_nano_tool.has_value()) << r_nano_tool.error().ToString();
+    EXPECT_TRUE(r_nano_tool->text.contains("<function=ping>"));
+    EXPECT_TRUE(r_nano_tool->text.contains("<|im_start|>user\n<tool_response>"));
+
+    const auto r_casc_tool = cascade_ct->Render(conv);
+    ASSERT_TRUE(r_casc_tool.has_value()) << r_casc_tool.error().ToString();
+    EXPECT_TRUE(r_casc_tool->text.contains("<function=ping>"));
+    EXPECT_TRUE(r_casc_tool->text.contains("<|im_start|>tool\n<tool_response>"));
+
+    auto applied = chat::ApplyTemplateKwargs(
+        *cascade_ct, {}, *kwargs_user, [](std::string_view) { return false; }, 16, conv);
+    ASSERT_TRUE(applied.has_value()) << applied.error().message;
+    const auto r_casc_user = cascade_ct->Render(conv);
+    ASSERT_TRUE(r_casc_user.has_value()) << r_casc_user.error().ToString();
+    EXPECT_TRUE(r_casc_user->text.contains("<|im_start|>user\n<tool_response>"));
+  }
+
+  // Registered hashes for Nemotron-3-Nano and Cascade-3 bind QwenToolCalls().
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862"),
+            &chat::QwenToolCalls());
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba"),
+            &chat::QwenToolCalls());
+}
+
 }  // namespace

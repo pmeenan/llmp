@@ -2651,6 +2651,9 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   // - a4aee8af...: Cloudflare/clef-flash@17f0b0ad (chat_template.jinja; also
   //   ggml-org/Clef-Flash-GGUF@4a192915)
   // - 575fb74f...: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54 (chat_template.jinja)
+  // - ab7813c3...: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a (chat_template.jinja and
+  //   tokenizer_config.json; also FP8@9bee1944, BF16@bf77c317)
+  // - 4b82ee81...: nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672 (chat_template.jinja)
   // - 58933db7...: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962
   //   (chat_template.jinja; also
   //   TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6)
@@ -2681,6 +2684,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   //   unsloth/Qwen4-35B-A3B-GGUF@252c8a4e)
   if (sha256 == "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" ||
       sha256 == "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a" ||
+      sha256 == "ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862" ||
+      sha256 == "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba" ||
       sha256 == "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9" ||
       sha256 == "6521afc75afb0661e3558e7e6dee5f2d15de8be1c4dece8171935e778ea283f4" ||
       sha256 == "853650bee57bf95020373e4c928bd5a4b41b9915adf964a77711d2b49a291887" ||

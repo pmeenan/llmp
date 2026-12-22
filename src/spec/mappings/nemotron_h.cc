@@ -573,7 +573,9 @@ constexpr Mapping kNemotronHMapping{
     .pipeline = PipelineKind::kLlm,
     .layer_count_key = "block_count",
     .context_key = "context_length",
-    .layer_types = "mememamemememamemememamemememamemememamemememamememe",
+    // 52-layer schedule: MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME
+    // (23 mamba, 6 attention, 23 moe).
+    .layer_types = "mememaemememaemememaemememaemememaememememaememememe",
     .layer_type_key = "layer_types",
     .layer_type_codes = kNemotronHLayerTypeCodes,
     .slots = kNemotronHSlots,

@@ -3207,6 +3207,146 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
   }
 }
 
+TEST(MappingTest, SynthesizeNemotron3NanoAndCascade3Config) {
+  // Exact 52-layer pattern of Nemotron-3-Nano-30B-A3B and Cascade-3-30B-A3B:
+  // 23 mamba ('M'), 6 attention ('*'), 23 moe ('E').
+  constexpr std::string_view kPattern = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
+  ASSERT_EQ(kPattern.size(), 52U);
+  EXPECT_EQ(std::ranges::count(kPattern, 'M'), 23);
+  EXPECT_EQ(std::ranges::count(kPattern, '*'), 6);
+  EXPECT_EQ(std::ranges::count(kPattern, 'E'), 23);
+  EXPECT_EQ(mappings::NemotronHMapping().layer_types,
+            "mememaemememaemememaemememaemememaememememaememememe");
+
+  constexpr std::uint64_t kHidden = 2688;
+  constexpr std::uint64_t kVocab = 131072;
+  constexpr std::uint64_t kExperts = 128;
+  constexpr std::uint64_t kMoeHidden = 1856;
+  constexpr std::uint64_t kSharedHidden = 3712;
+  constexpr std::uint64_t kMambaHeads = 64;
+  constexpr std::uint64_t kMambaHeadDim = 64;
+  constexpr std::uint64_t kMambaInner = kMambaHeads * kMambaHeadDim;
+  constexpr std::uint64_t kState = 128;
+  constexpr std::uint64_t kGroups = 8;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kConvDim = kMambaInner + 2 * kGroups * kState;
+  constexpr std::uint64_t kInProjOut = 2 * kMambaInner + 2 * kGroups * kState + kMambaHeads;
+  constexpr std::uint64_t kHeads = 32;
+  constexpr std::uint64_t kKvHeads = 2;
+  constexpr std::uint64_t kHeadDim = 128;
+
+  Source source{.architecture = "nemotron_h", .container = "safetensors"};
+  const auto add_tensor = [&](std::string name, std::initializer_list<std::uint64_t> ne,
+                              bool experts = false) {
+    source.tensors.push_back({.name = std::move(name),
+                              .format = ir::Dense(format::Encoding::kBF16, ir::ShapeOf(ne)),
+                              .experts = experts});
+  };
+  add_tensor("token_embd.weight", {kHidden, kVocab});
+  for (std::size_t i = 0; i < kPattern.size(); ++i) {
+    const std::string p = "blk." + std::to_string(i) + ".";
+    add_tensor(p + "attn_norm.weight", {kHidden});
+    if (kPattern[i] == 'M') {
+      add_tensor(p + "ssm_in.weight", {kHidden, kInProjOut});
+      add_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim});
+      add_tensor(p + "ssm_conv1d.bias", {kConvDim});
+      add_tensor(p + "ssm_dt.bias", {kMambaHeads});
+      add_tensor(p + "ssm_a", {kMambaHeads});
+      add_tensor(p + "ssm_d", {kMambaHeads});
+      add_tensor(p + "ssm_norm.weight", {kMambaInner});
+      add_tensor(p + "ssm_out.weight", {kMambaInner, kHidden});
+    } else if (kPattern[i] == '*') {
+      add_tensor(p + "attn_q.weight", {kHidden, kHeads * kHeadDim});
+      add_tensor(p + "attn_k.weight", {kHidden, kKvHeads * kHeadDim});
+      add_tensor(p + "attn_v.weight", {kHidden, kKvHeads * kHeadDim});
+      add_tensor(p + "attn_output.weight", {kHeads * kHeadDim, kHidden});
+    } else {
+      add_tensor(p + "ffn_gate_inp.weight", {kHidden, kExperts});
+      add_tensor(p + "exp_probs_b.bias", {kExperts});
+      add_tensor(p + "ffn_up_shexp.weight", {kHidden, kSharedHidden});
+      add_tensor(p + "ffn_down_shexp.weight", {kSharedHidden, kHidden});
+      add_tensor(p + "ffn_up_exps.weight", {kHidden, kMoeHidden, kExperts}, true);
+      add_tensor(p + "ffn_down_exps.weight", {kMoeHidden, kHidden, kExperts}, true);
+    }
+  }
+  add_tensor("output_norm.weight", {kHidden});
+  add_tensor("output.weight", {kHidden, kVocab});
+
+  auto make_values = [&](std::int64_t context_length, bool include_ssm_cache_dtype,
+                         bool include_layer_types) {
+    std::vector<SourceValue> v{
+        {.key = "block_count", .value = std::int64_t{52}},
+        {.key = "context_length", .value = context_length},
+        {.key = "embedding_length", .value = static_cast<std::int64_t>(kHidden)},
+        {.key = "attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "ssm.time_step_rank", .value = static_cast<std::int64_t>(kMambaHeads)},
+        {.key = "ssm.head_dim", .value = static_cast<std::int64_t>(kMambaHeadDim)},
+        {.key = "ssm.state_size", .value = static_cast<std::int64_t>(kState)},
+        {.key = "ssm.group_count", .value = static_cast<std::int64_t>(kGroups)},
+        {.key = "ssm.conv_kernel", .value = static_cast<std::int64_t>(kConv)},
+        {.key = "attention.head_count", .value = static_cast<std::int64_t>(kHeads)},
+        {.key = "attention.head_count_kv", .value = static_cast<std::int64_t>(kKvHeads)},
+        {.key = "attention.key_length", .value = static_cast<std::int64_t>(kHeadDim)},
+        {.key = "expert_count", .value = static_cast<std::int64_t>(kExperts)},
+        {.key = "expert_used_count", .value = std::int64_t{6}},
+        {.key = "expert_feed_forward_length", .value = static_cast<std::int64_t>(kMoeHidden)},
+        {.key = "expert_shared_feed_forward_length",
+         .value = static_cast<std::int64_t>(kSharedHidden)},
+        {.key = "hidden_act", .value = std::string("relu2")},
+        {.key = "ssm.hidden_act", .value = std::string("silu")},
+        {.key = "expert_group_count", .value = std::int64_t{1}},
+        {.key = "expert_group_used_count", .value = std::int64_t{1}},
+        {.key = "expert_shared_count", .value = std::int64_t{1}},
+        {.key = "expert_weights_norm", .value = true},
+        {.key = "expert_weights_scale", .value = 2.5},
+    };
+    if (include_layer_types) {
+      v.push_back({.key = "layer_types", .value = std::string(kPattern)});
+    }
+    if (include_ssm_cache_dtype) {
+      v.push_back({.key = "mamba_ssm_dtype", .value = std::string("float32")});
+    }
+    return v;
+  };
+
+  // Nemotron-3-Nano: 262144 context, explicit layer_types schedule.
+  {
+    const auto spec = Synthesize(mappings::NemotronHMapping(), source,
+                                 make_values(262144, /*include_ssm_cache_dtype=*/true,
+                                             /*include_layer_types=*/true));
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    EXPECT_EQ(spec->stages[0].context, 262144U);
+    ASSERT_EQ(spec->stages[0].layers.size(), 52U);
+    EXPECT_TRUE(Validate(*spec).has_value());
+    EXPECT_TRUE(components::ValidateSpec(*spec, source.tensors).has_value());
+    for (std::size_t i = 0; i < kPattern.size(); ++i) {
+      const std::string_view expected = kPattern[i] == 'M'   ? "attention.mamba2"
+                                        : kPattern[i] == '*' ? "attention.dense"
+                                                             : "ffn.moe";
+      EXPECT_EQ(spec->stages[0].layers[i].components[0].kind, expected) << "layer " << i;
+    }
+  }
+
+  // Cascade-3: 1M context (1048576), absent mamba_ssm_cache_dtype, and
+  // tensor-inferred 52-layer schedule when layer_types is omitted.
+  {
+    const auto spec = Synthesize(mappings::NemotronHMapping(), source,
+                                 make_values(1048576, /*include_ssm_cache_dtype=*/false,
+                                             /*include_layer_types=*/false));
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    EXPECT_EQ(spec->stages[0].context, 1048576U);
+    ASSERT_EQ(spec->stages[0].layers.size(), 52U);
+    EXPECT_TRUE(Validate(*spec).has_value());
+    EXPECT_TRUE(components::ValidateSpec(*spec, source.tensors).has_value());
+    for (std::size_t i = 0; i < kPattern.size(); ++i) {
+      const std::string_view expected = kPattern[i] == 'M'   ? "attention.mamba2"
+                                        : kPattern[i] == '*' ? "attention.dense"
+                                                             : "ffn.moe";
+      EXPECT_EQ(spec->stages[0].layers[i].components[0].kind, expected) << "layer " << i;
+    }
+  }
+}
+
 TEST(MappingTest, SynthesizeLfm2MoeAndDense) {
   // Exact LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831 hybrid layout:
   // 24L: 6 GQA at [2, 6, 10, 14, 18, 21], 18 shortconv (l_cache = 3),
