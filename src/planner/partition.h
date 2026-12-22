@@ -311,6 +311,13 @@ struct Partitioned {
 std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
                                                   const Assignment& assignment);
 
+// Derives exact YOCO backward row-liveness from a stage's declared component
+// specs (attention.mqa `kv_source_layer`, `index_source_layer`,
+// `candidate_source_layer`, `window`, `ratio`, plus `dspark_tap_layers`).
+components::YocoRowLiveness ComputeStageYocoRowLiveness(
+    const spec::Stage& stage, const components::YocoChunkQuery& query,
+    std::span<const std::uint32_t> dspark_tap_layers = {});
+
 }  // namespace llmp::planner
 
 #endif  // LLMP_PLANNER_PARTITION_H_

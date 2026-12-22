@@ -381,10 +381,24 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
           std::cmp_greater(*block->at(1).int64(), std::numeric_limits<std::uint32_t>::max())) {
         return Refuse(Rule::kConfig, "an HF fp8 config without two positive block dimensions");
       }
-      if ((StringMember(object, "scale_fmt") && StringMember(object, "scale_fmt") != "float") ||
-          (StringMember(object, "expert_dtype") && StringMember(object, "expert_dtype") != "fp8")) {
+      const auto scale_fmt_raw = object.find("scale_fmt");
+      const auto expert_dtype_raw = object.find("expert_dtype");
+      if (scale_fmt_raw && !scale_fmt_raw->is_string()) {
+        return Refuse(Rule::kConfig, "an HF fp8 scale_fmt that is not a string");
+      }
+      if (expert_dtype_raw && !expert_dtype_raw->is_string()) {
+        return Refuse(Rule::kConfig, "an HF fp8 expert_dtype that is not a string");
+      }
+      const auto scale_fmt = StringMember(object, "scale_fmt");
+      const auto expert_dtype = StringMember(object, "expert_dtype");
+      if ((scale_fmt && *scale_fmt != "float" && *scale_fmt != "ue8m0") ||
+          (expert_dtype && *expert_dtype != "fp8" && *expert_dtype != "fp4")) {
         return Refuse(Rule::kUnsupported,
-                      "an HF fp8 scale or expert format outside F32 block scales and E4M3 weights");
+                      "an HF fp8 scale or expert format outside F32/UE8M0 block scales and "
+                      "E4M3/FP4 weights");
+      }
+      if (expert_dtype == "fp4" && scale_fmt != "ue8m0") {
+        return Refuse(Rule::kUnsupported, "an HF fp8 expert_dtype fp4 without scale_fmt ue8m0");
       }
       Quantization q{.method = "fp8", .algorithm = "fp8", .scheme = QuantScheme::kFp8Scaled};
       q.block_rows = static_cast<std::uint32_t>(*block->at(0).int64());
@@ -393,6 +407,8 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       if (scheme && !scheme->is_string())
         return Refuse(Rule::kConfig, "an HF fp8 activation_scheme that is not a string");
       q.fp8_dynamic_inputs = !scheme || scheme->string() == "dynamic";
+      q.ue8m0_scales = scale_fmt == "ue8m0";
+      q.fp4_experts = expert_dtype == "fp4";
       return std::optional<Quantization>(std::move(q));
     }
     if (m == "compressed-tensors") {
@@ -1143,6 +1159,8 @@ struct Pair {
   std::optional<std::size_t> tensor_scale{};
   std::uint32_t block_rows = 0, block_cols = 0;
   bool fp8_inputs = false;  // HF fine-grained FP8's dynamic activations
+  bool ue8m0_scales = false;
+  bool fp4_experts = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -1237,7 +1255,8 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
       f.params.tensor_scale = true;
     }
   } else if (scheme == QuantScheme::kMxfp4) {
-    if (w.dtype != "U8" || (s.dtype != "U8" && s.dtype != "F8_E8M0")) {
+    const bool signed_ok = p.fp4_experts && w.dtype == "I8";
+    if ((w.dtype != "U8" && !signed_ok) || (s.dtype != "U8" && s.dtype != "F8_E8M0")) {
       return refuse("MXFP4 codes that are not U8 or block scales that are not E8M0 bytes");
     }
     if (p.tensor_scale) {
@@ -1247,10 +1266,14 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     f.encoding = Encoding::kMxfp4;
     f.shape = {.ne = {k, n, 1, 1}, .rank = 2};
   } else if (scheme == QuantScheme::kFp8Scaled) {
-    if (w.dtype != "F8_E4M3" || (s.dtype != "F32" && s.dtype != "BF16" && s.dtype != "F16") ||
-        p.tensor_scale || p.block_rows == 0 || p.block_cols == 0) {
+    const bool valid_scale = p.ue8m0_scales
+                                 ? (s.dtype == "F8_E8M0")
+                                 : (s.dtype == "F32" || s.dtype == "BF16" || s.dtype == "F16");
+    if (w.dtype != "F8_E4M3" || !valid_scale || p.tensor_scale || p.block_rows == 0 ||
+        p.block_cols == 0) {
       return refuse(
-          "HF block FP8 requires E4M3 codes and F32, BF16 or F16 multiplicative block scales");
+          "HF block FP8 requires E4M3 codes and F32, BF16, F16 or UE8M0 multiplicative block "
+          "scales");
     }
     f.encoding = Encoding::kFp8Scaled;
     k = w.dims[1];
@@ -1291,6 +1314,9 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
                                            ? n + ((n * (k / group)) / 2)
                                            : n + ((n * (k / group)) / 8);
     scales_bytes_match = expected_csf == s.extent.bytes;
+  } else if (scheme == QuantScheme::kFp8Scaled && s.dtype == "F8_E8M0") {
+    // HF block FP8 UE8M0 scales widen losslessly to exact F32 powers of two.
+    scales_bytes_match = bytes(PartRole::kBlockScales) == s.extent.bytes * 4;
   } else if (scheme == QuantScheme::kFp8Scaled && s.dtype != "F32") {
     // HF block FP8's BF16 or F16 scales widen exactly to the F32 part.
     scales_bytes_match = bytes(PartRole::kBlockScales) == s.extent.bytes * 2;
@@ -1427,6 +1453,8 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
                                        compatible_layers &&
                                        (**from_hf).block_rows == from_config->block_rows &&
                                        (**from_hf).block_cols == from_config->block_cols &&
+                                       (**from_hf).ue8m0_scales == from_config->ue8m0_scales &&
+                                       (**from_hf).fp4_experts == from_config->fp4_experts &&
                                        (**from_hf).bits == from_config->bits &&
                                        (**from_hf).group_size == from_config->group_size &&
                                        (**from_hf).zero_point == from_config->zero_point &&
@@ -1462,19 +1490,24 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
   };
   if (q.scheme == QuantScheme::kFp8Scaled) {
     for (const Tensor& t : tensors) {
-      constexpr std::string_view kOtherScale = ".weight_scale";
-      if (t.name.ends_with(kOtherScale) &&
-          find(std::string(t.name.substr(0, t.name.size() - kOtherScale.size())) + ".weight")) {
-        return RefuseTensor(Rule::kQuantization,
-                            "an HF fp8 weight with a conflicting weight_scale companion", t,
-                            static_cast<std::size_t>(&t - tensors.data()));
+      const std::array<std::string_view, 2> conflicting =
+          q.ue8m0_scales ? std::array<std::string_view, 2>{".weight_scale", ".weight_scale_inv"}
+                         : std::array<std::string_view, 2>{".weight_scale", ".scale"};
+      for (const std::string_view suffix : conflicting) {
+        if (t.name.ends_with(suffix) &&
+            find(std::string(t.name.substr(0, t.name.size() - suffix.size())) + ".weight")) {
+          return RefuseTensor(Rule::kQuantization,
+                              "an HF fp8 weight with a conflicting scale companion", t,
+                              static_cast<std::size_t>(&t - tensors.data()));
+        }
       }
     }
   }
   const std::string_view kScale =
       (q.method == "mistral_fp8" || q.method == "mistral_mxfp")
           ? ".qscale_weight"
-          : (q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale");
+          : (q.scheme == QuantScheme::kFp8Scaled ? (q.ue8m0_scales ? ".scale" : ".weight_scale_inv")
+                                                 : ".weight_scale");
   // A part recorded as empty (zero elements: skipped by the safetensors
   // reader) would read as absent, and change the pairing: an empty block
   // scale would leave its weight dense, an empty tensor scale would drop
@@ -1497,11 +1530,13 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     }
     const bool scale = name.ends_with(kScale) || name.ends_with(".weight_scale") ||
                        name.ends_with(".weight_scale_inv") || name.ends_with(".weight_scale_2") ||
-                       name.ends_with(".qscale_weight");
+                       name.ends_with(".qscale_weight") ||
+                       (q.ue8m0_scales && name.ends_with(".scale"));
     const bool weight =
         name.ends_with(".weight") &&
         (find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv") ||
+         (q.ue8m0_scales && find(std::string(name.substr(0, name.size() - 7)) + ".scale")) ||
          find(std::string(name.substr(0, name.size() - 7)) + ".qscale_weight") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.nvfp4_csf_fixed") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.mxfp4_csf_fixed") ||
@@ -2758,11 +2793,17 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     }
 
     if (!is_csf) {
-      const std::string_view competing = (q.scheme == QuantScheme::kFp8Scaled || from_scale_inv)
-                                             ? ".weight_scale"
-                                             : ".weight_scale_inv";
-      if (find(module + std::string(competing))) {
-        return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+      if (q.scheme == QuantScheme::kFp8Scaled && q.ue8m0_scales) {
+        if (find(module + ".weight_scale") || find(module + ".weight_scale_inv")) {
+          return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+        }
+      } else {
+        const std::string_view competing = (q.scheme == QuantScheme::kFp8Scaled || from_scale_inv)
+                                               ? ".weight_scale"
+                                               : ".weight_scale_inv";
+        if (find(module + std::string(competing))) {
+          return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+        }
       }
     } else {
       if (find(module + ".weight_scale") || find(module + ".scale") ||
@@ -2817,6 +2858,19 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       } else {
         scheme = QuantScheme::kMxfp4;
       }
+    } else if (q.scheme == QuantScheme::kFp8Scaled && q.ue8m0_scales && q.fp4_experts &&
+               (tensors[*weight].dtype == "I8" || tensors[*weight].dtype == "U8") &&
+               tensors[i].dtype == "F8_E8M0") {
+      scheme = QuantScheme::kMxfp4;
+    } else if (q.scheme == QuantScheme::kFp8Scaled && q.ue8m0_scales &&
+               tensors[*weight].dtype == "F8_E4M3" && tensors[i].dtype == "F8_E8M0" &&
+               tensors[*weight].dims.size() == 2 && tensors[i].dims.size() == 2 &&
+               tensors[i].dims[0] == tensors[*weight].dims[0] &&
+               tensors[*weight].dims[1] % 32 == 0 &&
+               tensors[i].dims[1] == tensors[*weight].dims[1] / 32 &&
+               tensors[*weight].dims[0] !=
+                   ((tensors[*weight].dims[0] + q.block_rows - 1) / q.block_rows)) {
+      scheme = QuantScheme::kMxfp8;
     } else {
       scheme = covered->scheme ? covered->scheme : Inferred(tensors[*weight], tensors[i]);
     }
@@ -2883,7 +2937,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                   *scheme == QuantScheme::kFp8Tensor
                       ? find(module + (q.method == "mistral_fp8" ? ".qscale_act" : ".input_scale"))
                             .has_value()
-                      : q.fp8_dynamic_inputs};
+                      : q.fp8_dynamic_inputs,
+              .ue8m0_scales = q.ue8m0_scales,
+              .fp4_experts = q.fp4_experts};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }
@@ -2907,6 +2963,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if ((*scheme == QuantScheme::kFp8Scaled || *scheme == QuantScheme::kFp8Tensor) &&
         tensors[i].dtype == "F16")
       tensors[i].scalar_storage = Encoding::kF16;
+    if (*scheme == QuantScheme::kFp8Scaled && tensors[i].dtype == "F8_E8M0")
+      tensors[i].scalar_storage = Encoding::kE8M0;
     // One scalar scale is the 1 x 1 grid of the matrix's single block: the same
     // four bytes, described with the grid's two dimensions.
     if (*scheme == QuantScheme::kFp8Tensor) tensors[i].dims = {1, 1};

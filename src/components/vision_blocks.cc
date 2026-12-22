@@ -217,6 +217,14 @@ constexpr std::array kInputParams{
               .required = false,
               .least = 0,
               .most = 1024},
+    // When true (DeepSeek-V4.1's BF16 ViT + 3x3 aligner), the encoder pages
+    // weights on demand for Encode() and releases resident backing afterward.
+    ParamSpec{.name = "on_demand_encoder",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};

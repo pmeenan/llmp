@@ -575,7 +575,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // block-FP8 matrix's block scales), each widened to F32.
         const std::uint64_t stored_elements =
             t.scalar_storage
-                ? t.extent.bytes / (*t.scalar_storage == format::Encoding::kF32 ? 4U : 2U)
+                ? t.extent.bytes / (*t.scalar_storage == format::Encoding::kF32
+                                        ? 4U
+                                        : (*t.scalar_storage == format::Encoding::kE8M0 ? 1U : 2U))
                 : 0;
         if (t.scalar_storage && out.permutation)
           return std::unexpected(Bad("a widened scale part under a head permutation"));

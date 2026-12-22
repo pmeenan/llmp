@@ -128,7 +128,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE weighted_reduce.cu topk_moe.cu)
   target_sources(llmp_ggml_objects PRIVATE qhead.cu)
   target_sources(llmp_ggml_objects PRIVATE media_ops.cu)
-  target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu sinkhorn_corridor.cu)
+  target_sources(llmp_ggml_objects PRIVATE hc_norm.cu hc_sinkhorn.cu engram_gate.cu sinkhorn.cu sinkhorn_corridor.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
   target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
@@ -244,6 +244,7 @@ if(LLMP_CUDA)
                    ds4_product_original.cuh
                    ds4_product_source.json ds4_product_source.json.license
                    hca_tokentile.cu
+                   hc_sinkhorn.h hc_sinkhorn.cu engram_gate.h engram_gate.cu
                    executor.cc
                    executor.h fattn.cu fattn_mma.cu
                    fattn_mma.h fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.h fattn_mla_decode.cu mla_kv_prep.cu fattn_mma_q16.cuh

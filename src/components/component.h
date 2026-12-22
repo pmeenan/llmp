@@ -381,6 +381,14 @@ struct Fragment {
   // streams' combination as `carry2`.
   ir::TensorId carry{};
   ir::TensorId carry2{};
+  // Shifted Sinkhorn hyper-connections (DeepSeek-V4.1): each sublayer
+  // collapses residual streams with the *previous* sublayer's `pre_mix`
+  // (init `[1, 0, ..., 0]`) and hands its newly computed `pre_mix` forward.
+  ir::TensorId pre_mix{};
+  // Per-row image token mask (1 = vision/image token, 0 = text token), used
+  // by modality-aware routing (e.g. DeepSeek-V4.1 `router_bias_vl`) without
+  // aliasing `carry` (which carries `hc.mix` post weights to `hc.combine`).
+  ir::TensorId image_mask{};
   // The stage's side inputs by name (made after the embedding, in name
   // order); invalid for a name the stage has not.
   std::function<ir::TensorId(std::string_view name)> side{};
@@ -415,6 +423,7 @@ struct FragmentOut {
   // What the next component of its layer reads (Fragment::carry, carry2).
   ir::TensorId carry{};
   ir::TensorId carry2{};
+  ir::TensorId pre_mix{};
   // It gathered the step's output rows itself (a final norm that mixes the
   // streams after gathering them): what follows reads only those rows.
   bool narrowed = false;
@@ -456,6 +465,8 @@ struct RefIO {
   std::vector<double> residual{};
   std::vector<double> carry{};
   std::vector<double> carry2{};
+  std::vector<double> pre_mix{};
+  std::vector<double> image_mask{};
   std::vector<double> side{};
   std::vector<std::int64_t> side_rows{};
   // A side input of integers (a token-hash side input's expert ids,

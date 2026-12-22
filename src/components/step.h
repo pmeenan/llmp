@@ -960,6 +960,69 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
 std::expected<std::vector<std::int64_t>, std::string> InputValues(
     const StepInput& input, const planner::StepShape& shape, std::span<const std::int32_t> tokens);
 
+// Native packed cache byte sizes per row for DeepSeek-V4.1 CSA2
+// (inference/kernel.py):
+// - Window KV: 512x FP8 (E4M3) + 16x E8M0 (per 32) = 528 B/row
+// - Compressed KV: 512x FP4 (256 B) + 32x E4M3 (per 16) = 288 B/row
+// - Index key: 128x FP4 (64 B) + 4x E8M0 (per 32) = 68 B/row
+inline constexpr std::uint64_t kDsv41WindowKvRowBytes = 528;
+inline constexpr std::uint64_t kDsv41CompressedKvRowBytes = 288;
+inline constexpr std::uint64_t kDsv41IndexKeyRowBytes = 68;
+
+// Computes total native packed KV + Index bytes for a DeepSeek-V4.1 4-owner
+// CSA2 sequence of length `context_tokens` (window=128 on all 40 layers,
+// ratio=2 on owners {2,8,14}, ratio=1 on owner {20}).
+std::uint64_t Dsv41PackedKvBytesForContext(std::uint64_t context_tokens,
+                                           std::uint32_t total_layers = 40,
+                                           std::uint32_t window = 128,
+                                           std::uint32_t ratio2_owners = 3,
+                                           std::uint32_t ratio1_owners = 1);
+
+// Hierarchical two-level candidate block pre-filter (DeepSeek-V4.1 L20
+// `select_candidate_blocks`): max-pools `logits` over `block_size` positions,
+// pins newest reachable block `(compress_len - 1) / block_size`, keeps the top
+// `min(topk_blocks, num_blocks)` finite blocks (> -inf), and returns a byte
+// mask of length `logits.size()` (1 = keep, 0 = masked).
+std::vector<std::uint8_t> SelectCandidateBlocks(std::span<const float> logits,
+                                                std::uint64_t compress_len,
+                                                std::uint32_t topk_blocks,
+                                                std::uint32_t block_size);
+
+// Exact YOCO backward row-liveness cone metadata for a single layer.
+struct YocoLayerInfo {
+  std::int32_t kv_source_layer = -1;     // -1: self or window-only
+  std::int32_t index_source_layer = -1;  // -1: self or none
+  bool is_kv_source = false;
+  bool is_index_source = false;
+  bool is_candidate_source = false;
+  bool is_dspark_tap = false;
+  std::uint32_t sliding_window = 128;
+  std::uint32_t compress_ratio = 0;
+};
+
+struct YocoChunkQuery {
+  std::uint64_t chunk_start = 0;
+  std::uint64_t chunk_rows = 0;
+  std::uint64_t total_prompt_rows = 0;
+  // Number of final rows in the chunk whose logits are requested (e.g. 1 on
+  // the final prompt chunk, 0 on an intermediate full-prompt chunk).
+  std::uint64_t requested_outputs = 0;
+  // True when a snapshot/prefix boundary requires every layer's full KV ring.
+  bool snapshot_boundary = false;
+};
+
+// Per-layer live row window `[first_row[l], first_row[l] + row_count[l])`
+// within a chunk of `chunk_rows` rows. `row_count[l] == 0` means the layer
+// can be skipped completely on this chunk (e.g. L21..39 on an intermediate
+// full-prompt chunk when no snapshot boundary falls inside the chunk).
+struct YocoRowLiveness {
+  std::vector<std::uint64_t> first_row;
+  std::vector<std::uint64_t> row_count;
+};
+
+YocoRowLiveness ComputeYocoRowLiveness(std::span<const YocoLayerInfo> layers,
+                                       const YocoChunkQuery& query);
+
 }  // namespace llmp::components
 
 #endif  // LLMP_COMPONENTS_STEP_H_

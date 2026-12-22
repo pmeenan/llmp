@@ -45,10 +45,11 @@
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/measured_ranks.h"
-#include "runtime/engine_decision_llm.h"
 #include "llm_fixture.h"
 #include "providers/fake/fake_device_execution.h"
 #include "runtime/component_admission.h"
+#include "runtime/engine_decision_llm.h"
+#include "runtime/engine_vision.h"
 #include "runtime/voice.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/glm5.h"
@@ -71,7 +72,8 @@ struct TypedTrace {
 // transpose the token-rows input root makes).
 class OwnerMap final : public kn::StepProgram {
  public:
-  OwnerMap(const kn::LowerInput& input, std::shared_ptr<TypedTrace> trace)
+  OwnerMap(const kn::LowerInput& input, std::shared_ptr<TypedTrace> trace,
+           std::optional<kn::TensorUse> extra_weight = std::nullopt)
       : trace_(std::move(trace)), measuring_(input.addresses.measuring()) {
     ++trace_->built;
     const auto& graph = input.io.graph;
@@ -104,7 +106,8 @@ class OwnerMap final : public kn::StepProgram {
       owners_.push_back(owner);
     }
     scratch_ = std::max<std::uint64_t>(at, 512);
-    uses_[0] = {.address = input.addresses.activations, .bytes = scratch_};
+    uses_.push_back({.address = input.addresses.activations, .bytes = scratch_});
+    if (extra_weight) uses_.push_back(*extra_weight);
   }
   std::uint64_t scratch_bytes() const override { return scratch_; }
   std::uint64_t host_bytes() const override { return 1024; }
@@ -165,7 +168,7 @@ class OwnerMap final : public kn::StepProgram {
   std::vector<Owner> owners_;
   std::vector<kn::InputSlot> inputs_;
   std::vector<kn::OutputSlot> outputs_;
-  std::array<kn::TensorUse, 1> uses_{};
+  std::vector<kn::TensorUse> uses_;
 };
 
 class TypedOwner final : public kn::BackendOwner {
@@ -757,6 +760,165 @@ TEST_F(EnginePipelineTest, OneModelToTheNodeBothHalvesWeightsClosuresReclaimAndF
   ASSERT_TRUE(node_->EndRequest(0));
 }
 
+TEST_F(EnginePipelineTest, OnDemandVisionEncoderEvictsWeightsOnlyAndPreservesCohortLease) {
+  // FakeStepSource exposes kEmbeds as 1 F32 per row (embeds_row_bytes() == 4).
+  constexpr std::uint64_t kFakeEmbedWidth = 1;
+  media_shapes_ = true;
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+
+  auto encoder_build = [this]() -> std::expected<rt::VisionEncoderParts, std::string> {
+    auto admitted = en::ExecutionMetadataAllowance::Admit(node_->catalog(), node_->domain(),
+                                                          8ULL << 20, 1ULL << 30, 1ULL << 20);
+    if (!admitted) return std::unexpected(admitted.error());
+    auto payment = *admitted;
+    if (!payment->Charge(4ULL << 20)) return std::unexpected("fixture payment");
+    auto registry =
+        llmp::execution::Registry::Create(llmp::kernels::ggml::PlanningImplementations());
+    if (!registry) return std::unexpected("planning registry");
+    auto held = std::make_shared<std::optional<llmp::execution::Registry>>(std::move(*registry));
+    auto weight_addr = std::make_shared<std::uint64_t>(0);
+    kn::StepBackend backend{
+        .registry = &**held,
+        .device = {.device_class = "sm_121", .arch = 121},
+        .lower = [trace = typed_trace_, weight_addr](const kn::LowerInput& input)
+            -> std::expected<std::unique_ptr<kn::StepProgram>, std::string> {
+          if (input.token) return std::unexpected("unexpected token metadata");
+          std::optional<kn::TensorUse> extra;
+          if (*weight_addr != 0) {
+            extra = kn::TensorUse{.address = *weight_addr,
+                                  .bytes = kFakeEmbedWidth * sizeof(float),
+                                  .role = ir::Role::kWeight};
+          }
+          return std::make_unique<OwnerMap>(input, trace, extra);
+        }};
+    auto owner = std::make_shared<TypedOwner>(backend, payment);
+    backend.owner = owner;
+    rt::EnginePipelineTyped typed;
+    typed.backend = std::make_shared<const kn::StepBackend>(std::move(backend));
+    typed.keep =
+        std::make_shared<std::pair<std::shared_ptr<TypedOwner>, decltype(held)>>(owner, held);
+    typed.architecture = "on-demand-vision-fake";
+    const fm::Shape head_shape{.ne = {kFakeEmbedWidth, 1, 1, 1}, .rank = 1};
+    llmp::test::V1Plan artifact;
+    artifact.groups = {{.layer = 0,
+                        .resources = {{.name = "head.norm",
+                                       .format = ir::Dense(fm::Encoding::kF32, head_shape)}}}};
+    fs::create_directories(root_ / "vis_on_demand");
+    auto weights = std::make_unique<en::PagedWeights>();
+    if (auto opened = weights->Open(
+            llmp::test::Publish(root_ / "vis_on_demand", llmp::test::Render(artifact)));
+        !opened)
+      return std::unexpected(opened.error());
+    const auto* table = weights.get();
+    typed.weights.push_back({std::move(weights), {en::GroupPlace::kDevice}, {}});
+    auto source = std::make_shared<rt::PipelineTypedSource>();
+    source->first = sp::PipelineEdge{.from = 0, .to = 0, .kind = sp::PipelineEdgeKind::kRequest};
+    source->stages = {TypedAlone(true, kFakeEmbedWidth)};
+    source->tables = {{{.name = "head.norm",
+                        .format = ir::Dense(fm::Encoding::kF32, head_shape),
+                        .part = fm::PartRole::kData}}};
+    source->address = [table, weight_addr](std::size_t, std::string_view) {
+      const auto addr = table->resource_address(0);
+      *weight_addr = addr;
+      return addr;
+    };
+    source->charge = [payment](std::uint64_t n) { return payment->Charge(n); };
+    source->release = [payment](std::uint64_t n) { payment->Release(n); };
+    source->identity = llmp::base::Sha256{}.Update("fake-on-demand-vision").Finish();
+    rt::BindPipelineTyped(source, typed);
+    const std::array<float, kFakeEmbedWidth> zeros{};
+    const std::array owners{rt::PipelineOwner{.rows = 1,
+                                              .staged = std::as_bytes(std::span(zeros)),
+                                              .shape = co::SpatialShape{1, 1, 1, 1}}};
+    auto geometry = typed.batch_geometry(
+        owners, std::make_shared<std::vector<rt::PipelineOutput>>(owners.size()));
+    if (!geometry) return std::unexpected(geometry.error());
+    typed.geometry_keep = geometry->keep;
+    typed.identity = geometry->identity;
+    typed.stages = std::move(geometry->stages);
+    typed.request = std::move(geometry->request);
+    typed.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return std::make_unique<kn::RecordingLaunch>();
+    };
+    rt::VisionContract contract;
+    contract.rows = 1;
+    contract.width = kFakeEmbedWidth;
+    contract.audio = true;  // 1-channel fake port matching kFakeEmbedWidth = 1
+    contract.on_demand_encoder = true;
+    contract.spans = rt::VisionSpans::kNone;
+    return rt::VisionEncoderParts{.typed = std::move(typed), .contract = std::move(contract)};
+  };
+
+  auto layout = std::make_shared<rt::VisionLayout>();
+  auto vision = std::make_unique<rt::VisionLlm>(
+      *node_, entry_, Settings(false), roles_, 0, Build(false), rt::StartupReaderLoan{},
+      std::vector<rt::VisionEncoderBuild>{encoder_build}, layout);
+  auto setup = vision->Setup();
+  ASSERT_TRUE(setup) << Why(setup);
+  ASSERT_TRUE(
+      node_->MapWorkspace(vision->activations_needed(), std::max(vision->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(vision->Register());
+  node_->Run();
+  ASSERT_TRUE(vision->Bind());
+
+  // Encoder weight extents are NOT in activation_closure() when on_demand_encoder is true.
+  const auto enc_weights = vision->encoder_weights();
+  ASSERT_FALSE(enc_weights.empty());
+  const auto& act = vision->activation_closure();
+  for (const auto id : enc_weights) {
+    EXPECT_FALSE(
+        std::ranges::binary_search(act.extents, id, {}, [](const auto& p) { return p.first; }));
+  }
+
+  // Open an LLM cohort lease on the stream.
+  const auto stream = vision->paged().stream();
+  ASSERT_TRUE(node_->BeginRequest(stream, vision->Llm::request_closure(), "cohort"));
+  ASSERT_TRUE(node_->InRequest(stream));
+
+  rt::VisionImage img;
+  img.width = 1;
+  img.height = 1;
+  img.pixels = 1;
+  img.rows = 1;
+  img.channels = 1;
+  img.frames = 1;
+  img.planes.assign(1, 1.0F);
+  const std::array<const rt::VisionImage*, 1> batch{&img};
+
+  // Encode under cohort lease: succeeds, evicts encoder weight extents ONLY,
+  // and keeps the LLM cohort request open (InRequest == true).
+  auto first = vision->Encode(batch);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  EXPECT_TRUE(node_->InRequest(stream));
+  ASSERT_TRUE(node_->Call(
+      [&]() -> llmp::engine::Status {
+        for (const auto id : enc_weights) {
+          const auto view = node_->catalog().Describe(id);
+          if (!view) return std::unexpected("missing encoder weight extent");
+          if (view->state == llmp::catalog::ExtentState::kResident) {
+            return std::unexpected("on-demand encoder weight extent remained resident");
+          }
+        }
+        return {};
+      },
+      "checking on-demand encoder weights evicted"));
+
+  // Repeated Encode() succeeds cleanly (StagedExecution stayed reusable).
+  auto second = vision->Encode(batch);
+  ASSERT_TRUE(second.has_value()) << second.error();
+  EXPECT_TRUE(node_->InRequest(stream));
+
+  EXPECT_TRUE(node_->EndRequest(stream));
+  std::vector<en::PagedModel*> models{&vision->paged()};
+  EXPECT_TRUE(node_->TearDown(models));
+  vision.reset();
+}
+
 TEST_F(EnginePipelineTest, SingleTypedStageRetainsGeometriesWhenBatchCapacityExceedsOne) {
   ASSERT_NO_FATAL_FAILURE(StartPipeline(sp::PipelineEdgeKind::kTokens, {}));
   ASSERT_GT(pipeline_->batch_capacity(), 1U);
@@ -1249,21 +1411,19 @@ TEST(LlmDecisionModelTest, ScoreCandidateLogitsRejectsNonFiniteAndReportsZeroOut
 
   const std::array<float, 2> good_vals{0.0F, 0.0F};
   const std::array<std::span<const float>, 1> good_view{good_vals};
-  auto ok =
-      rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, good_view);
+  auto ok = rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, good_view);
   ASSERT_TRUE(ok.has_value()) << ok.error().message;
   EXPECT_EQ(ok->usage.prompt_tokens, 123U);
   EXPECT_EQ(ok->usage.completion_tokens, 0U);
   ASSERT_EQ(ok->answers.size(), 1U);
   EXPECT_NEAR(ok->answers[0].noul_probability.value_or(-1.0), 0.5, 1e-6);
 
-  for (const float bad : {std::numeric_limits<float>::quiet_NaN(),
-                          std::numeric_limits<float>::infinity(),
-                          -std::numeric_limits<float>::infinity()}) {
+  for (const float bad :
+       {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity()}) {
     const std::array<float, 2> bad_vals{0.0F, bad};
     const std::array<std::span<const float>, 1> bad_view{bad_vals};
-    auto res =
-        rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, bad_view);
+    auto res = rt::LlmDecisionModel::ScoreCandidateLogits("nemotron", req, prep, cfg, 1, bad_view);
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status, 500);
   }

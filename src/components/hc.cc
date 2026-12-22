@@ -167,6 +167,13 @@ constexpr std::array kMixParams{
     // Unweighted mean collapse across streams for a Sinkhorn head mix (GLM-5.3-Flash's
     // Glm5NextTextHyperHead: hidden_streams.mean(dim=2) then post_norm, no fn/base/scale).
     MixFlag("head_mean", 0.0),
+    // Shifted Sinkhorn hyper-connections (DeepSeek-V4.1): sublayer uses the
+    // previous sublayer's `pre_mix` (init `[1, 0, ..., 0]`) and emits its own
+    // `pre_mix` for the next sublayer.
+    MixFlag("shifted", 0.0),
+    // Head collapse for shifted Sinkhorn HC: collapses with carried `pre_mix`
+    // and applies `post_norm`, with no learned fn/base/scale.
+    MixFlag("head_collapse", 0.0),
 };
 enum : std::uint16_t { kMixNorm, kMixDown, kMixUp, kMixFn, kMixBase, kMixScale, kMixPostNorm };
 constexpr std::array kMixRoles{
@@ -202,8 +209,16 @@ std::expected<std::vector<RoleShape>, std::string> MixShapes(const Instance& in)
   }
   if (!in.params.Flag("gather") && !head) return std::unexpected("a gather off a head's mix");
   const bool head_mean = in.params.Flag("head_mean");
+  const bool shifted = in.params.Flag("shifted");
+  const bool head_collapse = in.params.Flag("head_collapse");
   if (head_mean && (!head || !Sinkhorn(in))) {
     return std::unexpected("head_mean applies to a Sinkhorn head's mix only");
+  }
+  if (head_collapse && (!head || !Sinkhorn(in) || !shifted)) {
+    return std::unexpected("head_collapse applies to a shifted Sinkhorn head's mix only");
+  }
+  if (shifted && !Sinkhorn(in)) {
+    return std::unexpected("shifted applies to a Sinkhorn mix only");
   }
   if (Sinkhorn(in)) {
     if (in.params.Given("rank") || in.params.Flag("features")) {
@@ -212,7 +227,7 @@ std::expected<std::vector<RoleShape>, std::string> MixShapes(const Instance& in)
     if (!head && in.params.Int("iterations") < 1) {
       return std::unexpected("a Sinkhorn mix's iterations");
     }
-    if (head_mean) {
+    if (head_mean || head_collapse) {
       return std::vector<RoleShape>{Role(kMixPostNorm, {in.stage.width})};
     }
     // A block's: pre, post and the combination; a head's: its weights.
@@ -283,6 +298,22 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
                          .carry = f.carry_needed ? mean : ir::TensorId{},
                          .narrowed = in.params.Flag("gather")};
     }
+    if (in.params.Flag("head_collapse")) {
+      ir::TensorId pre = f.pre_mix;
+      if (!pre.valid()) {
+        // Identity one-hot initial mix `[1, 0, ..., 0]` when no prior sublayer ran.
+        const ir::TensorId z = b.Fill(Shape({hc - 1, rows}), 0.0F, format::Encoding::kF32);
+        const ir::TensorId one_hot = b.Fill(Shape({1, rows}), 1.0F, format::Encoding::kF32);
+        pre = b.Concat(one_hot, z, 0);
+      } else if (in.params.Flag("gather") && !f.narrowed) {
+        pre = b.GetRows(pre, f.step.OutputRows());
+      }
+      const ir::TensorId sum = b.HcPre(
+          x, pre, {.fold = ir::HcFold::kWeights, .streams = static_cast<std::uint32_t>(hc)});
+      return FragmentOut{.stream = b.Mul(b.RmsNorm(sum, eps), parameters.Norm(kMixPostNorm)),
+                         .carry = f.carry_needed ? sum : ir::TensorId{},
+                         .narrowed = in.params.Flag("gather")};
+    }
     // Stream 0's view, then the weights, then each stream's product.
     const ir::TensorId first = stream(0);
     const ir::TensorId flat = b.Reshape(x, Shape({w * hc, rows}));
@@ -330,11 +361,23 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
   ir::TensorId pre = b.Mul(pre_mix, pre_scale);
   const ir::TensorId pre_base = Values(b, base, hc, 0);
   pre = b.Scale(b.Unary(b.Add(pre, pre_base), ir::UnaryFn::kSigmoid), 1.0F, hc_eps);
-  const ir::TensorId folded =
-      b.HcPre(x, pre, {.fold = ir::HcFold::kWeights, .streams = static_cast<std::uint32_t>(hc)});
+  const bool shifted = in.params.Flag("shifted");
+  ir::TensorId fold_pre = pre;
+  if (shifted) {
+    if (f.pre_mix.valid()) {
+      fold_pre = f.pre_mix;
+    } else {
+      const ir::TensorId one = b.Fill(Shape({1, rows}), 1.0F, format::Encoding::kF32);
+      const ir::TensorId z = b.Fill(Shape({hc - 1, rows}), 0.0F, format::Encoding::kF32);
+      fold_pre = b.Concat(one, z, 0);
+    }
+  }
+  const ir::TensorId folded = b.HcPre(
+      x, fold_pre, {.fold = ir::HcFold::kWeights, .streams = static_cast<std::uint32_t>(hc)});
   return FragmentOut{.stream = b.Mul(b.RmsNorm(folded, eps), parameters.Norm(kMixPostNorm)),
                      .carry = post,
-                     .carry2 = comb};
+                     .carry2 = comb,
+                     .pre_mix = shifted ? pre : ir::TensorId{}};
 }
 
 std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
@@ -471,20 +514,35 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
   if (io.residual.size() != hw * io.rows()) return std::unexpected("hc.mix reference: streams");
   const bool head = in.site == Site::kFinalNorm;
   const bool head_mean = in.params.Flag("head_mean");
+  const bool shifted = in.params.Flag("shifted");
+  const bool head_collapse = in.params.Flag("head_collapse");
   std::vector<double> x;
+  std::vector<double> pre_in;
   if (head && in.params.Flag("gather")) {
     std::uint64_t first = 0;
     for (const RefSegment& s : io.segments) {
       for (std::uint64_t i = s.rows - s.outputs; i < s.rows; ++i) {
         const auto row = std::span(io.residual).subspan((first + i) * hw, hw);
         x.insert(x.end(), row.begin(), row.end());
+        if (head_collapse && !io.pre_mix.empty()) {
+          const auto prow = std::span(io.pre_mix).subspan((first + i) * hc, hc);
+          pre_in.insert(pre_in.end(), prow.begin(), prow.end());
+        }
       }
       first += s.rows;
     }
   } else {
     x = io.residual;
+    if (shifted || head_collapse) pre_in = io.pre_mix;
   }
   const std::uint64_t rows = x.size() / hw;
+  if ((shifted || head_collapse) && pre_in.empty()) {
+    pre_in.assign(hc * rows, 0.0);
+    for (std::uint64_t t = 0; t < rows; ++t) pre_in[t * hc] = 1.0;
+  }
+  if ((shifted || head_collapse) && pre_in.size() != hc * rows) {
+    return std::unexpected("hc.mix reference: pre_mix");
+  }
   io.stream.assign(w * rows, 0.0);
   if (head_mean) {
     const double inv = 1.0 / static_cast<double>(hc);
@@ -496,6 +554,15 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
       }
       for (std::uint64_t i = 0; i < w; ++i) io.stream[(t * w) + i] *= inv;
     }
+  } else if (head_collapse) {
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      for (std::uint64_t h = 0; h < hc; ++h) {
+        const double weight = pre_in[(t * hc) + h];
+        for (std::uint64_t i = 0; i < w; ++i) {
+          io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i] * weight;
+        }
+      }
+    }
   } else {
     const std::span<const float> scale = io.weights.at(kMixScale);
     const std::span<const float> base = io.weights.at(kMixBase);
@@ -506,6 +573,7 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
     if (!head) {
       io.carry.assign(hc * rows, 0.0);
       io.carry2.assign(hc * hc * rows, 0.0);
+      if (shifted) io.pre_mix.assign(hc * rows, 0.0);
     }
     for (std::uint64_t t = 0; t < rows; ++t) {
       const auto row = std::span(m).subspan(t * mixes, mixes);
@@ -513,9 +581,11 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
         const double pre =
             Sigmoid((row[h] * static_cast<double>(scale[0])) + static_cast<double>(base[h])) +
             hc_eps;
+        const double fold_w = shifted ? pre_in[(t * hc) + h] : pre;
         for (std::uint64_t i = 0; i < w; ++i)
-          io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i] * pre;
+          io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i] * fold_w;
         if (!head) {
+          if (shifted) io.pre_mix[(t * hc) + h] = pre;
           io.carry[(t * hc) + h] = 2.0 * Sigmoid((row[hc + h] * static_cast<double>(scale[1])) +
                                                  static_cast<double>(base[hc + h]));
         }

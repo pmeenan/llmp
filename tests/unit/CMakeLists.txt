@@ -1787,6 +1787,11 @@ add_executable(engram_token_map_test engram_token_map_test.cc)
 target_link_libraries(engram_token_map_test PRIVATE llmp_import llmp_components llmp_base)
 llmp_gtest(engram_token_map_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(dsv41_components_test dsv41_components_test.cc)
+target_link_libraries(dsv41_components_test PRIVATE llmp_import llmp_planner llmp_components
+                                                    llmp_spec llmp_base)
+llmp_gtest(dsv41_components_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(external_engram_test external_engram_test.cc)
 target_link_libraries(external_engram_test PRIVATE llmp_import llmp_artifact llmp_engine_core
                                                    llmp_fake_providers llmp_base)

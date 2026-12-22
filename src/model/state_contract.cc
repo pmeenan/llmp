@@ -371,7 +371,9 @@ std::expected<StateLayoutDerived, std::string> Place(
         as_owner.shared_in_stage = false;
         as_owner.shared_layer = 0;
         const auto owner = std::ranges::find_if(s.items, [&](const Item& item) {
-          return item.layer == t.shared_layer && item.contract == as_owner;
+          StateTensorContract want = as_owner;
+          want.bank_with_previous = item.contract.bank_with_previous;
+          return item.layer == t.shared_layer && item.contract == want;
         });
         if (t.shared_layer >= layer || owner == s.items.end() || t.target_writes ||
             t.bank_with_previous) {

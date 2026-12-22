@@ -55,6 +55,7 @@
 #include "spec/mappings/qwen3_tts_speaker.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
+#include "spec/mappings/vision_dsv41.h"
 #include "spec/mappings/vision_inkling.h"
 #include "spec/mappings/vision_qwen_omni.h"
 #include "spec/mappings/vision_radio.h"
@@ -2007,6 +2008,8 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Qwen38MtpMapping(),
                                  &mappings::Dsv4Mapping(),
                                  &mappings::DsparkMapping(),
+                                 &mappings::Dsv41Mapping(),
+                                 &mappings::DsparkV41Mapping(),
                                  &mappings::Qwen2Mapping(),
                                  &mappings::Qwen3Mapping(),
                                  &mappings::Qwen35Mapping(),
@@ -2032,6 +2035,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::VisionQwen3VlNativeMapping(),
                                  &mappings::VisionQwen3VlTrellisMapping(),
                                  &mappings::VisionRadioMapping(),
+                                 &mappings::VisionDsv41Mapping(),
                                  &mappings::VisionInklingMapping(),
                                  &mappings::VisionQwenOmniMapping(),
                                  &mappings::AudioClipMapping(),

@@ -95,9 +95,18 @@ constexpr std::array kNgramParams{
               .least = 0,
               .most = kInt64},
     // The hash: a multiplier a context place, an offset and a vocabulary a head.
-    ParamSpec{.name = "multipliers", .type = ParamType::kInts, .least = -kInt64, .most = kInt64},
-    ParamSpec{.name = "offsets", .type = ParamType::kInts, .least = 0, .most = kInt64},
-    ParamSpec{.name = "vocab", .type = ParamType::kInts, .least = 1, .most = kInt64},
+    // Required unless `dead_cuts_media` is set (DeepSeek-V4.1 Engram derives its
+    // hash tables deterministically from the external engram-token-map.bin /
+    // PCG64 seed rather than embedding them in config.json).
+    ParamSpec{.name = "multipliers",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = -kInt64,
+              .most = kInt64},
+    ParamSpec{
+        .name = "offsets", .type = ParamType::kInts, .required = false, .least = 0, .most = kInt64},
+    ParamSpec{
+        .name = "vocab", .type = ParamType::kInts, .required = false, .least = 1, .most = kInt64},
     // Optional per-head bias added to each head's decoded row (EXL3 ring-trellis n-gram tables).
     ParamSpec{.name = "head_bias", .type = ParamType::kBool, .required = false},
     // When true (DeepSeek-V4.1 Engram), negative history entries (DEAD / media
@@ -123,8 +132,11 @@ std::expected<std::vector<RoleShape>, std::string> NgramShapes(const Instance& i
       static_cast<std::uint64_t>(in.params.Int("declared_width")) !=
           heads * static_cast<std::uint64_t>(in.params.Int("row")))
     return std::unexpected("declared side width disagrees with its heads and table row width");
-  if (in.params.Ints("multipliers").size() != static_cast<std::size_t>(in.params.Int("ngram")) ||
-      in.params.Ints("offsets").size() != heads || in.params.Ints("vocab").size() != heads) {
+  const bool external_hash = in.params.Flag("dead_cuts_media") && !in.params.Given("multipliers") &&
+                             !in.params.Given("offsets") && !in.params.Given("vocab");
+  if (!external_hash &&
+      (in.params.Ints("multipliers").size() != static_cast<std::size_t>(in.params.Int("ngram")) ||
+       in.params.Ints("offsets").size() != heads || in.params.Ints("vocab").size() != heads)) {
     return std::unexpected("a multiplier a context place, an offset and a vocabulary a head");
   }
   // A row's heads are each row's width (side input heads · row).
@@ -756,6 +768,116 @@ const ComponentDef& SideNgram() {
       .reference = NgramReference,
       .side_rows = NgramRows,
       .side_count = NgramCount,
+  };
+  return def;
+}
+
+// ------------------------------------------------------------ residual.engram
+
+constexpr std::array kEngramParams{
+    ParamSpec{.name = "input", .type = ParamType::kName},
+    ParamSpec{.name = "input_width",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = kInt64},
+    ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
+    ParamSpec{.name = "clamp_value",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 1e-6},
+};
+enum : std::uint16_t { kEngramQ = 0, kEngramK = 1, kEngramWkv = 2 };
+constexpr std::array kEngramRoles{
+    WeightRole{
+        .name = "q_weight", .encodings = kNormEncodings, .f32_read = true, .small_parameter = true},
+    WeightRole{
+        .name = "k_weight", .encodings = kNormEncodings, .f32_read = true, .small_parameter = true},
+    WeightRole{.name = "wkv"},
+};
+
+std::string_view EngramInput(const Instance& in) { return in.params.Name("input"); }
+
+std::expected<std::vector<RoleShape>, std::string> EngramShapes(const Instance& in) {
+  const std::uint64_t w = in.stage.width;
+  const std::uint64_t hc = in.stage.streams;
+  if (w == 0 || hc == 0) return std::unexpected("engram requires positive stage width/streams");
+  const std::uint64_t in_w =
+      in.params.Given("input_width") ? static_cast<std::uint64_t>(in.params.Int("input_width")) : 0;
+  return std::vector<RoleShape>{Role(kEngramQ, {w, hc}), Role(kEngramK, {w, hc}),
+                                Role(kEngramWkv, {in_w, (1ULL + hc) * w})};
+}
+
+std::expected<FragmentOut, std::string> EngramEmit(Fragment& /*f*/) {
+  return std::unexpected(
+      "residual.engram IR lowering awaits E3/E4 fused engram_gate_add op wiring");
+}
+
+std::expected<void, std::string> EngramReference(RefIO& io) {
+  const Instance& in = *io.instance;
+  const std::uint64_t w = in.stage.width;
+  const std::uint64_t hc = in.stage.streams;
+  const std::uint64_t rows = io.rows();
+  if (io.residual.size() != rows * hc * w || io.side.empty() || rows == 0) {
+    return std::unexpected("residual.engram reference: invalid residual or side shape");
+  }
+  const std::uint64_t in_w = io.side.size() / rows;
+  const double eps = in.params.Real("eps");
+  const double clamp_v = in.params.Real("clamp_value");
+  const double inv_sqrt_w = 1.0 / std::sqrt(static_cast<double>(w));
+  const auto& qw = io.weights.at(kEngramQ);
+  const auto& kw = io.weights.at(kEngramK);
+  const auto& wkv = io.weights.at(kEngramWkv);
+  const std::uint64_t kv_rows = (1ULL + hc) * w;
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    std::vector<double> kv(kv_rows, 0.0);
+    for (std::uint64_t o = 0; o < kv_rows; ++o) {
+      double acc = 0.0;
+      for (std::uint64_t i = 0; i < in_w; ++i) {
+        acc += static_cast<double>(wkv[(o * in_w) + i]) * io.side[(r * in_w) + i];
+      }
+      kv[o] = acc;
+    }
+    for (std::uint64_t c = 0; c < hc; ++c) {
+      double sq_h = 0.0;
+      double sq_k = 0.0;
+      double dot = 0.0;
+      const std::uint64_t h_base = ((r * hc) + c) * w;
+      const std::uint64_t k_base = c * w;
+      const std::uint64_t w_base = c * w;
+      for (std::uint64_t i = 0; i < w; ++i) {
+        const double hv = io.residual[h_base + i];
+        const double k_val = kv[k_base + i];
+        const double wt = static_cast<double>(qw[w_base + i]) * static_cast<double>(kw[w_base + i]);
+        sq_h += hv * hv;
+        sq_k += k_val * k_val;
+        dot += hv * wt * k_val;
+      }
+      const double rstd = (1.0 / std::sqrt((sq_h / static_cast<double>(w)) + eps)) *
+                          (1.0 / std::sqrt((sq_k / static_cast<double>(w)) + eps));
+      const double s = dot * rstd * inv_sqrt_w;
+      const double signed_sqrt = std::copysign(std::sqrt(std::max(std::fabs(s), clamp_v)), s);
+      const double gate = 1.0 / (1.0 + std::exp(-signed_sqrt));
+      for (std::uint64_t i = 0; i < w; ++i) {
+        io.residual[h_base + i] += gate * kv[(hc * w) + i];
+      }
+    }
+  }
+  return {};
+}
+
+const ComponentDef& ResidualEngram() {
+  static const ComponentDef def{
+      .kind = "residual.engram",
+      .version = 1,
+      .side_input = EngramInput,
+      .params = kEngramParams,
+      .roles = kEngramRoles,
+      .shapes = EngramShapes,
+      .emit = EngramEmit,
+      .reference = EngramReference,
   };
   return def;
 }

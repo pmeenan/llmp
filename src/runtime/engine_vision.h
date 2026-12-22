@@ -113,6 +113,11 @@ struct VisionContract {
   // rows * width floats (main embeddings followed by each DeepStack slice).
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::uint32_t> deepstack_layers{};
+  // When true (e.g. DeepSeek-V4.1's 0.90 GiB BF16 Vision tower), the encoder
+  // releases its resident backing and cached geometries after each Encode()
+  // call so it consumes 0 MiB when idle while keeping small LLM-side routing
+  // biases (e.g. bias_vl) resident in the text stage.
+  bool on_demand_encoder = false;
   std::uint64_t row_values() const { return std::uint64_t{width} * (1 + deepstack_layers.size()); }
 };
 
@@ -407,8 +412,9 @@ class VisionLlm final : public Llm {
   Status InstallBatch(Half& half, std::span<const PipelineOwner> owners);
   Status RefreshTypedClosure(Half& half);
   const catalog::Closure& MergeWithTyped(
-      const catalog::Closure& llm, catalog::Closure& out_closure,
-      std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from, bool& stale) const;
+      const catalog::Closure& llm, std::span<const TypedExtent> typed_extents,
+      catalog::Closure& out_closure, std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from,
+      bool& stale) const;
   std::string HalfExtra(const Half& half) const;
   // The index of the half whose contract `contract` is.
   std::uint32_t HalfOf(const VisionContract& contract) const;
@@ -433,6 +439,8 @@ class VisionLlm final : public Llm {
   std::function<void(std::string_view)> log_;
   // Every half's extents, merged (sorted, each extent once).
   std::vector<TypedExtent> typed_extents_;
+  // Resident (non-on-demand) halves' extents for activation_closure().
+  std::vector<TypedExtent> resident_typed_extents_;
   mutable catalog::Closure everything_;
   mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> merged_from_;
   mutable bool merged_stale_ = true;

@@ -2645,4 +2645,46 @@ std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
   return p.Run();
 }
 
+components::YocoRowLiveness ComputeStageYocoRowLiveness(
+    const spec::Stage& stage, const components::YocoChunkQuery& query,
+    std::span<const std::uint32_t> dspark_tap_layers) {
+  std::vector<components::YocoLayerInfo> info(stage.layers.size());
+  for (std::size_t l = 0; l < stage.layers.size(); ++l) {
+    components::YocoLayerInfo li;
+    li.is_dspark_tap = std::ranges::contains(dspark_tap_layers, static_cast<std::uint32_t>(l));
+    for (const auto& c : stage.layers[l].components) {
+      if (c.kind != "attention.mqa") continue;
+      if (const spec::Param* p = c.Find("window"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) {
+          li.sliding_window = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const spec::Param* p = c.Find("ratio"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v >= 0) {
+          li.compress_ratio = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const spec::Param* p = c.Find("kv_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.kv_source_layer = static_cast<std::int32_t>(*v);
+          li.is_kv_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+      if (const spec::Param* p = c.Find("index_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.index_source_layer = static_cast<std::int32_t>(*v);
+          li.is_index_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+      if (const spec::Param* p = c.Find("candidate_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.is_candidate_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+    }
+    info[l] = li;
+  }
+  return components::ComputeYocoRowLiveness(info, query);
+}
+
 }  // namespace llmp::planner

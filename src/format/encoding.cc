@@ -462,12 +462,13 @@ constexpr std::array<std::pair<std::string_view, Encoding>, 34> kGgmlNames = {{
     {"Q2_0", Encoding::kQ2_0},
 }};
 
-constexpr std::array<std::pair<std::string_view, Encoding>, 15> kDtypeNames = {{
+constexpr std::array<std::pair<std::string_view, Encoding>, 16> kDtypeNames = {{
     {"BOOL", Encoding::kBool},
     {"U8", Encoding::kU8},
     {"I8", Encoding::kI8},
     {"F8_E5M2", Encoding::kF8E5M2},
     {"F8_E4M3", Encoding::kF8E4M3},
+    {"F8_E8M0", Encoding::kE8M0},
     {"I16", Encoding::kI16},
     {"U16", Encoding::kU16},
     {"F16", Encoding::kF16},

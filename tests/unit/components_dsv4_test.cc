@@ -618,6 +618,61 @@ TEST(ComponentsDsv4Test, CompressedSparseAttentionMatchesItsReference) {
   EXPECT_EQ(contract.tensors[5].cell_bytes, 2U * kIndexDim * 4U);
 }
 
+TEST(ComponentsDsv4Test, Csa2NoApeMatchesReferenceAndRefusesCrossLayerConsumer) {
+  // DeepSeek-V4.1 CSA2 owner layer (layer 2): ratio=2, no_ape=true,
+  // q_post_norm=false, indexer_hadamard=false, kv/index owner = layer 2.
+  auto owner = MakeInstance(
+      Mqa("ring", 2,
+          {P("overlap", B(false)), P("indexer", B(true)), P("indexer_heads", I(kIndexHeads)),
+           P("index_dim", I(kIndexDim)), P("top_k", I(3)), P("q_post_norm", B(false)),
+           P("indexer_hadamard", B(false)), P("no_ape", B(true)), P("kv_source_layer", I(2)),
+           P("index_source_layer", I(2))}),
+      kFacts, Site::kLayer, 2, 1);
+  ASSERT_TRUE(owner.has_value()) << owner.error();
+  const std::array<std::uint64_t, 7> cells{16, 32, 8, 8, 32, 8, 8};
+  auto formats = MqaFormats(Encoding::kF32, 1);
+  formats[10] = {};                                        // comp_ape absent (no_ape=true)
+  formats[14] = Matrix(Encoding::kF32, kHead, kIndexDim);  // idx_kv: {d, index_dim}
+  formats[15] = {};                                        // idx_gate absent (no_ape=true)
+  formats[16] = {};                                        // idx_ape absent (no_ape=true)
+  Compare(*owner, formats, cells, MqaSteps(16), kTolerance, kF16State);
+
+  // Consumer layer (layer 3 sharing layer 2's KV and index selection):
+  // State() marks compressed & index caches shared from layer 2, and standalone
+  // Reference() refuses cleanly pending E3 cross-layer selection flow.
+  auto consumer = MakeInstance(
+      Mqa("ring", 2,
+          {P("overlap", B(false)), P("indexer", B(true)), P("indexer_heads", I(kIndexHeads)),
+           P("index_dim", I(kIndexDim)), P("top_k", I(3)), P("q_post_norm", B(false)),
+           P("indexer_hadamard", B(false)), P("no_ape", B(true)), P("kv_source_layer", I(2)),
+           P("index_source_layer", I(2))}),
+      kFacts, Site::kLayer, 3, 1);
+  ASSERT_TRUE(consumer.has_value()) << consumer.error();
+  const auto ostate = owner->def->state(*owner);
+  const auto cstate = consumer->def->state(*consumer);
+  ASSERT_EQ(cstate.tensors.size(), 7U);
+  EXPECT_TRUE(cstate.tensors[1].shared_in_stage);
+  EXPECT_EQ(cstate.tensors[1].shared_layer, 2U);
+  EXPECT_FALSE(cstate.tensors[1].bank_with_previous);
+  EXPECT_TRUE(cstate.tensors[4].shared_in_stage);
+  EXPECT_EQ(cstate.tensors[4].shared_layer, 2U);
+  const std::array<std::pair<std::uint32_t, model::StateContract>, 2> shared_layers{
+      {{2U, ostate}, {3U, cstate}}};
+  const auto shared_layout = model::Layout(shared_layers, 128, 64);
+  ASSERT_TRUE(shared_layout.has_value()) << shared_layout.error();
+
+  RefIO io;
+  io.instance = &*consumer;
+  io.segments = {{.rows = 1, .past = 0, .read_cells = 1, .outputs = 1}};
+  io.stream.assign(kFacts.width, 0.0);
+  io.state.resize(1);
+  io.state[0].resize(7);
+  io.state_cells.assign(7, 8);
+  io.weights.resize(consumer->def->roles.size());
+  auto ref = consumer->def->reference(io);
+  EXPECT_FALSE(ref.has_value());
+}
+
 TEST(ComponentsDsv4Test, CsaCompressorRingAllowsSixteenRowVerify) {
   auto in = MakeInstance(
       Mqa("ring", 4,

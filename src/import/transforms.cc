@@ -174,6 +174,8 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
     elem_size = 4;
   else if (source_encoding == format::Encoding::kBF16 || source_encoding == format::Encoding::kF16)
     elem_size = 2;
+  else if (source_encoding == format::Encoding::kE8M0 && fold == ScalarFold::kIdentity)
+    elem_size = 1;
   if (elem_size == 0) {
     return Refuse("unsupported scalar fold source encoding");
   }
@@ -217,6 +219,12 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
     // to F32 is the correctly rounded F32 division.
     if (fold == ScalarFold::kDivide) return F32Bits(read_double(offset) / double{divisor});
     if (fold == ScalarFold::kIdentity) {
+      if (source_encoding == format::Encoding::kE8M0) {
+        const auto e = std::to_integer<std::uint8_t>(input[offset]);
+        if (e == 0xFFU) return 0x7FC00000U;
+        if (e == 0x00U) return 0x00400000U;
+        return static_cast<std::uint32_t>(e) << 23U;
+      }
       if (source_encoding == format::Encoding::kBF16) return InputBits(input, offset);
       if (source_encoding == format::Encoding::kF32) {
         return std::to_integer<std::uint32_t>(input[offset]) |

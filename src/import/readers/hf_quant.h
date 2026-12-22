@@ -157,6 +157,12 @@ struct Quantization {
   // Mistral 5 params.json `converted.PackMxfp4RoutedExperts`: routed experts
   // stored as per-expert U8 packed E2M1 + U8 E8M0 scales (non-gated w1/w2).
   bool mistral_mxfp4_experts = false;
+  // HF fine-grained FP8 with `scale_fmt: "ue8m0"` (DeepSeek-V4.1): E8M0
+  // block scales carried under `<stem>.scale` instead of `.weight_scale_inv`.
+  bool ue8m0_scales = false;
+  // HF fine-grained FP8 with `expert_dtype: "fp4"` (DeepSeek-V4.1): packed
+  // E2M1x2 (`I8` or `U8`) experts with E8M0 per-32 `.scale` described as MXFP4.
+  bool fp4_experts = false;
   std::uint8_t bits = 0;
   std::uint32_t group_size = 0;
   bool zero_point = true;

@@ -158,6 +158,16 @@ constexpr std::array kParams{
               .type = ParamType::kName,
               .required = false,
               .choices = kKvEncodings},
+    // DeepSeek-V4.1 CSA2 controls (defaults preserve DeepSeek-V4 behavior).
+    Optional("q_post_norm", ParamType::kBool, 0, 1, 1),
+    Optional("indexer_hadamard", ParamType::kBool, 0, 1, 1),
+    Optional("yarn_unit_magnitude", ParamType::kBool, 0, 1, 0),
+    Optional("no_ape", ParamType::kBool, 0, 1, 0),
+    Optional("kv_source_layer", ParamType::kInt, -1, 1024, -1),
+    Optional("index_source_layer", ParamType::kInt, -1, 1024, -1),
+    Optional("candidate_source_layer", ParamType::kInt, -1, 1024, -1),
+    Optional("candidate_topk_blocks", ParamType::kInt, 0, 1 << 20, 0),
+    Optional("candidate_block_size", ParamType::kInt, 0, 1024, 0),
 };
 
 enum : std::uint16_t {
@@ -241,6 +251,9 @@ struct Dims {
   std::uint64_t width, heads, d, rope_dims, q_rank, o_rank, groups, window;
   std::uint32_t ratio;
   bool overlap, indexer;
+  bool q_post_norm, indexer_hadamard, no_ape;
+  std::int32_t kv_source_layer, index_source_layer, candidate_source_layer;
+  std::uint32_t candidate_topk_blocks, candidate_block_size;
   std::uint64_t ih, idim, top_k;
   Cache cache;
   std::uint64_t cells;
@@ -263,6 +276,14 @@ Dims DimsOf(const Instance& in) {
           .ratio = static_cast<std::uint32_t>(p.Int("ratio")),
           .overlap = p.Flag("overlap"),
           .indexer = p.Flag("indexer"),
+          .q_post_norm = p.Flag("q_post_norm"),
+          .indexer_hadamard = p.Flag("indexer_hadamard"),
+          .no_ape = p.Flag("no_ape"),
+          .kv_source_layer = static_cast<std::int32_t>(p.Int("kv_source_layer")),
+          .index_source_layer = static_cast<std::int32_t>(p.Int("index_source_layer")),
+          .candidate_source_layer = static_cast<std::int32_t>(p.Int("candidate_source_layer")),
+          .candidate_topk_blocks = static_cast<std::uint32_t>(p.Int("candidate_topk_blocks")),
+          .candidate_block_size = static_cast<std::uint32_t>(p.Int("candidate_block_size")),
           .ih = static_cast<std::uint64_t>(p.Int("indexer_heads")),
           .idim = static_cast<std::uint64_t>(p.Int("index_dim")),
           .top_k = static_cast<std::uint64_t>(p.Int("top_k")),
@@ -280,7 +301,7 @@ Dims DimsOf(const Instance& in) {
                    .context = static_cast<std::uint32_t>(p.Int("yarn_context")),
                    .beta_fast = F32(p.Real("beta_fast")),
                    .beta_slow = F32(p.Real("beta_slow")),
-                   .inverse_attn_scale = true},
+                   .inverse_attn_scale = !p.Flag("yarn_unit_magnitude")},
           .kv_encoding = p.Name("kv_encoding") == "q8_0" ? Encoding::kQ8_0 : Encoding::kF16};
 }
 
@@ -303,11 +324,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.ratio == 0 && (d.overlap || d.indexer)) {
     return std::unexpected("overlap or an indexer without a compression ratio");
   }
-  if (d.indexer && (!d.overlap || d.ih == 0 || d.idim < d.rope_dims ||
+  if (d.indexer && ((!d.overlap && !d.no_ape) || d.ih == 0 || d.idim < d.rope_dims ||
                     !std::has_single_bit(d.idim) || d.top_k == 0)) {
     return std::unexpected(
-        "an indexer needs overlapping blocks, heads, a power-of-two index_dim of at least "
-        "rope_dims, and top_k");
+        "an indexer needs overlapping blocks (or CSA2 no_ape), heads, a power-of-two index_dim of "
+        "at least rope_dims, and top_k");
   }
   if (!d.indexer && (in.params.Given("indexer_heads") || in.params.Given("index_dim") ||
                      in.params.Given("top_k"))) {
@@ -328,19 +349,35 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
                              Role(kOutA, {hd / d.groups, d.o_rank * d.groups}),
                              Role(kOutB, {d.o_rank * d.groups, w})};
   if (d.ratio != 0) {
-    const std::uint64_t c = Coff(d) * d.d;
-    out.push_back(Role(kCompKv, {w, c}));
-    out.push_back(Role(kCompGate, {w, c}));
-    out.push_back(Role(kCompApe, {c, d.ratio}));
-    out.push_back(Role(kCompNorm, {d.d}));
+    const bool owns_kv = d.kv_source_layer < 0 || std::cmp_equal(d.kv_source_layer, in.layer);
+    if (owns_kv) {
+      const std::uint64_t c = Coff(d) * d.d;
+      out.push_back(Role(kCompKv, {w, c}));
+      if (d.ratio > 1) {
+        out.push_back(Role(kCompGate, {w, c}));
+        if (!d.no_ape) out.push_back(Role(kCompApe, {c, d.ratio}));
+      }
+      out.push_back(Role(kCompNorm, {d.d}));
+    }
   }
   if (d.indexer) {
-    out.push_back(Role(kIdxQ, {d.q_rank, d.ih * d.idim}));
-    out.push_back(Role(kIdxProj, {w, d.ih}));
-    out.push_back(Role(kIdxKv, {w, 2 * d.idim}));
-    out.push_back(Role(kIdxGate, {w, 2 * d.idim}));
-    out.push_back(Role(kIdxApe, {2 * d.idim, d.ratio}));
-    out.push_back(Role(kIdxNorm, {d.idim}));
+    const bool owns_idx_sel =
+        d.index_source_layer < 0 || std::cmp_equal(d.index_source_layer, in.layer);
+    const bool owns_idx_k = d.kv_source_layer < 0 || std::cmp_equal(d.kv_source_layer, in.layer);
+    if (owns_idx_sel) {
+      out.push_back(Role(kIdxQ, {d.q_rank, d.ih * d.idim}));
+      out.push_back(Role(kIdxProj, {w, d.ih}));
+    }
+    if (owns_idx_k) {
+      const std::uint64_t ic = (d.no_ape ? 1ULL : 2ULL) * d.idim;
+      const std::uint64_t ik_in = d.no_ape ? d.d : w;
+      out.push_back(Role(kIdxKv, {ik_in, ic}));
+      if (!d.no_ape) {
+        out.push_back(Role(kIdxGate, {w, ic}));
+        out.push_back(Role(kIdxApe, {ic, d.ratio}));
+      }
+      out.push_back(Role(kIdxNorm, {d.idim}));
+    }
   }
   if (d.placement == "pre" || d.placement == "sandwich") {
     out.push_back(Role(kNorm, {w}));
@@ -396,18 +433,23 @@ model::StateContract State(const Instance& in) {
     const Encoding enc = kind == model::StateKind::kCompressed ? d.kv_encoding : Encoding::kF16;
     const auto bytes = model::CellBytes(enc, dim);
     base::Check(bytes.has_value(), "a cell of any width");
-    c.tensors.push_back({.name = std::string(name),
-                         .kind = kind,
-                         .encoding = enc,
-                         .cell_bytes = *bytes,
-                         .cells = model::CellRule::kPerBlock,
-                         .block_ratio = d.ratio,
-                         .cell_pad = CompressedCellPad(),
-                         .basis = model::BlockBasis::kPositions,
-                         .dummy_last = true,
-                         .rollback = model::Rollback::kSnapshot,
-                         // The compressed cache follows the raw window: one bank.
-                         .bank_with_previous = kind == model::StateKind::kCompressed});
+    const bool shared_kv = d.kv_source_layer >= 0 && !std::cmp_equal(d.kv_source_layer, in.layer);
+    const std::uint32_t src_layer = shared_kv ? static_cast<std::uint32_t>(d.kv_source_layer) : 0U;
+    c.tensors.push_back(
+        {.name = std::string(name),
+         .kind = kind,
+         .encoding = enc,
+         .cell_bytes = *bytes,
+         .cells = model::CellRule::kPerBlock,
+         .block_ratio = d.ratio,
+         .cell_pad = CompressedCellPad(),
+         .basis = model::BlockBasis::kPositions,
+         .dummy_last = true,
+         .rollback = model::Rollback::kSnapshot,
+         .shared_in_stage = shared_kv,
+         .shared_layer = src_layer,
+         // The compressed cache follows the raw window: one bank (owner only).
+         .bank_with_previous = kind == model::StateKind::kCompressed && !shared_kv});
     const std::uint64_t coff = kind == model::StateKind::kIndex ? 2 : Coff(d);
     const std::uint32_t base_ring = static_cast<std::uint32_t>(coff * d.ratio);
     // Size the position ring to at least 32 cells (rounded up to a multiple of
@@ -540,6 +582,7 @@ class Emitter {
   [[maybe_unused]] F32Parameters<kRoles.size()> parameters_;
   ir::TensorId in_stream_{};
   ir::TensorId q_{}, qr_{}, kv_{}, iq_{}, iw_{}, comp_kv_{}, comp_score_{}, idx_kv_{}, idx_score_{};
+  std::vector<ir::TensorId> comp_latent_{};
 };
 
 ir::TensorId Emitter::Hadamard(ir::TensorId t, std::uint64_t n) {
@@ -554,14 +597,60 @@ ir::TensorId Emitter::Hadamard(ir::TensorId t, std::uint64_t n) {
 }
 
 void Emitter::Compressor(const Comp& c, std::size_t s) {
-  const ir::TensorId x = in_stream_;
+  const bool is_index = c.cache == kIndex;
+  const ir::TensorId x = (is_index && d_.no_ape) ? comp_kv_ : in_stream_;
   const std::uint32_t ratio = d_.ratio;
-  const bool overlap = c.cache == kIndex || d_.overlap;
+  const bool overlap = is_index ? !d_.no_ape : d_.overlap;
   const std::uint64_t coff = overlap ? 2 : 1;
   const std::uint64_t dim = c.dim;
   const ir::RopeParams rope = Rotation(d_, dim);
-  ir::TensorId kv = c.cache == kIndex ? idx_kv_ : comp_kv_;
-  ir::TensorId score = c.cache == kIndex ? idx_score_ : comp_score_;
+  ir::TensorId kv = is_index ? idx_kv_ : comp_kv_;
+  ir::TensorId score = is_index ? idx_score_ : comp_score_;
+  // ratio == 1 or no_ape indexer: no gate/APE pooling; directly norm, rotate,
+  // and store each row/block into the cache.
+  if (ratio == 1 || (is_index && d_.no_ape)) {
+    const SegmentRows& seg = f_.step.segments()[s];
+    b_.SetOwner(static_cast<std::uint8_t>(s));
+    ir::TensorId latent{};
+    if (is_index && d_.no_ape) {
+      const ir::TensorId src = comp_latent_.at(s);
+      b_.SetOwner(static_cast<std::uint8_t>(s));
+      const ir::TensorDesc sd = Desc(b_, src);
+      const ir::TensorId flat = b_.Reshape(src, Shape({sd.ne(0), sd.ne(1) * sd.ne(2)}));
+      const ir::TensorId projected = b_.MatMul(f_.Weight(c.kv), flat);
+      latent = b_.Reshape(projected, Shape({dim, 1, sd.ne(2)}));
+    } else {
+      if (!kv.valid()) {
+        b_.SetJoined();
+        kv = b_.MatMul(f_.Weight(c.kv), x);
+        comp_kv_ = kv;
+        b_.SetOwner(static_cast<std::uint8_t>(s));
+      }
+      latent = b_.Reshape(Rows(kv, s), Shape({dim, 1, seg.rows}));
+    }
+    const ir::TensorId normed = EmitHeadNorm(b_, latent, d_.eps, parameters_.Norm(c.norm));
+    if (!is_index && d_.no_ape) {
+      if (comp_latent_.size() <= s) comp_latent_.resize(s + 1);
+      comp_latent_[s] = normed;
+    }
+    ir::TensorId pooled =
+        b_.Rope(normed,
+                f_.step.HostInput(
+                    {.def = &CompressorBlockStartsInput(), .ratio = ratio, .overlap = overlap}, s),
+                {}, rope);
+    if (c.hadamard) pooled = Hadamard(pooled, dim);
+    const ir::TensorDesc cd = Desc(b_, pooled);
+    const format::Shape rows_shape = Shape({cd.ne(0) * cd.ne(1), cd.ne(2)});
+    const ir::TensorId stored =
+        b_.View(pooled, rows_shape, ViewStrides(cd.nb[0], cd.nb[2], 0, rows_shape), 0);
+    EmitKvCacheStore(
+        b_, f_.State(s, c.cache), stored,
+        f_.step.HostInput({.def = &CompressorBlockCellsInput(), .ratio = ratio, .overlap = overlap},
+                          s, KeyOf(s, c.cache)),
+        c.cache == kCompressed ? d_.kv_encoding : Encoding::kF16);
+    b_.SetJoined();
+    return;
+  }
   {
     const SegmentRows& seg = f_.step.segments()[s];
     b_.SetOwner(static_cast<std::uint8_t>(s));
@@ -578,13 +667,19 @@ void Emitter::Compressor(const Comp& c, std::size_t s) {
       if (scores && !score.valid()) {
         b_.SetJoined();
         const ir::TensorId gate = b_.MatMul(f_.Weight(c.gate), x);
-        const ir::TensorId ape = b_.GetRows(
-            f_.Weight(c.ape), f_.step.HostInput({.def = &CompressorPhasesInput(), .ratio = ratio}));
-        score = b_.Add(gate, ape);
+        if (d_.no_ape) {
+          score = gate;
+        } else {
+          const ir::TensorId ape =
+              b_.GetRows(f_.Weight(c.ape),
+                         f_.step.HostInput({.def = &CompressorPhasesInput(), .ratio = ratio}));
+          score = b_.Add(gate, ape);
+        }
         b_.SetOwner(static_cast<std::uint8_t>(s));
       } else if (!scores && !kv.valid()) {
         b_.SetJoined();
         kv = b_.MatMul(f_.Weight(c.kv), x);
+        if (!is_index) comp_kv_ = kv;
         b_.SetOwner(static_cast<std::uint8_t>(s));
       }
       ir::TensorId joined = b_.Concat(whole, Rows(scores ? score : kv, s), 1);
@@ -618,11 +713,16 @@ void Emitter::Compressor(const Comp& c, std::size_t s) {
     ir::TensorId pooled = b_.Pool(
         values, scores,
         {.ratio = static_cast<std::uint32_t>(coff * ratio), .kind = ir::PoolKind::kSoftmax});
-    pooled = EmitHeadNormRope(
-        b_, pooled, d_.eps, parameters_.Norm(c.norm),
-        f_.step.HostInput(
-            {.def = &CompressorBlockStartsInput(), .ratio = ratio, .overlap = overlap}, s),
-        {}, rope);
+    const ir::TensorId normed = EmitHeadNorm(b_, pooled, d_.eps, parameters_.Norm(c.norm));
+    if (!is_index && d_.no_ape) {
+      if (comp_latent_.size() <= s) comp_latent_.resize(s + 1);
+      comp_latent_[s] = normed;
+    }
+    pooled =
+        b_.Rope(normed,
+                f_.step.HostInput(
+                    {.def = &CompressorBlockStartsInput(), .ratio = ratio, .overlap = overlap}, s),
+                {}, rope);
     if (c.hadamard) pooled = Hadamard(pooled, dim);
     const ir::TensorDesc cd = Desc(b_, pooled);
     const format::Shape rows_shape = Shape({cd.ne(0) * cd.ne(1), cd.ne(2)});
@@ -659,6 +759,9 @@ ir::TensorId Emitter::Query() {
   const std::uint64_t rows = f_.step.rows();
   qr_ = EmitHeadNorm(b_, b_.MatMul(f_.Weight(kQa), in_stream_), d_.eps, parameters_.Norm(kQNorm));
   const ir::TensorId q = b_.Reshape(b_.MatMul(f_.Weight(kQb), qr_), Shape({d_.d, d_.heads, rows}));
+  if (!d_.q_post_norm) {
+    return b_.Rope(q, f_.step.Positions(), {}, Rotation(d_, d_.d));
+  }
   return EmitHeadNormRope(b_, q, d_.eps, {}, f_.step.Positions(), {}, Rotation(d_, d_.d));
 }
 
@@ -675,7 +778,7 @@ ir::TensorId Emitter::IndexerQueries() {
   const std::uint64_t rows = f_.step.rows();
   ir::TensorId q = b_.Reshape(b_.MatMul(f_.Weight(kIdxQ), qr_), Shape({d_.idim, d_.ih, rows}));
   q = b_.Rope(q, f_.step.Positions(), {}, Rotation(d_, d_.idim));
-  iq_ = Hadamard(q, d_.idim);
+  iq_ = d_.indexer_hadamard ? Hadamard(q, d_.idim) : q;
   return iq_;
 }
 
@@ -769,6 +872,9 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
   ir::TensorId mask = *window_mask;
   std::uint32_t n_kv_max = 0;
   const bool rounded = f_.step.rounded_indexer_context() != 0;
+  const bool owns_idx_sel =
+      d_.indexer &&
+      (d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer));
   if (d_.ratio != 0) {
     if (d_.indexer) {
       n_kv_max = static_cast<std::uint32_t>(std::min(window_read, d_.window) +
@@ -776,7 +882,7 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
     } else if (rounded) {
       n_kv_max = static_cast<std::uint32_t>(std::min(window_read, d_.window) + compressed_read);
     }
-    if (d_.indexer && rounded) {
+    if (owns_idx_sel && rounded) {
       auto selected = Selection(s, ir::TensorId{}, MaskRows(*window_mask, seg.rows));
       if (!selected) return std::unexpected(selected.error());
       ir::TensorId rows_mask = *selected;
@@ -802,8 +908,8 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
               ? ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign
               : std::uint64_t{seg.rows};
       ir::TensorId rows_mask =
-          MaskRows(*compressed_mask, d_.indexer ? std::uint64_t{seg.rows} : mask_rows);
-      if (d_.indexer) {
+          MaskRows(*compressed_mask, owns_idx_sel ? std::uint64_t{seg.rows} : mask_rows);
+      if (owns_idx_sel) {
         auto selected = Selection(s, rows_mask, ir::TensorId{});
         if (!selected) return std::unexpected(selected.error());
         rows_mask = *selected;
@@ -856,20 +962,37 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
                    .ring_kv = kIndexKv,
                    .ring_score = kIndexScore,
                    .dim = d_.idim,
-                   .hadamard = true};
+                   .hadamard = d_.indexer_hadamard};
   std::vector<ir::TensorId> outs;
   outs.reserve(segments.size());
+  const bool owns_kv = d_.ratio != 0 && (d_.kv_source_layer < 0 ||
+                                         std::cmp_equal(d_.kv_source_layer, f_.instance.layer));
+  const bool owns_idx_sel =
+      d_.indexer &&
+      (d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer));
+  const bool owns_idx_k = d_.indexer && (d_.kv_source_layer < 0 ||
+                                         std::cmp_equal(d_.kv_source_layer, f_.instance.layer));
+  if (d_.indexer && !owns_idx_sel && f_.stream_needed) {
+    return std::unexpected(
+        "attention.mqa: cross-layer CSA2 index selection reuse awaits E3 step-level wiring");
+  }
   if (segments.size() > 1) {
     b_.SetJoined();
-    if (d_.ratio != 0) {
+    if (owns_kv) {
       comp_kv_ = b_.MatMul(f_.Weight(kCompKv), in_stream_);
-      const ir::TensorId gate = b_.MatMul(f_.Weight(kCompGate), in_stream_);
-      const ir::TensorId ape =
-          b_.GetRows(f_.Weight(kCompApe),
-                     f_.step.HostInput({.def = &CompressorPhasesInput(), .ratio = d_.ratio}));
-      comp_score_ = b_.Add(gate, ape);
+      if (d_.ratio > 1) {
+        const ir::TensorId gate = b_.MatMul(f_.Weight(kCompGate), in_stream_);
+        if (d_.no_ape) {
+          comp_score_ = gate;
+        } else {
+          const ir::TensorId ape =
+              b_.GetRows(f_.Weight(kCompApe),
+                         f_.step.HostInput({.def = &CompressorPhasesInput(), .ratio = d_.ratio}));
+          comp_score_ = b_.Add(gate, ape);
+        }
+      }
     }
-    if (d_.indexer) {
+    if (owns_idx_k && !d_.no_ape) {
       idx_kv_ = b_.MatMul(f_.Weight(kIdxKv), in_stream_);
       const ir::TensorId gate = b_.MatMul(f_.Weight(kIdxGate), in_stream_);
       const ir::TensorId ape =
@@ -879,14 +1002,14 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
     }
     if (f_.stream_needed) q_ = Query();
     kv_ = Key();
-    if (f_.stream_needed && d_.ratio != 0 && d_.indexer) {
+    if (f_.stream_needed && d_.ratio != 0 && owns_idx_sel) {
       (void)IndexerQueries();
       iw_ = b_.Scale(b_.MatMul(f_.Weight(kIdxProj), in_stream_),
                      1.0F / std::sqrt(static_cast<float>(d_.idim * d_.ih)));
     }
     for (std::size_t s = 0; s < segments.size(); ++s) {
-      if (d_.ratio != 0) Compressor(comp_c, s);
-      if (d_.indexer) Compressor(idx_c, s);
+      if (owns_kv) Compressor(comp_c, s);
+      if (owns_idx_k) Compressor(idx_c, s);
       StoreWindow(s);
       if (f_.stream_needed) {
         auto one = Attend(s);
@@ -898,8 +1021,8 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
     if (!f_.stream_needed) return FragmentOut{.stream = f_.stream};
   } else {
     // The compressors' stores and ring rows first.
-    if (d_.ratio != 0) Compressor(comp_c, 0);
-    if (d_.indexer) Compressor(idx_c, 0);
+    if (owns_kv) Compressor(comp_c, 0);
+    if (owns_idx_k) Compressor(idx_c, 0);
     if (f_.stream_needed && !q_.valid()) q_ = Query();
     if (!kv_.valid()) kv_ = Key();
     StoreWindow(0);
@@ -1020,7 +1143,8 @@ std::expected<void, std::string> CompressorReference(
     bool overlap, bool hadamard, std::span<const float> norm, const RefSegment& seg,
     std::vector<double>& cache, std::uint64_t cache_cells, std::vector<double>& ring_kv,
     std::vector<double>& ring_score, std::uint64_t ring_cells,
-    Encoding cache_encoding = Encoding::kF16, RowCodecFn store_row = nullptr) {
+    Encoding cache_encoding = Encoding::kF16, RowCodecFn store_row = nullptr,
+    std::vector<double>* latent_out = nullptr) {
   const std::uint64_t ratio = d.ratio;
   const std::uint64_t width = (overlap ? 2 : 1) * dim;
   const std::uint64_t past = seg.past;
@@ -1088,6 +1212,9 @@ std::expected<void, std::string> CompressorReference(
       pooled[c] = acc / sum;
     }
     RmsRows(pooled, dim, d.eps, norm);
+    if (latent_out != nullptr) {
+      latent_out->insert(latent_out->end(), pooled.begin(), pooled.end());
+    }
     RotateHeads(pooled, 1, dim, rope, block.start);
     if (hadamard) HadamardRows(pooled, dim);
     if (cache_encoding == Encoding::kQ8_0 && store_row == nullptr) {
@@ -1127,6 +1254,17 @@ std::expected<void, std::string> Reference(RefIO& io) {
       io.state_cells.size() != tensors) {
     return std::unexpected("mqa reference: a stream or state of another shape");
   }
+  const bool owns_kv =
+      d.ratio != 0 && (d.kv_source_layer < 0 || std::cmp_equal(d.kv_source_layer, in.layer));
+  const bool owns_idx_sel =
+      d.indexer && (d.index_source_layer < 0 || std::cmp_equal(d.index_source_layer, in.layer));
+  const bool owns_idx_k =
+      d.indexer && (d.kv_source_layer < 0 || std::cmp_equal(d.kv_source_layer, in.layer));
+  if (d.indexer && !owns_idx_sel) {
+    return std::unexpected(
+        "attention.mqa reference: cross-layer CSA2 index selection reuse awaits E3 step-level "
+        "wiring");
+  }
   std::array<std::vector<float>, kRoles.size()> adjusted;
   if (in.params.Flag("norm_zero_centered")) {
     for (std::uint16_t role : {kQNorm, kKvNorm, kCompNorm, kIdxNorm, kNorm, kPostNorm}) {
@@ -1147,7 +1285,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> qr = Product(weight(kQa), w, d.q_rank, in_stream);
   RmsRows(qr, d.q_rank, d.eps, weight(kQNorm));
   std::vector<double> q = Product(weight(kQb), d.q_rank, d.heads * d.d, qr);
-  RmsRows(q, d.d, d.eps, {});
+  if (d.q_post_norm) RmsRows(q, d.d, d.eps, {});
   std::vector<double> kv = Product(weight(kKv), w, d.d, in_stream);
   RmsRows(kv, d.d, d.eps, weight(kKvNorm));
   const std::uint64_t coff = Coff(d);
@@ -1157,25 +1295,36 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> iscore;
   std::vector<double> iq;
   std::vector<double> iw;
-  const auto projections = [&](std::uint16_t kv_role, std::uint16_t gate_role,
-                               std::uint16_t ape_role, std::uint64_t width,
-                               std::vector<double>& kv_out, std::vector<double>& score_out) {
-    kv_out = Product(weight(kv_role), w, width, in_stream);
-    score_out = Product(weight(gate_role), w, width, in_stream);
-    const std::span<const float> ape = weight(ape_role);
-    std::uint64_t r = 0;
-    for (const RefSegment& s : io.segments) {
-      for (std::uint64_t i = 0; i < s.rows; ++i, ++r) {
-        const std::uint64_t phase = (s.past + i) % d.ratio;
-        for (std::uint64_t c = 0; c < width; ++c) {
-          score_out[(r * width) + c] += static_cast<double>(ape[(phase * width) + c]);
+  const auto projections =
+      [&](std::uint16_t kv_role, std::uint16_t gate_role, std::uint16_t ape_role,
+          std::uint64_t width, std::vector<double>& kv_out, std::vector<double>& score_out,
+          bool use_gate, bool use_ape, std::span<const double> x_in, std::uint64_t x_width) {
+        kv_out = Product(weight(kv_role), x_width, width, x_in);
+        if (!use_gate) {
+          score_out.assign(rows * width, 0.0);
+          return;
         }
-      }
-    }
-  };
-  if (d.ratio != 0) projections(kCompKv, kCompGate, kCompApe, coff * d.d, ckv, cscore);
-  if (d.indexer) {
-    projections(kIdxKv, kIdxGate, kIdxApe, 2 * d.idim, ikv, iscore);
+        score_out = Product(weight(gate_role), x_width, width, x_in);
+        if (!use_ape) return;
+        const std::span<const float> ape = weight(ape_role);
+        std::uint64_t r = 0;
+        for (const RefSegment& s : io.segments) {
+          for (std::uint64_t i = 0; i < s.rows; ++i, ++r) {
+            const std::uint64_t phase = (s.past + i) % d.ratio;
+            for (std::uint64_t c = 0; c < width; ++c) {
+              score_out[(r * width) + c] += static_cast<double>(ape[(phase * width) + c]);
+            }
+          }
+        }
+      };
+  if (owns_kv) {
+    projections(kCompKv, kCompGate, kCompApe, coff * d.d, ckv, cscore, d.ratio > 1, !d.no_ape,
+                in_stream, w);
+  }
+  if (owns_idx_k && !d.no_ape) {
+    projections(kIdxKv, kIdxGate, kIdxApe, 2ULL * d.idim, ikv, iscore, true, true, in_stream, w);
+  }
+  if (owns_idx_sel) {
     iq = Product(weight(kIdxQ), d.q_rank, d.ih * d.idim, qr);
     iw = Product(weight(kIdxProj), w, d.ih, in_stream);
     const double scale = 1.0F / std::sqrt(static_cast<float>(d.idim * d.ih));
@@ -1194,20 +1343,54 @@ std::expected<void, std::string> Reference(RefIO& io) {
     const auto rows_of = [&](const std::vector<double>& t, std::uint64_t width) {
       return std::span<const double>(t).subspan(first * width, std::uint64_t{seg.rows} * width);
     };
-    if (d.ratio != 0) {
+    std::vector<double> comp_latent;
+    if (owns_kv) {
       auto ok = CompressorReference(d, rows_of(ckv, coff * d.d), rows_of(cscore, coff * d.d), d.d,
                                     d.overlap, false, weight(kCompNorm), seg, st.at(kCompressed),
                                     io.state_cells.at(kCompressed), st.at(kCompressedKv),
                                     st.at(kCompressedScore), io.state_cells.at(kCompressedKv),
-                                    d.kv_encoding, io.store_row);
+                                    d.kv_encoding, io.store_row, d.no_ape ? &comp_latent : nullptr);
       if (!ok) return ok;
     }
-    if (d.indexer) {
-      auto ok = CompressorReference(d, rows_of(ikv, 2 * d.idim), rows_of(iscore, 2 * d.idim),
-                                    d.idim, true, true, weight(kIdxNorm), seg, st.at(kIndex),
-                                    io.state_cells.at(kIndex), st.at(kIndexKv), st.at(kIndexScore),
-                                    io.state_cells.at(kIndexKv));
-      if (!ok) return ok;
+    if (owns_idx_k) {
+      if (d.no_ape) {
+        const std::uint64_t nblocks = CompressorBlocks(seg.rows, seg.past, d.ratio, false);
+        std::vector<double> idx_blocks = Product(weight(kIdxKv), d.d, d.idim, comp_latent);
+        RmsRows(idx_blocks, d.idim, d.eps, weight(kIdxNorm));
+        std::uint64_t b_idx = 0;
+        for (std::uint64_t pos = seg.past; pos < end; ++pos) {
+          if ((pos + 1) % d.ratio == 0) {
+            const auto start = static_cast<std::int64_t>(pos + 1 - d.ratio);
+            const std::uint64_t cell = pos / d.ratio;
+            auto row = std::span(idx_blocks).subspan(b_idx * d.idim, d.idim);
+            RotateHeads(row, 1, d.idim, rope_idim, start);
+            if (d.indexer_hadamard) HadamardRows(row, d.idim);
+            if (auto stored = StoreKvCacheRow(st.at(kIndex), cell, idx_blocks, b_idx, 1, d.idim,
+                                              Encoding::kF16, io.store_row);
+                !stored) {
+              return stored;
+            }
+            ++b_idx;
+          }
+        }
+        if (b_idx + 1 == nblocks) {
+          const std::uint64_t cell = io.state_cells.at(kIndex) - 1;
+          auto row = std::span(idx_blocks).subspan(b_idx * d.idim, d.idim);
+          RotateHeads(row, 1, d.idim, rope_idim, 0);
+          if (d.indexer_hadamard) HadamardRows(row, d.idim);
+          if (auto stored = StoreKvCacheRow(st.at(kIndex), cell, idx_blocks, b_idx, 1, d.idim,
+                                            Encoding::kF16, io.store_row);
+              !stored) {
+            return stored;
+          }
+        }
+      } else {
+        auto ok = CompressorReference(
+            d, rows_of(ikv, 2ULL * d.idim), rows_of(iscore, 2ULL * d.idim), d.idim, true,
+            d.indexer_hadamard, weight(kIdxNorm), seg, st.at(kIndex), io.state_cells.at(kIndex),
+            st.at(kIndexKv), st.at(kIndexScore), io.state_cells.at(kIndexKv));
+        if (!ok) return ok;
+      }
     }
     // Rotations, then the key's store.
     const std::uint64_t window_cap = io.state_cells.at(kWindowKv);
@@ -1217,10 +1400,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
       RotateHeads(std::span(q).subspan(r * d.heads * d.d, d.heads * d.d), d.heads, d.d, rope_d,
                   pos);
       RotateHeads(std::span(kv).subspan(r * d.d, d.d), 1, d.d, rope_d, pos);
-      if (d.indexer) {
+      if (owns_idx_sel) {
         const auto row = std::span(iq).subspan(r * d.ih * d.idim, d.ih * d.idim);
         RotateHeads(row, d.ih, d.idim, rope_idim, pos);
-        HadamardRows(row, d.idim);
+        if (d.indexer_hadamard) HadamardRows(row, d.idim);
       }
       const std::uint64_t cell =
           d.cache == Cache::kFull ? seg.past + t : (seg.past + t) % window_cap;
@@ -1256,7 +1439,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       if (d.ratio != 0) {
         const std::uint64_t visible = std::min<std::uint64_t>((pos + 1) / d.ratio, compressed_read);
         std::vector<bool> keep(visible, true);
-        if (d.indexer && visible > d.top_k) {
+        if (owns_idx_sel && visible > d.top_k) {
           // The indexer's best top_k of the visible rows (the lower first
           // among equals).
           std::vector<std::pair<double, std::uint64_t>> scored;

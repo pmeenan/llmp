@@ -2416,6 +2416,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     ir::TensorId residual{};
     ir::TensorId carry{};
     ir::TensorId carry2{};
+    ir::TensorId pre_mix{};
+    ir::TensorId image_mask{};
   };
   // A component's fragment (`hook`: its emit, or a drafter's inject), with
   // the weights of `at`'s artifact (`at_tables`): this stage's, or an
@@ -2470,6 +2472,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                .residual = flow.residual,
                .carry = flow.carry,
                .carry2 = flow.carry2,
+               .pre_mix = flow.pre_mix,
+               .image_mask = flow.image_mask,
                .side = side,
                .carry_needed = carry_needed};
     if (hook == nullptr) return Refused("spatial component has no token fragment");
@@ -2490,6 +2494,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     if (out.residual.valid()) flow.residual = out.residual;
     if (out.carry.valid()) flow.carry = out.carry;
     if (out.carry2.valid()) flow.carry2 = out.carry2;
+    if (out.pre_mix.valid()) flow.pre_mix = out.pre_mix;
   };
   // The drafters this stage's steps inject into, and the layers whose
   // streams their taps read.
@@ -4118,6 +4123,166 @@ const HostInputDef& AnchorCellInput() {
       .emit = EmitAnchorCell,
   };
   return kDef;
+}
+
+std::uint64_t Dsv41PackedKvBytesForContext(std::uint64_t context_tokens, std::uint32_t total_layers,
+                                           std::uint32_t window, std::uint32_t ratio2_owners,
+                                           std::uint32_t ratio1_owners) {
+  const std::uint64_t win_rows = std::min<std::uint64_t>(context_tokens, window);
+  const std::uint64_t window_bytes =
+      std::uint64_t{total_layers} * win_rows * kDsv41WindowKvRowBytes;
+  const std::uint64_t r2_cells = context_tokens / 2ULL;
+  const std::uint64_t r1_cells = context_tokens;
+  const std::uint64_t per_cell_comp_idx = kDsv41CompressedKvRowBytes + kDsv41IndexKeyRowBytes;
+  const std::uint64_t comp_bytes =
+      (std::uint64_t{ratio2_owners} * r2_cells + std::uint64_t{ratio1_owners} * r1_cells) *
+      per_cell_comp_idx;
+  return window_bytes + comp_bytes;
+}
+
+std::vector<std::uint8_t> SelectCandidateBlocks(std::span<const float> logits,
+                                                std::uint64_t compress_len,
+                                                std::uint32_t topk_blocks,
+                                                std::uint32_t block_size) {
+  const std::uint64_t width = logits.size();
+  std::vector<std::uint8_t> keep(width, 0);
+  if (width == 0 || compress_len == 0 || topk_blocks == 0 || block_size == 0) return keep;
+
+  const std::uint64_t num_blocks = (width + block_size - 1) / block_size;
+  const std::uint64_t last_block = (compress_len - 1) / block_size;
+
+  struct BlockScore {
+    float score = -std::numeric_limits<float>::infinity();
+    std::uint64_t block = 0;
+  };
+  std::vector<BlockScore> scores(num_blocks);
+  for (std::uint64_t b = 0; b < num_blocks; ++b) {
+    float mx = -std::numeric_limits<float>::infinity();
+    const std::uint64_t start = b * block_size;
+    const std::uint64_t end = std::min<std::uint64_t>(start + block_size, width);
+    for (std::uint64_t i = start; i < end; ++i) {
+      if (i < compress_len && logits[i] > mx) mx = logits[i];
+    }
+    if (b == last_block) mx = std::numeric_limits<float>::infinity();
+    scores[b] = {.score = mx, .block = b};
+  }
+  const std::uint64_t take = std::min<std::uint64_t>(topk_blocks, num_blocks);
+  std::ranges::stable_sort(scores, [](const BlockScore& a, const BlockScore& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.block < b.block;
+  });
+  for (std::uint64_t k = 0; k < take; ++k) {
+    if (scores[k].score <= -std::numeric_limits<float>::infinity()) break;
+    const std::uint64_t start = scores[k].block * block_size;
+    const std::uint64_t end = std::min<std::uint64_t>(start + block_size, width);
+    for (std::uint64_t i = start; i < end; ++i) keep[i] = 1;
+  }
+  return keep;
+}
+
+YocoRowLiveness ComputeYocoRowLiveness(std::span<const YocoLayerInfo> layers,
+                                       const YocoChunkQuery& query) {
+  const std::size_t n = layers.size();
+  YocoRowLiveness out{.first_row = std::vector<std::uint64_t>(n, 0),
+                      .row_count = std::vector<std::uint64_t>(n, 0)};
+  if (n == 0 || query.chunk_rows == 0) return out;
+
+  const std::uint64_t chunk_end = query.chunk_start + query.chunk_rows;
+  const bool has_future_chunk = query.total_prompt_rows > chunk_end;
+  const std::uint64_t total_end = has_future_chunk ? query.total_prompt_rows : chunk_end;
+  // Minimum absolute row index that must be computed at layer `l` (inclusive),
+  // propagated across chunks up to `total_end` before projecting back onto
+  // [chunk_start, chunk_end). When need_start[l] >= chunk_end, zero rows of
+  // layer `l` are live in this chunk.
+  std::vector<std::uint64_t> need_start(n, total_end);
+  auto require_from = [&](std::size_t l, std::uint64_t abs_start) {
+    need_start[l] = std::min(need_start[l], std::min(abs_start, total_end));
+  };
+
+  if (query.snapshot_boundary) {
+    for (std::size_t l = 0; l < n; ++l) require_from(l, query.chunk_start);
+  } else {
+    // Requested final outputs at the tail of the prompt (or this chunk when
+    // no future chunk remains). For intermediate chunks where the caller asks
+    // for 0 logits on this chunk, still propagate backward from the prompt's
+    // final output row so cross-chunk sliding-window KV needed by a short
+    // final chunk stays live.
+    const std::uint64_t out_rows =
+        has_future_chunk ? (query.requested_outputs > 0 ? query.requested_outputs : 1)
+                         : std::min<std::uint64_t>(query.requested_outputs, query.chunk_rows);
+    if (out_rows > 0) {
+      const std::uint64_t clamped_out = std::min(out_rows, total_end);
+      require_from(n - 1, total_end - clamped_out);
+    }
+
+    // Every KV/index/candidate source layer must stay live for the full chunk
+    // so downstream chunks and consumers have complete compressed state.
+    for (std::size_t l = 0; l < n; ++l) {
+      if (layers[l].is_kv_source || layers[l].is_candidate_source) {
+        require_from(l, query.chunk_start);
+      }
+      if (layers[l].is_dspark_tap && out_rows > 0) {
+        // DSpark taps the attention input of its target layers for the
+        // requested tail output rows; backward propagation adds SWA reach.
+        const std::uint64_t clamped_out = std::min(out_rows, total_end);
+        require_from(l, total_end - clamped_out);
+      }
+    }
+
+    // Backward propagation through SWA dependency cone (hidden-state demand
+    // only; each layer's own `win - 1` window KV reach is applied once below
+    // so it is never double-subtracted across passes).
+    for (std::size_t i = n; i-- > 0;) {
+      if (need_start[i] >= total_end) continue;
+      const std::uint64_t win = layers[i].sliding_window;
+      if (i > 0) {
+        const std::uint64_t prev_reach = need_start[i] > win ? (need_start[i] - win) : 0;
+        require_from(i - 1, prev_reach);
+      }
+    }
+
+    // If a non-source consumer layer is live within this chunk (including via
+    // its own window KV reach), ensure its shared KV source is live for the
+    // full chunk; for index sources, top-K selection is per-row so only the
+    // consumer's live rows are needed.
+    for (std::size_t l = 0; l < n; ++l) {
+      if (need_start[l] >= total_end) continue;
+      const std::uint64_t win = layers[l].sliding_window;
+      const std::uint64_t self_win = win > 0 ? (win - 1) : 0;
+      const std::uint64_t self_reach = need_start[l] > self_win ? (need_start[l] - self_win) : 0;
+      if (self_reach >= chunk_end) continue;
+      if (layers[l].kv_source_layer >= 0 &&
+          static_cast<std::size_t>(layers[l].kv_source_layer) < n) {
+        require_from(static_cast<std::size_t>(layers[l].kv_source_layer), query.chunk_start);
+      }
+      if (!layers[l].is_index_source && layers[l].index_source_layer >= 0 &&
+          static_cast<std::size_t>(layers[l].index_source_layer) < n) {
+        require_from(static_cast<std::size_t>(layers[l].index_source_layer), need_start[l]);
+      }
+    }
+    // Re-propagate backward once in case a source layer was newly activated.
+    for (std::size_t i = n; i-- > 0;) {
+      if (need_start[i] >= total_end) continue;
+      const std::uint64_t win = layers[i].sliding_window;
+      if (i > 0) {
+        const std::uint64_t prev_reach = need_start[i] > win ? (need_start[i] - win) : 0;
+        require_from(i - 1, prev_reach);
+      }
+    }
+  }
+
+  for (std::size_t l = 0; l < n; ++l) {
+    if (need_start[l] >= total_end) continue;
+    const std::uint64_t win = layers[l].sliding_window;
+    const std::uint64_t self_win = win > 0 ? (win - 1) : 0;
+    const std::uint64_t start_with_self = need_start[l] > self_win ? (need_start[l] - self_win) : 0;
+    if (start_with_self < chunk_end) {
+      const std::uint64_t start = std::max(start_with_self, query.chunk_start);
+      out.first_row[l] = start - query.chunk_start;
+      out.row_count[l] = chunk_end - start;
+    }
+  }
+  return out;
 }
 
 }  // namespace llmp::components

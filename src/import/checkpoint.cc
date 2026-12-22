@@ -91,14 +91,16 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
     return std::nullopt;
   }
   if (!tensor.scalar_storage) return part->bytes;
-  // An HF block-FP8 matrix's BF16 or F16 block scales: half its F32 part.
+  // An HF block-FP8 matrix's BF16, F16 or E8M0 block scales.
   if (tensor.part == format::PartRole::kBlockScales &&
       tensor.format.encoding == format::Encoding::kFp8Scaled &&
       tensor.format.layout == format::Layout::kSplit && tensor.format.stacked == 1 &&
-      !tensor.scalar_fold && !tensor.csf && part->bytes % 4 == 0 &&
-      (*tensor.scalar_storage == format::Encoding::kBF16 ||
-       *tensor.scalar_storage == format::Encoding::kF16))
-    return part->bytes / 2;
+      !tensor.scalar_fold && !tensor.csf && part->bytes % 4 == 0) {
+    if (*tensor.scalar_storage == format::Encoding::kBF16 ||
+        *tensor.scalar_storage == format::Encoding::kF16)
+      return part->bytes / 2;
+    if (*tensor.scalar_storage == format::Encoding::kE8M0) return part->bytes / 4;
+  }
   // A stacked table's F32 tensor scale an expert, each divided at import
   // (ScalarFold::kDivide): its whole part.
   if (tensor.part == format::PartRole::kTensorScale &&

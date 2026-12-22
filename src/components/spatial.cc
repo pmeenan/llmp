@@ -108,9 +108,10 @@ constexpr std::array kConvParams{
     // [W, H, ci, 2], concatenated along channels and convolved with
     // Concat(kernel, kernel2, axis=2) into [out_w, out_h, co, 1] (slice P5c).
     ParamSpec{.name = "paired", .type = ParamType::kBool, .required = false, .fallback = 0},
-    // A bias-free patch embedding whose source weight is stored flat as 2-D
-    // [k * k * in_channels, out_channels] (Llama 4's Llama4UnfoldConvolution,
-    // RADIO, Inkling2) rather than 4-D [k, k, in_channels, out_channels].
+    // A patch embedding (optionally biased) whose source weight is stored flat
+    // as 2-D [k * k * in_channels, out_channels] (Llama 4's
+    // Llama4UnfoldConvolution, RADIO, Inkling2, DeepSeek-V4.1 ViT) rather than
+    // 4-D [k, k, in_channels, out_channels].
     ParamSpec{.name = "flat_kernel", .type = ParamType::kBool, .required = false, .fallback = 0},
     // With flat_kernel: the flattened patch dimension is channel-last HWC
     // ([k, k, in_channels], channel fastest: Inkling2) instead of CHW.
@@ -158,11 +159,13 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     return std::unexpected("channel_last spatial convolution requires flat_kernel or temporal_sum");
   if (in.params.Flag("flat_kernel")) {
     const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
-    if (bias || taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
+    const std::uint64_t bias_nodes = bias ? 3 : 0;
+    if (taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
         in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
         in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
-        (ci * per_channel) + 4 > kConvMaxNodes)
-      return std::unexpected("a flat-kernel convolution must be a bias-free patch embedding");
+        (ci * per_channel) + 4 + bias_nodes > kConvMaxNodes)
+      return std::unexpected("a flat-kernel convolution must be a non-overlapping patch embedding");
+    if (bias) return std::vector{defs::Role(0, {k * k * ci, co}), defs::Role(1, {co})};
     return std::vector{defs::Role(0, {k * k * ci, co})};
   }
   if (taps != 0) {
@@ -470,7 +473,7 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     p.hi = {pad_right, pad_bottom, 0, 0};
     conv_input = f.builder.Pad(conv_input, p);
   }
-  if (bias) {
+  if (bias && !f.instance.params.Flag("flat_kernel")) {
     if (f.builder.tensor(kernel).format.encoding == format::Encoding::kF16)
       kernel = f.builder.Convert(kernel, format::Encoding::kF32);
     ir::TensorId conv_bias = f.weights[1];
@@ -497,8 +500,10 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
   const bool channel_last = f.instance.params.Flag("channel_last");
   const std::uint64_t per_channel = channel_last ? 9 : 8;
-  if (params.stride != k || params.padding != 0 || (ci * per_channel) + 4 > kConvMaxNodes ||
-      f.shape.width % k != 0 || f.shape.height % k != 0) {
+  const std::uint64_t bias_nodes = bias ? 3 : 0;
+  if (params.stride != k || params.padding != 0 ||
+      (ci * per_channel) + 4 + bias_nodes > kConvMaxNodes || f.shape.width % k != 0 ||
+      f.shape.height % k != 0) {
     if (channel_last || f.instance.params.Flag("flat_kernel") || (k * 9) + 5 > kConvMaxNodes)
       return std::unexpected(
           "bias-free spatial convolution exceeds row-im2col kernel budget or requires divisible "
@@ -560,8 +565,16 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     const auto product = b.MatMul(rows, patches);  // [out, patches]
     sum = c == 0 ? product : b.Add(sum, product);
   }
-  // [out, patches] to the value's planes [pw, ph, out].
-  return SpatialValue{b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1})), *out};
+  // [out, patches] to the value's planes [pw, ph, out], plus optional bias.
+  ir::TensorId result = b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1}));
+  if (bias) {
+    ir::TensorId conv_bias = f.weights[1];
+    if (b.tensor(conv_bias).format.encoding == format::Encoding::kF16 ||
+        b.tensor(conv_bias).format.encoding == format::Encoding::kBF16)
+      conv_bias = b.Convert(conv_bias, format::Encoding::kF32);
+    result = b.Add(result, b.Reshape(conv_bias, ir::ShapeOf({1, 1, co, 1})));
+  }
+  return SpatialValue{result, *out};
 }
 std::expected<SpatialValue, std::string> UpEmit(SpatialFragment& f) {
   auto out = UpShape(f.instance, f.shape);

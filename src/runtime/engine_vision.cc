@@ -225,6 +225,9 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
       out.deepstack_layers.push_back(static_cast<std::uint32_t>(l));
     }
   }
+  if (const spec::Param* p = first.Find("on_demand_encoder"); p != nullptr) {
+    if (const auto* b = std::get_if<bool>(&p->value); b != nullptr) out.on_demand_encoder = *b;
+  }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
   identity.Update(artifact);
@@ -684,17 +687,19 @@ Status VisionLlm::RefreshTypedClosure(Half& half) {
           {.extent = extent, .generation = generation, .bytes = std::move(own->bytes_by_domain)});
     }
     half.extents = std::move(extents);
-    if (halves_.size() == 1) {
-      typed_extents_ = half.extents;
-    } else {
+    auto merge_halves = [&](bool skip_on_demand) {
       std::vector<TypedExtent> merged;
-      for (const auto& each : halves_)
+      for (const auto& each : halves_) {
+        if (skip_on_demand && each.contract.on_demand_encoder) continue;
         merged.insert(merged.end(), each.extents.begin(), each.extents.end());
+      }
       std::ranges::stable_sort(merged, {}, &TypedExtent::extent);
       const auto [first, last] = std::ranges::unique(merged, {}, &TypedExtent::extent);
       merged.erase(first, last);
-      typed_extents_ = std::move(merged);
-    }
+      return merged;
+    };
+    typed_extents_ = merge_halves(/*skip_on_demand=*/false);
+    resident_typed_extents_ = merge_halves(/*skip_on_demand=*/true);
     merged_stale_ = true;
     activation_stale_ = true;
     return {};
@@ -704,17 +709,18 @@ Status VisionLlm::RefreshTypedClosure(Half& half) {
 }
 
 const catalog::Closure& VisionLlm::MergeWithTyped(
-    const catalog::Closure& llm, catalog::Closure& out_closure,
-    std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from, bool& stale) const {
+    const catalog::Closure& llm, std::span<const TypedExtent> typed_extents,
+    catalog::Closure& out_closure, std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from,
+    bool& stale) const {
   // Made again only when the LLM's closure changed (its state grew or
   // shrank) or an encoder's did: a reference a caller holds stays valid
   // across calls between those changes.
   if (!stale && from == llm.extents) return out_closure;
   catalog::Closure out;
   out.bytes_by_domain = llm.bytes_by_domain;
-  out.extents.reserve(llm.extents.size() + typed_extents_.size());
+  out.extents.reserve(llm.extents.size() + typed_extents.size());
   std::size_t i = 0;
-  for (const auto& typed : typed_extents_) {
+  for (const auto& typed : typed_extents) {
     while (i < llm.extents.size() && llm.extents[i].first < typed.extent)
       out.extents.push_back(llm.extents[i++]);
     if (i < llm.extents.size() && llm.extents[i].first == typed.extent) {
@@ -735,12 +741,19 @@ const catalog::Closure& VisionLlm::MergeWithTyped(
 }
 
 const catalog::Closure& VisionLlm::everything() const {
-  return MergeWithTyped(Llm::everything(), everything_, merged_from_, merged_stale_);
+  return MergeWithTyped(Llm::everything(), typed_extents_, everything_, merged_from_,
+                        merged_stale_);
 }
 
 const catalog::Closure& VisionLlm::activation_closure() const {
-  if (!drafter_pending()) return everything();
-  return MergeWithTyped(Llm::activation_closure(), activation_closure_, activation_from_,
+  const bool has_on_demand = resident_typed_extents_.size() != typed_extents_.size();
+  if (!drafter_pending() && !has_on_demand) return everything();
+  // Qualify Llm::everything() when !drafter_pending() because
+  // Llm::activation_closure() dispatches virtually to VisionLlm::everything(),
+  // which would re-include on-demand encoder extents.
+  const catalog::Closure& llm_closure =
+      drafter_pending() ? Llm::activation_closure() : Llm::everything();
+  return MergeWithTyped(llm_closure, resident_typed_extents_, activation_closure_, activation_from_,
                         activation_stale_);
 }
 
@@ -1339,6 +1352,44 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
       return Error(drained.error());
     for (const auto& [extent, generation] : Llm::request_closure().extents) keep.push_back(extent);
   }
+  // Reversibly unload any on-demand encoder weights touched by this batch on
+  // all exit paths (success, error, cancel), keeping `StagedExecution`
+  // reusable for subsequent Encode() calls. Only evict `typed->weights()`
+  // (never pinned staging extents), and skip any extent held by `keep` or by
+  // an open request lease on this stream so a cohort lease is never ended.
+  std::vector<bool> touched(halves_.size(), false);
+  std::string evict_error;
+  auto unload_on_demand = [&]() {
+    std::vector<catalog::ExtentId> to_evict;
+    const auto stream = paged().stream();
+    const bool in_req = node_.InRequest(stream);
+    for (std::size_t h = 0; h < halves_.size(); ++h) {
+      if (!touched[h] || !halves_[h].contract.on_demand_encoder || !halves_[h].typed) continue;
+      if (auto evicted_geom = halves_[h].typed->EvictCachedGeometries(); !evicted_geom) {
+        if (evict_error.empty()) evict_error = evicted_geom.error();
+      }
+      for (const auto extent : halves_[h].typed->weights()) {
+        if (std::ranges::contains(keep, extent)) continue;
+        if (in_req && node_.RequestLeases(stream, extent)) continue;
+        to_evict.push_back(extent);
+      }
+    }
+    if (!to_evict.empty()) {
+      std::ranges::sort(to_evict);
+      const auto [first, last] = std::ranges::unique(to_evict);
+      to_evict.erase(first, last);
+      if (auto evicted = node_.Evict(std::move(to_evict)); !evicted) {
+        if (evict_error.empty()) evict_error = evicted.error();
+      }
+    }
+  };
+  struct OnDemandGuard {
+    std::function<void()> fn;
+    bool active = true;
+    ~OnDemandGuard() {
+      if (active && fn) fn();
+    }
+  } on_demand_guard{unload_on_demand, true};
   std::vector<std::vector<float>> out;
   out.reserve(images.size());
   for (const VisionImage* image : images) {
@@ -1349,6 +1400,7 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
       return Error("an image to encode is not fitted");
     if (image->encoder >= halves_.size()) return Error("an image names no encoder of this model");
     Half& half = halves_[image->encoder];
+    touched[image->encoder] = true;
     const VisionContract& contract = half.contract;
     // The kind its fit made it: an audio window's one channel, an image's
     // or frame's three.
@@ -1405,6 +1457,9 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     ++half.images;
     if (!keep.empty()) ++half.under_lease;
   }
+  on_demand_guard.active = false;
+  unload_on_demand();
+  if (!evict_error.empty()) return Error(evict_error);
   return out;
 }
 

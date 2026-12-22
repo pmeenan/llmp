@@ -595,6 +595,10 @@ constexpr std::array kParams{
               .most = 32,
               .fallback = 0},
     Flag("dual_router"),
+    // Per-modality routing bias (DeepSeek-V4.1 `gate.bias_vl`): image-span
+    // tokens select experts with `router_bias_vl` instead of `router_bias`
+    // (bias affects top-k selection only, never the routing weights).
+    Flag("router_bias_vl"),
     // Scales the MoE output before the residual add (uP / Granite
     // residual_scale); 1.0 is a no-op (no node emitted).
     Real("residual_scale", 1.0),
@@ -636,6 +640,7 @@ enum : std::uint16_t {
   kImageRouter,
   kImageRouterBias,
   kLatentNorm,
+  kRouterBiasVl,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm",
@@ -690,13 +695,14 @@ constexpr std::array kRoles{
     WeightRole{.name = "image_router"},
     WeightRole{.name = "image_router_bias", .encodings = defs::kNormEncodings, .f32_read = true},
     WeightRole{.name = "latent_norm", .encodings = defs::kNormEncodings, .f32_read = true},
+    WeightRole{.name = "router_bias_vl", .encodings = defs::kNormEncodings, .f32_read = true},
 };
 
 struct Dims {
   std::uint64_t width, hidden, experts, used, expert_hidden, latent_dim;
   bool parallel, pre, normed, rms_router, normalize, expert_scales, stacked, gate_scale, up_scale,
       down_scale, shared_gate, ungated, relu2, router_bias, scale_expert_input, expert_bias,
-      swiglu_oai, dual_router, latent_rms_norm, shortcut_routed;
+      swiglu_oai, dual_router, latent_rms_norm, shortcut_routed, router_bias_vl;
   ir::GluKind kind;
   float eps;
   ir::RouteKind route;
@@ -748,6 +754,7 @@ Dims DimsOf(const Instance& in) {
           .dual_router = p.Flag("dual_router"),
           .latent_rms_norm = p.Flag("latent_rms_norm"),
           .shortcut_routed = p.Flag("shortcut_routed"),
+          .router_bias_vl = p.Flag("router_bias_vl"),
           .kind = GluKindOf(act),
           .eps = F32(p.Real("eps")),
           .route = RouteKindOf(p.Name("router")),
@@ -805,6 +812,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.router_bias && d.route == ir::RouteKind::kHash) {
     return std::unexpected("a hash router does not admit router_bias");
+  }
+  if (d.router_bias_vl && d.route != ir::RouteKind::kSqrtSoftplusBias && !d.router_bias) {
+    return std::unexpected("router_bias_vl requires router_bias or sqrt_softplus routing");
   }
   if (d.relu2 && (in.params.Given("limit") || in.params.Given("shared_limit"))) {
     return std::unexpected("relu2 activation does not admit clamp limits");
@@ -872,6 +882,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) {
     out.push_back(Role(kRouterBias, {e}));
   }
+  if (d.router_bias_vl) {
+    out.push_back(Role(kRouterBiasVl, {e}));
+  }
   if (d.dual_router) {
     if (d.route != ir::RouteKind::kSigmoidTopK || d.rms_router)
       return std::unexpected("dual_router requires sigmoid_topk without rms_router");
@@ -891,34 +904,22 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
 // Expert parallelism: the expert arrays by their experts (each device its
 // experts whole, with their products' scales); the routing and the dense
 // GLU whole on every device.
-constexpr std::array kExpertRoles{RoleSplit{.role = kGateUpExperts, .dim = 2},
-                                  RoleSplit{.role = kGateExperts, .dim = 2},
-                                  RoleSplit{.role = kUpExperts, .dim = 2},
-                                  RoleSplit{.role = kDownExperts, .dim = 2},
-                                  RoleSplit{.role = kExpertScale, .dim = 0},
-                                  RoleSplit{.role = kGateScale, .dim = 0},
-                                  RoleSplit{.role = kUpScale, .dim = 0},
-                                  RoleSplit{.role = kDownScale, .dim = 0},
-                                  RoleSplit{.role = kGateExpertsBias, .dim = 1},
-                                  RoleSplit{.role = kUpExpertsBias, .dim = 1},
-                                  RoleSplit{.role = kDownExpertsBias, .dim = 1},
-                                  RoleSplit{.role = kNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kGate, .dim = 0xFF},
-                                  RoleSplit{.role = kUp, .dim = 0xFF},
-                                  RoleSplit{.role = kDown, .dim = 0xFF},
-                                  RoleSplit{.role = kDensePostNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kRouter, .dim = 0xFF},
-                                  RoleSplit{.role = kRouterScale, .dim = 0xFF},
-                                  RoleSplit{.role = kRoutedNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kRoutedPostNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kPostNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kSharedGate, .dim = 0xFF},
-                                  RoleSplit{.role = kRouterBias, .dim = 0xFF},
-                                  RoleSplit{.role = kLatentIn, .dim = 0xFF},
-                                  RoleSplit{.role = kLatentOut, .dim = 0xFF},
-                                  RoleSplit{.role = kLatentNorm, .dim = 0xFF},
-                                  RoleSplit{.role = kImageRouter, .dim = 0xFF},
-                                  RoleSplit{.role = kImageRouterBias, .dim = 0xFF}};
+constexpr std::array kExpertRoles{
+    RoleSplit{.role = kGateUpExperts, .dim = 2},   RoleSplit{.role = kGateExperts, .dim = 2},
+    RoleSplit{.role = kUpExperts, .dim = 2},       RoleSplit{.role = kDownExperts, .dim = 2},
+    RoleSplit{.role = kExpertScale, .dim = 0},     RoleSplit{.role = kGateScale, .dim = 0},
+    RoleSplit{.role = kUpScale, .dim = 0},         RoleSplit{.role = kDownScale, .dim = 0},
+    RoleSplit{.role = kGateExpertsBias, .dim = 1}, RoleSplit{.role = kUpExpertsBias, .dim = 1},
+    RoleSplit{.role = kDownExpertsBias, .dim = 1}, RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kGate, .dim = 0xFF},         RoleSplit{.role = kUp, .dim = 0xFF},
+    RoleSplit{.role = kDown, .dim = 0xFF},         RoleSplit{.role = kDensePostNorm, .dim = 0xFF},
+    RoleSplit{.role = kRouter, .dim = 0xFF},       RoleSplit{.role = kRouterScale, .dim = 0xFF},
+    RoleSplit{.role = kRoutedNorm, .dim = 0xFF},   RoleSplit{.role = kRoutedPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},     RoleSplit{.role = kSharedGate, .dim = 0xFF},
+    RoleSplit{.role = kRouterBias, .dim = 0xFF},   RoleSplit{.role = kLatentIn, .dim = 0xFF},
+    RoleSplit{.role = kLatentOut, .dim = 0xFF},    RoleSplit{.role = kLatentNorm, .dim = 0xFF},
+    RoleSplit{.role = kImageRouter, .dim = 0xFF},  RoleSplit{.role = kImageRouterBias, .dim = 0xFF},
+    RoleSplit{.role = kRouterBiasVl, .dim = 0xFF}};
 constexpr std::array kSplits{SplitOption{
     .kind = SplitKind::kExperts,
     .collective = ir::Op::kAllReduce,
@@ -942,7 +943,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return parameters.Norm(role);
     }
     if (role == kRouterScale || role == kExpertScale || role == kRouterBias ||
-        role == kSharedGate || role == kImageRouterBias || role == kLatentNorm) {
+        role == kSharedGate || role == kImageRouterBias || role == kLatentNorm ||
+        role == kRouterBiasVl) {
       return parameters.Get(role);
     }
     return f.Weight(role);
@@ -1007,21 +1009,31 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                      .scale = d.route_scale});
     routed = {.ids = out[0], .weights = out[1]};
   } else {
-    routed = moe::EmitRouter(
-        b, route_src, w(kRouter), d.rms_router ? w(kRouterScale) : ir::TensorId{},
-        {.experts = static_cast<std::uint32_t>(d.experts),
-         .used = static_cast<std::uint32_t>(d.used),
-         .normalize = d.normalize,
-         .eps = d.eps,
-         .rms_input = d.rms_router,
-         .kind = d.route,
-         .route_scale = d.route_scale,
-         .f32 = d.router_f32,
-         .n_group = d.n_group,
-         .topk_group = d.topk_group},
-        (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias)
-                                                                       : ir::TensorId{},
-        hashed);
+    ir::TensorId bias_t = (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias)
+                              ? w(kRouterBias)
+                              : ir::TensorId{};
+    if (d.router_bias_vl && bias_t.valid() && f.image_mask.valid()) {
+      const std::uint64_t rows = b.tensor(route_src).ne(1);
+      const ir::TensorId mask = b.Reshape(f.image_mask, defs::Shape({1, rows}));
+      const ir::TensorId b_text = bias_t;
+      const ir::TensorId b_vl = w(kRouterBiasVl);
+      const ir::TensorId zeros =
+          b.Fill(defs::Shape({d.experts, rows}), 0.0F, format::Encoding::kF32);
+      bias_t = b.Add(b.Add(zeros, b_text), b.Mul(b.Add(zeros, b.Sub(b_vl, b_text)), mask));
+    }
+    routed =
+        moe::EmitRouter(b, route_src, w(kRouter), d.rms_router ? w(kRouterScale) : ir::TensorId{},
+                        {.experts = static_cast<std::uint32_t>(d.experts),
+                         .used = static_cast<std::uint32_t>(d.used),
+                         .normalize = d.normalize,
+                         .eps = d.eps,
+                         .rms_input = d.rms_router,
+                         .kind = d.route,
+                         .route_scale = d.route_scale,
+                         .f32 = d.router_f32,
+                         .n_group = d.n_group,
+                         .topk_group = d.topk_group},
+                        bias_t, hashed);
   }
   ir::TensorId expert_gate;
   if (d.stacked) {
@@ -1200,6 +1212,29 @@ std::expected<void, std::string> Reference(RefIO& io) {
       (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias)
                                                                      : std::span<const float>{},
       io.side_ids);
+  if (d.router_bias_vl && !io.image_mask.empty() && !d.dual_router) {
+    const moe::RoutedRef vl_routed = moe::RouterReference(
+        in_ref, d.width, w(kRouter), d.rms_router ? w(kRouterScale) : std::span<const float>{},
+        {.experts = static_cast<std::uint32_t>(d.experts),
+         .used = static_cast<std::uint32_t>(d.used),
+         .normalize = d.normalize,
+         .eps = d.eps,
+         .rms_input = d.rms_router,
+         .kind = d.route,
+         .route_scale = d.route_scale,
+         .f32 = d.router_f32,
+         .n_group = d.n_group,
+         .topk_group = d.topk_group},
+        w(kRouterBiasVl), io.side_ids);
+    for (std::size_t t = 0; t < io.rows(); ++t) {
+      if (t < io.image_mask.size() && io.image_mask[t] >= 0.5) {
+        for (std::uint64_t u = 0; u < d.used; ++u) {
+          routed.ids[(t * d.used) + u] = vl_routed.ids[(t * d.used) + u];
+          routed.weights[(t * d.used) + u] = vl_routed.weights[(t * d.used) + u];
+        }
+      }
+    }
+  }
   if (d.dual_router && !io.carry.empty()) {
     const moe::RoutedRef img_routed =
         moe::RouterReference(in_ref, d.width, w(kImageRouter), {},

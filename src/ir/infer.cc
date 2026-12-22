@@ -1428,7 +1428,8 @@ Out InferRoute(const Ctx& c) {
   if (bias != nullptr) {
     const bool bias_1d = bias->shape().ne == S(p.experts).ne;
     const bool bias_2d =
-        p.kind == RouteKind::kSigmoidTopK && bias->shape().ne == S(p.experts, logits.ne(1)).ne;
+        (p.kind == RouteKind::kSigmoidTopK || p.kind == RouteKind::kSqrtSoftplusBias) &&
+        bias->shape().ne == S(p.experts, logits.ne(1)).ne;
     LLMP_TRY(Want(bias_1d || bias_2d, c, "a bias per expert (or per expert and row)"));
   }
   if (hash && tokens != nullptr) {

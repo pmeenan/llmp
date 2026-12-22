@@ -446,10 +446,13 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Fold(ScalarFold fold, std::ui
       (fold == ScalarFold::kDivide && (!std::isfinite(divisor) || divisor == 0.0F)) ||
       elements == 0 ||
       (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
-       source_encoding != format::Encoding::kF32) ||
+       source_encoding != format::Encoding::kF32 &&
+       !(source_encoding == format::Encoding::kE8M0 && fold == ScalarFold::kIdentity)) ||
       elements > std::numeric_limits<std::uint64_t>::max() / 4)
     return Bad("invalid scalar route or byte product");
-  const std::uint64_t elem_size = (source_encoding == format::Encoding::kF32) ? 4 : 2;
+  const std::uint64_t elem_size = source_encoding == format::Encoding::kF32
+                                      ? 4
+                                      : (source_encoding == format::Encoding::kE8M0 ? 1 : 2);
   PartRoutePlan out;
   out.input_bytes_ = elements * elem_size;
   out.output_bytes_ = elements * 4;
@@ -2193,7 +2196,9 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       input = input.subspan(piece.size());
       continue;
     }
-    const auto elem_size = (source_encoding_ == format::Encoding::kF32) ? 4U : 2U;
+    const auto elem_size = source_encoding_ == format::Encoding::kF32
+                               ? 4U
+                               : (source_encoding_ == format::Encoding::kE8M0 ? 1U : 2U);
     if (carried_ > 0) {
       const auto need = elem_size - carried_;
       if (input.size() < need) {

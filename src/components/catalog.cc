@@ -103,6 +103,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::ReshapeSpatial(),
       &defs::ResidualBlocks(),
       &defs::ResidualDownsample(),
+      &defs::ResidualEngram(),
       &defs::ResidualGated(),
       &defs::ResidualHc(),
       &defs::ResidualPerLayer(),
