@@ -193,7 +193,7 @@ jobs:
         run: |
           sdk_root="$(tools/setup-toolchain --print-root 2>/dev/null || true)"
           if [[ -n "${sdk_root}" && -x "${sdk_root}/bin/ccache" && -d "${HOME}/.cache/llmp/ccache" ]]; then
-            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --max-size 3G --cleanup --show-stats || true
+            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --max-size 4.5G --cleanup --show-stats || true
           fi
 
       - name: Save compiler cache (ccache)
@@ -232,7 +232,7 @@ jobs:
 
   license-check:
     name: copyleft-disabled core profile (D-080)
-    needs: [prepare]
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout (full history for D-062 version derivation)
@@ -280,9 +280,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/llmp/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-core-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ runner.arch }}-core-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
             ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
 
       - name: Provision pinned SDK and locked sources
@@ -309,21 +308,10 @@ jobs:
           LLMP_BUILD_JOBS: "3"
         run: |
           python3 tools/build package --preset native --modules '' --format deb
-
-      - name: Prune compiler cache (ccache)
-        if: ${{ always() }}
-        run: |
           sdk_root="$(tools/setup-toolchain --print-root 2>/dev/null || true)"
           if [[ -n "${sdk_root}" && -x "${sdk_root}/bin/ccache" && -d "${HOME}/.cache/llmp/ccache" ]]; then
-            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --max-size 3G --cleanup --show-stats || true
+            "${sdk_root}/bin/ccache" --dir "${HOME}/.cache/llmp/ccache" --show-stats || true
           fi
-
-      - name: Save compiler cache (ccache)
-        if: ${{ always() && steps.cache-ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/llmp/ccache
-          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
 
   release:
     needs: [prepare, build, license-check]
