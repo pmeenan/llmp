@@ -61,6 +61,12 @@ constexpr std::string_view kQwen4Bf16MoeDownReport =
     "docs/experiments/m38-roofline/qwen4-bf16-moe-down-qgate.md";
 constexpr std::string_view kQwen4Bf16MoeDownDigest =
     "794c04dd4e642c772f721619627fde16c12f3bf9e6f152d95bfe073c8ef698e0";
+// Pre-M4 A2: BF16 NVFP4 expert down outputs into MoeCombineKernel
+// (docs/experiments/prem4-nemotron-a2/nvfp4-bf16-moe-down-qgate.md).
+constexpr std::string_view kNvfp4Bf16MoeDownReport =
+    "docs/experiments/prem4-nemotron-a2/nvfp4-bf16-moe-down-qgate.md";
+constexpr std::string_view kNvfp4Bf16MoeDownDigest =
+    "f14217fbc95a0f69b5da101f954468a54ac8c2c77a5717d3cb37898f899119e6";
 // M3.10: Q4_0 dense Q8_1 vector-reduction decode (product.block32_q8, rows 1..8)
 // (docs/experiments/m310-q40-vecq-qgate.md).
 constexpr std::string_view kQ40VecQReport = "docs/experiments/m310-q40-vecq-qgate.md";
@@ -859,6 +865,19 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kQwen4Bf16MoeDown,
+                               .scope = kNvfp4ExpertScope,
+                               .rows_per_owner = 4096,
+                               .owners = 4,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.selected_bf16_result",
+                               .report = kNvfp4Bf16MoeDownReport,
+                               .digest = kNvfp4Bf16MoeDownDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kNvfp4,
                                .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
                                .owners = 4,

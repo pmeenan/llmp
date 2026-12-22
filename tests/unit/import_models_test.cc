@@ -1917,6 +1917,60 @@ TEST(ImportModelsTest, NemotronLightning30BNvfp4NormalizesCleanly) {
   EXPECT_EQ(plan->spec().stages[0].layers.size(), 52U);
 }
 
+TEST(ImportModelsTest, NemotronNano30BAndCascade3NormalizeCleanly) {
+  struct Case {
+    const char* name;
+    const char* archive_rel;
+    const char* staged_rel;
+    std::uint64_t expected_context;
+  };
+  constexpr std::array kCases{
+      Case{"nano-nvfp4",
+           "NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a1c1fa277ce7b3df7a1416255011b1c99",
+           "models/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a", 262144},
+      Case{"nano-fp8",
+           "NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee19446c0dfd01f356e10979d225b2a6621944",
+           "models/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee1944", 262144},
+      Case{"nano-bf16",
+           "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
+           "models/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317", 262144},
+      Case{"cascade-3-bf16",
+           "Nemotron-Labs-Cascade-3-30B-A3B@69f8b672dd1512d2c3025183798d2276ef400c52",
+           "models/nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672", 1048576},
+  };
+  bool ran_any = false;
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(c.name);
+    std::filesystem::path dir =
+        std::filesystem::path("/mnt/llm/checkpoints/hf/nvidia") / c.archive_rel;
+    if (!Exists(dir / "config.json")) {
+      dir = Models() / c.staged_rel;
+      if (!Exists(dir / "config.json")) {
+        continue;
+      }
+    }
+    ran_any = true;
+    auto checkpoint = ReadCheckpoint(dir);
+    ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+    EXPECT_EQ(checkpoint->container, "safetensors");
+    EXPECT_EQ(checkpoint->architecture, "nemotron_h");
+
+    auto plan = Normalize(*checkpoint, {4ULL << 30U, 1ULL << 48U});
+    if (!plan.has_value() && plan.error().item < checkpoint->tensors.size()) {
+      ADD_FAILURE() << "failed item[" << plan.error().item
+                    << "]: " << checkpoint->tensors[plan.error().item].name;
+    }
+    ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+    EXPECT_EQ(plan->canonical().architecture, "nemotron_h");
+    ASSERT_EQ(plan->spec().stages.size(), 1U);
+    EXPECT_EQ(plan->spec().stages[0].context, c.expected_context);
+    EXPECT_EQ(plan->spec().stages[0].layers.size(), 52U);
+  }
+  if (!ran_any) {
+    GTEST_SKIP() << "no Nemotron-3-Nano-30B-A3B or Cascade-3-30B-A3B checkpoints present";
+  }
+}
+
 TEST(ImportModelsTest, NemotronBolt74BNormalizesCleanly) {
   const std::filesystem::path dir =
       "/mnt/llm/checkpoints/hf/nvidia/"

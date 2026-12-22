@@ -19653,4 +19653,136 @@ TEST(DecodeGpu, FractionalQ4G256W4A8AndDequantRowsMatchReference) {
     }
   }
 }
+
+// Direct coverage for Bf16GroupedPipeKernel<64|128> (GroupedProductsOfEveryDecoder
+// uses K=272 for BF16, which is not divisible by 32 and misses the pipe kernel).
+TEST_F(DecodeGpuTest, Bf16GroupedPipeMatchesReferenceAndEdgeCases) {
+  if (arch_ < 80) GTEST_SKIP() << "Bf16GroupedPipeKernel requires sm_80+";
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  constexpr std::uint64_t kBf16First = 7;
+  constexpr std::uint64_t kOut = 131;
+  constexpr std::uint64_t kWeightN = 144;
+  for (const std::uint64_t k : {std::uint64_t{32}, std::uint64_t{288}, std::uint64_t{1856}}) {
+    std::vector<std::unique_ptr<DeviceWeight>> experts;
+    std::vector<decode::Operand> operands;
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      experts.push_back(Upload(MakeWeight(DecoderId::kBf16Dense, k, kWeightN, 1, rng_)));
+      const auto op = decode::OperandOf(experts.back()->weight());
+      ASSERT_TRUE(op.has_value()) << op.error();
+      operands.push_back(*op);
+    }
+    const Buffer table(operands);
+    // Cover mean pairs/expert < 48 (BM=64) and >= 48 (BM=128), plus skewed
+    // expert routing with an empty expert (expert 2) and >128 pairs on expert 0.
+    for (const bool wide : {false, true}) {
+      const std::uint64_t tokens = wide ? 140ULL : 40ULL;
+      const std::string what = std::format("bf16_pipe k={} wide={}", k, wide);
+      SCOPED_TRACE(what);
+      std::vector<std::array<std::uint64_t, kUsed>> routes(tokens);
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        if (wide) {
+          // Expert 0 gets all `tokens` pairs (>128 -> multi-iteration kBM=128 loop),
+          // expert 2 stays empty, experts 1 & 3 share the second slot.
+          routes[t][0] = 0;
+          routes[t][1] = (t & 1U) == 0U ? 1 : 3;
+        } else {
+          routes[t][0] = t % 3;  // leaves expert 3 empty
+          routes[t][1] = (t + 1) % 3;
+        }
+      }
+      std::vector<std::int32_t> offsets(kExperts + 1, 0);
+      std::vector<std::int32_t> pair_rows;
+      std::vector<std::int32_t> pair_out;
+      for (std::uint64_t e = 0; e < kExperts; ++e) {
+        offsets[e] = static_cast<std::int32_t>(pair_rows.size());
+        for (std::uint64_t t = 0; t < tokens; ++t) {
+          for (std::uint64_t s = 0; s < kUsed; ++s) {
+            if (routes[t][s] == e) {
+              pair_rows.push_back(static_cast<std::int32_t>(t));
+              pair_out.push_back(static_cast<std::int32_t>((t * kUsed) + s));
+            }
+          }
+        }
+      }
+      offsets[kExperts] = static_cast<std::int32_t>(pair_rows.size());
+      const std::uint64_t pairs = pair_rows.size();
+      if (wide) {
+        ASSERT_GE(pairs, kExperts * 48ULL);
+      } else {
+        ASSERT_LT(pairs, kExperts * 48ULL);
+      }
+
+      // Padded x_stride (k + 4, whole float4s per RunGrouped contract) and odd
+      // y_stride (kOut + 2) exercise padded inputs, odd output strides, and
+      // scalar/tail output stores.
+      Inputs x;
+      x.rows = tokens;
+      x.stride = k + 4;
+      x.host = Normal(tokens * x.stride, rng_);
+      x.device = std::make_unique<Buffer>(x.host);
+      const std::uint64_t y_stride = kOut + 2;
+      const std::uint64_t y_rows = tokens * kUsed;
+      const Buffer y(y_rows * y_stride * sizeof(float));
+      const Buffer d_offsets(offsets);
+      const Buffer d_rows(pair_rows);
+      const Buffer d_out(pair_out);
+
+      const double tol = Tolerance(DecoderId::kBf16Dense, /*matrix=*/true, k);
+      std::vector<float> ref(y_rows * kOut, 0.0F);
+      std::vector<double> bounds(y_rows * kOut, 0.0);
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        for (std::uint64_t s = 0; s < kUsed; ++s) {
+          const DeviceWeight& w = *experts[routes[t][s]];
+          for (std::uint64_t j = 0; j < kOut; ++j) {
+            const Dot d = DotOf(w.row(0, kBf16First + j), x.row(t), k);
+            const std::uint64_t idx = (((t * kUsed) + s) * kOut) + j;
+            ref[idx] = static_cast<float>(d.sum);
+            bounds[idx] = Bound(d, tol);
+          }
+        }
+      }
+
+      std::vector<std::vector<float>> form_out;
+      for (const std::uint8_t form : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{0}}) {
+        SCOPED_TRACE(std::format("tile_form={}", form));
+        y.Fill(0);
+        const decode::GroupedProduct p{.format = experts[0]->format,
+                                       .experts = table.as<decode::Operand>(),
+                                       .experts_count = kExperts,
+                                       .first = kBf16First,
+                                       .outputs = kOut,
+                                       .offsets = d_offsets.as<std::int32_t>(),
+                                       .pair_rows = d_rows.as<std::int32_t>(),
+                                       .pair_out = d_out.as<std::int32_t>(),
+                                       .pairs = pairs,
+                                       .x = x.device->as<float>(),
+                                       .x_rows = tokens,
+                                       .x_stride = x.stride,
+                                       .y = y.as<float>(),
+                                       .y_rows = y_rows,
+                                       .y_stride = y_stride,
+                                       .rows_hint = 64,
+                                       .tile_form = form,
+                                       .scratch = experts[0]->scratch_ptr(),
+                                       .scratch_bytes = experts[0]->scratch_bytes};
+        const auto ran = decode::RunGrouped(p, nullptr);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        auto got = y.Get<float>();
+        for (std::uint64_t r = 0; r < y_rows; ++r) {
+          for (std::uint64_t j = 0; j < kOut; ++j) {
+            const std::uint64_t idx = (r * kOut) + j;
+            const double val = got[(r * y_stride) + j];
+            ASSERT_LE(std::abs(val - ref[idx]), bounds[idx]) << "row " << r << " out " << j;
+          }
+        }
+        form_out.push_back(std::move(got));
+      }
+      // Form 2 (Bf16GroupedPipeKernel) and form 0 (default) must match bit-for-bit,
+      // and both must match form 1 (TileKernel) within BF16 rounding tolerance.
+      EXPECT_EQ(form_out[1], form_out[2]);
+    }
+  }
+}
 }  // namespace

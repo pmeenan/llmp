@@ -114,6 +114,9 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // IQ1_M routed experts at 1 to 4 decode tokens: warp-per-row F32 vector
   // kernel avoids 16-row FMA tile padding (256-value GGML super-blocks).
   if (decoder == DecoderId::kIq1MBlocks && k >= 256U && (k % 256U) == 0U) return 4U;
+  // BF16 routed experts at 1 to 4 decode tokens: warp-per-row F32 vector
+  // kernel avoids 16-row BF16 MMA tile padding.
+  if (decoder == DecoderId::kBf16Dense && k >= 64U && (k % 64U) == 0U) return 4U;
   return 0U;
 }
 

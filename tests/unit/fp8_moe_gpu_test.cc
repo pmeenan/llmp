@@ -2230,4 +2230,157 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
   cudaFree(d_ws);
 }
 
+TEST(Fp8MoeGpuTest, PerTensorOdd64KTailDecodeAndPrefillW8A8) {
+  if (!DeviceHasHwFp8()) GTEST_SKIP() << "device lacks kHwFp8 or sm_89+ image";
+  for (const std::uint64_t k : {64ULL, 192ULL, 1856ULL}) {
+    constexpr std::uint64_t n = 128;
+    constexpr std::uint64_t experts = 4;
+    constexpr std::uint64_t used = 2;
+    for (const bool prefill : {false, true}) {
+      const std::uint64_t tokens = prefill ? 64ULL : 2ULL;
+      const std::uint64_t pairs = tokens * used;
+      SCOPED_TRACE(testing::Message() << "k=" << k << " prefill=" << prefill);
+
+      std::mt19937 rng(static_cast<std::uint32_t>(k + (prefill ? 1000 : 0)));
+      std::uniform_real_distribution<float> dist_w(-2.0f, 2.0f);
+      std::uniform_real_distribution<float> dist_s(0.05f, 0.2f);
+      std::uniform_real_distribution<float> dist_x(-1.0f, 1.0f);
+
+      std::vector<std::uint8_t> codes(experts * n * k);
+      std::vector<float> scales(experts);
+      for (auto& c : codes) c = EncodeE4m3(dist_w(rng));
+      for (auto& s : scales) s = dist_s(rng);
+
+      std::vector<float> x(tokens * k);
+      for (auto& v : x) v = dist_x(rng);
+      std::vector<std::int32_t> ids(pairs);
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        ids[t * used] = static_cast<std::int32_t>(t % experts);
+        ids[t * used + 1] = static_cast<std::int32_t>((t + 1) % experts);
+      }
+
+      // Quantize input per 128-col group with odd 64-elem tail for W8A8 reference.
+      std::vector<float> x_ref = x;
+      if (prefill) {
+        const std::uint64_t groups = (k + 127ULL) >> 7U;
+        for (std::uint64_t t = 0; t < tokens; ++t) {
+          for (std::uint64_t g = 0; g < groups; ++g) {
+            const std::uint64_t c0 = g * 128ULL;
+            const std::uint64_t c1 = std::min(c0 + std::uint64_t{128}, k);
+            float m = 0.0f;
+            for (std::uint64_t c = c0; c < c1; ++c) m = std::max(m, std::fabs(x[t * k + c]));
+            const float s = std::max(m, 1e-10f) / 448.0f;
+            for (std::uint64_t c = c0; c < c1; ++c) {
+              x_ref[t * k + c] = DecodeE4m3(EncodeE4m3(x[t * k + c] / s)) * s;
+            }
+          }
+        }
+      }
+
+      std::vector<float> ref(pairs * n, 0.0f);
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        for (std::uint64_t j = 0; j < used; ++j) {
+          const std::uint64_t slot = t * used + j;
+          const auto e = static_cast<std::uint64_t>(ids[slot]);
+          for (std::uint64_t r = 0; r < n; ++r) {
+            double acc = 0.0;
+            for (std::uint64_t c = 0; c < k; ++c) {
+              acc += static_cast<double>(DecodeE4m3(codes[(e * n + r) * k + c]) * scales[e]) *
+                     static_cast<double>(x_ref[t * k + c]);
+            }
+            ref[slot * n + r] = static_cast<float>(acc);
+          }
+        }
+      }
+
+      DevBuf<std::uint8_t> d_codes(codes.size());
+      DevBuf<float> d_scales(scales.size());
+      DevBuf<float> d_x(x.size());
+      DevBuf<std::int32_t> d_ids(ids.size());
+      DevBuf<float> d_y(pairs * n);
+      d_codes.Upload(codes);
+      d_scales.Upload(scales);
+      d_x.Upload(x);
+      d_ids.Upload(ids);
+
+      fm::TensorFormat fmt3{};
+      fmt3.encoding = fm::Encoding::kFp8Scaled;
+      fmt3.layout = fm::Layout::kSplit;
+      fmt3.stacked = 1;
+      fmt3.params = fm::EncodingParams{.block_rows = static_cast<std::uint32_t>(n),
+                                       .block_cols = static_cast<std::uint32_t>(k)};
+      fmt3.shape = {.ne = {k, n, experts, 1}, .rank = 3};
+      auto fmt1 = fmt3;
+      fmt1.shape = {.ne = {k, n, 1, 1}, .rank = 2};
+
+      const std::uint64_t code_pitch = n * k;
+      const std::uint64_t scale_pitch = sizeof(float);
+      const std::array<kd::PitchedExpertPart, 2> parts = {{
+          {.role = fm::PartRole::kCodes,
+           .address = reinterpret_cast<std::uintptr_t>(d_codes.ptr),
+           .bytes = codes.size(),
+           .matrix_pitch = code_pitch},
+          {.role = fm::PartRole::kBlockScales,
+           .address = reinterpret_cast<std::uintptr_t>(d_scales.ptr),
+           .bytes = scales.size() * sizeof(float),
+           .matrix_pitch = scale_pitch},
+      }};
+      std::vector<kd::Operand> table(experts);
+      ASSERT_TRUE(kd::BindGroupedInto(fmt3, parts, table));
+
+      const std::uint64_t scratch_bytes =
+          prefill ? kd::Fp8GroupedW8A8ScratchBytes(tokens, k) : 0ULL;
+      if (prefill) ASSERT_GT(scratch_bytes, 0ULL);
+      DevBuf<std::uint8_t> d_scratch(scratch_bytes);
+      DevBuf<kd::Operand> d_desc(experts);
+      DevBuf<std::int32_t> d_offsets(experts + 1);
+      DevBuf<std::int32_t> d_pair_rows(pairs);
+      DevBuf<std::int32_t> d_pair_out(pairs);
+      DevBuf<std::uint32_t> d_active(experts);
+      const kd::ResidentRoute route{.first = table[0],
+                                    .data_pitch = code_pitch,
+                                    .scales_pitch = scale_pitch,
+                                    .experts = static_cast<std::uint32_t>(experts),
+                                    .ids = d_ids.ptr,
+                                    .ids_stride = used,
+                                    .used = static_cast<std::uint32_t>(used),
+                                    .tokens = static_cast<std::uint32_t>(tokens),
+                                    .per_slot_input = false,
+                                    .groups = static_cast<std::uint32_t>(experts),
+                                    .descriptors = d_desc.ptr,
+                                    .offsets = d_offsets.ptr,
+                                    .pair_rows = d_pair_rows.ptr,
+                                    .pair_out = d_pair_out.ptr,
+                                    .active_experts = d_active.ptr};
+      ASSERT_TRUE(kd::PrepareResidentRoute(route, nullptr).has_value());
+
+      const auto st = kd::RunGrouped({.format = fmt1,
+                                      .experts = d_desc.ptr,
+                                      .experts_count = experts,
+                                      .first = 0,
+                                      .outputs = n,
+                                      .offsets = d_offsets.ptr,
+                                      .pair_rows = d_pair_rows.ptr,
+                                      .pair_out = d_pair_out.ptr,
+                                      .pairs = pairs,
+                                      .x = d_x.ptr,
+                                      .x_rows = tokens,
+                                      .x_stride = k,
+                                      .y = d_y.ptr,
+                                      .y_rows = pairs,
+                                      .y_stride = n,
+                                      .rows_hint = tokens,
+                                      .by_rows = !prefill,
+                                      .fp8_w8a8 = prefill,
+                                      .scratch = prefill ? d_scratch.ptr : nullptr,
+                                      .scratch_bytes = scratch_bytes},
+                                     nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto err = Compare(d_y.Download(), ref);
+      EXPECT_LT(err.rel_rms, prefill ? 2e-3 : 1e-5) << "max_abs=" << err.max_abs;
+    }
+  }
+}
+
 }  // namespace

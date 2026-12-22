@@ -274,6 +274,13 @@ bool Fp8Sm86DequantPipeFits(const execution::OperandFormat& w) {
        (per_proj & 127U) == 0U && (w.ne[0] & 127U) == 0U);
   return per_tensor || block128;
 }
+bool Fp8W8A8KOk(const execution::OperandFormat& w, std::uint64_t k) {
+  if (k == 0U) return true;
+  const bool per_tensor = w.stacked != 0U && (w.ne[1] % w.stacked) == 0U &&
+                          (w.ne[1] / w.stacked) == w.params.block_rows &&
+                          w.params.block_cols >= w.ne[0];
+  return (k & (per_tensor ? 63U : 127U)) == 0U;
+}
 bool Fp8NativeGemmTakes(const execution::CapabilityQuery& q) {
   constexpr std::uint32_t kTmaFp8 = execution::kHwFp8 | execution::kTma;
   return CompiledForBlockScaledMma(q.arch) && (q.features & kTmaFp8) == kTmaFp8 &&
@@ -1342,8 +1349,7 @@ bool AcceptsGroupedImpl(const execution::CapabilityQuery& q, bool allow_fp8_bf16
       allow_fp8_bf16_out && !bf16_x && bf16_out && (q.features & execution::kHwFp8) != 0U &&
       Fp8MmaImageSupported() && q.policy.options &&
       std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
-      w->params.fp8_inputs && Fp8Sm86DequantPipeFits(*w) &&
-      (w->ne[0] == 0 || (w->ne[0] & 127U) == 0U);
+      w->params.fp8_inputs && Fp8Sm86DequantPipeFits(*w) && Fp8W8A8KOk(*w, w->ne[0]);
   if ((bf16_x || bf16_out) && !AffineGroupedPipeFeatures(*w, q.features) &&
       !Nvfp4GroupedPipeFeatures(*w, q.features) && !fp8_bf16_out) {
     return false;
@@ -1461,7 +1467,7 @@ bool AcceptsGroupedFp8W8A8(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* ids = Operand(q, 2);
   if (!w || !ids || !w->params.fp8_inputs || !Fp8Sm86DequantPipeFits(*w)) return false;
-  if (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U) return false;
+  if (!Fp8W8A8KOk(*w, w->ne[0])) return false;
   if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
   return true;
 }
@@ -1476,7 +1482,7 @@ bool AcceptsGroupedGluFp8W8A8(const execution::CapabilityQuery& q) {
   if (!gate || !up || !ids || !gate->params.fp8_inputs || !up->params.fp8_inputs ||
       !Fp8Sm86DequantPipeFits(*gate))
     return false;
-  if (gate->ne[0] != 0 && (gate->ne[0] & 127U) != 0U) return false;
+  if (!Fp8W8A8KOk(*gate, gate->ne[0])) return false;
   if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
   return true;
 }
@@ -1550,8 +1556,7 @@ bool AcceptsGroupedCombineFp8W8A8(const execution::CapabilityQuery& q) {
   const auto* shared_gate = Operand(q, 5);
   const auto* out = Operand(q, execution::kOutputOperand);
   if (!w || !x || !ids || !weights) return false;
-  if (!w->params.fp8_inputs || !Fp8Sm86DequantPipeFits(*w) ||
-      (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U))
+  if (!w->params.fp8_inputs || !Fp8Sm86DequantPipeFits(*w) || !Fp8W8A8KOk(*w, w->ne[0]))
     return false;
   if (x->encoding != Encoding::kF32) return false;
   if (weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
@@ -2492,9 +2497,9 @@ Implementation Declaration(const Declared& d) {
   }
   if (d.bound.fp8_w8a8) {
     c.device.needs |= execution::kHwFp8;
-    c.shape.k_multiple = 128;
     if (d.bound.tmpl == Template::kGrouped || d.bound.tmpl == Template::kGroupedGlu ||
         d.bound.tmpl == Template::kGroupedCombine) {
+      c.shape.k_multiple = 64;
       c.shape.min_rows = kGroupedGluMinRows;
       c.accepts = d.bound.tmpl == Template::kGrouped
                       ? &AcceptsGroupedFp8W8A8
@@ -2503,6 +2508,7 @@ Implementation Declaration(const Declared& d) {
       c.row_invariant = false;
       c.priority = static_cast<std::uint16_t>(c.priority + 2U);
     } else {
+      c.shape.k_multiple = 128;
       c.shape.min_rows = kFp8W8A8MinRows;
       c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
                                                          : &AcceptsDequantGemmGluFp8W8A8;

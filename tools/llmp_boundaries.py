@@ -372,6 +372,11 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         5120: "shared-memory stage of 128 rows of kTileK + 8 elements (Q35PF)",
         0x64006400: "IEEE-754 F16x2 1024.0 magic constant for 4-bit nibble-to-F16 decode",
     },
+    # Pre-M4 A2: Bf16GroupedPipeKernel's shared-memory stage (128 rows of
+    # kBK + 8 = 40 padded BF16 elements for conflict-free ldmatrix.m8n8.x4).
+    "src/kernels/decode/decode_dense.cu": {
+        5120: "shared-memory stage of 128 rows of kBK + 8 elements (Bf16GroupedPipeKernel)",
+    },
     "src/kernels/ggml/fa2_prefill_kernels.cu": {102400: "100 KiB of shared memory a multiprocessor on sm_86 and sm_121 (the bands' devices), for the mask stage's occupancy check"},
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
     # infinities, the order-preserving sign flip, and codebook constants that

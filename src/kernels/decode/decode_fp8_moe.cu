@@ -63,7 +63,7 @@ __host__ __device__ __forceinline__ bool IsBlock128Operand(const Operand& w) {
 }
 
 __host__ __device__ __forceinline__ bool IsPerTensorOperand(const Operand& w) {
-  return w.rows_per_scale == w.scale_row_bytes && w.pad >= w.k && (w.k & 127U) == 0U;
+  return w.rows_per_scale == w.scale_row_bytes && w.pad >= w.k && (w.k & 63U) == 0U;
 }
 
 __host__ __device__ __forceinline__ bool Fp8MmaOperandFits(const Operand& w) {
@@ -423,7 +423,7 @@ __global__ void __launch_bounds__(256)
                                   std::uint32_t rows, std::uint32_t k,
                                   std::uint8_t* __restrict__ a_q, float* __restrict__ a_sc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  const std::uint32_t groups = k >> 7U;
+  const std::uint32_t groups = (k + 127U) >> 7U;
   const std::uint64_t total_groups = static_cast<std::uint64_t>(rows) * groups;
   const std::uint32_t warp_in_cta = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -435,8 +435,10 @@ __global__ void __launch_bounds__(256)
     const auto row = static_cast<std::uint32_t>(g / groups);
     const auto grp = static_cast<std::uint32_t>(g % groups);
     const std::uint32_t col = (grp << 7U) + (lane << 2U);
+    const bool in_k = col < k;
     const float4 v =
-        LoadFloat4(x + (static_cast<std::uint64_t>(row) * x_stride) + col, x_aligned16);
+        in_k ? LoadFloat4(x + (static_cast<std::uint64_t>(row) * x_stride) + col, x_aligned16)
+             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool bad = !(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w));
     const bool row_nan = __any_sync(0xFFFFFFFFU, bad);
     float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -448,7 +450,7 @@ __global__ void __launch_bounds__(256)
     std::uint32_t word = 0U;
     if (row_nan) {
       s = nanf("");
-    } else {
+    } else if (in_k) {
       const float inv_s = 1.0f / s;
       const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
           make_float2(v.x * inv_s, v.y * inv_s), __NV_SATFINITE, __NV_E4M3);
@@ -456,7 +458,9 @@ __global__ void __launch_bounds__(256)
           make_float2(v.z * inv_s, v.w * inv_s), __NV_SATFINITE, __NV_E4M3);
       word = static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
     }
-    *reinterpret_cast<std::uint32_t*>(a_q + (static_cast<std::uint64_t>(row) * k) + col) = word;
+    if (in_k) {
+      *reinterpret_cast<std::uint32_t*>(a_q + (static_cast<std::uint64_t>(row) * k) + col) = word;
+    }
     if (lane == 0U) {
       a_sc[g] = s;
     }
@@ -614,7 +618,7 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
     }
 
     const std::uint32_t steps = w.k / kFp8MoePipeBK;
-    const std::uint32_t grid_cols = w.k >> 7U;
+    const std::uint32_t grid_cols = (w.k + 127U) >> 7U;
     const bool per_tensor_w = IsPerTensorOperand(w);
     const bool per_tensor_w2 = kGlu ? IsPerTensorOperand(w2) : per_tensor_w;
     const bool w_aligned16 = ((reinterpret_cast<std::uintptr_t>(w.data) & 15U) == 0U) &&
@@ -717,7 +721,7 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
             *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
           }
         }
-        if ((st & 1U) == 1U) {
+        if ((st & 1U) == 1U || (st + 1U == steps)) {
           const std::uint32_t k_grp = st >> 1U;
           if (tid < kFp8MoePipeBN) {
             if (b_scale_base != nullptr) {
@@ -802,7 +806,7 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
           }
         }
 
-        if ((st & 1U) == 1U) {
+        if ((st & 1U) == 1U || (st + 1U == steps)) {
           const float* const sc_cur = sc_stage(cur);
           const float* const asc_cur = asc_stage(cur);
           float2 bsc[kNt];
@@ -1262,7 +1266,7 @@ Status LaunchFp8MmaGroupedW8A8(const Args& a, cudaStream_t s) {
         ((static_cast<std::uint64_t>(a.x_rows) * a.w.k) + 255ULL) & ~255ULL;
     auto* const q_dst = static_cast<std::uint8_t*>(a.prepared);
     auto* const sc_dst = reinterpret_cast<float*>(q_dst + q_bytes);
-    const std::uint64_t groups = static_cast<std::uint64_t>(a.x_rows) * (a.w.k >> 7U);
+    const std::uint64_t groups = static_cast<std::uint64_t>(a.x_rows) * ((a.w.k + 127U) >> 7U);
     const std::uint32_t q_blocks =
         static_cast<std::uint32_t>(std::min<std::uint64_t>((groups + 7ULL) / 8ULL, 65535ULL));
     if (q_blocks > 0U) {

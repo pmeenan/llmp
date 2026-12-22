@@ -16,12 +16,15 @@ namespace llmp::kernels::decode {
 
 // Transient scratch bytes required by LaunchFp8GroupedW8A8 /
 // LaunchFp8GroupedGluW8A8 for per-row per-128-group E4M3 activation
-// quantization (a_q [x_rows, k] + a_sc [x_rows, k / 128]).
-// Returns 0 if k is not a positive multiple of 128 or x_rows == 0.
+// quantization (a_q [x_rows, k] + a_sc [x_rows, ceil(k / 128)]).
+// Returns 0 if k is not a positive multiple of 64 or x_rows == 0.
+// (Block-128 weights additionally enforce k % 128 == 0 in Fp8MmaOperandFits;
+// per-tensor weights accept any 64-aligned K, handling the odd 64-elem tail.)
 constexpr std::uint64_t Fp8GroupedW8A8ScratchBytes(std::uint64_t x_rows, std::uint64_t k) {
-  if (x_rows == 0 || k == 0 || (k & 127U) != 0U) return 0U;
+  if (x_rows == 0 || k == 0 || (k & 63U) != 0U) return 0U;
   const std::uint64_t q_bytes = ((x_rows * k) + 255ULL) & ~255ULL;
-  const std::uint64_t sc_bytes = ((x_rows * (k >> 7U) * sizeof(float)) + 255ULL) & ~255ULL;
+  const std::uint64_t sc_bytes =
+      ((x_rows * ((k + 127ULL) >> 7U) * sizeof(float)) + 255ULL) & ~255ULL;
   return q_bytes + sc_bytes;
 }
 
