@@ -71,13 +71,13 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144); `done` (2026-12-20, `f86942a40`), see the [record](m6-record.md) | M5 |
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale HTTPS endpoint/serve & TLS CLI ergonomics, tag-triggered GitHub Actions release automation (GitHub Releases, signed Debian/Ubuntu `apt` repository, multi-arch Docker Hub/GHCR images), and clean-machine install verification (`0.x-beta`) | M6 |
-| Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3 & Nemotron 3 Nano 30B | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark@79cfc0c7` (EXL3 `mul1` `1.55 bpw` + adaptive `1.50 bpw` DSpark + BF16 Vision, `108.5 GiB` / `107.6 GiB` active weights, MIT), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), and `NVIDIA-Nemotron-3-Nano-30B-A3B` (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317`, 63.17 GB BF16 + archived official ModelOpt `NVFP4@6efb4a2a` 19.36 GB & `FP8@9bee1944` 32.70 GB companions, `nemotron_h` 52-layer Mamba-2/MoE/Attention), with quality verification and GB10 roofline optimization | M3.11 |
+| Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3, Nemotron 3 Nano 30B & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark@79cfc0c7` (EXL3 `mul1` `1.55 bpw` + adaptive `1.50 bpw` DSpark + BF16 Vision, `108.5 GiB` / `107.6 GiB` active weights, MIT), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), `NVIDIA-Nemotron-3-Nano-30B-A3B` (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317`, 63.17 GB BF16 + archived official ModelOpt `NVFP4@6efb4a2a` 19.36 GB & `FP8@9bee1944` 32.70 GB companions, `nemotron_h` 52-layer Mamba-2/MoE/Attention), and **FITQ (`Morrowmake/fitq` FITQ 1.0 & FITQ 2.0)** trellis quantization support (pulled forward from M9.5: spec/license audit, native `.fitq` + FITQ 2.0 `safetensors`/`fitq_manifest.json` import + branchless LUT-free decode kernels, `peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3ca` 4.0 bpw + DFlash2 6.0 bpw, `karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@2fbd9748` 3.25 bpw, and FITQ 2.0 `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-{4bpw@934a62a7,3bpw@06976b6e,K3.5@7d4ab381}`), with quality verification and GB10/`sm_86`/`sm_89` roofline optimization | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
 | M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
 | M9 Performance | D-036's benefit target on a library larger than memory; the remaining speculative and diffusion decoding | M7; M8 before exit |
-| M9.5 Universal modalities, 3D generation & FITQ | Remaining non-beta modalities split from M3.10 (D-144): Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` + NF4 + dynamic LoRA), 3D/4D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `grog3d`, Hunyuan3D, `apple/FLiTo`, `facebook/ActionMeshV2`), dense vision (SAM 2/3, depth, detection, pose), SVG/OCR, diarization/VAD, `ColQwen2`/`ColPali` MaxSim, talking-head & world-model video, `LLaDA`/`Dream` diffusion LLMs, matting, music/SFX & stems, duplex voice WebSocket, extended codecs/containers, time-series/tabular/VLA/molecular, and FITQ audit | M3.11 (independent of two-Spark track; required before M10 GA) |
+| M9.5 Universal modalities & 3D generation | Remaining non-beta modalities split from M3.10 (D-144; FITQ moved forward to Pre-M4, 2026-12-22): Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` + NF4 + dynamic LoRA), 3D/4D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `grog3d`, Hunyuan3D, `apple/FLiTo`, `facebook/ActionMeshV2`), dense vision (SAM 2/3, depth, detection, pose), SVG/OCR, diarization/VAD, `ColQwen2`/`ColPali` MaxSim, talking-head & world-model video, `LLaDA`/`Dream` diffusion LLMs, matting, music/SFX & stems, duplex voice WebSocket, extended codecs/containers, and time-series/tabular/VLA/molecular | M3.11 (independent of two-Spark track; required before M10 GA) |
 | M10 Product and release | Dashboard, remaining API scope (full Ollama chat/generate profile, MCP management, embeddings/rerankers), GA hardening of OCI/apt distribution, first tagged 0.x GA release | M9, M9.5 |
 
 How to read the milestones below:
@@ -397,10 +397,11 @@ verification.
   - Cleaned temporary `spark-b:~/src/llmp-m311-b1` & slice job records and trimmed 49.4 GiB via `sudo fstrim -v /`.
 - **Remaining before marking M3.11 `done` (owner-gated):** real systemd host packaged-service acceptance (`llmp.service` quickstart over loopback + Tailscale, A→B→A switching, unmodified client runs including OpenCode `experimental.image_generate`, `llmp service reload|restart|update` drain/rollback), and owner review, push of `main`, and signed `0.x-beta` release tag (D-075).
 
-## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro & EXL3 1.55 bpw), Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3 & Nemotron 3 Nano 30B  `pending`
+## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro & EXL3 1.55 bpw), Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3, Nemotron 3 Nano 30B & FITQ  `pending`
 
-Goal: bring up five new frontier single-Spark models ahead of M4's two-Spark
-sharding, landing shared backbones and infrastructure reused by M4:
+Goal: bring up five new frontier single-Spark models and FITQ trellis
+quantization support ahead of M4's two-Spark sharding, landing shared
+backbones, quantization infrastructure, and kernels reused by M4:
 
 1. **`DeepSeek-V4.1-Flash-1214`** on a **single 128 GB DGX Spark** using both:
    - `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (`8ad7784b`, ~90.6 GiB
@@ -482,6 +483,44 @@ sharding, landing shared backbones and infrastructure reused by M4:
    (19.36 GB, ModelOpt `NVFP4` `group_size: 16` with attention/conv1d/selected
    Mamba layers excluded) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee1944`
    (32.70 GB, ModelOpt `FP8`).
+6. **FITQ ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 1.0 & FITQ 2.0)
+   trellis quantization** (*pulled forward from M9.5, owner direction
+   2026-12-22*):
+   - **FITQ 1.0** (`FORMAT.md`, container v1, `meta.snapshot = "1.0"`, magic
+     `FITQ`; code/C99 reference decoder Apache-2.0, spec & §6.8 test vectors
+     CC BY 4.0 — core-compatible under D-003/D-017) defines 7 unified `V=4`
+     phase-4 trellis codes (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`,
+     branchless LUT-free decode into 8-bit integer arithmetic) across 6 storage
+     kinds (`packed` 16×16 tiles, `plain8`, `int8row`, `packedrow`, `exact`,
+     `signs`) with Hadamard block rotations (`rot_in`/`rot_out`) and
+     self-verifying headers (`weights_sha256`, `meta.source_files`).
+   - **FITQ 2.0** ([`tpurtell/cuteafd`](https://github.com/tpurtell/cuteafd),
+     MIT): stores packed trellis codes (`fq2p5`, `fq3p5`, `fq4p5`, `fq6`) with
+     input signs (±1), FP32 row scales, and 128-wide rotations inside standard
+     `.safetensors` shards described by `fitq_manifest.json` (plus optional
+     `cuteafd.json` and `reply-ref-*.safetensors`).
+   - Audit both revisions and add native import + GPU decode/GEMM kernels
+     validated on five archived checkpoints:
+     - `peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3ca` (30.66 GB, Apache 2.0, FITQ
+       1.0): `Qwen4-35B-A3B-FITQ-4.0bpw/model.fitq` (30.17 GB, 4.0 bpw with
+       built-in MTP draft head and 10.56 GB 4-bit n-gram PLE table;
+       creator-reported mean KL divergence `0.0372` vs BF16) +
+       `Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw/drafter.fitq` (455.7 MB, 6.00 bpw
+       DFlash2 drafter from `RadixArk/Qwen4-35B-A3B-Dflash2`).
+     - `karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@2fbd9748` (106.78 GB,
+       `qwen-community-1.0`, `license: other` — recorded per D-087, FITQ 1.0):
+       hardware-portable `3.25 bpw` `model.fitq` (106.75 GB) of
+       `Qwen/Qwen3.8-Flash-Next` (sized for hybrid 2× 12 GiB / 256k `q8` KV,
+       and single-Spark resident on a 128 GB DGX Spark).
+     - `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw@934a62a7` (41.49 GB, Apache
+       2.0, FITQ 2.0): 11 safetensors shards, routed experts half `fq3p5` / half
+       `fq4p5` (4.0 bpw), `fq6` dense core + `lm_head`, source BF16 vision/PLE.
+     - `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw@06976b6e` (37.36 GB, Apache
+       2.0, FITQ 2.0): 10 safetensors shards, routed experts half `fq2p5` / half
+       `fq3p5` (3.0 bpw), `fq6` dense core + `lm_head`, source BF16 vision/PLE.
+     - `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5@7d4ab381` (39.42 GB, Apache
+       2.0, FITQ 2.0): 10 safetensors shards, all routed experts `fq3p5` (3.5
+       bpw), `fq6` dense core + `lm_head`, source BF16 vision/PLE.
 
 **Entry:** M3.11 exit (`M3.11 → Pre-M4 → M4`).
 
@@ -507,8 +546,12 @@ sharding, landing shared backbones and infrastructure reused by M4:
 - [ ] **5. Nemotron-Labs Cascade-3 (`Nemotron-Labs-Cascade-3-30B-A3B`) & Nemotron 3 Nano (`NVIDIA-Nemotron-3-Nano-30B-A3B`) bring-up:**
   - Verify `nemotron_h` (`src/spec/mappings/nemotron_h.cc`) import, serving, ChatML `<think>...</think>` (`enable_thinking` / `truncate_history_thinking`, `nano_v3` reasoning), and `qwen3_coder` tool-call parsing across both 52-layer `nemotron_h` models: `nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672` (BF16, 1M context) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-{BF16@bf77c317,NVFP4@6efb4a2a,FP8@9bee1944}`.
   - Explore and archive the best calibrated quantized checkpoint(s) (e.g., official/community NVFP4, GGUF, EXL3, or MLX) and any compatible speculative drafter for Cascade-3 once available (and evaluate community GGUF/MLX/EAGLE3 companions for Nemotron 3 Nano), and qualify alongside the archived checkpoints.
-- [ ] **6. Independent-reference quality & roofline verification:**
-  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` and `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video), and vLLM on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (BF16 + any archived quants) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B` (BF16, NVFP4, FP8), solo and batched, and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
+- [ ] **6. FITQ ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 1.0 & FITQ 2.0) format audit, native importer & decode kernels (pulled forward from M9.5, 2026-12-22):**
+  - Audit FITQ 1.0 (`FORMAT.md`, container v1, `meta.snapshot = "1.0"`; Apache-2.0 code/C99 reference decoder + CC BY 4.0 spec/§6.8 test vectors under D-003/D-017) — self-verifying header (`weights_sha256`, `meta.source_files`), all 6 storage kinds (`packed`, `plain8`, `int8row`, `packedrow`, `exact`, `signs`), all 7 trellis codes (`t2`/`t2p5`/`t3`/`t3p5`/`t4`/`t5`/`t6`), Hadamard block rotations (`rot_in`/`rot_out`), and §6.8 / `vectors/` conformance vectors — plus FITQ 2.0 (`tpurtell/cuteafd`, MIT; `fitq_manifest.json` + `.safetensors` shards, `fq2p5`/`fq3p5`/`fq4p5`/`fq6` codes, 128-wide rotations, FP32 row scales).
+  - Add native FITQ 1.0 (`.fitq`) and FITQ 2.0 (`fitq_manifest.json` + `.safetensors`) container parsing in `llmp import` (and `.fitq` / FITQ 2.0 variant detection in `tools/llmp_archive.py`), preserving source weights without widening (D-108) and supporting per-expert routed records, embedded `packedrow` or source-BF16 n-gram PLE tables, `int8row`/`exact` vision towers, and bundled/standalone MTP/DFlash2 drafters.
+  - Implement shared branchless LUT-free FITQ 1.0 and FITQ 2.0 decode/GEMM kernels (A16 and A8 paths, capability-gated across GB10, `sm_86`, and `sm_89`) and bring up `peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3ca` (4.0 bpw + built-in MTP + 6.00 bpw DFlash2), `karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@2fbd9748` (3.25 bpw), and `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-{4bpw@934a62a7,3bpw@06976b6e,K3.5@7d4ab381}`.
+- [ ] **7. Independent-reference quality & roofline verification:**
+  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` and `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video), vLLM on `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (BF16 + any archived quants) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B` (BF16, NVFP4, FP8), and `Morrowmake/fitq` conformance vectors + Project Maya / CuteAFD FITQ references on `peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3ca`, `karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@2fbd9748`, and `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-{4bpw@934a62a7,3bpw@06976b6e,K3.5@7d4ab381}`, solo and batched, and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
 
 ## M4 — Two-Spark fast full swap  `pending`
 
@@ -1434,13 +1477,14 @@ partial-retention benefit workload are pinned before acceptance runs
   moved to M9 passes: repeated speculation keeps its full peak in `J` or
   the owning phase.
 
-## M9.5 — Universal modalities, 3D generation & FITQ  `pending`
+## M9.5 — Universal modalities & 3D generation  `pending`
 
 Goal: extend llmpalooza's shared component engine, importers, routes, and
 transports across every remaining AI modality, input and output format, running
-natively on GB10 without Python in the hot path, plus the FITQ trellis
-quantization audit (split from M3.10 on 2026-12-09 per D-144 so the single-Spark
-beta ships with the text LLM fleet without waiting on long-tail modalities).
+natively on GB10 without Python in the hot path (split from M3.10 on 2026-12-09
+per D-144 so the single-Spark beta ships with the text LLM fleet without
+waiting on long-tail modalities; FITQ was pulled forward to Pre-M4 on
+2026-12-22).
 
 **Entry:** M3.11 exit (independent of the two-Spark M4/M6a/M8 track; required
 before M10 GA). Checkpoints and licenses are audited at entry (note:
@@ -1468,7 +1512,7 @@ D-002/D-009).
   - **High-res foreground matting & alpha extraction:** `BiRefNet` / `RMBG-2.0` — multi-scale high-resolution matting decoders producing 4-channel RGBA / alpha-matte outputs (paired with bucket 2's alpha-channel image/video containers).
 - [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
 - [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
-- [ ] **4. FITQ (`Morrowmake/fitq`):** Audit open spec, license (D-003/D-017), container layout, conformance vectors, and checkpoint ecosystem; if approved, add native import + branchless LUT-free decode kernels and qualify on GB10 and RTX 3080 Ti.
+- *(Moved to Pre-M4 on 2026-12-22: FITQ `Morrowmake/fitq` audit, native import, and decode kernels.)*
 
 **Exit criteria:**
 
