@@ -2824,6 +2824,22 @@ target_link_libraries(nemochonk_d1_test PRIVATE llmp_tokenizer llmp_chat llmp_im
                                                 llmp_reference_kernels llmp_json llmp_base)
 llmp_gtest(nemochonk_d1_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Pre-M4 Stream D, Chunk D2: shared NemoChonk components (wide.read/write,
+# shortcut latent ffn.moe + clamped relu2, rectangular Householder-3
+# attention.gdn + norm_before_gate=false + FP32 ReplaySSM, attention.dsa with
+# UE8M0 ceiling scales + affine LayerNorm) and PackMxfp4Block import route.
+add_executable(nemochonk_d2_test nemochonk_d2_test.cc)
+target_link_libraries(nemochonk_d2_test PRIVATE llmp_components llmp_import llmp_ir llmp_base)
+llmp_gtest(nemochonk_d2_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+if(LLMP_CUDA)
+  add_executable(nemochonk_d2_gpu_test nemochonk_d2_gpu_test.cc)
+  target_include_directories(nemochonk_d2_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(nemochonk_d2_gpu_test PRIVATE llmp_ggml_kernels llmp_base)
+  llmp_gpu_gtest(nemochonk_d2_gpu_test DISCRETE ALL)
+endif()
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

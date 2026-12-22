@@ -3976,32 +3976,27 @@ TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
     ASSERT_TRUE(has_ref) << def->kind << " v" << def->version
                          << " is missing a scalar CPU reference function";
 
-    const auto tok_it =
-        std::ranges::find_if(token_recipes, [&](const test_catalog::CatalogTokenRecipe& r) {
-          return r.kind == def->kind && r.version == def->version;
-        });
-    const auto spa_it =
-        std::ranges::find_if(spatial_recipes, [&](const test_catalog::CatalogSpatialRecipe& r) {
-          return r.kind == def->kind && r.version == def->version;
-        });
-    ASSERT_TRUE(tok_it != token_recipes.end() || spa_it != spatial_recipes.end())
-        << def->kind << " v" << def->version
-        << " is not covered by CatalogTokenRecipes() or CatalogSpatialRecipes()";
-
-    if (tok_it != token_recipes.end()) {
-      ASSERT_FALSE(tok_it->cases.empty());
-      for (const auto& tc : tok_it->cases) {
+    bool covered = false;
+    for (const auto& r : token_recipes) {
+      if (r.kind != def->kind || r.version != def->version) continue;
+      covered = true;
+      ASSERT_FALSE(r.cases.empty());
+      for (const auto& tc : r.cases) {
         SCOPED_TRACE(tc.label);
         test_catalog::RunCatalogTokenCpuCase(tc);
       }
     }
-    if (spa_it != spatial_recipes.end()) {
-      ASSERT_FALSE(spa_it->cases.empty());
-      for (const auto& sc : spa_it->cases) {
+    for (const auto& r : spatial_recipes) {
+      if (r.kind != def->kind || r.version != def->version) continue;
+      covered = true;
+      ASSERT_FALSE(r.cases.empty());
+      for (const auto& sc : r.cases) {
         SCOPED_TRACE(sc.label);
         test_catalog::RunCatalogSpatialCpuCase(sc);
       }
     }
+    ASSERT_TRUE(covered) << def->kind << " v" << def->version
+                         << " is not covered by CatalogTokenRecipes() or CatalogSpatialRecipes()";
   }
 }
 

@@ -57,11 +57,49 @@
 #include "components/spatial.h"
 #include "components/spatial_stream.h"
 #include "components/step.h"
+#include "format/encoding.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 
 namespace llmp::components {
 namespace moe {
+
+namespace {
+float RoundBf16Val(float x) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  if ((bits & 0x7F800000U) == 0x7F800000U) {
+    if ((bits & 0x007FFFFFU) != 0U) bits |= 0x00400000U;
+    bits &= 0xFFFF0000U;
+  } else {
+    bits = (bits + (0x00007FFFU + ((bits >> 16U) & 1U))) & 0xFFFF0000U;
+  }
+  float out = 0.0F;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+double ClampedRelu2Of(double x, float clamp_scale) {
+  if (clamp_scale > 0.0F) {
+    const float clamped = clamp_scale * std::tanh(static_cast<float>(x) / clamp_scale);
+    x = static_cast<double>(RoundBf16Val(clamped));
+  }
+  const double r = std::max(0.0, x);
+  return r * r;
+}
+
+ir::TensorId EmitClampedRelu2(ir::Builder& b, ir::TensorId u, float clamp_scale) {
+  if (clamp_scale > 0.0F) {
+    // Use Scale -> Tanh -> Scale (matching blocks.cc softcap) so CUDA lowers cleanly.
+    u = b.Scale(u, 1.0F / clamp_scale);
+    u = b.Unary(u, ir::UnaryFn::kTanh);
+    u = b.Scale(u, clamp_scale);
+    u = b.Convert(b.Convert(u, format::Encoding::kBF16), format::Encoding::kF32);
+  }
+  const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
+  return b.Mul(r, r);
+}
+}  // namespace
 
 ir::TensorId EmitGlu(ir::Builder& b, ir::TensorId h, ir::TensorId gate, ir::TensorId up,
                      ir::TensorId down, ir::GluKind kind, float limit, std::uint64_t hidden) {
@@ -303,8 +341,7 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
   if (p.relu2) {
     if (p.ungated) {
       const ir::TensorId u = scaled(defs::LinearId(b, up, in, routed.ids, p.hidden), up_scale);
-      const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-      act = b.Mul(r, r);
+      act = EmitClampedRelu2(b, u, p.clamp_scale);
     } else {
       ir::TensorId g{};
       ir::TensorId u{};
@@ -395,8 +432,7 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
             su += static_cast<double>(up[(urow * w) + k]) * (x[k] * in_weight);
           }
           if (!up_scale.empty()) su *= static_cast<double>(up_scale[e]);
-          const double r = std::max(0.0, su);
-          uv[j] = r * r;
+          uv[j] = ClampedRelu2Of(su, p.clamp_scale);
         }
       } else {
         for (std::uint64_t j = 0; j < f; ++j) {
@@ -562,6 +598,13 @@ constexpr std::array kParams{
     // Scales the MoE output before the residual add (uP / Granite
     // residual_scale); 1.0 is a no-op (no node emitted).
     Real("residual_scale", 1.0),
+    // Tanh-clamped squared ReLU scale (e.g. 16.0 for NemoChonk); 0.0 = unclamped.
+    Real("clamp_scale", 0.0),
+    // Post-reduction RMSNorm on the latent vector before latent_out (NemoChonk).
+    Flag("latent_rms_norm"),
+    // Route and feed latent_in/routed experts from Fragment::carry (pre-mixer
+    // shortcut) while the shared expert reads the post-mixer stream.
+    Flag("shortcut_routed"),
 };
 
 enum : std::uint16_t {
@@ -592,6 +635,7 @@ enum : std::uint16_t {
   kDownExpertsBias,
   kImageRouter,
   kImageRouterBias,
+  kLatentNorm,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm",
@@ -645,17 +689,18 @@ constexpr std::array kRoles{
         .name = "down_experts_bias", .encodings = defs::kBiasEncodings, .small_parameter = true},
     WeightRole{.name = "image_router"},
     WeightRole{.name = "image_router_bias", .encodings = defs::kNormEncodings, .f32_read = true},
+    WeightRole{.name = "latent_norm", .encodings = defs::kNormEncodings, .f32_read = true},
 };
 
 struct Dims {
   std::uint64_t width, hidden, experts, used, expert_hidden, latent_dim;
   bool parallel, pre, normed, rms_router, normalize, expert_scales, stacked, gate_scale, up_scale,
       down_scale, shared_gate, ungated, relu2, router_bias, scale_expert_input, expert_bias,
-      swiglu_oai, dual_router;
+      swiglu_oai, dual_router, latent_rms_norm, shortcut_routed;
   ir::GluKind kind;
   float eps;
   ir::RouteKind route;
-  float route_scale, limit, shared_limit;
+  float route_scale, limit, shared_limit, clamp_scale;
   bool router_f32;
   float gate_softcap, up_softcap;
   std::uint8_t n_group, topk_group;
@@ -701,12 +746,15 @@ Dims DimsOf(const Instance& in) {
           .expert_bias = p.Flag("expert_bias"),
           .swiglu_oai = act == "swiglu_oai",
           .dual_router = p.Flag("dual_router"),
+          .latent_rms_norm = p.Flag("latent_rms_norm"),
+          .shortcut_routed = p.Flag("shortcut_routed"),
           .kind = GluKindOf(act),
           .eps = F32(p.Real("eps")),
           .route = RouteKindOf(p.Name("router")),
           .route_scale = F32(p.Real("route_scale")),
           .limit = F32(p.Real("limit")),
           .shared_limit = F32(p.Real("shared_limit")),
+          .clamp_scale = F32(p.Real("clamp_scale")),
           .router_f32 = p.Flag("router_f32"),
           .gate_softcap = F32(p.Real("gate_softcap")),
           .up_softcap = F32(p.Real("up_softcap")),
@@ -761,6 +809,16 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.relu2 && (in.params.Given("limit") || in.params.Given("shared_limit"))) {
     return std::unexpected("relu2 activation does not admit clamp limits");
   }
+  if (d.clamp_scale < 0.0F || (d.clamp_scale > 0.0F && (!d.relu2 || !d.ungated))) {
+    return std::unexpected("clamp_scale applies to ungated relu2 activation only and must be >= 0");
+  }
+  if (d.latent_rms_norm && d.latent_dim == 0) {
+    return std::unexpected("latent_rms_norm requires latent_dim > 0");
+  }
+  if (d.shortcut_routed && (d.parallel || d.dual_router)) {
+    return std::unexpected(
+        "shortcut_routed is incompatible with parallel placement or dual_router");
+  }
   if (!(d.route_scale > 0.0F)) return std::unexpected("a route scale above zero");
   const bool softcapped = in.params.Name("activation") == "silu_softcap";
   if (softcapped != (d.gate_softcap > 0.0F && d.up_softcap > 0.0F) ||
@@ -779,6 +837,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.latent_dim > 0) {
     out.push_back(Role(kLatentIn, {w, d.latent_dim}));
     out.push_back(Role(kLatentOut, {d.latent_dim, w}));
+    if (d.latent_rms_norm) out.push_back(Role(kLatentNorm, {d.latent_dim}));
   }
   if (d.hidden > 0) {
     if (!d.ungated) out.push_back(Role(kGate, {w, d.hidden}));
@@ -857,6 +916,7 @@ constexpr std::array kExpertRoles{RoleSplit{.role = kGateUpExperts, .dim = 2},
                                   RoleSplit{.role = kRouterBias, .dim = 0xFF},
                                   RoleSplit{.role = kLatentIn, .dim = 0xFF},
                                   RoleSplit{.role = kLatentOut, .dim = 0xFF},
+                                  RoleSplit{.role = kLatentNorm, .dim = 0xFF},
                                   RoleSplit{.role = kImageRouter, .dim = 0xFF},
                                   RoleSplit{.role = kImageRouterBias, .dim = 0xFF}};
 constexpr std::array kSplits{SplitOption{
@@ -882,7 +942,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return parameters.Norm(role);
     }
     if (role == kRouterScale || role == kExpertScale || role == kRouterBias ||
-        role == kSharedGate || role == kImageRouterBias) {
+        role == kSharedGate || role == kImageRouterBias || role == kLatentNorm) {
       return parameters.Get(role);
     }
     return f.Weight(role);
@@ -899,6 +959,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (!hashed.valid()) return std::unexpected("a hash router without its side input");
   }
   const ir::TensorId in = d.pre ? norm(x, kNorm) : x;
+  if (d.shortcut_routed && !f.carry.valid()) {
+    return std::unexpected("shortcut_routed MoE requires valid pre-mixer carry");
+  }
+  const ir::TensorId route_src = d.shortcut_routed ? f.carry : in;
   // In parallel placement, emit the dense branch's pre-norm right beside the
   // router's norm on the same stream x so lowering can fuse both norms with
   // the preceding post-attention residual add in one pass.
@@ -943,21 +1007,21 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                      .scale = d.route_scale});
     routed = {.ids = out[0], .weights = out[1]};
   } else {
-    routed = moe::EmitRouter(b, in, w(kRouter), d.rms_router ? w(kRouterScale) : ir::TensorId{},
-                             {.experts = static_cast<std::uint32_t>(d.experts),
-                              .used = static_cast<std::uint32_t>(d.used),
-                              .normalize = d.normalize,
-                              .eps = d.eps,
-                              .rms_input = d.rms_router,
-                              .kind = d.route,
-                              .route_scale = d.route_scale,
-                              .f32 = d.router_f32,
-                              .n_group = d.n_group,
-                              .topk_group = d.topk_group},
-                             (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias)
-                                 ? w(kRouterBias)
-                                 : ir::TensorId{},
-                             hashed);
+    routed = moe::EmitRouter(
+        b, route_src, w(kRouter), d.rms_router ? w(kRouterScale) : ir::TensorId{},
+        {.experts = static_cast<std::uint32_t>(d.experts),
+         .used = static_cast<std::uint32_t>(d.used),
+         .normalize = d.normalize,
+         .eps = d.eps,
+         .rms_input = d.rms_router,
+         .kind = d.route,
+         .route_scale = d.route_scale,
+         .f32 = d.router_f32,
+         .n_group = d.n_group,
+         .topk_group = d.topk_group},
+        (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias)
+                                                                       : ir::TensorId{},
+        hashed);
   }
   ir::TensorId expert_gate;
   if (d.stacked) {
@@ -974,9 +1038,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   } else if (d.down_scale) {
     expert_scale = w(kDownScale);
   }
-  const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : in;
+  const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : route_src;
   const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
-  const ir::TensorId reduced_raw = moe::EmitExperts(
+  ir::TensorId reduced_raw = moe::EmitExperts(
       b, expert_in, routed, expert_gate, expert_up, w(kDownExperts), expert_scale,
       {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
        .hidden = d.expert_hidden,
@@ -988,11 +1052,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
        .scale_expert_input = d.scale_expert_input,
        .swiglu_oai = d.swiglu_oai,
        .gate_softcap = d.gate_softcap,
-       .up_softcap = d.up_softcap},
+       .up_softcap = d.up_softcap,
+       .clamp_scale = d.clamp_scale},
       d.gate_scale ? w(kGateScale) : ir::TensorId{}, d.up_scale ? w(kUpScale) : ir::TensorId{},
       d.expert_bias ? w(kGateExpertsBias) : ir::TensorId{},
       d.expert_bias ? w(kUpExpertsBias) : ir::TensorId{},
       d.expert_bias ? w(kDownExpertsBias) : ir::TensorId{});
+  if (d.latent_rms_norm) {
+    reduced_raw = norm(reduced_raw, kLatentNorm);
+  }
   const ir::TensorId reduced =
       d.latent_dim > 0 ? defs::Linear(b, w(kLatentOut), reduced_raw, d.width) : reduced_raw;
   if (!d.parallel) {
@@ -1005,8 +1073,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (d.relu2) {
         if (d.ungated) {
           const ir::TensorId u = defs::Linear(b, w(kUp), in, d.hidden);
-          const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-          shared = defs::Linear(b, w(kDown), b.Mul(r, r), d.width);
+          shared = defs::Linear(b, w(kDown), moe::EmitClampedRelu2(b, u, d.clamp_scale), d.width);
         } else {
           const ir::TensorId g = defs::Linear(b, w(kGate), in, d.hidden);
           const ir::TensorId u = defs::Linear(b, w(kUp), in, d.hidden);
@@ -1112,9 +1179,14 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const std::vector<double> in_normed = d.pre ? normed(io.stream, kNorm) : std::vector<double>{};
   const std::span<const double> in_ref =
       d.pre ? std::span<const double>(in_normed) : std::span<const double>(io.stream);
+  if (d.shortcut_routed && io.carry.size() != d.width * io.rows()) {
+    return std::unexpected("shortcut_routed moe reference: carry shape mismatch");
+  }
+  const std::span<const double> route_ref =
+      d.shortcut_routed ? std::span<const double>(io.carry) : in_ref;
 
   moe::RoutedRef routed = moe::RouterReference(
-      in_ref, d.width, w(kRouter), d.rms_router ? w(kRouterScale) : std::span<const float>{},
+      route_ref, d.width, w(kRouter), d.rms_router ? w(kRouterScale) : std::span<const float>{},
       {.experts = static_cast<std::uint32_t>(d.experts),
        .used = static_cast<std::uint32_t>(d.used),
        .normalize = d.normalize,
@@ -1161,7 +1233,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const std::vector<double> routed_normed =
       d.parallel ? normed(io.stream, kRoutedNorm) : std::vector<double>{};
   const std::span<const double> routed_in =
-      d.parallel ? std::span<const double>(routed_normed) : in_ref;
+      d.parallel ? std::span<const double>(routed_normed) : route_ref;
   std::vector<double> latent_in_buf;
   std::span<const double> expert_in = routed_in;
   if (d.latent_dim > 0) {
@@ -1195,12 +1267,16 @@ std::expected<void, std::string> Reference(RefIO& io) {
        .scale_expert_input = d.scale_expert_input,
        .swiglu_oai = d.swiglu_oai,
        .gate_softcap = d.gate_softcap,
-       .up_softcap = d.up_softcap},
+       .up_softcap = d.up_softcap,
+       .clamp_scale = d.clamp_scale},
       d.gate_scale ? w(kGateScale) : std::span<const float>{},
       d.up_scale ? w(kUpScale) : std::span<const float>{},
       d.expert_bias ? w(kGateExpertsBias) : std::span<const float>{},
       d.expert_bias ? w(kUpExpertsBias) : std::span<const float>{},
       d.expert_bias ? w(kDownExpertsBias) : std::span<const float>{});
+  if (d.latent_rms_norm) {
+    RmsRows(reduced_raw, d.latent_dim, d.eps, w(kLatentNorm));
+  }
   std::vector<double> reduced =
       d.latent_dim > 0 ? defs::Product(w(kLatentOut), d.latent_dim, d.width, reduced_raw)
                        : std::move(reduced_raw);
@@ -1215,8 +1291,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const std::vector<double> u = defs::Product(w(kUp), d.width, d.hidden, sin);
         std::vector<double> sq(u.size());
         for (std::size_t i = 0; i < u.size(); ++i) {
-          const double r = std::max(0.0, u[i]);
-          sq[i] = r * r;
+          sq[i] = moe::ClampedRelu2Of(u[i], d.clamp_scale);
         }
         shared = defs::Product(w(kDown), d.hidden, d.width, sq);
       } else {

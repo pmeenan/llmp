@@ -138,6 +138,8 @@ if(LLMP_CUDA)
   # Block-quantized KV caches (kv_quant.h): the quantized vector attention
   # and the quantizing cache stores.
   target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu kv_fp8.cu)
+  # Multi-stream wide residuals, rectangular Householder-N GDP, and DSA sparse MQA kernels.
+  target_sources(llmp_ggml_objects PRIVATE wide_residual.cu gdp_householder.cu dsa_ops.cu)
   target_include_directories(llmp_ggml_objects SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   # CUTLASS's NVFP4 grouped GEMM for the routed experts (moe_cutlass.h) and
@@ -232,6 +234,8 @@ if(LLMP_CUDA)
                    set_rows_group.h set_rows_group.cc set_rows_group.cu
                    kv_quant.h kv_quant.cc kv_quant.cuh kv_quant_store.cu kv_quant_rope.cu
                    kv_fp8.h kv_fp8.cc kv_fp8.cu
+                   wide_residual.h wide_residual.cu gdp_householder.h gdp_householder.cu
+                   dsa_ops.h dsa_ops.cu
                    fattn_vec_plan.h fattn_vec_quant.cu
                    ds4_attention.h ds4_attention.cu
                    ds4_attention_core.cuh ds4_attention_core.json

@@ -92,8 +92,29 @@ constexpr std::array kParams{
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
     ParamSpec{.name = "k_heads", .type = ParamType::kInt, .least = 1, .most = 1024},
     ParamSpec{.name = "v_heads", .type = ParamType::kInt, .least = 1, .most = 1024},
-    // A head's key and value width.
+    // A head's key width (and value width when v_head_dim is omitted).
     ParamSpec{.name = "head_dim", .type = ParamType::kInt, .least = 1, .most = 1024},
+    // Optional value head width for rectangular state [head_dim, v_head_dim] (0: head_dim).
+    ParamSpec{.name = "v_head_dim",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1024,
+              .fallback = 0},
+    // Number of sequential Householder rank-1 delta updates per token (1: GDN; 3: GDP).
+    ParamSpec{.name = "num_householder",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 8,
+              .fallback = 1},
+    // Output gate ordering: true = RMSNorm(o) * w * gate(z); false = RMSNorm(o * gate(z)) * w.
+    ParamSpec{.name = "norm_before_gate",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 1.0},
     // Source logarithmic A: compute -exp(A_log) in transient graph storage.
     ParamSpec{.name = "a_log",
               .type = ParamType::kBool,
@@ -181,24 +202,34 @@ constexpr std::array kRoles{
 };
 
 struct Dims {
-  std::uint64_t width, hk, hv, d, conv;
+  std::uint64_t width, hk, hv, d, dv, hh, conv;
   float eps;
+  bool norm_before_gate;
   std::string_view placement;
   format::Encoding state;  // the recurrent state's stored encoding (F32, F16, or Q16_0)
   std::uint64_t state_cell_bytes() const {
-    if (state == format::Encoding::kQ16_0) return (d * d * hv / 128) * 260;
-    return d * d * hv * (state == format::Encoding::kF16 ? 2 : 4);
+    if (state == format::Encoding::kQ16_0) return (d * dv * hv / 128) * 260;
+    return d * dv * hv * (state == format::Encoding::kF16 ? 2 : 4);
   }
-  std::uint64_t channels() const { return (2 * hk * d) + (hv * d); }
+  std::uint64_t qk_channels() const { return hk * d; }
+  std::uint64_t k_hh_channels() const { return hk * hh * d; }
+  std::uint64_t v_hh_channels() const { return hv * hh * dv; }
+  std::uint64_t beta_width() const { return hv * hh; }
+  std::uint64_t channels() const { return qk_channels() + k_hh_channels() + v_hh_channels(); }
+  bool is_standard() const { return hh == 1 && dv == d; }
 };
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
   const std::uint64_t d = static_cast<std::uint64_t>(p.Int("head_dim"));
+  const std::uint64_t raw_dv = static_cast<std::uint64_t>(p.Int("v_head_dim"));
+  const std::uint64_t dv = raw_dv > 0 ? raw_dv : d;
+  const std::uint64_t hh = static_cast<std::uint64_t>(p.Int("num_householder"));
   const bool explicit_enc = p.Given("state_encoding");
   const std::string_view enc = p.Name("state_encoding");
   format::Encoding state = format::Encoding::kF32;
   if (!explicit_enc) {
-    state = (d % 128 == 0) ? format::Encoding::kQ16_0 : format::Encoding::kF32;
+    state =
+        (d % 128 == 0 && dv == d && hh == 1) ? format::Encoding::kQ16_0 : format::Encoding::kF32;
   } else if (enc == "f16") {
     state = format::Encoding::kF16;
   } else if (enc == "q16_0") {
@@ -208,8 +239,11 @@ Dims DimsOf(const Instance& in) {
           .hk = static_cast<std::uint64_t>(p.Int("k_heads")),
           .hv = static_cast<std::uint64_t>(p.Int("v_heads")),
           .d = d,
+          .dv = dv,
+          .hh = hh,
           .conv = static_cast<std::uint64_t>(p.Int("conv")),
           .eps = F32(p.Real("eps")),
+          .norm_before_gate = p.Flag("norm_before_gate"),
           .placement = p.Name("placement"),
           .state = state};
 }
@@ -238,15 +272,75 @@ ir::TensorId GroupedKeys(ir::Builder& b, ir::TensorId t, const Dims& d, std::uin
 // recurrence's new state is stored back by its cache store, rounded to the
 // state's encoding once a pass.
 ir::TensorId Widened(ir::Builder& b, ir::TensorId state, const Dims& d) {
-  const ir::TensorId shaped = b.Reshape(state, Shape({d.d, d.d, d.hv, 1}));
+  const ir::TensorId shaped = b.Reshape(state, Shape({d.d, d.dv, d.hv, 1}));
   return d.state == format::Encoding::kF32 ? shaped : b.Convert(shaped, format::Encoding::kF32);
+}
+
+// Runs the Householder-`hh` gated delta recurrence per token in strictly FP32:
+// decay `exp(g)` is applied ONCE per token before `hh` sequential rank-1
+// delta updates (updates `1..hh-1` use zero log-decay so `exp(0) == 1`).
+ir::Outputs EmitHouseholderRecurrence(ir::Builder& b, ir::TensorId conv, ir::TensorId q_norm,
+                                      ir::TensorId k_all_norm, ir::TensorId gate,
+                                      ir::TensorId beta_hh, ir::TensorId state, const Dims& d,
+                                      std::uint64_t n, bool grouped) {
+  const std::uint64_t ch = d.channels();
+  const std::uint64_t v_off = d.qk_channels() + d.k_hh_channels();
+  const ir::TensorDesc qd0 = Desc(b, q_norm);
+  const std::uint64_t el = qd0.nb[0];
+  const ir::TensorId zero_g = b.Fill(Shape({1, d.hv, 1, 1}), 0.0F, format::Encoding::kF32);
+  ir::TensorId cur = state;
+  std::vector<ir::TensorId> outs;
+  outs.reserve(n);
+  for (std::uint64_t t = 0; t < n; ++t) {
+    const ir::TensorDesc qd = Desc(b, q_norm);
+    const ir::TensorId qt = b.Cont(b.View(q_norm, Shape({d.d, d.hk, 1, 1}), qd.nb, t * qd.nb[2]));
+    const ir::TensorId q_rep = grouped ? GroupedKeys(b, qt, d, 1) : qt;
+    const ir::TensorDesc gd = Desc(b, gate);
+    const ir::TensorId gt = b.Cont(b.View(gate, Shape({1, d.hv, 1, 1}), gd.nb, t * gd.nb[2]));
+    ir::TensorId step_out{};
+    for (std::uint64_t u = 0; u < d.hh; ++u) {
+      const format::Shape k_shape = Shape({d.d, d.hk, 1, 1});
+      const ir::TensorId ku =
+          b.Cont(b.View(k_all_norm, k_shape,
+                        {el, d.hh * d.d * el, d.k_hh_channels() * el, d.k_hh_channels() * n * el},
+                        ((t * d.k_hh_channels()) + (u * d.d)) * el));
+      const ir::TensorId k_rep = grouped ? GroupedKeys(b, ku, d, 1) : ku;
+      const format::Shape v_shape = Shape({d.dv, d.hv, 1, 1});
+      const ir::TensorId vu =
+          b.Cont(b.View(conv, v_shape, {el, d.hh * d.dv * el, ch * el, ch * n * el},
+                        ((t * ch) + v_off + (u * d.dv)) * el));
+      const format::Shape b_shape = Shape({1, d.hv, 1, 1});
+      const ir::TensorId bu = b.Cont(b.View(
+          beta_hh, b_shape, {d.hh * el, d.hh * el, d.beta_width() * el, d.beta_width() * n * el},
+          ((t * d.beta_width()) + u) * el));
+      const ir::Outputs ran = b.GatedDeltaNet(q_rep, k_rep, vu, u == 0 ? gt : zero_g, bu, cur);
+      cur = ran[1];
+      step_out = ran[0];
+    }
+    outs.push_back(step_out);
+  }
+  // Balanced binary concat tree (avoids O(n^2) left-folded Concat chain).
+  while (outs.size() > 1) {
+    std::vector<ir::TensorId> next;
+    next.reserve((outs.size() + 1) / 2);
+    for (std::size_t i = 0; i < outs.size(); i += 2) {
+      next.push_back(i + 1 < outs.size() ? b.Concat(outs[i], outs[i + 1], 2) : outs[i]);
+    }
+    outs = std::move(next);
+  }
+  return {.ids = {outs.front(), cur}, .n = 2};
 }
 
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.hv % d.hk != 0) return std::unexpected("v_heads are not a multiple of k_heads");
-  if (d.state == format::Encoding::kQ16_0 && d.d % 128 != 0) {
-    return std::unexpected("q16_0 state_encoding requires head_dim divisible by 128");
+  if (d.state == format::Encoding::kQ16_0 && (d.d % 128 != 0 || !d.is_standard())) {
+    return std::unexpected(
+        "q16_0 state_encoding requires head_dim divisible by 128, v_head_dim == head_dim, and "
+        "num_householder == 1");
+  }
+  if (!d.is_standard() && d.state != format::Encoding::kF32) {
+    return std::unexpected("rectangular or Householder-N attention.gdn requires f32 state");
   }
   if (in.params.Flag("a_log") == Folded(in, "ssm.a_neg_exp"))
     return std::unexpected("logarithmic A and the ssm.a_neg_exp fold must be exclusive");
@@ -265,14 +359,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   const std::uint64_t w = d.width;
   std::vector<RoleShape> out{Role(kQkv, {w, d.channels()}),
-                             Role(kGate, {w, d.hv * d.d}),
-                             Role(kBeta, {w, d.hv}),
+                             Role(kGate, {w, d.hv * d.dv}),
+                             Role(kBeta, {w, d.beta_width()}),
                              Role(kAlpha, {w, d.hv}),
                              Role(kDtBias, {d.hv}),
                              Role(kA, {d.hv}),
                              Role(kConv, {d.conv, d.channels()}),
-                             Role(kNorm, {d.d}),
-                             Role(kOutput, {d.hv * d.d, w})};
+                             Role(kNorm, {d.is_standard() ? d.d : (d.hv * d.dv)}),
+                             Role(kOutput, {d.hv * d.dv, w})};
   if (d.placement == "pre" || d.placement == "sandwich") {
     out.push_back(Role(kInputNorm, {w}));
   }
@@ -437,20 +531,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return b.Scale(b.RmsNorm(b.Cont(t), d.eps / dims), 1.0F / std::sqrt(dims));
     };
     const ir::TensorId q = l2(head(d.hk, 0));
-    const ir::TensorId k = l2(head(d.hk, d.hk * d.d));
-    const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
+    const ir::TensorId k =
+        d.is_standard() ? l2(head(d.hk, d.hk * d.d)) : l2(head(d.hk * d.hh, d.hk * d.d));
+    const ir::TensorId v = d.is_standard() ? head(d.hv, 2 * d.hk * d.d) : ir::TensorId{};
     const bool grouped = Grouped(in, d);
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
       // The recurrence's inputs, q and k normed, as one row a token [ch, n]
-      // (the convolution's channels): what the commit replays.
-      const std::uint64_t qk = d.hk * d.d;
+      // strictly in FP32 (ReplaySSM `all_rep_k` must never be BF16-rounded).
+      const std::uint64_t qk = d.qk_channels();
+      const std::uint64_t k_all = d.k_hh_channels();
       const ir::TensorId q_rows = b.Reshape(q, Shape({qk, n}));
-      const ir::TensorId k_rows = b.Reshape(k, Shape({qk, n}));
+      const ir::TensorId k_rows = b.Reshape(k, Shape({k_all, n}));
       const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
-      const format::Shape v_shape = Shape({d.hv * d.d, n});
+      const std::uint64_t v_total = d.v_hh_channels();
+      const format::Shape v_shape = Shape({v_total, n});
       const ir::TensorId v_view =
-          b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), 2 * qk * el);
+          b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), (qk + k_all) * el);
       const ir::TensorId v_rows = b.Cont(v_view);
       f.step.Save(in, "conv", b.Concat(both, v_rows, 0), static_cast<std::uint8_t>(s));
     }
@@ -459,9 +556,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId alpha = b.Reshape(alpha_raw, Shape({d.hv, rows, 1}));
       gate = b.Mul(b.Unary(b.Add(alpha, w(kDtBias)), ir::UnaryFn::kSoftplus), w(kA));
       gate = b.Reshape(gate, Shape({1, d.hv, rows, 1}));
-      beta = b.Unary(b.Reshape(beta_raw, Shape({1, d.hv, rows, 1})), ir::UnaryFn::kSigmoid);
+      beta =
+          b.Unary(b.Reshape(beta_raw, Shape({1, d.beta_width(), rows, 1})), ir::UnaryFn::kSigmoid);
       if (per_owner_gate) {
-        z = b.Reshape(z_raw, Shape({d.d, d.hv, rows, 1}));
+        z = b.Reshape(z_raw, Shape({d.dv, d.hv, rows, 1}));
       }
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
@@ -469,25 +567,36 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const std::uint64_t kept = segments[s].rows;
       f.step.Save(in, "gate", b.Reshape(rows_of(gate, s, 2), Shape({d.hv, kept})),
                   static_cast<std::uint8_t>(s));
-      f.step.Save(in, "beta", b.Reshape(rows_of(beta, s, 2), Shape({d.hv, kept})),
+      f.step.Save(in, "beta", b.Reshape(rows_of(beta, s, 2), Shape({d.beta_width(), kept})),
                   static_cast<std::uint8_t>(s));
     }
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
-    const ir::Outputs ran = b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
-                                            grouped ? GroupedKeys(b, k, d, n) : k, v,
-                                            rows_of(gate, s, 2), rows_of(beta, s, 2), state);
+    const ir::Outputs ran =
+        d.is_standard() ? b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
+                                          grouped ? GroupedKeys(b, k, d, n) : k, v,
+                                          rows_of(gate, s, 2), rows_of(beta, s, 2), state)
+                        : EmitHouseholderRecurrence(b, conv, q, k, rows_of(gate, s, 2),
+                                                    rows_of(beta, s, 2), state, d, n, grouped);
     const bool tag_post_scan = one && f.stream_needed && !seg_verify;
     const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
       if (tag_post_scan) b.SetBranch(2);
-      const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
+      const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.dv * d.hv, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     }
     if (tag_post_scan) b.SetBranch(1);
     if (per_owner_gate) {
-      const ir::TensorId normed = b.Mul(b.RmsNorm(ran[0], d.eps), w(kNorm));
-      const ir::TensorId gated = b.Mul(normed, b.Unary(rows_of(z, s, 2), gate_fn));
-      outputs.push_back(b.Reshape(gated, Shape({d.d * d.hv, n})));
+      const ir::TensorId norm_w =
+          d.is_standard() ? w(kNorm) : b.Reshape(w(kNorm), Shape({d.dv, d.hv, 1, 1}));
+      ir::TensorId gated{};
+      if (d.norm_before_gate) {
+        const ir::TensorId normed = b.Mul(b.RmsNorm(ran[0], d.eps), norm_w);
+        gated = b.Mul(normed, b.Unary(rows_of(z, s, 2), gate_fn));
+      } else {
+        const ir::TensorId pre = b.Mul(ran[0], b.Unary(rows_of(z, s, 2), gate_fn));
+        gated = b.Mul(b.RmsNorm(pre, d.eps), norm_w);
+      }
+      outputs.push_back(b.Reshape(gated, Shape({d.dv * d.hv, n})));
     } else {
       outputs.push_back(ran[0]);
     }
@@ -503,10 +612,20 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     ir::TensorId out = outputs.front();
     for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
     // The gated norm: each head's RMS norm times the weight and its declared gate.
-    const ir::TensorId normed = b.Mul(b.RmsNorm(out, d.eps), w(kNorm));
-    z = b.Reshape(z_raw, Shape({d.d, d.hv, rows, 1}));
-    const ir::TensorId gated = b.Mul(normed, b.Unary(z, gate_fn));
-    projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.d * d.hv, rows})));
+    // Standard GDN shares `[d]` across heads; rectangular/Householder GDP uses
+    // per-head `[hv * dv]` (verified on NemoChonk `o_norm.weight` [1536]).
+    const ir::TensorId norm_w =
+        d.is_standard() ? w(kNorm) : b.Reshape(w(kNorm), Shape({d.dv, d.hv, 1, 1}));
+    z = b.Reshape(z_raw, Shape({d.dv, d.hv, rows, 1}));
+    ir::TensorId gated{};
+    if (d.norm_before_gate) {
+      const ir::TensorId normed = b.Mul(b.RmsNorm(out, d.eps), norm_w);
+      gated = b.Mul(normed, b.Unary(z, gate_fn));
+    } else {
+      const ir::TensorId pre = b.Mul(out, b.Unary(z, gate_fn));
+      gated = b.Mul(b.RmsNorm(pre, d.eps), norm_w);
+    }
+    projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.dv * d.hv, rows})));
   }
   if (tagged_out) b.SetBranch(0);
   if (d.placement == "sandwich") {
@@ -529,7 +648,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
   const std::uint64_t hist = d.conv - 1;
   const auto segments = f.step.segments();
   const bool runtime_keep =
-      f.step.row_invariant() && !segments.empty() && d.d == 128 && hist == 3 &&
+      d.is_standard() && f.step.row_invariant() && !segments.empty() && d.d == 128 && hist == 3 &&
       std::ranges::all_of(segments, [&](const SegmentRows& seg) {
         return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
       });
@@ -591,21 +710,29 @@ std::expected<void, std::string> Commit(Fragment& f) {
                (it.ne(0) - hist) * it.nb[0]);
     const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * ch, 1}));
     b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
-    // The recurrence's inputs as the verify saved them (q and k normed).
+    // The recurrence's inputs as the verify saved them (strictly FP32 q, k, v).
     const ir::TensorId conv = f.step.Saved(in, "conv", s, ch);
     const auto head = [&](std::uint64_t heads, std::uint64_t first) {
       return b.View(conv, Shape({d.d, heads, n, 1}), {4, d.d * 4, ch * 4, ch * n * 4}, first * 4);
     };
     const bool grouped = Grouped(in, d);
-    const ir::TensorId q = grouped ? GroupedKeys(b, head(d.hk, 0), d, n) : head(d.hk, 0);
-    const ir::TensorId k =
-        grouped ? GroupedKeys(b, head(d.hk, d.hk * d.d), d, n) : head(d.hk, d.hk * d.d);
-    const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
     const ir::TensorId gate = b.Reshape(f.step.Saved(in, "gate", s, d.hv), Shape({1, d.hv, n, 1}));
-    const ir::TensorId beta = b.Reshape(f.step.Saved(in, "beta", s, d.hv), Shape({1, d.hv, n, 1}));
+    const ir::TensorId beta =
+        b.Reshape(f.step.Saved(in, "beta", s, d.beta_width()), Shape({1, d.beta_width(), n, 1}));
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
-    const ir::Outputs ran = b.GatedDeltaNet(q, k, v, gate, beta, state);
-    const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
+    ir::Outputs ran{};
+    if (d.is_standard()) {
+      const ir::TensorId q = grouped ? GroupedKeys(b, head(d.hk, 0), d, n) : head(d.hk, 0);
+      const ir::TensorId k =
+          grouped ? GroupedKeys(b, head(d.hk, d.hk * d.d), d, n) : head(d.hk, d.hk * d.d);
+      const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
+      ran = b.GatedDeltaNet(q, k, v, gate, beta, state);
+    } else {
+      const ir::TensorId q = b.Cont(head(d.hk, 0));
+      const ir::TensorId k_all = b.Cont(head(d.hk * d.hh, d.qk_channels()));
+      ran = EmitHouseholderRecurrence(b, conv, q, k_all, gate, beta, state, d, n, grouped);
+    }
+    const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.dv * d.hv, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     b.SetJoined();
   }
@@ -645,16 +772,16 @@ std::expected<void, std::string> Reference(RefIO& io) {
     RmsRows(in_stream, w, d.eps, weight(kInputNorm));
   }
   const std::vector<double> qkv = Product(weight(kQkv), w, ch, in_stream);
-  const std::vector<double> z = Product(weight(kGate), w, d.hv * d.d, in_stream);
-  const std::vector<double> braw = Product(weight(kBeta), w, d.hv, in_stream);
+  const std::vector<double> z = Product(weight(kGate), w, d.hv * d.dv, in_stream);
+  const std::vector<double> braw = Product(weight(kBeta), w, d.beta_width(), in_stream);
   const std::vector<double> araw = Product(weight(kAlpha), w, d.hv, in_stream);
   const auto conv_w = weight(kConv);  // [conv, ch]: tap j of channel c at c · conv + j
-  std::vector<double> out(rows * d.hv * d.d, 0.0);
+  std::vector<double> out(rows * d.hv * d.dv, 0.0);
   std::uint64_t first = 0;
   for (std::size_t si = 0; si < io.segments.size(); ++si) {
     const RefSegment& seg = io.segments[si];
     auto& history = io.state[si].at(0);    // [hist, ch]: time fastest
-    auto& recurrent = io.state[si].at(1);  // [d (key), d (value), hv]
+    auto& recurrent = io.state[si].at(1);  // [d (key), dv (value), hv]
     // The convolution input: the history, then the rows, time fastest.
     std::vector<double> sx((hist + seg.rows) * ch);
     for (std::uint64_t c = 0; c < ch; ++c) {
@@ -686,28 +813,33 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const double inv = 1.0 / std::sqrt(ss + static_cast<double>(d.eps));
         for (std::uint64_t i = 0; i < d.d; ++i) conv[at + i] *= inv;
       };
-      for (std::uint64_t h = 0; h < 2 * d.hk; ++h) l2(h * d.d);
+      for (std::uint64_t h = 0; h < d.hk * (1 + d.hh); ++h) l2(h * d.d);
+      const std::uint64_t qk_off = d.qk_channels();
+      const std::uint64_t v_off = qk_off + d.k_hh_channels();
       for (std::uint64_t h = 0; h < d.hv; ++h) {
         const std::uint64_t kh = Grouped(in, d) ? h / (d.hv / d.hk) : h % d.hk;
         const double* q = &conv[kh * d.d];
-        const double* k = &conv[(d.hk + kh) * d.d];
-        const double* v = &conv[(2 * d.hk * d.d) + (h * d.d)];
-        const double beta = Sigmoid(braw[(r * d.hv) + h]);
         const double g = Softplus(araw[(r * d.hv) + h] + static_cast<double>(weight(kDtBias)[h])) *
                          (in.params.Flag("a_log") ? -static_cast<double>(std::exp(weight(kA)[h]))
                                                   : static_cast<double>(weight(kA)[h]));
         const double decay = std::exp(g);
-        double* s = &recurrent[h * d.d * d.d];  // s[i + d · c]
-        for (std::uint64_t i = 0; i < d.d * d.d; ++i) s[i] *= decay;
-        for (std::uint64_t c = 0; c < d.d; ++c) {
-          double kv = 0.0;
-          for (std::uint64_t i = 0; i < d.d; ++i) kv += s[i + (d.d * c)] * k[i];
-          const double delta = beta * (v[c] - kv);
-          for (std::uint64_t i = 0; i < d.d; ++i) s[i + (d.d * c)] += k[i] * delta;
+        double* s = &recurrent[h * d.d * d.dv];  // s[i + d · c]
+        // Decay ONCE per token before the `hh` sequential rank-1 delta updates.
+        for (std::uint64_t i = 0; i < d.d * d.dv; ++i) s[i] *= decay;
+        for (std::uint64_t u = 0; u < d.hh; ++u) {
+          const double* k = &conv[qk_off + (((kh * d.hh) + u) * d.d)];
+          const double* v = &conv[v_off + (((h * d.hh) + u) * d.dv)];
+          const double beta = Sigmoid(braw[(r * d.beta_width()) + (h * d.hh) + u]);
+          for (std::uint64_t c = 0; c < d.dv; ++c) {
+            double kv = 0.0;
+            for (std::uint64_t i = 0; i < d.d; ++i) kv += s[i + (d.d * c)] * k[i];
+            const double delta = beta * (v[c] - kv);
+            for (std::uint64_t i = 0; i < d.d; ++i) s[i + (d.d * c)] += k[i] * delta;
+          }
         }
-        double* o = &out[(r * d.hv * d.d) + (h * d.d)];
+        double* o = &out[(r * d.hv * d.dv) + (h * d.dv)];
         const double scale = 1.0 / std::sqrt(static_cast<double>(d.d));
-        for (std::uint64_t c = 0; c < d.d; ++c) {
+        for (std::uint64_t c = 0; c < d.dv; ++c) {
           double a = 0.0;
           for (std::uint64_t i = 0; i < d.d; ++i) a += s[i + (d.d * c)] * q[i];
           o[c] = a * scale;
@@ -740,10 +872,30 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
     first += seg.rows;
   }
-  RmsRows(out, d.d, d.eps, weight(kNorm));
-  for (std::size_t i = 0; i < out.size(); ++i)
-    out[i] *= in.params.Name("output_gate") == "silu" ? Silu(z[i]) : Sigmoid(z[i]);
-  std::vector<double> projected = Product(weight(kOutput), d.hv * d.d, w, out);
+  const bool use_silu = in.params.Name("output_gate") == "silu";
+  const auto nw = weight(kNorm);
+  if (d.is_standard()) {
+    if (d.norm_before_gate) {
+      RmsRows(out, d.d, d.eps, nw);
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] *= use_silu ? Silu(z[i]) : Sigmoid(z[i]);
+    } else {
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] *= use_silu ? Silu(z[i]) : Sigmoid(z[i]);
+      RmsRows(out, d.d, d.eps, nw);
+    }
+  } else {
+    // Per-head norm weight `[hv * dv]` (e.g. NemoChonk `o_norm.weight` [1536]).
+    const std::size_t row_w = static_cast<std::size_t>(d.hv * d.dv);
+    if (d.norm_before_gate) {
+      RmsRows(out, d.dv, d.eps, {});
+      for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] *= static_cast<double>(nw[i % row_w]) * (use_silu ? Silu(z[i]) : Sigmoid(z[i]));
+    } else {
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] *= use_silu ? Silu(z[i]) : Sigmoid(z[i]);
+      RmsRows(out, d.dv, d.eps, {});
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] *= static_cast<double>(nw[i % row_w]);
+    }
+  }
+  std::vector<double> projected = Product(weight(kOutput), d.hv * d.dv, w, out);
   if (d.placement == "sandwich") {
     RmsRows(projected, w, d.eps, weight(kPostNorm));
   }

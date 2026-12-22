@@ -423,7 +423,10 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
             if (!commits) continue;
             any_commit = true;
             const bool gdn_ok = has_step && in.def->kind == "attention.gdn" &&
-                                in.params.Int("head_dim") == 128 && in.params.Int("conv") == 4;
+                                in.params.Int("head_dim") == 128 && in.params.Int("conv") == 4 &&
+                                (in.params.Int("v_head_dim") == 0 ||
+                                 in.params.Int("v_head_dim") == in.params.Int("head_dim")) &&
+                                in.params.Int("num_householder") == 1;
             const bool kda_ok = has_kda_step && in.def->kind == "attention.kda" &&
                                 in.params.Flag("fused_qkv") && in.params.Int("head_dim") == 128 &&
                                 in.params.Int("conv") == 4;

@@ -47,6 +47,7 @@ struct DenseTranspose {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct CsfExecution {
   std::shared_ptr<const std::vector<std::uint32_t>> exceptions{};
+  std::shared_ptr<const std::vector<std::uint8_t>> mxfp4_scales{};
   std::uint64_t rows = 0;
   std::uint64_t cols = 0;
   std::uint64_t step_in = 0;
@@ -116,7 +117,7 @@ class PartRouteExecution {
   // its rows in lane_ and its columns in row_bytes_ (a strided route's
   // otherwise; stride_ stays 0). One byte, so a cursor stays its size.
   std::uint8_t transpose_ = 0;
-  std::uint8_t quantize_target_ = 0;  // 0: none, 1: Q4_K, 2: Q4_0, 3: Q4_1, 4: UE8M0, 5: MXFP8
+  std::uint8_t quantize_target_ = 0;  // 0: none, 1..3: Q4, 4: UE8M0, 5: MXFP8, 6: MXFP4 GGML blocks
   std::uint16_t quantize_carried_ = 0;
   std::uint32_t repeat_ = 0;  // a broadcast route's copies of its 4 bytes
 };
@@ -212,6 +213,10 @@ class PartRoutePlan {
   // E4M3FN codes (lossy declared-quantization conversion; refuses NaN/Inf BF16).
   static std::expected<PartRoutePlan, Error> MistralMxfp8Codes(
       std::uint64_t elements, std::shared_ptr<const std::vector<std::uint32_t>> qscales);
+  // Mistral 5 packed MXFP4 expert codes + validated E8M0 scale bytes ->
+  // 17-byte Layout::kGgmlBlocks (`GGML_TYPE_MXFP4`) blocks via PackMxfp4Block.
+  static std::expected<PartRoutePlan, Error> MistralMxfp4Blocks(
+      std::uint64_t code_bytes, std::shared_ptr<const std::vector<std::uint8_t>> scales);
   std::uint64_t input_bytes() const { return input_bytes_; }
   // The bytes it writes, and the output range they lie in (a strided
   // route's rows · stride; otherwise the same).
@@ -261,10 +266,13 @@ class PartRoutePlan {
   bool trim_zero_tail_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;
-  std::uint8_t quantize_target_ = 0;  // 0: none, 1: Q4_K, 2: Q4_0, 3: Q4_1, 4: UE8M0, 5: MXFP8
+  std::uint8_t quantize_target_ = 0;  // 0: none, 1..3: Q4, 4: UE8M0, 5: MXFP8, 6: MXFP4 GGML blocks
   std::uint64_t csf_rows_ = 0;
   std::uint64_t csf_cols_ = 0;
-  std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_;  // also Mistral MXFP8 qscales
+  // Disjoint auxiliary payload: CSF exceptions (u32), Mistral MXFP8 qscales (u32),
+  // or Mistral MXFP4 expert E8M0 scales (u8). Kept as one shared_ptr so
+  // sizeof(PartRoutePlan) stays within writer.cc's Copy size bound.
+  std::shared_ptr<const void> csf_exceptions_;
   std::optional<AffinePackInfo> affine_pack_;
 };
 }  // namespace llmp::import

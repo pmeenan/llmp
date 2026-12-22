@@ -114,6 +114,9 @@ struct ExpertParams {
   // tanh(g / gate_softcap) · sigmoid(g) · up_softcap · tanh(u / up_softcap).
   float gate_softcap = 0.0F;
   float up_softcap = 0.0F;
+  // Tanh-clamped squared ReLU (`relu2` only; 0.0 = unclamped):
+  //   max(0, BF16(clamp_scale * tanh(x / clamp_scale)))^2.
+  float clamp_scale = 0.0F;
 };
 // h [width, rows]; gate_up [width, 2 · hidden, experts] when stacked, else
 // gate and up [width, hidden, experts]; down [hidden, width, experts];

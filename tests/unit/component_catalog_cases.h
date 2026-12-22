@@ -465,6 +465,26 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
         {.carry = 64, .carry2_width = 64}, cells, Seg(0, 5, 20, 276, 5), {}, {}, true);
   }
 
+  // 2b. attention.dsa v1 (NemoChonk / Mistral 5 sparse MQA): dense (read <=
+  // top_k), sparse (read > top_k), and joined multi-owner sparse over
+  // uncompressed F16 KV + F16 indexer K (sharing="full", fp8_indexer=false).
+  {
+    const auto dsa_params = [](std::int64_t top_k) {
+      return std::vector<Param>{
+          P("eps", R(1e-5)),        P("fp8_indexer", B(false)), P("head_dim", I(32)),
+          P("heads", I(4)),         P("index_dim", I(32)),      P("indexer_eps", R(1e-6)),
+          P("indexer_heads", I(2)), P("kv_encoding", N("f16")), P("kv_heads", I(1)),
+          P("sharing", N("full")),  P("top_k", I(top_k)),
+      };
+    };
+    add("attention.dsa", 1, Site::kLayer, {.width = 64, .context = 4096}, dsa_params(16), {},
+        {256, 256, 256}, Seg(0, 4, 0, 256, 4));
+    add("attention.dsa", 1, Site::kLayer, {.width = 64, .context = 4096}, dsa_params(2), {},
+        {256, 256, 256}, Seg(0, 4, 2, 256, 4), {}, {}, true);
+    add_joined("attention.dsa", 1, Site::kLayer, {.width = 64, .context = 4096}, dsa_params(2), {},
+               {256, 256, 256}, {Seg(0, 3, 2, 256, 3), Seg(1, 2, 3, 256, 2)}, {}, {}, true);
+  }
+
   // 3. attention.gdn v1
   add("attention.gdn", 1, Site::kLayer,
       {.width = 64, .context = 4096, .streams = 4, .folds = GdnFolds()},
@@ -480,6 +500,22 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("state_encoding", N("f16")), P("v_heads", I(4))},
       {}, {1, 1}, Seg(0, 3, 0, 256, 3), {},
       {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
+  // 3c. Rectangular Householder-3 GDP (NemoChonk): norm_before_gate=false,
+  // per-head o_norm [v_heads * v_head_dim], FP32 state, prefill and joined.
+  add("attention.gdn", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 1},
+      {P("a_log", B(true)), P("conv", I(4)), P("eps", R(1e-5)), P("head_dim", I(32)),
+       P("k_heads", I(2)), P("norm_before_gate", B(false)), P("num_householder", I(3)),
+       P("output_gate", N("silu")), P("placement", N("none")), P("v_head_dim", I(16)),
+       P("v_heads", I(2))},
+      {}, {1, 1}, Seg(0, 3, 0, 256, 3), {},
+      {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
+  add_joined("attention.gdn", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 1},
+             {P("a_log", B(true)), P("conv", I(4)), P("eps", R(1e-5)), P("head_dim", I(32)),
+              P("k_heads", I(2)), P("norm_before_gate", B(false)), P("num_householder", I(3)),
+              P("output_gate", N("silu")), P("placement", N("none")), P("v_head_dim", I(16)),
+              P("v_heads", I(2))},
+             {}, {1, 1}, {Seg(0, 3, 0, 256, 3), Seg(1, 2, 0, 256, 2)}, {},
+             {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
 
   // conv.short v1 (Inkling 2's short convolution with its residual and
   // output scale): a prefill and a decode over a random history, and two
@@ -611,6 +647,12 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
               P("eps", R(1e-6)), P("hidden", I(96)), P("placement", N("pre"))},
              {}, {}, {Seg(0, 4, 0, 256, 4), Seg(1, 3, 9, 256, 3)});
 
+  // 13d. Ungated clamped relu2 FFN (NemoChonk dense layers: Scale->Tanh->Scale).
+  add("ffn.glu", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("activation", N("relu2")), P("clamp_scale", R(16.0)), P("eps", R(1e-5)),
+       P("gated", B(false)), P("hidden", I(96)), P("placement", N("pre")), P("ungated", B(true))},
+      {}, {}, Seg(0, 3, 0, 256, 3));
+
   // 14. ffn.moe v1
   add("ffn.moe", 1, Site::kLayer, {.width = 64, .context = 4096},
       {P("activation", N("gelu_tanh")), P("eps", R(1e-6)), P("expert_hidden", I(32)),
@@ -640,6 +682,16 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("router_bias", B(true)), P("router_f32", B(true)), P("router_input", N("stream")),
        P("stacked", B(true)), P("up_softcap", R(0.8)), P("used", I(3))},
       {}, {}, Seg(0, 3, 0, 256, 3));
+
+  // 14d. Shortcut latent MoE with ungated clamped relu2 + latent_rms_norm (NemoChonk).
+  add("ffn.moe", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("activation", N("relu2")), P("clamp_scale", R(16.0)), P("eps", R(1e-5)),
+       P("expert_hidden", I(32)), P("experts", I(4)), P("hidden", I(32)), P("latent_dim", I(32)),
+       P("latent_rms_norm", B(true)), P("normalize", B(true)), P("placement", N("normed")),
+       P("route_scale", R(3.16)), P("router", N("sigmoid_topk")), P("router_bias", B(true)),
+       P("router_f32", B(true)), P("router_input", N("stream")), P("shortcut_routed", B(true)),
+       P("ungated", B(true)), P("used", I(2))},
+      {.carry = 64}, {}, Seg(0, 3, 0, 256, 3));
 
   // 15. hc.combine v1
   add("hc.combine", 1, Site::kLayer,
@@ -802,6 +854,17 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   // 30. slice.spatial v1
   add("slice.spatial", 1, Site::kLayer, {.width = 64, .context = 256},
       {P("input_rows", I(3)), P("rows", I(2)), P("start", I(1))}, {}, {}, Seg(0, 3, 0, 256, 3));
+
+  // 30b. wide.read v1 (NemoChonk 3-stream residual read, layer shortcut + final norm gather).
+  add("wide.read", 1, Site::kLayer, {.width = 32, .context = 4096, .streams = 3},
+      {P("eps", R(1e-5)), P("shortcut", B(true))}, {.residual = true}, {}, Seg(0, 3, 0, 256, 3));
+  add("wide.read", 1, Site::kFinalNorm, {.width = 32, .context = 4096, .streams = 3},
+      {P("eps", R(1e-5)), P("gather", B(true)), P("shortcut", B(false))}, {.residual = true}, {},
+      Seg(0, 3, 0, 256, 1));
+
+  // 30c. wide.write v1 (NemoChonk 3-stream residual write with retention).
+  add("wide.write", 1, Site::kLayer, {.width = 32, .context = 4096, .streams = 3},
+      {P("max_forget", R(0.1))}, {.residual = true}, {}, Seg(0, 3, 0, 256, 3));
 
   return recipes;
 }

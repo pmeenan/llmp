@@ -1616,9 +1616,11 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         w.format = f;
         w.part = PartRole::kCodes;
         w.experts = false;  // rank-2 single-expert matrix, never a 3D stacked expert array
+        w.mistral_mxfp4_packed = true;
         s.format = f;
         s.part = PartRole::kBlockScales;
         s.experts = false;
+        s.mistral_mxfp4_packed = true;
       } else if (name.ends_with(".weight") && tensors[i].dtype == "U8" &&
                  name.contains(".experts.")) {
         const std::string module(name.substr(0, name.size() - 7U));

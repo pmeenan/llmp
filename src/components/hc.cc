@@ -86,11 +86,12 @@ std::expected<void, std::string> Streams(const Instance& in) {
 // ---------------------------------------------------------------- residual.hc
 
 constexpr std::array<std::string_view, 2> kMixes{"sigmoid", "sinkhorn"};
+constexpr std::array<std::string_view, 3> kResidualMixes{"sigmoid", "sinkhorn", "wide"};
 
 bool Sinkhorn(const Instance& in) { return in.params.Name("mix") == "sinkhorn"; }
 constexpr std::array kResidualParams{
-    // The mix the stage's blocks use (hc.mix's).
-    ParamSpec{.name = "mix", .type = ParamType::kName, .choices = kMixes},
+    // The mix the stage's blocks use (hc.mix's, or wide.read/wide.write).
+    ParamSpec{.name = "mix", .type = ParamType::kName, .choices = kResidualMixes},
 };
 
 std::expected<std::vector<RoleShape>, std::string> ResidualShapes(const Instance& in) {

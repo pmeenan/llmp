@@ -22,6 +22,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::AttentionBorrowed(),
       &defs::AttentionCross(),
       &defs::AttentionDense(),
+      &defs::AttentionDsa(),
       &defs::AttentionGdn(),
       &defs::AttentionKda(),
       &defs::AttentionMamba2(),
@@ -128,6 +129,8 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::UpsampleDepthToSpace3d(),
       &defs::UpsampleNearest(),
       &defs::UpsampleSequence(),
+      &defs::WideRead(),
+      &defs::WideWrite(),
   };
   return catalog;
 }

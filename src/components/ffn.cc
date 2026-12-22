@@ -12,7 +12,9 @@
 // earlier rows (ComponentDef::mixes_rows).
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -24,6 +26,7 @@
 #include "components/moe.h"
 #include "components/spatial_stream.h"
 #include "components/step.h"
+#include "format/encoding.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 
@@ -87,6 +90,13 @@ constexpr std::array kParams{
               .least = 0.0,
               .most = 1e6,
               .fallback = 0.0},
+    // Tanh-clamped squared ReLU scale (relu2: max(0, BF16(c * tanh(x / c)))^2).
+    ParamSpec{.name = "clamp_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
 };
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm, kConvBase, kConvProj };
@@ -136,6 +146,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (act != "silu_clamp" && in.params.Given("limit")) {
     return std::unexpected("limit applies to silu_clamp FFN only");
+  }
+  if (act != "relu2" && in.params.Real("clamp_scale") > 0.0) {
+    return std::unexpected("clamp_scale applies to relu2 FFN only");
+  }
+  if (!ungated && in.params.Real("clamp_scale") > 0.0) {
+    return std::unexpected("clamp_scale on ffn.glu currently requires ungated=true");
   }
   const std::uint64_t w = in.stage.width;
   const std::uint64_t h = Hidden(in);
@@ -230,8 +246,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (act == "relu2") {
     const std::uint64_t hidden = Hidden(f.instance);
     const std::uint64_t width = Desc(b, h).ne(0);
+    const float clamp_scale = F32(f.instance.params.Real("clamp_scale"));
     if (ungated) {
-      const ir::TensorId u = defs::Linear(b, w(kUp), h, hidden);
+      ir::TensorId u = defs::Linear(b, w(kUp), h, hidden);
+      if (clamp_scale > 0.0F) {
+        // Use Scale -> Tanh -> Scale (matching blocks.cc softcap) so CUDA lowers cleanly.
+        u = b.Scale(u, 1.0F / clamp_scale);
+        u = b.Unary(u, ir::UnaryFn::kTanh);
+        u = b.Scale(u, clamp_scale);
+        u = b.Convert(b.Convert(u, format::Encoding::kBF16), format::Encoding::kF32);
+      }
       const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
       down = defs::Linear(b, w(kDown), b.Mul(r, r), width);
     } else {
@@ -326,11 +350,26 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const std::string_view act = in.params.Name("activation");
   const bool ungated = Ungated(in);
   if (act == "relu2") {
+    const float clamp_scale = F32(in.params.Real("clamp_scale"));
     if (ungated) {
       const std::vector<double> u = defs::Product(io.weights.at(kUp), width, hidden, h);
       std::vector<double> sq(u.size());
       for (std::size_t i = 0; i < u.size(); ++i) {
-        const double r = std::max(0.0, u[i]);
+        double x = u[i];
+        if (clamp_scale > 0.0F) {
+          float clamped = clamp_scale * std::tanh(static_cast<float>(x) / clamp_scale);
+          std::uint32_t bits = 0;
+          std::memcpy(&bits, &clamped, sizeof(bits));
+          if ((bits & 0x7F800000U) == 0x7F800000U) {
+            if ((bits & 0x007FFFFFU) != 0U) bits |= 0x00400000U;
+            bits &= 0xFFFF0000U;
+          } else {
+            bits = (bits + (0x00007FFFU + ((bits >> 16U) & 1U))) & 0xFFFF0000U;
+          }
+          std::memcpy(&clamped, &bits, sizeof(clamped));
+          x = static_cast<double>(clamped);
+        }
+        const double r = std::max(0.0, x);
         sq[i] = r * r;
       }
       down = defs::Product(io.weights.at(kDown), hidden, width, sq);

@@ -71,6 +71,7 @@ const ComponentDef& NormRms();
 const ComponentDef& ScaleLearned();
 const ComponentDef& AttentionDense();
 const ComponentDef& AttentionBorrowed();
+const ComponentDef& AttentionDsa();
 const ComponentDef& FfnGlu();
 const ComponentDef& FfnMoe();
 const ComponentDef& HeadLinear();
@@ -78,6 +79,9 @@ const ComponentDef& ResidualGated();
 const ComponentDef& ResidualHc();
 const ComponentDef& HcMix();
 const ComponentDef& HcCombine();
+// wide.cc: multi-stream wide residuals (Mistral 5 / NemoChonk).
+const ComponentDef& WideRead();
+const ComponentDef& WideWrite();
 // block_residuals.cc: block attention residuals and message gates (Inkling 2).
 const ComponentDef& ResidualBlocks();
 const ComponentDef& BlockMix();

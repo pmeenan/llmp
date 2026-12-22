@@ -207,6 +207,13 @@ struct Tensor {
   // Validated F32 power-of-two scale words accompanying a kCodes tensor when
   // mistral_bf16_mxfp8 is true (loaded during planning, used by PartRoutePlan).
   std::shared_ptr<const std::vector<std::uint32_t>> mistral_qscales{};
+  // Mistral 5 / NemoChonk packed U8 MXFP4 routed experts (`w1`/`w2`,
+  // `PackMxfp4RoutedExperts: true`) losslessly repacked via PackMxfp4Block
+  // into Layout::kGgmlBlocks (`GGML_TYPE_MXFP4`, 17 B/block).
+  bool mistral_mxfp4_packed = false;
+  // Validated E8M0 scale bytes accompanying a kCodes tensor when
+  // mistral_mxfp4_packed is true (loaded during planning, used by PartRoutePlan).
+  std::shared_ptr<const std::vector<std::uint8_t>> mistral_mxfp4_scales{};
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
   // When true, this tensor is a huge external row table (e.g. DeepSeek-V4.1

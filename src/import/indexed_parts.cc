@@ -421,12 +421,23 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             ordinal % 2 == 0 ? format::PartRole::kCodes : format::PartRole::kBlockScales;
         if (row_table) as_output.layout = out.format.layout;
         bool part_ok = false;
+        const bool mistral_mxfp4_ggml =
+            t.mistral_mxfp4_packed && t.part == format::PartRole::kCodes &&
+            t.format.encoding == format::Encoding::kMxfp4 &&
+            t.format.layout == format::Layout::kSplit && assembly.part == format::PartRole::kData &&
+            out.format.encoding == format::Encoding::kMxfp4 &&
+            out.format.layout == format::Layout::kGgmlBlocks;
+        if (mistral_mxfp4_ggml) {
+          as_output.layout = format::Layout::kGgmlBlocks;
+        }
         if (scalar) {
           part_ok = t.part == format::PartRole::kTensorScale && SourcePartBytes(t) &&
                     t.extent.bytes == *SourcePartBytes(t) && t.format.params.tensor_scale &&
                     t.format.stacked == 1;
         } else {
-          const bool role_ok = interleaved ? (t.part == lane_part) : (t.part == assembly.part);
+          const bool role_ok = mistral_mxfp4_ggml ? true
+                                                  : (interleaved ? (t.part == lane_part)
+                                                                 : (t.part == assembly.part));
           part_ok = role_ok && SameEncoding(as_output, out.format) &&
                     (!relaid || (t.format.layout == *out.relayout_from && t.format.stacked == 1));
         }
@@ -594,6 +605,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             }
             return std::unexpected(Bad("unsupported Mistral MXFP8 part role"));
           }
+          if (mistral_mxfp4_ggml) {
+            return PartRoutePlan::MistralMxfp4Blocks(t.extent.bytes, t.mistral_mxfp4_scales);
+          }
           if (t.scalar_storage) {
             return PartRoutePlan::Fold(
                 t.scalar_fold.value_or(ScalarFold::kIdentity), stored_elements, *t.scalar_storage,
@@ -634,6 +648,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (t.mistral_bf16_mxfp8) {
             return assembly.part == format::PartRole::kBlockScales ? t.extent.bytes / 4U
                                                                    : t.extent.bytes / 2U;
+          }
+          if (mistral_mxfp4_ggml) {
+            return (t.extent.bytes / 16U) * 17U;
           }
           if (t.scalar_storage) return stored_elements * 4U;
           if (out.fold) return (t.extent.bytes / elem_size) * 4U;
