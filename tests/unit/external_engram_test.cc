@@ -25,6 +25,7 @@
 #include "artifact/external_table.h"
 #include "artifact/identity.h"
 #include "artifact/json.h"
+#include "artifact/verify.h"
 #include "base/sha256.h"
 #include "engine/ple_rows.h"
 #include "import/archive_input.h"
@@ -1031,6 +1032,171 @@ TEST(ExternalEngramTest, ArtifactOpenRoundTripValidatesExternalTables) {
       ext_sha);
   const fs::path bad_dir = write_artifact(tmp.path / "staging_bad", bad_entry);
   EXPECT_FALSE(llmp::artifact::Artifact::Open(bad_dir).has_value());
+
+  // Shard-less external resource validation (valid + negative tamper cases).
+  const auto write_with_res = [&](const fs::path& staging, std::string_view extra_res) {
+    fs::remove_all(staging);
+    WriteText(staging / "data/00000.safetensors", shard_file);
+    const std::string index = std::format(
+        R"({{"chunk_bytes":2097152,"chunk_sha256":["{}"],"expert_arrays":[],"external_tables":[{}],"file_alignment":4096,"format":"llmp-index","format_version":1,"groups":[{{"expert":null,"first_chunk":0,"kind":"global","layer":null,"offset":0,"shard":0,"stored_bytes":4096,"used_bytes":4}}],"member_alignment":256,"resources":[{{"bytes":4,"format":{{"encoding":"f32","layout":"dense","ne":[1],"params":{{}},"stacked":1}},"group":0,"name":"w","offset":0,"part":"data","readable_bytes":4,"roles":["w"]}},{}],"shards":[{{"data_bytes":4096,"data_offset":{},"header_sha256":"{}","path":"data/00000.safetensors"}}]}})"
+        "\n",
+        chunk_sha, valid_entry, extra_res, hdr_total, hdr_sha);
+    const std::string idx_sha = ToHex(Sha256().Update(index).Finish());
+    WriteText(staging / "index.json", index);
+    const std::string cfg = "{}";
+    const std::string cfg_sha = ToHex(Sha256().Update(cfg).Finish());
+    const std::string opt_sha = ToHex(Sha256().Update("").Finish());
+    const std::string manifest = std::format(
+        R"({{"experimental":true,"files":[{{"bytes":{},"path":"data/00000.safetensors","role":"shard","sha256":"{}"}},{{"bytes":{},"path":"index.json","role":"index","sha256":"{}"}}],"format":"llmp-artifact","format_version":1,"importer":{{"build":"test","name":"llmp-import","options_sha256":"{}","version":"1"}},"layout":{{"byte_order":"little","chunk_bytes":2097152,"container":"safetensors","file_alignment":4096,"member_alignment":256,"profile":"spark","profile_version":1}},"model":{{"architecture":"deepseek_v41","container":"safetensors","expert_count":0}},"source":[{{"bytes":{},"name":"config.json","sha256":"{}"}}],"transformations":[]}})"
+        "\n",
+        shard_file.size(), shard_sha, index.size(), idx_sha, opt_sha, cfg.size(), cfg_sha);
+    WriteText(staging / "manifest.json", manifest);
+    const std::string content = ToHex(
+        Sha256()
+            .Update(std::format(
+                R"({{"experimental":true,"files":[{{"bytes":{},"path":"data/00000.safetensors","role":"shard","sha256":"{}"}},{{"bytes":{},"path":"index.json","role":"index","sha256":"{}"}}],"format":"llmp-artifact","format_version":1,"importer":{{"build":"unknown","name":"llmp-import","options_sha256":"{}","version":"1"}},"layout":{{"byte_order":"little","chunk_bytes":2097152,"container":"safetensors","file_alignment":4096,"member_alignment":256,"profile":"spark","profile_version":1}},"model":{{"architecture":"deepseek_v41","container":"safetensors","expert_count":0}},"source":[{{"bytes":{},"name":"config.json","sha256":"{}"}}],"transformations":[]}})"
+                "\n",
+                shard_file.size(), shard_sha, index.size(), idx_sha, opt_sha, cfg.size(), cfg_sha))
+            .Finish());
+    WriteText(staging / "content.sha256", content + "\n");
+    auto parsed = llmp::artifact::json::Parse(manifest, true);
+    EXPECT_TRUE(parsed.has_value());
+    const auto id = parsed ? llmp::artifact::StableId(parsed->root()) : std::nullopt;
+    EXPECT_TRUE(id.has_value());
+    if (!id) return fs::path{};
+    const fs::path final_dir = tmp.path / *id;
+    fs::remove_all(final_dir);
+    fs::rename(staging, final_dir);
+    return final_dir;
+  };
+  const std::string good_ext_res =
+      R"({"access":"rows","bytes":2560,"external_part":"data","external_table":"layers.1.engram.embed","format":{"encoding":"mxfp8","layout":"split","ne":[256,10],"params":{},"stacked":1},"group":null,"name":"layers.1.engram.embed.weight","offset":0,"part":"codes","readable_bytes":2560,"roles":["layers.1.engram.embed.weight"]})";
+  auto ok_ext =
+      llmp::artifact::Artifact::Open(write_with_res(tmp.path / "st_ext_ok", good_ext_res));
+  ASSERT_TRUE(ok_ext.has_value()) << ok_ext.error().ToString();
+  const auto ext_idx = ok_ext->FindResource("layers.1.engram.embed.weight");
+  ASSERT_TRUE(ext_idx.has_value());
+  EXPECT_TRUE(ok_ext->resources()[*ext_idx].is_external());
+  EXPECT_EQ(ok_ext->resources()[*ext_idx].external_table, 0U);
+  EXPECT_EQ(ok_ext->resources()[*ext_idx].external_part, llmp::artifact::ExternalTablePart::kData);
+  // Missing external_part.
+  const std::string no_part =
+      R"({"access":"rows","bytes":2560,"external_table":"layers.1.engram.embed","format":{"encoding":"mxfp8","layout":"split","ne":[256,10],"params":{},"stacked":1},"group":null,"name":"layers.1.engram.embed.weight","offset":0,"part":"codes","readable_bytes":2560,"roles":["layers.1.engram.embed.weight"]})";
+  EXPECT_FALSE(llmp::artifact::Artifact::Open(write_with_res(tmp.path / "st_ext_nopart", no_part))
+                   .has_value());
+  // Non-null group.
+  const std::string bad_group =
+      R"({"access":"rows","bytes":2560,"external_part":"data","external_table":"layers.1.engram.embed","format":{"encoding":"mxfp8","layout":"split","ne":[256,10],"params":{},"stacked":1},"group":0,"name":"layers.1.engram.embed.weight","offset":0,"part":"codes","readable_bytes":2560,"roles":["layers.1.engram.embed.weight"]})";
+  EXPECT_FALSE(llmp::artifact::Artifact::Open(write_with_res(tmp.path / "st_ext_grp", bad_group))
+                   .has_value());
+  // Non-zero offset.
+  const std::string bad_off =
+      R"({"access":"rows","bytes":2560,"external_part":"data","external_table":"layers.1.engram.embed","format":{"encoding":"mxfp8","layout":"split","ne":[256,10],"params":{},"stacked":1},"group":null,"name":"layers.1.engram.embed.weight","offset":256,"part":"codes","readable_bytes":2560,"roles":["layers.1.engram.embed.weight"]})";
+  EXPECT_FALSE(
+      llmp::artifact::Artifact::Open(write_with_res(tmp.path / "st_ext_off", bad_off)).has_value());
+  // Unknown external_table name.
+  const std::string bad_tbl =
+      R"({"access":"rows","bytes":2560,"external_part":"data","external_table":"layers.14.engram.embed","format":{"encoding":"mxfp8","layout":"split","ne":[256,10],"params":{},"stacked":1},"group":null,"name":"layers.1.engram.embed.weight","offset":0,"part":"codes","readable_bytes":2560,"roles":["layers.1.engram.embed.weight"]})";
+  EXPECT_FALSE(
+      llmp::artifact::Artifact::Open(write_with_res(tmp.path / "st_ext_tbl", bad_tbl)).has_value());
+
+  // VerifyArtifactDeep: without roots reports external_tables_unverified == 1;
+  // with valid root verifies SHA-256 and sets external_tables_checked == 1;
+  // with corrupted external file fails loudly.
+  const fs::path ok_art_dir = write_with_res(tmp.path / "st_ext_verify", good_ext_res);
+  {
+    auto rep_unverified = llmp::artifact::VerifyArtifactDeep(ok_art_dir);
+    ASSERT_TRUE(rep_unverified.has_value()) << rep_unverified.error().ToString();
+    EXPECT_EQ(rep_unverified->external_tables_checked, 0U);
+    EXPECT_EQ(rep_unverified->external_tables_unverified, 1U);
+  }
+  const fs::path ext_root = tmp.path / "ext_root";
+  std::vector<std::byte> ext_bytes(8192);
+  for (std::size_t i = 0; i < ext_bytes.size(); ++i) {
+    ext_bytes[i] = static_cast<std::byte>((i * 37U + 13U) & 0xFFU);
+  }
+  const auto ext_digest = Sha256().Update(ext_bytes).Finish();
+  // Rewrite valid artifact with the exact SHA-256 of ext_bytes.
+  const std::string verify_entry = std::format(
+      R"({{"block_size":32,"data_encoding":"f8_e4m3","data_row_bytes":256,"file_bytes":8192,"file_sha256":"{}","name":"layers.1.engram.embed","row_data_bytes":2560,"row_data_offset":664,"rows":10,"scale_bytes":80,"scale_encoding":"e8m0","scale_offset":3224,"scale_row_bytes":8,"shard_filename":"model-00047-of-00048.safetensors"}})",
+      ToHex(ext_digest));
+  const fs::path verify_dir = write_artifact(tmp.path / "st_ext_real", verify_entry);
+  const fs::path shared_path = llmp::artifact::SharedExternalTablePath(ext_root, ext_digest);
+  WriteBytes(shared_path, ext_bytes);
+  {
+    llmp::artifact::VerifyOptions vopt;
+    vopt.external_table_roots.push_back(ext_root);
+    auto rep_ok = llmp::artifact::VerifyArtifactDeep(verify_dir, vopt);
+    ASSERT_TRUE(rep_ok.has_value()) << rep_ok.error().ToString();
+    EXPECT_EQ(rep_ok->external_tables_checked, 1U);
+    EXPECT_EQ(rep_ok->external_tables_unverified, 0U);
+  }
+  ext_bytes[123] ^= std::byte{0xFF};
+  WriteBytes(shared_path, ext_bytes);
+  {
+    llmp::artifact::VerifyOptions vopt;
+    vopt.external_table_roots.push_back(ext_root);
+    auto rep_bad = llmp::artifact::VerifyArtifactDeep(verify_dir, vopt);
+    EXPECT_FALSE(rep_bad.has_value());
+  }
+
+  // Unpadded external table file (not 4 KiB-aligned): VerifyArtifactDeep must
+  // clear O_DIRECT before buffered pread so the tail never returns EINVAL.
+  std::vector<std::byte> unpadded_ext(8192 + 123);
+  for (std::size_t i = 0; i < unpadded_ext.size(); ++i) {
+    unpadded_ext[i] = static_cast<std::byte>((i * 19U + 7U) & 0xFFU);
+  }
+  const auto unpadded_digest = Sha256().Update(unpadded_ext).Finish();
+  const std::string unpadded_entry = std::format(
+      R"({{"block_size":32,"data_encoding":"f8_e4m3","data_row_bytes":256,"file_bytes":{},"file_sha256":"{}","name":"layers.1.engram.embed","row_data_bytes":2560,"row_data_offset":664,"rows":10,"scale_bytes":80,"scale_encoding":"e8m0","scale_offset":3224,"scale_row_bytes":8,"shard_filename":"model-00047-of-00048.safetensors"}})",
+      unpadded_ext.size(), ToHex(unpadded_digest));
+  const fs::path unpadded_dir = write_artifact(tmp.path / "st_ext_unpadded", unpadded_entry);
+  WriteBytes(llmp::artifact::SharedExternalTablePath(ext_root, unpadded_digest), unpadded_ext);
+  {
+    llmp::artifact::VerifyOptions vopt;
+    vopt.external_table_roots.push_back(ext_root);
+    auto rep_unpadded = llmp::artifact::VerifyArtifactDeep(unpadded_dir, vopt);
+    ASSERT_TRUE(rep_unpadded.has_value()) << rep_unpadded.error().ToString();
+    EXPECT_EQ(rep_unpadded->external_tables_checked, 1U);
+    EXPECT_EQ(rep_unpadded->external_tables_unverified, 0U);
+  }
+}
+
+TEST(ExternalEngramTest, UnpaddedEofReadAheadZeroFillsTail) {
+  // File ends mid-4 KiB block (4096 + 777 = 4873 bytes).
+  constexpr std::uint64_t kExactBytes = kPleBlock + 777ULL;
+  std::vector<std::byte> file_bytes(static_cast<std::size_t>(kExactBytes));
+  for (std::size_t i = 0; i < file_bytes.size(); ++i) {
+    file_bytes[i] = static_cast<std::byte>((i * 29U + 5U) & 0xFFU);
+  }
+  llmp::providers::fake::FakeStorage storage(4, static_cast<std::uint32_t>(kPleBlock));
+  const int fd = storage.AddFile(file_bytes);
+
+  const std::array<llmp::engine::PleRead, 1> reads = {{
+      {.file_offset = kPleBlock, .length = kPleBlock, .landing = 0},
+  }};
+  alignas(4096) std::array<std::byte, kPleBlock> landing{};
+  landing.fill(std::byte{0xAA});
+
+  llmp::engine::PleRowReadAhead ra;
+  ra.Begin(storage, fd, reads, landing.data(), kExactBytes);
+  while (!ra.Pump()) {
+  }
+  auto ok = ra.Wait();
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  for (std::size_t i = 0; i < 777U; ++i) {
+    EXPECT_EQ(landing[i], file_bytes[static_cast<std::size_t>(kPleBlock) + i]);
+  }
+  for (std::size_t i = 777U; i < kPleBlock; ++i) {
+    EXPECT_EQ(landing[i], std::byte{0x00});
+  }
+
+  // Without exact_file_bytes (0), a short EOF read must fail loudly.
+  landing.fill(std::byte{0xBB});
+  llmp::engine::PleRowReadAhead ra_strict;
+  ra_strict.Begin(storage, fd, reads, landing.data(), /*exact_file_bytes=*/0);
+  auto bad = ra_strict.Wait();
+  EXPECT_FALSE(bad.has_value());
 }
 
 }  // namespace

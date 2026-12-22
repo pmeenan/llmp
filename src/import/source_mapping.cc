@@ -385,13 +385,13 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return {};
   }
   if ((container != "gguf" && container != "exl3" && container != "fitq" &&
-       container != "safetensors" && container != "mlx") ||
+       container != "safetensors" && container != "mlx" && container != "tfq6") ||
       table.version == 0 || !std::ranges::contains(table.containers, container) ||
       table.tensor_aliases.size() > nd::kRuleLimit || table.key_aliases.size() > nd::kRuleLimit ||
       table.auxiliary.size() > nd::kRuleLimit || table.requirements.size() > 16 ||
       table.ignored_tensor_prefixes.size() > 8 || table.tensor_presence.size() > 8 ||
       ((container == "exl3" || container == "fitq" || container == "safetensors" ||
-        container == "mlx") &&
+        container == "mlx" || container == "tfq6") &&
        table.auxiliary.empty()))
     return Invalid();
   const auto& m = table;

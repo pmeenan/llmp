@@ -47,6 +47,10 @@ struct SelectedPart {
   TensorRef tensor{};
   // Empty when uniform; size == expert count for heterogeneous variable-stride slabs.
   std::vector<SelectedExpertSlice> expert_slices{};
+  // Populated for heterogeneous variable-stride EXL3/TFQ6 expert arrays (empty
+  // for uniform-pitch arrays).
+  std::vector<std::uint64_t> slice_addresses{};
+  std::vector<std::uint8_t> slice_k2{};
 };
 struct SelectedRowRange {
   std::uint64_t matrix = 0;

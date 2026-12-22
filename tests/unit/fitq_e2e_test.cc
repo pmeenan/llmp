@@ -571,6 +571,11 @@ TEST(FitqE2eTest, MixedCodeArtifactWriteReopenSlabAndPlannedExecution) {
   // Build DecodeResidentSelectedSource & verify registry resolution.
   auto source = DecodeResidentSelectedSource();
   ASSERT_TRUE(source) << source.error();
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  DeviceBuf<std::byte> d_persist(std::max<std::uint64_t>(256ULL, persist_bytes));
+  const SelectedWorkspace persist_ws{
+      .base = persist_bytes > 0 ? reinterpret_cast<std::uint64_t>(d_persist.ptr) : 0ULL,
+      .bytes = persist_bytes};
   const auto impls = (*source)->Implementations();
   auto registry = ex::Registry::Create(impls);
   ASSERT_TRUE(registry) << registry.error().detail;
@@ -667,7 +672,7 @@ TEST(FitqE2eTest, MixedCodeArtifactWriteReopenSlabAndPlannedExecution) {
 
   auto call = (*source)->Lower(*grouped_impl, node, inputs, outs);
   ASSERT_TRUE(call) << call.error().detail;
-  auto launch = (*source)->Launch(0, *dev->execution, *stream_id, {});
+  auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
   ASSERT_TRUE(launch) << launch.error().detail;
   const std::uint64_t scratch_need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
   DeviceBuf<std::byte> d_scratch(scratch_need);
@@ -785,6 +790,11 @@ TEST(FitqE2eTest, GroupedSharedInSignsMixedA16ValidationAndGraphCapture) {
 
   auto source = DecodeResidentSelectedSource();
   ASSERT_TRUE(source) << source.error();
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  DeviceBuf<std::byte> d_persist(std::max<std::uint64_t>(256ULL, persist_bytes));
+  const SelectedWorkspace persist_ws{
+      .base = persist_bytes > 0 ? reinterpret_cast<std::uint64_t>(d_persist.ptr) : 0ULL,
+      .bytes = persist_bytes};
   auto reg = ex::Registry::Create((*source)->Implementations());
   ASSERT_TRUE(reg) << reg.error().detail;
   const auto gidx = reg->Find("llmp.decode.grouped.fitq.tiles");
@@ -858,7 +868,7 @@ TEST(FitqE2eTest, GroupedSharedInSignsMixedA16ValidationAndGraphCapture) {
     node.nout = 1;
     auto call = (*source)->Lower(grouped_impl, node, inputs, outs);
     EXPECT_TRUE(call) << call.error().detail;
-    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, {});
+    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
     EXPECT_TRUE(launch) << launch.error().detail;
     const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
     auto scratch = std::make_unique<DeviceBuf<std::byte>>(need);
@@ -1005,6 +1015,11 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
 
   auto source = DecodeResidentSelectedSource();
   ASSERT_TRUE(source) << source.error();
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  DeviceBuf<std::byte> d_persist(std::max<std::uint64_t>(256ULL, persist_bytes));
+  const SelectedWorkspace persist_ws{
+      .base = persist_bytes > 0 ? reinterpret_cast<std::uint64_t>(d_persist.ptr) : 0ULL,
+      .bytes = persist_bytes};
   auto reg = ex::Registry::Create((*source)->Implementations());
   ASSERT_TRUE(reg) << reg.error().detail;
   const auto find = [&](std::string_view name) -> const ex::Implementation& {
@@ -1103,7 +1118,7 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
       const auto& impl = find(impl_name);
       auto call = (*source)->Lower(impl, node, inputs, outs);
       EXPECT_TRUE(call) << impl_name << ": " << call.error().detail;
-      auto launch = (*source)->Launch(0, *dev->execution, *stream_id, {});
+      auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
       EXPECT_TRUE(launch) << impl_name << ": " << launch.error().detail;
       const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
       DeviceBuf<std::byte> d_scratch(need);
@@ -1217,7 +1232,7 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
     const auto& impl = find("llmp.decode.rows.fitq.rows");
     auto call = (*source)->Lower(impl, node, inputs, outs);
     ASSERT_TRUE(call) << call.error().detail;
-    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, {});
+    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
     ASSERT_TRUE(launch) << launch.error().detail;
     auto bound = (*call)->Bind(impl, **launch, {});
     ASSERT_TRUE(bound) << bound.error().detail;
@@ -1307,7 +1322,7 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
     const auto& impl = find("llmp.decode.rows.affine.split");
     auto call = (*source)->Lower(impl, node, inputs, outs);
     ASSERT_TRUE(call) << call.error().detail;
-    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, {});
+    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
     ASSERT_TRUE(launch) << launch.error().detail;
     auto bound = (*call)->Bind(impl, **launch, {});
     ASSERT_TRUE(bound) << bound.error().detail;

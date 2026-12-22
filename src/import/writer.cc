@@ -591,6 +591,14 @@ struct Layout {
   std::vector<std::vector<std::uint32_t>> aliases{};
   std::vector<base::Sha256Digest> alias_sha256{};
   std::uint32_t experts = 0;
+  // Validated external row tables (not copied into `data/NNNNN.safetensors`).
+  struct ExternalBinding {
+    std::uint32_t table_index = 0;
+    artifact::ExternalTablePart part = artifact::ExternalTablePart::kNone;
+  };
+  std::vector<artifact::ExternalTableRef> external_tables{};
+  std::map<std::uint32_t, ExternalBinding> external_by_source{};
+  std::vector<std::optional<ExternalBinding>> external_resources{};
 };
 // NOLINTEND(readability-redundant-member-init)
 struct GroupKey {
@@ -792,6 +800,12 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
       part_bytes = part->bytes;
     }
     used[si] |= pair != 0 ? pair : 1U;
+    if (ti < layout.external_resources.size() && layout.external_resources[ti].has_value()) {
+      if (!layout.external_by_source.contains(si))
+        return Bad("external resource must be sourced from an external_row_table tensor",
+                   Rule::kConfig);
+      return {};
+    }
     if (destination > part_bytes || route.span() > part_bytes - destination)
       return Bad("part publication route destination bounds", Rule::kConfig);
     auto cursor = route.Start(layout.workspace);
@@ -878,6 +892,9 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   });
   std::size_t next = 0;
   for (std::size_t ti = 0; ti < bound; ++ti) {
+    if (ti < layout.external_resources.size() && layout.external_resources[ti].has_value()) {
+      continue;
+    }
     const auto parts = format::PartsOf(tensors[ti].format);
     const auto part = parts ? parts->Find(tensors[ti].part) : std::nullopt;
     if (!part) return Bad("part publication output format", Rule::kConfig);
@@ -1242,15 +1259,135 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       }
     }
   }
+  std::vector<artifact::ExternalTableRef> ext_tables;
+  std::map<std::uint32_t, Layout::ExternalBinding> ext_by_source;
+  {
+    struct PairedExt {
+      std::uint32_t data_idx = UINT32_MAX;
+      std::uint32_t scale_idx = UINT32_MAX;
+      const Tensor* data = nullptr;
+      const Tensor* scale = nullptr;
+    };
+    std::map<std::string, PairedExt, std::less<>> paired;
+    for (std::uint32_t si = 0; si < plan.source().tensors.size(); ++si) {
+      const auto& t = plan.source().tensors[si];
+      if (!t.external_row_table) continue;
+      if (t.name.ends_with(".weight")) {
+        auto& p = paired[t.name.substr(0, t.name.size() - 7)];
+        p.data_idx = si;
+        p.data = &t;
+      } else if (t.name.ends_with(".scale")) {
+        auto& p = paired[t.name.substr(0, t.name.size() - 6)];
+        p.scale_idx = si;
+        p.scale = &t;
+      } else {
+        return Bad("external_row_table tensor must end in .weight or .scale", Rule::kConfig);
+      }
+    }
+    for (const auto& [stem, pair] : paired) {
+      if (pair.data == nullptr || pair.scale == nullptr)
+        return Bad("external_row_table requires paired .weight and .scale tensors", Rule::kConfig);
+      if (pair.data->extent.file != pair.scale->extent.file ||
+          pair.data->extent.file >= plan.source().files.size())
+        return Bad("external_row_table pair must live in one valid external file", Rule::kConfig);
+      const auto& ext_file = plan.source().files[pair.data->extent.file];
+      if (!ext_file.external || !ext_file.expected_sha256)
+        return Bad("external_row_table file lacks external SHA-256 identity", Rule::kConfig);
+      const bool raw_mxfp8_pair = pair.data->format.encoding == format::Encoding::kMxfp8 &&
+                                  pair.data->format.layout == format::Layout::kSplit &&
+                                  pair.scale->format.encoding == format::Encoding::kMxfp8 &&
+                                  pair.scale->format.layout == format::Layout::kSplit;
+      std::uint64_t rows = pair.data->format.shape.ne[1];
+      std::uint64_t data_row_bytes = pair.data->format.shape.ne[0];
+      std::uint64_t scale_row_bytes = pair.scale->format.shape.ne[0];
+      format::Encoding data_encoding = pair.data->format.encoding;
+      format::Encoding scale_encoding = pair.scale->format.encoding;
+      if (raw_mxfp8_pair) {
+        if (pair.data->dtype != "F8_E4M3" || pair.scale->dtype != "F8_E8M0" ||
+            pair.data->dims.size() != 2 || pair.scale->dims.size() != 2 ||
+            pair.data->dims[0] != pair.scale->dims[0]) {
+          return Bad("external_row_table MXFP8 pair has invalid raw dtype or dims", Rule::kConfig);
+        }
+        rows = pair.data->dims[0];
+        data_row_bytes = pair.data->dims[1];
+        scale_row_bytes = pair.scale->dims[1];
+        data_encoding = format::Encoding::kF8E4M3;
+        scale_encoding = format::Encoding::kE8M0;
+      } else if (pair.scale->format.shape.ne[1] != rows) {
+        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
+      }
+      if (scale_row_bytes == 0 || data_row_bytes % scale_row_bytes != 0)
+        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
+      const std::uint64_t block_size = data_row_bytes / scale_row_bytes;
+      if (block_size > UINT32_MAX)
+        return Bad("external_row_table block_size exceeds u32", Rule::kBounds);
+      artifact::ExternalTableRef ref{
+          .name = stem,
+          .shard_filename = ext_file.name,
+          .file_bytes = artifact::Bytes(ext_file.bytes),
+          .file_sha256 = *ext_file.expected_sha256,
+          .rows = rows,
+          .row_data_offset = pair.data->extent.offset,
+          .row_data_bytes = pair.data->extent.bytes,
+          .data_encoding = data_encoding,
+          .data_row_bytes = data_row_bytes,
+          .scale_offset = pair.scale->extent.offset,
+          .scale_bytes = pair.scale->extent.bytes,
+          .scale_encoding = scale_encoding,
+          .scale_row_bytes = scale_row_bytes,
+          .block_size = static_cast<std::uint32_t>(block_size),
+      };
+      if (auto ok = artifact::ValidateExternalTableRef(ref); !ok)
+        return Bad("external_row_table failed validation", Rule::kConfig);
+      const auto table_index = static_cast<std::uint32_t>(ext_tables.size());
+      ext_tables.push_back(std::move(ref));
+      ext_by_source.emplace(
+          pair.data_idx, Layout::ExternalBinding{table_index, artifact::ExternalTablePart::kData});
+      ext_by_source.emplace(pair.scale_idx, Layout::ExternalBinding{
+                                                table_index, artifact::ExternalTablePart::kScales});
+    }
+  }
+  Layout out{.metadata_bytes = bound,
+             .external_tables = std::move(ext_tables),
+             .external_by_source = std::move(ext_by_source)};
+  out.external_resources.resize(tensors.size());
+  if (!out.external_by_source.empty()) {
+    const auto routes = plan.copy ? plan.copy->routes() : plan.copy_routes;
+    if (!routes.empty()) {
+      for (std::size_t ti = 0; ti < tensors.size() && ti < routes.size(); ++ti) {
+        if (!routes[ti].stacked.empty() || routes[ti].fold) continue;
+        if (const auto it = out.external_by_source.find(routes[ti].source_tensor);
+            it != out.external_by_source.end()) {
+          out.external_resources[ti] = it->second;
+        }
+      }
+    } else if (plan.parts != nullptr) {
+      const std::size_t n_bound = tensors.size() - std::min(tensors.size(), plan.generated.size());
+      std::map<std::pair<std::uint32_t, format::PartRole>, std::uint32_t> ti_of;
+      for (std::uint32_t ti = 0; ti < n_bound && ti < plan.bindings.size(); ++ti) {
+        ti_of.emplace(std::pair(plan.bindings[ti].output, plan.bindings[ti].part), ti);
+      }
+      for (const auto& member : plan.parts->members()) {
+        const auto ext_it = out.external_by_source.find(member.source);
+        if (ext_it == out.external_by_source.end()) continue;
+        const auto ti_it = ti_of.find({member.output, member.part});
+        if (ti_it != ti_of.end()) out.external_resources[ti_it->second] = ext_it->second;
+      }
+    }
+  }
   std::map<GroupKey, std::vector<std::uint32_t>> batches;
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     if (!SafeName(tensors[i].name))
       return Bad("a tensor name is outside the artifact vocabulary", Rule::kUnsupported);
+    if (out.external_resources[i].has_value()) {
+      if (!RowTable(tensors[i].format, tensors[i].part))
+        return Bad("external resource must be a row-addressable table", Rule::kConfig);
+      continue;
+    }
     const auto found = owners.find(tensors[i].name);
     if (found == owners.end()) return Bad("a normalized tensor is unbound", Rule::kConfig);
     batches[found->second].push_back(static_cast<std::uint32_t>(i));
   }
-  Layout out{.metadata_bytes = bound};
   SharedInputOrders(plan, batches, out);
   std::vector<bool> aliased(tensors.size(), false);
   for (const auto& list : out.aliases)
@@ -1412,6 +1549,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   std::size_t next = 0;
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     out.first_destination[i] = next;
+    if (out.external_resources[i].has_value()) continue;
     std::uint64_t end = 0;
     while (next < out.destinations.size() && out.destinations[next].tensor == i) {
       const auto& d = out.destinations[next++];
@@ -1923,98 +2061,61 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       }
     }
   }
+  // Emit shard-less `external_tables`-backed resources after shard resources,
+  // ordered strictly by `(external_table, external_part)`.
+  std::vector<std::uint32_t> ext_order;
+  for (std::uint32_t ti = 0; ti < layout->external_resources.size(); ++ti) {
+    if (layout->external_resources[ti].has_value()) ext_order.push_back(ti);
+  }
+  std::ranges::sort(ext_order, [&](std::uint32_t a, std::uint32_t b) {
+    const auto& ea = *layout->external_resources[a];
+    const auto& eb = *layout->external_resources[b];
+    return std::pair(ea.table_index, static_cast<std::uint8_t>(ea.part)) <
+           std::pair(eb.table_index, static_cast<std::uint8_t>(eb.part));
+  });
+  for (const std::uint32_t ti : ext_order) {
+    const auto& ext_bind = *layout->external_resources[ti];
+    const auto& ext_ref = layout->external_tables[ext_bind.table_index];
+    const auto& tensor = plan.canonical().tensors[ti];
+    const bool is_scale = ext_bind.part == artifact::ExternalTablePart::kScales;
+    const std::uint64_t ext_bytes = is_scale ? ext_ref.scale_bytes : ext_ref.row_data_bytes;
+    std::string format;
+    artifact::AppendFormatJson(tensor.format, format);
+    std::vector<std::string> roles{Q(tensor.name)};
+    resources.push_back(O({{"access", Q("rows")},
+                           {"bytes", N(ext_bytes)},
+                           {"external_part", Q(is_scale ? "scales" : "data")},
+                           {"external_table", Q(ext_ref.name)},
+                           {"format", format},
+                           {"group", "null"},
+                           {"name", Q(tensor.name)},
+                           {"offset", "0"},
+                           {"part", Q(format::PartRoleName(tensor.part))},
+                           {"readable_bytes", N(ext_bytes)},
+                           {"roles", A(roles)}}));
+  }
   // Emit optional `external_tables` references for huge external paired
   // row tables (`embed.weight` F8_E4M3 + `embed.scale` F8_E8M0) so their
   // 189 GiB payload stays content-addressed and shared without duplication.
   std::vector<std::string> external_tables_json;
-  {
-    struct PairedExt {
-      const Tensor* data = nullptr;
-      const Tensor* scale = nullptr;
-    };
-    std::map<std::string, PairedExt, std::less<>> paired;
-    for (const auto& t : source.tensors) {
-      if (!t.external_row_table) continue;
-      if (t.name.ends_with(".weight")) {
-        paired[t.name.substr(0, t.name.size() - 7)].data = &t;
-      } else if (t.name.ends_with(".scale")) {
-        paired[t.name.substr(0, t.name.size() - 6)].scale = &t;
-      } else {
-        return Bad("external_row_table tensor must end in .weight or .scale", Rule::kConfig);
-      }
-    }
-    for (const auto& [stem, pair] : paired) {
-      if (pair.data == nullptr || pair.scale == nullptr)
-        return Bad("external_row_table requires paired .weight and .scale tensors", Rule::kConfig);
-      if (pair.data->extent.file != pair.scale->extent.file ||
-          pair.data->extent.file >= source.files.size())
-        return Bad("external_row_table pair must live in one valid external file", Rule::kConfig);
-      const auto& ext_file = source.files[pair.data->extent.file];
-      if (!ext_file.external || !ext_file.expected_sha256)
-        return Bad("external_row_table file lacks external SHA-256 identity", Rule::kConfig);
-      const bool raw_mxfp8_pair = pair.data->format.encoding == format::Encoding::kMxfp8 &&
-                                  pair.data->format.layout == format::Layout::kSplit &&
-                                  pair.scale->format.encoding == format::Encoding::kMxfp8 &&
-                                  pair.scale->format.layout == format::Layout::kSplit;
-      std::uint64_t rows = pair.data->format.shape.ne[1];
-      std::uint64_t data_row_bytes = pair.data->format.shape.ne[0];
-      std::uint64_t scale_row_bytes = pair.scale->format.shape.ne[0];
-      format::Encoding data_encoding = pair.data->format.encoding;
-      format::Encoding scale_encoding = pair.scale->format.encoding;
-      if (raw_mxfp8_pair) {
-        if (pair.data->dtype != "F8_E4M3" || pair.scale->dtype != "F8_E8M0" ||
-            pair.data->dims.size() != 2 || pair.scale->dims.size() != 2 ||
-            pair.data->dims[0] != pair.scale->dims[0]) {
-          return Bad("external_row_table MXFP8 pair has invalid raw dtype or dims", Rule::kConfig);
-        }
-        rows = pair.data->dims[0];
-        data_row_bytes = pair.data->dims[1];
-        scale_row_bytes = pair.scale->dims[1];
-        data_encoding = format::Encoding::kF8E4M3;
-        scale_encoding = format::Encoding::kE8M0;
-      } else if (pair.scale->format.shape.ne[1] != rows) {
-        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
-      }
-      if (scale_row_bytes == 0 || data_row_bytes % scale_row_bytes != 0)
-        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
-      const std::uint64_t block_size = data_row_bytes / scale_row_bytes;
-      if (block_size > UINT32_MAX)
-        return Bad("external_row_table block_size exceeds u32", Rule::kBounds);
-      artifact::ExternalTableRef ref{
-          .name = stem,
-          .shard_filename = ext_file.name,
-          .file_bytes = artifact::Bytes(ext_file.bytes),
-          .file_sha256 = *ext_file.expected_sha256,
-          .rows = rows,
-          .row_data_offset = pair.data->extent.offset,
-          .row_data_bytes = pair.data->extent.bytes,
-          .data_encoding = data_encoding,
-          .data_row_bytes = data_row_bytes,
-          .scale_offset = pair.scale->extent.offset,
-          .scale_bytes = pair.scale->extent.bytes,
-          .scale_encoding = scale_encoding,
-          .scale_row_bytes = scale_row_bytes,
-          .block_size = static_cast<std::uint32_t>(block_size),
-      };
-      if (auto ok = artifact::ValidateExternalTableRef(ref); !ok)
-        return Bad("external_row_table failed validation", Rule::kConfig);
-      external_tables_json.push_back(O({
-          {"block_size", N(ref.block_size)},
-          {"data_encoding", Q(format::Info(ref.data_encoding).name)},
-          {"data_row_bytes", N(ref.data_row_bytes)},
-          {"file_bytes", N(ref.file_bytes.value())},
-          {"file_sha256", Q(base::ToHex(ref.file_sha256))},
-          {"name", Q(ref.name)},
-          {"row_data_bytes", N(ref.row_data_bytes)},
-          {"row_data_offset", N(ref.row_data_offset)},
-          {"rows", N(ref.rows)},
-          {"scale_bytes", N(ref.scale_bytes)},
-          {"scale_encoding", Q(format::Info(ref.scale_encoding).name)},
-          {"scale_offset", N(ref.scale_offset)},
-          {"scale_row_bytes", N(ref.scale_row_bytes)},
-          {"shard_filename", Q(ref.shard_filename)},
-      }));
-    }
+  external_tables_json.reserve(layout->external_tables.size());
+  for (const auto& ref : layout->external_tables) {
+    external_tables_json.push_back(O({
+        {"block_size", N(ref.block_size)},
+        {"data_encoding", Q(format::Info(ref.data_encoding).name)},
+        {"data_row_bytes", N(ref.data_row_bytes)},
+        {"file_bytes", N(ref.file_bytes.value())},
+        {"file_sha256", Q(base::ToHex(ref.file_sha256))},
+        {"name", Q(ref.name)},
+        {"row_data_bytes", N(ref.row_data_bytes)},
+        {"row_data_offset", N(ref.row_data_offset)},
+        {"rows", N(ref.rows)},
+        {"scale_bytes", N(ref.scale_bytes)},
+        {"scale_encoding", Q(format::Info(ref.scale_encoding).name)},
+        {"scale_offset", N(ref.scale_offset)},
+        {"scale_row_bytes", N(ref.scale_row_bytes)},
+        {"shard_filename", Q(ref.shard_filename)},
+    }));
   }
   std::map<std::string, std::string> index_fields{
       {"chunk_bytes", N(artifact::kChunkBytes)},

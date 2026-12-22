@@ -1117,6 +1117,41 @@ std::expected<void, KernelFailure> LaunchContext::PrepareMoeFusedMixed(int width
   return {};
 }
 
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeFusedRoutingOnly(
+    const MoeFusedOperands& sort_o) {
+  MoeFusedOperands copy = sort_o;
+  copy.trellis[0] = copy.trellis[1] = copy.trellis[2] = 0;
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  return End(LaunchPrepareMoeFused(*stream, copy));
+}
+
+void* LaunchContext::AllocPinnedStaging(std::size_t bytes) {
+  if (bytes == 0U) return nullptr;
+  void* ptr = nullptr;
+  if (cudaMallocHost(&ptr, bytes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  return ptr;
+}
+
+void LaunchContext::FreePinnedStaging(void* ptr) {
+  if (ptr != nullptr) (void)cudaFreeHost(ptr);
+}
+
+std::expected<void, KernelFailure> LaunchContext::WriteDeviceBytes(std::uint64_t dst,
+                                                                   const void* pinned_src,
+                                                                   std::size_t bytes) {
+  if (dst == 0 || pinned_src == nullptr || bytes == 0) {
+    return Rejected("WriteDeviceBytes received null pointer or zero length");
+  }
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  return End(Launched(cudaMemcpyAsync(Pointer(dst), pinned_src, bytes, cudaMemcpyHostToDevice,
+                                      static_cast<cudaStream_t>(*stream))));
+}
+
 std::expected<void, KernelFailure> LaunchContext::MoeFusedMixed(const MoeFusedMixedOperands& o) {
   if (auto checked = CheckMoeFusedMixed(o); !checked) return checked;
   if ((features_ & execution::kF16Mma) == 0U)

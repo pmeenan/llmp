@@ -147,7 +147,12 @@ class LaunchContext {
                                               const HeavyTier* tier = nullptr);
   // Mixed-K2 mul1 (cb=2) prefill PromptMoE (Pre-M4 Stream E Chunk E4).
   std::expected<void, KernelFailure> PrepareMoeFusedMixed(int width, int hidden) const;
+  std::expected<void, KernelFailure> PrepareMoeFusedRoutingOnly(const MoeFusedOperands& sort_o);
   std::expected<void, KernelFailure> MoeFusedMixed(const MoeFusedMixedOperands& operands);
+  static void* AllocPinnedStaging(std::size_t bytes);
+  static void FreePinnedStaging(void* ptr);
+  std::expected<void, KernelFailure> WriteDeviceBytes(std::uint64_t dst, const void* pinned_src,
+                                                      std::size_t bytes);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

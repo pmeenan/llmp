@@ -342,15 +342,17 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
   if (blockIdx.x != 0) {
     const std::uint32_t stride = (gridDim.x - 1U) * blockDim.x;
     const std::uint32_t first = (blockIdx.x - 1U) * blockDim.x + threadIdx.x;
-    auto* tables = reinterpret_cast<std::uint64_t*>(o.tables);
-    const auto e_count = static_cast<std::uint32_t>(experts);
-    for (std::uint32_t i = first; i < 9U * e_count; i += stride) {
-      const std::uint32_t table = i / e_count, e = i % e_count, j = table / 3U, part = table % 3U;
-      const std::uint64_t base = part == 0 ? o.trellis[j] : part == 1 ? o.suh[j] : o.svh[j];
-      const std::uint64_t pitch = part == 0   ? o.trellis_pitch[j]
-                                  : part == 1 ? o.suh_pitch[j]
-                                              : o.svh_pitch[j];
-      tables[i] = base + static_cast<std::uint64_t>(e) * pitch;
+    if (o.trellis[0] != 0) {
+      auto* tables = reinterpret_cast<std::uint64_t*>(o.tables);
+      const auto e_count = static_cast<std::uint32_t>(experts);
+      for (std::uint32_t i = first; i < 9U * e_count; i += stride) {
+        const std::uint32_t table = i / e_count, e = i % e_count, j = table / 3U, part = table % 3U;
+        const std::uint64_t base = part == 0 ? o.trellis[j] : part == 1 ? o.suh[j] : o.svh[j];
+        const std::uint64_t pitch = part == 0   ? o.trellis_pitch[j]
+                                    : part == 1 ? o.suh_pitch[j]
+                                                : o.svh_pitch[j];
+        tables[i] = base + static_cast<std::uint64_t>(e) * pitch;
+      }
     }
     const std::uint64_t lw =
         static_cast<std::uint64_t>(o.logical_width > 0 ? o.logical_width : o.width);

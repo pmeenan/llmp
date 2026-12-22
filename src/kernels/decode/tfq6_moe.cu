@@ -718,4 +718,43 @@ int LaunchTfq6MoeForward(int dev_id, const Tfq6ExpertDesc* experts, std::uint32_
   return static_cast<int>(cudaPeekAtLastError());
 }
 
+int Tfq6IsStreamCapturing(void* stream, bool& out_capturing) {
+  out_capturing = false;
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  const cudaError_t err = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &status);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return static_cast<int>(err);
+  }
+  out_capturing = (status != cudaStreamCaptureStatusNone);
+  return 0;
+}
+
+void* Tfq6AllocPinned(std::size_t bytes) {
+  if (bytes == 0U) return nullptr;
+  void* ptr = nullptr;
+  if (cudaMallocHost(&ptr, bytes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  return ptr;
+}
+
+void Tfq6FreePinned(void* ptr) {
+  if (ptr != nullptr) {
+    (void)cudaFreeHost(ptr);
+  }
+}
+
+int UploadTfq6Experts(Tfq6ExpertDesc* dst, const Tfq6ExpertDesc* src, std::uint32_t count,
+                      void* stream) {
+  if (!dst || !src || count == 0U) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const cudaError_t err =
+      cudaMemcpyAsync(dst, src, static_cast<std::size_t>(count) * sizeof(Tfq6ExpertDesc),
+                      cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+  return static_cast<int>(err);
+}
+
 }  // namespace llmp::kernels::decode

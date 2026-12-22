@@ -1090,7 +1090,15 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
   out = b_.Rope(out, f_.step.Positions(), {}, Rotation(d_, d_.d, true));
   const std::uint64_t per = d_.heads / d_.groups * d_.d;
   out = b_.Permute(b_.Reshape(out, Shape({per, d_.groups, rows})), {0, 2, 1, 3});
-  const ir::TensorId groups = b_.Reshape(f_.Weight(kOutA), Shape({per, d_.o_rank, d_.groups}));
+  const ir::TensorId o_w = f_.Weight(kOutA);
+  const auto o_desc = Desc(b_, o_w);
+  const ir::TensorId groups = (o_desc.ne(0) == per && o_desc.ne(1) == d_.o_rank &&
+                               o_desc.ne(2) == d_.groups && o_desc.ne(3) == 1)
+                                  ? o_w
+                                  : b_.Reshape(o_w, Shape({per, d_.o_rank, d_.groups}));
+  if (o_desc.format.encoding == format::Encoding::kExl3Trellis) {
+    out = b_.Cont(out);
+  }
   ir::TensorId low = b_.Permute(b_.MatMul(groups, out), {0, 2, 1, 3});
   low = b_.Cont(low, Shape({d_.o_rank * d_.groups, rows}));
   ir::TensorId projected = b_.MatMul(f_.Weight(kOutB), low);

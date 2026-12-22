@@ -51,7 +51,7 @@ Status PartPages(const PagedWeights& weights, std::string_view name,
   const auto& r = artifact.resources()[*resource];
   // Row tables have their separate bounded residency path. They cannot alias
   // these placed dynamic expert pages and are not accepted as an exclusion.
-  if (weights.group_address(r.group) == 0 && r.rows) return {};
+  if (r.rows && (r.is_external() || weights.group_address(r.group) == 0)) return {};
   const auto n =
       weights.ExtentsTouching(weights.resource_address(*resource), r.readable.value(), temporary);
   if (!n) return Error(n.error());

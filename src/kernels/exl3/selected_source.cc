@@ -63,10 +63,16 @@ constexpr std::uint64_t kMultiTableSlotBytes = 64U;
 constexpr std::uint32_t kMultiTableSlots = 4096U;
 constexpr std::uint64_t kSiblingTableSlotBytes = kSiblingTablesBytes;
 constexpr std::uint32_t kSiblingTableSlots = 1024U;
+// Persistent slot region for mixed-K2 EXL3 MoE pointer tables (9 * E * 8 B)
+// plus per-expert K2 arrays (3 * E B). 48 KiB holds up to kMaxRoutedExperts (512).
+constexpr std::uint64_t kMixedTableSlotBytes = 48ULL * 1024ULL;
+constexpr std::uint32_t kMixedTableSlots = 128U;
 constexpr std::uint64_t kPersistentTablesBytes =
     (kMultiTableSlots * kMultiTableSlotBytes) + (kSiblingTableSlots * kSiblingTableSlotBytes);
 static_assert(kPersistentTablesBytes == (2ULL << 20));
-constexpr std::uint64_t kPersistent = kLocksAligned + kPersistentTablesBytes;
+constexpr std::uint64_t kPersistentMixedTablesBytes = kMixedTableSlots * kMixedTableSlotBytes;
+constexpr std::uint64_t kPersistent =
+    kLocksAligned + kPersistentTablesBytes + kPersistentMixedTablesBytes;
 
 class Runtime final : public SelectedLaunch {
  public:
@@ -80,6 +86,10 @@ class Runtime final : public SelectedLaunch {
         locks_(locks),
         sms_(sms) {}
   ~Runtime() override {
+    for (void* ptr : held_mixed_pinned_) LaunchContext::FreePinnedStaging(ptr);
+    for (const auto& w : pending_writes_) {
+      if (w.mixed_pinned != nullptr) LaunchContext::FreePinnedStaging(w.mixed_pinned);
+    }
     if (heavy_ready_event != nullptr) (void)cudaEventDestroy(heavy_ready_event);
     if (heavy_host_live != nullptr) (void)cudaFreeHost(heavy_host_live);
   }
@@ -200,6 +210,38 @@ class Runtime final : public SelectedLaunch {
     pending_writes_.push_back(std::move(pending));
     return addr;
   }
+  // Reserves a persistent cataloged slot for mixed-K2 EXL3 MoE device tables
+  // (9 * E * 8 B pointer table + 3 * E * 1 B k2 arrays, aligned to 256 B).
+  std::expected<std::optional<std::uint64_t>, KernelFailure> ReserveMixedTable(
+      std::span<const std::byte> payload) {
+    if (payload.empty() || payload.size() > kMixedTableSlotBytes) {
+      return std::unexpected(
+          KernelFailure{.error = KernelError::kRejected,
+                        .detail = "mixed-K2 EXL3 table payload exceeds persistent slot bytes"});
+    }
+    const std::string key(reinterpret_cast<const char*>(payload.data()), payload.size());
+    const std::scoped_lock lock(table_mutex_);
+    if (const auto found = mixed_tables_.find(key); found != mixed_tables_.end()) {
+      return found->second;
+    }
+    if (next_mixed_slot_ >= kMixedTableSlots) {
+      return std::nullopt;
+    }
+    const std::uint64_t base = locks_ + kLocksAligned + kPersistentTablesBytes;
+    const std::uint64_t addr = base + (next_mixed_slot_ * kMixedTableSlotBytes);
+    void* pinned = LaunchContext::AllocPinnedStaging(payload.size());
+    if (pinned == nullptr) {
+      return std::unexpected(
+          KernelFailure{.error = KernelError::kUnknown,
+                        .detail = "EXL3 failed allocating pinned staging for mixed-K2 table"});
+    }
+    ++next_mixed_slot_;
+    std::memcpy(pinned, payload.data(), payload.size());
+    mixed_tables_.emplace(key, addr);
+    pending_writes_.push_back(PendingTableWrite{
+        .addr = addr, .is_mixed = true, .mixed_pinned = pinned, .mixed_size = payload.size()});
+    return addr;
+  }
   // Flushes any pending persistent pointer-table writes on the owned stream.
   // Never writes into a CUDA graph capture: if `require_not_capturing` is true
   // (BeforeReplay), refuses inside a capture; otherwise leaves writes pending
@@ -238,17 +280,34 @@ class Runtime final : public SelectedLaunch {
       writes.swap(pending_writes_);
     }
     bool queued = false;
-    for (const auto& write : writes) {
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+      const auto& write = writes[i];
       std::expected<void, KernelFailure> res =
-          write.is_sibling ? launch->PrepareSiblingTables(write.sibling, write.sibling_plan)
-                           : launch->WritePointerTable(write.addr, write.multi_words);
+          write.is_mixed
+              ? launch->WriteDeviceBytes(write.addr, write.mixed_pinned, write.mixed_size)
+              : (write.is_sibling ? launch->PrepareSiblingTables(write.sibling, write.sibling_plan)
+                                  : launch->WritePointerTable(write.addr, write.multi_words));
       if (queued) res = launch->AfterQueued(std::move(res));
       if (!res) {
+        const std::scoped_lock lock(table_mutex_);
         if (!queued) {
-          const std::scoped_lock lock(table_mutex_);
+          // Nothing queued yet: keep `mixed_pinned` intact so retry works and
+          // ~Runtime() frees it exactly once.
           pending_writes_.insert(pending_writes_.begin(), writes.begin(), writes.end());
+        } else {
+          // Earlier writes may already be in flight on the stream: hold all
+          // remaining pinned buffers until ~Runtime().
+          for (std::size_t j = i; j < writes.size(); ++j) {
+            if (writes[j].is_mixed && writes[j].mixed_pinned != nullptr) {
+              held_mixed_pinned_.push_back(writes[j].mixed_pinned);
+            }
+          }
         }
         return std::unexpected(Convert(res.error()));
+      }
+      if (write.is_mixed && write.mixed_pinned != nullptr) {
+        const std::scoped_lock lock(table_mutex_);
+        held_mixed_pinned_.push_back(write.mixed_pinned);
       }
       queued = true;
     }
@@ -283,9 +342,12 @@ class Runtime final : public SelectedLaunch {
   struct PendingTableWrite {
     std::uint64_t addr = 0;
     bool is_sibling = false;
+    bool is_mixed = false;
     std::array<std::uint64_t, 6> multi_words{};
     SiblingLinearOperands sibling{};
     SiblingPlan sibling_plan{};
+    void* mixed_pinned = nullptr;
+    std::size_t mixed_size = 0;
   };
   int device_;
   providers::DeviceExecution& execution_;
@@ -295,9 +357,12 @@ class Runtime final : public SelectedLaunch {
   std::mutex table_mutex_;
   std::uint32_t next_multi_slot_ = 0;
   std::uint32_t next_sibling_slot_ = 0;
+  std::uint32_t next_mixed_slot_ = 0;
   std::map<std::array<std::uint64_t, 6>, std::uint64_t> multi_tables_;
   std::map<SiblingTableKey, std::uint64_t> sibling_tables_;
+  std::map<std::string, std::uint64_t, std::less<>> mixed_tables_;
   std::vector<PendingTableWrite> pending_writes_;
+  std::vector<void*> held_mixed_pinned_;
 };
 
 enum class Kind : std::uint8_t {
@@ -331,10 +396,38 @@ class Bound final : public BoundSelectedCall {
     std::expected<void, KernelFailure> ran;
     switch (kind_) {
       case Kind::kGemm:
-        ran = kernel_.Run(*runtime_.launch, linear, plan, 0);
+        if (batch_count > 1) {
+          for (int b = 0; b < batch_count; ++b) {
+            const auto bi = static_cast<std::size_t>(b);
+            LinearOperands slice = linear;
+            slice.weights = batch_weights[bi];
+            slice.x = linear.x + (static_cast<std::uint64_t>(b) * batch_x_stride);
+            slice.y = linear.y + (static_cast<std::uint64_t>(b) * batch_y_stride);
+            const GemmPlan& slice_plan = batch_gemm_plans.empty() ? plan : batch_gemm_plans[bi];
+            auto one = kernel_.Run(*runtime_.launch, slice, slice_plan, 0);
+            ran = b == 0 ? std::move(one) : runtime_.launch->AfterQueued(std::move(one));
+            if (!ran) break;
+          }
+        } else {
+          ran = kernel_.Run(*runtime_.launch, linear, plan, 0);
+        }
         break;
       case Kind::kGemv:
-        ran = kernel_.Run(*runtime_.launch, linear, gemv, 0);
+        if (batch_count > 1) {
+          for (int b = 0; b < batch_count; ++b) {
+            const auto bi = static_cast<std::size_t>(b);
+            LinearOperands slice = linear;
+            slice.weights = batch_weights[bi];
+            slice.x = linear.x + (static_cast<std::uint64_t>(b) * batch_x_stride);
+            slice.y = linear.y + (static_cast<std::uint64_t>(b) * batch_y_stride);
+            const GemvPlan& slice_plan = batch_gemv_plans.empty() ? gemv : batch_gemv_plans[bi];
+            auto one = kernel_.Run(*runtime_.launch, slice, slice_plan, 0);
+            ran = b == 0 ? std::move(one) : runtime_.launch->AfterQueued(std::move(one));
+            if (!ran) break;
+          }
+        } else {
+          ran = kernel_.Run(*runtime_.launch, linear, gemv, 0);
+        }
         break;
       case Kind::kMulti:
         if (persistent_table_ != 0) {
@@ -363,10 +456,49 @@ class Bound final : public BoundSelectedCall {
         ran = kernel_.Run(*runtime_.launch, routed, multi_plan);
         break;
       case Kind::kCoop:
-        ran = runtime_.launch->MoeCoop(coop);
+        if (mixed_coop) {
+          auto flushed = runtime_.FlushPendingTables(/*require_not_capturing=*/false);
+          if (!flushed) return std::unexpected(flushed.error());
+          ran = runtime_.launch->MoeCoopMixed(coop_mixed);
+          if (*flushed) ran = runtime_.launch->AfterQueued(std::move(ran));
+        } else {
+          ran = runtime_.launch->MoeCoop(coop);
+        }
         break;
       case Kind::kMoeFused:
-        if (moe_fused.heavy_rows > 0) {
+        if (mixed_coop) {
+          auto flushed = runtime_.FlushPendingTables(/*require_not_capturing=*/false);
+          if (!flushed) return std::unexpected(flushed.error());
+          const int sub = moe_fused_sub_tokens > 0 ? moe_fused_sub_tokens : moe_fused.tokens;
+          const int lw = moe_fused.logical_width > 0 ? moe_fused.logical_width : moe_fused.width;
+          const bool need_x_half = moe_fused.x_is_f32 || lw < moe_fused.width;
+          const std::uint64_t x_elem_bytes = moe_fused.x_is_f32 ? 4ULL : 2ULL;
+          bool any_queued = *flushed;
+          for (int t0 = 0; t0 < moe_fused.tokens; t0 += sub) {
+            const int bt = std::min(sub, moe_fused.tokens - t0);
+            MoeFusedOperands sub_prep = moe_fused;
+            sub_prep.tokens = bt;
+            sub_prep.x = moe_fused.x + (static_cast<std::uint64_t>(t0) *
+                                        static_cast<std::uint64_t>(lw) * x_elem_bytes);
+            sub_prep.ids = moe_fused.ids + (static_cast<std::uint64_t>(t0) * moe_fused.ids_stride);
+            sub_prep.weights =
+                moe_fused.weights + (static_cast<std::uint64_t>(t0) * moe_fused.weights_stride);
+            sub_prep.y = moe_fused.y +
+                         (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * 4ULL);
+            auto prep = runtime_.launch->PrepareMoeFusedRoutingOnly(sub_prep);
+            if (!prep) {
+              ran = any_queued ? runtime_.launch->AfterQueued(std::move(prep)) : std::move(prep);
+              break;
+            }
+            any_queued = true;
+            MoeFusedMixedOperands sub_mix = moe_fused_mixed;
+            sub_mix.tokens = bt;
+            sub_mix.x = need_x_half ? sub_prep.x_half : sub_prep.x;
+            sub_mix.y = sub_prep.y;
+            ran = runtime_.launch->AfterQueued(runtime_.launch->MoeFusedMixed(sub_mix));
+            if (!ran) break;
+          }
+        } else if (moe_fused.heavy_rows > 0) {
           const LaunchContext::HeavyTier tier{
               .plan = &PlanHeavy, .run = &RunHeavy, .context = this};
           ran = runtime_.launch->MoeFused(moe_fused, &tier);
@@ -502,7 +634,17 @@ class Bound final : public BoundSelectedCall {
   SiblingLinearOperands sibling{};
   RoutedLinearOperands routed{};
   MoeCoopOperands coop{};
+  MoeCoopMixedOperands coop_mixed{};
   MoeFusedOperands moe_fused{};
+  MoeFusedMixedOperands moe_fused_mixed{};
+  int moe_fused_sub_tokens = 0;
+  std::array<std::vector<std::uint8_t>, 3> mixed_k2_storage{};
+  bool mixed_coop = false;
+  int batch_count = 1;
+  std::uint64_t batch_x_stride = 0, batch_y_stride = 0;
+  std::vector<Weights> batch_weights{};
+  std::vector<GemvPlan> batch_gemv_plans{};
+  std::vector<GemmPlan> batch_gemm_plans{};
   heavy::Operands heavy_moe{};
   heavy::GemmBlocks heavy_blocks{};
   grouped::Operands grouped_moe{};
@@ -726,7 +868,10 @@ class Call final : public SelectedCall {
       return x_scratch + Align(DenseMxfp8WeightScratchBytes(max_slice_n, k)) + Align(max_ws);
     }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
-    const auto conversion = convert_input ? input : 0;
+    const auto conversion =
+        convert_input ? Align(static_cast<std::uint64_t>(batch_count) *
+                              static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U)
+                      : 0;
     if (kind == Kind::kMulti) return 256 + (input * 2);
     if (kind == Kind::kSibling)
       return Align(kSiblingTablesBytes) + (input * static_cast<std::uint64_t>(sibling_count));
@@ -742,7 +887,7 @@ class Call final : public SelectedCall {
     // headers and the two format-part vectors (under 1 KiB). The checked
     // sum is below this 16 KiB owner.
     // Check host_bytes static_asserts remain within budget (Bound grew by SiblingLinearOperands).
-    static_assert(sizeof(Call) <= 1536 && sizeof(Bound) <= 2560);
+    static_assert(sizeof(Call) <= 1536 && sizeof(Bound) <= 3072);
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
     static_assert(kMaxDimension <= 16 * kReconstructSliceColumns);
@@ -791,8 +936,9 @@ class Call final : public SelectedCall {
     if (kind == Kind::kMulti || kind == Kind::kSibling || kind == Kind::kRouted)
       return 3U + (((kind == Kind::kMulti || kind == Kind::kSibling) && pdl_rot) ? 1U : 0U);
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
-      return 2U + (convert_input ? 1U : 0U) +
-             ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
+      return 1U + (convert_input ? 1U : 0U) +
+             (static_cast<std::uint64_t>(batch_count) *
+              (1U + ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U)));  // includes lazy lock zeroing
     if (kind == Kind::kDenseMxfp8 || kind == Kind::kDenseMxfp8Glu) {
       const std::uint64_t base = (kind == Kind::kDenseMxfp8 && x_prequantized) ? 1U : 2U;
       return base + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
@@ -960,6 +1106,65 @@ class Call final : public SelectedCall {
           }
           o.accumulate_out = true;
         }
+        if (mixed_coop) {
+          if (experts > kPromptMaxExperts || l.prompt_item_cap <= 0 || g_bias || u_bias || d_bias ||
+              scale) {
+            return Reject("mixed-K2 EXL3 prefill MoE requires prompt path without bias/scale");
+          }
+          const std::size_t e_sz = static_cast<std::size_t>(experts);
+          const std::size_t ptr_bytes = 9U * e_sz * sizeof(std::uint64_t);
+          std::vector<std::byte> payload(ptr_bytes + (3U * e_sz));
+          auto* ptrs = reinterpret_cast<std::uint64_t*>(payload.data());
+          for (std::size_t j = 0; j < 3; ++j) {
+            for (std::size_t part = 0; part < 3; ++part) {
+              std::memcpy(ptrs + (((j * 3U) + part) * e_sz), mixed_slice_addrs[j][part].data(),
+                          e_sz * sizeof(std::uint64_t));
+            }
+            bound->mixed_k2_storage[j] = mixed_k2[j];
+            std::memcpy(payload.data() + ptr_bytes + (j * e_sz), mixed_k2[j].data(), e_sz);
+          }
+          auto slot = runtime.ReserveMixedTable(payload);
+          if (!slot) return std::unexpected(Convert(slot.error()));
+          if (!*slot) return Reject("EXL3 mixed-K2 persistent table pool exhausted");
+          bound->mixed_coop = true;
+          bound->moe_fused_sub_tokens = sub;
+          o.tables = **slot;
+          auto& mo = bound->moe_fused_mixed;
+          mo = {};
+          for (std::size_t j = 0; j < 3; ++j) {
+            mo.expert_k2[j] = **slot + ptr_bytes + (j * e_sz);
+            mo.expert_k2_host[j] = bound->mixed_k2_storage[j];
+          }
+          mo.experts = experts;
+          mo.width = k;
+          mo.hidden = n;
+          mo.logical_width = lw;
+          mo.logical_hidden = lf;
+          mo.used = used;
+          mo.tokens = std::min(tokens, sub);
+          mo.act = activation;
+          mo.act_limit = act_limit;
+          mo.x = need_x_half ? o.x_half : o.x;
+          mo.count = o.count;
+          mo.slot_base = o.slot_base;
+          mo.token_sorted = o.token_sorted;
+          mo.weight_sorted = o.weight_sorted;
+          mo.tables = **slot;
+          mo.order = o.order;
+          mo.prompt_xgu = o.prompt_xgu;
+          mo.prompt_xd = o.prompt_xd;
+          mo.prompt_items = o.prompt_items;
+          mo.prompt_waves = o.prompt_waves;
+          mo.prompt_counts = o.prompt_counts;
+          mo.prompt_item_cap = o.prompt_item_cap;
+          mo.y = o.y;
+          mo.accumulate_out = o.accumulate_out;
+          if (auto checked = CheckMoeFusedMixed(mo); !checked)
+            return std::unexpected(Convert(checked.error()));
+          if (auto prepared = runtime.launch->PrepareMoeFusedMixed(k, n); !prepared)
+            return std::unexpected(Convert(prepared.error()));
+          return bound;
+        }
         if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
         if (heavy_rows > 0) {
@@ -1040,6 +1245,64 @@ class Call final : public SelectedCall {
       o.ctr = scratch.base + l.ctr;
       o.ctr_bytes = l.ctr_bytes;
       o.slots_max = CoopSlots(used, tokens);
+      if (mixed_coop) {
+        if (has_bias || scale) {
+          return Reject("mixed-K2 EXL3 decode MoE does not support bias or expert scale");
+        }
+        const std::size_t e_sz = static_cast<std::size_t>(experts);
+        const std::size_t ptr_bytes = 9U * e_sz * sizeof(std::uint64_t);
+        std::vector<std::byte> payload(ptr_bytes + (3U * e_sz));
+        auto* ptrs = reinterpret_cast<std::uint64_t*>(payload.data());
+        for (std::size_t j = 0; j < 3; ++j) {
+          for (std::size_t part = 0; part < 3; ++part) {
+            std::memcpy(ptrs + (((j * 3U) + part) * e_sz), mixed_slice_addrs[j][part].data(),
+                        e_sz * sizeof(std::uint64_t));
+          }
+          bound->mixed_k2_storage[j] = mixed_k2[j];
+          std::memcpy(payload.data() + ptr_bytes + (j * e_sz), mixed_k2[j].data(), e_sz);
+        }
+        auto slot = runtime.ReserveMixedTable(payload);
+        if (!slot) return std::unexpected(Convert(slot.error()));
+        if (!*slot) return Reject("EXL3 mixed-K2 persistent table pool exhausted");
+        bound->mixed_coop = true;
+        auto& mo = bound->coop_mixed;
+        mo = {};
+        for (std::size_t j = 0; j < 3; ++j) {
+          mo.trellis_ptrs[j] = **slot + (((j * 3U) + 0U) * e_sz * sizeof(std::uint64_t));
+          mo.suh_ptrs[j] = **slot + (((j * 3U) + 1U) * e_sz * sizeof(std::uint64_t));
+          mo.svh_ptrs[j] = **slot + (((j * 3U) + 2U) * e_sz * sizeof(std::uint64_t));
+          mo.expert_k2[j] = **slot + ptr_bytes + (j * e_sz);
+          mo.expert_k2_host[j] = bound->mixed_k2_storage[j];
+        }
+        mo.experts = experts;
+        mo.width = k;
+        mo.hidden = n;
+        mo.logical_width = lw;
+        mo.logical_hidden = lf;
+        mo.used = used;
+        mo.tokens = tokens;
+        mo.act = activation;
+        mo.act_limit = act_limit;
+        mo.x = o.x;
+        mo.x_is_f32 = o.x_is_f32;
+        mo.ids = o.ids;
+        mo.weights = o.weights;
+        mo.y = o.y;
+        mo.had_g = o.had_g;
+        mo.had_u = o.had_u;
+        mo.gu_g = o.gu_g;
+        mo.gu_u = o.gu_u;
+        mo.act_out = o.act_out;
+        mo.d_out = o.d_out;
+        mo.ctr = o.ctr;
+        mo.ctr_bytes = o.ctr_bytes;
+        mo.slots_max = o.slots_max;
+        if (auto checked = CheckMoeCoopMixed(mo); !checked)
+          return std::unexpected(Convert(checked.error()));
+        if (auto prepared = LaunchContext::PrepareMoeCoopMixed(k); !prepared)
+          return std::unexpected(Convert(prepared.error()));
+        return bound;
+      }
       if (auto prepared = LaunchContext::PrepareMoeCoop(o); !prepared)
         return std::unexpected(Convert(prepared.error()));
       return bound;
@@ -1377,15 +1640,16 @@ class Call final : public SelectedCall {
     if (convert_input) {
       const auto xf = x ? x.facts() : TensorFacts{};
       if (!x || xf.type != StorageType::kF32 || xf.ne[0] != k || xf.ne[1] != rows ||
-          xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous)
+          xf.ne[2] != batch_count || xf.ne[3] != 1 || !xf.contiguous)
         return Reject("EXL3 original F32 input descriptor changed before Bind");
       if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 F32 conversion scratch overlaps an actual operand");
-      if (kind == Kind::kGemm && (Address(x) % 16U) == 0U &&
+      if (batch_count == 1 && kind == Kind::kGemm && (Address(x) % 16U) == 0U &&
           runtime.launch->PdlGemv128Eligible(rows, bits, half_bit, plan.shape)) {
         linear_x_is_f32 = true;
       } else {
-        const auto elements = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k);
+        const auto elements = static_cast<std::uint64_t>(batch_count) *
+                              static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k);
         const auto converted_bytes = Align(elements * 2U);
         bound->convert_x = Address(x);
         bound->convert_y = scratch.base;
@@ -1499,6 +1763,104 @@ class Call final : public SelectedCall {
                        .output = output,
                        .m = rows,
                        .x_is_f32 = linear_x_is_f32};
+      bound->batch_count = batch_count;
+      bound->batch_x_stride =
+          (convert_input && !linear_x_is_f32)
+              ? (static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U)
+              : batch_x_stride;
+      bound->batch_y_stride = batch_y_stride;
+      if (batch_count > 1) {
+        const bool any_slice_addrs = !batch_slice_addrs[0].empty() ||
+                                     !batch_slice_addrs[1].empty() || !batch_slice_addrs[2].empty();
+        if (any_slice_addrs &&
+            (batch_slice_addrs[0].size() != static_cast<std::size_t>(batch_count) ||
+             batch_slice_addrs[1].size() != static_cast<std::size_t>(batch_count) ||
+             batch_slice_addrs[2].size() != static_cast<std::size_t>(batch_count))) {
+          return Reject("3D batched EXL3 slice_addresses incomplete across parts");
+        }
+        const auto rep_k2 =
+            static_cast<std::uint8_t>((2U * static_cast<unsigned>(bits)) + (half_bit ? 1U : 0U));
+        const bool mixed_batch_rates =
+            !batch_slice_k2.empty() &&
+            std::ranges::any_of(batch_slice_k2, [&](std::uint8_t r) { return r != rep_k2; });
+        bound->batch_weights.reserve(static_cast<std::size_t>(batch_count));
+        if (mixed_batch_rates) {
+          if (kind == Kind::kGemv) {
+            bound->batch_gemv_plans.reserve(static_cast<std::size_t>(batch_count));
+          } else {
+            bound->batch_gemm_plans.reserve(static_cast<std::size_t>(batch_count));
+          }
+        }
+        for (int b = 0; b < batch_count; ++b) {
+          Weights sw = weights;
+          if (any_slice_addrs) {
+            const auto bi = static_cast<std::size_t>(b);
+            sw.trellis = batch_slice_addrs[0][bi];
+            sw.suh = batch_slice_addrs[1][bi];
+            sw.svh = batch_slice_addrs[2][bi];
+            if (!batch_slice_k2.empty()) {
+              const std::uint8_t k2 = batch_slice_k2[bi];
+              sw.bits = k2 / 2U;
+              sw.half_bit = (k2 & 1U) != 0U;
+            }
+          } else {
+            const auto bu = static_cast<std::uint64_t>(b);
+            sw.trellis += bu * part_pitches[0];
+            sw.suh += bu * part_pitches[1];
+            sw.svh += bu * part_pitches[2];
+          }
+          if (!RateCompiled(sw.codebook, sw.bits, sw.half_bit) ||
+              (kind == Kind::kGemv && !GemvRateCompiled(sw.codebook, sw.bits, sw.half_bit))) {
+            return Reject("3D batched EXL3 slice uses an uncompiled trellis rate");
+          }
+          if (auto checked = CheckWeights(sw); !checked)
+            return std::unexpected(Convert(checked.error()));
+          if (mixed_batch_rates) {
+            LinearOperands slice_lin = bound->linear;
+            slice_lin.weights = sw;
+            slice_lin.x += static_cast<std::uint64_t>(b) * bound->batch_x_stride;
+            slice_lin.y += static_cast<std::uint64_t>(b) * bound->batch_y_stride;
+            if (kind == Kind::kGemv) {
+              std::optional<GemvPlan> sp;
+              if (gemv_device_arch != 0) {
+                auto narrow = runtime.launch->GemvCoresident(sw.codebook, sw.bits, output, rows, 0,
+                                                             sw.half_bit);
+                auto wide = runtime.launch->GemvCoresident(sw.codebook, sw.bits, output, rows, 1,
+                                                           sw.half_bit);
+                if (!narrow || !wide) return Reject("3D batched EXL3 GEMV occupancy query failed");
+                sp = DeviceGemvPlan(gemv_device_arch, sw.codebook, rows, k, n, sw.bits, *narrow,
+                                    *wide, sw.half_bit,
+                                    gemv_tuned ? std::optional<bool>(true) : std::nullopt);
+              } else {
+                auto actual = runtime.launch->UpstreamGemv(sw, output, rows);
+                if (actual && *actual) sp = **actual;
+              }
+              if (!sp) return Reject("3D batched EXL3 GEMV slice has no valid plan");
+              auto resident = runtime.launch->GemvCoresident(sw.codebook, sw.bits, output, rows,
+                                                             sp->config, sw.half_bit);
+              if (!resident) return std::unexpected(Convert(resident.error()));
+              if (auto ok = CheckGemv(slice_lin, *sp, *resident, runtime.launch->locks()); !ok)
+                return std::unexpected(Convert(ok.error()));
+              bound->batch_gemv_plans.push_back(*sp);
+            } else {
+              std::expected<GemmPlan, std::string> sp =
+                  std::unexpected("no measured GEMM plan for mixed 3D slice");
+              if (packed_defaults != nullptr) {
+                sp = DefaultGemmPlan(sw.codebook, *packed_defaults, rows, k, n, sw.bits, output,
+                                     false, sw.half_bit, row_tiles);
+              }
+              if (!sp) return Reject(sp.error());
+              auto resident = runtime.launch->GemmCoresident(sw.codebook, sw.bits, sp->shape,
+                                                             output, sw.half_bit);
+              if (!resident) return std::unexpected(Convert(resident.error()));
+              if (auto ok = CheckGemm(slice_lin, *sp, *resident, runtime.launch->locks()); !ok)
+                return std::unexpected(Convert(ok.error()));
+              bound->batch_gemm_plans.push_back(*sp);
+            }
+          }
+          bound->batch_weights.push_back(sw);
+        }
+      }
       bound->plan = plan;
       if (kind == Kind::kGemv) {
         bound->gemv = gemv;
@@ -1578,6 +1940,7 @@ class Call final : public SelectedCall {
   bool convert_input = false;
   // A .row_tiles declaration: the plan may take the 32/48/64-row tiles.
   bool row_tiles = false;
+  const PackedCapacity* packed_defaults = nullptr;
   const execution::Implementation* native;
   base::Sha256Digest identity;
   std::vector<TensorRef> second_parts;
@@ -1596,6 +1959,13 @@ class Call final : public SelectedCall {
   std::uint64_t ids_stride = 0;
   // The fused MoE's (kCoop): k is W_pad, n is F_pad; bits/half_bit gate and up's.
   std::array<std::vector<TensorRef>, 3> coop_parts{};
+  bool mixed_coop = false;
+  std::array<std::array<std::vector<std::uint64_t>, 3>, 3> mixed_slice_addrs{};
+  std::array<std::vector<std::uint8_t>, 3> mixed_k2{};
+  int batch_count = 1;
+  std::uint64_t batch_x_stride = 0, batch_y_stride = 0;
+  std::array<std::vector<std::uint64_t>, 3> batch_slice_addrs{};
+  std::vector<std::uint8_t> batch_slice_k2{};
   // The fused prefill MoE's (kMoeFused) expert groups, from the device's SMs,
   // and its heavy-expert bound (0: no heavy tier; HeavyExpertRows).
   int groups = 0;
@@ -1963,7 +2333,7 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
         !RateCompiled(weight->params.codebook, weight->params.k_bits, weight->params.half_bit))
       return false;
   }
-  if (u->params.k_bits != g->params.k_bits || u->params.half_bit != g->params.half_bit)
+  if (prefill && (u->params.k_bits != g->params.k_bits || u->params.half_bit != g->params.half_bit))
     return false;
   // The fused prefill MoE's codebooks and rates (its instances do not depend on
   // the widths beyond whole 128-wide blocks), also for a shape-free query.
@@ -2370,7 +2740,7 @@ std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& o
     } else if (!one_dim) {
       return Reject("EXL3 routed part has an unexpected physical shape or byte extent");
     }
-    if (i < 3) {
+    if (i < 3 && found->slice_addresses.empty()) {
       const std::uint64_t align = i == 0 ? 16ULL : 8ULL;
       if (experts > 1 && pitch % align != 0)
         return Reject("EXL3 routed part pitch violates kernel alignment");
@@ -2533,6 +2903,11 @@ template <LinearPath Expected>
 bool AcceptsDeviceReconstruct(const execution::CapabilityQuery& q) {
   auto* const broad = g_linear_accepts.load(std::memory_order_acquire);
   if (broad == nullptr || !broad(q)) return false;
+  if (const auto it =
+          std::ranges::find(q.operands, std::uint8_t{0}, &execution::OperandFormat::operand);
+      it != q.operands.end() && it->ne[2] != 1) {
+    return false;
+  }
   if (q.rows < 1 || q.rows > static_cast<std::uint64_t>(kMaxRows)) return false;
   return DevicePath(q.arch, static_cast<int>(q.rows), q.k, q.n) == Expected;
 }
@@ -3325,12 +3700,21 @@ class Source final : public kernels::SelectedSource {
     const auto& w = inputs[0];
     const auto& x = inputs[1];
     const bool convert_input = implementation.name.ends_with(".f32_input");
-    if (node.key != ir::Primitive(ir::Op::kMatMul) ||
-        !Dense(x, convert_input ? format::Encoding::kF32 : format::Encoding::kF16) ||
-        (!Dense(out, format::Encoding::kF16) && !Dense(out, format::Encoding::kF32)) ||
+    const std::uint64_t batch = w.desc.ne(2);
+    const bool dense_x_ok = static_cast<bool>(x.tensor) && x.parts.empty() &&
+                            x.desc.format.encoding ==
+                                (convert_input ? format::Encoding::kF32 : format::Encoding::kF16) &&
+                            x.desc.format.layout == format::Layout::kDense &&
+                            ir::IsContiguous(x.desc) && x.desc.ne(2) == batch && x.desc.ne(3) == 1;
+    const bool dense_out_ok = static_cast<bool>(out.tensor) && out.parts.empty() &&
+                              (out.desc.format.encoding == format::Encoding::kF16 ||
+                               out.desc.format.encoding == format::Encoding::kF32) &&
+                              out.desc.format.layout == format::Layout::kDense &&
+                              ir::IsContiguous(out.desc) && out.desc.ne(2) == batch &&
+                              out.desc.ne(3) == 1;
+    if (node.key != ir::Primitive(ir::Op::kMatMul) || !dense_x_ok || !dense_out_ok ||
         w.desc.format.encoding != format::Encoding::kExl3Trellis ||
-        w.desc.format.layout != format::Layout::kExl3Tiles || w.desc.ne(2) != 1 ||
-        w.desc.ne(3) != 1 ||
+        w.desc.format.layout != format::Layout::kExl3Tiles || batch < 1 || w.desc.ne(3) != 1 ||
         !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
                       w.desc.format.params.half_bit) ||
         w.desc.ne(0) != x.desc.ne(0) || w.desc.ne(1) != out.desc.ne(0) ||
@@ -3384,9 +3768,36 @@ class Source final : public kernels::SelectedSource {
     call->output = out.desc.format.encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
     call->x = x.tensor;
     call->y = out.tensor;
-    const auto parts = PhysicalParts(w);
-    if (!parts) return std::unexpected(parts.error());
-    call->parts = *parts;
+    if (batch > 1) {
+      if (kind != Kind::kGemv && kind != Kind::kGemm)
+        return Reject("3D batched EXL3 MatMul supports only GEMV/GEMM kernels");
+      call->batch_count = static_cast<int>(batch);
+      call->batch_x_stride = x.desc.nb[2];
+      call->batch_y_stride = out.desc.nb[2];
+      const auto rparts = RoutedPhysicalParts(w);
+      if (!rparts) return std::unexpected(rparts.error());
+      call->parts = rparts->tensors;
+      call->part_pitches = rparts->pitches;
+      constexpr std::array roles{format::PartRole::kCodes, format::PartRole::kInputSigns,
+                                 format::PartRole::kOutputSigns};
+      for (std::size_t p = 0; p < 3; ++p) {
+        const auto found = std::ranges::find(w.parts, roles[p], &SelectedPart::role);
+        if (found != w.parts.end() && !found->slice_addresses.empty()) {
+          if (found->slice_addresses.size() != batch)
+            return Reject("3D batched EXL3 MatMul slice_addresses size mismatch");
+          call->batch_slice_addrs[p] = found->slice_addresses;
+          if (p == 0 && !found->slice_k2.empty()) {
+            if (found->slice_k2.size() != batch)
+              return Reject("3D batched EXL3 MatMul slice_k2 size mismatch");
+            call->batch_slice_k2 = found->slice_k2;
+          }
+        }
+      }
+    } else {
+      const auto parts = PhysicalParts(w);
+      if (!parts) return std::unexpected(parts.error());
+      call->parts = *parts;
+    }
     if (kind == Kind::kDenseMxfp8) {
       if (!defaults_) return Reject("EXL3 dense MXFP8 requires device defaults");
       call->x_prequantized = IsPrequantizedMxfp8(x.tensor, call->rows, call->k);
@@ -3459,6 +3870,7 @@ class Source final : public kernels::SelectedSource {
         return Reject("EXL3 packed product is outside the approved reference routing");
       if (!plan) return Reject(plan.error());
       call->plan = *plan;
+      call->packed_defaults = defaults_ ? &*defaults_ : nullptr;
     } else {
       const auto expected =
           kind == Kind::kFused ? LinearPath::kReconstructFused : LinearPath::kReconstruct;
@@ -3608,6 +4020,11 @@ class Source final : public kernels::SelectedSource {
       return Reject("routed EXL3 IDs have an invalid pitch");
     const auto parts = RoutedPhysicalParts(w);
     if (!parts) return std::unexpected(parts.error());
+    for (const auto& sp : w.parts) {
+      if (!sp.slice_addresses.empty()) {
+        return Reject("EXL3 Routed()/Grouped() does not support heterogeneous mixed-K2 experts");
+      }
+    }
     call->convert_input = convert_input;
     call->parts = parts->tensors;
     call->part_pitches = parts->pitches;
@@ -3687,8 +4104,8 @@ class Source final : public kernels::SelectedSource {
     if (!trellis(gate) || !trellis(up) || !trellis(down) ||
         gate.desc.format.params.codebook != up.desc.format.params.codebook ||
         gate.desc.format.params.codebook != down.desc.format.params.codebook ||
-        gate.desc.format.params.k_bits != up.desc.format.params.k_bits ||
-        gate.desc.format.params.half_bit != up.desc.format.params.half_bit ||
+        (prefill && (gate.desc.format.params.k_bits != up.desc.format.params.k_bits ||
+                     gate.desc.format.params.half_bit != up.desc.format.params.half_bit)) ||
         !dense(x, f32 ? format::Encoding::kF32 : format::Encoding::kF16) ||
         !ir::IsContiguous(x.desc) || !dense(ids, format::Encoding::kI32) ||
         !dense(weights, format::Encoding::kF32) || !dense(out, format::Encoding::kF32) ||
@@ -3763,12 +4180,42 @@ class Source final : public kernels::SelectedSource {
       }
       call->y_init = yi.tensor;
     }
+    bool any_het = false;
     for (std::size_t j = 0; j < 3; ++j) {
       const auto parts = RoutedPhysicalParts(inputs[j]);
       if (!parts) return std::unexpected(parts.error());
       if (parts->tensors.size() < 3) return Reject("the fused EXL3 MoE's weight lacks its parts");
       call->coop_parts[j] = parts->tensors;
       call->coop_pitches[j] = parts->pitches;
+      constexpr std::array roles{format::PartRole::kCodes, format::PartRole::kInputSigns,
+                                 format::PartRole::kOutputSigns};
+      for (std::size_t p = 0; p < 3; ++p) {
+        const auto found = std::ranges::find(inputs[j].parts, roles[p], &SelectedPart::role);
+        if (found != inputs[j].parts.end() && !found->slice_addresses.empty()) {
+          any_het = true;
+          if (found->slice_addresses.size() != experts ||
+              (p == 0 ? found->slice_k2.size() != experts
+                      : (!found->slice_k2.empty() && found->slice_k2.size() != experts)))
+            return Reject("heterogeneous EXL3 MoE slice metadata size mismatch");
+          call->mixed_slice_addrs[j][p] = found->slice_addresses;
+          if (p == 0) call->mixed_k2[j] = found->slice_k2;
+        }
+      }
+    }
+    if (any_het) {
+      if (gate.desc.format.params.codebook != format::Codebook::kMul1)
+        return Reject("heterogeneous mixed-K2 EXL3 MoE requires mul1 codebook (cb=2)");
+      for (std::size_t j = 0; j < 3; ++j) {
+        if (call->mixed_k2[j].size() != experts ||
+            call->mixed_slice_addrs[j][0].size() != experts ||
+            call->mixed_slice_addrs[j][1].size() != experts ||
+            call->mixed_slice_addrs[j][2].size() != experts) {
+          return Reject("heterogeneous EXL3 MoE requires per-slice metadata on all projections");
+        }
+      }
+      if (prefill && call->mixed_k2[0] != call->mixed_k2[1])
+        return Reject("mixed-K2 EXL3 prefill MoE requires gate K2 == up K2 per expert");
+      call->mixed_coop = true;
     }
     call->convert_input = f32;
     call->x = x.tensor;

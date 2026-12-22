@@ -239,8 +239,10 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   if (first->ne[0] != 0) {
     const auto* x = OperandOf(q, static_cast<std::uint8_t>(weights.size()));
     const auto* y = OperandOf(q, execution::kOutputOperand);
-    if (first->ne[2] != 1 || first->ne[3] != 1 || !x || x->ne[0] != first->ne[0] ||
-        x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1)
+    const bool allow_batch = weights.size() == 1U;
+    const std::uint64_t batch = first->ne[2];
+    if (batch < 1 || (!allow_batch && batch != 1) || first->ne[3] != 1 || !x ||
+        x->ne[0] != first->ne[0] || x->ne[1] != q.rows || x->ne[2] != batch || x->ne[3] != 1)
       return false;
     for (const auto index : weights)
       if (OperandOf(q, index)->ne != first->ne) return false;
@@ -254,7 +256,7 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
       return true;
     };
     if (!packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2)) return false;
-    if (y && (y->ne != std::array{first->ne[1], x->ne[1], std::uint64_t{1}, std::uint64_t{1}} ||
+    if (y && (y->ne != std::array{first->ne[1], x->ne[1], batch, std::uint64_t{1}} ||
               !packed(*y, y->encoding == format::Encoding::kF32 ? 4 : 2)))
       return false;
   }
@@ -274,6 +276,10 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
 constexpr std::array<std::uint8_t, 1> kOneWeight = {0};
 constexpr std::array<std::uint8_t, 2> kTwoWeights = {0, 1};
 
+bool AcceptsLinearNoBatch(const execution::CapabilityQuery& q) {
+  if (const auto* w = OperandOf(q, 0); w != nullptr && w->ne[2] != 1) return false;
+  return Accepts(q, kOneWeight, false);
+}
 bool AcceptsLinear(const execution::CapabilityQuery& q) { return Accepts(q, kOneWeight, false); }
 bool AcceptsGemv(const execution::CapabilityQuery& q) { return Accepts(q, kOneWeight, true); }
 bool AcceptsMulti(const execution::CapabilityQuery& q) { return Accepts(q, kTwoWeights, false); }
@@ -334,6 +340,7 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
       // Only for the shapes exl3-recon-pin.json pins (the GEMM refuses
       // any other): the planner drops it elsewhere.
       c.needs_tuning = true;
+      c.accepts = &AcceptsLinearNoBatch;
       c.priority = path == Path::kReconstruct ? 1 : 0;
       return c;
     case Path::kMultiGemm:

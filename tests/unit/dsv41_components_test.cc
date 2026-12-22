@@ -46,6 +46,7 @@
 #include "import/reader.h"
 #include "import/readers/hf_quant.h"
 #include "import/readers/safetensors.h"
+#include "import/source_mapping.h"
 #include "import/stage_recipe.h"
 #include "import/transforms.h"
 #include "ir/builder.h"
@@ -849,6 +850,13 @@ TEST(Dsv41ComponentsTest, Csa2CrossLayerIndexSharingReference) {
   for (std::size_t i = 0; i < cio.stream.size(); ++i) {
     EXPECT_NEAR(cio.stream[i], pio.stream[i], 1e-12);
   }
+}
+
+TEST(Dsv41ComponentsTest, ValidateImportMappingAcceptsTfq6Container) {
+  const auto dsv41 = import::ValidateImportMapping(spec::mappings::Dsv41Mapping(), "tfq6");
+  ASSERT_TRUE(dsv41.has_value()) << dsv41.error().ToString();
+  const auto dspark = import::ValidateImportMapping(spec::mappings::DsparkV41Mapping(), "tfq6");
+  ASSERT_TRUE(dspark.has_value()) << dspark.error().ToString();
 }
 
 }  // namespace

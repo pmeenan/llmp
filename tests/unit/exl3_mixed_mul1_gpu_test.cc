@@ -29,7 +29,11 @@
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "ir/op.h"
+#include "kernels/common/selected_operation.h"
+#include "kernels/common/tensor_ref.h"
 #include "kernels/exl3/launch.h"
+#include "kernels/exl3/selected_source.h"
 #include "kernels/exl3/validate.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/decode_exl3.h"
@@ -787,6 +791,483 @@ TEST(Exl3MixedMul1GpuTest, RealMiaRoutedExpertK2TwoGemvMatchesReference) {
       EXPECT_LT(MaxRelError(ref_y, got_y), 0.01) << stem << " m=" << m << " cfg=" << cfg;
     }
   }
+}
+
+struct FakeExl3Tensor {
+  kernels::TensorFacts facts{};
+};
+
+kernels::TensorFacts ReadFakeExl3Tensor(const void* h) {
+  return static_cast<const FakeExl3Tensor*>(h)->facts;
+}
+
+kernels::TensorRef MakeExl3Ref(const FakeExl3Tensor& t) {
+  return kernels::TensorRef(&t, &ReadFakeExl3Tensor);
+}
+
+TEST(Exl3MixedMul1GpuTest, SelectedSourceMixedK2AndBatchedOutA) {
+  auto exec = providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(exec) << exec.error().detail;
+  auto stream_id = (*exec)->CreateStream();
+  ASSERT_TRUE(stream_id) << stream_id.error().detail;
+  auto native = (*exec)->Submission(*stream_id);
+  ASSERT_TRUE(native) << native.error().detail;
+  auto* cuda_stream = static_cast<cudaStream_t>(native->handle);
+
+  auto src = exl3::DeviceSelectedSource(0);
+  ASSERT_TRUE(src) << src.error();
+  const auto decls = (*src)->Implementations();
+  const auto find_decl = [&](std::string_view name) -> const execution::Implementation* {
+    const auto it = std::ranges::find(decls, name, &execution::Implementation::name);
+    return it == decls.end() ? nullptr : &*it;
+  };
+  const std::uint64_t pers_bytes = (*src)->persistent_bytes();
+  DeviceBuf d_pers(pers_bytes);
+  d_pers.Zero();
+  auto launch = (*src)->Launch(0, **exec, *stream_id, {.base = d_pers.addr(), .bytes = pers_bytes});
+  ASSERT_TRUE(launch) << launch.error().detail;
+
+  auto dense_desc = [](format::Encoding enc, std::array<std::uint64_t, 4> ne,
+                       std::uint64_t elem_bytes) {
+    ir::TensorDesc d;
+    d.format.encoding = enc;
+    d.format.layout = format::Layout::kDense;
+    d.format.shape.ne = ne;
+    d.format.shape.rank = ne[2] > 1 ? 3 : 2;
+    d.nb[0] = elem_bytes;
+    d.nb[1] = d.nb[0] * ne[0];
+    d.nb[2] = d.nb[1] * ne[1];
+    d.nb[3] = d.nb[2] * ne[2];
+    return d;
+  };
+  auto dense_facts = [](kernels::StorageType type, std::array<std::int64_t, 4> ne, void* ptr,
+                        std::uint64_t elem_bytes) {
+    kernels::TensorFacts f;
+    f.type = type;
+    f.ne = ne;
+    f.nb[0] = elem_bytes;
+    f.nb[1] = f.nb[0] * static_cast<std::uint64_t>(ne[0]);
+    f.nb[2] = f.nb[1] * static_cast<std::uint64_t>(ne[1]);
+    f.nb[3] = f.nb[2] * static_cast<std::uint64_t>(ne[2]);
+    f.data = ptr;
+    f.element_bytes = elem_bytes;
+    f.row_bytes = f.nb[1];
+    f.elements = ne[0] * ne[1] * ne[2] * ne[3];
+    f.bytes = f.nb[3] * static_cast<std::uint64_t>(ne[3]);
+    f.extent = f.bytes;
+    f.contiguous = true;
+    f.current = true;
+    return f;
+  };
+
+  // --- 1. 3D batched out_a (ne[2] = 2) with both F16 and F32 input ---
+  auto make_dense_op = [&](format::Encoding enc, std::array<std::uint64_t, 4> ne,
+                           std::uint64_t elem_bytes, const FakeExl3Tensor& t) {
+    kernels::SelectedOperand op;
+    op.desc = dense_desc(enc, ne, elem_bytes);
+    op.tensor = MakeExl3Ref(t);
+    return op;
+  };
+  constexpr int kK = 256;
+  constexpr int kN = 128;
+  constexpr int kB = 2;
+  constexpr int kRows = 1;
+  HostExl3Matrix s0 = MakeMul1Matrix(kK, kN, /*k2=*/4, 0xA100U);
+  HostExl3Matrix s1 = MakeMul1Matrix(kK, kN, /*k2=*/6, 0xA101U);
+  std::mt19937 rng(0xA200U);
+  std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+  std::vector<float> hx_f32(static_cast<std::size_t>(kB) * kRows * kK);
+  std::vector<__half> hx_f16(hx_f32.size());
+  for (std::size_t i = 0; i < hx_f32.size(); ++i) {
+    hx_f16[i] = __float2half(dist(rng));
+    hx_f32[i] = __half2float(hx_f16[i]);
+  }
+  std::vector<float> want_3d(static_cast<std::size_t>(kB) * kRows * kN, 0.0F);
+  for (std::size_t b = 0; b < static_cast<std::size_t>(kB); ++b) {
+    const auto& hm = (b == 0) ? s0 : s1;
+    for (std::size_t c = 0; c < static_cast<std::size_t>(kN); ++c) {
+      double acc = 0.0;
+      for (std::size_t i = 0; i < static_cast<std::size_t>(kK); ++i) {
+        acc += static_cast<double>(hx_f32[(b * static_cast<std::size_t>(kK)) + i]) *
+               static_cast<double>(hm.w_orig[(c * static_cast<std::size_t>(kK)) + i]);
+      }
+      want_3d[(b * static_cast<std::size_t>(kN)) + c] = static_cast<float>(acc);
+    }
+  }
+  DeviceBuf dx_f16(hx_f16.size() * 2U);
+  DeviceBuf dx_f32(hx_f32.size() * 4U);
+  DeviceBuf dy_3d(want_3d.size() * 4U);
+  dx_f16.CopyFrom(hx_f16.data(), dx_f16.bytes);
+  dx_f32.CopyFrom(hx_f32.data(), dx_f32.bytes);
+
+  // Helper: build the 4 format-derived EXL3 physical parts for a kMul1 stacked operand.
+  auto make_part_facts = [&](std::uint64_t single, std::uint64_t count, void* ptr) {
+    kernels::TensorFacts f;
+    f.type = kernels::StorageType::kOther;
+    f.ne = {static_cast<std::int64_t>(single * count), 1, 1, 1};
+    f.nb = {1, single * count, single * count, single * count};
+    f.data = ptr;
+    f.element_bytes = 1;
+    f.row_bytes = single * count;
+    f.elements = static_cast<std::int64_t>(single * count);
+    f.bytes = single * count;
+    f.extent = f.bytes;
+    f.contiguous = true;
+    f.current = true;
+    return f;
+  };
+  DeviceBuf d_marker(64);
+  d_marker.Zero();
+  auto make_exl3_op = [&](int cols, int rows, int count, std::uint8_t rep_k2,
+                          std::array<FakeExl3Tensor, 4>& store, const HostExl3Matrix& first,
+                          std::vector<std::uint64_t> addrs_c, std::vector<std::uint64_t> addrs_su,
+                          std::vector<std::uint64_t> addrs_sv, std::vector<std::uint8_t> k2s) {
+    kernels::SelectedOperand op;
+    op.desc.format.encoding = format::Encoding::kExl3Trellis;
+    op.desc.format.layout = format::Layout::kExl3Tiles;
+    op.desc.format.params = {.k_bits = static_cast<std::uint8_t>(rep_k2 / 2U),
+                             .codebook = format::Codebook::kMul1,
+                             .half_bit = (rep_k2 & 1U) != 0U};
+    op.desc.format.shape.ne = {static_cast<std::uint64_t>(cols), static_cast<std::uint64_t>(rows),
+                               static_cast<std::uint64_t>(count), 1};
+    op.desc.format.shape.rank = 3;
+    auto one = op.desc.format;
+    one.shape.rank = 2;
+    one.shape.ne[2] = one.shape.ne[3] = 1;
+    const auto extents = format::PartsOf(one);
+    EXPECT_TRUE(extents.has_value());
+    const auto cnt = static_cast<std::uint64_t>(count);
+    constexpr std::array<format::PartRole, 4> kRoles = {
+        format::PartRole::kCodes, format::PartRole::kInputSigns, format::PartRole::kOutputSigns,
+        format::PartRole::kCodebookMarker};
+    const std::array<void*, 4> ptrs = {first.d_trellis.ptr, first.d_suh.ptr, first.d_svh.ptr,
+                                       d_marker.ptr};
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto ext = extents->Find(kRoles[i]);
+      EXPECT_TRUE(ext.has_value());
+      store[i].facts = make_part_facts(ext ? ext->readable : 1U, cnt, ptrs[i]);
+      kernels::SelectedPart part;
+      part.role = kRoles[i];
+      part.tensor = MakeExl3Ref(store[i]);
+      if (i == 0) {
+        part.slice_addresses = std::move(addrs_c);
+        part.slice_k2 = std::move(k2s);
+      } else if (i == 1) {
+        part.slice_addresses = std::move(addrs_su);
+      } else if (i == 2) {
+        part.slice_addresses = std::move(addrs_sv);
+      }
+      op.parts.push_back(std::move(part));
+    }
+    return op;
+  };
+  std::array<FakeExl3Tensor, 4> w3d_store;
+  const auto op_w3d = make_exl3_op(
+      kK, kN, kB, /*rep_k2=*/4, w3d_store, s0, {s0.d_trellis.addr(), s1.d_trellis.addr()},
+      {s0.d_suh.addr(), s1.d_suh.addr()}, {s0.d_svh.addr(), s1.d_svh.addr()}, {4, 6});
+  FakeExl3Tensor fx_f16{
+      .facts = dense_facts(kernels::StorageType::kF16, {kK, kRows, kB, 1}, dx_f16.ptr, 2)};
+  FakeExl3Tensor fx_f32{
+      .facts = dense_facts(kernels::StorageType::kF32, {kK, kRows, kB, 1}, dx_f32.ptr, 4)};
+  FakeExl3Tensor fy_3d{
+      .facts = dense_facts(kernels::StorageType::kF32, {kN, kRows, kB, 1}, dy_3d.ptr, 4)};
+  const auto op_xf16 = make_dense_op(format::Encoding::kF16, {kK, kRows, kB, 1}, 2, fx_f16);
+  const auto op_xf32 = make_dense_op(format::Encoding::kF32, {kK, kRows, kB, 1}, 4, fx_f32);
+  const auto op_y3d = make_dense_op(format::Encoding::kF32, {kN, kRows, kB, 1}, 4, fy_3d);
+
+  ir::Node mm_node;
+  mm_node.key = ir::Primitive(ir::Op::kMatMul);
+  mm_node.nsrc = 2;
+  mm_node.nout = 1;
+  const auto* gemv_decl = find_decl("exl3.device.linear.gemv");
+  const auto* gemv_f32_decl = find_decl("exl3.device.linear.gemv.f32_input");
+  ASSERT_NE(gemv_decl, nullptr);
+  ASSERT_NE(gemv_f32_decl, nullptr);
+  // F16-only decl must refuse F32 input.
+  EXPECT_FALSE((*src)->Lower(*gemv_decl, mm_node, std::array{op_w3d, op_xf32}, std::array{op_y3d}));
+  // Check F16 and F32 3D batched out_a.
+  for (const bool use_f32 : {false, true}) {
+    const auto* decl = use_f32 ? gemv_f32_decl : gemv_decl;
+    const auto& op_x = use_f32 ? op_xf32 : op_xf16;
+    auto call = (*src)->Lower(*decl, mm_node, std::array{op_w3d, op_x}, std::array{op_y3d});
+    ASSERT_TRUE(call) << "use_f32=" << use_f32 << ": " << call.error().detail;
+    EXPECT_GE((*call)->launches(), static_cast<std::uint64_t>(kB));
+    DeviceBuf scr((*call)->scratch_bytes());
+    auto bound = (*call)->Bind(*decl, **launch, {.base = scr.addr(), .bytes = scr.bytes});
+    ASSERT_TRUE(bound) << "use_f32=" << use_f32 << ": " << bound.error().detail;
+    dy_3d.Zero();
+    ASSERT_TRUE((*bound)->Run(*native).has_value());
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    std::vector<float> got(want_3d.size());
+    dy_3d.CopyTo(got.data(), got.size() * 4U);
+    EXPECT_GT(Cosine(want_3d, got), 0.9999) << "use_f32=" << use_f32;
+    EXPECT_LT(MaxRelError(want_3d, got), 0.01) << "use_f32=" << use_f32;
+  }
+
+  // --- 1b. MQA 3D out_a planner reachability at rows=1 (GEMV) and rows=1024 (GEMM;
+  //         reconstruct/reconstruct_fused MUST refuse ne[2]>1!) ---
+  {
+    const auto* gemm_decl = find_decl("exl3.device.linear.gemm");
+    const auto* recon_decl = find_decl("exl3.device.linear.reconstruct");
+    const auto* recon_fused_decl = find_decl("exl3.device.linear.reconstruct_fused");
+    ASSERT_NE(gemm_decl, nullptr);
+    auto check_3d_accept = [&](const execution::Implementation* d, std::uint64_t rows) {
+      if (!d || !d->capability || !d->capability->accepts) return false;
+      const std::array<execution::OperandFormat, 3> ops = {{
+          {.operand = 0,
+           .encoding = format::Encoding::kExl3Trellis,
+           .layout = format::Layout::kExl3Tiles,
+           .params = {.k_bits = 2, .codebook = format::Codebook::kMul1, .half_bit = false},
+           .ne = {kK, kN, kB, 1}},
+          {.operand = 1,
+           .encoding = format::Encoding::kF16,
+           .layout = format::Layout::kDense,
+           .ne = {kK, rows, kB, 1}},
+          {.operand = execution::kOutputOperand,
+           .encoding = format::Encoding::kF32,
+           .layout = format::Layout::kDense,
+           .ne = {kN, rows, kB, 1}},
+      }};
+      execution::CapabilityQuery q;
+      q.op = ir::Primitive(ir::Op::kMatMul);
+      q.operands = ops;
+      q.arch = 121;
+      q.features = execution::kF16Mma;
+      q.rows = rows;
+      q.k = kK;
+      q.n = kN;
+      return d->capability->accepts(q);
+    };
+    EXPECT_TRUE(check_3d_accept(gemv_decl, 1));
+    EXPECT_TRUE(check_3d_accept(gemm_decl, 1024));
+    for (const auto& d : decls) {
+      if (d.name.contains(".linear.reconstruct")) {
+        EXPECT_FALSE(check_3d_accept(&d, 1024)) << d.name;
+      }
+    }
+    (void)recon_decl;
+    (void)recon_fused_decl;
+
+    // Lower MQA 3D out_a at rows=1024 (above reconstruction crossover) via GEMM.
+    constexpr int kBigRows = 1024;
+    DeviceBuf dx_big(static_cast<std::uint64_t>(kB) * kBigRows * kK * 2U);
+    DeviceBuf dy_big(static_cast<std::uint64_t>(kB) * kBigRows * kN * 4U);
+    FakeExl3Tensor fx_big{
+        .facts = dense_facts(kernels::StorageType::kF16, {kK, kBigRows, kB, 1}, dx_big.ptr, 2)};
+    FakeExl3Tensor fy_big{
+        .facts = dense_facts(kernels::StorageType::kF32, {kN, kBigRows, kB, 1}, dy_big.ptr, 4)};
+    const auto op_xbig = make_dense_op(format::Encoding::kF16, {kK, kBigRows, kB, 1}, 2, fx_big);
+    const auto op_ybig = make_dense_op(format::Encoding::kF32, {kN, kBigRows, kB, 1}, 4, fy_big);
+    auto big_call =
+        (*src)->Lower(*gemm_decl, mm_node, std::array{op_w3d, op_xbig}, std::array{op_ybig});
+    ASSERT_TRUE(big_call) << big_call.error().detail;
+    EXPECT_GE((*big_call)->launches(), static_cast<std::uint64_t>(kB));
+  }
+
+  // --- 2. Mixed-K2 MoeCoopMixed, Routed() refusal, and MoeFusedMixed ---
+  constexpr int kE = 4;
+  constexpr int kUsed = 2;
+  constexpr int kMH = 256;
+  constexpr int kMI = 256;
+  const std::array<int, kE> r_g = {2, 4, 3, 5};
+  const std::array<int, kE> r_u = {4, 2, 5, 3};  // intentionally unequal gate vs up
+  const std::array<int, kE> r_d = {3, 5, 2, 4};
+  std::vector<HostExl3Matrix> gs, us, ds;
+  std::array<std::vector<std::uint64_t>, 3> pt, psu, psv;
+  std::array<std::vector<std::uint8_t>, 3> pk2;
+  for (std::size_t e = 0; e < static_cast<std::size_t>(kE); ++e) {
+    gs.push_back(MakeMul1Matrix(kMH, kMI, r_g[e], 0xB000U + static_cast<std::uint32_t>(e)));
+    us.push_back(MakeMul1Matrix(kMH, kMI, r_u[e], 0xB100U + static_cast<std::uint32_t>(e)));
+    ds.push_back(MakeMul1Matrix(kMI, kMH, r_d[e], 0xB200U + static_cast<std::uint32_t>(e)));
+    const std::array<const HostExl3Matrix*, 3> ms = {&gs.back(), &us.back(), &ds.back()};
+    for (std::size_t j = 0; j < 3; ++j) {
+      pt[j].push_back(ms[j]->d_trellis.addr());
+      psu[j].push_back(ms[j]->d_suh.addr());
+      psv[j].push_back(ms[j]->d_svh.addr());
+      pk2[j].push_back(static_cast<std::uint8_t>(ms[j]->k2));
+    }
+  }
+  std::array<std::array<FakeExl3Tensor, 4>, 3> moe_stores;
+  const auto op_mg =
+      make_exl3_op(kMH, kMI, kE, pk2[0][0], moe_stores[0], gs[0], pt[0], psu[0], psv[0], pk2[0]);
+  const auto op_mu =
+      make_exl3_op(kMH, kMI, kE, pk2[1][0], moe_stores[1], us[0], pt[1], psu[1], psv[1], pk2[1]);
+  const auto op_md =
+      make_exl3_op(kMI, kMH, kE, pk2[2][0], moe_stores[2], ds[0], pt[2], psu[2], psv[2], pk2[2]);
+
+  // Routed() MUST refuse heterogeneous slice_addresses.
+  const auto* routed_decl = find_decl("exl3.device.moe.matmul_id");
+  ASSERT_NE(routed_decl, nullptr);
+  {
+    DeviceBuf drx(static_cast<std::uint64_t>(kMH) * 2U);
+    DeviceBuf drids(static_cast<std::uint64_t>(kUsed) * 4U);
+    DeviceBuf dry(static_cast<std::uint64_t>(kMI) * kUsed * 4U);
+    FakeExl3Tensor frx{.facts =
+                           dense_facts(kernels::StorageType::kF16, {kMH, 1, 1, 1}, drx.ptr, 2)};
+    FakeExl3Tensor frids{
+        .facts = dense_facts(kernels::StorageType::kI32, {kUsed, 1, 1, 1}, drids.ptr, 4)};
+    FakeExl3Tensor fry{.facts =
+                           dense_facts(kernels::StorageType::kF32, {kMI, kUsed, 1, 1}, dry.ptr, 4)};
+    const auto ox = make_dense_op(format::Encoding::kF16, {kMH, 1, 1, 1}, 2, frx);
+    const auto oi = make_dense_op(format::Encoding::kI32, {kUsed, 1, 1, 1}, 4, frids);
+    const auto oy = make_dense_op(format::Encoding::kF32, {kMI, kUsed, 1, 1}, 4, fry);
+    ir::Node rid_node;
+    rid_node.key = ir::Primitive(ir::Op::kMatMulId);
+    rid_node.nsrc = 3;
+    rid_node.nout = 1;
+    EXPECT_FALSE((*src)->Lower(*routed_decl, rid_node, std::array{op_mg, ox, oi}, std::array{oy}));
+  }
+
+  // MoeCoopMixed (decode, tokens = 2): unequal gate/up representative rates allowed.
+  const auto* coop_decl = find_decl("exl3.device.moe.coop");
+  const auto* fused_decl = find_decl("exl3.device.moe.fused");
+  ASSERT_NE(coop_decl, nullptr);
+  ASSERT_NE(fused_decl, nullptr);
+  ir::MoeExpertsParams mp;
+  mp.hidden = static_cast<std::uint32_t>(kMI);
+  mp.glu.kind = ir::GluKind::kSwiGluClamp;
+  mp.glu.limit = 10.0F;
+  mp.glu.swapped = false;
+  ir::Node moe_node;
+  moe_node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+  moe_node.nsrc = 6;
+  moe_node.nout = 1;
+  static_assert(sizeof(mp) <= sizeof(moe_node.params));
+  std::memcpy(moe_node.params.data(), &mp, sizeof(mp));
+
+  auto run_moe_check = [&](const execution::Implementation* decl,
+                           const kernels::SelectedOperand& mg, const kernels::SelectedOperand& mu,
+                           const kernels::SelectedOperand& md,
+                           const std::vector<HostExl3Matrix>& u_mats, int toks, const char* tag) {
+    std::vector<__half> mx_h(static_cast<std::size_t>(toks) * kMH);
+    std::vector<float> mx_f(mx_h.size());
+    for (std::size_t i = 0; i < mx_h.size(); ++i) {
+      mx_h[i] = __float2half(dist(rng));
+      mx_f[i] = __half2float(mx_h[i]);
+    }
+    std::vector<std::int32_t> mids(static_cast<std::size_t>(toks) * kUsed);
+    std::vector<float> mw(mids.size());
+    for (int t = 0; t < toks; ++t) {
+      mids[(static_cast<std::size_t>(t) * kUsed) + 0] = t % kE;
+      mids[(static_cast<std::size_t>(t) * kUsed) + 1] = (t + 1) % kE;
+      mw[(static_cast<std::size_t>(t) * kUsed) + 0] = 0.65F;
+      mw[(static_cast<std::size_t>(t) * kUsed) + 1] = 0.35F;
+    }
+    DeviceBuf dmx(mx_h.size() * 2U);
+    DeviceBuf dmids(mids.size() * 4U);
+    DeviceBuf dmw(mw.size() * 4U);
+    DeviceBuf dmy(static_cast<std::uint64_t>(toks) * kMH * 4U);
+    dmx.CopyFrom(mx_h.data(), dmx.bytes);
+    dmids.CopyFrom(mids.data(), dmids.bytes);
+    dmw.CopyFrom(mw.data(), dmw.bytes);
+    dmy.Zero();
+
+    FakeExl3Tensor fx{.facts =
+                          dense_facts(kernels::StorageType::kF16, {kMH, toks, 1, 1}, dmx.ptr, 2)};
+    FakeExl3Tensor fi{
+        .facts = dense_facts(kernels::StorageType::kI32, {kUsed, toks, 1, 1}, dmids.ptr, 4)};
+    FakeExl3Tensor fw{.facts =
+                          dense_facts(kernels::StorageType::kF32, {kUsed, toks, 1, 1}, dmw.ptr, 4)};
+    FakeExl3Tensor fy{.facts =
+                          dense_facts(kernels::StorageType::kF32, {kMH, toks, 1, 1}, dmy.ptr, 4)};
+    const auto ox =
+        make_dense_op(format::Encoding::kF16, {kMH, static_cast<std::uint64_t>(toks), 1, 1}, 2, fx);
+    const auto oi = make_dense_op(format::Encoding::kI32,
+                                  {kUsed, static_cast<std::uint64_t>(toks), 1, 1}, 4, fi);
+    const auto ow = make_dense_op(format::Encoding::kF32,
+                                  {kUsed, static_cast<std::uint64_t>(toks), 1, 1}, 4, fw);
+    const auto oy =
+        make_dense_op(format::Encoding::kF32, {kMH, static_cast<std::uint64_t>(toks), 1, 1}, 4, fy);
+    auto call = (*src)->Lower(*decl, moe_node, std::array{mg, mu, md, ox, oi, ow}, std::array{oy});
+    ASSERT_TRUE(call) << tag << ": " << call.error().detail;
+    DeviceBuf scr((*call)->scratch_bytes());
+    scr.Zero();
+    auto bound = (*call)->Bind(*decl, **launch, {.base = scr.addr(), .bytes = scr.bytes});
+    ASSERT_TRUE(bound) << tag << ": " << bound.error().detail;
+    ASSERT_TRUE((*launch)->BeforeReplay().has_value()) << tag;
+    ASSERT_TRUE((*bound)->Run(*native).has_value()) << tag;
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess) << tag;
+    std::vector<float> got(static_cast<std::size_t>(toks) * static_cast<std::size_t>(kMH));
+    dmy.CopyTo(got.data(), got.size() * 4U);
+    auto check_tok = [&](int t) {
+      std::vector<float> want(static_cast<std::size_t>(kMH), 0.0F);
+      for (std::size_t k = 0; k < static_cast<std::size_t>(kUsed); ++k) {
+        const auto slot = (static_cast<std::size_t>(t) * static_cast<std::size_t>(kUsed)) + k;
+        const auto e = static_cast<std::size_t>(mids[slot]);
+        std::vector<float> gv(static_cast<std::size_t>(kMI));
+        std::vector<float> uv(static_cast<std::size_t>(kMI));
+        std::vector<float> hv(static_cast<std::size_t>(kMI));
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kMI); ++i) {
+          double ag = 0.0, au = 0.0;
+          for (std::size_t c = 0; c < static_cast<std::size_t>(kMH); ++c) {
+            const double xv =
+                mx_f[(static_cast<std::size_t>(t) * static_cast<std::size_t>(kMH)) + c];
+            ag += xv * gs[e].w_orig[(i * static_cast<std::size_t>(kMH)) + c];
+            au += xv * u_mats[e].w_orig[(i * static_cast<std::size_t>(kMH)) + c];
+          }
+          hv[i] = ActSwigluClamp(static_cast<float>(ag), static_cast<float>(au), 10.0F);
+        }
+        for (std::size_t c = 0; c < static_cast<std::size_t>(kMH); ++c) {
+          double ad = 0.0;
+          for (std::size_t i = 0; i < static_cast<std::size_t>(kMI); ++i) {
+            ad +=
+                static_cast<double>(hv[i]) * ds[e].w_orig[(c * static_cast<std::size_t>(kMI)) + i];
+          }
+          want[c] += mw[slot] * static_cast<float>(ad);
+        }
+      }
+      const std::vector<float> got_t(got.begin() + (static_cast<std::ptrdiff_t>(t) * kMH),
+                                     got.begin() + (static_cast<std::ptrdiff_t>(t + 1) * kMH));
+      EXPECT_GT(Cosine(want, got_t), 0.999) << tag << " tok=" << t;
+    };
+    check_tok(0);
+    check_tok(toks - 1);
+  };
+  // Decode (coop): allows unequal gate/up representative rates.
+  run_moe_check(coop_decl, op_mg, op_mu, op_md, us, /*toks=*/2, "MoeCoopMixed");
+
+  // Prefill (fused): gate K2 == up K2 per expert while varying across experts.
+  const std::array<int, kE> r_u_eq = {2, 4, 3, 5};
+  std::vector<HostExl3Matrix> us_eq;
+  std::vector<std::uint64_t> pt_eq, psu_eq, psv_eq;
+  std::vector<std::uint8_t> pk2_eq;
+  for (std::size_t e = 0; e < static_cast<std::size_t>(kE); ++e) {
+    us_eq.push_back(MakeMul1Matrix(kMH, kMI, r_u_eq[e], 0xB300U + static_cast<std::uint32_t>(e)));
+    pt_eq.push_back(us_eq.back().d_trellis.addr());
+    psu_eq.push_back(us_eq.back().d_suh.addr());
+    psv_eq.push_back(us_eq.back().d_svh.addr());
+    pk2_eq.push_back(static_cast<std::uint8_t>(us_eq.back().k2));
+  }
+  // Prefill (fused) must reject unequal gate/up representative rates.
+  {
+    DeviceBuf tmp_x(static_cast<std::uint64_t>(64) * kMH * 2U);
+    DeviceBuf tmp_i(static_cast<std::uint64_t>(64) * kUsed * 4U);
+    DeviceBuf tmp_w(static_cast<std::uint64_t>(64) * kUsed * 4U);
+    DeviceBuf tmp_y(static_cast<std::uint64_t>(64) * kMH * 4U);
+    FakeExl3Tensor fx{.facts =
+                          dense_facts(kernels::StorageType::kF16, {kMH, 64, 1, 1}, tmp_x.ptr, 2)};
+    FakeExl3Tensor fi{.facts =
+                          dense_facts(kernels::StorageType::kI32, {kUsed, 64, 1, 1}, tmp_i.ptr, 4)};
+    FakeExl3Tensor fw{.facts =
+                          dense_facts(kernels::StorageType::kF32, {kUsed, 64, 1, 1}, tmp_w.ptr, 4)};
+    FakeExl3Tensor fy{.facts =
+                          dense_facts(kernels::StorageType::kF32, {kMH, 64, 1, 1}, tmp_y.ptr, 4)};
+    const auto ox = make_dense_op(format::Encoding::kF16, {kMH, 64, 1, 1}, 2, fx);
+    const auto oi = make_dense_op(format::Encoding::kI32, {kUsed, 64, 1, 1}, 4, fi);
+    const auto ow = make_dense_op(format::Encoding::kF32, {kUsed, 64, 1, 1}, 4, fw);
+    const auto oy = make_dense_op(format::Encoding::kF32, {kMH, 64, 1, 1}, 4, fy);
+    EXPECT_FALSE((*src)->Lower(*fused_decl, moe_node, std::array{op_mg, op_mu, op_md, ox, oi, ow},
+                               std::array{oy}));
+  }
+  std::array<FakeExl3Tensor, 4> eq_store;
+  const auto op_mu_eq =
+      make_exl3_op(kMH, kMI, kE, pk2_eq[0], eq_store, us_eq[0], pt_eq, psu_eq, psv_eq, pk2_eq);
+  run_moe_check(fused_decl, op_mg, op_mu_eq, op_md, us_eq, /*toks=*/64, "MoeFusedMixed-single");
+  // Exercise MoeFusedMixed with tokens > kMoeFusedMaxSubTokens (8192) so sub-chunk loop runs twice.
+  run_moe_check(fused_decl, op_mg, op_mu_eq, op_md, us_eq, /*toks=*/8256,
+                "MoeFusedMixed-subchunked");
+
+  (void)(*exec)->DestroyStream(*stream_id);
 }
 
 }  // namespace

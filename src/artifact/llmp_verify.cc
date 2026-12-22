@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 #include "artifact/verify.h"
 #include "platform/confine.h"
@@ -23,8 +24,8 @@ constexpr int kExitFailure = 1;
 constexpr int kExitUsage = 2;
 
 constexpr std::string_view kUsage =
-    "Usage: llmp-verify [--confine] [--allow-hardlinks] [--expected-id ID] "
-    "[--expected-content DIGEST] ARTIFACT_DIR\n";
+    "Usage: llmp-verify [--confine] [--allow-hardlinks] [--external-table-root DIR]... "
+    "[--expected-id ID] [--expected-content DIGEST] ARTIFACT_DIR\n";
 
 void WriteText(std::FILE* stream, std::string_view text) {
   (void)std::fwrite(text.data(), 1, text.size(), stream);
@@ -45,6 +46,14 @@ int main(int argc, char** argv) {
       confine = true;
     } else if (arg == "--allow-hardlinks") {
       options.reject_hardlinks = false;
+    } else if (arg == "--external-table-root") {
+      if (i + 1 >= argc) {
+        WriteText(stderr, "llmp-verify: --external-table-root requires an argument\n");
+        WriteText(stderr, kUsage);
+        return kExitUsage;
+      }
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+      options.external_table_roots.emplace_back(argv[++i]);
     } else if (arg == "--expected-id") {
       if (i + 1 >= argc) {
         WriteText(stderr, "llmp-verify: --expected-id requires an argument\n");
@@ -99,7 +108,19 @@ int main(int argc, char** argv) {
         normalized.filename() != resolved.filename()) {
       options.open.expected_id = normalized.filename().string();
     }
-    const std::array<std::filesystem::path, 1> read_trees = {resolved};
+    std::vector<std::filesystem::path> read_trees;
+    read_trees.push_back(resolved);
+    for (auto& ext_root : options.external_table_roots) {
+      ec.clear();
+      const auto ext_resolved = std::filesystem::canonical(ext_root, ec);
+      if (ec) {
+        WriteText(stderr, std::format("llmp-verify: cannot resolve external table root '{}': {}\n",
+                                      ext_root.string(), ec.message()));
+        return kExitFailure;
+      }
+      ext_root = ext_resolved;
+      read_trees.push_back(ext_resolved);
+    }
     if (auto ok =
             llmp::platform::ConfineSelf({.read = read_trees, .write = {}, .allow_fd_reopen = true});
         !ok) {
@@ -115,8 +136,13 @@ int main(int argc, char** argv) {
     return kExitFailure;
   }
 
-  WriteText(stdout, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", result->id,
+  const std::string ext_info =
+      (result->external_tables_checked == 0 && result->external_tables_unverified == 0)
+          ? std::string{}
+          : std::format(" external_tables={} unverified={}", result->external_tables_checked,
+                        result->external_tables_unverified);
+  WriteText(stdout, std::format("ok {} shards={} chunks={} metadata={} bytes={}{}\n", result->id,
                                 result->shards_checked, result->chunks_checked,
-                                result->metadata_checked, result->bytes_checked));
+                                result->metadata_checked, result->bytes_checked, ext_info));
   return kExitOk;
 }

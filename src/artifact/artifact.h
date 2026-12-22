@@ -180,17 +180,25 @@ struct Converter {
 };
 // NOLINTEND(readability-redundant-member-init)
 
+enum class ExternalTablePart : std::uint8_t { kNone, kData, kScales };
+
 struct Resource {
+  static constexpr std::uint32_t kExternalGroup = std::numeric_limits<std::uint32_t>::max();
   std::string name;
   std::vector<std::string> roles;  // the name, then tied aliases, sorted
   std::uint32_t group = 0;
-  Bytes offset;  // within the group, 256-byte aligned
+  Bytes offset;  // within the group, 256-byte aligned (0 for external tables)
   Bytes bytes;
   Bytes readable;  // bytes plus the backend's over-read (zero pad)
   // The format of the tensor it holds a part of, and that part.
   std::optional<format::TensorFormat> format;
   format::PartRole part = format::PartRole::kData;
   bool rows = false;  // a row table (`access: "rows"`)
+  // When set, this resource is backed directly by `external_tables()[*external_table]`
+  // with no shard group or copied payload in `data/NNNNN.safetensors`.
+  std::optional<std::uint32_t> external_table{};
+  ExternalTablePart external_part = ExternalTablePart::kNone;
+  bool is_external() const noexcept { return external_table.has_value(); }
 };
 
 // One slice of a heterogeneous expert array (when experts in one MoE layer /

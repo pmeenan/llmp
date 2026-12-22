@@ -499,6 +499,24 @@ TEST(Exl3MixedMul1Test, ExternalMxfp8EngramWriteArtifactRoundTrip) {
   EXPECT_EQ(ext.scale_encoding, Encoding::kE8M0);
   EXPECT_EQ(ext.scale_row_bytes, kScales);
   EXPECT_EQ(ext.block_size, 32U);
+  // External Engram tables must be shard-less: only the head norm lives in shard 0.
+  EXPECT_EQ(opened->groups().size(), 1U);
+  const auto w_res = opened->FindResource("layers.1.engram.embed.weight");
+  const auto s_res = opened->FindResource("layers.1.engram.embed.scale");
+  ASSERT_TRUE(w_res.has_value());
+  ASSERT_TRUE(s_res.has_value());
+  EXPECT_TRUE(opened->resources()[*w_res].is_external());
+  EXPECT_EQ(opened->resources()[*w_res].external_table, 0U);
+  EXPECT_EQ(opened->resources()[*w_res].external_part, artifact::ExternalTablePart::kData);
+  EXPECT_EQ(opened->resources()[*w_res].group, artifact::Resource::kExternalGroup);
+  EXPECT_TRUE(opened->resources()[*w_res].rows);
+  EXPECT_TRUE(opened->resources()[*s_res].is_external());
+  EXPECT_EQ(opened->resources()[*s_res].external_table, 0U);
+  EXPECT_EQ(opened->resources()[*s_res].external_part, artifact::ExternalTablePart::kScales);
+  EXPECT_EQ(opened->resources()[*s_res].group, artifact::Resource::kExternalGroup);
+  EXPECT_TRUE(opened->resources()[*s_res].rows);
+  EXPECT_FALSE(opened->ResourcePlacement(*w_res).has_value());
+  EXPECT_FALSE(opened->RowChunks(*w_res, std::array<std::uint64_t, 1>{0}).has_value());
   fs::remove_all(tmp);
 }
 

@@ -766,6 +766,8 @@ class Lowering {
   std::map<std::uint32_t, std::map<format::PartRole, ggml_tensor*>> parts_;
   std::map<std::uint32_t, std::map<format::PartRole, std::vector<SelectedExpertSlice>>>
       part_slices_;
+  std::map<const ggml_tensor*, std::pair<std::vector<std::uint64_t>, std::vector<std::uint8_t>>>
+      heterogeneous_parts_;
   std::vector<std::tuple<ggml_tensor*, const co::StepWeight*, format::PartRole>> part_leaves_;
   std::map<const ggml_tensor*, ggml_tensor*> stores_;  // a cache leaf: its latest store
   std::map<const ggml_tensor*, ggml_tensor*> pools_;   // block keys: llmp.qsa.pool's node
@@ -1679,9 +1681,11 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     out_.leaves.push_back({.tensor = t, .primitive = primitive_.at(out.v), .part = role});
     if (first == nullptr) first = t;
   };
-  if (options_.selected_source != nullptr && d.format.encoding == Encoding::kExl3Trellis &&
-      d.format.layout == format::Layout::kExl3Tiles && matrices >= 1 && slots == 0 &&
-      (!w.ref.expert_array || !in_.addresses.expert_part)) {
+  if (options_.selected_source != nullptr &&
+      ((d.format.encoding == Encoding::kExl3Trellis &&
+        d.format.layout == format::Layout::kExl3Tiles) ||
+       (d.format.encoding == Encoding::kTfq6 && d.format.layout == format::Layout::kTfq6Tiles)) &&
+      matrices >= 1 && slots == 0 && (!w.ref.expert_array || !in_.addresses.expert_part)) {
     if (w.ref.expert_array && options_.expert_stride &&
         options_.expert_stride(w.ref) == std::numeric_limits<std::uint64_t>::max()) {
       return Refused(
@@ -1719,36 +1723,83 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
         return Refused("split expert part is missing or duplicated");
       const auto binding = in_.addresses.expert_part(w.ref.stage, named->first);
       if (binding && binding->is_heterogeneous()) {
-        if (d.format.encoding != Encoding::kFitqTrellis ||
-            d.format.layout != format::Layout::kFitqTiles)
-          return Refused(
-              "heterogeneous variable-stride expert arrays are not supported for this encoding");
-        if (binding->role != e.role ||
-            binding->slices.size() != static_cast<std::size_t>(matrices) || binding->address == 0 ||
-            binding->bytes == 0 || binding->bytes > INT64_MAX)
-          return Refused("heterogeneous expert source binding is incomplete or oversized");
-        std::vector<SelectedExpertSlice> rel_slices;
-        rel_slices.reserve(binding->slices.size());
-        for (const auto& s : binding->slices) {
-          if (s.format.encoding != one.encoding || s.format.layout != one.layout ||
-              s.format.shape != one.shape || s.address < binding->address)
-            return Refused("heterogeneous expert slice format or span is inconsistent");
-          const std::uint64_t rel_off = s.address - binding->address;
-          if (rel_off > binding->bytes || s.readable == 0 || s.readable > binding->bytes - rel_off)
-            return Refused("heterogeneous expert slice format or span is inconsistent");
-          const auto e_extents = format::PartsOf(s.format);
-          const auto e_part =
-              e_extents ? e_extents->Find(e.role) : std::optional<format::PartExtent>{};
-          if (!e_part || e_part->bytes != s.bytes || s.readable < e_part->bytes)
-            return Refused("heterogeneous expert slice extent differs from its format");
-          rel_slices.push_back(SelectedExpertSlice{
-              .offset = rel_off, .bytes = s.bytes, .readable = s.readable, .format = s.format});
+        const bool is_fitq = d.format.encoding == Encoding::kFitqTrellis &&
+                             d.format.layout == format::Layout::kFitqTiles;
+        const bool is_exl3 = d.format.encoding == Encoding::kExl3Trellis &&
+                             d.format.layout == format::Layout::kExl3Tiles;
+        const bool is_tfq6 =
+            d.format.encoding == Encoding::kTfq6 && d.format.layout == format::Layout::kTfq6Tiles;
+        if (is_fitq) {
+          if (binding->role != e.role ||
+              binding->slices.size() != static_cast<std::size_t>(matrices) ||
+              binding->address == 0 || binding->bytes == 0 || binding->bytes > INT64_MAX)
+            return Refused("heterogeneous expert source binding is incomplete or oversized");
+          std::vector<SelectedExpertSlice> rel_slices;
+          rel_slices.reserve(binding->slices.size());
+          for (const auto& s : binding->slices) {
+            if (s.format.encoding != one.encoding || s.format.layout != one.layout ||
+                s.format.shape != one.shape || s.address < binding->address)
+              return Refused("heterogeneous expert slice format or span is inconsistent");
+            const std::uint64_t rel_off = s.address - binding->address;
+            if (rel_off > binding->bytes || s.readable == 0 ||
+                s.readable > binding->bytes - rel_off)
+              return Refused("heterogeneous expert slice format or span is inconsistent");
+            const auto e_extents = format::PartsOf(s.format);
+            const auto e_part =
+                e_extents ? e_extents->Find(e.role) : std::optional<format::PartExtent>{};
+            if (!e_part || e_part->bytes != s.bytes || s.readable < e_part->bytes)
+              return Refused("heterogeneous expert slice extent differs from its format");
+            rel_slices.push_back(SelectedExpertSlice{
+                .offset = rel_off, .bytes = s.bytes, .readable = s.readable, .format = s.format});
+          }
+          auto* t = ggml_new_tensor_1d(c_, GGML_TYPE_I8, static_cast<std::int64_t>(binding->bytes));
+          if (!t) return Refused("empty heterogeneous split expert part");
+          part_slices_[out.v][e.role] = std::move(rel_slices);
+          part(e.role, t);
+          continue;
         }
-        auto* t = ggml_new_tensor_1d(c_, GGML_TYPE_I8, static_cast<std::int64_t>(binding->bytes));
-        if (!t) return Refused("empty heterogeneous split expert part");
-        part_slices_[out.v][e.role] = std::move(rel_slices);
-        part(e.role, t);
-        continue;
+        if (is_exl3 || is_tfq6) {
+          if (binding->role != e.role || binding->format.encoding != one.encoding ||
+              binding->format.layout != one.layout || binding->format.shape != one.shape ||
+              binding->slices.size() != static_cast<std::size_t>(matrices) ||
+              e.readable > INT64_MAX || e.readable == 0) {
+            return Refused("heterogeneous split expert part is invalid or incomplete");
+          }
+          std::vector<std::uint64_t> slice_addresses;
+          std::vector<std::uint8_t> slice_k2;
+          slice_addresses.reserve(binding->slices.size());
+          slice_k2.reserve(binding->slices.size());
+          for (const auto& s : binding->slices) {
+            if (s.address == 0) {
+              return Refused("heterogeneous expert slice has a zero address");
+            }
+            const auto& sf = s.format;
+            if (sf.encoding != one.encoding || sf.layout != one.layout || sf.shape != one.shape) {
+              return Refused("heterogeneous expert slice shape, layout, or address mismatch");
+            }
+            if (is_exl3 && sf.params.codebook != one.params.codebook) {
+              return Refused("heterogeneous EXL3 expert slices mix codebooks");
+            }
+            if (is_tfq6 && sf.params.tfq6_a8 != one.params.tfq6_a8) {
+              return Refused("heterogeneous TFQ6 expert slices mix A8 eligibility");
+            }
+            const int k2 =
+                is_tfq6 ? static_cast<int>(sf.params.tfq6_rate_x2)
+                        : (2 * static_cast<int>(sf.params.k_bits)) + (sf.params.half_bit ? 1 : 0);
+            slice_addresses.push_back(s.address);
+            slice_k2.push_back(static_cast<std::uint8_t>(k2));
+          }
+          auto* t =
+              ggml_new_tensor_2d(c_, GGML_TYPE_I8, static_cast<std::int64_t>(e.readable), matrices);
+          if (!t) return Refused("empty heterogeneous split expert part");
+          t->nb[1] = e.readable;
+          t->nb[2] = t->nb[3] = static_cast<std::uint64_t>(matrices) * e.readable;
+          heterogeneous_parts_[t] = {std::move(slice_addresses), std::move(slice_k2)};
+          part(e.role, t);
+          continue;
+        }
+        return Refused(
+            "heterogeneous variable-stride expert arrays are not supported for this encoding");
       }
       std::uint64_t part_bytes = 0;
       if (!binding || binding->is_heterogeneous() ||
@@ -3075,11 +3126,15 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     if (parts != parts_.end()) {
       const auto slices_it = part_slices_.find(tensor.v);
       for (const auto& [role, part] : parts->second) {
-        SelectedPart sp{.role = role, .tensor = Ref(part), .expert_slices = {}};
+        SelectedPart sp{.role = role, .tensor = Ref(part)};
         if (slices_it != part_slices_.end()) {
           if (const auto rs = slices_it->second.find(role); rs != slices_it->second.end()) {
             sp.expert_slices = rs->second;
           }
+        }
+        if (const auto hit = heterogeneous_parts_.find(part); hit != heterogeneous_parts_.end()) {
+          sp.slice_addresses = hit->second.first;
+          sp.slice_k2 = hit->second.second;
         }
         operand.parts.push_back(std::move(sp));
         dependencies.push_back(part);
@@ -3548,8 +3603,10 @@ std::expected<void, KernelFailure> Lowering::Bind(bool provisional) {
                          binding->format.layout == format::Layout::kExl3Tiles) ||
                         (binding->format.encoding == Encoding::kFitqTrellis &&
                          (binding->format.layout == format::Layout::kFitqTiles ||
-                          binding->format.layout == format::Layout::kSplit)))) {
-          if (address != 0 && address != binding->address)
+                          binding->format.layout == format::Layout::kSplit)) ||
+                        (binding->format.encoding == Encoding::kTfq6 &&
+                         binding->format.layout == format::Layout::kTfq6Tiles))) {
+          if (address != 0 && address != binding->address && !heterogeneous_parts_.contains(t))
             return Refused("split source binding differs from the ordinary weight address");
           address = binding->address;
         }

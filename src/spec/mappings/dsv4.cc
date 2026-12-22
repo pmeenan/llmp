@@ -415,7 +415,7 @@ const Mapping& DsparkMapping() { return kDsparkMapping; }
 
 namespace {
 
-constexpr std::array<std::string_view, 2> kDsv41Containers{"safetensors", "exl3"};
+constexpr std::array<std::string_view, 3> kDsv41Containers{"safetensors", "exl3", "tfq6"};
 constexpr std::array<std::string_view, 1> kDsv41SourceArchitectures{"DeepseekV41ForCausalLM"};
 constexpr std::array kDsv41Codes = {
     LayerTypeCode{.value = 0, .type = 'w'},

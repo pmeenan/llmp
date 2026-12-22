@@ -19,6 +19,7 @@
 #include "kernels/decode/selected_i16.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
+#include "kernels/decode/selected_tfq6.h"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -66,6 +67,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
     auto prep = Q8RowsPrepareSelectedSource();
     if (!prep) return std::unexpected(prep.error());
     sources.push_back(std::move(*prep));
+  }
+  if (!encoding || *encoding == format::Encoding::kTfq6) {
+    auto tfq6 = Tfq6SelectedSource();
+    if (!tfq6) return std::unexpected(tfq6.error());
+    sources.push_back(std::move(*tfq6));
   }
   if (sources.empty()) {
     return std::unexpected("no decode sources available for requested encoding");

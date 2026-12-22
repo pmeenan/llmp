@@ -61,6 +61,10 @@ struct PleTable {
   std::uint64_t row_bytes = 0;
   std::uint64_t chunk_file_offset = 0;
   std::uint64_t file_bytes = 0;  // the end of the group's stored range: no read passes it
+  // Exact EOF byte length for unpadded external shards (0: exact `file_bytes`).
+  // When > 0, partial final 4 KiB blocks are validated against `exact_file_bytes`
+  // and zero-filled past EOF instead of failing as a short read.
+  std::uint64_t exact_file_bytes = 0;
 };
 
 // One direct read: a 4 KiB-aligned range of the table's shard into the
@@ -83,6 +87,7 @@ struct PleRowPlan {
   std::uint64_t landing_bytes = 0;  // the reads' total
   std::uint64_t useful_bytes = 0;   // distinct rows x row bytes
   std::uint64_t extents = 0;        // distinct 2 MiB chunks the rows touch
+  std::uint64_t exact_file_bytes = 0;
   bool operator==(const PleRowPlan&) const = default;
 };
 
@@ -500,7 +505,7 @@ class PleRowReadAhead {
   // not.
   void Begin(providers::Storage& storage, int fd, const PleRowPlan& plan, std::byte* landing);
   void Begin(providers::Storage& storage, int fd, std::span<const PleRead> reads,
-             std::byte* landing);
+             std::byte* landing, std::uint64_t exact_file_bytes = 0);
 
   // Non-blocking progress pump: harvests any ready completions and submits
   // additional queued reads while ring depth allows. Returns true when all
@@ -530,6 +535,7 @@ class PleRowReadAhead {
   int fd_ = -1;
   std::vector<PleRead> reads_;  // Begin's plan's, owned (see above)
   std::byte* landing_ = nullptr;
+  std::uint64_t exact_file_bytes_ = 0;
   std::size_t next_ = 0;
   std::size_t in_flight_ = 0;
   bool active_ = false;

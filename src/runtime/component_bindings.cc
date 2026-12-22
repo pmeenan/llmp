@@ -132,10 +132,13 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
           }
           const auto& resource = artifact.resources()[*index];
           bool shares_group = false;
-          for (std::size_t i = 0; i < artifact.resources().size(); ++i) {
-            if (i != *index && artifact.resources()[i].group == resource.group) {
-              shares_group = true;
-              break;
+          if (!resource.is_external()) {
+            for (std::size_t i = 0; i < artifact.resources().size(); ++i) {
+              if (i != *index && !artifact.resources()[i].is_external() &&
+                  artifact.resources()[i].group == resource.group) {
+                shares_group = true;
+                break;
+              }
             }
           }
           if (weight.optional_row_table) {
@@ -220,6 +223,7 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
     std::uint64_t slot_row_bytes = 0;
     std::uint64_t max_lookups = 0;
     std::uint64_t lookups_per_step = 0;
+    bool external = false;
     std::vector<std::size_t> part_indices;
   };
   std::map<ir::WeightRef, LogicalRowGroup> by_weight;
@@ -238,7 +242,9 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
         }
       }
     }
-    group.table_bytes = add_sat(group.table_bytes, owner.resources()[row.resource].bytes.value());
+    const auto& res = owner.resources()[row.resource];
+    if (res.is_external()) group.external = true;
+    group.table_bytes = add_sat(group.table_bytes, res.bytes.value());
     group.slot_row_bytes =
         add_sat(group.slot_row_bytes, format::RowBytes(row.format, row.part).value_or(0));
     group.part_indices.push_back(i);
@@ -247,10 +253,17 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
   std::uint64_t all_row_tables_bytes = 0;
   std::uint64_t kept_tables = 0;
   std::vector<LogicalRowGroup*> pageable;
+  std::vector<engine::RunnerConfig::RowTable> paged;
   pageable.reserve(by_weight.size());
   for (auto& [weight, group] : by_weight) {
     all_row_tables_bytes = add_sat(all_row_tables_bytes, group.table_bytes);
-    if (!engine::RowPagingPays(group.table_bytes, group.max_lookups, group.slot_row_bytes)) {
+    if (group.external) {
+      // Shard-less external tables (e.g. 189 GiB Engram) have no shard group
+      // and must always be row-paged from their external backing file.
+      for (const std::size_t idx : group.part_indices) {
+        paged.push_back(candidates[idx]);
+      }
+    } else if (!engine::RowPagingPays(group.table_bytes, group.max_lookups, group.slot_row_bytes)) {
       kept_tables = add_sat(kept_tables, group.table_bytes);
     } else {
       pageable.push_back(&group);
@@ -270,7 +283,6 @@ std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
     return a->weight < b->weight;
   });
 
-  std::vector<engine::RunnerConfig::RowTable> paged;
   for (const LogicalRowGroup* group : pageable) {
     const std::uint64_t candidate_weights =
         add_sat(base_weights, add_sat(kept_tables, group->table_bytes));

@@ -122,7 +122,7 @@ std::expected<ServingConstruction, std::string> ServingConstructionBytes(
   const auto source = [&](const ja::Artifact& artifact) {
     std::uint64_t non_expert = 0;
     for (const auto& r : artifact.resources()) {
-      if (r.group < artifact.groups().size() &&
+      if (!r.is_external() && r.group < artifact.groups().size() &&
           artifact.groups()[r.group].kind != ja::GroupKind::kExpert) {
         ++non_expert;
       }
@@ -409,6 +409,7 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
       if (row.resource >= owner.resources().size()) {
         return Error("a paged row table names a resource outside its artifact");
       }
+      if (owner.resources()[row.resource].is_external()) continue;
       placements.at(art_idx).places.at(owner.resources()[row.resource].group) =
           engine::GroupPlace::kNone;
     }
@@ -709,6 +710,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   // rather than a model-table scan, decide which representation they read.
   parts.config.split_expert_parts = true;
   parts.config.row_tables = std::move(built.rows);
+  parts.config.external_table_roots.push_back(store);
   parts.config.row_table_budget = built.row_table_budget;
   parts.config.row_table_host_budget = built.row_table_host_budget;
   parts.config.capture_first_phases = (1U << static_cast<unsigned>(planner::Phase::kVerify)) |
@@ -1218,7 +1220,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         const std::uint64_t avail_budget = resolved_budget.budget;
         const auto sum_art_bytes = [](const ja::Artifact& art) -> std::uint64_t {
           std::uint64_t bytes = 0;
-          for (const auto& res : art.resources()) bytes = AddSat(bytes, res.bytes.value());
+          for (const auto& res : art.resources()) {
+            if (res.is_external()) continue;
+            bytes = AddSat(bytes, res.bytes.value());
+          }
           for (const auto& arr : art.expert_arrays()) {
             if (arr.is_heterogeneous()) {
               for (std::uint32_t e = 0; e < arr.count; ++e) {

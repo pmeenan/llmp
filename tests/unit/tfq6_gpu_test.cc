@@ -16,8 +16,13 @@
 #include "format/tfq6.h"
 #include "import/files.h"
 #include "import/readers/tfq6.h"
+#include "ir/op.h"
+#include "kernels/common/selected_operation.h"
+#include "kernels/common/tensor_ref.h"
+#include "kernels/decode/selected_tfq6.h"
 #include "kernels/decode/tfq6_moe.h"
 #include "kernels/reference/tfq6_ref.h"
+#include "providers/cuda/cuda_device_execution.h"
 
 namespace llmp {
 namespace {
@@ -521,6 +526,387 @@ TEST(Tfq6GpuTest, RealArchivedTffp6SliceMatchesCpuRef) {
       cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   EXPECT_LT(MaxRelErr(d_y.Download(), want_a8), 1e-5F);
+}
+
+TEST(Tfq6GpuTest, SelectedTfq6SourceRegistersCapabilityGatedDeclarations) {
+  auto src = kd::Tfq6SelectedSource();
+  ASSERT_TRUE(src.has_value()) << src.error();
+  const auto decls = (*src)->Implementations();
+  ASSERT_EQ(decls.size(), 6U);
+  for (const auto& d : decls) {
+    ASSERT_TRUE(d.capability.has_value());
+    EXPECT_EQ(d.capability->device.min_arch, 0U) << d.name;
+    EXPECT_EQ(d.capability->device.max_arch, std::numeric_limits<std::uint32_t>::max()) << d.name;
+    EXPECT_TRUE(d.capability->capturable) << d.name;
+    EXPECT_TRUE((*src)->Owns(d.name)) << d.name;
+  }
+  const auto find = [&](std::string_view name) {
+    return std::ranges::find(decls, name, &execution::Implementation::name);
+  };
+  const auto vec_dp4a = find("llmp.decode.vector.tfq6.tfq6_tiles");
+  const auto mat_mma = find("llmp.decode.matrix.tfq6.tfq6_tiles");
+  const auto vec_a16 = find("llmp.decode.vector.tfq6.tfq6_tiles.a16");
+  const auto moe_dp4a = find("llmp.decode.moe.tfq6.tfq6_tiles");
+  const auto moe_mma = find("llmp.decode.moe.tfq6.tfq6_tiles.mma");
+  const auto moe_a16 = find("llmp.decode.moe.tfq6.tfq6_tiles.a16");
+  ASSERT_NE(vec_dp4a, decls.end());
+  ASSERT_NE(mat_mma, decls.end());
+  ASSERT_NE(vec_a16, decls.end());
+  ASSERT_NE(moe_dp4a, decls.end());
+  ASSERT_NE(moe_mma, decls.end());
+  ASSERT_NE(moe_a16, decls.end());
+  EXPECT_EQ(vec_dp4a->capability->device.needs, execution::kDp4a);
+  EXPECT_EQ(mat_mma->capability->device.needs, execution::kInt8Mma | execution::kBf16Mma);
+  EXPECT_EQ(vec_a16->capability->device.needs, 0U);
+  EXPECT_EQ(moe_dp4a->capability->device.needs, execution::kDp4a);
+  EXPECT_EQ(moe_mma->capability->device.needs, execution::kInt8Mma | execution::kBf16Mma);
+  EXPECT_EQ(moe_a16->capability->device.needs, 0U);
+  EXPECT_GT((*src)->persistent_bytes(), 0U);
+}
+
+struct FakeTfqTensor {
+  kernels::TensorFacts facts{};
+};
+
+kernels::TensorFacts ReadFakeTfqTensor(const void* h) {
+  return static_cast<const FakeTfqTensor*>(h)->facts;
+}
+
+kernels::TensorRef MakeTfqRef(const FakeTfqTensor& t) {
+  return kernels::TensorRef(&t, &ReadFakeTfqTensor);
+}
+
+TEST(Tfq6GpuTest, SelectedTfq6MatMulAndMoeExecutionAndCaptureSafety) {
+  int dev = 0;
+  ASSERT_EQ(cudaGetDevice(&dev), cudaSuccess);
+  auto src = kd::Tfq6SelectedSource();
+  ASSERT_TRUE(src.has_value()) << src.error();
+  const auto decls = (*src)->Implementations();
+  const auto find_decl = [&](std::string_view name) -> const execution::Implementation& {
+    const auto it = std::ranges::find(decls, name, &execution::Implementation::name);
+    EXPECT_NE(it, decls.end()) << name;
+    return *it;
+  };
+
+  auto exec = providers::cuda::OpenDeviceExecution(dev);
+  ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+  auto stream_id = (*exec)->CreateStream();
+  ASSERT_TRUE(stream_id.has_value()) << stream_id.error().detail;
+  auto native = (*exec)->Submission(*stream_id);
+  ASSERT_TRUE(native.has_value()) << native.error().detail;
+  auto* cuda_stream = static_cast<cudaStream_t>(native->handle);
+
+  const std::uint64_t pers_bytes = (*src)->persistent_bytes();
+  DevBuf<std::byte> d_pers(pers_bytes);
+  ASSERT_EQ(cudaMemset(d_pers.ptr, 0, pers_bytes), cudaSuccess);
+  kernels::SelectedWorkspace pers_ws{.base = reinterpret_cast<std::uint64_t>(d_pers.ptr),
+                                     .bytes = pers_bytes};
+  auto launch = (*src)->Launch(dev, **exec, *stream_id, pers_ws);
+  ASSERT_TRUE(launch.has_value()) << launch.error().detail;
+
+  auto make_dense_desc = [](format::Encoding enc, std::array<std::uint64_t, 4> ne,
+                            std::uint64_t elem_bytes) {
+    ir::TensorDesc d;
+    d.format.encoding = enc;
+    d.format.layout = format::Layout::kDense;
+    d.format.shape.ne = ne;
+    d.format.shape.rank = ne[2] > 1 ? 3 : 2;
+    d.nb[0] = elem_bytes;
+    d.nb[1] = d.nb[0] * ne[0];
+    d.nb[2] = d.nb[1] * ne[1];
+    d.nb[3] = d.nb[2] * ne[2];
+    return d;
+  };
+  auto make_dense_facts = [](kernels::StorageType type, std::array<std::int64_t, 4> ne, void* ptr,
+                             std::uint64_t elem_bytes) {
+    kernels::TensorFacts f;
+    f.type = type;
+    f.ne = ne;
+    f.nb[0] = elem_bytes;
+    f.nb[1] = f.nb[0] * static_cast<std::uint64_t>(ne[0]);
+    f.nb[2] = f.nb[1] * static_cast<std::uint64_t>(ne[1]);
+    f.nb[3] = f.nb[2] * static_cast<std::uint64_t>(ne[2]);
+    f.data = ptr;
+    f.element_bytes = elem_bytes;
+    f.row_bytes = f.nb[1];
+    f.elements = ne[0] * ne[1] * ne[2] * ne[3];
+    f.bytes = f.nb[3] * static_cast<std::uint64_t>(ne[3]);
+    f.extent = f.bytes;
+    f.contiguous = true;
+    f.current = true;
+    return f;
+  };
+
+  // --- 1. MatMul: tfq6_a8=true (dp4a), tfq6_a8=false (A8 refused, A16 runs), ne[2]>1 refused ---
+  constexpr std::uint32_t kR = 128;
+  constexpr std::uint32_t kC = 128;
+  constexpr std::uint32_t kM = 2;
+  const HostMatrix hm = MakeHostMatrix(kR, kC, /*rate_x2=*/3, 8100U);
+  DevBuf<std::uint32_t> dw(hm.words.size());
+  DevBuf<std::uint16_t> dsc(hm.scales.size());
+  DevBuf<std::uint16_t> dsu(hm.su.size());
+  DevBuf<std::uint16_t> dsv(hm.sv.size());
+  dw.Upload(hm.words);
+  dsc.Upload(hm.scales);
+  dsu.Upload(hm.su);
+  dsv.Upload(hm.sv);
+
+  std::mt19937 rng(8101U);
+  std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+  std::vector<float> hx(static_cast<std::size_t>(kM) * kC);
+  for (float& v : hx) v = dist(rng);
+  DevBuf<float> dx(hx.size());
+  DevBuf<float> dy(static_cast<std::size_t>(kM) * kR);
+  dx.Upload(hx);
+
+  std::vector<float> want_a8(static_cast<std::size_t>(kM) * kR);
+  std::vector<float> want_a16(static_cast<std::size_t>(kM) * kR);
+  for (std::uint32_t m = 0; m < kM; ++m) {
+    const auto xs = std::span(hx).subspan(static_cast<std::size_t>(m) * kC, kC);
+    ASSERT_TRUE(ref::MatvecRefF32(hm.words, hm.scales, kR, kC, 3, hm.su, hm.sv, xs, true,
+                                  std::span(want_a8).subspan(m * kR, kR)));
+    ASSERT_TRUE(ref::MatvecRefF32(hm.words, hm.scales, kR, kC, 3, hm.su, hm.sv, xs, false,
+                                  std::span(want_a16).subspan(m * kR, kR)));
+  }
+
+  FakeTfqTensor fw{.facts =
+                       make_dense_facts(kernels::StorageType::kOther, {kC, kR, 1, 1}, dw.ptr, 4)};
+  FakeTfqTensor fsc{.facts = make_dense_facts(
+                        kernels::StorageType::kF16,
+                        {static_cast<std::int64_t>(hm.scales.size()), 1, 1, 1}, dsc.ptr, 2)};
+  FakeTfqTensor fsu{.facts =
+                        make_dense_facts(kernels::StorageType::kF16, {kC, 1, 1, 1}, dsu.ptr, 2)};
+  FakeTfqTensor fsv{.facts =
+                        make_dense_facts(kernels::StorageType::kF16, {kR, 1, 1, 1}, dsv.ptr, 2)};
+  FakeTfqTensor fx{.facts =
+                       make_dense_facts(kernels::StorageType::kF32, {kC, kM, 1, 1}, dx.ptr, 4)};
+  FakeTfqTensor fy{.facts =
+                       make_dense_facts(kernels::StorageType::kF32, {kR, kM, 1, 1}, dy.ptr, 4)};
+
+  auto make_wop = [&](std::uint64_t cols, std::uint64_t rows, std::uint64_t depth,
+                      std::uint8_t rate_x2, bool a8, const FakeTfqTensor& w,
+                      const FakeTfqTensor& sc, const FakeTfqTensor& su, const FakeTfqTensor& sv) {
+    kernels::SelectedOperand op;
+    op.desc.format.encoding = format::Encoding::kTfq6;
+    op.desc.format.layout = format::Layout::kTfq6Tiles;
+    op.desc.format.params.tfq6_rate_x2 = rate_x2;
+    op.desc.format.params.tfq6_a8 = a8;
+    op.desc.format.shape.ne = {cols, rows, depth, 1};
+    op.desc.format.shape.rank = depth > 1 ? 3 : 2;
+    op.parts = {
+        {.role = format::PartRole::kCodes, .tensor = MakeTfqRef(w)},
+        {.role = format::PartRole::kBlockScales, .tensor = MakeTfqRef(sc)},
+        {.role = format::PartRole::kInputSigns, .tensor = MakeTfqRef(su)},
+        {.role = format::PartRole::kOutputSigns, .tensor = MakeTfqRef(sv)},
+    };
+    return op;
+  };
+
+  auto make_dense_op = [&](format::Encoding enc, std::array<std::uint64_t, 4> ne,
+                           std::uint64_t elem_bytes, const FakeTfqTensor& t) {
+    kernels::SelectedOperand op;
+    op.desc = make_dense_desc(enc, ne, elem_bytes);
+    op.tensor = MakeTfqRef(t);
+    return op;
+  };
+  ir::Node mm_node;
+  mm_node.key = ir::Primitive(ir::Op::kMatMul);
+  const auto op_x = make_dense_op(format::Encoding::kF32, {kC, kM, 1, 1}, 4, fx);
+  const auto op_y = make_dense_op(format::Encoding::kF32, {kR, kM, 1, 1}, 4, fy);
+
+  const auto& vec_dp4a = find_decl("llmp.decode.vector.tfq6.tfq6_tiles");
+  const auto& vec_a16 = find_decl("llmp.decode.vector.tfq6.tfq6_tiles.a16");
+  auto op_w_a8 = make_wop(kC, kR, 1, 3, true, fw, fsc, fsu, fsv);
+  auto op_w_a16 = make_wop(kC, kR, 1, 3, false, fw, fsc, fsu, fsv);
+  auto op_w_3d = make_wop(kC, kR, 2, 3, true, fw, fsc, fsu, fsv);
+
+  // Refusals: tfq6_a8=false on A8 decl, ne[2]>1 on MatMul.
+  EXPECT_FALSE((*src)->Lower(vec_dp4a, mm_node, std::array{op_w_a16, op_x}, std::array{op_y}));
+  EXPECT_FALSE((*src)->Lower(vec_dp4a, mm_node, std::array{op_w_3d, op_x}, std::array{op_y}));
+  EXPECT_FALSE((*src)->Lower(vec_a16, mm_node, std::array{op_w_3d, op_x}, std::array{op_y}));
+
+  // Zero weight address refused by Bind().
+  FakeTfqTensor fw_zero = fw;
+  fw_zero.facts.data = nullptr;
+  auto op_w_zero = make_wop(kC, kR, 1, 3, true, fw_zero, fsc, fsu, fsv);
+  auto zero_call = (*src)->Lower(vec_dp4a, mm_node, std::array{op_w_zero, op_x}, std::array{op_y});
+  ASSERT_TRUE(zero_call.has_value()) << zero_call.error().detail;
+  EXPECT_FALSE((*zero_call)->Bind(vec_dp4a, **launch, {}));
+
+  // Execute A8 dp4a MatMul through Lower -> Bind -> Run.
+  auto mm_a8_call = (*src)->Lower(vec_dp4a, mm_node, std::array{op_w_a8, op_x}, std::array{op_y});
+  ASSERT_TRUE(mm_a8_call.has_value()) << mm_a8_call.error().detail;
+  auto mm_a8_bound = (*mm_a8_call)->Bind(vec_dp4a, **launch, {});
+  ASSERT_TRUE(mm_a8_bound.has_value()) << mm_a8_bound.error().detail;
+  ASSERT_TRUE((*mm_a8_bound)->Run(*native).has_value());
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_LT(MaxRelErr(dy.Download(), want_a8), 1e-5F);
+
+  // Execute A16 fallback MatMul when tfq6_a8=false.
+  auto mm_a16_call = (*src)->Lower(vec_a16, mm_node, std::array{op_w_a16, op_x}, std::array{op_y});
+  ASSERT_TRUE(mm_a16_call.has_value()) << mm_a16_call.error().detail;
+  auto mm_a16_bound = (*mm_a16_call)->Bind(vec_a16, **launch, {});
+  ASSERT_TRUE(mm_a16_bound.has_value()) << mm_a16_bound.error().detail;
+  ASSERT_TRUE((*mm_a16_bound)->Run(*native).has_value());
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_LT(MaxRelErr(dy.Download(), want_a16), 1e-5F);
+
+  // --- 2. MoE: capture-before-eager-Run -> BeforeReplay() -> replay & eager Run ---
+  constexpr std::uint32_t kE = 2;
+  constexpr std::uint32_t kTopK = 2;
+  constexpr std::uint32_t kToks = 3;
+  std::vector<HostMatrix> gs, us, ds;
+  std::vector<std::unique_ptr<DevBuf<std::uint32_t>>> moe_dw;
+  std::vector<std::unique_ptr<DevBuf<std::uint16_t>>> moe_meta;
+  std::array<std::vector<std::uint64_t>, 3> addrs_w, addrs_sc, addrs_su, addrs_sv;
+  std::array<std::vector<std::uint8_t>, 3> slice_r2;
+  for (std::uint32_t e = 0; e < kE; ++e) {
+    const std::array<std::uint32_t, 3> r2s = {1U + e, 2U + e, 3U + e};
+    for (std::size_t j = 0; j < 3; ++j) {
+      HostMatrix hm_e =
+          MakeHostMatrix(kR, kC, r2s[j], 9000U + (e * 10U) + static_cast<std::uint32_t>(j));
+      auto bw = std::make_unique<DevBuf<std::uint32_t>>(hm_e.words.size());
+      auto bsc = std::make_unique<DevBuf<std::uint16_t>>(hm_e.scales.size());
+      auto bsu = std::make_unique<DevBuf<std::uint16_t>>(hm_e.su.size());
+      auto bsv = std::make_unique<DevBuf<std::uint16_t>>(hm_e.sv.size());
+      bw->Upload(hm_e.words);
+      bsc->Upload(hm_e.scales);
+      bsu->Upload(hm_e.su);
+      bsv->Upload(hm_e.sv);
+      addrs_w[j].push_back(reinterpret_cast<std::uint64_t>(bw->ptr));
+      addrs_sc[j].push_back(reinterpret_cast<std::uint64_t>(bsc->ptr));
+      addrs_su[j].push_back(reinterpret_cast<std::uint64_t>(bsu->ptr));
+      addrs_sv[j].push_back(reinterpret_cast<std::uint64_t>(bsv->ptr));
+      slice_r2[j].push_back(static_cast<std::uint8_t>(r2s[j]));
+      moe_dw.push_back(std::move(bw));
+      moe_meta.push_back(std::move(bsc));
+      moe_meta.push_back(std::move(bsu));
+      moe_meta.push_back(std::move(bsv));
+      if (j == 0)
+        gs.push_back(std::move(hm_e));
+      else if (j == 1)
+        us.push_back(std::move(hm_e));
+      else
+        ds.push_back(std::move(hm_e));
+    }
+  }
+
+  std::vector<float> mx(static_cast<std::size_t>(kToks) * kC);
+  for (float& v : mx) v = dist(rng);
+  std::vector<std::int32_t> mids = {0, 1, 1, 0, 0, 1};
+  std::vector<float> mw = {0.7F, 0.3F, 0.6F, 0.4F, 0.5F, 0.5F};
+  DevBuf<float> dmx(mx.size());
+  DevBuf<std::int32_t> dmids(mids.size());
+  DevBuf<float> dmw(mw.size());
+  DevBuf<float> dmy(static_cast<std::size_t>(kToks) * kC);
+  dmx.Upload(mx);
+  dmids.Upload(mids);
+  dmw.Upload(mw);
+
+  std::vector<float> want_moe(static_cast<std::size_t>(kToks) * kC, 0.0F);
+  std::vector<float> gv(kR), uv(kR), hv(kR), dv(kC);
+  for (std::uint32_t t = 0; t < kToks; ++t) {
+    const auto xr = std::span(mx).subspan(t * kC, kC);
+    for (std::uint32_t k = 0; k < kTopK; ++k) {
+      const auto slot = (t * kTopK) + k;
+      const auto e = static_cast<std::size_t>(mids[slot]);
+      ASSERT_TRUE(ref::MatvecRefF32(gs[e].words, gs[e].scales, kR, kC, gs[e].rate_x2, gs[e].su,
+                                    gs[e].sv, xr, true, gv));
+      ASSERT_TRUE(ref::MatvecRefF32(us[e].words, us[e].scales, kR, kC, us[e].rate_x2, us[e].su,
+                                    us[e].sv, xr, true, uv));
+      for (std::uint32_t i = 0; i < kR; ++i) {
+        hv[i] = ref::ActivateF32(gv[i], uv[i], ref::MoeActMode::kSwigluClamp, 10.0F, 0.0F);
+      }
+      ASSERT_TRUE(ref::MatvecRefF32(ds[e].words, ds[e].scales, kC, kR, ds[e].rate_x2, ds[e].su,
+                                    ds[e].sv, hv, true, dv));
+      for (std::uint32_t i = 0; i < kC; ++i) want_moe[(t * kC) + i] += mw[slot] * dv[i];
+    }
+  }
+
+  auto make_moe_w = [&](std::size_t j, bool a8) {
+    kernels::SelectedOperand op = make_wop(kC, kR, kE, slice_r2[j][0], a8, fw, fsc, fsu, fsv);
+    op.parts[0].slice_addresses = addrs_w[j];
+    op.parts[0].slice_k2 = slice_r2[j];
+    op.parts[1].slice_addresses = addrs_sc[j];
+    op.parts[2].slice_addresses = addrs_su[j];
+    op.parts[3].slice_addresses = addrs_sv[j];
+    return op;
+  };
+  FakeTfqTensor fmx{
+      .facts = make_dense_facts(kernels::StorageType::kF32, {kC, kToks, 1, 1}, dmx.ptr, 4)};
+  FakeTfqTensor fmids{
+      .facts = make_dense_facts(kernels::StorageType::kI32, {kTopK, kToks, 1, 1}, dmids.ptr, 4)};
+  FakeTfqTensor fmw{
+      .facts = make_dense_facts(kernels::StorageType::kF32, {kTopK, kToks, 1, 1}, dmw.ptr, 4)};
+  FakeTfqTensor fmy{
+      .facts = make_dense_facts(kernels::StorageType::kF32, {kC, kToks, 1, 1}, dmy.ptr, 4)};
+  const auto op_mx = make_dense_op(format::Encoding::kF32, {kC, kToks, 1, 1}, 4, fmx);
+  const auto op_mids = make_dense_op(format::Encoding::kI32, {kTopK, kToks, 1, 1}, 4, fmids);
+  const auto op_mw = make_dense_op(format::Encoding::kF32, {kTopK, kToks, 1, 1}, 4, fmw);
+  const auto op_my = make_dense_op(format::Encoding::kF32, {kC, kToks, 1, 1}, 4, fmy);
+
+  ir::MoeExpertsParams mp;
+  mp.glu.kind = ir::GluKind::kSwiGluClamp;
+  mp.glu.limit = 10.0F;
+  mp.glu.swapped = false;
+  ir::Node moe_node;
+  moe_node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+  static_assert(sizeof(mp) <= sizeof(moe_node.params));
+  std::memcpy(moe_node.params.data(), &mp, sizeof(mp));
+
+  const auto& moe_dp4a = find_decl("llmp.decode.moe.tfq6.tfq6_tiles");
+  const auto op_g = make_moe_w(0, true);
+  const auto op_u = make_moe_w(1, true);
+  const auto op_d = make_moe_w(2, true);
+
+  // Refusals: extra operand (operand 6), glu.swapped=true.
+  EXPECT_FALSE((*src)->Lower(moe_dp4a, moe_node,
+                             std::array{op_g, op_u, op_d, op_mx, op_mids, op_mw, op_mw},
+                             std::array{op_my}));
+  {
+    ir::Node swapped_node = moe_node;
+    ir::MoeExpertsParams sp = mp;
+    sp.glu.swapped = true;
+    std::memcpy(swapped_node.params.data(), &sp, sizeof(sp));
+    EXPECT_FALSE((*src)->Lower(moe_dp4a, swapped_node,
+                               std::array{op_g, op_u, op_d, op_mx, op_mids, op_mw},
+                               std::array{op_my}));
+  }
+
+  auto moe_call = (*src)->Lower(
+      moe_dp4a, moe_node, std::array{op_g, op_u, op_d, op_mx, op_mids, op_mw}, std::array{op_my});
+  ASSERT_TRUE(moe_call.has_value()) << moe_call.error().detail;
+  DevBuf<std::byte> d_scratch((*moe_call)->scratch_bytes());
+  kernels::SelectedWorkspace scr{.base = reinterpret_cast<std::uint64_t>(d_scratch.ptr),
+                                 .bytes = (*moe_call)->scratch_bytes()};
+  auto moe_bound = (*moe_call)->Bind(moe_dp4a, **launch, scr);
+  ASSERT_TRUE(moe_bound.has_value()) << moe_bound.error().detail;
+
+  // Capture BEFORE any eager Run, verify BeforeReplay() refuses inside capture,
+  // then call BeforeReplay() outside capture and replay!
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t graph_exec = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+  EXPECT_FALSE((*launch)->BeforeReplay().has_value());
+  ASSERT_TRUE((*moe_bound)->Run(*native).has_value());
+  ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+  ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
+
+  // Now upload descriptors outside capture via BeforeReplay().
+  ASSERT_TRUE((*launch)->BeforeReplay().has_value());
+  ASSERT_EQ(cudaGraphLaunch(graph_exec, cuda_stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_LT(MaxRelErr(dmy.Download(), want_moe), 1e-5F);
+
+  // Eager Run also matches CPU reference.
+  ASSERT_EQ(cudaMemsetAsync(dmy.ptr, 0, dmy.count * sizeof(float), cuda_stream), cudaSuccess);
+  ASSERT_TRUE((*moe_bound)->Run(*native).has_value());
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_LT(MaxRelErr(dmy.Download(), want_moe), 1e-5F);
+
+  (void)cudaGraphExecDestroy(graph_exec);
+  (void)cudaGraphDestroy(graph);
+  (void)(*exec)->DestroyStream(*stream_id);
 }
 
 }  // namespace

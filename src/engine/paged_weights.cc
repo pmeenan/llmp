@@ -534,6 +534,7 @@ bool PagedWeights::CheckPlacesImpl(const sc::Scheduler& scheduler, PlaceCheck& c
 
 std::uint64_t PagedWeights::resource_address(std::uint32_t resource) const {
   const auto& r = artifact_->resources()[resource];
+  if (r.is_external()) return 0;
   return group_address_.at(r.group) + r.offset.value();
 }
 

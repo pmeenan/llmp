@@ -15,6 +15,7 @@
 #include <expected>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "artifact/artifact.h"
 #include "artifact/error.h"
@@ -26,6 +27,10 @@ struct VerifyOptions {
   OpenOptions open{};
   // Refuse hard-linked files (st_nlink > 1) inside the artifact directory.
   bool reject_hardlinks = true;
+  // Optional search roots for verifying content-addressed `external_tables`.
+  // When empty, external tables are reported in `external_tables_unverified`
+  // rather than silently treated as verified.
+  std::vector<std::filesystem::path> external_table_roots{};
 };
 
 struct VerifyReport {
@@ -36,6 +41,8 @@ struct VerifyReport {
   std::uint64_t chunks_checked = 0;
   std::uint64_t metadata_checked = 0;
   std::uint64_t bytes_checked = 0;
+  std::uint64_t external_tables_checked = 0;
+  std::uint64_t external_tables_unverified = 0;
 };
 // NOLINTEND(readability-redundant-member-init)
 

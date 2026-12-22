@@ -287,6 +287,10 @@ struct RunnerConfig {
     std::vector<std::pair<format::PartRole, std::uint32_t>> source_parts{};
   };
   std::vector<RowTable> row_tables;
+  // Search roots for content-addressed external row tables referenced by
+  // `artifact::ExternalTableRef` (`<root>/shared-tables/<sha256>` or `<root>/<sha256>`).
+  std::vector<std::filesystem::path>
+      external_table_roots{};  // NOLINT(readability-redundant-member-init)
   // Node memory budget available for proportional paged row-table block-cache
   // sizing when ModelRunner::Setup runs before node_.Start() (0: use node_.budget()).
   std::uint64_t row_table_budget = 0;
@@ -1182,6 +1186,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     RunnerConfig::RowTable config;
     PleTable table;
     std::uint32_t shard = 0;
+    artifact::FileDescriptor external_fd;
     std::uint64_t capacity = 0;
     Mapped slots;
     // Single contiguous pinned allocation holding:

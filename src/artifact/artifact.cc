@@ -923,10 +923,10 @@ class Opener {
                        static_cast<std::int64_t>(kMemberAlignment))) {
       return Fail(Rule::kUnsupportedVersion, "index header differs from the profile");
     }
-    for (auto step : {&Opener::CheckShardList, &Opener::CheckGroups, &Opener::CheckChunkHashes,
-                      &Opener::CheckResources, &Opener::CheckExpertArrays, &Opener::CheckBindings,
-                      &Opener::CheckPlacement, &Opener::CheckTransformationsMatch,
-                      &Opener::CheckExternalTables}) {
+    for (auto step :
+         {&Opener::CheckShardList, &Opener::CheckGroups, &Opener::CheckChunkHashes,
+          &Opener::CheckExternalTables, &Opener::CheckResources, &Opener::CheckExpertArrays,
+          &Opener::CheckBindings, &Opener::CheckPlacement, &Opener::CheckTransformationsMatch}) {
       if (auto ok = (this->*step)(); !ok) {
         return ok;
       }
@@ -1257,9 +1257,21 @@ class Opener {
     }
     const auto& out = artifact_.resources_;
     for (std::size_t i = 1; i < out.size(); ++i) {
-      if (std::pair(out[i - 1].group, out[i - 1].offset) >=
-          std::pair(out[i].group, out[i].offset)) {
-        return Fail(Rule::kCanonical, "resources not in canonical order or duplicated", i);
+      const Resource& prev = out[i - 1];
+      const Resource& cur = out[i];
+      if (prev.is_external() && !cur.is_external()) {
+        return Fail(Rule::kCanonical, "external resources must follow shard resources", i);
+      }
+      if (prev.is_external() && cur.is_external()) {
+        if (std::pair(*prev.external_table, static_cast<std::uint8_t>(prev.external_part)) >=
+            std::pair(*cur.external_table, static_cast<std::uint8_t>(cur.external_part))) {
+          return Fail(Rule::kCanonical, "external resources not in canonical order or duplicated",
+                      i);
+        }
+      } else if (!prev.is_external() && !cur.is_external()) {
+        if (std::pair(prev.group, prev.offset) >= std::pair(cur.group, cur.offset)) {
+          return Fail(Rule::kCanonical, "resources not in canonical order or duplicated", i);
+        }
       }
     }
     return {};
@@ -1268,7 +1280,7 @@ class Opener {
   Step CheckResource(json::Value r, std::size_t i) {
     if (auto ok = schema::Object(
             r, {"name", "group", "offset", "bytes", "readable_bytes", "roles", "format", "part"},
-            {"access"}, "resource keys", i);
+            {"access", "external_table", "external_part"}, "resource keys", i);
         !ok) {
       return ok;
     }
@@ -1282,14 +1294,48 @@ class Opener {
     if (auto ok = Claim(*name, i); !ok) {
       return ok;
     }
-    const auto& groups = artifact_.layout_.groups;
-    auto gid = schema::Int(schema::Get(r, "group"), 0, static_cast<std::int64_t>(groups.size()) - 1,
-                           "resource.group", i);
-    if (!gid) {
-      return Pass(gid);
+    const auto ext_name = r.find("external_table");
+    const auto ext_part_v = r.find("external_part");
+    if (ext_name.has_value() != ext_part_v.has_value()) {
+      return Fail(Rule::kSchema, "external_table and external_part must appear together", i);
     }
-    if (groups[*gid].kind == GroupKind::kExpert) {
-      return Fail(Rule::kExpertArray, "a resource placed in an expert group", i);
+    std::optional<std::uint32_t> ext_index;
+    ExternalTablePart ext_part = ExternalTablePart::kNone;
+    std::uint32_t gid_val = 0;
+    if (ext_name) {
+      auto en = schema::Str(*ext_name, schema::IsName, "resource.external_table", i);
+      if (!en) return Pass(en);
+      for (std::size_t idx = 0; idx < artifact_.external_tables_.size(); ++idx) {
+        if (artifact_.external_tables_[idx].name == *en) {
+          ext_index = static_cast<std::uint32_t>(idx);
+          break;
+        }
+      }
+      if (!ext_index) {
+        return Fail(Rule::kSchema, "resource.external_table not found in external_tables", i);
+      }
+      if (schema::IsString(*ext_part_v, "data")) {
+        ext_part = ExternalTablePart::kData;
+      } else if (schema::IsString(*ext_part_v, "scales")) {
+        ext_part = ExternalTablePart::kScales;
+      } else {
+        return Fail(Rule::kSchema, "resource.external_part must be data or scales", i);
+      }
+      if (schema::Get(r, "group").kind() != json::Kind::kNull) {
+        return Fail(Rule::kSchema, "external resource group must be null", i);
+      }
+      gid_val = Resource::kExternalGroup;
+    } else {
+      const auto& groups = artifact_.layout_.groups;
+      auto gid = schema::Int(schema::Get(r, "group"), 0,
+                             static_cast<std::int64_t>(groups.size()) - 1, "resource.group", i);
+      if (!gid) {
+        return Pass(gid);
+      }
+      if (groups[*gid].kind == GroupKind::kExpert) {
+        return Fail(Rule::kExpertArray, "a resource placed in an expert group", i);
+      }
+      gid_val = static_cast<std::uint32_t>(*gid);
     }
     const json::Value roles = schema::Get(r, "roles");
     if (auto ok = schema::List(roles, 1, "resource.roles", i); !ok) {
@@ -1317,7 +1363,9 @@ class Opener {
     }
     Resource out;
     out.name = std::string(*name);
-    out.group = static_cast<std::uint32_t>(*gid);
+    out.group = gid_val;
+    out.external_table = ext_index;
+    out.external_part = ext_part;
     for (std::size_t k = 0; k < roles.size(); ++k) {
       const std::string_view role = roles.at(k).string();
       if (!schema::IsName(role) || role == "__metadata__") {
@@ -1393,16 +1441,41 @@ class Opener {
     if (!offset) {
       return Pass(offset);
     }
+    if (out.is_external()) {
+      if (!rows || *offset != 0) {
+        return Fail(Rule::kSchema, "external resource must have access rows and offset 0", i);
+      }
+      const ExternalTableRef& ext = artifact_.external_tables_[*out.external_table];
+      const bool is_scale = out.external_part == ExternalTablePart::kScales;
+      const std::uint64_t want_bytes = is_scale ? ext.scale_bytes : ext.row_data_bytes;
+      const std::uint64_t want_row_bytes = is_scale ? ext.scale_row_bytes : ext.data_row_bytes;
+      const auto got_row_bytes = format::RowBytes(d->format, d->part);
+      const format::Encoding want_enc = is_scale ? ext.scale_encoding : ext.data_encoding;
+      const bool enc_part_ok = (d->format.encoding == format::Encoding::kMxfp8 &&
+                                d->format.layout == format::Layout::kSplit &&
+                                ((!is_scale && d->part == format::PartRole::kCodes &&
+                                  want_enc == format::Encoding::kF8E4M3) ||
+                                 (is_scale && d->part == format::PartRole::kBlockScales &&
+                                  want_enc == format::Encoding::kE8M0))) ||
+                               (d->format.encoding == want_enc);
+      if (!enc_part_ok || static_cast<std::uint64_t>(*bytes) != want_bytes ||
+          static_cast<std::uint64_t>(*readable) != want_bytes ||
+          d->format.shape.ne[1] != ext.rows || !got_row_bytes || *got_row_bytes != want_row_bytes) {
+        return Fail(Rule::kRepr, "external resource geometry or encoding disagrees with table", i);
+      }
+    }
     out.offset = Bytes(*offset);
     out.bytes = Bytes(*bytes);
     out.readable = Bytes(*readable);
     out.rows = rows;
-    spans_.push_back({.group = out.group,
-                      .offset = *offset,
-                      .bytes = *bytes,
-                      .readable = *readable,
-                      .name = out.name,
-                      .view = ContainerViewOf(d->format, d->part, *bytes)});
+    if (!out.is_external()) {
+      spans_.push_back({.group = out.group,
+                        .offset = *offset,
+                        .bytes = *bytes,
+                        .readable = *readable,
+                        .name = out.name,
+                        .view = ContainerViewOf(d->format, d->part, *bytes)});
+    }
     out.format = d->format;
     out.part = d->part;
     artifact_.resources_.push_back(std::move(out));
@@ -2056,6 +2129,9 @@ std::expected<Placement, Error> Artifact::ResourcePlacement(std::uint32_t resour
     return Fail(Rule::kBounds, "no such resource", resource);
   }
   const Resource& r = resources_[resource];
+  if (r.is_external()) {
+    return Fail(Rule::kBounds, "external resource has no shard placement", resource);
+  }
   auto closure = ClosureOf(layout_, r.group, r.offset, r.readable);
   if (!closure) {
     return std::unexpected(closure.error());
@@ -2112,6 +2188,9 @@ std::expected<std::vector<ChunkKey>, Error> Artifact::RowChunks(
     return std::unexpected(geometry.error());
   }
   const Resource& r = resources_[resource];
+  if (r.is_external()) {
+    return Fail(Rule::kBounds, "external resource has no shard chunks", resource);
+  }
   std::vector<ChunkKey> out;
   for (const std::uint64_t row : rows) {
     if (row >= geometry->rows) {

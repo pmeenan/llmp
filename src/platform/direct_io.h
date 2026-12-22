@@ -99,6 +99,9 @@ std::expected<void, int> TransferDirectFile(int fd, std::uint64_t offset,
 // that range return zero; adjacent saved state remains intact. No I/O on
 // the range may still be in flight. errno on failure.
 std::expected<void, int> DiscardFileRange(int fd, std::uint64_t offset, std::uint64_t bytes);
+// Clears direct I/O (Linux O_DIRECT) on an open descriptor so subsequent
+// buffered reads of arbitrary length/alignment succeed. errno on failure.
+std::expected<void, int> ClearDirectRead(int fd);
 // Allocates a range's space before anything is written there (D-055: a
 // spill write never runs out of space mid-write), extending the file if
 // the range ends past it (Linux's fallocate, mode 0). 4 KiB-aligned

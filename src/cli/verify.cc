@@ -23,8 +23,8 @@ namespace llmp::cli {
 namespace {
 
 constexpr std::string_view kVerifyUsage =
-    "Usage: llmp verify [--confine] [--allow-hardlinks] [--expected-id ID] "
-    "[--expected-content DIGEST] ARTIFACT_OR_STORE\n";
+    "Usage: llmp verify [--confine] [--allow-hardlinks] [--external-table-root DIR]... "
+    "[--expected-id ID] [--expected-content DIGEST] ARTIFACT_OR_STORE\n";
 
 bool WriteAll(std::FILE* stream, std::string_view text) {
   return std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
@@ -49,6 +49,11 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       confine = true;
     } else if (arg == "--allow-hardlinks") {
       options.reject_hardlinks = false;
+    } else if (arg == "--external-table-root") {
+      if (i + 1 >= args.size() || args[i + 1].empty()) {
+        return UsageError(err, "--external-table-root requires a directory");
+      }
+      options.external_table_roots.emplace_back(args[++i]);
     } else if (arg == "--expected-id") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
         return UsageError(err, "--expected-id requires a value");
@@ -95,7 +100,19 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         normalized.filename() != resolved.filename()) {
       options.open.expected_id = normalized.filename().string();
     }
-    const std::array<std::filesystem::path, 1> read_trees = {resolved};
+    std::vector<std::filesystem::path> read_trees;
+    read_trees.push_back(resolved);
+    for (auto& ext_root : options.external_table_roots) {
+      ec.clear();
+      const auto ext_resolved = std::filesystem::canonical(ext_root, ec);
+      if (ec) {
+        WriteAll(err, std::format("llmp verify: cannot resolve external table root '{}': {}\n",
+                                  ext_root.string(), ec.message()));
+        return kExitFailure;
+      }
+      ext_root = ext_resolved;
+      read_trees.push_back(ext_resolved);
+    }
     if (auto ok = platform::ConfineSelf({.read = read_trees, .write = {}, .allow_fd_reopen = true});
         !ok) {
       WriteAll(err, std::format("llmp verify: confinement failed: {}\n", ok.error()));
@@ -118,6 +135,11 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       has_entry(target / "manifest.json") || has_entry(target / "content.sha256") ||
       has_entry(target / "index.json") || has_entry(target / "spec.json") ||
       has_entry(target / "data") || has_entry(target / "meta");
+  const auto format_ext = [](const artifact::VerifyReport& r) {
+    if (r.external_tables_checked == 0 && r.external_tables_unverified == 0) return std::string{};
+    return std::format(" external_tables={} unverified={}", r.external_tables_checked,
+                       r.external_tables_unverified);
+  };
   if (single_artifact) {
     auto report = artifact::VerifyArtifactDeep(target, options);
     if (!report) {
@@ -125,13 +147,21 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                std::format("llmp verify: {}: {}\n", target.string(), report.error().ToString()));
       return kExitFailure;
     }
-    if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", report->id,
+    if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}{}\n", report->id,
                                    report->shards_checked, report->chunks_checked,
-                                   report->metadata_checked, report->bytes_checked))) {
+                                   report->metadata_checked, report->bytes_checked,
+                                   format_ext(*report)))) {
       WriteAll(err, "llmp verify: cannot write to standard output\n");
       return kExitFailure;
     }
     return kExitOk;
+  }
+
+  // When verifying an artifact store, include the store root as an external
+  // table search root (content-addressed `<store>/shared-tables/...`).
+  if (std::ranges::find(options.external_table_roots, target) ==
+      options.external_table_roots.end()) {
+    options.external_table_roots.push_back(target);
   }
 
   // Otherwise treat target as an artifact store and verify every non-hidden
@@ -145,7 +175,7 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
 
   std::vector<std::filesystem::path> artifacts;
   for (const std::string& name : *names) {
-    if (name.starts_with('.')) continue;
+    if (name.starts_with('.') || name == "shared-tables") continue;
     const std::filesystem::path candidate = target / name;
     ec.clear();
     const auto link_st = std::filesystem::symlink_status(candidate, ec);
@@ -172,9 +202,10 @@ int Verify(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                std::format("fail {}: {}\n", dir.filename().string(), report.error().ToString()));
     } else {
       ++passed;
-      if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}\n", report->id,
-                                     report->shards_checked, report->chunks_checked,
-                                     report->metadata_checked, report->bytes_checked))) {
+      if (!WriteAll(out, std::format("ok {} shards={} chunks={} metadata={} bytes={}{}\n",
+                                     report->id, report->shards_checked, report->chunks_checked,
+                                     report->metadata_checked, report->bytes_checked,
+                                     format_ext(*report)))) {
         WriteAll(err, "llmp verify: cannot write to standard output\n");
         return kExitFailure;
       }

@@ -1890,10 +1890,10 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
           packed[i] = request.work[i].packed_lengths;
           explicit_pos[i] = request.work[i].positions;
         }
-        return step_inputs::WritePositions(
-            in, shape, std::span(rotary).first(shape.segments.size()), out,
-            std::span(packed).first(shape.segments.size()),
-            std::span(explicit_pos).first(shape.segments.size()));
+        return step_inputs::WritePositions(in, shape,
+                                           std::span(rotary).first(shape.segments.size()), out,
+                                           std::span(packed).first(shape.segments.size()),
+                                           std::span(explicit_pos).first(shape.segments.size()));
       }
       case kn::InputKind::kOutputRows: {
         bool any_explicit = false;
@@ -2464,7 +2464,9 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   for (RowRead& read : row_reads) {
     ModelRunner::RowTableState& table = *read.table;
     const int fd =
-        runner_.config_.weights[table.config.weight.stage].weights->shard_fd(table.shard);
+        table.external_fd.valid()
+            ? table.external_fd.get()
+            : runner_.config_.weights[table.config.weight.stage].weights->shard_fd(table.shard);
     if (fd < 0)
       return Refused("a row table's shard is not open",
                      transaction.FinishPreparations().has_value());
@@ -2503,7 +2505,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
                                                       table.landing_bytes, table.resolved_step);
         if (resolved) {
           table.step_used_cache = true;
-          table.read_ahead.Begin(*table.storage, fd, table.resolved_step.reads, table.landing());
+          table.read_ahead.Begin(*table.storage, fd, table.resolved_step.reads, table.landing(),
+                                 table.table.exact_file_bytes);
         } else {
           table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing());
         }
@@ -3870,7 +3873,9 @@ void StepTransaction::BeginPendingPlePrefetches(ModelRunner& runner) {
       continue;
     }
     const int fd =
-        runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
+        table->external_fd.valid()
+            ? table->external_fd.get()
+            : runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
     if (fd >= 0) {
       table->prefetched_plan = std::move(*table->pending_prefetch_plan);
       table->pending_prefetch_plan.reset();
@@ -3976,7 +3981,9 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
       continue;
     }
     const int fd =
-        runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
+        table->external_fd.valid()
+            ? table->external_fd.get()
+            : runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
     if (fd < 0) continue;
     if (table->prefetch_landing() == nullptr || !ModelRunner::SettleRowReads(*table)) {
       continue;

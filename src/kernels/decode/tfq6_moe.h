@@ -12,6 +12,7 @@
 #ifndef LLMP_KERNELS_DECODE_TFQ6_MOE_H_
 #define LLMP_KERNELS_DECODE_TFQ6_MOE_H_
 
+#include <cstddef>
 #include <cstdint>
 
 namespace llmp::kernels::decode {
@@ -77,6 +78,19 @@ int LaunchTfq6MoeForward(int dev, const Tfq6ExpertDesc* experts, std::uint32_t n
                          std::uint32_t top_k, std::uint32_t hidden_dim, std::uint32_t inter_dim,
                          Tfq6MoeActMode act_mode, float act_p0, float act_p1, Tfq6KernelMode mode,
                          void* stream);
+
+// Queries whether `stream` is currently in CUDA graph capture mode.
+int Tfq6IsStreamCapturing(void* stream, bool& out_capturing);
+
+// Allocates/frees host-pinned staging memory held to GPU completion.
+void* Tfq6AllocPinned(std::size_t bytes);
+void Tfq6FreePinned(void* ptr);
+
+// Copies `count` host `Tfq6ExpertDesc` entries into device memory `dst` on `stream`.
+// `src` must stay valid until stream work completes (use Tfq6AllocPinned).
+// Returns 0 (cudaSuccess) on success, non-zero CUDA error code otherwise.
+int UploadTfq6Experts(Tfq6ExpertDesc* dst, const Tfq6ExpertDesc* src, std::uint32_t count,
+                      void* stream);
 
 }  // namespace llmp::kernels::decode
 

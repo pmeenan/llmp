@@ -265,4 +265,14 @@ std::expected<void, int> TransferDirectFile(int fd, std::uint64_t offset,
   return {};
 }
 
+std::expected<void, int> ClearDirectRead(int fd) {
+  if (fd < 0) return std::unexpected(EBADF);
+  const int flags = ::fcntl(fd, F_GETFL);
+  if (flags < 0) return std::unexpected(errno);
+  if ((flags & O_DIRECT) != 0 && ::fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+    return std::unexpected(errno);
+  }
+  return {};
+}
+
 }  // namespace llmp::platform

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "artifact/external_table.h"
 #include "base/check.h"
 #include "base/trace.h"
 #include "components/step.h"
@@ -389,7 +390,7 @@ Status ModelRunner::CheckRoutedWeightBindings(std::span<const kn::RoutedWeight> 
         if (!r.format || *r.format != w.format || r.part != role)
           return Error("ordinary reader format differs from its source resource");
         auto expected = weights.resource_address(*resource);
-        if (r.rows && weights.group_address(r.group) == 0) {
+        if (r.rows && (r.is_external() || weights.group_address(r.group) == 0)) {
           expected = 0;
           for (const auto& table : row_tables_)
             if (table->config.weight == w.ref && table->config.resource == *resource &&
@@ -1629,12 +1630,8 @@ Status ModelRunner::SetupRowTables() {
         !valid)
       return valid;
     const auto part = parts->Find(config.part);
-    if (!part || part->bytes != resource.bytes.value() || resource.group >= weights.places.size() ||
-        weights.places[resource.group] != GroupPlace::kNone)
-      return Error("a row table's part extent or nonresident group");
-    for (std::uint32_t i = 0; i < artifact.resources().size(); ++i)
-      if (i != config.resource && artifact.resources()[i].group == resource.group)
-        return Error("a row-paged table shares its group with another resource");
+    if (!part || part->bytes != resource.bytes.value())
+      return Error("a row table's part extent differs from its resource");
     const auto row_bytes = format::RowBytes(config.format, config.part);
     if (!row_bytes || *row_bytes > std::numeric_limits<std::uint32_t>::max())
       return Error("a row table's row size");
@@ -1649,19 +1646,49 @@ Status ModelRunner::SetupRowTables() {
     if (capacity == 0 ||
         capacity > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
       return Error("a row table's lookup count exceeds its slot IDs");
-    const auto first =
-        artifact::ChunkRangeOf(artifact.layout(), {.group = resource.group, .chunk = 0});
-    if (!first) return Error("a row table's file range");
     std::uint64_t offset = 0;
     std::uint64_t end = 0;
-    if (__builtin_add_overflow(first->file_offset.value(), resource.offset.value(), &offset) ||
-        __builtin_add_overflow(first->file_offset.value(),
-                               artifact.groups()[resource.group].stored.value(), &end))
-      return Error("a row table's file range overflows");
+    std::uint64_t chunk_offset = 0;
+    if (resource.is_external()) {
+      if (!resource.rows || *resource.external_table >= artifact.external_tables().size())
+        return Error("an external row table names no valid external_tables entry");
+      const auto& ext = artifact.external_tables()[*resource.external_table];
+      const bool is_scale = resource.external_part == artifact::ExternalTablePart::kScales;
+      const std::uint64_t want_row = is_scale ? ext.scale_row_bytes : ext.data_row_bytes;
+      const std::uint64_t want_bytes = is_scale ? ext.scale_bytes : ext.row_data_bytes;
+      offset = is_scale ? ext.scale_offset : ext.row_data_offset;
+      std::uint64_t exact_end = 0;
+      if (*row_bytes != want_row || resource.bytes.value() != want_bytes ||
+          config.format.shape.ne[1] != ext.rows ||
+          __builtin_add_overflow(offset, want_bytes, &exact_end) ||
+          exact_end > ext.file_bytes.value())
+        return Error("an external row table's geometry differs from external_tables");
+      // Permit aligned final-block reads that straddle EOF for unpadded external shards
+      // after exact logical range validation above.
+      const std::uint64_t rem = ext.file_bytes.value() % kPleBlock;
+      end = rem == 0 ? ext.file_bytes.value() : ext.file_bytes.value() + (kPleBlock - rem);
+      chunk_offset = 0;
+    } else {
+      if (resource.group >= weights.places.size() ||
+          weights.places[resource.group] != GroupPlace::kNone)
+        return Error("a row table's part extent or nonresident group");
+      for (std::uint32_t i = 0; i < artifact.resources().size(); ++i)
+        if (i != config.resource && !artifact.resources()[i].is_external() &&
+            artifact.resources()[i].group == resource.group)
+          return Error("a row-paged table shares its group with another resource");
+      const auto first =
+          artifact::ChunkRangeOf(artifact.layout(), {.group = resource.group, .chunk = 0});
+      if (!first) return Error("a row table's file range");
+      if (__builtin_add_overflow(first->file_offset.value(), resource.offset.value(), &offset) ||
+          __builtin_add_overflow(first->file_offset.value(),
+                                 artifact.groups()[resource.group].stored.value(), &end))
+        return Error("a row table's file range overflows");
+      chunk_offset = first->file_offset.value();
+    }
     const auto valid = PlanPleRows({.file_offset = offset,
                                     .rows = config.format.shape.ne[1],
                                     .row_bytes = *row_bytes,
-                                    .chunk_file_offset = first->file_offset.value(),
+                                    .chunk_file_offset = chunk_offset,
                                     .file_bytes = end},
                                    {}, PleLandingBound(capacity, *row_bytes), capacity);
     if (!valid) return Error(valid.error());
@@ -1756,18 +1783,37 @@ Status ModelRunner::SetupRowTables() {
     auto& weights = config_.weights[config.weight.stage];
     const auto& artifact = weights.weights->artifact();
     const auto& resource = artifact.resources()[config.resource];
-    const auto& group = artifact.groups()[resource.group];
     const auto row_bytes = *format::RowBytes(config.format, config.part);
-    const auto first =
-        *artifact::ChunkRangeOf(artifact.layout(), {.group = resource.group, .chunk = 0});
     auto table = std::make_unique<RowTableState>();
     table->config = config;
-    table->shard = first.shard;
-    table->table = {.file_offset = first.file_offset.value() + resource.offset.value(),
-                    .rows = config.format.shape.ne[1],
-                    .row_bytes = row_bytes,
-                    .chunk_file_offset = first.file_offset.value(),
-                    .file_bytes = first.file_offset.value() + group.stored.value()};
+    if (resource.is_external()) {
+      const auto& ext = artifact.external_tables()[*resource.external_table];
+      const bool is_scale = resource.external_part == artifact::ExternalTablePart::kScales;
+      auto opened = artifact::OpenExternalTableForDirectRead(ext, config_.external_table_roots,
+                                                             /*buffered_fallback=*/true);
+      if (!opened) return Error(std::format("external row table: {}", opened.error().reason));
+      table->external_fd = std::move(opened->fd);
+      const std::uint64_t rem = ext.file_bytes.value() % kPleBlock;
+      const std::uint64_t aligned_end =
+          rem == 0 ? ext.file_bytes.value() : ext.file_bytes.value() + (kPleBlock - rem);
+      table->table = {.fd = table->external_fd.get(),
+                      .file_offset = is_scale ? ext.scale_offset : ext.row_data_offset,
+                      .rows = ext.rows,
+                      .row_bytes = row_bytes,
+                      .chunk_file_offset = 0,
+                      .file_bytes = aligned_end,
+                      .exact_file_bytes = ext.file_bytes.value()};
+    } else {
+      const auto& group = artifact.groups()[resource.group];
+      const auto first =
+          *artifact::ChunkRangeOf(artifact.layout(), {.group = resource.group, .chunk = 0});
+      table->shard = first.shard;
+      table->table = {.file_offset = first.file_offset.value() + resource.offset.value(),
+                      .rows = config.format.shape.ne[1],
+                      .row_bytes = row_bytes,
+                      .chunk_file_offset = first.file_offset.value(),
+                      .file_bytes = first.file_offset.value() + group.stored.value()};
+    }
     table->capacity = sizing.max_prefill_lookups;
     // A plan reads each distinct row at most once and has at most `capacity`
     // of them: its reads always fit the read-aheads' own copies.
@@ -2129,7 +2175,7 @@ Status ModelRunner::Bind() {
             break;
           }
           const auto& r = art.resources()[*resource];
-          if (r.rows && dw.group_address(r.group) == 0) {
+          if (r.rows && (r.is_external() || dw.group_address(r.group) == 0)) {
             ok = false;
             break;
           }

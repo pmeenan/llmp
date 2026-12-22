@@ -22,8 +22,10 @@
 
 #include "artifact/artifact.h"
 #include "artifact/error.h"
+#include "artifact/external_table.h"
 #include "artifact/layout.h"
 #include "base/sha256.h"
+#include "platform/direct_io.h"
 #include "platform/files.h"
 
 namespace llmp::artifact {
@@ -281,6 +283,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
   const auto groups = artifact.groups();
   std::vector<std::vector<DataSpan>> group_spans(groups.size());
   for (const Resource& r : artifact.resources()) {
+    if (r.is_external()) continue;
     group_spans[r.group].push_back(
         {.start = r.offset.value(), .end = r.offset.value() + r.bytes.value()});
   }
@@ -384,6 +387,46 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
     }
     ++report.shards_checked;
     report.bytes_checked += expected_size;
+  }
+
+  // Verify external_tables when search roots are supplied; otherwise record
+  // them honestly as unverified so external corruption is never silently passed.
+  const auto ext_tables = artifact.external_tables();
+  if (!ext_tables.empty()) {
+    if (options.external_table_roots.empty()) {
+      report.external_tables_unverified = ext_tables.size();
+    } else {
+      for (std::uint32_t e_idx = 0; e_idx < ext_tables.size(); ++e_idx) {
+        const ExternalTableRef& ref = ext_tables[e_idx];
+        auto ext_opened = OpenExternalTableForDirectRead(ref, options.external_table_roots,
+                                                         /*buffered_fallback=*/true);
+        if (!ext_opened) return Pass(ext_opened);
+        if (ext_opened->direct) {
+          if (auto cleared = platform::ClearDirectRead(ext_opened->fd.get()); !cleared) {
+            return Fail(Rule::kIo, "cannot clear direct I/O for external table verification",
+                        e_idx);
+          }
+        }
+        base::Sha256 hash;
+        std::uint64_t at = 0;
+        while (at < ref.file_bytes.value()) {
+          const auto want = static_cast<std::size_t>(
+              std::min<std::uint64_t>(buffer.size(), ref.file_bytes.value() - at));
+          auto got = ReadAt(ext_opened->fd.get(), at, std::span(buffer).first(want), e_idx);
+          if (!got) return Pass(got);
+          if (*got == 0) {
+            return Fail(Rule::kFileSize, "external table truncated during verification", e_idx);
+          }
+          hash.Update(std::span<const std::byte>(buffer.data(), *got));
+          at += *got;
+        }
+        if (hash.Finish() != ref.file_sha256) {
+          return Fail(Rule::kHash, "external table differs from its listed digest", e_idx);
+        }
+        ++report.external_tables_checked;
+        report.bytes_checked += ref.file_bytes.value();
+      }
+    }
   }
 
   return report;

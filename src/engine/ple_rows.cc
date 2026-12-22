@@ -201,6 +201,7 @@ std::expected<PleRowPlan, std::string> PlanPleRowsFromDistinct(const PleTable& t
   }
   plan.useful_bytes = distinct.size() * table.row_bytes;
   plan.distinct_rows = distinct;
+  plan.exact_file_bytes = table.exact_file_bytes;
   return plan;
 }
 
@@ -705,15 +706,16 @@ std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
 
 void PleRowReadAhead::Begin(providers::Storage& storage, int fd, const PleRowPlan& plan,
                             std::byte* landing) {
-  Begin(storage, fd, plan.reads, landing);
+  Begin(storage, fd, plan.reads, landing, plan.exact_file_bytes);
 }
 
 void PleRowReadAhead::Begin(providers::Storage& storage, int fd, std::span<const PleRead> reads,
-                            std::byte* landing) {
+                            std::byte* landing, std::uint64_t exact_file_bytes) {
   storage_ = &storage;
   fd_ = fd;
   reads_.assign(reads.begin(), reads.end());
   landing_ = landing;
+  exact_file_bytes_ = exact_file_bytes;
   next_ = 0;
   in_flight_ = 0;
   active_ = true;
@@ -779,10 +781,25 @@ bool PleRowReadAhead::Pump() {
         --in_flight_;
       }
       const std::uint64_t token = done.at(i).token;
-      if (token >= reads_.size() || std::cmp_not_equal(done.at(i).result, reads_[token].length)) {
+      if (token >= reads_.size()) {
         if (failure_.empty()) {
           failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
         }
+        continue;
+      }
+      const PleRead& read = reads_[token];
+      std::uint64_t expected_len = read.length;
+      if (exact_file_bytes_ > 0 && read.file_offset < exact_file_bytes_ &&
+          read.file_offset + read.length > exact_file_bytes_) {
+        expected_len = exact_file_bytes_ - read.file_offset;
+      }
+      if (std::cmp_not_equal(done.at(i).result, expected_len)) {
+        if (failure_.empty()) {
+          failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
+        }
+      } else if (expected_len < read.length) {
+        std::memset(landing_ + read.landing + expected_len, 0,
+                    static_cast<std::size_t>(read.length - expected_len));
       }
     }
     if (!failure_.empty()) {
@@ -859,10 +876,25 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     for (std::size_t i = 0; i < got; ++i) {
       --in_flight_;
       const std::uint64_t token = done.at(i).token;
-      if (token >= reads_.size() || std::cmp_not_equal(done.at(i).result, reads_[token].length)) {
+      if (token >= reads_.size()) {
         if (failure_.empty()) {
           failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
         }
+        continue;
+      }
+      const PleRead& read = reads_[token];
+      std::uint64_t expected_len = read.length;
+      if (exact_file_bytes_ > 0 && read.file_offset < exact_file_bytes_ &&
+          read.file_offset + read.length > exact_file_bytes_) {
+        expected_len = exact_file_bytes_ - read.file_offset;
+      }
+      if (std::cmp_not_equal(done.at(i).result, expected_len)) {
+        if (failure_.empty()) {
+          failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
+        }
+      } else if (expected_len < read.length) {
+        std::memset(landing_ + read.landing + expected_len, 0,
+                    static_cast<std::size_t>(read.length - expected_len));
       }
     }
     if (!failure_.empty()) {

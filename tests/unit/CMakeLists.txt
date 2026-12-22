@@ -24,7 +24,8 @@ if(LLMP_CUDA)
   add_executable(tfq6_gpu_test tfq6_gpu_test.cc)
   target_include_directories(tfq6_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(tfq6_gpu_test PRIVATE llmp_decode_kernels llmp_reference_kernels
+  target_link_libraries(tfq6_gpu_test PRIVATE llmp_decode_selected llmp_decode_kernels
+                                              llmp_cuda_device_runtime llmp_reference_kernels
                                               llmp_format llmp_import llmp_base)
   llmp_gpu_gtest(tfq6_gpu_test DISCRETE ALL)
 endif()
@@ -1953,7 +1954,8 @@ if(LLMP_CUDA)
                  DISCRETE Exl3Mxfp8GpuTest.RefusesUnsupportedCapabilities)
 
   add_executable(exl3_mixed_mul1_gpu_test exl3_mixed_mul1_gpu_test.cc)
-  target_link_libraries(exl3_mixed_mul1_gpu_test PRIVATE llmp_exl3_kernels llmp_reference_kernels
+  target_link_libraries(exl3_mixed_mul1_gpu_test PRIVATE llmp_exl3_selected llmp_exl3_kernels
+                                                         llmp_reference_kernels
                                                          llmp_cuda_device_memory
                                                          llmp_cuda_device_runtime llmp_format
                                                          llmp_artifact)
@@ -1961,7 +1963,8 @@ if(LLMP_CUDA)
                  DISCRETE Exl3MixedMul1GpuTest.GemvMul1OneBitMatchesReference
                           Exl3MixedMul1GpuTest.MoeCoopMixedK2MatchesReferenceAndGraphCaptures
                           Exl3MixedMul1GpuTest.PromptMoeMixedK2MatchesReferenceAndGraphCaptures
-                          Exl3MixedMul1GpuTest.RealMiaRoutedExpertK2TwoGemvMatchesReference)
+                          Exl3MixedMul1GpuTest.RealMiaRoutedExpertK2TwoGemvMatchesReference
+                          Exl3MixedMul1GpuTest.SelectedSourceMixedK2AndBatchedOutA)
   # On a discrete GPU too (`gpu-discrete`, D-082): the reconstruction GEMM runs
   # the GB10's pinned cuBLASLt algorithms there and cuBLASLt's own choice
   # elsewhere (RE-077).
