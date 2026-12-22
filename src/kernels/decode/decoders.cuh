@@ -578,6 +578,7 @@ struct AffineSplit {
 
     const bool zero_point = (p.scale_type & kAffineZeroPoint) != 0;
     const bool fractional_offset = (p.scale_type & kAffineFractionalOffset) != 0;
+    const bool signed_codes = (p.scale_type & kAffineSignedCodes) != 0;
     std::int32_t z = 0;
     float b = 0.0f;
     if (zero_point) {
@@ -664,7 +665,13 @@ struct AffineSplit {
       const auto* src = p.data + (row * p.row_bytes) + (seg * 16U);
       const uint4 c = __ldg(reinterpret_cast<const uint4*>(src));
       const std::uint32_t w[4] = {c.x, c.y, c.z, c.w};
-      if (zero_point) {
+      if (signed_codes) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const auto code = static_cast<std::int8_t>((w[i / 4] >> (8 * (i % 4))) & 0xFFU);
+          v[i] = s * static_cast<float>(code);
+        }
+      } else if (zero_point) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
           const std::uint32_t code = (w[i / 4] >> (8 * (i % 4))) & 0xFFU;

@@ -109,8 +109,8 @@ constexpr auto kMerged = E(K::kDivideExact, kSide, kMerge);
 constexpr auto kVisionProjectorKey = Key("clip.vision.projector_type");
 constexpr auto kFileProjectorKey = Key("clip.projector_type");
 constexpr auto kProjector = ex::First(kVisionProjectorKey, kFileProjectorKey);
-constexpr std::array<std::string_view, 4> kOtherProjectors{"gemma4v", "qwen3vl_merger", "pixtral",
-                                                           "llama4"};
+constexpr std::array<std::string_view, 5> kOtherProjectors{"gemma4v", "qwen3vl_merger", "pixtral",
+                                                           "llama4", "muse-glimmer-1.5"};
 constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .literal = true,
                             .name = "gemma3",
@@ -118,29 +118,38 @@ constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .names = kOtherProjectors};
 constexpr auto kFalse = B(false);
 constexpr auto kIsGemma3 = ex::First(kMatchGemma3, kFalse);
-constexpr std::array<std::string_view, 4> kNotQwen3vl{"gemma3", "gemma4v", "pixtral", "llama4"};
+constexpr std::array<std::string_view, 5> kNotQwen3vl{"gemma3", "gemma4v", "pixtral", "llama4",
+                                                      "muse-glimmer-1.5"};
 constexpr Expr kMatchQwen3vl{.kind = K::kMatchText,
                              .literal = true,
                              .name = "qwen3vl_merger",
                              .left = &kProjector,
                              .names = kNotQwen3vl};
 constexpr auto kIsQwen3vl = ex::First(kMatchQwen3vl, kFalse);
-constexpr std::array<std::string_view, 4> kNotPixtral{"gemma3", "gemma4v", "qwen3vl_merger",
-                                                      "llama4"};
+constexpr std::array<std::string_view, 5> kNotPixtral{"gemma3", "gemma4v", "qwen3vl_merger",
+                                                      "llama4", "muse-glimmer-1.5"};
 constexpr Expr kMatchPixtral{.kind = K::kMatchText,
                              .literal = true,
                              .name = "pixtral",
                              .left = &kProjector,
                              .names = kNotPixtral};
 constexpr auto kIsPixtral = ex::First(kMatchPixtral, kFalse);
-constexpr std::array<std::string_view, 4> kNotLlama4{"gemma3", "gemma4v", "qwen3vl_merger",
-                                                     "pixtral"};
+constexpr std::array<std::string_view, 5> kNotLlama4{"gemma3", "gemma4v", "qwen3vl_merger",
+                                                     "pixtral", "muse-glimmer-1.5"};
 constexpr Expr kMatchLlama4{.kind = K::kMatchText,
                             .literal = true,
                             .name = "llama4",
                             .left = &kProjector,
                             .names = kNotLlama4};
 constexpr auto kIsLlama4 = ex::First(kMatchLlama4, kFalse);
+constexpr std::array<std::string_view, 5> kNotMuse15{"gemma3", "gemma4v", "qwen3vl_merger",
+                                                     "pixtral", "llama4"};
+constexpr Expr kMatchMuse15{.kind = K::kMatchText,
+                            .literal = true,
+                            .name = "muse-glimmer-1.5",
+                            .left = &kProjector,
+                            .names = kNotMuse15};
+constexpr auto kIsMuse15 = ex::First(kMatchMuse15, kFalse);
 constexpr auto kThree = I(3);
 constexpr auto kOne = I(1);
 
@@ -991,12 +1000,199 @@ const std::array kLlama4Steps{
     Node(kL4Mlp1),  Node(kL4Mlp2),
     Node(kL4Proj)};
 
-const RecipeIf kByLlama4{.condition = kIsLlama4,
-                         .then_steps = kLlama4Steps,
+// ------------------------------------------------------------ muse-glimmer-1.5
+// Meta Muse Glimmer 1.5 ViT-G/14 mmproj (paired bias-free temporal patch=2,
+// 32x32 learned pos table with half_pixel resize, 1-indexed axes_normal_yx
+// RoPE, [W,W,W,G]*12+[W,G] window-32 / full attention, 2x2 merge, 3-linear
+// gelu_erf projector mm.0/mm.1/mm.2).
+constexpr auto kM15PosSide = I(32);
+constexpr auto kM15Positions = I(1024);
+constexpr auto kM15Window = I(32);
+constexpr auto kM15Merge = ex::First(kSpatialMergeKey, kTwo);
+constexpr auto kM15Align = E(K::kMultiply, kPatch, kM15Merge);
+constexpr auto kM15DefaultSide = E(K::kMultiply, kM15PosSide, kPatch);
+constexpr auto kM15OutSide = E(K::kDivideExact, kM15DefaultSide, kM15Align);
+constexpr auto kM15MinPixels = E(K::kMultiply, kM15Align, kM15Align);
+constexpr auto kM15MaxImageTokens = I(4096);
+constexpr auto kM15MaxPixels = E(K::kMultiply, kM15MinPixels, kM15MaxImageTokens);
+constexpr auto kM15MergeArea = E(K::kMultiply, kM15Merge, kM15Merge);
+constexpr auto kM15MergedWidth = E(K::kMultiply, kM15MergeArea, kWidth);
+constexpr auto kM15MlpHidden = ex::TensorDim("mm.0.weight", 0);
+const RecipeValue kM15BeginText{.literal = Utf8("<|image_start|>")};
+const RecipeValue kM15EndText{.literal = Utf8("<|image_end|>")};
+const std::array kM15InputP{P("width", kM15DefaultSide),
+                            P("height", kM15DefaultSide),
+                            P("mean_r", ex::At(kMean, 0)),
+                            P("mean_g", ex::At(kMean, 1)),
+                            P("mean_b", ex::At(kMean, 2)),
+                            P("std_r", ex::At(kStd, 0)),
+                            P("std_g", ex::At(kStd, 1)),
+                            P("std_b", ex::At(kStd, 2)),
+                            P("filter", S("lanczos")),
+                            P("pad", S("none")),
+                            P("pad_r", I(0)),
+                            P("pad_g", I(0)),
+                            P("pad_b", I(0)),
+                            P("media_begin", kM15BeginText),
+                            P("media_end", kM15EndText),
+                            P("align", kM15Align),
+                            P("min_pixels", kM15MinPixels),
+                            P("max_pixels", kM15MaxPixels),
+                            P("span_layers", S("none")),
+                            P("video_frames", I(600)),
+                            P("video_cells", I(256)),
+                            P("video_text", S("seconds")),
+                            P("video_fps", R(2.0)),
+                            P("video_temporal_patch", kTwo),
+                            P("video_compression_ratio", kFour)};
+const RecipeNode kM15Input{
+    .name = "input", .component_kind = "image.input", .params = kM15InputP, .input = Input()};
+const std::array kM15PatchP{P("in_channels", kThree), P("out_channels", kWidth),
+                            P("kernel", kPatch),      P("stride", kPatch),
+                            P("padding", I(0)),       P("paired", B(true))};
+const std::array kM15PatchW{W("kernel", "v.patch_embd.weight"),
+                            W("kernel2", "v.patch_embd.weight.1")};
+const RecipeNode kM15Patches{.name = "patches",
+                             .component_kind = "conv.spatial",
+                             .params = kM15PatchP,
+                             .weights = kM15PatchW,
+                             .input = Link("input")};
+const std::array kM15PosP{P("channels", kWidth), P("positions", kM15Positions),
+                          P("side", kM15PosSide), P("corners", S("half_pixel")),
+                          P("padding", S("zeros"))};
+const RecipeNode kM15Position{.name = "positioned",
+                              .component_kind = "embedding.position",
+                              .params = kM15PosP,
+                              .weights = kPositionW,
+                              .input = Link("patches")};
+const RecipeNode kM15PreLn{.name = "pre_ln",
+                           .component_kind = "norm.layer",
+                           .params = kLayerNormP,
+                           .weights = kL4PreLnW,
+                           .input = Link("positioned")};
+const std::array kM15RopeP{P("heads", kHeads), P("base", R(10000.0)), P("layout", S("axes_normal")),
+                           P("qkv", B(true)), P("one_indexed", B(true))};
+const RecipeNode kM15Rope =
+    LayerNode("rope.{block}", "rope.spatial", kM15RopeP, kNoWeights, Link("qkv.{block}"));
+const std::array kM15WinP{P("heads", kHeads), P("window", kM15Window)};
+const RecipeNode kM15WinAttend =
+    LayerNode("win_att.{block}", "window.spatial", kM15WinP, kNoWeights, Link("rope_in.{block}"));
+const RecipeNode kM15FullAttend = LayerNode("full_att.{block}", "attention.spatial", kHeadsP,
+                                            kNoWeights, Link("rope_in.{block}"));
+const std::array kM15WinSteps{Node(kM15WinAttend)};
+const std::array kM15FullSteps{Node(kM15FullAttend)};
+constexpr auto kM15BlockMod4 = E(K::kModulo, kBlock, kFour);
+constexpr auto kM15IsMod3 = E(K::kEqual, kM15BlockMod4, kThree);
+constexpr auto kM15LastBlock = E(K::kSubtract, kBlocks, kOne);
+constexpr auto kM15IsLast = E(K::kEqual, kBlock, kM15LastBlock);
+constexpr auto kM15IsFull = E(K::kOr, kM15IsMod3, kM15IsLast);
+const RecipeIf kM15AttendBranch{.condition = kM15IsFull,
+                                .then_steps = kM15FullSteps,
+                                .else_steps = kM15WinSteps,
+                                .input = Link("rope.{block}"),
+                                .then_yield = "full_att.{block}",
+                                .else_yield = "win_att.{block}",
+                                .yield = "attended.{block}",
+                                .input_name = "rope_in.{block}"};
+const std::array kM15UpP{P("in_channels", kWidth), P("out_channels", kHidden), P("bias", B(true))};
+const std::array kM15GeluErfP{P("activation", S("gelu_erf"))};
+const RecipeNode kM15Up =
+    LayerNode("up.{block}", "projection.spatial", kM15UpP, kUpW, Link("ln2.{block}"));
+const RecipeNode kM15Gelu = LayerNode("gelu.{block}", "activation.elementwise", kM15GeluErfP,
+                                      kNoWeights, Link("up.{block}"));
+const RecipeNode kM15Down =
+    LayerNode("down.{block}", "projection.spatial", kDownP, kDownW, Link("gelu.{block}"));
+const RecipeNode kM15Res2{.name = "next.{block}",
+                          .component_kind = "residual.spatial",
+                          .input = Link("down.{block}"),
+                          .auxiliary = Link("res1.{block}"),
+                          .has_auxiliary = true};
+const std::array kM15BlockSteps{
+    Node(kLn1),     Node(kQ),
+    Node(kK),       Node(kV),
+    Node(kQk),      Node(kL4Qkv),
+    Node(kM15Rope), RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kM15AttendBranch},
+    Node(kO),       Node(kRes1),
+    Node(kLn2),     Node(kM15Up),
+    Node(kM15Gelu), Node(kM15Down),
+    Node(kM15Res2)};
+const RecipeRepeat kM15BlocksRepeat{.index = "block",
+                                    .count = kBlocks,
+                                    .body = kM15BlockSteps,
+                                    .input = Link("pre_ln"),
+                                    .input_name = "stream.{block}",
+                                    .body_yield = "next.{block}",
+                                    .yield = "blocks"};
+const std::array kM15MergeP{P("kernel", kM15Merge), P("order", S("row"))};
+const RecipeNode kM15Merged{.name = "merged",
+                            .component_kind = "merge.spatial",
+                            .params = kM15MergeP,
+                            .input = Link("post")};
+const std::array kM15Mm0P{P("in_channels", kM15MergedWidth), P("out_channels", kM15MlpHidden)};
+const std::array kM15Mm0W{W("weight", "mm.0.weight")};
+const RecipeNode kM15Mm0{.name = "mm0",
+                         .component_kind = "projection.spatial",
+                         .params = kM15Mm0P,
+                         .weights = kM15Mm0W,
+                         .input = Link("merged")};
+const RecipeNode kM15Gelu0{.name = "mm0_gelu",
+                           .component_kind = "activation.elementwise",
+                           .params = kM15GeluErfP,
+                           .input = Link("mm0")};
+const std::array kM15Mm1P{P("in_channels", kM15MlpHidden), P("out_channels", kM15MlpHidden)};
+const std::array kM15Mm1W{W("weight", "mm.1.weight")};
+const RecipeNode kM15Mm1{.name = "mm1",
+                         .component_kind = "projection.spatial",
+                         .params = kM15Mm1P,
+                         .weights = kM15Mm1W,
+                         .input = Link("mm0_gelu")};
+const RecipeNode kM15Gelu1{.name = "mm1_gelu",
+                           .component_kind = "activation.elementwise",
+                           .params = kM15GeluErfP,
+                           .input = Link("mm1")};
+const std::array kM15Mm2P{P("in_channels", kM15MlpHidden), P("out_channels", kOutWidth)};
+const std::array kM15Mm2W{W("weight", "mm.2.weight")};
+const RecipeNode kM15Mm2{.name = "projected",
+                         .component_kind = "projection.spatial",
+                         .params = kM15Mm2P,
+                         .weights = kM15Mm2W,
+                         .input = Link("mm1_gelu")};
+const std::array kM15EmbNormP{P("channels", kOutWidth), P("eps", R(1e-5)), P("scaled", B(false))};
+const RecipeNode kM15EmbNorm{.name = "embeddings",
+                             .component_kind = "norm.rms",
+                             .params = kM15EmbNormP,
+                             .weights = kNoWeights,
+                             .input = Link("projected")};
+const std::array kM15Steps{
+    Node(kM15Input),
+    Node(kM15Patches),
+    Node(kM15Position),
+    Node(kM15PreLn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kM15BlocksRepeat},
+    Node(kPost),
+    Node(kM15Merged),
+    Node(kM15Mm0),
+    Node(kM15Gelu0),
+    Node(kM15Mm1),
+    Node(kM15Gelu1),
+    Node(kM15Mm2),
+    Node(kM15EmbNorm)};
+
+const RecipeIf kByMuse15{.condition = kIsMuse15,
+                         .then_steps = kM15Steps,
                          .else_steps = kGemma4Steps,
                          .input = Input(),
                          .then_yield = "embeddings",
                          .else_yield = "embeddings",
+                         .yield = "muse15_or_g4",
+                         .input_name = "m15_g4_image"};
+const std::array kMuse15OrG4Steps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByMuse15}};
+const RecipeIf kByLlama4{.condition = kIsLlama4,
+                         .then_steps = kLlama4Steps,
+                         .else_steps = kMuse15OrG4Steps,
+                         .input = Input(),
+                         .then_yield = "embeddings",
+                         .else_yield = "muse15_or_g4",
                          .yield = "llama4_or_g4",
                          .input_name = "l4_g4_image"};
 const std::array kLlama4OrG4Steps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByLlama4}};
@@ -1040,9 +1236,11 @@ constexpr auto kPixels = E(K::kMultiply, kImageSize, kImageSize);
 constexpr auto kIsFixed = E(K::kOr, kIsGemma3, kIsLlama4);
 constexpr auto kG4Cells = E(K::kDivideExact, kG4Side, kG4Cell);
 constexpr auto kQCells = E(K::kDivideExact, kQSide, kQCell);
-constexpr auto kDynamicSideNonPix = ex::Select(kIsQwen3vl, kQSide, kG4Side);
+constexpr auto kDynamicSideQvG4 = ex::Select(kIsQwen3vl, kQSide, kG4Side);
+constexpr auto kDynamicSideNonPix = ex::Select(kIsMuse15, kM15DefaultSide, kDynamicSideQvG4);
 constexpr auto kDynamicSide = ex::Select(kIsPixtral, kPixSide, kDynamicSideNonPix);
-constexpr auto kDynamicCells = ex::Select(kIsQwen3vl, kQCells, kG4Cells);
+constexpr auto kDynamicCellsQvG4 = ex::Select(kIsQwen3vl, kQCells, kG4Cells);
+constexpr auto kDynamicCells = ex::Select(kIsMuse15, kM15OutSide, kDynamicCellsQvG4);
 constexpr auto kPrimaryWidth = ex::Select(kIsFixed, kOne, kDynamicSide);
 constexpr auto kPrimaryHeight = ex::Select(kIsFixed, kPixels, kDynamicSide);
 constexpr auto kFixedOutputSide = ex::Select(kIsLlama4, kL4MergedSide, kMerged);

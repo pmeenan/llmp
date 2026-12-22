@@ -59,16 +59,25 @@ __global__ void QuantizedStores(const __grid_constant__ Stores stores) {
                              ids_batch * s.recipe.ids_stride[2];
     const std::int64_t destination_row = s.ids64 ? static_cast<const std::int64_t*>(s.ids)[at]
                                                  : static_cast<const std::int32_t*>(s.ids)[at];
+    const std::uint64_t block_elems =
+        s.recipe.type == GGML_TYPE_NVFP4 ? 64ULL : std::uint64_t{kv::kBlockValues};
+    const std::uint64_t block_bytes =
+        s.recipe.type == GGML_TYPE_Q8_0
+            ? sizeof(block_q8_0)
+            : (s.recipe.type == GGML_TYPE_Q4_1
+                   ? sizeof(block_q4_1)
+                   : (s.recipe.type == GGML_TYPE_NVFP4 ? sizeof(block_nvfp4) : sizeof(block_q4_0)));
     const float* values = s.values + row * s.recipe.values_stride[0] +
                           plane * s.recipe.values_stride[1] + batch * s.recipe.values_stride[2] +
-                          std::uint64_t{block} * kv::kBlockValues;
-    const float v = values[lane];
-    const std::uint64_t block_bytes =
-        s.recipe.type == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0);
+                          std::uint64_t{block} * block_elems;
     char* destination = s.destination + destination_row * s.recipe.destination_stride[0] +
                         plane * s.recipe.destination_stride[1] +
                         batch * s.recipe.destination_stride[2] + block * block_bytes;
-    kv::StoreBlockWarp(s.recipe.type, v, destination, lane);
+    if (s.recipe.type == GGML_TYPE_NVFP4) {
+      kv::StoreNvfp4Warp(values, destination, lane);
+    } else {
+      kv::StoreBlockWarp(s.recipe.type, values[lane], destination, lane);
+    }
   }
   ggml_cuda_pdl_lc();
 }
@@ -125,7 +134,42 @@ __global__ void KvDecodeF16VecKernel(const char* source, __half* out, std::uint3
     const std::uint32_t block = t >> 3U;
     const std::uint32_t k = t & 7U;
     __half* y = out + (std::uint64_t{block} * 32);
-    if constexpr (kType == GGML_TYPE_MXFP4) {
+    if constexpr (kType == GGML_TYPE_NVFP4) {
+      const std::uint32_t nblk = t >> 4U;
+      const std::uint32_t k_nv = t & 15U;
+      const std::uint32_t sb = k_nv >> 2U;
+      const std::uint32_t j_nv = k_nv & 3U;
+      const auto* b = reinterpret_cast<const block_nvfp4*>(source) + nblk;
+      const float scale = precision::Ue4m3(b->d[sb]);
+      const std::uint32_t q0 = b->qs[(sb * 8U) + (2U * j_nv)];
+      const std::uint32_t q1 = b->qs[(sb * 8U) + (2U * j_nv) + 1U];
+      const __half2 lo =
+          __halves2half2(__float2half_rn(__fmul_rn(precision::E2m1(q0 & 0x0FU), scale)),
+                         __float2half_rn(__fmul_rn(precision::E2m1(q1 & 0x0FU), scale)));
+      const __half2 hi =
+          __halves2half2(__float2half_rn(__fmul_rn(precision::E2m1(q0 >> 4U), scale)),
+                         __float2half_rn(__fmul_rn(precision::E2m1(q1 >> 4U), scale)));
+      __half* yn = out + (std::uint64_t{nblk} * 64) + (sb * 16U);
+      reinterpret_cast<__half2*>(yn)[j_nv] = lo;
+      reinterpret_cast<__half2*>(yn)[4 + j_nv] = hi;
+    } else if constexpr (kType == GGML_TYPE_Q4_1) {
+      const auto* b = reinterpret_cast<const block_q4_1*>(source) + block;
+      const float d = __low2float(b->dm);
+      const float m = __high2float(b->dm);
+      const std::uint16_t w = reinterpret_cast<const std::uint16_t*>(b->qs)[k];
+      const int q0 = static_cast<int>(w & 0x0FU);
+      const int q1 = static_cast<int>((w >> 8U) & 0x0FU);
+      const int q2 = static_cast<int>((w >> 4U) & 0x0FU);
+      const int q3 = static_cast<int>((w >> 12U) & 0x0FU);
+      const __half2 lo =
+          __halves2half2(__float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q0)), m)),
+                         __float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q1)), m)));
+      const __half2 hi =
+          __halves2half2(__float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q2)), m)),
+                         __float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q3)), m)));
+      reinterpret_cast<__half2*>(y)[k] = lo;
+      reinterpret_cast<__half2*>(y)[8 + k] = hi;
+    } else if constexpr (kType == GGML_TYPE_MXFP4) {
       const auto* b = reinterpret_cast<const block_mxfp4*>(source) + block;
       const float scale = precision::E8m0(b->e);
       const std::uint32_t q0 = b->qs[2 * k];
@@ -183,7 +227,25 @@ __global__ void KvDecodeF16Kernel(const char* source, __half* out, std::uint32_t
     const std::uint32_t block = t / 16;
     const std::uint32_t j = t % 16;
     __half* y = out + (std::uint64_t{block} * 32);
-    if constexpr (kType == GGML_TYPE_MXFP4) {
+    if constexpr (kType == GGML_TYPE_NVFP4) {
+      const std::uint32_t nblk = t / 32U;
+      const std::uint32_t j_nv = t % 32U;
+      const std::uint32_t sb = j_nv / 8U;
+      const std::uint32_t off = j_nv % 8U;
+      const auto* b = reinterpret_cast<const block_nvfp4*>(source) + nblk;
+      const float scale = precision::Ue4m3(b->d[sb]);
+      const std::uint32_t q = b->qs[j_nv];
+      __half* yn = out + (std::uint64_t{nblk} * 64) + (sb * 16U);
+      yn[off] = __float2half_rn(__fmul_rn(precision::E2m1(q & 0x0FU), scale));
+      yn[off + 8U] = __float2half_rn(__fmul_rn(precision::E2m1(q >> 4U), scale));
+    } else if constexpr (kType == GGML_TYPE_Q4_1) {
+      const auto* b = reinterpret_cast<const block_q4_1*>(source) + block;
+      const float d = __low2float(b->dm);
+      const float m = __high2float(b->dm);
+      const int q = b->qs[j];
+      y[j] = __float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q & 0x0F)), m));
+      y[j + 16] = __float2half_rn(__fadd_rn(__fmul_rn(d, static_cast<float>(q >> 4)), m));
+    } else if constexpr (kType == GGML_TYPE_MXFP4) {
       const auto* b = reinterpret_cast<const block_mxfp4*>(source) + block;
       const float scale = precision::E8m0(b->e);
       const std::uint32_t q = b->qs[j];
@@ -221,7 +283,11 @@ std::expected<void, KernelFailure> KvDecodeF16(LaunchContext& launch, ggml_tenso
       const std::uint32_t quads = elements / 4;
       const std::uint32_t blocks = (quads + kThreads - 1) / kThreads;
       const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kThreads), 0, context.stream());
-      if (source->type == GGML_TYPE_MXFP4) {
+      if (source->type == GGML_TYPE_NVFP4) {
+        ggml_cuda_kernel_launch(KvDecodeF16VecKernel<GGML_TYPE_NVFP4>, lp, x, y, quads);
+      } else if (source->type == GGML_TYPE_Q4_1) {
+        ggml_cuda_kernel_launch(KvDecodeF16VecKernel<GGML_TYPE_Q4_1>, lp, x, y, quads);
+      } else if (source->type == GGML_TYPE_MXFP4) {
         ggml_cuda_kernel_launch(KvDecodeF16VecKernel<GGML_TYPE_MXFP4>, lp, x, y, quads);
       } else if (source->type == GGML_TYPE_Q4_0) {
         ggml_cuda_kernel_launch(KvDecodeF16VecKernel<GGML_TYPE_Q4_0>, lp, x, y, quads);
@@ -232,7 +298,11 @@ std::expected<void, KernelFailure> KvDecodeF16(LaunchContext& launch, ggml_tenso
       const std::uint32_t pairs = elements / 2;
       const std::uint32_t blocks = (pairs + kThreads - 1) / kThreads;
       const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kThreads), 0, context.stream());
-      if (source->type == GGML_TYPE_MXFP4) {
+      if (source->type == GGML_TYPE_NVFP4) {
+        ggml_cuda_kernel_launch(KvDecodeF16Kernel<GGML_TYPE_NVFP4>, lp, x, y, pairs);
+      } else if (source->type == GGML_TYPE_Q4_1) {
+        ggml_cuda_kernel_launch(KvDecodeF16Kernel<GGML_TYPE_Q4_1>, lp, x, y, pairs);
+      } else if (source->type == GGML_TYPE_MXFP4) {
         ggml_cuda_kernel_launch(KvDecodeF16Kernel<GGML_TYPE_MXFP4>, lp, x, y, pairs);
       } else if (source->type == GGML_TYPE_Q4_0) {
         ggml_cuda_kernel_launch(KvDecodeF16Kernel<GGML_TYPE_Q4_0>, lp, x, y, pairs);

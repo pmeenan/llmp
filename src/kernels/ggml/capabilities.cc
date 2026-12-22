@@ -272,8 +272,11 @@ constexpr std::array<Rule, 3> kFloatStore = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
      {.operand = 1, .encodings = kFloats, .layouts = kDense},
      {.operand = 2, .encodings = kIds, .layouts = kDense}}};
+constexpr std::array kQuantStoreEncs = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ4_1,
+                                        Encoding::kNvfp4};
+constexpr std::array kQuantStoreLayouts = {Layout::kGgmlBlocks, Layout::kGgmlNvfp4Blocks};
 constexpr std::array<Rule, 3> kQuantStore = {
-    {{.operand = 0, .encodings = kBlocks, .layouts = kGgml},
+    {{.operand = 0, .encodings = kQuantStoreEncs, .layouts = kQuantStoreLayouts},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kIds, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kFp8Store = {{{.operand = 0, .encodings = kFp8, .layouts = kDense},
@@ -520,11 +523,12 @@ constexpr std::array<Rule, 3> kQuantBf16Product = {
 constexpr std::array<Rule, 2> kFloatConvert = {
     {{.operand = 0, .encodings = kFloatsI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32F16I32, .layouts = kDense}}};
-// A Q8_0 or Q4_0 cache's cells, or a Q8_0, Q4_0 or MXFP4 weight (MLA's split
-// kv_b), decoded to F16 (kv_quant.h kKvDecodeF16Name).
-constexpr std::array kDecodeBlocks = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kMxfp4};
+// A Q8_0, Q4_0, Q4_1, or NVFP4 cache's cells, or a Q8_0, Q4_0, Q4_1, or MXFP4
+// weight, decoded to F16 (kv_quant.h kKvDecodeF16Name).
+constexpr std::array kDecodeBlocks = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ4_1,
+                                      Encoding::kMxfp4, Encoding::kNvfp4};
 constexpr std::array<Rule, 2> kKvDecode = {
-    {{.operand = 0, .encodings = kDecodeBlocks, .layouts = kGgml},
+    {{.operand = 0, .encodings = kDecodeBlocks, .layouts = kQuantStoreLayouts},
      {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kFp8KvDecode = {
     {{.operand = 0, .encodings = kFp8, .layouts = kDense},
@@ -3532,17 +3536,23 @@ bool AcceptsKvDecode(const ex::CapabilityQuery& q) {
   const auto* from = Operand(q, 0);
   const auto* to = Operand(q, ex::kOutputOperand);
   if (!Built(q) || from == nullptr || to == nullptr || from->ne != to->ne || !from->memory ||
-      !to->memory || from->ne[0] == 0 || from->ne[0] % 32 != 0)
+      !to->memory || from->ne[0] == 0)
     return false;
-  // GGML's block bytes (MXFP4's EncodingInfo carries them in .ggml only).
-  const std::uint64_t block = format::BlockBytes(from->encoding).value_or(0);
+  const bool nvfp4 = from->encoding == Encoding::kNvfp4;
+  if (nvfp4 != (from->layout == Layout::kGgmlNvfp4Blocks)) return false;
+  const std::uint64_t bv = nvfp4 ? 64ULL : 32ULL;
+  if (from->ne[0] % bv != 0) return false;
+  // GGML's block bytes (MXFP4/NVFP4 EncodingInfo carries them in .ggml only).
+  const auto block_opt =
+      nvfp4 ? std::optional<std::uint32_t>{36U} : format::BlockBytes(from->encoding);
+  const std::uint64_t block = block_opt.value_or(0);
   const auto& source = *from->memory;
-  // block_q8_0 and block_q4_0 begin with an F16 scale, block_mxfp4 with a byte.
-  const std::uint64_t alignment = from->encoding == Encoding::kMxfp4 ? 1 : 2;
+  // block_q8_0/q4_0/q4_1 begin with an F16 scale; mxfp4/nvfp4 with a byte.
+  const std::uint64_t alignment = (from->encoding == Encoding::kMxfp4 || nvfp4) ? 1 : 2;
   if (block == 0 || source.view_offset % block != 0 ||
       (source.root_alignment != 0 && source.root_alignment < alignment))
     return false;
-  std::uint64_t stride = from->ne[0] / 32 * block;
+  std::uint64_t stride = from->ne[0] / bv * block;
   std::uint64_t count = from->ne[0];
   for (std::size_t d = 1; d < 4; ++d) {
     const auto n = from->ne[d];
@@ -4577,7 +4587,8 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
                          KnownAligned(*o, Vector ? 16 : 2);
     const bool affine_ok =
         o->encoding == Encoding::kAffine && o->layout == Layout::kSplit &&
-        !o->params.tensor_scale && (o->params.bits == 4 || o->params.bits == 8) &&
+        !o->params.tensor_scale && !o->params.fractional_offset && !o->params.signed_codes &&
+        (o->params.bits == 4 || o->params.bits == 8) &&
         (o->params.group == 32 || o->params.group == 64 || o->params.group == 128) &&
         (o->params.scale == format::AffineScale::kBF16 ||
          o->params.scale == format::AffineScale::kF16 ||
@@ -7959,8 +7970,17 @@ bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
                           (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
   return valid_geom && src->memory->view_offset % cell_stride == 0;
 }
-bool AcceptsQuantStore(const ex::CapabilityQuery& q) { return Built(q) && q.k >= 32; }
+bool AcceptsQuantStore(const ex::CapabilityQuery& q) {
+  const auto* dst = Operand(q, 0);
+  if (!Built(q) || dst == nullptr) return false;
+  const bool nvfp4 = dst->encoding == Encoding::kNvfp4;
+  if (nvfp4 != (dst->layout == Layout::kGgmlNvfp4Blocks)) return false;
+  return nvfp4 ? (q.k >= 64 && q.k % 64 == 0) : (q.k >= 32);
+}
 bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {
+  const auto* dst = Operand(q, 2);
+  if (dst != nullptr && dst->encoding != Encoding::kQ8_0 && dst->encoding != Encoding::kQ4_0)
+    return false;
   const auto r = ParamsOf<ir::RopeParams>(q);
   const ex::OperandFormat* freq = Operand(q, 4);
   return r && !r->llama3 && !r->yarn_unrounded && r->ext_factor >= 0.0F &&

@@ -1152,8 +1152,10 @@ TEST(ReferenceDecodeTest, StateEncodingsEncodeAndDecode) {
   for (const Encoding e : format::StateEncodings()) {
     const format::EncodingInfo& info = format::Info(e);
     SCOPED_TRACE(std::string(info.name));
-    const TensorFormat f =
-        Matrix(e, info.quantized ? Layout::kGgmlBlocks : Layout::kDense, kK, kRows);
+    const Layout layout = e == Encoding::kNvfp4 ? Layout::kGgmlNvfp4Blocks
+                          : info.quantized      ? Layout::kGgmlBlocks
+                                                : Layout::kDense;
+    const TensorFormat f = Matrix(e, layout, kK, kRows);
     std::vector<std::byte> data(format::PartsOf(f).value()[0].bytes);
     ASSERT_TRUE(ref::EncodeRows(f, 0, 0, rows, data).has_value());
     const ref::PartView view{.role = PartRole::kData, .bytes = data};
@@ -1171,6 +1173,7 @@ TEST(ReferenceDecodeTest, StateEncodingsEncodeAndDecode) {
     EXPECT_FALSE(format::Lossless(Encoding::kF16, e));
     const double step = e == Encoding::kQ8_0                           ? 1.0 / 128
                         : e == Encoding::kQ5_0 || e == Encoding::kQ5_1 ? 1.0 / 16
+                        : e == Encoding::kNvfp4                        ? 1.0 / 6
                                                                        : 1.0 / 8;
     const std::uint64_t block = info.block_elements;
     for (std::size_t b = 0; b < rows.size() / block; ++b) {
@@ -1179,7 +1182,9 @@ TEST(ReferenceDecodeTest, StateEncodingsEncodeAndDecode) {
         amax = std::max(amax, std::abs(static_cast<double>(rows[i])));
       }
       for (std::size_t i = b * block; i < (b + 1) * block; ++i) {
-        ASSERT_LE(std::abs(static_cast<double>(back[i]) - rows[i]), 1.01 * step * amax) << i;
+        ASSERT_LE(std::abs(static_cast<double>(back[i]) - rows[i]),
+                  (e == Encoding::kNvfp4 ? 1.15 : 1.01) * step * amax)
+            << i;
       }
     }
   }
@@ -1351,6 +1356,43 @@ TEST(ReferenceDecodeTest, Exl3RingTrellisNgramAndRotatedEmbedParity) {
               << r << "," << g << "," << j;
         }
       }
+    }
+  }
+}
+
+TEST(ReferenceDecodeTest, SignedCodesAffineDecodesNegativeAndExtremeCodes) {
+  constexpr std::uint64_t kK = 64;
+  constexpr std::uint64_t kRows = 2;
+  constexpr std::uint32_t kGroup = 32;
+  const format::TensorFormat f{
+      .encoding = Encoding::kAffine,
+      .params = {.bits = 8,
+                 .group = kGroup,
+                 .scale = format::AffineScale::kF16,
+                 .zero_point = true,
+                 .symmetric = true,
+                 .signed_codes = true},
+      .layout = Layout::kSplit,
+      .shape = format::ShapeOf(std::array<std::uint64_t, 2>{kK, kRows}).value(),
+  };
+  std::vector<std::int8_t> codes(kRows * kK);
+  for (std::uint64_t i = 0; i < codes.size(); ++i) {
+    constexpr std::array<std::int8_t, 5> kEdge{-128, -1, 0, 1, 127};
+    codes[i] = kEdge[i % kEdge.size()];
+  }
+  const std::vector<std::uint16_t> scales{ref::F32ToF16(0.25f), ref::F32ToF16(0.5f),
+                                          ref::F32ToF16(0.125f), ref::F32ToF16(1.0f)};
+  const std::vector<ref::PartView> views{
+      {PartRole::kCodes, std::as_bytes(std::span(codes))},
+      {PartRole::kBlockScales, std::as_bytes(std::span(scales))},
+  };
+  const std::vector<float> got = Decode(f, views, 0, 0, kRows);
+  ASSERT_EQ(got.size(), kRows * kK);
+  for (std::uint64_t r = 0; r < kRows; ++r) {
+    for (std::uint64_t col = 0; col < kK; ++col) {
+      const float s = ref::F16ToF32(scales[(r * 2) + (col / kGroup)]);
+      const float want = static_cast<float>(codes[(r * kK) + col]) * s;
+      EXPECT_FLOAT_EQ(got[(r * kK) + col], want) << "r=" << r << " col=" << col;
     }
   }
 }

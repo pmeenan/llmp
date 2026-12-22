@@ -140,9 +140,10 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       }
       p.fitq_scale = *scale;
     } else if (key == "tensor_scale" || key == "zero_point" || key == "symmetric" ||
-               key == "fractional_offset" || key == "i8_inputs" || key == "half_bit" ||
-               key == "ring_signs" || key == "f16_activations" || key == "fp4_inputs" ||
-               key == "fp8_inputs" || key == "fitq_input_major" || key == "fitq_a16_only") {
+               key == "fractional_offset" || key == "i8_inputs" || key == "signed_codes" ||
+               key == "half_bit" || key == "ring_signs" || key == "f16_activations" ||
+               key == "fp4_inputs" || key == "fp8_inputs" || key == "fitq_input_major" ||
+               key == "fitq_a16_only") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
@@ -157,6 +158,8 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
         p.fractional_offset = true;
       } else if (key == "i8_inputs") {
         p.i8_inputs = true;
+      } else if (key == "signed_codes") {
+        p.signed_codes = true;
       } else if (key == "f16_activations") {
         p.f16_activations = true;
       } else if (key == "fp4_inputs") {
@@ -357,6 +360,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.scale != AffineScale::kNone) {
     key("scale");
     Quoted(out, NameOf(kScales, p.scale));
+  }
+  if (p.signed_codes) {
+    key("signed_codes");
+    out += "true";
   }
   if (p.symmetric) {
     key("symmetric");

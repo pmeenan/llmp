@@ -78,7 +78,8 @@ format::TensorFormat CellFormat(const model::StateTensorContract& c, std::uint64
   if (const auto block = format::BlockStructOf(c.encoding); block && info.quantized) {
     const std::uint64_t values = c.cell_bytes / block->bytes * block->elements;
     return {.encoding = c.encoding,
-            .layout = format::Layout::kGgmlBlocks,
+            .layout = c.encoding == format::Encoding::kNvfp4 ? format::Layout::kGgmlNvfp4Blocks
+                                                             : format::Layout::kGgmlBlocks,
             .shape = ir::ShapeOf({values, cells})};
   }
   format::TensorFormat fmt =
@@ -329,8 +330,7 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
                  ((shape.phase != planner::Phase::kScore &&
                    shape.phase != planner::Phase::kVerify) ||
                   s.outputs != s.rows))
-              : (shape.phase != planner::Phase::kDraft || s.outputs == 0 ||
-                 s.outputs > s.rows))))
+              : (shape.phase != planner::Phase::kDraft || s.outputs == 0 || s.outputs > s.rows))))
       return Refused(
           "a sampled segment is a target's greedy decode row, scored prompt rows or verify rows, "
           "or a drafter's greedy draft rows");
@@ -1374,16 +1374,15 @@ ir::TensorId StepContext::QueryTags(std::size_t segment) {
 ir::TensorId StepContext::CellTags(std::size_t segment, std::uint64_t read) {
   const auto key = std::pair{segment, read};
   if (const auto at = cell_tags_.find(key); at != cell_tags_.end()) return at->second;
-  const ir::TensorId id =
-      Input(InputKind::kCellTags, static_cast<std::uint8_t>(segment),
-            ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, read})), {}, read,
-            std::format("cell_tags.{}.{}", segment, read));
+  const ir::TensorId id = Input(InputKind::kCellTags, static_cast<std::uint8_t>(segment),
+                                ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, read})), {}, read,
+                                std::format("cell_tags.{}.{}", segment, read));
   cell_tags_.emplace(key, id);
   return id;
 }
 
 ir::TensorId StepContext::FindDecisionMask(std::size_t segment, std::uint64_t read,
-                                          std::uint64_t q_rows) const {
+                                           std::uint64_t q_rows) const {
   const auto at = decision_masks_.find(std::tuple{segment, read, q_rows});
   return at == decision_masks_.end() ? ir::TensorId{} : at->second;
 }
@@ -1396,10 +1395,9 @@ void StepContext::CacheDecisionMask(std::size_t segment, std::uint64_t read, ir:
 ir::TensorId StepContext::LabelIds(std::size_t segment) {
   if (const auto at = label_ids_.find(segment); at != label_ids_.end()) return at->second;
   const std::uint32_t count = segments_.at(segment).label_count;
-  const ir::TensorId id =
-      Input(InputKind::kLabelIds, static_cast<std::uint8_t>(segment),
-            ir::Dense(format::Encoding::kI32, ir::ShapeOf({count})), {}, count,
-            std::format("label_ids.{}", segment));
+  const ir::TensorId id = Input(InputKind::kLabelIds, static_cast<std::uint8_t>(segment),
+                                ir::Dense(format::Encoding::kI32, ir::ShapeOf({count})), {}, count,
+                                std::format("label_ids.{}", segment));
   label_ids_.emplace(segment, id);
   return id;
 }

@@ -569,9 +569,10 @@ TEST(FormatTest, LosslessIsExactValueInclusion) {
 // Lossless from its own encoding: an F16 KV cache stores exactly as F16 or
 // F32, lossily as BF16 or any block; an F32 recurrent state only as F32.
 TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
-  const std::vector<Encoding> want = {
-      Encoding::kF32,  Encoding::kF16,  Encoding::kBF16, Encoding::kF8E4M3, Encoding::kQ4_0,
-      Encoding::kQ4_1, Encoding::kQ5_0, Encoding::kQ5_1, Encoding::kQ8_0,   Encoding::kQ16_0};
+  const std::vector<Encoding> want = {Encoding::kF32,    Encoding::kF16,  Encoding::kBF16,
+                                      Encoding::kF8E4M3, Encoding::kQ4_0, Encoding::kQ4_1,
+                                      Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ8_0,
+                                      Encoding::kQ16_0,  Encoding::kNvfp4};
   const auto states = format::StateEncodings();
   EXPECT_EQ(std::vector<Encoding>(states.begin(), states.end()), want);
   for (const format::EncodingInfo& info : format::Encodings()) {
@@ -580,8 +581,13 @@ TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
     if (!state) {
       continue;
     }
-    // One part; every GGML state encoding has a GGML type, while native f8_e4m3 and q16_0 do not.
-    EXPECT_TRUE(info.parts.empty()) << info.name;
+    // One part for native/GGML state encodings (NVFP4 also carries split-part
+    // specs for weight tensors while using Layout::kGgmlNvfp4Blocks for KV);
+    // every GGML state encoding has a GGML type, while native f8_e4m3 and q16_0
+    // do not.
+    if (info.id != Encoding::kNvfp4) {
+      EXPECT_TRUE(info.parts.empty()) << info.name;
+    }
     EXPECT_EQ(info.ggml.has_value(), info.id != Encoding::kQ16_0 && info.id != Encoding::kF8E4M3)
         << info.name;
     const bool exact_for_f16 = info.id == Encoding::kF16 || info.id == Encoding::kF32;
@@ -754,6 +760,41 @@ TEST(FormatTest, FractionalOffsetAffineGroup256ValidatesAndSizes) {
   TensorFormat bad5 = f;
   bad5.params.fractional_offset = false;
   EXPECT_EQ(Refusal(bad5), FormatError::kParams);
+}
+
+TEST(FormatTest, SignedCodesAffineValidatesAndSizes) {
+  TensorFormat f{
+      .encoding = Encoding::kAffine,
+      .params = {.bits = 8,
+                 .group = 32,
+                 .scale = format::AffineScale::kF16,
+                 .zero_point = true,
+                 .symmetric = true,
+                 .signed_codes = true},
+      .layout = Layout::kSplit,
+      .shape = {.ne = {1536, 8960, 1, 1}, .rank = 2},
+  };
+  const auto parts = Parts(f);
+  ASSERT_EQ(parts.size(), 2U);
+  EXPECT_EQ(parts[0].role, PartRole::kCodes);
+  EXPECT_EQ(parts[0].bytes, 8960ULL * 1536ULL);
+  EXPECT_EQ(parts[1].role, PartRole::kBlockScales);
+  EXPECT_EQ(parts[1].bytes, 8960ULL * 48ULL * 2ULL);
+
+  // signed_codes requires bits==8, zero_point, symmetric, and no fractional_offset/i8_inputs.
+  TensorFormat bad_bits = f;
+  bad_bits.params.bits = 4;
+  EXPECT_EQ(Refusal(bad_bits), FormatError::kParams);
+  TensorFormat bad_zp = f;
+  bad_zp.params.zero_point = false;
+  EXPECT_EQ(Refusal(bad_zp), FormatError::kParams);
+  TensorFormat bad_sym = f;
+  bad_sym.params.symmetric = false;
+  EXPECT_EQ(Refusal(bad_sym), FormatError::kParams);
+
+  // NVFP4 is a valid state encoding for global hybrid KV caches.
+  EXPECT_TRUE(format::IsStateEncoding(Encoding::kNvfp4));
+  EXPECT_TRUE(format::IsStateEncoding(Encoding::kQ4_1));
 }
 
 }  // namespace

@@ -123,6 +123,7 @@ const ComponentDef& RopeSpatial();
 const ComponentDef& GluSpatial();
 const ComponentDef& StandardizeChannel();
 const ComponentDef& TokenSpatial();
+const ComponentDef& WindowSpatial();
 // Audio encoders (audio_blocks.cc).
 const ComponentDef& AudioInput();
 const ComponentDef& AudioChunk();

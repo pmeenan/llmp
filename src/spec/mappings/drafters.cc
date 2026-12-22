@@ -616,21 +616,21 @@ constexpr std::array kDflash2Slots = {
 };
 
 constexpr TensorRule Dflash2Tensor(std::string_view pattern, std::string_view slot,
-                                   std::string_view role) {
-  return {.pattern = pattern, .slot = slot, .role = role, .any_part = true};
+                                   std::string_view role, bool any_part = true) {
+  return {.pattern = pattern, .slot = slot, .role = role, .any_part = any_part};
 }
 
 constexpr std::array kDflash2Tensors = {
     // The target's token table and head, bound by stage (ComposeDrafter).
     TensorRule{
         .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
-    Dflash2Tensor("fc.weight", "embedding", "fc"),
+    Dflash2Tensor("fc.weight", "embedding", "fc", true),
     Dflash2Tensor("enc.output_norm.weight", "embedding", "norm"),
     Dflash2Tensor(names::kAttnNorm.gguf, "attention", "norm"),
-    Dflash2Tensor(names::kAttnQ.gguf, "attention", "q"),
-    Dflash2Tensor(names::kAttnK.gguf, "attention", "k"),
-    Dflash2Tensor(names::kAttnV.gguf, "attention", "v"),
-    Dflash2Tensor(names::kAttnOutput.gguf, "attention", "output"),
+    Dflash2Tensor(names::kAttnQ.gguf, "attention", "q", true),
+    Dflash2Tensor(names::kAttnK.gguf, "attention", "k", true),
+    Dflash2Tensor(names::kAttnV.gguf, "attention", "v", true),
+    Dflash2Tensor(names::kAttnOutput.gguf, "attention", "output", true),
     Dflash2Tensor("blk.{layer}.attn_q_norm.weight", "attention", "q_norm"),
     Dflash2Tensor("blk.{layer}.attn_k_norm.weight", "attention", "k_norm"),
     TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
@@ -640,9 +640,9 @@ constexpr std::array kDflash2Tensors = {
     Dflash2Tensor("blk.{layer}.attn_conv_base", "attention", "conv_base"),
     Dflash2Tensor("blk.{layer}.attn_conv_proj.weight", "attention", "conv_proj"),
     Dflash2Tensor(names::kFfnNorm.gguf, "ffn", "norm"),
-    Dflash2Tensor(names::kFfnGate.gguf, "ffn", "gate"),
-    Dflash2Tensor(names::kFfnUp.gguf, "ffn", "up"),
-    Dflash2Tensor(names::kFfnDown.gguf, "ffn", "down"),
+    Dflash2Tensor(names::kFfnGate.gguf, "ffn", "gate", true),
+    Dflash2Tensor(names::kFfnUp.gguf, "ffn", "up", true),
+    Dflash2Tensor(names::kFfnDown.gguf, "ffn", "down", true),
     Dflash2Tensor("blk.{layer}.ffn_conv_base", "ffn", "conv_base"),
     Dflash2Tensor("blk.{layer}.ffn_conv_proj.weight", "ffn", "conv_proj"),
     Dflash2Tensor(names::kOutputNorm.gguf, "final_norm", "weight"),
@@ -714,7 +714,8 @@ constexpr std::array kDflash2Reads = {Dflash2Read("features_0", 0), Dflash2Read(
 // A block of dflash.block_size rows: the anchor, then rows of
 // tokenizer.ggml.mask_token_id, each of which proposes its own position's
 // token.
-constexpr std::array<std::string_view, 2> kDflash2ExtraTargets{"qwen4exp", "glm5_next"};
+constexpr std::array<std::string_view, 3> kDflash2ExtraTargets{"qwen4exp", "glm5_next",
+                                                               "muse-glimmer"};
 constexpr DraftRecipe kDflash2Draft{.shape = DraftRecipe::Shape::kBlock,
                                     .depth_key = "dflash.block_size",
                                     .fill_key = "tokenizer.ggml.mask_token_id",
@@ -731,6 +732,7 @@ constexpr std::array kDflash2Lists = {ListRequirement{.key = "target_layers", .s
                                       ListRequirement{.key = "rope.dimension_sections",
                                                       .size = 4,
                                                       .exact = kDflash2Sections,
+                                                      .optional = true,
                                                       .sections_of = kKeyDim}};
 constexpr std::array kDflash2Requirements{
     ScalarRequirement{.key = "block_size", .positive = true},

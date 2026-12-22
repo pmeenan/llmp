@@ -99,6 +99,7 @@ inline constexpr std::uint8_t kAffineZeroPoint = 0x80U;
 inline constexpr std::uint8_t kAffineF16Tiles = 0x40U;
 inline constexpr std::uint8_t kAffineFractionalOffset = 0x20U;
 inline constexpr std::uint8_t kAffineI8Inputs = 0x10U;
+inline constexpr std::uint8_t kAffineSignedCodes = 0x08U;
 inline constexpr std::uint8_t kAffineScaleElement = 0x03U;
 
 struct Operand {
@@ -124,7 +125,8 @@ struct Operand {
   std::uint16_t group = 0;            // values a group (affine: 32, 64, 128, 256)
   std::uint8_t bits = 0;              // 4 or 8 bits a code (affine)
   // Affine: bits 0..1: 1 F16, 2 BF16, 3 F32 scales; | kAffineZeroPoint |
-  // kAffineF16Tiles | kAffineFractionalOffset | kAffineI8Inputs.
+  // kAffineF16Tiles | kAffineFractionalOffset | kAffineI8Inputs |
+  // kAffineSignedCodes.
   std::uint8_t scale_type = 0;
   // kAffinePermuted: the matrix's input order (K U32, format::Layout::kPermutedSplit's
   // kInputOrder): stored column i multiplies input order[i]. Null for every other decoder.

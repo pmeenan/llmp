@@ -223,10 +223,15 @@ void AffineRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y)
                                  Bits(p.zeros.subspan(r * zero_row, zero_row), g * a.bits, a.bits)))
             : 0;
     for (std::uint64_t j = g * a.group; j < (g + 1) * a.group; ++j) {
-      const auto q = static_cast<std::int32_t>(Bits(codes, j * a.bits, a.bits));
-      y[j] = a.zero_point ? s * static_cast<float>(q - z)
-                          : (a.fractional_offset ? (static_cast<float>(q) + b) * s
-                                                 : std::fma(s, static_cast<float>(q), b));
+      if (a.signed_codes) {
+        const auto q = static_cast<std::int32_t>(static_cast<std::int8_t>(Bits(codes, j * 8, 8)));
+        y[j] = s * static_cast<float>(q);
+      } else {
+        const auto q = static_cast<std::int32_t>(Bits(codes, j * a.bits, a.bits));
+        y[j] = a.zero_point ? s * static_cast<float>(q - z)
+                            : (a.fractional_offset ? (static_cast<float>(q) + b) * s
+                                                   : std::fma(s, static_cast<float>(q), b));
+      }
     }
   }
 }
@@ -879,12 +884,46 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
 std::expected<void, std::string> StoreStateRow(format::Encoding encoding,
                                                std::span<const double> source,
                                                std::span<double> destination) {
-  if ((encoding != Encoding::kQ8_0 && encoding != Encoding::kQ4_0) || source.empty() ||
-      source.size() > 1024 || source.size() % 32 != 0 || destination.size() != source.size())
+  if (encoding == Encoding::kNvfp4) {
+    if (source.empty() || source.size() > 1024 || source.size() % 64 != 0 ||
+        destination.size() != source.size())
+      return std::unexpected(
+          "NVFP4 reference state row requires whole 64-element blocks, at most 1024 values");
+    // block_nvfp4: 4 UE4M3 scales (1 per 16 values) + 32 code bytes = 36 B per 64 values,
+    // unit super-scale 1.0f (Muse Glimmer 1.5 QAD global KV).
+    constexpr std::array<float, 8> kE2m1Mag{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    constexpr std::array<float, 7> kMid{0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+    const std::size_t nblocks = source.size() / 64;
+    for (std::size_t b = 0; b < nblocks; ++b) {
+      for (std::size_t sb = 0; sb < 4; ++sb) {
+        const std::size_t base = (b * 64) + (sb * 16);
+        float amax = 0.0f;
+        for (std::size_t j = 0; j < 16; ++j) {
+          amax = std::max(amax, std::fabs(static_cast<float>(source[base + j])));
+        }
+        const std::uint8_t s_byte = F32ToE4m3(std::max(amax / 6.0f, 1.0e-6f));
+        const float sd = Ue4m3ToF32(s_byte);
+        const float inv = (sd > 0.0f && std::isfinite(sd)) ? (1.0f / sd) : 0.0f;
+        for (std::size_t j = 0; j < 16; ++j) {
+          const float x = static_cast<float>(source[base + j]);
+          const float ax = std::fabs(x) * inv;
+          std::size_t idx = 0;
+          while (idx < 7 && ax > kMid[idx]) ++idx;
+          const float q = (x < 0.0f ? -kE2m1Mag[idx] : kE2m1Mag[idx]);
+          destination[base + j] = static_cast<double>(q * sd);
+        }
+      }
+    }
+    return {};
+  }
+  if ((encoding != Encoding::kQ8_0 && encoding != Encoding::kQ4_0 && encoding != Encoding::kQ4_1) ||
+      source.empty() || source.size() > 1024 || source.size() % 32 != 0 ||
+      destination.size() != source.size())
     return std::unexpected(
-        "reference state row requires whole Q8_0 or Q4_0 blocks, at most 1024 values");
-  // block_q8_0 is 34 bytes per 32 values, block_q4_0 18.
-  const std::size_t block_bytes = encoding == Encoding::kQ8_0 ? 34 : 18;
+        "reference state row requires whole Q8_0, Q4_0, or Q4_1 blocks, at most 1024 values");
+  // block_q8_0 is 34 bytes per 32 values, block_q4_0 is 18, block_q4_1 is 20.
+  const std::size_t block_bytes =
+      encoding == Encoding::kQ8_0 ? 34 : (encoding == Encoding::kQ4_1 ? 20 : 18);
   std::array<float, 1024> values{};  // MLA's 576-wide latent cell, 18 blocks
   std::array<std::byte, 1088> bytes{};
   for (std::size_t i = 0; i < source.size(); ++i) values[i] = static_cast<float>(source[i]);

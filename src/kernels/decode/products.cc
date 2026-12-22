@@ -53,7 +53,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kNvfp4Split, Encoding::kNvfp4, Layout::kSplit, "nvfp4.split", kNvfp4Block, "bf16",
      8},
     {DecoderId::kNvfp4Atoms, Encoding::kNvfp4, Layout::kScaleAtoms, "nvfp4.scale_atoms",
-     kNvfp4Block * kAtomBlocks, "bf16", 8},
+     kNvfp4Block* kAtomBlocks, "bf16", 8},
     {DecoderId::kNvfp4Interleaved, Encoding::kNvfp4, Layout::kRowInterleaved,
      "nvfp4.row_interleaved", kNvfp4Block, "bf16", 1},
     {DecoderId::kNvfp4GgmlBlocks, Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks,
@@ -61,7 +61,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kMxfp8Split, Encoding::kMxfp8, Layout::kSplit, "mxfp8.split", kMxfp8Block, "bf16",
      16},
     {DecoderId::kMxfp8Atoms, Encoding::kMxfp8, Layout::kScaleAtoms, "mxfp8.scale_atoms",
-     kMxfp8Block * kAtomBlocks, "bf16", 16},
+     kMxfp8Block* kAtomBlocks, "bf16", 16},
     {DecoderId::kMxfp4Split, Encoding::kMxfp4, Layout::kSplit, "mxfp4.split", 32, "bf16", 8},
     {DecoderId::kMxfp4Atoms, Encoding::kMxfp4, Layout::kScaleAtoms, "mxfp4.scale_atoms", 128,
      "bf16", 8},
@@ -275,6 +275,9 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     }
     if (f.params.i8_inputs) {
       op.scale_type |= kAffineI8Inputs;
+    }
+    if (f.params.signed_codes) {
+      op.scale_type |= kAffineSignedCodes;
     }
     const std::uint64_t groups = k / f.params.group;
     const std::uint64_t scale_elem_bytes = f.params.scale == format::AffineScale::kF32 ? 4 : 2;
@@ -2410,6 +2413,7 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     }
     if (p.format.params.fractional_offset) a.w.scale_type |= kAffineFractionalOffset;
     if (p.format.params.i8_inputs) a.w.scale_type |= kAffineI8Inputs;
+    if (p.format.params.signed_codes) a.w.scale_type |= kAffineSignedCodes;
   }
   if (p.format.encoding == Encoding::kFp8Scaled) {
     a.w.scale_row_bytes = p.format.params.block_rows;
@@ -2671,6 +2675,10 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       a.w.scale_type |= kAffineI8Inputs;
       a.w2.scale_type |= kAffineI8Inputs;
     }
+    if (p.format.params.signed_codes) {
+      a.w.scale_type |= kAffineSignedCodes;
+      a.w2.scale_type |= kAffineSignedCodes;
+    }
   }
   if (p.format.encoding == Encoding::kFp8Scaled) {
     a.w.scale_row_bytes = p.format.params.block_rows;
@@ -2831,6 +2839,7 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
     if (p.format.params.f16_activations) a.w.scale_type |= kAffineF16Tiles;
     if (p.format.params.fractional_offset) a.w.scale_type |= kAffineFractionalOffset;
     if (p.format.params.i8_inputs) a.w.scale_type |= kAffineI8Inputs;
+    if (p.format.params.signed_codes) a.w.scale_type |= kAffineSignedCodes;
   } else {
     a.w.scale_row_bytes = p.format.params.block_rows;
     a.w.pad = p.format.params.block_cols;

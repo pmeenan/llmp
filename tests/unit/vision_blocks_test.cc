@@ -815,5 +815,115 @@ TEST(VisionBlocks, TemporalSumChannelLastAndF16ConvMatchesReference) {
            .owners = {{6, 9, 3, 1}, {9, 6, 3, 1}}});
 }
 
+TEST(VisionBlocks, RopeSpatialOneIndexedAxesNormalAndYx) {
+  // Non-square 5x3 grid, 2 heads, head_dim 8 (qkv=false -> 16 channels).
+  // Checks 1-based (x+1, y+1) coordinates with both axes_normal and axes_normal_yx.
+  for (const std::string layout : {"axes_normal", "axes_normal_yx"}) {
+    RunCase({.name = "rope.spatial one_indexed " + layout,
+             .component = {.kind = "rope.spatial",
+                           .params = {{"base", 10000.0},
+                                      {"heads", std::int64_t{2}},
+                                      {"layout", layout},
+                                      {"one_indexed", true}}},
+             .tensors = {},
+             .values = {},
+             .owners = {{5, 3, 16, 1}}});
+  }
+}
+
+TEST(VisionBlocks, WindowSpatialMatchesReferenceNonSquareAndMultiWindow) {
+  // Single full window (4x4, win=4), exact multi-window (8x8, win=4 -> 2x2=4 windows),
+  // and non-square boundary quadrants (6x5, win=4 -> interior + right + bottom + corner).
+  RunCase({.name = "window.spatial single full",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 4, 24, 1}}});
+  RunCase({.name = "window.spatial multi exact",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{8, 8, 24, 1}}});
+  RunCase({.name = "window.spatial non-square quadrants",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{6, 5, 24, 1}}});
+  RunCase({.name = "window.spatial single-row-of-windows nx=2 ny=1",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{8, 4, 24, 1}}});
+  RunCase({.name = "window.spatial wide-strip-bottom 8x6",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{8, 6, 24, 1}}});
+  RunCase({.name = "window.spatial 4-quadrant 10x10 bottom-strip>1",
+           .component = {.kind = "window.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{10, 10, 24, 1}}});
+}
+
+TEST(VisionBlocks, PositionTableZeroPaddingMatchesReference) {
+  // 4x4 table resized to 8x6 with half_pixel + padding="zeros": border coords
+  // at o=0 have at=-0.25, leaving out-of-range weight 0 instead of clamping.
+  RunCase({.name = "embedding.position half_pixel zeros",
+           .component = {.kind = "embedding.position",
+                         .params = {{"channels", std::int64_t{3}},
+                                    {"corners", std::string("half_pixel")},
+                                    {"padding", std::string("zeros")},
+                                    {"positions", std::int64_t{16}},
+                                    {"side", std::int64_t{4}}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 16}))}},
+           .values = {Values(3 * 16, 71)},
+           .owners = {{8, 6, 3, 1}}});
+}
+
+TEST(VisionBlocks, RopeSpatialAxesNeoxOneIndexed) {
+  // Non-square 5x3 grid, 2 heads, head_dim 8, qkv=true (48 channels):
+  // width-first rotate-half (i, i + D/2) pairs, 1-based (x+1, y+1).
+  RunCase({.name = "rope.spatial axes_neox one_indexed",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 10000.0},
+                                    {"heads", std::int64_t{2}},
+                                    {"layout", std::string("axes_neox")},
+                                    {"one_indexed", true},
+                                    {"qkv", true}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{5, 3, 48, 1}}});
+}
+
+TEST(VisionBlocks, ConvSpatialTemporalFlatOneAndTwoImages) {
+  // Bias-free flat temporal patch embedding [k*k*ci*2, co] laid out as
+  // [T=2, C=ci, H=k, W=k] per output channel, tested for both images=1 and images=2.
+  const std::uint64_t k = 2;
+  const std::uint64_t ci = 3;
+  const std::uint64_t co = 4;
+  RunCase({.name = "conv.spatial temporal_flat 1-and-2 images",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"flat_kernel", true},
+                                    {"in_channels", std::int64_t{ci}},
+                                    {"kernel", std::int64_t{k}},
+                                    {"out_channels", std::int64_t{co}},
+                                    {"padding", std::int64_t{0}},
+                                    {"stride", std::int64_t{k}},
+                                    {"temporal_kernel", std::int64_t{2}},
+                                    {"temporal_sum", true}},
+                         .weights = {{.role = "kernel", .tensor = "k"}}},
+           .tensors = {{"k", ir::Dense(format::Encoding::kF32, ir::ShapeOf({k * k * ci * 2, co}))}},
+           .values = {Values(k * k * ci * 2 * co, 83)},
+           .owners = {{4, 6, ci, 1}, {4, 6, ci, 2}}});
+}
+
 }  // namespace
 }  // namespace llmp::components

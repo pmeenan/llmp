@@ -99,9 +99,11 @@ ir::TensorId EmitSigmoidOutputGate(ir::Builder& b, ir::TensorId attended, ir::Te
 
 ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId values,
                               ir::TensorId store_cells, Encoding kv_encoding) {
-  // Quantizing set_rows takes F32 rows into Q8_0, Q4_0 (kv_quant.h), or FP8 E4M3 (kv_fp8.h).
+  // Quantizing set_rows takes F32 rows into Q8_0, Q4_0, Q4_1 (kv_quant.h),
+  // NVFP4 (kv_quant.h), or FP8 E4M3 (kv_fp8.h).
   if ((kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0 ||
-       kv_encoding == Encoding::kF8E4M3) &&
+       kv_encoding == Encoding::kQ4_1 || kv_encoding == Encoding::kF8E4M3 ||
+       kv_encoding == Encoding::kNvfp4) &&
       b.tensor(values).format.encoding != Encoding::kF32) {
     values = b.Convert(values, Encoding::kF32);
   }
@@ -115,7 +117,8 @@ ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t d
   const std::uint64_t offset = first_cell * b.tensor(cache).nb[1];
   const auto cache_encoding = b.tensor(cache).format.encoding;
   if (direct_3d_f16 && cache_encoding != Encoding::kQ8_0 && cache_encoding != Encoding::kQ4_0 &&
-      cache_encoding != Encoding::kF8E4M3) {
+      cache_encoding != Encoding::kQ4_1 && cache_encoding != Encoding::kF8E4M3 &&
+      cache_encoding != Encoding::kNvfp4) {
     const std::uint64_t el = 2;
     const std::uint64_t kv = dim * kv_heads;
     return b.View(cache, Shape({dim, read_cells, kv_heads}),
@@ -126,7 +129,8 @@ ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t d
   format.shape = shape;
   ir::TensorId cells = b.View(cache, shape, ir::NaturalStrides(format), offset);
   if (decode_f16 &&
-      (format.layout == format::Layout::kGgmlBlocks || format.encoding == Encoding::kF8E4M3)) {
+      (format.layout == format::Layout::kGgmlBlocks ||
+       format.layout == format::Layout::kGgmlNvfp4Blocks || format.encoding == Encoding::kF8E4M3)) {
     cells = b.Convert(cells, Encoding::kF16);
   }
   return b.Permute(cells, {0, 2, 1, 3});
@@ -220,8 +224,7 @@ double Llama4QueryScaleRef(std::int64_t position, double beta, std::uint64_t ori
   if (!(beta > 0.0) || orig_ctx == 0 || position < static_cast<std::int64_t>(orig_ctx)) {
     return 1.0;
   }
-  const double bucket =
-      std::floor(static_cast<double>(position) / static_cast<double>(orig_ctx));
+  const double bucket = std::floor(static_cast<double>(position) / static_cast<double>(orig_ctx));
   return 1.0 + (beta * std::log1p(bucket));
 }
 
@@ -293,7 +296,8 @@ std::expected<void, std::string> StoreKvCacheRow(std::vector<double>& cache, std
   for (std::uint64_t head = 0; head < kv_heads; ++head) {
     auto dst = std::span(cache).subspan((cell * row_width) + (head * dim), dim);
     const auto src = values.subspan((row * row_width) + (head * dim), dim);
-    if (kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0) {
+    if (kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0 ||
+        kv_encoding == Encoding::kQ4_1 || kv_encoding == Encoding::kNvfp4) {
       if (store_row == nullptr) return std::unexpected("quantized KV rows require a block codec");
       if (auto stored = store_row(kv_encoding, src, dst); !stored) return stored;
     } else {

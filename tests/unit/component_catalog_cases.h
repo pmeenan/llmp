@@ -1526,6 +1526,34 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
   recipes.push_back({
+      .kind = "window.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "single",
+                    .ref = MakeRef("window.spatial", 1, {P("heads", I(2)), P("window", I(4))}),
+                    .owner = SpatialOwner{0, {4, 4, 12, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "multi-exact",
+                    .ref = MakeRef("window.spatial", 1, {P("heads", I(2)), P("window", I(4))}),
+                    .owner = SpatialOwner{0, {8, 8, 12, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "four-quadrant",
+                    .ref = MakeRef("window.spatial", 1, {P("heads", I(2)), P("window", I(4))}),
+                    .owner = SpatialOwner{0, {10, 10, 24, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
+  });
+  recipes.push_back({
       .kind = "embedding.position",
       .version = 1,
       .cases = {CatalogSpatialCase{

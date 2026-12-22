@@ -19,6 +19,7 @@
 #include <variant>
 
 #include "components/spatial.h"
+#include "components/step.h"
 #include "import/image_pipeline.h"
 #include "import/normalize.h"
 #include "import/reader.h"
@@ -1100,6 +1101,208 @@ TEST(VisionMapping, Qwen4VisionResizeBoundsFromProcessorMetadataAndFallback) {
     EXPECT_EQ(std::get<std::int64_t>(raised_in.Find("width")->value), 1024);
     EXPECT_EQ(std::get<std::int64_t>(raised_in.Find("height")->value), 1024);
   }
+}
+
+TEST(VisionMapping, Muse15MmprojPlansDynamicEncoderAndWindowAttention) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-1.5-30B-GGUF@916bf4e6737f6e99751310a7d4c569f21da516aa/"
+      "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf";
+  if (!std::filesystem::exists(mmproj)) GTEST_SKIP() << "Muse 1.5 mmproj not staged";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  ASSERT_NE(mapping->stage_recipe, nullptr);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  EXPECT_EQ(plan->spec.stages.size(), 1U);
+  const auto& stage = plan->spec.stages.front();
+  EXPECT_EQ(stage.role, sp::StageRole::kEncoder);
+  EXPECT_EQ(stage.name, "vision");
+  EXPECT_EQ(stage.layers.back().components.back().kind, "norm.rms");
+  bool saw_pos_zeros = false;
+  bool saw_rope_normal = false;
+  for (const auto& layer : stage.layers) {
+    for (const auto& c : layer.components) {
+      if (c.kind == "embedding.position" && c.Find("padding") &&
+          c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
+        saw_pos_zeros = true;
+      if (c.kind == "rope.spatial" && c.Find("layout") &&
+          c.Find("layout")->value == sp::ParamValue(std::string("axes_normal")))
+        saw_rope_normal = true;
+    }
+  }
+  EXPECT_TRUE(saw_pos_zeros);
+  EXPECT_TRUE(saw_rope_normal);
+
+  // Verify dynamic inference at default (448x448), non-square (560x840), and high-res (1792x1792).
+  auto out448 = llmp::components::InferSpatialStage(plan->spec, {448, 448, 3, 1});
+  ASSERT_TRUE(out448) << out448.error();
+  EXPECT_EQ(*out448, (llmp::components::SpatialShape{16, 16, 6656, 1}));
+
+  auto out_rect = llmp::components::InferSpatialStage(plan->spec, {560, 840, 3, 1});
+  ASSERT_TRUE(out_rect) << out_rect.error();
+  EXPECT_EQ(*out_rect, (llmp::components::SpatialShape{20, 30, 6656, 1}));
+
+  auto out_hi = llmp::components::InferSpatialStage(plan->spec, {1792, 1792, 3, 1});
+  ASSERT_TRUE(out_hi) << out_hi.error();
+  EXPECT_EQ(*out_hi, (llmp::components::SpatialShape{64, 64, 6656, 1}));
+
+  // Verify the stored graph builds cleanly at 560x840 (non-square boundary quadrants).
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {560, 840, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 1U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{20, 30, 6656, 1}));
+}
+
+TEST(VisionMapping, Muse15HfVisionPlansAllThreeQuantFormats) {
+  const std::array<std::filesystem::path, 3> dirs{
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604",
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  };
+  int tested = 0;
+  for (const auto& dir : dirs) {
+    if (!std::filesystem::exists(dir)) continue;
+    SCOPED_TRACE(dir.filename().string());
+    ++tested;
+    auto source = im::ReadCheckpoint(dir);
+    ASSERT_TRUE(source) << source.error().reason;
+    const sp::Mapping* mapping = sp::FindMapping("muse-glimmer-vision", source->container);
+    ASSERT_NE(mapping, nullptr);
+    auto plan = im::PlanSpatialComponent(*source, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    ASSERT_EQ(plan->spec.stages.size(), 1U);
+    auto out = llmp::components::InferSpatialStage(plan->spec, {560, 840, 3, 1});
+    ASSERT_TRUE(out) << out.error();
+    EXPECT_EQ(*out, (llmp::components::SpatialShape{20, 30, 6656, 1}));
+    const auto& input = plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("video_temporal_patch")->value), 2);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("video_compression_ratio")->value), 4);
+    const auto& stage = plan->spec.stages.front();
+    EXPECT_EQ(stage.layers.back().components.back().kind, "norm.rms");
+    bool saw_pos_zeros = false;
+    bool saw_rope_neox = false;
+    for (const auto& layer : stage.layers) {
+      for (const auto& c : layer.components) {
+        if (c.kind == "embedding.position" && c.Find("padding") &&
+            c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
+          saw_pos_zeros = true;
+        if (c.kind == "rope.spatial" && c.Find("layout") &&
+            c.Find("layout")->value == sp::ParamValue(std::string("axes_neox")))
+          saw_rope_neox = true;
+      }
+    }
+    EXPECT_TRUE(saw_pos_zeros);
+    EXPECT_TRUE(saw_rope_neox);
+    if (tested == 1) {
+      // Invalid layer_types entry and length mismatch must be refused.
+      auto bad_name = *source;
+      for (auto& m : bad_name.metadata) {
+        if (m.key == "vision_config.layer_types") {
+          std::get<std::vector<std::string>>(m.value)[0] = "bogus_attention";
+        }
+      }
+      EXPECT_FALSE(im::PlanSpatialComponent(bad_name, *mapping));
+      auto bad_len = *source;
+      for (auto& m : bad_len.metadata) {
+        if (m.key == "vision_config.layer_types") {
+          std::get<std::vector<std::string>>(m.value).pop_back();
+        }
+      }
+      EXPECT_FALSE(im::PlanSpatialComponent(bad_len, *mapping));
+    }
+  }
+  if (tested == 0) GTEST_SKIP() << "no Muse 1.5 HF checkpoints staged";
+}
+
+TEST(VisionMapping, Muse15Dflash2AllFourFormatsNormalize) {
+  struct Pair {
+    std::filesystem::path target;
+    std::filesystem::path drafter;
+  };
+  const std::array<Pair, 4> cases{{
+      {"/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+       "/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"},
+      {"/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604",
+       "/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd3008f8df8f0c6fd573ec283e3cd85e43"},
+      {"/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+       "/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-INT4-assistant@1966a87abdb368b106ae19d1382667ecf6d0b928"},
+      {"/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-GGUF@916bf4e6737f6e99751310a7d4c569f21da516aa/"
+       "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+       "/mnt/llm/checkpoints/hf/meta-models/"
+       "Muse-Glimmer-1.5-30B-GGUF@916bf4e6737f6e99751310a7d4c569f21da516aa/"
+       "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"},
+  }};
+  constexpr im::NormalizationLimits kLimits{4ULL << 30U, 1ULL << 48U};
+  int tested = 0;
+  for (const auto& [target_path, drafter_path] : cases) {
+    if (!std::filesystem::exists(target_path) || !std::filesystem::exists(drafter_path)) continue;
+    SCOPED_TRACE(drafter_path.filename().string());
+    ++tested;
+    auto target_ckpt = im::ReadCheckpoint(target_path);
+    ASSERT_TRUE(target_ckpt) << target_ckpt.error().ToString();
+    auto target_plan = im::Normalize(std::move(*target_ckpt), kLimits);
+    ASSERT_TRUE(target_plan) << target_plan.error().ToString();
+    const sp::Mapping* target_mapping =
+        sp::FindMapping(target_plan->canonical().architecture, target_plan->canonical().container);
+    ASSERT_NE(target_mapping, nullptr);
+    EXPECT_EQ(target_mapping->architecture, "muse-glimmer");
+
+    auto drafter_ckpt = im::ReadCheckpoint(drafter_path);
+    ASSERT_TRUE(drafter_ckpt) << drafter_ckpt.error().ToString();
+    const sp::Mapping* drafter_mapping = sp::FindMapping("dflash2", drafter_ckpt->container);
+    ASSERT_NE(drafter_mapping, nullptr);
+    ASSERT_NE(drafter_mapping->draft, nullptr);
+    EXPECT_TRUE(drafter_mapping->draft->SupportsTarget("muse-glimmer"));
+
+    const im::NormalizationTarget target{target_mapping, target_plan->spec(),
+                                         target_plan->canonical()};
+    auto composed = im::Normalize(*drafter_ckpt, kLimits, &target, {.component = "dflash2"});
+    ASSERT_TRUE(composed) << composed.error().ToString();
+
+    const std::array<std::span<const sp::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  composed->canonical().tensors};
+    auto validated = llmp::components::ValidateSpec(composed->spec(), tables,
+                                                    llmp::components::ValidationPurpose::kImport);
+    ASSERT_TRUE(validated) << validated.error();
+    ASSERT_EQ(composed->spec().stages.size(), 2U);
+    const sp::Stage& tgt = composed->spec().stages[0];
+    const sp::Stage& dft = composed->spec().stages[1];
+    EXPECT_EQ(tgt.role, sp::StageRole::kTarget);
+    EXPECT_EQ(dft.role, sp::StageRole::kDrafter);
+    EXPECT_EQ(dft.name, "dflash2");
+    EXPECT_EQ(dft.layers.size(), 5U);
+    ASSERT_EQ(tgt.taps.size(), 5U);
+    const std::array<std::uint32_t, 5> want_layers{1, 13, 25, 37, 49};
+    for (std::size_t i = 0; i < 5U; ++i) {
+      EXPECT_EQ(tgt.taps[i].point, sp::TapPoint::kLayerOut);
+      EXPECT_EQ(tgt.taps[i].layer, want_layers[i]);
+    }
+  }
+  if (tested == 0) GTEST_SKIP() << "no Muse 1.5 DFlash-2 checkpoints staged";
 }
 
 }  // namespace

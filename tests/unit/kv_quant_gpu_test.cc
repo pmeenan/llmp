@@ -3448,4 +3448,58 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
   }
 }
 
+TEST_F(KvQuantTest, HybridGlobalQ4_1AndNvfp4StoreAndDecodeRoundTrip) {
+  constexpr std::int64_t kWidth = 256;
+  constexpr std::int64_t kRows = 8;
+  constexpr std::int64_t kCells = 64;
+  for (const ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_NVFP4}) {
+    SCOPED_TRACE(ggml_type_name(type));
+    auto values = StoreValues(type == GGML_TYPE_NVFP4 ? 912 : 911, N(kWidth * kRows));
+    if (type == GGML_TYPE_Q4_1) {
+      // block_q4_1 stores d and m in FP16 (max 65504), so StoreValues' 1e20f
+      // stress block overflows both GPU and reference into inf + (-inf) = NaN.
+      for (float& x : values) x = std::clamp(x, -1000.0f, 1000.0f);
+    }
+    std::vector<std::int64_t> ids(N(kRows));
+    for (std::int64_t r = 0; r < kRows; ++r) ids[N(r)] = (r * 7 + 3) % kCells;
+    const auto row_bytes = ggml_row_size(type, kWidth);
+    std::vector<std::byte> zero_cache(row_bytes * N(kCells), std::byte{0});
+    auto* v = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kRows), values);
+    auto* index = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, kRows), ids);
+    auto* cache = Place(ggml_new_tensor_2d(c(), type, kWidth, kCells), zero_cache);
+    auto* store = ggml_set_rows(c(), cache, v, index);
+    TensorArena::Bind(store, reinterpret_cast<std::uintptr_t>(cache->data));
+    ASSERT_TRUE(kg::CheckSetRowsQuant(store));
+    Launched(kg::SetRowsQuant(launch(), store), "hybrid 4-bit store");
+
+    // Decode all cells back to F16 via KvDecodeF16 and verify written rows match StoreStateRow.
+    auto* dst = ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCells);
+    std::vector<std::uint16_t> empty_dst(N(kWidth * kCells), 0);
+    Place(dst, empty_dst);
+    auto* cpy = ggml_cpy(c(), cache, dst);
+    TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+    ASSERT_TRUE(kg::CheckKvDecodeF16(cpy));
+    Launched(kg::KvDecodeF16(launch(), cpy), "hybrid 4-bit decode to f16");
+
+    const auto got_f16 = Download<ggml_fp16_t>(dst);
+    const auto enc = type == GGML_TYPE_NVFP4 ? Encoding::kNvfp4 : Encoding::kQ4_1;
+    std::vector<double> src_row(N(kWidth));
+    std::vector<double> ref_row(N(kWidth));
+    for (std::int64_t r = 0; r < kRows; ++r) {
+      for (std::int64_t j = 0; j < kWidth; ++j) src_row[N(j)] = values[N((r * kWidth) + j)];
+      ASSERT_TRUE(ref::StoreStateRow(enc, src_row, ref_row));
+      const std::size_t off = N(ids[N(r)] * kWidth);
+      double mse = 0.0;
+      double ref_energy = 0.0;
+      for (std::int64_t j = 0; j < kWidth; ++j) {
+        const double g = ggml_fp16_to_fp32(got_f16[off + N(j)]);
+        const double w = ref_row[N(j)];
+        mse += (g - w) * (g - w);
+        ref_energy += w * w;
+      }
+      EXPECT_LT(mse / std::max(ref_energy, 1e-12), 1e-3) << "row " << r;
+    }
+  }
+}
+
 }  // namespace

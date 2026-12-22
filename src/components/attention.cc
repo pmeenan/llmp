@@ -256,7 +256,8 @@ constexpr std::array<ParamSpec, kCommon + N> WithCommon(const std::array<ParamSp
   return out;
 }
 
-constexpr std::array<std::string_view, 4> kKvEncodings{"f16", "q8_0", "q4_0", "fp8"};
+constexpr std::array<std::string_view, 6> kKvEncodings{"f16",  "q8_0", "q4_0",
+                                                       "q4_1", "fp8",  "nvfp4"};
 // A block drafter's cache (DFlash2's): its target's steps write its K and V
 // from its injection (embedding.inject), a ring of `cells` cells by
 // position, and its own steps' rows see every row of their block. The
@@ -597,8 +598,12 @@ Dims DimsOf(const Instance& in) {
     kv_enc = Encoding::kQ8_0;
   } else if (enc_name == "q4_0") {
     kv_enc = Encoding::kQ4_0;
+  } else if (enc_name == "q4_1") {
+    kv_enc = Encoding::kQ4_1;
   } else if (enc_name == "fp8") {
     kv_enc = Encoding::kF8E4M3;
+  } else if (enc_name == "nvfp4") {
+    kv_enc = Encoding::kNvfp4;
   }
   const bool parallel = !borrowed && p.Flag("parallel");
   const bool longrope = !borrowed && p.Flag("longrope");
@@ -788,6 +793,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected(
         "kv_cache_encoding \"q4_0\" at head size 256 is not gated yet (KVQ4-2 gated head sizes "
         "64 and 128, docs/experiments/m35-kvq4; RE-075): use \"q8_0\" or \"f16\"");
+  // Hybrid 4-bit global KV (Muse Glimmer 1.5 QAD NVFP4 / Q4_1): unrotated
+  // (kv_rotate = false), global layers only (window == 0), D in {64, 128, 256}.
+  if ((d.kv_encoding == Encoding::kNvfp4 || d.kv_encoding == Encoding::kQ4_1) &&
+      (d.window != 0 || d.kd != d.vd || (d.kd != 64 && d.kd != 128 && d.kd != 256) ||
+       d.explicit_scores || d.softcap != 0.0F))
+    return std::unexpected(
+        "NVFP4/Q4_1 KV requires owned global (window == 0) D64/D128/D256 attention, equal K/V, "
+        "no explicit scores, and softcap == 0");
   if (d.kv_rotate && (d.rot_k == 0 || d.vd % d.rot_v != 0))
     return std::unexpected("Q4_0 KV rotates heads of a power-of-two multiple of 64 values");
   if (d.heads % d.kv_heads != 0) return std::unexpected("heads are not a multiple of kv_heads");
@@ -1432,8 +1445,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       }
     }
     const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
-    const auto rotate = [&](ir::TensorId product, std::uint64_t head_count,
-                            std::uint16_t norm_role, bool apply_llama4_scaling) {
+    const auto rotate = [&](ir::TensorId product, std::uint64_t head_count, std::uint16_t norm_role,
+                            bool apply_llama4_scaling) {
       ir::TensorId t = b.Reshape(product, Shape({d.kd, head_count, rows}));
       if (d.qk_norm || d.qk_norm_unweighted) {
         const ir::TensorId qw = d.qk_norm ? w(norm_role) : ir::TensorId{};
@@ -1636,16 +1649,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     freqs = w(kRopeFreqs);
   }
   const bool narrow_q =
-      f.narrow && f.stream_needed && !d.stateless && !d.borrowed && !d.shared &&
-      d.kv_conv == 0 && !d.kv_conv_dynamic && !d.conv.enabled() && !d.sinks && !d.row_sinks &&
-      !d.relative_bias && !d.hidden_norm && !d.qkv_fused && !d.output_gate &&
-      !d.separate_output_gate && !d.longrope && !MultiSection(d) && !d.parallel &&
-      !d.attn_temp_tuning && !d.injected && !f.step.row_invariant() &&
-      f.step.segments().size() == 1 && f.step.segments()[0].decision && f.step.outputs() > 0 &&
-      f.step.outputs() < rows;
+      f.narrow && f.stream_needed && !d.stateless && !d.borrowed && !d.shared && d.kv_conv == 0 &&
+      !d.kv_conv_dynamic && !d.conv.enabled() && !d.sinks && !d.row_sinks && !d.relative_bias &&
+      !d.hidden_norm && !d.qkv_fused && !d.output_gate && !d.separate_output_gate && !d.longrope &&
+      !MultiSection(d) && !d.parallel && !d.attn_temp_tuning && !d.injected &&
+      !f.step.row_invariant() && f.step.segments().size() == 1 && f.step.segments()[0].decision &&
+      f.step.outputs() > 0 && f.step.outputs() < rows;
   const std::uint64_t q_rows = narrow_q ? std::uint64_t{f.step.outputs()} : rows;
-  const ir::TensorId q_input =
-      narrow_q ? b.GetRows(normalized, f.step.OutputRows()) : normalized;
+  const ir::TensorId q_input = narrow_q ? b.GetRows(normalized, f.step.OutputRows()) : normalized;
   const ir::TensorId q_positions =
       narrow_q ? b.Reshape(b.GetRows(b.Reshape(positions, Shape({1, rows})), f.step.OutputRows()),
                            Shape({q_rows}))
@@ -1763,11 +1774,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                       : b.Reshape(q_full, Shape({d.kd, d.heads, q_rows}));
     q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{}, q_positions,
                        /*apply_llama4_scaling=*/true);
-    if (d.llama4_scaling() && (MultiSection(d) || rope.dims == 0 || (d.longrope && !longrope_uniform))) {
-      const ir::TensorId row_pos =
-          MultiSection(d)
-              ? b.Cont(b.View(q_positions, Shape({q_rows}), {4, 4 * q_rows, 4 * q_rows, 4 * q_rows}, 0))
-              : q_positions;
+    if (d.llama4_scaling() &&
+        (MultiSection(d) || rope.dims == 0 || (d.longrope && !longrope_uniform))) {
+      const ir::TensorId row_pos = MultiSection(d)
+                                       ? b.Cont(b.View(q_positions, Shape({q_rows}),
+                                                       {4, 4 * q_rows, 4 * q_rows, 4 * q_rows}, 0))
+                                       : q_positions;
       q = b.Fused(ir::FusedKind::kLlama4QueryScale, std::array{q, row_pos},
                   ir::Llama4QueryScaleParams{
                       .beta = d.llama4_scaling_beta,
@@ -2070,12 +2082,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
               "decision attention segments require stateful (non-stateless) attention");
         }
         if (!d.bidirectional) {
-          return std::unexpected(
-              "decision attention segments require bidirectional attention");
+          return std::unexpected("decision attention segments require bidirectional attention");
         }
         if (d.window != 0) {
-          return std::unexpected(
-              "decision attention segments do not support windowed attention");
+          return std::unexpected("decision attention segments do not support windowed attention");
         }
         if (const ir::TensorId cached = f.step.FindDecisionMask(s, read, q_rows); cached.valid()) {
           mask = cached;
@@ -2117,9 +2127,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // fa2_prefill.cu (+6.2-7.4% faster at PF8K than Br=64/Bc=32 on-chip MMA
       // prefill on sm_89); single-row decode (or row-invariant verify) reads
       // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
+      // Q4_1 / NVFP4 currently decode to F16 unconditionally until B3's native
+      // 4-bit KV FlashAttention kernels land; Q4_0 / FP8 decode to F16 on
+      // multi-row prefill only.
       const bool decode_f16 =
-          (d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
-          seg.rows > 1 && !row_by_row;
+          d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4 ||
+          ((d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
+           seg.rows > 1 && !row_by_row);
       const ir::TensorId keys =
           EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first, decode_f16);
       const ir::TensorId values =
@@ -2346,7 +2360,9 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
 std::expected<void, std::string> Reference(RefIO& io) {
   const Instance& in = *io.instance;
   const Dims d = DimsOf(in);
-  if (!d.stateless && (d.kv_encoding == Encoding::kQ8_0 || d.kv_encoding == Encoding::kQ4_0) &&
+  if (!d.stateless &&
+      (d.kv_encoding == Encoding::kQ8_0 || d.kv_encoding == Encoding::kQ4_0 ||
+       d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4) &&
       io.store_row == nullptr)
     return std::unexpected("quantized reference state requires the block row codec");
   const std::uint64_t width = d.width;

@@ -78,6 +78,7 @@ enum class ExprKind : std::uint8_t {
   kMultiply,
   kDivideExact,
   kDivideFloor,
+  kModulo,
   kLess,
   // Numbers (integers or reals).
   kRealDivide,    // a real; a zero divisor or a result not finite refused
@@ -135,9 +136,11 @@ struct Expr {
 inline constexpr std::size_t kMaxExprDepth = kMaxParams;
 
 // A value the environment holds, borrowed: absent (monostate), an integer, a
-// real, a flag, a string, or a list of integers or reals.
+// real, a flag, a string, or a list of integers, reals, or strings (strings
+// are indexable via kElement/kElementReverse/kSize).
 using Datum = std::variant<std::monostate, std::int64_t, double, bool, std::string_view,
-                           std::span<const std::int64_t>, std::span<const double>>;
+                           std::span<const std::int64_t>, std::span<const double>,
+                           std::span<const std::string>>;
 
 // A source tensor's raw (header) dimensions.
 struct TensorDims {

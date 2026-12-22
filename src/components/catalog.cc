@@ -132,6 +132,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::UpsampleSequence(),
       &defs::WideRead(),
       &defs::WideWrite(),
+      &defs::WindowSpatial(),
   };
   return catalog;
 }

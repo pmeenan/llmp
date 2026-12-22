@@ -17,7 +17,8 @@ add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc decision.cc im
                              mappings/flux2_klein.cc mappings/flux2_vae.cc
                              mappings/ideogram4.cc mappings/ltx25.cc mappings/minimax_h3.cc
                              mappings/ming_image.cc mappings/ming_transformer.cc mappings/vision_siglip.cc
-                             mappings/vision_radio.cc mappings/vision_inkling.cc mappings/vision_dsv41.cc
+                             mappings/vision_radio.cc mappings/vision_inkling.cc
+                             mappings/vision_dsv41.cc mappings/vision_muse_glimmer.cc
                              mappings/vision_qwen_omni.cc mappings/audio_conformer.cc
                              mappings/audio_qwen_omni.cc
                              mappings/qwen3_tts_codec.cc mappings/qwen3_tts.cc

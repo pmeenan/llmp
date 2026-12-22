@@ -69,8 +69,9 @@ namespace {
 // Views borrow the environment's values or the expression's literals, both
 // alive for the whole evaluation.
 using Value = std::variant<std::monostate, std::int64_t, double, bool, std::string_view,
-                           std::span<const std::int64_t>, std::span<const double>, std::string,
-                           std::vector<std::int64_t>, std::vector<double>>;
+                           std::span<const std::int64_t>, std::span<const double>,
+                           std::span<const std::string>, std::string, std::vector<std::int64_t>,
+                           std::vector<double>>;
 using Result = std::expected<Value, std::string>;
 
 std::unexpected<std::string> Bad(std::string why) { return std::unexpected(std::move(why)); }
@@ -97,6 +98,10 @@ std::optional<std::span<const std::int64_t>> Ints(const Value& v) {
 std::optional<std::span<const double>> Reals(const Value& v) {
   if (const auto* s = std::get_if<std::span<const double>>(&v)) return *s;
   if (const auto* s = std::get_if<std::vector<double>>(&v)) return std::span<const double>(*s);
+  return std::nullopt;
+}
+std::optional<std::span<const std::string>> Texts(const Value& v) {
+  if (const auto* s = std::get_if<std::span<const std::string>>(&v)) return *s;
   return std::nullopt;
 }
 
@@ -144,6 +149,11 @@ std::uint64_t Payload(const Datum& d) {
   if (const auto* l = std::get_if<std::span<const std::int64_t>>(&d))
     return l->size() * sizeof(std::int64_t);
   if (const auto* l = std::get_if<std::span<const double>>(&d)) return l->size() * sizeof(double);
+  if (const auto* l = std::get_if<std::span<const std::string>>(&d)) {
+    std::uint64_t bytes = 0;
+    for (const auto& s : *l) bytes += s.size();
+    return bytes;
+  }
   return 0;
 }
 
@@ -198,6 +208,7 @@ Arity ArityOf(ExprKind kind) {
     case ExprKind::kMultiply:
     case ExprKind::kDivideExact:
     case ExprKind::kDivideFloor:
+    case ExprKind::kModulo:
     case ExprKind::kLess:
     case ExprKind::kRealDivide:
     case ExprKind::kRealMultiply:
@@ -349,13 +360,16 @@ class Evaluator {
       case ExprKind::kSize: {
         const auto ints = Ints(v);
         const auto reals = Reals(v);
-        if (!ints && !reals) return Bad("recipe list value is absent or has the wrong type");
-        const auto size = ints ? ints->size() : reals->size();
+        const auto texts = Texts(v);
+        if (!ints && !reals && !texts)
+          return Bad("recipe list value is absent or has the wrong type");
+        const auto size = ints ? ints->size() : (reals ? reals->size() : texts->size());
         if (e.kind == ExprKind::kSize) return Value(static_cast<std::int64_t>(size));
         auto at = ListIndex(e, size);
         if (!at) return Bad(at.error());
         if (ints) return Value((*ints)[*at]);
-        return Value((*reals)[*at]);
+        if (reals) return Value((*reals)[*at]);
+        return Value(std::string_view((*texts)[*at]));
       }
       case ExprKind::kReverse: {
         if (const auto l = Ints(v)) return Value(std::vector<std::int64_t>(l->rbegin(), l->rend()));
@@ -559,6 +573,10 @@ class Evaluator {
     const auto* y = Int(b);
     if (!x || !y) return Bad("arithmetic recipe operands must be integers");
     if (e.kind == ExprKind::kLess) return Value(*x < *y);
+    if (e.kind == ExprKind::kModulo) {
+      if (*y == 0 || (*x == INT64_MIN && *y == -1)) return Bad("integer recipe modulo is invalid");
+      return Value(*x % *y);
+    }
     if (e.kind == ExprKind::kDivideExact || e.kind == ExprKind::kDivideFloor) {
       const bool exact = e.kind == ExprKind::kDivideExact;
       if (*y == 0 || (*x == INT64_MIN && *y == -1))
@@ -633,6 +651,7 @@ std::expected<std::optional<ParamValue>, std::string> Evaluate(const Expr& expr,
   auto value = evaluator.Eval(expr, options.strict, 0);
   if (!value) return std::unexpected(value.error());
   if (Absent(*value)) return std::optional<ParamValue>();
+  if (Texts(*value)) return std::unexpected("string list value must be indexed");
   return std::optional<ParamValue>(Own(*value));
 }
 

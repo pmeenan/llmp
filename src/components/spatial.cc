@@ -124,8 +124,35 @@ constexpr std::array kConvParams{
 // kConv's node budget: a biased convolution is one node; a bias-free
 // patch embedding 8 (or 9 with channel_last) a channel and 4 (ConvEmit).
 // Every spatial builder's arena is capped by Graph::kMaxNodes whatever a
-// definition declares.
+// definition declares. Flat temporal-sum / bias-free paired 2-frame patch
+// embeddings expand up to 72 nodes via ConvMaxNodesRef.
 constexpr std::uint16_t kConvMaxNodes = 40;
+constexpr std::uint16_t kConvFlatTemporalMaxNodes = 72;
+bool IsTemporalFlat(const Instance& in) {
+  return in.params.Flag("flat_kernel") && in.params.Int("temporal_kernel") == 2 &&
+         in.params.Flag("temporal_sum");
+}
+std::uint16_t ConvMaxNodesRef(const spec::ComponentRef& ref) {
+  const auto flag = [&](std::string_view key, bool fallback) {
+    if (const auto* p = ref.Find(key); p != nullptr) {
+      if (const auto* b = std::get_if<bool>(&p->value); b != nullptr) return *b;
+    }
+    return fallback;
+  };
+  const auto integer = [&](std::string_view key) -> std::int64_t {
+    if (const auto* p = ref.Find(key); p != nullptr) {
+      if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) return *v;
+    }
+    return 0;
+  };
+  if (flag("flat_kernel", false) && integer("temporal_kernel") == 2 && flag("temporal_sum", false))
+    return kConvFlatTemporalMaxNodes;
+  const bool has_bias =
+      ref.weights.empty() ||
+      std::ranges::any_of(ref.weights, [](const auto& binding) { return binding.role == "bias"; });
+  if (!has_bias && flag("paired", false)) return kConvFlatTemporalMaxNodes;
+  return kConvMaxNodes;
+}
 constexpr std::array kConvRoles{
     WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
     WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings},
@@ -141,6 +168,11 @@ bool ConvHasBias(const Instance& in) {
   return !in.ref || in.ref->weights.empty() ||
          std::ranges::any_of(in.ref->weights,
                              [](const auto& binding) { return binding.role == "bias"; });
+}
+std::uint16_t ConvMaxNodesInstance(const Instance& in) {
+  if (IsTemporalFlat(in) || (!ConvHasBias(in) && in.params.Flag("paired")))
+    return kConvFlatTemporalMaxNodes;
+  return kConvMaxNodes;
 }
 std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in) {
   const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
@@ -158,15 +190,18 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
       !(taps != 0 && in.params.Flag("temporal_sum")))
     return std::unexpected("channel_last spatial convolution requires flat_kernel or temporal_sum");
   if (in.params.Flag("flat_kernel")) {
+    const bool temporal_flat = taps == 2 && in.params.Flag("temporal_sum");
     const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
     const std::uint64_t bias_nodes = bias ? 3 : 0;
-    if (taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
-        in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
-        in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
-        (ci * per_channel) + 4 + bias_nodes > kConvMaxNodes)
+    const std::uint64_t budget =
+        temporal_flat ? (2 * ((ci * per_channel) + 4) + 8) : ((ci * per_channel) + 4 + bias_nodes);
+    if ((bias && temporal_flat) || (taps != 0 && !temporal_flat) || in.params.Flag("paired") ||
+        in.params.Flag("reflect") || in.params.Int("stride") != in.params.Int("kernel") ||
+        in.params.Int("padding") != 0 || in.params.Int("pad_right") != 0 ||
+        in.params.Int("pad_bottom") != 0 || budget > ConvMaxNodesInstance(in))
       return std::unexpected("a flat-kernel convolution must be a non-overlapping patch embedding");
     if (bias) return std::vector{defs::Role(0, {k * k * ci, co}), defs::Role(1, {co})};
-    return std::vector{defs::Role(0, {k * k * ci, co})};
+    return std::vector{defs::Role(0, {k * k * ci * (temporal_flat ? 2 : 1), co})};
   }
   if (taps != 0) {
     if (!bias) return std::unexpected("a temporal convolution needs its bias");
@@ -194,7 +229,14 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   if (in.params.Flag("temporal_conv") || in.params.Flag("temporal_causal"))
     return std::unexpected("temporal_conv requires temporal_kernel > 0");
   if (in.params.Flag("paired")) {
-    if (!bias) return std::unexpected("a paired convolution needs its bias");
+    if (!bias) {
+      if (in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
+          in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
+          in.params.Flag("reflect") || (2 * ((ci * 8) + 4) + 4) > ConvMaxNodesInstance(in))
+        return std::unexpected(
+            "a bias-free paired convolution must be a patch embedding within node budget");
+      return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(2, {k, k, ci, co})};
+    }
     return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co}),
                        defs::Role(2, {k, k, ci, co})};
   }
@@ -247,8 +289,9 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
       return std::unexpected("spatial convolution reflect padding must be shorter than input");
   }
   const bool paired = in.params.Flag("paired");
-  if (paired && s.images != 1 && s.images != 2)
-    return std::unexpected("paired spatial convolution takes 1 or 2 images");
+  const bool temporal_flat = IsTemporalFlat(in);
+  if ((paired || temporal_flat) && s.images != 1 && s.images != 2)
+    return std::unexpected("paired or flat-temporal spatial convolution takes 1 or 2 images");
   const bool must_divide =
       in.params.Flag("flat_kernel") ||
       (!ConvHasBias(in) && stride == k && pad == 0 && (k * 9) + 5 > kConvMaxNodes);
@@ -258,7 +301,7 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
   const std::uint64_t out_w = ((w - k) / stride) + 1;
   const std::uint64_t out_h = ((h - k) / stride) + 1;
   SpatialShape out{out_w, out_h, static_cast<std::uint64_t>(in.params.Int("out_channels")),
-                   paired ? 1 : s.images};
+                   (paired || temporal_flat) ? 1 : s.images};
   if (!Values(out)) return std::unexpected("spatial convolution output exceeds its value bound");
   return out;
 }
@@ -279,8 +322,11 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const bool paired = f.instance.params.Flag("paired");
   const bool bias = f.weights.size() >= 2 && f.weights[1].valid();
   const bool second = f.weights.size() == 3 && f.weights[2].valid();
+  const auto taps = static_cast<std::uint64_t>(f.instance.params.Int("temporal_kernel"));
+  const bool temporal_flat =
+      f.instance.params.Flag("flat_kernel") && taps == 2 && f.instance.params.Flag("temporal_sum");
   if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 3 ||
-      (!bias && (f.instance.params.Int("temporal_kernel") != 0 || paired)) || paired != second)
+      (!bias && !temporal_flat && taps != 0) || paired != second)
     return std::unexpected("spatial convolution needs its validated roles");
   // A 1x1 kernel too: its implementations (llmp.image.conv1x1) read the
   // pixel-contiguous layout directly.
@@ -290,12 +336,11 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       .dilation = 1};
   ir::TensorId kernel = f.weights[0];
   ir::TensorId input = f.input;
-  // Paired temporal patch convolution (Qwen-VL Conv3d temporal_patch=2):
-  // - 1 image (duplicated frame): one convolution by kernel + kernel2 in F32.
-  // - 2 images (distinct video frame pair [W, H, ci, 2]): WHCN [W, H, ci, 2]
-  //   is contiguous with [W, H, 2*ci, 1], and Concat(kernel, kernel2, axis=2)
-  //   is [k, k, 2*ci, co], so one Conv2d computes frame0*k0 + frame1*k1 + bias.
-  if (paired) {
+  // Paired temporal patch convolution (Qwen-VL / Muse 1.5 Conv3d temporal_patch=2):
+  // - With bias & 1 image: one convolution by kernel + kernel2 in F32.
+  // - With bias & 2 images: WHCN [W, H, ci, 2] concatenated with [k, k, 2*ci, co].
+  // - Without bias: handled in the flat-patch path below (single or 2-frame pair).
+  if (paired && bias) {
     const auto f32 = [&](ir::TensorId w) {
       return f.builder.tensor(w).format.encoding == format::Encoding::kF32
                  ? f.builder.Cont(w)
@@ -310,8 +355,7 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       kernel = f.builder.Add(f32(f.weights[0]), f32(f.weights[2]));
     }
   }
-  if (const auto taps = static_cast<std::uint64_t>(f.instance.params.Int("temporal_kernel"));
-      taps != 0) {
+  if (taps != 0 && !temporal_flat) {
     // The source is physically [K, K, T, In*Out]. With temporal_sum, sum all T
     // temporal slices in F32 (e.g., Qwen3-VL 3D patch_embed over a duplicated
     // frame); otherwise view only its last temporal plane (causal 3D frame 0).
@@ -493,18 +537,24 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
   // A BF16 kernel (Gemma 4's safetensors audio subsampling convolutions,
   // the mmproj's F32 widened exactly) is read as F32: the products below
-  // view it so (a few KiB; the convert is exact).
-  if (b.tensor(kernel).format.encoding == format::Encoding::kBF16)
+  // view it so (a few KiB; the convert is exact). Paired convolutions convert
+  // both kernels themselves below.
+  if (!paired && b.tensor(kernel).format.encoding == format::Encoding::kBF16)
     kernel = b.Convert(kernel, format::Encoding::kF32);
-  if (f.shape.images != 1 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
-    return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
   const bool channel_last = f.instance.params.Flag("channel_last");
+  const bool pair_frames = (paired || temporal_flat) && f.shape.images == 2;
+  if ((f.shape.images != 1 && !pair_frames) ||
+      (!paired && b.tensor(kernel).format.encoding != format::Encoding::kF32))
+    return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
   const std::uint64_t per_channel = channel_last ? 9 : 8;
   const std::uint64_t bias_nodes = bias ? 3 : 0;
+  const std::uint64_t patch_budget =
+      (pair_frames ? 2 : 1) * ((ci * per_channel) + 4) + (temporal_flat ? 6 : 0) + bias_nodes;
   if (params.stride != k || params.padding != 0 ||
-      (ci * per_channel) + 4 + bias_nodes > kConvMaxNodes || f.shape.width % k != 0 ||
+      patch_budget > ConvMaxNodesInstance(f.instance) || f.shape.width % k != 0 ||
       f.shape.height % k != 0) {
-    if (channel_last || f.instance.params.Flag("flat_kernel") || (k * 9) + 5 > kConvMaxNodes)
+    if (channel_last || f.instance.params.Flag("flat_kernel") || paired ||
+        (k * 9) + 5 > kConvMaxNodes)
       return std::unexpected(
           "bias-free spatial convolution exceeds row-im2col kernel budget or requires divisible "
           "patch geometry");
@@ -527,10 +577,10 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     }
     ir::TensorId sum{};
     for (std::uint64_t ky = 0; ky < k; ++ky) {
-      const auto taps = b.View(x, ir::ShapeOf({k, pw, ph, ci}),
-                               {4, stride * 4, wp * stride * 4, wp * hp * 4}, ky * wp * 4);
+      const auto row_taps = b.View(x, ir::ShapeOf({k, pw, ph, ci}),
+                                   {4, stride * 4, wp * stride * 4, wp * hp * 4}, ky * wp * 4);
       const auto rows_in =
-          b.Reshape(b.Cont(b.Permute(taps, {0, 2, 3, 1})), ir::ShapeOf({k * ci, pw * ph}));
+          b.Reshape(b.Cont(b.Permute(row_taps, {0, 2, 3, 1})), ir::ShapeOf({k * ci, pw * ph}));
       const auto rows_w =
           b.Reshape(b.Cont(b.View(kernel, ir::ShapeOf({k, ci, co}),
                                   {4, k * k * 4, k * k * ci * 4, k * k * ci * co * 4}, ky * k * 4)),
@@ -544,26 +594,67 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const std::uint64_t ph = f.shape.height / k;
   const std::uint64_t plane = f.shape.width * f.shape.height;
   const auto x = b.Cont(f.input);
+  auto emit_flat_patch = [&](ir::TensorId frame_x, ir::TensorId frame_k) -> ir::TensorId {
+    ir::TensorId sum{};
+    for (std::uint64_t c = 0; c < ci; ++c) {
+      // Channel c's plane [W, H] as [kx, px, ky, py], then [kx, ky, px, py].
+      const auto channel =
+          b.View(frame_x, ir::ShapeOf({k, pw, k, ph}),
+                 {4, k * 4, f.shape.width * 4, f.shape.width * k * 4}, c * plane * 4);
+      const auto patches =
+          b.Reshape(b.Cont(b.Permute(channel, {0, 2, 1, 3})), ir::ShapeOf({k * k, pw * ph}));
+      // The kernel's rows of channel c: [k k, out]. CHW has [kx, ky] contiguous
+      // at offset c * k * k; HWC (channel_last) steps by ci elements per tap.
+      const auto rows =
+          channel_last
+              ? b.Reshape(b.Cont(b.View(frame_k, ir::ShapeOf({1, k * k, co}),
+                                        {4, ci * 4, k * k * ci * 4, k * k * ci * co * 4}, c * 4)),
+                          ir::ShapeOf({k * k, co}))
+              : b.Cont(b.View(frame_k, ir::ShapeOf({k * k, co}),
+                              {4, k * k * ci * 4, k * k * ci * co * 4, k * k * ci * co * 4},
+                              c * k * k * 4));
+      const auto product = b.MatMul(rows, patches);  // [out, patches]
+      sum = c == 0 ? product : b.Add(sum, product);
+    }
+    return sum;
+  };
   ir::TensorId sum{};
-  for (std::uint64_t c = 0; c < ci; ++c) {
-    // Channel c's plane [W, H] as [kx, px, ky, py], then [kx, ky, px, py].
-    const auto channel =
-        b.View(x, ir::ShapeOf({k, pw, k, ph}), {4, k * 4, f.shape.width * 4, f.shape.width * k * 4},
-               c * plane * 4);
-    const auto patches =
-        b.Reshape(b.Cont(b.Permute(channel, {0, 2, 1, 3})), ir::ShapeOf({k * k, pw * ph}));
-    // The kernel's rows of channel c: [k k, out]. CHW has [kx, ky] contiguous
-    // at offset c * k * k; HWC (channel_last) steps by ci elements per tap.
-    const auto rows =
-        channel_last
-            ? b.Reshape(b.Cont(b.View(kernel, ir::ShapeOf({1, k * k, co}),
-                                      {4, ci * 4, k * k * ci * 4, k * k * ci * co * 4}, c * 4)),
-                        ir::ShapeOf({k * k, co}))
-            : b.Cont(b.View(kernel, ir::ShapeOf({k * k, co}),
-                            {4, k * k * ci * 4, k * k * ci * co * 4, k * k * ci * co * 4},
-                            c * k * k * 4));
-    const auto product = b.MatMul(rows, patches);  // [out, patches]
-    sum = c == 0 ? product : b.Add(sum, product);
+  if (temporal_flat) {
+    // [k*k*ci*2, co] laid out as [T=2, C=ci, H=k, W=k] per output channel.
+    const std::uint64_t half = k * k * ci;
+    const auto k0 = b.Cont(b.View(kernel, ir::ShapeOf({half, co}),
+                                  {4, 2 * half * 4, 2 * half * co * 4, 2 * half * co * 4}, 0));
+    const auto k1 =
+        b.Cont(b.View(kernel, ir::ShapeOf({half, co}),
+                      {4, 2 * half * 4, 2 * half * co * 4, 2 * half * co * 4}, half * 4));
+    if (pair_frames) {
+      const auto f0 = b.View(x, ir::ShapeOf({f.shape.width, f.shape.height, ci, 1}),
+                             {4, f.shape.width * 4, plane * 4, plane * ci * 4}, 0);
+      const auto f1 = b.View(x, ir::ShapeOf({f.shape.width, f.shape.height, ci, 1}),
+                             {4, f.shape.width * 4, plane * 4, plane * ci * 4}, plane * ci * 4);
+      sum = b.Add(emit_flat_patch(f0, k0), emit_flat_patch(f1, k1));
+    } else {
+      sum = emit_flat_patch(x, b.Add(k0, k1));
+    }
+  } else if (paired) {
+    const auto f32 = [&](ir::TensorId w) {
+      return b.tensor(w).format.encoding == format::Encoding::kF32
+                 ? b.Cont(w)
+                 : b.Convert(w, format::Encoding::kF32);
+    };
+    const auto k0 = f32(f.weights[0]);
+    const auto k1 = f32(f.weights[2]);
+    if (pair_frames) {
+      const auto f0 = b.View(x, ir::ShapeOf({f.shape.width, f.shape.height, ci, 1}),
+                             {4, f.shape.width * 4, plane * 4, plane * ci * 4}, 0);
+      const auto f1 = b.View(x, ir::ShapeOf({f.shape.width, f.shape.height, ci, 1}),
+                             {4, f.shape.width * 4, plane * 4, plane * ci * 4}, plane * ci * 4);
+      sum = b.Add(emit_flat_patch(f0, k0), emit_flat_patch(f1, k1));
+    } else {
+      sum = emit_flat_patch(x, b.Add(k0, k1));
+    }
+  } else {
+    sum = emit_flat_patch(x, kernel);
   }
   // [out, patches] to the value's planes [pw, ph, out], plus optional bias.
   ir::TensorId result = b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1}));
@@ -588,6 +679,8 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   std::vector<float> bound_kernel;
   std::vector<float> bound_kernel2;
   std::vector<float> bound_bias;
+  const bool temporal_flat = IsTemporalFlat(io.instance);
+  const bool temporal_flat_pair = temporal_flat && io.shape.images == 2;
   const bool paired_pair = io.instance.params.Flag("paired") && io.shape.images == 2;
   if (io.kernel.empty() && !io.weights.empty()) {
     auto bound = PrepareSpatialReference(io);
@@ -676,6 +769,21 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                   continue;
                 }
                 double w_val = 0.0;
+                if (temporal_flat) {
+                  // [co, T=2, C=ci, H=k, W=k] (matches verified HF patch_embedding.weight).
+                  const std::uint64_t half = k * k * io.shape.channels;
+                  const std::uint64_t off = kx + (k * (ky + (k * ci)));
+                  const double wt0 = io.kernel[(c * 2 * half) + off];
+                  const double wt1 = io.kernel[(c * 2 * half) + half + off];
+                  value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
+                                          static_cast<std::uint64_t>(iy), ci, n)] *
+                           wt0;
+                  value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
+                                          static_cast<std::uint64_t>(iy), ci,
+                                          temporal_flat_pair ? 1 : n)] *
+                           wt1;
+                  continue;
+                }
                 if (temporal_sum) {
                   for (std::uint64_t t = 0; t < taps; ++t) {
                     const auto weight =
@@ -726,7 +834,12 @@ std::expected<void, std::string> UpReference(SpatialRefIO& io) {
 // A patch embedding without a bias: the input's cont, each channel's view,
 // permute, cont, reshape, kernel view, cont, product and add (8 a channel:
 // RGB's 24), the transpose, cont and reshape.
-const SpatialOps kConv{ConvShape, ConvEmit, ConvReference, kConvMaxNodes};
+const SpatialOps kConv{.infer_shape = ConvShape,
+                       .emit = ConvEmit,
+                       .reference = ConvReference,
+                       .max_nodes = kConvMaxNodes,
+                       .max_nodes_ref = ConvMaxNodesRef,
+                       .max_nodes_instance = ConvMaxNodesInstance};
 const SpatialOps kUp{UpShape, UpEmit, UpReference};
 
 bool StatelessRef(const ComponentDef& def, const spec::ComponentRef& ref) {
@@ -886,9 +999,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
         if (base == 0U) return 0U;
         return def->spatial->max_nodes_ref ? def->spatial->max_nodes_ref(ref) : base;
       }();
-      // (96: a resized position table's in-graph bilinear weights, the most.)
+      // (160: 2D 4-quadrant window attention partition/unpartition, the most.)
       if (def == nullptr || !StatelessRef(*def, ref) || def->roles.size() > 64 || max_nodes == 0 ||
-          max_nodes > 96)
+          max_nodes > 160)
         return std::unexpected("a component has no bounded stateless spatial fragment");
       primitive_count += max_nodes;
       // Params owns every schema entry, including defaults, plus the names

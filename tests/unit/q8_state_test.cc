@@ -822,14 +822,15 @@ TEST(Q8StateTest, CheckFlashAttnVecQuantHead512) {
 // ------------------------------------------------------------- Q4_0 (KVQ4)
 
 TEST(Q4StateTest, EncodingNamesRoundTrip) {
-  for (const auto e : {Encoding::kF16, Encoding::kQ8_0, Encoding::kQ4_0}) {
+  for (const auto e :
+       {Encoding::kF16, Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ4_1, Encoding::kNvfp4}) {
     const auto name = KvCacheEncodingName(e);
     ASSERT_FALSE(name.empty());
     EXPECT_EQ(KvCacheEncodingOf(name), e);
   }
-  for (const auto bad : {"q4_1", "Q4_0", "bf16", "", "auto"})
+  for (const auto bad : {"q5_1", "Q4_0", "bf16", "", "auto"})
     EXPECT_FALSE(KvCacheEncodingOf(bad).has_value()) << bad;
-  EXPECT_TRUE(KvCacheEncodingName(Encoding::kQ4_1).empty());
+  EXPECT_TRUE(KvCacheEncodingName(Encoding::kQ5_1).empty());
 }
 
 TEST(Q4StateTest, DenseAttentionQ4StateAtSupportedHeads) {
@@ -900,7 +901,7 @@ TEST(Q4StateTest, ReferenceStoreRowMatchesGgmlQ4Roundtrip) {
   std::vector<double> partial(48, 1.0);
   std::vector<double> partial_out(48);
   EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_0, partial, partial_out));
-  EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_1, source, stored));
+  EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ5_1, source, stored));
 }
 
 // The reference rotation is the orthonormal Hadamard matrix the lowering
@@ -1038,7 +1039,7 @@ TEST(Q4StateTest, ApplyKvCacheEncodingQ4RefusesWholeModelOnOneUnsupportedLayer) 
   EXPECT_TRUE(
       ApplyKvCacheEncoding(model, Encoding::kQ8_0, *KvCacheEncodingBytes(model, Encoding::kQ8_0)));
   // Unsupported encodings refuse before any inspection.
-  EXPECT_FALSE(KvCacheEncodingBytes(source, Encoding::kQ4_1));
+  EXPECT_FALSE(KvCacheEncodingBytes(source, Encoding::kQ5_1));
 }
 
 TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
@@ -1165,6 +1166,191 @@ TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
   auto bad_bytes = KvCacheEncodingBytes(bad, Encoding::kF8E4M3);
   ASSERT_TRUE(bad_bytes.has_value()) << bad_bytes.error();
   EXPECT_FALSE(ApplyKvCacheEncoding(bad, Encoding::kF8E4M3, *bad_bytes).has_value());
+}
+
+TEST(Q8StateTest, ApplyKvCacheEncodingHybridGlobal4BitMultiStage) {
+  // Muse Glimmer 1.5 topology: [vision (encoder), target (SWA + global), dflash2 (drafter)].
+  auto set_param = [](ComponentRef& comp, std::string_view key, ParamValue val) {
+    for (auto& p : comp.params) {
+      if (p.name == key) {
+        p.value = std::move(val);
+        return;
+      }
+    }
+    comp.params.push_back(P(std::string(key), std::move(val)));
+    std::ranges::sort(comp.params, {}, &Param::name);
+  };
+  auto erase_param = [](ComponentRef& comp, std::string_view key) {
+    std::erase_if(comp.params, [&](const Param& p) { return p.name == key; });
+  };
+  auto swa = MakeDenseAttention(128, "f16", 0.0);
+  erase_param(swa, "kv_encoding");
+  set_param(swa, "window", I(2048));
+  auto global = MakeDenseAttention(128, "f16", 0.0);
+  erase_param(global, "kv_encoding");
+
+  auto dflash_attn = MakeDenseAttention(128, "f16", 0.0);
+  erase_param(dflash_attn, "kv_encoding");
+  set_param(dflash_attn, "cache", std::string("injected"));
+  set_param(dflash_attn, "cells", I(2304));
+  set_param(dflash_attn, "window", I(2048));
+
+  std::vector<Param> inject_params{P("cells", I(2304)), P("eps", R(1e-5)), P("taps", I(1)),
+                                   P("vocab", I(1024))};
+  std::ranges::sort(inject_params, {}, &Param::name);
+
+  spec::ModelSpec base_model{
+      .pipeline = spec::PipelineKind::kLlm,
+      .stages =
+          {
+              spec::Stage{
+                  .name = "vision",
+                  .role = spec::StageRole::kEncoder,
+                  .context = 1024,
+                  .stream = {.streams = 1, .width = 128},
+                  .layers = {spec::Layer{.components = {}}},
+              },
+              spec::Stage{
+                  .name = "muse_glimmer",
+                  .role = spec::StageRole::kTarget,
+                  .context = 4096,
+                  .stream = {.streams = 1, .width = 256},
+                  .layers =
+                      {
+                          spec::Layer{.components = {swa}},
+                          spec::Layer{.components = {global}},
+                      },
+                  .taps = {{.name = "features", .layer = 1, .point = spec::TapPoint::kStreams}},
+              },
+              spec::Stage{
+                  .name = "dflash2",
+                  .role = spec::StageRole::kDrafter,
+                  .context = 4096,
+                  .embedding =
+                      ComponentRef{
+                          .kind = "embedding.inject", .version = 1, .params = inject_params},
+                  .stream = {.streams = 1, .width = 256},
+                  .layers = {spec::Layer{.components = {dflash_attn}}},
+                  .reads =
+                      {{.stage = "muse_glimmer", .kind = spec::ReadKind::kTap, .name = "features"}},
+              },
+          },
+  };
+  const auto source_digest = base_model.Digest();
+
+  for (const auto enc : {Encoding::kNvfp4, Encoding::kQ4_1}) {
+    auto model = base_model;
+    const auto name = std::string(KvCacheEncodingName(enc));
+    EXPECT_EQ(KvCacheEncodingOf(name), enc);
+    auto bytes = KvCacheEncodingBytes(model, enc);
+    ASSERT_TRUE(bytes.has_value()) << bytes.error();
+    auto applied = ApplyKvCacheEncoding(model, enc, *bytes);
+    ASSERT_TRUE(applied.has_value()) << applied.error();
+
+    // SWA layer stays unquantized (default f16); global layer gets 4-bit encoding.
+    EXPECT_EQ(model.stages[1].layers[0].components[0].Find("kv_encoding"), nullptr);
+    const auto* gkv = model.stages[1].layers[1].components[0].Find("kv_encoding");
+    ASSERT_NE(gkv, nullptr);
+    EXPECT_EQ(gkv->value, ParamValue(name));
+    // Drafter ring stays untouched.
+    EXPECT_EQ(model.stages[2].layers[0].components[0].Find("kv_encoding"), nullptr);
+
+    // Instance validation confirms kv_rotate is false and CellBytes match block layouts.
+    auto inst = MakeInstance(model.stages[1].layers[1].components[0], kFacts, Site::kLayer, 1, 0);
+    ASSERT_TRUE(inst.has_value()) << inst.error();
+    const auto contract = inst->def->state(*inst);
+    ASSERT_EQ(contract.tensors.size(), 2U);
+    EXPECT_EQ(contract.tensors[0].encoding, enc);
+    EXPECT_EQ(contract.tensors[0].cell_bytes, enc == Encoding::kNvfp4 ? 144U : 160U);
+
+    // Round-trip WithoutKvCacheEncoding recovers the exact source digest.
+    EXPECT_EQ(WithoutKvCacheEncoding(model).Digest(), source_digest);
+  }
+
+  // SWA-only target must refuse global-only 4-bit encodings honestly.
+  auto swa_only = base_model;
+  swa_only.stages[1].layers = {spec::Layer{.components = {swa}}};
+  swa_only.stages[1].taps[0].layer = 0;
+  EXPECT_FALSE(KvCacheEncodingBytes(swa_only, Encoding::kNvfp4).has_value());
+  EXPECT_FALSE(KvCacheEncodingBytes(swa_only, Encoding::kQ4_1).has_value());
+  (void)source_digest;
+}
+
+TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
+  constexpr std::uint64_t kWidth = 256;
+  constexpr std::uint64_t kKvWidth = 256;  // 2 KV heads * 128 head_dim
+  constexpr std::uint64_t kQWidth = 512;   // 4 Q heads * 128 head_dim
+  auto attn_matrix = [](std::string_view name, std::uint64_t k, std::uint64_t n) {
+    return spec::SourceTensor{.name = std::string(name),
+                              .format = ir::Dense(Encoding::kF32, ir::ShapeOf({k, n}))};
+  };
+  for (const auto enc : {Encoding::kNvfp4, Encoding::kQ4_1}) {
+    const std::string enc_name(KvCacheEncodingName(enc));
+    SCOPED_TRACE(enc_name);
+    auto attn = MakeDenseAttention(128, enc_name, 0.0);
+    attn.weights = {
+        {.role = "k", .tensor = "k"},      {.role = "norm", .tensor = "norm"},
+        {.role = "output", .tensor = "o"}, {.role = "q", .tensor = "q"},
+        {.role = "v", .tensor = "v"},
+    };
+    const spec::ModelSpec model_spec{
+        .pipeline = spec::PipelineKind::kLlm,
+        .stages = {spec::Stage{
+            .name = "hybrid",
+            .role = spec::StageRole::kTarget,
+            .context = 256,
+            .embedding = ComponentRef{.kind = "embedding.token",
+                                      .version = 1,
+                                      .weights = {{.role = "table", .tensor = "emb"}}},
+            .stream = {.streams = 1, .width = kWidth},
+            .layers = {spec::Layer{.components = {attn}}},
+            .heads = {.output = ComponentRef{.kind = "head.linear",
+                                             .version = 1,
+                                             .weights = {{.role = "weight", .tensor = "emb"}}}},
+        }},
+    };
+    const std::vector<spec::SourceTensor> tensors{
+        attn_matrix("emb", kWidth, 16),
+        attn_matrix("k", kWidth, kKvWidth),
+        {.name = "norm", .format = ir::Dense(Encoding::kF32, ir::ShapeOf({kWidth}))},
+        attn_matrix("o", kQWidth, kWidth),
+        attn_matrix("q", kWidth, kQWidth),
+        attn_matrix("v", kWidth, kKvWidth),
+    };
+    const std::array<std::span<const spec::SourceTensor>, 1> tables{tensors};
+    ASSERT_TRUE(ValidateSpec(model_spec, tables));
+    const auto layout = StageLayout(model_spec, 0, 256, 4);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const auto want_layout =
+        enc == Encoding::kNvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kGgmlBlocks;
+    // Test single-row decode, multi-row prefill, and row-invariant verify.
+    const std::array shapes{
+        planner::StepShape{
+            .segments = {{.slot = 0, .rows = 1, .past = 8, .read_cells = 32, .outputs = 1}}},
+        planner::StepShape{
+            .segments = {{.slot = 0, .rows = 4, .past = 0, .read_cells = 32, .outputs = 1}}},
+        planner::StepShape{
+            .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 32, .outputs = 4}},
+            .row_invariant = true},
+    };
+    for (const auto& shape : shapes) {
+      auto step = BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout});
+      ASSERT_TRUE(step.has_value()) << step.error();
+      ASSERT_EQ(step->state.size(), 2U);
+      for (const auto& st : step->state) {
+        const auto& fmt = step->graph.tensor(st.tensor).format;
+        EXPECT_EQ(fmt.encoding, enc);
+        EXPECT_EQ(fmt.layout, want_layout);
+      }
+      // Verify decode_f16 = true emitted F16 conversion for KV reads on every step shape.
+      const bool has_f16_decode = std::ranges::any_of(step->graph.nodes(), [&](const ir::Node& n) {
+        return n.key == ir::Primitive(ir::Op::kConvert) &&
+               step->graph.tensor(n.out[0]).format.encoding == Encoding::kF16 &&
+               step->graph.tensor(n.src[0]).format.encoding == enc;
+      });
+      EXPECT_TRUE(has_f16_decode);
+    }
+  }
 }
 
 }  // namespace llmp::components

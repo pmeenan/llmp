@@ -568,7 +568,9 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
     return Error("artifact facts require an empty retained owner");
   ArtifactFacts facts;
   const auto kv_encoding = components::KvCacheEncodingOf(kv_cache_encoding);
-  if (!kv_encoding) return Error("unknown KV cache encoding");
+  if (!kv_encoding || *kv_encoding == format::Encoding::kQ4_1 ||
+      *kv_encoding == format::Encoding::kNvfp4)
+    return Error("unknown KV cache encoding");
   facts.kv_cache_encoding = kv_cache_encoding;
   const bool quantized_kv = *kv_encoding != format::Encoding::kF16;
   // The alias's recurrent state encoding, or each component's default.
@@ -985,7 +987,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   if (facts.composition && entry.Text("kv_cache_encoding"))
     return Error("KV cache encoding is not a composition setting");
   const auto kv = entry.Text("kv_cache_encoding").value_or("f16");
-  if (!components::KvCacheEncodingOf(kv) || kv != facts.kv_cache_encoding)
+  const auto kv_enc = components::KvCacheEncodingOf(kv);
+  if (!kv_enc || *kv_enc == format::Encoding::kQ4_1 || *kv_enc == format::Encoding::kNvfp4 ||
+      kv != facts.kv_cache_encoding)
     return Error("KV cache setting differs from the authenticated source facts");
   if (kv != "f16" &&
       (facts.composition || (entry.drafter ? !facts.composed_spec : !facts.target_spec)))

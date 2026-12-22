@@ -16,10 +16,12 @@
 namespace llmp::components {
 
 // The KV cache encodings an alias may select (`kv_cache_encoding`, D-117):
-// "f16" (the default, exact contract), and the lossy opt-ins "q8_0",
-// "q4_0" (GGML block layouts), and "fp8" (OCP E4M3). Each component that
-// declares kv_encoding lists the subset its kernels take; any other choice
-// refuses at construction.
+// "f16" (the default, exact contract), the lossy opt-ins "q8_0", "q4_0"
+// (GGML block layouts), "fp8" (OCP E4M3), and the global-only hybrid 4-bit
+// opt-ins "nvfp4" (GGML block_nvfp4, 36 B / 64 elems, unit super-scale 1.0)
+// and "q4_1" (GGML block_q4_1, 20 B / 32 elems), which leave SWA layers
+// (window > 0) in F16/BF16. Each component that declares kv_encoding lists
+// the subset its kernels take; any other choice refuses at construction.
 std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name);
 std::string_view KvCacheEncodingName(format::Encoding encoding);
 
@@ -30,14 +32,16 @@ std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::Model
 
 // An alias-wide choice for an already owned, validated source spec. This does
 // not replace spec/component validation. F16 preserves the
-// default spec bytes. Any component declaring a kv_encoding parameter receives
-// the selected quantized encoding's name ("q8_0", "q4_0", or "fp8") unless it
-// keeps no KV cache (`stateless = true`) or uses a dedicated F16 injected ring
-// (`cache = "injected"`), while components without kv_encoding are left
-// unchanged; a component whose choices lack it refuses the whole transform
-// (never a per-component fallback). Encoding eligibility precedes mutation. The
-// caller retains the quoted metadata allowance for the transformed spec's
-// lifetime.
+// default spec bytes. Any target component declaring a kv_encoding parameter
+// receives the selected quantized encoding's name ("q8_0", "q4_0", "fp8",
+// "nvfp4", or "q4_1") unless it keeps no KV cache (`stateless = true`), uses
+// a dedicated F16 injected ring (`cache = "injected"`), or is a sliding-window
+// layer (`window > 0`) under a global-only encoding ("nvfp4"/"q4_1"). Preceding
+// encoder stages and trailing drafter stages are left unchanged. Components
+// without kv_encoding are left unchanged; a component whose choices lack the
+// selected encoding refuses the whole transform (never a per-component fallback). Encoding
+// eligibility precedes mutation. The caller retains the quoted metadata allowance for the
+// transformed spec's lifetime.
 std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
                                                       format::Encoding encoding,
                                                       std::uint64_t metadata_bytes);
@@ -60,12 +64,12 @@ std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& mo
                                                              format::Encoding encoding);
 
 // The source spec ApplyKvCacheEncoding and ApplyRecurrentStateEncoding were
-// applied to: `model` with every component's "q8_0", "q4_0", or "fp8"
-// kv_encoding parameter and every state_encoding parameter removed. Stored specs carry
-// neither (F16 KV and the default state encoding are their absence), so this
-// is the admitted spec whose identity numerical grants bind to (runtime
-// AdmittedNumerics). A copy of the spec, within the caller's temporary spec
-// allowance.
+// applied to: `model` with every component's quantized ("q8_0", "q4_0",
+// "fp8", "nvfp4", or "q4_1") kv_encoding parameter and every state_encoding
+// parameter removed. Stored specs carry neither (F16 KV and the default state
+// encoding are their absence), so this is the admitted spec whose identity
+// numerical grants bind to (runtime AdmittedNumerics). A copy of the spec, within the caller's
+// temporary spec allowance.
 spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model);
 
 }  // namespace llmp::components

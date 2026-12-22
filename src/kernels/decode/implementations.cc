@@ -1306,7 +1306,7 @@ bool AcceptsRows(const execution::CapabilityQuery& q) {
 bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kAffine &&
          w.layout == Layout::kSplit && !w.params.f16_activations && !w.params.zero_point &&
-         !w.params.fractional_offset &&
+         !w.params.fractional_offset && !w.params.signed_codes &&
          (w.params.bits == 4 || w.params.bits == 5 || w.params.bits == 6 || w.params.bits == 8) &&
          (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);

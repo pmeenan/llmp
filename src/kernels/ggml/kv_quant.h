@@ -154,8 +154,10 @@ struct RopeQuantStoreLaunchRecipe {
   bool has_frequency_factors = false;
 };
 
-// The cache encodings these read and write.
+// The cache encodings FlashAttnVecQuant and RopeSetRowsQuant read and write.
 bool KvQuantType(ggml_type type);
+// The cache encodings SetRowsQuant and KvDecodeF16 handle (Q8_0, Q4_0, Q4_1, NVFP4).
+bool KvStoreQuantType(ggml_type type);
 
 // The vector attention's name for K's type (kFlashAttnVecQ8Name or
 // kFlashAttnVecQ4Name), or empty for any other.

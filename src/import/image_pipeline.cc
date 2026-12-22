@@ -398,7 +398,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
   const auto logical_weight_name = [](std::string_view name, format::PartRole part) -> std::string {
     if (part == format::PartRole::kData || part == format::PartRole::kCodes)
       return std::string(name);
-    for (std::string_view suffix : {".weight_scale_2", ".weight_scale_inv", ".weight_scale"}) {
+    for (std::string_view suffix :
+         {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias"}) {
       if (name.ends_with(suffix) && name.size() > suffix.size())
         return std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
     }
@@ -560,6 +561,9 @@ std::expected<ComponentPlan, Error> PlanComponent(
           }
         } else if (part_info.role == format::PartRole::kTensorScale) {
           const auto it = source_names.find(std::string(stem) + ".weight_scale_2");
+          if (it != source_names.end()) part_tensor = it->second;
+        } else if (part_info.role == format::PartRole::kBiases) {
+          const auto it = source_names.find(std::string(stem) + ".weight_bias");
           if (it != source_names.end()) part_tensor = it->second;
         } else if (part_info.role == format::PartRole::kInputSigns) {
           const auto it = source_names.find(std::string(stem) + ".suh");

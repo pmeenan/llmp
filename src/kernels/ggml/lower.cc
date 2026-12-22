@@ -4546,7 +4546,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (node->op == GGML_OP_ADD) return kAddName;
     if (node->op == GGML_OP_MUL_MAT_ID) return product(node);
     if (node->op == GGML_OP_SET_ROWS) {
-      if (KvQuantType(node->type)) return kSetRowsQuantName;
+      if (KvStoreQuantType(node->type)) return kSetRowsQuantName;
       if (node->type == GGML_TYPE_I8 && node->src[0] && node->src[0]->type == GGML_TYPE_F32) {
         return kSetRowsFp8Name;
       }
@@ -8876,10 +8876,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       const ir::TensorDesc& wd = p_.tensor(w_id);
       const ir::TensorDesc& xd = p_.tensor(x_id);
       if (wd.format.encoding != Encoding::kAffine || wd.format.layout != format::Layout::kSplit ||
-          wd.format.params.tensor_scale || wd.format.params.fractional_offset || wd.ne(2) != 1 ||
-          wd.ne(3) != 1 || xd.ne(2) != 1 || xd.ne(3) != 1 || wd.ne(0) == 0 ||
-          (wd.ne(0) % 16U) != 0 || wd.ne(1) == 0 || wd.ne(0) > UINT32_MAX ||
-          wd.ne(1) > UINT32_MAX || wd.format.params.group < 16U ||
+          wd.format.params.tensor_scale || wd.format.params.fractional_offset ||
+          wd.format.params.signed_codes || wd.ne(2) != 1 || wd.ne(3) != 1 || xd.ne(2) != 1 ||
+          xd.ne(3) != 1 || wd.ne(0) == 0 || (wd.ne(0) % 16U) != 0 || wd.ne(1) == 0 ||
+          wd.ne(0) > UINT32_MAX || wd.ne(1) > UINT32_MAX || wd.format.params.group < 16U ||
           (wd.format.params.group % 16U) != 0 || (wd.ne(0) % wd.format.params.group) != 0) {
         return std::nullopt;
       }
@@ -10847,7 +10847,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const bool xn_f16 = p_.tensor(n.out[0]).format.encoding == Encoding::kF16;
       ggml_tensor* blob = nullptr;
       if (has_inject && desc(2).format.encoding == Encoding::kAffine &&
-          !desc(2).format.params.fractional_offset) {
+          !desc(2).format.params.fractional_offset && !desc(2).format.params.signed_codes) {
         const auto& fmt = desc(2).format;
         HcInjectSpec spec{};
         spec.kind = HcInjectKind::kAffine;

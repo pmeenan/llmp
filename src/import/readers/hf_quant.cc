@@ -2400,6 +2400,70 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       o.part = PartRole::kBiases;
       o.experts = false;
     }
+    // Vision PTQ int8_symmetric (e.g. Muse Glimmer 1.5 INT4 shard 4):
+    // M.weight I8 [N, K] (signed [-127, 127]) + M.weight_scale F16 [N, K / group],
+    // decoded as int8(q) * scale without zero-point/bias part or widening (D-108).
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kWeight = ".weight";
+      if (!name.ends_with(kWeight) || name.size() <= kWeight.size()) continue;
+      if (tensors[i].dtype != "I8" || tensors[i].part != PartRole::kData) continue;
+      const std::string module(name.substr(0, name.size() - kWeight.size()));
+      const auto scale_idx = find(module + ".weight_scale");
+      if (!scale_idx) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric weight is missing its weight_scale companion",
+                            tensors[i], i);
+      }
+      if (find(module + ".weight_offset") || find(module + ".weight_min") ||
+          find(module + ".weight_zero_point") || find(module + ".weight_bias")) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric weight cannot carry an offset, min, zero, or bias part",
+                            tensors[i], i);
+      }
+      Tensor& w = tensors[i];
+      Tensor& s = tensors[*scale_idx];
+      if (w.dims.size() != 2 || s.dtype != "F16" || s.dims.size() != 2) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric parts must be I8 [N, K] and F16 [N, K/group]", w, i);
+      }
+      const std::uint64_t n = w.dims[0];
+      const std::uint64_t k = w.dims[1];
+      if (n == 0 || k == 0 || s.dims[0] != n || s.dims[1] == 0 || k % s.dims[1] != 0) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric scale shape disagrees with weight shape", w, i);
+      }
+      const std::uint64_t group = k / s.dims[1];
+      if (group == 0 || (group % 8) != 0 || group > 4096) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric inferred group_size must be a multiple of 8 up to 4096",
+                            w, i);
+      }
+      format::TensorFormat f{
+          .encoding = Encoding::kAffine,
+          .params = {.bits = 8,
+                     .group = static_cast<std::uint32_t>(group),
+                     .scale = format::AffineScale::kF16,
+                     .zero_point = true,
+                     .symmetric = true,
+                     .signed_codes = true},
+          .layout = format::Layout::kSplit,
+          .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+      };
+      const auto parts = format::PartsOf(f);
+      if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+          parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+        return RefuseTensor(Rule::kQuantization,
+                            "int8_symmetric part byte extents disagree with format", w, i);
+      }
+      w.format = f;
+      w.part = PartRole::kCodes;
+      w.experts = false;
+
+      s.format = f;
+      s.part = PartRole::kBlockScales;
+      s.experts = false;
+    }
     return {};
   }
 

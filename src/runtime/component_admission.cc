@@ -97,7 +97,8 @@ std::expected<void, std::string> internal::CheckInventory(const spec::Source& so
     number(std::to_underlying(f.params.scale));
     number((f.params.zero_point ? 1 : 0) | (f.params.f16_activations ? 2 : 0) |
            (f.params.fp4_inputs ? 4 : 0) | (f.params.fp8_inputs ? 8 : 0) |
-           (f.params.fractional_offset ? 16 : 0) | (f.params.i8_inputs ? 32 : 0));
+           (f.params.fractional_offset ? 16 : 0) | (f.params.i8_inputs ? 32 : 0) |
+           (f.params.signed_codes ? 64 : 0));
     for (std::uint8_t i = 0; i < f.shape.rank; ++i)
       hash.Update(std::to_string(f.shape.ne[i])).Update(",");
     hash.Update("\n");

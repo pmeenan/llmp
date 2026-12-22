@@ -53,10 +53,37 @@ std::expected<void, std::string> Visit(const spec::Stage& stage, const F& f) {
 
 bool Quantized(format::Encoding encoding) {
   return encoding == format::Encoding::kQ8_0 || encoding == format::Encoding::kQ4_0 ||
-         encoding == format::Encoding::kF8E4M3;
+         encoding == format::Encoding::kQ4_1 || encoding == format::Encoding::kF8E4M3 ||
+         encoding == format::Encoding::kNvfp4;
 }
 
-bool AcceptsKvCacheEncoding(const spec::ComponentRef& component, const ComponentDef& definition) {
+bool GlobalOnlyKvEncoding(format::Encoding encoding) {
+  return encoding == format::Encoding::kNvfp4 || encoding == format::Encoding::kQ4_1;
+}
+
+bool IsSlidingWindow(const spec::ComponentRef& component) {
+  if (const auto* w = component.Find("window"); w != nullptr) {
+    if (const auto* n = std::get_if<std::int64_t>(&w->value); n != nullptr && *n > 0) return true;
+  }
+  return false;
+}
+
+std::optional<std::size_t> FindUniqueTargetStage(const spec::ModelSpec& model) {
+  std::optional<std::size_t> target;
+  for (std::size_t i = 0; i < model.stages.size(); ++i) {
+    const auto role = model.stages[i].role;
+    if (role == spec::StageRole::kTarget) {
+      if (target.has_value()) return std::nullopt;
+      target = i;
+    } else if (role != spec::StageRole::kEncoder && role != spec::StageRole::kDrafter) {
+      return std::nullopt;
+    }
+  }
+  return target;
+}
+
+bool AcceptsKvCacheEncoding(const spec::ComponentRef& component, const ComponentDef& definition,
+                            format::Encoding encoding) {
   const bool has_kv_encoding = std::ranges::any_of(
       definition.params, [](const ParamSpec& p) { return p.name == "kv_encoding"; });
   if (!has_kv_encoding) return false;
@@ -72,6 +99,9 @@ bool AcceptsKvCacheEncoding(const spec::ComponentRef& component, const Component
         kind != nullptr && *kind == "injected")
       return false;
   }
+  // Hybrid 4-bit global KV encodings (nvfp4, q4_1) apply strictly to global
+  // attention layers (window == 0), leaving SWA layers at BF16/F16.
+  if (GlobalOnlyKvEncoding(encoding) && IsSlidingWindow(component)) return false;
   return true;
 }
 
@@ -81,7 +111,9 @@ std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name) {
   if (name == "f16") return format::Encoding::kF16;
   if (name == "q8_0") return format::Encoding::kQ8_0;
   if (name == "q4_0") return format::Encoding::kQ4_0;
+  if (name == "q4_1") return format::Encoding::kQ4_1;
   if (name == "fp8") return format::Encoding::kF8E4M3;
+  if (name == "nvfp4") return format::Encoding::kNvfp4;
   return std::nullopt;
 }
 
@@ -93,8 +125,12 @@ std::string_view KvCacheEncodingName(format::Encoding encoding) {
       return "q8_0";
     case format::Encoding::kQ4_0:
       return "q4_0";
+    case format::Encoding::kQ4_1:
+      return "q4_1";
     case format::Encoding::kF8E4M3:
       return "fp8";
+    case format::Encoding::kNvfp4:
+      return "nvfp4";
     default:
       return {};
   }
@@ -103,27 +139,39 @@ std::string_view KvCacheEncodingName(format::Encoding encoding) {
 std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::ModelSpec& model,
                                                                format::Encoding encoding) {
   if (encoding == format::Encoding::kF16) return 0;
-  if (!Quantized(encoding) || model.pipeline != spec::PipelineKind::kLlm || model.stages.empty() ||
-      model.stages.size() > 2 || model.stages.front().role != spec::StageRole::kTarget ||
-      !model.stages.front().reads.empty() ||
-      (model.stages.size() == 1 && !model.stages.front().taps.empty()))
-    return std::unexpected("KV encoding requires a single independent LLM target");
-  if (model.stages.size() == 2 && model.stages.back().role != spec::StageRole::kDrafter)
-    return std::unexpected("second stage must be a drafter");
-  for (const auto& stage : model.stages) {
+  const auto target_idx = FindUniqueTargetStage(model);
+  if (!Quantized(encoding) || model.pipeline != spec::PipelineKind::kLlm || !target_idx)
+    return std::unexpected("KV encoding requires a unique LLM target stage");
+  const auto& target = model.stages[*target_idx];
+  if (!target.reads.empty())
+    return std::unexpected("KV encoding target stage cannot read from another stage");
+  for (std::size_t i = 0; i < model.stages.size(); ++i) {
+    const auto& stage = model.stages[i];
+    if (i > *target_idx && stage.role == spec::StageRole::kEncoder)
+      return std::unexpected("encoder stages must precede the target stage");
+    if (i < *target_idx && stage.role == spec::StageRole::kDrafter)
+      return std::unexpected("drafter stages must follow the target stage");
     if (stage.layers.size() > kMaxStageLayers || stage.stream.streams > 4 ||
         !stage.heads.mtp.empty())
       return std::unexpected("KV source is outside the dense stage bounds");
   }
+  const bool has_drafter = std::ranges::any_of(
+      model.stages, [](const spec::Stage& s) { return s.role == spec::StageRole::kDrafter; });
+  if (!has_drafter && !target.taps.empty())
+    return std::unexpected("KV encoding requires a single independent LLM target");
   std::uint64_t bytes = kValidationBytes;
   std::size_t count = 0;
-  for (const auto& stage : model.stages) {
+  const bool target_only = GlobalOnlyKvEncoding(encoding);
+  for (std::size_t i = 0; i < model.stages.size(); ++i) {
+    const auto& stage = model.stages[i];
+    if (stage.role == spec::StageRole::kEncoder) continue;
+    if (target_only && i != *target_idx) continue;
     auto visited = Visit(
         stage,
         [&](const spec::ComponentRef& component, bool layer) -> std::expected<void, std::string> {
           const auto* definition = Find(component.kind, component.version);
           if (!definition) return std::unexpected("KV encoding encountered an unknown component");
-          if (AcceptsKvCacheEncoding(component, *definition)) {
+          if (AcceptsKvCacheEncoding(component, *definition, encoding)) {
             if (!layer || component.params.size() >= spec::kMaxParams ||
                 ++count > spec::kMaxComponents)
               return std::unexpected("KV parameter inventory exceeds the catalog bound");
@@ -137,7 +185,9 @@ std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::Model
         });
     if (!visited) return std::unexpected(visited.error());
   }
-  if (count == 0) return std::unexpected("KV source has no owned dense attention");
+  if (count == 0)
+    return std::unexpected(target_only ? "KV source has no global (window == 0) dense attention"
+                                       : "KV source has no owned dense attention");
   return bytes;
 }
 
@@ -160,8 +210,13 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
     }
     return {};
   }
+  const auto target_idx = *FindUniqueTargetStage(model);
+  const bool target_only = GlobalOnlyKvEncoding(encoding);
   const std::string_view name = KvCacheEncodingName(encoding);
-  for (const auto& stage : model.stages) {
+  for (std::size_t i = 0; i < model.stages.size(); ++i) {
+    const auto& stage = model.stages[i];
+    if (stage.role == spec::StageRole::kEncoder) continue;
+    if (target_only && i != target_idx) continue;
     const StageFacts facts{.width = stage.stream.width,
                            .context = stage.context,
                            .streams = stage.stream.streams,
@@ -171,7 +226,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
         [&](const spec::ComponentRef& component, bool layer) -> std::expected<void, std::string> {
           const auto* definition = Find(component.kind, component.version);
           if (!definition) return std::unexpected("KV encoding encountered an unknown component");
-          if (!AcceptsKvCacheEncoding(component, *definition)) {
+          if (!AcceptsKvCacheEncoding(component, *definition, encoding)) {
             return {};
           }
           // The catalog has bounded canonical parameters. Reject list inputs
@@ -198,14 +253,18 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
         });
     if (!checked) return checked;
   }
-  for (auto& stage : model.stages)
+  for (std::size_t i = 0; i < model.stages.size(); ++i) {
+    auto& stage = model.stages[i];
+    if (stage.role == spec::StageRole::kEncoder) continue;
+    if (target_only && i != target_idx) continue;
     for (auto& layer : stage.layers)
       for (auto& component : layer.components) {
         const auto* definition = Find(component.kind, component.version);
-        if (definition && AcceptsKvCacheEncoding(component, *definition)) {
+        if (definition && AcceptsKvCacheEncoding(component, *definition, encoding)) {
           SetEncoding(component, name);
         }
       }
+  }
   return {};
 }
 
@@ -309,7 +368,9 @@ spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model) {
         if (p.name == "state_encoding") return true;
         return p.name == "kv_encoding" && (p.value == spec::ParamValue(std::string("q8_0")) ||
                                            p.value == spec::ParamValue(std::string("q4_0")) ||
-                                           p.value == spec::ParamValue(std::string("fp8")));
+                                           p.value == spec::ParamValue(std::string("q4_1")) ||
+                                           p.value == spec::ParamValue(std::string("fp8")) ||
+                                           p.value == spec::ParamValue(std::string("nvfp4")));
       });
     });
   return source;

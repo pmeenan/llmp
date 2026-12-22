@@ -77,7 +77,7 @@ struct Indices {
 
 }  // namespace
 
-std::expected<Datum, std::string> DatumOf(const MetaValue& value, std::string_view key) {
+std::expected<Datum, std::string> DatumOf(const MetaValue& value, std::string_view /*key*/) {
   return std::visit(
       [&](const auto& item) -> std::expected<Datum, std::string> {
         using T = std::decay_t<decltype(item)>;
@@ -90,7 +90,7 @@ std::expected<Datum, std::string> DatumOf(const MetaValue& value, std::string_vi
         else if constexpr (std::is_same_v<T, std::vector<double>>)
           return Datum(std::span<const double>(item));
         else if constexpr (std::is_same_v<T, std::vector<std::string>>)
-          return Fail(std::format("source recipe value '{}' has an unsupported type", key));
+          return Datum(std::span<const std::string>(item));
         else
           return Datum(item);
       },
@@ -1332,6 +1332,14 @@ Status VerifyChecks(const spec::StageRecipe& recipe, std::span<const MetaEntry> 
         const auto* arr = std::get_if<std::vector<std::string>>(&it->value);
         ok = arr != nullptr && arr->size() == c.strings.size() &&
              std::ranges::equal(*arr, c.strings);
+        break;
+      }
+      case spec::RecipeCheck::Kind::kStringsIn: {
+        const auto* arr = std::get_if<std::vector<std::string>>(&it->value);
+        ok = arr != nullptr && !arr->empty() && !c.strings.empty() &&
+             std::ranges::all_of(*arr, [&](const std::string& entry) {
+               return std::ranges::find(c.strings, std::string_view(entry)) != c.strings.end();
+             });
         break;
       }
       case spec::RecipeCheck::Kind::kRepeatingStrings: {

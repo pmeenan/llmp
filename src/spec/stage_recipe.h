@@ -148,6 +148,7 @@ struct RecipeCheck {
     kString,
     kInts,
     kStrings,
+    kStringsIn,
     kRepeatingStrings,
     kIntProduct,
   };

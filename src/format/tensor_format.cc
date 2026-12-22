@@ -102,8 +102,8 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
     }
   } else {
     if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
-        p.symmetric || p.f16_activations || p.half_bit || p.codebook != Codebook::kNone ||
-        p.k_bits != 0 || p.ring_signs) {
+        p.symmetric || p.signed_codes || p.f16_activations || p.half_bit ||
+        p.codebook != Codebook::kNone || p.k_bits != 0 || p.ring_signs) {
       return std::unexpected(FormatError::kParams);
     }
     const auto* ci = FitqCodeInfoOf(p.fitq_code);
@@ -149,7 +149,7 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   }
   if (exl3_ring) {
     if (p.bits != 0 || p.scale != AffineScale::kNone || p.zero_point || p.symmetric ||
-        p.fractional_offset || p.i8_inputs || p.f16_activations || p.half_bit ||
+        p.fractional_offset || p.i8_inputs || p.signed_codes || p.f16_activations || p.half_bit ||
         p.codebook != Codebook::kMul1 || p.group < 16 || p.group > 1024 ||
         (p.group * p.k_bits) % 16 != 0 || (p.ring_signs && (p.group & (p.group - 1)) != 0)) {
       return std::unexpected(FormatError::kParams);
@@ -159,7 +159,7 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   const bool affine = f.encoding == Encoding::kAffine;
   if (!affine) {
     if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
-        p.symmetric || p.fractional_offset || p.i8_inputs || p.f16_activations) {
+        p.symmetric || p.fractional_offset || p.i8_inputs || p.signed_codes || p.f16_activations) {
       return std::unexpected(FormatError::kParams);
     }
     return {};
@@ -171,6 +171,10 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
     return std::unexpected(FormatError::kParams);
   }
   if (p.i8_inputs && !p.fractional_offset) {
+    return std::unexpected(FormatError::kParams);
+  }
+  if (p.signed_codes &&
+      (!p.zero_point || !p.symmetric || p.bits != 8 || p.fractional_offset || p.i8_inputs)) {
     return std::unexpected(FormatError::kParams);
   }
   // Groups of whole bytes of codes at every width, and whole groups a row.

@@ -111,9 +111,12 @@ constexpr bool IsSinglePartBlockOrDense(Layout layout) {
 }
 
 // Whether `layout` is one part of block structs (a row is K / block
-// consecutive blocks; today GGML's, kGgmlBlocks): what a block-decode cast
-// reads. The neutral graph asks this instead of naming the layout.
-constexpr bool IsBlockStructs(Layout layout) { return layout == Layout::kGgmlBlocks; }
+// consecutive blocks: GGML's kGgmlBlocks or kGgmlNvfp4Blocks): what a
+// block-decode cast reads. The neutral graph asks this instead of naming the
+// layout.
+constexpr bool IsBlockStructs(Layout layout) {
+  return layout == Layout::kGgmlBlocks || layout == Layout::kGgmlNvfp4Blocks;
+}
 
 // Whether `layout` is the trellis tiling (kExl3Tiles), whose codes, sign
 // vectors and codebook marker are separate arrays read through per-part

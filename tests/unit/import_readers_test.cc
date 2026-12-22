@@ -1043,5 +1043,60 @@ TEST_F(ScratchTest, FractionalQ4AndMxfp8ScaleInvImportCorrectlyAndRefuseBadParts
   EXPECT_FALSE(ReadCheckpoint(mx_dup).has_value());
 }
 
+TEST_F(ScratchTest, Int8SymmetricVisionPtqReadsAndRefusesMalformed) {
+  const auto find_t = [](const Checkpoint& c, std::string_view name) -> const Tensor* {
+    for (const auto& t : c.tensors) {
+      if (t.name == name) return &t;
+    }
+    return nullptr;
+  };
+  const auto ok_dir = dir_ / "int8_sym_ok";
+  Write(
+      ok_dir / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(ok_dir / "model.safetensors",
+        Shard({
+            E("model.vision_tower.layers.0.attn.v_proj.weight", "I8", {4, 64}),
+            E("model.vision_tower.layers.0.attn.v_proj.weight_scale", "F16", {4, 2}),
+        }));
+  const auto c_ok = ReadCheckpoint(ok_dir);
+  ASSERT_TRUE(c_ok.has_value()) << c_ok.error().ToString();
+  const auto* w = find_t(*c_ok, "model.vision_tower.layers.0.attn.v_proj.weight");
+  const auto* s = find_t(*c_ok, "model.vision_tower.layers.0.attn.v_proj.weight_scale");
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(s, nullptr);
+  EXPECT_EQ(w->format.encoding, format::Encoding::kAffine);
+  EXPECT_EQ(w->format.params.bits, 8U);
+  EXPECT_EQ(w->format.params.group, 32U);
+  EXPECT_EQ(w->format.params.scale, format::AffineScale::kF16);
+  EXPECT_TRUE(w->format.params.zero_point);
+  EXPECT_TRUE(w->format.params.symmetric);
+  EXPECT_TRUE(w->format.params.signed_codes);
+  EXPECT_EQ(w->part, format::PartRole::kCodes);
+  EXPECT_EQ(s->part, format::PartRole::kBlockScales);
+
+  // Missing weight_scale must be refused.
+  const auto bad_dir = dir_ / "int8_sym_missing_scale";
+  Write(
+      bad_dir / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(bad_dir / "model.safetensors",
+        Shard({E("model.vision_tower.layers.0.attn.v_proj.weight", "I8", {4, 64})}));
+  EXPECT_FALSE(ReadCheckpoint(bad_dir).has_value());
+
+  // Spurious weight_min companion must be refused.
+  const auto bad_min = dir_ / "int8_sym_with_min";
+  Write(
+      bad_min / "config.json",
+      R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})");
+  Write(bad_min / "model.safetensors",
+        Shard({
+            E("model.vision_tower.layers.0.attn.v_proj.weight", "I8", {4, 64}),
+            E("model.vision_tower.layers.0.attn.v_proj.weight_scale", "F16", {4, 2}),
+            E("model.vision_tower.layers.0.attn.v_proj.weight_min", "F16", {4, 2}),
+        }));
+  EXPECT_FALSE(ReadCheckpoint(bad_min).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::import

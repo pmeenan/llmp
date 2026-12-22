@@ -48,7 +48,9 @@ constexpr std::int64_t kKqStride = 256;    // FATTN_KQ_STRIDE
 // F16 scale: 2 bytes; block_mxfp4 with its E8M0 byte: 1).
 bool BlockStrides(const ggml_tensor* tensor) {
   const std::uint64_t block = ggml_type_size(tensor->type);
-  if (tensor->nb[0] != block || !Aligned(tensor, tensor->type == GGML_TYPE_MXFP4 ? 1 : 2)) {
+  const std::uint64_t align =
+      (tensor->type == GGML_TYPE_MXFP4 || tensor->type == GGML_TYPE_NVFP4) ? 1 : 2;
+  if (tensor->nb[0] != block || !Aligned(tensor, align)) {
     return false;
   }
   for (int i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -64,9 +66,15 @@ bool FitsInt32Bytes(const ggml_tensor* tensor) {
   return extent && *extent <= kInt32Max;
 }
 
+std::int64_t BlockValuesOf(ggml_type type) { return type == GGML_TYPE_NVFP4 ? 64 : kBlockValues; }
+
 }  // namespace
 
 bool KvQuantType(ggml_type type) { return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0; }
+bool KvStoreQuantType(ggml_type type) {
+  return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
+         type == GGML_TYPE_NVFP4;
+}
 
 std::string_view FlashAttnVecQuantName(ggml_type k_type) {
   switch (k_type) {
@@ -182,10 +190,11 @@ std::expected<void, KernelFailure> CheckSetRowsQuant(const ggml_tensor* node) {
   }
   const ggml_tensor* values = node->src[0];
   const ggml_tensor* ids = node->src[1];
-  if (!IsF32(values) || !KvQuantType(node->type) ||
+  if (!IsF32(values) || !KvStoreQuantType(node->type) ||
       (ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64)) {
     return Rejected(
-        "a quantizing set_rows stores F32 rows into Q8_0 or Q4_0 at I32 or I64 indices");
+        "a quantizing set_rows stores F32 rows into Q8_0, Q4_0, Q4_1, or NVFP4 at I32 or I64 "
+        "indices");
   }
   // The thread grid's extent, by checked arithmetic before anything below
   // forms a product of the shape.
@@ -198,7 +207,7 @@ std::expected<void, KernelFailure> CheckSetRowsQuant(const ggml_tensor* node) {
   }
   // ggml_set_rows's shape (ggml.c): a row of values per index, the ids'
   // channels and samples broadcast over the values'; rows of whole blocks.
-  if (values->ne[0] != node->ne[0] || values->ne[0] % kBlockValues != 0 ||
+  if (values->ne[0] != node->ne[0] || values->ne[0] % BlockValuesOf(node->type) != 0 ||
       values->ne[1] != ids->ne[0] || ids->ne[3] != 1 || values->ne[2] % ids->ne[1] != 0 ||
       values->ne[3] % ids->ne[2] != 0 || node->ne[2] != values->ne[2] ||
       node->ne[3] != values->ne[3]) {
@@ -225,9 +234,9 @@ std::expected<void, KernelFailure> CheckKvDecodeF16(const ggml_tensor* node) {
   // ggml_cpy's result is a view of its destination, src[1].
   const ggml_tensor* source = node->src[0];
   const ggml_tensor* destination = node->src[1];
-  if ((!KvQuantType(source->type) && source->type != GGML_TYPE_MXFP4) ||
+  if ((!KvStoreQuantType(source->type) && source->type != GGML_TYPE_MXFP4) ||
       destination->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F16) {
-    return Rejected("a block decode reads Q8_0, Q4_0 or MXFP4 into F16");
+    return Rejected("a block decode reads Q8_0, Q4_0, Q4_1, NVFP4, or MXFP4 into F16");
   }
   const auto count = detail::Product({source->ne[0], source->ne[1], source->ne[2], source->ne[3]});
   if (!count || *count > static_cast<std::uint64_t>(kInt32Max)) {
@@ -236,10 +245,10 @@ std::expected<void, KernelFailure> CheckKvDecodeF16(const ggml_tensor* node) {
   if (AnyEmpty({node, source, destination}) || !AllSane({node, source, destination})) {
     return Rejected("a block decode of an empty or unmeasurable tensor");
   }
-  if (source->ne[0] % kBlockValues != 0 || !ggml_are_same_shape(source, destination) ||
-      !ggml_is_contiguous(source) || !BlockStrides(source) || !Packed(destination) ||
-      !Aligned(destination, sizeof(ggml_fp16_t)) || node->view_src != destination ||
-      node->view_offs != 0 || node->data != destination->data ||
+  if (source->ne[0] % BlockValuesOf(source->type) != 0 ||
+      !ggml_are_same_shape(source, destination) || !ggml_is_contiguous(source) ||
+      !BlockStrides(source) || !Packed(destination) || !Aligned(destination, sizeof(ggml_fp16_t)) ||
+      node->view_src != destination || node->view_offs != 0 || node->data != destination->data ||
       !ggml_are_same_shape(node, destination) ||
       !std::equal(std::begin(node->nb), std::end(node->nb), std::begin(destination->nb))) {
     return Rejected(
@@ -298,7 +307,8 @@ std::expected<QuantStoreLaunchRecipe, KernelFailure> DescribeSetRowsQuantLaunch(
     const ggml_tensor* node = nodes[i];
     const ggml_tensor* values = node->src[0];
     const ggml_tensor* ids = node->src[1];
-    auto blocks = u32(values->ne[0] / kBlockValues);
+    const std::int64_t bv = BlockValuesOf(node->type);
+    auto blocks = u32(values->ne[0] / bv);
     auto rows = u32(values->ne[1]);
     auto planes = u32(values->ne[2]);
     auto ids_planes = u32(ids->ne[1]);
@@ -306,7 +316,7 @@ std::expected<QuantStoreLaunchRecipe, KernelFailure> DescribeSetRowsQuantLaunch(
     const std::int64_t element_count = ggml_nelements(values);
     if (element_count <= 0) return Rejected("quantized store has positive row geometry");
     const std::uint64_t total64 =
-        static_cast<std::uint64_t>(element_count) / static_cast<std::uint64_t>(kBlockValues);
+        static_cast<std::uint64_t>(element_count) / static_cast<std::uint64_t>(bv);
     if (!blocks || !rows || !planes || !ids_planes || !ids_batches || total64 == 0 ||
         total64 > UINT32_MAX) {
       return Rejected("quantized store geometry fits the kernel's integer descriptors");

@@ -592,7 +592,8 @@ base::Sha256Digest RankDataDigest(const RankData& data) {
                     (r.params.f16_activations ? ":f16" : "") +
                     (r.params.fp4_inputs ? ":fp4in" : "") + (r.params.fp8_inputs ? ":fp8in" : "") +
                     (r.params.fractional_offset ? ":foff" : "") +
-                    (r.params.i8_inputs ? ":i8in" : "") + (r.params.ring_signs ? ":rsigns" : ""));
+                    (r.params.i8_inputs ? ":i8in" : "") + (r.params.signed_codes ? ":s8" : "") +
+                    (r.params.ring_signs ? ":rsigns" : ""));
     Field(hash, ir::OpKeyName(r.op));
     Field(hash, std::format("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", r.arch, r.multiprocessors,
                             static_cast<unsigned>(r.encoding), static_cast<unsigned>(r.layout),

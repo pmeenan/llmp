@@ -19785,4 +19785,117 @@ TEST_F(DecodeGpuTest, Bf16GroupedPipeMatchesReferenceAndEdgeCases) {
     }
   }
 }
+
+TEST_F(DecodeGpuTest, SignedCodesAffineDequantAndVectorMatchReference) {
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kRowsOut = 32;
+  constexpr std::uint32_t kGroup = 32;
+  constexpr std::uint64_t kGroups = kK / kGroup;
+  std::vector<std::int8_t> codes(kRowsOut * kK);
+  constexpr std::array<std::int8_t, 5> kEdge{-128, -1, 0, 1, 127};
+  for (std::uint64_t i = 0; i < codes.size(); ++i) {
+    codes[i] = kEdge[(i * 7U + (i / kK)) % kEdge.size()];
+  }
+  std::vector<std::uint16_t> scales_h(kRowsOut * kGroups);
+  for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+    for (std::uint64_t g = 0; g < kGroups; ++g) {
+      scales_h[(r * kGroups) + g] =
+          ref::F32ToF16(0.0625f * static_cast<float>(1U + ((r + g * 3U) % 8U)));
+    }
+  }
+  std::vector<float> x_h(kK);
+  for (std::uint64_t i = 0; i < kK; ++i) {
+    x_h[i] = std::sin(0.17f * static_cast<float>(i)) + 0.1f;
+  }
+  const Buffer codes_dev(codes);
+  const Buffer scales_dev(scales_h);
+  const Buffer x_dev(x_h);
+  const format::TensorFormat f{
+      .encoding = Encoding::kAffine,
+      .params = {.bits = 8,
+                 .group = kGroup,
+                 .scale = format::AffineScale::kF16,
+                 .zero_point = true,
+                 .symmetric = true,
+                 .signed_codes = true},
+      .layout = Layout::kSplit,
+      .shape = format::ShapeOf(std::array<std::uint64_t, 2>{kK, kRowsOut}).value(),
+  };
+  const std::array parts{
+      decode::DevicePart{PartRole::kCodes, codes_dev.as<void>(), codes.size()},
+      decode::DevicePart{PartRole::kBlockScales, scales_dev.as<void>(),
+                         scales_h.size() * sizeof(std::uint16_t)},
+  };
+  const decode::Weight weight{.format = f, .parts = parts, .matrix = 0};
+  const auto op = decode::OperandOf(weight);
+  ASSERT_TRUE(op.has_value()) << op.error();
+
+  // 1. DequantRows into BF16 verifies exact signed int8 * scale decoding.
+  const Buffer out_bf16(kRowsOut * kK * sizeof(std::uint16_t));
+  auto dq = decode::LaunchDequantRows({.decoder = DecoderId::kAffineSplit,
+                                       .w = *op,
+                                       .first = 0,
+                                       .rows = static_cast<std::uint32_t>(kRowsOut),
+                                       .out = out_bf16.as<void>(),
+                                       .f16 = false},
+                                      nullptr);
+  ASSERT_TRUE(dq.has_value()) << dq.error();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto got_bf16 = out_bf16.Get<std::uint16_t>();
+  for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+    for (std::uint64_t col = 0; col < kK; ++col) {
+      const float s = ref::F16ToF32(scales_h[(r * kGroups) + (col / kGroup)]);
+      const float want = static_cast<float>(codes[(r * kK) + col]) * s;
+      const float got = ref::Bf16ToF32(got_bf16[(r * kK) + col]);
+      EXPECT_NEAR(got, want, 0.5F) << "r=" << r << " col=" << col;
+      if (std::abs(want) > 0.0f) {
+        EXPECT_NEAR(got / want, 1.0F, 1e-2F) << "r=" << r << " col=" << col;
+      }
+    }
+  }
+
+  // 2. RunVector (rows=1) and RunVector/kAuto (rows=2) match exact signed dot products.
+  std::vector<float> x2(2U * kK);
+  std::copy(x_h.begin(), x_h.end(), x2.begin());
+  std::copy(x_h.begin(), x_h.end(), x2.begin() + static_cast<std::ptrdiff_t>(kK));
+  const Buffer x2_dev(x2);
+  const Buffer y1_dev(kRowsOut * sizeof(float));
+  const Buffer y2_dev(2U * kRowsOut * sizeof(float));
+  auto r1 = decode::RunVector({.weight = weight,
+                               .first = 0,
+                               .outputs = kRowsOut,
+                               .x = x_dev.as<float>(),
+                               .rows = 1U,
+                               .x_stride = kK,
+                               .y = y1_dev.as<float>(),
+                               .y_stride = kRowsOut,
+                               .vector_path = decode::VectorPath::kAutoRows},
+                              nullptr);
+  ASSERT_TRUE(r1.has_value()) << r1.error();
+  auto r2 = decode::RunVector({.weight = weight,
+                               .first = 0,
+                               .outputs = kRowsOut,
+                               .x = x2_dev.as<float>(),
+                               .rows = 2U,
+                               .x_stride = kK,
+                               .y = y2_dev.as<float>(),
+                               .y_stride = kRowsOut,
+                               .vector_path = decode::VectorPath::kAuto},
+                              nullptr);
+  ASSERT_TRUE(r2.has_value()) << r2.error();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto y1 = y1_dev.Get<float>();
+  const auto y2 = y2_dev.Get<float>();
+  for (std::uint64_t r = 0; r < kRowsOut; ++r) {
+    double want = 0.0;
+    for (std::uint64_t col = 0; col < kK; ++col) {
+      const float s = ref::F16ToF32(scales_h[(r * kGroups) + (col / kGroup)]);
+      want += static_cast<double>(codes[(r * kK) + col]) * static_cast<double>(s) *
+              static_cast<double>(x_h[col]);
+    }
+    EXPECT_NEAR(y1[r], static_cast<float>(want), 5e-2F) << "vec row=" << r;
+    EXPECT_NEAR(y2[r], static_cast<float>(want), 5e-2F) << "mat row0=" << r;
+    EXPECT_NEAR(y2[kRowsOut + r], static_cast<float>(want), 5e-2F) << "mat row1=" << r;
+  }
+}
 }  // namespace

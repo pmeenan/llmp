@@ -57,6 +57,7 @@
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_dsv41.h"
 #include "spec/mappings/vision_inkling.h"
+#include "spec/mappings/vision_muse_glimmer.h"
 #include "spec/mappings/vision_qwen_omni.h"
 #include "spec/mappings/vision_radio.h"
 #include "spec/mappings/vision_siglip.h"
@@ -2039,6 +2040,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::VisionRadioMapping(),
                                  &mappings::VisionDsv41Mapping(),
                                  &mappings::VisionInklingMapping(),
+                                 &mappings::VisionMuseGlimmerMapping(),
                                  &mappings::VisionQwenOmniMapping(),
                                  &mappings::AudioClipMapping(),
                                  &mappings::AudioGemma4Mapping(),

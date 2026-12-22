@@ -296,11 +296,13 @@ std::expected<std::uint64_t, std::string> CellBytes(Encoding encoding, std::uint
   if (values == 0 || !shape) {
     return Refused("a cell holds no values");
   }
-  const format::TensorFormat cell{.encoding = encoding,
-                                  .layout = format::Info(encoding).quantized
-                                                ? format::Layout::kGgmlBlocks
-                                                : format::Layout::kDense,
-                                  .shape = *shape};
+  const format::TensorFormat cell{
+      .encoding = encoding,
+      .layout = encoding == Encoding::kNvfp4
+                    ? format::Layout::kGgmlNvfp4Blocks
+                    : (format::Info(encoding).quantized ? format::Layout::kGgmlBlocks
+                                                        : format::Layout::kDense),
+      .shape = *shape};
   const auto bytes = format::RowBytes(cell, format::PartRole::kData);
   if (!bytes) {
     return Refused(std::format("{} values of {}: {}", values, format::Info(encoding).name,
