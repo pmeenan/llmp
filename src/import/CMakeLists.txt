@@ -14,7 +14,7 @@ add_library(llmp_import STATIC
             engram_token_map.cc external_engram.cc
             stage_recipe.cc readers/diffusers.cc readers/exl3.cc readers/fitq.cc readers/fitq2.cc
             readers/gguf.cc readers/hf_quant.cc
-            readers/mlx.cc readers/pytorch_zip.cc readers/safetensors.cc)
+            readers/mlx.cc readers/pytorch_zip.cc readers/safetensors.cc readers/tfq6.cc)
 target_include_directories(llmp_import PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_import PUBLIC llmp_format llmp_spec llmp_artifact llmp_json llmp_base
                                   PRIVATE llmp_chat llmp_gguf llmp_components llmp_model llmp_platform llmp_warnings)

@@ -671,6 +671,39 @@ TEST(ComponentsDsv4Test, Csa2NoApeMatchesReferenceAndRefusesCrossLayerConsumer) 
   io.weights.resize(consumer->def->roles.size());
   auto ref = consumer->def->reference(io);
   EXPECT_FALSE(ref.has_value());
+
+  // Candidate pre-filter must refuse loudly (never silently ignore) when
+  // compressed_read exceeds candidate_topk_blocks * candidate_block_size.
+  auto cand_limited = MakeInstance(
+      Mqa("ring", 2,
+          {P("overlap", B(false)), P("indexer", B(true)), P("indexer_heads", I(kIndexHeads)),
+           P("index_dim", I(kIndexDim)), P("top_k", I(3)), P("q_post_norm", B(false)),
+           P("indexer_hadamard", B(false)), P("no_ape", B(true)), P("kv_source_layer", I(2)),
+           P("index_source_layer", I(2)), P("candidate_topk_blocks", I(1)),
+           P("candidate_block_size", I(2))}),
+      kFacts, Site::kLayer, 2, 1);
+  ASSERT_TRUE(cand_limited.has_value()) << cand_limited.error();
+  RefIO cand_io;
+  cand_io.instance = &*cand_limited;
+  cand_io.segments = {{.rows = 16, .past = 0, .read_cells = 16, .outputs = 1}};
+  cand_io.stream.assign(kFacts.width * 16, 0.0);
+  cand_io.state.resize(1);
+  cand_io.state[0].resize(7);
+  cand_io.state_cells.assign(cells.begin(), cells.end());
+  for (std::size_t ti = 0; ti < ostate.tensors.size(); ++ti) {
+    cand_io.state[0][ti].assign(
+        static_cast<std::size_t>(cells[ti] * (ostate.tensors[ti].cell_bytes / 2ULL)), 0.0);
+  }
+  cand_io.weights.resize(cand_limited->def->roles.size());
+  for (std::size_t ri = 0; ri < formats.size(); ++ri) {
+    if (formats[ri].shape.rank == 0) continue;
+    cand_io.weights[ri].assign(static_cast<std::size_t>(ir::Elements(formats[ri].shape)), 0.0F);
+  }
+  const auto cand_ref = cand_limited->def->reference(cand_io);
+  EXPECT_FALSE(cand_ref.has_value());
+  if (!cand_ref.has_value()) {
+    EXPECT_NE(cand_ref.error().find("candidate pre-filter"), std::string::npos);
+  }
 }
 
 TEST(ComponentsDsv4Test, CsaCompressorRingAllowsSixteenRowVerify) {
@@ -1692,6 +1725,220 @@ TEST(ComponentsDsv4Test, ATargetsStepInjectsItsFeaturesIntoItsDraftersRing) {
     EXPECT_LE(Gap(got, want), 2.0 / 1024) << "segment " << s;
     first += seg.rows;
   }
+}
+
+TEST(ComponentsDsv4Test, Csa2MultiLayerBuildStepSharesTopKWithDistinctWeights) {
+  // Real 2-layer BuildStep: layer 0 produces CSA2 KV & top-K indices,
+  // layer 1 consumes both with completely DISTINCT per-layer weights.
+  constexpr std::uint64_t kVocab = 8;
+  constexpr std::uint32_t kRows = 8;
+  auto make_mqa_ref = [](std::uint32_t layer, std::string_view pfx) {
+    auto r = Mqa("ring", 2,
+                 {P("placement", N("pre")), P("overlap", B(false)), P("indexer", B(true)),
+                  P("indexer_heads", I(kIndexHeads)), P("index_dim", I(kIndexDim)),
+                  P("top_k", I(3)), P("q_post_norm", B(false)), P("indexer_hadamard", B(false)),
+                  P("no_ape", B(true)), P("kv_source_layer", I(0)), P("index_source_layer", I(0))});
+    const auto bind = [&](std::string_view role) {
+      r.weights.push_back({.role = std::string(role), .tensor = std::format("{}.{}", pfx, role)});
+    };
+    bind("norm");
+    bind("q_a");
+    bind("q_norm");
+    bind("q_b");
+    bind("kv");
+    bind("kv_norm");
+    bind("sinks");
+    bind("out_a");
+    bind("out_b");
+    if (layer == 0) {
+      bind("comp_kv");
+      bind("comp_gate");
+      bind("comp_norm");
+      bind("idx_q");
+      bind("idx_proj");
+      bind("idx_kv");
+      bind("idx_norm");
+    }
+    return r;
+  };
+
+  spec::ModelSpec model_spec;
+  spec::Stage stage;
+  stage.role = spec::StageRole::kTarget;
+  stage.context = 64;
+  stage.stream.width = kFacts.width;
+  stage.embedding = spec::ComponentRef{
+      .kind = "embedding.token",
+      .weights = {{.role = "table", .tensor = "emb.weight"}},
+  };
+  stage.heads.final_norm = spec::ComponentRef{
+      .kind = "norm.rms",
+      .params = {P("eps", R(1e-6))},
+      .weights = {{.role = "weight", .tensor = "fn.weight"}},
+  };
+  stage.heads.output = spec::ComponentRef{
+      .kind = "head.linear",
+      .weights = {{.role = "weight", .tensor = "head.weight"}},
+  };
+  stage.layers.resize(2);
+  stage.layers[0].components.push_back(make_mqa_ref(0, "l0"));
+  stage.layers[1].components.push_back(make_mqa_ref(1, "l1"));
+  model_spec.stages.push_back(std::move(stage));
+
+  std::vector<BoundTensor> tensors;
+  auto push_t = [&](std::string name, format::TensorFormat fmt) {
+    tensors.push_back({.name = std::move(name), .format = fmt});
+  };
+  push_t("emb.weight", Matrix(Encoding::kF32, kFacts.width, kVocab));
+  push_t("head.weight", Matrix(Encoding::kF32, kFacts.width, kVocab));
+  push_t("fn.weight", Vector(kFacts.width));
+  const auto base_fmts = MqaFormats(Encoding::kF32, 1);
+  auto push_layer_tensors = [&](std::uint32_t layer, std::string_view pfx) {
+    auto add_role = [&](std::string_view role, format::TensorFormat fmt) {
+      push_t(std::format("{}.{}", pfx, role), fmt);
+    };
+    add_role("norm", Vector(kFacts.width));
+    add_role("q_a", base_fmts[0]);
+    add_role("q_norm", base_fmts[1]);
+    add_role("q_b", base_fmts[2]);
+    add_role("kv", base_fmts[3]);
+    add_role("kv_norm", base_fmts[4]);
+    add_role("sinks", base_fmts[5]);
+    add_role("out_a", base_fmts[6]);
+    add_role("out_b", base_fmts[7]);
+    if (layer == 0) {
+      add_role("comp_kv", base_fmts[8]);
+      add_role("comp_gate", base_fmts[9]);
+      add_role("comp_norm", base_fmts[11]);
+      add_role("idx_q", base_fmts[12]);
+      add_role("idx_proj", base_fmts[13]);
+      add_role("idx_kv", Matrix(Encoding::kF32, kHead, kIndexDim));
+      add_role("idx_norm", base_fmts[17]);
+    }
+  };
+  push_layer_tensors(0, "l0");
+  push_layer_tensors(1, "l1");
+
+  const std::array<std::span<const BoundTensor>, 1> artifacts{tensors};
+  auto layout = StageLayout(model_spec, 0, 64, 16);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const Bindings bindings{.tensors = tensors, .state = &*layout, .artifacts = artifacts};
+  const planner::StepShape shape{.segments = {Seg(0, kRows, 0, 64, 1)}};
+  auto step = BuildStep(model_spec, 0, shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+
+  // Exactly one kTopK op across both layers: layer 0 produces, layer 1 reuses.
+  const auto topk_count = std::ranges::count_if(
+      step->graph.nodes(), [](const ir::Node& n) { return n.key == ir::Primitive(ir::Op::kTopK); });
+  EXPECT_EQ(topk_count, 1);
+
+  auto exec = ref::Executor::Create(step->graph);
+  ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+  std::mt19937 rng(2026);
+  Bound bound;
+  BindWeights(*exec, *step, artifacts, model_spec, rng, bound);
+  ASSERT_NE(bound.weights.at("0/l0.q_a"), bound.weights.at("0/l1.q_a"));
+  for (const StepState& st : step->state) {
+    std::vector<float> zeros(ir::Elements(step->graph.tensor(st.tensor).shape()), 0.0F);
+    ASSERT_TRUE(exec->BindValues(st.tensor, zeros));
+  }
+  const std::vector<std::int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 0};
+  for (const StepInput& input : step->inputs) {
+    auto values = InputValues(input, shape, tokens);
+    ASSERT_TRUE(values.has_value()) << values.error();
+    ASSERT_TRUE(exec->BindInts(input.tensor, *values));
+  }
+  auto ran = exec->Run();
+  ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+  auto logits = exec->Values(step->logits);
+  ASSERT_TRUE(logits.has_value());
+  ASSERT_EQ(logits->size(), kVocab);
+  for (float v : *logits) EXPECT_TRUE(std::isfinite(v));
+
+  // Verify numerical equivalence against layer 0 + layer 1 Reference() with
+  // distinct per-layer weights and explicit publish/shared top-K callbacks.
+  auto instances = InstancesOf(model_spec, 0);
+  ASSERT_TRUE(instances.has_value()) << instances.error();
+  const auto& emb = bound.weights.at("0/emb.weight");
+  std::vector<double> stream(kRows * kFacts.width, 0.0);
+  for (std::uint32_t r = 0; r < kRows; ++r) {
+    for (std::uint64_t j = 0; j < kFacts.width; ++j) {
+      stream[(r * kFacts.width) + j] =
+          emb[(static_cast<std::size_t>(tokens[r]) * kFacts.width) + j];
+    }
+  }
+  auto load_role_weights = [&](const Instance& inst) {
+    std::vector<std::vector<float>> w(inst.def->roles.size());
+    for (const auto& wb : inst.ref->weights) {
+      for (std::size_t ri = 0; ri < inst.def->roles.size(); ++ri) {
+        if (inst.def->roles[ri].name == wb.role) {
+          w[ri] = bound.weights.at(std::format("0/{}", wb.tensor));
+        }
+      }
+    }
+    return w;
+  };
+  const auto& l0 = instances->layers[0][0];
+  const auto& l1 = instances->layers[1][0];
+  const auto l0_contract = l0.def->state(l0);
+  std::vector<std::uint64_t> cells(l0_contract.tensors.size(), 0);
+  for (std::size_t ti = 0; ti < layout->items.size(); ++ti) {
+    if (layout->items[ti].layer == 0) {
+      cells[layout->items[ti].tensor] = layout->items[ti].cells;
+    }
+  }
+  std::map<std::pair<std::int32_t, std::size_t>, std::vector<std::vector<std::int32_t>>> shared;
+  RefIO io0;
+  io0.instance = &l0;
+  io0.segments = {{.rows = kRows, .past = 0, .read_cells = 64}};
+  io0.stream = stream;
+  io0.weights = load_role_weights(l0);
+  io0.state_cells = cells;
+  io0.state.resize(1);
+  io0.state[0].resize(cells.size());
+  for (std::size_t ti = 0; ti < cells.size(); ++ti) {
+    io0.state[0][ti].assign(
+        static_cast<std::size_t>(cells[ti] * (l0_contract.tensors[ti].cell_bytes / 2ULL)), 0.0);
+  }
+  // Initialize F32 rings (tensors 2,3,5,6) to their actual F32 element count (safe upper bound).
+  io0.publish_index_ids = [&](std::int32_t layer, std::size_t seg,
+                              const std::vector<std::vector<std::int32_t>>& ids) {
+    shared[{layer, seg}] = ids;
+  };
+  ASSERT_TRUE(l0.def->reference(io0).has_value());
+
+  RefIO io1;
+  io1.instance = &l1;
+  io1.segments = io0.segments;
+  io1.stream = io0.stream;
+  io1.weights = load_role_weights(l1);
+  io1.state_cells = cells;
+  io1.state = io0.state;
+  io1.state[0][0].assign(io0.state[0][0].size(), 0.0);  // layer 1 owns its window KV ring
+  io1.shared_index_ids = [&](std::int32_t layer,
+                             std::size_t seg) -> const std::vector<std::vector<std::int32_t>>* {
+    const auto it = shared.find({layer, seg});
+    return it == shared.end() ? nullptr : &it->second;
+  };
+  ASSERT_TRUE(l1.def->reference(io1).has_value());
+
+  // Final RMS norm + linear head on the last row.
+  const auto& fn = bound.weights.at("0/fn.weight");
+  const auto& head = bound.weights.at("0/head.weight");
+  double sq = 0.0;
+  const std::size_t last = (kRows - 1U) * kFacts.width;
+  for (std::uint64_t j = 0; j < kFacts.width; ++j)
+    sq += io1.stream[last + j] * io1.stream[last + j];
+  const double rstd = 1.0 / std::sqrt((sq / static_cast<double>(kFacts.width)) + 1e-6);
+  std::vector<double> want_logits(kVocab, 0.0);
+  for (std::uint64_t v = 0; v < kVocab; ++v) {
+    double acc = 0.0;
+    for (std::uint64_t j = 0; j < kFacts.width; ++j) {
+      acc += (io1.stream[last + j] * rstd * fn[j]) * head[(v * kFacts.width) + j];
+    }
+    want_logits[v] = acc;
+  }
+  EXPECT_LE(Gap(*logits, want_logits), kTolerance);
 }
 
 }  // namespace

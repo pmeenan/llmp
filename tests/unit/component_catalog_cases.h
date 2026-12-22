@@ -814,6 +814,13 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {.residual = true, .side = 64}, {1}, Seg(0, 3, 0, 256, 3), {}, {{5, {-0.6F, 0.6F}}}, false,
       planner::Phase::kPrefill, 64);
 
+  // 24a. residual.engram v1 (DeepSeek-V4.1): unmasked and image-masked rows.
+  add("residual.engram", 1, Site::kLayer,
+      {.width = 32, .context = 4096, .streams = 4, .folds = GdnFolds()},
+      {P("clamp_value", R(1e-6)), P("eps", R(1e-6)), P("input", N("engram_side")),
+       P("input_width", I(16))},
+      {.residual = true, .side = 16, .image_mask = true}, {}, Seg(0, 3, 0, 256, 3));
+
   // 24b. residual.per_layer v1 (Gemma 4 E2B/E4B): layer 0's slice of a
   // three-layer side input.
   add("residual.per_layer", 1, Site::kLayer, {.width = 64, .context = 4096},
@@ -2420,6 +2427,14 @@ inline void RunCatalogTokenCpuCase(const CatalogTokenCase& tc) {
         random(input.tensor == graph->carry2_in ? io.carry2 : io.carry, 1.0F);
         continue;
       case InputKind::kSide:
+        if (input.tensor == graph->image_mask_in) {
+          const std::uint64_t n = ir::Elements(graph->step.graph.tensor(input.tensor).shape());
+          std::vector<float> mask(static_cast<std::size_t>(n), 0.0F);
+          for (std::size_t i = 0; i < mask.size(); ++i) mask[i] = (i % 2 == 1) ? 1.0F : 0.0F;
+          ASSERT_TRUE(exec->BindValues(input.tensor, mask));
+          io.image_mask.assign(mask.begin(), mask.end());
+          continue;
+        }
         random(io.side, 1.0F);
         continue;
       case InputKind::kFeatures:

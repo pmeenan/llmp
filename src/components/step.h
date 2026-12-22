@@ -471,11 +471,11 @@ struct SegmentRows {
   std::uint32_t read_cells = 0;
   std::uint32_t outputs = 0;
   std::optional<planner::Phase> origin_phase{};
-  bool embeds = false;   // planner::Segment::embeds
-  bool spans = false;    // planner::Segment::spans
-  bool sampled = false;  // planner::Segment::sampled
-  bool packed = false;   // planner::Segment::packed
-  bool decision = false;  // planner::Segment::decision
+  bool embeds = false;            // planner::Segment::embeds
+  bool spans = false;             // planner::Segment::spans
+  bool sampled = false;           // planner::Segment::sampled
+  bool packed = false;            // planner::Segment::packed
+  bool decision = false;          // planner::Segment::decision
   std::uint32_t label_count = 0;  // planner::Segment::label_count
 };
 // NOLINTEND(readability-redundant-member-init)
@@ -916,6 +916,8 @@ struct ComponentInputs {
   // The side input as integers (I32 [side, rows]: a token-hash side
   // input's expert ids) rather than F32.
   bool side_ids = false;
+  // Optional F32 [1, rows] image mask (0 = text, 1 = image/masked) bound via kSide.
+  bool image_mask = false;
   bool owner_products = false;
   MlaPrefill mla_prefill = MlaPrefill::kAbsorbed;
   std::uint32_t device_arch = 0;
@@ -931,6 +933,7 @@ struct ComponentGraph {
   ir::TensorId carry2_in{};
   ir::TensorId carry2_out{};
   ir::TensorId side_in{};
+  ir::TensorId image_mask_in{};
   std::vector<ir::TensorId> weights;  // by role; invalid where unused
 };
 std::expected<ComponentGraph, std::string> BuildComponent(

@@ -2409,6 +2409,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   auto& stateful = *bound_state;
 
   std::map<std::string, ir::TensorId, std::less<>> sides;
+  std::map<std::pair<std::int32_t, std::size_t>, ir::TensorId> shared_index_ids;
   struct Flow {
     ir::TensorId stream{};
     ir::TensorId residual{};
@@ -2448,32 +2449,39 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     // The output head's bound (StepOptions::vocabulary), the stage's own.
     const std::uint64_t vocabulary =
         instances->output && &in == &*instances->output ? options.vocabulary : 0;
-    Fragment f{.b = sb.b(),
-               .instance = in,
-               .step = ctx,
-               .stream = flow.stream,
-               .weight = [&](std::uint16_t role) -> ir::TensorId {
-                 base::Check(role < used.size() && used[role], "a fragment uses its roles");
-                 if (!leaves[role].valid()) {
-                   const auto& rf = *(*formats)[role];
-                   leaves[role] =
-                       sb.Weight(in, role, rf.format, rf.parts, owners[role], rf.experts);
-                 }
-                 return leaves[role];
-               },
-               .state = state,
-               .state_tensors = tensors,
-               .stream_needed = needed,
-               .narrow = narrow,
-               .narrowed = narrowed,
-               .vocabulary = vocabulary,
-               .residual = flow.residual,
-               .carry = flow.carry,
-               .carry2 = flow.carry2,
-               .pre_mix = flow.pre_mix,
-               .image_mask = flow.image_mask,
-               .side = side,
-               .carry_needed = carry_needed};
+    Fragment f{
+        .b = sb.b(),
+        .instance = in,
+        .step = ctx,
+        .stream = flow.stream,
+        .weight = [&](std::uint16_t role) -> ir::TensorId {
+          base::Check(role < used.size() && used[role], "a fragment uses its roles");
+          if (!leaves[role].valid()) {
+            const auto& rf = *(*formats)[role];
+            leaves[role] = sb.Weight(in, role, rf.format, rf.parts, owners[role], rf.experts);
+          }
+          return leaves[role];
+        },
+        .state = state,
+        .state_tensors = tensors,
+        .stream_needed = needed,
+        .narrow = narrow,
+        .narrowed = narrowed,
+        .vocabulary = vocabulary,
+        .residual = flow.residual,
+        .carry = flow.carry,
+        .carry2 = flow.carry2,
+        .pre_mix = flow.pre_mix,
+        .image_mask = flow.image_mask,
+        .publish_index_ids = [&](std::int32_t layer, std::size_t segment,
+                                 ir::TensorId ids) { shared_index_ids[{layer, segment}] = ids; },
+        .shared_index_ids =
+            [&](std::int32_t layer, std::size_t segment) {
+              const auto it = shared_index_ids.find({layer, segment});
+              return it == shared_index_ids.end() ? ir::TensorId{} : it->second;
+            },
+        .side = side,
+        .carry_needed = carry_needed};
     if (hook == nullptr) return Refused("spatial component has no token fragment");
     auto out = hook(f);
     if (!out) return std::unexpected(out.error());
@@ -2585,9 +2593,31 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       flow.stream = b.Add(flow.stream, b.GetRows(table, ctx.EmbedRows()));
     } else {
       ir::TensorId table = flow.stream;
-      for (std::size_t s = 0; s < ctx.segments().size(); ++s)
-        if (ctx.segments()[s].embeds) table = b.Concat(table, ctx.Embeds(s, width), 1);
-      flow.stream = b.GetRows(table, ctx.EmbedRows());
+      std::vector<std::uint64_t> embed_counts;
+      for (std::size_t s = 0; s < ctx.segments().size(); ++s) {
+        if (ctx.segments()[s].embeds) {
+          const ir::TensorId emb_s = ctx.Embeds(s, width);
+          table = b.Concat(table, emb_s, 1);
+          embed_counts.push_back(b.tensor(emb_s).ne(1));
+        }
+      }
+      const ir::TensorId embed_rows = ctx.EmbedRows();
+      flow.stream = b.GetRows(table, embed_rows);
+      const bool needs_image_mask = std::ranges::any_of(instances->layers, [](const auto& layer) {
+        return std::ranges::any_of(layer, [](const Instance& in) {
+          return in.def->kind == "residual.engram" ||
+                 (in.def->kind == "ffn.moe" && in.params.Flag("router_bias_vl"));
+        });
+      });
+      if (needs_image_mask) {
+        ir::TensorId mask_table =
+            b.Fill(ir::ShapeOf({1, ctx.rows()}), 0.0F, format::Encoding::kF32);
+        for (const std::uint64_t embed_count : embed_counts) {
+          mask_table = b.Concat(
+              mask_table, b.Fill(ir::ShapeOf({1, embed_count}), 1.0F, format::Encoding::kF32), 1);
+        }
+        flow.image_mask = b.GetRows(mask_table, embed_rows);
+      }
     }
   }
   // The side inputs, then the streams made from the embedding (unless it
@@ -2639,13 +2669,24 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         });
       });
   // Which components' output streams something reads: from the head back.
+  // Also track producer layers whose CSA2 top-K index ids are consumed by a
+  // live downstream layer so they execute with `stream_needed = true`.
   std::vector<std::vector<bool>> needed(instances->layers.size());
+  std::vector<bool> force_index_producer(instances->layers.size(), false);
   bool need = head || row_final_tap;
   for (std::size_t l = instances->layers.size(); l-- > 0;) {
-    need = need || layer_tap(l);
+    need = need || layer_tap(l) || force_index_producer[l];
     needed[l].resize(instances->layers[l].size());
     for (std::size_t c = instances->layers[l].size(); c-- > 0;) {
       needed[l][c] = need;
+      const Instance& in = instances->layers[l][c];
+      if (need && in.def->kind == "attention.mqa" && in.params.Flag("indexer") &&
+          in.params.Given("index_source_layer")) {
+        const std::int64_t src_l = in.params.Int("index_source_layer");
+        if (src_l >= 0 && static_cast<std::size_t>(src_l) < l) {
+          force_index_producer[static_cast<std::size_t>(src_l)] = true;
+        }
+      }
       if (stateful[l][c] && stateful[l][c]->writes) need = true;  // its writes read its input
     }
   }
@@ -3566,7 +3607,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
   if (auto declared = ctx.DeclareMasks(masks); !declared) return std::unexpected(declared.error());
   struct Ids {
     ir::TensorId stream_in, stream_out, residual_in, residual_out, carry_in, carry_out, carry2_in,
-        carry2_out, side_in;
+        carry2_out, side_in, image_mask_in;
   } out{};
   std::vector<ir::TensorId> weights(in.def->roles.size());
   sb.Begin(in);
@@ -3594,6 +3635,9 @@ std::expected<ComponentGraph, std::string> BuildComponent(
     out.side_in = input(inputs.side, 1, "side",
                         inputs.side_ids ? format::Encoding::kI32 : format::Encoding::kF32);
   }
+  if (inputs.image_mask) {
+    out.image_mask_in = input(1, 1, "image_mask");
+  }
   std::vector<ir::TensorId> state;
   if (!contract.tensors.empty()) state = sb.State(in, contract, 0, cells, {});
   Fragment f{.b = sb.b(),
@@ -3615,6 +3659,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
              .residual = out.residual_in,
              .carry = out.carry_in,
              .carry2 = out.carry2_in,
+             .image_mask = out.image_mask_in,
              .side = [&](std::string_view) -> ir::TensorId { return out.side_in; },
              .carry_needed = in.site != Site::kFinalNorm};
   if (in.def->emit == nullptr) return Refused("spatial component has no token fragment");
@@ -3655,7 +3700,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
        {std::pair{out.stream_in, InputKind::kStream},
         std::pair{out.residual_in, InputKind::kResidual},
         std::pair{out.carry_in, InputKind::kCarry}, std::pair{out.carry2_in, InputKind::kCarry},
-        std::pair{out.side_in, InputKind::kSide}}) {
+        std::pair{out.side_in, InputKind::kSide}, std::pair{out.image_mask_in, InputKind::kSide}}) {
     if (id.valid()) lone.push_back(StepInput{.tensor = id, .kind = kind});
   }
   step->inputs.insert(step->inputs.begin(), lone.begin(), lone.end());
@@ -3669,6 +3714,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
                         .carry2_in = out.carry2_in,
                         .carry2_out = out.carry2_out,
                         .side_in = out.side_in,
+                        .image_mask_in = out.image_mask_in,
                         .weights = std::move(weights)};
 }
 

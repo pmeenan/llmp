@@ -98,6 +98,9 @@ enum class Encoding : std::uint16_t {
   // code identity, row scale dtype, rotation block sizes, unit bits, and tile order
   // live in EncodingParams.
   kFitqTrellis,
+  // TFQ6 (TFP6 v6: zero-LUT pure-ALU IH-4 SWAR, 0.5..6.0 bpw mixed, A8 Hadamard;
+  // format/tfq6.h): rate_x2 (1..12) and optional A8 flag live in EncodingParams.
+  kTfq6,
 };
 
 // The parts a multi-part encoding stores: codes and their block scales, a
@@ -206,6 +209,9 @@ struct EncodingParams {
   std::uint32_t unit_bits = 0;
   bool fitq_input_major : 1 = false;
   bool fitq_a16_only : 1 = false;
+  // TFQ6 (kTfq6): rate_x2 in [1, 12] (0.5..6.0 bpw) and A8 Hadamard flag.
+  std::uint8_t tfq6_rate_x2 = 0;
+  bool tfq6_a8 : 1 = false;
   bool operator==(const EncodingParams&) const = default;
 };
 

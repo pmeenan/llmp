@@ -81,9 +81,10 @@ of the Independent JPEG Group. libjpeg-turbo is Copyright (C) 2009-2026
 D. R. Commander and others (The libjpeg-turbo Project), under the IJG
 License, the Modified (3-clause) BSD License and the zlib License.
 
-src/base/xxh3.h and src/base/xxh3.cc implement the XXH3 64-bit and 128-bit
-hashing algorithm (xxHash), Copyright (c) 2012-2026 Yann Collet, under the
-BSD 2-Clause License (LICENSES/BSD-2-Clause.txt; full notice in
+src/base/xxh3.h, src/base/xxh3.cc, and src/base/xxhash64.h implement the XXH3
+(64-bit and 128-bit) and XXH64 hashing algorithms (xxHash), Copyright (c)
+2012-2026 Yann Collet, under the BSD 2-Clause License
+(LICENSES/BSD-2-Clause.txt; full notice in
 packaging/notices/xxHash-BSD-2-Clause.txt).
 
 The optional media module (shipped by default) dynamically links FFmpeg 9.1
@@ -145,6 +146,16 @@ src/kernels/reference/decode_fitq.{h,cc}) derive cleanly from:
 - tpurtell/cuteafd (commit 5e86ad74ba0ead1f3d33fe447cf2769e7162e50b),
   FITQ 2.0 container contract under the MIT License (LICENSES/MIT.txt).
 No code, design, or data was copied or derived from mw00/project-maya.
+
+TFQ6 (`*.tffp6`, TFP6 v6 zero-LUT pure-ALU IH-4 SWAR, 0.5..6.0 bpw mixed, A8
+Hadamard) format constants, CPU reference decoder, conformance test vectors,
+and CUDA device primitives (src/format/tfq6.{h,cc}, src/import/readers/tfq6.{h,cc},
+src/kernels/reference/tfq6_ref.{h,cc}, src/kernels/decode/tfq6_common.cuh,
+src/kernels/decode/tfq6_moe.{h,cu}, tests/unit/tfq6_format_test.cc) derive from
+TensorFold (commit c1b50a18c, zig/src/core/tfq6_format.zig,
+zig/tests/hip/contract_tfq6_ref.zig, zig/kernels/cuda/tfq6_common.cuh, and
+zig/kernels/cuda/tfq6_moe.cuh), under the Apache License, Version 2.0
+(LICENSES/Apache-2.0.txt).
 
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

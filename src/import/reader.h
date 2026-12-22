@@ -46,6 +46,10 @@ struct ReadOptions {
   // When true, always stream-hash resolved external shards even when an
   // archive manifest already records their SHA-256.
   bool verify_external_sha256 = false;
+  // When true (default), stream-verify every tensor's seed-0 XXH64 checksum
+  // inside TFQ6 (`.tffp6`) shards. May be set false only for explicit
+  // header-only probes.
+  bool verify_tfq6_checksums = true;
   // Trusted external shard pins. When empty, external_engram selects strictly
   // between DeepSeek-V4.1 1214 and 1017 from explicit SHA-256 / source / config
   // provenance and refuses ambiguity.

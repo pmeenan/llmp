@@ -198,6 +198,7 @@ inline std::expected<format::TensorFormat, format::FormatError> AssembleParts(
     }
     case format::Layout::kExl3Tiles:
     case format::Layout::kFitqTiles:
+    case format::Layout::kTfq6Tiles:
     case format::Layout::kPermutedSplit:  // fixtures hold no act-order weights
       return std::unexpected(format::FormatError::kParts);
   }

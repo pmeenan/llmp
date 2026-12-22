@@ -20,6 +20,7 @@
 #include "import/readers/mlx.h"
 #include "import/readers/pytorch_zip.h"
 #include "import/readers/safetensors.h"
+#include "import/readers/tfq6.h"
 
 namespace llmp::import {
 namespace {
@@ -73,13 +74,14 @@ bool ClaimsKokoroDirectory(const std::filesystem::path& path) {
 // Any other directory: a Hugging Face checkpoint (config.json, safetensors).
 bool ClaimsSafetensors(const std::filesystem::path& path) { return IsDirectory(path); }
 
-constexpr std::array<ContainerReader, 12> kReaders = {{
+constexpr std::array<ContainerReader, 13> kReaders = {{
     {.container = "gguf", .claims = ClaimsGguf, .read = ReadGguf},
     {.container = "gguf",
      .claims = ClaimsConfiguredGgufDirectory,
      .read = ReadConfiguredGgufDirectory},
     {.container = "fitq", .claims = ClaimsFitq, .read = ReadFitq},
     {.container = "fitq", .claims = ClaimsFitq2, .read = ReadFitq2},
+    {.container = "tfq6", .claims = ClaimsTfq6, .read = ReadTfq6},
     {.container = "pytorch_zip", .claims = ClaimsPytorchZipFile, .read = ReadPytorchZipFile},
     {.container = "pytorch_zip", .claims = ClaimsKokoroDirectory, .read = ReadKokoroDirectory},
     {.container = "diffusers", .claims = ClaimsDiffusers, .read = ReadDiffusers},
@@ -127,13 +129,16 @@ std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& pat
     if (reader.container == "exl3") {
       return ReadExl3(path, options);
     }
+    if (reader.container == "tfq6") {
+      return ReadTfq6(path, options);
+    }
     if (reader.container == "safetensors") {
       return ReadSafetensors(path, options);
     }
     if (options.engram_path.has_value()) {
-      return std::unexpected(
-          Error{.rule = Rule::kConfig,
-                .reason = "--engram is only supported for safetensors and exl3 checkpoints"});
+      return std::unexpected(Error{
+          .rule = Rule::kConfig,
+          .reason = "--engram is only supported for safetensors, exl3, and tfq6 checkpoints"});
     }
     return reader.read(path);
   }

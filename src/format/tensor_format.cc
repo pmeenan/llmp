@@ -14,6 +14,7 @@
 #include "base/check.h"
 #include "format/encoding.h"
 #include "format/layout.h"
+#include "format/tfq6.h"
 
 namespace llmp::format {
 namespace {
@@ -92,6 +93,32 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   }
   if (p.mla_fp8_split && (f.encoding != Encoding::kF8E4M3 || f.layout != Layout::kDense)) {
     return std::unexpected(FormatError::kParams);
+  }
+  const bool is_tfq6 = f.encoding == Encoding::kTfq6;
+  if (!is_tfq6) {
+    if (p.tfq6_rate_x2 != 0 || p.tfq6_a8) {
+      return std::unexpected(FormatError::kParams);
+    }
+  } else {
+    if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
+        p.symmetric || p.fractional_offset || p.i8_inputs || p.signed_codes || p.f16_activations ||
+        p.half_bit || p.codebook != Codebook::kNone || p.k_bits != 0 || p.ring_signs ||
+        p.tensor_scale || p.fp4_inputs || p.fp8_inputs || p.mla_fp8_split ||
+        p.fitq_code != FitqCode::kNone || p.fitq_scale != AffineScale::kNone || p.rot_in != 0 ||
+        p.rot_out != 0 || p.fitq_a8_block_size != 0 || p.unit_bits != 0 || p.fitq_input_major ||
+        p.fitq_a16_only) {
+      return std::unexpected(FormatError::kParams);
+    }
+    if (f.layout != Layout::kTfq6Tiles) {
+      return std::unexpected(FormatError::kLayout);
+    }
+    if (f.shape.rank < 2 || f.shape.rank > 4) {
+      return std::unexpected(FormatError::kShape);
+    }
+    if (!Tfq6ValidRateX2(p.tfq6_rate_x2)) {
+      return std::unexpected(FormatError::kParams);
+    }
+    return {};
   }
   const bool is_fitq = f.encoding == Encoding::kFitqTrellis;
   if (!is_fitq) {
@@ -228,6 +255,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
       return info.id == Encoding::kAffine;
     case Layout::kFitqTiles:
       return info.id == Encoding::kFitqTrellis;
+    case Layout::kTfq6Tiles:
+      return info.id == Encoding::kTfq6;
   }
   return false;
 }
@@ -406,6 +435,26 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         if (!sbytes) return std::unexpected(FormatError::kOverflow);
         ok = add(PartRole::kOutputSigns, *sbytes);
       }
+      break;
+    }
+    case Layout::kTfq6Tiles: {
+      if (k % 128 != 0 || n % 128 != 0) {
+        return std::unexpected(FormatError::kBlock);
+      }
+      if (k > 0xFFFFFFFFULL || n > 0xFFFFFFFFULL) {
+        return std::unexpected(FormatError::kOverflow);
+      }
+      const auto wbytes = Tfq6TensorWeightBytes(
+          static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k), f.params.tfq6_rate_x2);
+      const auto nscales =
+          Tfq6MatScales(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
+      if (!wbytes || !nscales) {
+        return std::unexpected(FormatError::kOverflow);
+      }
+      ok = add(PartRole::kCodes, *wbytes);
+      if (ok) ok = add(PartRole::kBlockScales, Mul(*nscales, 2ULL));
+      if (ok) ok = add(PartRole::kInputSigns, Mul(k, 2ULL));
+      if (ok) ok = add(PartRole::kOutputSigns, Mul(n, 2ULL));
       break;
     }
   }
@@ -618,6 +667,7 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
       return std::unexpected(FormatError::kLayout);
     case Layout::kExl3Tiles:
     case Layout::kFitqTiles:
+    case Layout::kTfq6Tiles:
       return std::unexpected(FormatError::kLayout);
   }
   return std::unexpected(FormatError::kUnknown);

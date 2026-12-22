@@ -60,6 +60,12 @@ constexpr std::array kFitqParts = {
     PartSpec{.role = PartRole::kInputSigns, .element = Encoding::kU32, .required = false},
     PartSpec{.role = PartRole::kOutputSigns, .element = Encoding::kU32, .required = false},
 };
+constexpr std::array kTfq6Parts = {
+    PartSpec{.role = PartRole::kCodes, .element = Encoding::kU32, .required = true},
+    PartSpec{.role = PartRole::kBlockScales, .element = Encoding::kF16, .required = true},
+    PartSpec{.role = PartRole::kInputSigns, .element = Encoding::kF16, .required = true},
+    PartSpec{.role = PartRole::kOutputSigns, .element = Encoding::kF16, .required = true},
+};
 
 constexpr EncodingInfo Dense(Encoding id, std::string_view name, std::uint32_t bits, bool floating,
                              std::optional<std::uint32_t> ggml = std::nullopt) {
@@ -214,6 +220,14 @@ constexpr std::array kEncodings = {
                  .floating = false,
                  .parts = kFitqParts,
                  .ggml = std::nullopt},
+    EncodingInfo{.id = Encoding::kTfq6,
+                 .name = "tfq6",
+                 .block_elements = 128,
+                 .element_bits = 0,
+                 .quantized = true,
+                 .floating = false,
+                 .parts = kTfq6Parts,
+                 .ggml = std::nullopt},
 };
 
 constexpr bool InEnumOrder() {
@@ -222,7 +236,7 @@ constexpr bool InEnumOrder() {
       return false;
     }
   }
-  return kEncodings.back().id == Encoding::kFitqTrellis;
+  return kEncodings.back().id == Encoding::kTfq6;
 }
 static_assert(InEnumOrder(), "the table lists every encoding in enum order");
 

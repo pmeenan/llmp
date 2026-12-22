@@ -134,7 +134,7 @@ IN_TREE_UNITS = {
     },
     "xxh3": {
         "files": ("src/base/xxh3.cc",),
-        "headers": ("src/base/xxh3.h",),
+        "headers": ("src/base/xxh3.h", "src/base/xxhash64.h"),
         "name": "xxHash (XXH3)",
         "version": "XXH3 64-bit / 128-bit algorithm",
         "license": "BSD-2-Clause",

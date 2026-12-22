@@ -373,7 +373,10 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
   const ir::TensorId query = grouped(f.residual, kNormQuery);
   const ir::TensorId s =
       b.Scale(b.SumRows(b.Mul(key, query)), 1.0F / std::sqrt(static_cast<float>(d.width)));
-  const ir::TensorId sign = b.Unary(s, ir::UnaryFn::kSgn);
+  // Match `copysign(sqrt(max(|s|, clamp_v)), s)` at `s == +0.0`: `kSgn(0) == 0`,
+  // so `kSgn(kSgn(s) + 0.5)` maps `s >= 0 -> +1` and `s < 0 -> -1`.
+  const ir::TensorId sign =
+      b.Unary(b.Scale(b.Unary(s, ir::UnaryFn::kSgn), 1.0F, 0.5F), ir::UnaryFn::kSgn);
   const ir::TensorId magnitude =
       b.Unary(b.Clamp(b.Unary(s, ir::UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
               ir::UnaryFn::kSqrt);
@@ -810,9 +813,55 @@ std::expected<std::vector<RoleShape>, std::string> EngramShapes(const Instance& 
                                 Role(kEngramWkv, {in_w, (1ULL + hc) * w})};
 }
 
-std::expected<FragmentOut, std::string> EngramEmit(Fragment& /*f*/) {
-  return std::unexpected(
-      "residual.engram IR lowering awaits E3/E4 fused engram_gate_add op wiring");
+std::expected<FragmentOut, std::string> EngramEmit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const std::uint64_t w = in.stage.width;
+  const std::uint64_t hc = in.stage.streams;
+  if (w == 0 || hc == 0) {
+    return std::unexpected("residual.engram requires positive stage width/streams");
+  }
+  const ir::TensorId emb = f.Side(EngramInput(in));
+  if (!emb.valid() || !f.residual.valid()) {
+    return std::unexpected("residual.engram requires both residual streams and side input");
+  }
+  const std::uint64_t rows = f.step.rows();
+  const auto eps = static_cast<float>(in.params.Real("eps"));
+  const auto clamp_v = static_cast<float>(in.params.Real("clamp_value"));
+  F32Parameters<kEngramRoles.size()> parameters(f);
+
+  const ir::TensorId kv = b.MatMul(f.Weight(kEngramWkv), emb);  // [(1 + hc) * w, rows]
+  const ir::TensorDesc kvd = Desc(b, kv);
+  const format::Shape key_sh = Shape({w, hc, rows});
+  const ir::TensorId key =
+      b.View(kv, key_sh, {kvd.nb[0], kvd.nb[0] * w, kvd.nb[1], kvd.nb[1] * rows}, 0);
+  const format::Shape val_sh = Shape({w, 1, rows});
+  const ir::TensorId value = b.View(
+      kv, val_sh, {kvd.nb[0], kvd.nb[0] * w, kvd.nb[1], kvd.nb[1] * rows}, kvd.nb[0] * hc * w);
+  const ir::TensorId v3 = b.Repeat(value, Shape({w, hc, rows}));
+
+  const ir::TensorId h_norm = b.RmsNorm(b.Reshape(f.residual, Shape({w, hc, rows})), eps);
+  const ir::TensorId k_norm = b.RmsNorm(key, eps);
+  const ir::TensorId qw = b.Reshape(parameters.Get(kEngramQ), Shape({w, hc, 1}));
+  const ir::TensorId kw = b.Reshape(parameters.Get(kEngramK), Shape({w, hc, 1}));
+  const ir::TensorId wt = b.Mul(qw, kw);
+  const ir::TensorId s =
+      b.Scale(b.SumRows(b.Mul(b.Mul(h_norm, wt), k_norm)), 1.0F / std::sqrt(static_cast<float>(w)));
+  // Match `copysign(sqrt(max(|s|, clamp_v)), s)` at `s == +0.0`: `kSgn(0) == 0`,
+  // so `kSgn(kSgn(s) + 0.5)` maps `s >= 0 -> +1` and `s < 0 -> -1`.
+  const ir::TensorId sign =
+      b.Unary(b.Scale(b.Unary(s, ir::UnaryFn::kSgn), 1.0F, 0.5F), ir::UnaryFn::kSgn);
+  const ir::TensorId mag = b.Unary(
+      b.Clamp(b.Unary(s, ir::UnaryFn::kAbs), clamp_v, std::numeric_limits<float>::infinity()),
+      ir::UnaryFn::kSqrt);
+  ir::TensorId gate = b.Unary(b.Mul(sign, mag), ir::UnaryFn::kSigmoid);
+  if (f.image_mask.valid()) {
+    // Zero gate on image/masked rows (`image_mask == 1` -> `keep == 0`).
+    const ir::TensorId keep = b.Scale(b.Reshape(f.image_mask, Shape({1, 1, rows})), -1.0F, 1.0F);
+    gate = b.Mul(gate, keep);
+  }
+  const ir::TensorId out = b.Add(f.residual, b.Mul(v3, gate));
+  return FragmentOut{.residual = out};
 }
 
 std::expected<void, std::string> EngramReference(RefIO& io) {
@@ -832,6 +881,7 @@ std::expected<void, std::string> EngramReference(RefIO& io) {
   const auto& wkv = io.weights.at(kEngramWkv);
   const std::uint64_t kv_rows = (1ULL + hc) * w;
   for (std::uint64_t r = 0; r < rows; ++r) {
+    const bool masked = r < io.image_mask.size() && io.image_mask[r] >= 0.5;
     std::vector<double> kv(kv_rows, 0.0);
     for (std::uint64_t o = 0; o < kv_rows; ++o) {
       double acc = 0.0;
@@ -841,25 +891,29 @@ std::expected<void, std::string> EngramReference(RefIO& io) {
       kv[o] = acc;
     }
     for (std::uint64_t c = 0; c < hc; ++c) {
-      double sq_h = 0.0;
-      double sq_k = 0.0;
-      double dot = 0.0;
+      double gate = 0.0;
       const std::uint64_t h_base = ((r * hc) + c) * w;
-      const std::uint64_t k_base = c * w;
-      const std::uint64_t w_base = c * w;
-      for (std::uint64_t i = 0; i < w; ++i) {
-        const double hv = io.residual[h_base + i];
-        const double k_val = kv[k_base + i];
-        const double wt = static_cast<double>(qw[w_base + i]) * static_cast<double>(kw[w_base + i]);
-        sq_h += hv * hv;
-        sq_k += k_val * k_val;
-        dot += hv * wt * k_val;
+      if (!masked) {
+        double sq_h = 0.0;
+        double sq_k = 0.0;
+        double dot = 0.0;
+        const std::uint64_t k_base = c * w;
+        const std::uint64_t w_base = c * w;
+        for (std::uint64_t i = 0; i < w; ++i) {
+          const double hv = io.residual[h_base + i];
+          const double k_val = kv[k_base + i];
+          const double wt =
+              static_cast<double>(qw[w_base + i]) * static_cast<double>(kw[w_base + i]);
+          sq_h += hv * hv;
+          sq_k += k_val * k_val;
+          dot += hv * wt * k_val;
+        }
+        const double rstd = (1.0 / std::sqrt((sq_h / static_cast<double>(w)) + eps)) *
+                            (1.0 / std::sqrt((sq_k / static_cast<double>(w)) + eps));
+        const double s = dot * rstd * inv_sqrt_w;
+        const double signed_sqrt = std::copysign(std::sqrt(std::max(std::fabs(s), clamp_v)), s);
+        gate = 1.0 / (1.0 + std::exp(-signed_sqrt));
       }
-      const double rstd = (1.0 / std::sqrt((sq_h / static_cast<double>(w)) + eps)) *
-                          (1.0 / std::sqrt((sq_k / static_cast<double>(w)) + eps));
-      const double s = dot * rstd * inv_sqrt_w;
-      const double signed_sqrt = std::copysign(std::sqrt(std::max(std::fabs(s), clamp_v)), s);
-      const double gate = 1.0 / (1.0 + std::exp(-signed_sqrt));
       for (std::uint64_t i = 0; i < w; ++i) {
         io.residual[h_base + i] += gate * kv[(hc * w) + i];
       }

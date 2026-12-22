@@ -389,6 +389,12 @@ struct Fragment {
   // by modality-aware routing (e.g. DeepSeek-V4.1 `router_bias_vl`) without
   // aliasing `carry` (which carries `hc.mix` post weights to `hc.combine`).
   ir::TensorId image_mask{};
+  // Cross-layer CSA2 top-K index sharing: producer layers publish their
+  // selected cell IDs (`I32 [top, rows]`); consumer layers with
+  // `index_source_layer != self` read them directly.
+  std::function<void(std::int32_t layer, std::size_t segment, ir::TensorId ids)>
+      publish_index_ids{};
+  std::function<ir::TensorId(std::int32_t layer, std::size_t segment)> shared_index_ids{};
   // The stage's side inputs by name (made after the embedding, in name
   // order); invalid for a name the stage has not.
   std::function<ir::TensorId(std::string_view name)> side{};
@@ -467,6 +473,14 @@ struct RefIO {
   std::vector<double> carry2{};
   std::vector<double> pre_mix{};
   std::vector<double> image_mask{};
+  // Optional cross-layer CSA2 top-K index sharing for CPU reference runs:
+  // producer publishes selected cell IDs [row][idx]; consumer retrieves them.
+  std::function<void(std::int32_t layer, std::size_t segment,
+                     const std::vector<std::vector<std::int32_t>>& ids)>
+      publish_index_ids{};
+  std::function<const std::vector<std::vector<std::int32_t>>*(std::int32_t layer,
+                                                              std::size_t segment)>
+      shared_index_ids{};
   std::vector<double> side{};
   std::vector<std::int64_t> side_rows{};
   // A side input of integers (a token-hash side input's expert ids,

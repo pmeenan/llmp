@@ -238,7 +238,8 @@ inline bool MaySharePayload(const Tensor& a, const Tensor& b) {
     return t.affine_pack && t.affine_pack->kind == AffinePackKind::kTransposePlanes;
   };
   const auto fitq_in_signs = [](const Tensor& t) {
-    return t.format.encoding == format::Encoding::kFitqTrellis &&
+    return (t.format.encoding == format::Encoding::kFitqTrellis ||
+            t.format.encoding == format::Encoding::kTfq6) &&
            t.part == format::PartRole::kInputSigns;
   };
   const auto fp8_shared_scale = [](const Tensor& t) {

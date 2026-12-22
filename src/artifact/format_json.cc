@@ -21,6 +21,7 @@
 #include "format/fitq.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "format/tfq6.h"
 
 namespace llmp::artifact {
 namespace {
@@ -121,6 +122,10 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
       p.unit_bits = static_cast<std::uint32_t>(*n);
+    } else if (key == "tfq6_rate_x2") {
+      auto n = Positive(value, static_cast<std::int64_t>(format::kTfq6MaxRateX2));
+      if (!n) return std::unexpected(n.error());
+      p.tfq6_rate_x2 = static_cast<std::uint8_t>(*n);
     } else if (key == "fitq_code") {
       if (!value.is_string()) {
         return Fail(Rule::kSchema, "format.params value");
@@ -143,7 +148,7 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
                key == "fractional_offset" || key == "i8_inputs" || key == "signed_codes" ||
                key == "half_bit" || key == "ring_signs" || key == "f16_activations" ||
                key == "fp4_inputs" || key == "fp8_inputs" || key == "fitq_input_major" ||
-               key == "fitq_a16_only") {
+               key == "fitq_a16_only" || key == "tfq6_a8") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
@@ -170,6 +175,8 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
         p.fitq_input_major = true;
       } else if (key == "fitq_a16_only") {
         p.fitq_a16_only = true;
+      } else if (key == "tfq6_a8") {
+        p.tfq6_a8 = true;
       } else if (key == "tensor_scale") {
         p.tensor_scale = true;
       } else {
@@ -372,6 +379,14 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.tensor_scale) {
     key("tensor_scale");
     out += "true";
+  }
+  if (p.tfq6_a8) {
+    key("tfq6_a8");
+    out += "true";
+  }
+  if (p.tfq6_rate_x2 != 0) {
+    key("tfq6_rate_x2");
+    out += std::to_string(p.tfq6_rate_x2);
   }
   if (p.unit_bits != 0) {
     key("unit_bits");

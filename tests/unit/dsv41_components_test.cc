@@ -45,6 +45,7 @@
 #include "import/normalize.h"
 #include "import/reader.h"
 #include "import/readers/hf_quant.h"
+#include "import/readers/safetensors.h"
 #include "import/stage_recipe.h"
 #include "import/transforms.h"
 #include "ir/builder.h"
@@ -570,8 +571,11 @@ TEST(Dsv41ComponentsTest, RealCheckpointNormalizeSynthesizeAndInstances) {
     GTEST_SKIP() << "DeepSeek-V4.1-Flash-1214 checkpoint archive absent";
   }
 
+  // Read the non-MoE safetensors shards directly here (TFQ6 directory
+  // ReadCheckpoint routes through ReadTfq6, which returns container="tfq6" and
+  // is tested by RealCheckpointVisionRecipeExpands + Tfq6FormatTest).
   import::ReadOptions opts{.archive_roots = {"/mnt/llm/checkpoints"}};
-  auto ckpt = import::ReadCheckpoint(tfq_root, opts);
+  auto ckpt = import::ReadSafetensors(tfq_root, opts);
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
 
   // Append the official DeepSeek-V4.1 MXFP4 routed expert headers for layers
@@ -672,7 +676,12 @@ TEST(Dsv41ComponentsTest, RealCheckpointVisionRecipeExpands) {
     GTEST_SKIP() << "DeepSeek-V4.1-Flash-1214 checkpoint archive absent";
   }
 
-  import::ReadOptions opts{.archive_roots = {"/mnt/llm/checkpoints"}};
+  // Read through ReadCheckpoint -> ReadTfq6 (validating all 40 .tffp6 headers
+  // + delegating non-MoE Vision tensors from safetensors shards). Skip full
+  // 73.5 GiB NAS XXH64 payload hashing in this vision-recipe test; full real
+  // shard XXH64 verification is covered by Tfq6FormatTest.
+  import::ReadOptions opts{.archive_roots = {"/mnt/llm/checkpoints"},
+                           .verify_tfq6_checksums = false};
   auto ckpt = import::ReadCheckpoint(tfq_root, opts);
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
 
@@ -696,6 +705,150 @@ TEST(Dsv41ComponentsTest, RealCheckpointVisionRecipeExpands) {
   EXPECT_EQ(expanded->tensors.size(), vis_tensors.size());
   EXPECT_EQ(expanded->stage.role, spec::StageRole::kEncoder);
   EXPECT_EQ(expanded->stage.name, "vision");
+}
+
+TEST(Dsv41ComponentsTest, EngramReferenceRespectsImageMask) {
+  constexpr std::uint64_t kW = 4;
+  constexpr std::uint64_t kHc = 2;
+  constexpr std::uint64_t kInW = 3;
+  const spec::ComponentRef ref{
+      .kind = "residual.engram",
+      .params = {spec::Param{.name = "input", .value = std::string("engram_side_1")},
+                 spec::Param{.name = "input_width", .value = static_cast<std::int64_t>(kInW)},
+                 spec::Param{.name = "eps", .value = 1e-20},
+                 spec::Param{.name = "clamp_value", .value = 1e-6}}};
+  const components::StageFacts stage{.width = kW, .context = 128, .streams = kHc};
+  auto inst = components::MakeInstance(ref, stage, components::Site::kLayer, 1, 0);
+  ASSERT_TRUE(inst.has_value()) << inst.error();
+  ASSERT_NE(inst->def->reference, nullptr);
+
+  components::RefIO io;
+  io.instance = &*inst;
+  io.segments = {{.rows = 2}};
+  io.residual = {1.0, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0};
+  const std::vector<double> orig = io.residual;
+  io.side = {0.5, -0.25, 1.0, 0.5, -0.25, 1.0};
+  io.image_mask = {0.0, 1.0};  // row 0 text (active), row 1 image (masked)
+  io.weights.resize(3);
+  io.weights[0].assign(kW * kHc, 1.0F);
+  io.weights[1].assign(kW * kHc, 1.0F);
+  io.weights[2].assign(((1 + kHc) * kW) * kInW, 0.25F);
+
+  auto ok = inst->def->reference(io);
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+
+  // Row 0 active: residual changed.
+  bool row0_changed = false;
+  for (std::size_t i = 0; i < kW * kHc; ++i) {
+    if (std::fabs(io.residual[i] - orig[i]) > 1e-9) row0_changed = true;
+  }
+  EXPECT_TRUE(row0_changed);
+  // Row 1 masked: gate forced to 0, residual untouched.
+  for (std::size_t i = kW * kHc; i < orig.size(); ++i) {
+    EXPECT_DOUBLE_EQ(io.residual[i], orig[i]);
+  }
+}
+
+TEST(Dsv41ComponentsTest, Csa2CrossLayerIndexSharingReference) {
+  // Small CSA2 producer (layer 20) -> consumer (layer 21) sharing kv & index.
+  constexpr std::uint64_t kW = 8;
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kD = 4;
+  constexpr std::uint64_t kQr = 4;
+  constexpr std::uint64_t kOr = 4;
+  constexpr std::uint64_t kG = 1;
+  constexpr std::uint64_t kIdim = 4;
+  constexpr std::uint64_t kIh = 2;
+  constexpr std::uint64_t kTopK = 1;
+  const spec::ComponentRef ref{
+      .kind = "attention.mqa",
+      .params = {spec::Param{.name = "placement", .value = std::string("none")},
+                 spec::Param{.name = "eps", .value = 1e-6},
+                 spec::Param{.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                 spec::Param{.name = "head_dim", .value = static_cast<std::int64_t>(kD)},
+                 spec::Param{.name = "rope_dims", .value = static_cast<std::int64_t>(2)},
+                 spec::Param{.name = "q_rank", .value = static_cast<std::int64_t>(kQr)},
+                 spec::Param{.name = "o_rank", .value = static_cast<std::int64_t>(kOr)},
+                 spec::Param{.name = "o_groups", .value = static_cast<std::int64_t>(kG)},
+                 spec::Param{.name = "window", .value = static_cast<std::int64_t>(4)},
+                 spec::Param{.name = "rope_base", .value = 10000.0},
+                 spec::Param{.name = "ratio", .value = static_cast<std::int64_t>(1)},
+                 spec::Param{.name = "no_ape", .value = true},
+                 spec::Param{.name = "indexer", .value = true},
+                 spec::Param{.name = "indexer_heads", .value = static_cast<std::int64_t>(kIh)},
+                 spec::Param{.name = "index_dim", .value = static_cast<std::int64_t>(kIdim)},
+                 spec::Param{.name = "top_k", .value = static_cast<std::int64_t>(kTopK)},
+                 spec::Param{.name = "kv_source_layer", .value = static_cast<std::int64_t>(20)},
+                 spec::Param{.name = "index_source_layer", .value = static_cast<std::int64_t>(20)},
+                 spec::Param{.name = "cache", .value = std::string("full")}}};
+  const components::StageFacts stage{.width = kW, .context = 128, .streams = 1};
+  auto prod_inst = components::MakeInstance(ref, stage, components::Site::kLayer, 20, 0);
+  ASSERT_TRUE(prod_inst.has_value()) << prod_inst.error();
+  auto cons_inst = components::MakeInstance(ref, stage, components::Site::kLayer, 21, 0);
+  ASSERT_TRUE(cons_inst.has_value()) << cons_inst.error();
+  ASSERT_NE(prod_inst->def->reference, nullptr);
+
+  auto prod_shapes = prod_inst->def->shapes(*prod_inst);
+  ASSERT_TRUE(prod_shapes.has_value()) << prod_shapes.error();
+  auto cons_shapes = cons_inst->def->shapes(*cons_inst);
+  ASSERT_TRUE(cons_shapes.has_value()) << cons_shapes.error();
+
+  std::map<std::pair<std::int32_t, std::size_t>, std::vector<std::vector<std::int32_t>>> shared;
+  const std::vector<double> stream(kW * 3, 0.25);
+
+  auto fill_weights = [&](const std::vector<components::RoleShape>& shapes,
+                          std::vector<std::vector<float>>& weights) {
+    weights.resize(prod_inst->def->roles.size());
+    for (const auto& rs : shapes) {
+      std::uint64_t count = 1;
+      for (std::size_t i = 0; i < rs.rank; ++i) count *= rs.ne[i];
+      weights[rs.role].assign(static_cast<std::size_t>(count), 0.125F);
+    }
+  };
+
+  components::RefIO pio;
+  pio.instance = &*prod_inst;
+  pio.segments = {{.rows = 3, .past = 0, .read_cells = 4}};
+  pio.stream = stream;
+  fill_weights(*prod_shapes, pio.weights);
+  pio.state_cells = {4, 4, 1, 1, 4, 1, 1};
+  pio.state.resize(1);
+  pio.state[0] = {std::vector<double>(4 * kD, 0.0),    std::vector<double>(4 * kD, 0.0),
+                  std::vector<double>(kD, 0.0),        std::vector<double>(kD, 0.0),
+                  std::vector<double>(4 * kIdim, 0.0), std::vector<double>(kIdim, 0.0),
+                  std::vector<double>(kIdim, 0.0)};
+  pio.publish_index_ids = [&](std::int32_t layer, std::size_t seg,
+                              const std::vector<std::vector<std::int32_t>>& ids) {
+    shared[{layer, seg}] = ids;
+  };
+  auto pok = prod_inst->def->reference(pio);
+  ASSERT_TRUE(pok.has_value()) << pok.error();
+  ASSERT_EQ(shared.size(), 1U);
+  ASSERT_EQ(shared.at({20, 0}).size(), 3U);
+
+  // Consumer layer 21 must refuse when no shared_index_ids hook is supplied.
+  components::RefIO cio_missing;
+  cio_missing.instance = &*cons_inst;
+  cio_missing.segments = pio.segments;
+  cio_missing.stream = stream;
+  fill_weights(*cons_shapes, cio_missing.weights);
+  cio_missing.state_cells = pio.state_cells;
+  cio_missing.state = pio.state;
+  EXPECT_FALSE(cons_inst->def->reference(cio_missing).has_value());
+
+  // Consumer layer 21 succeeds when supplied producer layer 20's top-K ids.
+  components::RefIO cio = cio_missing;
+  cio.shared_index_ids = [&](std::int32_t layer,
+                             std::size_t seg) -> const std::vector<std::vector<std::int32_t>>* {
+    const auto it = shared.find({layer, seg});
+    return it == shared.end() ? nullptr : &it->second;
+  };
+  auto cok = cons_inst->def->reference(cio);
+  ASSERT_TRUE(cok.has_value()) << cok.error();
+  ASSERT_EQ(cio.stream.size(), pio.stream.size());
+  for (std::size_t i = 0; i < cio.stream.size(); ++i) {
+    EXPECT_NEAR(cio.stream[i], pio.stream[i], 1e-12);
+  }
 }
 
 }  // namespace

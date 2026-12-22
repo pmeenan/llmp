@@ -64,6 +64,11 @@ constexpr std::array kLayouts = {
                .over_read_row_step = 0,
                .rows_addressable = false,
                .split_parts = true},
+    LayoutInfo{.id = Layout::kTfq6Tiles,
+               .name = "tfq6_tiles",
+               .over_read_row_step = 0,
+               .rows_addressable = false,
+               .split_parts = true},
 };
 
 constexpr bool InEnumOrder() {
@@ -72,7 +77,7 @@ constexpr bool InEnumOrder() {
       return false;
     }
   }
-  return kLayouts.back().id == Layout::kFitqTiles;
+  return kLayouts.back().id == Layout::kTfq6Tiles;
 }
 static_assert(InEnumOrder(), "the table lists every layout in enum order");
 

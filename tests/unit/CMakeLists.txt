@@ -15,6 +15,20 @@ target_link_libraries(fitq_format_test PRIVATE llmp_format llmp_reference_kernel
                                                llmp_artifact llmp_base)
 llmp_gtest(fitq_format_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(tfq6_format_test tfq6_format_test.cc)
+target_link_libraries(tfq6_format_test PRIVATE llmp_format llmp_reference_kernels llmp_import
+                                               llmp_artifact llmp_base)
+llmp_gtest(tfq6_format_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+if(LLMP_CUDA)
+  add_executable(tfq6_gpu_test tfq6_gpu_test.cc)
+  target_include_directories(tfq6_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(tfq6_gpu_test PRIVATE llmp_decode_kernels llmp_reference_kernels
+                                              llmp_format llmp_import llmp_base)
+  llmp_gpu_gtest(tfq6_gpu_test DISCRETE ALL)
+endif()
+
 add_executable(qwen38_reference_test qwen38_reference_test.cc)
 target_link_libraries(qwen38_reference_test PRIVATE llmp_vocab_reference llmp_base)
 llmp_gtest(qwen38_reference_test TEST_PREFIX unit. PROPERTIES LABELS unit

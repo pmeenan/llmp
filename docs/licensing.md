@@ -162,14 +162,15 @@ NOTICE names the file. llama.cpp's own file omits Pillow's notice
 `tools/reference/vision_preprocess_golden.py` ports llama.cpp mtmd's
 `calc_size_preserved_ratio` into numpy float32 for the golden generator and
 carries the ggml authors' copyright and `MIT AND Apache-2.0`.
-`src/base/xxh3.h` and `src/base/xxh3.cc` implement the XXH3 64-bit and 128-bit
-hashing algorithm (xxHash, `Copyright (c) 2012-2026 Yann Collet`, `BSD-2-Clause`,
-permissive, core under D-091) for fast in-memory, checkpoint, and spill integrity
-hashing (D-054, M3.5); both files carry Yann Collet's copyright and `BSD-2-Clause
-AND Apache-2.0`, [LICENSES/BSD-2-Clause.txt](../LICENSES/BSD-2-Clause.txt) holds
-the license text, packages carry the notice (`IN_TREE_UNITS` `xxh3`,
-`provenance.toml`'s `xxhash` notice, `packaging/notices/xxHash-BSD-2-Clause.txt`),
-and [NOTICE](../NOTICE) names the files.
+`src/base/xxh3.h`, `src/base/xxh3.cc`, and `src/base/xxhash64.h` implement the
+XXH3 (64-bit and 128-bit) and XXH64 hashing algorithms (xxHash, `Copyright (c)
+2012-2026 Yann Collet`, `BSD-2-Clause`, permissive, core under D-091) for fast
+in-memory, checkpoint, and spill integrity hashing (D-054, M3.5); all three
+files carry Yann Collet's copyright and `BSD-2-Clause AND Apache-2.0`,
+[LICENSES/BSD-2-Clause.txt](../LICENSES/BSD-2-Clause.txt) holds the license
+text, packages carry the notice (`IN_TREE_UNITS` `xxh3`, `provenance.toml`'s
+`xxhash` notice, `packaging/notices/xxHash-BSD-2-Clause.txt`), and
+[NOTICE](../NOTICE) names the files.
 `src/tokenizer/presets.cc` incorporates expression/alias data from the same
 locked llama.cpp `src/llama-vocab.cpp`, retaining the 2023–2026 ggml authors'
 copyright and `MIT AND Apache-2.0`. The source member's SHA-256 is

@@ -787,12 +787,65 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
   const SegmentRows& seg = f_.step.segments()[s];
   const CellKey cells = KeyOf(s, kIndex);
   const std::uint64_t read = f_.step.ReadCells(s, cells);
+  if (d_.candidate_topk_blocks > 0 && d_.candidate_block_size > 0) {
+    const std::uint64_t cap =
+        static_cast<std::uint64_t>(d_.candidate_topk_blocks) * d_.candidate_block_size;
+    if (read > cap) {
+      return std::unexpected(
+          std::format("attention.mqa: CSA2 candidate pre-filter required for read={} > {} "
+                      "(candidate_topk_blocks={} * candidate_block_size={})",
+                      read, cap, d_.candidate_topk_blocks, d_.candidate_block_size));
+    }
+  }
   const std::uint64_t top = std::min(read, d_.top_k);
   const float neg_inf = -std::numeric_limits<float>::infinity();
+  const bool rounded = f_.step.rounded_indexer_context() != 0;
+  const bool owns_idx_sel =
+      d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer);
+
+  ir::TensorId best{};
+  if (!owns_idx_sel) {
+    if (!f_.shared_index_ids) {
+      return std::unexpected(
+          "attention.mqa: cross-layer CSA2 index consumer missing shared_index_ids callback");
+    }
+    best = f_.shared_index_ids(d_.index_source_layer, s);
+    if (!best.valid()) {
+      return std::unexpected(std::format(
+          "attention.mqa: index source layer {} did not publish top-K ids for segment {}",
+          d_.index_source_layer, s));
+    }
+    if (rounded) {
+      return b_.SelectedMask(raw, best,
+                             {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
+                              .cells = static_cast<std::uint32_t>(read)});
+    }
+    const ir::TensorDesc bd = Desc(b_, best);
+    const std::uint64_t shared_top = bd.ne(0);
+    if (shared_top == 0 || shared_top > read || bd.ne(1) != seg.rows) {
+      return std::unexpected(std::format(
+          "attention.mqa: shared top-K ids from layer {} have incompatible shape [{}, {}] "
+          "for read={} rows={}",
+          d_.index_source_layer, shared_top, bd.ne(1), read, seg.rows));
+    }
+    const ir::TensorId zeros_shared =
+        b_.Fill(Shape({1, shared_top, seg.rows, 1}), 0.0F, Encoding::kF16);
+    const ir::TensorId best3 = b_.View(best, Shape({shared_top, seg.rows, 1, 1}),
+                                       {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
+    const ir::TensorId all = b_.Fill(Shape({read, seg.rows}), neg_inf, Encoding::kF16);
+    const ir::TensorDesc ad = Desc(b_, all);
+    const ir::TensorId all4 =
+        b_.View(all, Shape({1, read, seg.rows, 1}), {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
+    const ir::TensorId masked = b_.CacheStore(all4, zeros_shared, best3);
+    const ir::TensorDesc md = Desc(b_, masked);
+    const ir::TensorId rows =
+        b_.View(masked, Shape({read, seg.rows, 1, 1}), {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
+    return b_.Add(rows, mask);
+  }
+
   // build_top_k_mask: zeros stored at the selected cells of a -inf fill of
   // the mask's shape, the causal mask added (in GGML's order: the stored
   // zeros, the selection, then the fill they are stored into).
-  const bool rounded = f_.step.rounded_indexer_context() != 0;
   const ir::TensorId zeros =
       rounded ? ir::TensorId{} : b_.Fill(Shape({1, top, seg.rows, 1}), 0.0F, Encoding::kF16);
   // The indexer's selection: its queries (every owner's rows) and head
@@ -823,13 +876,19 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
         f_.step.VisibleCells(s, cells, read, f_.step.rounded_indexer_context() / d_.ratio);
     if (!counts) return std::unexpected(counts.error());
     const auto score = b_.RoundedIndexScore(q, keys, weights, *counts);
-    const auto best = b_.VisibleTopK(score, *counts, static_cast<std::uint32_t>(top));
+    best = b_.VisibleTopK(score, *counts, static_cast<std::uint32_t>(top));
+    if (f_.publish_index_ids) {
+      f_.publish_index_ids(static_cast<std::int32_t>(f_.instance.layer), s, best);
+    }
     return b_.SelectedMask(raw, best,
                            {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
                             .cells = static_cast<std::uint32_t>(read)});
   }
   const ir::TensorId score = b_.IndexScore(q, keys, weights, mask);
-  const ir::TensorId best = b_.Cont(b_.TopK(score, static_cast<std::uint32_t>(top)));
+  best = b_.Cont(b_.TopK(score, static_cast<std::uint32_t>(top)));
+  if (f_.publish_index_ids) {
+    f_.publish_index_ids(static_cast<std::int32_t>(f_.instance.layer), s, best);
+  }
   const ir::TensorDesc bd = Desc(b_, best);
   const ir::TensorId best3 =
       b_.View(best, Shape({top, seg.rows, 1, 1}), {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
@@ -872,9 +931,6 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
   ir::TensorId mask = *window_mask;
   std::uint32_t n_kv_max = 0;
   const bool rounded = f_.step.rounded_indexer_context() != 0;
-  const bool owns_idx_sel =
-      d_.indexer &&
-      (d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer));
   if (d_.ratio != 0) {
     if (d_.indexer) {
       n_kv_max = static_cast<std::uint32_t>(std::min(window_read, d_.window) +
@@ -882,7 +938,7 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
     } else if (rounded) {
       n_kv_max = static_cast<std::uint32_t>(std::min(window_read, d_.window) + compressed_read);
     }
-    if (owns_idx_sel && rounded) {
+    if (d_.indexer && rounded) {
       auto selected = Selection(s, ir::TensorId{}, MaskRows(*window_mask, seg.rows));
       if (!selected) return std::unexpected(selected.error());
       ir::TensorId rows_mask = *selected;
@@ -908,8 +964,8 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
               ? ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign
               : std::uint64_t{seg.rows};
       ir::TensorId rows_mask =
-          MaskRows(*compressed_mask, owns_idx_sel ? std::uint64_t{seg.rows} : mask_rows);
-      if (owns_idx_sel) {
+          MaskRows(*compressed_mask, d_.indexer ? std::uint64_t{seg.rows} : mask_rows);
+      if (d_.indexer) {
         auto selected = Selection(s, rows_mask, ir::TensorId{});
         if (!selected) return std::unexpected(selected.error());
         rows_mask = *selected;
@@ -972,10 +1028,6 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
       (d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer));
   const bool owns_idx_k = d_.indexer && (d_.kv_source_layer < 0 ||
                                          std::cmp_equal(d_.kv_source_layer, f_.instance.layer));
-  if (d_.indexer && !owns_idx_sel && f_.stream_needed) {
-    return std::unexpected(
-        "attention.mqa: cross-layer CSA2 index selection reuse awaits E3 step-level wiring");
-  }
   if (segments.size() > 1) {
     b_.SetJoined();
     if (owns_kv) {
@@ -1260,10 +1312,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
       d.indexer && (d.index_source_layer < 0 || std::cmp_equal(d.index_source_layer, in.layer));
   const bool owns_idx_k =
       d.indexer && (d.kv_source_layer < 0 || std::cmp_equal(d.kv_source_layer, in.layer));
-  if (d.indexer && !owns_idx_sel) {
+  if (d.indexer && !owns_idx_sel && !io.shared_index_ids) {
     return std::unexpected(
-        "attention.mqa reference: cross-layer CSA2 index selection reuse awaits E3 step-level "
-        "wiring");
+        "attention.mqa reference: cross-layer CSA2 index consumer missing shared_index_ids "
+        "callback");
   }
   std::array<std::vector<float>, kRoles.size()> adjusted;
   if (in.params.Flag("norm_zero_centered")) {
@@ -1423,6 +1475,28 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (d.ratio != 0) {
       compressed_read = std::min<std::uint64_t>(
           io.state_cells.at(kCompressed), CompressedReadCells(end, d.ratio, CompressedCellPad()));
+      if (d.candidate_topk_blocks > 0 && d.candidate_block_size > 0) {
+        const std::uint64_t cap =
+            static_cast<std::uint64_t>(d.candidate_topk_blocks) * d.candidate_block_size;
+        if (compressed_read > cap) {
+          return std::unexpected(std::format(
+              "attention.mqa reference: CSA2 candidate pre-filter required for "
+              "compressed_read={} > {} (candidate_topk_blocks={} * candidate_block_size={})",
+              compressed_read, cap, d.candidate_topk_blocks, d.candidate_block_size));
+        }
+      }
+    }
+    std::vector<std::vector<std::int32_t>> seg_selected;
+    if (owns_idx_sel && io.publish_index_ids) seg_selected.resize(seg.rows);
+    const std::vector<std::vector<std::int32_t>>* shared_sel = nullptr;
+    if (d.indexer && !owns_idx_sel) {
+      shared_sel = io.shared_index_ids(d.index_source_layer, si);
+      if (!shared_sel || shared_sel->size() != seg.rows) {
+        return std::unexpected(std::format(
+            "attention.mqa reference: index source layer {} missing shared top-K ids for segment "
+            "{}",
+            d.index_source_layer, si));
+      }
     }
     for (std::uint64_t t = 0; t < seg.rows; ++t) {
       const std::uint64_t r = first + t;
@@ -1458,7 +1532,23 @@ std::expected<void, std::string> Reference(RefIO& io) {
           std::ranges::stable_sort(scored,
                                    [](const auto& a, const auto& b) { return a.first > b.first; });
           std::ranges::fill(keep, false);
-          for (std::uint64_t i = 0; i < d.top_k; ++i) keep[scored[i].second] = true;
+          for (std::uint64_t i = 0; i < d.top_k; ++i) {
+            keep[scored[i].second] = true;
+            if (!seg_selected.empty()) {
+              seg_selected[t].push_back(static_cast<std::int32_t>(scored[i].second));
+            }
+          }
+        } else if (owns_idx_sel && !seg_selected.empty()) {
+          for (std::uint64_t c = 0; c < visible; ++c) {
+            seg_selected[t].push_back(static_cast<std::int32_t>(c));
+          }
+        } else if (d.indexer && !owns_idx_sel && visible > d.top_k) {
+          std::ranges::fill(keep, false);
+          for (const std::int32_t id : (*shared_sel)[t]) {
+            if (id >= 0 && static_cast<std::uint64_t>(id) < visible) {
+              keep[static_cast<std::size_t>(id)] = true;
+            }
+          }
         }
         for (std::uint64_t c = 0; c < visible; ++c) {
           if (keep[c]) cells.emplace_back(&st.at(kCompressed), c);
@@ -1468,6 +1558,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
       AttendGatheredCellsRow(std::span(q).subspan(r * d.heads * d.d, d.heads * d.d), cells, d.heads,
                              d.d, attn_scale, weight(kSinks), out_row);
       RotateHeads(out_row, d.heads, d.d, rope_inv, static_cast<std::int64_t>(pos));
+    }
+    if (owns_idx_sel && io.publish_index_ids) {
+      io.publish_index_ids(static_cast<std::int32_t>(in.layer), si, seg_selected);
     }
     first += seg.rows;
   }
