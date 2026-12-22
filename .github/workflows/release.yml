@@ -159,8 +159,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/llmp/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}-
             ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-
 
       - name: Provision pinned SDK and locked sources
