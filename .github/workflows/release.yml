@@ -115,7 +115,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout (full history for D-062 version derivation)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -142,21 +142,21 @@ jobs:
 
       - name: Restore pinned SDK cache
         id: cache-sdk
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.local/share/llmp/sdk
           key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
 
       - name: Restore prepared sources cache
         id: cache-sources
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/sources
           key: sources-${{ hashFiles('third_party/sources.lock.json', 'third_party/patches/**', 'tools/prepare-sources') }}
 
       - name: Restore compiler cache (ccache)
         id: cache-ccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/llmp/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
@@ -170,14 +170,14 @@ jobs:
 
       - name: Save pinned SDK cache
         if: ${{ steps.cache-sdk.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.local/share/llmp/sdk
           key: ${{ steps.cache-sdk.outputs.cache-primary-key }}
 
       - name: Save prepared sources cache
         if: ${{ steps.cache-sources.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/sources
           key: ${{ steps.cache-sources.outputs.cache-primary-key }}
@@ -198,7 +198,7 @@ jobs:
 
       - name: Save compiler cache (ccache)
         if: ${{ always() && steps.cache-ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cache/llmp/ccache
           key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
@@ -220,7 +220,7 @@ jobs:
           PY
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: llmp-${{ matrix.arch }}
           path: |
@@ -236,7 +236,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout (full history for D-062 version derivation)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -263,21 +263,21 @@ jobs:
 
       - name: Restore pinned SDK cache
         id: cache-sdk
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.local/share/llmp/sdk
           key: sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchains/sdk.toml', 'toolchains/sdk.lock.json', 'tools/setup-toolchain', 'tools/llmp_sdk.py') }}
 
       - name: Restore prepared sources cache
         id: cache-sources
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/sources
           key: sources-${{ hashFiles('third_party/sources.lock.json', 'third_party/patches/**', 'tools/prepare-sources') }}
 
       - name: Restore compiler cache (ccache)
         id: cache-ccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/llmp/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('toolchains/sdk.lock.json', 'third_party/sources.lock.json') }}-${{ github.sha }}
@@ -291,14 +291,14 @@ jobs:
 
       - name: Save pinned SDK cache
         if: ${{ steps.cache-sdk.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.local/share/llmp/sdk
           key: ${{ steps.cache-sdk.outputs.cache-primary-key }}
 
       - name: Save prepared sources cache
         if: ${{ steps.cache-sources.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/sources
           key: ${{ steps.cache-sources.outputs.cache-primary-key }}
@@ -327,12 +327,12 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: Checkout (full history for changelog)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ./downloaded
 
@@ -411,10 +411,10 @@ jobs:
       VER: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download .deb artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ./downloaded
 
@@ -450,7 +450,7 @@ jobs:
             --export-pubkey apt-repo/llmp-archive-keyring.asc
 
       - name: Upload signed apt repository artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: llmp-apt-repo-${{ needs.prepare.outputs.suite }}
           path: apt-repo/
@@ -469,10 +469,10 @@ jobs:
       IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download .deb artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ./downloaded
 
@@ -483,11 +483,11 @@ jobs:
           ls -la oci-ctx/debs/
 
       - name: Set up QEMU and Docker Buildx
-        uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+        uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -507,7 +507,7 @@ jobs:
 
       - name: Log in to Docker Hub (when configured)
         if: ${{ steps.check_docker.outputs.enabled == 'true' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -529,7 +529,7 @@ jobs:
           echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
 
       - name: Build and push multi-arch OCI image (D-098)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: oci-ctx
           file: packaging/oci/Dockerfile
