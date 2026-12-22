@@ -48,6 +48,7 @@
 #include "runtime/memory_guard.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
+#include "tokenizer/tekken.h"
 #include "tokenizer/tokenizer.h"
 
 namespace llmp::spec {
@@ -107,6 +108,8 @@ inline constexpr std::uint32_t kImageSteps = 40;
 // The reasoning markers the runtime looks for in a vocabulary.
 inline constexpr std::string_view kThinkStart = "<think>";
 inline constexpr std::string_view kThinkEnd = "</think>";
+inline constexpr std::string_view kMistralThinkStart = "[THINK]";
+inline constexpr std::string_view kMistralThinkEnd = "[/THINK]";
 
 // ------------------------------------------------------------ the artifact
 
@@ -340,7 +343,10 @@ inline constexpr std::size_t kMaxTokenizerBytes = std::size_t{64} << 20U;
 struct ChatAssets {
   tokenizer::TokenizerSpec spec;
   std::optional<std::string> chat_template;  // none: the model has no chat turns
-  std::string from;                          // where they came from, for messages
+  // Populated when assets were loaded from a Tekken v15 `tekken.json` with
+  // `model_settings_builder` (no `chat_template.jinja` shipped).
+  std::optional<tokenizer::TekkenModelSettings> tekken_settings;
+  std::string from;  // where they came from, for messages
 };
 std::expected<ChatAssets, std::string> ReadChatAssets(const artifact::Artifact& target,
                                                       const config::ModelEntry& entry);

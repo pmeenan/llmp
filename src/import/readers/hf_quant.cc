@@ -1283,16 +1283,64 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
                                                                         const json::Value* hf) {
   if (const auto qobj = config.find("quantization"); qobj && qobj->is_object()) {
     if (const auto qfmt = StringMember(*qobj, "qformat_weight")) {
-      const auto act_val = qobj->find("qscheme_act");
-      const bool bad_act = act_val && !act_val->is_null() &&
-                           (!act_val->is_string() || act_val->string() != "TENSOR");
-      if (*qfmt != "fp8_e4m3" || bad_act) {
-        return Refuse(Rule::kUnsupported, "an unsupported Mistral quantization format");
-      }
       if (hf != nullptr) {
         return Refuse(Rule::kConfig,
                       "Mistral params.json quantization and hf_quant_config.json cannot both "
                       "appear");
+      }
+      const auto scheme_w_val = qobj->find("qscheme_weight");
+      const auto scheme_w = StringMember(*qobj, "qscheme_weight");
+      if (scheme_w_val && !scheme_w_val->is_null() &&
+          (!scheme_w || (*scheme_w != "BLOCK" && *scheme_w != "TENSOR"))) {
+        return Refuse(Rule::kUnsupported, "an unsupported Mistral qscheme_weight value");
+      }
+      const auto act_val = qobj->find("qscheme_act");
+      if (scheme_w && *scheme_w == "BLOCK") {
+        const auto act_fmt = StringMember(*qobj, "qformat_act");
+        const auto bs_out = qobj->find("block_size_out");
+        const auto bs_in = qobj->find("block_size_in");
+        const auto ue8m0 = qobj->find("use_ue8m0_for_qscales");
+        const auto dyn_act = qobj->find("qdynamic_act");
+        bool fp8_dyn = false;
+        if (dyn_act && !dyn_act->is_null()) {
+          if (!dyn_act->is_bool()) {
+            return Refuse(Rule::kConfig, "Mistral qdynamic_act flag is not a boolean");
+          }
+          fp8_dyn = dyn_act->boolean();
+        }
+        if (*qfmt != "fp8_e4m3" || !act_val || !act_val->is_string() ||
+            act_val->string() != "BLOCK" || !act_fmt || *act_fmt != "fp8_e4m3" || !bs_out ||
+            !bs_out->int64() || *bs_out->int64() != 1 || !bs_in || !bs_in->int64() ||
+            *bs_in->int64() != 32 || !ue8m0 || !ue8m0->is_bool() || !ue8m0->boolean()) {
+          return Refuse(Rule::kUnsupported,
+                        "an unsupported Mistral BLOCK quantization configuration");
+        }
+        bool packed_mxfp4 = false;
+        if (const auto conv = config.find("converted"); conv && !conv->is_null()) {
+          if (!conv->is_object()) {
+            return Refuse(Rule::kConfig, "Mistral params.json 'converted' is not an object");
+          }
+          if (const auto pack = conv->find("PackMxfp4RoutedExperts")) {
+            if (!pack->is_bool()) {
+              return Refuse(Rule::kConfig, "Mistral PackMxfp4RoutedExperts flag is not a boolean");
+            }
+            packed_mxfp4 = pack->boolean();
+          }
+        }
+        return Quantization{
+            .method = "mistral_mxfp",
+            .algorithm = "MXFP8",
+            .scheme = QuantScheme::kMxfp8,
+            .block_rows = 1,
+            .block_cols = 32,
+            .fp8_dynamic_inputs = fp8_dyn,
+            .mistral_mxfp4_experts = packed_mxfp4,
+        };
+      }
+      const bool bad_act = act_val && !act_val->is_null() &&
+                           (!act_val->is_string() || act_val->string() != "TENSOR");
+      if (*qfmt != "fp8_e4m3" || bad_act) {
+        return Refuse(Rule::kUnsupported, "an unsupported Mistral quantization format");
       }
       return Quantization{
           .method = "mistral_fp8", .algorithm = "FP8", .scheme = QuantScheme::kFp8Tensor};
@@ -1395,7 +1443,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     }
   }
   const std::string_view kScale =
-      q.method == "mistral_fp8"
+      (q.method == "mistral_fp8" || q.method == "mistral_mxfp")
           ? ".qscale_weight"
           : (q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale");
   // A part recorded as empty (zero elements: skipped by the safetensors
@@ -1444,6 +1492,118 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if (scale || weight || awq_gptq_part || ggml_weight) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
+  }
+
+  if (q.method == "mistral_mxfp") {
+    constexpr std::string_view kQscale = ".qscale_weight";
+    constexpr std::string_view kExpScale = ".weight_scale";
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      if (name.ends_with(kQscale) && name.size() > kQscale.size()) {
+        const std::string module(name.substr(0, name.size() - kQscale.size()));
+        if (find(module + ".weight_scale") || find(module + ".weight_scale_inv")) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a Mistral MXFP8 weight with conflicting scale companions",
+                              tensors[i], i);
+        }
+        const auto wi = find(module + ".weight");
+        if (!wi) {
+          return RefuseTensor(Rule::kQuantization,
+                              "an orphan Mistral .qscale_weight without .weight companion",
+                              tensors[i], i);
+        }
+        Tensor& w = tensors[*wi];
+        Tensor& s = tensors[i];
+        if (w.dtype != "BF16" || s.dtype != "F32" || w.dims.size() != 2 || s.dims.size() != 2 ||
+            w.dims[0] == 0 || w.dims[1] == 0 || (w.dims[1] % 32U) != 0 || s.dims[0] != w.dims[0] ||
+            s.dims[1] != w.dims[1] / 32U) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a Mistral MXFP8 pair disagrees with BF16 [N, K] + F32 [N, K/32]", w,
+                              *wi);
+        }
+        const std::uint64_t n = w.dims[0];
+        const std::uint64_t k = w.dims[1];
+        format::TensorFormat f{
+            .encoding = Encoding::kMxfp8,
+            .layout = format::Layout::kSplit,
+            .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+        };
+        w.format = f;
+        w.part = PartRole::kCodes;
+        w.experts = false;
+        w.mistral_bf16_mxfp8 = true;
+        s.format = f;
+        s.part = PartRole::kBlockScales;
+        s.experts = false;
+        s.mistral_bf16_mxfp8 = true;
+        const auto expected_w = SourcePartBytes(w);
+        const auto expected_s = SourcePartBytes(s);
+        if (!expected_w || w.extent.bytes != *expected_w || !expected_s ||
+            s.extent.bytes != *expected_s) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a Mistral MXFP8 pair's physical byte sizes disagree with shape", w,
+                              *wi);
+        }
+      } else if (name.ends_with(kExpScale) && name.size() > kExpScale.size()) {
+        const std::string module(name.substr(0, name.size() - kExpScale.size()));
+        const bool is_ungated_expert =
+            module.contains(".experts.") && (module.ends_with(".w1") || module.ends_with(".w2"));
+        if (!q.mistral_mxfp4_experts || !is_ungated_expert) {
+          return RefuseTensor(Rule::kQuantization,
+                              "an unexpected Mistral .weight_scale outside PackMxfp4RoutedExperts",
+                              tensors[i], i);
+        }
+        const auto wi = find(module + ".weight");
+        if (!wi) {
+          return RefuseTensor(Rule::kQuantization,
+                              "an orphan Mistral MXFP4 expert weight_scale without .weight",
+                              tensors[i], i);
+        }
+        Tensor& w = tensors[*wi];
+        Tensor& s = tensors[i];
+        if (w.dtype != "U8" || (s.dtype != "U8" && s.dtype != "F8_E8M0") || w.dims.size() != 2 ||
+            s.dims.size() != 2 || w.dims[0] == 0 || w.dims[1] == 0 || (w.dims[1] % 16U) != 0 ||
+            s.dims[0] != w.dims[0] || s.dims[1] != w.dims[1] / 16U) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a Mistral MXFP4 expert pair disagrees with U8 [N, K/2] + U8 "
+                              "[N, K/32]",
+                              w, *wi);
+        }
+        const std::uint64_t n = w.dims[0];
+        const std::uint64_t k = w.dims[1] * 2U;
+        format::TensorFormat f{
+            .encoding = Encoding::kMxfp4,
+            .layout = format::Layout::kSplit,
+            .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+        };
+        const auto parts = format::PartsOf(f);
+        if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+            parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a Mistral MXFP4 expert pair's byte sizes disagree with format", w,
+                              *wi);
+        }
+        w.format = f;
+        w.part = PartRole::kCodes;
+        w.experts = false;  // rank-2 single-expert matrix, never a 3D stacked expert array
+        s.format = f;
+        s.part = PartRole::kBlockScales;
+        s.experts = false;
+      } else if (name.ends_with(".weight") && tensors[i].dtype == "U8" &&
+                 name.contains(".experts.")) {
+        const std::string module(name.substr(0, name.size() - 7U));
+        if (!find(module + ".weight_scale")) {
+          return RefuseTensor(Rule::kQuantization,
+                              "an unpaired Mistral MXFP4 expert .weight without .weight_scale",
+                              tensors[i], i);
+        }
+      } else if (name.ends_with(".weight_scale_inv")) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a conflicting .weight_scale_inv in a Mistral MXFP checkpoint",
+                            tensors[i], i);
+      }
+    }
+    return {};
   }
 
   if (q.algorithm == kParameterGroups) {

@@ -11,7 +11,7 @@
 add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc decision.cc image_spatial.cc image_family.cc
                              mappings/gemma2.cc mappings/gemma3.cc
                              mappings/gemma4.cc mappings/embedding_gemma2.cc mappings/qwen38.cc mappings/dsv4.cc mappings/dense.cc
-                             mappings/qwen35.cc mappings/clef.cc mappings/nemotron_h.cc mappings/lfm2.cc mappings/mla.cc
+                             mappings/qwen35.cc mappings/clef.cc mappings/nemotron_h.cc mappings/mistral5.cc mappings/lfm2.cc mappings/mla.cc
                              mappings/glm5.cc mappings/frontier.cc mappings/drafters.cc
                              mappings/qwen_image.cc mappings/qwen_image_vae.cc
                              mappings/flux2_klein.cc mappings/flux2_vae.cc
@@ -25,5 +25,5 @@ add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc decision.cc im
                              mappings/breeze_tts.cc
                              mappings/inkling.cc mappings/kokoro.cc mappings/whisper.cc)
 target_include_directories(llmp_spec PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_spec PUBLIC llmp_format llmp_base PRIVATE llmp_artifact llmp_model
-                                                                    llmp_warnings)
+target_link_libraries(llmp_spec PUBLIC llmp_format llmp_base PRIVATE llmp_artifact llmp_json
+                                                                    llmp_model llmp_warnings)

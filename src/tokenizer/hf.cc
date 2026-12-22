@@ -850,6 +850,138 @@ std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_j
   return spec;
 }
 
+std::expected<void, Error> BuildRankedByteBpe(std::span<const std::string> raw_by_rank,
+                                              std::string_view pattern, std::size_t id_offset,
+                                              TokenizerSpec& spec) {
+  const std::size_t count = raw_by_rank.size();
+  if (count == 0 || id_offset > kMaxVocabulary || count > kMaxVocabulary - id_offset)
+    return Fail(Rule::kVocabulary, "ranked byte-BPE vocabulary exceeds maximum size");
+  if (pattern.empty()) return Fail(Rule::kFormat, "ranked byte-BPE pattern is empty");
+
+  // Map raw byte sequences to their rank and verify all 256 single bytes exist.
+  std::unordered_map<std::string_view, std::uint32_t> rank_of;
+  rank_of.reserve(count);
+  for (std::size_t r = 0; r < count; ++r) {
+    if (raw_by_rank[r].empty())
+      return Fail(Rule::kFormat, "ranked byte-BPE contains an empty token", r);
+    auto [it, inserted] = rank_of.emplace(raw_by_rank[r], static_cast<std::uint32_t>(r));
+    if (!inserted) return Fail(Rule::kVocabulary, "duplicate token bytes in ranked byte-BPE", r);
+  }
+  for (unsigned b = 0; b < 256; ++b) {
+    const char ch = static_cast<char>(b);
+    if (!rank_of.contains(std::string_view(&ch, 1)))
+      return Fail(Rule::kVocabulary, "ranked byte-BPE is missing a single-byte token", b);
+  }
+
+  // GPT-2 byte alphabet: printable Latin-1 bytes map to themselves, others to U+0100+.
+  std::array<std::string, 256> byte_utf8{};
+  char32_t next_cp = 256;
+  for (unsigned b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+    const char32_t cp = printable ? static_cast<char32_t>(b) : next_cp++;
+    unicode::AppendUtf8(cp, byte_utf8[b]);
+  }
+  const auto byte_encode = [&](std::string_view raw) -> std::string {
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (const char ch : raw) out += byte_utf8[static_cast<unsigned char>(ch)];
+    return out;
+  };
+
+  spec.pre_tokenizer = PreTokenizer::kByteBpe;
+  spec.normalization = Normalization::kNone;
+  spec.ignore_merges = true;
+  spec.split_expressions = {std::string(pattern)};
+  spec.split_dialect = RegexDialect::kHuggingFace;
+  if (spec.tokens.size() < id_offset || spec.kinds.size() < id_offset)
+    return Fail(Rule::kVocabulary, "ranked byte-BPE special prefix is incomplete");
+  spec.tokens.resize(id_offset + count);
+  spec.kinds.resize(id_offset + count, TokenKind::kNormal);
+  for (std::size_t r = 0; r < count; ++r) {
+    spec.tokens[id_offset + r] = byte_encode(raw_by_rank[r]);
+    spec.kinds[id_offset + r] = TokenKind::kNormal;
+    if (spec.tokens[id_offset + r].size() > kMaxTokenBytes)
+      return Fail(Rule::kVocabulary, "ranked byte-BPE token exceeds maximum token bytes", r);
+  }
+
+  // Reconstruct BPE merges in ascending rank order (identical to TikTokenConverter):
+  // for each multi-byte token of rank r, greedily merge adjacent spans by lowest
+  // rank < r (leftmost on tie) in O(L log L) time via a doubly-linked span list
+  // and min-heap; when two spans remain, their pair is the merge forming rank r.
+  spec.merges.reserve(spec.merges.size() + count);
+  constexpr std::size_t kNoSpan = std::numeric_limits<std::size_t>::max();
+  struct MergeCand {
+    std::uint32_t rank;
+    std::size_t left;
+    std::size_t left_end;
+    std::size_t right_end;
+    bool operator>(const MergeCand& o) const noexcept {
+      return rank != o.rank ? rank > o.rank : left > o.left;
+    }
+  };
+  std::vector<std::size_t> span_end;
+  std::vector<std::size_t> prev;
+  std::vector<std::size_t> next;
+  std::vector<bool> alive;
+  for (std::size_t r = 0; r < count; ++r) {
+    if ((r & 0x3FFU) == 0 && !base::Pulse())
+      return Fail(Rule::kCancelled, "ranked byte-BPE merge reconstruction was asked to stop", r);
+    const std::string_view raw = raw_by_rank[r];
+    const std::size_t len = raw.size();
+    if (len < 2) continue;
+    span_end.resize(len);
+    prev.resize(len);
+    next.resize(len);
+    alive.assign(len, true);
+    for (std::size_t i = 0; i < len; ++i) {
+      span_end[i] = i + 1;
+      prev[i] = i == 0 ? kNoSpan : i - 1;
+      next[i] = i + 1 < len ? i + 1 : kNoSpan;
+    }
+    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<>> heap;
+    const auto push_pair = [&](std::size_t u) {
+      if (u == kNoSpan || !alive[u]) return;
+      const std::size_t v = next[u];
+      if (v == kNoSpan || !alive[v]) return;
+      const std::string_view piece = raw.substr(u, span_end[v] - u);
+      const auto it = rank_of.find(piece);
+      if (it != rank_of.end() && it->second < r) {
+        heap.push(
+            {.rank = it->second, .left = u, .left_end = span_end[u], .right_end = span_end[v]});
+      }
+    };
+    for (std::size_t i = 0; i + 1 < len; ++i) push_pair(i);
+    std::size_t active = len;
+    while (active > 2 && !heap.empty()) {
+      const MergeCand cand = heap.top();
+      heap.pop();
+      const std::size_t u = cand.left;
+      if (!alive[u]) continue;
+      const std::size_t v = next[u];
+      if (v == kNoSpan || !alive[v] || span_end[u] != cand.left_end ||
+          span_end[v] != cand.right_end)
+        continue;
+      span_end[u] = span_end[v];
+      alive[v] = false;
+      const std::size_t w = next[v];
+      next[u] = w;
+      if (w != kNoSpan) prev[w] = u;
+      --active;
+      if (prev[u] != kNoSpan) push_pair(prev[u]);
+      push_pair(u);
+    }
+    if (active == 2) {
+      const std::size_t v = next[0];
+      const std::string_view left = raw.substr(0, span_end[0]);
+      const std::string_view right = raw.substr(v, span_end[v] - v);
+      if (rank_of.contains(left) && rank_of.contains(right)) {
+        spec.merges.emplace_back(byte_encode(left), byte_encode(right));
+      }
+    }
+  }
+  return {};
+}
+
 std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tiktoken_model,
                                                             std::string_view tokenizer_config) {
   auto config = base::json::Parse(tokenizer_config);
@@ -916,124 +1048,9 @@ std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tik
   }
   entries.clear();
 
-  // Map raw byte sequences to their rank and verify all 256 single bytes exist.
-  std::unordered_map<std::string_view, std::uint32_t> rank_of;
-  rank_of.reserve(count);
-  for (std::size_t r = 0; r < count; ++r) {
-    auto [it, inserted] = rank_of.emplace(raw_by_rank[r], static_cast<std::uint32_t>(r));
-    if (!inserted) return Fail(Rule::kVocabulary, "duplicate token bytes in tiktoken.model", r);
-  }
-  for (unsigned b = 0; b < 256; ++b) {
-    const char ch = static_cast<char>(b);
-    if (!rank_of.contains(std::string_view(&ch, 1)))
-      return Fail(Rule::kVocabulary, "tiktoken.model is missing a single-byte token", b);
-  }
-
-  // GPT-2 byte alphabet: printable Latin-1 bytes map to themselves, others to U+0100+.
-  std::array<std::string, 256> byte_utf8{};
-  char32_t next_cp = 256;
-  for (unsigned b = 0; b < 256; ++b) {
-    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
-    const char32_t cp = printable ? static_cast<char32_t>(b) : next_cp++;
-    unicode::AppendUtf8(cp, byte_utf8[b]);
-  }
-  const auto byte_encode = [&](std::string_view raw) -> std::string {
-    std::string out;
-    out.reserve(raw.size() * 2);
-    for (const char ch : raw) out += byte_utf8[static_cast<unsigned char>(ch)];
-    return out;
-  };
-
   TokenizerSpec spec;
-  spec.pre_tokenizer = PreTokenizer::kByteBpe;
-  spec.normalization = Normalization::kNone;
-  spec.ignore_merges = true;
-  spec.split_expressions = {std::string(*regex)};
-  spec.split_dialect = RegexDialect::kHuggingFace;
-  spec.tokens.resize(count);
-  spec.kinds.assign(count, TokenKind::kNormal);
-  for (std::size_t r = 0; r < count; ++r) {
-    spec.tokens[r] = byte_encode(raw_by_rank[r]);
-    if (spec.tokens[r].size() > kMaxTokenBytes)
-      return Fail(Rule::kVocabulary, "tiktoken.model token exceeds maximum token bytes", r);
-  }
-
-  // Reconstruct BPE merges in ascending rank order (identical to TikTokenConverter):
-  // for each multi-byte token of rank r, greedily merge adjacent spans by lowest
-  // rank < r (leftmost on tie) in O(L log L) time via a doubly-linked span list
-  // and min-heap; when two spans remain, their pair is the merge forming rank r.
-  spec.merges.reserve(count);
-  constexpr std::size_t kNoSpan = std::numeric_limits<std::size_t>::max();
-  struct MergeCand {
-    std::uint32_t rank;
-    std::size_t left;
-    std::size_t left_end;
-    std::size_t right_end;
-    bool operator>(const MergeCand& o) const noexcept {
-      return rank != o.rank ? rank > o.rank : left > o.left;
-    }
-  };
-  std::vector<std::size_t> span_end;
-  std::vector<std::size_t> prev;
-  std::vector<std::size_t> next;
-  std::vector<bool> alive;
-  for (std::size_t r = 0; r < count; ++r) {
-    if ((r & 0x3FFU) == 0 && !base::Pulse())
-      return Fail(Rule::kCancelled, "tiktoken.model merge reconstruction was asked to stop", r);
-    const std::string_view raw = raw_by_rank[r];
-    const std::size_t len = raw.size();
-    if (len < 2) continue;
-    span_end.resize(len);
-    prev.resize(len);
-    next.resize(len);
-    alive.assign(len, true);
-    for (std::size_t i = 0; i < len; ++i) {
-      span_end[i] = i + 1;
-      prev[i] = i == 0 ? kNoSpan : i - 1;
-      next[i] = i + 1 < len ? i + 1 : kNoSpan;
-    }
-    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<>> heap;
-    const auto push_pair = [&](std::size_t u) {
-      if (u == kNoSpan || !alive[u]) return;
-      const std::size_t v = next[u];
-      if (v == kNoSpan || !alive[v]) return;
-      const std::string_view piece = raw.substr(u, span_end[v] - u);
-      const auto it = rank_of.find(piece);
-      if (it != rank_of.end() && it->second < r) {
-        heap.push(
-            {.rank = it->second, .left = u, .left_end = span_end[u], .right_end = span_end[v]});
-      }
-    };
-    for (std::size_t i = 0; i + 1 < len; ++i) push_pair(i);
-    std::size_t active = len;
-    while (active > 2 && !heap.empty()) {
-      const MergeCand cand = heap.top();
-      heap.pop();
-      const std::size_t u = cand.left;
-      if (!alive[u]) continue;
-      const std::size_t v = next[u];
-      if (v == kNoSpan || !alive[v] || span_end[u] != cand.left_end ||
-          span_end[v] != cand.right_end)
-        continue;
-      span_end[u] = span_end[v];
-      alive[v] = false;
-      const std::size_t w = next[v];
-      next[u] = w;
-      if (w != kNoSpan) prev[w] = u;
-      --active;
-      if (prev[u] != kNoSpan) push_pair(prev[u]);
-      push_pair(u);
-    }
-    if (active == 2) {
-      const std::size_t v = next[0];
-      const std::string_view left = raw.substr(0, span_end[0]);
-      const std::string_view right = raw.substr(v, span_end[v] - v);
-      if (rank_of.contains(left) && rank_of.contains(right)) {
-        spec.merges.emplace_back(byte_encode(left), byte_encode(right));
-      }
-    }
-  }
-
+  if (auto built = BuildRankedByteBpe(raw_by_rank, *regex, 0, spec); !built)
+    return std::unexpected(built.error());
   if (auto applied = ApplyHfTokenizerConfig(tokenizer_config, spec); !applied)
     return std::unexpected(applied.error());
   return spec;

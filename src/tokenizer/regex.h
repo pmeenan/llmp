@@ -67,6 +67,7 @@ class Regex {
     kEnd,
     kNotNonSpace,
     kDigitGroupBoundary,
+    kUnicodeNumberGroupBoundary,
     kAccept
   };
   struct Instruction {
@@ -97,8 +98,13 @@ class Regex {
   std::uint32_t repeats_ = 0;
   std::expected<bool, Error> TestClass(std::uint32_t index, char32_t cp, RegexBudget& budget,
                                        std::vector<ClassFrame>& stack) const;
+  struct RunCache {
+    std::size_t start = 0, end = 0;
+    bool valid = false;
+  };
   std::expected<std::size_t, Error> Match(std::span<const char32_t> text, std::size_t start,
-                                          RegexBudget& budget, bool* consulted_end = nullptr) const;
+                                          RegexBudget& budget, bool* consulted_end = nullptr,
+                                          RunCache* num_run = nullptr) const;
 };
 
 }  // namespace llmp::tokenizer

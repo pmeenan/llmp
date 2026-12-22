@@ -87,7 +87,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     kBegin,
     kEnd,
     kSpace,
-    kDigitGroupBoundary
+    kDigitGroupBoundary,
+    kUnicodeNumberGroupBoundary
   };
   struct Node {
     Kind kind = Kind::kEmpty;
@@ -241,13 +242,17 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
       // This assertion is a position predicate; it never recursively runs a VM.
       constexpr std::u32string_view assertion = U"?!\\S)";
       constexpr std::u32string_view digit_group_assertion = U"?=(?:\\d{3})*\\b)";
-      if (std::u32string_view(input.data() + at, input.size() - at).starts_with(assertion)) {
+      constexpr std::u32string_view unicode_number_group_assertion = U"?=(?:\\p{N}{3})*(?!\\p{N}))";
+      const std::u32string_view rest(input.data() + at, input.size() - at);
+      if (rest.starts_with(assertion)) {
         at += assertion.size();
         value = node({Kind::kSpace});
-      } else if (std::u32string_view(input.data() + at, input.size() - at)
-                     .starts_with(digit_group_assertion)) {
+      } else if (rest.starts_with(digit_group_assertion)) {
         at += digit_group_assertion.size();
         value = node({Kind::kDigitGroupBoundary});
+      } else if (rest.starts_with(unicode_number_group_assertion)) {
+        at += unicode_number_group_assertion.size();
+        value = node({Kind::kUnicodeNumberGroupBoundary});
       } else {
         bool caseless = frames.back().caseless;
         bool lookahead = false;
@@ -490,6 +495,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
         case Kind::kDigitGroupBoundary:
           emit({Op::kDigitGroupBoundary});
           break;
+        case Kind::kUnicodeNumberGroupBoundary:
+          emit({Op::kUnicodeNumberGroupBoundary});
+          break;
         case Kind::kConcat:
           tasks.push_back({n.b});
           tasks.push_back({n.a});
@@ -612,7 +620,8 @@ std::expected<bool, Error> Regex::TestClass(std::uint32_t index, char32_t cp, Re
 }
 
 std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, std::size_t start,
-                                               RegexBudget& budget, bool* consulted_end) const {
+                                               RegexBudget& budget, bool* consulted_end,
+                                               RunCache* num_run) const {
   const auto end_read = [&] {
     if (consulted_end != nullptr) *consulted_end = true;
   };
@@ -812,6 +821,27 @@ std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, s
         if (matched) ++pc;
         break;
       }
+      case Op::kUnicodeNumberGroupBoundary: {
+        // Tekken v15 numeric grouping: `(?=(?:\p{N}{3})*(?!\p{N}))`.
+        // Cache the end of the current `\p{N}` run across Split() so long
+        // digit sequences execute in O(N) rather than O(N^2).
+        std::size_t p = pos;
+        if (num_run != nullptr && num_run->valid && pos >= num_run->start && pos <= num_run->end) {
+          p = num_run->end;
+        } else {
+          while (p < text.size() && unicode::IsNumber(text[p])) {
+            if (auto paid = budget.Pay(); !paid) return std::unexpected(paid.error());
+            ++p;
+          }
+          if (num_run != nullptr) {
+            *num_run = {.start = pos, .end = p, .valid = true};
+          }
+        }
+        if (p == text.size()) end_read();
+        matched = ((p - pos) % 3 == 0);
+        if (matched) ++pc;
+        break;
+      }
       case Op::kAccept:
         return pos;
     }
@@ -845,10 +875,12 @@ std::expected<void, Error> Regex::Split(std::span<const char32_t> text,
   if (text.size() >= kUnlimited) return Fail(Rule::kBounds, "regex input code point limit");
   std::size_t gap = 0;
   std::size_t pos = 0;
+  RunCache num_run;
   while (pos <= text.size()) {
     if (auto paid = budget.Pay(); !paid) return paid;
     bool consulted_end = false;
-    auto end = Match(text, pos, budget, stable_prefix != nullptr ? &consulted_end : nullptr);
+    auto end =
+        Match(text, pos, budget, stable_prefix != nullptr ? &consulted_end : nullptr, &num_run);
     unstable = unstable || consulted_end;
     if (!end) return std::unexpected(end.error());
     if (*end == kNoMatch) {

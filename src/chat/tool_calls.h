@@ -163,6 +163,10 @@ struct ToolCallFormat {
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> continued_route_stops = {};
   bool strip_call_index = false;
+  // Optional inline call-ID marker between tool name and name_end
+  // (e.g. Mistral's "[CALL_ID]<id>[ARGS]{"). Stripped from name into call.id.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view call_id_marker = {};
   // Role and channel headers the output parser consumes as structure, never
   // answer text, wherever they occur outside a call (harmony's
   // `<|start|>assistant` before each message and `<|channel|>final<|message|>`

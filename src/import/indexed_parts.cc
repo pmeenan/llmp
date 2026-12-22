@@ -578,6 +578,22 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (pack) return PartRoutePlan::AffineUnpack(*pack, out.permutation);
           if (is_csf)
             return PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions);
+          if (t.mistral_bf16_mxfp8) {
+            if (assembly.part == format::PartRole::kBlockScales) {
+              if (stacked_atoms) {
+                return PartRoutePlan::MistralUe8m0(t.extent.bytes / 4U, matrix_rows, cols,
+                                                   (ordinal % 2) * matrix_rows, 2 * matrix_rows);
+              }
+              if (atoms) {
+                return PartRoutePlan::MistralUe8m0(t.extent.bytes / 4U, matrix_rows, cols);
+              }
+              return PartRoutePlan::MistralUe8m0(t.extent.bytes / 4U);
+            }
+            if (assembly.part == format::PartRole::kCodes) {
+              return PartRoutePlan::MistralMxfp8Codes(t.extent.bytes / 2U, t.mistral_qscales);
+            }
+            return std::unexpected(Bad("unsupported Mistral MXFP8 part role"));
+          }
           if (t.scalar_storage) {
             return PartRoutePlan::Fold(
                 t.scalar_fold.value_or(ScalarFold::kIdentity), stored_elements, *t.scalar_storage,
@@ -615,6 +631,10 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (kvb) return route ? route->output_bytes() : 0U;
           if (t.affine_pack) return t_part ? t_part->bytes : 0U;
           if (is_csf) return matrix_rows * cols;
+          if (t.mistral_bf16_mxfp8) {
+            return assembly.part == format::PartRole::kBlockScales ? t.extent.bytes / 4U
+                                                                   : t.extent.bytes / 2U;
+          }
           if (t.scalar_storage) return stored_elements * 4U;
           if (out.fold) return (t.extent.bytes / elem_size) * 4U;
           if (out.trim_zero_tail) return out.format.shape.ne[0] * elem_size;

@@ -14,6 +14,7 @@
 
 #include "format/encoding.h"
 #include "format/layout.h"
+#include "import/mistral_quant.h"
 
 namespace llmp::import {
 namespace {
@@ -834,6 +835,66 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Quantize(format::Encoding sou
   }
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::MistralUe8m0(std::uint64_t elements,
+                                                                std::uint64_t rows,
+                                                                std::uint64_t blocks,
+                                                                std::uint64_t row_offset,
+                                                                std::uint64_t total_rows) {
+  if (elements == 0) return Bad("Mistral UE8M0 scale route is empty", Rule::kQuantization);
+  std::uint64_t in_bytes = 0;
+  if (__builtin_mul_overflow(elements, std::uint64_t{4}, &in_bytes)) {
+    return Bad("Mistral UE8M0 scale route byte count overflows");
+  }
+  PartRoutePlan out;
+  out.input_bytes_ = in_bytes;
+  out.output_bytes_ = elements;
+  out.source_encoding_ = format::Encoding::kF32;
+  out.quantize_target_ = 4U;
+  if (blocks != 0 || rows != 0) {
+    if (total_rows == 0) total_rows = rows;
+    std::uint64_t prod = 0;
+    std::uint64_t band = 0;
+    if (rows == 0 || blocks == 0 || rows % 32 != 0 || row_offset % 32 != 0 || total_rows == 0 ||
+        total_rows % format::kScaleAtomRows != 0 || row_offset > total_rows ||
+        rows > total_rows - row_offset || blocks % format::kScaleAtomBlocks != 0 ||
+        __builtin_mul_overflow(rows, blocks, &prod) || prod != elements ||
+        __builtin_mul_overflow(format::kScaleAtomRows, blocks, &band) ||
+        band > std::numeric_limits<std::uint64_t>::max() / 2U ||
+        2U * band > std::numeric_limits<std::uint64_t>::max() - 4U) {
+      return Bad("Mistral UE8M0 scale-atom route geometry is invalid", Rule::kQuantization);
+    }
+    out.atom_blocks_ = blocks;
+    if (row_offset != 0 || total_rows != rows) {
+      out.lane_ = row_offset;
+      out.row_bytes_ = total_rows;
+    }
+  }
+  return out;
+}
+std::expected<PartRoutePlan, Error> PartRoutePlan::MistralMxfp8Codes(
+    std::uint64_t elements, std::shared_ptr<const std::vector<std::uint32_t>> qscales) {
+  if (elements == 0 || (elements % kMxBlockElements) != 0 || !qscales ||
+      qscales->size() != elements / kMxBlockElements) {
+    return Bad("Mistral MXFP8 code route lacks matching block-32 qscales", Rule::kQuantization);
+  }
+  for (std::size_t b = 0; b < qscales->size(); ++b) {
+    if (auto ok = ValidateUe8m0ScaleBits((*qscales)[b]); !ok) {
+      return std::unexpected(
+          Error{.rule = Rule::kQuantization, .reason = ok.error().reason, .item = b});
+    }
+  }
+  std::uint64_t in_bytes = 0;
+  if (__builtin_mul_overflow(elements, std::uint64_t{2}, &in_bytes)) {
+    return Bad("Mistral MXFP8 code route byte count overflows");
+  }
+  PartRoutePlan out;
+  out.input_bytes_ = in_bytes;
+  out.output_bytes_ = elements;
+  out.source_encoding_ = format::Encoding::kBF16;
+  out.quantize_target_ = 5U;
+  out.csf_exceptions_ = std::move(qscales);  // shares the aux u32 slot (disjoint from is_csf_)
+  return out;
+}
 std::uint64_t PartRouteExecution::held_bytes() const {
   if (!affine_unpack_) return 0;
   if (affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes) {
@@ -850,6 +911,10 @@ std::uint64_t PartRouteExecution::held_bytes() const {
   return (pack.k * pack.n) + (band_rows * pack.k * (pack.scale_atoms ? 2 : 1));
 }
 std::uint64_t PartRoutePlan::workspace_bytes() const {
+  if (quantize_target_ == 4U) {
+    return atom_blocks_ != 0 ? 4U + (2U * format::kScaleAtomRows * atom_blocks_) : 4U + 64U;
+  }
+  if (quantize_target_ == 5U) return 2U + 64U;
   if (quantize_target_ != 0) {
     const auto& info = format::Info(QuantizeEncodingOf(quantize_target_));
     const std::uint64_t elem_bytes = source_encoding_ == format::Encoding::kF32 ? 4U : 2U;
@@ -916,7 +981,11 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.source_encoding_ = source_encoding_;
   out.trim_zero_tail_ = trim_zero_tail_;
   out.quantize_target_ = quantize_target_;
-  if (quantize_target_ != 0) {
+  if (quantize_target_ == 5U) {
+    out.csf_ = std::make_unique<CsfExecution>();
+    out.csf_->exceptions = csf_exceptions_;
+    out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  } else if (quantize_target_ != 0) {
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
   } else if (affine_pack_) {
     out.affine_unpack_ = std::make_unique<AffineUnpackExecution>(*affine_pack_);
@@ -1386,7 +1455,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     guard.Complete();
     return {};
   }
-  if (csf_) {
+  if (csf_ && quantize_target_ != 5U) {
     auto& csf = *csf_;
     const auto tile_bytes =
         csf.codec == CsfCodec::kNvfp4Csf ? 16 + (16 * (csf.cols / 2)) : 16 + (16 * (csf.cols / 8));
@@ -1643,7 +1712,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     guard.Complete();
     return {};
   }
-  if (atom_blocks_ != 0 && row_bytes_ != 0) {
+  if (atom_blocks_ != 0 && row_bytes_ != 0 && quantize_target_ != 4U) {
     // Stacked slice of a whole-atom scale matrix: complete 128-row bands
     // emit whole; partial 32-row-aligned bands emit disjoint sub-band runs
     // into their band's atoms.
@@ -1698,7 +1767,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     guard.Complete();
     return {};
   }
-  if (atom_blocks_ != 0) {
+  if (atom_blocks_ != 0 && quantize_target_ != 4U) {
     // Rows into the first band buffer; a whole band swizzled into the
     // second and emitted at the band's own offset.
     const std::uint64_t band = format::kScaleAtomRows * atom_blocks_;
@@ -1762,6 +1831,209 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     return {};
   }
   while (!input.empty()) {
+    if (quantize_target_ == 4U) {
+      // Streaming F32 power-of-two .qscale_weight -> E8M0 exponent bytes.
+      // When atom_blocks_ != 0, swizzle each 128-row band into kScaleAtoms order.
+      constexpr std::size_t kInElem = 4U;
+      auto carry_buf = workspace_.first(kInElem);
+      const auto emit_atom = [&](std::uint64_t elem_idx,
+                                 std::byte exp) -> std::expected<void, Error> {
+        const std::uint64_t band = format::kScaleAtomRows * atom_blocks_;
+        auto rows = workspace_.subspan(kInElem, static_cast<std::size_t>(band));
+        auto atoms = workspace_.subspan(kInElem + static_cast<std::size_t>(band),
+                                        static_cast<std::size_t>(band));
+        if (row_bytes_ == 0) {
+          const std::uint64_t in_band = elem_idx % band;
+          rows[static_cast<std::size_t>(in_band)] = exp;
+          if (in_band + 1 == band) {
+            for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
+              for (std::uint64_t b = 0; b < atom_blocks_; ++b)
+                atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =
+                    rows[static_cast<std::size_t>((r * atom_blocks_) + b)];
+            if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
+            acknowledged_ += band;
+          }
+          return {};
+        }
+        const std::uint64_t total_in_rows = output_bytes_ / atom_blocks_;
+        const std::uint64_t cur_row = lane_ + (elem_idx / atom_blocks_);
+        const std::uint64_t cur_col = elem_idx % atom_blocks_;
+        const std::uint64_t band_idx = cur_row / format::kScaleAtomRows;
+        const std::uint64_t band_start = band_idx * format::kScaleAtomRows;
+        const std::uint64_t slice_start = std::max(band_start, lane_);
+        const std::uint64_t slice_end =
+            std::min(band_start + format::kScaleAtomRows, lane_ + total_in_rows);
+        rows[static_cast<std::size_t>(((cur_row - band_start) * atom_blocks_) + cur_col)] = exp;
+        if (cur_row + 1 == slice_end && cur_col + 1 == atom_blocks_) {
+          const std::uint64_t r0 = slice_start - band_start;
+          const std::uint64_t r1 = slice_end - band_start;
+          for (std::uint64_t r = r0; r < r1; ++r)
+            for (std::uint64_t b = 0; b < atom_blocks_; ++b)
+              atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =
+                  rows[static_cast<std::size_t>((r * atom_blocks_) + b)];
+          if (r0 == 0 && r1 == format::kScaleAtomRows) {
+            if (auto ok = emit(band_idx * band, atoms); !ok) return ok;
+          } else {
+            const std::uint64_t g0 = r0 / 32U;
+            const std::uint64_t g1 = r1 / 32U;
+            const std::uint64_t run_bytes = (g1 - g0) * 4U;
+            for (std::uint64_t col_group = 0; col_group < atom_blocks_ / 4U; ++col_group) {
+              for (std::uint64_t lane = 0; lane < 32U; ++lane) {
+                const std::uint64_t off = (col_group * 512U) + (lane * 16U) + (g0 * 4U);
+                if (auto ok = emit((band_idx * band) + off,
+                                   atoms.subspan(static_cast<std::size_t>(off),
+                                                 static_cast<std::size_t>(run_bytes)));
+                    !ok)
+                  return ok;
+              }
+            }
+          }
+          acknowledged_ += (r1 - r0) * atom_blocks_;
+        }
+        return {};
+      };
+      if (atom_blocks_ != 0) {
+        if (quantize_carried_ > 0) {
+          const std::size_t need = kInElem - quantize_carried_;
+          if (input.size() < need) {
+            std::memcpy(carry_buf.data() + quantize_carried_, input.data(), input.size());
+            quantize_carried_ = static_cast<std::uint16_t>(quantize_carried_ + input.size());
+            received_ += input.size();
+            input = {};
+            continue;
+          }
+          const std::uint64_t elem_idx = (received_ - quantize_carried_) / kInElem;
+          std::memcpy(carry_buf.data() + quantize_carried_, input.data(), need);
+          const auto exp = ValidateUe8m0ScaleBits(ReadU32Le(carry_buf.data()));
+          if (!exp) return std::unexpected(exp.error());
+          if (auto ok = emit_atom(elem_idx, std::byte{*exp}); !ok) return ok;
+          received_ += need;
+          quantize_carried_ = 0;
+          input = input.subspan(need);
+          continue;
+        }
+        const std::size_t n = input.size() / kInElem;
+        if (n == 0) {
+          std::memcpy(carry_buf.data(), input.data(), input.size());
+          quantize_carried_ = static_cast<std::uint16_t>(input.size());
+          received_ += input.size();
+          input = {};
+          continue;
+        }
+        const std::uint64_t elem_base = received_ / kInElem;
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto exp = ValidateUe8m0ScaleBits(ReadU32Le(input.data() + (i * kInElem)));
+          if (!exp) return std::unexpected(exp.error());
+          if (auto ok = emit_atom(elem_base + i, std::byte{*exp}); !ok) return ok;
+        }
+        received_ += n * kInElem;
+        input = input.subspan(n * kInElem);
+        continue;
+      }
+      constexpr std::size_t kBatch = 64U;
+      auto out_buf = workspace_.subspan(kInElem);
+      if (quantize_carried_ > 0) {
+        const std::size_t need = kInElem - quantize_carried_;
+        if (input.size() < need) {
+          std::memcpy(carry_buf.data() + quantize_carried_, input.data(), input.size());
+          quantize_carried_ = static_cast<std::uint16_t>(quantize_carried_ + input.size());
+          received_ += input.size();
+          input = {};
+          continue;
+        }
+        std::memcpy(carry_buf.data() + quantize_carried_, input.data(), need);
+        const auto exp = ValidateUe8m0ScaleBits(ReadU32Le(carry_buf.data()));
+        if (!exp) return std::unexpected(exp.error());
+        out_buf[0] = std::byte{*exp};
+        if (auto ok = emit(acknowledged_, out_buf.first(1)); !ok) return ok;
+        received_ += need;
+        acknowledged_ += 1;
+        quantize_carried_ = 0;
+        input = input.subspan(need);
+        continue;
+      }
+      const std::size_t n = std::min<std::size_t>(input.size() / kInElem, kBatch);
+      if (n == 0) {
+        std::memcpy(carry_buf.data(), input.data(), input.size());
+        quantize_carried_ = static_cast<std::uint16_t>(input.size());
+        received_ += input.size();
+        input = {};
+        continue;
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto exp = ValidateUe8m0ScaleBits(ReadU32Le(input.data() + (i * kInElem)));
+        if (!exp) return std::unexpected(exp.error());
+        out_buf[i] = std::byte{*exp};
+      }
+      if (auto ok = emit(acknowledged_, out_buf.first(n)); !ok) return ok;
+      received_ += n * kInElem;
+      acknowledged_ += n;
+      input = input.subspan(n * kInElem);
+      continue;
+    }
+    if (quantize_target_ == 5U) {
+      // Streaming master BF16 .weight + validated qscales -> E4M3FN codes.
+      constexpr std::size_t kInElem = 2U;
+      constexpr std::size_t kBatch = 64U;
+      if (!csf_ || !csf_->exceptions) {
+        return Bad("Mistral MXFP8 code route missing qscales", Rule::kQuantization);
+      }
+      const auto& qscales = *csf_->exceptions;
+      const auto convert_one = [&](const std::byte* bf16_ptr,
+                                   std::uint64_t elem_idx) -> std::expected<std::byte, Error> {
+        const std::size_t block = static_cast<std::size_t>(elem_idx / kMxBlockElements);
+        if (block >= qscales.size()) {
+          return Bad("Mistral MXFP8 qscale index out of bounds", Rule::kQuantization);
+        }
+        const float w = Bf16BitsToFloat(ReadU16Le(bf16_ptr));
+        if (!std::isfinite(w)) {
+          return Bad("MXFP8 master BF16 weight is NaN or infinite", Rule::kQuantization);
+        }
+        const float scale = std::bit_cast<float>(qscales[block]);
+        const float scaled = std::clamp(w / scale, -kE4m3fnMax, kE4m3fnMax);
+        return std::byte{FloatToE4m3fnRtne(scaled)};
+      };
+      auto carry_buf = workspace_.first(kInElem);
+      auto out_buf = workspace_.subspan(kInElem);
+      if (quantize_carried_ > 0) {
+        const std::size_t need = kInElem - quantize_carried_;
+        if (input.size() < need) {
+          std::memcpy(carry_buf.data() + quantize_carried_, input.data(), input.size());
+          quantize_carried_ = static_cast<std::uint16_t>(quantize_carried_ + input.size());
+          received_ += input.size();
+          input = {};
+          continue;
+        }
+        std::memcpy(carry_buf.data() + quantize_carried_, input.data(), need);
+        const auto code = convert_one(carry_buf.data(), acknowledged_);
+        if (!code) return std::unexpected(code.error());
+        out_buf[0] = *code;
+        if (auto ok = emit(acknowledged_, out_buf.first(1)); !ok) return ok;
+        received_ += need;
+        acknowledged_ += 1;
+        quantize_carried_ = 0;
+        input = input.subspan(need);
+        continue;
+      }
+      const std::size_t n = std::min<std::size_t>(input.size() / kInElem, kBatch);
+      if (n == 0) {
+        std::memcpy(carry_buf.data(), input.data(), input.size());
+        quantize_carried_ = static_cast<std::uint16_t>(input.size());
+        received_ += input.size();
+        input = {};
+        continue;
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto code = convert_one(input.data() + (i * kInElem), acknowledged_ + i);
+        if (!code) return std::unexpected(code.error());
+        out_buf[i] = *code;
+      }
+      if (auto ok = emit(acknowledged_, out_buf.first(n)); !ok) return ok;
+      received_ += n * kInElem;
+      acknowledged_ += n;
+      input = input.subspan(n * kInElem);
+      continue;
+    }
     if (quantize_target_ != 0) {
       const format::Encoding target_enc = QuantizeEncodingOf(quantize_target_);
       const auto& info = format::Info(target_enc);

@@ -4071,10 +4071,10 @@ TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {
   EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(
       tiktoken,
       R"({"pretokenize_regex":"\\S+","added_tokens_decoder":{"0":{"content":"x","special":true}}})"));
-  // Oversized token (> kMaxTokenBytes after byte-encoding: 600 NUL bytes -> 1200 UTF-8 bytes).
+  // Oversized token (> kMaxTokenBytes after byte-encoding: 1100 NUL bytes -> 2200 UTF-8 bytes).
   {
     std::string over = tiktoken;
-    std::vector<std::uint8_t> big(600, 0);
+    std::vector<std::uint8_t> big(1100, 0);
     over += llmp::base::Base64Encode(big) + " 261\n";
     EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(over, kConfig));
   }

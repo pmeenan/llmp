@@ -44,6 +44,7 @@
 #include "spec/mappings/lfm2.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/minimax_h3.h"
+#include "spec/mappings/mistral5.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
@@ -2022,6 +2023,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::KimiLinearMapping(),
                                  &mappings::DeepSeek2Mapping(),
                                  &mappings::Mistral4Mapping(),
+                                 &mappings::Mistral5Mapping(),
                                  &mappings::Glm5NextMapping(),
                                  &mappings::QwenImageVaeMapping(),
                                  &mappings::MiniMaxH3VaeEncoderMapping(),

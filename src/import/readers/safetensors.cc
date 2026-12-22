@@ -449,6 +449,26 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
              root.find("moe")->is_null()) {
     c.architecture = "mistral4_eagle";
     synthesize_model_type = true;
+  } else if (!name && positive_int("dim") && positive_int("n_layers") &&
+             root.find("hybrid_layer_pattern") && root.find("hybrid_layer_pattern")->is_string() &&
+             root.find("gdp") && root.find("gdp")->is_object() && root.find("dsa") &&
+             root.find("dsa")->is_object() && root.find("moe") && root.find("moe")->is_object()) {
+    const auto pattern = root.find("hybrid_layer_pattern")->string();
+    const auto n_layers = NonNegative(*root.find("n_layers"));
+    if (!n_layers || pattern.empty() || pattern.size() != *n_layers) {
+      return Fail(Rule::kConfig, "Mistral 5 hybrid_layer_pattern length disagrees with n_layers");
+    }
+    if (!positive_int("head_dim") || !positive_int("n_heads") || !positive_int("n_kv_heads") ||
+        !positive_int("vocab_size")) {
+      return Fail(Rule::kConfig, "Mistral 5 params.json lacks required positive dimensions");
+    }
+    if (const auto conv = root.find("layer_naming_convention");
+        conv && (!conv->is_string() || conv->string() != "megatron")) {
+      return Fail(Rule::kUnsupported,
+                  "Mistral 5 params.json requires layer_naming_convention 'megatron'");
+    }
+    c.architecture = "mistral_large5";
+    synthesize_model_type = true;
   } else {
     return Fail(Rule::kConfig,
                 "config.json has no model_type (or _class_name) string of 1 to 200 bytes");
@@ -1096,12 +1116,12 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
         "decision.json", "decision_template.jinja", "preprocessor_config.json",
         "processor_config.json", "image_processor_config.json", "video_preprocessor_config.json",
         "feature_extractor_config.json",
-        // A slow or tiktoken tokenizer's files, kept only where the checkpoint
-        // has no tokenizer.json (runtime ReadChatAssets reads them then).
-        "vocab.json", "merges.txt", "tiktoken.model"}) {
+        // A slow, tiktoken or Tekken tokenizer's files, kept only where the
+        // checkpoint has no tokenizer.json (runtime ReadChatAssets reads them then).
+        "vocab.json", "merges.txt", "tiktoken.model", "tekken.json"}) {
     const auto path = *root / name;
     if ((std::string_view(name) == "vocab.json" || std::string_view(name) == "merges.txt" ||
-         std::string_view(name) == "tiktoken.model") &&
+         std::string_view(name) == "tiktoken.model" || std::string_view(name) == "tekken.json") &&
         fast_tokenizer)
       continue;
     auto file = OpenCheckpointFileIfPresent(path, kNoItem);

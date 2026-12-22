@@ -1836,6 +1836,17 @@ TEST(ModelSettings, ResolvesTheReasoningMarkers) {
   EXPECT_EQ(s.reasoning_start.value, "");
   EXPECT_EQ(s.reasoning_start.source, SettingSource::kFallback);
 
+  // Mistral Tekken v15 `[THINK]` / `[/THINK]` fallback when `<think>` pair is absent.
+  const auto mistral_find = [](std::string_view t) -> std::optional<std::int32_t> {
+    if (t == "[THINK]") return 34;
+    if (t == "[/THINK]") return 35;
+    return std::nullopt;
+  };
+  ASSERT_TRUE(ResolveReasoning(s, entry, mistral_find).has_value());
+  EXPECT_EQ(s.reasoning_start.value, "[THINK]");
+  EXPECT_EQ(s.reasoning_end.value, "[/THINK]");
+  EXPECT_EQ(s.reasoning_start.source, SettingSource::kDerived);
+
   entry.overrides["reasoning_start"] = std::string("<|thought|>");
   entry.overrides["reasoning_end"] = std::string("<|/thought|>");
   ASSERT_TRUE(ResolveReasoning(s, entry, find).has_value());

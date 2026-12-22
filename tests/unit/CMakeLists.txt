@@ -2817,6 +2817,13 @@ add_executable(mcp_test mcp_test.cc)
 target_link_libraries(mcp_test PRIVATE llmp_mcp_lib llmp_base llmp_json)
 llmp_gtest(mcp_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Pre-M4 Stream D, Chunk D1: NemoChonk Tekken v15, MXFP4/MXFP8 importer, and
+# declarative Mistral 5 mapping skeleton.
+add_executable(nemochonk_d1_test nemochonk_d1_test.cc)
+target_link_libraries(nemochonk_d1_test PRIVATE llmp_tokenizer llmp_chat llmp_import llmp_spec
+                                                llmp_reference_kernels llmp_json llmp_base)
+llmp_gtest(nemochonk_d1_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

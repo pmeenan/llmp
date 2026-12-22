@@ -121,7 +121,9 @@ struct TokenizerSpec {
 
 // Caps on what Create accepts.
 inline constexpr std::size_t kMaxVocabulary = std::size_t{1} << 22U;
-inline constexpr std::size_t kMaxTokenBytes = 1024;
+// Byte-level BPE encodes whitespace/non-printable bytes as 2-byte UTF-8 code points,
+// so Tekken v15's 1024-space token occupies 2048 UTF-8 bytes.
+inline constexpr std::size_t kMaxTokenBytes = 2048;
 
 // Per normalized input byte, excluding regex VM scratch and output. Whole
 // fragments are charged because user-supplied expressions can cross spaces.

@@ -27,6 +27,7 @@
 #include "import/files.h"
 #include "import/image_pipeline.h"
 #include "import/kv_b_split.h"
+#include "import/mistral_quant.h"
 #include "import/parameter_folds.h"
 #include "import/readers/gguf.h"
 #include "import/sampling_defaults.h"
@@ -641,6 +642,22 @@ bool SourceDescriptor(const Tensor& tensor, bool gguf_dims = false) {
     if (!part || physical_bytes != part->bytes || tensor.extent.bytes != *bytes) return false;
   } else {
     if (physical_bytes != *bytes) return false;
+  }
+  if (tensor.mistral_bf16_mxfp8) {
+    if (tensor.format.encoding != format::Encoding::kMxfp8 ||
+        tensor.format.layout != format::Layout::kSplit || tensor.format.shape.rank != 2 ||
+        tensor.dims.size() != 2 || tensor.format.shape.ne[0] % 32U != 0) {
+      return false;
+    }
+    if (tensor.part == format::PartRole::kCodes) {
+      return *physical == format::Encoding::kBF16 && tensor.dims[0] == tensor.format.shape.ne[1] &&
+             tensor.dims[1] == tensor.format.shape.ne[0];
+    }
+    if (tensor.part == format::PartRole::kBlockScales) {
+      return *physical == format::Encoding::kF32 && tensor.dims[0] == tensor.format.shape.ne[1] &&
+             tensor.dims[1] == tensor.format.shape.ne[0] / 32U;
+    }
+    return false;
   }
   if (tensor.scalar_storage && *physical != *tensor.scalar_storage) return false;
   if (tensor.part == format::PartRole::kTensorScale) {
@@ -2753,6 +2770,59 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
     if (recorded_g_idx.insert(g_idx_ti).second) {
       plan.semantic_.push_back({static_cast<std::uint32_t>(g_idx_ti), g_tensor.extent, digest});
+    }
+  }
+  // Mistral 5 / NemoChonk BF16 `.weight` + F32 power-of-two `.qscale_weight`:
+  // load and validate the companion scale words during planning so
+  // IndexedPartPlan::Make has complete validated scales for kCodes routing.
+  {
+    std::map<std::string_view, std::size_t> mistral_scales;
+    for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
+      const auto& t = plan.source_.tensors[ti];
+      if (!t.mistral_bf16_mxfp8 || t.part != format::PartRole::kCodes) continue;
+      if (assembled && assembled->dispositions[ti].kind == SourceDispositionKind::kAuxiliary)
+        continue;
+      if (mistral_scales.empty()) {
+        for (std::size_t si = 0; si < input.tensors.size(); ++si) {
+          const auto& st = input.tensors[si];
+          if (st.mistral_bf16_mxfp8 && st.part == format::PartRole::kBlockScales) {
+            mistral_scales.emplace(st.name, si);
+          }
+        }
+      }
+      constexpr std::string_view kWeightSuffix = ".weight";
+      if (!t.name.ends_with(kWeightSuffix)) {
+        return Bad("Mistral MXFP8 code tensor name does not end with .weight", ItemKind::kTensor,
+                   static_cast<std::uint32_t>(ti), Rule::kQuantization);
+      }
+      const std::string scale_name =
+          t.name.substr(0, t.name.size() - kWeightSuffix.size()) + ".qscale_weight";
+      const auto it = mistral_scales.find(scale_name);
+      if (it == mistral_scales.end()) {
+        return Bad("Mistral MXFP8 code tensor is missing its .qscale_weight companion",
+                   ItemKind::kTensor, static_cast<std::uint32_t>(ti), Rule::kQuantization);
+      }
+      const auto& st = input.tensors[it->second];
+      if (st.dtype != "F32" || st.format.shape.ne[0] != t.format.shape.ne[0] ||
+          st.format.shape.ne[1] != t.format.shape.ne[1] || st.format.shape.ne[0] % 32U != 0 ||
+          st.extent.bytes != (st.format.shape.ne[0] / 32U) * st.format.shape.ne[1] * 4U) {
+        return Bad("Mistral MXFP8 .qscale_weight geometry or dtype disagrees with .weight",
+                   ItemKind::kTensor, static_cast<std::uint32_t>(it->second), Rule::kQuantization);
+      }
+      std::vector<std::byte> raw(static_cast<std::size_t>(st.extent.bytes));
+      if (auto read = input.Read(st.extent, 0, raw); !read) return std::unexpected(read.error());
+      const std::size_t count = raw.size() / 4U;
+      auto words = std::make_shared<std::vector<std::uint32_t>>(count);
+      for (std::size_t w = 0; w < count; ++w) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, raw.data() + (w * 4U), 4U);
+        if (auto ok = ValidateUe8m0ScaleBits(bits); !ok) {
+          return Bad(ok.error().reason, ItemKind::kTensor, static_cast<std::uint32_t>(it->second),
+                     Rule::kQuantization);
+        }
+        (*words)[w] = bits;
+      }
+      plan.source_.tensors[ti].mistral_qscales = std::move(words);
     }
   }
   // compressed-tensors' weight_shape companions: the logical [N, K] of the

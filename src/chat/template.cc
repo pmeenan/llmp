@@ -909,6 +909,28 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
   return t;
 }
 
+std::expected<ChatTemplate, std::string> ChatTemplate::ForTekkenV15(
+    const tokenizer::TekkenModelSettings& settings, TokenFacts tokens,
+    const jinja::Limits& limits) {
+  ChatTemplate t;
+  t.how_ = How::kNativeByHash;
+  t.sha256_ = "tekken-v15";
+  t.tool_calls_ = &MistralToolCalls();
+  t.tokens_ = std::move(tokens);
+  t.stop_.emplace_back("</s>");
+  t.max_bytes_ = limits.max_output_bytes;
+  t.max_live_bytes_ = limits.max_live_bytes;
+  t.tekken_settings_ = settings;
+  // Keep reads_ sorted (ReadsVariable uses std::ranges::binary_search).
+  if (settings.has_json_schema) {
+    t.reads_.emplace_back("json_schema");
+  }
+  if (!settings.reasoning_efforts.empty()) {
+    t.reads_.emplace_back("reasoning_effort");
+  }
+  return t;
+}
+
 std::expected<std::shared_ptr<const base::json::Document>, std::string> ParseTemplateKwargs(
     std::string_view text, std::size_t max_depth) {
   auto parsed = base::json::Parse(text, {.max_depth = max_depth});
@@ -1052,6 +1074,7 @@ ChatTemplate& ChatTemplate::operator=(ChatTemplate&&) noexcept = default;
 ChatTemplate::~ChatTemplate() = default;
 
 std::string_view ChatTemplate::name() const {
+  if (tekken_settings_.has_value()) return "mistral-tekken-v15";
   return native_ != nullptr ? native_->name : std::string_view("interpreted");
 }
 
@@ -1394,6 +1417,9 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
     auto rendered = Render(*projected, now, cancelled);
     if (!rendered || conversation.media == nullptr) return rendered;
     return ExpandMedia(std::move(*rendered), *conversation.media);
+  }
+  if (tekken_settings_.has_value()) {
+    return RenderMistralV15(conversation, *tekken_settings_);
   }
   if (native_ != nullptr && !conversation.template_variables.empty()) {
     // Variables only the template reads (CTK): its own text renders them.

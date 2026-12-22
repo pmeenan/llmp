@@ -42,6 +42,7 @@
 #include "tokenizer/gguf.h"
 #include "tokenizer/hf.h"
 #include "tokenizer/sentencepiece.h"
+#include "tokenizer/tekken.h"
 
 namespace llmp::runtime {
 namespace {
@@ -817,10 +818,19 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
     auto read = ReadRegularFile(*entry.tokenizer, kMaxTokenizerBytes);
     if (!read) return std::unexpected(read.error());
     const bool tiktoken = entry.tokenizer->filename() == "tiktoken.model";
-    const bool model = !tiktoken && entry.tokenizer->extension() == ".model";
+    const bool tekken = entry.tokenizer->filename() == "tekken.json";
+    const bool model = !tiktoken && !tekken && entry.tokenizer->extension() == ".model";
     std::expected<tokenizer::TokenizerSpec, tokenizer::Error> spec =
         std::unexpected(tokenizer::Error{tokenizer::Rule::kFormat, ""});
-    if (tiktoken) {
+    if (tekken) {
+      auto parsed = tokenizer::ReadTekkenTokenizer(*read);
+      if (parsed) {
+        spec = std::move(parsed->spec);
+        assets.tekken_settings = std::move(parsed->model_settings);
+      } else {
+        spec = std::unexpected(parsed.error());
+      }
+    } else if (tiktoken) {
       auto config = kept("tokenizer_config.json");
       if (!config) return std::unexpected(config.error());
       if (!*config)
@@ -833,7 +843,7 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
     }
     if (!spec)
       return Error(std::format("{}: {}", entry.tokenizer->string(), spec.error().ToString()));
-    if (!tiktoken) {
+    if (!tiktoken && !tekken) {
       if (auto applied = configure(*spec); !applied) return std::unexpected(applied.error());
     }
     assets.spec = std::move(*spec);
@@ -890,13 +900,22 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
       if (!spec) return Error("tiktoken.model: " + spec.error().ToString());
       assets.spec = std::move(*spec);
       assets.from = "tiktoken.model";
+    } else if (!*data && Keeps(target, "tekken.json")) {
+      auto tekken_meta = target.ReadMetadata("tekken.json");
+      if (!tekken_meta)
+        return Error(std::format("tekken.json: {}", tekken_meta.error().ToString()));
+      auto parsed = tokenizer::ReadTekkenTokenizer(*tekken_meta);
+      if (!parsed) return Error("tekken.json: " + parsed.error().ToString());
+      assets.spec = std::move(parsed->spec);
+      assets.tekken_settings = std::move(parsed->model_settings);
+      assets.from = "tekken.json";
     } else if (!*data) {
       // Self-contained artifacts (owner, 2026-11-16): never fall back to a
       // source checkpoint; an import that kept no tokenizer is redone.
       return Error(std::format(
           "the artifact keeps no tokenizer (GGUF metadata, tokenizer.json, tokenizer.model, "
-          "tiktoken.model or a slow tokenizer's files): re-import it from its source, or set "
-          "models.{}.tokenizer to override",
+          "tiktoken.model, tekken.json or a slow tokenizer's files): re-import it from its "
+          "source, or set models.{}.tokenizer to override",
           entry.name));
     } else {
       auto spec = model ? tokenizer::ReadSentencePieceTokenizer(**data)
@@ -1625,7 +1644,10 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
 std::expected<ReasoningSettings, std::string> ResolveReasoning(const config::ModelEntry& entry,
                                                                const FindToken& find) {
   ReasoningSettings settings;
-  const auto one = [&](std::string_view key, std::string_view marker,
+  const bool has_angle_pair = find(kThinkStart) && find(kThinkEnd);
+  const bool has_bracket_pair = find(kMistralThinkStart) && find(kMistralThinkEnd);
+  const auto one = [&](std::string_view key, std::string_view angle_marker,
+                       std::string_view bracket_marker,
                        Setting<std::string>& into) -> std::expected<void, std::string> {
     if (const auto text = entry.Text(key)) {
       if (!text->empty() && !find(*text)) {
@@ -1635,16 +1657,20 @@ std::expected<ReasoningSettings, std::string> ResolveReasoning(const config::Mod
       into = {*text, SettingSource::kOverride, OverrideBasis(entry, key)};
       return {};
     }
-    if (find(marker) && find(marker == kThinkStart ? kThinkEnd : kThinkStart)) {
-      into = {std::string(marker), SettingSource::kDerived, "a token of the vocabulary"};
+    if (has_angle_pair) {
+      into = {std::string(angle_marker), SettingSource::kDerived, "a token of the vocabulary"};
+    } else if (has_bracket_pair) {
+      into = {std::string(bracket_marker), SettingSource::kDerived, "a token of the vocabulary"};
     } else {
-      into = {std::string(), SettingSource::kFallback, "the vocabulary has no <think> pair"};
+      into = {std::string(), SettingSource::kFallback,
+              "the vocabulary has no <think> or [THINK] pair"};
     }
     return {};
   };
-  if (auto r = one("reasoning_start", kThinkStart, settings.start); !r)
+  if (auto r = one("reasoning_start", kThinkStart, kMistralThinkStart, settings.start); !r)
     return std::unexpected(r.error());
-  if (auto r = one("reasoning_end", kThinkEnd, settings.end); !r) return std::unexpected(r.error());
+  if (auto r = one("reasoning_end", kThinkEnd, kMistralThinkEnd, settings.end); !r)
+    return std::unexpected(r.error());
   return settings;
 }
 

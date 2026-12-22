@@ -200,6 +200,13 @@ struct Tensor {
   std::optional<std::uint32_t> scalar_divisor{};
   // A tensor another's fold reads (its divisor): consumed, not imported.
   bool divisor = false;
+  // Mistral 5 / NemoChonk master BF16 `.weight` + F32 power-of-two
+  // `.qscale_weight` converted at import to block-32 MXFP8 (D-108 lossy
+  // declared-quantization conversion, NOT a lossless relayout).
+  bool mistral_bf16_mxfp8 = false;
+  // Validated F32 power-of-two scale words accompanying a kCodes tensor when
+  // mistral_bf16_mxfp8 is true (loaded during planning, used by PartRoutePlan).
+  std::shared_ptr<const std::vector<std::uint32_t>> mistral_qscales{};
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
   // When true, this tensor is a huge external row table (e.g. DeepSeek-V4.1

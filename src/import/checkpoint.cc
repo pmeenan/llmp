@@ -81,6 +81,15 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
     }
     return std::nullopt;
   }
+  if (tensor.mistral_bf16_mxfp8) {
+    if (tensor.format.encoding != format::Encoding::kMxfp8 ||
+        tensor.format.layout != format::Layout::kSplit || tensor.format.shape.rank != 2) {
+      return std::nullopt;
+    }
+    if (tensor.part == format::PartRole::kCodes) return part->bytes * 2U;
+    if (tensor.part == format::PartRole::kBlockScales) return part->bytes * 4U;
+    return std::nullopt;
+  }
   if (!tensor.scalar_storage) return part->bytes;
   // An HF block-FP8 matrix's BF16 or F16 block scales: half its F32 part.
   if (tensor.part == format::PartRole::kBlockScales &&

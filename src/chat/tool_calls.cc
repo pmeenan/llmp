@@ -1406,6 +1406,23 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
         body.remove_prefix(end + name_end_size);
       }
     }
+    if (!format.call_id_marker.empty()) {
+      const auto marker_pos = call.name.find(format.call_id_marker);
+      if (marker_pos != std::string::npos) {
+        const std::string_view id_text =
+            std::string_view(call.name).substr(marker_pos + format.call_id_marker.size());
+        const auto is_id_char = [](char ch) {
+          return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                 ch == '_' || ch == '-';
+        };
+        if (id_text.empty() || !std::ranges::all_of(id_text, is_id_char)) {
+          return Bad("tool call has malformed inline call ID");
+        }
+        call.id = std::string(id_text);
+        call.name.erase(marker_pos);
+        call.name = Strip(call.name);
+      }
+    }
     if (format.strip_call_index) {
       const auto colon = call.name.rfind(':');
       if (colon != std::string::npos && colon > 0 && colon + 1 < call.name.size()) {
@@ -1668,6 +1685,34 @@ class Grammar {
                                      [&](const auto& a) { return matches(a.begin); }) ||
                  std::ranges::any_of(format_.call_end_aliases,
                                      [&](const auto& a) { return matches(a); });
+        };
+        const bool ok = request_.choice().kind == ToolChoiceKind::kNamed
+                            ? allowed(request_.choice().name)
+                            : std::ranges::any_of(request_.ExposedNames(), allowed);
+        if (!ok) return Bad("generated tool name violates tool choice");
+      } else if (!format_.call_id_marker.empty()) {
+        const auto is_id_char = [](char ch) {
+          return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                 ch == '_' || ch == '-';
+        };
+        const auto allowed = [&](std::string_view name) {
+          const auto first = body.substr(0, std::min(body.size(), name.size()));
+          if (!PrefixOf(first, name)) return false;
+          if (body.size() <= name.size()) return true;
+          auto rest = body.substr(name.size());
+          if (rest.starts_with(format_.call_id_marker)) {
+            rest.remove_prefix(format_.call_id_marker.size());
+            std::size_t id_len = 0;
+            while (id_len < rest.size() && is_id_char(rest[id_len])) {
+              ++id_len;
+            }
+            if (id_len == rest.size()) return true;
+            if (id_len == 0) return false;
+            rest.remove_prefix(id_len);
+          } else if (PrefixOf(rest, format_.call_id_marker)) {
+            return true;
+          }
+          return rest.starts_with(format_.name_end) || PrefixOf(rest, format_.name_end);
         };
         const bool ok = request_.choice().kind == ToolChoiceKind::kNamed
                             ? allowed(request_.choice().name)
@@ -2536,7 +2581,8 @@ const ToolCallFormat& MistralToolCalls() {
                                      .opener_ends_reasoning = true,
                                      .reasoning_end = "[/THINK]",
                                      .reasoning_begin = "[THINK]",
-                                     .quote = "\""};
+                                     .quote = "\"",
+                                     .call_id_marker = "[CALL_ID]"};
   return format;
 }
 const ToolCallFormat& HarmonyToolCalls() {

@@ -949,9 +949,8 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
                       .has_value();
                 })
               : BoundaryEncodeFn{};
-      if (auto div =
-              DiscoverReplyDivergenceBoundary(conversation, *template_, *tokenizer_, ids,
-                                              div_encode, options.cancelled, local_time);
+      if (auto div = DiscoverReplyDivergenceBoundary(conversation, *template_, *tokenizer_, ids,
+                                                     div_encode, options.cancelled, local_time);
           div && 0 < div->next_turn_stable_tokens && div->next_turn_stable_tokens < ids.size()) {
         *stable_boundary = static_cast<std::uint32_t>(div->next_turn_stable_tokens);
       }
@@ -981,9 +980,9 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         }
         std::vector<tokenizer::TokenId> prefix_ids;
         MemoryCharge prefix_charge;
-        const bool charge_ok = charge_encode_scratch(
-            std::string_view(rendered->text).substr(0, boundary.offset), prefix_specials.size(),
-            prefix_charge);
+        const bool charge_ok =
+            charge_encode_scratch(std::string_view(rendered->text).substr(0, boundary.offset),
+                                  prefix_specials.size(), prefix_charge);
         if (charge_ok) {
           if (auto pr = tokenizer_->EncodeMarked(
                   rendered->text.substr(0, boundary.offset), prefix_specials,
@@ -1019,9 +1018,8 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
           .plan_id = KeptLayout(),
           .conditioning = {},
       };
-      if (auto discovered = DiscoverMessagePrefixBoundaries(domain, conversation, *template_,
-                                                            *tokenizer_, ids, {},
-                                                            options.cancelled);
+      if (auto discovered = DiscoverMessagePrefixBoundaries(
+              domain, conversation, *template_, *tokenizer_, ids, {}, options.cancelled);
           discovered && !discovered->empty() && 0 < discovered->back().token_count &&
           discovered->back().token_count < ids.size()) {
         *options.prefix_boundary = static_cast<std::uint32_t>(discovered->back().token_count);
@@ -1444,6 +1442,30 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
   if (settings_.pipeline == spec::PipelineKind::kEmbedding ||
       settings_.pipeline == spec::PipelineKind::kDecision) {
     // An embedding or decision model keeps its tokenizer alone (no chat template).
+  } else if (!assets->chat_template && assets->tekken_settings) {
+    ChatTemplateCandidate out;
+    out.longest = candidate.tokenizer->longest_token_bytes();
+    out.render_bytes = static_cast<std::size_t>(
+        RenderBytes(context_, out.longest,
+                    candidate.tokenizer->normalization() == tokenizer::Normalization::kNfc));
+    chat::jinja::Limits limits;
+    limits.max_output_bytes = out.render_bytes;
+    limits.max_string_bytes = std::max(limits.max_string_bytes, out.render_bytes);
+    limits.max_live_bytes = std::max(limits.max_live_bytes, 2 * out.render_bytes);
+    auto chosen = chat::ChatTemplate::ForTekkenV15(
+        *assets->tekken_settings, chat::TokenFacts::From(*candidate.tokenizer), limits);
+    if (!chosen) return Error(chosen.error());
+    out.chosen = std::move(*chosen);
+    if (const auto* format = out.chosen->tool_calls())
+      out.spelling = chat::ToolSpellingFor(*out.chosen, *format);
+    auto stops = chat::StopTokens(out.chosen->stop(), *candidate.tokenizer);
+    if (!stops) return Error(stops.error().ToString());
+    out.stops.assign(stops->begin(), stops->end());
+    if (candidate.tokenizer->eos() &&
+        std::ranges::find(out.stops, *candidate.tokenizer->eos()) == out.stops.end()) {
+      out.stops.push_back(*candidate.tokenizer->eos());
+    }
+    candidate.chat = std::move(out);
   } else if (!assets->chat_template) {
     // A turnless model (a speech talker) keeps its tokenizer alone.
     if (!turnless_)

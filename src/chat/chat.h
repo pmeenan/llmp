@@ -74,6 +74,7 @@
 
 #include "base/json.h"
 #include "chat/jinja.h"
+#include "tokenizer/tekken.h"
 #include "tokenizer/tokenizer.h"
 
 namespace llmp::chat {
@@ -479,6 +480,11 @@ class ChatTemplate {
   static std::expected<ChatTemplate, std::string> ForText(std::string_view template_text,
                                                           TokenFacts tokens,
                                                           const jinja::Limits& limits = {});
+  // Native Mistral Tekken v15 chat template derived from `tekken.json`'s
+  // `model_settings_builder` (no `chat_template.jinja` shipped).
+  static std::expected<ChatTemplate, std::string> ForTekkenV15(
+      const tokenizer::TekkenModelSettings& settings, TokenFacts tokens,
+      const jinja::Limits& limits = {});
 
   ChatTemplate(ChatTemplate&&) noexcept;
   ChatTemplate& operator=(ChatTemplate&&) noexcept;
@@ -547,6 +553,7 @@ class ChatTemplate {
   // disabled on an interpreted template that unconditionally opens `<think>`
   // at the generation prompt without reading `enable_thinking`/`thinking`.
   std::string unconditional_think_close_;
+  std::optional<tokenizer::TekkenModelSettings> tekken_settings_;
 };
 
 // A request's or a model's chat_template_kwargs (CTK): a JSON object, held
@@ -623,6 +630,9 @@ std::expected<Rendered, Error> RenderGemma4E(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4Unsloth(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4EUnsloth(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4April(const Conversation& conversation);
+std::expected<Rendered, Error> RenderMistralV15(const Conversation& conversation);
+std::expected<Rendered, Error> RenderMistralV15(const Conversation& conversation,
+                                                const tokenizer::TekkenModelSettings& settings);
 
 // Returns true when every assistant tool call in `conversation` (whether given
 // as structured `tool_calls` or native `<|tool_call>call:NAME{...}<tool_call|>`

@@ -147,6 +147,9 @@ struct Quantization {
   // quantized per row and 128-value group at run time, recorded as each
   // weight's fp8_inputs.
   bool fp8_dynamic_inputs = false;
+  // Mistral 5 params.json `converted.PackMxfp4RoutedExperts`: routed experts
+  // stored as per-expert U8 packed E2M1 + U8 E8M0 scales (non-gated w1/w2).
+  bool mistral_mxfp4_experts = false;
   std::uint8_t bits = 0;
   std::uint32_t group_size = 0;
   bool zero_point = true;

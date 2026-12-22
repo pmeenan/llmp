@@ -31,6 +31,8 @@
 #define LLMP_TOKENIZER_HF_H_
 
 #include <expected>
+#include <span>
+#include <string>
 #include <string_view>
 
 #include "tokenizer/error.h"
@@ -63,6 +65,14 @@ std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_j
 // `ApplyHfTokenizerConfig`.
 std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tiktoken_model,
                                                             std::string_view tokenizer_config);
+
+// Populates `spec`'s byte-level BPE normal tokens starting at `id_offset` and
+// reconstructs rank-ordered merge pairs from a dense ranked byte vocabulary
+// (`raw_by_rank[r]` is rank `r`'s decoded bytes). Shared by tiktoken.model and
+// Tekken readers.
+std::expected<void, Error> BuildRankedByteBpe(std::span<const std::string> raw_by_rank,
+                                              std::string_view pattern, std::size_t id_offset,
+                                              TokenizerSpec& spec);
 
 }  // namespace llmp::tokenizer
 
