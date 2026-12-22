@@ -81,6 +81,7 @@ enum class Layout : std::uint16_t {
   kScaleAtoms,
   kExl3Tiles,
   kPermutedSplit,
+  kFitqTiles,
 };
 
 struct LayoutInfo {
@@ -118,7 +119,9 @@ constexpr bool IsBlockStructs(Layout layout) { return layout == Layout::kGgmlBlo
 // vectors and codebook marker are separate arrays read through per-part
 // pointers: the expert slab places them like other split parts. Asked here so
 // the engine does not name the layout.
-constexpr bool IsTrellisTiles(Layout layout) { return layout == Layout::kExl3Tiles; }
+constexpr bool IsTrellisTiles(Layout layout) {
+  return layout == Layout::kExl3Tiles || layout == Layout::kFitqTiles;
+}
 
 inline constexpr std::uint64_t kGgmlRowPadding = 512;  // MATRIX_ROW_PADDING at the pin
 

@@ -164,6 +164,14 @@ std::optional<base::json::Document> PeekConfig(const std::filesystem::path& dire
 std::expected<std::vector<MetaEntry>, Error> FlattenMetadata(
     base::json::Value root, std::span<const std::string_view> skip = {});
 
+// Collect standard HF auxiliary documents (tokenizer, maps, templates,
+// processor configs, tokenizer-compat/) beneath `root`, recording parsed
+// receipts on `sources` and out-of-tree links on `skipped_files`.
+std::expected<void, Error> CollectHfAuxiliaryDocuments(const std::filesystem::path& root,
+                                                       std::vector<SourceFile>& sources,
+                                                       std::vector<SkippedFile>& skipped_files,
+                                                       std::vector<MetaEntry>& metadata);
+
 // Whether a dot-separated component of `name` is `component`.
 bool HasComponent(std::string_view name, std::string_view component);
 

@@ -435,6 +435,7 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
       return {};
     }
     case Layout::kExl3Tiles:
+    case Layout::kFitqTiles:
       break;  // a block of rows at a time (DecodeRows)
     case Layout::kPermutedSplit: {
       // Stored column i holds W[r, order[i]]: decode in stored order, then
@@ -703,6 +704,8 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
              format.encoding == Encoding::kMxfp8;
     case Layout::kExl3Tiles:
       return exl3::Transformable(format);
+    case Layout::kFitqTiles:
+      return false;  // decoded directly via reference::fitq::DecodeMatrix*
     case Layout::kPermutedSplit:
       return format.encoding == Encoding::kAffine;
   }

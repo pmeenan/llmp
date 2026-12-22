@@ -542,6 +542,20 @@ std::string_view PartSuffix(format::PartRole part, format::Encoding encoding) {
         break;
     }
   }
+  if (encoding == format::Encoding::kFitqTrellis) {
+    switch (part) {
+      case kCodes:
+        return ".streams";
+      case kBlockScales:
+        return ".s_row";
+      case kInputSigns:
+        return ".in_signs";
+      case kOutputSigns:
+        return ".out_signs";
+      default:
+        break;
+    }
+  }
   switch (part) {
     case kBlockScales:
       return encoding == format::Encoding::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale";

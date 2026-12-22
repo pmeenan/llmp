@@ -223,7 +223,16 @@ inline bool MaySharePayload(const Tensor& a, const Tensor& b) {
   const auto planes = [](const Tensor& t) {
     return t.affine_pack && t.affine_pack->kind == AffinePackKind::kTransposePlanes;
   };
-  return halves(a) || halves(b) || (planes(a) && planes(b));
+  const auto fitq_in_signs = [](const Tensor& t) {
+    return t.format.encoding == format::Encoding::kFitqTrellis &&
+           t.part == format::PartRole::kInputSigns;
+  };
+  const auto fp8_shared_scale = [](const Tensor& t) {
+    return t.format.encoding == format::Encoding::kFp8Scaled &&
+           t.part == format::PartRole::kBlockScales;
+  };
+  return halves(a) || halves(b) || (planes(a) && planes(b)) ||
+         (fitq_in_signs(a) && fitq_in_signs(b)) || (fp8_shared_scale(a) && fp8_shared_scale(b));
 }
 
 // Whether a GPTQ g_idx companion tensor's bytes follow static group order

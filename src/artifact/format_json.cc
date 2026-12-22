@@ -18,6 +18,7 @@
 #include "artifact/json.h"
 #include "artifact/schema.h"
 #include "format/encoding.h"
+#include "format/fitq.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
 
@@ -106,9 +107,36 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
       (key == "block_rows" ? p.block_rows : p.block_cols) = static_cast<std::uint32_t>(*n);
+    } else if (key == "rot_in" || key == "rot_out") {
+      auto n = Positive(value, std::numeric_limits<std::uint16_t>::max());
+      if (!n) return std::unexpected(n.error());
+      (key == "rot_in" ? p.rot_in : p.rot_out) = static_cast<std::uint16_t>(*n);
+    } else if (key == "unit_bits") {
+      auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
+      if (!n) return std::unexpected(n.error());
+      p.unit_bits = static_cast<std::uint32_t>(*n);
+    } else if (key == "fitq_code") {
+      if (!value.is_string()) {
+        return Fail(Rule::kSchema, "format.params value");
+      }
+      const auto code = format::FitqCodeByName(value.string());
+      if (!code) {
+        return Fail(Rule::kRepr, "an unknown FITQ code");
+      }
+      p.fitq_code = *code;
+    } else if (key == "fitq_scale") {
+      if (!value.is_string()) {
+        return Fail(Rule::kSchema, "format.params value");
+      }
+      const auto scale = ByName(kScales, value.string());
+      if (!scale) {
+        return Fail(Rule::kRepr, "an unknown FITQ scale type");
+      }
+      p.fitq_scale = *scale;
     } else if (key == "tensor_scale" || key == "zero_point" || key == "symmetric" ||
                key == "half_bit" || key == "ring_signs" || key == "f16_activations" ||
-               key == "fp4_inputs" || key == "fp8_inputs") {
+               key == "fp4_inputs" || key == "fp8_inputs" || key == "fitq_input_major" ||
+               key == "fitq_a16_only") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
@@ -125,6 +153,10 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
         p.fp4_inputs = true;
       } else if (key == "fp8_inputs") {
         p.fp8_inputs = true;
+      } else if (key == "fitq_input_major") {
+        p.fitq_input_major = true;
+      } else if (key == "fitq_a16_only") {
+        p.fitq_a16_only = true;
       } else if (key == "tensor_scale") {
         p.tensor_scale = true;
       } else {
@@ -252,6 +284,22 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     key("f16_activations");
     out += "true";
   }
+  if (p.fitq_a16_only) {
+    key("fitq_a16_only");
+    out += "true";
+  }
+  if (p.fitq_code != format::FitqCode::kNone) {
+    key("fitq_code");
+    Quoted(out, format::FitqCodeInfoOf(p.fitq_code)->name);
+  }
+  if (p.fitq_input_major) {
+    key("fitq_input_major");
+    out += "true";
+  }
+  if (p.fitq_scale != AffineScale::kNone) {
+    key("fitq_scale");
+    Quoted(out, NameOf(kScales, p.fitq_scale));
+  }
   if (p.fp4_inputs) {
     key("fp4_inputs");
     out += "true";
@@ -276,6 +324,14 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     key("ring_signs");
     out += "true";
   }
+  if (p.rot_in != 0) {
+    key("rot_in");
+    out += std::to_string(p.rot_in);
+  }
+  if (p.rot_out != 0) {
+    key("rot_out");
+    out += std::to_string(p.rot_out);
+  }
   if (p.scale != AffineScale::kNone) {
     key("scale");
     Quoted(out, NameOf(kScales, p.scale));
@@ -287,6 +343,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.tensor_scale) {
     key("tensor_scale");
     out += "true";
+  }
+  if (p.unit_bits != 0) {
+    key("unit_bits");
+    out += std::to_string(p.unit_bits);
   }
   if (p.zero_point) {
     key("zero_point");

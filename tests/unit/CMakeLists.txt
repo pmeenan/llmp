@@ -10,6 +10,11 @@ add_executable(qwen38_vocab_test qwen38_vocab_test.cc)
 target_link_libraries(qwen38_vocab_test PRIVATE llmp_draft_vocab_contract)
 llmp_gtest(qwen38_vocab_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(fitq_format_test fitq_format_test.cc)
+target_link_libraries(fitq_format_test PRIVATE llmp_format llmp_reference_kernels llmp_import
+                                               llmp_artifact llmp_base)
+llmp_gtest(fitq_format_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(qwen38_reference_test qwen38_reference_test.cc)
 target_link_libraries(qwen38_reference_test PRIVATE llmp_vocab_reference llmp_base)
 llmp_gtest(qwen38_reference_test TEST_PREFIX unit. PROPERTIES LABELS unit

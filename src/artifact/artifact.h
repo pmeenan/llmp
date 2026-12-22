@@ -193,8 +193,18 @@ struct Resource {
   bool rows = false;  // a row table (`access: "rows"`)
 };
 
+// One slice of a heterogeneous expert array (when experts in one MoE layer /
+// projection hold mixed bit-widths or formats without widening, D-108).
+struct ExpertSlice {
+  Bytes group_offset;
+  Bytes slice_bytes;
+  Bytes readable;
+  format::TensorFormat format{};
+};
+
 // A sliced expert tensor: slice e lives in group first_group + e at
-// group_offset.
+// slice_offset(e). When `slices` is empty (homogeneous fast path), every
+// expert shares `group_offset`, `slice_bytes`, `readable` and `format`.
 struct ExpertArray {
   std::string name;
   std::uint32_t layer = 0;
@@ -204,9 +214,25 @@ struct ExpertArray {
   Bytes slice_bytes;
   Bytes readable;
   // One slice's format (at most two dimensions) and the part each slice
-  // holds, as for a resource.
+  // holds, as for a resource. When heterogeneous, equals slices[0].format.
   std::optional<format::TensorFormat> format;
   format::PartRole part = format::PartRole::kData;
+  // Empty when homogeneous; length `count` when experts have mixed widths/formats.
+  std::vector<ExpertSlice> slices{};
+
+  bool is_heterogeneous() const { return !slices.empty(); }
+  Bytes slice_offset(std::uint32_t e) const {
+    return slices.empty() ? group_offset : slices[e].group_offset;
+  }
+  Bytes slice_bytes_at(std::uint32_t e) const {
+    return slices.empty() ? slice_bytes : slices[e].slice_bytes;
+  }
+  Bytes slice_readable_at(std::uint32_t e) const {
+    return slices.empty() ? readable : slices[e].readable;
+  }
+  const format::TensorFormat& slice_format_at(std::uint32_t e) const {
+    return slices.empty() ? *format : slices[e].format;
+  }
 };
 
 // v1: a fold the importer applied (a name from the fold catalog,

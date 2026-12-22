@@ -63,7 +63,7 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 BAD_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f:*?"<>|\\]')
 SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf(?:_file)?$", re.IGNORECASE)
-WEIGHT_SUFFIXES = (".gguf", ".gguf_file", ".safetensors")
+WEIGHT_SUFFIXES = (".gguf", ".gguf_file", ".safetensors", ".fitq")
 FOREIGN_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".onnx", ".onnx_data", ".h5",
                     ".msgpack", ".npz", ".ot", ".tflite", ".mlmodel", ".nemo")
 RELATIONS = ("quantized", "finetune", "merge", "adapter")
@@ -550,7 +550,8 @@ def is_foreign(path: str) -> bool:
 def group_variants(paths: list[str]) -> dict[str, dict]:
     """Variant ID -> {files, role, kind} over the repository's weight files."""
     variants: dict[str, dict] = {}
-    diffusers = "model_index.json" in paths
+    path_set = set(paths)
+    diffusers = "model_index.json" in path_set
     for path in sorted(paths):
         lower = path.lower()
         if lower.endswith((".gguf", ".gguf_file")):
@@ -558,8 +559,20 @@ def group_variants(paths: list[str]) -> dict[str, dict]:
             vid = SPLIT_RE.sub("", path) if SPLIT_RE.search(path) else path[:-suffix_len]
             role = "projector" if path.rsplit("/", 1)[-1].lower().startswith("mmproj") else "weights"
             variants.setdefault(vid, {"files": [], "role": role, "kind": "gguf"})["files"].append(path)
+        elif lower.endswith(".fitq"):
+            folder, _, fname = path.rpartition("/")
+            vid = folder if folder else path[:-5]
+            role = "drafter" if "drafter" in fname.lower() else "weights"
+            variants.setdefault(vid, {"files": [], "role": role, "kind": "fitq"})["files"].append(path)
         elif lower.endswith(".safetensors"):
-            vid = "*" if diffusers or "/" not in path else path.rsplit("/", 1)[0]
+            folder, _, fname = path.rpartition("/")
+            prefix = f"{folder}/" if folder else ""
+            # Exclude auxiliary FITQ 2.0/CuteAFD reply-reference calibration files from weight variants.
+            has_index = (f"{prefix}fitq_manifest.json" in path_set or
+                         f"{prefix}model.safetensors.index.json" in path_set)
+            if has_index and fname.lower().startswith("reply-ref-"):
+                continue
+            vid = "*" if diffusers or "/" not in path else folder
             variants.setdefault(vid, {"files": [], "role": "weights", "kind": "safetensors"})["files"].append(path)
     return variants
 

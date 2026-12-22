@@ -77,8 +77,10 @@ bool GatherEncoding(const format::TensorFormat& f) {
           (f.encoding == format::Encoding::kNvfp4 || f.encoding == format::Encoding::kMxfp8 ||
            f.encoding == format::Encoding::kMxfp4 || f.encoding == format::Encoding::kAffine ||
            f.encoding == format::Encoding::kFp8Scaled ||
-           f.encoding == format::Encoding::kExl3Trellis)) ||
+           f.encoding == format::Encoding::kExl3Trellis ||
+           f.encoding == format::Encoding::kFitqTrellis)) ||
          (f.layout == format::Layout::kExl3Tiles && f.encoding == format::Encoding::kExl3Trellis) ||
+         (f.layout == format::Layout::kFitqTiles && f.encoding == format::Encoding::kFitqTrellis) ||
          // Act-order affine (D-133): whole matrices only, each with its own
          // input order (row shards would need equal orders; refused below).
          (f.layout == format::Layout::kPermutedSplit && f.encoding == format::Encoding::kAffine);

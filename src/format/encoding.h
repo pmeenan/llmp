@@ -25,6 +25,8 @@
 #include <span>
 #include <string_view>
 
+#include "format/fitq.h"
+
 namespace llmp::format {
 
 enum class Encoding : std::uint16_t {
@@ -92,6 +94,10 @@ enum class Encoding : std::uint16_t {
   kPq2_0,
   // Symmetric 16-bit 128-element blocks (FP32 scale + 128 I16 codes = 260 B).
   kQ16_0,
+  // FITQ 1.0 & 2.0 trellis / plain8 quantization (FORMAT.md v1.0, fitq2.py):
+  // code identity, row scale dtype, rotation block sizes, unit bits, and tile order
+  // live in EncodingParams.
+  kFitqTrellis,
 };
 
 // The parts a multi-part encoding stores: codes and their block scales, a
@@ -176,6 +182,16 @@ struct EncodingParams {
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;
   std::uint32_t block_cols = 0;
+  // FITQ 1.0 / 2.0 (kFitqTrellis): concrete code identity, row-scale dtype (F16 or F32),
+  // Hadamard block sizes (0 when unrotated packedrow; 1..4096 / 1..128 for matrices),
+  // explicit IEEE-754 binary32 unit bits (0 => code default or plain8), tile order, and A16 flag.
+  FitqCode fitq_code = FitqCode::kNone;
+  AffineScale fitq_scale = AffineScale::kNone;
+  std::uint16_t rot_in = 0;
+  std::uint16_t rot_out = 0;
+  std::uint32_t unit_bits = 0;
+  bool fitq_input_major : 1 = false;
+  bool fitq_a16_only : 1 = false;
   bool operator==(const EncodingParams&) const = default;
 };
 

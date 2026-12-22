@@ -21,6 +21,7 @@ import llmp_archive as arc
 
 GGUF_HEADER_CAP = 256 << 20
 SAFETENSORS_HEADER_CAP = 100_000_000
+FITQ_HEADER_CAP = 64 << 20
 CONFIG_CAP = 16 << 20
 GGUF_COUNT_CAP = 1 << 24
 GGUF_STRING_CAP = 1 << 24
@@ -183,11 +184,112 @@ def _detect_gguf(directory: pathlib.Path, paths: list[str]) -> dict:
             "quantizer": meta.get("general.quantized_by"), "notes": notes}
 
 
+def read_fitq(path: pathlib.Path) -> dict:
+    """Read a FITQ 1.0 header JSON object from a `.fitq` file."""
+    with open(path, "rb") as f:
+        r = _Reader(f, FITQ_HEADER_CAP)
+        if r.take(4) != b"FITQ":
+            raise HeaderError("not FITQ")
+        version = r.u32()
+        if version != 1:
+            raise HeaderError(f"FITQ version {version}")
+        hlen = r.u64()
+        if hlen == 0 or hlen > FITQ_HEADER_CAP:
+            raise HeaderError("FITQ header over its cap")
+        raw = f.read(hlen)
+        if len(raw) != hlen:
+            raise HeaderError("FITQ file ends inside its header")
+        return json.loads(raw.rstrip(b" ").decode("utf-8"))
+
+
+def _detect_fitq(directory: pathlib.Path, paths: list[str]) -> tuple[dict, str | None]:
+    encodings: dict[str, int] = {}
+    elements = 0
+    total_bytes = 0
+    meta: dict = {}
+    notes: list[str] = []
+    role_override: str | None = None
+    for p in paths:
+        doc = read_fitq(directory / p)
+        if not meta:
+            meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+        if isinstance(meta.get("drafter"), dict):
+            role_override = "drafter"
+        tensors = doc.get("tensors") if isinstance(doc.get("tensors"), dict) else {}
+        for rec in tensors.values():
+            if not isinstance(rec, dict):
+                continue
+            kind = rec.get("kind")
+            if kind == "signs":
+                continue
+            parts = rec.get("parts") if isinstance(rec.get("parts"), dict) else {}
+            pbytes = sum(int(pair[1]) for pair in parts.values()
+                         if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], int))
+            total_bytes += pbytes
+            label = str(rec.get("code") or rec.get("dtype") or kind or "unknown")
+            encodings[label] = encodings.get(label, 0) + pbytes
+            shape = rec.get("shape")
+            if isinstance(shape, list) and all(isinstance(d, int) for d in shape):
+                elements += math.prod(shape) if shape else 1
+    model_meta = meta.get("model") if isinstance(meta.get("model"), dict) else {}
+    arch = model_meta.get("model_type") or ("DFlash2DraftModel" if role_override == "drafter" else None)
+    snap = str(meta.get("snapshot") or "1.0")
+    found = {"container": "fitq", "architecture": arch, "scheme": f"fitq:{snap}",
+             "encodings": dict(sorted(encodings.items())),
+             "bits": round(total_bytes * 8 / elements, 2) if elements else None,
+             "parameters": elements or None, "quantizer": "fitq", "notes": notes}
+    return found, role_override
+
+
 def _detect_safetensors(directory: pathlib.Path, paths: list[str], vid: str) -> dict:
     sub = directory if vid == "*" else directory / vid
     config = _config(sub, "config.json") or _config(directory, "config.json")
     quant_cfg = _config(sub, "hf_quant_config.json") or _config(directory, "hf_quant_config.json")
     index = _config(directory, "model_index.json")
+    fitq_manifest_path = sub / "fitq_manifest.json"
+    qc = config.get("quantization_config") if isinstance(config.get("quantization_config"), dict) else {}
+    method = str(qc.get("quant_method") or "").lower() or None
+    if method == "fitq" or fitq_manifest_path.is_file():
+        manifest = {}
+        if fitq_manifest_path.is_file() and fitq_manifest_path.stat().st_size <= FITQ_HEADER_CAP:
+            manifest = json.loads(fitq_manifest_path.read_text("utf-8"))
+        meta = manifest.get("meta") if isinstance(manifest.get("meta"), dict) else {}
+        model_meta = meta.get("model") if isinstance(meta.get("model"), dict) else {}
+        snap = str(meta.get("snapshot") or qc.get("version") or "2.0-dev")
+        encodings: dict[str, int] = {}
+        elements = 0
+        total_bytes = 0
+        code_counts: dict[str, int] = {}
+        tensors = manifest.get("tensors") if isinstance(manifest.get("tensors"), dict) else {}
+        for rec in tensors.values():
+            if not isinstance(rec, dict) or rec.get("kind") == "signs":
+                continue
+            code = rec.get("code")
+            if isinstance(code, str):
+                code_counts[code] = code_counts.get(code, 0) + 1
+            shape = rec.get("shape")
+            if isinstance(shape, list) and all(isinstance(d, int) for d in shape):
+                elements += math.prod(shape) if shape else 1
+        for p in paths:
+            header = read_safetensors(directory / p)
+            for name, t in header.items():
+                if name == "__metadata__" or name == "__fitq_shard_pad" or name.startswith("__fitq_pad_"):
+                    continue
+                if not isinstance(t, dict):
+                    continue
+                dtype, offsets = t.get("dtype"), t.get("data_offsets")
+                if isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(o, int) for o in offsets):
+                    nb = max(0, offsets[1] - offsets[0])
+                    total_bytes += nb
+                    encodings[str(dtype)] = encodings.get(str(dtype), 0) + nb
+        notes: list[str] = []
+        if code_counts:
+            notes.append("codes: " + ",".join(f"{k}={v}" for k, v in sorted(code_counts.items())))
+        arch = model_meta.get("model_type") or config.get("model_type")
+        return {"container": "fitq", "architecture": arch, "scheme": f"fitq2:{snap}",
+                "encodings": dict(sorted(encodings.items())),
+                "bits": round(total_bytes * 8 / elements, 2) if elements else None,
+                "parameters": elements or None, "quantizer": "fitq2", "notes": notes}
     encodings, elements, names, mlx, notes = {}, 0, set(), False, []
     for p in paths:
         header = read_safetensors(directory / p)
@@ -202,9 +304,7 @@ def _detect_safetensors(directory: pathlib.Path, paths: list[str], vid: str) -> 
             if isinstance(shape, list) and all(isinstance(d, int) for d in shape):
                 elements += math.prod(shape)
             names.add(name.rsplit(".", 1)[-1])
-    qc = config.get("quantization_config") if isinstance(config.get("quantization_config"), dict) else {}
     mlx_q = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
-    method = str(qc.get("quant_method") or "").lower() or None
     container = "diffusers" if index else ("mlx" if mlx else ("exl3" if method == "exl3" else "safetensors"))
     scheme = bits = quantizer = None
     params = elements or None
@@ -269,10 +369,16 @@ def detect(directory: pathlib.Path, files: list[dict], previous: list[dict], tou
             hint = _name_hint(paths) if v["kind"] == "gguf" else None
             detected = {"from": "names", "container": v["kind"], "architecture": None, "scheme": None,
                         "encodings": {}, "bits": None, "parameters": None, "quantizer": None, "notes": []}
-            if present and (v["kind"] == "safetensors" or present[0] == paths[0]):
+            if present and (v["kind"] in ("safetensors", "fitq") or present[0] == paths[0]):
                 try:
-                    found = (_detect_gguf(directory, present) if v["kind"] == "gguf"
-                             else _detect_safetensors(directory, present, vid))
+                    if v["kind"] == "gguf":
+                        found = _detect_gguf(directory, present)
+                    elif v["kind"] == "fitq":
+                        found, role_override = _detect_fitq(directory, present)
+                        if role_override:
+                            entry["role"] = role_override
+                    else:
+                        found = _detect_safetensors(directory, present, vid)
                     arc.dumps(found)  # a NaN or other value the manifest cannot hold fails here
                     detected.update(found, **{"from": "files" if state is True else "partial"})
                 except Exception as error:  # noqa: BLE001 (a header the readers did not expect never blocks a manifest)

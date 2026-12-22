@@ -1423,7 +1423,7 @@ class Opener {
       if (auto ok = schema::Object(a,
                                    {"name", "layer", "count", "first_group", "group_offset",
                                     "slice_bytes", "readable_bytes", "format", "part"},
-                                   {}, "expert array keys", i);
+                                   {"slice_formats", "slices"}, "expert array keys", i);
           !ok) {
         return ok;
       }
@@ -1497,35 +1497,150 @@ class Opener {
       if (*readable != want_readable) {
         return Fail(Rule::kRepr, disagree, i);
       }
-      const Group& g0 = groups[*first];
-      for (std::uint64_t e = 0; e < *count; ++e) {
-        const Group& g = groups[*first + e];
-        if (g.kind != GroupKind::kExpert || g.layer != *layer || g.expert != e ||
-            g.stored != g0.stored) {
-          return Fail(Rule::kExpertArray, "groups are not uniform expert groups", i);
-        }
+      const auto sf_opt = a.find("slice_formats");
+      const auto sl_opt = a.find("slices");
+      const bool has_sf = sf_opt.has_value();
+      const bool has_sl = sl_opt.has_value();
+      if (has_sf != has_sl) {
+        return Fail(Rule::kSchema, "expert array slice_formats and slices must appear together", i);
       }
-      auto& layer_arrays = arrays_by_layer_[*layer];
-      layer_arrays.emplace_back(*first, *count);
       auto group_offset = schema::Int(schema::Get(a, "group_offset"), 0, schema::kMaxInt,
                                       "expert_array.group_offset", i);
       if (!group_offset) {
         return Pass(group_offset);
       }
-      for (std::uint64_t e = 0; e < *count; ++e) {
-        spans_.push_back({.group = static_cast<std::uint32_t>(*first + e),
-                          .offset = *group_offset,
-                          .bytes = *slice,
-                          .readable = *readable,
-                          .name = std::string(*name) + "#" + std::to_string(e),
-                          .view = view});
+      if (!has_sf) {
+        for (std::uint64_t e = 0; e < *count; ++e) {
+          const Group& g = groups[*first + e];
+          if (g.kind != GroupKind::kExpert || g.layer != *layer || g.expert != e) {
+            return Fail(Rule::kExpertArray, "groups are not uniform expert groups", i);
+          }
+        }
+        for (std::uint64_t e = 0; e < *count; ++e) {
+          spans_.push_back({.group = static_cast<std::uint32_t>(*first + e),
+                            .offset = *group_offset,
+                            .bytes = *slice,
+                            .readable = *readable,
+                            .name = std::string(*name) + "#" + std::to_string(e),
+                            .view = view});
+        }
+      } else {
+        // Heterogeneous per-expert directory: each slice has its own concrete format
+        // and/or offset; group stored sizes may differ across experts (D-108).
+        const json::Value sf_arr = *sf_opt;
+        const json::Value sl_arr = *sl_opt;
+        if (!sf_arr.is_array() || sf_arr.size() < 1 ||
+            sf_arr.size() > static_cast<std::size_t>(*count)) {
+          return Fail(Rule::kExpertArray,
+                      "expert array slice_formats must hold 1..count distinct formats", i);
+        }
+        if (!sl_arr.is_array() || sl_arr.size() != static_cast<std::size_t>(*count)) {
+          return Fail(Rule::kExpertArray, "expert array slices length must equal count", i);
+        }
+        std::vector<format::TensorFormat> table;
+        std::vector<std::uint64_t> table_bytes;
+        std::vector<std::uint64_t> table_readable;
+        std::vector<std::string> table_json;
+        std::vector<bool> table_used(sf_arr.size(), false);
+        table.reserve(sf_arr.size());
+        for (std::size_t fi = 0; fi < sf_arr.size(); ++fi) {
+          auto tf = ParseFormat(sf_arr.at(fi));
+          if (!tf) return Pass(tf);
+          if (tf->shape.rank > 2 || tf->encoding != d->format.encoding ||
+              tf->layout != d->format.layout || tf->shape != d->format.shape ||
+              tf->stacked != d->format.stacked) {
+            return Fail(Rule::kExpertArray,
+                        "heterogeneous slice format disagrees on encoding/layout/shape", i);
+          }
+          const auto parts = format::PartsOf(*tf);
+          if (!parts) return Fail(Rule::kRepr, format::FormatErrorName(parts.error()), i);
+          const auto pext = parts->Find(d->part);
+          if (!pext) return Fail(Rule::kRepr, "slice format lacks array part", i);
+          std::string canon;
+          AppendFormatJson(*tf, canon);
+          if (fi > 0 && table_json.back() >= canon) {
+            return Fail(Rule::kCanonical, "slice_formats not sorted or duplicated", i);
+          }
+          table.push_back(*tf);
+          table_bytes.push_back(pext->bytes);
+          table_readable.push_back(pext->readable);
+          table_json.push_back(std::move(canon));
+        }
+        out.slices.reserve(static_cast<std::size_t>(*count));
+        for (std::uint64_t e = 0; e < *count; ++e) {
+          const Group& g = groups[*first + e];
+          if (g.kind != GroupKind::kExpert || g.layer != *layer || g.expert != e) {
+            return Fail(Rule::kExpertArray, "groups are not matching expert groups", i);
+          }
+          const json::Value se = sl_arr.at(static_cast<std::size_t>(e));
+          if (auto ok =
+                  schema::Object(se, {"format", "group_offset", "readable_bytes", "slice_bytes"},
+                                 {}, "expert slice keys", i);
+              !ok) {
+            return ok;
+          }
+          auto fidx =
+              schema::Int(schema::Get(se, "format"), 0, static_cast<std::int64_t>(table.size()) - 1,
+                          "expert_slice.format", i);
+          if (!fidx) return Pass(fidx);
+          auto s_off = schema::Int(schema::Get(se, "group_offset"), 0, schema::kMaxInt,
+                                   "expert_slice.group_offset", i);
+          if (!s_off) return Pass(s_off);
+          auto s_bytes = schema::Int(schema::Get(se, "slice_bytes"), 1, schema::kMaxInt,
+                                     "expert_slice.slice_bytes", i);
+          if (!s_bytes) return Pass(s_bytes);
+          auto s_read = schema::Int(schema::Get(se, "readable_bytes"), 1, schema::kMaxInt,
+                                    "expert_slice.readable_bytes", i);
+          if (!s_read) return Pass(s_read);
+          const auto fi = static_cast<std::size_t>(*fidx);
+          if (*s_bytes != table_bytes[fi] || *s_read != table_readable[fi]) {
+            return Fail(Rule::kRepr, "expert slice sizes disagree with slice_formats", i);
+          }
+          table_used[fi] = true;
+          out.slices.push_back(ExpertSlice{.group_offset = Bytes(*s_off),
+                                           .slice_bytes = Bytes(*s_bytes),
+                                           .readable = Bytes(*s_read),
+                                           .format = table[fi]});
+          const ContainerView sv = ContainerViewOf(table[fi], d->part, *s_bytes);
+          spans_.push_back({.group = static_cast<std::uint32_t>(*first + e),
+                            .offset = *s_off,
+                            .bytes = *s_bytes,
+                            .readable = *s_read,
+                            .name = std::string(*name) + "#" + std::to_string(e),
+                            .view = sv});
+        }
+        if (std::ranges::any_of(table_used, [](bool u) { return !u; })) {
+          return Fail(Rule::kCanonical, "unused format in slice_formats", i);
+        }
+        if (out.slices[0].format != d->format ||
+            out.slices[0].group_offset.value() != static_cast<std::uint64_t>(*group_offset) ||
+            out.slices[0].slice_bytes.value() != static_cast<std::uint64_t>(*slice) ||
+            out.slices[0].readable.value() != static_cast<std::uint64_t>(*readable)) {
+          return Fail(Rule::kCanonical, "expert array top-level summary disagrees with slice 0", i);
+        }
       }
+      auto& layer_arrays = arrays_by_layer_[*layer];
+      layer_arrays.emplace_back(*first, *count);
       out.group_offset = Bytes(*group_offset);
       out.slice_bytes = Bytes(*slice);
       out.readable = Bytes(*readable);
       artifact_.expert_arrays_.push_back(std::move(out));
     }
     const auto& out = artifact_.expert_arrays_;
+    // Enforce uniform group stored sizes only on layers with no heterogeneous array.
+    std::set<std::uint32_t> heterogeneous_layers;
+    for (const ExpertArray& a : out) {
+      if (a.is_heterogeneous()) heterogeneous_layers.insert(a.layer);
+    }
+    for (const ExpertArray& a : out) {
+      if (a.is_heterogeneous() || heterogeneous_layers.contains(a.layer)) continue;
+      const Group& g0 = groups[a.first_group];
+      for (std::uint32_t e = 1; e < a.count; ++e) {
+        if (groups[a.first_group + e].stored != g0.stored) {
+          return Fail(Rule::kExpertArray, "groups are not uniform expert groups", a.layer);
+        }
+      }
+    }
     if (!out.empty()) {
       std::uint32_t max_count = 0;
       for (const ExpertArray& a : out) max_count = std::max(max_count, a.count);
@@ -1962,15 +2077,15 @@ std::expected<Placement, Error> Artifact::SlicePlacement(std::uint32_t array,
     return Fail(Rule::kBounds, "no such expert", expert);
   }
   const std::uint32_t group = a.first_group + expert;
-  auto closure = ClosureOf(layout_, group, a.group_offset, a.readable);
+  const Bytes off = a.slice_offset(expert);
+  const Bytes bytes = a.slice_bytes_at(expert);
+  const Bytes readable = a.slice_readable_at(expert);
+  auto closure = ClosureOf(layout_, group, off, readable);
   if (!closure) {
     return std::unexpected(closure.error());
   }
-  return Placement{.group = group,
-                   .offset = a.group_offset,
-                   .bytes = a.slice_bytes,
-                   .readable = a.readable,
-                   .closure = *closure};
+  return Placement{
+      .group = group, .offset = off, .bytes = bytes, .readable = readable, .closure = *closure};
 }
 
 std::expected<RowGeometry, Error> Artifact::Rows(std::uint32_t resource) const {

@@ -43,6 +43,12 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
     const auto& first = arrays[list.front()];
     for (const auto index : list) {
       const auto& array = arrays[index];
+      if (array.is_heterogeneous()) {
+        return Error(
+            std::format("layer {}'s expert array '{}' uses heterogeneous slices, not yet supported "
+                        "by slab placement",
+                        layer, array.name));
+      }
       if (array.first_group != first.first_group || array.count != first.count)
         return Error(std::format("layer {}'s expert arrays differ in groups or experts", layer));
       std::uint64_t block_bytes = 0;

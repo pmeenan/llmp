@@ -479,6 +479,8 @@ std::uint64_t PagedWeights::resource_address(std::uint32_t resource) const {
 
 std::uint64_t PagedWeights::array_address(std::uint32_t array) const {
   const auto& a = artifact_->expert_arrays()[array];
+  base::Check(!a.is_heterogeneous(),
+              "PagedWeights::array_address does not yet support heterogeneous expert arrays");
   return group_address_.at(a.first_group) + a.group_offset.value();
 }
 

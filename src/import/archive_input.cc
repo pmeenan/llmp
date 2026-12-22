@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -219,6 +220,17 @@ bool IsGgufFilename(std::string_view name) {
   return (name.size() > 5 && name.ends_with(".gguf")) ||
          (name.size() > 10 && name.ends_with(".gguf_file"));
 }
+bool IsFitqFilename(std::string_view name) { return name.size() > 5 && name.ends_with(".fitq"); }
+bool IsReplyRefFilename(std::string_view name) {
+  const auto slash = name.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? name : name.substr(slash + 1);
+  if (base.size() < 22 || !base.ends_with(".safetensors")) return false;
+  constexpr std::string_view kPrefix = "reply-ref-";
+  for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(base[i])) != kPrefix[i]) return false;
+  }
+  return true;
+}
 // Each safetensors index the import read, by its directory: the shards its
 // weight_map names, revision-relative.
 using Indexed = std::map<std::string, std::set<std::string>, std::less<>>;
@@ -232,7 +244,8 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
                                                   const std::set<std::string>& weights,
                                                   const Indexed& indexed = {}) {
   if (weights.empty()) return Bad("import source has no archived weights");
-  if (archive.variants.empty() && weights.size() == 1 && weights.begin()->ends_with(".pth")) {
+  if (archive.variants.empty() && weights.size() == 1 &&
+      (weights.begin()->ends_with(".pth") || IsFitqFilename(*weights.begin()))) {
     return *weights.begin();
   }
   const bool diffusers_pipeline =
@@ -256,7 +269,9 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
     std::set<std::string> members;
     bool intersects = false;
     for (const auto& name : variant.files) {
-      if (!IsGgufFilename(name) && !name.ends_with(".safetensors")) continue;
+      if (!IsGgufFilename(name) && !IsFitqFilename(name) && !name.ends_with(".safetensors")) {
+        continue;
+      }
       intersects |= weights.contains(name);
       const auto dir = Directory(name);
       if (diffusers_pipeline && !weight_dirs.contains(dir)) continue;
@@ -268,6 +283,12 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
           !index->second.contains(name) &&
           !(weights.contains(name) && IsUnindexedSafetensorsSidecar(name)))
         continue;
+      const std::string fitq_manifest = dir.empty() ? std::string("fitq_manifest.json")
+                                                    : std::string(dir) + "/fitq_manifest.json";
+      if (IsReplyRefFilename(name) &&
+          (index != indexed.end() || archive.files.contains(fitq_manifest))) {
+        continue;
+      }
       members.insert(name);
     }
     if (!intersects) continue;
@@ -369,8 +390,8 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
       if (std::ranges::any_of(variant.files, [&](const auto& name) {
             return name.starts_with(prefix) &&
                    (!direct || name.find('/', prefix.size()) == std::string::npos) &&
-                   (IsGgufFilename(name) || name.ends_with(".safetensors") ||
-                    name.ends_with(".pth"));
+                   (IsGgufFilename(name) || IsFitqFilename(name) ||
+                    name.ends_with(".safetensors") || name.ends_with(".pth"));
           }))
         candidates.push_back(&variant);
     }
@@ -378,13 +399,16 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
   }
   if (candidates.empty() && archive.variants.empty()) {
     std::size_t pth_count = 0;
+    std::vector<std::string_view> fitq_direct;
     for (const auto& [name, entry] : archive.files) {
       if (entry.present && name.starts_with(prefix) &&
-          name.find('/', prefix.size()) == std::string::npos && name.ends_with(".pth")) {
-        ++pth_count;
+          name.find('/', prefix.size()) == std::string::npos) {
+        if (name.ends_with(".pth")) ++pth_count;
+        if (IsFitqFilename(name)) fitq_direct.push_back(name);
       }
     }
-    if (pth_count == 1) return path;
+    if (pth_count == 1 && fitq_direct.empty()) return path;
+    if (fitq_direct.size() == 1 && pth_count == 0) return archive.revision / fitq_direct.front();
   }
   if (ClaimsMingPackage(path) || ClaimsLtx2Package(path)) return path;
   if (candidates.size() != 1)
@@ -392,7 +416,7 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
   std::vector<std::string_view> weights;
   bool dir_weights = false;
   for (const auto& name : candidates.front()->files)
-    if (IsGgufFilename(name))
+    if (IsGgufFilename(name) || IsFitqFilename(name))
       weights.push_back(name);
     else if (name.ends_with(".safetensors") || name.ends_with(".pth"))
       dir_weights = true;
@@ -457,8 +481,8 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
       continue;
     }
     auto path = Relative(archive, file);
-    if (path &&
-        (IsGgufFilename(*path) || path->ends_with(".safetensors") || path->ends_with(".pth"))) {
+    if (path && (IsGgufFilename(*path) || IsFitqFilename(*path) ||
+                 path->ends_with(".safetensors") || path->ends_with(".pth"))) {
       weights.insert(std::move(*path));
     }
   }
@@ -599,7 +623,8 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     source_names.insert(std::move(*relative));
   }
   std::erase_if(source_names, [](const auto& name) {
-    return !IsGgufFilename(name) && !name.ends_with(".safetensors") && !name.ends_with(".pth");
+    return !IsGgufFilename(name) && !IsFitqFilename(name) && !name.ends_with(".safetensors") &&
+           !name.ends_with(".pth");
   });
   Indexed indexes;
   if (auto added = AddIndexes(archive, source.files, indexes); !added)
@@ -625,8 +650,8 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
     }
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
-    if (IsGgufFilename(*relative) || relative->ends_with(".safetensors") ||
-        relative->ends_with(".pth"))
+    if (IsGgufFilename(*relative) || IsFitqFilename(*relative) ||
+        relative->ends_with(".safetensors") || relative->ends_with(".pth"))
       weights.insert(std::move(*relative));
   }
   std::size_t outside = 0;
@@ -686,7 +711,8 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     for (const auto& file : comp.files) {
       auto relative = Relative(archive, file);
       if (!relative) return std::unexpected(relative.error());
-      if (relative->ends_with(".safetensors") || relative->ends_with(".pth")) {
+      if (IsFitqFilename(*relative) || relative->ends_with(".safetensors") ||
+          relative->ends_with(".pth")) {
         source_names.insert(std::move(*relative));
       }
     }
@@ -697,7 +723,9 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     for (const auto& file : source.files) {
       auto relative = Relative(archive, file);
       if (!relative) return std::unexpected(relative.error());
-      if (relative->ends_with(".pth")) source_names.insert(std::move(*relative));
+      if (IsFitqFilename(*relative) || relative->ends_with(".pth")) {
+        source_names.insert(std::move(*relative));
+      }
     }
   }
   auto variant = SelectedVariant(archive, source_names, indexes);

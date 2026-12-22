@@ -182,7 +182,7 @@ TEST(FormatTest, TablesAreCompleteAndNamed) {
       EXPECT_EQ(info.ggml->block_elements, info.block_elements) << info.name;
     }
   }
-  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kQ16_0) + 1);
+  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kFitqTrellis) + 1);
   EXPECT_FALSE(format::EncodingByName("Q4_K"));  // names are lower-case
   EXPECT_EQ(format::EncodingByName("q4_k"), Encoding::kQ4_K);
   EXPECT_EQ(format::EncodingByName("pq2_0"), Encoding::kPq2_0);

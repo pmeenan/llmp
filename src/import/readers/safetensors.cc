@@ -893,6 +893,86 @@ void MergeAuxiliaryConfig(std::string_view prefix, std::string_view text,
   }
 }
 
+std::expected<void, Error> CollectHfAuxiliaryDocuments(const std::filesystem::path& root,
+                                                       std::vector<SourceFile>& sources,
+                                                       std::vector<SkippedFile>& skipped_files,
+                                                       std::vector<MetaEntry>& metadata) {
+  const auto keep_doc = [&](std::string_view name, const OpenFile& f,
+                            std::uint64_t limit) -> std::expected<std::string, Error> {
+    auto text = ReadDocument(f, limit, kNoItem);
+    if (!text) return std::unexpected(text.error());
+    sources.push_back({.name = std::string(name),
+                       .path = f.path,
+                       .bytes = f.bytes,
+                       .device = f.device,
+                       .inode = f.inode,
+                       .parsed = {f.bytes, base::Sha256().Update(*text).Finish()}});
+    return std::move(*text);
+  };
+  std::error_code compat_error;
+  const auto compat_dir = root / "tokenizer-compat";
+  const auto compat_status = std::filesystem::status(compat_dir, compat_error);
+  if (compat_error && compat_error != std::errc::no_such_file_or_directory)
+    return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer-compat");
+  const bool has_compat = !compat_error && std::filesystem::is_directory(compat_status) &&
+                          ResolvesInside(root, compat_dir);
+  std::error_code fast_error;
+  bool fast_tokenizer = std::filesystem::exists(root / "tokenizer.json", fast_error);
+  if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");
+  if (fast_tokenizer) fast_tokenizer = ResolvesInside(root, root / "tokenizer.json");
+  if (!fast_tokenizer && has_compat) {
+    fast_tokenizer = std::filesystem::exists(compat_dir / "tokenizer.json", fast_error);
+    if (fast_error)
+      return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer-compat/tokenizer.json");
+    if (fast_tokenizer) fast_tokenizer = ResolvesInside(root, compat_dir / "tokenizer.json");
+  }
+  std::set<std::string_view> kept_names;
+  for (const auto* const name :
+       {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+        "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
+        "decision.json", "decision_template.jinja", "preprocessor_config.json",
+        "processor_config.json", "image_processor_config.json", "video_preprocessor_config.json",
+        "feature_extractor_config.json", "vocab.json", "merges.txt", "tiktoken.model"}) {
+    const auto path = root / name;
+    if ((std::string_view(name) == "vocab.json" || std::string_view(name) == "merges.txt" ||
+         std::string_view(name) == "tiktoken.model") &&
+        fast_tokenizer)
+      continue;
+    auto file = OpenCheckpointFileIfPresent(path, kNoItem);
+    if (!file) return std::unexpected(file.error());
+    if (!*file) continue;
+    if (!ResolvesInside(root, path)) {
+      skipped_files.push_back({name, "kept document resolves outside the checkpoint tree"});
+      continue;
+    }
+    auto text = keep_doc(name, **file, artifact::kMaxMetadataBytes);
+    if (!text) return std::unexpected(text.error());
+    if (std::string_view(name) == "preprocessor_config.json") {
+      MergeAuxiliaryConfig("preprocessor_config", *text, metadata);
+    }
+    kept_names.insert(name);
+  }
+  if (has_compat) {
+    for (const auto* const name :
+         {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+          "chat_template.jinja", "chat_template.json"}) {
+      if (kept_names.contains(name)) continue;
+      const auto path = compat_dir / name;
+      auto file = OpenCheckpointFileIfPresent(path, kNoItem);
+      if (!file) return std::unexpected(file.error());
+      if (!*file) continue;
+      if (!ResolvesInside(root, path)) {
+        skipped_files.push_back({std::string("tokenizer-compat/") + name,
+                                 "kept document resolves outside the checkpoint tree"});
+        continue;
+      }
+      auto text = keep_doc(name, **file, artifact::kMaxMetadataBytes);
+      if (!text) return std::unexpected(text.error());
+    }
+  }
+  return {};
+}
+
 std::optional<json::Document> PeekConfig(const std::filesystem::path& directory) {
   auto f = OpenCheckpointFileIfPresent(directory / kConfigName, kNoItem);
   if (!f || !f->has_value()) {

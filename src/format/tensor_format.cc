@@ -93,6 +93,49 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   if (p.mla_fp8_split && (f.encoding != Encoding::kF8E4M3 || f.layout != Layout::kDense)) {
     return std::unexpected(FormatError::kParams);
   }
+  const bool is_fitq = f.encoding == Encoding::kFitqTrellis;
+  if (!is_fitq) {
+    if (p.fitq_code != FitqCode::kNone || p.fitq_scale != AffineScale::kNone || p.rot_in != 0 ||
+        p.rot_out != 0 || p.unit_bits != 0 || p.fitq_input_major || p.fitq_a16_only) {
+      return std::unexpected(FormatError::kParams);
+    }
+  } else {
+    if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
+        p.symmetric || p.f16_activations || p.half_bit || p.codebook != Codebook::kNone ||
+        p.k_bits != 0 || p.ring_signs) {
+      return std::unexpected(FormatError::kParams);
+    }
+    const auto* ci = FitqCodeInfoOf(p.fitq_code);
+    if (!ci) return std::unexpected(FormatError::kParams);
+    if (p.fitq_scale != AffineScale::kF16 && p.fitq_scale != AffineScale::kF32) {
+      return std::unexpected(FormatError::kParams);
+    }
+    if (p.fitq_code == FitqCode::kPlain8) {
+      if (p.unit_bits != 0) return std::unexpected(FormatError::kParams);
+    } else if (!IsValidFitqUnitBits(p.unit_bits)) {
+      return std::unexpected(FormatError::kParams);
+    }
+    if (f.layout == Layout::kFitqTiles) {
+      if (f.shape.rank < 2 || f.shape.rank > 4) return std::unexpected(FormatError::kShape);
+      if (!IsFitqPowerOfTwo(p.rot_in) || p.rot_in > kFitqMaxRotIn || !IsFitqPowerOfTwo(p.rot_out) ||
+          p.rot_out > kFitqMaxRotOut) {
+        return std::unexpected(FormatError::kParams);
+      }
+      if (f.shape.ne[0] % p.rot_in != 0 || f.shape.ne[1] % p.rot_out != 0) {
+        return std::unexpected(FormatError::kBlock);
+      }
+      return {};
+    }
+    if (f.layout == Layout::kSplit) {
+      if (!IsFitqTrellisCode(p.fitq_code) || p.fitq_scale != AffineScale::kF16 || p.rot_in != 0 ||
+          p.rot_out != 0 || p.fitq_input_major || p.fitq_a16_only) {
+        return std::unexpected(FormatError::kParams);
+      }
+      if (f.shape.rank != 2 || f.stacked != 1) return std::unexpected(FormatError::kShape);
+      return {};
+    }
+    return std::unexpected(FormatError::kLayout);
+  }
   const bool exl3_ring = f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit;
   if (p.ring_signs && !exl3_ring) {
     return std::unexpected(FormatError::kParams);
@@ -158,7 +201,7 @@ bool Holds(Layout layout, const EncodingInfo& info) {
       return info.id == Encoding::kNvfp4;
     case Layout::kSplit:
       return BlockScaled(info) || info.id == Encoding::kAffine || info.id == Encoding::kFp8Scaled ||
-             info.id == Encoding::kExl3Trellis;
+             info.id == Encoding::kExl3Trellis || info.id == Encoding::kFitqTrellis;
     case Layout::kRowInterleaved:
     case Layout::kScaleAtoms:
       return BlockScaled(info);
@@ -166,6 +209,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
       return info.id == Encoding::kExl3Trellis;
     case Layout::kPermutedSplit:
       return info.id == Encoding::kAffine;
+    case Layout::kFitqTiles:
+      return info.id == Encoding::kFitqTrellis;
   }
   return false;
 }
@@ -267,6 +312,16 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         }
         break;
       }
+      if (f.encoding == Encoding::kFitqTrellis) {
+        if (k % 32 != 0) {
+          return std::unexpected(FormatError::kBlock);
+        }
+        const auto codes = FitqPackedRowStreamBytes(f.params.fitq_code, k, n);
+        if (!codes) return std::unexpected(FormatError::kOverflow);
+        ok = add(PartRole::kCodes, *codes);
+        if (ok) ok = add(PartRole::kBlockScales, Mul(n, 2ULL));
+        break;
+      }
       if (k % info.block_elements != 0) {
         return std::unexpected(FormatError::kBlock);
       }
@@ -310,6 +365,29 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
       // The marker that names mcg or mul1; a 3inst trellis has none.
       if (ok && f.params.codebook != Codebook::k3Inst) {
         ok = add(PartRole::kCodebookMarker, Size(std::uint64_t{4}));
+      }
+      break;
+    }
+    case Layout::kFitqTiles: {
+      if (k % 16 != 0 || n % 16 != 0) {
+        return std::unexpected(FormatError::kBlock);
+      }
+      const auto codes = f.params.fitq_code == FitqCode::kPlain8
+                             ? FitqPlain8Bytes(k, n)
+                             : FitqTileStreamBytes(f.params.fitq_code, k, n);
+      if (!codes) return std::unexpected(FormatError::kOverflow);
+      ok = add(PartRole::kCodes, *codes);
+      const std::uint64_t scale_elem = f.params.fitq_scale == AffineScale::kF32 ? 4ULL : 2ULL;
+      if (ok) ok = add(PartRole::kBlockScales, Mul(n, scale_elem));
+      if (ok && f.params.rot_in > 1) {
+        const auto sbytes = FitqSignBytes(k);
+        if (!sbytes) return std::unexpected(FormatError::kOverflow);
+        ok = add(PartRole::kInputSigns, *sbytes);
+      }
+      if (ok && f.params.rot_out > 1) {
+        const auto sbytes = FitqSignBytes(n);
+        if (!sbytes) return std::unexpected(FormatError::kOverflow);
+        ok = add(PartRole::kOutputSigns, *sbytes);
       }
       break;
     }
@@ -504,6 +582,15 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
             ((static_cast<std::uint64_t>(format.params.group) * format.params.k_bits) / 16ULL);
         return groups * words_per_group * 2ULL;
       }
+      if (format.encoding == Encoding::kFitqTrellis) {
+        if (role == PartRole::kCodes) {
+          const auto words = FitqPackedRowWords(format.params.fitq_code, k);
+          if (!words) return std::unexpected(FormatError::kOverflow);
+          return *words * 4ULL;
+        }
+        if (role == PartRole::kBlockScales) return 2ULL;
+        return std::unexpected(FormatError::kParts);
+      }
       return role == PartRole::kCodes ? CodeRowBytes(k, info) : k / info.block_elements;
     case Layout::kRowInterleaved:
       return CodeRowBytes(k, info) + (k / info.block_elements);
@@ -513,6 +600,7 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
       }
       return std::unexpected(FormatError::kLayout);
     case Layout::kExl3Tiles:
+    case Layout::kFitqTiles:
       return std::unexpected(FormatError::kLayout);
   }
   return std::unexpected(FormatError::kUnknown);

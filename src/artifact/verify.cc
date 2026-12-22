@@ -287,8 +287,8 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
   for (const ExpertArray& a : artifact.expert_arrays()) {
     for (std::uint32_t e = 0; e < a.count; ++e) {
       const std::uint32_t gid = a.first_group + e;
-      group_spans[gid].push_back(
-          {.start = a.group_offset.value(), .end = a.group_offset.value() + a.slice_bytes.value()});
+      const std::uint64_t off = a.slice_offset(e).value();
+      group_spans[gid].push_back({.start = off, .end = off + a.slice_bytes_at(e).value()});
     }
   }
   for (auto& spans : group_spans) {

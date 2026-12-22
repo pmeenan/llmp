@@ -236,11 +236,11 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
       return Error(std::format(
           "slot {}'s packed sequences require a stateless target prefill segment", s.slot));
     }
-    if (s.decision && (shape.stage != 0 || shape.phase != pl::Phase::kPrefill || s.greedy ||
-                       s.sampled || s.hidden || s.hidden_logits || s.embeds || s.spans ||
-                       s.packed || s.origin_phase)) {
-      return Error(
-          std::format("slot {}'s decision segment requires a plain target prefill segment", s.slot));
+    if (s.decision &&
+        (shape.stage != 0 || shape.phase != pl::Phase::kPrefill || s.greedy || s.sampled ||
+         s.hidden || s.hidden_logits || s.embeds || s.spans || s.packed || s.origin_phase)) {
+      return Error(std::format("slot {}'s decision segment requires a plain target prefill segment",
+                               s.slot));
     }
     // A stage that reads frozen reads the cells before its rows only.
     const std::uint64_t covers = Frozen(shape.stage) ? s.past : std::uint64_t{s.past} + s.rows;
@@ -265,14 +265,13 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
         (s.hidden_logits && !s.hidden)) {
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
-    if (s.sampled && (!s.greedy || s.origin_phase ||
-                      (shape.stage == 0
-                           ? ((shape.phase != pl::Phase::kDecode || s.outputs != 1 || s.rows != 1) &&
-                              ((shape.phase != pl::Phase::kScore &&
-                                shape.phase != pl::Phase::kVerify) ||
-                               s.outputs != s.rows))
-                           : (shape.phase != pl::Phase::kDraft || s.outputs == 0 ||
-                              s.outputs > s.rows)))) {
+    if (s.sampled &&
+        (!s.greedy || s.origin_phase ||
+         (shape.stage == 0
+              ? ((shape.phase != pl::Phase::kDecode || s.outputs != 1 || s.rows != 1) &&
+                 ((shape.phase != pl::Phase::kScore && shape.phase != pl::Phase::kVerify) ||
+                  s.outputs != s.rows))
+              : (shape.phase != pl::Phase::kDraft || s.outputs == 0 || s.outputs > s.rows)))) {
       return Error(std::format(
           "slot {}'s sampled rows are a target's plain decode row, scored prompt rows, verify "
           "rows, or a drafter's draft rows",
@@ -438,7 +437,9 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
       const auto index = weights.artifact().FindExpertArray(name);
       if (!index) return std::nullopt;
       const auto& array = weights.artifact().expert_arrays()[*index];
-      if (!array.format || array.count == 0 || array.readable.value() == 0) return std::nullopt;
+      if (!array.format || array.is_heterogeneous() || array.count == 0 ||
+          array.readable.value() == 0)
+        return std::nullopt;
       const std::uint64_t base = weights.array_address(*index);
       if (base == 0) return std::nullopt;
       std::uint64_t pitch = array.readable.value();
@@ -851,8 +852,7 @@ Status ModelRunner::Setup() {
         single_stage_plan_floor_bytes_[shape.stage] =
             std::max(single_stage_plan_floor_bytes_[shape.stage], measured->host);
       }
-      const std::uint64_t commit_graph_bytes =
-          expected_graph_bytes(shape, **p, measured->launches);
+      const std::uint64_t commit_graph_bytes = expected_graph_bytes(shape, **p, measured->launches);
       host_plan_floor_bytes_ = add_sat(host_plan_floor_bytes_, measured->host);
       device_plan_floor_bytes_ = add_sat(device_plan_floor_bytes_, commit_graph_bytes);
       working_set_plan_bytes_ =
@@ -881,20 +881,18 @@ Status ModelRunner::Setup() {
           add_sat(host_plan_floor_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_host_bytes));
       device_plan_floor_bytes_ =
           add_sat(device_plan_floor_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_graph_bytes));
-      working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_,
-                  mul_sat(c4_verify_mixed_floor,
-                          add_sat(c4_verify_host_bytes, c4_verify_graph_bytes)));
+      working_set_plan_bytes_ = add_sat(
+          working_set_plan_bytes_,
+          mul_sat(c4_verify_mixed_floor, add_sat(c4_verify_host_bytes, c4_verify_graph_bytes)));
     }
     if (c4_draft_host_bytes != 0 || c4_draft_graph_bytes != 0) {
       host_plan_floor_bytes_ =
           add_sat(host_plan_floor_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_host_bytes));
       device_plan_floor_bytes_ =
           add_sat(device_plan_floor_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_graph_bytes));
-      working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_,
-                  mul_sat(c4_draft_mixed_floor,
-                          add_sat(c4_draft_host_bytes, c4_draft_graph_bytes)));
+      working_set_plan_bytes_ = add_sat(
+          working_set_plan_bytes_,
+          mul_sat(c4_draft_mixed_floor, add_sat(c4_draft_host_bytes, c4_draft_graph_bytes)));
     }
   } else if (slots_.slots() < 4 && config_.max_verify_rows >= 4 &&
              (c1_verify_host_bytes != 0 || c1_verify_graph_bytes != 0)) {
@@ -903,10 +901,9 @@ Status ModelRunner::Setup() {
         add_sat(host_plan_floor_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_host_bytes));
     device_plan_floor_bytes_ =
         add_sat(device_plan_floor_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_graph_bytes));
-    working_set_plan_bytes_ =
-        add_sat(working_set_plan_bytes_,
-                mul_sat(kC1VerifyBucketFloor,
-                        add_sat(c1_verify_host_bytes, c1_verify_graph_bytes)));
+    working_set_plan_bytes_ = add_sat(
+        working_set_plan_bytes_,
+        mul_sat(kC1VerifyBucketFloor, add_sat(c1_verify_host_bytes, c1_verify_graph_bytes)));
   }
   if (block_draft_host_bytes != 0 || block_draft_graph_bytes != 0) {
     constexpr std::uint64_t kBlockDraftFloor = 6U;
@@ -914,10 +911,9 @@ Status ModelRunner::Setup() {
         add_sat(host_plan_floor_bytes_, mul_sat(kBlockDraftFloor, block_draft_host_bytes));
     device_plan_floor_bytes_ =
         add_sat(device_plan_floor_bytes_, mul_sat(kBlockDraftFloor, block_draft_graph_bytes));
-    working_set_plan_bytes_ =
-        add_sat(working_set_plan_bytes_,
-                mul_sat(kBlockDraftFloor,
-                        add_sat(block_draft_host_bytes, block_draft_graph_bytes)));
+    working_set_plan_bytes_ = add_sat(
+        working_set_plan_bytes_,
+        mul_sat(kBlockDraftFloor, add_sat(block_draft_host_bytes, block_draft_graph_bytes)));
   }
   plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;
@@ -1107,8 +1103,7 @@ Status ModelRunner::SetupSampledDrafts() {
     }
     const std::uint64_t desc_bytes =
         Round(cap * sizeof(kernels::paging::SampledVerifyRowDesc), 256);
-    const std::uint64_t out_bytes =
-        Round(cap * ir::kSampleRecordWords * sizeof(std::int32_t), 256);
+    const std::uint64_t out_bytes = Round(cap * ir::kSampleRecordWords * sizeof(std::int32_t), 256);
     std::uint64_t dev_total = 0;
     if (__builtin_add_overflow(desc_bytes, out_bytes, &dev_total)) {
       return Error("the model's sampled verify buffer size overflows");

@@ -12,7 +12,8 @@
 add_library(llmp_import STATIC
             checkpoint.cc error.cc files.cc reader.cc transforms.cc route.cc indexed_parts.cc expert_relayout.cc parameter_folds.cc markov_head_fold.cc kv_b_split.cc image_pipeline.cc decision_pipeline.cc image_reuse.cc stream.cc normalize.cc source_mapping.cc sampling_defaults.cc space_check.cc writer.cc reseal.cc archive_input.cc
             engram_token_map.cc external_engram.cc
-            stage_recipe.cc readers/diffusers.cc readers/exl3.cc readers/gguf.cc readers/hf_quant.cc
+            stage_recipe.cc readers/diffusers.cc readers/exl3.cc readers/fitq.cc readers/fitq2.cc
+            readers/gguf.cc readers/hf_quant.cc
             readers/mlx.cc readers/pytorch_zip.cc readers/safetensors.cc)
 target_include_directories(llmp_import PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_import PUBLIC llmp_format llmp_spec llmp_artifact llmp_json llmp_base

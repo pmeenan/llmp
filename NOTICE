@@ -131,5 +131,20 @@ tag curl-8_24_0), Copyright (c) 1996-2026 Daniel Stenberg and contributors,
 under the curl License. The build-only CMake wrapper is recorded in
 third_party/patches/curl/0001-llmp-build.patch.
 
+FITQ 1.0 & 2.0 format descriptors, container readers, and reference decoders
+(src/format/fitq.{h,cc}, src/import/readers/fitq{,2}.{h,cc},
+src/kernels/reference/decode_fitq.{h,cc}) derive cleanly from:
+- Morrowmake/fitq (commit 231bc88e20e3c3f49fb6e76bb116a91d6ab42cad),
+  Copyright 2026 Morrowmake: reference C99 decoder math under Apache-2.0
+  (LICENSES/Apache-2.0.txt) and FORMAT.md / §6.8 conformance test vectors
+  embedded in tests/unit/fitq_format_test.cc under Creative Commons
+  Attribution 4.0 International (LICENSES/CC-BY-4.0.txt);
+- tpurtell/GPTQModel (commit 7ea496aedddaeb191e757e58518ea4f8f7fa2412),
+  fitq.py / fitq2.py / fitq_q.py / fitq_stream.py under Apache-2.0
+  (LICENSES/Apache-2.0.txt);
+- tpurtell/cuteafd (commit 5e86ad74ba0ead1f3d33fe447cf2769e7162e50b),
+  FITQ 2.0 container contract under the MIT License (LICENSES/MIT.txt).
+No code, design, or data was copied or derived from mw00/project-maya.
+
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

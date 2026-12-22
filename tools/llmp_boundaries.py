@@ -275,6 +275,17 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    "src/kernels/reference/decode_fitq.cc": {
+        0x01010101: "FITQ planar 1-bit fine mask across 4 byte lanes",
+        0x03030303: "FITQ planar 2-bit fine mask across 4 byte lanes",
+        0x04040404: "FITQ planar 3-bit fine bit-2 mask across 4 byte lanes",
+        0x06060606: "FITQ planar 3-bit fine bits-1:2 mask across 4 byte lanes",
+        0x07070707: "FITQ planar 3-bit fine mask across 4 byte lanes",
+        0x0F0F0F0F: "FITQ packed 4-byte low-nibble mask for Q2/Q3/Q4 and f=4 fine bits",
+        0x87878787: "FITQ SyAv coarse value-function mask (FORMAT.md §6.2)",
+        0x7F800000: "IEEE-754 binary32 exponent mask for exact F16-to-F32 conversion",
+        113: "IEEE-754 binary16 subnormal-to-binary32 exponent bias offset",
+    },
     "src/kernels/decode/decode_nvfp4.cu": {
         0x77777777: "NVFP4 packed 8-nibble E2M1 magnitude bitmask (strips nibble sign bits for all-zero row detection)",
     },

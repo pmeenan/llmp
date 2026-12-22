@@ -1805,15 +1805,65 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       } else if (*m.expert == 0) {
         if (!g.layer) return Bad("expert array group has no layer");
         const auto layer_experts = tensor.format.shape.ne[2];
-        arrays.push_back(O({{"count", N(layer_experts)},
-                            {"first_group", N(gi)},
-                            {"format", format},
-                            {"group_offset", N(m.offset)},
-                            {"layer", N(*g.layer)},
-                            {"name", Q(tensor.name)},
-                            {"part", Q(format::PartRoleName(tensor.part))},
-                            {"readable_bytes", N(m.readable)},
-                            {"slice_bytes", N(m.bytes)}}));
+        // Detect heterogeneous per-expert slices (mixed bit-widths/formats without widening).
+        std::map<std::string, std::size_t> unique_formats;
+        struct SliceRef {
+          std::string fmt_json;
+          std::uint64_t offset = 0;
+          std::uint64_t bytes = 0;
+          std::uint64_t readable = 0;
+        };
+        std::vector<SliceRef> slice_refs;
+        slice_refs.reserve(static_cast<std::size_t>(layer_experts));
+        bool heterogeneous = false;
+        for (std::uint64_t e = 0; e < layer_experts; ++e) {
+          if (gi + e >= layout->groups.size()) break;
+          const auto& ge = layout->groups[gi + e];
+          const auto found = std::ranges::find_if(ge.members, [&](const Member& cand) {
+            return cand.tensor == m.tensor && cand.expert == static_cast<std::uint32_t>(e);
+          });
+          if (found == ge.members.end()) break;
+          std::string fj;
+          artifact::AppendFormatJson(found->format, fj);
+          unique_formats.try_emplace(fj, 0);
+          if (found->format != m.format || found->offset != m.offset || found->bytes != m.bytes ||
+              found->readable != m.readable) {
+            heterogeneous = true;
+          }
+          slice_refs.push_back(SliceRef{.fmt_json = std::move(fj),
+                                        .offset = found->offset,
+                                        .bytes = found->bytes,
+                                        .readable = found->readable});
+        }
+        std::map<std::string, std::string> entry{{"count", N(layer_experts)},
+                                                 {"first_group", N(gi)},
+                                                 {"format", format},
+                                                 {"group_offset", N(m.offset)},
+                                                 {"layer", N(*g.layer)},
+                                                 {"name", Q(tensor.name)},
+                                                 {"part", Q(format::PartRoleName(tensor.part))},
+                                                 {"readable_bytes", N(m.readable)},
+                                                 {"slice_bytes", N(m.bytes)}};
+        if (heterogeneous && slice_refs.size() == layer_experts && !unique_formats.empty()) {
+          std::vector<std::string> fmt_list;
+          fmt_list.reserve(unique_formats.size());
+          std::size_t fidx = 0;
+          for (auto& [fj, idx] : unique_formats) {
+            idx = fidx++;
+            fmt_list.push_back(fj);
+          }
+          std::vector<std::string> sl_list;
+          sl_list.reserve(slice_refs.size());
+          for (const auto& sr : slice_refs) {
+            sl_list.push_back(O({{"format", N(unique_formats[sr.fmt_json])},
+                                 {"group_offset", N(sr.offset)},
+                                 {"readable_bytes", N(sr.readable)},
+                                 {"slice_bytes", N(sr.bytes)}}));
+          }
+          entry.emplace("slice_formats", A(fmt_list));
+          entry.emplace("slices", A(sl_list));
+        }
+        arrays.push_back(O(entry));
         transformations.push_back(O({{"count", N(layer_experts)},
                                      {"kind", Q("expert-slice")},
                                      {"tensor", Q(tensor.name)}}));

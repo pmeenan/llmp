@@ -14,6 +14,8 @@
 #include "import/error.h"
 #include "import/readers/diffusers.h"
 #include "import/readers/exl3.h"
+#include "import/readers/fitq.h"
+#include "import/readers/fitq2.h"
 #include "import/readers/gguf.h"
 #include "import/readers/mlx.h"
 #include "import/readers/pytorch_zip.h"
@@ -71,11 +73,13 @@ bool ClaimsKokoroDirectory(const std::filesystem::path& path) {
 // Any other directory: a Hugging Face checkpoint (config.json, safetensors).
 bool ClaimsSafetensors(const std::filesystem::path& path) { return IsDirectory(path); }
 
-constexpr std::array<ContainerReader, 10> kReaders = {{
+constexpr std::array<ContainerReader, 12> kReaders = {{
     {.container = "gguf", .claims = ClaimsGguf, .read = ReadGguf},
     {.container = "gguf",
      .claims = ClaimsConfiguredGgufDirectory,
      .read = ReadConfiguredGgufDirectory},
+    {.container = "fitq", .claims = ClaimsFitq, .read = ReadFitq},
+    {.container = "fitq", .claims = ClaimsFitq2, .read = ReadFitq2},
     {.container = "pytorch_zip", .claims = ClaimsPytorchZipFile, .read = ReadPytorchZipFile},
     {.container = "pytorch_zip", .claims = ClaimsKokoroDirectory, .read = ReadKokoroDirectory},
     {.container = "diffusers", .claims = ClaimsDiffusers, .read = ReadDiffusers},
