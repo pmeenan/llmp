@@ -29,14 +29,18 @@
 #include <variant>
 #include <vector>
 
+#include "artifact/schema.h"
 #include "base/json.h"
 #include "base/sha256.h"
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "import/checkpoint.h"
+#include "import/engram_token_map.h"
 #include "import/error.h"
+#include "import/external_engram.h"
 #include "import/files.h"
+#include "import/reader.h"
 #include "import/readers/hf_quant.h"
 #include "import/readers/mlx.h"
 #include "import/readers/pytorch_zip.h"
@@ -906,6 +910,11 @@ std::optional<json::Document> PeekConfig(const std::filesystem::path& directory)
 }
 
 std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory) {
+  return ReadHfDirectory(directory, ReadOptions{});
+}
+
+std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory,
+                                                  const ReadOptions& options) {
   auto root = CheckpointDirectory(directory);
   if (!root) {
     return std::unexpected(root.error());
@@ -996,6 +1005,11 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     if (fast_tokenizer) fast_tokenizer = ResolvesInside(*root, compat_dir / "tokenizer.json");
   }
   std::set<std::string_view> kept_names;
+  std::optional<base::Sha256Digest> config_sha256;
+  std::optional<base::Sha256Digest> tokenizer_sha256;
+  if (!sources.empty() && sources[0].name == kConfigName) {
+    config_sha256 = sources[0].parsed.sha256;
+  }
   for (const auto* const name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
@@ -1022,6 +1036,9 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     }
     auto text = keep(name, **file, artifact::kMaxMetadataBytes);
     if (!text) return std::unexpected(text.error());
+    if (std::string_view(name) == "tokenizer.json") {
+      tokenizer_sha256 = sources.back().parsed.sha256;
+    }
     if (std::string_view(name) == "preprocessor_config.json") {
       MergeAuxiliaryConfig("preprocessor_config", *text, config->metadata);
     }
@@ -1123,6 +1140,87 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   if (single) {
     shards.push_back(single_name);
   }
+  // Validate and retain packed engram-token-map.bin when shipped alongside
+  // the checkpoint (e.g. DeepSeek-V4.1 TFQ-Micro).
+  std::optional<base::Sha256Digest> verified_engram_config_sha;
+  {
+    constexpr std::string_view kEngramMapName = "engram-token-map.bin";
+    const auto map_path = *root / kEngramMapName;
+    auto map_file = OpenCheckpointFileIfPresent(map_path, kNoItem);
+    if (!map_file) return std::unexpected(map_file.error());
+    if (*map_file) {
+      if (!ResolvesInside(*root, map_path)) {
+        return Fail(Rule::kEscape, "engram-token-map.bin resolves outside the checkpoint tree");
+      }
+      auto map_text = keep(kEngramMapName, **map_file, kMaxEngramMapBytes);
+      if (!map_text) return std::unexpected(map_text.error());
+      EngramMapExpectations exp{
+          .packed_sha256 = std::nullopt,
+          .tokenizer_sha256 = tokenizer_sha256,
+          .config_sha256 = config_sha256,
+          .vocab_start_for_derivation = std::nullopt,
+      };
+      // Enforce pinned packed SHA-256 when matching DeepSeek-V4.1-1214's config.
+      if (config_sha256 && base::ToHex(*config_sha256) == kDsv41EngramConfigSha256) {
+        base::Sha256Digest pinned{};
+        if (auto parsed = artifact::schema::DigestFromHex(kDsv41EngramTokenMapSha256)) {
+          pinned = *parsed;
+          exp.packed_sha256 = pinned;
+        }
+      }
+      const auto find_vocab_start = [](json::Value root_obj) -> std::optional<std::uint32_t> {
+        if (!root_obj.is_object()) return std::nullopt;
+        if (const auto v = root_obj.find("engram_vocab_size");
+            v && v->int64() && *v->int64() > 0 && *v->int64() <= UINT32_MAX) {
+          return static_cast<std::uint32_t>(*v->int64());
+        }
+        return std::nullopt;
+      };
+      if (auto vs = find_vocab_start(config->document.root())) {
+        exp.vocab_start_for_derivation = *vs;
+      } else if (const auto tc = config->document.root().find("text_config")) {
+        exp.vocab_start_for_derivation = find_vocab_start(*tc);
+      }
+      auto parsed_map = ParseEngramTokenMap(std::as_bytes(std::span(*map_text)), exp);
+      if (!parsed_map) {
+        return std::unexpected(parsed_map.error());
+      }
+      verified_engram_config_sha = parsed_map->config_sha256;
+    }
+  }
+  // External Engram resolution for checkpoints that keep the 203 GB Engram
+  // shards out-of-tree:
+  //   - TFQ-Micro: `model.safetensors.index.json` references all 12 missing
+  //     `*.engram.*` tensors (including ~0.293 GiB resident projections).
+  //   - Mia One-DGX-Spark: `external_engram.json` references only the 4
+  //     `embed.{weight,scale}` tables (Mia includes its own projections).
+  std::map<std::string, std::string, std::less<>> missing_indexed_engram;
+  std::set<std::string> external_index_shards;
+  if (index) {
+    for (const auto& [tensor_name, shard_name] : *index) {
+      if (!IsEngramTensor(tensor_name)) continue;
+      std::error_code sh_ec;
+      const auto sh_st = std::filesystem::symlink_status(*root / shard_name, sh_ec);
+      if (sh_ec && sh_ec != std::errc::no_such_file_or_directory) {
+        return Fail(Rule::kIo, "cannot inspect indexed engram shard");
+      }
+      if (sh_st.type() == std::filesystem::file_type::not_found) {
+        missing_indexed_engram.emplace(tensor_name, shard_name);
+        external_index_shards.insert(shard_name);
+      }
+    }
+    if (!external_index_shards.empty()) {
+      // Ensure no shard mixes local and missing external tensors.
+      for (const auto& [tensor_name, shard_name] : *index) {
+        if (external_index_shards.contains(shard_name) && !IsEngramTensor(tensor_name)) {
+          return Fail(Rule::kShards,
+                      "a missing shard index entry is not an external engram tensor");
+        }
+      }
+      std::erase_if(shards,
+                    [&](const std::string& s) { return external_index_shards.contains(s); });
+    }
+  }
   std::vector<Tensor> tensors;
   std::set<std::string_view> seen;
   bool mlx = false;
@@ -1178,6 +1276,107 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
                            .inode = f->inode,
                            .parsed = f->parsed});
   }
+  // Resolve and validate external Engram shards (either index-referenced
+  // TFQ-style 12 tensors, or manifest-declared Mia-style 4 embedding tables).
+  std::size_t external_manifest_tensors = 0;
+  std::optional<ExternalEngramSpec> external_spec;
+  if (!missing_indexed_engram.empty()) {
+    std::set<std::string, std::less<>> missing_shards;
+    for (const auto& [tensor_name, shard_name] : missing_indexed_engram) {
+      (void)tensor_name;
+      missing_shards.insert(shard_name);
+    }
+    auto declared_digests = ReadDeclaredExternalShardDigests(*root, missing_shards);
+    if (!declared_digests) return std::unexpected(declared_digests.error());
+    const std::string dir_hint = root->filename().string();
+    auto built = BuildExternalEngramSpecFromIndex(
+        missing_indexed_engram, options.engram_pins,
+        declared_digests->empty() ? nullptr : &*declared_digests, dir_hint);
+    if (!built) return std::unexpected(built.error());
+    external_spec = std::move(*built);
+  } else {
+    auto manifest_spec = ReadExternalEngramManifest(*root, options.engram_pins);
+    if (!manifest_spec) return std::unexpected(manifest_spec.error());
+    external_spec = std::move(*manifest_spec);
+  }
+  if (external_spec) {
+    // Refuse if any declared external tensor already exists locally (prevents
+    // Mia's native/EXL3 Engram projections from colliding with external ones).
+    std::set<std::string_view> local_names;
+    for (const auto& t : tensors) local_names.insert(t.name);
+    for (const auto& t : skipped) local_names.insert(t.name);
+    for (const auto& [tname, sname] : external_spec->weight_map) {
+      (void)sname;
+      if (local_names.contains(tname)) {
+        return Fail(Rule::kShards,
+                    "external engram tensor duplicates a tensor already present locally");
+      }
+    }
+    ExternalEngramResolveOptions resolve_opts{
+        .explicit_dir = options.engram_path,
+        .archive_roots = options.archive_roots,
+        .staged_roots = {},
+        .force_verify_sha256 = options.verify_external_sha256,
+        .pins = options.engram_pins,
+    };
+    auto resolved_shards = ResolveExternalEngramShards(*root, *external_spec, resolve_opts);
+    if (!resolved_shards) return std::unexpected(resolved_shards.error());
+    for (const auto& [shard_name, res] : *resolved_shards) {
+      if (shard_files.size() >= kMaxShards) {
+        return Fail(Rule::kBounds, "more shards than the reader's cap");
+      }
+      const auto file = static_cast<std::uint32_t>(shard_files.size());
+      auto f = OpenCheckpointFile(res.path, file);
+      if (!f) return std::unexpected(f.error());
+      if (f->bytes != res.bytes || f->device != res.device || f->inode != res.inode) {
+        return Fail(Rule::kContainer,
+                    "external engram shard changed identity between validation and header read",
+                    file);
+      }
+      ShardFormat format = ShardFormat::kNone;
+      std::vector<SkippedTensor> ext_skipped;
+      auto shard = ReadShard(*f, file, format, ext_skipped);
+      if (!shard) return std::unexpected(shard.error());
+      if (!ext_skipped.empty()) {
+        return Fail(Rule::kContainer, "external engram shard contains an empty tensor", file);
+      }
+      std::vector<std::string_view> present_names;
+      present_names.reserve(shard->size());
+      for (const auto& t : *shard) present_names.push_back(t.name);
+      if (auto ok = ValidateExternalShardTensors(*external_spec, shard_name, present_names, file);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      // For Mia (`tables_only`), select ONLY the declared external tensors
+      // (embed.weight, embed.scale) so local native/EXL3 projections stay intact.
+      // For TFQ (`!tables_only`), take every tensor mapped by the index.
+      for (auto& t : *shard) {
+        const auto wm_it = external_spec->weight_map.find(t.name);
+        if (wm_it == external_spec->weight_map.end() || wm_it->second != shard_name) {
+          continue;
+        }
+        if (tensors.size() + skipped.size() >= kMaxTensors) {
+          return Fail(Rule::kBounds, "more tensors than the reader's cap", file);
+        }
+        t.external_row_table = IsEngramTableTensor(t.name);
+        if (missing_indexed_engram.empty()) {
+          ++external_manifest_tensors;
+        }
+        tensors.push_back(std::move(t));
+      }
+      shard_files.push_back({.name = shard_name,
+                             .path = f->path,
+                             .bytes = f->bytes,
+                             .device = f->device,
+                             .inode = f->inode,
+                             .parsed = f->parsed,
+                             .external = true,
+                             .expected_sha256 = res.sha256});
+    }
+  } else if (options.engram_path.has_value()) {
+    return Fail(Rule::kConfig,
+                "--engram was supplied, but this checkpoint does not use external Engram shards");
+  }
   // EXL3 checkpoints may split indexed `mtp.*` tensors out into a sibling
   // `mtp*.safetensors` file and store hashed n-gram trellis shards in a
   // standalone `ngram_embedding.safetensors` sidecar. Load both strictly:
@@ -1191,10 +1390,15 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   }();
   std::size_t unindexed_sidecar_tensors = 0;
   if (is_exl3 && index) {
-    // Track which indexed tensors were found in the indexed shards.
+    // Track which indexed tensors were found in the indexed shards (excluding
+    // unindexed external manifest tensors so they cannot mask missing mtp.*).
     std::set<std::string_view> present;
-    for (const auto& t : tensors) present.insert(t.name);
-    for (const auto& t : skipped) present.insert(t.name);
+    for (const auto& t : tensors) {
+      if (index->contains(t.name)) present.insert(t.name);
+    }
+    for (const auto& t : skipped) {
+      if (index->contains(t.name)) present.insert(t.name);
+    }
     if (present.size() < index->size()) {
       std::set<std::string_view> missing;
       bool all_mtp = true;
@@ -1352,7 +1556,8 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
       }
     }
   }
-  if (index && index->size() + unindexed_sidecar_tensors != tensors.size() + skipped.size()) {
+  if (index && index->size() + unindexed_sidecar_tensors + external_manifest_tensors !=
+                   tensors.size() + skipped.size()) {
     return Fail(Rule::kShards, "the shard index names a tensor no shard holds");
   }
   HfDirectory out{
@@ -1701,13 +1906,21 @@ std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::p
 }
 
 std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory) {
+  return ReadSafetensors(directory, ReadOptions{});
+}
+
+std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory,
+                                                 const ReadOptions& options) {
   std::error_code ec;
   if (std::filesystem::exists(directory / "kokoro-v1_0.pth", ec) &&
       !std::filesystem::exists(directory / "model.safetensors", ec) &&
       !std::filesystem::exists(directory / "model.safetensors.index.json", ec)) {
+    if (options.engram_path.has_value()) {
+      return Fail(Rule::kConfig, "--engram is not supported for kokoro checkpoints");
+    }
     return ReadKokoroDirectory(directory);
   }
-  auto dir = ReadHfDirectory(directory);
+  auto dir = ReadHfDirectory(directory, options);
   if (!dir) {
     return std::unexpected(dir.error());
   }

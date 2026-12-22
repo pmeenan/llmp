@@ -200,6 +200,7 @@ llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]
             [--transcode q4_k|q4_0|q4_1] [--target TARGET_ID]
             [--component NAME [--draft-head IDS]]
             [--reuse-component ROLE=ARTIFACT_ID]...
+            [--engram DIR]
             [--decision-backbone ID] [--speech-codec ID]
             [--strict-links] [--no-archive-event]
 ```
@@ -212,6 +213,7 @@ llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]
 - `--target TARGET_ID` — Stored target artifact ID for a drafter import.
 - `--draft-head IDS` — Selected draft-head token IDs (requires `mtp`).
 - `--reuse-component ROLE=ARTIFACT_ID` — Reuse an existing component artifact.
+- `--engram DIR` — Resolve external Engram shards (DeepSeek-V4.1 shards `00047`/`00048`) from `DIR` instead of auto-discovering archived/staged revisions. Always stream-verifies SHA-256 (a `llmp-archive.json` inside `DIR` never bypasses hashing) and fails closed if missing or mismatched. Supported only for `safetensors` and `exl3` checkpoints.
 - `--strict-links` / `--no-archive-event` — Link-handling and archive-event toggles.
 
 ### `llmp verify`

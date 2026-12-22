@@ -113,6 +113,30 @@ std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& pat
   return Read(path, true);
 }
 
+std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path,
+                                                const ReadOptions& options) {
+  const ScopedLinkPolicy scope(options.link_policy);
+  for (const ContainerReader& reader : kReaders) {
+    if (!reader.claims(path)) {
+      continue;
+    }
+    if (reader.container == "exl3") {
+      return ReadExl3(path, options);
+    }
+    if (reader.container == "safetensors") {
+      return ReadSafetensors(path, options);
+    }
+    if (options.engram_path.has_value()) {
+      return std::unexpected(
+          Error{.rule = Rule::kConfig,
+                .reason = "--engram is only supported for safetensors and exl3 checkpoints"});
+    }
+    return reader.read(path);
+  }
+  return std::unexpected(
+      Error{.rule = Rule::kFileType, .reason = "a path no container reader claims"});
+}
+
 std::expected<Checkpoint, Error> ReadComponentCheckpoint(const std::filesystem::path& path) {
   return Read(path, false);
 }

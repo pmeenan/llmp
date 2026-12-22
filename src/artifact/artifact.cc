@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "artifact/error.h"
+#include "artifact/external_table.h"
 #include "artifact/format_json.h"
 #include "artifact/identity.h"
 #include "artifact/importer_schema.h"
@@ -909,7 +910,7 @@ class Opener {
             index,
             {"format", "format_version", "file_alignment", "chunk_bytes", "member_alignment",
              "shards", "groups", "resources", "expert_arrays", "chunk_sha256"},
-            {}, "index keys");
+            {"external_tables"}, "index keys");
         !ok) {
       return ok;
     }
@@ -924,10 +925,103 @@ class Opener {
     }
     for (auto step : {&Opener::CheckShardList, &Opener::CheckGroups, &Opener::CheckChunkHashes,
                       &Opener::CheckResources, &Opener::CheckExpertArrays, &Opener::CheckBindings,
-                      &Opener::CheckPlacement, &Opener::CheckTransformationsMatch}) {
+                      &Opener::CheckPlacement, &Opener::CheckTransformationsMatch,
+                      &Opener::CheckExternalTables}) {
       if (auto ok = (this->*step)(); !ok) {
         return ok;
       }
+    }
+    return {};
+  }
+
+  Step CheckExternalTables() {
+    const auto tables = index_.root().find("external_tables");
+    if (!tables) return {};
+    if (auto ok = schema::List(*tables, 0, "external_tables"); !ok) return ok;
+    if (tables->size() > kMaxEntries) {
+      return Fail(Rule::kBounds, "too many external_tables entries");
+    }
+    artifact_.external_tables_.reserve(tables->size());
+    for (std::size_t i = 0; i < tables->size(); ++i) {
+      const json::Value t = tables->at(i);
+      if (auto ok = schema::Object(
+              t,
+              {"name", "shard_filename", "file_bytes", "file_sha256", "rows", "row_data_offset",
+               "row_data_bytes", "data_encoding", "data_row_bytes", "scale_offset", "scale_bytes",
+               "scale_encoding", "scale_row_bytes", "block_size"},
+              {}, "external_table keys", i);
+          !ok) {
+        return ok;
+      }
+      auto name = schema::Str(schema::Get(t, "name"), schema::IsName, "external_table.name", i);
+      if (!name) return Pass(name);
+      auto shard = schema::Str(schema::Get(t, "shard_filename"), schema::IsFileName,
+                               "external_table.shard_filename", i);
+      if (!shard) return Pass(shard);
+      auto file_bytes = schema::Int(schema::Get(t, "file_bytes"), 1, schema::kMaxInt,
+                                    "external_table.file_bytes", i);
+      if (!file_bytes) return Pass(file_bytes);
+      auto sha = schema::Str(schema::Get(t, "file_sha256"), schema::IsHex,
+                             "external_table.file_sha256", i);
+      if (!sha) return Pass(sha);
+      auto rows = schema::Int(schema::Get(t, "rows"), 1, schema::kMaxInt, "external_table.rows", i);
+      if (!rows) return Pass(rows);
+      auto data_off = schema::Int(schema::Get(t, "row_data_offset"), 0, schema::kMaxInt,
+                                  "external_table.row_data_offset", i);
+      if (!data_off) return Pass(data_off);
+      auto data_bytes = schema::Int(schema::Get(t, "row_data_bytes"), 1, schema::kMaxInt,
+                                    "external_table.row_data_bytes", i);
+      if (!data_bytes) return Pass(data_bytes);
+      auto data_enc_s = schema::Str(schema::Get(t, "data_encoding"), schema::IsName,
+                                    "external_table.data_encoding", i);
+      if (!data_enc_s) return Pass(data_enc_s);
+      auto data_row_bytes = schema::Int(schema::Get(t, "data_row_bytes"), 1, schema::kMaxInt,
+                                        "external_table.data_row_bytes", i);
+      if (!data_row_bytes) return Pass(data_row_bytes);
+      auto scale_off = schema::Int(schema::Get(t, "scale_offset"), 0, schema::kMaxInt,
+                                   "external_table.scale_offset", i);
+      if (!scale_off) return Pass(scale_off);
+      auto scale_bytes = schema::Int(schema::Get(t, "scale_bytes"), 1, schema::kMaxInt,
+                                     "external_table.scale_bytes", i);
+      if (!scale_bytes) return Pass(scale_bytes);
+      auto scale_enc_s = schema::Str(schema::Get(t, "scale_encoding"), schema::IsName,
+                                     "external_table.scale_encoding", i);
+      if (!scale_enc_s) return Pass(scale_enc_s);
+      auto scale_row_bytes = schema::Int(schema::Get(t, "scale_row_bytes"), 1, schema::kMaxInt,
+                                         "external_table.scale_row_bytes", i);
+      if (!scale_row_bytes) return Pass(scale_row_bytes);
+      auto block_size =
+          schema::Int(schema::Get(t, "block_size"), 1, UINT32_MAX, "external_table.block_size", i);
+      if (!block_size) return Pass(block_size);
+      const auto data_enc = format::EncodingByName(*data_enc_s);
+      const auto scale_enc = format::EncodingByName(*scale_enc_s);
+      if (!data_enc || !scale_enc) {
+        return Fail(Rule::kRepr, "unknown external_table encoding", i);
+      }
+      ExternalTableRef ref{
+          .name = std::string(*name),
+          .shard_filename = std::string(*shard),
+          .file_bytes = Bytes(*file_bytes),
+          .file_sha256 = schema::DigestFromHex(*sha).value_or(Digest{}),
+          .rows = *rows,
+          .row_data_offset = *data_off,
+          .row_data_bytes = *data_bytes,
+          .data_encoding = *data_enc,
+          .data_row_bytes = *data_row_bytes,
+          .scale_offset = *scale_off,
+          .scale_bytes = *scale_bytes,
+          .scale_encoding = *scale_enc,
+          .scale_row_bytes = *scale_row_bytes,
+          .block_size = static_cast<std::uint32_t>(*block_size),
+      };
+      if (auto ok = ValidateExternalTableRef(ref, i); !ok) {
+        return ok;
+      }
+      if (!artifact_.external_tables_.empty() &&
+          artifact_.external_tables_.back().name >= ref.name) {
+        return Fail(Rule::kCanonical, "external_tables not in canonical order or duplicated", i);
+      }
+      artifact_.external_tables_.push_back(std::move(ref));
     }
     return {};
   }

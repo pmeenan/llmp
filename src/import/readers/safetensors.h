@@ -84,6 +84,8 @@
 
 namespace llmp::import {
 
+struct ReadOptions;
+
 inline constexpr std::uint64_t kMaxHeaderBytes = 100'000'000;  // safetensors' own limit
 inline constexpr std::uint64_t kMaxConfigBytes = std::uint64_t{16} << 20U;
 inline constexpr std::uint64_t kMaxIndexBytes = std::uint64_t{64} << 20U;
@@ -92,6 +94,8 @@ inline constexpr std::size_t kMaxRank = 8;
 inline constexpr std::size_t kMaxConfigDepth = 32;
 
 std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory);
+std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory,
+                                                 const ReadOptions& options);
 
 // Reads a single self-contained `.safetensors` file whose JSON configuration
 // lives inside `__metadata__[metadata_key]` (and optionally nested under `subkey`).
@@ -135,6 +139,8 @@ struct HfDirectory {
 };
 // NOLINTEND(readability-redundant-member-init)
 std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory);
+std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory,
+                                                  const ReadOptions& options);
 
 // Whether `config` (config.json's root) says the model computes in F16:
 // its `dtype` (transformers 5) or `torch_dtype` is "float16", at the root or,

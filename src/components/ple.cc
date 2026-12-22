@@ -100,6 +100,10 @@ constexpr std::array kNgramParams{
     ParamSpec{.name = "vocab", .type = ParamType::kInts, .least = 1, .most = kInt64},
     // Optional per-head bias added to each head's decoded row (EXL3 ring-trellis n-gram tables).
     ParamSpec{.name = "head_bias", .type = ParamType::kBool, .required = false},
+    // When true (DeepSeek-V4.1 Engram), negative history entries (DEAD / media
+    // spans) cut lookback to `eos` (compressed pad ID) instead of hashing a
+    // fixed `media_token`, matching inference/engram.py NgramHashState.
+    ParamSpec{.name = "dead_cuts_media", .type = ParamType::kBool, .required = false},
 };
 constexpr std::array kNgramRoles{
     WeightRole{.name = "table", .rows_on_demand = true, .import_transform = {.row_table = true}},
@@ -169,24 +173,34 @@ std::expected<void, std::string> NgramRows(const Instance& in,
   const auto mult = in.params.Ints("multipliers");
   const auto offsets = in.params.Ints("offsets");
   const auto vocab = in.params.Ints("vocab");
+  const bool dead_cuts = in.params.Flag("dead_cuts_media");
   if (position >= history.size() || out.size() != NgramHeads(in) || n_gram > 16 ||
-      history[position] == -1) {
+      (!dead_cuts && history[position] == -1)) {
     return std::unexpected("n-gram rows past the history, or of another count");
   }
   std::array<std::uint64_t, 16> ctx{};
-  ctx[0] = history[position] < -1 ? media : static_cast<std::uint64_t>(history[position]);
   bool cut = false;
+  if (dead_cuts && history[position] < 0) {
+    cut = true;
+    ctx[0] = eos;
+  } else {
+    ctx[0] = history[position] < -1 ? media : static_cast<std::uint64_t>(history[position]);
+  }
   for (std::uint32_t s = 1; s < n_gram; ++s) {
     // The predecessor s positions back; missing (before the sequence) or
     // an EOS cuts everything at or before it, which then reads as EOS.
     // A media row (history key below -1) hashes as `media` (ple.image_token_id,
-    // or EOS when absent), matching llama.cpp's llm_graph_input_ple.
+    // or EOS when absent), matching llama.cpp's llm_graph_input_ple — unless
+    // `dead_cuts_media` is set (DeepSeek-V4.1 Engram), in which case any
+    // negative history entry cuts lookback to EOS (compressed pad ID).
     const bool missing = s > position;
     const std::int64_t h = missing ? -1 : history[static_cast<std::size_t>(position - s)];
     const bool is_media = h < -1;
     const bool is_missing = h == -1;
-    const std::uint64_t tok = is_media ? media : (is_missing ? eos : static_cast<std::uint64_t>(h));
-    cut = cut || is_missing || tok == eos;
+    const std::uint64_t tok =
+        dead_cuts ? (h < 0 ? eos : static_cast<std::uint64_t>(h))
+                  : (is_media ? media : (is_missing ? eos : static_cast<std::uint64_t>(h)));
+    cut = cut || is_missing || (dead_cuts ? h < 0 : tok == eos);
     ctx[s] = cut ? eos : tok;
   }
   for (std::uint32_t n = 2; n <= n_gram; ++n) {

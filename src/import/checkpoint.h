@@ -84,6 +84,10 @@ struct SourceFile {
   // inside `path` (e.g. an asset tensor embedded in a split-pack safetensors file).
   std::uint64_t subrange_offset = 0;
   bool is_subrange = false;
+  // When true, this file was resolved externally (e.g. shared DeepSeek-V4.1
+  // Engram shards 47/48) outside the checkpoint directory and archive variant.
+  bool external = false;
+  std::optional<base::Sha256Digest> expected_sha256{};
 };
 
 // A file a reader would have kept verbatim but left out because it
@@ -198,6 +202,10 @@ struct Tensor {
   bool divisor = false;
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
+  // When true, this tensor is a huge external row table (e.g. DeepSeek-V4.1
+  // Engram `embed.{weight,scale}`) referenced in place rather than copied into
+  // resident artifact shards.
+  bool external_row_table = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 

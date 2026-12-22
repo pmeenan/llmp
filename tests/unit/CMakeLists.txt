@@ -1778,6 +1778,15 @@ add_executable(ming_vae_test ming_vae_test.cc)
 target_link_libraries(ming_vae_test PRIVATE llmp_import)
 llmp_gtest(ming_vae_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(engram_token_map_test engram_token_map_test.cc)
+target_link_libraries(engram_token_map_test PRIVATE llmp_import llmp_components llmp_base)
+llmp_gtest(engram_token_map_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(external_engram_test external_engram_test.cc)
+target_link_libraries(external_engram_test PRIVATE llmp_import llmp_artifact llmp_engine_core
+                                                   llmp_fake_providers llmp_base)
+llmp_gtest(external_engram_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The locked ExLlamaV3 subset: the device context's sizes and the
 # launchers' host checks in every profile; the kernels' tables and lookups
 # link in every CUDA profile, and on a GB10 (label `gpu`) every kernel loads,

@@ -95,6 +95,7 @@ inline constexpr std::uint64_t kPleMaxCachePoolBytes = std::uint64_t{4} << 30U; 
 struct PleDistinctRows {
   std::vector<std::int32_t> slots;
   std::vector<std::int32_t> distinct_rows;
+  bool operator==(const PleDistinctRows&) const = default;
 };
 
 // Sorts and deduplicates `rows` into row-slot indices (`slots`) and sorted
@@ -580,6 +581,61 @@ struct DeviceRowMailboxView {
 
 // The job's gather is a kernel of its own (kernels/paging/paging.h,
 // GatherPleRows).
+
+// A split two-array external row table in one shard file (e.g. DeepSeek-V4.1
+// Engram shards 47/48: contiguous `embed.weight` F8_E4M3 [rows, 256] plus
+// separate contiguous `embed.scale` F8_E8M0 [rows, 8] for 1x32 row blocks).
+struct PlePairedTable {
+  PleTable data;
+  PleTable scales;
+  std::uint32_t block_size = 32;
+};
+
+struct PlePairedRowPlan {
+  PleDistinctRows distinct;
+  PleRowPlan data_plan;
+  PleRowPlan scales_plan;
+  std::uint64_t total_landing_bytes = 0;
+  std::uint64_t total_useful_bytes = 0;
+  // Exact file length when aligned tail reads may straddle EOF (0 = exact length).
+  std::uint64_t file_bytes = 0;
+  bool operator==(const PlePairedRowPlan&) const = default;
+};
+
+// Plans a chunk's reads for a paired (data, scale) row table: deduplicates
+// row IDs once, validates non-overlapping ranges and matching block geometry,
+// and produces aligned direct-read plans for both arrays.
+std::expected<PlePairedRowPlan, std::string> PlanPlePairedRows(
+    const PlePairedTable& table, std::span<const std::int32_t> rows,
+    std::uint64_t data_landing_capacity, std::uint64_t scale_landing_capacity,
+    std::uint64_t max_slots, std::uint64_t max_read = kPleMaxRead);
+
+// Issues both data and scale direct reads of `plan` on `storage` concurrently
+// using unambiguous token encoding, draining until completion or `stall`.
+std::expected<void, std::string> ReadPlePairedRows(providers::Storage& storage, int fd,
+                                                   const PlePairedRowPlan& plan,
+                                                   std::byte* data_landing,
+                                                   std::byte* scale_landing,
+                                                   std::chrono::milliseconds stall = kPleStall);
+
+// Exact OCP FP8 E4M3FN decode (bias 7, subnormals, 0x7F/0xFF -> NaN, no Inf).
+float DecodeFp8E4M3(std::uint8_t bits) noexcept;
+
+// Exact OCP E8M0 unsigned exponent decode (2^(bits - 127), 0xFF -> NaN).
+float DecodeE8M0(std::uint8_t bits) noexcept;
+
+// Dequantizes one F8_E4M3 + F8_E8M0 (1x`block_size` row-block) row into `out`.
+std::expected<void, std::string> DequantizeFp8E8m0Row(std::span<const std::byte> data_row,
+                                                      std::span<const std::byte> scale_row,
+                                                      std::uint32_t block_size,
+                                                      std::span<float> out);
+
+// Gathers rows in original lookup order from `data_landing` and `scale_landing`
+// and dequantizes each F8_E4M3 + F8_E8M0 row into `out` (`slots.size() * data_row_bytes`).
+std::expected<void, std::string> GatherAndDequantizeFp8E8m0Rows(
+    const PlePairedRowPlan& plan, std::span<const std::byte> data_landing,
+    std::span<const std::byte> scale_landing, std::uint32_t data_row_bytes,
+    std::uint32_t scale_row_bytes, std::uint32_t block_size, std::span<float> out);
 
 }  // namespace llmp::engine
 

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "artifact/composition.h"
+#include "artifact/external_table.h"
 #include "artifact/format_json.h"
 #include "artifact/identity.h"
 #include "artifact/schema.h"
@@ -1558,11 +1559,26 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     const bool gguf = gguf_ext != 0;
     const bool keep = gguf || ((input.name.ends_with(".json") || input.name.ends_with(".jinja") ||
                                 input.name == "tokenizer.model" || input.name == "tiktoken.model" ||
-                                input.name == "README.md" ||
+                                input.name == "engram-token-map.bin" || input.name == "README.md" ||
                                 // A slow tokenizer's merges (vocab.json is
                                 // kept as JSON): runtime ReadChatAssets.
                                 input.name == "merges.txt") &&
                                ResolvesInside(input.path.parent_path(), input.path));
+    // External table-only shards (e.g. Mia's 203 GB Engram shards) have no
+    // copy routes or semantic receipts and were already authenticated during
+    // resolution; avoid streaming 203 GB unnecessarily.
+    const bool has_copy_for_file =
+        std::ranges::any_of(layout->copies, [&](const Copy& c) { return c.file == f; });
+    const bool has_semantic_for_file = std::ranges::any_of(
+        layout->semantic, [&](const SemanticCheck& s) { return s.receipt->extent.file == f; });
+    if (input.external && !keep && !has_copy_for_file && !has_semantic_for_file) {
+      if (!input.expected_sha256)
+        return Bad("external source file lacks a pinned SHA-256 digest", Rule::kConfig);
+      sources.emplace(input.name, O({{"bytes", N(input.bytes)},
+                                     {"name", Q(input.name)},
+                                     {"sha256", Q(base::ToHex(*input.expected_sha256))}}));
+      continue;
+    }
     // Source metadata copies must stay within the checkpoint (cache blobs
     // count); ordinary parsed weight files retain their usual symlink rules.
     const auto prefix_limit =
@@ -1674,7 +1690,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
           }
           return {};
         },
-        options.expected.empty() ? std::nullopt : options.expected[f]);
+        (!options.expected.empty() && options.expected[f]) ? options.expected[f]
+                                                           : input.expected_sha256);
     if (!streamed) return std::unexpected(streamed.error());
     sources.emplace(input.name, O({{"bytes", N(input.bytes)},
                                    {"name", Q(input.name)},
@@ -1803,17 +1820,96 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       }
     }
   }
-  const std::string index = O({{"chunk_bytes", N(artifact::kChunkBytes)},
-                               {"chunk_sha256", A(chunks)},
-                               {"expert_arrays", A(arrays)},
-                               {"file_alignment", N(artifact::kFileAlignment)},
-                               {"format", Q("llmp-index")},
-                               {"format_version", "1"},
-                               {"groups", A(groups)},
-                               {"member_alignment", N(artifact::kMemberAlignment)},
-                               {"resources", A(resources)},
-                               {"shards", A(shards)}}) +
-                            '\n';
+  // Emit optional `external_tables` references for huge external paired
+  // row tables (`embed.weight` F8_E4M3 + `embed.scale` F8_E8M0) so their
+  // 189 GiB payload stays content-addressed and shared without duplication.
+  std::vector<std::string> external_tables_json;
+  {
+    struct PairedExt {
+      const Tensor* data = nullptr;
+      const Tensor* scale = nullptr;
+    };
+    std::map<std::string, PairedExt, std::less<>> paired;
+    for (const auto& t : source.tensors) {
+      if (!t.external_row_table) continue;
+      if (t.name.ends_with(".weight")) {
+        paired[t.name.substr(0, t.name.size() - 7)].data = &t;
+      } else if (t.name.ends_with(".scale")) {
+        paired[t.name.substr(0, t.name.size() - 6)].scale = &t;
+      } else {
+        return Bad("external_row_table tensor must end in .weight or .scale", Rule::kConfig);
+      }
+    }
+    for (const auto& [stem, pair] : paired) {
+      if (pair.data == nullptr || pair.scale == nullptr)
+        return Bad("external_row_table requires paired .weight and .scale tensors", Rule::kConfig);
+      if (pair.data->extent.file != pair.scale->extent.file ||
+          pair.data->extent.file >= source.files.size())
+        return Bad("external_row_table pair must live in one valid external file", Rule::kConfig);
+      const auto& ext_file = source.files[pair.data->extent.file];
+      if (!ext_file.external || !ext_file.expected_sha256)
+        return Bad("external_row_table file lacks external SHA-256 identity", Rule::kConfig);
+      const std::uint64_t rows = pair.data->format.shape.ne[1];
+      const std::uint64_t data_row_bytes = pair.data->format.shape.ne[0];
+      const std::uint64_t scale_row_bytes = pair.scale->format.shape.ne[0];
+      if (pair.scale->format.shape.ne[1] != rows || scale_row_bytes == 0 ||
+          data_row_bytes % scale_row_bytes != 0)
+        return Bad("external_row_table pair has mismatched shape geometry", Rule::kConfig);
+      const std::uint64_t block_size = data_row_bytes / scale_row_bytes;
+      if (block_size > UINT32_MAX)
+        return Bad("external_row_table block_size exceeds u32", Rule::kBounds);
+      artifact::ExternalTableRef ref{
+          .name = stem,
+          .shard_filename = ext_file.name,
+          .file_bytes = artifact::Bytes(ext_file.bytes),
+          .file_sha256 = *ext_file.expected_sha256,
+          .rows = rows,
+          .row_data_offset = pair.data->extent.offset,
+          .row_data_bytes = pair.data->extent.bytes,
+          .data_encoding = pair.data->format.encoding,
+          .data_row_bytes = data_row_bytes,
+          .scale_offset = pair.scale->extent.offset,
+          .scale_bytes = pair.scale->extent.bytes,
+          .scale_encoding = pair.scale->format.encoding,
+          .scale_row_bytes = scale_row_bytes,
+          .block_size = static_cast<std::uint32_t>(block_size),
+      };
+      if (auto ok = artifact::ValidateExternalTableRef(ref); !ok)
+        return Bad("external_row_table failed validation", Rule::kConfig);
+      external_tables_json.push_back(O({
+          {"block_size", N(ref.block_size)},
+          {"data_encoding", Q(format::Info(ref.data_encoding).name)},
+          {"data_row_bytes", N(ref.data_row_bytes)},
+          {"file_bytes", N(ref.file_bytes.value())},
+          {"file_sha256", Q(base::ToHex(ref.file_sha256))},
+          {"name", Q(ref.name)},
+          {"row_data_bytes", N(ref.row_data_bytes)},
+          {"row_data_offset", N(ref.row_data_offset)},
+          {"rows", N(ref.rows)},
+          {"scale_bytes", N(ref.scale_bytes)},
+          {"scale_encoding", Q(format::Info(ref.scale_encoding).name)},
+          {"scale_offset", N(ref.scale_offset)},
+          {"scale_row_bytes", N(ref.scale_row_bytes)},
+          {"shard_filename", Q(ref.shard_filename)},
+      }));
+    }
+  }
+  std::map<std::string, std::string> index_fields{
+      {"chunk_bytes", N(artifact::kChunkBytes)},
+      {"chunk_sha256", A(chunks)},
+      {"expert_arrays", A(arrays)},
+      {"file_alignment", N(artifact::kFileAlignment)},
+      {"format", Q("llmp-index")},
+      {"format_version", "1"},
+      {"groups", A(groups)},
+      {"member_alignment", N(artifact::kMemberAlignment)},
+      {"resources", A(resources)},
+      {"shards", A(shards)},
+  };
+  if (!external_tables_json.empty()) {
+    index_fields.emplace("external_tables", A(external_tables_json));
+  }
+  const std::string index = O(index_fields) + '\n';
   const bool is_drafter = IsSecondStageArtifact(plan.spec());
   // Component selection changes the artifact's execution role. Keep the raw
   // checkpoint identity in its authenticated source/config receipts, while the
@@ -2126,7 +2222,8 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
         [&](std::uint64_t at, std::span<const std::byte> chunk) {
           return Write(out->get(), at, chunk);
         },
-        options.expected.empty() ? std::nullopt : options.expected[f]);
+        (!options.expected.empty() && options.expected[f]) ? options.expected[f]
+                                                           : file.expected_sha256);
     if (!digest) return std::unexpected(digest.error());
     if (::fsync(out->get()) != 0) return Bad("cannot sync metadata file");
     kept_entries.push_back({.name = name, .bytes = file.bytes, .sha256 = base::ToHex(*digest)});

@@ -54,10 +54,14 @@
 
 namespace llmp::import {
 
+struct ReadOptions;
+
 // Whether config.json's root has quantization_config.quant_method "exl3".
 bool IsExl3Config(base::json::Value root);
 
 std::expected<Checkpoint, Error> ReadExl3(const std::filesystem::path& directory);
+std::expected<Checkpoint, Error> ReadExl3(const std::filesystem::path& directory,
+                                          const ReadOptions& options);
 
 // One shard's bytes with its config.json, as ReadExl3 reads a checkpoint
 // of one shard: for tests and fuzzing (ParseSafetensors's file).

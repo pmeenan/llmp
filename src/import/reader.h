@@ -22,14 +22,36 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "import/checkpoint.h"
 #include "import/error.h"
+#include "import/external_engram.h"
 #include "import/files.h"
 
 namespace llmp::import {
+
+// Options controlling how ReadCheckpoint resolves files and external resources.
+// NOLINTBEGIN(readability-redundant-member-init)
+struct ReadOptions {
+  LinkPolicy link_policy = LinkPolicy::kFollowRegular;
+  // Explicit `--engram <path>` directory for external Engram shard resolution.
+  std::optional<std::filesystem::path> engram_path{};
+  // Additional archive roots searched for `hf/*/*/llmp-archive.json` when
+  // resolving external Engram shards automatically by SHA-256.
+  std::vector<std::filesystem::path> archive_roots{};
+  // When true, always stream-hash resolved external shards even when an
+  // archive manifest already records their SHA-256.
+  bool verify_external_sha256 = false;
+  // Trusted external shard pins. When empty, external_engram selects strictly
+  // between DeepSeek-V4.1 1214 and 1017 from explicit SHA-256 / source / config
+  // provenance and refuses ambiguity.
+  std::span<const ExternalShardPin> engram_pins{};
+};
+// NOLINTEND(readability-redundant-member-init)
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ContainerReader {
@@ -48,6 +70,8 @@ std::span<const ContainerReader> Readers();
 std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path);
 std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path,
                                                 LinkPolicy link_policy);
+std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path,
+                                                const ReadOptions& options);
 
 // The same, never as a pipeline: a pipeline's component.
 std::expected<Checkpoint, Error> ReadComponentCheckpoint(const std::filesystem::path& path);

@@ -968,4 +968,278 @@ std::expected<void, std::string> ReadPleRows(providers::Storage& storage, int fd
   return ahead.Wait(stall);
 }
 
+std::expected<PlePairedRowPlan, std::string> PlanPlePairedRows(const PlePairedTable& table,
+                                                               std::span<const std::int32_t> rows,
+                                                               std::uint64_t data_landing_capacity,
+                                                               std::uint64_t scale_landing_capacity,
+                                                               std::uint64_t max_slots,
+                                                               std::uint64_t max_read) {
+  if (table.data.rows == 0 || table.data.rows != table.scales.rows ||
+      table.data.fd != table.scales.fd || table.data.file_bytes != table.scales.file_bytes ||
+      table.block_size == 0 || table.scales.row_bytes == 0) {
+    return Error("paired row table has mismatched rows, fd, file_bytes, or zero geometry");
+  }
+  std::uint64_t expected_data_row = 0;
+  if (__builtin_mul_overflow(table.scales.row_bytes, std::uint64_t{table.block_size},
+                             &expected_data_row) ||
+      expected_data_row != table.data.row_bytes) {
+    return Error("paired row table scale block size disagrees with data row bytes");
+  }
+  std::uint64_t data_span = 0;
+  std::uint64_t scale_span = 0;
+  std::uint64_t data_end = 0;
+  std::uint64_t scale_end = 0;
+  if (__builtin_mul_overflow(table.data.rows, table.data.row_bytes, &data_span) ||
+      __builtin_mul_overflow(table.scales.rows, table.scales.row_bytes, &scale_span) ||
+      __builtin_add_overflow(table.data.file_offset, data_span, &data_end) ||
+      __builtin_add_overflow(table.scales.file_offset, scale_span, &scale_end) ||
+      data_end > table.data.file_bytes || scale_end > table.scales.file_bytes) {
+    return Error("paired row table ranges overflow or exceed file_bytes");
+  }
+  if (table.data.file_offset < scale_end && table.scales.file_offset < data_end) {
+    return Error("paired row table data and scale ranges overlap");
+  }
+  auto distinct = PlanPleDistinct(rows, table.data.rows, max_slots);
+  if (!distinct) return std::unexpected(std::move(distinct.error()));
+  // Permit aligned final-block reads that straddle EOF for unpadded external
+  // shards, while strictly requiring every logical row byte to fit in file_bytes.
+  const auto align_up_block = [](std::uint64_t v) -> std::uint64_t {
+    const std::uint64_t rem = v % kPleBlock;
+    if (rem == 0) return v;
+    std::uint64_t out = 0;
+    if (__builtin_add_overflow(v, kPleBlock - rem, &out)) return v;
+    return out;
+  };
+  PleTable data_aligned = table.data;
+  PleTable scales_aligned = table.scales;
+  data_aligned.file_bytes = align_up_block(table.data.file_bytes);
+  scales_aligned.file_bytes = align_up_block(table.scales.file_bytes);
+  auto data_plan =
+      PlanPleRowsFromDistinct(data_aligned, *distinct, data_landing_capacity, max_slots, max_read);
+  if (!data_plan) return std::unexpected(std::move(data_plan.error()));
+  auto scales_plan = PlanPleRowsFromDistinct(scales_aligned, *distinct, scale_landing_capacity,
+                                             max_slots, max_read);
+  if (!scales_plan) return std::unexpected(std::move(scales_plan.error()));
+
+  std::uint64_t total_landing = 0;
+  std::uint64_t total_useful = 0;
+  if (__builtin_add_overflow(data_plan->landing_bytes, scales_plan->landing_bytes,
+                             &total_landing) ||
+      __builtin_add_overflow(data_plan->useful_bytes, scales_plan->useful_bytes, &total_useful)) {
+    return Error("paired row table byte totals overflow");
+  }
+  return PlePairedRowPlan{
+      .distinct = std::move(*distinct),
+      .data_plan = std::move(*data_plan),
+      .scales_plan = std::move(*scales_plan),
+      .total_landing_bytes = total_landing,
+      .total_useful_bytes = total_useful,
+      .file_bytes = table.data.file_bytes,
+  };
+}
+
+std::expected<void, std::string> ReadPlePairedRows(providers::Storage& storage, int fd,
+                                                   const PlePairedRowPlan& plan,
+                                                   std::byte* data_landing,
+                                                   std::byte* scale_landing,
+                                                   std::chrono::milliseconds stall) {
+  struct PendingRead {
+    const PleRead* read = nullptr;
+    std::byte* base = nullptr;
+  };
+  const std::size_t n_data = plan.data_plan.reads.size();
+  const std::size_t n_scale = plan.scales_plan.reads.size();
+  if (n_data == 0 && n_scale == 0) {
+    return {};
+  }
+  if ((n_data > 0 && data_landing == nullptr) || (n_scale > 0 && scale_landing == nullptr)) {
+    return Error("paired row read received null landing buffer");
+  }
+  std::vector<PendingRead> all;
+  all.reserve(n_data + n_scale);
+  for (const auto& r : plan.data_plan.reads) all.push_back({&r, data_landing});
+  for (const auto& r : plan.scales_plan.reads) all.push_back({&r, scale_landing});
+
+  const std::size_t max_depth = storage.depth();
+  std::size_t next = 0;
+  std::size_t in_flight = 0;
+  std::string failure;
+  auto progressed = std::chrono::steady_clock::now();
+  std::array<providers::IoRequest, kPleBatchCap> requests{};
+  std::array<providers::Submission, kPleBatchCap> results{};
+  std::array<providers::IoCompletion, kPleBatchCap> done{};
+
+  const auto submit = [&]() {
+    if (!failure.empty()) return;
+    while (next < all.size() && in_flight < max_depth) {
+      const std::size_t batch = std::min({max_depth - in_flight, all.size() - next, kPleBatchCap});
+      for (std::size_t i = 0; i < batch; ++i) {
+        const std::size_t idx = next + i;
+        const PendingRead& item = all[idx];
+        requests[i] = providers::IoRequest{
+            .token = idx,
+            .kind = providers::IoKind::kRead,
+            .fd = fd,
+            .offset = item.read->file_offset,
+            .memory = item.base + item.read->landing,
+            .length = static_cast<std::uint32_t>(item.read->length),
+            .segments = {},
+        };
+      }
+      const std::size_t submitted =
+          storage.SubmitBatch(std::span(requests).first(batch), std::span(results).first(batch));
+      next += submitted;
+      in_flight += submitted;
+      if (submitted < batch) break;
+    }
+  };
+
+  std::uint32_t idle_spins = 0;
+  while (next < all.size() || in_flight > 0) {
+    submit();
+    if (in_flight == 0) {
+      if (!failure.empty() || next >= all.size()) break;
+      failure = "no paired row read could be submitted";
+      break;
+    }
+    const std::size_t got = storage.Harvest(done, false);
+    if (got == 0) {
+      ++idle_spins;
+      if (idle_spins < kIdleSpinBeforeYield) {
+        PauseCpu();
+        continue;
+      }
+      if ((idle_spins & 63U) == 0U) {
+        if (std::chrono::steady_clock::now() - progressed > stall) {
+          return Error(std::format("{} paired row reads made no progress in {} ms", in_flight,
+                                   stall.count()));
+        }
+        std::this_thread::yield();
+      } else {
+        PauseCpu();
+      }
+      continue;
+    }
+    idle_spins = 0;
+    progressed = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < got; ++i) {
+      --in_flight;
+      const std::uint64_t token = done.at(i).token;
+      if (token >= all.size()) {
+        if (failure.empty()) {
+          failure = std::format("a paired row read returned invalid token {}", token);
+        }
+        continue;
+      }
+      const PendingRead& item = all[token];
+      std::uint64_t expected_len = item.read->length;
+      if (plan.file_bytes > 0 && item.read->file_offset < plan.file_bytes &&
+          item.read->file_offset + item.read->length > plan.file_bytes) {
+        expected_len = plan.file_bytes - item.read->file_offset;
+      }
+      if (std::cmp_not_equal(done.at(i).result, expected_len)) {
+        if (failure.empty()) {
+          failure = std::format("a paired row read returned {}", done.at(i).result);
+        }
+      } else if (expected_len < item.read->length) {
+        std::memset(item.base + item.read->landing + expected_len, 0,
+                    static_cast<std::size_t>(item.read->length - expected_len));
+      }
+    }
+    if (!failure.empty()) {
+      next = all.size();
+    }
+  }
+  if (!failure.empty()) {
+    return Error(failure);
+  }
+  return {};
+}
+
+float DecodeFp8E4M3(std::uint8_t bits) noexcept {
+  const std::uint32_t sign = (bits & 0x80U) ? 0x80000000U : 0U;
+  const std::uint32_t exp = (bits >> 3U) & 0x0FU;
+  const std::uint32_t mant = bits & 0x07U;
+  if (exp == 0x0FU && mant == 0x07U) {
+    return std::bit_cast<float>(sign | 0x7fc00000U);  // NaN (OCP E4M3FN has no infinities)
+  }
+  if (exp == 0U) {
+    if (mant == 0U) {
+      return std::bit_cast<float>(sign);  // +/-0
+    }
+    // Subnormal: (-1)^s * 2^(-6) * (mant / 8) = (-1)^s * mant * 2^(-9)
+    const float mag = static_cast<float>(mant) * (1.0F / 512.0F);
+    return sign ? -mag : mag;
+  }
+  const std::uint32_t f32_exp = (exp - 7U + 127U) << 23U;
+  const std::uint32_t f32_mant = mant << 20U;
+  return std::bit_cast<float>(sign | f32_exp | f32_mant);
+}
+
+float DecodeE8M0(std::uint8_t bits) noexcept {
+  if (bits == 0xFFU) {
+    return std::bit_cast<float>(0x7fc00000U);  // NaN
+  }
+  if (bits == 0U) {
+    return std::bit_cast<float>(0x00400000U);  // 2^(-127) (subnormal in F32)
+  }
+  return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 23U);
+}
+
+std::expected<void, std::string> DequantizeFp8E8m0Row(std::span<const std::byte> data_row,
+                                                      std::span<const std::byte> scale_row,
+                                                      std::uint32_t block_size,
+                                                      std::span<float> out) {
+  if (block_size == 0 || data_row.size() != out.size() ||
+      scale_row.size() * std::uint64_t{block_size} != data_row.size()) {
+    return Error("FP8+E8M0 row dequantization geometry mismatch");
+  }
+  for (std::size_t b = 0; b < scale_row.size(); ++b) {
+    const float scale = DecodeE8M0(std::to_integer<std::uint8_t>(scale_row[b]));
+    const std::size_t base = b * block_size;
+    for (std::uint32_t j = 0; j < block_size; ++j) {
+      out[base + j] = DecodeFp8E4M3(std::to_integer<std::uint8_t>(data_row[base + j])) * scale;
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> GatherAndDequantizeFp8E8m0Rows(
+    const PlePairedRowPlan& plan, std::span<const std::byte> data_landing,
+    std::span<const std::byte> scale_landing, std::uint32_t data_row_bytes,
+    std::uint32_t scale_row_bytes, std::uint32_t block_size, std::span<float> out) {
+  if (block_size == 0 || std::uint64_t{scale_row_bytes} * block_size != data_row_bytes) {
+    return Error("paired FP8+E8M0 gather has invalid block geometry");
+  }
+  const std::size_t lookups = plan.distinct.slots.size();
+  std::uint64_t out_need = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(lookups), std::uint64_t{data_row_bytes},
+                             &out_need) ||
+      out.size() != out_need) {
+    return Error("paired FP8+E8M0 gather output buffer size mismatch");
+  }
+  if (plan.data_plan.sources.size() != plan.distinct.distinct_rows.size() ||
+      plan.scales_plan.sources.size() != plan.distinct.distinct_rows.size()) {
+    return Error("paired FP8+E8M0 plan source counts disagree with distinct rows");
+  }
+  for (std::size_t i = 0; i < lookups; ++i) {
+    const std::int32_t slot = plan.distinct.slots[i];
+    if (slot < 0 || std::cmp_greater_equal(slot, plan.distinct.distinct_rows.size())) {
+      return Error("paired FP8+E8M0 gather slot out of range");
+    }
+    const std::uint64_t d_off = plan.data_plan.sources[static_cast<std::size_t>(slot)];
+    const std::uint64_t s_off = plan.scales_plan.sources[static_cast<std::size_t>(slot)];
+    if (d_off > data_landing.size() || data_row_bytes > data_landing.size() - d_off ||
+        s_off > scale_landing.size() || scale_row_bytes > scale_landing.size() - s_off) {
+      return Error("paired FP8+E8M0 gather source exceeds landing buffer");
+    }
+    auto ok = DequantizeFp8E8m0Row(
+        data_landing.subspan(static_cast<std::size_t>(d_off), data_row_bytes),
+        scale_landing.subspan(static_cast<std::size_t>(s_off), scale_row_bytes), block_size,
+        out.subspan(i * data_row_bytes, data_row_bytes));
+    if (!ok) return ok;
+  }
+  return {};
+}
+
 }  // namespace llmp::engine

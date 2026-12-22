@@ -73,6 +73,7 @@
 #include "artifact/error.h"
 #include "artifact/layout.h"
 #include "base/bytes.h"
+#include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
 
@@ -82,6 +83,27 @@ namespace llmp::artifact {
 struct RowGeometry {
   std::uint64_t rows = 0;
   std::uint64_t row_bytes = 0;
+};
+
+// A validated reference to one immutable external paired row table (e.g.
+// DeepSeek-V4.1's `layers.{1,14}.engram.embed` backed by a shared shard).
+struct ExternalTableRef {
+  std::string name;            // logical stem, e.g. "layers.1.engram.embed"
+  std::string shard_filename;  // plain filename, e.g. "model-00047-of-00048.safetensors"
+  Bytes file_bytes;
+  Digest file_sha256{};
+  std::uint64_t rows = 0;
+  std::uint64_t row_data_offset = 0;
+  std::uint64_t row_data_bytes = 0;
+  format::Encoding data_encoding = format::Encoding::kF8E4M3;
+  std::uint64_t data_row_bytes = 0;
+  std::uint64_t scale_offset = 0;
+  std::uint64_t scale_bytes = 0;
+  format::Encoding scale_encoding = format::Encoding::kE8M0;
+  std::uint64_t scale_row_bytes = 0;
+  std::uint32_t block_size = 32;
+
+  bool operator==(const ExternalTableRef&) const = default;
 };
 
 inline constexpr std::uint64_t kMaxManifestBytes = std::uint64_t{1} << 20U;
@@ -264,6 +286,7 @@ class Artifact {
   std::span<const Group> groups() const { return layout_.groups; }
   std::span<const Resource> resources() const { return resources_; }
   std::span<const ExpertArray> expert_arrays() const { return expert_arrays_; }
+  std::span<const ExternalTableRef> external_tables() const { return external_tables_; }
   // One digest per chunk, by global chunk number (for verification and
   // replication; page-in never hashes).
   std::span<const Digest> chunk_sha256() const { return chunk_sha256_; }
@@ -336,6 +359,7 @@ class Artifact {
   std::vector<std::uint64_t> shard_bytes_;  // each shard file's listed size
   std::vector<Resource> resources_;
   std::vector<ExpertArray> expert_arrays_;
+  std::vector<ExternalTableRef> external_tables_;
   std::vector<Digest> chunk_sha256_;
   std::optional<std::string> spec_json_;
   std::vector<AppliedFold> folds_;

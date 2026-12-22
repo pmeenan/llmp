@@ -327,6 +327,15 @@ std::expected<Checkpoint, Error> ReadExl3(const std::filesystem::path& directory
   return Quantized(std::move(*dir));
 }
 
+std::expected<Checkpoint, Error> ReadExl3(const std::filesystem::path& directory,
+                                          const ReadOptions& options) {
+  auto dir = ReadHfDirectory(directory, options);
+  if (!dir) {
+    return std::unexpected(dir.error());
+  }
+  return Quantized(std::move(*dir));
+}
+
 std::expected<Checkpoint, Error> ParseExl3(std::span<const std::byte> shard,
                                            std::string_view config) {
   auto dir = ParseHfShard(shard, config);

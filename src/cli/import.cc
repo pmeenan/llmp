@@ -575,6 +575,9 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
           "                   [--transcode q4_k|q4_0|q4_1] [--target TARGET_ID]\n"
           "                   [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
+          "                   [--engram DIR]\n"
+          "  --engram DIR      resolve external Engram shards (DeepSeek-V4.1 shards 47/48)\n"
+          "                    from DIR instead of searching archived/staged checkpoints\n"
           "  --variant TAG     tag this import (an import A/B): the tag is part of the\n"
           "                    artifact's identity and ID, so it coexists with the untagged\n"
           "                    import; without it, a re-import of the same model and quant\n"
@@ -604,6 +607,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::filesystem::path source(args[0]);
   std::filesystem::path store;
   std::filesystem::path draft_head;
+  std::filesystem::path engram_dir;
   std::string_view component;
   std::string_view target_id;
   std::string_view decision_backbone;
@@ -665,6 +669,8 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
+    } else if (args[i] == "--engram" && engram_dir.empty()) {
+      engram_dir = args[i + 1];
     } else if (args[i] == "--transcode" && !transcode.has_value()) {
       if (args[i + 1] == "q4_k") {
         transcode = format::Encoding::kQ4_K;
@@ -683,6 +689,10 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   const import::ScopedLinkPolicy link_scope(strict_links ? import::LinkPolicy::kStrictNoLinks
                                                          : import::LinkPolicy::kFollowRegular);
   if (!speech_codec.empty()) {
+    if (!engram_dir.empty()) {
+      return Failure(err, {.rule = import::Rule::kConfig,
+                           .reason = "--engram is not supported with --speech-codec"});
+    }
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
         !reuse.empty() || !decision_backbone.empty() || transcode.has_value())
       return usage();
@@ -705,6 +715,10 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       }))
     return usage();
   if (!target_id.empty() && !artifact_id(target_id)) return usage();
+  if (!decision_backbone.empty() && !engram_dir.empty()) {
+    return Failure(err, {.rule = import::Rule::kConfig,
+                         .reason = "--engram is not supported with --decision-backbone"});
+  }
   if (!decision_backbone.empty() && (!artifact_id(decision_backbone) || !component.empty() ||
                                      !target_id.empty() || !reuse.empty() || transcode.has_value()))
     return usage();
@@ -803,10 +817,19 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   const bool inkling_dspark_sidecar =
       component == "dspark" && std::filesystem::is_directory(source, mtp_ec) && !mtp_ec &&
       std::filesystem::exists(source / "mtp.safetensors", mtp_ec) && !mtp_ec;
+  if (inkling_dspark_sidecar && !engram_dir.empty()) {
+    return Failure(err, {.rule = import::Rule::kConfig,
+                         .reason = "--engram is not supported with dspark sidecar imports"});
+  }
+  const import::ReadOptions read_options{
+      .link_policy =
+          strict_links ? import::LinkPolicy::kStrictNoLinks : import::LinkPolicy::kFollowRegular,
+      .engram_path = engram_dir.empty() ? std::nullopt : std::optional(engram_dir),
+  };
   auto input = inkling_dspark_sidecar
                    ? import::ReadSafetensorsSidecar(source, "mtp.safetensors", "config.json",
                                                     "inkling2_loop")
-                   : import::ReadCheckpoint(source);
+                   : import::ReadCheckpoint(source, read_options);
   if (!input) return Failure(err, input.error());
   std::vector<std::optional<base::Sha256Digest>> expected;
   if (*archive) {

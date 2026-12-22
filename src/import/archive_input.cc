@@ -410,6 +410,18 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveFile
   std::vector<std::optional<base::Sha256Digest>> expected;
   expected.reserve(files.size());
   for (const auto& file : files) {
+    if (file.external) {
+      // TFQ-Micro lists external shards as non-present entries in archive.files;
+      // verify identity against the manifest when listed. Mia omits them.
+      if (const auto entry = archive.files.find(file.name); entry != archive.files.end()) {
+        if (!entry->second.sha256 || !file.expected_sha256 || entry->second.bytes != file.bytes ||
+            *entry->second.sha256 != *file.expected_sha256) {
+          return Bad("an external source file disagrees with the archive manifest");
+        }
+      }
+      expected.push_back(file.expected_sha256);
+      continue;
+    }
     auto path = Relative(archive, file);
     if (!path) return std::unexpected(path.error());
     const auto entry = archive.files.find(*path);
@@ -436,6 +448,14 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
   if (!expected) return expected;
   std::set<std::string> weights;
   for (const auto& file : source.files) {
+    if (file.external) {
+      // Include listed external shards (TFQ-Micro) in variant matching; leave
+      // unlisted external shards (Mia external_engram.json) excluded.
+      if (archive.files.contains(file.name) && file.name.ends_with(".safetensors")) {
+        weights.insert(file.name);
+      }
+      continue;
+    }
     auto path = Relative(archive, file);
     if (path &&
         (IsGgufFilename(*path) || path->ends_with(".safetensors") || path->ends_with(".pth"))) {
@@ -556,6 +576,18 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   std::set<std::string> source_names;
   for (const auto& file : source.files) {
     if (file.is_subrange) continue;
+    if (file.external) {
+      if (const auto expected = archive.files.find(file.name); expected != archive.files.end()) {
+        const auto actual =
+            std::ranges::find(artifact.sources(), file.name, &artifact::Source::name);
+        if (!expected->second.sha256 || actual == artifact.sources().end() ||
+            actual->bytes.value() != expected->second.bytes ||
+            actual->sha256 != *expected->second.sha256)
+          return Bad("published external source identity disagrees with the archive manifest");
+        source_names.insert(file.name);
+      }
+      continue;
+    }
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     const auto expected = archive.files.find(*relative);
@@ -585,6 +617,12 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
   if (archive.root.empty()) return {};
   std::set<std::string> weights;
   for (const auto& file : source.files) {
+    if (file.external) {
+      if (archive.files.contains(file.name) && file.name.ends_with(".safetensors")) {
+        weights.insert(file.name);
+      }
+      continue;
+    }
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     if (IsGgufFilename(*relative) || relative->ends_with(".safetensors") ||
@@ -597,6 +635,14 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
     if (file == source.files.end()) {
       if (!caller || actual.name != *caller || ++outside > 1)
         return Bad("published component has sources outside its checkpoint");
+      continue;
+    }
+    if (file->external) {
+      if (const auto expected = archive.files.find(file->name); expected != archive.files.end()) {
+        if (!expected->second.sha256 || actual.bytes.value() != expected->second.bytes ||
+            actual.sha256 != *expected->second.sha256)
+          return Bad("published external component source disagrees with the archive manifest");
+      }
       continue;
     }
     auto relative = Relative(archive, *file);
@@ -622,7 +668,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   if (composition.sources().size() != source.files.size())
     return Bad("published composition source list disagrees with the archive input");
   for (const auto& file : source.files) {
-    if (file.is_subrange) continue;
+    if (file.is_subrange || file.external) continue;
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     const auto expected = archive.files.find(*relative);
