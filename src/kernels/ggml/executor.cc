@@ -435,6 +435,8 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnVec256Name, &Attention<&PlanFlashAttnVec256>},
     {kFlashAttnVecQ8Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},
+    {kFlashAttnVecQ4_1Name, &Attention<&PlanFlashAttnVecQuant>},
+    {kFlashAttnVecNvfp4Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecFp8Name, &Attention<&PlanFlashAttnVecFp8>},
     {kFlashAttnMlaFp8Name, &Attention<&PlanFlashAttnMlaFp8>},
     {kAttentionF32, &First<&PlanAttentionF32>},
@@ -933,6 +935,7 @@ bool IsLowBwPrefetchWindow(std::string_view name) {
          name == kFlashAttnOwnersCommonName || name == kFlashAttnOwnersName ||
          name == kFlashAttnMlaFp8Name || name == kFlashAttnVecFp8Name ||
          name == kFlashAttnVecQ8Name || name == kFlashAttnVecQ4Name ||
+         name == kFlashAttnVecQ4_1Name || name == kFlashAttnVecNvfp4Name ||
          name == kFlashAttnVec256Name || name == kFlashAttnMmaGqa2Name ||
          name == kFlashAttnMmaName || name == kFlashAttnMmaWideName || name == kFlashAttnFa2Name ||
          name == kFlashAttnFa2OutName || name == kFlashAttnFa2F16QName ||

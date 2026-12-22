@@ -888,6 +888,23 @@ TEST(VisionBlocks, PositionTableZeroPaddingMatchesReference) {
            .owners = {{8, 6, 3, 1}}});
 }
 
+TEST(VisionBlocks, PositionTableSwapHwMatchesReference) {
+  // Non-square 8x6 grid with swap_hw=true (Muse Glimmer 1.5 trainer quirk):
+  // resamples the 4x4 table onto (6, 8) and reshapes flat patches back to 8x6.
+  RunCase({.name = "embedding.position half_pixel zeros swap_hw",
+           .component = {.kind = "embedding.position",
+                         .params = {{"channels", std::int64_t{3}},
+                                    {"corners", std::string("half_pixel")},
+                                    {"padding", std::string("zeros")},
+                                    {"positions", std::int64_t{16}},
+                                    {"side", std::int64_t{4}},
+                                    {"swap_hw", true}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 16}))}},
+           .values = {Values(3 * 16, 73)},
+           .owners = {{8, 6, 3, 1}}});
+}
+
 TEST(VisionBlocks, RopeSpatialAxesNeoxOneIndexed) {
   // Non-square 5x3 grid, 2 heads, head_dim 8, qkv=true (48 channels):
   // width-first rotate-half (i, i + D/2) pairs, 1-based (x+1, y+1).

@@ -2127,11 +2127,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // fa2_prefill.cu (+6.2-7.4% faster at PF8K than Br=64/Bc=32 on-chip MMA
       // prefill on sm_89); single-row decode (or row-invariant verify) reads
       // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
-      // Q4_1 / NVFP4 currently decode to F16 unconditionally until B3's native
-      // 4-bit KV FlashAttention kernels land; Q4_0 / FP8 decode to F16 on
-      // multi-row prefill only.
+      // Q4_1 / NVFP4 decode directly via native 4-bit GQA-packed split-K MMA
+      // attention for D=64/128 single-row decode (and row-invariant verify),
+      // falling back to F16 decode for multi-row prefill or D=256.
       const bool decode_f16 =
-          d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4 ||
+          ((d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4) &&
+           (d.kd == 256 || (seg.rows > 1 && !row_by_row))) ||
           ((d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
            seg.rows > 1 && !row_by_row);
       const ir::TensorId keys =

@@ -352,6 +352,10 @@ constexpr std::array kPositionParams{
     // With side: RADIO's Cropped Position Embedding (CPE) — bilinearly resize
     // the square side x side table to max(w, h) x max(w, h) and crop [:w, :h].
     ParamSpec{.name = "crop_square", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // With side: swap (height, width) when computing the resampled table grid
+    // (Muse Glimmer 1.5's trainer quirk: meshgrid(pos_h, pos_w, indexing="xy"),
+    // matched by transformers, vLLM, and SGLang).
+    ParamSpec{.name = "swap_hw", .type = ParamType::kBool, .required = false, .fallback = 0},
     // Allow inputs shorter than `positions` (1-axis decoder tables: slice the
     // first width * height * images rows of the table).
     ParamSpec{.name = "slice", .type = ParamType::kBool, .required = false, .fallback = 0},
@@ -371,6 +375,7 @@ std::uint64_t Side(const Instance& in) { return static_cast<std::uint64_t>(in.pa
 bool HalfPixel(const Instance& in) { return in.params.Name("corners") == "half_pixel"; }
 bool ZeroPad(const Instance& in) { return in.params.Name("padding") == "zeros"; }
 bool CropSquare(const Instance& in) { return in.params.Flag("crop_square"); }
+bool SwapHw(const Instance& in) { return in.params.Flag("swap_hw"); }
 // Output o's source position in a table of `side` resized to n.
 struct Sampling {
   double ratio = 0, bias = 0;
@@ -420,7 +425,7 @@ std::expected<std::vector<RoleShape>, std::string> PositionRoles(const Instance&
 std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
   if (TwoAxes(f.instance) || Side(f.instance) != 0 || HalfPixel(f.instance) ||
-      ZeroPad(f.instance) || CropSquare(f.instance))
+      ZeroPad(f.instance) || CropSquare(f.instance) || SwapHw(f.instance))
     return std::unexpected("a two-axis or resized position table needs its value's planes");
   const auto& x = f.b.tensor(f.stream);
   if (!f.stream.valid() ||
@@ -432,7 +437,7 @@ std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
 }
 std::expected<void, std::string> PositionReference(RefIO& io) {
   if (TwoAxes(*io.instance) || Side(*io.instance) != 0 || HalfPixel(*io.instance) ||
-      ZeroPad(*io.instance) || CropSquare(*io.instance))
+      ZeroPad(*io.instance) || CropSquare(*io.instance) || SwapHw(*io.instance))
     return std::unexpected(
         "a two-axis or resized position table's reference needs its value's planes");
   const auto c = static_cast<std::uint64_t>(io.instance->params.Int("channels"));
@@ -446,10 +451,10 @@ std::expected<void, std::string> PositionReference(RefIO& io) {
 std::expected<SpatialShape, std::string> PositionShape(const Instance& in, SpatialShape shape,
                                                        std::optional<SpatialShape> auxiliary) {
   const auto positions = static_cast<std::uint64_t>(in.params.Int("positions"));
-  if ((HalfPixel(in) || ZeroPad(in) || CropSquare(in)) && Side(in) == 0)
+  if ((HalfPixel(in) || ZeroPad(in) || CropSquare(in) || SwapHw(in)) && Side(in) == 0)
     return std::unexpected(
-        "a position table's corners, padding, or crop_square apply to a resized (side) table "
-        "only");
+        "a position table's corners, padding, crop_square, or swap_hw apply to a resized (side) "
+        "table only");
   if (const auto side = Side(in); side != 0) {
     if (TwoAxes(in) || auxiliary || !SpatialElements(shape) || shape.images != 1 ||
         side * side != positions || std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
@@ -499,22 +504,25 @@ std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f)
   const std::uint64_t h = shape->height;
   const std::uint64_t c = shape->channels;
   const std::uint64_t side = Side(f.instance);
-  const std::uint64_t grid_w = CropSquare(f.instance) ? std::max(w, h) : w;
-  const std::uint64_t grid_h = CropSquare(f.instance) ? std::max(w, h) : h;
+  const std::uint64_t eff_w = SwapHw(f.instance) ? h : w;
+  const std::uint64_t eff_h = SwapHw(f.instance) ? w : h;
+  const std::uint64_t grid_w = CropSquare(f.instance) ? std::max(eff_w, eff_h) : eff_w;
+  const std::uint64_t grid_h = CropSquare(f.instance) ? std::max(eff_w, eff_h) : eff_h;
   const auto iota = IotaF32(b, std::max({side, w, h}));
   const auto table = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({c, side, side}));
-  // [x, c, y] · columns' [x, w] -> [c y, w], as [y, c, w].
+  // [x, c, y] · columns' [x, eff_w] -> [c y, eff_w], as [y, c, eff_w].
   const auto by_x =
       b.Reshape(b.Cont(b.Permute(table, {1, 0, 2, 3})), ir::ShapeOf({side, c * side}));
-  const auto across = b.MatMul(by_x, CornerWeights(b, iota, side, w, grid_w, HalfPixel(f.instance),
-                                                   ZeroPad(f.instance)));  // [c y, w]
+  const auto across = b.MatMul(by_x, CornerWeights(b, iota, side, eff_w, grid_w,
+                                                   HalfPixel(f.instance), ZeroPad(f.instance)));
   const auto by_y =
-      b.Reshape(b.Cont(b.Permute(b.Reshape(across, ir::ShapeOf({c, side, w})), {1, 0, 2, 3})),
-                ir::ShapeOf({side, c * w}));
-  const auto resized = b.MatMul(by_y, CornerWeights(b, iota, side, h, grid_h, HalfPixel(f.instance),
-                                                    ZeroPad(f.instance)));  // [c w, h]
-  // [c, w, h] -> planes [w, h, c].
-  const auto planes = b.Cont(b.Permute(b.Reshape(resized, ir::ShapeOf({c, w, h})), {2, 0, 1, 3}));
+      b.Reshape(b.Cont(b.Permute(b.Reshape(across, ir::ShapeOf({c, side, eff_w})), {1, 0, 2, 3})),
+                ir::ShapeOf({side, c * eff_w}));
+  const auto resized = b.MatMul(by_y, CornerWeights(b, iota, side, eff_h, grid_h,
+                                                    HalfPixel(f.instance), ZeroPad(f.instance)));
+  // [c, eff_w, eff_h] -> planes [eff_w, eff_h, c], reshaped to [w, h, c, 1] in flat patch order.
+  const auto planes =
+      b.Cont(b.Permute(b.Reshape(resized, ir::ShapeOf({c, eff_w, eff_h})), {2, 0, 1, 3}));
   return SpatialValue{b.Add(b.Cont(f.input), b.Reshape(planes, ir::ShapeOf({w, h, c, 1}))), *shape};
 }
 std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f) {
@@ -625,12 +633,14 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     const std::uint64_t c = shape->channels;
     if (table.size() != c * side * side)
       return std::unexpected("a resized position table reference's table differs");
-    const std::uint64_t grid_w = CropSquare(io.instance) ? std::max(w, h) : w;
-    const std::uint64_t grid_h = CropSquare(io.instance) ? std::max(w, h) : h;
+    const std::uint64_t eff_w = SwapHw(io.instance) ? h : w;
+    const std::uint64_t eff_h = SwapHw(io.instance) ? w : h;
+    const std::uint64_t grid_w = CropSquare(io.instance) ? std::max(eff_w, eff_h) : eff_w;
+    const std::uint64_t grid_h = CropSquare(io.instance) ? std::max(eff_w, eff_h) : eff_h;
     io.output.resize(io.input.size());
     for (std::uint64_t ch = 0; ch < c; ++ch)
-      for (std::uint64_t y = 0; y < h; ++y)
-        for (std::uint64_t x = 0; x < w; ++x) {
+      for (std::uint64_t y = 0; y < eff_h; ++y)
+        for (std::uint64_t x = 0; x < eff_w; ++x) {
           double sum = 0;
           for (std::uint64_t j = 0; j < side; ++j) {
             const double wy =
@@ -642,7 +652,7 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
               if (wx != 0) sum += wx * wy * table[ch + (c * (i + (side * j)))];
             }
           }
-          const auto at = x + (w * (y + (h * ch)));
+          const auto at = x + (eff_w * (y + (eff_h * ch)));
           io.output[at] = io.input[at] + sum;
         }
     return {};
@@ -1190,6 +1200,12 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   } else if (VisionLayout(f.instance)) {
     // GGML's VISION over d / 2 pairs: positions (row, column, row, column).
     vis_positions = b.Concat(b.Concat(py, px, 0), b.Concat(py, px, 0), 0);
+  } else if (AxesNeoxLayout(f.instance)) {
+    // Width-first rotate-half 2D axial RoPE (Muse Glimmer 1.5): GGML's VISION
+    // pairs (i, i + d/2), rotating [0..d/4) & [d/2..3d/4) by px and
+    // [d/4..d/2) & [3d/4..d) by py — one fused kernel matching
+    // recomposition_frequencies(cat([freq_w, freq_h])).
+    vis_positions = b.Concat(b.Concat(px, py, 0), b.Concat(px, py, 0), 0);
   }
   const auto apply_rope = [&](std::uint64_t ch_offset, std::uint64_t slice_heads) -> ir::TensorId {
     const std::uint64_t slice_ch = slice_heads * d;
@@ -1233,13 +1249,12 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
                   .base = base,
                   .scale = scale_b});
     } else if (AxesNeoxLayout(f.instance)) {
-      const auto half = static_cast<std::uint32_t>(d / 2);
-      x = b.Rope(
-          x, px, {},
-          {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base, .scale = 1.0F});
-      x = b.Rope(
-          x, py, {},
-          {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base, .scale = 1.0F});
+      const auto quarter = static_cast<std::uint32_t>(d / 4);
+      x = b.Rope(x, vis_positions, {},
+                 {.mode = ir::RopeMode::kVision,
+                  .dims = static_cast<std::uint32_t>(d / 2),
+                  .base = base,
+                  .sections = {quarter, quarter, quarter, quarter}});
     } else {
       const auto half = static_cast<std::uint32_t>(d / 2);
       x = b.Rope(x, px, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
@@ -1398,8 +1413,8 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
             const float theta = p * freq;
             const double c = std::cos(static_cast<double>(theta));
             const double s = std::sin(static_cast<double>(theta));
-            const auto a = t + (n * ((head * d) + (axis * dims) + i));
-            const auto bb = t + (n * ((head * d) + (axis * dims) + i + pairs));
+            const auto a = t + (n * ((head * d) + (axis * pairs) + i));
+            const auto bb = t + (n * ((head * d) + (axis * pairs) + i + dims));
             const double x0 = io.input[a];
             const double x1 = io.input[bb];
             io.output[a] = (x0 * c) - (x1 * s);

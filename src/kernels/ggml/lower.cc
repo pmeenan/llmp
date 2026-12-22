@@ -4537,7 +4537,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       [&](ggml_tensor* node,
           const planner::Selected& selected) -> std::expected<std::string_view, KernelFailure> {
     if (!node->src[0] || !node->src[1] || !node->src[2]) return Refused("attention lacks inputs");
-    if (KvQuantType(node->src[1]->type) || KvQuantType(node->src[2]->type)) {
+    if (KvAttnQuantType(node->src[1]->type) || KvAttnQuantType(node->src[2]->type)) {
       auto name = FlashAttnVecQuantName(node->src[1]->type);
       if (name.empty()) return Refused("quantized V needs matching K encoding");
       return name;

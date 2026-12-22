@@ -82,6 +82,7 @@ constexpr std::array kFloatsI32 = {Encoding::kF32, Encoding::kF16, Encoding::kBF
 constexpr std::array kQ8 = {Encoding::kQ8_0};
 constexpr std::array kFp8 = {Encoding::kF8E4M3};
 constexpr std::array kQ4 = {Encoding::kQ4_0};
+constexpr std::array kQ4_1 = {Encoding::kQ4_1};
 constexpr std::array kBlocks = {Encoding::kQ8_0, Encoding::kQ4_0};
 // The quantized products' weight types (validate_ext.cc QuantizedWeightTypes,
 // those in GGML's block layout).
@@ -340,6 +341,16 @@ constexpr std::array<Rule, 4> kQ4Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kQ4, .layouts = kGgml},
      {.operand = 2, .encodings = kQ4, .layouts = kGgml},
+     {.operand = 3, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQ4_1Attention = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kQ4_1, .layouts = kGgml},
+     {.operand = 2, .encodings = kQ4_1, .layouts = kGgml},
+     {.operand = 3, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kNvfp4Attention = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kNvfp4, .layouts = kNvfp4Ggml},
+     {.operand = 2, .encodings = kNvfp4, .layouts = kNvfp4Ggml},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kFp8Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -7854,6 +7865,72 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
 }
 bool AcceptsQuantAttention(const ex::CapabilityQuery& q) { return QuantAttention(q, true); }
 bool AcceptsQ4Attention(const ex::CapabilityQuery& q) { return QuantAttention(q, false); }
+bool Quant4BitMmaAttention(const ex::CapabilityQuery& q, bool nvfp4) {
+  const auto* sinks = Operand(q, 4);
+  if (!Built(q) || (q.features & ex::kF16Mma) == 0U || (q.k != 64 && q.k != 128) || q.n != q.k) {
+    return false;
+  }
+  if (sinks && (sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense)) {
+    return false;
+  }
+  if (const auto p = ParamsOf<ir::AttnParams>(q)) {
+    if (!std::isfinite(p->scale) || p->scale <= 0.0F || p->max_bias != 0.0F ||
+        p->accumulate != ir::Accumulate::kF32 || p->sparse_any || p->n_kv_max != 0 ||
+        p->softcap != 0.0F) {
+      return false;
+    }
+  }
+  const auto* qo = Operand(q, 0);
+  const auto* ko = Operand(q, 1);
+  if (!qo || qo->ne[0] == 0) return true;
+  const auto* vo = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const auto* out = Operand(q, kOut);
+  if (!ko || !vo || !mask || !out || ko->params.mla_fp8_split || vo->params.mla_fp8_split ||
+      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne || qo->ne[3] != 1 ||
+      ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 || ko->ne[2] == 0 ||
+      qo->ne[2] % ko->ne[2] != 0 || ko->ne[1] % 256 != 0 || mask->ne[0] != ko->ne[1] ||
+      mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+      (qo->ne[1] >= 1024 && mask->ne[1] - qo->ne[1] < qo->ne[1] % 2) ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+      out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1})
+    return false;
+  const auto bounded = [](const ex::OperandFormat* op, std::uint64_t element, std::uint64_t block,
+                          std::uint64_t alignment, std::uint64_t limit, bool every_stride) {
+    if (!op->memory || op->memory->nb[0] != element || op->ne[0] % block != 0 ||
+        op->memory->view_offset % alignment != 0 ||
+        (op->memory->root_alignment && op->memory->root_alignment % alignment != 0))
+      return false;
+    std::uint64_t extent = 0;
+    if (__builtin_mul_overflow(op->ne[0] / block, element, &extent)) return false;
+    for (std::size_t i = 1; i < 4; ++i) {
+      const auto stride = op->memory->nb[i];
+      if (op->ne[i] == 0 || stride > std::uint64_t{INT64_MAX} ||
+          (every_stride && stride % alignment != 0) || (block > 1 && stride % element != 0))
+        return false;
+      std::uint64_t term = 0;
+      if (__builtin_mul_overflow(op->ne[i] - 1, stride, &term) ||
+          __builtin_add_overflow(extent, term, &extent))
+        return false;
+    }
+    return extent <= limit;
+  };
+  const std::uint64_t block_bytes = nvfp4 ? 36 : 20;
+  const std::uint64_t block_values = nvfp4 ? 64 : 32;
+  const std::uint64_t block_align = nvfp4 ? 1 : 4;
+  if (!bounded(qo, 4, 1, 16, INT32_MAX, true) ||
+      !bounded(ko, block_bytes, block_values, block_align, INT32_MAX, false) ||
+      !bounded(vo, block_bytes, block_values, block_align, INT32_MAX, false) ||
+      !bounded(mask, 2, 1, 16, std::uint64_t{INT32_MAX} * 2, true) || !PackedOf(mask, 2) ||
+      !bounded(out, 4, 1, 16, std::uint64_t{INT32_MAX} * 4, false) || !PackedOf(out, 4))
+    return false;
+  if (!mask->memory || mask->memory->nb[1] > INT32_MAX / std::max<std::uint64_t>(1, qo->ne[1] - 1))
+    return false;
+  return !sinks || (sinks->ne == std::array<std::uint64_t, 4>{qo->ne[2], 1, 1, 1} &&
+                    bounded(sinks, 4, 1, 4, INT32_MAX, false));
+}
+bool AcceptsQ4_1Attention(const ex::CapabilityQuery& q) { return Quant4BitMmaAttention(q, false); }
+bool AcceptsNvfp4Attention(const ex::CapabilityQuery& q) { return Quant4BitMmaAttention(q, true); }
 bool AcceptsFp8Attention(const ex::CapabilityQuery& q) {
   const auto* sinks = Operand(q, 4);
   if (!Built(q) || (q.k != 64 && q.k != 128 && q.k != 256 && q.k != 512) || q.n != q.k) {
@@ -9345,6 +9422,14 @@ const std::array kEntries = {
     Entry{kFlashAttnVecQ4Name, Cap(P(Op::kAttention), kQ4Attention, &AcceptsQ4Attention, false),
           "; selectable for the build's SASS architectures at head size 64, 128 or 256 (K's and "
           "V's), "
+          "with or without F32 sinks"},
+    Entry{kFlashAttnVecQ4_1Name,
+          Cap(P(Op::kAttention), kQ4_1Attention, &AcceptsQ4_1Attention, false),
+          "; selectable on FP16-MMA GPUs at head size 64 or 128 (Q4_1 K/V, no softcap), "
+          "with or without F32 sinks"},
+    Entry{kFlashAttnVecNvfp4Name,
+          Cap(P(Op::kAttention), kNvfp4Attention, &AcceptsNvfp4Attention, false),
+          "; selectable on FP16-MMA GPUs at head size 64 or 128 (NVFP4 K/V, no softcap), "
           "with or without F32 sinks"},
     Entry{kSetRowsQuantName,
           Cap(P(Op::kCacheStore), kQuantStore, &AcceptsQuantStore, true, {}, 0, {.k_multiple = 32}),

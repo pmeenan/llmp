@@ -1057,9 +1057,9 @@ const RecipeNode kM15Patches{.name = "patches",
                              .params = kM15PatchP,
                              .weights = kM15PatchW,
                              .input = Link("input")};
-const std::array kM15PosP{P("channels", kWidth), P("positions", kM15Positions),
-                          P("side", kM15PosSide), P("corners", S("half_pixel")),
-                          P("padding", S("zeros"))};
+const std::array kM15PosP{P("channels", kWidth),    P("positions", kM15Positions),
+                          P("side", kM15PosSide),   P("corners", S("half_pixel")),
+                          P("padding", S("zeros")), P("swap_hw", B(true))};
 const RecipeNode kM15Position{.name = "positioned",
                               .component_kind = "embedding.position",
                               .params = kM15PosP,
@@ -1123,7 +1123,7 @@ const RecipeRepeat kM15BlocksRepeat{.index = "block",
                                     .input_name = "stream.{block}",
                                     .body_yield = "next.{block}",
                                     .yield = "blocks"};
-const std::array kM15MergeP{P("kernel", kM15Merge), P("order", S("row"))};
+const std::array kM15MergeP{P("kernel", kM15Merge), P("order", S("unfold"))};
 const RecipeNode kM15Merged{.name = "merged",
                             .component_kind = "merge.spatial",
                             .params = kM15MergeP,

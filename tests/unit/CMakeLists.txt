@@ -896,6 +896,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(vision_inkling_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # Muse Glimmer 1.5 ViT-G/14 vision tower non-square 560x840 parity vs HF.
+  add_executable(vision_muse15_gpu_test vision_muse15_gpu_test.cc)
+  target_include_directories(vision_muse15_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(vision_muse15_gpu_test PRIVATE llmp_runtime_serving llmp_chat
+                                                       llmp_json llmp_test_golden
+                                                       llmp_test_v1_frozen
+                                                       llmp_test_artifact_writer)
+  llmp_gpu_gtest(vision_muse15_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # Qwen3-Omni DeepStack vision tower + thinker E2E (Cloudflare/clef-omni, C8J).
   add_executable(vision_qwen_omni_gpu_test vision_qwen_omni_gpu_test.cc)
   target_include_directories(vision_qwen_omni_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")

@@ -28,6 +28,7 @@
 #include "base/bytes.h"
 #include "execution/registry.h"
 #include "fattn-vec.cuh"
+#include "kernels/device/float_formats.cuh"
 #include "kernels/ggml/fattn_vec_plan.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/ops.h"
@@ -94,15 +95,16 @@ __device__ __forceinline__ void MmaM16N8K16(float& d0, float& d1, float& d2, flo
 }
 #endif
 
-// Cooperatively dequantize kRows rows of Q8_0 or Q4_0 into smem[kRows][kDStride]
-// using 128 threads (4 threads per 32-value block -> 32 blocks per iteration).
+// Cooperatively dequantize kRows rows of Q8_0, Q4_0, Q4_1, or NVFP4 into
+// smem[kRows][kDStride] using 128 threads (4 threads per 32-value chunk ->
+// 32 chunks per iteration).
 template <int D, int kRows, int kDStride, ggml_type kType>
 __device__ __forceinline__ void DequantTileToSmem(const char* head_ptr, std::uint64_t row_stride,
                                                   std::uint32_t kv0, std::uint32_t c_end,
                                                   __half (*smem)[kDStride], int tid) {
   constexpr int kBlocksPerRow = D / 32;
   constexpr int kTotalBlocks = kRows * kBlocksPerRow;
-  constexpr int kBlocksPerIter = 32;  // 128 threads / 4 threads per block
+  constexpr int kBlocksPerIter = 32;  // 128 threads / 4 threads per 32-value chunk
   const int blk_in_iter = tid >> 2;
   const int sub4 = tid & 3;
 
@@ -131,6 +133,62 @@ __device__ __forceinline__ void DequantTileToSmem(const char* head_ptr, std::uin
         const float f1 = d * static_cast<float>(static_cast<std::int8_t>(w >> 8U));
         reinterpret_cast<__half2*>(dst)[sub4 * 4 + j] = __floats2half2_rn(f0, f1);
       }
+    } else if constexpr (kType == GGML_TYPE_Q4_1) {
+      const auto* b = reinterpret_cast<const block_q4_1*>(row_ptr) + d_blk;
+      const auto* dm = reinterpret_cast<const __half*>(&b->dm);
+      const float d = __half2float(dm[0]);
+      const float m = __half2float(dm[1]);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const std::uint16_t w = reinterpret_cast<const std::uint16_t*>(b->qs)[sub4 * 2 + j];
+        const float l0 = fmaf(d, static_cast<float>(w & 0x0FU), m);
+        const float l1 = fmaf(d, static_cast<float>((w >> 8U) & 0x0FU), m);
+        const float h0 = fmaf(d, static_cast<float>((w >> 4U) & 0x0FU), m);
+        const float h1 = fmaf(d, static_cast<float>((w >> 12U) & 0x0FU), m);
+        reinterpret_cast<__half2*>(dst)[sub4 * 2 + j] = __floats2half2_rn(l0, l1);
+        reinterpret_cast<__half2*>(dst)[8 + sub4 * 2 + j] = __floats2half2_rn(h0, h1);
+      }
+    } else if constexpr (kType == GGML_TYPE_NVFP4) {
+      // block_nvfp4: 64 values = 4 sub-blocks of 16 (4 UE4M3 scales + 32 code bytes).
+      // Each 32-value d_blk covers 2 sub-blocks; sub4 handles 8 values (4 bytes) in one sub-block.
+      const int nblk = d_blk >> 1;
+      const int sb_local = sub4 >> 1;
+      const int sb = ((d_blk & 1) << 1) + sb_local;
+      const int k_off = (sub4 & 1) * 4;
+      const auto* b = reinterpret_cast<const block_nvfp4*>(row_ptr) + nblk;
+      const std::uint8_t s_byte = b->d[sb];
+      __half* sb_dst = dst + (sb_local * 16);
+#if defined(LLMP_PRECISION_E2M1_CVT)
+      __half2 s2;
+      if ((s_byte & 0x80U) == 0U) {
+        const __half_raw sh = __nv_cvt_fp8_to_halfraw(s_byte, __NV_E4M3);
+        s2 = __half2(__half2_raw{sh.x, sh.x});
+      } else {
+        s2 = __float2half2_rn(precision::Ue4m3(s_byte));
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const std::uint8_t q0 = b->qs[(sb * 8) + k_off + (2 * j)];
+        const std::uint8_t q1 = b->qs[(sb * 8) + k_off + (2 * j) + 1];
+        const __half2 p0 = __hmul2(precision::E2m1x2(q0), s2);
+        const __half2 p1 = __hmul2(precision::E2m1x2(q1), s2);
+        reinterpret_cast<__half2*>(sb_dst)[(sub4 & 1) * 2 + j] = __lows2half2(p0, p1);
+        reinterpret_cast<__half2*>(sb_dst)[4 + (sub4 & 1) * 2 + j] = __highs2half2(p0, p1);
+      }
+#else
+      const float scale = precision::Ue4m3(s_byte);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const std::uint8_t q0 = b->qs[(sb * 8) + k_off + (2 * j)];
+        const std::uint8_t q1 = b->qs[(sb * 8) + k_off + (2 * j) + 1];
+        const float l0 = precision::E2m1(q0 & 0x0FU) * scale;
+        const float l1 = precision::E2m1(q1 & 0x0FU) * scale;
+        const float h0 = precision::E2m1(q0 >> 4U) * scale;
+        const float h1 = precision::E2m1(q1 >> 4U) * scale;
+        reinterpret_cast<__half2*>(sb_dst)[(sub4 & 1) * 2 + j] = __floats2half2_rn(l0, l1);
+        reinterpret_cast<__half2*>(sb_dst)[4 + (sub4 & 1) * 2 + j] = __floats2half2_rn(h0, h1);
+      }
+#endif
     } else {
       const auto* b = reinterpret_cast<const block_q4_0*>(row_ptr) + d_blk;
       const float d = __half2float(b->d);
@@ -781,6 +839,10 @@ bool HasF16Mma(int device_cc) {
           execution::kF16Mma) != 0U;
 }
 
+constexpr bool Is4BitMmaOnly(ggml_type type) {
+  return type == GGML_TYPE_Q4_1 || type == GGML_TYPE_NVFP4;
+}
+
 bool UseCustomDecode(const ggml_tensor* node, int device_cc) {
   if (!HasF16Mma(device_cc)) return false;
   const ggml_tensor* q = node->src[0];
@@ -789,6 +851,10 @@ bool UseCustomDecode(const ggml_tensor* node, int device_cc) {
   const std::int64_t rows = q->ne[1];
   const std::int64_t gqa = q->ne[2] / k->ne[2];
   const std::int64_t cells = k->ne[1];
+  // Q4_1 and NVFP4 have no pinned GGML vector kernel; always run native MMA.
+  if (Is4BitMmaOnly(k->type)) {
+    return rows >= 1 && rows < 16 && (head == 64 || head == 128);
+  }
   // For Q8_0 KV multi-row decode (rows >= 2) with small GQA (<= 4), GGML's
   // dp4a flash_attn_ext_vec shares KV loads across column pairs and beats
   // QuantDecodeMmaKernel by 16-26% on GB10 and 30-44% on RTX 3080 Ti.
@@ -868,7 +934,9 @@ void RunCustomDecode(ggml_backend_cuda_context& context, ggml_tensor* node, int 
 
   const dim3 grid(a.kv_heads, a.splits, z_tiles);
   const ggml_cuda_kernel_launch_params lp(grid, dim3(128), std::size_t{0}, context.stream());
-  if (a.softcap > 0.0f) {
+  if constexpr (Is4BitMmaOnly(kType)) {
+    ggml_cuda_kernel_launch(QuantDecodeMmaKernel<D, kType, false>, lp, a);
+  } else if (a.softcap > 0.0f) {
     ggml_cuda_kernel_launch(QuantDecodeMmaKernel<D, kType, true>, lp, a);
   } else {
     ggml_cuda_kernel_launch(QuantDecodeMmaKernel<D, kType, false>, lp, a);
@@ -915,7 +983,9 @@ void RunCustomPrefill(ggml_backend_cuda_context& context, ggml_tensor* node) {
 
   const dim3 grid((a.rows + 63U) / 64U, a.heads, 1);
   const ggml_cuda_kernel_launch_params lp(grid, dim3(128), std::size_t{0}, context.stream());
-  if (a.softcap > 0.0f) {
+  if constexpr (Is4BitMmaOnly(kType)) {
+    ggml_cuda_kernel_launch(QuantPrefillMmaKernel<D, kType, false>, lp, a);
+  } else if (a.softcap > 0.0f) {
     ggml_cuda_kernel_launch(QuantPrefillMmaKernel<D, kType, true>, lp, a);
   } else {
     ggml_cuda_kernel_launch(QuantPrefillMmaKernel<D, kType, false>, lp, a);
@@ -952,6 +1022,20 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecQuant(const LaunchCo
   }
   const ggml_tensor* q = node->src[0];
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  const ggml_type kv_type = node->src[1]->type;
+  if (Is4BitMmaOnly(kv_type)) {
+    if (!HasF16Mma(device.cc)) {
+      return std::unexpected(
+          KernelFailure{.error = KernelError::kRejected,
+                        .detail = "Q4_1/NVFP4 attention requires FP16 MMA capability"});
+    }
+    FlashAttnPlan plan;
+    plan.columns_per_block = 1;
+    if (q->ne[1] < 16) {
+      plan.scratch = CustomDecodeScratch(node, device.nsm);
+    }
+    return plan;
+  }
   FlashAttnPlan plan;
   plan.columns_per_block = q->ne[1] == 1 ? 1 : 2;
   float softcap = 0;
@@ -993,9 +1077,35 @@ std::expected<void, KernelFailure> FlashAttnVecQuant(LaunchContext& launch, ggml
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
   const int nsm = device.nsm;
-  const bool q8 = node->src[1]->type == GGML_TYPE_Q8_0;
+  const ggml_type kv_type = node->src[1]->type;
+  const bool q8 = kv_type == GGML_TYPE_Q8_0;
   const std::int64_t head = node->src[0]->ne[0];
   const std::int64_t rows = node->src[0]->ne[1];
+
+  if (Is4BitMmaOnly(kv_type)) {
+    const bool nvfp4 = kv_type == GGML_TYPE_NVFP4;
+    if (rows < 16) {
+      return launch.Run(base::Bytes(plan->scratch),
+                        [node, head, nvfp4, nsm](ggml_backend_cuda_context& context) {
+                          if (head == 64) {
+                            nvfp4 ? RunCustomDecode<64, GGML_TYPE_NVFP4>(context, node, nsm)
+                                  : RunCustomDecode<64, GGML_TYPE_Q4_1>(context, node, nsm);
+                          } else {
+                            nvfp4 ? RunCustomDecode<128, GGML_TYPE_NVFP4>(context, node, nsm)
+                                  : RunCustomDecode<128, GGML_TYPE_Q4_1>(context, node, nsm);
+                          }
+                        });
+    }
+    return launch.Run(base::Bytes(0), [node, head, nvfp4](ggml_backend_cuda_context& context) {
+      if (head == 64) {
+        nvfp4 ? RunCustomPrefill<64, GGML_TYPE_NVFP4>(context, node)
+              : RunCustomPrefill<64, GGML_TYPE_Q4_1>(context, node);
+      } else {
+        nvfp4 ? RunCustomPrefill<128, GGML_TYPE_NVFP4>(context, node)
+              : RunCustomPrefill<128, GGML_TYPE_Q4_1>(context, node);
+      }
+    });
+  }
 
   if (UseCustomDecode(node, device.cc)) {
     return launch.Run(base::Bytes(plan->scratch),

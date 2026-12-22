@@ -2682,6 +2682,18 @@ LLMP_GGML_RECIPE(kFlashAttnVecQ4Name, llmp::ir::Primitive(llmp::ir::Op::kAttenti
                  1, ([](ConstNodes n) { return CheckFlashAttnVecQuant(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnVecQuant(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnVecQ4_1Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "QuantDecodeMmaKernel/QuantPrefillMmaKernel<D, Q4_1, false> for D 64 and 128: "
+                 "GQA-packed split-K FP16 tensor-core MMA over Q4_1 K/V blocks on-chip",
+                 1, ([](ConstNodes n) { return CheckFlashAttnVecQuant(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnVecQuant(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kFlashAttnVecNvfp4Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "QuantDecodeMmaKernel/QuantPrefillMmaKernel<D, NVFP4, false> for D 64 and 128: "
+                 "GQA-packed split-K FP16 tensor-core MMA over NVFP4 K/V blocks on-chip",
+                 1, ([](ConstNodes n) { return CheckFlashAttnVecQuant(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnVecQuant(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kSetRowsQuantName, llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
                  "QuantizedStores: a thread per 32-value block, k_set_rows_quant's indexing, F32 "
                  "rows at I32 or I64 indices into Q8_0 or Q4_0 by the reference quantizers' IEEE "

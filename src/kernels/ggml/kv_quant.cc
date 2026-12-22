@@ -48,8 +48,9 @@ constexpr std::int64_t kKqStride = 256;    // FATTN_KQ_STRIDE
 // F16 scale: 2 bytes; block_mxfp4 with its E8M0 byte: 1).
 bool BlockStrides(const ggml_tensor* tensor) {
   const std::uint64_t block = ggml_type_size(tensor->type);
-  const std::uint64_t align =
-      (tensor->type == GGML_TYPE_MXFP4 || tensor->type == GGML_TYPE_NVFP4) ? 1 : 2;
+  const std::uint64_t align = (tensor->type == GGML_TYPE_MXFP4 || tensor->type == GGML_TYPE_NVFP4)
+                                  ? 1
+                                  : (tensor->type == GGML_TYPE_Q4_1 ? 4 : 2);
   if (tensor->nb[0] != block || !Aligned(tensor, align)) {
     return false;
   }
@@ -71,6 +72,10 @@ std::int64_t BlockValuesOf(ggml_type type) { return type == GGML_TYPE_NVFP4 ? 64
 }  // namespace
 
 bool KvQuantType(ggml_type type) { return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0; }
+bool KvAttnQuantType(ggml_type type) {
+  return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
+         type == GGML_TYPE_NVFP4;
+}
 bool KvStoreQuantType(ggml_type type) {
   return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
          type == GGML_TYPE_NVFP4;
@@ -82,6 +87,10 @@ std::string_view FlashAttnVecQuantName(ggml_type k_type) {
       return kFlashAttnVecQ8Name;
     case GGML_TYPE_Q4_0:
       return kFlashAttnVecQ4Name;
+    case GGML_TYPE_Q4_1:
+      return kFlashAttnVecQ4_1Name;
+    case GGML_TYPE_NVFP4:
+      return kFlashAttnVecNvfp4Name;
     default:
       return {};
   }
@@ -108,20 +117,25 @@ std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* nod
     return Rejected("attention with bound F32 sinks");
   }
   // The instances fattn_vec_quant.cu compiles: ggml_cuda_flash_attn_ext_vec_case<D, T, T>
-  // (fattn-vec.cuh) through launch_fattn (fattn-common.cuh): F32 Q and
-  // output, an F16 mask.
-  if (!IsF32(q) || !IsF32(node) || !KvQuantType(k->type) || v->type != k->type ||
+  // (Q8_0/Q4_0) and native MMA kernels (Q8_0/Q4_0/Q4_1/NVFP4): F32 Q and output, F16 mask.
+  if (!IsF32(q) || !IsF32(node) || !KvAttnQuantType(k->type) || v->type != k->type ||
       mask->type != GGML_TYPE_F16) {
     return Rejected(
-        "quantized vector attention takes F32 Q, K and V both Q8_0 or both Q4_0, an F16 mask, "
-        "and writes F32");
+        "quantized vector attention takes F32 Q, K and V matching (Q8_0, Q4_0, Q4_1, or NVFP4), "
+        "an F16 mask, and writes F32");
   }
   if (AnyEmpty({node, q, k, v, mask}) || !AllSane({node, q, k, v, mask}) ||
       (sinks != nullptr && !AllSane({sinks}))) {
     return Rejected("attention over an empty or unmeasurable tensor");
   }
   const std::int64_t head = q->ne[0];
-  if (head != 64 && head != 128 && head != 256 && (head != 512 || k->type != GGML_TYPE_Q8_0)) {
+  const bool mma_4bit_only = k->type == GGML_TYPE_Q4_1 || k->type == GGML_TYPE_NVFP4;
+  if (mma_4bit_only) {
+    if (head != 64 && head != 128) {
+      return Rejected("Q4_1/NVFP4 attention is compiled at head sizes 64 and 128");
+    }
+  } else if (head != 64 && head != 128 && head != 256 &&
+             (head != 512 || k->type != GGML_TYPE_Q8_0)) {
     return Rejected(
         "quantized vector attention is compiled at head sizes 64, 128 and 256 (and 512 for Q8_0)");
   }
@@ -156,8 +170,9 @@ std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* nod
   const float scale = ParamF32(node, 0);
   const float softcap = ParamF32(node, 2);
   constexpr float kInf = std::numeric_limits<float>::infinity();
-  const bool cap_valid = softcap == 0.0f || ((head == 128 || head == 256) && softcap > 0.0f &&
-                                             softcap < kInf && scale / softcap < kInf);
+  const bool cap_valid =
+      softcap == 0.0f || (!mma_4bit_only && (head == 128 || head == 256) && softcap > 0.0f &&
+                          softcap < kInf && scale / softcap < kInf);
   if (!(scale > 0.0f) || !(scale < kInf) || ParamF32(node, 1) != 0.0f || !cap_valid ||
       node->op_params[3] != GGML_PREC_F32) {
     return Rejected(

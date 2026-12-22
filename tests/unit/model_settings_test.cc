@@ -156,7 +156,15 @@ TEST(ModelSettings, LossyCacheChoiceRequiresMatchingFactsAndIsNotCalibrated) {
   EXPECT_EQ(q4->kv_cache_encoding.value, "q4_0");
   entry.overrides["kv_cache_encoding"] = std::string("q4_1");
   facts.kv_cache_encoding = "q4_1";
+  const auto q4_1 = ResolveSettings(entry, facts, &calibration, false);
+  ASSERT_TRUE(q4_1) << q4_1.error();
+  EXPECT_EQ(q4_1->kv_cache_encoding.value, "q4_1");
+  entry.overrides["kv_cache_encoding"] = std::string("nvfp4");
   EXPECT_FALSE(ResolveSettings(entry, facts, &calibration, false));
+  facts.kv_cache_encoding = "nvfp4";
+  const auto nvfp4_kv = ResolveSettings(entry, facts, &calibration, false);
+  ASSERT_TRUE(nvfp4_kv) << nvfp4_kv.error();
+  EXPECT_EQ(nvfp4_kv->kv_cache_encoding.value, "nvfp4");
   auto image_entry = Model("image");
   image_entry.artifact.reset();
   image_entry.composition = std::string(64, 'c');

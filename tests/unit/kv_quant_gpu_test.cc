@@ -1337,16 +1337,17 @@ TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
   const std::vector<ex::Implementation> declared = kg::Implementations();
   const auto registry = Checked(ex::Registry::Create(declared));
   for (const std::string_view name :
-       {kg::kFlashAttnVecQ8Name, kg::kFlashAttnVecQ4Name, kg::kSetRowsQuantName,
-        kg::kSetRowsQuantGroupName, kg::kRopeSetRowsQuantName}) {
+       {kg::kFlashAttnVecQ8Name, kg::kFlashAttnVecQ4Name, kg::kFlashAttnVecQ4_1Name,
+        kg::kFlashAttnVecNvfp4Name, kg::kSetRowsQuantName, kg::kSetRowsQuantGroupName,
+        kg::kRopeSetRowsQuantName}) {
     const std::size_t index = registry.Find(name).value_or(registry.size());
     ASSERT_LT(index, registry.size()) << name;
     const ex::Implementation& implementation = registry.at(index);
     ASSERT_TRUE(implementation.capability.has_value()) << name;
+    const bool is_attn = name == kg::kFlashAttnVecQ8Name || name == kg::kFlashAttnVecQ4Name ||
+                         name == kg::kFlashAttnVecQ4_1Name || name == kg::kFlashAttnVecNvfp4Name;
     EXPECT_EQ(implementation.capability->rung,
-              name == kg::kFlashAttnVecQ8Name || name == kg::kFlashAttnVecQ4Name
-                  ? ex::Rung::kOnChipDecode
-                  : ex::Rung::kNative);
+              is_attn ? ex::Rung::kOnChipDecode : ex::Rung::kNative);
     EXPECT_EQ(implementation.capability->expansion, ex::Expansion::kNone);
     EXPECT_FALSE(implementation.capability->lossy);
     const auto kernel = kg::Kernel::Bind(implementation);
@@ -1377,6 +1378,7 @@ TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
                   .k = d,
                   .n = d,
                   .arch = on,
+                  .features = ex::FeaturesForArch(on),
                   .capturable = true});
   };
   // Decode and prefill rows alike: nothing expands.
@@ -1396,6 +1398,36 @@ TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
   EXPECT_EQ(attention(Encoding::kQ4_0, 512, 1, arch), Of{});
   EXPECT_EQ(attention(Encoding::kQ5_0, 256, 1, arch), Of{});
   EXPECT_EQ(attention(Encoding::kQ8_0, 256, 1, 75), Of{});  // no SASS/PTX for sm_75
+  // Q4_1 and NVFP4 native MMA attention: D 64/128 on FP16-MMA GPUs, no softcap.
+  const auto nvfp4_blocks = [](std::uint8_t operand) {
+    return ex::OperandFormat{
+        .operand = operand, .encoding = Encoding::kNvfp4, .layout = Layout::kGgmlNvfp4Blocks};
+  };
+  const auto nvfp4_attn = [&](std::uint64_t d, std::uint64_t rows, std::uint32_t on,
+                              std::uint32_t features = ex::kF16Mma) {
+    const std::array<ex::OperandFormat, 4> operands = {dense(0, Encoding::kF32), nvfp4_blocks(1),
+                                                       nvfp4_blocks(2), dense(3, Encoding::kF16)};
+    return names({.op = ir::Primitive(ir::Op::kAttention),
+                  .operands = operands,
+                  .rows = rows,
+                  .k = d,
+                  .n = d,
+                  .arch = on,
+                  .features = features,
+                  .capturable = true});
+  };
+  for (const std::uint64_t rows : {1U, 4U, 16U}) {
+    EXPECT_EQ(attention(Encoding::kQ4_1, 64, rows, arch),
+              Of{std::string(kg::kFlashAttnVecQ4_1Name)});
+    EXPECT_EQ(attention(Encoding::kQ4_1, 128, rows, arch),
+              Of{std::string(kg::kFlashAttnVecQ4_1Name)});
+    EXPECT_EQ(nvfp4_attn(64, rows, arch), Of{std::string(kg::kFlashAttnVecNvfp4Name)});
+    EXPECT_EQ(nvfp4_attn(128, rows, arch), Of{std::string(kg::kFlashAttnVecNvfp4Name)});
+  }
+  EXPECT_EQ(attention(Encoding::kQ4_1, 256, 1, arch), Of{});
+  EXPECT_EQ(nvfp4_attn(256, 1, arch), Of{});
+  EXPECT_EQ(nvfp4_attn(128, 1, arch, /*features=*/0), Of{});
+  EXPECT_EQ(nvfp4_attn(128, 1, 75), Of{});
   // F32 sinks are taken; sinks in another encoding are not.
   for (const auto& [sink, want] :
        {std::pair{Encoding::kF32, Of{std::string(kg::kFlashAttnVecQ8Name)}},
@@ -3499,6 +3531,207 @@ TEST_F(KvQuantTest, HybridGlobalQ4_1AndNvfp4StoreAndDecodeRoundTrip) {
       }
       EXPECT_LT(mse / std::max(ref_energy, 1e-12), 1e-3) << "row " << r;
     }
+  }
+}
+
+TEST_F(KvQuantTest, HybridGlobalQ4_1AndNvfp4NativeFlashAttnMatchesReference) {
+  struct AttnCase {
+    std::int64_t head;
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t rows;
+    std::int64_t cells;
+    bool with_sinks;
+  };
+  constexpr std::array<AttnCase, 6> kCases = {{
+      {.head = 64, .heads = 8, .kv_heads = 1, .rows = 1, .cells = 256, .with_sinks = false},
+      {.head = 128, .heads = 32, .kv_heads = 2, .rows = 1, .cells = 256, .with_sinks = false},
+      {.head = 128, .heads = 32, .kv_heads = 2, .rows = 1, .cells = 2048, .with_sinks = false},
+      {.head = 128, .heads = 32, .kv_heads = 2, .rows = 4, .cells = 2048, .with_sinks = true},
+      {.head = 128, .heads = 16, .kv_heads = 1, .rows = 16, .cells = 512, .with_sinks = false},
+      {.head = 128, .heads = 2, .kv_heads = 2, .rows = 1, .cells = 256, .with_sinks = false},
+  }};
+  const auto decode_q4_1_block = [](const std::byte* p, double* out) {
+    ggml_fp16_t dm[2];
+    std::memcpy(dm, p, 4);
+    const double d = ggml_fp16_to_fp32(dm[0]);
+    const double m = ggml_fp16_to_fp32(dm[1]);
+    for (int j = 0; j < 16; ++j) {
+      const auto b = std::to_integer<std::uint8_t>(p[4 + j]);
+      out[j] = d * static_cast<double>(b & 0x0FU) + m;
+      out[j + 16] = d * static_cast<double>(b >> 4U) + m;
+    }
+  };
+  const auto decode_nvfp4_block = [](const std::byte* p, double* out) {
+    for (int sb = 0; sb < 4; ++sb) {
+      const auto u = std::to_integer<std::uint8_t>(p[sb]);
+      const std::uint32_t e = (u >> 3U) & 15U;
+      const std::uint32_t m = u & 7U;
+      const double scale =
+          e != 0U ? std::ldexp(1.0 + static_cast<double>(m) / 8.0, static_cast<int>(e) - 7)
+                  : static_cast<double>(m) * 0.001953125;
+      for (int j = 0; j < 8; ++j) {
+        const auto b = std::to_integer<std::uint8_t>(p[4 + sb * 8 + j]);
+        out[sb * 16 + j] = ref::E2m1ToF32(b & 0x0FU) * scale;
+        out[sb * 16 + j + 8] = ref::E2m1ToF32(b >> 4U) * scale;
+      }
+    }
+  };
+  std::uint64_t seed = 20261222;
+  for (const ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_NVFP4}) {
+    const std::size_t block_elems = type == GGML_TYPE_NVFP4 ? 64 : 32;
+    const std::size_t block_bytes = ggml_type_size(type);
+    for (const AttnCase& ac : kCases) {
+      SCOPED_TRACE(std::format("{} D{} {}/{} rows={} cells={} sinks={}", ggml_type_name(type),
+                               ac.head, ac.heads, ac.kv_heads, ac.rows, ac.cells, ac.with_sinks));
+      const std::int64_t d = ac.head;
+      const std::int64_t width = d * ac.kv_heads;
+      const auto row_bytes = ggml_row_size(type, width);
+      const auto head_bytes = ggml_row_size(type, d);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+      const auto queries = Normal(++seed, N(d * ac.rows * ac.heads), 1.0f);
+      const auto k_f32 = Normal(++seed, N(width * ac.cells), 1.0f);
+      const auto v_f32 = Normal(++seed, N(width * ac.cells), 1.0f);
+      std::vector<std::int64_t> all_ids(N(ac.cells));
+      for (std::int64_t i = 0; i < ac.cells; ++i) all_ids[N(i)] = i;
+      std::vector<std::byte> zero_cache(row_bytes * N(ac.cells), std::byte{0});
+
+      // Populate quantized K and V caches using SetRowsQuant (the live write path).
+      auto* k_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, ac.cells), k_f32);
+      auto* v_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, ac.cells), v_f32);
+      auto* ids = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, ac.cells), all_ids);
+      auto* k_root = Place(ggml_new_tensor_2d(c(), type, width, ac.cells), zero_cache);
+      auto* v_root = Place(ggml_new_tensor_2d(c(), type, width, ac.cells), zero_cache);
+      auto* k_store = ggml_set_rows(c(), k_root, k_src, ids);
+      auto* v_store = ggml_set_rows(c(), v_root, v_src, ids);
+      TensorArena::Bind(k_store, reinterpret_cast<std::uintptr_t>(k_root->data));
+      TensorArena::Bind(v_store, reinterpret_cast<std::uintptr_t>(v_root->data));
+      ASSERT_TRUE(kg::CheckSetRowsQuant(k_store));
+      ASSERT_TRUE(kg::CheckSetRowsQuant(v_store));
+      Launched(kg::SetRowsQuant(launch(), k_store), "store K");
+      Launched(kg::SetRowsQuant(launch(), v_store), "store V");
+
+      // Download quantized K/V bytes and decode exactly on CPU for F64 reference attention.
+      const auto k_bytes = Download<std::byte>(k_root);
+      const auto v_bytes = Download<std::byte>(v_root);
+      std::vector<double> k_dec(N(ac.cells * width));
+      std::vector<double> v_dec(N(ac.cells * width));
+      for (std::int64_t cell = 0; cell < ac.cells; ++cell) {
+        const std::byte* kp = k_bytes.data() + N(cell) * row_bytes;
+        const std::byte* vp = v_bytes.data() + N(cell) * row_bytes;
+        double* kd = k_dec.data() + N(cell * width);
+        double* vd = v_dec.data() + N(cell * width);
+        for (std::int64_t off = 0, b = 0; off < width;
+             off += static_cast<std::int64_t>(block_elems), ++b) {
+          if (type == GGML_TYPE_NVFP4) {
+            decode_nvfp4_block(kp + static_cast<std::size_t>(b) * block_bytes, kd + off);
+            decode_nvfp4_block(vp + static_cast<std::size_t>(b) * block_bytes, vd + off);
+          } else {
+            decode_q4_1_block(kp + static_cast<std::size_t>(b) * block_bytes, kd + off);
+            decode_q4_1_block(vp + static_cast<std::size_t>(b) * block_bytes, vd + off);
+          }
+        }
+      }
+
+      // Causal-ish mask leaving some trailing cells masked to exercise tile skipping.
+      std::vector<float> mask(N(ac.cells * ac.rows), 0.0f);
+      for (std::int64_t r = 0; r < ac.rows; ++r) {
+        const std::int64_t valid = ac.cells - 73 - (ac.rows - 1 - r);
+        for (std::int64_t cell = valid; cell < ac.cells; ++cell) {
+          mask[N(r * ac.cells + cell)] = -std::numeric_limits<float>::infinity();
+        }
+      }
+      std::vector<float> sink_values;
+      if (ac.with_sinks) sink_values = Normal(++seed, N(ac.heads), 1.5f);
+
+      // Exact F64 reference attention over the decoded K/V bytes.
+      std::vector<float> want(N(d * ac.heads * ac.rows), 0.0f);
+      const std::int64_t gqa = ac.heads / ac.kv_heads;
+      for (std::int64_t r = 0; r < ac.rows; ++r) {
+        for (std::int64_t h = 0; h < ac.heads; ++h) {
+          const std::int64_t kvh = h / gqa;
+          const float* qp = queries.data() + N((h * ac.rows + r) * d);
+          std::vector<double> scores(N(ac.cells));
+          double max_s = ac.with_sinks ? static_cast<double>(sink_values[N(h)])
+                                       : -std::numeric_limits<double>::infinity();
+          for (std::int64_t cell = 0; cell < ac.cells; ++cell) {
+            const float mv = mask[N(r * ac.cells + cell)];
+            if (std::isinf(mv) && mv < 0.0f) {
+              scores[N(cell)] = -std::numeric_limits<double>::infinity();
+              continue;
+            }
+            const double* kp = k_dec.data() + N(cell * width + kvh * d);
+            double dot = 0.0;
+            for (std::int64_t j = 0; j < d; ++j) dot += static_cast<double>(qp[j]) * kp[j];
+            const double s = dot * static_cast<double>(scale) + static_cast<double>(mv);
+            scores[N(cell)] = s;
+            if (s > max_s) max_s = s;
+          }
+          double denom =
+              ac.with_sinks ? std::exp(static_cast<double>(sink_values[N(h)]) - max_s) : 0.0;
+          std::vector<double> out_d(N(d), 0.0);
+          for (std::int64_t cell = 0; cell < ac.cells; ++cell) {
+            if (std::isinf(scores[N(cell)]) && scores[N(cell)] < 0.0) continue;
+            const double p = std::exp(scores[N(cell)] - max_s);
+            denom += p;
+            const double* vp = v_dec.data() + N(cell * width + kvh * d);
+            for (std::int64_t j = 0; j < d; ++j) out_d[N(j)] += p * vp[j];
+          }
+          float* dst = want.data() + N((r * ac.heads + h) * d);
+          for (std::int64_t j = 0; j < d; ++j) dst[j] = static_cast<float>(out_d[N(j)] / denom);
+        }
+      }
+
+      // Run native 4-bit KV FlashAttention on device.
+      auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, ac.rows, ac.heads), queries);
+      auto* k = ggml_view_3d(c(), k_root, d, ac.cells, ac.kv_heads, k_root->nb[1], head_bytes, 0);
+      auto* v = ggml_view_3d(c(), v_root, d, ac.cells, ac.kv_heads, v_root->nb[1], head_bytes, 0);
+      TensorArena::Bind(k, reinterpret_cast<std::uintptr_t>(k_root->data));
+      TensorArena::Bind(v, reinterpret_cast<std::uintptr_t>(v_root->data));
+      std::vector<ggml_fp16_t> mask_bits(mask.size());
+      for (std::size_t i = 0; i < mask.size(); ++i) mask_bits[i] = ggml_fp32_to_fp16(mask[i]);
+      auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, ac.cells, ac.rows), mask_bits);
+      auto* node = ggml_flash_attn_ext(c(), q, k, v, m, scale, 0.0f, 0.0f);
+      if (ac.with_sinks) {
+        ggml_flash_attn_ext_set_sinks(
+            node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, ac.heads), sink_values));
+      }
+      ggml_prec_set_acc(node, GGML_PREC_F32);
+      Place(node);
+      ASSERT_TRUE(kg::CheckFlashAttnVecQuant(node));
+      const auto plan = kg::PlanFlashAttnVecQuant(launch(), node);
+      ASSERT_TRUE(plan.has_value());
+      EXPECT_FALSE(plan->mask_prepass);
+      Launched(kg::FlashAttnVecQuant(launch(), node), "native 4-bit KV flash attention");
+      const auto got = Download(node);
+      const double nmse = Nmse(got, want);
+      EXPECT_LE(nmse, kFlashAttnNmse);
+      EXPECT_TRUE(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
+      std::cout << std::format("native {} D{} heads {}/{} rows={} cells={} sinks={}: NMSE {:.3e}\n",
+                               ggml_type_name(type), ac.head, ac.heads, ac.kv_heads, ac.rows,
+                               ac.cells, ac.with_sinks, nmse);
+    }
+  }
+
+  // Rejection checks: D=256 and softcap > 0 are refused for Q4_1 / NVFP4.
+  for (const ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_NVFP4}) {
+    auto* q256 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 256, 1, 2));
+    auto* k256 = Place(ggml_new_tensor_3d(c(), type, 256, 256, 2));
+    auto* v256 = Place(ggml_new_tensor_3d(c(), type, 256, 256, 2));
+    auto* m256 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 1));
+    auto* n256 = ggml_flash_attn_ext(c(), q256, k256, v256, m256, 1.0f / 16.0f, 0.0f, 0.0f);
+    ggml_prec_set_acc(n256, GGML_PREC_F32);
+    Place(n256);
+    EXPECT_FALSE(kg::CheckFlashAttnVecQuant(n256));
+
+    auto* q128 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 128, 1, 2));
+    auto* k128 = Place(ggml_new_tensor_3d(c(), type, 128, 256, 2));
+    auto* v128 = Place(ggml_new_tensor_3d(c(), type, 128, 256, 2));
+    auto* m128 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 1));
+    auto* ncap = ggml_flash_attn_ext(c(), q128, k128, v128, m128, 1.0f / 11.3f, 0.0f, 30.0f);
+    ggml_prec_set_acc(ncap, GGML_PREC_F32);
+    Place(ncap);
+    EXPECT_FALSE(kg::CheckFlashAttnVecQuant(ncap));
   }
 }
 

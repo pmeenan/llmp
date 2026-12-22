@@ -147,8 +147,9 @@ const RecipeNode kPatches{.name = "patches",
                           .weights = kPatchW,
                           .input = Link("input")};
 
-const std::array kPosP{P("channels", kWidth), P("positions", kPositions), P("side", kPosW),
-                       P("corners", S("half_pixel")), P("padding", S("zeros"))};
+const std::array kPosP{P("channels", kWidth),    P("positions", kPositions),
+                       P("side", kPosW),         P("corners", S("half_pixel")),
+                       P("padding", S("zeros")), P("swap_hw", B(true))};
 const std::array kPosTableWeights{
     W("table", "model.vision_tower.patch_embedder.position_embedding_table.weight")};
 const RecipeNode kPosition{.name = "positioned",
@@ -302,7 +303,7 @@ const RecipeNode kLnPost{.name = "ln_post",
                          .params = kLnP,
                          .weights = kLnPostW,
                          .input = Link("blocks")};
-const std::array kMergeP{P("kernel", kMerge), P("order", S("row"))};
+const std::array kMergeP{P("kernel", kMerge), P("order", S("unfold"))};
 const RecipeNode kMerged{.name = "merged",
                          .component_kind = "merge.spatial",
                          .params = kMergeP,

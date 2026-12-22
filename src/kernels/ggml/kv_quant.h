@@ -93,6 +93,8 @@ class LaunchContext;
 
 inline constexpr std::string_view kFlashAttnVecQ8Name = "ggml.flash_attn_ext.vec_q8_0";
 inline constexpr std::string_view kFlashAttnVecQ4Name = "ggml.flash_attn_ext.vec_q4_0";
+inline constexpr std::string_view kFlashAttnVecQ4_1Name = "ggml.flash_attn_ext.vec_q4_1";
+inline constexpr std::string_view kFlashAttnVecNvfp4Name = "ggml.flash_attn_ext.vec_nvfp4";
 inline constexpr std::string_view kSetRowsQuantName = "llmp.set_rows.quant";
 inline constexpr std::string_view kSetRowsQuantGroupName = "llmp.set_rows.grouped_quant";
 inline constexpr std::string_view kRopeSetRowsQuantName = "llmp.rope_set_rows.quant";
@@ -154,13 +156,16 @@ struct RopeQuantStoreLaunchRecipe {
   bool has_frequency_factors = false;
 };
 
-// The cache encodings FlashAttnVecQuant and RopeSetRowsQuant read and write.
+// The cache encodings RopeSetRowsQuant reads and writes (Q8_0, Q4_0).
 bool KvQuantType(ggml_type type);
+// The cache encodings FlashAttnVecQuant reads (Q8_0, Q4_0, Q4_1, NVFP4).
+bool KvAttnQuantType(ggml_type type);
 // The cache encodings SetRowsQuant and KvDecodeF16 handle (Q8_0, Q4_0, Q4_1, NVFP4).
 bool KvStoreQuantType(ggml_type type);
 
-// The vector attention's name for K's type (kFlashAttnVecQ8Name or
-// kFlashAttnVecQ4Name), or empty for any other.
+// The quantized attention's name for K's type (kFlashAttnVecQ8Name,
+// kFlashAttnVecQ4Name, kFlashAttnVecQ4_1Name, or kFlashAttnVecNvfp4Name), or
+// empty for any other.
 std::string_view FlashAttnVecQuantName(ggml_type k_type);
 
 // A ggml_flash_attn_ext node: F32 Q [D, rows, heads], K and V [D, cells,

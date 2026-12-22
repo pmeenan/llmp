@@ -1323,17 +1323,20 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const auto want_layout =
         enc == Encoding::kNvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kGgmlBlocks;
-    // Test single-row decode, multi-row prefill, and row-invariant verify.
+    // Test single-row decode (native 4-bit FA), multi-row prefill (F16 decode),
+    // and row-invariant verify (4x single-row native 4-bit FA, D-092).
     const std::array shapes{
         planner::StepShape{
             .segments = {{.slot = 0, .rows = 1, .past = 8, .read_cells = 32, .outputs = 1}}},
         planner::StepShape{
             .segments = {{.slot = 0, .rows = 4, .past = 0, .read_cells = 32, .outputs = 1}}},
         planner::StepShape{
+            .phase = execution::Phase::kVerify,
             .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 32, .outputs = 4}},
             .row_invariant = true},
     };
-    for (const auto& shape : shapes) {
+    for (std::size_t si = 0; si < shapes.size(); ++si) {
+      const auto& shape = shapes[si];
       auto step = BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout});
       ASSERT_TRUE(step.has_value()) << step.error();
       ASSERT_EQ(step->state.size(), 2U);
@@ -1342,13 +1345,26 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
         EXPECT_EQ(fmt.encoding, enc);
         EXPECT_EQ(fmt.layout, want_layout);
       }
-      // Verify decode_f16 = true emitted F16 conversion for KV reads on every step shape.
       const bool has_f16_decode = std::ranges::any_of(step->graph.nodes(), [&](const ir::Node& n) {
         return n.key == ir::Primitive(ir::Op::kConvert) &&
                step->graph.tensor(n.out[0]).format.encoding == Encoding::kF16 &&
                step->graph.tensor(n.src[0]).format.encoding == enc;
       });
-      EXPECT_TRUE(has_f16_decode);
+      const auto attn_count = std::ranges::count_if(step->graph.nodes(), [&](const ir::Node& n) {
+        return n.key == ir::Primitive(ir::Op::kAttention);
+      });
+      if (si == 0) {
+        // Single-row decode at D=128 uses native 4-bit KV attention directly.
+        EXPECT_FALSE(has_f16_decode);
+        EXPECT_EQ(attn_count, 1);
+      } else if (si == 1) {
+        // Multi-row prefill decodes KV to F16 for FA2 prefill.
+        EXPECT_TRUE(has_f16_decode);
+      } else {
+        // Row-invariant verify emits 4 independent single-row native 4-bit attentions (D-092).
+        EXPECT_FALSE(has_f16_decode);
+        EXPECT_EQ(attn_count, 4);
+      }
     }
   }
 }

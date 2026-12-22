@@ -1076,13 +1076,27 @@ kv_cache_encoding = "q8_0"
 [models.smaller]
 artifact = "{2}"
 kv_cache_encoding = "q4_0"
+[models.q41]
+artifact = "{3}"
+kv_cache_encoding = "q4_1"
+[models.nvfp4]
+artifact = "{4}"
+kv_cache_encoding = "nvfp4"
 )",
-                         std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')));
-  ASSERT_EQ(config.models.size(), 3U);
-  EXPECT_FALSE(config.models[0].Text("kv_cache_encoding"));
-  EXPECT_EQ(config.models[1].Text("kv_cache_encoding"), "q8_0");
-  EXPECT_EQ(config.models[2].Text("kv_cache_encoding"), "q4_0");
-  for (const auto value : {"q4_1", "Q4_0", "auto", "bf16"}) {
+                         std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c'),
+                         std::string(64, 'd'), std::string(64, 'e')));
+  ASSERT_EQ(config.models.size(), 5U);
+  const auto kv_of = [&](std::string_view name) {
+    const auto it = std::ranges::find(config.models, name, &llmp::config::ModelEntry::name);
+    EXPECT_NE(it, config.models.end()) << name;
+    return it == config.models.end() ? std::optional<std::string>{} : it->Text("kv_cache_encoding");
+  };
+  EXPECT_FALSE(kv_of("exact"));
+  EXPECT_EQ(kv_of("small"), "q8_0");
+  EXPECT_EQ(kv_of("smaller"), "q4_0");
+  EXPECT_EQ(kv_of("q41"), "q4_1");
+  EXPECT_EQ(kv_of("nvfp4"), "nvfp4");
+  for (const auto value : {"q5_0", "Q4_0", "auto", "bf16"}) {
     EXPECT_FALSE(Failures(std::format(R"(schema_version = 2
 [models.bad]
 artifact = "{}"
