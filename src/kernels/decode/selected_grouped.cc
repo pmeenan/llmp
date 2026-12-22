@@ -94,7 +94,7 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   const auto& f = w.desc.format;
   const auto dec = DecoderOf(f);
   const bool bf16_pipe_dec = dec == DecoderId::kAffineSplit || dec == DecoderId::kNvfp4Split ||
-                             dec == DecoderId::kNvfp4Atoms;
+                             dec == DecoderId::kNvfp4Atoms || dec == DecoderId::kBf16Dense;
   const bool x_bf16 = x.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
   const bool y_bf16 = !combine_y && y.desc.format.encoding == format::Encoding::kBF16 &&
                       (bf16_pipe_dec || dec == DecoderId::kFp8ScaledSplit);
@@ -527,9 +527,12 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   s.active_experts = s.out + Align256(pairs * sizeof(std::int32_t));
   s.bytes = s.active_experts + Align256(s.groups * sizeof(std::uint32_t));
   const auto dec = DecoderOf(g.format);
-  if ((dec == DecoderId::kAffineSplit || dec == DecoderId::kFp8ScaledSplit) && g.tokens > 16) {
-    s.tile_m = dec == DecoderId::kFp8ScaledSplit ? kAffineGroupedPipeBM
-                                                 : AffineGroupedPipeTileM(pairs, s.groups);
+  if ((dec == DecoderId::kAffineSplit || dec == DecoderId::kFp8ScaledSplit ||
+       dec == DecoderId::kBf16Dense || dec == DecoderId::kNvfp4Split ||
+       dec == DecoderId::kNvfp4Atoms) &&
+      g.tokens > 16) {
+    s.tile_m = dec == DecoderId::kAffineSplit ? AffineGroupedPipeTileM(pairs, s.groups)
+                                              : kAffineGroupedPipeBM;
     const std::uint64_t max_tiles = MaxGroupedTiles(pairs, s.groups, s.tile_m);
     if (max_tiles > 0) {
       s.tile_descs = s.bytes;
@@ -1668,7 +1671,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         static_cast<std::uint64_t>(route_.tokens) * route_.used, g.format.shape.ne[1]);
     const bool emit_fp8_sorted =
         g.y_sole_consumer && paired_down_ && paired_down_->has_value() && g.fp8_w8a8 &&
-        g.tokens > 16 && !g.y_bf16 && y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
+        geometry_.glu != static_cast<std::uint8_t>(ir::GluKind::kRelu2) && g.tokens > 16 &&
+        !g.y_bf16 && y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
         !g.format.params.tensor_scale && !geometry_.up.format.params.tensor_scale &&
         (g.format.shape.ne[1] & 127U) == 0U && DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
         !runtime_.HasNonFp8SlotConsumer(y_buf) &&
@@ -1934,8 +1938,11 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   const auto dec = DecoderOf(inputs[0].desc.format);
   const bool nvfp4_relu2 = (dec == DecoderId::kNvfp4Split || dec == DecoderId::kNvfp4Atoms) &&
                            p.glu.kind == ir::GluKind::kRelu2;
+  const bool ungated_relu2 =
+      nvfp4_relu2 || ((dec == DecoderId::kBf16Dense || dec == DecoderId::kFp8ScaledSplit) &&
+                      p.glu.kind == ir::GluKind::kRelu2);
   const bool supported_glu =
-      nvfp4_relu2 || p.glu.kind == ir::GluKind::kSwiGlu || p.glu.kind == ir::GluKind::kGeGluErf ||
+      ungated_relu2 || p.glu.kind == ir::GluKind::kSwiGlu || p.glu.kind == ir::GluKind::kGeGluErf ||
       p.glu.kind == ir::GluKind::kGeGluTanh ||
       (p.glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(p.glu.limit) &&
        p.glu.limit > 0.0f) ||

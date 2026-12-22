@@ -2173,6 +2173,71 @@ constexpr std::array kNemotron35Lightning30bRelayouts{
 constexpr std::uint32_t kNemotron35Lightning30bContext = 8192;
 constexpr std::uint32_t kNemotron35Lightning30bOwners = 4;
 
+// Nemotron-Labs Cascade-3 30B-A3B BF16 (Pre-M4 Stream A3,
+// docs/experiments/prem4-nemotron-a3/README.md):
+// nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672.
+constexpr std::array kCascade330bBf16Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba", 10667ULL},
+    SourceReceipt{"config.json", "10c3e105be3d121978b3b2b573d92c81ccc2f4a0486a354418e3ae9cbde94d31",
+                  1803ULL},
+    SourceReceipt{"generation_config.json",
+                  "f34aa5ef920a9d84280283fc14bfa0c60d1dd74cdbcc3c148813dd20576326a4", 138ULL},
+    SourceReceipt{"model-00001-of-00013.safetensors",
+                  "a1026e9063948342d14401fbcd6d0216844f30e3b1377b5dfb76e440b4dee80f",
+                  4991204576ULL},
+    SourceReceipt{"model-00002-of-00013.safetensors",
+                  "cf4fffd466cdd90a244562a3a6f0fbb434f700b15c2c9cefd7d436a5f2344549",
+                  4992601048ULL},
+    SourceReceipt{"model-00003-of-00013.safetensors",
+                  "2580508e51fa30801e2cc5b115fe48d672de7058ee7a3cd26df5464d8404050d",
+                  4992601392ULL},
+    SourceReceipt{"model-00004-of-00013.safetensors",
+                  "f6a989cf89d9b80a83683c56ee1c1c572475e5ee471af6c9b7af471cca9ac039",
+                  4995692832ULL},
+    SourceReceipt{"model-00005-of-00013.safetensors",
+                  "f4fdbb09edd59467c0119fea3b0d2089d507a12e49f228e3097d6118a6ea40fd",
+                  4980545560ULL},
+    SourceReceipt{"model-00006-of-00013.safetensors",
+                  "8bf1a7f830e6a227bdde1cf4bb8bb36df0ff380db49f0de8d7f4564d5e06a9c3",
+                  4999409840ULL},
+    SourceReceipt{"model-00007-of-00013.safetensors",
+                  "4ed04e69cba9e504e06656c6151c94fa9532018bcc939991543025ad2c69c85a",
+                  4992601520ULL},
+    SourceReceipt{"model-00008-of-00013.safetensors",
+                  "e38481c3ab06813a7fbab36997b081c6ea7fe692d4ee07eaadf8fb7f8fbb9a20",
+                  4992601552ULL},
+    SourceReceipt{"model-00009-of-00013.safetensors",
+                  "af93707ea57f1931700ab89a308e7014c68e467fa88af1318b907c2b3ea1fb6b",
+                  4995692832ULL},
+    SourceReceipt{"model-00010-of-00013.safetensors",
+                  "ad578539fa5b4ab43fe67f9b6f680254dfe5e41bb203c327fb271eae12d46333",
+                  4992601552ULL},
+    SourceReceipt{"model-00011-of-00013.safetensors",
+                  "444bd5ce2a78c5b5483880730d90fd7f73ea61cb462bf3ef5c96258517163b40",
+                  4995692832ULL},
+    SourceReceipt{"model-00012-of-00013.safetensors",
+                  "e6ed85ccfa62aaf3cece8cedfc3b789ccdd92e4034f59cfbd7804d6f069a05f8",
+                  4995692848ULL},
+    SourceReceipt{"model-00013-of-00013.safetensors",
+                  "85eae2d8749f669720a437af80c209c6ba5fead9e86e7f83d01731933fbaf52a",
+                  3239751032ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "5cc71522349fb51c17e1655e8d6c038c03db81d12b457d63c5daa37bccd15a49", 613296ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "8f34207bdc1124efcde783c475f1488dede0a3e2dec3af14a9d9065b5e068453", 449ULL},
+    SourceReceipt{"tokenizer.json",
+                  "3e2ca77237bf38244493a2cc8259ee308923fe008459f886178a523b981f66f8", 17078326ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "bb6da1cb8c18f3dded495d0eb62a5f2f5c773de2a6b660e1f4c9a7d3f5b95864", 177210ULL},
+};
+constexpr std::array kCascade330bFoldTensors{
+    ApprovedTransform{"ssm.a_neg_exp", 23,
+                      "db78dc041c9a5a01be27abb4a032e211078a74837b7831cc339be2c4bf32ca99"},
+};
+constexpr std::uint32_t kCascade330bContext = 16384;
+constexpr std::uint32_t kCascade330bOwners = 4;
+
 // Inkling 2 Mini official NVFP4 + MXFP8 ModelOpt (INK-4b + INK-10 + APPR-INK,
 // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
 // thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7 (text only).
@@ -3859,6 +3924,35 @@ constexpr std::array kApprovals{
              .spec = "25034825ef253f06ecc9852eedba7d3396a986888e5eb902d97c63d4fdf98fa5",
              .max_context = kNemotron35Lightning30bContext,
              .max_slots = kNemotron35Lightning30bOwners,
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kQualified},
+    // Nemotron-Labs Cascade-3 30B-A3B BF16 (Pre-M4 Stream A3,
+    // docs/experiments/prem4-nemotron-a3/README.md):
+    // nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672, artifact
+    // 882f1e1e1faf6d53dbeeefc953e2d515b8986f9427567e168dd1262142b86a8b.
+    // D-151 quality gate vs independent HF BF16 truth (NemotronHForCausalLM,
+    // A3 binary, near_tie=0.5): short (1,023) ppl 12.3501 (+1.136% vs truth
+    // 12.2114), mean|dNLL| 0.11310, top1 0.9306, hard 13, near 58; depth (9,215)
+    // ppl 16.0028 (-0.113% vs truth 16.0209), mean|dNLL| 0.11665 (vLLM b1024
+    // 0.12383), top1 0.9330 (vLLM 0.9290), hard 78 (vLLM 92), near 539 (vLLM 562).
+    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, prem4-a3-abba-final,
+    // n=3 swap, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0):
+    // QUALIFIED (8/8 faster: prefill_8k 1.2150x [1.1789, 1.2522], decode_8k
+    // 1.8662x, c1/c2/c4_decode 1.8293x/1.1856x/1.0689x, c1/c2/c4_wall_tok_s
+    // 1.6180x/1.1109x/1.0516x).
+    Approval{.name = "nemotron-labs-cascade-3-30b-a3b",
+             .label = "Nemotron-Labs Cascade-3 30B-A3B BF16",
+             .architecture = "nemotron_h",
+             .container = "safetensors",
+             .folds = kNemotronHFolds,
+             .sources = kCascade330bBf16Sources,
+             .fold_tensors = kCascade330bFoldTensors,
+             .tensors = 355,
+             .arrays = 46,
+             .inventory = "af97f27ce5b16bee458fe9e2e2df9d5542afb263d57962354d754bd68dd13857",
+             .spec = "9cc7ae0e60f4fd6c718b71359f79cede8c039e36fa4db6c49ddc2cbfad68ab76",
+             .max_context = kCascade330bContext,
+             .max_slots = kCascade330bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
              .performance = PerformanceStatus::kQualified},
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,

@@ -208,8 +208,10 @@ bool RelaysOut(const format::TensorFormat& t) {
   const auto block = format::Info(t.encoding).block_elements;
   if (block == 0 || t.shape.ne[0] % block != 0) return false;
   const auto blocks = t.shape.ne[0] / block;
-  return t.shape.ne[1] != 0 && t.shape.ne[1] % format::kScaleAtomRows == 0 &&
-         blocks % format::kScaleAtomBlocks == 0;
+  const bool rows_ok =
+      t.shape.ne[1] % format::kScaleAtomRows == 0 ||
+      (t.encoding == Encoding::kNvfp4 && t.params.fp4_inputs && t.shape.ne[1] % 64 == 0);
+  return t.shape.ne[1] != 0 && rows_ok && blocks % format::kScaleAtomBlocks == 0;
 }
 
 namespace {
@@ -428,9 +430,11 @@ std::expected<bool, Error> RelayoutBlockScaledMatrix(TensorAssembly& matrix,
   // reads the atoms, its few-row vector products read them too; its tensor
   // scale is copied as it is.
   const bool nvfp4 = f.encoding == Encoding::kNvfp4 && f.params.fp4_inputs && f.params.tensor_scale;
+  const bool rows_ok = f.shape.ne[1] % format::kScaleAtomRows == 0 ||
+                       (nvfp4 && f.shape.ne[1] != 0 && f.shape.ne[1] % 64 == 0);
   if ((!mxfp8 && !nvfp4) || f.layout != Layout::kSplit || f.shape.rank != 2 || f.stacked != 1 ||
       f.shape.ne[0] % (format::kScaleAtomBlocks * format::Info(f.encoding).block_elements) != 0 ||
-      f.shape.ne[1] % format::kScaleAtomRows != 0 || matrix.fold || matrix.relayout_from)
+      !rows_ok || matrix.fold || matrix.relayout_from)
     return false;
   constexpr std::array kMxfp8Roles{PartRole::kCodes, PartRole::kBlockScales};
   constexpr std::array kNvfp4Roles{PartRole::kCodes, PartRole::kBlockScales,

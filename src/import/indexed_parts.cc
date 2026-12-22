@@ -651,7 +651,13 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (stacked_atoms)
             return PartRoutePlan::ScaleAtoms(matrix_rows, cols, (ordinal % 2) * matrix_rows,
                                              2 * matrix_rows);
-          if (atoms) return PartRoutePlan::ScaleAtoms(matrix_rows, cols);
+          if (atoms) {
+            if (t.format.shape.rank == 3 && t.format.shape.ne[1] % format::kScaleAtomRows != 0) {
+              return PartRoutePlan::ScaleAtoms(t.format.shape.ne[1], cols, 0, 0,
+                                               t.format.shape.ne[2]);
+            }
+            return PartRoutePlan::ScaleAtoms(matrix_rows, cols);
+          }
           if (out.trim_zero_tail) {
             return PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size);
           }
@@ -681,6 +687,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (out.fold) return (t.extent.bytes / elem_size) * 4U;
           if (out.trim_zero_tail) return out.format.shape.ne[0] * elem_size;
           if (out.transcode_from) return route ? route->output_bytes() : 0U;
+          if (atoms) return route ? route->output_bytes() : 0U;
           return t.extent.bytes;
         }();
         // The output range it writes in (an interleaved lane's rows' span).

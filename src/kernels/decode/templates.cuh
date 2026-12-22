@@ -3363,13 +3363,16 @@ Status LaunchVectorOuts(const Args& a, Stream stream) {
 // rows whole, the scales' lines aligned, the staged bytes within the
 // default shared memory): `regions` 2 for a GLU's two weights.
 template <class D = Nvfp4Atoms>
-inline bool StagedAtomsFit(const Args& a, int span, int regions, bool staged = true) {
+inline bool StagedAtomsFit(const Args& a, int span, int regions, bool staged = true,
+                           bool allow_padded = false) {
   constexpr std::uint32_t kScaleBlock = StagedAtomsTraits<D>::kScaleBlock;
   const auto aligned = [](const Operand& p) {
     return (reinterpret_cast<std::uintptr_t>(p.scales) % 16U) == 0 &&
            p.k % (kScaleBlock * kAtomBlocks) == 0;
   };
-  return a.outputs > 0 && a.outputs % kStagedRows == 0 && a.first % kStagedRows == 0 &&
+  const bool pad_ok =
+      allow_padded && std::is_same_v<D, Nvfp4Atoms> && regions == 1 && (a.outputs % 32U) == 0U;
+  return a.outputs > 0 && (a.outputs % kStagedRows == 0 || pad_ok) && a.first % kStagedRows == 0 &&
          aligned(a.w) && (!staged || StagedBytes<D>(a.w.k, span, regions) <= BlockSharedBytes()) &&
          (regions == 1 || (a.first2 % kStagedRows == 0 && a.w2.k == a.w.k && aligned(a.w2)));
 }

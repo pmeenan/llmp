@@ -4444,9 +4444,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // launch.h GroupedVectorRows screened (Q35-C9: affine.split).
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
-  constexpr std::array<DecoderId, 6> kGroupedGluDecoders = {
+  constexpr std::array<DecoderId, 7> kGroupedGluDecoders = {
       DecoderId::kAffineSplit, DecoderId::kMxfp8Split, DecoderId::kMxfp8Atoms,
-      DecoderId::kNvfp4Split,  DecoderId::kNvfp4Atoms, DecoderId::kFp8ScaledSplit};
+      DecoderId::kNvfp4Split,  DecoderId::kNvfp4Atoms, DecoderId::kFp8ScaledSplit,
+      DecoderId::kBf16Dense};
   const auto grouped_glu_rows = static_cast<std::size_t>(std::ranges::count_if(
       kGroupedGluDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // Base 6 per decoder (minus no_mma), plus:
@@ -4459,16 +4460,18 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 5 vector_relu2 forms (fp8/mxfp8/nvfp4)
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu) + 8 NVFP4 .rows forms
-  // - 6 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
+  // - 7 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
   // - 5 declared W8A8 FP8 forms (dequant_gemm, dequant_gemm_glu, grouped, grouped_glu,
   //   grouped_combine .w8a8)
   // - 2 exact kBf16F32 NVFP4 dequant_gemm_glu forms (split + scale_atoms)
   // - 1 prepared_i16_product_glu form (q8_0.ggml_blocks)
-  // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
+  // - 6 FP8 GEMM forms (when available) + 7 FP4 GEMM forms (when available)
+  // - 6 FITQ delta: 4 actual (vector/matrix/grouped on kFitqTiles + rows on kFitqRows)
+  //   vs 10 from (2 * 6 - 2 no_mma)
   EXPECT_EQ(declared.size(),
-            (kDecoders.size() * 6) - no_mma - 4 + 10 + 8 + 3 + 1 + 8 + 16 + 7 + 5 + 2 + 4 + 8 + 5 +
-                2 + 1 + kGroupedGluDecoders.size() + 1 + grouped_rows + grouped_glu_rows +
-                (decode::fp8::Available() ? 6 : 0) + (decode::fp4::Available() ? 6 : 0));
+            (kDecoders.size() * 6) - no_mma - 4 - 6 + 10 + 8 + 3 + 1 + 8 + 16 + 7 + 5 + 2 + 4 + 8 +
+                5 + 2 + 1 + kGroupedGluDecoders.size() + 1 + grouped_rows + grouped_glu_rows +
+                (decode::fp8::Available() ? 6 : 0) + (decode::fp4::Available() ? 7 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -4494,6 +4497,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     const bool fp4_gemm = bound->tmpl == decode::Template::kFp4Gemm ||
                           bound->tmpl == decode::Template::kFp4GluGemm ||
                           bound->tmpl == decode::Template::kFp4GemmAdd ||
+                          bound->tmpl == decode::Template::kFp4GemmRelu2 ||
                           bound->tmpl == decode::Template::kPreparedFp4Gemm;
     const bool fp4_form = fp4_gemm || bound->tmpl == decode::Template::kPrepareFp4Rows ||
                           bound->tmpl == decode::Template::kRmsNormPrepareFp4;
@@ -19898,4 +19902,222 @@ TEST_F(DecodeGpuTest, SignedCodesAffineDequantAndVectorMatchReference) {
     EXPECT_NEAR(y2[kRowsOut + r], static_cast<float>(want), 5e-2F) << "mat row1=" << r;
   }
 }
+
+// Direct coverage for Bf16GroupedPipeKernel with explicit GroupedTileDesc
+// scheduling (tile_m=64 and tile_m=128), fused kRelu2 epilogue (RunGroupedGlu),
+// and all 4 BF16/F32 input-output combinations.
+TEST_F(DecodeGpuTest, Bf16GroupedPipeTileDescRelu2AndBf16Io) {
+  if (arch_ < 80) GTEST_SKIP() << "Bf16GroupedPipeKernel requires sm_80+";
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  constexpr std::uint64_t kK = 288;
+  constexpr std::uint64_t kOut = 136;
+  constexpr std::uint64_t kWeightN = 144;
+  const auto to_bf16_rne = [](float x) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(x);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) return static_cast<std::uint16_t>((u >> 16U) | 0x0040U);
+    return static_cast<std::uint16_t>((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t b) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16U);
+  };
+
+  std::vector<std::unique_ptr<DeviceWeight>> experts;
+  std::vector<decode::Operand> operands;
+  for (std::uint64_t e = 0; e < kExperts; ++e) {
+    experts.push_back(Upload(MakeWeight(DecoderId::kBf16Dense, kK, kWeightN, 1, rng_)));
+    const auto op = decode::OperandOf(experts.back()->weight());
+    ASSERT_TRUE(op.has_value()) << op.error();
+    operands.push_back(*op);
+  }
+  const Buffer table(operands);
+  const double tol = Tolerance(DecoderId::kBf16Dense, /*matrix=*/true, kK);
+
+  for (const std::uint32_t tile_m : {64U, 128U}) {
+    const std::uint64_t tokens = tile_m == 128U ? 140ULL : 40ULL;
+    std::vector<std::array<std::uint64_t, kUsed>> routes(tokens);
+    for (std::uint64_t t = 0; t < tokens; ++t) {
+      routes[t][0] = 0;                       // expert 0 gets >128 pairs on tile_m=128
+      routes[t][1] = (t & 1U) == 0U ? 1 : 3;  // expert 2 stays empty
+    }
+    std::vector<std::int32_t> offsets(kExperts + 1, 0);
+    std::vector<std::int32_t> pair_rows;
+    std::vector<std::int32_t> pair_out;
+    std::vector<decode::GroupedTileDesc> descs;
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      const std::int32_t lo = static_cast<std::int32_t>(pair_rows.size());
+      offsets[e] = lo;
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        for (std::uint64_t s = 0; s < kUsed; ++s) {
+          if (routes[t][s] == e) {
+            pair_rows.push_back(static_cast<std::int32_t>(t));
+            pair_out.push_back(static_cast<std::int32_t>((t * kUsed) + s));
+          }
+        }
+      }
+      const std::int32_t hi = static_cast<std::int32_t>(pair_rows.size());
+      for (std::int32_t m = lo; m < hi; m += static_cast<std::int32_t>(tile_m)) {
+        const auto m_count = static_cast<std::uint32_t>(
+            std::min<std::int32_t>(static_cast<std::int32_t>(tile_m), hi - m));
+        descs.push_back(decode::GroupedTileDesc{.group = static_cast<std::uint32_t>(e),
+                                                .m_start = static_cast<std::uint32_t>(m),
+                                                .m_count = m_count,
+                                                .pad = 0});
+      }
+    }
+    offsets[kExperts] = static_cast<std::int32_t>(pair_rows.size());
+    const std::uint64_t pairs = pair_rows.size();
+    const std::uint32_t tile_count = static_cast<std::uint32_t>(descs.size());
+    const Buffer d_offsets(offsets);
+    const Buffer d_rows(pair_rows);
+    const Buffer d_out(pair_out);
+    const Buffer d_descs(descs);
+    const Buffer d_count(std::vector<std::uint32_t>{tile_count});
+
+    const auto x_raw = Normal(tokens * kK, rng_);
+    std::vector<std::uint16_t> x_bf16(x_raw.size());
+    std::vector<float> x_rounded(x_raw.size());
+    for (std::size_t i = 0; i < x_raw.size(); ++i) {
+      x_bf16[i] = to_bf16_rne(x_raw[i]);
+      x_rounded[i] = from_bf16(x_bf16[i]);
+    }
+    const Buffer d_x_f32(x_rounded);
+    const Buffer d_x_bf16(x_bf16);
+    const std::uint64_t y_rows = tokens * kUsed;
+    const Buffer d_y_f32(y_rows * kOut * sizeof(float));
+    const Buffer d_y_bf16(y_rows * kOut * sizeof(std::uint16_t));
+
+    std::vector<float> ref_plain(y_rows * kOut, 0.0F);
+    std::vector<double> bounds_plain(y_rows * kOut, 0.0);
+    std::vector<float> ref_relu2(y_rows * kOut, 0.0F);
+    for (std::uint64_t t = 0; t < tokens; ++t) {
+      for (std::uint64_t s = 0; s < kUsed; ++s) {
+        const DeviceWeight& w = *experts[routes[t][s]];
+        for (std::uint64_t j = 0; j < kOut; ++j) {
+          const Dot d = DotOf(w.row(0, j), x_rounded.data() + (t * kK), kK);
+          const std::uint64_t idx = (((t * kUsed) + s) * kOut) + j;
+          ref_plain[idx] = static_cast<float>(d.sum);
+          bounds_plain[idx] = Bound(d, tol);
+          const float v = ref_plain[idx] > 0.0F ? ref_plain[idx] : 0.0F;
+          ref_relu2[idx] = v * v;
+        }
+      }
+    }
+
+    for (const bool relu2 : {false, true}) {
+      for (const bool bf16_in : {false, true}) {
+        for (const bool bf16_out : {false, true}) {
+          SCOPED_TRACE(std::format("tile_m={} relu2={} bf16_in={} bf16_out={}", tile_m, relu2,
+                                   bf16_in, bf16_out));
+          d_y_f32.Fill(0);
+          d_y_bf16.Fill(0);
+          const decode::GroupedProduct p{
+              .format = experts[0]->format,
+              .experts = table.as<decode::Operand>(),
+              .experts_count = kExperts,
+              .first = 0,
+              .outputs = kOut,
+              .offsets = d_offsets.as<std::int32_t>(),
+              .pair_rows = d_rows.as<std::int32_t>(),
+              .pair_out = d_out.as<std::int32_t>(),
+              .tile_descs = d_descs.as<decode::GroupedTileDesc>(),
+              .tile_count = d_count.as<std::uint32_t>(),
+              .tile_m = tile_m,
+              .pairs = pairs,
+              .x = bf16_in ? nullptr : d_x_f32.as<float>(),
+              .x_bf16 = bf16_in ? d_x_bf16.as<std::uint16_t>() : nullptr,
+              .x_rows = tokens,
+              .x_stride = kK,
+              .y = bf16_out ? nullptr : d_y_f32.as<float>(),
+              .y_bf16 = bf16_out ? d_y_bf16.as<std::uint16_t>() : nullptr,
+              .y_rows = y_rows,
+              .y_stride = kOut,
+              .rows_hint = 64,
+              .tile_form = 2,
+              .up_experts = relu2 ? table.as<decode::Operand>() : nullptr,
+              .up_format = experts[0]->format,
+              .glu = relu2 ? static_cast<std::uint8_t>(ir::GluKind::kRelu2) : std::uint8_t{0}};
+          const auto ran =
+              relu2 ? decode::RunGroupedGlu(p, nullptr) : decode::RunGrouped(p, nullptr);
+          ASSERT_TRUE(ran.has_value()) << ran.error();
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto got_f32 = bf16_out ? std::vector<float>{} : d_y_f32.Get<float>();
+          const auto got_bf16 =
+              bf16_out ? d_y_bf16.Get<std::uint16_t>() : std::vector<std::uint16_t>{};
+          for (std::uint64_t i = 0; i < y_rows * kOut; ++i) {
+            const double val = bf16_out ? from_bf16(got_bf16[i]) : got_f32[i];
+            if (relu2) {
+              const double base = std::max(0.0, static_cast<double>(ref_plain[i]));
+              const double b = std::max(
+                  2.0 * (base + bounds_plain[i]) * bounds_plain[i],
+                  bf16_out ? std::abs(static_cast<double>(ref_relu2[i])) * 1e-2 + 1e-4 : 1e-4);
+              ASSERT_LE(std::abs(val - ref_relu2[i]), b) << "index " << i;
+            } else {
+              const double b =
+                  bf16_out ? std::max(bounds_plain[i],
+                                      std::abs(static_cast<double>(ref_plain[i])) * 5e-3 + 1e-4)
+                           : bounds_plain[i];
+              ASSERT_LE(std::abs(val - ref_plain[i]), b) << "index " << i;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Staged NVFP4 scale atoms with a padded final band (N % 128 == 64):
+// exercises allow_padded guards at both outs=1 (N=192) and outs=2 (N=1856),
+// checks no writes past `outputs`, and matches unstaged bits / DotOf reference.
+TEST_F(DecodeGpuTest, StagedScaleAtomsWithPaddedFinalBand) {
+  constexpr float kSentinel = -12345.0F;
+  const DecoderId id = DecoderId::kNvfp4Atoms;
+  constexpr std::uint64_t kK = 1024;
+  for (const std::uint64_t n : {std::uint64_t{192}, std::uint64_t{1856}}) {
+    ASSERT_EQ(n % 128U, 64U);
+    const auto w = Upload(MakeWeight(id, kK, n, 1, rng_, true, 1));
+    for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL, 8ULL, 16ULL}) {
+      SCOPED_TRACE(std::format("padded atoms N={} rows={}", n, rows));
+      const Inputs x = MakeInputs(rows, kK, rng_);
+      const std::uint64_t y_stride = n + 67;
+      const auto run = [&](std::uint64_t outputs) {
+        const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+        const decode::Product p{.weight = w->weight(),
+                                .first = 0,
+                                .outputs = outputs,
+                                .x = x.device->as<float>(),
+                                .rows = rows,
+                                .x_stride = x.stride,
+                                .y = y.as<float>(),
+                                .y_stride = y_stride,
+                                .scratch = w->scratch_ptr(),
+                                .scratch_bytes = w->scratch_bytes};
+        const auto ran = decode::RunVector(p, nullptr);
+        EXPECT_TRUE(ran.has_value()) << ran.error();
+        return y.Get<float>();
+      };
+      const std::vector<float> staged = run(n);
+      const std::vector<float> plain = run(n - 1);
+      const double tolerance = Tolerance(id, false, kK);
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        for (std::uint64_t j = 0; j < y_stride; ++j) {
+          const float got = staged[(t * y_stride) + j];
+          if (j >= n) {
+            ASSERT_EQ(got, kSentinel) << "wrote past outputs at row=" << t << " j=" << j;
+            continue;
+          }
+          if (j + 1 < n) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(plain[(t * y_stride) + j]),
+                      std::bit_cast<std::uint32_t>(got))
+                << "staged/unstaged mismatch at row=" << t << " j=" << j;
+          }
+          const Dot d = DotOf(w->row(0, j), x.row(t), kK);
+          ASSERT_LE(std::abs(got - d.sum), Bound(d, tolerance))
+              << "row=" << t << " j=" << j << " got=" << got << " want=" << d.sum;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

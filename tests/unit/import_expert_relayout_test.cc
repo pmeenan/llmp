@@ -255,15 +255,20 @@ TEST(ImportExpertRelayoutTest, DeclaredNvfp4MatrixWithPartialAtomsStaysSplit) {
                                     {.part = PartRole::kBlockScales, .sources = {1}},
                                     {.part = PartRole::kTensorScale, .sources = {2}}}};
   };
-  // K 352: 22 blocks of 16, not whole atom columns. N 192: a partial atom.
+  // K 352: 22 blocks of 16, not whole atom columns; N 160: not a 64-row half-atom.
   for (const auto [k, n] :
-       {std::pair{352ULL, 256ULL}, std::pair{384ULL, 192ULL}, std::pair{352ULL, 192ULL}}) {
+       {std::pair{352ULL, 256ULL}, std::pair{384ULL, 160ULL}, std::pair{352ULL, 192ULL}}) {
     SCOPED_TRACE(std::format("K {} N {}", k, n));
     auto matrix = declared(k, n);
     EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, {}), false);
     EXPECT_EQ(matrix.format.layout, Layout::kSplit);
     EXPECT_FALSE(matrix.relayout_from);
   }
+  // N 192 (64-row half-atom multiple) with whole K atom columns pads to 256-row atoms.
+  auto half_atom = declared(384, 192);
+  EXPECT_EQ(RelayoutBlockScaledMatrix(half_atom, {}), true);
+  EXPECT_EQ(half_atom.format.layout, Layout::kScaleAtoms);
+  EXPECT_EQ(half_atom.relayout_from, Layout::kSplit);
   auto whole = declared(384, 256);
   EXPECT_EQ(RelayoutBlockScaledMatrix(whole, {}), true);
   EXPECT_EQ(whole.format.layout, Layout::kScaleAtoms);
@@ -548,12 +553,13 @@ TEST(ImportExpertRelayoutTest, StackedHalfAtomGateUpDecodesToSplitSources) {
 // codes then its scales, decoding to the blocks' values in order.
 TEST(ImportExpertRelayoutTest, NonAtomExpertRowsKeepPackedBytesAndSeparateTheirScalars) {
   Source source;
-  TensorAssembly output{.name = "blk.0.ffn_down_exps.weight", .format = Split(64, 704, kExperts)};
+  // 672 % 64 == 32 (not a 64-row half-atom multiple), so stays packed kSplit.
+  TensorAssembly output{.name = "blk.0.ffn_down_exps.weight", .format = Split(64, 672, kExperts)};
   for (const auto role : {PartRole::kCodes, PartRole::kBlockScales, PartRole::kTensorScale}) {
     PartAssembly part{.part = role, .kind = PartAssemblyKind::kMatrices};
     for (std::uint32_t expert = 0; expert < kExperts; ++expert) {
       const auto name = std::format("{}.{}", expert, static_cast<int>(role));
-      source.Add(name, Split(64, 704), role, expert);
+      source.Add(name, Split(64, 672), role, expert);
       part.sources.push_back(source.index.at(name));
     }
     output.parts.push_back(std::move(part));

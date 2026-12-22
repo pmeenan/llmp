@@ -509,20 +509,35 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Broadcast(std::uint64_t count
 std::expected<PartRoutePlan, Error> PartRoutePlan::ScaleAtoms(std::uint64_t rows,
                                                               std::uint64_t blocks,
                                                               std::uint64_t row_offset,
-                                                              std::uint64_t total_rows) {
-  if (total_rows == 0) total_rows = rows;
+                                                              std::uint64_t total_rows,
+                                                              std::uint64_t experts) {
+  const bool padded_whole = (total_rows == 0 && row_offset == 0);
+  if (total_rows == 0) {
+    if (rows == 0 ||
+        rows > std::numeric_limits<std::uint64_t>::max() - (format::kScaleAtomRows - 1))
+      return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
+    total_rows =
+        ((rows + format::kScaleAtomRows - 1) / format::kScaleAtomRows) * format::kScaleAtomRows;
+  }
   // The workspace holds two bands of 128 rows; any whole-atom width fits
   // once that size is representable (the writer sizes and funds it).
-  if (rows == 0 || rows % 32 != 0 || row_offset % 32 != 0 || total_rows == 0 ||
-      total_rows % format::kScaleAtomRows != 0 || row_offset > total_rows ||
+  // Padded whole tables require rows % 64 == 0 (matching NVFP4 relayout);
+  // multi-expert tables pad each expert independently.
+  if (rows == 0 || experts == 0 || (experts > 1 && !padded_whole) ||
+      (padded_whole ? (rows % 64 != 0) : (rows % 32 != 0 || row_offset % 32 != 0)) ||
+      total_rows == 0 || total_rows % format::kScaleAtomRows != 0 || row_offset > total_rows ||
       rows > total_rows - row_offset || blocks == 0 || blocks % format::kScaleAtomBlocks != 0 ||
       blocks > std::numeric_limits<std::uint64_t>::max() / (2 * format::kScaleAtomRows) ||
-      total_rows > std::numeric_limits<std::uint64_t>::max() / blocks)
+      total_rows > std::numeric_limits<std::uint64_t>::max() / blocks ||
+      experts > std::numeric_limits<std::uint64_t>::max() / (total_rows * blocks))
     return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
   PartRoutePlan out;
-  out.input_bytes_ = out.output_bytes_ = rows * blocks;
+  out.input_bytes_ = experts * rows * blocks;
+  out.output_bytes_ = experts * (padded_whole ? total_rows : rows) * blocks;
   out.atom_blocks_ = blocks;
-  if (row_offset != 0 || total_rows != rows) {
+  if (experts > 1) {
+    out.stride_ = rows * blocks;  // input bytes per expert (row_bytes_ stays 0)
+  } else if (!padded_whole && (row_offset != 0 || total_rows != rows)) {
     out.lane_ = row_offset;
     out.row_bytes_ = total_rows;
   }
@@ -532,7 +547,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteScaleAtoms(
     const HeadPermutationPlan& permutation) {
   const auto& f = permutation.format();
   if (f.encoding != format::Encoding::kMxfp8 || f.layout != format::Layout::kSplit ||
-      f.shape.rank != 2 || f.stacked != 1)
+      f.shape.rank != 2 || f.stacked != 1 || f.shape.ne[1] % format::kScaleAtomRows != 0)
     return Bad("permuted scale atoms need a split MXFP8 matrix");
   auto out = ScaleAtoms(f.shape.ne[1], f.shape.ne[0] / 32);
   if (!out) return out;
@@ -1629,7 +1644,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     guard.Complete();
     return {};
   }
-  if (stride_ != 0) {
+  if (stride_ != 0 && atom_blocks_ == 0) {
     // Each row's received bytes at its lane of its output row.
     while (!input.empty()) {
       const auto row = received_ / row_bytes_;
@@ -1806,17 +1821,28 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
   }
   if (atom_blocks_ != 0 && quantize_target_ != 4U) {
     // Rows into the first band buffer; a whole band swizzled into the
-    // second and emitted at the band's own offset.
+    // second and emitted at the band's own offset. For multi-expert tables
+    // (stride_ = input bytes per expert), zero-pad each expert's trailing
+    // band independently before starting the next expert.
     const std::uint64_t band = format::kScaleAtomRows * atom_blocks_;
+    const std::uint64_t expert_in = (stride_ != 0) ? stride_ : input_bytes_;
     auto rows = workspace_.first(static_cast<std::size_t>(band));
     auto atoms = workspace_.subspan(static_cast<std::size_t>(band));
     while (!input.empty()) {
-      const auto at = received_ % band;
-      const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), band - at));
+      const std::uint64_t in_expert = received_ % expert_in;
+      const std::uint64_t at = in_expert % band;
+      const std::uint64_t rem_in = expert_in - in_expert;
+      const auto count =
+          static_cast<std::size_t>(std::min<std::uint64_t>({input.size(), band - at, rem_in}));
       std::memcpy(rows.data() + at, input.data(), count);
       received_ += count;
       input = input.subspan(count);
-      if (received_ % band != 0) continue;
+      const std::uint64_t now_in = received_ % expert_in;
+      if (now_in != 0 && (now_in % band) != 0) continue;
+      if (now_in == 0 && (expert_in % band) != 0) {
+        const auto tail = expert_in % band;
+        std::fill(rows.begin() + static_cast<std::ptrdiff_t>(tail), rows.end(), std::byte{0});
+      }
       for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
         for (std::uint64_t b = 0; b < atom_blocks_; ++b)
           atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =

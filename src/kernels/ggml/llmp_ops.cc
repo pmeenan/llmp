@@ -3332,11 +3332,19 @@ bool SeparateExpertSlots(const ggml_tensor* codes_t, const ggml_tensor* scales_t
       !AllCurrent({codes_t, scales_t})) {
     return false;
   }
+  if (rows <= 0 || k <= 0) {
+    return false;
+  }
+  const std::int64_t scale_rows =
+      split_scales
+          ? rows
+          : static_cast<std::int64_t>(
+                ((static_cast<std::uint64_t>(rows) + moe::kScaleRows - 1) / moe::kScaleRows) *
+                moe::kScaleRows);
   const std::int64_t codes_need = codes_off + (rows * (k / 2));
-  const std::int64_t scales_need = scales_off + (rows * (k / 16));
-  const bool rows_ok = split_scales ? (rows > 0) : (rows > 0 && rows % moe::kScaleRows == 0);
-  return rows_ok && k > 0 && k % 64 == 0 && codes_off >= 0 && scales_off >= 0 &&
-         codes_off % 16 == 0 && scales_off % 16 == 0 && codes_t->ne[0] >= codes_need &&
+  const std::int64_t scales_need = scales_off + (scale_rows * (k / 16));
+  return k % 64 == 0 && codes_off >= 0 && scales_off >= 0 && codes_off % 16 == 0 &&
+         scales_off % 16 == 0 && codes_t->ne[0] >= codes_need &&
          std::cmp_greater_equal(codes_t->nb[1], codes_need) && scales_t->ne[0] >= scales_need &&
          std::cmp_greater_equal(scales_t->nb[1], scales_need);
 }

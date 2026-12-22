@@ -309,7 +309,9 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   std::size_t no_mma = 0;
   for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
     const auto id = static_cast<de::DecoderId>(i);
-    if (id == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    if (id == de::DecoderId::kExl3Ring || id == de::DecoderId::kFitqRows ||
+        id == de::DecoderId::kFitqTiles)
+      continue;  // rows-only or FITQ (2 product templates: vector + matrix)
     ++product_decoders;
     if (!de::DecoderHasMma(id)) ++no_mma;
   }
@@ -335,10 +337,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // + 2 W35B forms (kVectorAdd.rows and kDequantGemmGlu for affine.permuted_split);
   // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8);
   // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms);
-  // + 1 prepared I16 fused GLU form (kPreparedI16ProductGlu for q8_0.ggml_blocks).
-  ASSERT_EQ(implementations.size(),
-            product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 + 2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 +
-                2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
+  // + 1 prepared I16 fused GLU form (kPreparedI16ProductGlu for q8_0.ggml_blocks);
+  // + 2 FITQ product forms (vector.fitq.tiles + matrix.fitq.tiles).
+  ASSERT_EQ(implementations.size(), product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 + 2 + 1 +
+                                        9 + 1 + 8 + 2 + 2 + 2 + 2 + 1 + 2 - no_mma +
+                                        (de::fp8::Available() ? 4 : 0) +
+                                        (de::fp4::Available() ? 5 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_i16_product_glu.q8_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
@@ -362,6 +366,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"), de::fp4::Available());
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_relu2.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.prepared_fp4_gemm.nvfp4.scale_atoms"),
             de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
@@ -416,10 +421,10 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // ReLU^2 forms (split/atoms + w4a8/w4a4), the 8 pre-Blackwell `.rows` forms
   // (split/atoms x vector/vector_glu/vector_add/vector_relu2), the 2 exact
   // kBf16F32 prefill GLU forms (split + scale_atoms), and the
-  // declared-W4A4 GEMM's plain, residual, prepared and GLU forms over scale
+  // declared-W4A4 GEMM's plain, residual, relu2, prepared and GLU forms over scale
   // atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + 2U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + 2U + (de::fp4::Available() ? 5U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
@@ -1381,6 +1386,15 @@ fmt::TensorFormat DecoderFormat(de::DecoderId decoder, std::uint64_t matrices = 
     f.params.codebook = fmt::Codebook::kMul1;
     f.params.group = 128;
   }
+  if (f.encoding == fmt::Encoding::kFitqTrellis) {
+    f.params.fitq_code = fmt::FitqCode::kT4;
+    f.params.fitq_scale = fmt::AffineScale::kF16;
+    f.params.unit_bits = 0x3D4CCCCDU;
+    if (f.layout == fmt::Layout::kFitqTiles) {
+      f.params.rot_in = 128;
+      f.params.rot_out = 64;
+    }
+  }
   return f;
 }
 kg::SelectedOperand RawWeight(ggml_context* c, const fmt::TensorFormat& format,
@@ -1440,7 +1454,9 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
   const auto implementations = (*source)->Implementations();
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
-    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows ||
+        decoder == de::DecoderId::kFitqTiles)
+      continue;  // rows-only or FITQ (tested in fitq_e2e_test with 16-aligned N)
     SCOPED_TRACE(de::DecoderName(decoder));
     auto arena = kg::TensorArena::Create(16);
     ASSERT_TRUE(arena);
@@ -1511,7 +1527,9 @@ TEST(DecodeSelectedProducts, SingletonAxisStridesNeedNotMatchTheBackend) {
   const auto implementations = (*source)->Implementations();
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
-    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows ||
+        decoder == de::DecoderId::kFitqTiles)
+      continue;  // rows-only or FITQ (tested in fitq_e2e_test with 16-aligned N)
     SCOPED_TRACE(de::DecoderName(decoder));
     auto arena = kg::TensorArena::Create(16);
     ASSERT_TRUE(arena);
@@ -1641,6 +1659,7 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
   constexpr auto count = static_cast<std::size_t>(de::DecoderId::kCount);
   for (std::size_t index = 0; index < 2 * count; ++index) {
     const auto decoder = static_cast<de::DecoderId>(index % count);
+    if (decoder == de::DecoderId::kFitqTiles || decoder == de::DecoderId::kFitqRows) continue;
     const bool native = index >= count;
     SCOPED_TRACE(de::DecoderName(decoder));
     SCOPED_TRACE(native ? "native descriptor" : "raw parts");
@@ -1710,7 +1729,9 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     node.key = ir::Primitive(ir::Op::kGetRows);
     node.nsrc = 2;
     ASSERT_TRUE((*source)->Lower(implementation(de::Template::kRows), node, rows, gathered));
-    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows ||
+        decoder == de::DecoderId::kFitqTiles)
+      continue;  // rows-only or FITQ (tested in fitq_e2e_test with 16-aligned N)
     std::array grouped{
         inputs[0],
         Activation(c, ir::ShapeOf({256, 1, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x5000000),
@@ -1747,9 +1768,11 @@ TEST(DecodeSelectedProducts, EveryResidentRowDecoderLowersBatchedTables) {
   auto source = de::RowsSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  EXPECT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount));
+  EXPECT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) - 1U);
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
+    if (decoder == de::DecoderId::kFitqTiles || decoder == de::DecoderId::kFitqRows)
+      continue;  // FITQ tiles are MatMul-only; FITQ packedrow is rank-2 (tested in fitq_e2e_test)
     SCOPED_TRACE(de::DecoderName(decoder));
     auto arena = kg::TensorArena::Create(12);
     ASSERT_TRUE(arena);

@@ -76,11 +76,12 @@ __host__ __device__ __forceinline__ bool Fp8MmaOperandFits(const Operand& w) {
 // - 2-stage register double-buffering hides DRAM latency.
 // - Unscaled per-segment accumulation applies the block scale once per 16 elements.
 // - Shares F32 activation loads across Regions * Outs rows per warp.
-template <int Cols, int Outs, int Regions>
+template <int Cols, int Outs, int Regions, bool kRelu2 = false>
 __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Regions <= 4) ? 4 : 2)
     Fp8GroupedVectorKernel(const Args a) {
   static_assert(Outs == 1 || Outs == 2 || Outs == 4);
   static_assert(Regions == 1 || Regions == 2);
+  static_assert(!kRelu2 || Regions == 1);
 
   const std::uint32_t e = blockIdx.y;
   const std::int32_t lo = __ldg(a.offsets + e);
@@ -301,7 +302,11 @@ __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Reg
         if constexpr (Regions == 1) {
           const float s = WarpSum(acc[0][o][t]);
           if (lane == 0 && out < a.y_rows && n < a.outputs) {
-            a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * RowScale(w0, wrow[0][o]);
+            float yv = s * RowScale(w0, wrow[0][o]);
+            if constexpr (kRelu2) {
+              yv = yv > 0.0f ? (yv * yv) : 0.0f;
+            }
+            a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = yv;
           }
         } else {
           const float gs = WarpSum(acc[0][o][t]);
@@ -316,12 +321,12 @@ __global__ void __launch_bounds__(kFp8MoeVecWarps * 32, (Cols <= 2 && Outs * Reg
   }
 }
 
-template <int Cols, int Outs>
+template <int Cols, int Outs, bool kRelu2 = false>
 Status LaunchFp8GroupedVecPlain(const Args& a, cudaStream_t s) {
   const dim3 grid(Blocks(a.outputs, kFp8MoeVecWarps * static_cast<std::uint32_t>(Outs)),
                   a.experts_count);
-  Fp8GroupedVectorKernel<Cols, Outs, 1><<<grid, kFp8MoeVecWarps * 32, 0, s>>>(a);
-  return Launched("llmp.decode.grouped");
+  Fp8GroupedVectorKernel<Cols, Outs, 1, kRelu2><<<grid, kFp8MoeVecWarps * 32, 0, s>>>(a);
+  return Launched(kRelu2 ? "llmp.decode.grouped_glu" : "llmp.decode.grouped");
 }
 
 template <int Cols, int Outs>
@@ -503,7 +508,7 @@ enum class Fp8OutMode : std::uint8_t {
 //   * kQuantSorted: 2 x 64-col GLU halves -> SMEM-staged inline 128-col E4M3
 //                   quantization -> 128B coalesced contiguous sorted (a_q, a_sc).
 //   * kCombine:     128B coalesced red.global.add.f32 weighted scatter-add.
-template <int kBM, int kStages, bool kGlu, Fp8OutMode kOutMode>
+template <int kBM, int kStages, bool kGlu, Fp8OutMode kOutMode, bool kRelu2 = false>
 __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
     Fp8MmaGroupedPipeKernel(const Args a, const std::uint8_t* __restrict__ a_q,
                             const float* __restrict__ a_sc) {
@@ -513,6 +518,8 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
   static_assert(kOutMode != Fp8OutMode::kQuantSorted || (kGlu && kBM == 64));
   static_assert(kOutMode != Fp8OutMode::kBf16 || !kGlu);
   static_assert(kOutMode != Fp8OutMode::kCombine || !kGlu);
+  static_assert(!kRelu2 ||
+                (!kGlu && (kOutMode == Fp8OutMode::kF32 || kOutMode == Fp8OutMode::kBf16)));
 
   constexpr int kMt = (kBM / 2) / 16;           // 2 (BM=64) or 4 (BM=128)
   constexpr int kNt = (kFp8MoePipeBN / 4) / 8;  // 4
@@ -1061,10 +1068,20 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
 #pragma unroll
         for (int mt = 0; mt < kMt; ++mt) {
           const std::uint32_t r0 = wm_off + (static_cast<std::uint32_t>(mt) * 16U) + g;
+          float v0 = c[mt][nt][0] * rs0;
+          float v1 = c[mt][nt][1] * rs1;
+          float v2 = c[mt][nt][2] * rs0;
+          float v3 = c[mt][nt][3] * rs1;
+          if constexpr (kRelu2) {
+            v0 = v0 > 0.0f ? (v0 * v0) : 0.0f;
+            v1 = v1 > 0.0f ? (v1 * v1) : 0.0f;
+            v2 = v2 > 0.0f ? (v2 * v2) : 0.0f;
+            v3 = v3 > 0.0f ? (v3 * v3) : 0.0f;
+          }
           *reinterpret_cast<std::uint32_t*>(smem_bf16 + (r0 * kSmCols) + col) =
-              Fp8MoePackBf16Pair(c[mt][nt][0] * rs0, c[mt][nt][1] * rs1);
+              Fp8MoePackBf16Pair(v0, v1);
           *reinterpret_cast<std::uint32_t*>(smem_bf16 + ((r0 + 8U) * kSmCols) + col) =
-              Fp8MoePackBf16Pair(c[mt][nt][2] * rs0, c[mt][nt][3] * rs1);
+              Fp8MoePackBf16Pair(v2, v3);
         }
       }
       __syncthreads();
@@ -1155,10 +1172,20 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
               for (int mt = 0; mt < kMt; ++mt) {
                 const std::uint32_t sm_r0 = (static_cast<std::uint32_t>(mt) * 16U) + g;
                 const std::uint32_t sm_r1 = sm_r0 + 8U;
-                smem_f32[(sm_r0 * kStageCols) + col] = c[mt][nt][0] * rs0;
-                smem_f32[(sm_r0 * kStageCols) + col + 1U] = c[mt][nt][1] * rs1;
-                smem_f32[(sm_r1 * kStageCols) + col] = c[mt][nt][2] * rs0;
-                smem_f32[(sm_r1 * kStageCols) + col + 1U] = c[mt][nt][3] * rs1;
+                float v0 = c[mt][nt][0] * rs0;
+                float v1 = c[mt][nt][1] * rs1;
+                float v2 = c[mt][nt][2] * rs0;
+                float v3 = c[mt][nt][3] * rs1;
+                if constexpr (kRelu2) {
+                  v0 = v0 > 0.0f ? (v0 * v0) : 0.0f;
+                  v1 = v1 > 0.0f ? (v1 * v1) : 0.0f;
+                  v2 = v2 > 0.0f ? (v2 * v2) : 0.0f;
+                  v3 = v3 > 0.0f ? (v3 * v3) : 0.0f;
+                }
+                smem_f32[(sm_r0 * kStageCols) + col] = v0;
+                smem_f32[(sm_r0 * kStageCols) + col + 1U] = v1;
+                smem_f32[(sm_r1 * kStageCols) + col] = v2;
+                smem_f32[(sm_r1 * kStageCols) + col + 1U] = v3;
               }
             }
           }
@@ -1227,7 +1254,7 @@ constexpr std::uint32_t Fp8GroupedSplitM(std::uint32_t pairs, std::uint32_t expe
   return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1ULL, 32ULL));
 }
 
-template <int kBM, int kStages, bool kGlu, Fp8OutMode kOutMode>
+template <int kBM, int kStages, bool kGlu, Fp8OutMode kOutMode, bool kRelu2 = false>
 void LaunchFp8MmaGroupedInst(const Args& a, const std::uint8_t* a_q, const float* a_sc,
                              cudaStream_t s) {
   static_assert(Fp8MmaGroupedSharedBytes<kBM, kStages>() <= (48U * 1024U));
@@ -1240,19 +1267,19 @@ void LaunchFp8MmaGroupedInst(const Args& a, const std::uint8_t* a_q, const float
     const std::uint32_t grid_y =
         static_cast<std::uint32_t>(std::min<std::uint64_t>(max_tiles, 65535ULL));
     const dim3 grid(grid_n, grid_y, 1U);
-    Fp8MmaGroupedPipeKernel<kBM, kStages, kGlu, kOutMode>
+    Fp8MmaGroupedPipeKernel<kBM, kStages, kGlu, kOutMode, kRelu2>
         <<<grid, kFp8MoePipeThreads, 0, s>>>(a, a_q, a_sc);
   } else {
     Args fallback = a;
     fallback.tile_descs = nullptr;
     fallback.tile_count = nullptr;
     const dim3 grid(grid_n, Fp8GroupedSplitM(a.pairs, a.experts_count, kBM), a.experts_count);
-    Fp8MmaGroupedPipeKernel<kBM, kStages, kGlu, kOutMode>
+    Fp8MmaGroupedPipeKernel<kBM, kStages, kGlu, kOutMode, kRelu2>
         <<<grid, kFp8MoePipeThreads, 0, s>>>(fallback, a_q, a_sc);
   }
 }
 
-template <bool kGlu, Fp8OutMode kOutMode>
+template <bool kGlu, Fp8OutMode kOutMode, bool kRelu2 = false>
 Status LaunchFp8MmaGroupedW8A8(const Args& a, cudaStream_t s) {
   const std::uint8_t* a_q = nullptr;
   const float* a_sc = nullptr;
@@ -1279,20 +1306,24 @@ Status LaunchFp8MmaGroupedW8A8(const Args& a, cudaStream_t s) {
 
   // BM=64, kStages=3 gives 2 CTAs/SM, true multi-stage pipelining (wait_group 1),
   // and 38.25 KiB SMEM (<= 48 KiB default) for all sm_89+ / sm_120+ GPUs.
-  LaunchFp8MmaGroupedInst<64, 3, kGlu, kOutMode>(a, a_q, a_sc, s);
+  LaunchFp8MmaGroupedInst<64, 3, kGlu, kOutMode, kRelu2>(a, a_q, a_sc, s);
   return Launched(kOutMode == Fp8OutMode::kCombine
                       ? "llmp.decode.grouped_combine"
-                      : (kGlu ? "llmp.decode.grouped_glu" : "llmp.decode.grouped"));
+                      : ((kGlu || kRelu2) ? "llmp.decode.grouped_glu" : "llmp.decode.grouped"));
 }
 
 }  // namespace
 
 Status LaunchFp8ScaledGrouped(const Args& a, Stream stream) {
   auto* const s = static_cast<cudaStream_t>(stream);
-  // Decode (1..8 tokens): streaming warp-level block-FP8 MoE GEMV.
-  if (a.y_bf16 == nullptr && !a.fp8_sorted_in && a.rows >= 1 && a.rows <= 8 &&
-      (a.w.k % kSegment) == 0 &&
-      (a.grouped_vector || a.rows <= GroupedVectorRows(DecoderId::kFp8ScaledSplit, a.w.k))) {
+  // Decode (1..8 tokens) and 16-row verify batches (tile_rows == 16): streaming
+  // warp-level block-FP8 MoE GEMV avoids slow unspecialized TileKernel<16>.
+  // tile_form == 1 explicitly requests the TileKernel reference path.
+  const bool vec_rows =
+      (a.rows >= 1 && a.rows <= 8 &&
+       (a.grouped_vector || a.rows <= GroupedVectorRows(DecoderId::kFp8ScaledSplit, a.w.k))) ||
+      (a.rows == 0 && a.tile_rows == 16 && a.tile_form != 1U);
+  if (a.y_bf16 == nullptr && !a.fp8_sorted_in && (a.w.k % kSegment) == 0 && vec_rows) {
     if (a.rows == 1) return LaunchFp8GroupedVecPlain<1, 4>(a, s);
     if (a.rows == 2) return LaunchFp8GroupedVecPlain<2, 2>(a, s);
     return LaunchFp8GroupedVecPlain<4, 2>(a, s);
@@ -1324,6 +1355,37 @@ Status LaunchFp8ScaledGrouped(const Args& a, Stream stream) {
 
 Status LaunchFp8ScaledGroupedGlu(const Args& a, Stream stream) {
   auto* const s = static_cast<cudaStream_t>(stream);
+  // Ungated kRelu2 (ir::GluKind::kRelu2 == 7): up_proj + max(x, 0)^2 epilogue.
+  if (a.glu == 7U && !a.fp8_sorted_out) {
+    Args up_a = a;
+    if (a.experts2 != nullptr) {
+      up_a.experts = a.experts2;
+      up_a.w = a.w2;
+      up_a.first = a.first2;
+    }
+    const bool relu2_vec =
+        (up_a.rows >= 1 && up_a.rows <= 8 &&
+         (up_a.grouped_vector ||
+          up_a.rows <= GroupedVectorRows(DecoderId::kFp8ScaledSplit, up_a.w.k))) ||
+        (up_a.rows == 0 && up_a.tile_rows == 16 && up_a.tile_form != 1U);
+    if (up_a.y_bf16 == nullptr && !up_a.fp8_sorted_in && (up_a.w.k % kSegment) == 0 && relu2_vec) {
+      if (up_a.rows == 1) return LaunchFp8GroupedVecPlain<1, 4, true>(up_a, s);
+      if (up_a.rows == 2) return LaunchFp8GroupedVecPlain<2, 2, true>(up_a, s);
+      return LaunchFp8GroupedVecPlain<4, 2, true>(up_a, s);
+    }
+    const bool have_input =
+        up_a.fp8_sorted_in ||
+        (up_a.prepared != nullptr &&
+         up_a.prepared_bytes >= Fp8GroupedW8A8ScratchBytes(up_a.x_rows, up_a.w.k));
+    if (up_a.fp8_w8a8 && up_a.tile_rows == 64 && Fp8MmaOperandFits(up_a.w) && have_input &&
+        Fp8MmaImageSupported()) {
+      if (up_a.y_bf16 != nullptr) {
+        return LaunchFp8MmaGroupedW8A8<false, Fp8OutMode::kBf16, true>(up_a, s);
+      }
+      return LaunchFp8MmaGroupedW8A8<false, Fp8OutMode::kF32, true>(up_a, s);
+    }
+    return std::unexpected("grouped relu2: requires vector decode rows or kHwFp8 W8A8 prefill");
+  }
   // Decode (1..8 tokens): streaming warp-level fused Gate+Up+GLU MoE GEMV.
   if (!a.fp8_sorted_out && a.rows >= 1 && a.rows <= 8 && a.experts2 != nullptr &&
       SupportedGroupedGlu(a.glu) && (a.w.k % kSegment) == 0 &&

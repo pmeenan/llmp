@@ -53,7 +53,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kNvfp4Split, Encoding::kNvfp4, Layout::kSplit, "nvfp4.split", kNvfp4Block, "bf16",
      8},
     {DecoderId::kNvfp4Atoms, Encoding::kNvfp4, Layout::kScaleAtoms, "nvfp4.scale_atoms",
-     kNvfp4Block* kAtomBlocks, "bf16", 8},
+     kNvfp4Block * kAtomBlocks, "bf16", 8},
     {DecoderId::kNvfp4Interleaved, Encoding::kNvfp4, Layout::kRowInterleaved,
      "nvfp4.row_interleaved", kNvfp4Block, "bf16", 1},
     {DecoderId::kNvfp4GgmlBlocks, Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks,
@@ -61,7 +61,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kMxfp8Split, Encoding::kMxfp8, Layout::kSplit, "mxfp8.split", kMxfp8Block, "bf16",
      16},
     {DecoderId::kMxfp8Atoms, Encoding::kMxfp8, Layout::kScaleAtoms, "mxfp8.scale_atoms",
-     kMxfp8Block* kAtomBlocks, "bf16", 16},
+     kMxfp8Block * kAtomBlocks, "bf16", 16},
     {DecoderId::kMxfp4Split, Encoding::kMxfp4, Layout::kSplit, "mxfp4.split", 32, "bf16", 8},
     {DecoderId::kMxfp4Atoms, Encoding::kMxfp4, Layout::kScaleAtoms, "mxfp4.scale_atoms", 128,
      "bf16", 8},
@@ -2036,11 +2036,12 @@ bool Fp4GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
 }
 
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual, bool prepared, bool bf16_out, bool bf16_c) {
+                             bool residual, bool prepared, bool bf16_out, bool bf16_c, bool relu2) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
-  const std::uint64_t workspace = fp4::Workspace(static_cast<int>(rows), static_cast<int>(outputs),
-                                                 static_cast<int>(k), residual, bf16_out, bf16_c);
+  const std::uint64_t workspace =
+      fp4::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
+                     residual, bf16_out, bf16_c, relu2);
   if (prepared) return Round256(fp4::PaddedRows(rows) * 4) + workspace;
   return fp4::RowsLayout{.k = k, .rows = rows}.bytes() + workspace;
 }
@@ -2200,7 +2201,7 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
         "fp4 gemm: prepared rows are one 16-byte aligned payload of codes, atoms and row scales, "
         "with no GLU");
   const std::uint64_t need =
-      Fp4GemmScratch(op->k, p.outputs, p.rows, residual, prepared, bf16_out, bf16_c);
+      Fp4GemmScratch(op->k, p.outputs, p.rows, residual, prepared, bf16_out, bf16_c, p.relu2);
   if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_ptr, x_bytes, y_ptr, y_bytes); !ok)
     return ok;
   if (up_ptr != nullptr && !Apart(p.scratch, need, up_ptr, span(p.up_stride, op->k, x_elem)))
@@ -2231,13 +2232,14 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
       .workspace = fp4::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
-                                  static_cast<int>(op->k), residual, bf16_out, bf16_c) != 0
+                                  static_cast<int>(op->k), residual, bf16_out, bf16_c, p.relu2) != 0
                        ? workspace
                        : nullptr,
       .c = c_ptr,
       .ldc = static_cast<std::int64_t>(p.c_stride),
       .bf16_out = bf16_out,
-      .bf16_c = bf16_c};
+      .bf16_c = bf16_c,
+      .relu2 = p.relu2};
   const auto rows32 = static_cast<std::uint32_t>(p.rows);
   const auto k32 = static_cast<std::uint32_t>(op->k);
   int e = 0;
@@ -2405,8 +2407,10 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     const bool nvfp4_bf16 = *id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms;
     const bool fp8_bf16_out =
         *id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !bf16_in && bf16_out;
-    if (*id != DecoderId::kAffineSplit && !nvfp4_bf16 && !fp8_bf16_out)
-      return Refused("grouped: BF16 input/output requires affine.split, nvfp4, or fp8 w8a8 output");
+    if (*id != DecoderId::kAffineSplit && *id != DecoderId::kBf16Dense && !nvfp4_bf16 &&
+        !fp8_bf16_out)
+      return Refused(
+          "grouped: BF16 input/output requires affine.split, bf16, nvfp4, or fp8 w8a8 output");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
@@ -2608,8 +2612,13 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
                 "templates.cuh Glu checks kind == 5 for kSwiGluSoftcap");
   const bool nvfp4_relu2 = (*id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms) &&
                            p.glu == static_cast<std::uint8_t>(ir::GluKind::kRelu2);
+  const bool bf16_relu2 =
+      *id == DecoderId::kBf16Dense && p.glu == static_cast<std::uint8_t>(ir::GluKind::kRelu2);
+  const bool fp8_relu2 =
+      *id == DecoderId::kFp8ScaledSplit && p.glu == static_cast<std::uint8_t>(ir::GluKind::kRelu2);
+  const bool ungated_relu2 = nvfp4_relu2 || bf16_relu2 || fp8_relu2;
   const bool glu_ok = [&] {
-    if (nvfp4_relu2) return true;
+    if (ungated_relu2) return true;
     switch (static_cast<ir::GluKind>(p.glu)) {
       case ir::GluKind::kSwiGlu:
       case ir::GluKind::kGeGluErf:
@@ -2629,8 +2638,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       std::max<std::uint64_t>(4U, GroupedVectorRows(*id, static_cast<std::uint32_t>(k)));
   const bool vector_rows =
       (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= vec_max;
-  if (!glu_ok || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
-      (!nvfp4_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
+  if (!glu_ok || ((nvfp4_relu2 || bf16_relu2) && p.rows_hint < kGroupedGluMinRows) ||
+      (!nvfp4_relu2 && !bf16_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
       p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)) ||
       (p.up_scale != nullptr && (!nvfp4_relu2 || !Aligned(p.up_scale, alignof(float)))))
     return Refused(
@@ -2656,8 +2665,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (bf16_in || bf16_out) {
-    if (*id != DecoderId::kAffineSplit && !nvfp4_relu2)
-      return Refused("grouped glu: BF16 input/output requires affine.split or nvfp4 relu2");
+    if (*id != DecoderId::kAffineSplit && !nvfp4_relu2 && !bf16_relu2 && !(fp8_relu2 && !bf16_in))
+      return Refused("grouped glu: BF16 input/output requires affine.split or supported relu2");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped glu: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
@@ -2748,12 +2757,16 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.limit = p.limit;
   a.up_limit = p.up_limit;
   a.up_scale = p.up_scale;
-  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !p.format.params.tensor_scale &&
-      !p.up_format.params.tensor_scale && a.tile_rows == 64 && a.rows == 0) {
+  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 &&
+      (fp8_relu2 || (!p.format.params.tensor_scale && !p.up_format.params.tensor_scale)) &&
+      a.tile_rows == 64 && a.rows == 0) {
     const std::uint64_t need = Fp8GroupedW8A8ScratchBytes(p.x_rows, k);
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    const std::uint64_t y_span_bytes =
+        RowSpanBytes(p.y_rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     if (need != 0 && p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
         Apart(p.scratch, need, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
-        Apart(p.scratch, need, p.y, RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U)) &&
+        Apart(p.scratch, need, y_span, y_span_bytes) &&
         Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) &&
         Apart(p.scratch, need, p.up_experts, p.experts_count * sizeof(Operand)) &&
         Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&

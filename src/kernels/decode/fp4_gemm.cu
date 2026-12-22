@@ -59,14 +59,38 @@ constexpr int kAlignAB = 32;  // FP4 elements: 16 bytes
 // argument). A float source at beta 0 is not read either, but its epilogue
 // keeps three C stages in shared memory; the plain products take the
 // incumbent's configuration exactly.
-template <class ElementC, class Scheduler, class ElementD = float>
+template <class T>
+struct Relu2Activation {
+  CUTLASS_HOST_DEVICE T operator()(T const& value) const {
+    T const r = value > T(0) ? value : T(0);
+    return r * r;
+  }
+};
+
+template <class T, int N, bool RegisterSized>
+struct Relu2Activation<cutlass::Array<T, N, RegisterSized>> {
+  CUTLASS_HOST_DEVICE cutlass::Array<T, N, RegisterSized> operator()(
+      cutlass::Array<T, N, RegisterSized> const& rhs) const {
+    cutlass::Array<T, N, RegisterSized> result;
+    Relu2Activation<T> scalar_op;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < N; ++i) {
+      result[i] = scalar_op(rhs[i]);
+    }
+    return result;
+  }
+};
+
+template <class ElementC, class Scheduler, class ElementD = float,
+          template <class> class ActivationFn = cutlass::epilogue::thread::Identity>
 struct Config {
   static constexpr int kAlignD = std::is_same_v<ElementD, cutlass::bfloat16_t> ? 8 : 4;
   static constexpr int kAlignC =
       std::is_same_v<ElementC, cutlass::bfloat16_t> ? 8 : (std::is_void_v<ElementC> ? kAlignD : 4);
   using ElementSource = std::conditional_t<std::is_void_v<ElementC>, float, ElementC>;
-  using Fusion = cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<
-      cutlass::epilogue::thread::Identity, ElementD, float, float, ElementSource, float>;
+  using Fusion =
+      cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<ActivationFn, ElementD, float, float,
+                                                               ElementSource, float>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
       cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignC,
@@ -86,6 +110,9 @@ struct Config {
 };
 using Plain = Config<void, cutlass::gemm::PersistentScheduler, float>;
 using PlainBf16 = Config<void, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t>;
+using PlainRelu2 = Config<void, cutlass::gemm::PersistentScheduler, float, Relu2Activation>;
+using PlainBf16Relu2 =
+    Config<void, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t, Relu2Activation>;
 using Residual = Config<float, cutlass::gemm::PersistentScheduler, float>;
 using ResidualBf16C = Config<cutlass::bfloat16_t, cutlass::gemm::PersistentScheduler, float>;
 using ResidualBf16 =
@@ -216,9 +243,10 @@ bool DeviceSupportsSm120Mma() {
 
 bool Available() { return DeviceSupportsSm120Mma(); }
 
-std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf16_c) {
+std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf16_c, bool relu2) {
   if (residual && bf16_out && !bf16_c) return 0;
   if (!residual && bf16_c) return 0;
+  if (residual && relu2) return 0;
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
   const Gemm g{.m = m,
@@ -228,7 +256,8 @@ std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf
                .c = residual ? &kAny : nullptr,
                .ldc = n,
                .bf16_out = bf16_out,
-               .bf16_c = bf16_c};
+               .bf16_c = bf16_c,
+               .relu2 = relu2};
   const std::size_t bytes =
       residual
           ? (bf16_c
@@ -236,6 +265,9 @@ std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf
                         ? ResidualBf16::Op::get_workspace_size(ArgumentsOf<ResidualBf16>(g, dev))
                         : ResidualBf16C::Op::get_workspace_size(ArgumentsOf<ResidualBf16C>(g, dev)))
                  : Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev)))
+      : relu2
+          ? (bf16_out ? PlainBf16Relu2::Op::get_workspace_size(ArgumentsOf<PlainBf16Relu2>(g, dev))
+                      : PlainRelu2::Op::get_workspace_size(ArgumentsOf<PlainRelu2>(g, dev)))
       : bf16_out ? PlainBf16::Op::get_workspace_size(ArgumentsOf<PlainBf16>(g, dev))
                  : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
   return (bytes + 255) / 256 * 256;
@@ -246,6 +278,7 @@ int Run(const Gemm& gemm, void* stream) {
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
   if (gemm.bf16_c && gemm.c == nullptr) return 1;
+  if (gemm.c != nullptr && gemm.relu2) return 1;
   if (gemm.c != nullptr && gemm.bf16_out && !gemm.bf16_c) return 1;
   if (gemm.bf16_out && (gemm.n % 8 != 0 || gemm.ldd % 8 != 0)) return 1;
   if (gemm.bf16_c && (gemm.n % 8 != 0 || gemm.ldc % 8 != 0)) return 1;
@@ -256,6 +289,9 @@ int Run(const Gemm& gemm, void* stream) {
     }
     return RunOf<Residual>(gemm, dev, s);
   }
+  if (gemm.relu2) {
+    return gemm.bf16_out ? RunOf<PlainBf16Relu2>(gemm, dev, s) : RunOf<PlainRelu2>(gemm, dev, s);
+  }
   return gemm.bf16_out ? RunOf<PlainBf16>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
 }
 
@@ -263,7 +299,7 @@ int Run(const Gemm& gemm, void* stream) {
 
 bool Available() { return false; }
 std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, bool /*bf16_out*/,
-                      bool /*bf16_c*/) {
+                      bool /*bf16_c*/, bool /*relu2*/) {
   return 0;
 }
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }

@@ -375,7 +375,7 @@ inline constexpr std::uint32_t kFp4AddMinRows = 4;
 inline constexpr std::uint32_t kFp4GluMinRows = 4;
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual = false, bool prepared = false, bool bf16_out = false,
-                             bool bf16_c = false);
+                             bool bf16_c = false, bool relu2 = false);
 // Whether a product of this weight, slice and output fits the GEMM.
 bool Fp4GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
 Status RunFp4Gemm(const Product& product, Stream stream);

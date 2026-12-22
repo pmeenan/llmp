@@ -118,6 +118,7 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "fp4_gemm",
      "fp4_glu_gemm",
      "fp4_gemm_add",
+     "fp4_gemm_relu2",
      "prepare_fp4_rows",
      "prepared_fp4_gemm",
      "rms_norm_prepare_fp4",
@@ -700,6 +701,12 @@ bool AcceptsFp4GemmAdd(const execution::CapabilityQuery& q) {
   const std::uint64_t k = Fp4QueryK(q);
   return k < kFp4LongK || q.rows < kFp4LongKRows ||
          (q.rows >= kFp4LongKUntil && k <= fp4::kOnePassMaxK);
+}
+bool AcceptsFp4GemmRelu2(const execution::CapabilityQuery& q) {
+  if (q.op != ir::Fused(ir::FusedKind::kMatMulRelu2)) return false;
+  auto prod = q;
+  prod.op = ir::Primitive(ir::Op::kMatMul);
+  return AcceptsFp4Gemm(prod);
 }
 bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
   // Unlocked across the full one-pass GLU quantization range (kGluOnePassMinK
@@ -1335,12 +1342,17 @@ bool Nvfp4GroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t f
          (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
 }
+bool Bf16GroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
+  return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kBF16 &&
+         w.layout == Layout::kDense && (w.ne[0] == 0 || (w.ne[0] >= 32 && (w.ne[0] % 32) == 0));
+}
 ir::ProductArithmetic AffineGroupedArithmetic(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* ids = Operand(
       q, q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ? std::uint8_t{3} : std::uint8_t{2});
   if (!w ||
-      (!AffineGroupedPipeFeatures(*w, q.features) && !Nvfp4GroupedPipeFeatures(*w, q.features))) {
+      (!AffineGroupedPipeFeatures(*w, q.features) && !Nvfp4GroupedPipeFeatures(*w, q.features) &&
+       !Bf16GroupedPipeFeatures(*w, q.features))) {
     return ir::ProductArithmetic::kImplementation;
   }
   const std::uint64_t tokens = (ids && ids->ne[1] != 0) ? ids->ne[1] : q.rows;
@@ -1367,7 +1379,8 @@ bool AcceptsGroupedImpl(const execution::CapabilityQuery& q, bool allow_fp8_bf16
       std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
       w->params.fp8_inputs && Fp8Sm86DequantPipeFits(*w) && Fp8W8A8KOk(*w, w->ne[0]);
   if ((bf16_x || bf16_out) && !AffineGroupedPipeFeatures(*w, q.features) &&
-      !Nvfp4GroupedPipeFeatures(*w, q.features) && !fp8_bf16_out) {
+      !Nvfp4GroupedPipeFeatures(*w, q.features) && !Bf16GroupedPipeFeatures(*w, q.features) &&
+      !fp8_bf16_out) {
     return false;
   }
   if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
@@ -1397,8 +1410,8 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
   if (w.encoding == Encoding::kMxfp8 &&
       (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms))
     return true;
-  if (w.encoding == Encoding::kFp8Scaled && w.layout == Layout::kSplit && !w.params.tensor_scale)
-    return true;
+  if (w.encoding == Encoding::kFp8Scaled && w.layout == Layout::kSplit) return true;
+  if (w.encoding == Encoding::kBF16 && w.layout == Layout::kDense) return true;
   return w.encoding == Encoding::kNvfp4 &&
          (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms);
 }
@@ -1406,7 +1419,7 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
 // -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped GLU
 // (affine SwiGLU, MXFP8 SwiGLU/SwiGluSoftcap, or NVFP4 ungated Relu2), the
 // grouped product's geometry, and only where screened (GroupedGluScreened).
-bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
+bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
   if (!Accepts(q)) return false;
   if (Operand(q, 5) != nullptr) return false;
   const auto* up_scale = Operand(q, 4);
@@ -1424,9 +1437,27 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
   const bool is_mxfp8 = gate->encoding == Encoding::kMxfp8;
   const bool is_fp8 = gate->encoding == Encoding::kFp8Scaled;
+  const bool is_bf16 = gate->encoding == Encoding::kBF16;
   const bool glu_ok = [&] {
-    if (is_nvfp4) return p.glu.kind == ir::GluKind::kRelu2;
-    if (is_mxfp8 || is_fp8) {
+    if (is_nvfp4 || is_bf16) return p.glu.kind == ir::GluKind::kRelu2;
+    if (is_fp8) {
+      if (p.glu.kind == ir::GluKind::kRelu2) {
+        const std::uint64_t tok = ids->ne[1] != 0 ? ids->ne[1] : q.rows;
+        if (tok >= kGroupedGluMinRows) {
+          return fp8_w8a8 && (q.features & execution::kHwFp8) != 0U && Fp8MmaImageSupported() &&
+                 q.policy.options &&
+                 std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
+                 gate->params.fp8_inputs && up->params.fp8_inputs &&
+                 Fp8Sm86DequantPipeFits(*gate) && Fp8W8A8KOk(*gate, gate->ne[0]);
+        }
+        return true;
+      }
+      if (gate->params.tensor_scale) return false;
+      if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
+      return p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
+             p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
+    }
+    if (is_mxfp8) {
       if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
       return p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
              p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
@@ -1442,7 +1473,14 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   const bool bf16_x = x->encoding == Encoding::kBF16;
   const bool bf16_out = out && out->encoding == Encoding::kBF16;
   if (is_nvfp4 && !Nvfp4GroupedPipeFeatures(*gate, q.features)) return false;
-  if (!is_nvfp4 && (bf16_x || bf16_out) && !AffineGroupedPipeFeatures(*gate, q.features))
+  if (is_bf16 && !Bf16GroupedPipeFeatures(*gate, q.features)) return false;
+  const bool fp8_relu2_bf16_out =
+      fp8_w8a8 && is_fp8 && p.glu.kind == ir::GluKind::kRelu2 && !bf16_x && bf16_out &&
+      (q.features & execution::kHwFp8) != 0U && Fp8MmaImageSupported() && q.policy.options &&
+      std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
+      gate->params.fp8_inputs && Fp8Sm86DequantPipeFits(*gate) && Fp8W8A8KOk(*gate, gate->ne[0]);
+  if (!is_nvfp4 && !is_bf16 && (bf16_x || bf16_out) &&
+      !AffineGroupedPipeFeatures(*gate, q.features) && !fp8_relu2_bf16_out)
     return false;
   if (!gate->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if ((gate->memory && gate->memory->is_view) || (up->memory && up->memory->is_view)) return false;
@@ -1454,14 +1492,15 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
     const bool shape_1e = up_scale->ne[0] == 1 && up_scale->ne[1] == gate->ne[2];
     if ((!shape_e && !shape_1e) || up_scale->ne[2] != 1 || up_scale->ne[3] != 1) return false;
   }
-  if (is_nvfp4 && ids->ne[1] < kGroupedGluMinRows) return false;
-  if (!is_nvfp4 && (bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows) return false;
+  if ((is_nvfp4 || is_bf16) && ids->ne[1] < kGroupedGluMinRows) return false;
+  if (!is_nvfp4 && !is_bf16 && (bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows)
+    return false;
   const DecoderId gate_decoder =
       is_fp8 ? DecoderId::kFp8ScaledSplit
              : (is_mxfp8 ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms
                                                                 : DecoderId::kMxfp8Split)
-                         : DecoderId::kAffineSplit);
-  if (!is_nvfp4 && ids->ne[1] < kGroupedGluMinRows &&
+                         : (is_bf16 ? DecoderId::kBf16Dense : DecoderId::kAffineSplit));
+  if (!is_nvfp4 && !is_bf16 && ids->ne[1] < kGroupedGluMinRows &&
       GroupedVectorRows(gate_decoder, static_cast<std::uint32_t>(gate->ne[0])) == 0)
     return false;
   if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 ||
@@ -1474,6 +1513,9 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
     return false;
   return !out || out->ne[0] == 0 ||
          out->ne == std::array{gate->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
+}
+bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
+  return AcceptsGroupedGluImpl(q, false);
 }
 bool AcceptsGroupedFp8W8A8(const execution::CapabilityQuery& q) {
   if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
@@ -1491,7 +1533,7 @@ bool AcceptsGroupedGluFp8W8A8(const execution::CapabilityQuery& q) {
   if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
-  if (!AcceptsGroupedGlu(q)) return false;
+  if (!AcceptsGroupedGluImpl(q, true)) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
   const auto* ids = Operand(q, 3);
@@ -1773,6 +1815,9 @@ std::string TemplateText(Template t, std::string_view mma) {
       return "QuantizeRowsKernel into the call's scratch, then fp4_gemm's CUTLASS GEMM whose "
              "epilogue adds the residual (fused.mul_mat_add: beta 1, F32 C, one rounding as the "
              "product then the add)";
+    case Template::kFp4GemmRelu2:
+      return "QuantizeRowsKernel into the call's scratch, then fp4_gemm's CUTLASS GEMM whose "
+             "epilogue applies max(d, 0)^2 (fused.mul_mat_relu2)";
     case Template::kPrepareFp4Rows:
       return "QuantizeRowsKernel alone (fp4_gemm's input quantization) into the U8 payload "
              "[codes rows x K / 2, scale atoms of the rows padded to 128, each padded row's F32 "
@@ -1906,6 +1951,7 @@ Declared Declare(const Bound& b) {
       d.rule_count = 2;
       break;
     case Template::kFp4Gemm:
+    case Template::kFp4GemmRelu2:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
@@ -2056,7 +2102,7 @@ const std::vector<Declared>& Table() {
         if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit &&
             id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
-            id != DecoderId::kFp8ScaledSplit)
+            id != DecoderId::kFp8ScaledSplit && id != DecoderId::kBf16Dense)
           continue;
         if (static_cast<Template>(j) == Template::kGroupedCombine &&
             id != DecoderId::kAffineSplit && id != DecoderId::kFp8ScaledSplit)
@@ -2064,6 +2110,7 @@ const std::vector<Declared>& Table() {
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||
              static_cast<Template>(j) == Template::kFp4GluGemm ||
              static_cast<Template>(j) == Template::kFp4GemmAdd ||
+             static_cast<Template>(j) == Template::kFp4GemmRelu2 ||
              static_cast<Template>(j) == Template::kPrepareFp4Rows ||
              static_cast<Template>(j) == Template::kPreparedFp4Gemm ||
              static_cast<Template>(j) == Template::kRmsNormPrepareFp4) &&
@@ -2393,6 +2440,7 @@ Implementation Declaration(const Declared& d) {
     case Template::kFp4Gemm:
     case Template::kFp4GluGemm:
     case Template::kFp4GemmAdd:
+    case Template::kFp4GemmRelu2:
     case Template::kPrepareFp4Rows:
     case Template::kPreparedFp4Gemm:
     case Template::kRmsNormPrepareFp4:
@@ -2419,6 +2467,10 @@ Implementation Declaration(const Declared& d) {
           c.op = operation = ir::Fused(ir::FusedKind::kMatMulAdd);
           c.accepts = &AcceptsFp4GemmAdd;
           c.shape.min_rows = kFp4AddMinRows;
+          break;
+        case Template::kFp4GemmRelu2:
+          c.op = operation = ir::Fused(ir::FusedKind::kMatMulRelu2);
+          c.accepts = &AcceptsFp4GemmRelu2;
           break;
         case Template::kPrepareFp4Rows:
           c.op = operation = ir::Fused(ir::FusedKind::kPrepareFp4Rows);
@@ -2482,8 +2534,13 @@ Implementation Declaration(const Declared& d) {
         c.device.needs = execution::kDp4a;
       }
       if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
-          d.bound.gate == DecoderId::kNvfp4Atoms) {
+          d.bound.gate == DecoderId::kNvfp4Atoms || d.bound.gate == DecoderId::kBf16Dense) {
         c.product_arithmetic = &AffineGroupedArithmetic;
+      }
+      // LaunchFp8ScaledGrouped routes <= 16 rows to the F32-activation vector
+      // kernel and > 16 rows to BF16 MMA; keep D-092 row-invariant plans off it.
+      if (d.bound.gate == DecoderId::kFp8ScaledSplit) {
+        c.row_invariant = false;
       }
       if (DecoderHasMma(d.bound.gate)) {
         c.device.needs = execution::kBf16Mma;
@@ -2498,7 +2555,7 @@ Implementation Declaration(const Declared& d) {
         c.shape.max_rows = GroupedVectorRows(d.bound.gate, 2048);
       } else {
         if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
-            d.bound.gate == DecoderId::kNvfp4Atoms)
+            d.bound.gate == DecoderId::kNvfp4Atoms || d.bound.gate == DecoderId::kBf16Dense)
           c.product_arithmetic = &AffineGroupedArithmetic;
         c.shape.min_rows = kGroupedGluMinRows;
       }

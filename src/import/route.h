@@ -162,7 +162,8 @@ class PartRoutePlan {
   // within the shared `total_rows * blocks` span.
   static std::expected<PartRoutePlan, Error> ScaleAtoms(std::uint64_t rows, std::uint64_t blocks,
                                                         std::uint64_t row_offset = 0,
-                                                        std::uint64_t total_rows = 0);
+                                                        std::uint64_t total_rows = 0,
+                                                        std::uint64_t experts = 1);
   // Permute split MXFP8 scales, then emit scale atoms. The scale plane is
   // buffered (codes never are), plus one output band; all workspace is
   // explicit, checked and funded by the publication plan.
@@ -222,7 +223,7 @@ class PartRoutePlan {
   // route's rows · stride; otherwise the same).
   std::uint64_t output_bytes() const { return output_bytes_; }
   std::uint64_t span() const {
-    if (atom_blocks_ != 0 && row_bytes_ != 0) return row_bytes_ * atom_blocks_;
+    if (atom_blocks_ != 0) return row_bytes_ != 0 ? row_bytes_ * atom_blocks_ : output_bytes_;
     return stride_ != 0 ? input_bytes_ / row_bytes_ * stride_ : output_bytes_;
   }
   std::uint64_t lane() const { return lane_; }

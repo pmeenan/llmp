@@ -89,7 +89,7 @@ bool Fp8Template(Template t) {
 // NV4P: the declared-W4A4 NVFP4 GEMM's templates, the same geometry.
 bool Fp4Template(Template t) {
   return t == Template::kFp4Gemm || t == Template::kFp4GluGemm || t == Template::kFp4GemmAdd ||
-         t == Template::kPreparedFp4Gemm;
+         t == Template::kFp4GemmRelu2 || t == Template::kPreparedFp4Gemm;
 }
 // Either declared-activation GEMM (FP8P/XM4/XM1's block FP8, NV4P's NVFP4).
 bool GemmTemplate(Template t) { return Fp8Template(t) || Fp4Template(t); }
@@ -208,7 +208,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   const bool glu = tmpl == Template::kFp8GluGemm || tmpl == Template::kFp4GluGemm;
   const bool add = tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd ||
                    tmpl == Template::kVectorAdd;
-  const bool relu2 = tmpl == Template::kVectorRelu2;
+  const bool relu2 = tmpl == Template::kVectorRelu2 || tmpl == Template::kFp4GemmRelu2;
   const bool hc_mix = tmpl == Template::kDequantGemmHcMix;
   if (glu || add) {
     // XM4: (w, gate, up[, b]) and (w, x, b).
@@ -314,8 +314,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   }
 
   const bool bf16_y_cutlass = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
-                               tmpl == Template::kFp4GemmAdd || tmpl == Template::kFp4GluGemm ||
-                               tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
+                               tmpl == Template::kFp4GemmAdd || tmpl == Template::kFp4GemmRelu2 ||
+                               tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8Gemm ||
+                               tmpl == Template::kPreparedFp8Gemm) &&
                               y.desc.format.encoding == format::Encoding::kBF16;
   const bool bf16_y_dequant = (tmpl == Template::kDequantGemm || hc_mix) &&
                               y.desc.format.encoding == format::Encoding::kBF16 &&
@@ -848,7 +849,7 @@ class BoundCall final : public BoundSelectedCall {
           p.scratch_bytes = workspace_.bytes;
           p.vector_path = vector_path_;
           p.bf16_input_truncation = g.bf16_input_truncation;
-          p.relu2 = g.tmpl == Template::kVectorRelu2;
+          p.relu2 = g.tmpl == Template::kVectorRelu2 || g.tmpl == Template::kFp4GemmRelu2;
           p.allow_fp8_inputs = g.allow_fp8_inputs;
           p.require_fp8_inputs = g.require_fp8_inputs;
           // XM4's one batch (ShapeSingle): the GLU's up and the residual.
@@ -1253,7 +1254,8 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp4Template(g->tmpl))
       return Fp4GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref),
                             g->tmpl == Template::kPreparedFp4Gemm, g->y_type == StorageType::kBF16,
-                            g->c.ref && g->c.type == StorageType::kBF16);
+                            g->c.ref && g->c.type == StorageType::kBF16,
+                            g->tmpl == Template::kFp4GemmRelu2);
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.

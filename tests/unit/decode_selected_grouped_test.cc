@@ -92,7 +92,9 @@ TEST(DecodeSelectedGrouped, StackedPaddedExpertsRetainEveryPhysicalPart) {
   std::size_t expected = 1U;
   for (std::size_t id = 0; id != static_cast<std::size_t>(de::DecoderId::kCount); ++id) {
     const auto decoder = static_cast<de::DecoderId>(id);
-    if (decoder == de::DecoderId::kExl3Ring) continue;
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows ||
+        decoder == de::DecoderId::kFitqTiles)
+      continue;
     expected += 1U;
     expected += de::GroupedVectorRows(decoder, 2048U) != 0;
   }
@@ -524,7 +526,9 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
   constexpr auto count = static_cast<std::size_t>(de::DecoderId::kCount);
   for (std::size_t index = 0; index < 2 * count; ++index) {
     const auto decoder = static_cast<de::DecoderId>(index % count);
-    if (decoder == de::DecoderId::kExl3Ring) continue;
+    if (decoder == de::DecoderId::kExl3Ring || decoder == de::DecoderId::kFitqRows ||
+        decoder == de::DecoderId::kFitqTiles)
+      continue;
     const bool native = index >= count;
     SCOPED_TRACE(native ? "native packed experts" : "pitched raw parts");
     SCOPED_TRACE(de::DecoderName(decoder));

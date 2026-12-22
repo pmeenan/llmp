@@ -380,7 +380,7 @@ TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
   EXPECT_TRUE(accepts(kGlu, 16384, 128));
   EXPECT_TRUE(accepts(kGlu, 14336, 128));  // unlocked via kGluOnePassMinK
   EXPECT_TRUE(accepts(kGlu, 16320, 8192));
-  EXPECT_FALSE(accepts(kGlu, 448, 128));   // below kGluOnePassMinK (512)
+  EXPECT_FALSE(accepts(kGlu, 448, 128));  // below kGluOnePassMinK (512)
   EXPECT_TRUE(accepts(kGlu, 32768, 8192));
   EXPECT_FALSE(accepts(kGlu, 32832, 512));
   // The residual form matches the plain form's long-K rule (one-pass
@@ -1068,6 +1068,81 @@ TEST_F(Fp4GemmTest, Bf16ResidualMatchesF32Reference) {
     p.c_bf16 = c_b + 1;
     EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "misaligned c_bf16";
   }
+}
+
+TEST_F(Fp4GemmTest, Fp4GemmRelu2MatchesF32Reference) {
+  if (!fp4::Available()) GTEST_SKIP() << "device lacks kHwFp4 / block-scaled MMA";
+  std::mt19937 rng(173);
+  constexpr std::uint64_t k = 1024;
+  constexpr std::uint64_t n = 256;
+  const DeviceWeight w = Weight(k, n, 1, rng);
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{65}}) {
+    SCOPED_TRACE(std::format("fp4_gemm_relu2 rows {}", r));
+    const float* x = Upload(Values(k * r, rng));
+    const std::uint64_t need_plain = decode::Fp4GemmScratch(k, n, r, false, false, false, false);
+    const std::uint64_t need_f32 =
+        decode::Fp4GemmScratch(k, n, r, false, false, false, false, true);
+    const std::uint64_t need_bf16 =
+        decode::Fp4GemmScratch(k, n, r, false, false, true, false, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(std::max({need_plain, need_f32, need_bf16})));
+    float* y_plain = reinterpret_cast<float*>(Allocate(n * r * 4));
+    float* y_relu2 = reinterpret_cast<float*>(Allocate(n * r * 4));
+    std::uint16_t* y_bf16 = reinterpret_cast<std::uint16_t*>(Allocate(n * r * 2));
+    decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                      .outputs = n,
+                      .x = x,
+                      .rows = r,
+                      .x_stride = k,
+                      .y = y_plain,
+                      .y_stride = n,
+                      .scratch = scratch,
+                      .scratch_bytes = need_plain};
+    ASSERT_TRUE(decode::RunFp4Gemm(p, nullptr).has_value());
+
+    p.y = y_relu2;
+    p.relu2 = true;
+    p.scratch_bytes = need_f32;
+    const auto rf = decode::RunFp4Gemm(p, nullptr);
+    ASSERT_TRUE(rf.has_value()) << rf.error();
+
+    p.y = nullptr;
+    p.y_bf16 = y_bf16;
+    p.scratch_bytes = need_bf16;
+    const auto rb = decode::RunFp4Gemm(p, nullptr);
+    ASSERT_TRUE(rb.has_value()) << rb.error();
+
+    const auto plain = Get<float>(y_plain, n * r);
+    const auto got_f32 = Get<float>(y_relu2, n * r);
+    const auto got_bf16 = Get<std::uint16_t>(y_bf16, n * r);
+    std::vector<float> ref_f32(plain.size());
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+      const float v = plain[i] > 0.0f ? plain[i] : 0.0f;
+      ref_f32[i] = v * v;
+      EXPECT_EQ(got_bf16[i], FloatToBf16Rne(ref_f32[i])) << "bf16 relu2 mismatch at " << i;
+    }
+    EXPECT_TRUE(BitEqual(got_f32, ref_f32));
+  }
+  // Residual + relu2 is refused.
+  EXPECT_EQ(fp4::Workspace(65, static_cast<int>(n), static_cast<int>(k), true, false, false, true),
+            0U);
+  const float* x = Upload(Values(k * 65, rng));
+  const float* c = Upload(Values(n * 65, rng));
+  float* y = reinterpret_cast<float*>(Allocate(n * 65 * 4));
+  const std::uint64_t need = decode::Fp4GemmScratch(k, n, 65, true, false, false, false, false);
+  void* scratch = reinterpret_cast<void*>(Allocate(need));
+  decode::Product bad{.weight = {.format = w.format, .parts = w.parts},
+                      .outputs = n,
+                      .x = x,
+                      .rows = 65,
+                      .x_stride = k,
+                      .y = y,
+                      .y_stride = n,
+                      .scratch = scratch,
+                      .scratch_bytes = need};
+  bad.c = c;
+  bad.c_stride = n;
+  bad.relu2 = true;
+  EXPECT_FALSE(decode::RunFp4Gemm(bad, nullptr).has_value());
 }
 
 }  // namespace

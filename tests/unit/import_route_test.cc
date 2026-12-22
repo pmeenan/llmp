@@ -274,7 +274,8 @@ TEST(ImportRouteTest, ScaleAtomsSwizzleWholeBandsLosslessly) {
   std::vector<std::byte> workspace(65536);
   for (const std::size_t chunk : {1U, 3U, 37U, 1536U, 4096U})
     Check(*plan, source, expected, chunk, workspace);
-  // Whole 128-row atoms of a multiple of 4 scales only; two bands of workspace.
+  // Whole 128-row output atoms of a multiple of 4 scales; padded whole
+  // inputs require a multiple of 64 rows (matching NVFP4 relayout).
   EXPECT_FALSE(PartRoutePlan::ScaleAtoms(100, 12));
   EXPECT_FALSE(PartRoutePlan::ScaleAtoms(128, 6));
   EXPECT_FALSE(PartRoutePlan::ScaleAtoms(0, 4));
@@ -286,6 +287,48 @@ TEST(ImportRouteTest, ScaleAtomsSwizzleWholeBandsLosslessly) {
   EXPECT_EQ(plan->workspace_bytes(), 2 * 128 * kBlocks);
   EXPECT_FALSE(plan->Start(std::span(workspace).first(2 * 128 * kBlocks - 1)));
   EXPECT_TRUE(plan->Start(std::span(workspace).first(2 * 128 * kBlocks)));
+}
+
+TEST(ImportRouteTest, ScaleAtomsPadPartialTrailingBandWithZeros) {
+  constexpr std::uint64_t kRows = 192, kPadded = 256, kBlocks = 12;
+  std::vector<std::byte> source(kRows * kBlocks);
+  for (std::size_t i = 0; i < source.size(); ++i)
+    source[i] = static_cast<std::byte>((i * 131 + 11) % 251);
+  std::vector<std::byte> expected(kPadded * kBlocks, std::byte{0});
+  for (std::uint64_t r = 0; r < kRows; ++r)
+    for (std::uint64_t b = 0; b < kBlocks; ++b)
+      expected[format::ScaleAtomOffset(r, b, kBlocks)] = source[(r * kBlocks) + b];
+  auto plan = PartRoutePlan::ScaleAtoms(kRows, kBlocks);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->input_bytes(), source.size());
+  EXPECT_EQ(plan->output_bytes(), expected.size());
+  std::vector<std::byte> workspace(65536);
+  for (const std::size_t chunk : {1U, 37U, 1536U, 4096U})
+    Check(*plan, source, expected, chunk, workspace);
+}
+
+TEST(ImportRouteTest, ScaleAtomsPadsEachExpertIndependently) {
+  constexpr std::uint64_t kRows = 192, kPadded = 256, kBlocks = 12, kExperts = 3;
+  std::vector<std::byte> source(kExperts * kRows * kBlocks);
+  for (std::size_t i = 0; i < source.size(); ++i)
+    source[i] = static_cast<std::byte>((i * 97 + 19) % 251);
+  std::vector<std::byte> expected(kExperts * kPadded * kBlocks, std::byte{0});
+  for (std::uint64_t e = 0; e < kExperts; ++e) {
+    const std::uint64_t src_base = e * kRows * kBlocks;
+    const std::uint64_t dst_base = e * kPadded * kBlocks;
+    for (std::uint64_t r = 0; r < kRows; ++r)
+      for (std::uint64_t b = 0; b < kBlocks; ++b)
+        expected[dst_base + format::ScaleAtomOffset(r, b, kBlocks)] =
+            source[src_base + (r * kBlocks) + b];
+  }
+  auto plan = PartRoutePlan::ScaleAtoms(kRows, kBlocks, 0, 0, kExperts);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->input_bytes(), source.size());
+  EXPECT_EQ(plan->output_bytes(), expected.size());
+  EXPECT_EQ(plan->span(), expected.size());
+  std::vector<std::byte> workspace(65536);
+  for (const std::size_t chunk : {1U, 37U, 1536U, 4096U})
+    Check(*plan, source, expected, chunk, workspace);
 }
 
 // Two stacked half-atom halves (e.g. gate + up of 704 rows each -> 1408 rows =
