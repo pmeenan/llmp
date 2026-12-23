@@ -2056,8 +2056,18 @@ TEST(IrTest, ConcatSupportsDenseAndGgmlBlocks) {
 }
 
 TEST(IrTest, ConcatKeepsItsExistingLayoutDomain) {
-  for (const auto layout :
-       {Layout::kGgmlNvfp4Blocks, Layout::kSplit, Layout::kRowInterleaved, Layout::kScaleAtoms}) {
+  {
+    Builder b;
+    const format::TensorFormat f{.encoding = Encoding::kNvfp4,
+                                 .layout = Layout::kGgmlNvfp4Blocks,
+                                 .shape = ShapeOf({128, 3})};
+    const auto x = b.Input(f);
+    const auto y = b.Input(f);
+    ASSERT_TRUE(b.ok()) << b.error()->detail;
+    b.Concat(x, y, 1);
+    EXPECT_TRUE(b.ok()) << b.error()->detail;
+  }
+  for (const auto layout : {Layout::kSplit, Layout::kRowInterleaved, Layout::kScaleAtoms}) {
     Builder b;
     const format::TensorFormat f{
         .encoding = Encoding::kNvfp4, .layout = layout, .shape = ShapeOf({128, 3})};

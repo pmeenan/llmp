@@ -8097,8 +8097,9 @@ bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
   return valid_geom && src->memory->view_offset % cell_stride == 0;
 }
 bool AcceptsQuantStore(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
   const auto* dst = Operand(q, 0);
-  if (!Built(q) || dst == nullptr) return false;
+  if (dst == nullptr) return q.k >= 32;
   const bool nvfp4 = dst->encoding == Encoding::kNvfp4;
   if (nvfp4 != (dst->layout == Layout::kGgmlNvfp4Blocks)) return false;
   return nvfp4 ? (q.k >= 64 && q.k % 64 == 0) : (q.k >= 32);
@@ -8109,8 +8110,8 @@ bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {
     return false;
   const auto r = ParamsOf<ir::RopeParams>(q);
   const ex::OperandFormat* freq = Operand(q, 4);
-  return r && !r->llama3 && !r->yarn_unrounded && r->ext_factor >= 0.0F &&
-         r->rotated_dims == UINT32_MAX && AcceptsQuantStore(q) &&
+  return Built(q) && q.k >= 32 && r && !r->llama3 && !r->yarn_unrounded && r->ext_factor >= 0.0F &&
+         r->rotated_dims == UINT32_MAX &&
          (freq == nullptr || (freq->encoding == Encoding::kF32 && freq->layout == Layout::kDense));
 }
 // ggml.rope_set_rows.fused (RopeSetRowsFusionAt): NEOX into F16 rows.
