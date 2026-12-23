@@ -350,6 +350,8 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
            "clef-2",
            "nemotron-3.5-decision-8b-bf16",
            "nemotron-3.5-decision-8b-nvfp4",
+           "muse-glimmer-1.5-30b-q4_k",
+           "dflash2-muse-glimmer-1.5-30b-q4_k",
        }) {
     const rt::Approval* entry = rt::FindApprovalNamed(name);
     ASSERT_NE(entry, nullptr) << name;

@@ -261,9 +261,11 @@ bool AffineDensePipeFeatures(const execution::OperandFormat& w, std::uint32_t fe
 // over main's c512/c2048 distances); the Q35-DQ re-gate (docs/experiments/m35-q35dq)
 // bounds it by main's own spread over nine runs on fresh rows (kGgmlNvfp4DequantGemm).
 constexpr bool kGgmlNvfp4DequantGemm = true;
+bool FracQ4W4A8PipeFeatures(const execution::OperandFormat& w, std::uint32_t features);
 ir::ProductArithmetic DequantGemmArithmetic(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  if (!w || w->params.f16_activations || w->encoding == Encoding::kFp8Scaled)
+  if (!w || w->params.f16_activations || w->encoding == Encoding::kFp8Scaled ||
+      FracQ4W4A8PipeFeatures(*w, q.features))
     return ir::ProductArithmetic::kImplementation;
   return ir::ProductArithmetic::kBf16F32;
 }
@@ -332,12 +334,22 @@ bool AcceptsDequantGemmImpl(const execution::CapabilityQuery& q, std::uint64_t n
       (q.features & execution::kHwFp4) == 0U && w->encoding == Encoding::kNvfp4 &&
       (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
       !w->params.f16_activations && (w->ne[0] == 0 || (w->ne[0] % 64) == 0);
+  const bool frac_q4_w4a8_pipe =
+      w != nullptr &&
+      CompiledFor(q.arch, execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a) &&
+      FracQ4W4A8PipeFeatures(*w, q.features);
+  const bool frac_q4_bf16_pipe = w != nullptr && w->params.fractional_offset &&
+                                 !w->params.i8_inputs && AffineDensePipeFeatures(*w, q.features);
   constexpr std::uint64_t kNvfp4Bf16PipeMinRows = 32;
-  const std::uint64_t min_rows = nvfp4_bf16_pipe ? kNvfp4Bf16PipeMinRows : non_pipe_min_rows;
+  constexpr std::uint64_t kFracQ4PipeMinRows = kMaxVectorRows + 1U;
+  const std::uint64_t min_rows = (frac_q4_w4a8_pipe || frac_q4_bf16_pipe) ? kFracQ4PipeMinRows
+                                 : nvfp4_bf16_pipe                        ? kNvfp4Bf16PipeMinRows
+                                                                          : non_pipe_min_rows;
   const bool bf16_y_ok =
       w != nullptr && ((w->encoding == Encoding::kAffine &&
                         (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
-                        !w->params.f16_activations && !w->params.tensor_scale && has_bf16_mma) ||
+                        !w->params.f16_activations && !w->params.i8_inputs &&
+                        !w->params.tensor_scale && has_bf16_mma) ||
                        (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm &&
                         has_bf16_mma && !w->params.f16_activations) ||
                        (has_bf16_mma && w->encoding == Encoding::kNvfp4 &&
@@ -346,6 +358,7 @@ bool AcceptsDequantGemmImpl(const execution::CapabilityQuery& q, std::uint64_t n
                         (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
+  if (frac_q4_w4a8_pipe && bf16_io) return false;
   if (!bf16_io && q.rows < min_rows) return false;
   if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
   if (bf16_io) {
@@ -404,10 +417,21 @@ bool AcceptsDequantGemmGluImpl(const execution::CapabilityQuery& q, std::uint64_
            (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
            !w.params.f16_activations && (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
   };
-  const bool is_bf16_pipe =
-      AffineDensePipeFeatures(*gate, q.features) && AffineDensePipeFeatures(*up, q.features);
-  const bool is_f16_zp_pipe =
-      q.rows >= 64 && gate->layout == up->layout && f16_zp_pipe(*gate) && f16_zp_pipe(*up);
+  const std::uint64_t bf16_pipe_min_rows =
+      (gate->params.fractional_offset && !gate->params.i8_inputs && up->params.fractional_offset &&
+       !up->params.i8_inputs)
+          ? (kMaxVectorRows + 1U)
+          : fp8_min_rows;
+  const bool is_bf16_pipe = q.rows >= bf16_pipe_min_rows &&
+                            AffineDensePipeFeatures(*gate, q.features) &&
+                            AffineDensePipeFeatures(*up, q.features);
+  const bool is_f16_zp_pipe = q.rows >= fp8_min_rows && gate->layout == up->layout &&
+                              f16_zp_pipe(*gate) && f16_zp_pipe(*up);
+  const bool is_frac_q4_w4a8_pipe =
+      q.rows > kMaxVectorRows &&
+      CompiledFor(q.arch, execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a) &&
+      gate->layout == up->layout && FracQ4W4A8PipeFeatures(*gate, q.features) &&
+      FracQ4W4A8PipeFeatures(*up, q.features);
   const bool is_nvfp4_pipe =
       q.rows >= 32 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
@@ -415,22 +439,29 @@ bool AcceptsDequantGemmGluImpl(const execution::CapabilityQuery& q, std::uint64_
       q.rows >= fp8_min_rows && Fp8Sm86DequantPipeFits(*gate) && Fp8Sm86DequantPipeFits(*up) &&
       gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
-  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe && !is_nvfp4_pipe) return false;
+  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_frac_q4_w4a8_pipe && !is_fp8_sm86_pipe &&
+      !is_nvfp4_pipe)
+    return false;
   if (!is_nvfp4_pipe && (gate->params.tensor_scale || up->params.tensor_scale)) return false;
   if (!is_nvfp4_pipe &&
       (gate->params.group != up->params.group || gate->params.scale != up->params.scale))
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
-  if (is_f16_zp_pipe && (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16))) return false;
+  if ((is_f16_zp_pipe || is_frac_q4_w4a8_pipe) &&
+      (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16)))
+    return false;
   if (is_fp8_sm86_pipe && bf16_y) return false;
   if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
   if (q.params.size() >= sizeof(ir::GluParams)) {
     ir::GluParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
-    if (p.swapped ||
-        (p.kind != ir::GluKind::kSwiGlu && !(is_nvfp4_pipe && (p.kind == ir::GluKind::kGeGluErf ||
-                                                               p.kind == ir::GluKind::kGeGluTanh))))
-      return false;
+    const bool extra_glu =
+        (is_nvfp4_pipe &&
+         (p.kind == ir::GluKind::kGeGluErf || p.kind == ir::GluKind::kGeGluTanh)) ||
+        (is_frac_q4_w4a8_pipe &&
+         (p.kind == ir::GluKind::kGeGluErf || p.kind == ir::GluKind::kGeGluTanh ||
+          (p.kind == ir::GluKind::kSwiGluClamp && std::isfinite(p.limit) && p.limit > 0.0F)));
+    if (p.swapped || (p.kind != ir::GluKind::kSwiGlu && !extra_glu)) return false;
     if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
         !(p.arithmetic == ir::ProductArithmetic::kBf16F32 &&
           (is_bf16_pipe || is_nvfp4_pipe || is_fp8_sm86_pipe)))
@@ -793,11 +824,12 @@ bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
 // Fp8PreparedBytes) and NVFP4 (NV4P, kFp4Gemm, ir::Fp4PreparedBytes).
 template <std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t), const std::string_view* Option>
 bool AcceptsPrepareRows(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || (Option != nullptr && !CompiledForBlockScaledMma(q.arch)) ||
-      Bytes(q.k, q.rows) == 0 ||
-      (Option != nullptr &&
-       (!q.policy.options || !std::ranges::contains(*q.policy.options, *Option))))
-    return false;
+  if (!CompiledFor(q.arch) || Bytes(q.k, q.rows) == 0) return false;
+  if constexpr (Option != nullptr) {
+    if (!CompiledForBlockScaledMma(q.arch) || !q.policy.options ||
+        !std::ranges::contains(*q.policy.options, *Option))
+      return false;
+  }
   const auto* x = Operand(q, 0);
   const auto* y = Operand(q, execution::kOutputOperand);
   if (x == nullptr || x->ne[0] == 0) return true;  // shape-only query
@@ -945,7 +977,7 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   const bool bf16_x = x != nullptr && x->encoding == Encoding::kBF16;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (bf16_x || bf16_y) {
-    if (!bf16_x || q.op != ir::Primitive(ir::Op::kMatMul) || !w ||
+    if (!bf16_x || q.op != ir::Primitive(ir::Op::kMatMul) || !w || w->params.fractional_offset ||
         !AffineDensePipeFeatures(*w, q.features) ||
         (w->params.group != 32 && w->params.group != 64) ||
         w->params.scale != format::AffineScale::kBF16 || q.rows < 1 || q.rows > 4 ||
@@ -1130,7 +1162,7 @@ bool AcceptsAffineVectorAdd(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   if (q.rows > 1 && w != nullptr && w->ne[0] != 0 && w->encoding == Encoding::kAffine &&
       w->layout == Layout::kSplit && !w->params.f16_activations && !w->params.zero_point &&
-      w->params.bits == 4) {
+      !w->params.fractional_offset && w->params.bits == 4) {
     return false;
   }
   return AcceptsVectorAdd<&AcceptsVector>(q);
@@ -1246,9 +1278,9 @@ bool AcceptsPreparedI16Glu(const execution::CapabilityQuery& q) {
 }
 
 bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || q.arch < 80 || q.row_invariant || q.rows == 0 || q.rows > 4 ||
-      (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows) || q.k == 0 ||
-      q.k >= (1ULL << 30) || (q.k % 512U) != 0U)
+  if (!CompiledFor(q.arch) || q.arch < 80 || q.row_invariant || q.rows == 0 ||
+      q.rows > kMaxVectorRows || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows) ||
+      q.k == 0 || q.k >= (1ULL << 30) || (q.k % 512U) != 0U)
     return false;
   // Operands: w0..w_{m-1}, x, then outputs y0..y_{m-1} (operand >= kOutputOperand).
   std::uint8_t num_projs = 0;
@@ -1262,6 +1294,8 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   const auto* x = Operand(q, num_projs);
   const auto* w0 = Operand(q, 0);
   if (!w0 || !x || !w0->memory || !x->memory) return false;
+  const std::uint64_t max_multi_rows = w0->params.fractional_offset ? kMaxVectorRows : 4U;
+  if (q.rows > max_multi_rows) return false;
   if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x) ||
       x->ne[0] != q.k || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1)
     return false;
@@ -1273,10 +1307,21 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
                         w0->params.scale == format::AffineScale::kF32;
   if (w0->encoding != Encoding::kAffine ||
       (w0->layout != Layout::kSplit && w0->layout != Layout::kPermutedSplit) ||
-      w0->params.bits != 4 || w0->params.fractional_offset || !ok_group(w0->params.group) ||
-      !ok_scale || (q.k % w0->params.group) != 0U || !WeightReadable(*w0) || w0->ne[0] != q.k ||
+      w0->params.bits != 4 || !ok_group(w0->params.group) || !ok_scale ||
+      (q.k % w0->params.group) != 0U || !WeightReadable(*w0) || w0->ne[0] != q.k ||
       w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 || w0->ne[3] != 1)
     return false;
+  if (w0->params.fractional_offset) {
+    if (w0->params.i8_inputs) {
+      if (w0->layout != Layout::kSplit || w0->params.group != 256U ||
+          w0->params.scale != format::AffineScale::kF16 || w0->params.zero_point ||
+          w0->params.f16_activations || w0->params.tensor_scale ||
+          (q.features & execution::kDp4a) == 0U)
+        return false;
+    } else if ((q.features & execution::kF16Mma) == 0U) {
+      return false;
+    }
+  }
   ir::ProductArithmetic arith = ir::ProductArithmetic::kImplementation;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
@@ -1284,20 +1329,22 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
     if (p.hint != ir::ProductHint::kNone) return false;
     arith = p.arithmetic;
     if (p.arithmetic == ir::ProductArithmetic::kBf16F32) {
-      if (w0->params.f16_activations || w0->params.zero_point) return false;
+      if (w0->params.f16_activations || w0->params.zero_point || w0->params.fractional_offset)
+        return false;
     } else if (p.arithmetic != ir::ProductArithmetic::kImplementation) {
       return false;
     }
   }
   if ((w0->params.group == 32U || w0->params.group == 64U) &&
       (arith != ir::ProductArithmetic::kBf16F32 || w0->params.f16_activations ||
-       w0->params.zero_point))
+       w0->params.zero_point || w0->params.fractional_offset))
     return false;
   for (std::uint8_t i = 1; i < num_projs; ++i) {
     const auto* wi = Operand(q, i);
     if (!wi || !wi->memory || wi->encoding != Encoding::kAffine || wi->layout != w0->layout ||
-        wi->params.bits != 4 || wi->params.fractional_offset ||
-        wi->params.group != w0->params.group || wi->params.zero_point != w0->params.zero_point ||
+        wi->params.bits != 4 || wi->params.fractional_offset != w0->params.fractional_offset ||
+        wi->params.i8_inputs != w0->params.i8_inputs || wi->params.group != w0->params.group ||
+        wi->params.zero_point != w0->params.zero_point ||
         wi->params.f16_activations != w0->params.f16_activations ||
         wi->params.scale != w0->params.scale || !WeightReadable(*wi) || wi->ne[0] != q.k ||
         wi->ne[1] == 0 || wi->ne[1] >= (1ULL << 31) || wi->ne[2] != 1 || wi->ne[3] != 1)
@@ -1326,6 +1373,14 @@ bool AcceptsRows(const execution::CapabilityQuery& q) {
          (!out || out->ne[0] == 0 ||
           out->ne == std::array{w->ne[0], ids->ne[0], ids->ne[1], ids->ne[2]});
 }
+bool FracQ4W4A8PipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
+  constexpr std::uint32_t kNeeds = execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a;
+  return (features & kNeeds) == kNeeds && w.encoding == Encoding::kAffine &&
+         w.layout == Layout::kSplit && w.params.bits == 4 && w.params.group == 256 &&
+         w.params.scale == format::AffineScale::kF16 && !w.params.zero_point &&
+         !w.params.f16_activations && w.params.fractional_offset && w.params.i8_inputs &&
+         !w.params.tensor_scale && (w.ne[0] == 0 || (w.ne[0] % 256) == 0);
+}
 bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kAffine &&
          w.layout == Layout::kSplit && !w.params.f16_activations && !w.params.zero_point &&
@@ -1335,7 +1390,11 @@ bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t 
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
 }
 bool AffineDensePipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
-  return w.params.bits == 4 && AffineGroupedPipeFeatures(w, features);
+  return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kAffine &&
+         w.layout == Layout::kSplit && w.params.bits == 4 && !w.params.f16_activations &&
+         !w.params.zero_point && !w.params.i8_inputs && !w.params.signed_codes &&
+         (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
+         (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
 }
 bool Nvfp4GroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kNvfp4 &&
@@ -2278,7 +2337,7 @@ Implementation Declaration(const Declared& d) {
     case Template::kVectorMulti:
       c.op = operation = ir::Fused(ir::FusedKind::kPreparedProducts);
       c.row_invariant = false;
-      c.shape.max_rows = 4;
+      c.shape.max_rows = kMaxVectorRows;
       c.shape.k_multiple = 512;
       c.accepts = &AcceptsVectorMulti;
       c.priority = 4;
@@ -2359,17 +2418,26 @@ Implementation Declaration(const Declared& d) {
       c.accepts = &AcceptsDequantGemm;
       c.product_arithmetic = &DequantGemmArithmetic;
       c.expansion = execution::Expansion::kTransientWorkspace;
+      c.expands = +[](const execution::CapabilityQuery& q) {
+        const auto* w = Operand(q, 0);
+        return !(w != nullptr && FracQ4W4A8PipeFeatures(*w, q.features));
+      };
       c.row_invariant = false;
       c.priority = 4;
       break;
     case Template::kDequantGemmGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulGlu);
       c.fusion_needs_measurement = false;
-      c.shape.min_rows = kDequantGemmMinRows;
+      c.shape.min_rows =
+          d.bound.gate == DecoderId::kAffineSplit ? (kMaxVectorRows + 1U) : kDequantGemmMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.accepts = &AcceptsDequantGemmGlu;
       c.product_arithmetic = &DequantGemmArithmetic;
       c.expansion = execution::Expansion::kTransientWorkspace;
+      c.expands = +[](const execution::CapabilityQuery& q) {
+        const auto* w = Operand(q, 0);
+        return !(w != nullptr && FracQ4W4A8PipeFeatures(*w, q.features));
+      };
       c.row_invariant = false;
       c.priority = 5;
       if (d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) {

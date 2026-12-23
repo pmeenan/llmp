@@ -33,6 +33,10 @@ Status LaunchAffineMatrix(const Args& a, Stream stream) {
   if constexpr (kMma) {
     if ((a.w.scale_type & kAffineF16Tiles) != 0)
       return LaunchMatrix<AffineSplitF16, true>(a, stream);
+    if (FracQ4G256W4A8Fits(a.w) && a.x != nullptr && a.y != nullptr && a.x_bf16 == nullptr &&
+        a.y_bf16 == nullptr && AffineDeviceHas(execution::kDp4a)) {
+      return LaunchFracQ4G256W4A8(a, stream);
+    }
     if (a.rows >= 128U && a.outputs >= 1U && a.w.k >= 128U && AffineDensePipeBf16Fits(a.w) &&
         a.x != nullptr && ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U) &&
         // BF16 mma.sync, staged with cp.async (both arrive with kBf16Mma).
@@ -231,7 +235,9 @@ __device__ __forceinline__ AffineGroupValues AffineGroupOf(const Operand& p, Aff
                                        : ((g & 1U) != 0 ? (b.extra >> 4U) & 15U : b.extra & 15U);
   } else if (p.biases != nullptr) {
     centre_int = 8U;
-    v.o = fmaf(8.0f, v.s, AffineScalar(b.extra, elem));
+    const float raw_b = AffineScalar(b.extra, elem);
+    v.o = ((p.scale_type & kAffineFractionalOffset) != 0U) ? ((raw_b + 8.0f) * v.s)
+                                                           : fmaf(8.0f, v.s, raw_b);
   }
   // Exact in F16: 1024.0f is 0x6400 (ULP = 1.0f), so 1024 + c for c in [0, 15]
   // is 0x6400 | c in each lane.
@@ -3654,7 +3660,7 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
 }
 
 bool AffineOffset(const Operand& p) {
-  return (p.scale_type & kAffineZeroPoint) == 0 && (p.scale_type & kAffineFractionalOffset) == 0 &&
+  return (p.scale_type & kAffineZeroPoint) == 0 && (p.scale_type & kAffineI8Inputs) == 0 &&
          p.biases != nullptr;
 }
 
@@ -10339,73 +10345,1344 @@ Status LaunchAffineBf16IoVec(const Args& a, cudaStream_t s) {
   return Launched("llmp.decode.affine_bf16_io_vec");
 }
 
-// Dynamic per-token symmetric INT8 activation quantization + W4A8 dp4a GEMV
-// for fractional_q4 (4-bit affine, group 256, F16 scale & fractional offset,
+// Dynamic per-token symmetric INT8 activation quantization + vectorized multi-row
+// dp4a and pipelined cp.async m16n8k32.s8 INT8 Tensor-Core kernels for
+// fractional_q4 W4A8 (4-bit affine, group 256, F16 scale & fractional offset,
 // decoded as (q + offset) * scale; matches qat_quantization_spec.json).
-// Activation bytes are packed per 8 elements into (even_4, odd_4) int8x4 words
-// so each weight uint32_t needs only (w & 0x0F0F0F0F) and ((w >> 4) & 0x0F0F0F0F).
+// Activation bytes are packed per 8 elements into (even_4, odd_4) int8x4 words,
+// allowing aligned 16B uint4 dp4a loads AND 3-op SWAR signed-nibble unpacking
+// (((w >> shift) & 0x0F0F0F0F) + 0x78787878) ^ 0x80808080 into m16n8k32.s8 with
+// bit-exact integer recovery dot_u4 = dot_s8 + (sum_xq << 3).
+
+inline constexpr int kFq4MmaBN = 128;
+inline constexpr int kFq4MmaBK = 64;
+inline constexpr int kFq4MmaBBytes = kFq4MmaBK / 2;  // 32B/row of 4-bit codes
+
+__device__ __forceinline__ float FracQ4AccumGroup(float acc, float sg, float og, float sx,
+                                                  std::int32_t dot_u4, std::int32_t sum_xq) {
+  const float term = __fmaf_rn(og, __int2float_rn(sum_xq), __int2float_rn(dot_u4));
+  return __fmaf_rn(__fmul_rn(sg, sx), term, acc);
+}
+
+__device__ __forceinline__ uint4 LoadFracQ4U4(const std::uint8_t* ptr, bool aligned16) {
+  if (aligned16) return __ldg(reinterpret_cast<const uint4*>(ptr));
+  const uint2 lo = __ldg(reinterpret_cast<const uint2*>(ptr));
+  const uint2 hi = __ldg(reinterpret_cast<const uint2*>(ptr + 8U));
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ std::int32_t FracQ4Dp4a32(uint4 w, uint4 xp0, uint4 xp1) {
+  std::int32_t d = 0;
+  d = __dp4a(static_cast<int>(w.x & 0x0F0F0F0FU), static_cast<int>(xp0.x), d);
+  d = __dp4a(static_cast<int>((w.x >> 4U) & 0x0F0F0F0FU), static_cast<int>(xp0.y), d);
+  d = __dp4a(static_cast<int>(w.y & 0x0F0F0F0FU), static_cast<int>(xp0.z), d);
+  d = __dp4a(static_cast<int>((w.y >> 4U) & 0x0F0F0F0FU), static_cast<int>(xp0.w), d);
+  d = __dp4a(static_cast<int>(w.z & 0x0F0F0F0FU), static_cast<int>(xp1.x), d);
+  d = __dp4a(static_cast<int>((w.z >> 4U) & 0x0F0F0F0FU), static_cast<int>(xp1.y), d);
+  d = __dp4a(static_cast<int>(w.w & 0x0F0F0F0FU), static_cast<int>(xp1.z), d);
+  d = __dp4a(static_cast<int>((w.w >> 4U) & 0x0F0F0F0FU), static_cast<int>(xp1.w), d);
+  return d;
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void FracQ4MmaS8(int (&d)[4], const std::uint32_t (&a)[4],
+                                            std::uint32_t b0, std::uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ std::uint32_t FracQ4UnpackS8x4(std::uint32_t raw, std::uint32_t shift) {
+  return (((raw >> shift) & 0x0F0F0F0FU) + 0x78787878U) ^ 0x80808080U;
+}
+#endif
+
+__global__ void __launch_bounds__(256)
+    QuantizeFracQ4G256A8Kernel(const float* __restrict__ x, std::uint64_t x_stride,
+                               std::uint32_t rows, std::uint32_t k,
+                               std::int32_t* __restrict__ x_packed_out,
+                               std::int32_t* __restrict__ sum_xq_out, float* __restrict__ sx_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  __shared__ float s_max[8];
+  __shared__ std::uint32_t s_bad[8];
+  __shared__ float s_sx;
+  __shared__ std::uint32_t s_row_bad;
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t num_groups = k >> 8U;
+  const std::uint32_t k_i32 = k >> 2U;
+
+  for (std::uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float* const xr = x + (static_cast<std::uint64_t>(row) * x_stride);
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(xr) & 15U) == 0U;
+    float local_max = 0.0f;
+    bool local_bad = false;
+    if (aligned16) {
+      const auto* const xr4 = reinterpret_cast<const float4*>(xr);
+      for (std::uint32_t i = tid; i < k_i32; i += 256U) {
+        const float4 v = __ldg(xr4 + i);
+        local_bad = local_bad || !(v.x == v.x && v.y == v.y && v.z == v.z && v.w == v.w) ||
+                    isinf(v.x) || isinf(v.y) || isinf(v.z) || isinf(v.w);
+        local_max =
+            fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+      }
+    } else {
+      for (std::uint32_t i = tid; i < k; i += 256U) {
+        const float v = __ldg(xr + i);
+        local_bad = local_bad || !(v == v) || isinf(v);
+        local_max = fmaxf(local_max, fabsf(v));
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, off));
+    }
+    const std::uint32_t wbad = __ballot_sync(0xFFFFFFFFU, local_bad);
+    if (lane == 0U) {
+      s_max[warp] = local_max;
+      s_bad[warp] = wbad;
+    }
+    __syncthreads();
+    if (warp == 0U) {
+      float v = (lane < 8U) ? s_max[lane] : 0.0f;
+      std::uint32_t b = (lane < 8U) ? s_bad[lane] : 0U;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, off));
+        b |= __shfl_xor_sync(0xFFFFFFFFU, b, off);
+      }
+      if (lane == 0U) {
+        if (b != 0U) {
+          s_sx = __uint_as_float((0x7FU << 24U) | (0xC0U << 16U));
+          s_row_bad = 1U;
+        } else {
+          const float raw_s = fmaxf(v / 127.0f, ldexpf(1.0f, -24));
+          s_sx = __half2float(__float2half_rn(raw_s));
+          s_row_bad = 0U;
+        }
+        sx_out[row] = s_sx;
+      }
+    }
+    __syncthreads();
+    const float sx = s_sx;
+    const bool row_bad = s_row_bad != 0U;
+    std::int32_t* const xp_row = x_packed_out + (static_cast<std::uint64_t>(row) * k_i32);
+    std::int32_t* const sum_row = sum_xq_out + (static_cast<std::uint64_t>(row) * num_groups);
+
+    for (std::uint32_t g = warp; g < num_groups; g += 8U) {
+      const std::uint32_t xi = (g << 8U) + (lane << 3U);
+      std::int32_t gsum = 0;
+      std::uint32_t even_u = 0U;
+      std::uint32_t odd_u = 0U;
+      if (!row_bad) {
+        float vals[8];
+        if (aligned16) {
+          const float4 v0 = __ldg(reinterpret_cast<const float4*>(xr + xi));
+          const float4 v1 = __ldg(reinterpret_cast<const float4*>(xr + xi + 4U));
+          vals[0] = v0.x;
+          vals[1] = v0.y;
+          vals[2] = v0.z;
+          vals[3] = v0.w;
+          vals[4] = v1.x;
+          vals[5] = v1.y;
+          vals[6] = v1.z;
+          vals[7] = v1.w;
+        } else {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) vals[j] = __ldg(xr + xi + static_cast<std::uint32_t>(j));
+        }
+        int q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float qf = sx > 0.0f ? rintf(vals[j] / sx) : 0.0f;
+          const int qi = max(-127, min(127, static_cast<int>(qf)));
+          q[j] = qi;
+          gsum += qi;
+        }
+        even_u = (static_cast<std::uint32_t>(q[0] & 0xFF)) |
+                 (static_cast<std::uint32_t>(q[2] & 0xFF) << 8U) |
+                 (static_cast<std::uint32_t>(q[4] & 0xFF) << 16U) |
+                 (static_cast<std::uint32_t>(q[6] & 0xFF) << 24U);
+        odd_u = (static_cast<std::uint32_t>(q[1] & 0xFF)) |
+                (static_cast<std::uint32_t>(q[3] & 0xFF) << 8U) |
+                (static_cast<std::uint32_t>(q[5] & 0xFF) << 16U) |
+                (static_cast<std::uint32_t>(q[7] & 0xFF) << 24U);
+      }
+      *reinterpret_cast<int2*>(xp_row + (g << 6U) + (lane << 1U)) =
+          make_int2(static_cast<int>(even_u), static_cast<int>(odd_u));
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        gsum += __shfl_xor_sync(0xFFFFFFFFU, gsum, off);
+      }
+      if (lane == 0U) sum_row[g] = gsum;
+    }
+    __syncthreads();
+  }
+#else
+  (void)x;
+  (void)x_stride;
+  (void)rows;
+  (void)k;
+  (void)x_packed_out;
+  (void)sum_xq_out;
+  (void)sx_out;
+#endif
+}
+
+template <int kMaxRows, bool kGlu, int kSubWarps>
+__global__ void __launch_bounds__(kSubWarps * 8)
+    FracQ4G256W4A8VecKernel(const Args a, const std::int32_t* __restrict__ x_packed,
+                            const std::int32_t* __restrict__ sum_xq,
+                            const float* __restrict__ sx_in) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int kThreads = kSubWarps * 8;
+  constexpr int kWarps = kThreads / 32;
+  constexpr std::uint32_t kTileGroups = 4U;
+  __shared__ __align__(16) std::uint32_t sm_xp[kMaxRows][kTileGroups * 64U];
+  __shared__ std::int32_t sm_sum[kMaxRows][kTileGroups];
+  __shared__ float sm_sx[kMaxRows];
+  __shared__ std::uint32_t sm_bad[kMaxRows];
+  __shared__ float sm_red[kWarps > 1 ? kWarps : 1];
+  __shared__ std::uint32_t sm_red_bad[kWarps > 1 ? kWarps : 1];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t k = a.w.k;
+  const std::uint32_t num_groups = k >> 8U;
+  const std::uint32_t k_i32 = k >> 2U;
+
+  if (x_packed != nullptr) {
+    if (tid < a.rows) {
+      const float sxv = __ldg(sx_in + tid);
+      sm_sx[tid] = sxv;
+      sm_bad[tid] = !(sxv == sxv) ? 1U : 0U;
+    }
+  } else {
+    for (std::uint32_t r = 0U; r < a.rows; ++r) {
+      const float* const xr = a.x + (static_cast<std::uint64_t>(r) * a.x_stride);
+      float lmax = 0.0f;
+      bool lbad = false;
+      for (std::uint32_t i = tid; i < k; i += static_cast<std::uint32_t>(kThreads)) {
+        const float v = __ldg(xr + i);
+        lbad = lbad || !(v == v) || isinf(v);
+        lmax = fmaxf(lmax, fabsf(v));
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFU, lmax, off));
+      }
+      const std::uint32_t wb = __ballot_sync(0xFFFFFFFFU, lbad);
+      if constexpr (kWarps == 1) {
+        if (tid == 0U) {
+          if (wb != 0U) {
+            sm_sx[r] = __uint_as_float((0x7FU << 24U) | (0xC0U << 16U));
+            sm_bad[r] = 1U;
+          } else {
+            const float raw_s = fmaxf(lmax / 127.0f, ldexpf(1.0f, -24));
+            sm_sx[r] = __half2float(__float2half_rn(raw_s));
+            sm_bad[r] = 0U;
+          }
+        }
+      } else {
+        if (lane == 0U) {
+          sm_red[warp] = lmax;
+          sm_red_bad[warp] = wb;
+        }
+        __syncthreads();
+        if (warp == 0U) {
+          float v = (lane < static_cast<std::uint32_t>(kWarps)) ? sm_red[lane] : 0.0f;
+          std::uint32_t b = (lane < static_cast<std::uint32_t>(kWarps)) ? sm_red_bad[lane] : 0U;
+#pragma unroll
+          for (int off = kWarps / 2; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, off));
+            b |= __shfl_xor_sync(0xFFFFFFFFU, b, off);
+          }
+          if (lane == 0U) {
+            if (b != 0U) {
+              sm_sx[r] = __uint_as_float((0x7FU << 24U) | (0xC0U << 16U));
+              sm_bad[r] = 1U;
+            } else {
+              const float raw_s = fmaxf(v / 127.0f, ldexpf(1.0f, -24));
+              sm_sx[r] = __half2float(__float2half_rn(raw_s));
+              sm_bad[r] = 0U;
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+  __syncthreads();
+
+  const std::uint32_t out_row = (blockIdx.x * static_cast<std::uint32_t>(kSubWarps)) + sub_id;
+  const bool row_active = out_row < a.outputs;
+  const std::uint32_t r_w1 = row_active ? (a.first + out_row) : 0U;
+  const std::uint8_t* const w1_row = a.w.data + (static_cast<std::uint64_t>(r_w1) * a.w.row_bytes);
+  const auto* const s1_row = reinterpret_cast<const unsigned short*>(
+      a.w.scales + (static_cast<std::uint64_t>(r_w1) * a.w.scale_row_bytes));
+  const auto* const o1_row = reinterpret_cast<const unsigned short*>(
+      a.w.biases + (static_cast<std::uint64_t>(r_w1) * a.w.scale_row_bytes));
+  const bool w1_align16 =
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) == 0U;
+
+  const std::uint32_t r_w2 = (kGlu && row_active) ? (a.first2 + out_row) : 0U;
+  const std::uint8_t* const w2_row =
+      kGlu ? (a.w2.data + (static_cast<std::uint64_t>(r_w2) * a.w2.row_bytes)) : nullptr;
+  const auto* const s2_row =
+      kGlu ? reinterpret_cast<const unsigned short*>(
+                 a.w2.scales + (static_cast<std::uint64_t>(r_w2) * a.w2.scale_row_bytes))
+           : nullptr;
+  const auto* const o2_row =
+      kGlu ? reinterpret_cast<const unsigned short*>(
+                 a.w2.biases + (static_cast<std::uint64_t>(r_w2) * a.w2.scale_row_bytes))
+           : nullptr;
+  const bool w2_align16 =
+      kGlu && (((reinterpret_cast<std::uintptr_t>(a.w2.data) | a.w2.row_bytes) & 15U) == 0U);
+
+  float acc1[kMaxRows];
+  float acc2[kGlu ? kMaxRows : 1];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    acc1[r] = 0.0f;
+    if constexpr (kGlu) acc2[r] = 0.0f;
+  }
+
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  for (std::uint32_t g0 = 0U; g0 < num_groups; g0 += kTileGroups) {
+    const std::uint32_t tile_g = min(kTileGroups, num_groups - g0);
+    if (x_packed != nullptr) {
+      const std::uint32_t u4_count = tile_g * 16U;
+      for (std::uint32_t r = 0U; r < a.rows; ++r) {
+        const auto* const src_u4 = reinterpret_cast<const uint4*>(
+            x_packed + (static_cast<std::uint64_t>(r) * k_i32) + (g0 << 6U));
+        auto* const dst_u4 = reinterpret_cast<uint4*>(sm_xp[r]);
+        for (std::uint32_t i = tid; i < u4_count; i += static_cast<std::uint32_t>(kThreads)) {
+          dst_u4[i] = __ldg(src_u4 + i);
+        }
+        if (tid < tile_g) {
+          sm_sum[r][tid] = __ldg(sum_xq + (static_cast<std::uint64_t>(r) * num_groups) + g0 + tid);
+        }
+      }
+    } else {
+      for (std::uint32_t r = 0U; r < a.rows; ++r) {
+        const float* const xr = a.x + (static_cast<std::uint64_t>(r) * a.x_stride);
+        const float sx = sm_sx[r];
+        const bool bad = sm_bad[r] != 0U;
+        for (std::uint32_t gg = warp; gg < tile_g; gg += static_cast<std::uint32_t>(kWarps)) {
+          const std::uint32_t xi = ((g0 + gg) << 8U) + (lane << 3U);
+          std::int32_t gsum = 0;
+          std::uint32_t even_u = 0U;
+          std::uint32_t odd_u = 0U;
+          if (!bad) {
+            int q[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const float v = __ldg(xr + xi + static_cast<std::uint32_t>(j));
+              const float qf = sx > 0.0f ? rintf(v / sx) : 0.0f;
+              const int qi = max(-127, min(127, static_cast<int>(qf)));
+              q[j] = qi;
+              gsum += qi;
+            }
+            even_u = (static_cast<std::uint32_t>(q[0] & 0xFF)) |
+                     (static_cast<std::uint32_t>(q[2] & 0xFF) << 8U) |
+                     (static_cast<std::uint32_t>(q[4] & 0xFF) << 16U) |
+                     (static_cast<std::uint32_t>(q[6] & 0xFF) << 24U);
+            odd_u = (static_cast<std::uint32_t>(q[1] & 0xFF)) |
+                    (static_cast<std::uint32_t>(q[3] & 0xFF) << 8U) |
+                    (static_cast<std::uint32_t>(q[5] & 0xFF) << 16U) |
+                    (static_cast<std::uint32_t>(q[7] & 0xFF) << 24U);
+          }
+          sm_xp[r][(gg << 6U) + (lane << 1U)] = even_u;
+          sm_xp[r][(gg << 6U) + (lane << 1U) + 1U] = odd_u;
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            gsum += __shfl_xor_sync(0xFFFFFFFFU, gsum, off);
+          }
+          if (lane == 0U) sm_sum[r][gg] = gsum;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (row_active) {
+      for (std::uint32_t gg = 0U; gg < tile_g; ++gg) {
+        const std::uint32_t g = g0 + gg;
+        const uint4 w1 = LoadFracQ4U4(
+            w1_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w1_align16);
+        const float sg1 = __half2float(__ushort_as_half(__ldg(s1_row + g)));
+        const float og1 = __half2float(__ushort_as_half(__ldg(o1_row + g)));
+        uint4 w2 = make_uint4(0U, 0U, 0U, 0U);
+        float sg2 = 0.0f;
+        float og2 = 0.0f;
+        if constexpr (kGlu) {
+          w2 = LoadFracQ4U4(w2_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U),
+                            w2_align16);
+          sg2 = __half2float(__ushort_as_half(__ldg(s2_row + g)));
+          og2 = __half2float(__ushort_as_half(__ldg(o2_row + g)));
+        }
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (static_cast<std::uint32_t>(r) < a.rows) {
+            const auto* const xpr = &sm_xp[r][(gg << 6U) + (sub_lane << 3U)];
+            const uint4 xp0 = *reinterpret_cast<const uint4*>(xpr);
+            const uint4 xp1 = *reinterpret_cast<const uint4*>(xpr + 4U);
+            std::int32_t d1 = FracQ4Dp4a32(w1, xp0, xp1);
+            d1 += __shfl_down_sync(sub_mask, d1, 4, 8);
+            d1 += __shfl_down_sync(sub_mask, d1, 2, 8);
+            d1 += __shfl_down_sync(sub_mask, d1, 1, 8);
+            if (sub_lane == 0U) {
+              acc1[r] = FracQ4AccumGroup(acc1[r], sg1, og1, sm_sx[r], d1, sm_sum[r][gg]);
+            }
+            if constexpr (kGlu) {
+              std::int32_t d2 = FracQ4Dp4a32(w2, xp0, xp1);
+              d2 += __shfl_down_sync(sub_mask, d2, 4, 8);
+              d2 += __shfl_down_sync(sub_mask, d2, 2, 8);
+              d2 += __shfl_down_sync(sub_mask, d2, 1, 8);
+              if (sub_lane == 0U) {
+                acc2[r] = FracQ4AccumGroup(acc2[r], sg2, og2, sm_sx[r], d2, sm_sum[r][gg]);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (g0 + kTileGroups < num_groups) __syncthreads();
+  }
+
+  if (row_active && sub_lane == 0U) {
+    const float rs1 = RowScale(a.w, r_w1);
+    const float rs2 = kGlu ? RowScale(a.w2, r_w2) : 1.0f;
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (static_cast<std::uint32_t>(r) < a.rows) {
+        float v = acc1[r] * rs1;
+        if constexpr (kGlu) {
+          v = Glu(a.glu, v, acc2[r] * rs2, a.limit, a.up_limit);
+        } else {
+          if (a.c != nullptr) {
+            v += a.c[(static_cast<std::uint64_t>(r) * a.c_stride) + out_row];
+          }
+          if (a.relu2) {
+            const float p = fmaxf(v, 0.0f);
+            v = p * p;
+          }
+        }
+        a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out_row] = v;
+      }
+    }
+  }
+#else
+  (void)a;
+  (void)x_packed;
+  (void)sum_xq;
+  (void)sx_in;
+#endif
+}
+
+template <int kMaxRows>
+__global__ void __launch_bounds__(128)
+    FracQ4G256W4A8VecMultiKernel(const MultiArgs ma, const std::int32_t* __restrict__ x_packed,
+                                 const std::int32_t* __restrict__ sum_xq,
+                                 const float* __restrict__ sx_in) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int kSubWarps = 16;
+  constexpr int kThreads = 128;
+  constexpr std::uint32_t kTileGroups = 4U;
+  __shared__ __align__(16) std::uint32_t sm_xp[kMaxRows][kTileGroups * 64U];
+  __shared__ std::int32_t sm_sum[kMaxRows][kTileGroups];
+  __shared__ float sm_sx[kMaxRows];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t k = ma.w[0].k;
+  const std::uint32_t num_groups = k >> 8U;
+  const std::uint32_t k_i32 = k >> 2U;
+
+  if (tid < ma.rows) {
+    sm_sx[tid] = __ldg(sx_in + tid);
+  }
+  __syncthreads();
+
+  const std::uint32_t v_out = (blockIdx.x * static_cast<std::uint32_t>(kSubWarps)) + sub_id;
+  std::uint32_t proj = ma.num_projs;
+  std::uint32_t local_out = 0U;
+  std::uint32_t base_out = 0U;
+#pragma unroll
+  for (std::uint32_t p = 0U; p < kMaxMultiProjs; ++p) {
+    if (p < ma.num_projs) {
+      const std::uint32_t n = ma.outputs[p];
+      if (v_out >= base_out && v_out < base_out + n) {
+        proj = p;
+        local_out = v_out - base_out;
+      }
+      base_out += n;
+    }
+  }
+  const bool row_active = proj < ma.num_projs;
+  const Operand w = row_active ? ma.w[proj] : ma.w[0];
+  const std::uint32_t r_w = row_active ? (ma.first[proj] + local_out) : 0U;
+  const std::uint8_t* const w_row = w.data + (static_cast<std::uint64_t>(r_w) * w.row_bytes);
+  const auto* const s_row = reinterpret_cast<const unsigned short*>(
+      w.scales + (static_cast<std::uint64_t>(r_w) * w.scale_row_bytes));
+  const auto* const o_row = reinterpret_cast<const unsigned short*>(
+      w.biases + (static_cast<std::uint64_t>(r_w) * w.scale_row_bytes));
+  const bool w_align16 = ((reinterpret_cast<std::uintptr_t>(w.data) | w.row_bytes) & 15U) == 0U;
+
+  float acc[kMaxRows];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
+
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  for (std::uint32_t g0 = 0U; g0 < num_groups; g0 += kTileGroups) {
+    const std::uint32_t tile_g = min(kTileGroups, num_groups - g0);
+    const std::uint32_t u4_count = tile_g * 16U;
+    for (std::uint32_t r = 0U; r < ma.rows; ++r) {
+      const auto* const src_u4 = reinterpret_cast<const uint4*>(
+          x_packed + (static_cast<std::uint64_t>(r) * k_i32) + (g0 << 6U));
+      auto* const dst_u4 = reinterpret_cast<uint4*>(sm_xp[r]);
+      for (std::uint32_t i = tid; i < u4_count; i += static_cast<std::uint32_t>(kThreads)) {
+        dst_u4[i] = __ldg(src_u4 + i);
+      }
+      if (tid < tile_g) {
+        sm_sum[r][tid] = __ldg(sum_xq + (static_cast<std::uint64_t>(r) * num_groups) + g0 + tid);
+      }
+    }
+    __syncthreads();
+
+    if (row_active) {
+      for (std::uint32_t gg = 0U; gg < tile_g; ++gg) {
+        const std::uint32_t g = g0 + gg;
+        const uint4 wv = LoadFracQ4U4(
+            w_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w_align16);
+        const float sg = __half2float(__ushort_as_half(__ldg(s_row + g)));
+        const float og = __half2float(__ushort_as_half(__ldg(o_row + g)));
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (static_cast<std::uint32_t>(r) < ma.rows) {
+            const auto* const xpr = &sm_xp[r][(gg << 6U) + (sub_lane << 3U)];
+            const uint4 xp0 = *reinterpret_cast<const uint4*>(xpr);
+            const uint4 xp1 = *reinterpret_cast<const uint4*>(xpr + 4U);
+            std::int32_t d = FracQ4Dp4a32(wv, xp0, xp1);
+            d += __shfl_down_sync(sub_mask, d, 4, 8);
+            d += __shfl_down_sync(sub_mask, d, 2, 8);
+            d += __shfl_down_sync(sub_mask, d, 1, 8);
+            if (sub_lane == 0U) {
+              acc[r] = FracQ4AccumGroup(acc[r], sg, og, sm_sx[r], d, sm_sum[r][gg]);
+            }
+          }
+        }
+      }
+    }
+    if (g0 + kTileGroups < num_groups) __syncthreads();
+  }
+
+  if (row_active && sub_lane == 0U) {
+    const float rs = RowScale(w, r_w);
+    float* const y_dst = ma.y[proj];
+    const std::uint64_t y_str = ma.y_stride[proj];
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (static_cast<std::uint32_t>(r) < ma.rows) {
+        y_dst[(static_cast<std::uint64_t>(r) * y_str) + local_out] = acc[r] * rs;
+      }
+    }
+  }
+#else
+  (void)ma;
+  (void)x_packed;
+  (void)sum_xq;
+  (void)sx_in;
+#endif
+}
+
+template <int kBM, int kStages>
+constexpr std::uint32_t FracQ4MmaSharedBytes() {
+  return static_cast<std::uint32_t>((kStages * kBM * kFq4MmaBK) +
+                                    (kStages * kFq4MmaBN * kFq4MmaBBytes) +
+                                    (kStages * kFq4MmaBN * sizeof(std::uint32_t)) +
+                                    (kStages * kBM * sizeof(std::int32_t)) + (kBM * sizeof(float)));
+}
+
+// Pipelined cp.async m16n8k32.s8 INT8 Tensor-Core kernel for fractional_q4 W4A8.
+// For kGlu, each warp's 32 SMEM B rows hold 16 gate rows (nt = 0, 1) followed
+// by the corresponding 16 up rows (nt = 2, 3) so SwiGLU/GeGLU fuses purely in
+// registers with a single accumulator set and zero register spills at kBM = 128.
+template <int kBM, int kStages, bool kGlu>
+__global__ void __launch_bounds__(256, (kBM == 128) ? 1 : 2)
+    FracQ4G256W4A8MmaKernel(const Args a, const std::uint8_t* __restrict__ x_packed_bytes,
+                            const std::int32_t* __restrict__ sum_xq,
+                            const float* __restrict__ sx_in, const std::uint32_t l2_group) {
+  static_assert(kBM == 32 || kBM == 64 || kBM == 128);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kThreads = 256;
+  constexpr int kWarpsM = 2;
+  constexpr int kWarpRows = kBM / kWarpsM;
+  constexpr int kMt = kWarpRows / 16;
+  constexpr int kNt = (kFq4MmaBN / 4) / 8;  // 4
+  constexpr std::uint32_t kTileOut = kGlu ? (kFq4MmaBN / 2U) : kFq4MmaBN;
+
+  extern __shared__ uint4 frac_q4_mma_smem[];
+  auto* const as_base = reinterpret_cast<std::uint8_t*>(frac_q4_mma_smem);
+  std::uint8_t* const bc_base = as_base + (kStages * kBM * kFq4MmaBK);
+  auto* const sb_base =
+      reinterpret_cast<std::uint32_t*>(bc_base + (kStages * kFq4MmaBN * kFq4MmaBBytes));
+  auto* const asum_base = reinterpret_cast<std::int32_t*>(sb_base + (kStages * kFq4MmaBN));
+  auto* const asx_base = reinterpret_cast<float*>(asum_base + (kStages * kBM));
+
+  const std::uint32_t grid_n = gridDim.x;
+  const std::uint32_t grid_m = gridDim.y;
+  const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
+  const std::uint32_t tiles_per_group = l2_group * grid_n;
+  const std::uint32_t group_id = linear / tiles_per_group;
+  const std::uint32_t first_m = group_id * l2_group;
+  const std::uint32_t group_m = min(grid_m - first_m, l2_group);
+  const std::uint32_t in_group = linear % tiles_per_group;
+  const std::uint32_t tile_m = first_m + (in_group % group_m);
+  const std::uint32_t tile_n = in_group / group_m;
+
+  const std::uint32_t m0 = tile_m * static_cast<std::uint32_t>(kBM);
+  const std::uint32_t n0 = tile_n * kTileOut;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp_id = tid >> 5U;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wm = warp_id >> 2U;
+  const std::uint32_t wn = warp_id & 3U;
+  const std::uint32_t g = lane >> 2U;
+  const std::uint32_t q = lane & 3U;
+
+  const std::uint32_t k = a.w.k;
+  const std::uint32_t steps = k / kFq4MmaBK;
+  const std::uint32_t num_groups = k >> 8U;
+
+  if (tid < static_cast<std::uint32_t>(kBM)) {
+    asx_base[tid] = (m0 + tid < a.rows) ? __ldg(sx_in + m0 + tid) : 0.0f;
+  }
+
+  const bool w1_align16 =
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) == 0U;
+  const bool w2_align16 =
+      kGlu && (((reinterpret_cast<std::uintptr_t>(a.w2.data) | a.w2.row_bytes) & 15U) == 0U);
+
+  const std::uint32_t row_b_base = (wn * 32U) + g;
+  const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kWarpRows)) + (lane & 15U);
+  const std::uint32_t lane_c16 = lane >> 4U;
+  const std::uint32_t a_swz = (a_row_base >> 1U) & 3U;
+  const std::uint32_t b_swz = (row_b_base >> 2U) & 1U;
+
+  auto issue_loads = [&](std::uint32_t st, int stage) {
+    const std::uint32_t k0 = st * kFq4MmaBK;
+    const std::uint32_t grp = st >> 2U;
+    std::uint8_t* const as = as_base + (stage * kBM * kFq4MmaBK);
+    std::uint8_t* const bc = bc_base + (stage * kFq4MmaBN * kFq4MmaBBytes);
+
+    constexpr int kAChunks = (kBM * kFq4MmaBK) / 16;
+    for (int idx = static_cast<int>(tid); idx < kAChunks; idx += kThreads) {
+      const std::uint32_t ar = static_cast<std::uint32_t>(idx) >> 2U;
+      const std::uint32_t ac16 = static_cast<std::uint32_t>(idx) & 3U;
+      const std::uint32_t swz = ac16 ^ ((ar >> 1U) & 3U);
+      std::uint8_t* const dst = as + (ar * kFq4MmaBK) + (swz * 16U);
+      if (m0 + ar < a.rows) {
+        CpAsync16(dst,
+                  x_packed_bytes + (static_cast<std::uint64_t>(m0 + ar) * k) + k0 + (ac16 * 16U));
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0U, 0U, 0U, 0U);
+      }
+    }
+
+    constexpr int kBChunks = (kFq4MmaBN * kFq4MmaBBytes) / 16;  // 256
+#pragma unroll
+    for (int bi = 0; bi < kBChunks / kThreads; ++bi) {
+      const std::uint32_t idx = static_cast<std::uint32_t>(bi * kThreads) + tid;
+      const std::uint32_t br = idx >> 1U;
+      const std::uint32_t bc16 = idx & 1U;
+      const std::uint32_t swz = bc16 ^ ((br >> 2U) & 1U);
+      const bool b_up = kGlu && ((br & 16U) != 0U);
+      const std::uint32_t bn = kGlu ? (n0 + ((br >> 5U) * 16U) + (br & 15U)) : (n0 + br);
+      const Operand& bw = b_up ? a.w2 : a.w;
+      const std::uint32_t b_first = b_up ? a.first2 : a.first;
+      const bool bw_align16 = b_up ? w2_align16 : w1_align16;
+      std::uint8_t* const dst = bc + (br * kFq4MmaBBytes) + (swz * 16U);
+      if (bn < a.outputs) {
+        const std::uint8_t* const src = bw.data +
+                                        (static_cast<std::uint64_t>(b_first + bn) * bw.row_bytes) +
+                                        (k0 >> 1U) + (bc16 * 16U);
+        if (bw_align16) {
+          CpAsync16(dst, src);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = LoadFracQ4U4(src, false);
+        }
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0U, 0U, 0U, 0U);
+      }
+    }
+    CpAsyncCommit();
+
+    if ((st & 3U) == 3U) {
+      std::uint32_t* const sb = sb_base + (stage * kFq4MmaBN);
+      if (tid < static_cast<std::uint32_t>(kFq4MmaBN)) {
+        const bool sb_up = kGlu && ((tid & 16U) != 0U);
+        const std::uint32_t bn = kGlu ? (n0 + ((tid >> 5U) * 16U) + (tid & 15U)) : (n0 + tid);
+        const Operand& sw = sb_up ? a.w2 : a.w;
+        const std::uint32_t s_first = sb_up ? a.first2 : a.first;
+        std::uint32_t p = 0U;
+        if (bn < a.outputs) {
+          const std::uint64_t off =
+              (static_cast<std::uint64_t>(s_first + bn) * sw.scale_row_bytes) + (grp * 2U);
+          const std::uint32_t sv = __ldg(reinterpret_cast<const unsigned short*>(sw.scales + off));
+          const std::uint32_t ov = __ldg(reinterpret_cast<const unsigned short*>(sw.biases + off));
+          p = sv | (ov << 16U);
+        }
+        sb[tid] = p;
+      }
+      if (tid < static_cast<std::uint32_t>(kBM)) {
+        asum_base[(stage * kBM) + tid] =
+            (m0 + tid < a.rows)
+                ? __ldg(sum_xq + (static_cast<std::uint64_t>(m0 + tid) * num_groups) + grp)
+                : 0;
+      }
+    }
+  };
+
+  float facc[kMt][kNt][4];
+  int iacc[kMt][kNt][4];
+#pragma unroll
+  for (int mt = 0; mt < kMt; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt)
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        facc[mt][nt][l] = 0.0f;
+      }
+
+#pragma unroll
+  for (int s = 0; s < kStages - 1; ++s) {
+    if (static_cast<std::uint32_t>(s) < steps) {
+      issue_loads(static_cast<std::uint32_t>(s), s);
+    } else {
+      CpAsyncCommit();
+    }
+  }
+
+  const std::uint32_t shift = (q & 1U) * 4U;
+
+  for (std::uint32_t st = 0U; st < steps; ++st) {
+    CpAsyncWait<kStages - 2>();
+    __syncthreads();
+    const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+    if (nxt_st < steps) {
+      issue_loads(nxt_st, static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages)));
+    } else {
+      CpAsyncCommit();
+    }
+
+    if ((st & 3U) == 0U) {
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt)
+#pragma unroll
+          for (int l = 0; l < 4; ++l) {
+            iacc[mt][nt][l] = 0;
+          }
+    }
+
+    const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
+    const std::uint8_t* const a_cur = as_base + (cur * kBM * kFq4MmaBK);
+    const std::uint8_t* const bc_cur = bc_base + (cur * kFq4MmaBN * kFq4MmaBBytes);
+
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const std::uint32_t s_c16 = ((static_cast<std::uint32_t>(kk) * 2U) + lane_c16) ^ a_swz;
+      std::uint32_t af[2][4];
+      LdMatrix4(af[0], a_cur + (a_row_base * kFq4MmaBK) + (s_c16 * 16U));
+      std::uint32_t b_0[kNt];
+      std::uint32_t b_1[kNt];
+      const std::uint32_t swz_b = static_cast<std::uint32_t>(kk) ^ b_swz;
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t rb = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+        const auto* const wp =
+            reinterpret_cast<const std::uint32_t*>(bc_cur + (rb * kFq4MmaBBytes) + (swz_b * 16U));
+        b_0[nt] = FracQ4UnpackS8x4(wp[q >> 1U], shift);
+        b_1[nt] = FracQ4UnpackS8x4(wp[2U + (q >> 1U)], shift);
+      }
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        if (mt + 1 < kMt) {
+          LdMatrix4(af[(mt + 1) & 1],
+                    a_cur +
+                        ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kFq4MmaBK) +
+                        (s_c16 * 16U));
+        }
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          FracQ4MmaS8(iacc[mt][nt], af[mt & 1], b_0[nt], b_1[nt]);
+        }
+      }
+    }
+
+    if ((st & 3U) == 3U) {
+      const std::uint32_t* const sb_cur = sb_base + (cur * kFq4MmaBN);
+      const std::int32_t* const asum_cur = asum_base + (cur * kBM);
+      float2 sg[kNt];
+      float2 og[kNt];
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t cl = (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+        const std::uint32_t p0 = sb_cur[cl];
+        const std::uint32_t p1 = sb_cur[cl + 1U];
+        sg[nt] = make_float2(__half2float(__ushort_as_half(static_cast<unsigned short>(p0))),
+                             __half2float(__ushort_as_half(static_cast<unsigned short>(p1))));
+        og[nt] =
+            make_float2(__half2float(__ushort_as_half(static_cast<unsigned short>(p0 >> 16U))),
+                        __half2float(__ushort_as_half(static_cast<unsigned short>(p1 >> 16U))));
+      }
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        const std::uint32_t r0 = (wm * static_cast<std::uint32_t>(kWarpRows)) +
+                                 (static_cast<std::uint32_t>(mt) * 16U) + g;
+        const float sx0 = asx_base[r0];
+        const float sx1 = asx_base[r0 + 8U];
+        const std::int32_t sum0 = asum_cur[r0];
+        const std::int32_t sum1 = asum_cur[r0 + 8U];
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          facc[mt][nt][0] = FracQ4AccumGroup(facc[mt][nt][0], sg[nt].x, og[nt].x, sx0,
+                                             iacc[mt][nt][0] + (sum0 << 3), sum0);
+          facc[mt][nt][1] = FracQ4AccumGroup(facc[mt][nt][1], sg[nt].y, og[nt].y, sx0,
+                                             iacc[mt][nt][1] + (sum0 << 3), sum0);
+          facc[mt][nt][2] = FracQ4AccumGroup(facc[mt][nt][2], sg[nt].x, og[nt].x, sx1,
+                                             iacc[mt][nt][2] + (sum1 << 3), sum1);
+          facc[mt][nt][3] = FracQ4AccumGroup(facc[mt][nt][3], sg[nt].y, og[nt].y, sx1,
+                                             iacc[mt][nt][3] + (sum1 << 3), sum1);
+        }
+      }
+    }
+  }
+  CpAsyncWait<0>();
+
+  auto store_one = [&](std::uint32_t row_out, std::uint32_t col, float v1, float v2) {
+    if (row_out >= a.rows || col >= a.outputs) return;
+    float out = v1 * RowScale(a.w, a.first + col);
+    if constexpr (kGlu) {
+      out = Glu(a.glu, out, v2 * RowScale(a.w2, a.first2 + col), a.limit, a.up_limit);
+    } else {
+      if (a.c != nullptr) {
+        out += a.c[(static_cast<std::uint64_t>(row_out) * a.c_stride) + col];
+      }
+      if (a.relu2) {
+        const float p = fmaxf(out, 0.0f);
+        out = p * p;
+      }
+    }
+    a.y[(static_cast<std::uint64_t>(row_out) * a.y_stride) + col] = out;
+  };
+
+#pragma unroll
+  for (int mt = 0; mt < kMt; ++mt) {
+    const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kWarpRows)) +
+                             (static_cast<std::uint32_t>(mt) * 16U) + g;
+    if constexpr (kGlu) {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const std::uint32_t col =
+            n0 + (wn * 16U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+        store_one(r0, col, facc[mt][nt][0], facc[mt][nt + 2][0]);
+        store_one(r0, col + 1U, facc[mt][nt][1], facc[mt][nt + 2][1]);
+        store_one(r0 + 8U, col, facc[mt][nt][2], facc[mt][nt + 2][2]);
+        store_one(r0 + 8U, col + 1U, facc[mt][nt][3], facc[mt][nt + 2][3]);
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t col =
+            n0 + (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+        store_one(r0, col, facc[mt][nt][0], 0.0f);
+        store_one(r0, col + 1U, facc[mt][nt][1], 0.0f);
+        store_one(r0 + 8U, col, facc[mt][nt][2], 0.0f);
+        store_one(r0 + 8U, col + 1U, facc[mt][nt][3], 0.0f);
+      }
+    }
+  }
+#else
+  (void)a;
+  (void)x_packed_bytes;
+  (void)sum_xq;
+  (void)sx_in;
+  (void)l2_group;
+#endif
+}
+
+// Vectorized F32 SMEM-staged decode/verify kernels for W4A16 fractional_q4
+// (i8_inputs == false, fractional_offset == true, group == 256, rows <= 16),
+// e.g. Muse 1.5 int4-drafter. Padded 8x36 SMEM layout gives bank-conflict-free
+// LDS.128 float4 activation reads across all 8 sub-warp lanes with 128-byte
+// coalesced uint4 weight loads and 0.0F bit-for-bit row invariance.
+bool FracQ4G256W4A16F32Fits(const Operand& w) {
+  return w.bits == 4U && w.group == 256U && (w.scale_type & kAffineScaleElement) == 1U &&
+         (w.scale_type & kAffineZeroPoint) == 0U && (w.scale_type & kAffineF16Tiles) == 0U &&
+         (w.scale_type & kAffineFractionalOffset) != 0U && (w.scale_type & kAffineI8Inputs) == 0U &&
+         w.data != nullptr && w.scales != nullptr && w.biases != nullptr &&
+         w.input_order == nullptr && w.k >= 256U && (w.k % 256U) == 0U &&
+         ((reinterpret_cast<std::uintptr_t>(w.data) | w.row_bytes) & 7U) == 0U &&
+         ((reinterpret_cast<std::uintptr_t>(w.scales) | reinterpret_cast<std::uintptr_t>(w.biases) |
+           w.scale_row_bytes) &
+          1U) == 0U;
+}
+
+__device__ __forceinline__ void FracQ4DotF32Word(std::uint32_t w8, float4 x0, float4 x1,
+                                                 float& qdot) {
+  qdot = __fmaf_rn(static_cast<float>(w8 & 15U), x0.x, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 4U) & 15U), x0.y, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 8U) & 15U), x0.z, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 12U) & 15U), x0.w, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 16U) & 15U), x1.x, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 20U) & 15U), x1.y, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 24U) & 15U), x1.z, qdot);
+  qdot = __fmaf_rn(static_cast<float>((w8 >> 28U) & 15U), x1.w, qdot);
+}
+
+__device__ __forceinline__ float FracQ4SumF32_8(float4 x0, float4 x1) {
+  return __fadd_rn(__fadd_rn(__fadd_rn(x0.x, x0.y), __fadd_rn(x0.z, x0.w)),
+                   __fadd_rn(__fadd_rn(x1.x, x1.y), __fadd_rn(x1.z, x1.w)));
+}
+
+template <int kMaxRows, bool kGlu, int kSubWarps>
+__global__ void __launch_bounds__(kSubWarps * 8) FracQ4G256W4A16F32VecKernel(const Args a) {
+  constexpr int kThreads = kSubWarps * 8;
+  __shared__ __align__(16) float sm_x[kMaxRows][8][36];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t num_groups = a.w.k >> 8U;
+
+  const std::uint32_t out_row = (blockIdx.x * static_cast<std::uint32_t>(kSubWarps)) + sub_id;
+  const bool row_active = out_row < a.outputs;
+  const std::uint32_t r_w1 = row_active ? (a.first + out_row) : 0U;
+  const std::uint8_t* const w1_row = a.w.data + (static_cast<std::uint64_t>(r_w1) * a.w.row_bytes);
+  const auto* const s1_row = reinterpret_cast<const unsigned short*>(
+      a.w.scales + (static_cast<std::uint64_t>(r_w1) * a.w.scale_row_bytes));
+  const auto* const o1_row = reinterpret_cast<const unsigned short*>(
+      a.w.biases + (static_cast<std::uint64_t>(r_w1) * a.w.scale_row_bytes));
+  const bool w1_align16 =
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) == 0U;
+
+  const std::uint32_t r_w2 = (kGlu && row_active) ? (a.first2 + out_row) : 0U;
+  const std::uint8_t* const w2_row =
+      kGlu ? (a.w2.data + (static_cast<std::uint64_t>(r_w2) * a.w2.row_bytes)) : nullptr;
+  const auto* const s2_row =
+      kGlu ? reinterpret_cast<const unsigned short*>(
+                 a.w2.scales + (static_cast<std::uint64_t>(r_w2) * a.w2.scale_row_bytes))
+           : nullptr;
+  const auto* const o2_row =
+      kGlu ? reinterpret_cast<const unsigned short*>(
+                 a.w2.biases + (static_cast<std::uint64_t>(r_w2) * a.w2.scale_row_bytes))
+           : nullptr;
+  const bool w2_align16 =
+      kGlu && (((reinterpret_cast<std::uintptr_t>(a.w2.data) | a.w2.row_bytes) & 15U) == 0U);
+
+  float acc1[kMaxRows];
+  float acc2[kGlu ? kMaxRows : 1];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    acc1[r] = 0.0f;
+    if constexpr (kGlu) acc2[r] = 0.0f;
+  }
+
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  for (std::uint32_t g = 0U; g < num_groups; ++g) {
+    for (std::uint32_t r = 0U; r < a.rows; ++r) {
+      const float* const xr = a.x + (static_cast<std::uint64_t>(r) * a.x_stride) + (g << 8U);
+      const bool x_align16 = (reinterpret_cast<std::uintptr_t>(xr) & 15U) == 0U;
+      for (std::uint32_t i = tid; i < 64U; i += static_cast<std::uint32_t>(kThreads)) {
+        const std::uint32_t seg = i >> 3U;
+        const std::uint32_t off = (i & 7U) << 2U;
+        float4 v;
+        if (x_align16) {
+          v = __ldg(reinterpret_cast<const float4*>(xr) + i);
+        } else {
+          const std::uint32_t base = i << 2U;
+          v = make_float4(__ldg(xr + base), __ldg(xr + base + 1U), __ldg(xr + base + 2U),
+                          __ldg(xr + base + 3U));
+        }
+        *reinterpret_cast<float4*>(&sm_x[r][seg][off]) = v;
+      }
+    }
+    __syncthreads();
+
+    if (row_active) {
+      const uint4 w1 = LoadFracQ4U4(
+          w1_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w1_align16);
+      const float sg1 = __half2float(__ushort_as_half(__ldg(s1_row + g)));
+      const float og1 = __half2float(__ushort_as_half(__ldg(o1_row + g)));
+      uint4 w2 = make_uint4(0U, 0U, 0U, 0U);
+      float sg2 = 0.0f;
+      float og2 = 0.0f;
+      if constexpr (kGlu) {
+        w2 = LoadFracQ4U4(w2_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U),
+                          w2_align16);
+        sg2 = __half2float(__ushort_as_half(__ldg(s2_row + g)));
+        og2 = __half2float(__ushort_as_half(__ldg(o2_row + g)));
+      }
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < a.rows) {
+          const auto* const xp = reinterpret_cast<const float4*>(&sm_x[r][sub_lane][0]);
+          const float4 x0 = xp[0];
+          const float4 x1 = xp[1];
+          const float4 x2 = xp[2];
+          const float4 x3 = xp[3];
+          const float4 x4 = xp[4];
+          const float4 x5 = xp[5];
+          const float4 x6 = xp[6];
+          const float4 x7 = xp[7];
+          float xs = __fadd_rn(__fadd_rn(FracQ4SumF32_8(x0, x1), FracQ4SumF32_8(x2, x3)),
+                               __fadd_rn(FracQ4SumF32_8(x4, x5), FracQ4SumF32_8(x6, x7)));
+          float d1 = 0.0f;
+          FracQ4DotF32Word(w1.x, x0, x1, d1);
+          FracQ4DotF32Word(w1.y, x2, x3, d1);
+          FracQ4DotF32Word(w1.z, x4, x5, d1);
+          FracQ4DotF32Word(w1.w, x6, x7, d1);
+          d1 = __fadd_rn(d1, __shfl_down_sync(sub_mask, d1, 4, 8));
+          d1 = __fadd_rn(d1, __shfl_down_sync(sub_mask, d1, 2, 8));
+          d1 = __fadd_rn(d1, __shfl_down_sync(sub_mask, d1, 1, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 4, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 2, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 1, 8));
+          if (sub_lane == 0U) {
+            acc1[r] = __fmaf_rn(sg1, __fmaf_rn(og1, xs, d1), acc1[r]);
+          }
+          if constexpr (kGlu) {
+            float d2 = 0.0f;
+            FracQ4DotF32Word(w2.x, x0, x1, d2);
+            FracQ4DotF32Word(w2.y, x2, x3, d2);
+            FracQ4DotF32Word(w2.z, x4, x5, d2);
+            FracQ4DotF32Word(w2.w, x6, x7, d2);
+            d2 = __fadd_rn(d2, __shfl_down_sync(sub_mask, d2, 4, 8));
+            d2 = __fadd_rn(d2, __shfl_down_sync(sub_mask, d2, 2, 8));
+            d2 = __fadd_rn(d2, __shfl_down_sync(sub_mask, d2, 1, 8));
+            if (sub_lane == 0U) {
+              acc2[r] = __fmaf_rn(sg2, __fmaf_rn(og2, xs, d2), acc2[r]);
+            }
+          }
+        }
+      }
+    }
+    if (g + 1U < num_groups) __syncthreads();
+  }
+
+  if (row_active && sub_lane == 0U) {
+    const float rs1 = RowScale(a.w, r_w1);
+    const float rs2 = kGlu ? RowScale(a.w2, r_w2) : 1.0f;
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (static_cast<std::uint32_t>(r) < a.rows) {
+        float v = acc1[r] * rs1;
+        if constexpr (kGlu) {
+          v = Glu(a.glu, v, acc2[r] * rs2, a.limit, a.up_limit);
+        } else {
+          if (a.c != nullptr) {
+            v += a.c[(static_cast<std::uint64_t>(r) * a.c_stride) + out_row];
+          }
+          if (a.relu2) {
+            const float p = fmaxf(v, 0.0f);
+            v = p * p;
+          }
+        }
+        a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out_row] = v;
+      }
+    }
+  }
+}
+
+template <int kMaxRows>
+__global__ void __launch_bounds__(128) FracQ4G256W4A16F32VecMultiKernel(const MultiArgs ma) {
+  constexpr int kSubWarps = 16;
+  constexpr int kThreads = 128;
+  __shared__ __align__(16) float sm_x[kMaxRows][8][36];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t num_groups = ma.w[0].k >> 8U;
+
+  const std::uint32_t v_out = (blockIdx.x * static_cast<std::uint32_t>(kSubWarps)) + sub_id;
+  std::uint32_t proj = ma.num_projs;
+  std::uint32_t local_out = 0U;
+  std::uint32_t base_out = 0U;
+#pragma unroll
+  for (std::uint32_t p = 0U; p < kMaxMultiProjs; ++p) {
+    if (p < ma.num_projs) {
+      const std::uint32_t n = ma.outputs[p];
+      if (v_out >= base_out && v_out < base_out + n) {
+        proj = p;
+        local_out = v_out - base_out;
+      }
+      base_out += n;
+    }
+  }
+  const bool row_active = proj < ma.num_projs;
+  const Operand w = row_active ? ma.w[proj] : ma.w[0];
+  const std::uint32_t r_w = row_active ? (ma.first[proj] + local_out) : 0U;
+  const std::uint8_t* const w_row = w.data + (static_cast<std::uint64_t>(r_w) * w.row_bytes);
+  const auto* const s_row = reinterpret_cast<const unsigned short*>(
+      w.scales + (static_cast<std::uint64_t>(r_w) * w.scale_row_bytes));
+  const auto* const o_row = reinterpret_cast<const unsigned short*>(
+      w.biases + (static_cast<std::uint64_t>(r_w) * w.scale_row_bytes));
+  const bool w_align16 = ((reinterpret_cast<std::uintptr_t>(w.data) | w.row_bytes) & 15U) == 0U;
+
+  float acc[kMaxRows];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
+
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  for (std::uint32_t g = 0U; g < num_groups; ++g) {
+    for (std::uint32_t r = 0U; r < ma.rows; ++r) {
+      const float* const xr = ma.x + (static_cast<std::uint64_t>(r) * ma.x_stride) + (g << 8U);
+      const bool x_align16 = (reinterpret_cast<std::uintptr_t>(xr) & 15U) == 0U;
+      for (std::uint32_t i = tid; i < 64U; i += static_cast<std::uint32_t>(kThreads)) {
+        const std::uint32_t seg = i >> 3U;
+        const std::uint32_t off = (i & 7U) << 2U;
+        float4 v;
+        if (x_align16) {
+          v = __ldg(reinterpret_cast<const float4*>(xr) + i);
+        } else {
+          const std::uint32_t base = i << 2U;
+          v = make_float4(__ldg(xr + base), __ldg(xr + base + 1U), __ldg(xr + base + 2U),
+                          __ldg(xr + base + 3U));
+        }
+        *reinterpret_cast<float4*>(&sm_x[r][seg][off]) = v;
+      }
+    }
+    __syncthreads();
+
+    if (row_active) {
+      const uint4 wv =
+          LoadFracQ4U4(w_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w_align16);
+      const float sg = __half2float(__ushort_as_half(__ldg(s_row + g)));
+      const float og = __half2float(__ushort_as_half(__ldg(o_row + g)));
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < ma.rows) {
+          const auto* const xp = reinterpret_cast<const float4*>(&sm_x[r][sub_lane][0]);
+          const float4 x0 = xp[0];
+          const float4 x1 = xp[1];
+          const float4 x2 = xp[2];
+          const float4 x3 = xp[3];
+          const float4 x4 = xp[4];
+          const float4 x5 = xp[5];
+          const float4 x6 = xp[6];
+          const float4 x7 = xp[7];
+          float xs = __fadd_rn(__fadd_rn(FracQ4SumF32_8(x0, x1), FracQ4SumF32_8(x2, x3)),
+                               __fadd_rn(FracQ4SumF32_8(x4, x5), FracQ4SumF32_8(x6, x7)));
+          float d = 0.0f;
+          FracQ4DotF32Word(wv.x, x0, x1, d);
+          FracQ4DotF32Word(wv.y, x2, x3, d);
+          FracQ4DotF32Word(wv.z, x4, x5, d);
+          FracQ4DotF32Word(wv.w, x6, x7, d);
+          d = __fadd_rn(d, __shfl_down_sync(sub_mask, d, 4, 8));
+          d = __fadd_rn(d, __shfl_down_sync(sub_mask, d, 2, 8));
+          d = __fadd_rn(d, __shfl_down_sync(sub_mask, d, 1, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 4, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 2, 8));
+          xs = __fadd_rn(xs, __shfl_down_sync(sub_mask, xs, 1, 8));
+          if (sub_lane == 0U) {
+            acc[r] = __fmaf_rn(sg, __fmaf_rn(og, xs, d), acc[r]);
+          }
+        }
+      }
+    }
+    if (g + 1U < num_groups) __syncthreads();
+  }
+
+  if (row_active && sub_lane == 0U) {
+    const float rs = RowScale(w, r_w);
+    float* const y_dst = ma.y[proj];
+    const std::uint64_t y_str = ma.y_stride[proj];
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (static_cast<std::uint32_t>(r) < ma.rows) {
+        y_dst[(static_cast<std::uint64_t>(r) * y_str) + local_out] = acc[r] * rs;
+      }
+    }
+  }
+}
+
+template <bool kGlu>
+Status LaunchFracQ4G256W4A16F32Impl(const Args& a, Stream stream) {
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const bool small_n = a.outputs <= 1024U;
+  const auto launch_vec = [&]<int kMaxR>() -> Status {
+    if (small_n) {
+      FracQ4G256W4A16F32VecKernel<kMaxR, kGlu, 4><<<Blocks(a.outputs, 4U), 32U, 0U, s>>>(a);
+    } else {
+      FracQ4G256W4A16F32VecKernel<kMaxR, kGlu, 16><<<Blocks(a.outputs, 16U), 128U, 0U, s>>>(a);
+    }
+    return Launched(kGlu ? "llmp.decode.frac_q4_w4a16_vec_glu" : "llmp.decode.frac_q4_w4a16_vec");
+  };
+  if (a.rows == 1U) return launch_vec.template operator()<1>();
+  if (a.rows == 2U) return launch_vec.template operator()<2>();
+  if (a.rows <= 4U) return launch_vec.template operator()<4>();
+  if (a.rows <= 8U) return launch_vec.template operator()<8>();
+  return launch_vec.template operator()<16>();
+}
+
+bool TryLaunchFracQ4G256W4A16F32Multi(const MultiArgs& a, Stream stream) {
+  if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs || a.permuted || a.rows == 0U ||
+      a.rows > kMaxVectorRows || a.x == nullptr) {
+    return false;
+  }
+  const std::uint32_t k = a.w[0].k;
+  std::uint32_t total_outputs = 0U;
+  for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+    if (!FracQ4G256W4A16F32Fits(a.w[i]) || a.w[i].k != k || a.outputs[i] == 0U ||
+        a.y[i] == nullptr) {
+      return false;
+    }
+    total_outputs += a.outputs[i];
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t grid = Blocks(total_outputs, 16U);
+  if (a.rows == 1U) {
+    FracQ4G256W4A16F32VecMultiKernel<1><<<grid, 128U, 0U, s>>>(a);
+  } else if (a.rows == 2U) {
+    FracQ4G256W4A16F32VecMultiKernel<2><<<grid, 128U, 0U, s>>>(a);
+  } else if (a.rows <= 4U) {
+    FracQ4G256W4A16F32VecMultiKernel<4><<<grid, 128U, 0U, s>>>(a);
+  } else if (a.rows <= 8U) {
+    FracQ4G256W4A16F32VecMultiKernel<8><<<grid, 128U, 0U, s>>>(a);
+  } else {
+    FracQ4G256W4A16F32VecMultiKernel<16><<<grid, 128U, 0U, s>>>(a);
+  }
+  return true;
+}
+
+// Single-launch in-CTA SMEM W4A8 GEMV (32 8-lane sub-warps = 32 output rows per
+// 256-thread CTA) for wide single-row standalone projections up to 64M weights
+// (e.g. Muse 1.5 q_proj, o_proj), avoiding a separate QuantizeFracQ4G256A8Kernel
+// launch while streaming 128-byte uint4 weight groups and matching
+// FracQ4AccumGroup bit-for-bit.
 __global__ void __launch_bounds__(256) FracQ4G256W4A8GemvKernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   extern __shared__ __align__(16) std::uint8_t frac_smem[];
   const std::uint32_t k = a.w.k;
-  const std::uint32_t num_groups = k / 256U;
-  const std::uint32_t k_words = k / 8U;
+  const std::uint32_t num_groups = k >> 8U;
+  const std::uint32_t k_i32 = k >> 2U;
   auto* const x_packed = reinterpret_cast<std::int32_t*>(frac_smem);
-  auto* const sum_x_q = reinterpret_cast<std::int32_t*>(x_packed + (k_words * 2U));
+  auto* const sum_x_q = reinterpret_cast<std::int32_t*>(x_packed + k_i32);
   __shared__ float s_reduce[8];
+  __shared__ std::uint32_t s_bad[8];
   __shared__ float s_x_scale;
+  __shared__ std::uint32_t s_row_bad;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t warp = tid >> 5U;
+  const bool x_align16 = (reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U;
 
-  // Step 1: compute amax(x) and s_x = fp16(max(amax / 127.0f, 2^-24)).
   float local_max = 0.0f;
-  for (std::uint32_t i = tid; i < k; i += blockDim.x) {
-    local_max = fmaxf(local_max, fabsf(a.x[i]));
+  bool local_bad = false;
+  if (x_align16) {
+    const auto* const x4 = reinterpret_cast<const float4*>(a.x);
+    for (std::uint32_t i = tid; i < k_i32; i += 256U) {
+      const float4 v = __ldg(x4 + i);
+      local_bad = local_bad || !(v.x == v.x && v.y == v.y && v.z == v.z && v.w == v.w) ||
+                  isinf(v.x) || isinf(v.y) || isinf(v.z) || isinf(v.w);
+      local_max =
+          fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+  } else {
+    for (std::uint32_t i = tid; i < k; i += 256U) {
+      const float v = __ldg(a.x + i);
+      local_bad = local_bad || !(v == v) || isinf(v);
+      local_max = fmaxf(local_max, fabsf(v));
+    }
   }
+#pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, off));
   }
-  if (lane == 0U) s_reduce[warp] = local_max;
+  const std::uint32_t wbad = __ballot_sync(0xFFFFFFFFU, local_bad);
+  if (lane == 0U) {
+    s_reduce[warp] = local_max;
+    s_bad[warp] = wbad;
+  }
   __syncthreads();
   if (warp == 0U) {
-    float v = (lane < (blockDim.x >> 5U)) ? s_reduce[lane] : 0.0f;
+    float v = (lane < 8U) ? s_reduce[lane] : 0.0f;
+    std::uint32_t b = (lane < 8U) ? s_bad[lane] : 0U;
+#pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
       v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, off));
+      b |= __shfl_xor_sync(0xFFFFFFFFU, b, off);
     }
     if (lane == 0U) {
-      const float raw_s = fmaxf(v / 127.0f, ldexpf(1.0f, -24));
-      s_x_scale = __half2float(__float2half_rn(raw_s));
+      if (b != 0U) {
+        s_x_scale = __uint_as_float((0x7FU << 24U) | (0xC0U << 16U));
+        s_row_bad = 1U;
+      } else {
+        const float raw_s = fmaxf(v / 127.0f, ldexpf(1.0f, -24));
+        s_x_scale = __half2float(__float2half_rn(raw_s));
+        s_row_bad = 0U;
+      }
     }
   }
   __syncthreads();
   const float sx = s_x_scale;
+  const bool row_bad = s_row_bad != 0U;
 
-  // Step 2: quantize x into (even_4, odd_4) int8x4 words in smem and sum per 256-group.
-  for (std::uint32_t g = warp; g < num_groups; g += (blockDim.x >> 5U)) {
+  for (std::uint32_t g = warp; g < num_groups; g += 8U) {
     std::int32_t gsum = 0;
-    const std::uint32_t wbase = g * 32U;
-    const std::uint32_t xbase = g * 256U;
-    const std::uint32_t wi = wbase + lane;
-    const std::uint32_t xi = xbase + (lane * 8U);
-    int q[8];
+    const std::uint32_t xi = (g << 8U) + (lane << 3U);
+    std::uint32_t even_u = 0U;
+    std::uint32_t odd_u = 0U;
+    if (!row_bad) {
+      float vals[8];
+      if (x_align16) {
+        const float4 v0 = __ldg(reinterpret_cast<const float4*>(a.x + xi));
+        const float4 v1 = __ldg(reinterpret_cast<const float4*>(a.x + xi + 4U));
+        vals[0] = v0.x;
+        vals[1] = v0.y;
+        vals[2] = v0.z;
+        vals[3] = v0.w;
+        vals[4] = v1.x;
+        vals[5] = v1.y;
+        vals[6] = v1.z;
+        vals[7] = v1.w;
+      } else {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float qf = sx > 0.0f ? rintf(a.x[xi + j] / sx) : 0.0f;
-      const int qi = max(-127, min(127, static_cast<int>(qf)));
-      q[j] = qi;
-      gsum += qi;
+        for (int j = 0; j < 8; ++j) vals[j] = __ldg(a.x + xi + static_cast<std::uint32_t>(j));
+      }
+      int q[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float qf = sx > 0.0f ? rintf(vals[j] / sx) : 0.0f;
+        const int qi = max(-127, min(127, static_cast<int>(qf)));
+        q[j] = qi;
+        gsum += qi;
+      }
+      even_u = (static_cast<std::uint32_t>(q[0] & 0xFF)) |
+               (static_cast<std::uint32_t>(q[2] & 0xFF) << 8U) |
+               (static_cast<std::uint32_t>(q[4] & 0xFF) << 16U) |
+               (static_cast<std::uint32_t>(q[6] & 0xFF) << 24U);
+      odd_u = (static_cast<std::uint32_t>(q[1] & 0xFF)) |
+              (static_cast<std::uint32_t>(q[3] & 0xFF) << 8U) |
+              (static_cast<std::uint32_t>(q[5] & 0xFF) << 16U) |
+              (static_cast<std::uint32_t>(q[7] & 0xFF) << 24U);
     }
-    const std::uint32_t even_u = (static_cast<std::uint32_t>(q[0] & 0xFF)) |
-                                 (static_cast<std::uint32_t>(q[2] & 0xFF) << 8U) |
-                                 (static_cast<std::uint32_t>(q[4] & 0xFF) << 16U) |
-                                 (static_cast<std::uint32_t>(q[6] & 0xFF) << 24U);
-    const std::uint32_t odd_u = (static_cast<std::uint32_t>(q[1] & 0xFF)) |
-                                (static_cast<std::uint32_t>(q[3] & 0xFF) << 8U) |
-                                (static_cast<std::uint32_t>(q[5] & 0xFF) << 16U) |
-                                (static_cast<std::uint32_t>(q[7] & 0xFF) << 24U);
-    x_packed[wi * 2U] = static_cast<std::int32_t>(even_u);
-    x_packed[(wi * 2U) + 1U] = static_cast<std::int32_t>(odd_u);
+    *reinterpret_cast<int2*>(x_packed + (g << 6U) + (lane << 1U)) =
+        make_int2(static_cast<int>(even_u), static_cast<int>(odd_u));
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       gsum += __shfl_xor_sync(0xFFFFFFFFU, gsum, off);
     }
@@ -10413,8 +11690,10 @@ __global__ void __launch_bounds__(256) FracQ4G256W4A8GemvKernel(const Args a) {
   }
   __syncthreads();
 
-  // Step 3: 1 warp per output row (4 rows per CTA of 128 threads, 8 warps = 8 rows).
-  const std::uint32_t row_out = (blockIdx.x * (blockDim.x >> 5U)) + warp;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  const std::uint32_t row_out = (blockIdx.x * 32U) + sub_id;
   if (row_out >= a.outputs) return;
   const std::uint32_t r = a.first + row_out;
   const std::uint8_t* const w_row = a.w.data + (static_cast<std::uint64_t>(r) * a.w.row_bytes);
@@ -10422,27 +11701,32 @@ __global__ void __launch_bounds__(256) FracQ4G256W4A8GemvKernel(const Args a) {
       a.w.scales + (static_cast<std::uint64_t>(r) * a.w.scale_row_bytes));
   const auto* const o_row = reinterpret_cast<const unsigned short*>(
       a.w.biases + (static_cast<std::uint64_t>(r) * a.w.scale_row_bytes));
+  const bool w_align16 = ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) == 0U;
   float acc = 0.0f;
-  for (std::uint32_t g = 0; g < num_groups; ++g) {
-    const std::uint32_t wi = (g * 32U) + lane;
-    std::uint32_t w_word = 0U;
-    memcpy(&w_word, w_row + (wi * 4U), 4U);
-    const std::int32_t q_even = static_cast<std::int32_t>(w_word & 0x0F0F0F0FU);
-    const std::int32_t q_odd = static_cast<std::int32_t>((w_word >> 4U) & 0x0F0F0F0FU);
-    std::int32_t dot = __dp4a(q_even, x_packed[wi * 2U], 0);
-    dot = __dp4a(q_odd, x_packed[(wi * 2U) + 1U], dot);
-    for (int off = 16; off > 0; off >>= 1) {
-      dot += __shfl_xor_sync(0xFFFFFFFFU, dot, off);
-    }
-    if (lane == 0U) {
+  for (std::uint32_t g = 0U; g < num_groups; ++g) {
+    const uint4 wv =
+        LoadFracQ4U4(w_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w_align16);
+    const auto* const xpr =
+        reinterpret_cast<const std::uint32_t*>(x_packed) + (g << 6U) + (sub_lane << 3U);
+    const uint4 xp0 = *reinterpret_cast<const uint4*>(xpr);
+    const uint4 xp1 = *reinterpret_cast<const uint4*>(xpr + 4U);
+    std::int32_t dot = FracQ4Dp4a32(wv, xp0, xp1);
+    dot += __shfl_down_sync(sub_mask, dot, 4, 8);
+    dot += __shfl_down_sync(sub_mask, dot, 2, 8);
+    dot += __shfl_down_sync(sub_mask, dot, 1, 8);
+    if (sub_lane == 0U) {
       const float sg = __half2float(__ushort_as_half(__ldg(s_row + g)));
       const float og = __half2float(__ushort_as_half(__ldg(o_row + g)));
-      acc += (sg * sx) * (static_cast<float>(dot) + (og * static_cast<float>(sum_x_q[g])));
+      acc = FracQ4AccumGroup(acc, sg, og, sx, dot, sum_x_q[g]);
     }
   }
-  if (lane == 0U) {
+  if (sub_lane == 0U) {
     float v = acc * RowScale(a.w, r);
     if (a.c != nullptr) v += a.c[row_out];
+    if (a.relu2) {
+      const float p = fmaxf(v, 0.0f);
+      v = p * p;
+    }
     a.y[row_out] = v;
   }
 #else
@@ -10450,31 +11734,292 @@ __global__ void __launch_bounds__(256) FracQ4G256W4A8GemvKernel(const Args a) {
 #endif
 }
 
+// 16-way K-split W4A8 kernel (256 threads = 2 output rows * 16 8-lane K-subwarps
+// per CTA) for narrow standalone projections (outputs <= 512, k <= 16384,
+// rows = 1..16, e.g. Muse 1.5 kv_proj N=256 during decode and DFlash-2 verify).
+// Each group term is staged as (sg * sx, og * sum_xq + dot) and reduced in
+// g = 0 .. num_groups - 1 order with __fmaf_rn so output is 0.0F bit-exact with
+// FracQ4G256W4A8VecKernel, FracQ4G256W4A8GemvKernel, and FracQ4G256W4A8MmaKernel.
+template <int kMaxRows>
+__global__ void __launch_bounds__(256)
+    FracQ4G256W4A8SplitKKernel(const Args a, const std::int32_t* __restrict__ x_packed,
+                               const std::int32_t* __restrict__ sum_xq,
+                               const float* __restrict__ sx_in) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  __shared__ float2 sm_terms[2][kMaxRows][64];
+  __shared__ float sm_sx[kMaxRows];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t k_sub = (tid >> 3U) & 15U;
+  const std::uint32_t out_slot = tid >> 7U;
+  const std::uint32_t sub_mask = 0xFFU << (tid & 24U);
+  const std::uint32_t k = a.w.k;
+  const std::uint32_t num_groups = k >> 8U;
+  const std::uint32_t k_i32 = k >> 2U;
+
+  if (tid < a.rows) {
+    sm_sx[tid] = __ldg(sx_in + tid);
+  }
+  __syncthreads();
+
+  const std::uint32_t out_row = (blockIdx.x * 2U) + out_slot;
+  if (out_row < a.outputs) {
+    const std::uint32_t r_w = a.first + out_row;
+    const std::uint8_t* const w_row = a.w.data + (static_cast<std::uint64_t>(r_w) * a.w.row_bytes);
+    const auto* const s_row = reinterpret_cast<const unsigned short*>(
+        a.w.scales + (static_cast<std::uint64_t>(r_w) * a.w.scale_row_bytes));
+    const auto* const o_row = reinterpret_cast<const unsigned short*>(
+        a.w.biases + (static_cast<std::uint64_t>(r_w) * a.w.scale_row_bytes));
+    const bool w_align16 =
+        ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) == 0U;
+
+    for (std::uint32_t g = k_sub; g < num_groups; g += 16U) {
+      const uint4 wv =
+          LoadFracQ4U4(w_row + (static_cast<std::uint64_t>(g) << 7U) + (sub_lane << 4U), w_align16);
+      const float sg = __half2float(__ushort_as_half(__ldg(s_row + g)));
+      const float og = __half2float(__ushort_as_half(__ldg(o_row + g)));
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < a.rows) {
+          const auto* const xpr = reinterpret_cast<const std::uint32_t*>(
+              x_packed + (static_cast<std::uint64_t>(r) * k_i32) + (g << 6U) + (sub_lane << 3U));
+          const uint4 xp0 = __ldg(reinterpret_cast<const uint4*>(xpr));
+          const uint4 xp1 = __ldg(reinterpret_cast<const uint4*>(xpr + 4U));
+          std::int32_t d = FracQ4Dp4a32(wv, xp0, xp1);
+          d += __shfl_down_sync(sub_mask, d, 4, 8);
+          d += __shfl_down_sync(sub_mask, d, 2, 8);
+          d += __shfl_down_sync(sub_mask, d, 1, 8);
+          if (sub_lane == 0U) {
+            const std::int32_t sum_r =
+                __ldg(sum_xq + (static_cast<std::uint64_t>(r) * num_groups) + g);
+            const float scale = __fmul_rn(sg, sm_sx[r]);
+            const float term = __fmaf_rn(og, __int2float_rn(sum_r), __int2float_rn(d));
+            sm_terms[out_slot][r][g] = make_float2(scale, term);
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid < (2U * a.rows)) {
+    const std::uint32_t red_slot = tid / a.rows;
+    const std::uint32_t red_r = tid % a.rows;
+    const std::uint32_t red_out = (blockIdx.x * 2U) + red_slot;
+    if (red_out < a.outputs) {
+      float acc = 0.0f;
+      for (std::uint32_t g = 0U; g < num_groups; ++g) {
+        const float2 t = sm_terms[red_slot][red_r][g];
+        acc = __fmaf_rn(t.x, t.y, acc);
+      }
+      float v = acc * RowScale(a.w, a.first + red_out);
+      if (a.c != nullptr) {
+        v += a.c[(static_cast<std::uint64_t>(red_r) * a.c_stride) + red_out];
+      }
+      if (a.relu2) {
+        const float p = fmaxf(v, 0.0f);
+        v = p * p;
+      }
+      a.y[(static_cast<std::uint64_t>(red_r) * a.y_stride) + red_out] = v;
+    }
+  }
+#else
+  (void)a;
+  (void)x_packed;
+  (void)sum_xq;
+  (void)sx_in;
+#endif
+}
+
+template <bool kGlu>
+Status LaunchFracQ4G256W4A8Impl(const Args& a, Stream stream) {
+  if (!FracQ4G256W4A8Fits(a.w) || a.rows == 0U || a.outputs == 0U || a.x == nullptr ||
+      a.y == nullptr || a.x_bf16 != nullptr || a.y_bf16 != nullptr || a.order != nullptr ||
+      !AffineDeviceHas(execution::kDp4a)) {
+    return std::unexpected("frac_q4_w4a8: unsupported operand or device");
+  }
+  if constexpr (kGlu) {
+    if (!FracQ4G256W4A8Fits(a.w2) || a.w2.k != a.w.k || (a.x2 != nullptr && a.x2 != a.x) ||
+        a.order2 != nullptr) {
+      return std::unexpected("frac_q4_w4a8_glu: mismatched gate/up operands");
+    }
+  }
+
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const std::uint64_t need = FracQ4W4A8ScratchBytes(a.w.k, a.rows);
+  const bool has_scratch = a.prepared != nullptr && a.prepared_bytes >= need &&
+                           (reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) == 0U;
+  if constexpr (!kGlu) {
+    if (a.rows == 1U && (a.outputs > 512U || !has_scratch) && a.w.k <= 32768U &&
+        (static_cast<std::uint64_t>(a.outputs) * a.w.k <= (64ULL << 20U))) {
+      const std::size_t smem_bytes =
+          static_cast<std::size_t>(a.w.k) + ((static_cast<std::size_t>(a.w.k) >> 8U) * 4U);
+      FracQ4G256W4A8GemvKernel<<<Blocks(a.outputs, 32U), 256U, smem_bytes, s>>>(a);
+      return Launched("llmp.decode.frac_q4_w4a8_gemv");
+    }
+  }
+  const bool use_mma = has_scratch && AffineDeviceHas(execution::kBf16Mma | execution::kInt8Mma) &&
+                       a.rows > kMaxVectorRows;
+  const bool small_n = a.outputs <= 1024U;
+  const bool prequant = has_scratch;
+
+  std::int32_t* x_packed = nullptr;
+  std::int32_t* sum_xq = nullptr;
+  float* sx = nullptr;
+  if (prequant) {
+    auto* const base = static_cast<std::uint8_t*>(a.prepared);
+    const std::uint64_t xp_bytes = AffinePreparedAlign(static_cast<std::uint64_t>(a.rows) * a.w.k);
+    const std::uint64_t sum_bytes =
+        AffinePreparedAlign(static_cast<std::uint64_t>(a.rows) * (a.w.k / 256U) * 4U);
+    x_packed = reinterpret_cast<std::int32_t*>(base);
+    sum_xq = reinterpret_cast<std::int32_t*>(base + xp_bytes);
+    sx = reinterpret_cast<float*>(base + xp_bytes + sum_bytes);
+    const std::uint32_t q_grid = std::min<std::uint32_t>(a.rows, 65535U);
+    QuantizeFracQ4G256A8Kernel<<<q_grid, 256U, 0U, s>>>(a.x, a.x_stride, a.rows, a.w.k, x_packed,
+                                                        sum_xq, sx);
+  }
+
+  if (use_mma) {
+    const auto* const xp_u8 = reinterpret_cast<const std::uint8_t*>(x_packed);
+    const AffineDevice dev = AffineDeviceOf();
+    const auto launch_mma = [&]<int kBM, int kStages>() -> Status {
+      constexpr std::uint32_t kSmem = FracQ4MmaSharedBytes<kBM, kStages>();
+      constexpr std::uint32_t kThreads = 256U;
+      constexpr std::uint32_t kTileOut = kGlu ? (kFq4MmaBN / 2U) : kFq4MmaBN;
+      const dim3 grid(Blocks(a.outputs, kTileOut), Blocks(a.rows, kBM));
+      const std::uint32_t l2_group = AffineDensePipeL2Group(grid.y, kBM, a.w.k, dev);
+      FracQ4G256W4A8MmaKernel<kBM, kStages, kGlu>
+          <<<grid, kThreads, kSmem, s>>>(a, xp_u8, sum_xq, sx, l2_group);
+      return Launched(kGlu ? "llmp.decode.frac_q4_w4a8_mma_glu" : "llmp.decode.frac_q4_w4a8_mma");
+    };
+    if (a.rows <= 48U) return launch_mma.template operator()<32, 3>();
+    if (a.rows <= 256U) return launch_mma.template operator()<64, 3>();
+    return launch_mma.template operator()<128, 3>();
+  }
+
+  if (a.rows > 16U) {
+    // Fallback without scratch or SM80+ MMA: chunk in 16-row slices through VecKernel.
+    for (std::uint32_t r0 = 0U; r0 < a.rows; r0 += 16U) {
+      Args slice = a;
+      slice.rows = std::min<std::uint32_t>(16U, a.rows - r0);
+      slice.x = a.x + (static_cast<std::uint64_t>(r0) * a.x_stride);
+      slice.y = a.y + (static_cast<std::uint64_t>(r0) * a.y_stride);
+      if (a.c != nullptr) slice.c = a.c + (static_cast<std::uint64_t>(r0) * a.c_stride);
+      const std::int32_t* const sl_xp =
+          prequant ? (x_packed + (static_cast<std::uint64_t>(r0) * (a.w.k / 4U))) : nullptr;
+      const std::int32_t* const sl_sum =
+          prequant ? (sum_xq + (static_cast<std::uint64_t>(r0) * (a.w.k / 256U))) : nullptr;
+      const float* const sl_sx = prequant ? (sx + r0) : nullptr;
+      FracQ4G256W4A8VecKernel<16, kGlu, 16>
+          <<<Blocks(slice.outputs, 16U), 128U, 0U, s>>>(slice, sl_xp, sl_sum, sl_sx);
+    }
+    return Launched(kGlu ? "llmp.decode.frac_q4_w4a8_vec_glu" : "llmp.decode.frac_q4_w4a8_vec");
+  }
+
+  if constexpr (!kGlu) {
+    if (prequant && a.outputs <= 512U && a.w.k <= 16384U) {
+      const std::uint32_t grid = Blocks(a.outputs, 2U);
+      if (a.rows == 1U) {
+        FracQ4G256W4A8SplitKKernel<1><<<grid, 256U, 0U, s>>>(a, x_packed, sum_xq, sx);
+      } else if (a.rows == 2U) {
+        FracQ4G256W4A8SplitKKernel<2><<<grid, 256U, 0U, s>>>(a, x_packed, sum_xq, sx);
+      } else if (a.rows <= 4U) {
+        FracQ4G256W4A8SplitKKernel<4><<<grid, 256U, 0U, s>>>(a, x_packed, sum_xq, sx);
+      } else if (a.rows <= 8U) {
+        FracQ4G256W4A8SplitKKernel<8><<<grid, 256U, 0U, s>>>(a, x_packed, sum_xq, sx);
+      } else {
+        FracQ4G256W4A8SplitKKernel<16><<<grid, 256U, 0U, s>>>(a, x_packed, sum_xq, sx);
+      }
+      return Launched("llmp.decode.frac_q4_w4a8_splitk");
+    }
+  }
+
+  const auto launch_vec = [&]<int kMaxR>() -> Status {
+    if (small_n) {
+      FracQ4G256W4A8VecKernel<kMaxR, kGlu, 4>
+          <<<Blocks(a.outputs, 4U), 32U, 0U, s>>>(a, x_packed, sum_xq, sx);
+    } else {
+      FracQ4G256W4A8VecKernel<kMaxR, kGlu, 16>
+          <<<Blocks(a.outputs, 16U), 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+    }
+    return Launched(kGlu ? "llmp.decode.frac_q4_w4a8_vec_glu" : "llmp.decode.frac_q4_w4a8_vec");
+  };
+  if (a.rows == 1U) return launch_vec.template operator()<1>();
+  if (a.rows == 2U) return launch_vec.template operator()<2>();
+  if (a.rows <= 4U) return launch_vec.template operator()<4>();
+  if (a.rows <= 8U) return launch_vec.template operator()<8>();
+  return launch_vec.template operator()<16>();
+}
+
+bool TryLaunchFracQ4G256W4A8Multi(const MultiArgs& a, Stream stream) {
+  if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs || a.permuted || a.rows == 0U ||
+      a.rows > kMaxVectorRows || a.x == nullptr || !AffineDeviceHas(execution::kDp4a)) {
+    return false;
+  }
+  const std::uint32_t k = a.w[0].k;
+  const std::uint64_t need = FracQ4W4A8ScratchBytes(k, a.rows);
+  if (a.prepared == nullptr || a.prepared_bytes < need ||
+      (reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) {
+    return false;
+  }
+  std::uint32_t total_outputs = 0U;
+  for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+    if (!FracQ4G256W4A8Fits(a.w[i]) || a.w[i].k != k || a.outputs[i] == 0U || a.y[i] == nullptr) {
+      return false;
+    }
+    total_outputs += a.outputs[i];
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  auto* const base = static_cast<std::uint8_t*>(a.prepared);
+  const std::uint64_t xp_bytes = AffinePreparedAlign(static_cast<std::uint64_t>(a.rows) * k);
+  const std::uint64_t sum_bytes =
+      AffinePreparedAlign(static_cast<std::uint64_t>(a.rows) * (k / 256U) * 4U);
+  auto* const x_packed = reinterpret_cast<std::int32_t*>(base);
+  auto* const sum_xq = reinterpret_cast<std::int32_t*>(base + xp_bytes);
+  auto* const sx = reinterpret_cast<float*>(base + xp_bytes + sum_bytes);
+  QuantizeFracQ4G256A8Kernel<<<a.rows, 256U, 0U, s>>>(a.x, a.x_stride, a.rows, k, x_packed, sum_xq,
+                                                      sx);
+
+  const std::uint32_t grid = Blocks(total_outputs, 16U);
+  if (a.rows == 1U) {
+    FracQ4G256W4A8VecMultiKernel<1><<<grid, 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+  } else if (a.rows == 2U) {
+    FracQ4G256W4A8VecMultiKernel<2><<<grid, 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+  } else if (a.rows <= 4U) {
+    FracQ4G256W4A8VecMultiKernel<4><<<grid, 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+  } else if (a.rows <= 8U) {
+    FracQ4G256W4A8VecMultiKernel<8><<<grid, 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+  } else {
+    FracQ4G256W4A8VecMultiKernel<16><<<grid, 128U, 0U, s>>>(a, x_packed, sum_xq, sx);
+  }
+  return true;
+}
+
 template <bool kGlu>
 Status LaunchAffineVector(const Args& a, Stream stream) {
   if ((a.w.scale_type & kAffineFractionalOffset) != 0U ||
       (kGlu && (a.w2.scale_type & kAffineFractionalOffset) != 0U)) {
-    if constexpr (!kGlu) {
-      const AffineDevice dev = AffineDeviceOf();
-      const bool w4a8_ok =
-          a.vector_path == VectorPath::kAutoRows && (a.w.scale_type & kAffineI8Inputs) != 0U &&
-          a.w.bits == 4U && a.w.group == 256U && (a.w.scale_type & kAffineScaleElement) == 1U &&
-          a.w.biases != nullptr && a.rows == 1U && a.outputs != 0U && a.x != nullptr &&
-          a.y != nullptr && a.x_bf16 == nullptr && a.y_bf16 == nullptr && a.order == nullptr &&
-          !a.relu2 && a.w.k > 0U && (a.w.k % 256U) == 0U && a.w.k <= 32768U &&
-          (reinterpret_cast<std::uintptr_t>(a.w.data) & 3U) == 0U && (a.w.row_bytes & 3U) == 0U &&
-          ((execution::FeaturesForArch(static_cast<std::uint32_t>(std::max(dev.arch, 0))) &
-            execution::kDp4a) != 0U);
-      if (w4a8_ok) {
-        const std::size_t smem_bytes =
-            (static_cast<std::size_t>(a.w.k)) + ((static_cast<std::size_t>(a.w.k) / 256U) * 4U);
-        constexpr std::uint32_t kThreads = 256U;
-        constexpr std::uint32_t kWarps = kThreads / 32U;
-        const std::uint32_t grid = (a.outputs + kWarps - 1U) / kWarps;
-        FracQ4G256W4A8GemvKernel<<<grid, kThreads, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
-            a);
-        return Launched("llmp.decode.frac_q4_w4a8_gemv");
-      }
+    if (a.x_bf16 != nullptr || a.y_bf16 != nullptr) {
+      return std::unexpected("affine vector: fractional offset does not support BF16 I/O");
+    }
+    const bool auto_vec =
+        a.vector_path == VectorPath::kAuto || a.vector_path == VectorPath::kAutoRows;
+    const bool common_io = a.rows >= 1U && a.outputs != 0U && a.x != nullptr && a.y != nullptr &&
+                           a.x_bf16 == nullptr && a.y_bf16 == nullptr && a.order == nullptr;
+    const bool w4a8_ok = auto_vec && common_io && FracQ4G256W4A8Fits(a.w) &&
+                         (!kGlu || (FracQ4G256W4A8Fits(a.w2) && a.w2.k == a.w.k &&
+                                    (a.x2 == nullptr || a.x2 == a.x) && a.order2 == nullptr)) &&
+                         AffineDeviceHas(execution::kDp4a);
+    if (w4a8_ok) {
+      return LaunchFracQ4G256W4A8Impl<kGlu>(a, stream);
+    }
+    const bool w4a16_f32_ok = auto_vec && common_io && a.rows <= kMaxVectorRows &&
+                              FracQ4G256W4A16F32Fits(a.w) &&
+                              (!kGlu || (FracQ4G256W4A16F32Fits(a.w2) && a.w2.k == a.w.k &&
+                                         (a.x2 == nullptr || a.x2 == a.x) && a.order2 == nullptr));
+    if (w4a16_f32_ok) {
+      return LaunchFracQ4G256W4A16F32Impl<kGlu>(a, stream);
     }
     Args fb = a;
     if (auto ok = MaterializePermutedInput<kGlu>(fb, stream); !ok) return ok;
@@ -10519,10 +12064,13 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   const bool bf16_offset_ok =
       a.bf16_input_truncation &&
       (a.vector_path == VectorPath::kAutoRows || a.vector_path == VectorPath::kTiles) &&
-      (a.w.scale_type & kAffineF16Tiles) == 0 && AffineOffset(a.w) && groups != 0 && device.mma &&
-      a.rows >= 1 && a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x, a.order) &&
-      (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) == 0 && AffineGroupsPerChunk(a.w2) == groups &&
-                 a.w2.k == a.w.k && x_aligned(a.x2, a.order2) && AffineOffset(a.w2)));
+      (a.w.scale_type & kAffineF16Tiles) == 0 && (a.w.scale_type & kAffineFractionalOffset) == 0 &&
+      AffineOffset(a.w) && groups != 0 && device.mma && a.rows >= 1 && a.rows <= kMaxVectorRows &&
+      a.outputs != 0 && x_aligned(a.x, a.order) &&
+      (!kGlu ||
+       ((a.w2.scale_type & kAffineF16Tiles) == 0 &&
+        (a.w2.scale_type & kAffineFractionalOffset) == 0 && AffineGroupsPerChunk(a.w2) == groups &&
+        a.w2.k == a.w.k && x_aligned(a.x2, a.order2) && AffineOffset(a.w2)));
   if (bf16_offset_ok) {
     return LaunchAffineVectorElement<__nv_bfloat16, kGlu>(a, groups, true, device.sms, stream);
   }
@@ -13053,6 +14601,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
           } else if (bw.biases != nullptr) {
             const std::uint32_t b_bits = AffineScalarBits(bw.biases + at, b_elem);
             bv = AffineScalar(b_bits, b_elem);
+            if ((bw.scale_type & kAffineFractionalOffset) != 0U) bv *= sv;
           }
           sb_dst[(br * 2U) + half] = make_uint2(__float_as_uint(sv), __float_as_uint(bv));
         } else {
@@ -17592,7 +19141,7 @@ namespace {
 bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, cudaStream_t s) {
   if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) return false;
   for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
-    if ((a.w[i].scale_type & kAffineFractionalOffset) != 0U) return false;
+    if ((a.w[i].scale_type & (kAffineI8Inputs | kAffineFractionalOffset)) != 0U) return false;
   }
   const std::uint32_t groups = AffineGroupsPerChunk(a.w[0]);
   const bool offset = AffineOffset(a.w[0]);
@@ -17642,8 +19191,8 @@ bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, c
         return false;
       }
     }
-    const bool use_bf16 =
-        ma.bf16_input_truncation && offset && (ma.w[0].scale_type & kAffineF16Tiles) == 0;
+    const bool use_bf16 = ma.bf16_input_truncation && offset &&
+                          (ma.w[0].scale_type & (kAffineF16Tiles | kAffineFractionalOffset)) == 0U;
     if (use_bf16 && groups == 2U) {
       // Group=64 BF16 MLX: lightweight non-persistent DSMEM cluster multi
       // (never persistent Stream-K, which spills registers at kP == 2).
@@ -17711,6 +19260,12 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
   if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) {
     return std::unexpected("vector_multi: requires 2 to 4 projections");
   }
+  if (TryLaunchFracQ4G256W4A8Multi(a, stream)) {
+    return Launched("llmp.decode.frac_q4_w4a8_multi");
+  }
+  if (TryLaunchFracQ4G256W4A16F32Multi(a, stream)) {
+    return Launched("llmp.decode.frac_q4_w4a16_multi");
+  }
   const AffineDevice device = AffineDeviceOf();
   auto* const s = static_cast<cudaStream_t>(stream);
   if (TryLaunchAffineMultiGroup(a, device, s)) {
@@ -17733,6 +19288,8 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
         if (handled[j]) continue;
         if (AffineGroupsPerChunk(a.w[j]) == gi && AffineOffset(a.w[j]) == oi &&
             a.w[j].k == a.w[i].k && ((a.w[j].scale_type & kAffineF16Tiles) != 0U) == fi &&
+            (a.w[j].scale_type & kAffineFractionalOffset) ==
+                (a.w[i].scale_type & kAffineFractionalOffset) &&
             a.w[j].bits == a.w[i].bits && a.w[j].group == a.w[i].group) {
           const std::uint32_t slot = sub.num_projs++;
           sub.w[slot] = a.w[j];
@@ -17760,6 +19317,23 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
   return Launched("llmp.decode.vector_multi");
 }
 
+bool FracQ4G256W4A8Fits(const Operand& w) {
+  return w.bits == 4U && w.group == 256U && (w.scale_type & kAffineScaleElement) == 1U &&
+         (w.scale_type & kAffineZeroPoint) == 0U && (w.scale_type & kAffineF16Tiles) == 0U &&
+         (w.scale_type & kAffineFractionalOffset) != 0U && (w.scale_type & kAffineI8Inputs) != 0U &&
+         w.data != nullptr && w.scales != nullptr && w.biases != nullptr &&
+         w.input_order == nullptr && w.k >= 256U && (w.k % 256U) == 0U &&
+         ((reinterpret_cast<std::uintptr_t>(w.data) | w.row_bytes) & 7U) == 0U &&
+         ((reinterpret_cast<std::uintptr_t>(w.scales) | reinterpret_cast<std::uintptr_t>(w.biases) |
+           w.scale_row_bytes) &
+          1U) == 0U;
+}
+Status LaunchFracQ4G256W4A8(const Args& a, Stream stream) {
+  return LaunchFracQ4G256W4A8Impl<false>(a, stream);
+}
+Status LaunchFracQ4G256W4A8Glu(const Args& a, Stream stream) {
+  return LaunchFracQ4G256W4A8Impl<true>(a, stream);
+}
 bool AffineGroupedPipeFits(const Operand& w) {
   return (w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8) &&
          (w.scale_type & kAffineZeroPoint) == 0 && (w.scale_type & kAffineF16Tiles) == 0 &&
@@ -17767,10 +19341,15 @@ bool AffineGroupedPipeFits(const Operand& w) {
          (w.group == 32U || (w.group >= kAfPipeBK && (w.group % kAfPipeBK) == 0U)) &&
          (w.k % kAfPipeBK) == 0;
 }
-bool AffineDensePipeFits(const Operand& w) { return w.bits == 4 && AffineGroupedPipeFits(w); }
+bool AffineDensePipeFits(const Operand& w) {
+  return w.bits == 4 && (w.scale_type & kAffineZeroPoint) == 0 &&
+         (w.scale_type & kAffineF16Tiles) == 0 && (w.scale_type & kAffineI8Inputs) == 0 &&
+         (w.group == 32U || (w.group >= kAfDenseBK && (w.group % kAfDenseBK) == 0U)) &&
+         (w.k % kAfDenseBK) == 0;
+}
 bool AffineDensePipeBf16Fits(const Operand& w) {
   return w.bits == 4 && (w.scale_type & kAffineF16Tiles) == 0 &&
-         (w.scale_type & kAffineFractionalOffset) == 0 &&
+         (w.scale_type & kAffineI8Inputs) == 0 &&
          (w.group == 32U || (w.group >= kAfDenseBK && (w.group % kAfDenseBK) == 0U)) &&
          (w.k % kAfDenseBK) == 0;
 }
@@ -17889,7 +19468,8 @@ Status LaunchAffineDensePipe(const Args& a, Stream stream) {
   if (a.rows == 0 || a.outputs == 0) return {};
   auto* const s = static_cast<cudaStream_t>(stream);
   const bool bf16_in = a.x_bf16 != nullptr;
-  const bool bf16_scale = (a.w.scale_type & kAffineScaleElement) == 2U;
+  const bool frac_off = (a.w.scale_type & kAffineFractionalOffset) != 0U;
+  const bool bf16_scale = !frac_off && (a.w.scale_type & kAffineScaleElement) == 2U;
   const bool bf16_out = a.y_bf16 != nullptr;
   const bool zp = (a.w.scale_type & kAffineZeroPoint) != 0U;
   if (!zp && bf16_in && bf16_scale && a.rows <= 4U && (a.w.group == 32U || a.w.group == 64U) &&
@@ -17951,7 +19531,8 @@ Status LaunchAffineDensePipeGlu(const Args& a, Stream stream) {
   if (a.rows == 0 || a.outputs == 0) return {};
   auto* const s = static_cast<cudaStream_t>(stream);
   const bool bf16_in = a.x_bf16 != nullptr;
-  const bool bf16_scale = (a.w.scale_type & kAffineScaleElement) == 2U;
+  const bool frac_off = ((a.w.scale_type | a.w2.scale_type) & kAffineFractionalOffset) != 0U;
+  const bool bf16_scale = !frac_off && (a.w.scale_type & kAffineScaleElement) == 2U;
   const bool bf16_out = a.y_bf16 != nullptr;
   const bool wide_m = (a.rows >= 512U) && (a.w.k >= 8192U) &&
                       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) *
@@ -17974,7 +19555,8 @@ Status LaunchAffineDensePipeGlu(const Args& a, Stream stream) {
 }
 
 Status LaunchAffineDensePipeHcMix(const Args& a, Stream stream) {
-  if (!AffineDensePipeFits(a.w) || (a.w.scale_type & kAffineScaleElement) != 2U) {
+  if (!AffineDensePipeFits(a.w) || (a.w.scale_type & kAffineScaleElement) != 2U ||
+      (a.w.scale_type & kAffineFractionalOffset) != 0U) {
     return std::unexpected("dense pipe hc_mix: requires 4-bit bias-mode BF16-scale affine weight");
   }
   if (a.rows == 0 || a.outputs == 0) return {};

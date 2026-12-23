@@ -680,13 +680,14 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
       g.k = g.weights[0].format.shape.ne[0];
       if (g.k == 0 || (g.k % 512U) != 0U || (g.k % wp.group) != 0U)
         return Reject("selected vector_multi requires K divisible by 512 and group");
-      if (g.bf16_input_truncation && (wp.f16_activations || wp.zero_point))
+      if (g.bf16_input_truncation && (wp.f16_activations || wp.zero_point || wp.fractional_offset))
         return Reject("selected vector_multi kBf16F32 requires BF16 bias-mode affine weights");
     } else {
       const auto& w0p = g.weights[0].format.params;
       if (g.weights[i].format.shape.ne[0] != g.k)
         return Reject("selected vector_multi weights must share K");
       if (wp.group != w0p.group || wp.zero_point != w0p.zero_point ||
+          wp.fractional_offset != w0p.fractional_offset || wp.i8_inputs != w0p.i8_inputs ||
           wp.f16_activations != w0p.f16_activations || wp.scale != w0p.scale)
         return Reject("selected vector_multi weights must share affine parameters");
     }
@@ -697,7 +698,10 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
       x.desc.ne(0) != g.k || x.desc.ne(2) != 1 || x.desc.ne(3) != 1)
     return Reject("selected vector_multi input x must be 2D F32 matching K");
   g.rows = x.desc.ne(1);
-  if (g.rows < 1 || g.rows > 4) return Reject("selected vector_multi rows out of range");
+  const std::uint64_t max_multi_rows =
+      g.weights[0].format.params.fractional_offset ? kMaxVectorRows : 4U;
+  if (g.rows < 1 || g.rows > max_multi_rows)
+    return Reject("selected vector_multi rows out of range");
   g.x = x.tensor;
   g.y = outputs[0].tensor;
   if (!g.x || !g.y) return Reject("selected vector_multi activation physical geometry differs");
@@ -1204,6 +1208,14 @@ class Call final : public SelectedCall {
         if (g->x_type == StorageType::kBF16) return 0U;
         return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
       }
+      if (gd == DecoderId::kAffineSplit && g->gate.format.params.fractional_offset &&
+          g->gate.format.params.i8_inputs && g->gate.format.params.bits == 4 &&
+          g->gate.format.params.group == 256 &&
+          g->gate.format.params.scale == format::AffineScale::kF16 && g->k >= 256U &&
+          (g->k % 256U) == 0U && g->x_type == StorageType::kF32 && g->y_type == StorageType::kF32 &&
+          AffineDeviceHas(execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a)) {
+        return FracQ4W4A8ScratchBytes(g->k, g->rows);
+      }
       if (g->x_type == StorageType::kBF16) return 0U;
       const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
       if (gd == DecoderId::kAffinePermuted) {
@@ -1239,6 +1251,14 @@ class Call final : public SelectedCall {
           return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
         }
       }
+      if (wd == DecoderId::kAffineSplit && g->weight.format.params.fractional_offset &&
+          g->weight.format.params.i8_inputs && g->weight.format.params.bits == 4 &&
+          g->weight.format.params.group == 256 &&
+          g->weight.format.params.scale == format::AffineScale::kF16 && g->k >= 256U &&
+          (g->k % 256U) == 0U && g->x_type == StorageType::kF32 && g->y_type == StorageType::kF32 &&
+          AffineDeviceHas(execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a)) {
+        return FracQ4W4A8ScratchBytes(g->k, g->rows);
+      }
       return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16,
                                 wd == DecoderId::kAffinePermuted);
     }
@@ -1266,6 +1286,10 @@ class Call final : public SelectedCall {
       return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
     if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
       return AffineMultiVectorScratch(g->weights[0].format, g->k, g->rows, g->num_projs);
+    if (frac_q4_matrix_w4a8()) {
+      const auto& g = std::get<SingleGeometry>(geometry_);
+      return FracQ4W4A8ScratchBytes(g.k, g.rows);
+    }
     // Act-order weights' other templates (D-133): the gathered input.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && DecoderOf(g->weight.format) == DecoderId::kAffinePermuted)
@@ -1274,6 +1298,19 @@ class Call final : public SelectedCall {
         g && DecoderOf(g->gate.format) == DecoderId::kAffinePermuted)
       return PermutedGluScratch(g->k, g->rows);
     return 0;
+  }
+  bool frac_q4_matrix_w4a8() const {
+    const auto* g = std::get_if<SingleGeometry>(&geometry_);
+    if (!g || g->tmpl != Template::kMatrix || g->k < 256U || (g->k % 256U) != 0U ||
+        g->x_type != StorageType::kF32 || g->y_type != StorageType::kF32) {
+      return false;
+    }
+    const auto& f = g->weight.format;
+    return f.encoding == format::Encoding::kAffine && f.layout == format::Layout::kSplit &&
+           f.params.bits == 4 && f.params.group == 256 &&
+           f.params.scale == format::AffineScale::kF16 && !f.params.zero_point &&
+           !f.params.f16_activations && !f.params.tensor_scale && f.params.fractional_offset &&
+           f.params.i8_inputs && FracQ4W4A8ScratchBytes(g->k, g->rows) != 0U;
   }
   // An affine weight's vector, vector_add, or vector_glu product (AffineVectorScratch).
   bool affine_vector() const {
@@ -1351,6 +1388,10 @@ class Call final : public SelectedCall {
       return ((g->tmpl == Template::kPreparedFp8Gemm ? 1 : 2) +
               (Fp8Template(g->tmpl) && Fp8TensorScaled(g->weight.stored_format) ? 1 : 0)) *
              g->batches2 * g->batches3;
+    if (frac_q4_matrix_w4a8()) {
+      const auto& g = std::get<SingleGeometry>(geometry_);
+      return (1U + std::max<std::uint64_t>(1U, (g.rows + 15U) / 16U)) * g.batches2 * g.batches3;
+    }
     // An act-order product gathers first (a GLU's gate and up each, or
     // once for a shared order: the most); an affine decode product may
     // prepare its input first (F11-2d).
@@ -1396,7 +1437,7 @@ class Call final : public SelectedCall {
       if (fitq_tiles || g.tmpl == Template::kVectorI16 || g.tmpl == Template::kVectorQ8 ||
           (g.tmpl == Template::kDequantGemm && scratch_bytes() != 0) ||
           (GemmTemplate(g.tmpl) && (g.tmpl != Template::kPreparedFp8Gemm || scratch_bytes())) ||
-          permuted() || affine_vector() || w4a8_) {
+          permuted() || affine_vector() || frac_q4_matrix_w4a8() || w4a8_) {
         const auto bytes = scratch_bytes();
         const auto workspace_kind = [&]() {
           if (fitq_tiles) return "FITQ linear workspace";
@@ -1405,7 +1446,7 @@ class Call final : public SelectedCall {
           if (g.tmpl == Template::kDequantGemm) return "affine prefill GEMM workspace";
           if (GemmTemplate(g.tmpl)) return "FP8/FP4 prefill GEMM workspace";
           if (permuted()) return "act-order product workspace";
-          if (affine_vector()) return "affine decode product workspace";
+          if (affine_vector() || frac_q4_matrix_w4a8()) return "affine decode product workspace";
           return "I16 product workspace";
         };
         if (workspace.base == 0 ||

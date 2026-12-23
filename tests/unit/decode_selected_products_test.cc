@@ -3120,6 +3120,116 @@ TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
   }
 }
 
+TEST(DecodeSelectedProducts, FracQ4MatrixW4A8RequiresF32IoAndBindsZeroScratchOnFallback) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  llmp::providers::fake::FakeDeviceExecution execution;
+  const auto stream = execution.CreateStream();
+  ASSERT_TRUE(stream);
+  auto launch = (*source)->Launch(0, execution, *stream, {});
+  ASSERT_TRUE(launch) << launch.error().detail;
+
+  const auto mat_it =
+      std::ranges::find(impls, "llmp.decode.matrix.affine.split", &ex::Implementation::name);
+  ASSERT_NE(mat_it, impls.end());
+
+  constexpr std::uint64_t kTestK = 512;
+  constexpr std::uint64_t kTestN = 128;
+  constexpr std::uint64_t kTestRows = 32;
+  fmt::TensorFormat wf{.encoding = fmt::Encoding::kAffine,
+                       .params = {.bits = 4,
+                                  .group = 256,
+                                  .scale = fmt::AffineScale::kF16,
+                                  .fractional_offset = true,
+                                  .i8_inputs = true},
+                       .layout = fmt::Layout::kSplit,
+                       .shape = ir::ShapeOf({kTestK, kTestN})};
+
+  // 1. F32 input & F32 output with k % 256 == 0: provisions FracQ4W4A8ScratchBytes when device
+  //    supports DP4A, and refuses 0-byte workspace in Bind().
+  {
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, wf, 0x100000);
+    std::array inputs{rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}), fmt::Encoding::kF32,
+                                     GGML_TYPE_F32, 0x4000000)};
+    std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                  GGML_TYPE_F32, 0x8000000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(*mat_it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    const std::uint64_t want = de::FracQ4W4A8ScratchBytes(kTestK, kTestRows);
+    EXPECT_EQ((*call)->scratch_bytes(), want);
+    if (want > 0U) {
+      EXPECT_FALSE((*call)->Bind(*mat_it, **launch, {}).has_value());
+      EXPECT_TRUE((*call)->Bind(*mat_it, **launch, {.base = 0xC000000, .bytes = want}).has_value());
+    }
+  }
+
+  // 2. Non-256-multiple K (k = 384, group = 128) or BF16-scale on Template::kMatrix:
+  //    frac_q4_matrix_w4a8() returns false, scratch_bytes() is 0, and Bind() succeeds cleanly
+  //    with an empty 0-byte workspace.
+  for (const int variant : {0, 1}) {
+    const std::uint64_t vk = variant == 0 ? 384ULL : kTestK;
+    fmt::TensorFormat vwf = wf;
+    if (variant == 0) {
+      vwf.params.group = 128;
+      vwf.shape = ir::ShapeOf({vk, kTestN});
+    } else {
+      vwf.params.scale = fmt::AffineScale::kBF16;
+    }
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, vwf, 0x100000);
+    std::array inputs{rw, Activation(c, ir::ShapeOf({vk, kTestRows}), fmt::Encoding::kF32,
+                                     GGML_TYPE_F32, 0x4000000)};
+    std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                  GGML_TYPE_F32, 0x8000000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(*mat_it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    EXPECT_EQ((*call)->scratch_bytes(), 0U);
+    EXPECT_TRUE((*call)->Bind(*mat_it, **launch, {}).has_value());
+  }
+
+  // 3. Template::kDequantGemm: F32 I/O takes FracQ4W4A8ScratchBytes, while BF16 input falls back
+  //    to DequantGemmScratch instead of 0-byte or mismatched W4A8 scratch.
+  const auto dq_it =
+      std::ranges::find(impls, "llmp.decode.dequant_gemm.affine.split", &ex::Implementation::name);
+  ASSERT_NE(dq_it, impls.end());
+  for (const bool bf16_in : {false, true}) {
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, wf, 0x100000);
+    std::array inputs{rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}),
+                                     bf16_in ? fmt::Encoding::kBF16 : fmt::Encoding::kF32,
+                                     bf16_in ? GGML_TYPE_BF16 : GGML_TYPE_F32, 0x4000000)};
+    std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                  GGML_TYPE_F32, 0x8000000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(*dq_it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    if (!bf16_in) {
+      EXPECT_EQ((*call)->scratch_bytes(), de::FracQ4W4A8ScratchBytes(kTestK, kTestRows));
+    } else {
+      EXPECT_GT((*call)->scratch_bytes(), de::FracQ4W4A8ScratchBytes(kTestK, kTestRows));
+    }
+  }
+}
+
 TEST(DecodeSelectedProductsGpuTest,
      PrefetchSpansCoversNvfp4Fp8AffineSingleMultiGluAndSkipsHugeLmHead) {
   auto source = de::ProductsSelectedSource();

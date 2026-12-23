@@ -2547,15 +2547,17 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
     return std::nullopt;
   const auto x = first.src[1];
   const auto& xd = c.tensor(x);
-  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
-      xd.ne(0) == 0 || (xd.ne(0) % 512U) != 0U || xd.ne(1) < 1 || xd.ne(1) > 4 || xd.ne(2) != 1 ||
-      xd.ne(3) != 1)
-    return std::nullopt;
   const auto& w0 = c.tensor(first.src[0]);
-  const bool ok_group = ((w0.format.params.group == 32 || w0.format.params.group == 64) &&
-                         !w0.format.params.zero_point && !w0.format.params.f16_activations &&
-                         p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
-                        (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
+  const std::uint64_t max_sib_rows = w0.format.params.fractional_offset ? 16U : 4U;
+  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
+      xd.ne(0) == 0 || (xd.ne(0) % 512U) != 0U || xd.ne(1) < 1 || xd.ne(1) > max_sib_rows ||
+      xd.ne(2) != 1 || xd.ne(3) != 1)
+    return std::nullopt;
+  const bool ok_group =
+      ((w0.format.params.group == 32 || w0.format.params.group == 64) &&
+       !w0.format.params.zero_point && !w0.format.params.f16_activations &&
+       !w0.format.params.fractional_offset && p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
+      (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
   if (w0.format.encoding != format::Encoding::kAffine ||
       (w0.format.layout != format::Layout::kSplit &&
        w0.format.layout != format::Layout::kPermutedSplit) ||
@@ -2581,6 +2583,8 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
     if (wi.format.encoding != format::Encoding::kAffine || wi.format.layout != w0.format.layout ||
         wi.format.params.bits != 4 || wi.format.params.group != w0.format.params.group ||
         wi.format.params.zero_point != w0.format.params.zero_point ||
+        wi.format.params.fractional_offset != w0.format.params.fractional_offset ||
+        wi.format.params.i8_inputs != w0.format.params.i8_inputs ||
         wi.format.params.f16_activations != w0.format.params.f16_activations ||
         wi.format.params.scale != w0.format.params.scale || wi.ne(0) != w0.ne(0) || wi.ne(2) != 1 ||
         wi.ne(3) != 1)

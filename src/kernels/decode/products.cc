@@ -53,7 +53,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kNvfp4Split, Encoding::kNvfp4, Layout::kSplit, "nvfp4.split", kNvfp4Block, "bf16",
      8},
     {DecoderId::kNvfp4Atoms, Encoding::kNvfp4, Layout::kScaleAtoms, "nvfp4.scale_atoms",
-     kNvfp4Block * kAtomBlocks, "bf16", 8},
+     kNvfp4Block* kAtomBlocks, "bf16", 8},
     {DecoderId::kNvfp4Interleaved, Encoding::kNvfp4, Layout::kRowInterleaved,
      "nvfp4.row_interleaved", kNvfp4Block, "bf16", 1},
     {DecoderId::kNvfp4GgmlBlocks, Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks,
@@ -61,7 +61,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
     {DecoderId::kMxfp8Split, Encoding::kMxfp8, Layout::kSplit, "mxfp8.split", kMxfp8Block, "bf16",
      16},
     {DecoderId::kMxfp8Atoms, Encoding::kMxfp8, Layout::kScaleAtoms, "mxfp8.scale_atoms",
-     kMxfp8Block * kAtomBlocks, "bf16", 16},
+     kMxfp8Block* kAtomBlocks, "bf16", 16},
     {DecoderId::kMxfp4Split, Encoding::kMxfp4, Layout::kSplit, "mxfp4.split", 32, "bf16", 8},
     {DecoderId::kMxfp4Atoms, Encoding::kMxfp4, Layout::kScaleAtoms, "mxfp4.scale_atoms", 128,
      "bf16", 8},
@@ -481,9 +481,9 @@ Status RunVector(const Product& p, Stream stream) {
   if (bf16_in || bf16_out) {
     const auto decoded = DecoderOf(p.weight.format);
     if (!decoded || *decoded != DecoderId::kAffineSplit || p.rows > 4 || p.c != nullptr ||
-        !AffineDensePipeFits(*op) || (op->scale_type & kAffineScaleElement) != 2U ||
-        (op->group != 32U && op->group != 64U) || !Aligned(op->data, 16) ||
-        (op->row_bytes % 16U) != 0U) {
+        (op->scale_type & kAffineFractionalOffset) != 0U || !AffineDensePipeFits(*op) ||
+        (op->scale_type & kAffineScaleElement) != 2U || (op->group != 32U && op->group != 64U) ||
+        !Aligned(op->data, 16) || (op->row_bytes % 16U) != 0U) {
       return Refused("vector: BF16 I/O requires 4-bit bias-mode BF16 affine (g=32/64, rows 1..4)");
     }
     if (!bf16_in || !Aligned(p.x_bf16, 16) || p.x_stride < op->k || (p.x_stride % 8U) != 0U) {
@@ -546,6 +546,15 @@ Status RunVector(const Product& p, Stream stream) {
     a.prepared = PreparedInput(
         p.scratch, p.scratch_bytes, permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
         op->k, p.rows, 1, p.x, x_bytes, p.y, y_bytes, &a.prepared_bytes, p.c, c_bytes);
+    if (a.prepared == nullptr && !permuted && FracQ4G256W4A8Fits(*op)) {
+      const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(op->k, p.rows);
+      if (p.scratch != nullptr && p.scratch_bytes >= w4a8_need && Aligned(p.scratch, 16) &&
+          Apart(p.scratch, w4a8_need, p.x, x_bytes) && Apart(p.scratch, w4a8_need, p.y, y_bytes) &&
+          (p.c == nullptr || Apart(p.scratch, w4a8_need, p.c, c_bytes))) {
+        a.prepared = p.scratch;
+        a.prepared_bytes = p.scratch_bytes;
+      }
+    }
     if (permuted) {
       a.order = op->input_order;
       a.gather_scratch = static_cast<float*>(p.scratch);
@@ -664,6 +673,20 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
     if (apart) {
       a.prepared = prep_base;
       a.prepared_bytes = need;
+    }
+  }
+  if (a.prepared == nullptr && !permuted && FracQ4G256W4A8Fits(a.w[0])) {
+    const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(k, p.rows);
+    if (p.scratch != nullptr && p.scratch_bytes >= w4a8_need && Aligned(p.scratch, 16)) {
+      bool apart = Apart(p.scratch, w4a8_need, p.x, x_bytes);
+      for (std::uint32_t i = 0U; apart && i < p.num_projs; ++i) {
+        apart = Apart(p.scratch, w4a8_need, p.y[i],
+                      RowSpanBytes(p.rows, p.y_stride[i], p.outputs[i], 4));
+      }
+      if (apart) {
+        a.prepared = p.scratch;
+        a.prepared_bytes = p.scratch_bytes;
+      }
     }
   }
   return LaunchAffineVectorMulti(a, stream);
@@ -873,6 +896,16 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.tile_rows = static_cast<std::uint32_t>(tile);
+  if (!permuted && path == MatrixPath::kMma && FracQ4G256W4A8Fits(*op)) {
+    const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(op->k, p.rows);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
+    if (p.scratch != nullptr && p.scratch_bytes >= w4a8_need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, w4a8_need, p.x, x_bytes) && Apart(p.scratch, w4a8_need, p.y, y_bytes)) {
+      a.prepared = p.scratch;
+      a.prepared_bytes = p.scratch_bytes;
+    }
+  }
   return launch(a, stream);
 }
 
@@ -1096,10 +1129,33 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // act-order kAffinePermuted after permuting x into scratch). When the caller
   // passes F32 input and scratch, convert (and permute if act-order) x once to
   // BF16 so every CTA streams BF16 via cp.async.cg instead of re-reading F32.
+  if (id == DecoderId::kAffineSplit && !f16 && !bf16_input && !bf16_output &&
+      FracQ4G256W4A8Fits(*op) &&
+      AffineDeviceHas(execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a)) {
+    const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(op->k, p.rows);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, w4a8_need, p.x, x_bytes, p.y, y_bytes);
+        !ok) {
+      return ok;
+    }
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = p.x;
+    a.x_stride = p.x_stride;
+    a.y = p.y;
+    a.y_stride = p.y_stride;
+    a.prepared = p.scratch;
+    a.prepared_bytes = p.scratch_bytes;
+    return LaunchFracQ4G256W4A8(a, stream);
+  }
   const bool affine_dense_bf16 =
       (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) && !f16 &&
       op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U &&
-      (op->scale_type & kAffineFractionalOffset) == 0U &&
+      (op->scale_type & kAffineI8Inputs) == 0U &&
       ((op->scale_type & kAffineZeroPoint) == 0U || p.rows >= 64U) &&
       (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
       // Every shape on the measured integrated profile; elsewhere BF16
@@ -1432,6 +1488,49 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     if (auto r = TryLaunchNvfp4Bf16PipeGlu(a, *gd == DecoderId::kNvfp4Atoms, stream)) return *r;
     return Refused(
         "dequant gemm glu: NVFP4 BF16 DensePipe GLU unsupported for this shape or image");
+  }
+  if (*gd == DecoderId::kAffineSplit && FracQ4G256W4A8Fits(*gop) && FracQ4G256W4A8Fits(*uop)) {
+    const bool kind_ok = p.glu.kind == ir::GluKind::kSwiGlu ||
+                         p.glu.kind == ir::GluKind::kGeGluErf ||
+                         p.glu.kind == ir::GluKind::kGeGluTanh ||
+                         (p.glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(p.glu.limit) &&
+                          p.glu.limit > 0.0f);
+    if (!kind_ok) return Refused("dequant gemm glu: unsupported GLU kind for fractional_q4 W4A8");
+    if (gop->k != uop->k) return Refused("dequant gemm glu: gate and up K must match");
+    if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
+        p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
+        p.outputs > uop->rows - p.up_first)
+      return Refused("dequant gemm glu: rows or outputs out of range");
+    if (!AffineDeviceHas(execution::kBf16Mma | execution::kInt8Mma | execution::kDp4a))
+      return Refused("dequant gemm glu: fractional_q4 W4A8 requires kBf16Mma, kInt8Mma and kDp4a");
+    if (p.x_bf16 != nullptr || p.y_bf16 != nullptr || p.gate.format.params.f16_activations ||
+        p.up.format.params.f16_activations)
+      return Refused("dequant gemm glu: fractional_q4 W4A8 requires F32 input and output");
+    if (auto ok = CheckRows(p.x, p.rows, p.x_stride, gop->k, p.y, p.y_stride, p.outputs); !ok)
+      return ok;
+    const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(gop->k, p.rows);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gop->k, 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, w4a8_need, p.x, x_bytes, p.y, y_bytes);
+        !ok)
+      return ok;
+    Args a;
+    a.w = *gop;
+    a.w2 = *uop;
+    a.first = static_cast<std::uint32_t>(p.gate_first);
+    a.first2 = static_cast<std::uint32_t>(p.up_first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = p.x;
+    a.x_stride = p.x_stride;
+    a.y = p.y;
+    a.y_stride = p.y_stride;
+    a.glu = static_cast<std::uint8_t>(p.glu.kind);
+    a.limit = p.glu.limit;
+    a.up_limit = p.glu.up_limit;
+    a.prepared = p.scratch;
+    a.prepared_bytes = p.scratch_bytes;
+    return LaunchFracQ4G256W4A8Glu(a, stream);
   }
   if (p.glu.kind != ir::GluKind::kSwiGlu) return Refused("dequant gemm glu: unswapped SwiGLU only");
   if (*gd == DecoderId::kFp8ScaledSplit) {
@@ -2340,6 +2439,15 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
         PreparedInput(p.scratch, p.scratch_bytes,
                       gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0, gate->k,
                       p.rows, inputs, p.x, x_bytes, p.y, y_bytes, &a.prepared_bytes);
+    if (a.prepared == nullptr && !gate_permuted && FracQ4G256W4A8Fits(*gate) &&
+        FracQ4G256W4A8Fits(*up)) {
+      const std::uint64_t w4a8_need = FracQ4W4A8ScratchBytes(gate->k, p.rows);
+      if (p.scratch != nullptr && p.scratch_bytes >= w4a8_need && Aligned(p.scratch, 16) &&
+          Apart(p.scratch, w4a8_need, p.x, x_bytes) && Apart(p.scratch, w4a8_need, p.y, y_bytes)) {
+        a.prepared = p.scratch;
+        a.prepared_bytes = p.scratch_bytes;
+      }
+    }
     if (gate_permuted) {
       a.order = order;
       a.order2 = order2;

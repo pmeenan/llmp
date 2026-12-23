@@ -1018,6 +1018,21 @@ constexpr std::array kMuseGlimmerGgufSources{
                   16756683904ULL},
 };
 
+// meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6 (Pre-M4 Stream B3/B4/B5,
+// docs/experiments/prem4-muse15-b5/README.md): Q4_K target and Q4_K DFlash-2
+// 5-layer block speculative drafter.
+constexpr std::array kMuse15GgufQ4kSources{
+    SourceReceipt{"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                  "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+                  15686273440ULL},
+};
+
+constexpr std::array kMuse15GgufDflash2Sources{
+    SourceReceipt{"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                  "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+                  1883980192ULL},
+};
+
 // ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091 (F4,
 // docs/experiments/m35-gpt-oss-120b): MXFP4 experts, Q8_0 attention and
 // head, F32 norms, biases, router and sinks; no folds.
@@ -4271,6 +4286,50 @@ constexpr std::array kApprovals{
              .spec = "93ebbd1d7f0b329800dab020d6439cc799b09b7f7750924a6689602fce441b60",
              .max_context = 131072,
              .max_slots = 12,
+             .performance = PerformanceStatus::kQualified},
+    // Muse Glimmer 1.5 30B Q4_K GGUF + DFlash-2 Q4_K drafter (Pre-M4 Stream B3/B4/B5,
+    // meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6; v1 artifacts f8df3b37... target
+    // and 247b4e49... drafter; docs/experiments/prem4-muse15-b4/README.md and
+    // docs/experiments/prem4-muse15-b5/README.md): ATEM 1.5 chat/reasoning/tool-call
+    // gates 4/4 pass; D-142 dual-resident interleaved ABBA vs
+    // llmp-llamacpp-reference:20261207 + DFlash-2 on spark-b (--equiv-bound 0.01,
+    // greedy_ok=true, cache_n_violations=0, 129/129 generated tokens verified under
+    // ignore_eos=true): initial N=3 run (b5_d142_gguf.json, prem4-b5-timing3) was
+    // NOT_QUALIFIED (15 faster, 1 parity on c2_8k_decode, 2 unresolved on c2_1k_decode
+    // 1.6553x 1sLB 0.8646x and c2_1k_wall 1.6225x); extended with +2 disjoint C2/C4
+    // blocks at salt_base=2000 (b5_d142_gguf_c24_ext2.json -> b5_d142_gguf_n5.json,
+    // N=3 C1 / N=5 C2&C4; completed inside prem4-b5-timing-tail before that job was
+    // manually stopped during a later BF16 block; measured on pre-revert binary
+    // 861917036fc4..., whose GGUF Q4_K kernels and 1K/8K 128-token wave shapes are
+    // identical to final B5): QUALIFIED (18/18 faster:
+    // c1_1k pf/dec/wall 1.4531x/1.4160x/1.4209x, c1_8k 1.3629x/3.0500x/1.7302x,
+    // c2_1k 1.4854x/1.7433x/1.6887x, c2_8k 1.3726x/1.8504x/1.5228x,
+    // c4_1k 1.3590x/1.6201x/1.5311x, c4_8k 1.3800x/1.7980x/1.4723x).
+    Approval{.name = "muse-glimmer-1.5-30b-q4_k",
+             .label = "Muse Glimmer 1.5 30B GGUF",
+             .architecture = "muse-glimmer",
+             .container = "gguf",
+             .sources = kMuse15GgufQ4kSources,
+             .tensors = 731,
+             .inventory = "3e64240444d440fdd0829e524102696f2473e98bcd99ec22ea2517984fe7c304",
+             .spec = "bfcf756ba256589335fc3d5f40f1ac61e1babab1744e20dbf9c5e22b81d68fde",
+             .max_context = 16384,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kQualified},
+    Approval{.name = "dflash2-muse-glimmer-1.5-30b-q4_k",
+             .label = "Muse Glimmer 1.5 30B DFlash2 GGUF",
+             .architecture = "dflash2",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kMuse15GgufDflash2Sources,
+             .tensors = 81,
+             .inventory = "c2f39ef80562201dd92dfef7cebf396cb3ef6f52c2a43ac0721229631b6aeea8",
+             .spec = "ee0719197e3865bc844cd7f4307859e49e098bd466cab368b88d75357642ca47",
+             .max_context = 16384,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "muse-glimmer-1.5-30b-q4_k",
+             .mapping = &spec::mappings::Dflash2GgufMapping,
              .performance = PerformanceStatus::kQualified},
     // unsloth's GLM-4.7-Flash Q8_0 GGUF (slice F5, docs/experiments/m35-glm-4-7-flash):
     // the Q-gate's envelope (context 202,752 as the file states, 12 slots; D-102: no

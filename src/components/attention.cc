@@ -2129,16 +2129,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
       // Q4_1 / NVFP4 decode directly via native 4-bit GQA-packed split-K MMA
       // attention for D=64/128 single-row decode (and row-invariant verify)
-      // when read > 5120; short/medium caches (<= 5120), multi-row prefill,
-      // default multi-row verify (including DFlash-2), and D=256 use F16
-      // decode. Note: QuantVerifyGqaKernel is tested and benchmarked directly
-      // but is not currently wired from attention.cc. (Measured GB10 crossover
-      // in prem4-b4-rev3-gpu: dec_f16 wins at 256..5120 cells for both gqa=1
-      // and gqa=16, while native_4b wins at >= 6144 cells and beats real
-      // f16_vec by 2.27-2.46x at 32K / 1.88-2.31x at 1M for gqa=1.)
+      // when read > 5120, and via QuantVerifyGqaKernel for non-row-invariant
+      // multi-row GQA verify (2..16 rows, gqa >= 8, read >= 32768 aligned to
+      // 256 cells, where QuantVerifyGqaKernel beats KvDecodeF16 + f16_mma by
+      // 1.07-1.26x on GB10 while eliminating transient F16 KV expansion);
+      // short/medium caches, multi-row prefill, and D=256 use F16 decode.
+      const planner::Phase seg_phase = seg.origin_phase.value_or(f.step.phase());
+      const bool is_decode_or_verify =
+          seg_phase == planner::Phase::kVerify || seg_phase == planner::Phase::kDecode;
+      const bool quant_verify_4bit =
+          is_decode_or_verify && !row_by_row && !biased_scores && seg.rows >= 2 && seg.rows <= 16 &&
+          !d.explicit_scores && (d.kd == 64 || d.kd == 128) && d.vd == d.kd && d.kv_heads != 0 &&
+          (d.heads % d.kv_heads) == 0 && (d.heads / d.kv_heads) >= 8 && d.softcap == 0.0F &&
+          read >= 32768 && (read % 256) == 0;
       const bool decode_f16 =
           ((d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4) &&
-           (d.kd == 256 || read <= 5120 || (seg.rows > 1 && !row_by_row))) ||
+           (d.kd == 256 || read <= 5120 || (seg.rows > 1 && !row_by_row && !quant_verify_4bit))) ||
           ((d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
            seg.rows > 1 && !row_by_row);
       const ir::TensorId keys =

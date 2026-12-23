@@ -470,6 +470,14 @@ Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 bool AffineGroupedPipeFits(const Operand& w);
 bool AffineDensePipeFits(const Operand& w);
 bool AffineDensePipeF16ZpFits(const Operand& w);
+constexpr std::uint64_t FracQ4W4A8ScratchBytes(std::uint64_t k, std::uint64_t rows) {
+  if (k == 0U || (k % 256U) != 0U || rows == 0U) return 0U;
+  return AffinePreparedAlign(rows * k) + AffinePreparedAlign(rows * (k / 256U) * 4U) +
+         AffinePreparedAlign(rows * 4U);
+}
+bool FracQ4G256W4A8Fits(const Operand& w);
+Status LaunchFracQ4G256W4A8(const Args& args, Stream stream);
+Status LaunchFracQ4G256W4A8Glu(const Args& args, Stream stream);
 std::uint32_t AffineDeviceArch();
 std::uint32_t AffineDeviceSms();
 // Whether the current device has every execution::DeviceFeature bit in `needs`.

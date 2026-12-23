@@ -1279,7 +1279,7 @@ TEST(Q8StateTest, ApplyKvCacheEncodingHybridGlobal4BitMultiStage) {
 TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
   constexpr std::uint64_t kWidth = 256;
   constexpr std::uint64_t kKvWidth = 256;  // 2 KV heads * 128 head_dim
-  constexpr std::uint64_t kQWidth = 512;   // 4 Q heads * 128 head_dim
+  constexpr std::uint64_t kQWidth = 2048;  // 16 Q heads * 128 head_dim (gqa = 8)
   auto attn_matrix = [](std::string_view name, std::uint64_t k, std::uint64_t n) {
     return spec::SourceTensor{.name = std::string(name),
                               .format = ir::Dense(Encoding::kF32, ir::ShapeOf({k, n}))};
@@ -1288,6 +1288,9 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
     const std::string enc_name(KvCacheEncodingName(enc));
     SCOPED_TRACE(enc_name);
     auto attn = MakeDenseAttention(128, enc_name, 0.0);
+    for (auto& pm : attn.params) {
+      if (pm.name == "heads") pm.value = I(16);
+    }
     attn.weights = {
         {.role = "k", .tensor = "k"},      {.role = "norm", .tensor = "norm"},
         {.role = "output", .tensor = "o"}, {.role = "q", .tensor = "q"},
@@ -1298,7 +1301,7 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
         .stages = {spec::Stage{
             .name = "hybrid",
             .role = spec::StageRole::kTarget,
-            .context = 16384,
+            .context = 65536,
             .embedding = ComponentRef{.kind = "embedding.token",
                                       .version = 1,
                                       .weights = {{.role = "table", .tensor = "emb"}}},
@@ -1319,13 +1322,16 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
     };
     const std::array<std::span<const spec::SourceTensor>, 1> tables{tensors};
     ASSERT_TRUE(ValidateSpec(model_spec, tables));
-    const auto layout = StageLayout(model_spec, 0, 16384, 4);
+    const auto layout = StageLayout(model_spec, 0, 65536, 4);
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const auto want_layout =
         enc == Encoding::kNvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kGgmlBlocks;
     // Cover both sides of the measured GB10 crossover (read <= 5120 uses F16
     // decode; read > 5120 uses native 4-bit FA) for single-row decode and
-    // row-invariant verify (D-092), plus multi-row prefill (always F16 decode).
+    // row-invariant verify (D-092), non-row-invariant multi-row verify
+    // (< 32768 F16 decode vs >= 32768 QuantVerifyGqaKernel), plus multi-row
+    // prefill (including 2..16-row prefill tails and mixed-wave prefill-origin
+    // segments at 32K, which always stay on F16 decode).
     struct Case {
       planner::StepShape shape;
       bool want_f16_decode;
@@ -1354,6 +1360,49 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
              .want_attn_count = 1,
              .label = "prefill long (8192)"},
         Case{.shape =
+                 {.phase = execution::Phase::kPrefill,
+                  .segments =
+                      {{.slot = 0, .rows = 16, .past = 32752, .read_cells = 32768, .outputs = 1}}},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "prefill 16-row tail at 32K stays f16 decode"},
+        Case{.shape =
+                 {.phase = execution::Phase::kPrefill,
+                  .segments =
+                      {{.slot = 0, .rows = 16, .past = 32752, .read_cells = 32768, .outputs = 1},
+                       {.slot = 1,
+                        .rows = 16,
+                        .past = 32752,
+                        .read_cells = 32768,
+                        .outputs = 16,
+                        .want_head = true,
+                        .origin_phase = execution::Phase::kVerify}},
+                  .row_invariant = false},
+             .want_f16_decode = true,
+             .want_attn_count = 2,
+             .label = "mixed-wave prefill 16-row segment stays f16 decode while verify uses 4-bit"},
+        Case{.shape = {.segments =
+                           {{.slot = 0, .rows = 32, .past = 0, .read_cells = 32768, .outputs = 1}}},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "prefill 32 rows at 32K stays f16 decode"},
+        Case{.shape =
+                 {.phase = execution::Phase::kVerify,
+                  .segments =
+                      {{.slot = 0, .rows = 16, .past = 16368, .read_cells = 16384, .outputs = 16}},
+                  .row_invariant = false},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "non-exact verify 16 rows at 16K uses f16 decode"},
+        Case{.shape =
+                 {.phase = execution::Phase::kVerify,
+                  .segments =
+                      {{.slot = 0, .rows = 16, .past = 32752, .read_cells = 32768, .outputs = 16}},
+                  .row_invariant = false},
+             .want_f16_decode = false,
+             .want_attn_count = 1,
+             .label = "non-exact verify 16 rows at 32K routes to QuantVerifyGqaKernel"},
+        Case{.shape =
                  {.phase = execution::Phase::kVerify,
                   .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 32, .outputs = 4}},
                   .row_invariant = true},
@@ -1379,13 +1428,13 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
       SCOPED_TRACE(tc.label);
       auto step = BuildStep(model_spec, 0, tc.shape, {.tensors = tensors, .state = &*layout});
       ASSERT_TRUE(step.has_value()) << step.error();
-      ASSERT_EQ(step->state.size(), 2U);
+      ASSERT_EQ(step->state.size(), 2U * tc.shape.segments.size());
       for (const auto& st : step->state) {
         const auto& fmt = step->graph.tensor(st.tensor).format;
         EXPECT_EQ(fmt.encoding, enc);
         EXPECT_EQ(fmt.layout, want_layout);
       }
-      const bool has_f16_decode = std::ranges::any_of(step->graph.nodes(), [&](const ir::Node& n) {
+      const auto f16_converts = std::ranges::count_if(step->graph.nodes(), [&](const ir::Node& n) {
         return n.key == ir::Primitive(ir::Op::kConvert) &&
                step->graph.tensor(n.out[0]).format.encoding == Encoding::kF16 &&
                step->graph.tensor(n.src[0]).format.encoding == enc;
@@ -1393,7 +1442,7 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
       const auto attn_count = std::ranges::count_if(step->graph.nodes(), [&](const ir::Node& n) {
         return n.key == ir::Primitive(ir::Op::kAttention);
       });
-      EXPECT_EQ(has_f16_decode, tc.want_f16_decode);
+      EXPECT_EQ(f16_converts, tc.want_f16_decode ? 2 : 0);
       EXPECT_EQ(attn_count, tc.want_attn_count);
     }
   }
