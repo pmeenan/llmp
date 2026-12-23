@@ -730,6 +730,8 @@ constexpr auto kPix5Eps = PixKey("norm_eps");
 
 std::vector<std::int64_t> Pix5Utf8(std::string_view text) { return {text.begin(), text.end()}; }
 const RecipeValue kPix5EndText{.literal = Pix5Utf8("[IMG_END]")};
+const RecipeValue kPix5BreakText{.literal = Pix5Utf8("[IMG_BREAK]")};
+const RecipeValue kPix5PlaceholderText{.literal = Pix5Utf8("[IMG]")};
 const std::array kPix5InputP{
     PixP("width", kPix5WarmupSide),
     PixP("height", kPix5WarmupSide),
@@ -745,6 +747,9 @@ const std::array kPix5InputP{
     PixP("pad_g", PixInt(255)),
     PixP("pad_b", PixInt(255)),
     PixP("media_end", kPix5EndText),
+    PixP("media_break", kPix5BreakText),
+    PixP("media_placeholder", kPix5PlaceholderText),
+    PixP("white_alpha_bg", PixBool(true)),
     PixP("align", kPix5Cell),
     PixP("min_pixels", kPix5CellPixels),
     PixP("max_pixels", kPix5MaxPixels),

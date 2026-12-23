@@ -1902,13 +1902,13 @@ void NodeBackend::CoordinatePrefixLeaders(std::span<api::CooperativeBackend::Wor
       const auto& leader = static_cast<const ChatWork&>(*work[li]);
       if (!eligible(leader) || leader.request.retain == RetainMode::kNoRetain) continue;
       const auto& ls = *leader.prompt_session;
-      const bool started_leader =
-          (ls.phase() == Llm::PromptSession::Phase::kChunk ||
-           ls.phase() == Llm::PromptSession::Phase::kCheckpoint) &&
-          ls.prefix_entry_pending() && ls.history_size() <= ls.prefix_boundary();
-      const bool unstarted_leader =
-          active_leader[li] && ls.phase() == Llm::PromptSession::Phase::kReuse &&
-          ls.has_prefix_entry();
+      const bool started_leader = (ls.phase() == Llm::PromptSession::Phase::kChunk ||
+                                   ls.phase() == Llm::PromptSession::Phase::kCheckpoint) &&
+                                  ls.prefix_entry_pending() &&
+                                  ls.history_size() <= ls.prefix_boundary();
+      const bool unstarted_leader = active_leader[li] &&
+                                    ls.phase() == Llm::PromptSession::Phase::kReuse &&
+                                    ls.has_prefix_entry();
       if (!started_leader && !unstarted_leader) continue;
       const std::size_t boundary = ls.prefix_boundary();
       if (boundary < min_tokens) continue;
@@ -2231,8 +2231,7 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
     const auto positions =
         static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, frame.model.context()));
     const auto needed = frame.model.StateBytesThrough(positions);
-    const std::uint64_t required =
-        needed ? *needed : frame.model.ResidentStateBytes(frame.branch);
+    const std::uint64_t required = needed ? *needed : frame.model.ResidentStateBytes(frame.branch);
     const int status = SoloCapacityRefusalStatus(required, server_.state_room_for(frame.model),
                                                  server_.state_room_known());
     frame.error = Failure(status, frame.refusal, "capacity_refused");
@@ -2242,10 +2241,8 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
     // The tokens its state holds: a generation publishes its history only
     // when it ends, and its anchor is not processed yet.
     const std::size_t gen_sum = frame->rendered.tokens().size() + frame->generation.tokens.size();
-    const std::size_t held =
-        frame->generation_session != nullptr
-            ? (gen_sum > 0 ? gen_sum - 1 : 0)
-            : frame->branch.history().size();
+    const std::size_t held = frame->generation_session != nullptr ? (gen_sum > 0 ? gen_sum - 1 : 0)
+                                                                  : frame->branch.history().size();
     if (frame->wait == CapacityWait::kBlocked) {
       Say(log_, std::format("{}'s request in slot {} waits for conversation-state capacity at "
                             "{} tokens",
@@ -2544,13 +2541,14 @@ Status NodeBackend::EncodePendingMedia() {
     if (vision->capacity_refused()) return fail(encoded.error(), 503);
     return fail(encoded.error());
   }
-  std::size_t at = 0;
+  std::size_t enc_at = 0;
   for (ChatWork* frame : members) {
-    for (auto& rows : frame->media_rows) {
-      if (at >= encoded->size() || (*encoded)[at].size() != rows.size())
-        return fail("the encoder returned another batch");
-      std::ranges::copy((*encoded)[at++], rows.begin());
-    }
+    const std::size_t n_img = frame->media_images.size();
+    if (enc_at + n_img > encoded->size()) return fail("the encoder returned another batch");
+    if (auto err = service_detail::AssignEncodedMedia(std::span(*encoded).subspan(enc_at, n_img),
+                                                      frame->media_images, frame->media_rows))
+      return fail(*err);
+    enc_at += n_img;
     frame->media_pending = false;
   }
   return {};

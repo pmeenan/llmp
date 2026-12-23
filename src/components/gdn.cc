@@ -312,11 +312,39 @@ ir::TensorId Widened(ir::Builder& b, ir::TensorId state, const Dims& d) {
 ir::Outputs EmitHouseholderRecurrence(ir::Builder& b, ir::TensorId conv, ir::TensorId q_norm,
                                       ir::TensorId k_all_norm, ir::TensorId gate,
                                       ir::TensorId beta_hh, ir::TensorId state, const Dims& d,
-                                      std::uint64_t n, bool grouped) {
+                                      std::uint64_t n, bool grouped,
+                                      ir::TensorId packed_conv = ir::TensorId{}) {
   const std::uint64_t ch = d.channels();
   const std::uint64_t v_off = d.qk_channels() + d.k_hh_channels();
   const ir::TensorDesc qd0 = Desc(b, q_norm);
   const std::uint64_t el = qd0.nb[0];
+  if (d.state == format::Encoding::kF32 && (d.d * d.dv * 4ULL) <= ir::kGdpRecurrenceMaxSmemBytes) {
+    ir::TensorId conv_in = packed_conv;
+    if (!conv_in.valid()) {
+      const ir::TensorId q_rows = b.Reshape(b.Cont(q_norm), Shape({d.qk_channels(), n}));
+      const ir::TensorId k_rows = b.Reshape(b.Cont(k_all_norm), Shape({d.k_hh_channels(), n}));
+      const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
+      const format::Shape v_shape = Shape({d.v_hh_channels(), n});
+      const ir::TensorId v_rows =
+          b.Cont(b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), v_off * el));
+      conv_in = b.Concat(both, v_rows, 0);
+    }
+    const ir::TensorId packed =
+        b.Fused(ir::FusedKind::kGdpRecurrenceF32, std::array{conv_in, gate, beta_hh, state},
+                ir::GdpRecurrenceParams{.k_heads = static_cast<std::uint32_t>(d.hk),
+                                        .v_heads = static_cast<std::uint32_t>(d.hv),
+                                        .k_head_dim = static_cast<std::uint32_t>(d.d),
+                                        .v_head_dim = static_cast<std::uint32_t>(d.dv),
+                                        .householder = static_cast<std::uint32_t>(d.hh),
+                                        .grouped = grouped ? 1U : 0U})[0];
+    const std::uint64_t attn_elems = d.dv * d.hv * n;
+    const ir::TensorId attn_out = b.View(packed, Shape({d.dv, d.hv, n, 1}),
+                                         {4, d.dv * 4, d.dv * d.hv * 4, attn_elems * 4}, 0);
+    const ir::TensorId next_state =
+        b.View(packed, Shape({d.d, d.dv, d.hv, 1}),
+               {4, d.d * 4, d.d * d.dv * 4, d.d * d.dv * d.hv * 4}, attn_elems * 4);
+    return {.ids = {attn_out, next_state}, .n = 2};
+  }
   const ir::TensorId zero_g = b.Fill(Shape({1, d.hv, 1, 1}), 0.0F, format::Encoding::kF32);
   ir::TensorId cur = state;
   std::vector<ir::TensorId> outs;
@@ -585,6 +613,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId v = d.is_standard() ? head(d.hv, 2 * d.hk * d.d) : ir::TensorId{};
     const bool grouped = Grouped(in, d);
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    ir::TensorId packed_conv{};
     if (seg_verify) {
       // The recurrence's inputs, q and k normed, as one row a token [ch, n]
       // strictly in FP32 (ReplaySSM `all_rep_k` must never be BF16-rounded).
@@ -598,7 +627,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId v_view =
           b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), (qk + k_all) * el);
       const ir::TensorId v_rows = b.Cont(v_view);
-      f.step.Save(in, "conv", b.Concat(both, v_rows, 0), static_cast<std::uint8_t>(s));
+      packed_conv = b.Concat(both, v_rows, 0);
+      f.step.Save(in, "conv", packed_conv, static_cast<std::uint8_t>(s));
     }
     b.SetJoined();
     if (!gate.valid()) {
@@ -621,11 +651,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran =
-        d.is_standard() ? b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
-                                          grouped ? GroupedKeys(b, k, d, n) : k, v,
-                                          rows_of(gate, s, 2), rows_of(beta, s, 2), state)
-                        : EmitHouseholderRecurrence(b, conv, q, k, rows_of(gate, s, 2),
-                                                    rows_of(beta, s, 2), state, d, n, grouped);
+        d.is_standard()
+            ? b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
+                              grouped ? GroupedKeys(b, k, d, n) : k, v, rows_of(gate, s, 2),
+                              rows_of(beta, s, 2), state)
+            : EmitHouseholderRecurrence(b, conv, q, k, rows_of(gate, s, 2), rows_of(beta, s, 2),
+                                        state, d, n, grouped, packed_conv);
     const bool tag_post_scan = one && f.stream_needed && !seg_verify;
     const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
@@ -777,9 +808,12 @@ std::expected<void, std::string> Commit(Fragment& f) {
       const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
       ran = b.GatedDeltaNet(q, k, v, gate, beta, state);
     } else {
-      const ir::TensorId q = b.Cont(head(d.hk, 0));
-      const ir::TensorId k_all = b.Cont(head(d.hk * d.hh, d.qk_channels()));
-      ran = EmitHouseholderRecurrence(b, conv, q, k_all, gate, beta, state, d, n, grouped);
+      const bool fused = d.state == format::Encoding::kF32 &&
+                         (d.d * d.dv * 4ULL) <= ir::kGdpRecurrenceMaxSmemBytes;
+      const ir::TensorId q = fused ? ir::TensorId{} : b.Cont(head(d.hk, 0));
+      const ir::TensorId k_all =
+          fused ? ir::TensorId{} : b.Cont(head(d.hk * d.hh, d.qk_channels()));
+      ran = EmitHouseholderRecurrence(b, conv, q, k_all, gate, beta, state, d, n, grouped, conv);
     }
     const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.dv * d.hv, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());

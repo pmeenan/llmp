@@ -3187,6 +3187,12 @@ constexpr std::array<Rule, 4> kDsaSparseMqaRules = {
      {.operand = 1, .encodings = kFp8, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kGdpRecurrenceRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 
 bool AcceptsDsaKvStoreFp8Ds(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::DsaKvStoreParams>(q);
@@ -3212,6 +3218,16 @@ bool AcceptsDsaSparseMqaFp8Ds(const ex::CapabilityQuery& q) {
   }
   const auto* sel = Operand(q, 3);
   return !sel || (sel->encoding == Encoding::kI32 && p->top_k > 0);
+}
+bool AcceptsGdpRecurrenceF32(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::GdpRecurrenceParams>(q);
+  if (!Built(q) || !p || p->k_heads == 0 || p->v_heads == 0 || (p->v_heads % p->k_heads) != 0 ||
+      p->k_head_dim == 0 || p->v_head_dim == 0 || p->householder == 0 || p->grouped > 1U) {
+    return false;
+  }
+  const std::uint64_t smem =
+      std::uint64_t{p->k_head_dim} * std::uint64_t{p->v_head_dim} * sizeof(float);
+  return smem <= ir::kGdpRecurrenceMaxSmemBytes;
 }
 
 bool AcceptsRelu2(const ex::CapabilityQuery& q) {
@@ -8955,6 +8971,9 @@ const std::array kEntries = {
         kDsaSparseMqaFp8DsName,
         Cap(F(FusedKind::kDsaSparseMqaFp8Ds), kDsaSparseMqaRules, &AcceptsDsaSparseMqaFp8Ds, false),
         "; DSA causal MQA over packed fp8_ds KV cache"},
+    Entry{kGdpRecurrenceF32Name,
+          Cap(F(FusedKind::kGdpRecurrenceF32), kGdpRecurrenceRules, &AcceptsGdpRecurrenceF32, true),
+          "; fused strictly-FP32 Householder-N GDP recurrence"},
     Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
           "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),

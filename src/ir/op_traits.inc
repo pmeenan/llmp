@@ -909,3 +909,9 @@ LLMP_FUSED(kDsaIndexerSelectFp8, "dsa_indexer_select_fp8", sizeof(DsaIndexerSele
 LLMP_FUSED(kDsaSparseMqaFp8Ds, "dsa_sparse_mqa_fp8_ds", sizeof(DsaSparseMqaParams), 3, 4,
            InferDsaSparseMqaFp8Ds, ValidateDsaSparseMqaFp8Ds, kFixed, kWhole, false,
            NoDecomposition, kNone, 0, -1, -1)
+// Fused strictly-FP32 rectangular Householder-N GDP recurrence:
+// (conv_in F32 [ch, R], gate F32 [1, hv, R], beta F32 [1, hv*hh, R],
+// state F32 [dk, dv, hv]) -> F32 [dv*hv*R + dk*dv*hv] (attn_out | next_state).
+LLMP_FUSED(kGdpRecurrenceF32, "gdp_recurrence_f32", sizeof(GdpRecurrenceParams), 4, 4,
+           InferGdpRecurrenceF32, ValidateGdpRecurrenceF32, kFixed, kWhole, false,
+           NoDecomposition, kDirect, 0, -1, -1)

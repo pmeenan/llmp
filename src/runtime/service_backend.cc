@@ -49,9 +49,8 @@ api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 
 std::string_view NodeBackend::ResolveModelName(std::string_view requested) const {
   const bool use_default =
-      requested.empty() ||
-      (requested == "default" && !config_.client.aliases.contains("default") &&
-       server_.Find("default") == nullptr);
+      requested.empty() || (requested == "default" && !config_.client.aliases.contains("default") &&
+                            server_.Find("default") == nullptr);
   std::string_view current = use_default && !config_.client.default_model.empty()
                                  ? std::string_view(config_.client.default_model)
                                  : requested;
@@ -139,27 +138,32 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.image = is_image;
       info.video = is_video;
       if (img_served != nullptr) {
-        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(img_served->batch_capacity(), 1));
+        info.max_slots =
+            static_cast<std::uint32_t>(std::max<std::size_t>(img_served->batch_capacity(), 1));
       }
       const auto* dec = m != nullptr ? dynamic_cast<const EngineDecision*>(m) : nullptr;
       const auto* dec_llm = m != nullptr ? dynamic_cast<const LlmDecisionModel*>(m) : nullptr;
       info.decision = dec != nullptr || dec_llm != nullptr;
       if (dec_llm != nullptr) {
         info.context = dec_llm->max_input_tokens();
-        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(dec_llm->batch_capacity(), 1));
+        info.max_slots =
+            static_cast<std::uint32_t>(std::max<std::size_t>(dec_llm->batch_capacity(), 1));
       } else if (dec != nullptr) {
-        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(dec->batch_capacity(), 1));
+        info.max_slots =
+            static_cast<std::uint32_t>(std::max<std::size_t>(dec->batch_capacity(), 1));
       }
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       info.speech = speech != nullptr && speech->serves();
       if (speech != nullptr && speech->serves()) {
-        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(speech->batch_capacity(), 1));
+        info.max_slots =
+            static_cast<std::uint32_t>(std::max<std::size_t>(speech->batch_capacity(), 1));
       }
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
         info.embedding = true;
         info.context = emb->max_input_tokens();
-        info.max_slots = static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
+        info.max_slots =
+            static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
       }
       info.transcription = speech != nullptr && speech->serves_transcription();
       if (m != nullptr) {
@@ -491,8 +495,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
       return std::unexpected(
           Failure(500, "the request's images could not be encoded: " + encoded.error()));
     }
-    for (std::size_t i = 0; i < media_rows.size(); ++i)
-      std::ranges::copy((*encoded)[i], media_rows[i].begin());
+    if (auto err = service_detail::AssignEncodedMedia(*encoded, media_images, media_rows))
+      return std::unexpected(Failure(500, "the request's images could not be encoded: " + *err));
   }
   // Idle branches' retained state gives way to this request, the largest
   // first; a refusal it still meets fails the request alone.
@@ -570,14 +574,12 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   }
   if (capacity.refusal()) {
     RefusedAlone(l);
-    const std::size_t held =
-        std::max(l.history().size(), tokens.size() + generation.tokens.size());
-    const auto positions =
-        static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, l.context()));
+    const std::size_t held = std::max(l.history().size(), tokens.size() + generation.tokens.size());
+    const auto positions = static_cast<std::uint32_t>(std::min<std::size_t>(held + 1, l.context()));
     const auto needed = l.StateBytesThrough(positions);
     const std::uint64_t required = needed ? *needed : l.ResidentStateBytes(branch);
-    const int status = SoloCapacityRefusalStatus(required, server_.state_room_for(l),
-                                                 server_.state_room_known());
+    const int status =
+        SoloCapacityRefusalStatus(required, server_.state_room_for(l), server_.state_room_known());
     return std::unexpected(Failure(status, *capacity.refusal(), "capacity_refused"));
   }
   if (token_problem) {
@@ -1052,9 +1054,8 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
   }
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (requests[i]->decision_attention_layout) {
-      Say(log_, std::format(
-          "model '{}': ignoring unsupported decision_attention_layout '{}'", model,
-          *requests[i]->decision_attention_layout));
+      Say(log_, std::format("model '{}': ignoring unsupported decision_attention_layout '{}'",
+                            model, *requests[i]->decision_attention_layout));
     }
   }
   std::uint64_t swap_bytes = 0;
@@ -2839,7 +2840,8 @@ std::expected<std::string, api::Error> NodeBackend::DiagnoseScoped(
     auto unloaded = server_.UnloadModel(resolved);
     if (!unloaded) {
       if (unloaded.error() == "model not found") {
-        return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+        return std::unexpected(
+            Failure(404, "The model does not exist", "model_not_found", "model"));
       }
       if (unloaded.error() == "busy") {
         return std::unexpected(Failure(409, "server is busy with active work", "busy"));

@@ -2484,8 +2484,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   const auto emit_at =
       [&](std::uint16_t at, const TensorTables& at_tables, Hook hook, const Instance& in,
           const Flow& flow, std::span<const ir::TensorId> state, std::size_t tensors, bool needed,
-          bool narrow, bool narrowed, const std::function<ir::TensorId(std::string_view)>& side)
-      -> std::expected<FragmentOut, std::string> {
+          bool narrow, bool narrowed, const std::function<ir::TensorId(std::string_view)>& side,
+          bool keep_rows = false) -> std::expected<FragmentOut, std::string> {
     auto formats = CheckedRoleFormats(in, at_tables);
     if (!formats) return std::unexpected(formats.error());
     std::vector<ir::TensorId> leaves(in.def->roles.size());
@@ -2521,6 +2521,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         .stream_needed = needed,
         .narrow = narrow,
         .narrowed = narrowed,
+        .keep_rows = keep_rows,
         .vocabulary = vocabulary,
         .residual = flow.residual,
         .carry = flow.carry,
@@ -2544,9 +2545,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   };
   const auto emit = [&](const Instance& in, const Flow& flow, std::span<const ir::TensorId> state,
                         std::size_t tensors, bool needed, bool narrow = false,
-                        bool narrowed = false) {
+                        bool narrowed = false, bool keep_rows = false) {
     return emit_at(stage, tables, in.def->emit, in, flow, state, tensors, needed, narrow, narrowed,
-                   side_lookup);
+                   side_lookup, keep_rows);
   };
   // A component's outputs into the flow.
   const auto follow = [](Flow& flow, const FragmentOut& out) {
@@ -2977,7 +2978,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     // Nothing narrowed before it (narrow_at is off with such a tap), and the
     // final norm is asked not to narrow.
     base::Check(!narrowed, "a final norm's tap of every row reads every row");
-    auto out = emit(*instances->final_norm, flow, {}, 0, true, false, narrowed);
+    auto out = emit(*instances->final_norm, flow, {}, 0, true, false, narrowed,
+                    /*keep_rows=*/true);
     if (!out) return Refused(std::format("final norm: {}", out.error()));
     follow(flow, *out);
     base::Check(!out->narrowed, "a final norm's tap of every row from a norm that kept them");

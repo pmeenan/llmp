@@ -331,6 +331,15 @@ struct Conversation {
   struct MediaRender {
     std::string begin;
     std::string end;
+    // Optional token inserted between consecutive rows of a 2-D image grid
+    // (e.g. Pixtral's `[IMG_BREAK]`), and optional placeholder token repeated
+    // for each patch row when `begin` is empty (e.g. `[IMG]`). When non-empty,
+    // each row of a grid is emitted as its own span with `row_break` marked
+    // between adjacent rows of the same part and `end` after the final row.
+    // NOLINTBEGIN(readability-redundant-member-init)
+    std::string row_break = {};
+    std::string placeholder = {};
+    // NOLINTEND(readability-redundant-member-init)
     // One entry a span (an image, or one 30 s window of a clip), in order.
     std::vector<std::uint32_t> rows;
     // The encoder's modality: audio parts (slice P4) or image parts are

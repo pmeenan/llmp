@@ -202,8 +202,17 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
       auto checked = Visit(
           stage, [](const spec::ComponentRef& component, bool) -> std::expected<void, std::string> {
             const auto* p = component.Find("kv_encoding");
-            if (p && p->value != spec::ParamValue(std::string("f16")))
+            if (p && p->value != spec::ParamValue(std::string("f16"))) {
+              // Sparse DSA checkpoints declare their own native KV encoding
+              // ("fp8_ds" or "bf16") rather than F16; keep it when the runtime's
+              // default F16 setting applies.
+              if (component.kind == "attention.dsa" &&
+                  (p->value == spec::ParamValue(std::string("fp8_ds")) ||
+                   p->value == spec::ParamValue(std::string("bf16")))) {
+                return {};
+              }
               return std::unexpected("the source's KV encoding differs from the F16 setting");
+            }
             return {};
           });
       if (!checked) return checked;

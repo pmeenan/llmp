@@ -50,6 +50,7 @@
 #include "runtime/component_admission.h"
 #include "runtime/engine_decision_llm.h"
 #include "runtime/engine_vision.h"
+#include "runtime/service_request.h"
 #include "runtime/voice.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/glm5.h"
@@ -1537,5 +1538,377 @@ TEST_F(EnginePipelineTest, DecisionLabelIdsRejectedOutsideVocab) {
     EXPECT_TRUE(ran.error().clean);
     EXPECT_NE(ran.error().what.find("vocabulary range"), std::string::npos) << ran.error().what;
   }
+}
+
+std::uint32_t TestPngCrc32(std::span<const std::uint8_t> data) {
+  std::uint32_t crc = 0xFFFFFFFFU;
+  for (std::uint8_t b : data) {
+    crc ^= b;
+    for (int k = 0; k < 8; ++k) crc = (crc & 1U) ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
+  }
+  return crc ^ 0xFFFFFFFFU;
+}
+
+std::uint32_t TestPngAdler32(std::span<const std::uint8_t> data) {
+  std::uint32_t s1 = 1U;
+  std::uint32_t s2 = 0U;
+  for (std::uint8_t b : data) {
+    s1 = (s1 + b) % 65521U;
+    s2 = (s2 + s1) % 65521U;
+  }
+  return (s2 << 16U) | s1;
+}
+
+void AppendBe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>& png, const char type[4],
+                    std::span<const std::uint8_t> payload) {
+  AppendBe32(png, static_cast<std::uint32_t>(payload.size()));
+  const std::size_t start = png.size();
+  png.insert(png.end(), type, type + 4);
+  png.insert(png.end(), payload.begin(), payload.end());
+  AppendBe32(png, TestPngCrc32(std::span(png).subspan(start)));
+}
+
+std::vector<std::uint8_t> MakeUncompressedRgbPng(std::uint32_t w, std::uint32_t h) {
+  std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<std::uint8_t> ihdr;
+  AppendBe32(ihdr, w);
+  AppendBe32(ihdr, h);
+  ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});  // 8-bit RGB
+  AppendPngChunk(png, "IHDR", ihdr);
+  std::vector<std::uint8_t> raw;
+  raw.reserve(std::size_t{h} * (1 + (std::size_t{w} * 3)));
+  for (std::uint32_t y = 0; y < h; ++y) {
+    raw.push_back(0);  // filter None
+    for (std::uint32_t x = 0; x < w; ++x) {
+      raw.push_back(static_cast<std::uint8_t>((x * 7 + y) & 0xFFU));
+      raw.push_back(static_cast<std::uint8_t>((y * 11 + 3) & 0xFFU));
+      raw.push_back(static_cast<std::uint8_t>((x + y * 5) & 0xFFU));
+    }
+  }
+  std::vector<std::uint8_t> zlib{0x78, 0x01};
+  std::size_t off = 0;
+  while (off < raw.size()) {
+    const std::size_t chunk = std::min<std::size_t>(65535U, raw.size() - off);
+    const bool final_block = (off + chunk == raw.size());
+    zlib.push_back(final_block ? 0x01U : 0x00U);
+    const auto len = static_cast<std::uint16_t>(chunk);
+    const auto nlen = static_cast<std::uint16_t>(~len);
+    zlib.push_back(static_cast<std::uint8_t>(len & 0xFFU));
+    zlib.push_back(static_cast<std::uint8_t>((len >> 8U) & 0xFFU));
+    zlib.push_back(static_cast<std::uint8_t>(nlen & 0xFFU));
+    zlib.push_back(static_cast<std::uint8_t>((nlen >> 8U) & 0xFFU));
+    zlib.insert(zlib.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
+                raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
+    off += chunk;
+  }
+  AppendBe32(zlib, TestPngAdler32(raw));
+  AppendPngChunk(png, "IDAT", zlib);
+  AppendPngChunk(png, "IEND", {});
+  return png;
+}
+
+std::string Base64Encode(std::span<const std::uint8_t> data) {
+  static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2) / 3) * 4);
+  for (std::size_t i = 0; i < data.size(); i += 3) {
+    const std::uint32_t v =
+        (static_cast<std::uint32_t>(data[i]) << 16U) |
+        (i + 1 < data.size() ? static_cast<std::uint32_t>(data[i + 1]) << 8U : 0U) |
+        (i + 2 < data.size() ? static_cast<std::uint32_t>(data[i + 2]) : 0U);
+    out.push_back(kTab[(v >> 18U) & 0x3FU]);
+    out.push_back(kTab[(v >> 12U) & 0x3FU]);
+    out.push_back(i + 1 < data.size() ? kTab[(v >> 6U) & 0x3FU] : '=');
+    out.push_back(i + 2 < data.size() ? kTab[v & 0x3FU] : '=');
+  }
+  return out;
+}
+
+TEST_F(EnginePipelineTest, PixtralMultiRowPrefixKeysAndContextRefit) {
+  namespace tok = llmp::tokenizer;
+  namespace ch = llmp::chat;
+  // Build a minimal byte-level tokenizer with Pixtral control tokens.
+  tok::TokenizerSpec tok_spec{};
+  tok_spec.pre_tokenizer = tok::PreTokenizer::kRawBpe;
+  tok_spec.tokens.reserve(270);
+  tok_spec.kinds.reserve(270);
+  for (int b = 0; b < 256; ++b) {
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+    tok_spec.tokens.emplace_back(buf);
+    tok_spec.kinds.push_back(tok::TokenKind::kByte);
+  }
+  tok_spec.tokens.emplace_back("\xe2\x96\x81");  // raw BPE whitespace marker '▁'
+  tok_spec.kinds.push_back(tok::TokenKind::kNormal);
+  const std::int32_t kImgId = 257;
+  const std::int32_t kBreakId = 258;
+  const std::int32_t kEndId = 259;
+  tok_spec.tokens.emplace_back("[IMG]");
+  tok_spec.kinds.push_back(tok::TokenKind::kControl);
+  tok_spec.tokens.emplace_back("[IMG_BREAK]");
+  tok_spec.kinds.push_back(tok::TokenKind::kControl);
+  tok_spec.tokens.emplace_back("[IMG_END]");
+  tok_spec.kinds.push_back(tok::TokenKind::kControl);
+  tok_spec.bos = 0;
+  tok_spec.eos = 1;
+  tok_spec.add_bos = false;
+  chat_assets_ =
+      rt::ChatAssets{.spec = std::move(tok_spec),
+                     .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
+                     .tekken_settings = std::nullopt,
+                     .from = "test"};
+
+  // Dynamic Pixtral-like encoder stage: patch 14, merge 2 -> align 28.
+  sp::ModelSpec vis_spec{};
+  vis_spec.pipeline = sp::PipelineKind::kImage;
+  sp::Stage vis_stage{};
+  vis_stage.role = sp::StageRole::kEncoder;
+  vis_stage.stream.width = 3;
+  vis_stage.stream.streams = 1;
+  sp::Layer vis_layer{};
+  vis_layer.components.push_back(sp::ComponentRef{
+      .kind = "image.input",
+      .version = 1,
+      .params = {sp::Param{"align", std::int64_t{28}}, sp::Param{"height", std::int64_t{56}},
+                 sp::Param{"width", std::int64_t{84}}, sp::Param{"mean_r", 0.5},
+                 sp::Param{"mean_g", 0.5}, sp::Param{"mean_b", 0.5}, sp::Param{"std_r", 0.5},
+                 sp::Param{"std_g", 0.5}, sp::Param{"std_b", 0.5},
+                 sp::Param{"filter", std::string("bilinear")},
+                 sp::Param{"pad", std::string("none")}, sp::Param{"min_pixels", std::int64_t{784}},
+                 sp::Param{"max_pixels", std::int64_t{2371600}}}});
+  vis_layer.components.push_back(sp::ComponentRef{
+      .kind = "conv.spatial",
+      .version = 1,
+      .params = {sp::Param{"in_channels", std::int64_t{3}}, sp::Param{"kernel", std::int64_t{14}},
+                 sp::Param{"out_channels", std::int64_t{4}},
+                 sp::Param{"stride", std::int64_t{14}}}});
+  vis_layer.components.push_back(sp::ComponentRef{
+      .kind = "merge.spatial",
+      .version = 1,
+      .params = {sp::Param{"kernel", std::int64_t{2}}, sp::Param{"order", std::string("unfold")}}});
+  vis_layer.components.push_back(sp::ComponentRef{
+      .kind = "conv.spatial",
+      .version = 1,
+      .params = {sp::Param{"in_channels", std::int64_t{16}}, sp::Param{"kernel", std::int64_t{1}},
+                 sp::Param{"out_channels", std::int64_t{1}},
+                 sp::Param{"stride", std::int64_t{1}}}});
+  vis_stage.layers.push_back(std::move(vis_layer));
+  vis_spec.stages.push_back(std::move(vis_stage));
+  auto shared_stage = std::make_shared<const sp::ModelSpec>(std::move(vis_spec));
+
+  constexpr std::uint64_t kFakeEmbedWidth = 1;
+  media_shapes_ = true;
+  // Tight context (32 tokens): fits 3x2 (8 media tokens) for prefix-key check,
+  // and forces a 168x168 (6x6 = 36 + 5 break = 41 media tokens) image to shrink!
+  context_rows_ = 32;
+  chunk_rows_ = 32;
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+
+  auto encoder_build = [this,
+                        shared_stage]() -> std::expected<rt::VisionEncoderParts, std::string> {
+    auto admitted = en::ExecutionMetadataAllowance::Admit(node_->catalog(), node_->domain(),
+                                                          8ULL << 20, 1ULL << 30, 1ULL << 20);
+    if (!admitted) return std::unexpected(admitted.error());
+    auto payment = *admitted;
+    if (!payment->Charge(4ULL << 20)) return std::unexpected("fixture payment");
+    auto registry =
+        llmp::execution::Registry::Create(llmp::kernels::ggml::PlanningImplementations());
+    if (!registry) return std::unexpected("planning registry");
+    auto held = std::make_shared<std::optional<llmp::execution::Registry>>(std::move(*registry));
+    std::uint32_t compiled_arch = 0;
+    for (std::uint32_t a = 70; a <= 200; ++a) {
+      if (llmp::kernels::ggml::CompiledFor(a)) {
+        compiled_arch = a;
+        break;
+      }
+    }
+    kn::StepBackend backend{.registry = &**held,
+                            .device = {.device_class = "generic", .arch = compiled_arch},
+                            .lower = [trace = typed_trace_](const kn::LowerInput& input)
+                                -> std::expected<std::unique_ptr<kn::StepProgram>, std::string> {
+                              return std::make_unique<OwnerMap>(input, trace, std::nullopt);
+                            }};
+    auto owner = std::make_shared<TypedOwner>(backend, payment);
+    backend.owner = owner;
+    rt::EnginePipelineTyped typed;
+    typed.backend = std::make_shared<const kn::StepBackend>(std::move(backend));
+    typed.keep =
+        std::make_shared<std::pair<std::shared_ptr<TypedOwner>, decltype(held)>>(owner, held);
+    typed.architecture = "pixtral-rowbreak-fake";
+    const fm::Shape head_shape{.ne = {kFakeEmbedWidth, 1, 1, 1}, .rank = 1};
+    llmp::test::V1Plan artifact;
+    artifact.groups = {{.layer = 0,
+                        .resources = {{.name = "head.norm",
+                                       .format = ir::Dense(fm::Encoding::kF32, head_shape)}}}};
+    fs::create_directories(root_ / "vis_pixtral");
+    auto weights = std::make_unique<en::PagedWeights>();
+    if (auto opened =
+            weights->Open(llmp::test::Publish(root_ / "vis_pixtral", llmp::test::Render(artifact)));
+        !opened)
+      return std::unexpected(opened.error());
+    const auto* table = weights.get();
+    typed.weights.push_back({std::move(weights), {en::GroupPlace::kDevice}, {}});
+    auto source = std::make_shared<rt::PipelineTypedSource>();
+    source->first = sp::PipelineEdge{.from = 0, .to = 0, .kind = sp::PipelineEdgeKind::kRequest};
+    source->stages = {TypedAlone(true, kFakeEmbedWidth)};
+    source->tables = {{{.name = "head.norm",
+                        .format = ir::Dense(fm::Encoding::kF32, head_shape),
+                        .part = fm::PartRole::kData}}};
+    source->address = [table](std::size_t, std::string_view) { return table->resource_address(0); };
+    source->charge = [payment](std::uint64_t n) { return payment->Charge(n); };
+    source->release = [payment](std::uint64_t n) { payment->Release(n); };
+    source->identity = llmp::base::Sha256{}.Update("fake-pixtral-vision").Finish();
+    rt::BindPipelineTyped(source, typed);
+    const std::array<float, kFakeEmbedWidth> zeros{};
+    const std::array owners{rt::PipelineOwner{.rows = 1,
+                                              .staged = std::as_bytes(std::span(zeros)),
+                                              .shape = co::SpatialShape{1, 1, 1, 1}}};
+    auto geometry = typed.batch_geometry(
+        owners, std::make_shared<std::vector<rt::PipelineOutput>>(owners.size()));
+    if (!geometry) return std::unexpected(geometry.error());
+    typed.geometry_keep = geometry->keep;
+    typed.identity = geometry->identity;
+    typed.stages = std::move(geometry->stages);
+    typed.request = std::move(geometry->request);
+    typed.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return std::make_unique<kn::RecordingLaunch>();
+    };
+    rt::VisionContract contract;
+    contract.input = {.width = 84,
+                      .height = 56,
+                      .pad = ch::ResizePad::kNone,
+                      .align = 28,
+                      .min_pixels = 784,
+                      .max_pixels = 2371600};
+    contract.end = "[IMG_END]";
+    contract.row_break = "[IMG_BREAK]";
+    contract.placeholder = "[IMG]";
+    contract.rows = 128;
+    contract.width = kFakeEmbedWidth;
+    contract.spans = rt::VisionSpans::kNone;
+    contract.stage = shared_stage;
+    contract.identity = llmp::base::Sha256{}.Update("pixtral-rowbreak-contract").Finish();
+    return rt::VisionEncoderParts{.typed = std::move(typed), .contract = std::move(contract)};
+  };
+
+  auto layout = std::make_shared<rt::VisionLayout>();
+  auto vision = std::make_unique<rt::VisionLlm>(
+      *node_, entry_, Settings(false), roles_, 0, Build(false), rt::StartupReaderLoan{},
+      std::vector<rt::VisionEncoderBuild>{encoder_build}, layout);
+  auto setup = vision->Setup();
+  ASSERT_TRUE(setup) << Why(setup);
+  ASSERT_TRUE(
+      node_->MapWorkspace(vision->activations_needed(), std::max(vision->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(vision->Register());
+  node_->Run();
+  ASSERT_TRUE(vision->Bind());
+
+  struct TestExchange final : public rt::api::Exchange {
+    bool Admit(const Admission&) override { return true; }
+    bool Next(rt::Phase, std::uint64_t) override { return true; }
+    bool Reasoning(std::string_view) override { return true; }
+    bool Content(std::string_view) override { return true; }
+    bool Continue() override { return true; }
+  };
+
+  // 1. Multi-row (3x2) prefix keys: KeyedPromptTokens must equal the exact
+  //    per-row digests/keys that PlanChatImages/FitPlannedImages + BeginMediaPrompt emit.
+  {
+    const auto png3x2 = MakeUncompressedRgbPng(84, 56);
+    rt::api::ChatRequest req{};
+    req.max_tokens = 1;
+    rt::api::Message msg{};
+    msg.role = rt::api::Role::kUser;
+    msg.content = std::vector<ch::MessagePart>{
+        ch::ImagePart{.media_type = "image/png", .source = Base64Encode(png3x2)}};
+    req.messages.push_back(std::move(msg));
+
+    TestExchange exch{};
+    rt::RequestMemory mem(32ULL << 20U);
+    auto prompt = rt::service_detail::PrepareChat(*vision, req, exch, mem);
+    ASSERT_TRUE(prompt.has_value()) << prompt.error().message;
+    ASSERT_EQ(prompt->media_first.size(), 2U);
+    EXPECT_EQ(prompt->media_first[1], prompt->media_first[0] + 4U);
+    EXPECT_EQ(prompt->tokens()[prompt->media_first[0] + 3U], kBreakId);
+    EXPECT_EQ(prompt->tokens()[prompt->media_first[1] + 3U], kEndId);
+    EXPECT_EQ(prompt->tokens()[prompt->media_first[0]], kImgId);
+
+    auto fit_plan = rt::service_detail::PlanChatImages(*vision, *prompt, mem);
+    ASSERT_TRUE(fit_plan.has_value()) << fit_plan.error().message;
+    std::vector<rt::VisionImage> images;
+    std::vector<std::vector<float>> row_bufs;
+    std::vector<rt::Llm::PromptMedia> media;
+    ASSERT_FALSE(
+        rt::service_detail::FitPlannedImages(*vision, *prompt, *fit_plan, images, row_bufs, media)
+            .has_value());
+    ASSERT_EQ(media.size(), 2U);
+    EXPECT_NE(media[0].digest, media[1].digest);
+    EXPECT_EQ(media[0].rows, 3U);
+    EXPECT_EQ(media[1].rows, 3U);
+
+    // Simulate BeginMediaPrompt's exact key writing.
+    std::vector<std::int32_t> engine_keys(prompt->tokens().begin(), prompt->tokens().end());
+    for (const auto& m : media) {
+      rt::Llm::MediaKeysOf(m.digest, std::span(engine_keys).subspan(m.first, m.rows));
+    }
+    const auto service_keys =
+        rt::service_detail::KeyedPromptTokens(*vision, *prompt, prompt->tokens());
+    EXPECT_EQ(service_keys, engine_keys);
+    EXPECT_EQ(service_keys[prompt->media_first[0] + 3U], kBreakId);
+    EXPECT_NE(service_keys[prompt->media_first[0]], service_keys[prompt->media_first[1]]);
+  }
+
+  // 2. Context refit on a 168x168 (6x6 = 36 img + 5 break = 41 tokens > usable 32)
+  //    image must rebuild spans cleanly to the shrunk grid with zero stale spans.
+  {
+    const auto png6x6 = MakeUncompressedRgbPng(168, 168);
+    rt::api::ChatRequest req{};
+    req.max_tokens = 1;
+    rt::api::Message msg{};
+    msg.role = rt::api::Role::kUser;
+    msg.content = std::vector<ch::MessagePart>{
+        ch::ImagePart{.media_type = "image/png", .source = Base64Encode(png6x6)}};
+    req.messages.push_back(std::move(msg));
+
+    TestExchange exch{};
+    rt::RequestMemory mem(32ULL << 20U);
+    auto prompt = rt::service_detail::PrepareChat(*vision, req, exch, mem);
+    ASSERT_TRUE(prompt.has_value()) << prompt.error().message;
+    EXPECT_LE(prompt->tokens().size(), 32U);
+    ASSERT_EQ(prompt->validated_media.size(), 1U);
+    auto shrunk_grid =
+        rt::EncoderGridOf(*vision->image(), 168, 168, prompt->validated_media[0].fit_pixels);
+    ASSERT_TRUE(shrunk_grid.has_value()) << shrunk_grid.error();
+    EXPECT_LT(shrunk_grid->height, 6U);
+    ASSERT_EQ(prompt->media_first.size(), shrunk_grid->height);
+    for (std::uint32_t y = 0; y < shrunk_grid->height; ++y) {
+      const std::uint32_t first = prompt->media_first[y];
+      for (std::uint32_t x = 0; x < shrunk_grid->width; ++x) {
+        EXPECT_EQ(prompt->tokens()[first + x], kImgId);
+      }
+      if (y + 1 < shrunk_grid->height) {
+        EXPECT_EQ(prompt->tokens()[first + shrunk_grid->width], kBreakId);
+        EXPECT_EQ(prompt->media_first[y + 1], first + shrunk_grid->width + 1U);
+      } else {
+        EXPECT_EQ(prompt->tokens()[first + shrunk_grid->width], kEndId);
+      }
+    }
+  }
+
+  std::vector<en::PagedModel*> models{&vision->paged()};
+  EXPECT_TRUE(node_->TearDown(models));
+  vision.reset();
 }
 }  // namespace

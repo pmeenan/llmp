@@ -106,6 +106,9 @@ struct ImageDecodeOptions {
   // (libjpeg's progress monitor): true stops the decode, which is refused
   // as cancelled. Null: never.
   const std::function<bool()>* cancelled = nullptr;
+  // When true, composite PNG alpha over white (255, 255, 255) instead of
+  // dropping the alpha channel (matches mistral-common `image.py`).
+  bool white_alpha_bg = false;
 };
 
 // An image's EXIF orientation (1 to 8, TIFF tag 0x0112), as Pillow 12.3.0's

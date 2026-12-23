@@ -2912,6 +2912,15 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(nemochonk_d2_gpu_test PRIVATE llmp_ggml_kernels llmp_base)
   llmp_gpu_gtest(nemochonk_d2_gpu_test DISCRETE ALL)
+
+  add_executable(nemochonk_d4_gpu_test nemochonk_d4_gpu_test.cc)
+  target_include_directories(nemochonk_d4_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(nemochonk_d4_gpu_test PRIVATE llmp_components llmp_planner
+                                                      llmp_reference_kernels llmp_ggml_kernels
+                                                      llmp_decode_selected llmp_cuda_device_memory
+                                                      llmp_base)
+  llmp_gpu_gtest(nemochonk_d4_gpu_test DISCRETE ALL)
 endif()
 
 if(LLMP_CUDA)

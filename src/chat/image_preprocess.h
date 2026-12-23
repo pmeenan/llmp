@@ -54,6 +54,8 @@ struct ImageInputSpec {
   // Multi-tile slicing (llama.cpp mtmd_image_preprocessor_llava_uhd, e.g.
   // Llama 4's 336x336 tiles up to 3x3 + overview; 0: single image).
   std::uint32_t max_tiles_per_side = 0;
+  // Composite transparent PNG images over white (255, 255, 255).
+  bool white_alpha_bg = false;
 };
 
 // The size an image of `width` x `height` is fitted to: the fixed

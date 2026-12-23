@@ -164,6 +164,13 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
 std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPrompt& rendered,
                                             std::span<const std::int32_t> tokens);
 
+// Copies encoded image/audio/video batches into `media_rows`, slicing 2-D
+// row-broken images (e.g. Pixtral `[IMG_BREAK]`) into their `grid_h` row
+// buffers while keeping flat spans 1:1. Returns an error message on mismatch.
+std::optional<std::string> AssignEncodedMedia(std::span<const std::vector<float>> encoded,
+                                              std::span<const VisionImage> images,
+                                              std::span<std::vector<float>> media_rows);
+
 // The context's refusal, for a conversation that cannot fit before it is
 // rendered or tokenized.
 api::Error ContextExceeded(std::uint32_t usable);

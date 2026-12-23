@@ -1198,7 +1198,8 @@ bool IsAttentionKey(ir::OpKey key) {
 
 bool IsRecurrentScanKey(ir::OpKey key) {
   return key == ir::Primitive(ir::Op::kGatedDeltaNet) ||
-         key == ir::Fused(ir::FusedKind::kGdnStep) || key == ir::Fused(ir::FusedKind::kSsmScan);
+         key == ir::Fused(ir::FusedKind::kGdnStep) || key == ir::Fused(ir::FusedKind::kSsmScan) ||
+         key == ir::Fused(ir::FusedKind::kGdpRecurrenceF32);
 }
 
 std::uint64_t EstimateNodeCtas(const ir::Graph& graph, const ir::Node& node, std::uint32_t rows) {
@@ -1211,6 +1212,12 @@ std::uint64_t EstimateNodeCtas(const ir::Graph& graph, const ir::Node& node, std
     const std::uint64_t lookup_rows = std::max<std::uint64_t>(ir::Elements(ids.shape()), r);
     const std::uint64_t col_tiles = std::max<std::uint64_t>(CeilDiv(table.ne(0), 64U), 1U);
     return lookup_rows * col_tiles;
+  }
+  if (node.key == ir::Fused(ir::FusedKind::kGdpRecurrenceF32)) {
+    const auto p = node.Params<ir::GdpRecurrenceParams>();
+    const std::uint64_t hv = std::max<std::uint64_t>(p.v_heads, 1U);
+    const std::uint64_t dv = std::max<std::uint64_t>(p.v_head_dim, 1U);
+    return hv * std::max<std::uint64_t>(CeilDiv(dv, 8U), 1U);
   }
   if (IsRecurrentScanKey(node.key) && node.nsrc >= 3 && node.src[2].valid()) {
     const auto& v = graph.tensor(node.src[2]);

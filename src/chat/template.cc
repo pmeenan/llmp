@@ -1141,12 +1141,17 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     if (wrap.wrap_outer &&
         __builtin_add_overflow(added, wrap.begin.size() + wrap.end.size(), &added))
       return refuse("the images' rows overflow the rendering");
+    const std::string_view part_placeholder =
+        !media.placeholder.empty() ? std::string_view(media.placeholder) : placeholder;
     for (std::size_t m = first_span[part]; m < first_span[part + 1]; ++m) {
       const std::uint64_t rows = media.rows[m];
       if (rows == 0) return refuse("a media span takes no rows");
       const std::size_t before = media.span_text.empty() ? 0 : media.span_text[m].size();
+      const std::size_t brk =
+          (!media.row_break.empty() && m > first_span[part]) ? media.row_break.size() : 0;
       if (__builtin_add_overflow(
-              added, wrap.begin.size() + (rows * placeholder.size()) + wrap.end.size() + before,
+              added,
+              wrap.begin.size() + (rows * part_placeholder.size()) + wrap.end.size() + before + brk,
               &added))
         return refuse("the images' rows overflow the rendering");
     }
@@ -1177,10 +1182,13 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     // Each span (an image, an audio window) in its own wrap, or a clip's
     // windows back to back in one (MediaRender::wrap_clip, mtmd's).
     const auto wrap = wrap_of(m);
-    const std::string_view placeholder = wrap.begin.empty() ? wrap.end : wrap.begin;
+    const std::string_view raw_placeholder = wrap.begin.empty() ? wrap.end : wrap.begin;
+    const std::string_view placeholder =
+        !media.placeholder.empty() ? std::string_view(media.placeholder) : raw_placeholder;
     if (wrap.wrap_outer && !wrap.begin.empty()) mark(wrap.begin);
     for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
       if (!media.span_text.empty()) out.text.append(media.span_text[span]);
+      if (!media.row_break.empty() && span > first_span[m]) mark(media.row_break);
       if (!wrap.begin.empty() && (!wrap.wrap_clip || span == first_span[m])) mark(wrap.begin);
       out.media.push_back(out.specials.size());
       for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(placeholder);

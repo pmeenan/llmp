@@ -2586,6 +2586,66 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         return Fail(ExecError::kUnsupported,
                     "reference executor does not execute packed fp8_ds/fp8_indexer DSA fused ops");
       }
+      if (node.key.fused == ir::FusedKind::kGdpRecurrenceF32) {
+        LLMP_LOAD(conv, node.src[0]);
+        LLMP_LOAD(gate, node.src[1]);
+        LLMP_LOAD(beta, node.src[2]);
+        LLMP_LOAD(state_in, node.src[3]);
+        const auto p = node.Params<ir::GdpRecurrenceParams>();
+        const std::uint64_t hk = p.k_heads;
+        const std::uint64_t hv = p.v_heads;
+        const std::uint64_t dk = p.k_head_dim;
+        const std::uint64_t dv = p.v_head_dim;
+        const std::uint64_t hh = p.householder;
+        const std::uint64_t rows = graph().tensor(node.src[0]).ne(1);
+        const std::uint64_t qk_off = hk * dk;
+        const std::uint64_t v_off = qk_off + (hk * hh * dk);
+        const std::uint64_t ch = v_off + (hv * hh * dv);
+        const std::uint64_t s_stride = dk * dv;
+        const std::uint64_t attn_elems = dv * hv * rows;
+        const double out_scale = 1.0 / std::sqrt(static_cast<double>(dk));
+        std::vector<double> result(attn_elems + (s_stride * hv), 0.0);
+        for (std::uint64_t h = 0; h < hv; ++h) {
+          const std::uint64_t kh = p.grouped != 0 ? (h / (hv / hk)) : (h % hk);
+          std::vector<double> s(s_stride);
+          for (std::uint64_t idx = 0; idx < s_stride; ++idx) {
+            s[idx] = state_in[(h * s_stride) + idx];
+          }
+          for (std::uint64_t t = 0; t < rows; ++t) {
+            const std::uint64_t tok = t * ch;
+            const double decay = std::exp(gate[(t * hv) + h]);
+            for (double& v : s) v *= decay;
+            for (std::uint64_t u = 0; u < hh; ++u) {
+              const std::uint64_t k_base = tok + qk_off + (((kh * hh) + u) * dk);
+              const std::uint64_t v_base = tok + v_off + (((h * hh) + u) * dv);
+              const double b_u = beta[(((t * hv) + h) * hh) + u];
+              for (std::uint64_t c = 0; c < dv; ++c) {
+                double kv = 0.0;
+                for (std::uint64_t i = 0; i < dk; ++i) {
+                  kv += s[(c * dk) + i] * conv[k_base + i];
+                }
+                const double delta = b_u * (conv[v_base + c] - kv);
+                for (std::uint64_t i = 0; i < dk; ++i) {
+                  s[(c * dk) + i] += conv[k_base + i] * delta;
+                }
+              }
+            }
+            const std::uint64_t q_base = tok + (kh * dk);
+            const std::uint64_t o_base = (((t * hv) + h) * dv);
+            for (std::uint64_t c = 0; c < dv; ++c) {
+              double a = 0.0;
+              for (std::uint64_t i = 0; i < dk; ++i) {
+                a += s[(c * dk) + i] * conv[q_base + i];
+              }
+              result[o_base + c] = a * out_scale;
+            }
+          }
+          for (std::uint64_t idx = 0; idx < s_stride; ++idx) {
+            result[attn_elems + (h * s_stride) + idx] = s[idx];
+          }
+        }
+        return Store(out, result);
+      }
       if (node.key.fused == ir::FusedKind::kStatelessAttention) {
         LLMP_LOAD(q, node.src[0]);
         LLMP_LOAD(k, node.src[1]);

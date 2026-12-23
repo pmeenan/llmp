@@ -1663,7 +1663,12 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kLlama4QueryScale &&
                   static_cast<FusedKind>(k) != FusedKind::kStatelessAttention &&
                   static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitHist &&
-                  static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitStep)
+                  static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitStep &&
+                  static_cast<FusedKind>(k) != FusedKind::kDsaKvStoreFp8Ds &&
+                  static_cast<FusedKind>(k) != FusedKind::kDsaIndexerStoreFp8 &&
+                  static_cast<FusedKind>(k) != FusedKind::kDsaIndexerSelectFp8 &&
+                  static_cast<FusedKind>(k) != FusedKind::kDsaSparseMqaFp8Ds &&
+                  static_cast<FusedKind>(k) != FusedKind::kGdpRecurrenceF32)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));

@@ -2574,6 +2574,13 @@ LLMP_GGML_RECIPE(kDsaSparseMqaFp8DsName, llmp::ir::Fused(llmp::ir::FusedKind::kD
                    return RunDsaSparseMqaFp8Ds(launch, n[0]);
                  }))
 
+LLMP_GGML_RECIPE(kGdpRecurrenceF32Name, llmp::ir::Fused(llmp::ir::FusedKind::kGdpRecurrenceF32),
+                 "Fused strictly-FP32 Householder-N GDP recurrence", 1,
+                 ([](ConstNodes n) { return CheckGdpRecurrenceF32(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGdpRecurrenceF32(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kFusedL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "L2ClipKernel: optional rms_norm + head_weight mul + l2_clip + post_scale + "
                  "row_scale in one pass with PDL; paired by lowering",

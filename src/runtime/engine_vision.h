@@ -83,6 +83,11 @@ struct VisionContract {
   // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
   // includers.
   std::string begin{}, end{};
+  // Optional control token inserted between consecutive rows of a 2-D grid
+  // (image.input's media_break, e.g. Pixtral's `[IMG_BREAK]`), and optional
+  // placeholder token repeated for each patch row (media_placeholder, e.g.
+  // `[IMG]`).
+  std::string row_break{}, placeholder{};
   // NOLINTEND(readability-redundant-member-init)
   // The encoder's rows an image (its output's width x height): every
   // image's for a fixed geometry; for a dynamic one (input.align) the most
@@ -190,6 +195,11 @@ struct VisionImage {
 // the size).
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
                                bool bidirectional, chat::FittedSize fitted);
+// Distinct digest for one row span of a row-broken 2-D image grid (e.g.
+// Pixtral `[IMG_BREAK]`): binds the parent image digest, row index `row`,
+// and total row count `grid_h` so every row span has a unique cache identity.
+base::Sha256Digest MediaRowDigest(const base::Sha256Digest& image_digest, std::uint32_t row,
+                                  std::uint32_t grid_h);
 // A video frame's media key (slice P5): the video's content digest (the
 // SHA-256 of its bytes, taken once a video, not once a frame), the frame's
 // index and fitted size, the decoder and the encoder's identity.

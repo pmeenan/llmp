@@ -86,6 +86,9 @@ std::expected<chat::ImageInputSpec, std::string> VisionInputOf(const spec::Stage
     if (!v || *v < 0 || *v > 255) return std::unexpected("image.input's pad color is out of range");
     out.pad_color[i] = static_cast<std::uint8_t>(*v);
   }
+  if (const spec::Param* p = c.Find("white_alpha_bg"); p != nullptr) {
+    if (const auto* b = std::get_if<bool>(&p->value); b != nullptr) out.white_alpha_bg = *b;
+  }
   return out;
 }
 

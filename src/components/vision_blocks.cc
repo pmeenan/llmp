@@ -113,6 +113,28 @@ constexpr std::array kInputParams{
               .most = 255},
     ParamSpec{
         .name = "media_end", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
+    // Optional control token inserted between consecutive rows of a 2-D
+    // merged image grid (e.g. Pixtral's `[IMG_BREAK]`, token 12), and the
+    // optional placeholder token repeated for each patch embedding when
+    // `media_begin` is absent (e.g. Pixtral's `[IMG]`, token 10).
+    ParamSpec{.name = "media_break",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
+    ParamSpec{.name = "media_placeholder",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
+    // When true, composite PNG alpha over white (255, 255, 255) instead of
+    // dropping alpha (mistral-common's `image.py` for Pixtral).
+    ParamSpec{.name = "white_alpha_bg",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
     // A dynamic geometry (0: the fixed width x height): each side of the
     // fitted image a multiple of `align` (a patch times the pool), its
     // pixels within [min_pixels, max_pixels] (llama.cpp mtmd's

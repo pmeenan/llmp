@@ -359,6 +359,9 @@ struct Fragment {
   // rows (the head then gathers none).
   bool narrow = false;
   bool narrowed = false;
+  // When true (e.g. a per-row post-final-norm tap for an MTP drafter), a
+  // final norm must keep every row and never gather down to output rows.
+  bool keep_rows = false;
   bool spatial_layout = false;
   // A spatial fragment's images (SpatialShape::images): its stream's rows
   // are that many images' rows, image after image. Row-local arithmetic

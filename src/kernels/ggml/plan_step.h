@@ -425,6 +425,7 @@ inline constexpr std::string_view kDsaKvStoreFp8DsName = "llmp.dsa.kv_store_fp8_
 inline constexpr std::string_view kDsaIndexerStoreFp8Name = "llmp.dsa.indexer_store_fp8";
 inline constexpr std::string_view kDsaIndexerSelectFp8Name = "llmp.dsa.indexer_select_fp8";
 inline constexpr std::string_view kDsaSparseMqaFp8DsName = "llmp.dsa.sparse_mqa_fp8_ds";
+inline constexpr std::string_view kGdpRecurrenceF32Name = "llmp.gdp.recurrence_f32";
 // A speculative verify's row-invariant products (D-092; ops_ext.h).
 inline constexpr std::string_view kMulMatVecQRows = "llmp.mul_mat.mmvq_rows";
 inline constexpr std::string_view kMulMatIdVecQRows = "llmp.mul_mat_id.mmvq_rows";

@@ -32,6 +32,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "chat/chat.h"
+#include "chat/image_decode.h"
 #include "chat/image_preprocess.h"
 #include "chat/tool_calls.h"
 #include "format/encoding.h"
@@ -44,6 +45,7 @@
 #include "kernels/reference/decode.h"
 #include "spec/mapping.h"
 #include "spec/mappings/mistral5.h"
+#include "spec/stage_recipe.h"
 #include "tokenizer/tekken.h"
 #include "tokenizer/tokenizer.h"
 
@@ -1121,6 +1123,163 @@ TEST(Mistral5MappingTest, PerLayerDsaSharingAndRouterBiasSpaceValidation) {
   src.container = "safetensors";
   auto bad_res = spec::Synthesize(m, src, bad_bias);
   EXPECT_FALSE(bad_res.has_value());
+}
+
+std::uint32_t PngCrc32(std::span<const std::uint8_t> data) {
+  std::uint32_t c = 0xFFFFFFFFU;
+  for (std::uint8_t b : data) {
+    c ^= b;
+    for (int k = 0; k < 8; ++k) c = (c >> 1U) ^ ((c & 1U) ? 0xEDB88320U : 0U);
+  }
+  return c ^ 0xFFFFFFFFU;
+}
+
+std::uint32_t PngAdler32(std::span<const std::uint8_t> data) {
+  std::uint32_t s1 = 1U;
+  std::uint32_t s2 = 0U;
+  for (std::uint8_t b : data) {
+    s1 = (s1 + b) % 65521U;
+    s2 = (s2 + s1) % 65521U;
+  }
+  return (s2 << 16U) | s1;
+}
+
+void AppendBe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>& png, const char type[4],
+                    std::span<const std::uint8_t> payload) {
+  AppendBe32(png, static_cast<std::uint32_t>(payload.size()));
+  const std::size_t crc_start = png.size();
+  png.insert(png.end(), type, type + 4);
+  png.insert(png.end(), payload.begin(), payload.end());
+  AppendBe32(png, PngCrc32(std::span(png).subspan(crc_start)));
+}
+
+// Encodes a minimal valid 2x1 8-bit RGBA PNG using an uncompressed zlib block.
+std::vector<std::uint8_t> MakeTinyRgbaPng() {
+  std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<std::uint8_t> ihdr;
+  AppendBe32(ihdr, 2);
+  AppendBe32(ihdr, 1);
+  ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});  // 8-bit RGBA
+  AppendPngChunk(png, "IHDR", ihdr);
+  // Row filter 0, pixel 0 = transparent black (0,0,0,0), pixel 1 = half-alpha red (255,0,0,128).
+  const std::vector<std::uint8_t> raw{0, 0, 0, 0, 0, 255, 0, 0, 128};
+  std::vector<std::uint8_t> zlib{0x78, 0x01, 0x01};  // stored final block
+  const auto len = static_cast<std::uint16_t>(raw.size());
+  const auto nlen = static_cast<std::uint16_t>(~len);
+  zlib.push_back(static_cast<std::uint8_t>(len & 0xFFU));
+  zlib.push_back(static_cast<std::uint8_t>((len >> 8U) & 0xFFU));
+  zlib.push_back(static_cast<std::uint8_t>(nlen & 0xFFU));
+  zlib.push_back(static_cast<std::uint8_t>((nlen >> 8U) & 0xFFU));
+  zlib.insert(zlib.end(), raw.begin(), raw.end());
+  AppendBe32(zlib, PngAdler32(raw));
+  AppendPngChunk(png, "IDAT", zlib);
+  AppendPngChunk(png, "IEND", {});
+  return png;
+}
+
+TEST(Mistral5PixtralD4, RowBreakSequenceAndWhiteAlphaBg) {
+  // 1. Verify w=3, h=2 merged grid renders ([IMG]*3 + [IMG_BREAK]) + [IMG]*3 + [IMG_END]
+  //    with exact token IDs 10,10,10,12,10,10,10,13 and per-row media spans.
+  const std::string tekken_json = MakeSyntheticTekkenJson();
+  auto parsed = tok::ReadTekkenTokenizer(tekken_json);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().ToString();
+  auto tokenizer = tok::Tokenizer::Create(std::move(parsed->spec));
+  ASSERT_TRUE(tokenizer.has_value()) << tokenizer.error().ToString();
+  const auto img_id = tokenizer->Find("[IMG]");
+  const auto brk_id = tokenizer->Find("[IMG_BREAK]");
+  const auto end_id = tokenizer->Find("[IMG_END]");
+  ASSERT_TRUE(img_id.has_value());
+  ASSERT_TRUE(brk_id.has_value());
+  ASSERT_TRUE(end_id.has_value());
+  EXPECT_EQ(*img_id, 10);
+  EXPECT_EQ(*brk_id, 12);
+  EXPECT_EQ(*end_id, 13);
+  auto tmpl =
+      chat::ChatTemplate::ForTekkenV15(*parsed->model_settings, chat::TokenFacts::From(*tokenizer));
+  ASSERT_TRUE(tmpl.has_value()) << tmpl.error();
+
+  chat::Conversation conv;
+  conv.messages.push_back({
+      .role = chat::Role::kUser,
+      .content =
+          chat::Content(std::vector<chat::MessagePart>{chat::ImagePart{}, chat::TextPart{"hi"}}),
+  });
+  chat::Conversation::MediaRender mr;
+  mr.end = "[IMG_END]";
+  mr.row_break = "[IMG_BREAK]";
+  mr.placeholder = "[IMG]";
+  mr.wrap_clip = true;
+  mr.spans = {2};
+  mr.rows = {3, 3};
+  conv.media = &mr;
+
+  auto rendered = tmpl->Render(conv);
+  ASSERT_TRUE(rendered.has_value()) << rendered.error().reason;
+  EXPECT_NE(rendered->text.find("[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]"),
+            std::string::npos)
+      << rendered->text;
+  ASSERT_EQ(rendered->media.size(), 2U);
+
+  std::vector<tok::TokenId> ids;
+  std::vector<std::size_t> span_tokens;
+  auto enc = tokenizer->EncodeMarked(rendered->text, rendered->specials, {}, ids, &span_tokens);
+  ASSERT_TRUE(enc.has_value()) << enc.error().ToString();
+  ASSERT_EQ(span_tokens.size(), rendered->specials.size());
+  const std::size_t first0 = span_tokens[rendered->media[0]];
+  const std::size_t first1 = span_tokens[rendered->media[1]];
+  EXPECT_EQ(first1, first0 + 4U);
+  const std::array<std::int32_t, 8> want_seq{*img_id, *img_id, *img_id, *brk_id,
+                                             *img_id, *img_id, *img_id, *end_id};
+  for (std::size_t i = 0; i < want_seq.size(); ++i) {
+    EXPECT_EQ(ids[first0 + i], want_seq[i]) << "at offset " << i;
+  }
+
+  // 2. Verify alpha-over-white compositing for transparent PNG when white_alpha_bg=true.
+  const auto png = MakeTinyRgbaPng();
+  const chat::ImageDecodeBounds bounds{
+      .max_bytes = 4096, .max_pixels = 16, .max_decode_bytes = 1024 * 1024};
+  auto rgb_white = chat::DecodeImage(png, bounds, {.white_alpha_bg = true});
+  ASSERT_TRUE(rgb_white.has_value()) << rgb_white.error();
+  ASSERT_EQ(rgb_white->rgb.size(), 6U);
+  EXPECT_EQ(rgb_white->rgb[0], 255U);
+  EXPECT_EQ(rgb_white->rgb[1], 255U);
+  EXPECT_EQ(rgb_white->rgb[2], 255U);
+  EXPECT_EQ(rgb_white->rgb[3], 255U);
+  EXPECT_NEAR(rgb_white->rgb[4], 127, 1);
+  EXPECT_NEAR(rgb_white->rgb[5], 127, 1);
+
+  auto rgb_drop = chat::DecodeImage(png, bounds, {.white_alpha_bg = false});
+  ASSERT_TRUE(rgb_drop.has_value()) << rgb_drop.error();
+  ASSERT_EQ(rgb_drop->rgb.size(), 6U);
+  EXPECT_EQ(rgb_drop->rgb[0], 0U);
+  EXPECT_EQ(rgb_drop->rgb[1], 0U);
+  EXPECT_EQ(rgb_drop->rgb[2], 0U);
+  EXPECT_EQ(rgb_drop->rgb[3], 255U);
+  EXPECT_EQ(rgb_drop->rgb[4], 0U);
+  EXPECT_EQ(rgb_drop->rgb[5], 0U);
+
+  // 3. Verify kPix5InputP declares media_break, media_placeholder, and white_alpha_bg.
+  const auto& pix = ms::Mistral5PixtralMapping();
+  ASSERT_TRUE(pix.stage_recipe != nullptr);
+  ASSERT_FALSE(pix.stage_recipe->steps.empty());
+  const auto* in_node = pix.stage_recipe->steps.front().node;
+  ASSERT_NE(in_node, nullptr);
+  bool has_break = false, has_placeholder = false, has_wab = false;
+  for (const auto& p : in_node->params) {
+    if (p.name == "media_break") has_break = true;
+    if (p.name == "media_placeholder") has_placeholder = true;
+    if (p.name == "white_alpha_bg") has_wab = true;
+  }
+  EXPECT_TRUE(has_break);
+  EXPECT_TRUE(has_placeholder);
+  EXPECT_TRUE(has_wab);
 }
 
 }  // namespace

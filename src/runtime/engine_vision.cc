@@ -125,10 +125,24 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
   }
   auto end = Text(first, "media_end");
   if (!end) return Error(end.error());
+  std::string row_break;
+  if (first.Find("media_break") != nullptr) {
+    auto rb = Text(first, "media_break");
+    if (!rb) return Error(rb.error());
+    row_break = std::move(*rb);
+  }
+  std::string placeholder;
+  if (first.Find("media_placeholder") != nullptr) {
+    auto ph = Text(first, "media_placeholder");
+    if (!ph) return Error(ph.error());
+    placeholder = std::move(*ph);
+  }
   if (rows == 0 || width == 0) return Error("the encoder outputs no rows");
   VisionContract out{.input = *input,
                      .begin = std::move(begin),
                      .end = *end,
+                     .row_break = std::move(row_break),
+                     .placeholder = std::move(placeholder),
                      .rows = rows,
                      .width = width,
                      .identity = {}};
@@ -255,6 +269,17 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
   identity.Update(out.begin);
   identity.Update(std::string_view("\0", 1));
   identity.Update(out.end);
+  if (!out.row_break.empty()) {
+    identity.Update(std::string_view("\0rb", 3));
+    identity.Update(out.row_break);
+  }
+  if (!out.placeholder.empty()) {
+    identity.Update(std::string_view("\0ph", 3));
+    identity.Update(out.placeholder);
+  }
+  if (out.input.white_alpha_bg) {
+    identity.Update(std::string_view("\0wab", 4));
+  }
   out.identity = identity.Finish();
   return out;
 }
@@ -400,10 +425,13 @@ std::string AudioReport(const VisionContract& contract, const AudioPlan& plan) {
 
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
                                          std::uint32_t height, std::uint64_t most) {
-  if (!contract.reduced_decode || contract.input.max_tiles_per_side != 0) return {};
+  chat::ImageDecodeOptions out{.white_alpha_bg = contract.input.white_alpha_bg};
+  if (!contract.reduced_decode || contract.input.max_tiles_per_side != 0) return out;
   auto plan = chat::PlanFit(width, height, chat::WithMostPixels(contract.input, most));
-  if (!plan) return {};
-  return {.least_width = plan->resized.width, .least_height = plan->resized.height};
+  if (!plan) return out;
+  out.least_width = plan->resized.width;
+  out.least_height = plan->resized.height;
+  return out;
 }
 
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
@@ -425,6 +453,16 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
   const std::array<std::uint64_t, 3> fit{fitted.width, fitted.height,
                                          contract.reduced_decode ? 1U : 0U};
   key.Update(std::as_bytes(std::span(fit)));
+  return key.Finish();
+}
+
+base::Sha256Digest MediaRowDigest(const base::Sha256Digest& image_digest, std::uint32_t row,
+                                  std::uint32_t grid_h) {
+  base::Sha256 key;
+  key.Update("llmp-media-image-row-v1");
+  key.Update(std::as_bytes(std::span(image_digest)));
+  const std::array<std::uint32_t, 2> coords{row, grid_h};
+  key.Update(std::as_bytes(std::span(coords)));
   return key.Finish();
 }
 
@@ -585,6 +623,16 @@ Status VisionLlm::Setup() {
       }
       if (!parts.contract.end.empty()) {
         if (const auto id = tokenizer().Find(parts.contract.end); id && *id >= 0) {
+          media_wrap_tokens.push_back(*id);
+        }
+      }
+      if (!parts.contract.row_break.empty()) {
+        if (const auto id = tokenizer().Find(parts.contract.row_break); id && *id >= 0) {
+          media_wrap_tokens.push_back(*id);
+        }
+      }
+      if (!parts.contract.placeholder.empty()) {
+        if (const auto id = tokenizer().Find(parts.contract.placeholder); id && *id >= 0) {
           media_wrap_tokens.push_back(*id);
         }
       }

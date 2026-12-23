@@ -2416,6 +2416,46 @@ Checked ValidateDsaSparseMqaFp8Ds(const Ctx& c) {
   }
   return {};
 }
+Out InferGdpRecurrenceF32(const Ctx& c) {
+  const auto& conv = *c.src(0);
+  const auto& gate = *c.src(1);
+  const auto& beta = *c.src(2);
+  const auto& state = *c.src(3);
+  const auto p = c.params<GdpRecurrenceParams>();
+  const std::uint64_t ch = (std::uint64_t{p.k_heads} * (1ULL + p.householder) * p.k_head_dim) +
+                           (std::uint64_t{p.v_heads} * p.householder * p.v_head_dim);
+  const std::uint64_t rows = conv.ne(1);
+  const std::uint64_t out_elems = (std::uint64_t{p.v_head_dim} * p.v_heads * rows) +
+                                  (std::uint64_t{p.k_head_dim} * p.v_head_dim * p.v_heads);
+  LLMP_TRY(Want(
+      conv.format.encoding == Encoding::kF32 && gate.format.encoding == Encoding::kF32 &&
+          beta.format.encoding == Encoding::kF32 && state.format.encoding == Encoding::kF32 &&
+          p.k_heads > 0 && p.v_heads > 0 && (p.v_heads % p.k_heads) == 0 && p.k_head_dim > 0 &&
+          p.v_head_dim > 0 && p.householder > 0 && conv.ne(0) == ch && rows > 0 &&
+          conv.ne(2) == 1 && conv.ne(3) == 1 &&
+          gate.ne(0) * gate.ne(1) * gate.ne(2) == std::uint64_t{p.v_heads} * rows &&
+          gate.ne(3) == 1 &&
+          beta.ne(0) * beta.ne(1) * beta.ne(2) == std::uint64_t{p.v_heads} * p.householder * rows &&
+          beta.ne(3) == 1 && state.ne(0) == p.k_head_dim && state.ne(1) == p.v_head_dim &&
+          state.ne(2) == p.v_heads && state.ne(3) == 1,
+      c, "gdp_recurrence_f32 operand shape or encoding mismatch"));
+  return One(Fresh(S(out_elems), Encoding::kF32), false);
+}
+Checked ValidateGdpRecurrenceF32(const Ctx& c) {
+  const auto p = c.params<GdpRecurrenceParams>();
+  if (p.k_heads == 0 || p.v_heads == 0 || (p.v_heads % p.k_heads) != 0 || p.k_head_dim == 0 ||
+      p.v_head_dim == 0 || p.householder == 0 || p.grouped > 1U) {
+    return Fail(GraphError::kParams, c,
+                "gdp_recurrence_f32 requires valid head geometry and grouped in {0, 1}");
+  }
+  const std::uint64_t smem =
+      std::uint64_t{p.k_head_dim} * std::uint64_t{p.v_head_dim} * sizeof(float);
+  if (smem > kGdpRecurrenceMaxSmemBytes) {
+    return Fail(GraphError::kParams, c,
+                "gdp_recurrence_f32 requires dk * dv * 4 <= 48 KiB shared memory");
+  }
+  return {};
+}
 Checked ValidateShortConv(const Ctx& c) {
   LLMP_TRY(Bool(c, 9));
   LLMP_TRY(Zero(c, 10, 2));
@@ -2944,7 +2984,8 @@ Out InferFused(const Ctx& c) {
                  FusedKind::kind == FusedKind::kDsaKvStoreFp8Ds ||                        \
                  FusedKind::kind == FusedKind::kDsaIndexerStoreFp8 ||                     \
                  FusedKind::kind == FusedKind::kDsaIndexerSelectFp8 ||                    \
-                 FusedKind::kind == FusedKind::kDsaSparseMqaFp8Ds));
+                 FusedKind::kind == FusedKind::kDsaSparseMqaFp8Ds ||                      \
+                 FusedKind::kind == FusedKind::kGdpRecurrenceF32));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED

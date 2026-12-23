@@ -679,8 +679,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     media_render.mixed = mixed;
     if (!images) {
       media_render.wrap_clip = audio_contract->audio_input.wrap_clip;
-    } else if (image_contract->input.max_tiles_per_side != 0) {
+    } else if (image_contract->input.max_tiles_per_side != 0 ||
+               !image_contract->row_break.empty()) {
       media_render.wrap_clip = true;
+    }
+    if (images && !image_contract->row_break.empty()) {
+      media_render.row_break = image_contract->row_break;
+      media_render.placeholder = image_contract->placeholder;
     }
     for (auto& item : *validated) {
       if (item.kind == chat::MediaKind::kAudio) {
@@ -775,6 +780,22 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         for (std::uint32_t t = 0; t < tiles->tile_count; ++t) {
           media_render.rows.push_back(image_contract->rows);
           if (t > 0) media_render.span_text.emplace_back();
+        }
+        item.token_count = 0;
+        item.estimated_tokens = 0;
+        continue;
+      }
+      if (!image_contract->row_break.empty()) {
+        auto grid = EncoderGridOf(*image_contract, item.width, item.height, item.fit_pixels);
+        if (!grid) return std::unexpected(Failure(400, grid.error(), "invalid_media", "messages"));
+        if (grid->width == 0 || grid->height == 0)
+          return std::unexpected(
+              Failure(400, "row-broken image encoder requires a non-empty dynamic grid",
+                      "invalid_media", "messages"));
+        media_render.spans.back() = grid->height;
+        for (std::uint32_t y = 0; y < grid->height; ++y) {
+          media_render.rows.push_back(grid->width);
+          if (y > 0) media_render.span_text.emplace_back();
         }
         item.token_count = 0;
         item.estimated_tokens = 0;
@@ -920,30 +941,93 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         most.push_back(items[i].fit_pixels);
       }
       const auto& input = image_contract->input;
-      const auto rows_at = [vision](std::uint32_t w, std::uint32_t h, std::uint64_t limit) {
-        return vision->RowsOf(w, h, limit);
+      const bool has_row_break = !image_contract->row_break.empty();
+      const auto rows_at = [vision, image_contract, has_row_break](
+                               std::uint32_t w, std::uint32_t h,
+                               std::uint64_t limit) -> std::expected<std::uint32_t, std::string> {
+        if (!has_row_break) return vision->RowsOf(w, h, limit);
+        auto grid = EncoderGridOf(*image_contract, w, h, limit);
+        if (!grid) return std::unexpected(grid.error());
+        if (grid->width == 0 || grid->height == 0)
+          return std::unexpected("row-broken image encoder requires a non-empty dynamic grid");
+        const std::uint64_t total =
+            (std::uint64_t{grid->width} * grid->height) + (grid->height - 1U);
+        if (total > UINT32_MAX) return std::unexpected("row-broken image token count overflows");
+        return static_cast<std::uint32_t>(total);
+      };
+      // Rebuild `media_render.spans`, `rows`, and `span_text` for any changed
+      // fresh row-broken images (mirroring `fresh_videos`'s `resample`).
+      const auto rebuild_fresh_images =
+          [&](const std::vector<std::uint64_t>& limits) -> std::optional<api::Error> {
+        chat::Conversation::MediaRender next = media_render;
+        next.spans.clear();
+        next.rows.clear();
+        next.span_text.clear();
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          const auto fit_at = std::ranges::find(fresh, i);
+          if (fit_at == fresh.end() || items[i].kind != chat::MediaKind::kImage) {
+            next.spans.push_back(static_cast<std::uint32_t>(span_of[i + 1] - span_of[i]));
+            for (std::size_t span = span_of[i]; span < span_of[i + 1]; ++span) {
+              next.rows.push_back(media_render.rows[span]);
+              next.span_text.push_back(media_render.span_text[span]);
+            }
+            continue;
+          }
+          const std::size_t k = static_cast<std::size_t>(fit_at - fresh.begin());
+          if (has_row_break) {
+            auto grid = EncoderGridOf(*image_contract, items[i].width, items[i].height, limits[k]);
+            if (!grid) return Failure(400, grid.error(), "invalid_media", "messages");
+            if (grid->width == 0 || grid->height == 0)
+              return Failure(400, "row-broken image encoder requires a non-empty dynamic grid",
+                             "invalid_media", "messages");
+            next.spans.push_back(grid->height);
+            const std::string first_text = span_of[i] < media_render.span_text.size()
+                                               ? media_render.span_text[span_of[i]]
+                                               : std::string{};
+            for (std::uint32_t y = 0; y < grid->height; ++y) {
+              next.rows.push_back(grid->width);
+              next.span_text.push_back(y == 0 ? first_text : std::string{});
+            }
+          } else {
+            auto rows = vision->RowsOf(items[i].width, items[i].height, limits[k]);
+            if (!rows) return Failure(400, rows.error(), "invalid_media", "messages");
+            next.spans.push_back(1U);
+            next.rows.push_back(*rows);
+            next.span_text.push_back(span_of[i] < media_render.span_text.size()
+                                         ? media_render.span_text[span_of[i]]
+                                         : std::string{});
+          }
+        }
+        media_render = std::move(next);
+        respan();
+        return std::nullopt;
       };
       if (!rendered) {
         // Its text's tokens, from a rendering at each new image's least
         // rows.
-        for (const std::size_t i : fresh) {
-          auto least = vision->RowsOf(items[i].width, items[i].height, input.min_pixels);
-          if (!least)
-            return std::unexpected(Failure(400, least.error(), "invalid_media", "messages"));
-          media_render.rows[span_of[i]] = *least;
-        }
+        const std::vector<std::uint64_t> min_limits(fresh.size(), input.min_pixels);
+        if (auto refused = rebuild_fresh_images(min_limits)) return std::unexpected(*refused);
         rendered = render_chat();
       }
       if (rendered) {
         // What the new images may not take: the text, the completion, and
         // every other medium's rows (a kept image's, every video's frames).
+        // For row-broken images, `rows_at` counts `[IMG_BREAK]` tokens too,
+        // so exclude the fresh images' currently rendered break tokens from
+        // `text_tokens`.
         std::uint64_t kept_rows = 0;
-        for (std::size_t i = 0; i < items.size(); ++i)
-          if (std::ranges::find(fresh, i) == fresh.end())
+        std::uint64_t fresh_breaks = 0;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          const std::size_t spans_i = span_of[i + 1] - span_of[i];
+          if (std::ranges::find(fresh, i) == fresh.end()) {
             for (std::size_t span = span_of[i]; span < span_of[i + 1]; ++span)
               kept_rows += media_render.rows[span];
+          } else if (has_row_break && items[i].kind == chat::MediaKind::kImage && spans_i > 1) {
+            fresh_breaks += spans_i - 1;
+          }
+        }
         const std::uint64_t text_tokens =
-            rendered->size() - std::min<std::uint64_t>(rendered->size(), rows_now());
+            rendered->size() - std::min<std::uint64_t>(rendered->size(), rows_now() + fresh_breaks);
         const std::uint64_t taken = text_tokens + kept_rows + reserve;
         const std::uint64_t budget = usable > taken ? usable - taken : 0;
         auto fit = chat::FitImagesToRows(input, sources, most, budget, rows_at);
@@ -957,13 +1041,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
                       "context_length_exceeded", "messages"));
         for (std::size_t k = 0; k < fresh.size(); ++k) {
           auto& item = items[fresh[k]];
-          auto rows = vision->RowsOf(item.width, item.height, fit->most[k]);
-          if (!rows)
-            return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
           item.fit_pixels = fit->most[k];
           item.fit_scale = fit->scale;
-          media_render.rows[span_of[fresh[k]]] = *rows;
         }
+        if (auto refused = rebuild_fresh_images(fit->most)) return std::unexpected(*refused);
         rendered = render_chat();
       }
     }
@@ -1032,6 +1113,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         for (std::size_t k = 0; k < count; ++k) span_wraps.push_back(wrap);
       }
     }
+    const std::optional<std::int32_t> row_break_id =
+        media_render.row_break.empty() ? std::optional<std::int32_t>{}
+                                       : model.tokenizer().Find(media_render.row_break);
+    const std::optional<std::int32_t> placeholder_id =
+        media_render.placeholder.empty() ? std::optional<std::int32_t>{}
+                                         : model.tokenizer().Find(media_render.placeholder);
+    if ((!media_render.row_break.empty() && !row_break_id) ||
+        (!media_render.placeholder.empty() && !placeholder_id))
+      return std::unexpected(
+          Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
     if (media_first.size() != media_render.rows.size() ||
         span_wraps.size() != media_render.rows.size() ||
         std::ranges::any_of(span_wraps, [](const SpanWrap& w) { return !w.end; }))
@@ -1042,16 +1133,20 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
       const std::uint64_t rows = media_render.rows[i];
       const auto& begin = span_wraps[i].begin;
       const auto& end = span_wraps[i].end;
-      const std::int32_t placeholder = begin.value_or(*end);
+      const std::int32_t placeholder = placeholder_id.value_or(begin.value_or(*end));
       // In one wrap around a clip (MediaRender::wrap_clip), a window's rows
-      // may run straight into the next window's (a placeholder before it,
-      // the next span's first row after it).
+      // may run straight into the next window's (or be separated by a single
+      // `row_break` control token for 2-D merged image grids).
+      const std::uint64_t gap = row_break_id ? 1ULL : 0ULL;
       const bool prev_adjoins = span_wraps[i].wrap_clip && i > 0 &&
                                 span_wraps[i - 1].part == span_wraps[i].part &&
-                                media_first[i - 1] + media_render.rows[i - 1] == first;
+                                media_first[i - 1] + media_render.rows[i - 1] + gap == first &&
+                                (!row_break_id || (*rendered)[first - 1] == *row_break_id);
       const bool next_adjoins = span_wraps[i].wrap_clip && i + 1 < media_first.size() &&
                                 span_wraps[i + 1].part == span_wraps[i].part &&
-                                media_first[i + 1] == first + rows;
+                                media_first[i + 1] == first + rows + gap &&
+                                (!row_break_id || (first + rows < rendered->size() &&
+                                                   (*rendered)[first + rows] == *row_break_id));
       const bool begin_ok =
           !begin || prev_adjoins || (first > 0 && (*rendered)[first - 1] == *begin);
       if (first + rows >= rendered->size() || !begin_ok ||
@@ -1860,6 +1955,14 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
                                        "invalid_media", "messages"));
       const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
       each = ((pixels * 3) + (std::uint64_t{*image_rows} * contract.row_values())) * sizeof(float);
+      if (!contract.row_break.empty()) {
+        auto grid = EncoderGridOf(contract, item.width, item.height, item.fit_pixels);
+        if (!grid || grid->width == 0 || grid->height == 0)
+          return std::unexpected(
+              Failure(400, grid ? "row-broken image requires non-empty grid" : grid.error(),
+                      "invalid_media", "messages"));
+        item_spans = grid->height;
+      }
     }
     if (__builtin_add_overflow(plan.held, each, &plan.held))
       return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
@@ -1959,21 +2062,38 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
-    rows.emplace_back(std::size_t{fitted->rows} * model.contract(fitted->encoder).row_values(),
-                      0.0F);
+    const auto& ic = model.contract(fitted->encoder);
+    if (!ic.row_break.empty() && fitted->grid_w > 0 && fitted->grid_h > 0) {
+      for (std::uint32_t y = 0; y < fitted->grid_h; ++y)
+        rows.emplace_back(std::size_t{fitted->grid_w} * ic.row_values(), 0.0F);
+    } else {
+      rows.emplace_back(std::size_t{fitted->rows} * ic.row_values(), 0.0F);
+    }
     images.push_back(std::move(*fitted));
   }
-  if (images.size() != rendered.media_first.size())
+  std::size_t span_at = 0;
+  for (std::size_t i = 0; i < images.size(); ++i) {
+    const auto& ic = model.contract(images[i].encoder);
+    const bool row_broken = !ic.row_break.empty() && images[i].grid_w > 0 && images[i].grid_h > 0;
+    const std::uint32_t count = row_broken ? images[i].grid_h : 1U;
+    const std::uint32_t span_rows = row_broken ? images[i].grid_w : images[i].rows;
+    if (span_at + count > rendered.media_first.size() || span_at + count > rows.size())
+      return Failure(500, "the request's frames and their rows' positions differ");
+    for (std::uint32_t y = 0; y < count; ++y) {
+      media.push_back({.first = rendered.media_first[span_at],
+                       .rows = span_rows,
+                       .values = rows[span_at],
+                       .digest = row_broken ? MediaRowDigest(images[i].digest, y, images[i].grid_h)
+                                            : images[i].digest,
+                       .bidirectional = ic.spans != VisionSpans::kNone,
+                       .grid_w = images[i].grid_w,
+                       .grid_h = row_broken ? 1U : images[i].grid_h,
+                       .sequential = ic.audio});
+      ++span_at;
+    }
+  }
+  if (span_at != rendered.media_first.size())
     return Failure(500, "the request's frames and their rows' positions differ");
-  for (std::size_t i = 0; i < images.size(); ++i)
-    media.push_back({.first = rendered.media_first[i],
-                     .rows = images[i].rows,
-                     .values = rows[i],
-                     .digest = images[i].digest,
-                     .bidirectional = model.contract(images[i].encoder).spans != VisionSpans::kNone,
-                     .grid_w = images[i].grid_w,
-                     .grid_h = images[i].grid_h,
-                     .sequential = model.contract(images[i].encoder).audio});
   return std::nullopt;
 }
 
@@ -2042,12 +2162,51 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
     const auto digest = MediaDigest(*contract, item.bytes, contract->spans != VisionSpans::kNone,
                                     fitted.value_or(chat::FittedSize{}));
     // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).
+    if (!contract->row_break.empty()) {
+      auto grid = EncoderGridOf(*contract, item.width, item.height, item.fit_pixels);
+      if (!grid || grid->width == 0 || grid->height == 0) return stop();
+      for (std::uint32_t y = 0; y < grid->height; ++y) {
+        if (image >= rendered.media_first.size()) return stop();
+        const std::uint32_t first = rendered.media_first[image++];
+        KeyRows(MediaRowDigest(digest, y, grid->height), grid->width, first, out);
+      }
+      continue;
+    }
     const auto rows = model.RowsOf(item.width, item.height, item.fit_pixels);
     if (!rows) return stop();
     const std::uint32_t first = rendered.media_first[image++];
     KeyRows(digest, *rows, first, out);
   }
   return out;
+}
+
+std::optional<std::string> AssignEncodedMedia(std::span<const std::vector<float>> encoded,
+                                              std::span<const VisionImage> images,
+                                              std::span<std::vector<float>> media_rows) {
+  if (encoded.size() != images.size()) return std::string("the encoder returned another batch");
+  std::size_t row_at = 0;
+  for (std::size_t i = 0; i < encoded.size(); ++i) {
+    const auto& enc = encoded[i];
+    if (row_at >= media_rows.size()) return std::string("the encoder returned another batch");
+    if (media_rows[row_at].size() == enc.size()) {
+      std::ranges::copy(enc, media_rows[row_at++].begin());
+      continue;
+    }
+    const std::uint32_t gh = images[i].grid_h;
+    if (gh == 0 || images[i].grid_w == 0 || row_at + gh > media_rows.size())
+      return std::string("the encoder returned another batch");
+    std::size_t offset = 0;
+    for (std::uint32_t y = 0; y < gh; ++y) {
+      auto& dst = media_rows[row_at++];
+      if (offset + dst.size() > enc.size())
+        return std::string("the encoder returned another batch");
+      std::copy_n(enc.data() + offset, dst.size(), dst.begin());
+      offset += dst.size();
+    }
+    if (offset != enc.size()) return std::string("the encoder returned another batch");
+  }
+  if (row_at != media_rows.size()) return std::string("the encoder returned another batch");
+  return std::nullopt;
 }
 
 }  // namespace llmp::runtime::service_detail

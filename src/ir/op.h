@@ -1034,6 +1034,18 @@ struct DsaSparseMqaParams {
   std::uint32_t top_k = 0;
   std::uint32_t read_cells = 0;
 };
+// Default per-block dynamic shared memory ceiling across CUDA devices (48 KiB)
+// used by `kGdpRecurrenceF32` to stage the FP32 state matrix `S[dk, dv]` without
+// opting into extended dynamic shared memory.
+inline constexpr std::uint64_t kGdpRecurrenceMaxSmemBytes = 48ULL * 1024ULL;
+struct GdpRecurrenceParams {
+  std::uint32_t k_heads = 0;
+  std::uint32_t v_heads = 0;
+  std::uint32_t k_head_dim = 0;
+  std::uint32_t v_head_dim = 0;
+  std::uint32_t householder = 1;
+  std::uint32_t grouped = 0;  // 0: h % hk, 1: h / (hv / hk)
+};
 
 // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
 // multi-owner decode conv/scan cohorts (up to 5 owners within kMaxSources = 11

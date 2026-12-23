@@ -790,8 +790,9 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
     if (raw > static_cast<std::uint64_t>(INT32_MAX))
       return Refused("the PNG's rows are larger than the decoder takes");
     orientation = TiffOrientation(png->exif).value_or(1);
+    const std::uint64_t min_channels = options.white_alpha_bg ? 4ULL : 3ULL;
     const std::uint64_t channels =
-        std::max<std::uint64_t>(png->channels, 3) * (png->depth == 16 ? 2 : 1);
+        std::max<std::uint64_t>(png->channels, min_channels) * (png->depth == 16 ? 2 : 1);
     peak = PngPeakBytes(header->width, header->height, channels, bytes.size(), raw,
                         orientation >= 2 && orientation <= 8);
   } else {
@@ -921,11 +922,14 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
     if (!decoded) return decoded;
     return Upright(std::move(*decoded), plan->orientation);
   }
+  const bool composite_white = options.white_alpha_bg;
+  const int want_channels = composite_white ? 4 : 3;
   int w = 0;
   int h = 0;
   int n = 0;
   std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
-      stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &n, 3),
+      stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &n,
+                            want_channels),
       &stbi_image_free);
   if (!pixels) {
     // stb_image's own refusal of what the plan admitted (a corrupt entropy
@@ -940,8 +944,20 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
   if (std::cmp_not_equal(w, stored_w) || std::cmp_not_equal(h, stored_h))
     return Refused("the decoded image's size is not its header's");
   RgbImage out{.width = stored_w, .height = stored_h};
-  const std::size_t size = std::size_t{out.width} * out.height * 3;
-  out.rgb.assign(pixels.get(), pixels.get() + size);
+  const std::size_t npix = std::size_t{out.width} * out.height;
+  if (composite_white) {
+    out.rgb.resize(npix * 3);
+    const std::uint8_t* rgba = pixels.get();
+    for (std::size_t i = 0; i < npix; ++i) {
+      const std::uint32_t a = rgba[(i * 4) + 3];
+      for (std::size_t c = 0; c < 3; ++c) {
+        out.rgb[(i * 3) + c] = static_cast<std::uint8_t>(
+            ((std::uint32_t{rgba[(i * 4) + c]} * a) + (255U * (255U - a)) + 127U) / 255U);
+      }
+    }
+  } else {
+    out.rgb.assign(pixels.get(), pixels.get() + (npix * 3));
+  }
   pixels.reset();
   return Upright(std::move(out), plan->orientation);
 }

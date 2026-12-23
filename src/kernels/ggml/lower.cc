@@ -3532,9 +3532,17 @@ std::expected<void, KernelFailure> Lowering::Bind(bool provisional) {
         return Refused("an expert weight leaf's bound GGML byte size disagrees with its pitch");
     }
     if (w->ref.expert_array && addresses.expert_part) {
-      if (const auto binding = addresses.expert_part(w->ref.stage, w->parts.front().first);
-          binding && binding->bytes < ggml_nbytes(t))
-        return Refused("an expert weight's bound bytes are smaller than ggml_nbytes");
+      if (const auto binding = addresses.expert_part(w->ref.stage, w->parts.front().first)) {
+        if (binding->bytes < ggml_nbytes(t))
+          return Refused("an expert weight's bound bytes are smaller than ggml_nbytes");
+        const auto experts = static_cast<std::uint64_t>(t->ne[2]);
+        const std::uint64_t one_bytes = experts != 0 ? (*extents)[0].bytes / experts : 0;
+        if (stride == 0 && experts > 1 && binding->pitch != 0 &&
+            binding->pitch != std::numeric_limits<std::uint64_t>::max() &&
+            binding->pitch > one_bytes) {
+          return Refused("a slabbed expert array bound with zero expert_stride");
+        }
+      }
     }
     const std::uint64_t address =
         addresses.weight ? addresses.weight(w->ref, w->parts.front().second) : 0;
@@ -9899,6 +9907,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kDsaIndexerSelectFp8Name;
     case FusedKind::kDsaSparseMqaFp8Ds:
       return Selected(id) == kDsaSparseMqaFp8DsName;
+    case FusedKind::kGdpRecurrenceF32:
+      return Selected(id) == kGdpRecurrenceF32Name;
     case FusedKind::kRelu2:
       return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
@@ -12036,6 +12046,17 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kGdpRecurrenceF32: {
+      const auto p = n.Params<ir::GdpRecurrenceParams>();
+      ggml_tensor* t = GdpRecurrenceF32(c_, src(0), src(1), src(2), src(3), p.k_heads, p.v_heads,
+                                        p.k_head_dim, p.v_head_dim, p.householder, p.grouped != 0);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "gdp recurrence f32"); !valid) {
+        return valid;
+      }
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kRelu2: {
       ggml_tensor* t = Relu2(c_, src(0));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "relu2"); !valid) return valid;
@@ -13457,6 +13478,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kDsaSparseMqaFp8Ds:
             valid = CheckDsaSparseMqaFp8Ds(node);
+            break;
+          case LlmpOp::kGdpRecurrenceF32:
+            valid = CheckGdpRecurrenceF32(node);
             break;
           case LlmpOp::kRelu2:
             valid = CheckRelu2(node);

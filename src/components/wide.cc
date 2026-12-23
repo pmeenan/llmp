@@ -154,7 +154,7 @@ std::expected<FragmentOut, std::string> ReadEmit(Fragment& f) {
   const std::uint64_t hc = in.stage.streams;
   const float eps = F32(in.params.Real("eps"));
   const bool head = in.site == Site::kFinalNorm;
-  const bool gather = head && in.params.Flag("gather") && !f.narrowed;
+  const bool gather = head && in.params.Flag("gather") && !f.narrowed && !f.keep_rows;
   ir::TensorId x = f.residual;
   if (gather) {
     const std::uint64_t rows = Desc(b, x).ne(2);

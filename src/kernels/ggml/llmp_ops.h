@@ -185,6 +185,7 @@ enum class LlmpOp : std::uint8_t {
   kDsaIndexerStoreFp8,
   kDsaIndexerSelectFp8,
   kDsaSparseMqaFp8Ds,
+  kGdpRecurrenceF32,
   kSelect,
   kBf16Siblings,
   kRoundedIndexScore,
@@ -395,6 +396,12 @@ ggml_tensor* DsaSparseMqaFp8Ds(ggml_context* context, ggml_tensor* q, ggml_tenso
                                std::uint32_t read_cells);
 std::expected<void, KernelFailure> CheckDsaSparseMqaFp8Ds(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsaSparseMqaFp8Ds(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* GdpRecurrenceF32(ggml_context* context, ggml_tensor* conv_in, ggml_tensor* gate,
+                              ggml_tensor* beta, ggml_tensor* state, std::uint32_t k_heads,
+                              std::uint32_t v_heads, std::uint32_t k_head_dim,
+                              std::uint32_t v_head_dim, std::uint32_t householder, bool grouped);
+std::expected<void, KernelFailure> CheckGdpRecurrenceF32(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdpRecurrenceF32(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.fused_l2_clip: lowering fusion of optional unweighted ggml.rms_norm,
 // optional pre-clip ggml.mul (head/row weight), llmp.l2_clip, optional

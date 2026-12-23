@@ -25,11 +25,14 @@ void RecordDsaError(const char* stmt, const char* func, int line, cudaError_t er
   ggml_cuda_error(stmt, func, __FILE__, line, cudaGetErrorString(err));
 }
 
+constexpr std::uint64_t kDsaMaxScoreBytes = 64ULL << 20U;
+
 struct DsaIndexerWorkspace {
   std::uint64_t codes_bytes = 0;
   std::uint64_t scales_bytes = 0;
   std::uint64_t scores_bytes = 0;
   std::uint64_t total_bytes = 0;
+  std::uint32_t tile_rows = 1;
 };
 
 std::expected<DsaIndexerWorkspace, KernelFailure> DsaIndexerWorkspaceOf(const ggml_tensor* node) {
@@ -51,19 +54,26 @@ std::expected<DsaIndexerWorkspace, KernelFailure> DsaIndexerWorkspaceOf(const gg
   std::uint64_t ih_rows = 0;
   std::uint64_t codes_raw = 0;
   std::uint64_t scales_raw = 0;
-  std::uint64_t scores_elems = 0;
+  std::uint64_t row_score_bytes = 0;
   std::uint64_t scores_raw = 0;
   DsaIndexerWorkspace ws{};
   if (__builtin_mul_overflow(ih, rows, &ih_rows) ||
       __builtin_mul_overflow(idim, ih_rows, &codes_raw) ||
       __builtin_mul_overflow(ih_rows, sizeof(float), &scales_raw) ||
-      __builtin_mul_overflow(read_cells, rows, &scores_elems) ||
-      __builtin_mul_overflow(scores_elems, sizeof(float), &scores_raw) ||
+      __builtin_mul_overflow(read_cells, sizeof(float), &row_score_bytes)) {
+    return reject();
+  }
+  const std::uint64_t max_tile_rows =
+      row_score_bytes == 0 ? 1ULL
+                           : std::max<std::uint64_t>(1ULL, kDsaMaxScoreBytes / row_score_bytes);
+  const std::uint64_t tile_rows = std::min(rows, max_tile_rows);
+  if (tile_rows > UINT32_MAX || __builtin_mul_overflow(row_score_bytes, tile_rows, &scores_raw) ||
       !align_up(codes_raw, 16ULL, ws.codes_bytes) ||
       !align_up(scales_raw, 16ULL, ws.scales_bytes) ||
       !align_up(scores_raw, 16ULL, ws.scores_bytes)) {
     return reject();
   }
+  ws.tile_rows = static_cast<std::uint32_t>(tile_rows);
   std::uint64_t sum = 0;
   if (__builtin_add_overflow(ws.codes_bytes, ws.scales_bytes, &sum) ||
       __builtin_add_overflow(sum, ws.scores_bytes, &sum) ||
@@ -262,6 +272,13 @@ __global__ void DsaIndexerStoreFp8Kernel(const float* __restrict__ idx_k,
   }
 }
 
+__device__ __forceinline__ void E4m3x2ToFloat2(std::uint16_t packed, float& a, float& b) {
+  const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  a = f2.x;
+  b = f2.y;
+}
+
 __global__ void DsaIndexerScoreKernel(const std::uint8_t* __restrict__ q_codes,
                                       const float* __restrict__ q_scales,
                                       const std::uint8_t* __restrict__ idx_cache,
@@ -283,6 +300,43 @@ __global__ void DsaIndexerScoreKernel(const std::uint8_t* __restrict__ q_codes,
   const std::uint8_t* k_ptr = idx_cache + (static_cast<std::uint64_t>(c) * cell_bytes);
   const float sk = *reinterpret_cast<const float*>(k_ptr + idim);
   const float inv_sqrt = rsqrtf(static_cast<float>(idim * ih));
+
+  // Fast path: vectorized fp8x2 loads and single K-pass reuse across all ih heads
+  // when idim == 128 (or even multiple with 4-byte aligned pointers).
+  if ((idim % 4U) == 0U && (reinterpret_cast<std::uintptr_t>(k_ptr) % 4U) == 0U &&
+      (reinterpret_cast<std::uintptr_t>(q_codes) % 4U) == 0U && ih <= 16U) {
+    float dots[16];
+    for (std::uint32_t h = 0; h < ih; ++h) dots[h] = 0.0F;
+    const std::uint32_t n4 = idim / 4U;
+    const auto* k_u32 = reinterpret_cast<const std::uint32_t*>(k_ptr);
+    const std::uint64_t q_row_base = static_cast<std::uint64_t>(t) * ih * idim;
+    for (std::uint32_t i4 = 0; i4 < n4; ++i4) {
+      const std::uint32_t kw = __ldg(&k_u32[i4]);
+      float k0, k1, k2, k3;
+      E4m3x2ToFloat2(static_cast<std::uint16_t>(kw & 0xFFFFU), k0, k1);
+      E4m3x2ToFloat2(static_cast<std::uint16_t>(kw >> 16U), k2, k3);
+      for (std::uint32_t h = 0; h < ih; ++h) {
+        const auto* q_u32 = reinterpret_cast<const std::uint32_t*>(
+            q_codes + q_row_base + (static_cast<std::uint64_t>(h) * idim));
+        const std::uint32_t qw = __ldg(&q_u32[i4]);
+        float q0, q1, q2, q3;
+        E4m3x2ToFloat2(static_cast<std::uint16_t>(qw & 0xFFFFU), q0, q1);
+        E4m3x2ToFloat2(static_cast<std::uint16_t>(qw >> 16U), q2, q3);
+        dots[h] = fmaf(q0, k0, dots[h]);
+        dots[h] = fmaf(q1, k1, dots[h]);
+        dots[h] = fmaf(q2, k2, dots[h]);
+        dots[h] = fmaf(q3, k3, dots[h]);
+      }
+    }
+    float total = 0.0F;
+    for (std::uint32_t h = 0; h < ih; ++h) {
+      const float w_eff = weights[(static_cast<std::uint64_t>(t) * ih) + h] *
+                          q_scales[(static_cast<std::uint64_t>(t) * ih) + h] * inv_sqrt;
+      total += w_eff * fmaxf(0.0F, dots[h] * sk);
+    }
+    scores[out_idx] = total;
+    return;
+  }
 
   float total = 0.0F;
   for (std::uint32_t h = 0; h < ih; ++h) {
@@ -402,6 +456,125 @@ __global__ void DsaTopKSelectKernel(const float* __restrict__ scores,
       }
     }
     while (sh_count < top_k) dst[sh_count++] = -1;
+  }
+}
+
+// 8 warps (256 threads) per `(head, query_row)`: each warp sweeps strided KV
+// cells (`idx = warp; idx < count; idx += 8`) with register-resident `q`/`acc`
+// and vectorized 8-byte FP8 loads, then ONE final online-softmax merge across
+// the 8 warps (single __syncthreads() total instead of per-cell barriers).
+__global__ void DsaSparseMqaFp8DsWarp256Kernel(const float* __restrict__ q,
+                                               const std::uint8_t* __restrict__ kv_cache,
+                                               const std::int32_t* __restrict__ selected_indices,
+                                               float* __restrict__ out, std::uint32_t heads,
+                                               std::uint32_t num_cells, std::uint32_t top_k,
+                                               std::uint32_t first_cell,
+                                               const std::int32_t* __restrict__ positions) {
+  constexpr std::uint32_t kHeadDim = 256U;
+  constexpr std::uint32_t kBlocks = kHeadDim / kDsaKvScaleBlock;  // 2
+  constexpr std::uint64_t kCellBytes = (2ULL * kHeadDim) + (4ULL * 2ULL * kBlocks);
+  constexpr std::uint32_t kWarps = kDsaThreads / 32U;  // 8
+
+  __shared__ float sh_m[kWarps];
+  __shared__ float sh_d[kWarps];
+  __shared__ float sh_acc[kWarps][kHeadDim];
+
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t off = lane * 8U;
+  const std::uint32_t blk = off / kDsaKvScaleBlock;  // 0 (lanes 0..15) or 1 (lanes 16..31)
+  const float scale = rsqrtf(static_cast<float>(kHeadDim));
+
+  const float* q_ptr = q + (((static_cast<std::uint64_t>(t) * heads) + h) * kHeadDim) + off;
+  float* out_ptr = out + (((static_cast<std::uint64_t>(t) * heads) + h) * kHeadDim) + off;
+  float q_reg[8];
+  float acc[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    q_reg[j] = __ldg(&q_ptr[j]);
+    acc[j] = 0.0F;
+  }
+
+  const std::int32_t max_pos_i =
+      positions != nullptr ? positions[t] : static_cast<std::int32_t>(first_cell + t);
+  const std::uint32_t max_pos = max_pos_i < 0 ? 0U : static_cast<std::uint32_t>(max_pos_i);
+  const std::uint32_t dense_count = (max_pos + 1U) < num_cells ? (max_pos + 1U) : num_cells;
+  const std::uint32_t count = (selected_indices != nullptr) ? top_k : dense_count;
+  const std::int32_t* sel_row = (selected_indices != nullptr)
+                                    ? (selected_indices + (static_cast<std::uint64_t>(t) * top_k))
+                                    : nullptr;
+
+  float m = -INFINITY;
+  float denom = 0.0F;
+  for (std::uint32_t idx = warp; idx < count; idx += kWarps) {
+    const std::int32_t cell =
+        (sel_row != nullptr) ? __ldg(&sel_row[idx]) : static_cast<std::int32_t>(idx);
+    if (cell < 0 || static_cast<std::uint32_t>(cell) >= num_cells ||
+        static_cast<std::uint32_t>(cell) > max_pos || max_pos_i < 0) {
+      continue;
+    }
+    const std::uint8_t* ptr = kv_cache + (static_cast<std::uint64_t>(cell) * kCellBytes);
+    const float* scales = reinterpret_cast<const float*>(ptr + (2ULL * kHeadDim));
+    const float sk = __ldg(&scales[blk]);
+    const uint2 k_u2 = __ldg(reinterpret_cast<const uint2*>(ptr + off));
+    float kf[8];
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(k_u2.x & 0xFFFFU), kf[0], kf[1]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(k_u2.x >> 16U), kf[2], kf[3]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(k_u2.y & 0xFFFFU), kf[4], kf[5]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(k_u2.y >> 16U), kf[6], kf[7]);
+    float partial = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) partial = fmaf(q_reg[j], kf[j] * sk, partial);
+    const float logit = WarpSumF(partial) * scale;
+    const float new_m = fmaxf(m, logit);
+    const float alpha = (m == -INFINITY) ? 0.0F : expf(m - new_m);
+    const float p = expf(logit - new_m);
+    denom = (denom * alpha) + p;
+    m = new_m;
+
+    const float sv = __ldg(&scales[kBlocks + blk]);
+    const float p_sv = p * sv;
+    const uint2 v_u2 = __ldg(reinterpret_cast<const uint2*>(ptr + kHeadDim + off));
+    float vf[8];
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(v_u2.x & 0xFFFFU), vf[0], vf[1]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(v_u2.x >> 16U), vf[2], vf[3]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(v_u2.y & 0xFFFFU), vf[4], vf[5]);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(v_u2.y >> 16U), vf[6], vf[7]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = fmaf(p_sv, vf[j], acc[j] * alpha);
+  }
+
+  if (lane == 0U) {
+    sh_m[warp] = m;
+    sh_d[warp] = denom;
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) sh_acc[warp][off + j] = acc[j];
+  __syncthreads();
+
+  if (warp == 0U) {
+    float g_m = -INFINITY;
+#pragma unroll
+    for (std::uint32_t w = 0; w < kWarps; ++w) g_m = fmaxf(g_m, sh_m[w]);
+    float g_d = 0.0F;
+    float g_acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) g_acc[j] = 0.0F;
+#pragma unroll
+    for (std::uint32_t w = 0; w < kWarps; ++w) {
+      const float dw = sh_d[w];
+      if (dw > 0.0F) {
+        const float wt = expf(sh_m[w] - g_m);
+        g_d += dw * wt;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) g_acc[j] = fmaf(sh_acc[w][off + j], wt, g_acc[j]);
+      }
+    }
+    const float inv_d = g_d > 0.0F ? (1.0F / g_d) : 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out_ptr[j] = g_acc[j] * inv_d;
   }
 }
 
@@ -575,16 +748,27 @@ cudaError_t LaunchDsaSparseMqaFp8Ds(const float* q, const std::uint8_t* kv_cache
   if (selected_indices == nullptr && positions == nullptr && (first_cell + rows) > num_cells) {
     return cudaErrorInvalidValue;
   }
+  const bool aligned8 = (reinterpret_cast<std::uintptr_t>(kv_cache) % 8U) == 0U;
   for (std::uint32_t row0 = 0; row0 < rows; row0 += kDsaMaxGridY) {
     const std::uint32_t chunk = (rows - row0) < kDsaMaxGridY ? (rows - row0) : kDsaMaxGridY;
     const dim3 grid(heads, chunk);
-    DsaSparseMqaFp8DsKernel<<<grid, kDsaThreads, 0, stream>>>(
-        q + (static_cast<std::uint64_t>(row0) * heads * head_dim), kv_cache,
-        selected_indices != nullptr
-            ? (selected_indices + (static_cast<std::uint64_t>(row0) * top_k))
-            : nullptr,
-        out + (static_cast<std::uint64_t>(row0) * heads * head_dim), heads, head_dim, num_cells,
-        top_k, first_cell + row0, positions != nullptr ? (positions + row0) : nullptr);
+    if (aligned8 && head_dim == 256U) {
+      DsaSparseMqaFp8DsWarp256Kernel<<<grid, kDsaThreads, 0, stream>>>(
+          q + (static_cast<std::uint64_t>(row0) * heads * head_dim), kv_cache,
+          selected_indices != nullptr
+              ? (selected_indices + (static_cast<std::uint64_t>(row0) * top_k))
+              : nullptr,
+          out + (static_cast<std::uint64_t>(row0) * heads * head_dim), heads, num_cells, top_k,
+          first_cell + row0, positions != nullptr ? (positions + row0) : nullptr);
+    } else {
+      DsaSparseMqaFp8DsKernel<<<grid, kDsaThreads, 0, stream>>>(
+          q + (static_cast<std::uint64_t>(row0) * heads * head_dim), kv_cache,
+          selected_indices != nullptr
+              ? (selected_indices + (static_cast<std::uint64_t>(row0) * top_k))
+              : nullptr,
+          out + (static_cast<std::uint64_t>(row0) * heads * head_dim), heads, head_dim, num_cells,
+          top_k, first_cell + row0, positions != nullptr ? (positions + row0) : nullptr);
+    }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
   }
@@ -666,19 +850,27 @@ std::expected<void, KernelFailure> RunDsaIndexerSelectFp8(LaunchContext& launch,
       RecordDsaError("LaunchUe8m0QuantE4m3", __func__, __LINE__, err);
       return;
     }
-    if (const cudaError_t err =
-            LaunchDsaIndexerScore(q_codes, q_scales, static_cast<const std::uint8_t*>(c_in->data),
-                                  static_cast<const float*>(w_in->data), scores, d, h, read_cells,
-                                  0, r, ctx.stream(), static_cast<const std::int32_t*>(p_in->data));
-        err != cudaSuccess) {
-      RecordDsaError("LaunchDsaIndexerScore", __func__, __LINE__, err);
-      return;
-    }
-    if (const cudaError_t err = LaunchDsaTopKSelect(scores, static_cast<std::int32_t*>(node->data),
-                                                    read_cells, k, r, ctx.stream());
-        err != cudaSuccess) {
-      RecordDsaError("LaunchDsaTopKSelect", __func__, __LINE__, err);
-      return;
+    for (std::uint32_t row0 = 0; row0 < r; row0 += ws.tile_rows) {
+      const std::uint32_t chunk = (r - row0) < ws.tile_rows ? (r - row0) : ws.tile_rows;
+      if (const cudaError_t err = LaunchDsaIndexerScore(
+              q_codes + (static_cast<std::uint64_t>(row0) * h * d),
+              q_scales + (static_cast<std::uint64_t>(row0) * h),
+              static_cast<const std::uint8_t*>(c_in->data),
+              static_cast<const float*>(w_in->data) + (static_cast<std::uint64_t>(row0) * h),
+              scores, d, h, read_cells, 0, chunk, ctx.stream(),
+              static_cast<const std::int32_t*>(p_in->data) + row0);
+          err != cudaSuccess) {
+        RecordDsaError("LaunchDsaIndexerScore", __func__, __LINE__, err);
+        return;
+      }
+      if (const cudaError_t err = LaunchDsaTopKSelect(
+              scores,
+              static_cast<std::int32_t*>(node->data) + (static_cast<std::uint64_t>(row0) * k),
+              read_cells, k, chunk, ctx.stream());
+          err != cudaSuccess) {
+        RecordDsaError("LaunchDsaTopKSelect", __func__, __LINE__, err);
+        return;
+      }
     }
   });
 }

@@ -194,6 +194,7 @@ constinit std::array kTagDsaKvStoreFp8Ds = std::to_array("llmp.dsa.kv_store_fp8_
 constinit std::array kTagDsaIndexerStoreFp8 = std::to_array("llmp.dsa.indexer_store_fp8");
 constinit std::array kTagDsaIndexerSelectFp8 = std::to_array("llmp.dsa.indexer_select_fp8");
 constinit std::array kTagDsaSparseMqaFp8Ds = std::to_array("llmp.dsa.sparse_mqa_fp8_ds");
+constinit std::array kTagGdpRecurrenceF32 = std::to_array("llmp.gdp.recurrence_f32");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv");
@@ -400,6 +401,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsaIndexerStoreFp8.data(), LlmpOp::kDsaIndexerStoreFp8},
       {kTagDsaIndexerSelectFp8.data(), LlmpOp::kDsaIndexerSelectFp8},
       {kTagDsaSparseMqaFp8Ds.data(), LlmpOp::kDsaSparseMqaFp8Ds},
+      {kTagGdpRecurrenceF32.data(), LlmpOp::kGdpRecurrenceF32},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagGatedShortConv.data(), LlmpOp::kGatedShortConv},
@@ -8743,6 +8745,8 @@ std::expected<void, KernelFailure> CheckDsaKvStoreFp8Ds(const ggml_tensor* node)
   if (hd <= 0 || (hd % 128) != 0 || hd > 512 || AnyEmpty({node, cache, k, v, cells}) ||
       !AllSane({node, cache, k, v, cells}) || !IsF32(node) || ggml_nelements(node) != 1 ||
       cache->type != GGML_TYPE_I8 || !IsF32(k) || !IsF32(v) || cells->type != GGML_TYPE_I64 ||
+      !Packed(cache) ||
+      (cache->data != nullptr && (reinterpret_cast<std::uintptr_t>(cache->data) % 4U) != 0U) ||
       !Packed(k) || !Packed(v) || !Packed(cells) || k->ne[0] != hd || v->ne[0] != hd ||
       k->ne[1] != v->ne[1] || cells->ne[0] != k->ne[1] ||
       cache->ne[0] != (2LL * hd) + (8LL * (hd / 128))) {
@@ -8767,6 +8771,8 @@ std::expected<void, KernelFailure> CheckDsaIndexerStoreFp8(const ggml_tensor* no
   if (idim <= 0 || (idim % 128) != 0 || AnyEmpty({node, cache, idx_k, cells}) ||
       !AllSane({node, cache, idx_k, cells}) || !IsF32(node) || ggml_nelements(node) != 1 ||
       cache->type != GGML_TYPE_I8 || !IsF32(idx_k) || cells->type != GGML_TYPE_I64 ||
+      !Packed(cache) ||
+      (cache->data != nullptr && (reinterpret_cast<std::uintptr_t>(cache->data) % 4U) != 0U) ||
       !Packed(idx_k) || !Packed(cells) || idx_k->ne[0] != idim || cells->ne[0] != idx_k->ne[1] ||
       cache->ne[0] != idim + 4LL) {
     return Rejected("dsa_indexer_store_fp8 operand shape or type mismatch");
@@ -8799,7 +8805,9 @@ std::expected<void, KernelFailure> CheckDsaIndexerSelectFp8(const ggml_tensor* n
   if (idim <= 0 || (idim % 128) != 0 || ih <= 0 || top_k <= 0 || read_cells <= 0 ||
       AnyEmpty({node, iq, iw, cache, pos}) || !AllSane({node, iq, iw, cache, pos}) || !IsF32(iq) ||
       !IsF32(iw) || cache->type != GGML_TYPE_I8 || pos->type != GGML_TYPE_I32 ||
-      node->type != GGML_TYPE_I32 || !Packed(iq) || !Packed(iw) || !Packed(pos) || !Packed(node) ||
+      node->type != GGML_TYPE_I32 || !Packed(cache) ||
+      (cache->data != nullptr && (reinterpret_cast<std::uintptr_t>(cache->data) % 4U) != 0U) ||
+      !Packed(iq) || !Packed(iw) || !Packed(pos) || !Packed(node) ||
       static_cast<std::int64_t>(read_cells) > cache->ne[1] || iq->ne[0] != idim ||
       iq->ne[1] != ih || iw->ne[0] != ih || iw->ne[1] != iq->ne[2] || pos->ne[0] != iq->ne[2] ||
       cache->ne[0] != idim + 4LL || node->ne[0] != top_k || node->ne[1] != iq->ne[2]) {
@@ -8838,11 +8846,12 @@ std::expected<void, KernelFailure> CheckDsaSparseMqaFp8Ds(const ggml_tensor* nod
   const std::int32_t read_cells = LlmpOpInt(node, 3);
   if (heads <= 0 || hd <= 0 || (hd % 128) != 0 || hd > 512 || read_cells <= 0 ||
       AnyEmpty({node, q, cache, pos}) || !AllSane({node, q, cache, pos}) || !IsF32(q) ||
-      !IsF32(node) || cache->type != GGML_TYPE_I8 || pos->type != GGML_TYPE_I32 || !Packed(q) ||
-      !Packed(pos) || !Packed(node) || static_cast<std::int64_t>(read_cells) > cache->ne[1] ||
-      q->ne[0] != hd || q->ne[1] != heads || pos->ne[0] != q->ne[2] ||
-      cache->ne[0] != (2LL * hd) + (8LL * (hd / 128)) || node->ne[0] != hd ||
-      node->ne[1] != heads || node->ne[2] != q->ne[2]) {
+      !IsF32(node) || cache->type != GGML_TYPE_I8 || pos->type != GGML_TYPE_I32 || !Packed(cache) ||
+      (cache->data != nullptr && (reinterpret_cast<std::uintptr_t>(cache->data) % 4U) != 0U) ||
+      !Packed(q) || !Packed(pos) || !Packed(node) ||
+      static_cast<std::int64_t>(read_cells) > cache->ne[1] || q->ne[0] != hd || q->ne[1] != heads ||
+      pos->ne[0] != q->ne[2] || cache->ne[0] != (2LL * hd) + (8LL * (hd / 128)) ||
+      node->ne[0] != hd || node->ne[1] != heads || node->ne[2] != q->ne[2]) {
     return Rejected("dsa_sparse_mqa_fp8_ds operand shape or type mismatch");
   }
   if (nsrc == 4) {
@@ -8851,6 +8860,73 @@ std::expected<void, KernelFailure> CheckDsaSparseMqaFp8Ds(const ggml_tensor* nod
         sel->ne[1] != q->ne[2]) {
       return Rejected("dsa_sparse_mqa_fp8_ds selected_indices mismatch");
     }
+  }
+  return {};
+}
+
+ggml_tensor* GdpRecurrenceF32(ggml_context* context, ggml_tensor* conv_in, ggml_tensor* gate,
+                              ggml_tensor* beta, ggml_tensor* state, std::uint32_t k_heads,
+                              std::uint32_t v_heads, std::uint32_t k_head_dim,
+                              std::uint32_t v_head_dim, std::uint32_t householder, bool grouped) {
+  const std::int64_t rows = conv_in->ne[1];
+  const std::int64_t out_elems = (static_cast<std::int64_t>(v_head_dim) * v_heads * rows) +
+                                 (static_cast<std::int64_t>(k_head_dim) * v_head_dim * v_heads);
+  auto* node = Custom(context, GGML_TYPE_F32, {out_elems, 1, 1, 1}, {conv_in, gate, beta, state},
+                      kTagGdpRecurrenceF32.data());
+  WithInt(node, 0, static_cast<std::int32_t>(k_heads));
+  WithInt(node, 1, static_cast<std::int32_t>(v_heads));
+  WithInt(node, 2, static_cast<std::int32_t>(k_head_dim));
+  WithInt(node, 3, static_cast<std::int32_t>(v_head_dim));
+  WithInt(node, 4, static_cast<std::int32_t>(householder));
+  return WithInt(node, 5, grouped ? 1 : 0);
+}
+
+std::expected<void, KernelFailure> CheckGdpRecurrenceF32(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGdpRecurrenceF32, 4); !checked) return checked;
+  const ggml_tensor* conv = node->src[0];
+  const ggml_tensor* gate = node->src[1];
+  const ggml_tensor* beta = node->src[2];
+  const ggml_tensor* state = node->src[3];
+  const std::int32_t hk = LlmpOpInt(node, 0);
+  const std::int32_t hv = LlmpOpInt(node, 1);
+  const std::int32_t dk = LlmpOpInt(node, 2);
+  const std::int32_t dv = LlmpOpInt(node, 3);
+  const std::int32_t hh = LlmpOpInt(node, 4);
+  const std::int32_t grouped = LlmpOpInt(node, 5);
+  if (hk <= 0 || hv <= 0 || (hv % hk) != 0 || dk <= 0 || dv <= 0 || hh <= 0 ||
+      (grouped != 0 && grouped != 1) || AnyEmpty({node, conv, gate, beta, state}) ||
+      !AllSane({node, conv, gate, beta, state}) || !IsF32(node) || !IsF32(conv) || !IsF32(gate) ||
+      !IsF32(beta) || !IsF32(state) || !Packed(node) || !Packed(conv) || !Packed(gate) ||
+      !Packed(beta) || !Packed(state)) {
+    return Rejected("gdp_recurrence_f32 operand shape, type, or packing mismatch");
+  }
+  const std::uint64_t smem =
+      static_cast<std::uint64_t>(dk) * static_cast<std::uint64_t>(dv) * sizeof(float);
+  if (smem > ir::kGdpRecurrenceMaxSmemBytes) {
+    return Rejected("gdp_recurrence_f32 requires dk * dv * 4 <= 48 KiB shared memory");
+  }
+  const std::uint64_t ch =
+      (static_cast<std::uint64_t>(hk) * (1ULL + static_cast<std::uint64_t>(hh)) *
+       static_cast<std::uint64_t>(dk)) +
+      (static_cast<std::uint64_t>(hv) * static_cast<std::uint64_t>(hh) *
+       static_cast<std::uint64_t>(dv));
+  const auto rows = static_cast<std::uint64_t>(conv->ne[1]);
+  std::uint64_t attn_elems = 0;
+  std::uint64_t state_elems = 0;
+  std::uint64_t total_elems = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(dv) * static_cast<std::uint64_t>(hv), rows,
+                             &attn_elems) ||
+      __builtin_mul_overflow(static_cast<std::uint64_t>(dk) * static_cast<std::uint64_t>(dv),
+                             static_cast<std::uint64_t>(hv), &state_elems) ||
+      __builtin_add_overflow(attn_elems, state_elems, &total_elems) ||
+      static_cast<std::uint64_t>(conv->ne[0]) != ch || conv->ne[2] != 1 || conv->ne[3] != 1 ||
+      static_cast<std::uint64_t>(ggml_nelements(gate)) != static_cast<std::uint64_t>(hv) * rows ||
+      gate->ne[3] != 1 ||
+      static_cast<std::uint64_t>(ggml_nelements(beta)) !=
+          static_cast<std::uint64_t>(hv) * static_cast<std::uint64_t>(hh) * rows ||
+      beta->ne[3] != 1 || state->ne[0] != dk || state->ne[1] != dv || state->ne[2] != hv ||
+      state->ne[3] != 1 || static_cast<std::uint64_t>(ggml_nelements(node)) != total_elems) {
+    return Rejected("gdp_recurrence_f32 operand dimension mismatch");
   }
   return {};
 }
