@@ -1529,22 +1529,51 @@ void Nvfp4GgmlPrefill(Bench& b) {
 // atoms_only (F7f, --atoms): only the vector kernels over the split scales
 // against the same products over scale atoms (rows 1 to 16), whose outputs
 // must match bit for bit (the same scales: E4M3 1 everywhere).
-void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
+void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only, bool atoms_band = false) {
   struct Shape {
     std::int64_t k, n;
   };
-  for (const Shape shape :
-       {Shape{5120, 5120}, Shape{5120, 1024}, Shape{5120, 8192}, Shape{8192, 5120},
-        Shape{8192, 8192}, Shape{8192, 1024}, Shape{8192, 28672}, Shape{28672, 8192},
-        // Qwen3.8 27B's (Q35-C4): gate/up, down, GDN qkv and output, attention q.
-        Shape{5120, 17408}, Shape{17408, 5120}, Shape{5120, 10240}, Shape{6144, 5120},
-        Shape{5120, 12288}}) {
+  const std::vector<Shape> default_shapes = {
+      {5120, 5120},
+      {5120, 1024},
+      {5120, 8192},
+      {8192, 5120},
+      {8192, 8192},
+      {8192, 1024},
+      {8192, 28672},
+      {28672, 8192},
+      // Qwen3.8 27B's (Q35-C4): gate/up, down, GDN qkv and output, attention q.
+      {5120, 17408},
+      {17408, 5120},
+      {5120, 10240},
+      {6144, 5120},
+      {5120, 12288}};
+  const std::vector<Shape> band_shapes = {
+      // Nemotron 3 Nano 30B-A3B NVFP4 dense scale_atoms shapes (Pre-M4 A4).
+      {2688, 3712},
+      {3712, 2688},
+      {2688, 10304},
+      {4096, 2688},
+      // Llama 4 / 3.3 70B & Qwen3.8 27B reference shapes.
+      {5120, 5120},
+      {5120, 8192},
+      {8192, 5120},
+      {8192, 8192},
+      {5120, 10240},
+      {6144, 5120},
+      {5120, 12288},
+      {5120, 17408},
+      {17408, 5120}};
+  for (const Shape shape : (atoms_band ? band_shapes : default_shapes)) {
     const std::int64_t k = shape.k, n = shape.n;
     const auto codes_bytes = static_cast<std::uint64_t>(k / 2 * n);
     const auto split_scales = static_cast<std::uint64_t>(k / 16 * n);
+    const auto atom_scales =
+        static_cast<std::uint64_t>(((n + 127) / 128) * 128) * static_cast<std::uint64_t>(k / 16);
     struct Copy {
       std::uint64_t codes, split, scale;
       std::array<decode::DevicePart, 3> split_parts;
+      std::array<decode::DevicePart, 3> atom_parts;
     };
     // F7f: the atoms screen rotates 8 weight copies (LLMP_DIAGNOSTIC_ATOM_COPIES,
     // 2 to 16), so no scale buffer survives in the L2 between launches: the
@@ -1561,16 +1590,24 @@ void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
     for (auto& c : random_codes) c = static_cast<std::uint8_t>(rng());
     for (Copy& m : w) {
       m.codes = reinterpret_cast<std::uintptr_t>(b.Upload(random_codes));
-      m.split = b.Allocate(split_scales, 0x38);
+      m.split = b.Allocate(atom_scales, 0x38);
       m.scale = reinterpret_cast<std::uintptr_t>(b.Upload(std::vector<float>{1.0f / 64.0f}));
       m.split_parts = {{{PartRole::kCodes, Pointer<const void>(m.codes), codes_bytes},
                         {PartRole::kBlockScales, Pointer<const void>(m.split), split_scales},
                         {PartRole::kTensorScale, Pointer<const void>(m.scale), 4}}};
+      m.atom_parts = {{{PartRole::kCodes, Pointer<const void>(m.codes), codes_bytes},
+                       {PartRole::kBlockScales, Pointer<const void>(m.split), atom_scales},
+                       {PartRole::kTensorScale, Pointer<const void>(m.scale), 4}}};
     }
     for (const std::int64_t rows :
          {1,  2,  3,  4,  5,  6,  7,  8,   9,   10,  11,  12,  13,  14,  15,
           16, 17, 24, 32, 48, 64, 96, 128, 192, 256, 384, 511, 512, 2048}) {
       if (!b.RowsEnabled(rows)) continue;
+      if (atoms_band && (rows < 4 || rows > 17 ||
+                         (rows != 4 && rows != 5 && rows != 6 && rows != 7 && rows != 8 &&
+                          rows != 10 && rows != 12 && rows != 14 && rows != 16 && rows != 17))) {
+        continue;
+      }
       float* x = b.Upload(Normal(static_cast<std::size_t>(k * rows), 3));
       const auto out = [&] {
         return Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
@@ -1580,14 +1617,17 @@ void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
       const auto product = [&](const Copy& m, float* to, Layout layout = Layout::kSplit) {
         auto f = Format(Encoding::kNvfp4, layout, k, n);
         f.params.tensor_scale = true;
-        return decode::Product{.weight = {.format = f, .parts = std::span(m.split_parts)},
-                               .first = 0,
-                               .outputs = static_cast<std::uint64_t>(n),
-                               .x = x,
-                               .rows = static_cast<std::uint64_t>(rows),
-                               .x_stride = static_cast<std::uint64_t>(k),
-                               .y = to,
-                               .y_stride = static_cast<std::uint64_t>(n)};
+        return decode::Product{
+            .weight = {.format = f,
+                       .parts =
+                           std::span(layout == Layout::kScaleAtoms ? m.atom_parts : m.split_parts)},
+            .first = 0,
+            .outputs = static_cast<std::uint64_t>(n),
+            .x = x,
+            .rows = static_cast<std::uint64_t>(rows),
+            .x_stride = static_cast<std::uint64_t>(k),
+            .y = to,
+            .y_stride = static_cast<std::uint64_t>(n)};
       };
       const auto tiles = [&](float* to) {
         return b.Ours([&, to](void* s, std::size_t r) {
@@ -1599,6 +1639,42 @@ void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
           return decode::RunVector(product(w[r % w.size()], to, layout), s);
         });
       };
+      if (atoms_band) {
+        std::vector<std::string> names;
+        std::vector<Bench::Replay> runs;
+        float* y_vec = out();
+        float* y_mat = out();
+        if (rows <= 16) {
+          names.emplace_back("llmp.decode.vector.nvfp4.scale_atoms");
+          runs.push_back(vector(y_vec, Layout::kScaleAtoms));
+        }
+        names.emplace_back("llmp.decode.matrix.nvfp4.scale_atoms");
+        runs.push_back(b.Ours([&, y_mat](void* s, std::size_t r) {
+          return decode::RunMatrix(product(w[r % w.size()], y_mat, Layout::kScaleAtoms),
+                                   decode::MatrixPath::kMma, s);
+        }));
+        if (w4a4) {
+          std::vector<std::pair<ggml_tensor*, std::string_view>> stored_gemms;
+          for (const Copy& m : w) {
+            ggml_tensor* xt = b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, k, rows), x);
+            ggml_tensor* codes = b.Leaf(
+                ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes_bytes)),
+                m.codes);
+            ggml_tensor* scales = b.Leaf(
+                ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(atom_scales)),
+                m.split);
+            ggml_tensor* ts = b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_F32, 1), m.scale);
+            ggml_tensor* g = kg::Nvfp4Gemm(b.c(), xt, codes, scales, ts, n, true);
+            b.Leaf(g, y);
+            if (auto checked = kg::CheckNvfp4Gemm(g); !checked) Die(checked.error().detail);
+            stored_gemms.emplace_back(g, kg::kNvfp4GemmName);
+          }
+          names.emplace_back("llmp.nvfp4.gemm.cutlass scale_atoms");
+          runs.push_back(b.Nodes(stored_gemms));
+        }
+        b.Report("nvfp4_dense", std::format("nvfp4 K{} N{}", k, n), rows, names, runs);
+        continue;
+      }
       if (atoms_only) {
         // The W4A4 GEMM over split scales (its per-call move into atoms)
         // against the same weight stored as atoms (no move): same bytes
@@ -3625,9 +3701,12 @@ int main(int argc, char** argv) {
   if (selected == "nvfp4_ggml_prefill") Nvfp4GgmlPrefill(b);
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;
-    for (int i = 1; i < argc; ++i)
+    bool atoms_band = false;
+    for (int i = 1; i < argc; ++i) {
       if (std::string_view(argv[i]) == "--atoms") atoms_only = true;
-    Nvfp4Dense(b, device.major * 10 + device.minor == 121, atoms_only);
+      if (std::string_view(argv[i]) == "--atoms-band") atoms_band = true;
+    }
+    Nvfp4Dense(b, device.major * 10 + device.minor == 121, atoms_only || atoms_band, atoms_band);
   }
   if (selected == "nvfp4_w4a8") {
     std::string_view only;  // --only: llama70, scout or qwen27

@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <span>
 
 #include "execution/speed_policy.h"
 
@@ -111,14 +112,79 @@ class AdaptiveWaveMode {
     return t.preferred[width];
   }
 
+  // Window of complete batch waves averaged per member before evaluating skew.
+  static constexpr std::uint32_t kMemberWindow = 16;
+
+  // Combines per-member multi-wave mean kept tokens using the minimum of the
+  // arithmetic mean and the p=-2 negative-power mean so persistent skew across
+  // concurrent requests stops stranding slow members in narrow tail waves.
+  static double SkewAdjustedKept(std::span<const double> member_means) {
+    if (member_means.empty()) return 1.0;
+    double sum = 0.0;
+    double inv2_sum = 0.0;
+    for (double v : member_means) {
+      const double clamped = std::max(v, 1.0);
+      sum += clamped;
+      const double inv = 1.0 / clamped;
+      inv2_sum += inv * inv;
+    }
+    const auto n = static_cast<double>(member_means.size());
+    const double arith = sum / n;
+    const double p2 = inv2_sum > 0.0 ? std::sqrt(n / inv2_sum) : arith;
+    return std::min(arith, p2);
+  }
+
+  // Computes the multiplicative skew damping factor (in (0, 1]) from
+  // per-member window means and their sampling variances (s^2 / W). Uses
+  // variance-debiased shrinkage and requires between-member variance to exceed
+  // 2 * mean(SE^2) so finite-sample noise on balanced cohorts leaves the ratio
+  // at 1.0 without biasing winning speculation toward plain waves.
+  static double SkewRatio(std::span<const double> member_means,
+                          std::span<const double> member_noise_vars) {
+    if (member_means.size() < 2 || member_noise_vars.size() != member_means.size()) return 1.0;
+    const auto n = static_cast<double>(member_means.size());
+    double mu_sum = 0.0;
+    double noise_sum = 0.0;
+    for (std::size_t m = 0; m < member_means.size(); ++m) {
+      mu_sum += member_means[m];
+      noise_sum += std::max(member_noise_vars[m], 0.0);
+    }
+    const double mu_bar = mu_sum / n;
+    double total_var_sum = 0.0;
+    for (double mu : member_means) {
+      const double d = mu - mu_bar;
+      total_var_sum += d * d;
+    }
+    const double total_var = total_var_sum / n;
+    const double noise_var = noise_sum / n;
+    if (total_var <= 2.0 * noise_var || total_var <= 1e-12) return 1.0;
+    const double shrink = std::sqrt((total_var - noise_var) / total_var);
+    std::array<double, kMaxWidth> adjusted{};
+    double arith_sum = 0.0;
+    const std::size_t count = std::min(member_means.size(), adjusted.size());
+    for (std::size_t m = 0; m < count; ++m) {
+      adjusted[m] = std::max(1.0, mu_bar + (shrink * (member_means[m] - mu_bar)));
+      arith_sum += adjusted[m];
+    }
+    const double arith = arith_sum / static_cast<double>(count);
+    if (arith <= 0.0) return 1.0;
+    const double skew = SkewAdjustedKept(std::span<const double>(adjusted.data(), count));
+    return std::min(1.0, skew / arith);
+  }
+
   // A completed wave of `width` requests in `mode`, with a sampling member
   // or not. For a draft-verify wave, the tokens committed by its `complete`
   // requests: those whose verify took its full rows (as DraftSchedule counts
   // only complete steps: a verify cut short by a mask width or the reply's
-  // end says little about acceptance). A draft-verify wave with none is not
-  // observed.
+  // end says little about acceptance). When `members` carries all `width`
+  // complete members' kept counts for a batch wave (width >= 2), averages per
+  // member over kMemberWindow waves on the same `member_sig` and multiplies
+  // `mean_kept` by the variance-debiased SkewRatio so lucky waves are never
+  // clipped and balanced noise matches the no-`members` plain share. A
+  // draft-verify wave with none is not observed.
   void Observe(std::uint32_t width, Mode mode, std::uint32_t tokens = 0, std::uint32_t complete = 0,
-               bool sampling = false) {
+               bool sampling = false, std::span<const std::uint32_t> members = {},
+               std::uint64_t member_sig = 0) {
     if (width < 1 || width > kMaxWidth) {
       return;
     }
@@ -148,7 +214,40 @@ class AdaptiveWaveMode {
     // A probe wave counts toward its pair even when its verifies were cut
     // short (it is then taken to keep only its anchor, which can only
     // lengthen the next interval), so a pair always ends.
-    const double kept = counted ? static_cast<double>(tokens) / complete : 1.0;
+    const double mean_kept = counted ? static_cast<double>(tokens) / complete : 1.0;
+    double kept = mean_kept;
+    if (counted && width > 1 && members.size() == width) {
+      if (member_sig != 0 && member_sig != t.member_sig[width]) {
+        t.member_n[width] = 0;
+        t.member_sig[width] = member_sig;
+      }
+      const std::uint32_t slot_idx = t.member_n[width] % kMemberWindow;
+      for (std::uint32_t m = 0; m < width; ++m) {
+        t.member_kept[width][slot_idx][m] = members[m];
+      }
+      ++t.member_n[width];
+      if (t.member_n[width] >= kMemberWindow) {
+        std::array<double, kMaxWidth> means{};
+        std::array<double, kMaxWidth> noise_vars{};
+        const auto w_dbl = static_cast<double>(kMemberWindow);
+        for (std::uint32_t m = 0; m < width; ++m) {
+          double total = 0.0;
+          for (std::uint32_t i = 0; i < kMemberWindow; ++i) {
+            total += static_cast<double>(t.member_kept[width][i][m]);
+          }
+          const double mu = total / w_dbl;
+          double sq = 0.0;
+          for (std::uint32_t i = 0; i < kMemberWindow; ++i) {
+            const double d = static_cast<double>(t.member_kept[width][i][m]) - mu;
+            sq += d * d;
+          }
+          means[m] = mu;
+          noise_vars[m] = (sq / static_cast<double>(kMemberWindow - 1U)) / w_dbl;
+        }
+        kept = mean_kept * SkewRatio(std::span<const double>(means.data(), width),
+                                     std::span<const double>(noise_vars.data(), width));
+      }
+    }
     if (probing) {
       t.probe_kept[width] += kept;
       ++t.probe_waves[width];
@@ -546,8 +645,11 @@ class AdaptiveWaveMode {
     ByWidth<Trial> trial{};                         // the run a probe started (Test)
     ByWidth<std::array<double, kRecent>> recent{};  // the latest counted waves' kept
     ByWidth<std::uint64_t> recent_n{};              // counted waves into `recent`
-    ByWidth<std::uint64_t> shape{};                 // the run's plain shape (0: none yet)
-    ByWidth<std::uint32_t> spec_since{};            // draft-verify waves leading the run
+    ByWidth<std::array<std::array<std::uint32_t, kMaxWidth>, kMemberWindow>> member_kept{};
+    ByWidth<std::uint32_t> member_n{};
+    ByWidth<std::uint64_t> member_sig{};
+    ByWidth<std::uint64_t> shape{};                    // the run's plain shape (0: none yet)
+    ByWidth<std::uint32_t> spec_since{};               // draft-verify waves leading the run
     ByWidth<std::array<KnownShape, kShapes>> known{};  // shapes with draft-verify graphs
     ByWidth<std::uint32_t> known_next{};               // the oldest's index
     std::uint32_t run_width = 0;                       // the run's width (0: none) and members

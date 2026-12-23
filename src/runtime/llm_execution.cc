@@ -375,8 +375,8 @@ std::uint64_t Llm::host_input_bytes() const {
   // draft rows' logits bound ((verify_rows - 1) × vocabulary).
   const std::uint64_t draft_rows = (speculate_ && verify_rows_ > 1) ? (verify_rows_ - 1) : 0;
   const std::uint64_t candidate_factor = speculate_ ? 4 : 2;
-  const std::uint64_t kept_q_cap = draft_rows * std::uint64_t{execution::kMaxCachedKeptQ} *
-                                   sizeof(execution::SamplingCandidate);
+  const std::uint64_t kept_q_cap =
+      draft_rows * std::uint64_t{execution::kMaxCachedKeptQ} * sizeof(execution::SamplingCandidate);
   const std::uint64_t heap =
       std::uint64_t{slots_} *
       ((logit_width_ * (((2 + draft_rows) * sizeof(float)) +
@@ -752,9 +752,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
         if (w >= 4U && b > compact_cap) return;
         const std::uint32_t rows = 1U + b;
         const std::uint32_t moe_verify_budget =
-            block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
-                          : std::min<std::uint32_t>(
-                                32U, w * std::max(verify_rows_, drafter_verify_rows_));
+            block_drafter
+                ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
+                : std::min<std::uint32_t>(32U, w * std::max(verify_rows_, drafter_verify_rows_));
         if (w >= 4U && speculative_->verify_width().is_moe() && rows * w > moe_verify_budget) {
           return;
         }
@@ -789,9 +789,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
           // before sampled plans consume graph headroom. When total verify rows
           // at w>=4 are constrained, include b=1 in Tier 1 as well.
           const std::uint32_t moe_verify_budget =
-              block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
-                            : std::min<std::uint32_t>(
-                                  32U, w * std::max(verify_rows_, drafter_verify_rows_));
+              block_drafter
+                  ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_)
+                  : std::min<std::uint32_t>(32U, w * std::max(verify_rows_, drafter_verify_rows_));
           if (w >= 4U && speculative_->verify_width().is_moe() && moe_verify_budget < w * 3U) {
             add_bucket(w, 1U, verify_capture);
           }
@@ -2936,9 +2936,9 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     draft_confidences_.at(slot).clear();
     anchor_only_[slot] = unit.anchor_only;
     history_given_.at(slot) = 0;
-    const bool owner_sample_drafts =
-        owner_sampled && sampling(*unit.branch) &&
-        sampled_spec_ == SampledSpeculation::kAuto && SupportsDeviceSampledDrafters();
+    const bool owner_sample_drafts = owner_sampled && sampling(*unit.branch) &&
+                                     sampled_spec_ == SampledSpeculation::kAuto &&
+                                     SupportsDeviceSampledDrafters();
     work.push_back(
         {.slot = slot,
          .history = unit.step.all,
@@ -3046,6 +3046,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   }
   std::uint32_t complete = 0;
   std::uint32_t committed = 0;
+  std::array<std::uint32_t, execution::AdaptiveWaveMode::kMaxWidth> member_kept{};
+  std::uint64_t member_sig = 0;
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     const en::DecodeOutcome& out = report.outcomes[i];
@@ -3087,6 +3089,10 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       f.cut_members += out.full && unit.step.left <= out.proposed.size() ? 1 : 0;
     }
     if (wave_mode_ && out.full && unit.step.left > out.proposed.size()) {
+      if (complete < member_kept.size()) member_kept[complete] = out.kept;
+      if (unit.session != nullptr)
+        member_sig = (member_sig * 0x9e3779b97f4a7c15ULL) ^
+                     execution::AdaptiveWaveMode::Identity(unit.session->policy_serial_);
       ++complete;
       committed += out.kept;
     }
@@ -3110,11 +3116,17 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     unit.result = {};
   }
   if (complete == units.size()) ++complete_waves_;
-  if (wave_mode_)
+  if (wave_mode_) {
+    const auto width = static_cast<std::uint32_t>(units.size());
+    const std::span<const std::uint32_t> members =
+        (complete == width && width <= member_kept.size())
+            ? std::span<const std::uint32_t>(member_kept.data(), complete)
+            : std::span<const std::uint32_t>{};
     wave_mode_->Observe(
-        static_cast<std::uint32_t>(units.size()), execution::AdaptiveWaveMode::Mode::kSpeculative,
-        committed, complete,
-        std::ranges::any_of(units, [this](const auto& unit) { return sampling(*unit.branch); }));
+        width, execution::AdaptiveWaveMode::Mode::kSpeculative, committed, complete,
+        std::ranges::any_of(units, [this](const auto& unit) { return sampling(*unit.branch); }),
+        members, member_sig);
+  }
   if (units.size() > 1) {
     ++counts_.joined_waves;
     counts_.joined_units += units.size();
@@ -3259,7 +3271,6 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
           history_only_ && !wave_mode_->forced(width) && width >= 1U &&
           width <= execution::AdaptiveWaveMode::kMaxWidth &&
           verify_band < execution::VerifyBucketCosts::kContextBands &&
-          speculative_->verify_buckets().HasAnyObserved(width, verify_band) &&
           !speculative_->verify_buckets().IsObserved(width, verify_band, 0U) &&
           history_plain_probes_[width][verify_band] < 3U;
       if (verify_width_managed && !wave_mode_->forced(width)) {
@@ -4559,6 +4570,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   }
   std::uint32_t complete = 0;
   std::uint32_t committed = 0;
+  std::array<std::uint32_t, execution::AdaptiveWaveMode::kMaxWidth> member_kept{};
+  std::uint64_t member_sig = 0;
   for (std::size_t k = 0; k < spec_work.size(); ++k) {
     PreparedGeneration& unit = generations[spec_indices[k]];
     const en::DecodeOutcome& out = report.outcomes[k];
@@ -4586,6 +4599,10 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     // joined verifies only (this site times nothing).
     if (wave_mode_ && out.full && unit.step.left > out.proposed.size() &&
         out.joined.size() > out.outputs.size()) {
+      if (complete < member_kept.size()) member_kept[complete] = out.kept;
+      if (unit.session != nullptr)
+        member_sig = (member_sig * 0x9e3779b97f4a7c15ULL) ^
+                     execution::AdaptiveWaveMode::Identity(unit.session->policy_serial_);
       ++complete;
       committed += out.kept;
     }
@@ -4603,8 +4620,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     unit.result = {};
   }
   if (wave_mode_) {
+    const std::span<const std::uint32_t> members =
+        (complete == width && width <= member_kept.size())
+            ? std::span<const std::uint32_t>(member_kept.data(), complete)
+            : std::span<const std::uint32_t>{};
     wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kSpeculative, committed, complete,
-                        sampled);
+                        sampled, members, member_sig);
     if (!sampled && wave_mode_->kept_measured(width))
       calibration_samples_.WaveKept(width, wave_mode_->kept(width));
   }

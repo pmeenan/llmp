@@ -789,4 +789,134 @@ TEST(AdaptiveWaveModeTest, AWidthThatKnowsNoShapeProbesAtOnce) {
   EXPECT_FALSE(policy.ProbeReady(4, kMembers));
 }
 
+// Multi-wave per-member SkewRatio ignores single-wave acceptance noise on
+// balanced cohorts while catching persistent skew after kMemberWindow (16) waves.
+TEST(AdaptiveWaveModeTest, MultiWaveMemberSkewIgnoresNoiseAndCatchesPersistentSkew) {
+  EXPECT_NEAR(AdaptiveWaveMode::SkewAdjustedKept(std::array{3.0, 3.0, 3.0, 3.0}), 3.0, 1e-9);
+  EXPECT_NEAR(AdaptiveWaveMode::SkewAdjustedKept(std::array{4.0, 4.0, 4.0, 1.0}),
+              std::sqrt(4.0 / (3.0 / 16.0 + 1.0)), 1e-9);
+  EXPECT_NEAR(AdaptiveWaveMode::SkewAdjustedKept(std::array{4.0, 4.0, 1.0, 1.0}),
+              std::sqrt(4.0 / (2.0 / 16.0 + 2.0)), 1e-9);
+  EXPECT_NEAR(AdaptiveWaveMode::SkewAdjustedKept(std::array{4.0, 1.0, 1.0, 1.0}),
+              std::sqrt(4.0 / (1.0 / 16.0 + 3.0)), 1e-9);
+
+  AdaptiveWaveMode::Costs cost{};
+  cost[4] = 2.0;
+
+  // Balanced noisy waves: every member alternates {4, 1} so the single-wave
+  // p=-2 mean would be 1.37 < 2.0, yet each member's 16-wave mean is 2.50 > 2.0
+  // and SkewRatio stays 1.0 (never clipping lucky waves).
+  AdaptiveWaveMode balanced(cost);
+  constexpr std::array<std::uint32_t, 4> kAltA{4, 1, 4, 1};
+  constexpr std::array<std::uint32_t, 4> kAltB{1, 4, 1, 4};
+  for (int i = 0; i < 24; ++i) {
+    const auto& m = (i % 2 == 0) ? kAltA : kAltB;
+    balanced.Observe(4, Mode::kSpeculative, 10, 4, false, m, 100);
+  }
+  EXPECT_EQ(balanced.Choose(4), Mode::kSpeculative);
+  EXPECT_NEAR(balanced.kept(4), 2.5, 1e-9);
+
+  // Persistent skew {4, 4, 4, 1}: arithmetic mean 3.25 > 2.0, so through wave
+  // 15 it stays speculative; once kMemberWindow (16) waves fill the window,
+  // SkewRatio (1.835 / 3.25) pulls the EWMA below cost 2.0 and switches to plain.
+  AdaptiveWaveMode skewed(cost);
+  constexpr std::array<std::uint32_t, 4> kSkew{4, 4, 4, 1};
+  for (int i = 0; i < static_cast<int>(AdaptiveWaveMode::kMemberWindow) - 1; ++i) {
+    skewed.Observe(4, Mode::kSpeculative, 13, 4, false, kSkew, 200);
+    EXPECT_EQ(skewed.Choose(4), Mode::kSpeculative);
+  }
+  for (int i = 0; i < 64; ++i) {
+    skewed.Observe(4, Mode::kSpeculative, 13, 4, false, kSkew, 200);
+  }
+  EXPECT_EQ(skewed.Choose(4), Mode::kPlain);
+  EXPECT_LT(skewed.kept(4), 2.0);
+
+  // Changing member_sig resets the per-member window so a new cohort starts fresh.
+  AdaptiveWaveMode reset(cost);
+  for (int i = 0; i < static_cast<int>(AdaptiveWaveMode::kMemberWindow) - 1; ++i) {
+    reset.Observe(4, Mode::kSpeculative, 13, 4, false, kSkew, 300);
+  }
+  reset.Observe(4, Mode::kSpeculative, 10, 4, false, kAltA, 301);
+  EXPECT_EQ(reset.Choose(4), Mode::kSpeculative);
+  EXPECT_GT(reset.kept(4), 2.5);
+}
+
+// Seeded Monte Carlo guardrail: randomly varying balanced waves at 1.1-1.3x
+// true speedup must keep the same plain share with per-member skew tracking
+// as without `members`, never clipping lucky waves or tripping on sampling noise.
+TEST(AdaptiveWaveModeTest, BalancedNoisyWavesMatchNoMembersPlainShare) {
+  struct Case {
+    const char* name;
+    std::uint32_t width;
+    double cost;
+    bool geom;
+    double p;
+  };
+  const std::array<Case, 4> cases{{
+      {"c4_geom_1.20x", 4, 2.0, true, 0.616},
+      {"c4_hist14_1.20x", 4, 2.0, false, 1.4 / 3.0},
+      {"c2_hist14_1.30x", 2, 2.0, false, 1.6 / 3.0},
+      {"c4_hist14_1.10x", 4, 2.0, false, 1.2 / 3.0},
+  }};
+  constexpr int kTrials = 1000;
+  constexpr int kWaves = 128;
+
+  for (const Case& c : cases) {
+    std::uint64_t rng = 0x517cc1b727220a95ULL ^ c.width ^ static_cast<std::uint64_t>(c.p * 1e6);
+    auto next_unit = [&]() -> double {
+      rng ^= rng >> 12U;
+      rng ^= rng << 25U;
+      rng ^= rng >> 27U;
+      return static_cast<double>((rng * 0x2545F4914F6CDD1DULL) >> 11U) /
+             static_cast<double>(1ULL << 53U);
+    };
+    auto draw = [&]() -> std::uint32_t {
+      if (c.geom) {
+        std::uint32_t k = 1;
+        for (int d = 0; d < 4; ++d) {
+          if (next_unit() < c.p) {
+            ++k;
+          } else {
+            break;
+          }
+        }
+        return k;
+      }
+      return next_unit() < c.p ? 4U : 1U;
+    };
+
+    AdaptiveWaveMode::Costs costs{};
+    costs[c.width] = c.cost;
+    std::uint64_t plain_no_members = 0;
+    std::uint64_t plain_with_members = 0;
+    for (int t = 0; t < kTrials; ++t) {
+      AdaptiveWaveMode base(costs);
+      AdaptiveWaveMode with_m(costs);
+      for (int w = 0; w < kWaves; ++w) {
+        std::array<std::uint32_t, AdaptiveWaveMode::kMaxWidth> m{};
+        std::uint32_t sum = 0;
+        for (std::uint32_t i = 0; i < c.width; ++i) {
+          m[i] = draw();
+          sum += m[i];
+        }
+        const auto mspan = std::span<const std::uint32_t>(m.data(), c.width);
+        if (base.Choose(c.width) == Mode::kPlain) {
+          ++plain_no_members;
+        } else {
+          base.Observe(c.width, Mode::kSpeculative, sum, c.width);
+        }
+        if (with_m.Choose(c.width) == Mode::kPlain) {
+          ++plain_with_members;
+        } else {
+          with_m.Observe(c.width, Mode::kSpeculative, sum, c.width, false, mspan, 42);
+        }
+      }
+    }
+    const double share_base = static_cast<double>(plain_no_members) / (kTrials * kWaves);
+    const double share_with = static_cast<double>(plain_with_members) / (kTrials * kWaves);
+    EXPECT_LE(share_with - share_base, 0.025)
+        << c.name << " base=" << share_base << " with_members=" << share_with;
+  }
+}
+
 }  // namespace

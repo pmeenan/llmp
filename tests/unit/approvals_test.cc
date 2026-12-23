@@ -290,15 +290,33 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
   ASSERT_NE(mtp_gemma4_26b, nullptr);
   EXPECT_EQ(mtp_gemma4_26b->performance, rt::PerformanceStatus::kQualified);
 
-  // M3.10 closeout: every approved entry is kQualified except
+  // M3.10 closeout + Pre-M4 Stream A4: every approved entry is kQualified except
   // dspark-nemotron-3.5-lightning-30b-a3b-nvfp4 (honestly recorded as kSlower on c4_decode: 0.940x
-  // due to DSpark tap-injection overhead on plain C4), plus GLM-5.3-Flash EXL3 + DFlash2
+  // due to DSpark tap-injection overhead on plain C4), GLM-5.3-Flash EXL3 + DFlash2
   // (honestly kept kUnmeasured with open D-142 speculative decode gap;
-  // docs/experiments/glm53-d142-abba-20261214.md).
-  EXPECT_EQ(qualified, total - 3U);
-  EXPECT_EQ(unresolved, 0U);
+  // docs/experiments/glm53-d142-abba-20261214.md), and Nemotron-3-Nano FP8 + NVFP4
+  // (honestly kept kUnresolved under --unique-prompts a4-abba-b8 pending fresh-server c4 &
+  // NVFP4 greedy parity; docs/experiments/prem4-nemotron-a4/README.md).
+  EXPECT_EQ(qualified, total - 5U);
+  EXPECT_EQ(unresolved, 2U);
   EXPECT_EQ(slower, 1U);
   EXPECT_EQ(unmeasured, 2U);
+
+  const rt::Approval* cascade_bf16 = rt::FindApprovalNamed("nemotron-labs-cascade-3-30b-a3b");
+  ASSERT_NE(cascade_bf16, nullptr);
+  EXPECT_EQ(cascade_bf16->performance, rt::PerformanceStatus::kQualified);
+
+  const rt::Approval* nano_bf16 = rt::FindApprovalNamed("nvidia-nemotron-3-nano-30b-a3b-bf16");
+  ASSERT_NE(nano_bf16, nullptr);
+  EXPECT_EQ(nano_bf16->performance, rt::PerformanceStatus::kQualified);
+
+  const rt::Approval* nano_fp8 = rt::FindApprovalNamed("nvidia-nemotron-3-nano-30b-a3b-fp8");
+  ASSERT_NE(nano_fp8, nullptr);
+  EXPECT_EQ(nano_fp8->performance, rt::PerformanceStatus::kUnresolved);
+
+  const rt::Approval* nano_nvfp4 = rt::FindApprovalNamed("nvidia-nemotron-3-nano-30b-a3b-nvfp4");
+  ASSERT_NE(nano_nvfp4, nullptr);
+  EXPECT_EQ(nano_nvfp4->performance, rt::PerformanceStatus::kUnresolved);
 
   const rt::Approval* glm53 = rt::FindApprovalNamed("glm-5.3-flash-exl3-2.5bpw");
   ASSERT_NE(glm53, nullptr);

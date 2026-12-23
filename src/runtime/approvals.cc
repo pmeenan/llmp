@@ -2233,10 +2233,164 @@ constexpr std::array kCascade330bBf16Sources{
 };
 constexpr std::array kCascade330bFoldTensors{
     ApprovedTransform{"ssm.a_neg_exp", 23,
-                      "db78dc041c9a5a01be27abb4a032e211078a74837b7831cc339be2c4bf32ca99"},
+                      "8cc7f9a9e5ba19d47674314afaff5b51ca7110ddea0ce69e80d8c7ebbf95ba60"},
 };
 constexpr std::uint32_t kCascade330bContext = 16384;
 constexpr std::uint32_t kCascade330bOwners = 4;
+
+// NVIDIA-Nemotron-3-Nano-30B-A3B BF16 (Pre-M4 Stream A4,
+// docs/experiments/prem4-nemotron-a4/README.md):
+// nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317.
+constexpr std::array kNano330bBf16Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862", 10504ULL},
+    SourceReceipt{"config.json", "dd9fa380ac107b0477db5a26108db9febe6378e7bb3966a107944853ec4f76f8",
+                  1817ULL},
+    SourceReceipt{"generation_config.json",
+                  "7a8f2d91a749d7a09b755daceacab14da9d66ebfdaea7e8583e48c0be01ee73d", 197ULL},
+    SourceReceipt{"model-00001-of-00013.safetensors",
+                  "4c77b0f1717f1fb11791fb62fc57ca56f59fd1427ac466849ef9705ac90729ea",
+                  4991205008ULL},
+    SourceReceipt{"model-00002-of-00013.safetensors",
+                  "2e3de804d8c8bc6607a86d486f47301822a17f274e3c54425e71ff3516cde9b6",
+                  4992601472ULL},
+    SourceReceipt{"model-00003-of-00013.safetensors",
+                  "e113d2a3f81515599744eab31a7ea4f6cb4e6fc2089fedeb22137e14ee792c9f",
+                  4992601824ULL},
+    SourceReceipt{"model-00004-of-00013.safetensors",
+                  "c64af357042231114495897474859e515c7d9ac00a7819ecf57d634ad8753ec5",
+                  4995693256ULL},
+    SourceReceipt{"model-00005-of-00013.safetensors",
+                  "1aa5867c6483ac2d52891e5cdce00ee49840c2c33709f3242b05e4682b39ead0",
+                  4980545984ULL},
+    SourceReceipt{"model-00006-of-00013.safetensors",
+                  "fd411a714fad4954ee87fa76554ef79d3c85d309aff83c88b758061bf46009f1",
+                  4999410040ULL},
+    SourceReceipt{"model-00007-of-00013.safetensors",
+                  "d16bc0bd0521e93b799e66ec913b2548417578a5f290f7023c4045dcd002f647",
+                  4992601952ULL},
+    SourceReceipt{"model-00008-of-00013.safetensors",
+                  "fc0aea38d897f28b9cc506d0fa2c2ae040562c185691d11351478841f1f474cb",
+                  4992601976ULL},
+    SourceReceipt{"model-00009-of-00013.safetensors",
+                  "34b4715b5765fdc8fb496573a4c6c8536ad426c40d266a47d0ce1f22de441c3f",
+                  4995693256ULL},
+    SourceReceipt{"model-00010-of-00013.safetensors",
+                  "4124abfaa922336fa8a6ba1b8f55010caac4d62a24e5990e1a819266cedcd494",
+                  4992601976ULL},
+    SourceReceipt{"model-00011-of-00013.safetensors",
+                  "d3bf1c127982233bef8ac299d5359f30aa0eaf013f8fca0645873b8e29393719",
+                  4995693256ULL},
+    SourceReceipt{"model-00012-of-00013.safetensors",
+                  "4abbf8125860c87189dc4f37625fdba5b0c51af52eb2644f70836d9a4776f169",
+                  4995693272ULL},
+    SourceReceipt{"model-00013-of-00013.safetensors",
+                  "9458d10c7e999db805c5fa6ffa778cc0dc63478ea4210a942759358736bebf1d",
+                  3239751000ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "e4f8729dca1df07816a914b620c6c32976c89b74061740507e43d5a0279ff0ad", 613296ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53", 420ULL},
+    SourceReceipt{"tokenizer.json",
+                  "c6021eb6847e682f89aa52d5eb6e8c7d902a23acfc8137e25211cf84828f1592", 17077485ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "3d568e506d0905285ae90a3fdd1482be7b6d0bf0b8ca9514d75dad4257b0827a", 188049ULL},
+};
+
+// NVIDIA-Nemotron-3-Nano-30B-A3B FP8 (Pre-M4 Stream A4,
+// docs/experiments/prem4-nemotron-a4/README.md):
+// nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee1944.
+constexpr std::array kNano330bFp8Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862", 10504ULL},
+    SourceReceipt{"config.json", "f4fcbaaaed3ee215f86205a7600636cd930bde069f2b603d7ff908c046a0cd96",
+                  1817ULL},
+    SourceReceipt{"generation_config.json",
+                  "7a8f2d91a749d7a09b755daceacab14da9d66ebfdaea7e8583e48c0be01ee73d", 197ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "e96eee54358742dd80535b2042d4b9b3aa99ba94fb82ea04209ba560b47acef4", 3047ULL},
+    SourceReceipt{"model-00001-of-00010.safetensors",
+                  "1faa3d94580c9b83d70dd6b7d2668b6ba0461e648ba5159f83e80139bf1369a7",
+                  3999240760ULL},
+    SourceReceipt{"model-00002-of-00010.safetensors",
+                  "f7beb249f4dde47eb6199eacecb93724bd28b77126267ff4ba8bf292736a7ecb",
+                  3997872560ULL},
+    SourceReceipt{"model-00003-of-00010.safetensors",
+                  "4a45b93f5da8f9e3029241a68a5eb88610178d703f6182853232995c82eddbf7",
+                  3997873320ULL},
+    SourceReceipt{"model-00004-of-00010.safetensors",
+                  "68a9d0c07d047f78758ccf2aed198c27061c6664cb0df2e8462e7a8753cccfcd",
+                  3997873136ULL},
+    SourceReceipt{"model-00005-of-00010.safetensors",
+                  "3850e4b8cd55248f1fd29d3d424fe9d5b77f8ce107ed7bd4f08dd6c980408bd8",
+                  3997872896ULL},
+    SourceReceipt{"model-00006-of-00010.safetensors",
+                  "2f093ddc92fa57a634549cefe90c55f6c622432d3280cbcd3a12708aa814ab84",
+                  3997872656ULL},
+    SourceReceipt{"model-00007-of-00010.safetensors",
+                  "c39259e5dd9ada25e1fa94e237968c7c0f874ddb0aa456a0cdc42cdf1f5c7b19",
+                  3997872376ULL},
+    SourceReceipt{"model-00008-of-00010.safetensors",
+                  "fad59ac6cba1db25be784ce25c6cd356aa80a15f8a422c4470b7fc36bfc26aa0",
+                  3997184888ULL},
+    SourceReceipt{"model-00009-of-00010.safetensors",
+                  "220a0bb702f36c060c6fa6478a8c720fdba7a549b92b85929139e99fb3eb888b", 698500912ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "43031ef8f24593d50d41948e79d1b579ade631b839f60eae6d127a6b114de87b", 1859729ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53", 420ULL},
+    SourceReceipt{"tokenizer.json",
+                  "c6021eb6847e682f89aa52d5eb6e8c7d902a23acfc8137e25211cf84828f1592", 17077485ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "3d568e506d0905285ae90a3fdd1482be7b6d0bf0b8ca9514d75dad4257b0827a", 188049ULL},
+};
+
+// NVIDIA-Nemotron-3-Nano-30B-A3B NVFP4 (Pre-M4 Stream A4,
+// docs/experiments/prem4-nemotron-a4/README.md):
+// nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a.
+constexpr std::array kNano330bNvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862", 10504ULL},
+    SourceReceipt{"config.json", "f4fcbaaaed3ee215f86205a7600636cd930bde069f2b603d7ff908c046a0cd96",
+                  1817ULL},
+    SourceReceipt{"generation_config.json",
+                  "7a8f2d91a749d7a09b755daceacab14da9d66ebfdaea7e8583e48c0be01ee73d", 197ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "37ff9e85d04311916a38ff7bc28cae1972dfdc54d39da8439d3f85204b9e8fbf", 3050ULL},
+    SourceReceipt{"model-00001-of-00005.safetensors",
+                  "2fdac76b3e4906ce0fb0dd33ab51f011372a5473e0d6c5bb479b6f10d3f29fdb",
+                  3998838864ULL},
+    SourceReceipt{"model-00002-of-00005.safetensors",
+                  "559806ee0cb6edcfc01805e24bac9182cb2611bad3993e0da05487d7a79b4f38",
+                  4000414120ULL},
+    SourceReceipt{"model-00003-of-00005.safetensors",
+                  "d820849788701123d041501fb8ac88e4ade24a28a63cd663118797cfae910be2",
+                  3999641680ULL},
+    SourceReceipt{"model-00004-of-00005.safetensors",
+                  "f5ccb7cfa7870ab2d099134c3f771ad4a158e0421b3bf7b2a0da53311a09cb14",
+                  4000413336ULL},
+    SourceReceipt{"model-00005-of-00005.safetensors",
+                  "c9dd9142839367ad274019a7683bc84993217c8a63e70dd8e18656de0c4050eb",
+                  3343488520ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "e076394997f518b64a2b81b9648a58063faa611c95a1d5fb5495e77194e5dfb7", 2497886ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53", 420ULL},
+    SourceReceipt{"tokenizer.json",
+                  "c6021eb6847e682f89aa52d5eb6e8c7d902a23acfc8137e25211cf84828f1592", 17077485ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "3d568e506d0905285ae90a3fdd1482be7b6d0bf0b8ca9514d75dad4257b0827a", 188049ULL},
+};
+constexpr std::array kNano330bFoldTensors{
+    ApprovedTransform{"ssm.a_neg_exp", 23,
+                      "8cc7f9a9e5ba19d47674314afaff5b51ca7110ddea0ce69e80d8c7ebbf95ba60"},
+};
+constexpr std::array kNano330bNvfp4Relayouts{
+    ApprovedTransform{"split", 332,
+                      "03cd4ab80a4523e35ca6ca40b307f68ae3877bfc1ea1ae4a78c94644fa5650f8"},
+};
+constexpr std::uint32_t kNano330bContext = 16384;
+constexpr std::uint32_t kNano330bOwners = 4;
 
 // Inkling 2 Mini official NVFP4 + MXFP8 ModelOpt (INK-4b + INK-10 + APPR-INK,
 // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
@@ -3947,14 +4101,115 @@ constexpr std::array kApprovals{
              .folds = kNemotronHFolds,
              .sources = kCascade330bBf16Sources,
              .fold_tensors = kCascade330bFoldTensors,
-             .tensors = 355,
+             .tensors = 401,
              .arrays = 46,
-             .inventory = "af97f27ce5b16bee458fe9e2e2df9d5542afb263d57962354d754bd68dd13857",
+             .inventory = "ce4a7adf74f2ec4f7ac6a151accd27a9898bfd1bbad8489fb74705ecf7de204a",
              .spec = "9cc7ae0e60f4fd6c718b71359f79cede8c039e36fa4db6c49ddc2cbfad68ab76",
              .max_context = kCascade330bContext,
              .max_slots = kCascade330bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
              .performance = PerformanceStatus::kQualified},
+    // NVIDIA-Nemotron-3-Nano-30B-A3B BF16 (Pre-M4 Stream A4,
+    // docs/experiments/prem4-nemotron-a4/README.md):
+    // nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317, artifact
+    // e7c1a3f10bf948dee589139a042c6ecb4059175c499a0448b7e2f54f076e01c5.
+    // D-151 quality gate vs independent HF BF16 truth (NemotronHForCausalLM,
+    // near_tie=0.5): short (1,023) ppl 16.0259 (+0.150% vs truth 16.0018),
+    // mean|dNLL| 0.08423 (vLLM b1024 0.08997), top1 0.9482, hard 3 (vLLM 6),
+    // near 50; depth (9,215) ppl 20.0723 (-0.177% vs truth 20.1079), mean|dNLL|
+    // 0.07188 (vLLM 0.08034), top1 0.9564, hard 8 (vLLM 16), near 394.
+    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, a4-abba-b8,
+    // unique_prompts=true, n=5 swap, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): QUALIFIED (prefill_8k 1.2194x [1.2092, 1.2296]
+    // faster, decode_8k 1.1573x [1.1228, 1.1929] faster, c1_decode 1.3160x
+    // [1.1203, 1.5457] faster, c2_decode 1.0363x [0.9810, 1.0946] 1sLB 0.9936x
+    // parity, c4_decode 1.0317x [1.0070, 1.0570] faster, c1_wall_tok_s 1.2369x
+    // faster, c2_wall_tok_s 0.9920x unresolved, c4_wall_tok_s 1.0203x faster).
+    // Re-verified on final v3 binary (a4-v3-bf16, n=5, --cells 2,4): QUALIFIED
+    // (prefill_8k 1.2193x faster, decode_8k 1.1637x faster, c2_decode 1.0337x
+    // 1sLB 0.9954x parity, c4_decode 1.0217x faster, c4_wall 1.0126x parity).
+    Approval{.name = "nvidia-nemotron-3-nano-30b-a3b-bf16",
+             .label = "NVIDIA Nemotron 3 Nano 30B-A3B BF16",
+             .architecture = "nemotron_h",
+             .container = "safetensors",
+             .folds = kNemotronHFolds,
+             .sources = kNano330bBf16Sources,
+             .fold_tensors = kNano330bFoldTensors,
+             .tensors = 401,
+             .arrays = 46,
+             .inventory = "ce4a7adf74f2ec4f7ac6a151accd27a9898bfd1bbad8489fb74705ecf7de204a",
+             .spec = "f4ad829498464a4f49328ee5e97648f4f68d67be5bf0a48a1468dba74b5f42a7",
+             .max_context = kNano330bContext,
+             .max_slots = kNano330bOwners,
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kQualified},
+    // NVIDIA-Nemotron-3-Nano-30B-A3B FP8 (Pre-M4 Stream A4,
+    // docs/experiments/prem4-nemotron-a4/README.md):
+    // nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8@9bee1944, artifact
+    // 1df1fe70075e5f8a8a6542eb1db1a63f2249f79e52b5176ecbef7a82d9a68c83.
+    // D-151 quality gate vs independent HF BF16 truth (NemotronHForCausalLM,
+    // near_tie=0.5): short (1,023) ppl 16.3566 (+1.932% vs truth 16.0465),
+    // mean|dNLL| 0.12443 (vLLM b1024 0.14572), top1 0.9316 (vLLM 0.9198),
+    // hard 16, near 54; depth (9,215) ppl 20.2557 (+0.441% vs truth 20.1667),
+    // mean|dNLL| 0.10658 (vLLM 0.13755), top1 0.9360 (vLLM 0.9216), hard 51
+    // (vLLM 84), near 539 (vLLM 638).
+    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, a4-abba-b8,
+    // unique_prompts=true, n=5 swap, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): NOT_QUALIFIED / kUnresolved (prefill_8k 1.1658x,
+    // decode_8k 1.1498x, c1_decode 1.3412x faster, c2_decode 1.0285x
+    // 1sLB 0.9976x parity, c4_decode 0.9948x [0.9812, 1.0086] 1sLB 0.9844x <
+    // 0.9900x unresolved, c4_wall_tok_s 0.9828x slower; warm b2..b5_llmp_1
+    // 116.05-116.99 tok/s vs vLLM 113.72, fresh b1..b5_llmp_4 108.53-112.63).
+    // (Prior a4-abba-b6 unique_prompts=false cleared 8/8 faster.)
+    Approval{.name = "nvidia-nemotron-3-nano-30b-a3b-fp8",
+             .label = "NVIDIA Nemotron 3 Nano 30B-A3B FP8",
+             .architecture = "nemotron_h",
+             .container = "safetensors",
+             .folds = kNemotronHFolds,
+             .sources = kNano330bFp8Sources,
+             .fold_tensors = kNano330bFoldTensors,
+             .tensors = 527,
+             .arrays = 92,
+             .inventory = "0cd8bb81651af6c4d2e151e5921fc6ae325157f1cd14d489631268262bc12778",
+             .spec = "44af40893ed853a956ca4ac7e2b2a257f7cbe1fd1b04dedffc9c91961b738ffc",
+             .max_context = kNano330bContext,
+             .max_slots = kNano330bOwners,
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kUnresolved},
+    // NVIDIA-Nemotron-3-Nano-30B-A3B NVFP4 (Pre-M4 Stream A4,
+    // docs/experiments/prem4-nemotron-a4/README.md):
+    // nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a, artifact
+    // 45c5d5ba677f0f5fde0f9cb825bf62ba015015fccddc61aabd12d3a155ad3f18.
+    // D-151 quality gate vs independent HF BF16 truth (NemotronHForCausalLM,
+    // A4 build6 binary, near_tie=0.5): short (1,023) ppl 16.1983 (+2.004% vs
+    // truth 15.8800, vLLM b1024 16.2841), mean|dNLL| 0.21670 (vLLM 0.22368),
+    // top1 0.8710 (vLLM 0.8612), hard 54, near 78; depth (9,215) ppl 20.3745
+    // (+1.218% vs truth 20.1294), mean|dNLL| 0.19585 (vLLM 0.20439), top1
+    // 0.8899 (vLLM 0.8835), hard 291 (vLLM 331), near 724 (vLLM 743).
+    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, a4-abba-b8,
+    // unique_prompts=true, n=5 swap, --equiv-bound 0.01, greedy_ok=false,
+    // cache_n_violations=0): NOT_QUALIFIED / kUnresolved (prefill_8k 1.1675x,
+    // decode_8k 1.1481x, c1_decode 1.2337x faster, c2_decode 1.0048x
+    // 1sLB 0.9914x parity, c4_decode 0.9951x [0.9733, 1.0173] 1sLB 0.9783x <
+    // 0.9900x unresolved, c4_wall_tok_s 0.9731x slower; warm b2..b5_llmp_1
+    // 164.47-166.46 tok/s vs vLLM 161.66, fresh b1..b5_llmp_4 155.29-160.81).
+    // (Prior a4-abba-b6 unique_prompts=false cleared 5/5 req faster.)
+    Approval{.name = "nvidia-nemotron-3-nano-30b-a3b-nvfp4",
+             .label = "NVIDIA Nemotron 3 Nano 30B-A3B NVFP4",
+             .architecture = "nemotron_h",
+             .container = "safetensors",
+             .folds = kNemotronHFolds,
+             .sources = kNano330bNvfp4Sources,
+             .fold_tensors = kNano330bFoldTensors,
+             .relayouts = kNano330bNvfp4Relayouts,
+             .tensors = 653,
+             .arrays = 92,
+             .inventory = "44e6ca76cacf14d72cbd9b3f11985b193f2e84e25736e7df146510fd7192b733",
+             .spec = "e9575ad47523700e2d7f87d148a8e97bcc71f625f991723d4876fb9b12044b0c",
+             .max_context = kNano330bContext,
+             .max_slots = kNano330bOwners,
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kUnresolved},
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
     // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
     // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;

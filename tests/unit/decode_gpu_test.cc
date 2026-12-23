@@ -4137,6 +4137,9 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
 
 TEST_F(DecodeGpuTest, RowsGatherExactly) {
   for (const DecoderId id : kDecoders) {
+    // FITQ encodings are not constructed by MakeWeight (kFitqTiles implements
+    // no kRows template; kFitqRows is covered by its dedicated FITQ tests).
+    if (id == DecoderId::kFitqTiles || id == DecoderId::kFitqRows) continue;
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     for (const std::uint64_t count : kRows) {
@@ -20120,6 +20123,145 @@ TEST_F(DecodeGpuTest, StagedScaleAtomsWithPaddedFinalBand) {
         }
       }
     }
+  }
+}
+
+// Regression (Pre-M4 Stream A4): Nvfp4StagedAtomsSafeKernel and
+// Nvfp4SplitOutsSafeKernel zero_w short-circuits (Regions=1 and Regions=2 GLU,
+// including wider Outs=2 dispatch at outputs=1536) must return exact 0.0f for
+// all-zero scale rows with finite activations while never swallowing NaN or Inf
+// activations under normal, zero, or extreme finite tensor scales (ts_bad).
+TEST_F(DecodeGpuTest, Nvfp4StagedAtomsZeroScaleAndExtremeActivations) {
+  constexpr std::uint64_t kK = 512;
+  constexpr std::uint64_t kRowsCount = 4;
+  constexpr std::uint64_t kBlockScales = kK / 16U;
+  const float kFltMax = std::numeric_limits<float>::max();
+  const float kTwoNeg122 = std::ldexp(1.0F, -122);
+  const float kInf = std::numeric_limits<float>::infinity();
+  const float kNan = std::numeric_limits<float>::quiet_NaN();
+
+  const std::vector<float> x_ones(kRowsCount * kK, 1.0F);
+  std::vector<float> x_nan = x_ones;
+  std::vector<float> x_inf = x_ones;
+  for (std::uint64_t r = 0; r < kRowsCount; ++r) {
+    x_nan[(r * kK) + 7U] = kNan;
+    x_inf[(r * kK) + 7U] = kInf;
+  }
+
+  for (const auto& [id, k_n_out, case_label] :
+       std::array<std::tuple<DecoderId, std::uint64_t, const char*>, 3>{
+           {{DecoderId::kNvfp4Atoms, 256, "atoms_256"},
+            {DecoderId::kNvfp4Atoms, 1536, "atoms_1536_outs2"},
+            {DecoderId::kNvfp4Split, 512, "split_512"}}}) {
+    SCOPED_TRACE(case_label);
+    const bool is_atoms = (id == DecoderId::kNvfp4Atoms);
+    auto make_weight = [&](bool zero_even_rows, bool zero_all_rows, float ts) {
+      HostWeight h = MakeWeight(id, kK, k_n_out, 1, rng_, /*tensor_scale=*/true, /*stacked=*/1);
+      for (std::size_t i = 0; i < h.roles.size(); ++i) {
+        if (h.roles[i] == PartRole::kCodes) {
+          std::fill(h.bytes[i].begin(), h.bytes[i].end(), std::byte{0x22});  // E2M1 +1.0 everywhere
+        } else if (h.roles[i] == PartRole::kBlockScales) {
+          std::fill(h.bytes[i].begin(), h.bytes[i].end(), std::byte{0x00});
+          for (std::uint64_t row = 0; row < k_n_out; ++row) {
+            const bool is_zero = zero_all_rows || (zero_even_rows && (row % 2U == 0U));
+            const std::byte sb = is_zero ? std::byte{0x00} : std::byte{0x38};  // E4M3 0.0 or 1.0
+            for (std::uint64_t seg = 0; seg < kBlockScales; ++seg) {
+              const std::uint64_t off = is_atoms ? format::ScaleAtomOffset(row, seg, kBlockScales)
+                                                 : ((row * kBlockScales) + seg);
+              h.bytes[i][off] = sb;
+            }
+          }
+        } else if (h.roles[i] == PartRole::kTensorScale) {
+          std::memcpy(h.bytes[i].data(), &ts, sizeof(float));
+        }
+      }
+      return Upload(h);
+    };
+
+    auto check_dense = [&](const auto& w, const std::vector<float>& x, bool zero_even,
+                           bool zero_all, bool expect_nan, const char* tag) {
+      const Buffer x_dev(x);
+      const Buffer y_dev(kRowsCount * k_n_out * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = k_n_out,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kRowsCount,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = k_n_out},
+                                    nullptr)
+                      .has_value())
+          << tag;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << tag;
+      const auto y = y_dev.Get<float>();
+      for (std::uint64_t r = 0; r < kRowsCount; ++r) {
+        for (std::uint64_t o = 0; o < k_n_out; ++o) {
+          const float got = y[(r * k_n_out) + o];
+          if (expect_nan) {
+            ASSERT_TRUE(std::isnan(got)) << tag << " r=" << r << " o=" << o << " got=" << got;
+          } else {
+            const bool is_zero = zero_all || (zero_even && (o % 2U == 0U));
+            const float want = is_zero ? 0.0F : static_cast<float>(kK);
+            ASSERT_TRUE(std::isfinite(got)) << tag << " r=" << r << " o=" << o << " got=" << got;
+            ASSERT_FLOAT_EQ(got, want) << tag << " r=" << r << " o=" << o;
+          }
+        }
+      }
+    };
+
+    // Regions=1: mixed zero/nonzero rows with finite activations.
+    const auto w_mixed = make_weight(/*zero_even=*/true, /*zero_all=*/false, 1.0F);
+    check_dense(w_mixed, x_ones, true, false, false, "r1_mixed_finite");
+
+    // Regions=1: all-zero scale rows under normal, zero, and extreme finite tensor scales.
+    for (const auto& [ts, label] : std::array<std::pair<float, const char*>, 4>{
+             {{1.0F, "ts1"}, {0.0F, "ts0"}, {kFltMax, "ts_fltmax"}, {kTwoNeg122, "ts_2neg122"}}}) {
+      const auto w_zero = make_weight(/*zero_even=*/false, /*zero_all=*/true, ts);
+      check_dense(w_zero, x_ones, false, true, false, label);
+      check_dense(w_zero, x_nan, false, true, true, (std::string(label) + "_nan").c_str());
+      check_dense(w_zero, x_inf, false, true, true, (std::string(label) + "_inf").c_str());
+    }
+
+    // Regions=2 (paired GLU): one region zero, the other nonzero, plus extreme finite ts with NaN.
+    const auto w_nonzero = make_weight(/*zero_even=*/false, /*zero_all=*/false, 1.0F);
+    const auto w_zero_norm = make_weight(/*zero_even=*/false, /*zero_all=*/true, 1.0F);
+    const auto w_zero_ext = make_weight(/*zero_even=*/false, /*zero_all=*/true, kFltMax);
+    auto check_glu = [&](const auto& wg, const auto& wu, const std::vector<float>& x,
+                         bool expect_nan, const char* tag) {
+      const Buffer x_dev(x);
+      const Buffer y_dev(kRowsCount * k_n_out * sizeof(float));
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                        .up = wu->weight(),
+                                        .outputs = k_n_out,
+                                        .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_dev.as<float>(),
+                                        .rows = kRowsCount,
+                                        .x_stride = kK,
+                                        .y = y_dev.as<float>(),
+                                        .y_stride = k_n_out},
+                                       nullptr)
+                      .has_value())
+          << tag;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << tag;
+      const auto y = y_dev.Get<float>();
+      for (std::uint64_t r = 0; r < kRowsCount; ++r) {
+        for (std::uint64_t o = 0; o < k_n_out; ++o) {
+          const float got = y[(r * k_n_out) + o];
+          if (expect_nan) {
+            ASSERT_TRUE(std::isnan(got)) << tag << " r=" << r << " o=" << o << " got=" << got;
+          } else {
+            ASSERT_TRUE(std::isfinite(got)) << tag << " r=" << r << " o=" << o << " got=" << got;
+            ASSERT_FLOAT_EQ(got, 0.0F) << tag << " r=" << r << " o=" << o;
+          }
+        }
+      }
+    };
+    check_glu(w_zero_norm, w_nonzero, x_ones, false, "r2_gate_zero_up_nz");
+    check_glu(w_nonzero, w_zero_norm, x_ones, false, "r2_gate_nz_up_zero");
+    check_glu(w_zero_ext, w_nonzero, x_nan, true, "r2_gate_zero_ext_nan");
+    check_glu(w_nonzero, w_zero_ext, x_nan, true, "r2_up_zero_ext_nan");
+    check_glu(w_zero_ext, w_zero_ext, x_inf, true, "r2_both_zero_ext_inf");
   }
 }
 
