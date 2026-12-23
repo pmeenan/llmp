@@ -1298,7 +1298,7 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
         .stages = {spec::Stage{
             .name = "hybrid",
             .role = spec::StageRole::kTarget,
-            .context = 256,
+            .context = 16384,
             .embedding = ComponentRef{.kind = "embedding.token",
                                       .version = 1,
                                       .weights = {{.role = "table", .tensor = "emb"}}},
@@ -1319,25 +1319,65 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
     };
     const std::array<std::span<const spec::SourceTensor>, 1> tables{tensors};
     ASSERT_TRUE(ValidateSpec(model_spec, tables));
-    const auto layout = StageLayout(model_spec, 0, 256, 4);
+    const auto layout = StageLayout(model_spec, 0, 16384, 4);
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const auto want_layout =
         enc == Encoding::kNvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kGgmlBlocks;
-    // Test single-row decode (native 4-bit FA), multi-row prefill (F16 decode),
-    // and row-invariant verify (4x single-row native 4-bit FA, D-092).
-    const std::array shapes{
-        planner::StepShape{
-            .segments = {{.slot = 0, .rows = 1, .past = 8, .read_cells = 32, .outputs = 1}}},
-        planner::StepShape{
-            .segments = {{.slot = 0, .rows = 4, .past = 0, .read_cells = 32, .outputs = 1}}},
-        planner::StepShape{
-            .phase = execution::Phase::kVerify,
-            .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 32, .outputs = 4}},
-            .row_invariant = true},
+    // Cover both sides of the measured GB10 crossover (read <= 5120 uses F16
+    // decode; read > 5120 uses native 4-bit FA) for single-row decode and
+    // row-invariant verify (D-092), plus multi-row prefill (always F16 decode).
+    struct Case {
+      planner::StepShape shape;
+      bool want_f16_decode;
+      std::int64_t want_attn_count;
+      const char* label;
     };
-    for (std::size_t si = 0; si < shapes.size(); ++si) {
-      const auto& shape = shapes[si];
-      auto step = BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout});
+    const std::array cases{
+        Case{.shape =
+                 {.segments = {{.slot = 0, .rows = 1, .past = 8, .read_cells = 32, .outputs = 1}}},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "decode short (32)"},
+        Case{.shape = {.segments =
+                           {{.slot = 0, .rows = 1, .past = 8, .read_cells = 5120, .outputs = 1}}},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "decode boundary (5120)"},
+        Case{.shape = {.segments =
+                           {{.slot = 0, .rows = 1, .past = 8, .read_cells = 5121, .outputs = 1}}},
+             .want_f16_decode = false,
+             .want_attn_count = 1,
+             .label = "decode long (5121)"},
+        Case{.shape = {.segments =
+                           {{.slot = 0, .rows = 4, .past = 0, .read_cells = 8192, .outputs = 1}}},
+             .want_f16_decode = true,
+             .want_attn_count = 1,
+             .label = "prefill long (8192)"},
+        Case{.shape =
+                 {.phase = execution::Phase::kVerify,
+                  .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 32, .outputs = 4}},
+                  .row_invariant = true},
+             .want_f16_decode = true,
+             .want_attn_count = 4,
+             .label = "verify short (32)"},
+        Case{.shape =
+                 {.phase = execution::Phase::kVerify,
+                  .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 5120, .outputs = 4}},
+                  .row_invariant = true},
+             .want_f16_decode = true,
+             .want_attn_count = 4,
+             .label = "verify boundary (5120)"},
+        Case{.shape =
+                 {.phase = execution::Phase::kVerify,
+                  .segments = {{.slot = 0, .rows = 4, .past = 8, .read_cells = 5121, .outputs = 4}},
+                  .row_invariant = true},
+             .want_f16_decode = false,
+             .want_attn_count = 4,
+             .label = "verify long (5121)"},
+    };
+    for (const auto& tc : cases) {
+      SCOPED_TRACE(tc.label);
+      auto step = BuildStep(model_spec, 0, tc.shape, {.tensors = tensors, .state = &*layout});
       ASSERT_TRUE(step.has_value()) << step.error();
       ASSERT_EQ(step->state.size(), 2U);
       for (const auto& st : step->state) {
@@ -1353,18 +1393,8 @@ TEST(Q8StateTest, Hybrid4BitKvBuildStepDecodePrefillAndVerify) {
       const auto attn_count = std::ranges::count_if(step->graph.nodes(), [&](const ir::Node& n) {
         return n.key == ir::Primitive(ir::Op::kAttention);
       });
-      if (si == 0) {
-        // Single-row decode at D=128 uses native 4-bit KV attention directly.
-        EXPECT_FALSE(has_f16_decode);
-        EXPECT_EQ(attn_count, 1);
-      } else if (si == 1) {
-        // Multi-row prefill decodes KV to F16 for FA2 prefill.
-        EXPECT_TRUE(has_f16_decode);
-      } else {
-        // Row-invariant verify emits 4 independent single-row native 4-bit attentions (D-092).
-        EXPECT_FALSE(has_f16_decode);
-        EXPECT_EQ(attn_count, 4);
-      }
+      EXPECT_EQ(has_f16_decode, tc.want_f16_decode);
+      EXPECT_EQ(attn_count, tc.want_attn_count);
     }
   }
 }

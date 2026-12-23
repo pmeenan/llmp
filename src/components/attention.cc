@@ -2128,11 +2128,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // prefill on sm_89); single-row decode (or row-invariant verify) reads
       // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
       // Q4_1 / NVFP4 decode directly via native 4-bit GQA-packed split-K MMA
-      // attention for D=64/128 single-row decode (and row-invariant verify),
-      // falling back to F16 decode for multi-row prefill or D=256.
+      // attention for D=64/128 single-row decode (and row-invariant verify)
+      // when read > 5120; short/medium caches (<= 5120), multi-row prefill,
+      // default multi-row verify (including DFlash-2), and D=256 use F16
+      // decode. Note: QuantVerifyGqaKernel is tested and benchmarked directly
+      // but is not currently wired from attention.cc. (Measured GB10 crossover
+      // in prem4-b4-rev3-gpu: dec_f16 wins at 256..5120 cells for both gqa=1
+      // and gqa=16, while native_4b wins at >= 6144 cells and beats real
+      // f16_vec by 2.27-2.46x at 32K / 1.88-2.31x at 1M for gqa=1.)
       const bool decode_f16 =
           ((d.kv_encoding == Encoding::kQ4_1 || d.kv_encoding == Encoding::kNvfp4) &&
-           (d.kd == 256 || (seg.rows > 1 && !row_by_row))) ||
+           (d.kd == 256 || read <= 5120 || (seg.rows > 1 && !row_by_row))) ||
           ((d.kv_encoding == Encoding::kQ4_0 || d.kv_encoding == Encoding::kF8E4M3) &&
            seg.rows > 1 && !row_by_row);
       const ir::TensorId keys =

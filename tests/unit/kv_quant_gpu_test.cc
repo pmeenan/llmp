@@ -3713,6 +3713,90 @@ TEST_F(KvQuantTest, HybridGlobalQ4_1AndNvfp4NativeFlashAttnMatchesReference) {
     }
   }
 
+  // Finite high-dynamic-range regression for QuantDecode4BitVecD128Kernel
+  // (gqa=1, rows=1, D=128): q_scaled * k products exceeding FP16 max (65,504)
+  // overflow FP16 to inf -> NaN unless the dot product stays in FP32.
+  for (const ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_NVFP4}) {
+    SCOPED_TRACE(std::format("high-dynamic-range {}", ggml_type_name(type)));
+    constexpr std::int64_t kD = 128;
+    constexpr std::int64_t kHeads = 2;
+    constexpr std::int64_t kCells = 256;
+    constexpr std::int64_t kWidth = kD * kHeads;
+    const auto row_bytes = ggml_row_size(type, kWidth);
+    const auto head_bytes = ggml_row_size(type, kD);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+    // Construct queries and keys where q_scaled * k reaches ~67,320 > FP16 max
+    // (65,504) on alternating lanes while cancelling to dot=0 in FP32. Both Q4_1
+    // (d=16, q=15, m=0) and NVFP4 (ue4m3=40, e2m1=6) represent 240.0f exactly.
+    std::vector<float> q_h(N(kD * kHeads), 0.0f);
+    std::vector<float> k_f32(N(kWidth * kCells), 0.0f);
+    std::vector<float> v_f32(N(kWidth * kCells), 0.0f);
+    for (std::int64_t h = 0; h < kHeads; ++h) {
+      q_h[N(h * kD + 0)] = 2200.0f;
+      q_h[N(h * kD + 1)] = -2200.0f;
+      q_h[N(h * kD + 2)] = 2200.0f;
+      q_h[N(h * kD + 3)] = -2200.0f;
+    }
+    for (std::int64_t cell = 0; cell < kCells; ++cell) {
+      for (std::int64_t h = 0; h < kHeads; ++h) {
+        k_f32[N(cell * kWidth + h * kD + 0)] = 240.0f;
+        k_f32[N(cell * kWidth + h * kD + 1)] = 240.0f;
+        k_f32[N(cell * kWidth + h * kD + 2)] = 240.0f;
+        k_f32[N(cell * kWidth + h * kD + 3)] = 240.0f;
+        for (std::int64_t j = 0; j < kD; ++j) {
+          v_f32[N(cell * kWidth + h * kD + j)] = (cell % 2 == 0) ? 1.0f : -1.0f;
+        }
+      }
+    }
+    std::vector<std::int64_t> all_ids(N(kCells));
+    for (std::int64_t i = 0; i < kCells; ++i) all_ids[N(i)] = i;
+    std::vector<std::byte> zero_cache(row_bytes * N(kCells), std::byte{0});
+    auto* k_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kCells), k_f32);
+    auto* v_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kCells), v_f32);
+    auto* ids = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, kCells), all_ids);
+    auto* k_root = Place(ggml_new_tensor_2d(c(), type, kWidth, kCells), zero_cache);
+    auto* v_root = Place(ggml_new_tensor_2d(c(), type, kWidth, kCells), zero_cache);
+    auto* k_store = ggml_set_rows(c(), k_root, k_src, ids);
+    auto* v_store = ggml_set_rows(c(), v_root, v_src, ids);
+    TensorArena::Bind(k_store, reinterpret_cast<std::uintptr_t>(k_root->data));
+    TensorArena::Bind(v_store, reinterpret_cast<std::uintptr_t>(v_root->data));
+    Launched(kg::SetRowsQuant(launch(), k_store), "store hdr K");
+    Launched(kg::SetRowsQuant(launch(), v_store), "store hdr V");
+    // Verify quantized/decoded K retains exact 240.0f on active lanes so
+    // q_scaled * k genuinely exceeds FP16 max (65,504).
+    auto* k_dec_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCells));
+    auto* k_dec = ggml_cpy(c(), k_root, k_dec_dst);
+    TensorArena::Bind(k_dec, reinterpret_cast<std::uintptr_t>(k_dec_dst->data));
+    Launched(kg::KvDecodeF16(launch(), k_dec), "decode hdr K");
+    const auto k_dec_f16 = Download<ggml_fp16_t>(k_dec_dst);
+    ASSERT_EQ(k_dec_f16.size(), N(kWidth * kCells));
+    for (std::int64_t cell = 0; cell < kCells; ++cell) {
+      for (std::int64_t h = 0; h < kHeads; ++h) {
+        for (std::int64_t j = 0; j < 4; ++j) {
+          EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(k_dec_f16[N(cell * kWidth + h * kD + j)]), 240.0f);
+        }
+      }
+    }
+    auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kD, 1, kHeads), q_h);
+    auto* k = ggml_view_3d(c(), k_root, kD, kCells, kHeads, k_root->nb[1], head_bytes, 0);
+    auto* v = ggml_view_3d(c(), v_root, kD, kCells, kHeads, v_root->nb[1], head_bytes, 0);
+    TensorArena::Bind(k, reinterpret_cast<std::uintptr_t>(k_root->data));
+    TensorArena::Bind(v, reinterpret_cast<std::uintptr_t>(v_root->data));
+    std::vector<ggml_fp16_t> mask_bits(N(kCells), ggml_fp32_to_fp16(0.0f));
+    auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kCells, 1), mask_bits);
+    auto* node = ggml_flash_attn_ext(c(), q, k, v, m, scale, 0.0f, 0.0f);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    ASSERT_TRUE(kg::CheckFlashAttnVecQuant(node));
+    Launched(kg::FlashAttnVecQuant(launch(), node), "native 4-bit HDR flash attention");
+    const auto got = Download(node);
+    ASSERT_EQ(got.size(), N(kD * kHeads));
+    for (float x : got) {
+      ASSERT_TRUE(std::isfinite(x));
+      EXPECT_NEAR(x, 0.0f, 1e-3f);
+    }
+  }
+
   // Rejection checks: D=256 and softcap > 0 are refused for Q4_1 / NVFP4.
   for (const ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_NVFP4}) {
     auto* q256 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 256, 1, 2));

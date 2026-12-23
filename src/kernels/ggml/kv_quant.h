@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Block-quantized KV caches (D-108; docs/engine-components.md, "State
-// encodings"): attention that reads K and V in Q8_0 or Q4_0, and the cache
-// stores that write them, selected by an alias's opt-in lossy
-// kv_cache_encoding: "q8_0" serves; "q4_0" refuses at configuration until
-// its quality gate passes (components/state_encoding.h kKvQ4Refusal).
+// encodings"): attention that reads K and V in Q8_0, Q4_0, Q4_1, or NVFP4,
+// and the cache stores that write them, selected by an alias's opt-in lossy
+// kv_cache_encoding: "q8_0" serves D 64/128/256/512; "q4_0" serves D 64/128
+// (rotated K/V); "q4_1" and "nvfp4" serve unrotated global-only hybrid KV at
+// D 64/128 via native GQA-packed split-K MMA decode (with F16 decode for
+// multi-row prefill and D 256).
 //
-//   ggml.flash_attn_ext.vec_q8_0  {flash_attn_ext}  FlashAttnVecQuant
-//   ggml.flash_attn_ext.vec_q4_0  {flash_attn_ext}  FlashAttnVecQuant
+//   ggml.flash_attn_ext.vec_q8_0   {flash_attn_ext}  FlashAttnVecQuant
+//   ggml.flash_attn_ext.vec_q4_0   {flash_attn_ext}  FlashAttnVecQuant
+//   ggml.flash_attn_ext.vec_q4_1   {flash_attn_ext}  FlashAttnVecQuant
+//   ggml.flash_attn_ext.vec_nvfp4  {flash_attn_ext}  FlashAttnVecQuant
 //       GGML's vector kernel at the pin over Q8_0 (Q4_0) K and V of one
 //       encoding, head sizes 64, 256 (with optional positive logit softcap
 //       at D=256), and 512 (template-instances/
@@ -28,7 +32,8 @@
 //   llmp.set_rows.quant           {set_rows}        SetRowsQuant
 //   llmp.set_rows.grouped_quant   {set_rows ...}    SetRowsQuantGroup
 //   llmp.rope_set_rows.quant      {rope, set_rows}  RopeSetRowsQuant
-//       F32 rows stored into a Q8_0 or Q4_0 cache at I32 or I64 row
+//       F32 rows stored into a Q8_0, Q4_0, Q4_1, or NVFP4 cache (Q8_0/Q4_0
+//       only for RopeSetRowsQuant) at I32 or I64 row
 //       indices, ggml_set_rows's shapes (one store, or 2 to 16 independent
 //       ones in one launch), and NEOX RoPE's rotated rows stored so
 //       (ggml.rope_set_rows.fused's contract with a quantized
@@ -56,8 +61,8 @@
 //       differs so has an F16 zero scale (of either sign) on both sides, so
 //       it decodes to zeros either way (kv_quant_gpu_test checks it).
 //   llmp.kv_decode.f16            {cpy}             KvDecodeF16
-//       A contiguous Q8_0 or Q4_0 tensor (a cache's read cells), or a Q8_0,
-//       Q4_0 or MXFP4 weight (attention.mla's split k_b and v_b, its
+//       A contiguous Q8_0, Q4_0, Q4_1, or NVFP4 tensor (a cache's read cells),
+//       or a Q8_0, Q4_0 or MXFP4 weight (attention.mla's split k_b and v_b, its
 //       expanded prompt form), decoded
 //       into a packed F16 tensor of its shape, for attention of several
 //       query rows over F16 K and V (the transient conversion upstream's
@@ -169,15 +174,15 @@ bool KvStoreQuantType(ggml_type type);
 std::string_view FlashAttnVecQuantName(ggml_type k_type);
 
 // A ggml_flash_attn_ext node: F32 Q [D, rows, heads], K and V [D, cells,
-// KV heads] of one encoding (Q8_0 or Q4_0) over cells padded to 256, a
-// whole number of query heads per KV head, an F16 mask [cells, >= rows]
+// KV heads] of one encoding (Q8_0, Q4_0, Q4_1, or NVFP4) over cells padded to
+// 256, a whole number of query heads per KV head, an F16 mask [cells, >= rows]
 // (rows rounded up to even from 1,024, which the mask pre-pass reads),
-// optional F32 sinks, one sequence; D 64, 128 or 256 (also 512 for Q8_0),
-// a positive finite scale, a finite positive softcap at D 128 or 256, no
-// ALiBi, F32 precision; F32 output [D, heads, rows]. K's and V's bases and
-// strides whole blocks at 2-byte alignment (the kernel's block reads), Q
-// and the mask 16-byte aligned, everything within the kernel's 32-bit
-// arguments.
+// optional F32 sinks, one sequence; D 64 or 128 (also 256 for Q8_0/Q4_0 and 512
+// for Q8_0), a positive finite scale, a finite positive softcap at D 128 or 256
+// (Q8_0/Q4_0 only; Q4_1/NVFP4 require softcap = 0), no ALiBi, F32 precision;
+// F32 output [D, heads, rows]. K's and V's bases and strides whole blocks at
+// each block's alignment (1 B NVFP4, 2 B Q8_0/Q4_0, 4 B Q4_1), Q and the mask
+// 16-byte aligned, everything within the kernel's 32-bit arguments.
 std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* node);
 std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecQuant(const LaunchContext& launch,
                                                                   const ggml_tensor* node);
@@ -185,11 +190,11 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecQuant(const LaunchCo
 // drawing PlanFlashAttnVecQuant's scratch from the context's pool.
 std::expected<void, KernelFailure> FlashAttnVecQuant(LaunchContext& launch, ggml_tensor* node);
 
-// A ggml_set_rows node storing F32 rows into a Q8_0 or Q4_0 destination at
-// I32 or I64 indices, ggml_set_rows's shapes (the ids' channels and samples
-// broadcast over the rows'): rows of whole blocks, every destination stride
-// and every destination offset a whole number of blocks, at most 2^32 - 1
-// values; the destination overlapping no operand.
+// A ggml_set_rows node storing F32 rows into a Q8_0, Q4_0, Q4_1, or NVFP4
+// destination at I32 or I64 indices, ggml_set_rows's shapes (the ids' channels
+// and samples broadcast over the rows'): rows of whole blocks, every
+// destination stride and every destination offset a whole number of blocks, at
+// most 2^32 - 1 values; the destination overlapping no operand.
 std::expected<void, KernelFailure> CheckSetRowsQuant(const ggml_tensor* node);
 std::expected<QuantStoreLaunchRecipe, KernelFailure> DescribeSetRowsQuantLaunch(
     std::span<const ggml_tensor* const> nodes);
@@ -216,8 +221,8 @@ std::expected<RopeQuantStoreLaunchRecipe, KernelFailure> DescribeRopeSetRowsQuan
 std::expected<void, KernelFailure> RopeSetRowsQuant(LaunchContext& launch, ggml_tensor* rope,
                                                     ggml_tensor* set_rows);
 
-// A ggml_cpy node from a contiguous Q8_0 or Q4_0 source (rows of whole
-// blocks, its base at the blocks' 2-byte alignment) into a packed F16
+// A ggml_cpy node from a contiguous Q8_0, Q4_0, Q4_1, or NVFP4 source (rows of
+// whole blocks, its base at the blocks' alignment) into a packed F16
 // destination of its shape (src[1], which the node views, as ggml_cpy
 // builds it), the destination overlapping no operand, at most 2^31 - 1
 // values. Draws no scratch.

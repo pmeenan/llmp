@@ -635,6 +635,40 @@ cells decoded to F16 (`llmp.kv_decode.f16`). Lossy by design: on gpt-oss it
 costs what llama.cpp's Q4_0 costs (short −1.5% PPL against the F16 truth,
 depth +22.7%, llama.cpp +19.0% and +39.9%); on Muse under 4% in both phases.
 
+`kv_cache_encoding = "q4_1"` and `kv_cache_encoding = "nvfp4"` select
+unrotated 4-bit global-only hybrid KV caches for hybrid sliding-window + global
+architectures (such as Muse Glimmer 1.5 30B): sliding-window layers stay in
+F16/BF16, while global layers (`window == 0`, NoPE post-norm K/V without
+Hadamard rotation) store `Q4_1` (20 B / 32 elements, `g=32` affine) or
+`NVFP4` (36 B / 64 elements, `g=16` E2M1 + UE4M3 scales with unit super-scale,
+matching QAD training). Head sizes 64 and 128 (`softcap = 0`) execute single-row decode and
+row-invariant verify directly on the native 4-bit FlashAttention kernels
+(`ggml.flash_attn_ext.vec_q4_1` / `ggml.flash_attn_ext.vec_nvfp4`,
+`fattn_vec_quant.cu`) when `read > 5120`; short/medium caches (`read <= 5120`),
+multi-row prefill, default multi-row verify (including DFlash-2), and head size
+256 expand transiently via `llmp.kv_decode.f16`. Note that
+`QuantVerifyGqaKernel` is tested and benchmarked directly but is not currently
+wired from `attention.cc` (and `gqa=1, rows=16` is slower natively than
+`dec_f16`). On GB10 `D=128` (`prem4-b4-rev3-gpu`, `spark-b`), `dec_f16` beats
+`native_4b` through `5120` cells for both `gqa=1` (`15.81–16.93 µs` vs
+`16.96–18.91 µs`) and `gqa=16` (`21.79–22.02 µs` vs `23.04–23.07 µs`), while
+`native_4b` beats `dec_f16` at `6144` cells (`18.43–18.91 µs` vs
+`19.87–28.00 µs` at `gqa=1`, `23.07–25.79 µs` vs `24.10–26.05 µs` at `gqa=16`)
+and beats real `f16_vec` at `gqa=1` with FP32 dot-product accumulation by
+`2.27–2.46×` at `32K` (`47.55–51.68 µs` vs `117.18 µs`) and `1.88–2.31×` at `1M`
+(`2,013.60–2,476.61 µs` vs `4,646.14 µs`). For directly benchmarked 16-row
+verify at `128K` (`gqa=16`, unwired from `attention.cc`), `native_4b` beats
+`dec_f16_mma` (`1,096–1,133 µs` vs `1,385 µs`) while real `f16_mma` is faster
+(`603.46 µs`). Measured end-to-end on `muse15-nvfp4` (`spark-b` GB10; scoring
+corpus tiled from `9,215` unique `depth` targets, validating storage format via
+`dec_f16`; see [prem4-muse15-b4](experiments/prem4-muse15-b4/README.md)): 32K
+(`32,703` tokens) `q4_1` `+0.000991` NLL and `nvfp4` `+0.000782` NLL (max
+`|Δlp|` `4.50` vs `10.49` on `q4_1`); 128K (`131,007` tokens) `q4_1` `+0.00040`
+NLL and `nvfp4` `+0.00009` NLL; needle recall `3/3` at 32K and 128K for `f16`,
+`q4_1`, and `nvfp4`, and `1/1` at `ctx=1M` (`212,445`-token prompt, `d50`) for
+both `q4_1` (`151.8s`) and `nvfp4` (`149.5s`). Both are opt-in and lossy by
+design.
+
 `[models.NAME] fp4_activation_encoding` chooses how the products of FP4
 weights (MXFP4 and NVFP4 in GGML block layouts) that GGML's tile kernel
 (`ggml.mul_mat*.mmq`) runs on a Blackwell GPU pack their activations

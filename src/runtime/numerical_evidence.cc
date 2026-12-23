@@ -414,6 +414,15 @@ constexpr std::string_view kEncoderTf32Report =
 constexpr std::string_view kEncoderTf32Digest =
     "fa76b4cb28832d738609c5c16614d0bd57591d114ee7da755d0a03e1ace88ce0";
 constexpr std::array kEncoderAttentionScope{Scope{"attention.spatial"}};
+// Pre-M4 B4 Muse Glimmer 1.5 ViT-G/14 windowed TF32 attention: 37 non-overlapping
+// 32x32 window.spatial layers on NVIDIA GB10 (D=96, NMSE 1.48e-7), measured
+// against HF FP32/BF16 on corrected [0, 1] inputs (prem4-b4-rev-meas): photo
+// 0.997020 (rc=0), doc 0.990252 (rc=1 vs 0.995; HF BF16 0.979944), check
+// 0.995397 (rc=0) in docs/experiments/prem4-muse15-b4/README.md.
+constexpr std::string_view kMuse15WindowTf32Report = "docs/experiments/prem4-muse15-b4/README.md";
+constexpr std::string_view kMuse15WindowTf32Digest =
+    "542e9ade9eaebb2eca63b60516e40b05ef9db4770d352368686c2928180ed988";
+constexpr std::array kEncoderWindowScope{Scope{"window.spatial"}};
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
 constexpr std::array kEvidence{
@@ -1102,6 +1111,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kF32,
                                .scope = kEncoderAttentionScope,
+                               .pipeline = NumericalPipeline::kEncoder,
+                               .attention_head_dim = 0},
+    ComponentNumericalEvidence{.change = NumericalChange::kTf32Attention,
+                               .semantic = "attention.tf32",
+                               .report = kMuse15WindowTf32Report,
+                               .digest = kMuse15WindowTf32Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kEncoderWindowScope,
                                .pipeline = NumericalPipeline::kEncoder,
                                .attention_head_dim = 0},
 };

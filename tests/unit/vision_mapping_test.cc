@@ -1122,18 +1122,28 @@ TEST(VisionMapping, Muse15MmprojPlansDynamicEncoderAndWindowAttention) {
   EXPECT_EQ(stage.name, "vision");
   EXPECT_EQ(stage.layers.back().components.back().kind, "norm.rms");
   bool saw_pos_zeros = false;
+  bool saw_swap_hw = false;
+  bool saw_merge_unfold = false;
   bool saw_rope_normal = false;
   for (const auto& layer : stage.layers) {
     for (const auto& c : layer.components) {
-      if (c.kind == "embedding.position" && c.Find("padding") &&
-          c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
-        saw_pos_zeros = true;
+      if (c.kind == "embedding.position") {
+        if (c.Find("padding") && c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
+          saw_pos_zeros = true;
+        if (c.Find("swap_hw") && c.Find("swap_hw")->value == sp::ParamValue(true))
+          saw_swap_hw = true;
+      }
+      if (c.kind == "merge.spatial" && c.Find("order") &&
+          c.Find("order")->value == sp::ParamValue(std::string("unfold")))
+        saw_merge_unfold = true;
       if (c.kind == "rope.spatial" && c.Find("layout") &&
           c.Find("layout")->value == sp::ParamValue(std::string("axes_normal")))
         saw_rope_normal = true;
     }
   }
   EXPECT_TRUE(saw_pos_zeros);
+  EXPECT_TRUE(saw_swap_hw);
+  EXPECT_TRUE(saw_merge_unfold);
   EXPECT_TRUE(saw_rope_normal);
 
   // Verify dynamic inference at default (448x448), non-square (560x840), and high-res (1792x1792).
@@ -1197,18 +1207,28 @@ TEST(VisionMapping, Muse15HfVisionPlansAllThreeQuantFormats) {
     const auto& stage = plan->spec.stages.front();
     EXPECT_EQ(stage.layers.back().components.back().kind, "norm.rms");
     bool saw_pos_zeros = false;
+    bool saw_swap_hw = false;
+    bool saw_merge_unfold = false;
     bool saw_rope_neox = false;
     for (const auto& layer : stage.layers) {
       for (const auto& c : layer.components) {
-        if (c.kind == "embedding.position" && c.Find("padding") &&
-            c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
-          saw_pos_zeros = true;
+        if (c.kind == "embedding.position") {
+          if (c.Find("padding") && c.Find("padding")->value == sp::ParamValue(std::string("zeros")))
+            saw_pos_zeros = true;
+          if (c.Find("swap_hw") && c.Find("swap_hw")->value == sp::ParamValue(true))
+            saw_swap_hw = true;
+        }
+        if (c.kind == "merge.spatial" && c.Find("order") &&
+            c.Find("order")->value == sp::ParamValue(std::string("unfold")))
+          saw_merge_unfold = true;
         if (c.kind == "rope.spatial" && c.Find("layout") &&
             c.Find("layout")->value == sp::ParamValue(std::string("axes_neox")))
           saw_rope_neox = true;
       }
     }
     EXPECT_TRUE(saw_pos_zeros);
+    EXPECT_TRUE(saw_swap_hw);
+    EXPECT_TRUE(saw_merge_unfold);
     EXPECT_TRUE(saw_rope_neox);
     if (tested == 1) {
       // Invalid layer_types entry and length mismatch must be refused.

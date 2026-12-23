@@ -547,6 +547,9 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
         0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
     },
+    "src/kernels/ggml/fattn_vec_quant.cu": {
+        0x6400: "IEEE-754 F16 1024.0 magic constant for 4-bit nibble-to-F16 decode",
+    },
     "src/kernels/decode/launch.h": {
         4194240: "grid y 65535 times 64 rows per tile",
         5120: "NVFP4 vector kernels' wide-output band edge, measured on the GB10 (F7c)",
