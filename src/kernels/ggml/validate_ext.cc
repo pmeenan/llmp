@@ -515,6 +515,19 @@ bool IsMmqD4Type(ggml_type t) {
   }
 }
 
+bool IsRelu2OrClampedRelu2Op(const ggml_tensor* act) {
+  if (act == nullptr || act->op != GGML_OP_CUSTOM) return false;
+  const LlmpOp op = LlmpOpOf(act);
+  return op == LlmpOp::kRelu2 || op == LlmpOp::kClampedRelu2;
+}
+
+float Relu2ClampScaleOf(const ggml_tensor* act) {
+  if (act != nullptr && act->op == GGML_OP_CUSTOM && LlmpOpOf(act) == LlmpOp::kClampedRelu2) {
+    return LlmpOpFloat(act, 0);
+  }
+  return 0.0F;
+}
+
 }  // namespace
 
 bool IsMulMatIdQCompactRelu2(const ggml_tensor* up) {
@@ -526,21 +539,39 @@ bool IsMulMatIdQCompactRelu2(const ggml_tensor* up) {
   const auto* source = up->src[1];
   const auto* ids = up->src[2];
   const std::int64_t tokens = source->ne[2];
-  if (weights->type != GGML_TYPE_IQ2_XXS || weights->ne[0] < 256 || weights->ne[0] % 256 != 0 ||
-      weights->ne[1] < 128 || weights->ne[1] % 128 != 0 || weights->ne[2] < 1 ||
-      weights->ne[2] > 1024 || weights->ne[3] != 1 || source->ne[0] != weights->ne[0] ||
-      source->ne[1] != 1 || tokens < kDsv4StagePairMinRows || tokens > kDsv4StageMaxRows ||
+  const bool is_iq2 = weights->type == GGML_TYPE_IQ2_XXS && weights->ne[0] >= 256 &&
+                      weights->ne[0] % 256 == 0 && tokens >= kDsv4StagePairMinRows;
+  const bool is_mxfp4_f8 = weights->type == GGML_TYPE_MXFP4 && up->op_params[3] == GGML_PREC_F8 &&
+                           weights->ne[0] >= 128 && weights->ne[0] % 32 == 0 && tokens >= 1;
+  if ((!is_iq2 && !is_mxfp4_f8) || weights->ne[1] < 128 || weights->ne[1] % 128 != 0 ||
+      weights->ne[2] < 1 || weights->ne[2] > 1024 || weights->ne[3] != 1 ||
+      source->ne[0] != weights->ne[0] || source->ne[1] != 1 || tokens > kDsv4StageMaxRows ||
       source->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[0] >= 1024 || ids->ne[0] > weights->ne[2] ||
       ids->ne[1] != tokens || ids->ne[2] != 1 || ids->ne[3] != 1) {
     return false;
   }
-  const std::int64_t ntj = (((tokens * ids->ne[0]) + 63) / 64) + weights->ne[2];
+  constexpr std::size_t kMmqBlockElems = 128;
+  constexpr std::size_t kMmqBlockBytes = 144;
+  const auto columns = static_cast<std::size_t>(tokens * ids->ne[0]);
+  const auto blocks = static_cast<std::size_t>(weights->ne[1]) / kMmqBlockElems;
+  if (ggml_nbytes(up) < ((columns * blocks) + 128U) * kMmqBlockBytes) {
+    return false;
+  }
+  const std::int64_t min_j = is_mxfp4_f8 ? 16 : 64;
+  const std::int64_t ntj = (((tokens * ids->ne[0]) + min_j - 1) / min_j) + weights->ne[2];
   return ntj <= 65535 && IsF32(source) && IsF32(up) && AllPacked({source, up});
 }
 
 bool MulMatIdQCompactRelu2Fits(const ggml_tensor* up, const ggml_tensor* act) {
-  if (act == nullptr || act->op != GGML_OP_CUSTOM || LlmpOpOf(act) != LlmpOp::kRelu2 ||
-      act->src[0] != up || act->view_src != nullptr || !IsMulMatIdQCompactRelu2(up)) {
+  if (!IsRelu2OrClampedRelu2Op(act) || act->src[0] != up || act->view_src != nullptr ||
+      !IsMulMatIdQCompactRelu2(up)) {
+    return false;
+  }
+  const float clamp_scale = Relu2ClampScaleOf(act);
+  if (!std::isfinite(clamp_scale) || clamp_scale < 0.0F) {
+    return false;
+  }
+  if (up->src[0]->type == GGML_TYPE_IQ2_XXS && clamp_scale > 0.0F) {
     return false;
   }
   return IsF32(act) && ggml_are_same_shape(act, up) && AllPacked({act, up});
@@ -549,13 +580,20 @@ bool MulMatIdQCompactRelu2Fits(const ggml_tensor* up, const ggml_tensor* act) {
 std::expected<void, KernelFailure> CheckMulMatIdQCompactRelu2(const ggml_tensor* up,
                                                               const ggml_tensor* act) {
   if (!MulMatIdQCompactRelu2Fits(up, act)) {
-    return Rejected("not a compact IQ2_XXS expert product followed by its packed F32 llmp.relu2");
+    return Rejected(
+        "not a compact IQ2_XXS or MXFP4 F8 expert product followed by its packed F32 "
+        "llmp.relu2 / llmp.clamped_relu2");
   }
   if (auto checked = CheckMulMatIdQCompact(up); !checked) {
     return checked;
   }
-  if (auto checked = CheckRelu2(act); !checked) {
-    return checked;
+  if (up->src[0]->type == GGML_TYPE_MXFP4 && !Aligned(up->src[0], 16)) {
+    return Rejected("MXFP4 expert weights must be 16-byte aligned for block-scaled MMA");
+  }
+  if (LlmpOpOf(act) == LlmpOp::kClampedRelu2) {
+    if (auto checked = CheckClampedRelu2(act); !checked) return checked;
+  } else {
+    if (auto checked = CheckRelu2(act); !checked) return checked;
   }
   if (!Bound(act) || !AllSane({act}) || !AllCurrent({act}) || !Aligned(act, 16)) {
     return Rejected("the relu2 activation is not a bound aligned tensor");
@@ -575,6 +613,7 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
     return false;
   }
   const ggml_tensor* up = nullptr;
+  std::int64_t min_tokens = kDsv4StagePairMinRows;
   if (glu->op == GGML_OP_GLU) {
     if (glu->src[1] == nullptr || down->src[2] != glu->src[1]->src[2] ||
         glu->src[1]->src[0] == nullptr || !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
@@ -590,18 +629,28 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
       return false;
     }
     up = glu->src[1];
-  } else if (glu->op == GGML_OP_CUSTOM && LlmpOpOf(glu) == LlmpOp::kRelu2) {
-    if (glu->src[0] == nullptr || down->src[2] != glu->src[0]->src[2] || down->op_params[3] != 0 ||
-        !IsMmqD4Type(down->src[0]->type) || !MulMatIdQCompactRelu2Fits(glu->src[0], glu)) {
+  } else if (IsRelu2OrClampedRelu2Op(glu)) {
+    if (glu->src[0] == nullptr || down->src[2] != glu->src[0]->src[2] ||
+        !MulMatIdQCompactRelu2Fits(glu->src[0], glu)) {
       return false;
     }
+    const bool q8_relu2 = glu->src[0]->src[0]->type == GGML_TYPE_IQ2_XXS &&
+                          glu->src[0]->op_params[3] == 0 && down->op_params[3] == 0 &&
+                          IsMmqD4Type(down->src[0]->type);
+    const bool mxfp4_f8_relu2 =
+        glu->src[0]->src[0]->type == GGML_TYPE_MXFP4 && glu->src[0]->op_params[3] == GGML_PREC_F8 &&
+        down->src[0]->type == GGML_TYPE_MXFP4 && down->op_params[3] == GGML_PREC_F8;
+    if (!q8_relu2 && !mxfp4_f8_relu2) {
+      return false;
+    }
+    if (mxfp4_f8_relu2) min_tokens = 1;
     up = glu->src[0];
   } else {
     return false;
   }
   const std::int64_t tokens = glu->ne[2];
-  return tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
-         down->src[0]->ne[0] >= 128 && down->src[0]->ne[0] % 128 == 0 &&
+  return tokens >= min_tokens && tokens <= kDsv4StageMaxRows && down->src[0]->ne[0] >= 128 &&
+         down->src[0]->ne[0] % 128 == 0 &&
          down->src[0]->ne[0] % ggml_blck_size(down->src[0]->type) == 0 &&
          down->src[0]->ne[0] == glu->ne[0] && down->src[0]->ne[1] >= 128 &&
          down->src[0]->ne[1] % 128 == 0 && down->src[0]->ne[2] == up->src[0]->ne[2] &&
@@ -2179,8 +2228,8 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
         AllCurrent({mroot->src[0], mroot->src[1]}) && Disjoint(node, mroot->src[0], false) &&
         Disjoint(node, mroot->src[1], false);
     if (mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
-        mask->nb[0] != sizeof(ggml_fp16_t) || mask->nb[1] % 16 != 0 ||
-        mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
+        mask->nb[0] != sizeof(ggml_fp16_t) || mask->nb[1] % 16 != 0 || mask->ne[0] < k->ne[1] ||
+        mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
         (mask->ne[3] != 1 && (mask->ne[3] != q->ne[3] || mask->nb[3] % 16 != 0)) ||
         (!elided_decision && (!Bound(mask) || !Aligned(mask, 16) || !Disjoint(node, mask, false))))
       return Rejected("FA2 prefill needs a current disjoint F16 mask at 16-byte rows");

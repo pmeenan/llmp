@@ -196,6 +196,9 @@ constinit std::array kTagDsaIndexerSelectFp8 = std::to_array("llmp.dsa.indexer_s
 constinit std::array kTagDsaSparseMqaFp8Ds = std::to_array("llmp.dsa.sparse_mqa_fp8_ds");
 constinit std::array kTagGdpRecurrenceF32 = std::to_array("llmp.gdp.recurrence_f32");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
+constinit std::array kTagClampedRelu2 = std::to_array("llmp.clamped_relu2");
+constinit std::array kTagWideReadNorm = std::to_array("llmp.wide.read_norm");
+constinit std::array kTagWideWrite = std::to_array("llmp.wide.write");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv");
 constinit std::array kTagDynamicConv = std::to_array("llmp.dynamic_conv");
@@ -403,6 +406,9 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsaSparseMqaFp8Ds.data(), LlmpOp::kDsaSparseMqaFp8Ds},
       {kTagGdpRecurrenceF32.data(), LlmpOp::kGdpRecurrenceF32},
       {kTagRelu2.data(), LlmpOp::kRelu2},
+      {kTagClampedRelu2.data(), LlmpOp::kClampedRelu2},
+      {kTagWideReadNorm.data(), LlmpOp::kWideReadNorm},
+      {kTagWideWrite.data(), LlmpOp::kWideWrite},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagGatedShortConv.data(), LlmpOp::kGatedShortConv},
       {kTagDynamicConv.data(), LlmpOp::kDynamicConv},
@@ -5843,6 +5849,63 @@ std::expected<void, KernelFailure> CheckMxfp8Quantize(const ggml_tensor* node) {
   return CheckDense(node, {});
 }
 
+bool Relu2Mxfp8QuantizeFits(const ggml_tensor* act, const ggml_tensor* quant) {
+  if (act == nullptr || quant == nullptr || act->view_src != nullptr ||
+      quant->view_src != nullptr) {
+    return false;
+  }
+  const LlmpOp act_op = LlmpOpOf(act);
+  if ((act_op != LlmpOp::kRelu2 && act_op != LlmpOp::kClampedRelu2) ||
+      LlmpOpOf(quant) != LlmpOp::kMxfp8Quantize || quant->src[0] != act || act->src[0] == nullptr) {
+    return false;
+  }
+  if (act_op == LlmpOp::kClampedRelu2) {
+    const float cs = LlmpOpFloat(act, 0);
+    if (!std::isfinite(cs) || cs < 0.0F) return false;
+  }
+  const ggml_tensor* x = act->src[0];
+  bool x_aligned16 = false;
+  if (x->data != nullptr) {
+    x_aligned16 = Aligned(x, 16);
+  } else {
+    std::size_t total_offs = 0;
+    for (const ggml_tensor* cur = x; cur != nullptr && cur->view_src != nullptr;
+         cur = cur->view_src) {
+      total_offs += cur->view_offs;
+    }
+    x_aligned16 = (total_offs % 16U) == 0U;
+  }
+  if (!x_aligned16) return false;
+  const std::int64_t k = LlmpOpInt(quant, 0);
+  const std::int64_t t = LlmpOpInt(quant, 1);
+  const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(k),
+                                 .rows = static_cast<std::uint64_t>(t)};
+  return Mxfp8Extents(k, t) && x->type == GGML_TYPE_F32 && act->type == GGML_TYPE_F32 &&
+         quant->type == GGML_TYPE_I8 && Shaped(x, k, t, 1) && Shaped(act, k, t, 1) &&
+         Shaped(quant, static_cast<std::int64_t>(layout.bytes()), 1, 1) &&
+         x->nb[0] == sizeof(float) && (x->nb[1] % 16U) == 0U &&
+         x->nb[1] >= ggml_row_size(GGML_TYPE_F32, k) && ggml_is_contiguous(x) &&
+         ggml_is_contiguous(act);
+}
+
+std::expected<void, KernelFailure> CheckRelu2Mxfp8Quantize(const ggml_tensor* act,
+                                                           const ggml_tensor* quant) {
+  if (!Relu2Mxfp8QuantizeFits(act, quant)) {
+    return Rejected("not a contiguous F32 relu2/clamped_relu2 feeding llmp.mxfp8.quantize");
+  }
+  if (LlmpOpOf(act) == LlmpOp::kClampedRelu2) {
+    if (auto checked = CheckClampedRelu2(act); !checked) return checked;
+  } else {
+    if (auto checked = CheckRelu2(act); !checked) return checked;
+  }
+  if (auto checked = CheckMxfp8Quantize(quant); !checked) return checked;
+  const ggml_tensor* x = act->src[0];
+  if (!Aligned(x, 16) || !Disjoint(quant, x, false)) {
+    return Rejected("relu2.mxfp8_quantize input must be 16-byte aligned and disjoint from output");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckMxfp8Swizzle(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kMxfp8Swizzle, 1); !checked) {
     return checked;
@@ -9112,6 +9175,141 @@ std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node) {
     return Rejected("contiguous matching F32 tensors required for relu2");
   }
   if (!Disjoint(node, x, false)) return Rejected("relu2 output overlaps input");
+  return {};
+}
+
+ggml_tensor* ClampedRelu2(ggml_context* context, ggml_tensor* x, float clamp_scale) {
+  auto* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x},
+                      kTagClampedRelu2.data());
+  return WithFloat(node, 0, clamp_scale);
+}
+
+std::expected<void, KernelFailure> CheckClampedRelu2(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kClampedRelu2, 1); !checked) return checked;
+  const float clamp_scale = LlmpOpFloat(node, 0);
+  if (!std::isfinite(clamp_scale) || clamp_scale < 0.0F) {
+    return Rejected("clamped_relu2 requires finite clamp_scale >= 0");
+  }
+  const ggml_tensor* x = node->src[0];
+  if (AnyEmpty({node, x}) || !AllSane({node, x}) || !AllCurrent({node, x})) {
+    return Rejected("empty, unmeasurable or stale clamped_relu2");
+  }
+  const auto contiguous_f32 = [](const ggml_tensor* t) {
+    if (!IsF32(t) || t->nb[0] != sizeof(float)) return false;
+    std::uint64_t expected = sizeof(float);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+      if (t->ne[d] <= 0) return false;
+      if (t->ne[d] > 1 && t->nb[d] != expected) return false;
+      expected *= static_cast<std::uint64_t>(t->ne[d]);
+    }
+    return true;
+  };
+  if (!contiguous_f32(x) || !contiguous_f32(node) || !Aligned(x, 4) || !Aligned(node, 4) ||
+      x->ne[0] != node->ne[0] || x->ne[1] != node->ne[1] || x->ne[2] != node->ne[2] ||
+      x->ne[3] != node->ne[3]) {
+    return Rejected("contiguous matching F32 tensors required for clamped_relu2");
+  }
+  if (!Disjoint(node, x, false)) return Rejected("clamped_relu2 output overlaps input");
+  return {};
+}
+
+ggml_tensor* WideReadNorm(ggml_context* context, ggml_tensor* residual, ggml_tensor* read_logit,
+                          ggml_tensor* norm_w, ggml_tensor* sc_logit, ggml_tensor* sc_norm_w,
+                          float eps) {
+  const bool dual = sc_logit != nullptr && sc_norm_w != nullptr;
+  ggml_tensor* node =
+      dual ? Custom(context, GGML_TYPE_F32, {residual->ne[0], residual->ne[2], 2, 1},
+                    {residual, read_logit, norm_w, sc_logit, sc_norm_w}, kTagWideReadNorm.data())
+           : Custom(context, GGML_TYPE_F32, {residual->ne[0], residual->ne[2], 1, 1},
+                    {residual, read_logit, norm_w}, kTagWideReadNorm.data());
+  node = WithInts(node, {dual ? 1 : 0});
+  return WithFloat(node, 1, eps);
+}
+
+std::expected<void, KernelFailure> CheckWideReadNorm(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kWideReadNorm || !Bound(node)) {
+    return Rejected("not a bound wide_read_norm node");
+  }
+  const int dual_flag = LlmpOpInt(node, 0);
+  if (dual_flag != 0 && dual_flag != 1) return Rejected("wide_read_norm dual flag must be 0 or 1");
+  const bool dual = dual_flag != 0;
+  if (auto checked = CheckCustom(node, LlmpOp::kWideReadNorm, dual ? 5 : 3); !checked) {
+    return checked;
+  }
+  const float eps = LlmpOpFloat(node, 1);
+  if (!std::isfinite(eps) || eps <= 0.0F) return Rejected("wide_read_norm requires finite eps > 0");
+  const ggml_tensor* r = node->src[0];
+  const ggml_tensor* rl = node->src[1];
+  const ggml_tensor* nw = node->src[2];
+  if (AnyEmpty({node, r, rl, nw}) || !AllSane({node, r, rl, nw}) ||
+      !AllCurrent({node, r, rl, nw})) {
+    return Rejected("empty, unmeasurable or stale wide_read_norm");
+  }
+  const auto w = r->ne[0];
+  const auto streams = r->ne[1];
+  const auto rows = r->ne[2];
+  if (!IsF32(r) || !IsF32(rl) || !IsF32(nw) || !IsF32(node) || !Packed(r) || !Packed(rl) ||
+      !Packed(nw) || !Packed(node) || !Aligned(r, 4) || !Aligned(rl, 4) || !Aligned(nw, 4) ||
+      !Aligned(node, 4) || r->ne[3] != 1 || w < 1 || w > INT32_MAX || streams < 2 || streams > 16 ||
+      rows < 1 || rows > INT32_MAX || !Shaped(rl, streams, 1, 1) || !Shaped(nw, w, 1, 1) ||
+      !Shaped(node, w, rows, dual ? 2 : 1)) {
+    return Rejected("wide_read_norm expects packed F32 [W, 2..16, R], [S], [W]");
+  }
+  if (!Disjoint(node, r, false) || !Disjoint(node, rl, false) || !Disjoint(node, nw, false)) {
+    return Rejected("wide_read_norm output overlaps an operand");
+  }
+  if (dual) {
+    const ggml_tensor* srl = node->src[3];
+    const ggml_tensor* snw = node->src[4];
+    if (AnyEmpty({srl, snw}) || !AllSane({srl, snw}) || !AllCurrent({srl, snw}) || !IsF32(srl) ||
+        !IsF32(snw) || !Packed(srl) || !Packed(snw) || !Aligned(srl, 4) || !Aligned(snw, 4) ||
+        !Shaped(srl, streams, 1, 1) || !Shaped(snw, w, 1, 1) || !Disjoint(node, srl, false) ||
+        !Disjoint(node, snw, false)) {
+      return Rejected("wide_read_norm shortcut operands must be disjoint packed F32 [S], [W]");
+    }
+  }
+  return {};
+}
+
+ggml_tensor* WideWrite(ggml_context* context, ggml_tensor* residual, ggml_tensor* block_out,
+                       ggml_tensor* write_logit, ggml_tensor* retention_logit, float max_forget) {
+  auto* node =
+      Custom(context, GGML_TYPE_F32, {residual->ne[0], residual->ne[1], residual->ne[2], 1},
+             {residual, block_out, write_logit, retention_logit}, kTagWideWrite.data());
+  return WithFloat(node, 0, max_forget);
+}
+
+std::expected<void, KernelFailure> CheckWideWrite(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kWideWrite, 4); !checked) return checked;
+  const float max_forget = LlmpOpFloat(node, 0);
+  if (!std::isfinite(max_forget) || max_forget < 0.0F || max_forget > 1.0F) {
+    return Rejected("wide_write requires finite max_forget in [0, 1]");
+  }
+  const ggml_tensor* r = node->src[0];
+  const ggml_tensor* u = node->src[1];
+  const ggml_tensor* wl = node->src[2];
+  const ggml_tensor* rl = node->src[3];
+  if (AnyEmpty({node, r, u, wl, rl}) || !AllSane({node, r, u, wl, rl}) ||
+      !AllCurrent({node, r, u, wl, rl})) {
+    return Rejected("empty, unmeasurable or stale wide_write");
+  }
+  const auto w = r->ne[0];
+  const auto streams = r->ne[1];
+  const auto rows = r->ne[2];
+  if (!IsF32(r) || !IsF32(u) || !IsF32(wl) || !IsF32(rl) || !IsF32(node) || !Packed(r) ||
+      !Packed(u) || !Packed(wl) || !Packed(rl) || !Packed(node) || !Aligned(r, 4) ||
+      !Aligned(u, 4) || !Aligned(wl, 4) || !Aligned(rl, 4) || !Aligned(node, 4) || r->ne[3] != 1 ||
+      w < 1 || w > INT32_MAX || streams < 2 || streams > 16 || rows < 1 || rows > INT32_MAX ||
+      !Shaped(u, w, rows, 1) || !Shaped(wl, streams, 1, 1) || !Shaped(rl, streams, 1, 1) ||
+      !Shaped(node, w, streams, rows)) {
+    return Rejected("wide_write expects packed F32 [W, 2..16, R], [W, R], [S], [S]");
+  }
+  if (!Disjoint(node, r, /*in_place=*/true)) {
+    return Rejected("wide_write output partially overlaps residual");
+  }
+  if (!Disjoint(node, u, false) || !Disjoint(node, wl, false) || !Disjoint(node, rl, false)) {
+    return Rejected("wide_write output overlaps block_out or logits");
+  }
   return {};
 }
 

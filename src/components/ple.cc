@@ -976,12 +976,24 @@ const ComponentDef& ResidualPle() {
 }
 
 const ComponentDef& EmbeddingMtp() {
+  static constexpr std::array kProductRoles{std::string_view{"fc_embd"},
+                                            std::string_view{"fc_hidden"}, std::string_view{"fc"}};
+  static constexpr std::array kMxfp8InputEncodings{
+      format::Encoding::kMxfp8, format::Encoding::kNvfp4, format::Encoding::kExl3Trellis};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.mxfp8_input",
+                    .change = ir::NumericalChange::kMxfp8ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kProductRoles,
+                    .encodings = kMxfp8InputEncodings},
+  };
   static const ComponentDef def{
       .kind = "embedding.mtp",
       .version = 1,
       .row_local = true,
       .params = kMtpParams,
       .roles = kMtpRoles,
+      .numerical = kNumericalSites,
       .shapes = MtpShapes,
       .state = MtpState,
       .max_state_tensors = 1,

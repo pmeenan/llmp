@@ -602,11 +602,30 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     }
   } else if constexpr (type == GGML_TYPE_MXFP4) {
     const block_mxfp4* bq4 = static_cast<const block_mxfp4*>(vx) + kbx;
-    int2 v[VDR_MXFP4_Q8_1_MMVQ];
-#pragma unroll
-    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
-      v[l] = get_int_from_table_16(get_int_b1(bq4->qs, kqs + l), kvalues_mxfp4);
+    const auto* p8 = reinterpret_cast<const std::uint8_t*>(bq4->qs) + (4 * kqs);
+    const auto addr = reinterpret_cast<std::uintptr_t>(p8);
+    int q4_0 = 0;
+    int q4_1 = 0;
+    if ((addr & 3U) == 0U) {
+      const auto* i32 = reinterpret_cast<const int*>(p8);
+      q4_0 = i32[0];
+      q4_1 = i32[1];
+    } else if (kqs == 0 && (addr & 3U) == 1U) {
+      // p8 - 1 == &bq4->e (offset 0 of this 17-byte block_mxfp4); u32[0..2]
+      // reads bytes 0..11 strictly within [*bq4].
+      const auto* u32 = reinterpret_cast<const std::uint32_t*>(addr & ~std::uintptr_t{3});
+      const std::uint32_t w0 = u32[0];
+      const std::uint32_t w1 = u32[1];
+      const std::uint32_t w2 = u32[2];
+      q4_0 = static_cast<int>(__funnelshift_r(w0, w1, 8U));
+      q4_1 = static_cast<int>(__funnelshift_r(w1, w2, 8U));
+    } else {
+      q4_0 = get_int_b1(bq4->qs, kqs + 0);
+      q4_1 = get_int_b1(bq4->qs, kqs + 1);
     }
+    int2 v[VDR_MXFP4_Q8_1_MMVQ];
+    v[0] = get_int_from_table_16(q4_0, kvalues_mxfp4);
+    v[1] = get_int_from_table_16(q4_1, kvalues_mxfp4);
     const float e = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
@@ -619,7 +638,8 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
           sumi = ggml_cuda_dp4a(v[l].x, q8[l + 0], sumi);
           sumi = ggml_cuda_dp4a(v[l].y, q8[l + 4], sumi);
         }
-        acc[j][i] += e * __low2float(b8->ds) * static_cast<float>(sumi);
+        const float d = e * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
       }
     }
   } else if constexpr (type == GGML_TYPE_Q4_K) {
@@ -2930,6 +2950,7 @@ constexpr Schedule kSchedules[] = {
      .types = Types({GGML_TYPE_MXFP4}),
      .rows_multiple = 2,
      .variant = 4},
+    {.form = SchedForm::kRouted, .tokens_max = 1, .types = Types({GGML_TYPE_MXFP4}), .variant = 3},
     {.form = SchedForm::kRouted, .rows_multiple = 2, .variant = 4},
     {.form = SchedForm::kRouted, .variant = 0},
     // Dense, one token (non-GB10, e.g. sm_86): four warps/CTA beats eight

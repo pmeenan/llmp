@@ -2661,7 +2661,7 @@ std::optional<Match> Bf16SiblingProductsMatch(const MatchContext& c, NodeId anch
   Match match;
   match.nodes.push_back(anchor);
   match.sources.push_back(first.src[0]);
-  match.params = ir::ToBytes(p0);
+  ir::ProductParams merged_params = p0;
   std::vector<TensorId> outs{first.out[0]};
   for (const auto reader : c.readers(x)) {
     if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
@@ -2674,8 +2674,9 @@ std::optional<Match> Bf16SiblingProductsMatch(const MatchContext& c, NodeId anch
       continue;
     }
     const auto pi = prod.Params<ir::ProductParams>();
-    if (pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.accumulate != p0.accumulate ||
-        pi.reserved != p0.reserved || pi.arithmetic_reserved != p0.arithmetic_reserved) {
+    if ((pi.accumulate != ir::Accumulate::kDefault && pi.accumulate != ir::Accumulate::kF32) ||
+        pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.reserved != p0.reserved ||
+        pi.arithmetic_reserved != p0.arithmetic_reserved) {
       continue;
     }
     const auto& wi = c.tensor(prod.src[0]);
@@ -2706,10 +2707,12 @@ std::optional<Match> Bf16SiblingProductsMatch(const MatchContext& c, NodeId anch
       match.nodes.pop_back();
       break;
     }
+    if (pi.accumulate == ir::Accumulate::kF32) merged_params.accumulate = ir::Accumulate::kF32;
     match.sources.push_back(prod.src[0]);
     outs.push_back(prod.out[0]);
   }
   if (match.nodes.size() < 2) return std::nullopt;
+  match.params = ir::ToBytes(merged_params);
   match.sources.push_back(x);
   if (!KeepsOrder(c, match) || !Implemented(c, ir::Fused(FusedKind::kBf16SiblingProducts),
                                             match.sources, outs, match.params)) {
@@ -5743,6 +5746,15 @@ constexpr std::array kPatterns = {
             .result = ir::Fused(FusedKind::kOwnerBiasedAttention),
             .anchors = kFusedAnchors,
             .match = &fusions::OwnerBiasedAttentionMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 1},
+    // Tanh-clamped squared ReLU: Scale(1/c) -> Tanh -> Scale(c) -> BF16 round ->
+    // Unary(kRelu) -> Mul(r, r) in round 1 (before matmul_relu2 / relu2).
+    Pattern{.name = "clamped_relu2",
+            .result = ir::Fused(FusedKind::kClampedRelu2),
+            .anchors = kMulAnchors,
+            .match = &fusions::ClampedRelu2Match,
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 1},

@@ -598,9 +598,7 @@ LLMP_GGML_RECIPE(kSinkhornPreCorridorName, llmp::ir::Fused(llmp::ir::FusedKind::
                  "SinkhornCorridorInit: fused RmsNorm(4W) + fn Split-K/Prefill + Sinkhorn + "
                  "HcPre + RmsNorm(W)*norm producing packed normed, post, and comb outputs",
                  1, ([](ConstNodes n) { return CheckSinkhornCorridor(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunSinkhornCorridor(launch, n[0]);
-                 }))
+                 ([](LaunchContext& launch, Nodes n) { return RunSinkhornCorridor(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kSinkhornPostPreCorridorName,
                  llmp::ir::Fused(llmp::ir::FusedKind::kSinkhornHcPostPre),
@@ -608,9 +606,7 @@ LLMP_GGML_RECIPE(kSinkhornPostPreCorridorName,
                  "Sinkhorn + HcPre + RmsNorm(W)*norm producing packed streams, normed, post, "
                  "and comb outputs",
                  1, ([](ConstNodes n) { return CheckSinkhornCorridor(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunSinkhornCorridor(launch, n[0]);
-                 }))
+                 ([](LaunchContext& launch, Nodes n) { return RunSinkhornCorridor(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kDsv4OutAName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "paid raw-Q8 packing, inverse tail64 RoPE, staged F16/HMMA grouped output-A "
@@ -808,66 +804,56 @@ LLMP_GGML_RECIPE("ggml.mul_mat_geglu.mmq_fused", llmp::ir::Fused(llmp::ir::Fused
                  }))
 
 LLMP_GGML_RECIPE("ggml.mul_mat_add.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
-                 "dense MMQ product with fused F32 residual add in write-back",
-                 2, ([](ConstNodes n) { return CheckMulMatQAdd(n[0], n[1]); }),
+                 "dense MMQ product with fused F32 residual add in write-back", 2,
+                 ([](ConstNodes n) { return CheckMulMatQAdd(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatQAdd(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE("ggml.glu_mul_mat.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kGluMatMul),
-                 "dense MMQ product with GLU fused into quantize_mmq_q8_1",
-                 2, ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1]); }),
+                 "dense MMQ product with GLU fused into quantize_mmq_q8_1", 2,
+                 ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return GluMulMatQ(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE("ggml.glu_mul_mat_add.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kGluMatMul),
-                 "dense MMQ product with GLU fused into quantize_mmq_q8_1 and residual add",
-                 3, ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1], n[2]); }),
+                 "dense MMQ product with GLU fused into quantize_mmq_q8_1 and residual add", 3,
+                 ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1], n[2]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return GluMulMatQ(launch, n[0], n[1], n[2]);
                  }))
 
-LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_d4",
-                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
-                 "dense fused gate/up/GLU writing D4 block_q8_1_mmq directly into glu",
-                 3, ([](ConstNodes n) {
-                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
-                   return CheckMulMatQ(n[1]);
-                 }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 0);
-                 }))
+LLMP_GGML_RECIPE(
+    "llmp.mul_mat_glu.mmq_fused_q8_d4", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+    "dense fused gate/up/GLU writing D4 block_q8_1_mmq directly into glu", 3, ([](ConstNodes n) {
+      if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+      return CheckMulMatQ(n[1]);
+    }),
+    ([](LaunchContext& launch, Nodes n) { return MulMatQGluQ8(launch, n[0], n[1], n[2], 0); }))
 
-LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_ds4",
-                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
-                 "dense fused gate/up/GLU writing DS4 block_q8_1_mmq directly into glu",
-                 3, ([](ConstNodes n) {
-                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
-                   return CheckMulMatQ(n[1]);
-                 }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 1);
-                 }))
+LLMP_GGML_RECIPE(
+    "llmp.mul_mat_glu.mmq_fused_q8_ds4", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+    "dense fused gate/up/GLU writing DS4 block_q8_1_mmq directly into glu", 3, ([](ConstNodes n) {
+      if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+      return CheckMulMatQ(n[1]);
+    }),
+    ([](LaunchContext& launch, Nodes n) { return MulMatQGluQ8(launch, n[0], n[1], n[2], 1); }))
 
-LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_d2s6",
-                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
-                 "dense fused gate/up/GLU writing D2S6 block_q8_1_mmq directly into glu",
-                 3, ([](ConstNodes n) {
-                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
-                   return CheckMulMatQ(n[1]);
-                 }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 2);
-                 }))
+LLMP_GGML_RECIPE(
+    "llmp.mul_mat_glu.mmq_fused_q8_d2s6", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+    "dense fused gate/up/GLU writing D2S6 block_q8_1_mmq directly into glu", 3, ([](ConstNodes n) {
+      if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+      return CheckMulMatQ(n[1]);
+    }),
+    ([](LaunchContext& launch, Nodes n) { return MulMatQGluQ8(launch, n[0], n[1], n[2], 2); }))
 
 LLMP_GGML_RECIPE("llmp.mul_mat.mmq_prequant", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-                 "dense MMQ product consuming prequantized block_q8_1_mmq activation",
-                 1, ([](ConstNodes n) { return CheckMulMatQPrequant(n[0]); }),
+                 "dense MMQ product consuming prequantized block_q8_1_mmq activation", 1,
+                 ([](ConstNodes n) { return CheckMulMatQPrequant(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatQPrequant(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.mul_mat_add.mmq_prequant", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
-                 "dense MMQ product consuming prequantized block_q8_1_mmq activation + residual add",
-                 2, ([](ConstNodes n) { return CheckMulMatQPrequant(n[0], n[1]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return MulMatQPrequant(launch, n[0], n[1]);
-                 }))
+LLMP_GGML_RECIPE(
+    "llmp.mul_mat_add.mmq_prequant", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+    "dense MMQ product consuming prequantized block_q8_1_mmq activation + residual add", 2,
+    ([](ConstNodes n) { return CheckMulMatQPrequant(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) { return MulMatQPrequant(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE("ggml.mul_mat.mmvq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "ggml_cuda_mul_mat_vec_q: quantize_row_q8_1_cuda, then mul_mat_vec_q<type, "
@@ -951,8 +937,7 @@ LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8", llmp::ir::Primitive(llmp::ir
                    return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2], PairGluQ8Layout::kD2S6);
                  }))
 
-LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8_d4",
-                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8_d4", llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
                  "the activation write-back pair, its activation stored as the down product's "
                  "D4 Q8_1 MMQ input at sorted columns",
                  3, ([](ConstNodes n) { return CheckMulMatIdQPairGlu(n[0], n[1], n[2]); }),
@@ -1010,8 +995,8 @@ LLMP_GGML_RECIPE(kConv2dTiledF32, llmp::ir::Primitive(llmp::ir::Op::kConv2d),
                  ([](LaunchContext& launch, Nodes n) { return Conv2dTiledF32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("ggml.conv2d.f32", llmp::ir::Primitive(llmp::ir::Op::kConv2d),
-                 "ggml_cuda_op_conv2d_direct (patch 0033) F32 WHCN; unchanged pinned direct kernel", 1,
-                 ([](ConstNodes n) { return CheckConv2dF32(n[0]); }),
+                 "ggml_cuda_op_conv2d_direct (patch 0033) F32 WHCN; unchanged pinned direct kernel",
+                 1, ([](ConstNodes n) { return CheckConv2dF32(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return Conv2dF32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
@@ -1295,18 +1280,21 @@ LLMP_GGML_RECIPE(kAttentionTf32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                    return AttentionTf32(launch, n[0], n.size() == 2 ? n[1] : nullptr);
                  }))
 
-LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
-                 "FlashAttention-2's forward (vLLM's build) at D64/96/128/256/512, any GQA, F32/F16 Q, "
-                 "F16 K/V, analytical or 2D F16 mask classified per tile pair (hidden tiles skipped), "
-                 "optional sinks, F32/BF16/F16 output",
-                 1, ([](ConstNodes n) { return CheckFlashAttnFa2(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+    "FlashAttention-2's forward (vLLM's build) at D64/96/128/256/512, any GQA, F32/F16 Q, "
+    "F16 K/V, analytical or 2D F16 mask classified per tile pair (hidden tiles skipped), "
+    "optional sinks, F32/BF16/F16 output",
+    1, ([](ConstNodes n) { return CheckFlashAttnFa2(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2OutName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward with direct BF16/F16 output epilogue fused with "
                  "trailing conversion",
                  2, ([](ConstNodes n) { return CheckFlashAttnFa2Out(n[0], n[1]); }),
-                 ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2Out(launch, n[0], n[1]); }))
+                 ([](LaunchContext& launch, Nodes n) {
+                   return FlashAttnFa2Out(launch, n[0], n[1]);
+                 }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2F16QName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward reading packed F16 Q from producer buffer", 1,
@@ -1407,19 +1395,17 @@ LLMP_GGML_RECIPE("llmp.hc.combine", llmp::ir::Fused(llmp::ir::FusedKind::kHcComb
                  ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcCombine(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kHcCombineBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
-                 "HcCombineKernel(bf16_out): four columns a thread, writing compact BF16 HC streams",
-                 1, ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunHcCombineEx(launch, n[0], false, true);
-                 }))
+LLMP_GGML_RECIPE(
+    kHcCombineBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
+    "HcCombineKernel(bf16_out): four columns a thread, writing compact BF16 HC streams", 1,
+    ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunHcCombineEx(launch, n[0], false, true); }))
 
-LLMP_GGML_RECIPE(kHcCombineBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
-                 "HcCombineKernel(bf16): four columns a thread, reading/writing compact BF16 HC streams",
-                 1, ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunHcCombineEx(launch, n[0], true, true);
-                 }))
+LLMP_GGML_RECIPE(
+    kHcCombineBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
+    "HcCombineKernel(bf16): four columns a thread, reading/writing compact BF16 HC streams", 1,
+    ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunHcCombineEx(launch, n[0], true, true); }))
 
 LLMP_GGML_RECIPE(kHcCombineBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
                  "HcCombineKernel(bf16_in): four columns a thread, reading compact BF16 HC streams",
@@ -1441,10 +1427,11 @@ LLMP_GGML_RECIPE("llmp.hc.norm", llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
                  1, ([](ConstNodes n) { return CheckHcNorm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcNorm(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kHcNormBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
-                 "HcNormBf16InKernel<F32 or BF16>: vectorized RMSNorm reading compact BF16 HC streams",
-                 1, ([](ConstNodes n) { return CheckHcNormBf16In(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunHcNormEx(launch, n[0], true); }))
+LLMP_GGML_RECIPE(
+    kHcNormBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
+    "HcNormBf16InKernel<F32 or BF16>: vectorized RMSNorm reading compact BF16 HC streams", 1,
+    ([](ConstNodes n) { return CheckHcNormBf16In(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunHcNormEx(launch, n[0], true); }))
 
 LLMP_GGML_RECIPE("llmp.hc.mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "HcMixKernel or HcMixWideKernel: GGML 256/1024-thread RMS per stream, ordered "
@@ -1453,8 +1440,8 @@ LLMP_GGML_RECIPE("llmp.hc.mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  ([](LaunchContext& launch, Nodes n) { return RunHcMix(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kHcMixBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcFold),
-                 "HcMixVecKernel<true>: vectorized HC mix reading compact BF16 HC streams",
-                 1, ([](ConstNodes n) { return CheckHcMixBf16In(n[0]); }),
+                 "HcMixVecKernel<true>: vectorized HC mix reading compact BF16 HC streams", 1,
+                 ([](ConstNodes n) { return CheckHcMixBf16In(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcMixEx(launch, n[0], true); }))
 
 LLMP_GGML_RECIPE("llmp.moe.glu", llmp::ir::Fused(llmp::ir::FusedKind::kMoeGlu),
@@ -1473,11 +1460,12 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckMoeCombineAdd(n[0], n[1]); }),
     ([](LaunchContext& launch, Nodes n) { return RunMoeCombineAdd(launch, n[0], n[1]); }))
 
-LLMP_GGML_RECIPE(
-    kMoeCombineHcName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
-    "MoeCombineHcKernel: register-fused MoE combine + HC combine in one launch", 2,
-    ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
-    ([](LaunchContext& launch, Nodes n) { return RunMoeCombineHc(launch, n[0], n[1]); }))
+LLMP_GGML_RECIPE(kMoeCombineHcName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+                 "MoeCombineHcKernel: register-fused MoE combine + HC combine in one launch", 2,
+                 ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMoeCombineHc(launch, n[0], n[1]);
+                 }))
 
 LLMP_GGML_RECIPE(
     kMoeCombineHcBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
@@ -1545,45 +1533,39 @@ LLMP_GGML_RECIPE(
     "L2-resident sub-chunk strip-mined HC corridor ([MoeCombine+]HcPrep -> hc_down -> HcLo -> "
     "MatMulHcFold | hc_up + HcMixBf16)",
     0, ([](ConstNodes n) { return CheckHcCorridorTiled(n, false, false); }),
-    ([](LaunchContext& launch, Nodes n) {
-      return RunHcCorridorTiledEx(launch, n, false, false);
-    }))
+    ([](LaunchContext& launch, Nodes n) { return RunHcCorridorTiledEx(launch, n, false, false); }))
 
-LLMP_GGML_RECIPE(
-    kHcCorridorTiledBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
-    "L2-resident sub-chunk strip-mined HC corridor writing compact BF16 HC streams", 0,
-    ([](ConstNodes n) { return CheckHcCorridorTiled(n, false, true); }),
-    ([](LaunchContext& launch, Nodes n) {
-      return RunHcCorridorTiledEx(launch, n, false, true);
-    }))
+LLMP_GGML_RECIPE(kHcCorridorTiledBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+                 "L2-resident sub-chunk strip-mined HC corridor writing compact BF16 HC streams", 0,
+                 ([](ConstNodes n) { return CheckHcCorridorTiled(n, false, true); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCorridorTiledEx(launch, n, false, true);
+                 }))
 
-LLMP_GGML_RECIPE(
-    kHcCorridorTiledBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
-    "L2-resident sub-chunk strip-mined HC corridor with compact BF16 HC streams", 0,
-    ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, true); }),
-    ([](LaunchContext& launch, Nodes n) {
-      return RunHcCorridorTiledEx(launch, n, true, true);
-    }))
+LLMP_GGML_RECIPE(kHcCorridorTiledBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+                 "L2-resident sub-chunk strip-mined HC corridor with compact BF16 HC streams", 0,
+                 ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, true); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCorridorTiledEx(launch, n, true, true);
+                 }))
 
-LLMP_GGML_RECIPE(
-    kHcCorridorTiledBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
-    "L2-resident sub-chunk strip-mined HC corridor reading compact BF16 HC streams", 0,
-    ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, false); }),
-    ([](LaunchContext& launch, Nodes n) {
-      return RunHcCorridorTiledEx(launch, n, true, false);
-    }))
+LLMP_GGML_RECIPE(kHcCorridorTiledBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+                 "L2-resident sub-chunk strip-mined HC corridor reading compact BF16 HC streams", 0,
+                 ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, false); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCorridorTiledEx(launch, n, true, false);
+                 }))
 
-LLMP_GGML_RECIPE(
-    kHcCorridorElidedName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-    "elided HC corridor tail step executed inside preceding llmp.hc.corridor.tiled", 1,
-    ([](ConstNodes n) -> std::expected<void, KernelFailure> {
-      if (n.empty() || n[0] == nullptr) {
-        return std::unexpected(
-            KernelFailure{.error = KernelError::kRejected, .detail = "elided HC corridor node"});
-      }
-      return {};
-    }),
-    ([](LaunchContext& launch, Nodes n) { return RunHcCorridorElided(launch, n[0]); }))
+LLMP_GGML_RECIPE(kHcCorridorElidedName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "elided HC corridor tail step executed inside preceding llmp.hc.corridor.tiled", 1,
+                 ([](ConstNodes n) -> std::expected<void, KernelFailure> {
+                   if (n.empty() || n[0] == nullptr) {
+                     return std::unexpected(KernelFailure{.error = KernelError::kRejected,
+                                                          .detail = "elided HC corridor node"});
+                   }
+                   return {};
+                 }),
+                 ([](LaunchContext& launch, Nodes n) { return RunHcCorridorElided(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.bf16", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Bf16Kernel: __float2bfloat16, an element a thread", 1,
@@ -1870,10 +1852,20 @@ LLMP_GGML_RECIPE("llmp.sample", llmp::ir::Primitive(llmp::ir::Op::kSample),
                  ([](LaunchContext& launch, Nodes n) { return RunSampleRows(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.mxfp8.quantize", llmp::ir::Primitive(llmp::ir::Op::kPrepare),
-                 "Mxfp8QuantizeKernel<F32 or BF16>: a 32-value block a thread, E8M0 scale "
-                 "2^ceil(log2(amax / 448)), E4M3 codes rounded to nearest, swizzled scales",
+                 "Mxfp8QuantizeSubwarp8F32Kernel / Mxfp8QuantizeKernel<F32 or BF16>: 8-lane "
+                 "warp-coalesced float4 loads and uint32 E4M3 stores, E8M0 scale "
+                 "2^ceil(log2(amax / 448)), swizzled scales",
                  1, ([](ConstNodes n) { return CheckMxfp8Quantize(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8Quantize(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kRelu2Mxfp8QuantizeName, llmp::ir::Primitive(llmp::ir::Op::kPrepare),
+                 "Mxfp8QuantizeSubwarp8F32Kernel<true>: single-pass in-register relu2 / "
+                 "clamped_relu2 (tanh-clamped BF16-rounded squared ReLU) fused with MXFP8 E4M3 + "
+                 "swizzled E8M0 quantization, eliding the intermediate F32 tensor",
+                 2, ([](ConstNodes n) { return CheckRelu2Mxfp8Quantize(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRelu2Mxfp8Quantize(launch, n[0], n[1]);
+                 }))
 
 LLMP_GGML_RECIPE("llmp.mxfp8.swizzle", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Mxfp8SwizzleKernel: a scale a thread, rows padded to 128", 1,
@@ -2052,11 +2044,12 @@ LLMP_GGML_RECIPE("llmp.moe.router", llmp::ir::Primitive(llmp::ir::Op::kArgsort),
                  1, ([](ConstNodes n) { return CheckMoeRouter(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMoeRouter(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.gdn.history", llmp::ir::Primitive(llmp::ir::Op::kCont),
-                 "GdnHistoryKernel<F32, BF16, or F16>: a channel a thread, the last rows transposed, "
-                 "after the old history's last taps where the rows are fewer",
-                 1, ([](ConstNodes n) { return CheckGdnHistory(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunGdnHistory(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    "llmp.gdn.history", llmp::ir::Primitive(llmp::ir::Op::kCont),
+    "GdnHistoryKernel<F32, BF16, or F16>: a channel a thread, the last rows transposed, "
+    "after the old history's last taps where the rows are fewer",
+    1, ([](ConstNodes n) { return CheckGdnHistory(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunGdnHistory(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.gates", llmp::ir::Fused(llmp::ir::FusedKind::kGdnGates),
                  "GdnGatesKernel: paired sigmoid(beta) and softplus(alpha + dt_bias) * ssm_a, "
@@ -2070,11 +2063,12 @@ LLMP_GGML_RECIPE("llmp.gdn.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaN
                  1, ([](ConstNodes n) { return CheckGdnStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnStep(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.gdn.owners_conv", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersConv),
-                 "GdnOwnersConvKernel<F32, BF16, or F16 rows>: a head of an owner a 128-thread block "
-                 "over the owner's rows, GdnConvKernel's arithmetic, its next history in place",
-                 1, ([](ConstNodes n) { return CheckGdnOwnersConv(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersConv(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    "llmp.gdn.owners_conv", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersConv),
+    "GdnOwnersConvKernel<F32, BF16, or F16 rows>: a head of an owner a 128-thread block "
+    "over the owner's rows, GdnConvKernel's arithmetic, its next history in place",
+    1, ([](ConstNodes n) { return CheckGdnOwnersConv(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersConv(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersStep),
                  "GdnOwnersStepKernel<4>: GdnColumnsKernel's arithmetic an owner a grid z, "
@@ -2496,7 +2490,8 @@ LLMP_GGML_RECIPE(kBlockMixRmsNormBf16ElideName, llmp::ir::Fused(llmp::ir::FusedK
 LLMP_GGML_RECIPE(kBlockMixDualRmsNormConcatName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
                  "BlockMixDualRmsNormConcatKernel: llmp.block.mix (q=1) + "
                  "llmp.dual_rms_norm_concat in one launch; paired by lowering only",
-                 2, ([](ConstNodes n) { return CheckBlockMixDualRmsNormConcat(n[0], n[1], nullptr); }),
+                 2,
+                 ([](ConstNodes n) { return CheckBlockMixDualRmsNormConcat(n[0], n[1], nullptr); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunBlockMixDualRmsNormConcat(launch, n[0], n[1], nullptr);
                  }))
@@ -2543,9 +2538,7 @@ LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
 LLMP_GGML_RECIPE(kLlama4QueryScaleName, llmp::ir::Fused(llmp::ir::FusedKind::kLlama4QueryScale),
                  "per-row Ministral3/Llama4 query scaling 1 + beta*log1p(floor(pos/orig_ctx))", 1,
                  ([](ConstNodes n) { return CheckLlama4QueryScale(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunLlama4QueryScale(launch, n[0]);
-                 }))
+                 ([](LaunchContext& launch, Nodes n) { return RunLlama4QueryScale(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kDsaKvStoreFp8DsName, llmp::ir::Fused(llmp::ir::FusedKind::kDsaKvStoreFp8Ds),
                  "DSA UE8M0 fp8_ds KV cache store", 1,
@@ -2577,9 +2570,7 @@ LLMP_GGML_RECIPE(kDsaSparseMqaFp8DsName, llmp::ir::Fused(llmp::ir::FusedKind::kD
 LLMP_GGML_RECIPE(kGdpRecurrenceF32Name, llmp::ir::Fused(llmp::ir::FusedKind::kGdpRecurrenceF32),
                  "Fused strictly-FP32 Householder-N GDP recurrence", 1,
                  ([](ConstNodes n) { return CheckGdpRecurrenceF32(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunGdpRecurrenceF32(launch, n[0]);
-                 }))
+                 ([](LaunchContext& launch, Nodes n) { return RunGdpRecurrenceF32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kFusedL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "L2ClipKernel: optional rms_norm + head_weight mul + l2_clip + post_scale + "
@@ -2591,6 +2582,22 @@ LLMP_GGML_RECIPE(kRelu2Name, llmp::ir::Fused(llmp::ir::FusedKind::kRelu2),
                  "fused float4-vectorized squared ReLU max(x, 0)^2", 1,
                  ([](ConstNodes n) { return CheckRelu2(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunRelu2(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kClampedRelu2Name, llmp::ir::Fused(llmp::ir::FusedKind::kClampedRelu2),
+                 "fused float4-vectorized tanh-clamped squared ReLU max(0, BF16(c*tanh(x/c)))^2", 1,
+                 ([](ConstNodes n) { return CheckClampedRelu2(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunClampedRelu2(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kWideReadNormName, llmp::ir::Fused(llmp::ir::FusedKind::kWideReadNorm),
+                 "fused register-resident float4 wide residual read + RMSNorm (optional dual "
+                 "shortcut output)",
+                 1, ([](ConstNodes n) { return CheckWideReadNorm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunWideReadNorm(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kWideWriteName, llmp::ir::Fused(llmp::ir::FusedKind::kWideWrite),
+                 "fused float4 multi-stream wide residual write (in-place safe)", 1,
+                 ([](ConstNodes n) { return CheckWideWrite(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunWideWrite(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv),
                  "fused causal depthwise short convolution with optional dynamic per-head taps, "
@@ -2682,11 +2689,10 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckCausalMask(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunCausalMaskElided(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(
-    kDecisionMaskName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
-    "packed F16/F32 structured decision mask from 1D (owner_id, q_id) tag pairs", 1,
-    ([](ConstNodes n) { return CheckDecisionMask(n[0]); }),
-    ([](LaunchContext& launch, Nodes n) { return RunDecisionMask(launch, n[0]); }))
+LLMP_GGML_RECIPE(kDecisionMaskName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
+                 "packed F16/F32 structured decision mask from 1D (owner_id, q_id) tag pairs", 1,
+                 ([](ConstNodes n) { return CheckDecisionMask(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunDecisionMask(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
     kDecisionMaskElidedName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
@@ -2794,11 +2800,10 @@ LLMP_GGML_RECIPE(
     3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaled(n[0], n[1], n[2]); }),
     ([](LaunchContext& launch, Nodes n) { return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]); }))
 
-LLMP_GGML_RECIPE(
-    kRopeScaledF16Name, llmp::ir::Primitive(llmp::ir::Op::kRope),
-    "ScaledRopeKernel<half>: scaled/query-scaled RoPE writing packed F16 for FA2",
-    1, ([](ConstNodes n) { return CheckRopeScaledF16(n[0]); }),
-    ([](LaunchContext& launch, Nodes n) { return RopeScaledF16(launch, n[0]); }))
+LLMP_GGML_RECIPE(kRopeScaledF16Name, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "ScaledRopeKernel<half>: scaled/query-scaled RoPE writing packed F16 for FA2", 1,
+                 ([](ConstNodes n) { return CheckRopeScaledF16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RopeScaledF16(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
     kRmsNormMulRopeScaledF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),

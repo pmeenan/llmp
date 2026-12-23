@@ -354,12 +354,22 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
   const ir::TensorId x =
       d.pre ? b.Mul(b.RmsNorm(f.stream, d.eps), params.Get(kInputNorm)) : f.stream;
 
-  // Project K, V (and indexer K when enabled) over all joined rows first.
+  // Project all sibling linear projections of `x` adjacently before LayerNorm
+  // and KV stores so MXFP8 products ({k, v, q}) share activation quantization /
+  // decode sibling GEMV and BF16 products ({idx_k, idx_w}) fuse as siblings.
   const ir::TensorId k_all = b.MatMul(f.Weight(kK), x);
   const ir::TensorId v_all = b.MatMul(f.Weight(kV), x);
+  const ir::TensorId q_raw = f.stream_needed ? b.MatMul(f.Weight(kQ), x) : ir::TensorId{};
+  ir::TensorId k_raw{};
+  ir::TensorId idx_w_raw{};
+  if (d.has_indexer()) {
+    k_raw = b.MatMul(f.Weight(kIdxK), x);
+    if (f.stream_needed) {
+      idx_w_raw = b.MatMul(f.Weight(kIdxW), x);
+    }
+  }
   ir::TensorId idx_k_all{};
   if (d.has_indexer()) {
-    const ir::TensorId k_raw = b.MatMul(f.Weight(kIdxK), x);
     idx_k_all = b.Add(b.Mul(b.LayerNorm(k_raw, d.indexer_eps), params.Get(kIdxKNormW)),
                       params.Get(kIdxKNormB));
   }
@@ -405,16 +415,16 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream, .carry = carry};
 
   // Query projections (plus indexer Q/weights when enabled).
-  const ir::TensorId q_all = b.Reshape(b.MatMul(f.Weight(kQ), x), Shape({d.d, d.heads, rows}));
+  const ir::TensorId q_all = b.Reshape(q_raw, Shape({d.d, d.heads, rows}));
   ir::TensorId idx_q_all{};
   ir::TensorId idx_w_all{};
   if (d.has_indexer()) {
     const ir::TensorId x_ln =
         b.Add(b.Mul(b.LayerNorm(x, d.indexer_eps), params.Get(kIdxQNormW)), params.Get(kIdxQNormB));
     idx_q_all = b.Reshape(b.MatMul(f.Weight(kIdxQB), x_ln), Shape({d.idim, d.ih, rows}));
-    idx_w_all = d.fp8_indexer ? b.MatMul(f.Weight(kIdxW), x)
-                              : b.Scale(b.MatMul(f.Weight(kIdxW), x),
-                                        1.0F / std::sqrt(static_cast<float>(d.idim * d.ih)));
+    idx_w_all = d.fp8_indexer
+                    ? idx_w_raw
+                    : b.Scale(idx_w_raw, 1.0F / std::sqrt(static_cast<float>(d.idim * d.ih)));
   }
 
   const float scale = 1.0F / std::sqrt(static_cast<float>(d.d));
@@ -770,11 +780,25 @@ std::expected<void, std::string> DsaReference(RefIO& io) {
 }  // namespace
 
 const ComponentDef& AttentionDsa() {
+  static constexpr std::array kProductRoles{std::string_view{"q"},       std::string_view{"k"},
+                                            std::string_view{"v"},       std::string_view{"output"},
+                                            std::string_view{"idx_q_b"}, std::string_view{"idx_k"},
+                                            std::string_view{"idx_w"}};
+  static constexpr std::array kMxfp8InputEncodings{
+      format::Encoding::kMxfp8, format::Encoding::kNvfp4, format::Encoding::kExl3Trellis};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.mxfp8_input",
+                    .change = ir::NumericalChange::kMxfp8ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kProductRoles,
+                    .encodings = kMxfp8InputEncodings},
+  };
   static const ComponentDef def{
       .kind = "attention.dsa",
       .version = 1,
       .params = kDsaParams,
       .roles = kDsaRoles,
+      .numerical = kNumericalSites,
       .shapes = DsaShapes,
       .state = DsaState,
       .max_state_tensors = 3,

@@ -279,6 +279,120 @@ __device__ __forceinline__ void E4m3x2ToFloat2(std::uint16_t packed, float& a, f
   b = f2.y;
 }
 
+// SMEM-staged 4-query-row tiled FP8 indexer scorer (idim <= 128, idim % 4 == 0,
+// ih <= 16): all 256 threads in the CTA unpack up to 4 query rows' E4M3 codes
+// into exact FP16 `__half2` shared memory once per CTA (16 KiB SMEM) and share
+// each 132-byte `idx_cache` cell across all 4 query rows, with early causal
+// tile-skipping when an entire 4-row query tile precedes cell `c`.
+__global__ void DsaIndexerScoreTiled4Kernel(const std::uint8_t* __restrict__ q_codes,
+                                            const float* __restrict__ q_scales,
+                                            const std::uint8_t* __restrict__ idx_cache,
+                                            const float* __restrict__ weights,
+                                            float* __restrict__ scores, std::uint32_t idim,
+                                            std::uint32_t ih, std::uint32_t num_cells,
+                                            std::uint32_t first_cell, std::uint32_t total_rows,
+                                            const std::int32_t* __restrict__ positions) {
+  constexpr std::uint32_t kRowTile = 4U;
+  __shared__ __half2 sh_q_h2[kRowTile][16U * 64U];
+  __shared__ float sh_w_eff[kRowTile][16U];
+  __shared__ std::int32_t sh_max_pos[kRowTile];
+
+  const std::uint32_t t0 = blockIdx.y * kRowTile;
+  if (t0 >= total_rows) return;
+  const std::uint32_t rows_tile = (total_rows - t0) < kRowTile ? (total_rows - t0) : kRowTile;
+  const std::uint32_t n4 = idim / 4U;
+  const std::uint32_t q_words_per_row = ih * n4;
+  const float inv_sqrt = rsqrtf(static_cast<float>(idim * ih));
+
+  if (threadIdx.x < (kRowTile * 16U)) {
+    const std::uint32_t r = threadIdx.x >> 4U;
+    const std::uint32_t h = threadIdx.x & 15U;
+    if (r < rows_tile) {
+      if (h < ih) {
+        const std::uint64_t idx = (static_cast<std::uint64_t>(t0 + r) * ih) + h;
+        sh_w_eff[r][h] = weights[idx] * q_scales[idx] * inv_sqrt;
+      }
+      if (h == 0U) {
+        sh_max_pos[r] = positions != nullptr ? positions[t0 + r]
+                                             : static_cast<std::int32_t>(first_cell + t0 + r);
+      }
+    }
+  }
+
+  const std::uint32_t total_q_words = rows_tile * q_words_per_row;
+  const auto* q_base_u32 = reinterpret_cast<const std::uint32_t*>(
+      q_codes + (static_cast<std::uint64_t>(t0) * ih * idim));
+  for (std::uint32_t idx = threadIdx.x; idx < total_q_words; idx += blockDim.x) {
+    const std::uint32_t r = idx / q_words_per_row;
+    const std::uint32_t rem_w = idx % q_words_per_row;
+    const std::uint32_t qw = __ldg(&q_base_u32[idx]);
+    const __half2_raw lo =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(qw & 0xFFFFU), __NV_E4M3);
+    const __half2_raw hi =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(qw >> 16U), __NV_E4M3);
+    sh_q_h2[r][(rem_w * 2U) + 0U] = *reinterpret_cast<const __half2*>(&lo);
+    sh_q_h2[r][(rem_w * 2U) + 1U] = *reinterpret_cast<const __half2*>(&hi);
+  }
+  __syncthreads();
+
+  const std::uint32_t c = (blockIdx.x * blockDim.x) + threadIdx.x;
+  if (c >= num_cells) return;
+
+  bool any_visible = false;
+  for (std::uint32_t r = 0; r < rows_tile; ++r) {
+    if (static_cast<std::int64_t>(c) <= static_cast<std::int64_t>(sh_max_pos[r])) {
+      any_visible = true;
+    }
+  }
+  if (!any_visible) {
+    for (std::uint32_t r = 0; r < rows_tile; ++r) {
+      scores[(static_cast<std::uint64_t>(t0 + r) * num_cells) + c] = -INFINITY;
+    }
+    return;
+  }
+
+  const std::uint64_t cell_bytes = static_cast<std::uint64_t>(idim) + 4ULL;
+  const std::uint8_t* k_ptr = idx_cache + (static_cast<std::uint64_t>(c) * cell_bytes);
+  const float sk = *reinterpret_cast<const float*>(k_ptr + idim);
+  const auto* k_u32 = reinterpret_cast<const std::uint32_t*>(k_ptr);
+
+  float dots[kRowTile][16U];
+  for (std::uint32_t r = 0; r < rows_tile; ++r) {
+    for (std::uint32_t h = 0; h < ih; ++h) dots[r][h] = 0.0F;
+  }
+
+  for (std::uint32_t i4 = 0; i4 < n4; ++i4) {
+    const std::uint32_t kw = __ldg(&k_u32[i4]);
+    float k0, k1, k2, k3;
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(kw & 0xFFFFU), k0, k1);
+    E4m3x2ToFloat2(static_cast<std::uint16_t>(kw >> 16U), k2, k3);
+    for (std::uint32_t h = 0; h < ih; ++h) {
+      const std::uint32_t h_off = (h * n4 + i4) * 2U;
+      for (std::uint32_t r = 0; r < rows_tile; ++r) {
+        const float2 q01 = __half22float2(sh_q_h2[r][h_off + 0U]);
+        const float2 q23 = __half22float2(sh_q_h2[r][h_off + 1U]);
+        dots[r][h] = fmaf(q01.x, k0, dots[r][h]);
+        dots[r][h] = fmaf(q01.y, k1, dots[r][h]);
+        dots[r][h] = fmaf(q23.x, k2, dots[r][h]);
+        dots[r][h] = fmaf(q23.y, k3, dots[r][h]);
+      }
+    }
+  }
+
+  for (std::uint32_t r = 0; r < rows_tile; ++r) {
+    const std::uint64_t out_idx = (static_cast<std::uint64_t>(t0 + r) * num_cells) + c;
+    if (static_cast<std::int64_t>(c) > static_cast<std::int64_t>(sh_max_pos[r])) {
+      scores[out_idx] = -INFINITY;
+    } else {
+      float total = 0.0F;
+      for (std::uint32_t h = 0; h < ih; ++h) {
+        total += sh_w_eff[r][h] * fmaxf(0.0F, dots[r][h] * sk);
+      }
+      scores[out_idx] = total;
+    }
+  }
+}
+
 __global__ void DsaIndexerScoreKernel(const std::uint8_t* __restrict__ q_codes,
                                       const float* __restrict__ q_scales,
                                       const std::uint8_t* __restrict__ idx_cache,
@@ -386,8 +500,17 @@ __global__ void DsaTopKSelectKernel(const float* __restrict__ scores,
     return;
   }
 
-  // Count visible (non--inf) candidates; if <= top_k, emit all visible cells in ascending order.
+  // Count visible (non--inf) candidates; if <= top_k, emit all visible cells in ascending order
+  // using 256-thread warp-ballot compaction (bit-exact ascending order, zero serial threadIdx==0
+  // scan).
+  constexpr std::uint32_t kWarps = kDsaThreads / 32U;
   __shared__ std::uint32_t sh_visible;
+  __shared__ std::uint32_t sh_w_gt[kWarps];
+  __shared__ std::uint32_t sh_w_eq[kWarps];
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t lane_lt_mask = (1U << lane) - 1U;
+
   if (threadIdx.x == 0) sh_visible = 0U;
   __syncthreads();
   std::uint32_t local_vis = 0U;
@@ -397,12 +520,35 @@ __global__ void DsaTopKSelectKernel(const float* __restrict__ scores,
   atomicAdd(&sh_visible, local_vis);
   __syncthreads();
   if (sh_visible <= top_k) {
-    if (threadIdx.x == 0) {
-      sh_count = 0U;
-      for (std::uint32_t c = 0; c < num_cells; ++c) {
-        if (!(isinf(row[c]) && row[c] < 0.0F)) dst[sh_count++] = static_cast<std::int32_t>(c);
+    if (threadIdx.x == 0U) sh_count = 0U;
+    __syncthreads();
+    for (std::uint32_t c0 = 0; c0 < num_cells; c0 += kDsaThreads) {
+      const std::uint32_t c = c0 + threadIdx.x;
+      const bool keep = (c < num_cells) && !(isinf(row[c]) && row[c] < 0.0F);
+      const std::uint32_t m_keep = __ballot_sync(0xFFFFFFFFU, keep);
+      if (lane == 0U) sh_w_gt[warp] = static_cast<std::uint32_t>(__popc(m_keep));
+      __syncthreads();
+      std::uint32_t w_off = 0U;
+#pragma unroll
+      for (std::uint32_t w = 0; w < kWarps; ++w) {
+        if (w < warp) w_off += sh_w_gt[w];
       }
-      while (sh_count < top_k) dst[sh_count++] = -1;
+      const std::uint32_t base_out = sh_count;
+      if (keep) {
+        dst[base_out + w_off + static_cast<std::uint32_t>(__popc(m_keep & lane_lt_mask))] =
+            static_cast<std::int32_t>(c);
+      }
+      std::uint32_t tile_tot = 0U;
+      if (threadIdx.x == 0U) {
+#pragma unroll
+        for (std::uint32_t w = 0; w < kWarps; ++w) tile_tot += sh_w_gt[w];
+      }
+      __syncthreads();
+      if (threadIdx.x == 0U) sh_count = base_out + tile_tot;
+      __syncthreads();
+    }
+    for (std::uint32_t i = sh_count + threadIdx.x; i < top_k; i += kDsaThreads) {
+      dst[i] = -1;
     }
     return;
   }
@@ -441,21 +587,67 @@ __global__ void DsaTopKSelectKernel(const float* __restrict__ scores,
 
   // `prefix` is now the exact ordered bit key of the k-th largest score;
   // `rem` is how many cells equal to `prefix` must be kept (lowest indices).
-  // Single-thread ordered scan guarantees strictly ascending output order.
-  if (threadIdx.x == 0) {
+  // 256-thread warp-ballot ascending compaction produces bit-exact ascending
+  // indices and lowest-index tie-breaking without a single-thread scan.
+  if (threadIdx.x == 0U) {
     sh_count = 0U;
     sh_eq_keep = rem;
-    for (std::uint32_t c = 0; c < num_cells; ++c) {
-      if (isinf(row[c]) && row[c] < 0.0F) continue;
-      const std::uint32_t key = OrderedBits(row[c]);
-      if (key > prefix) {
-        dst[sh_count++] = static_cast<std::int32_t>(c);
-      } else if (key == prefix && sh_eq_keep > 0U) {
-        dst[sh_count++] = static_cast<std::int32_t>(c);
-        --sh_eq_keep;
+  }
+  __syncthreads();
+  for (std::uint32_t c0 = 0; c0 < num_cells; c0 += kDsaThreads) {
+    const std::uint32_t c = c0 + threadIdx.x;
+    const bool vis = (c < num_cells) && !(isinf(row[c]) && row[c] < 0.0F);
+    const std::uint32_t key = vis ? OrderedBits(row[c]) : 0U;
+    const bool gt = vis && (key > prefix);
+    const bool eq = vis && (key == prefix);
+    const std::uint32_t m_gt = __ballot_sync(0xFFFFFFFFU, gt);
+    const std::uint32_t m_eq = __ballot_sync(0xFFFFFFFFU, eq);
+    if (lane == 0U) {
+      sh_w_gt[warp] = static_cast<std::uint32_t>(__popc(m_gt));
+      sh_w_eq[warp] = static_cast<std::uint32_t>(__popc(m_eq));
+    }
+    __syncthreads();
+    std::uint32_t eq_before_warp = 0U;
+#pragma unroll
+    for (std::uint32_t w = 0; w < kWarps; ++w) {
+      if (w < warp) eq_before_warp += sh_w_eq[w];
+    }
+    const std::uint32_t eq_rank =
+        eq_before_warp + static_cast<std::uint32_t>(__popc(m_eq & lane_lt_mask));
+    const std::uint32_t eq_rem = sh_eq_keep;
+    const bool keep = gt || (eq && (eq_rank < eq_rem));
+    const std::uint32_t m_keep = __ballot_sync(0xFFFFFFFFU, keep);
+    __syncthreads();
+    if (lane == 0U) sh_w_gt[warp] = static_cast<std::uint32_t>(__popc(m_keep));
+    __syncthreads();
+    std::uint32_t keep_before_warp = 0U;
+#pragma unroll
+    for (std::uint32_t w = 0; w < kWarps; ++w) {
+      if (w < warp) keep_before_warp += sh_w_gt[w];
+    }
+    const std::uint32_t base_out = sh_count;
+    if (keep) {
+      dst[base_out + keep_before_warp + static_cast<std::uint32_t>(__popc(m_keep & lane_lt_mask))] =
+          static_cast<std::int32_t>(c);
+    }
+    std::uint32_t tile_keep = 0U;
+    std::uint32_t tile_eq = 0U;
+    if (threadIdx.x == 0U) {
+#pragma unroll
+      for (std::uint32_t w = 0; w < kWarps; ++w) {
+        tile_keep += sh_w_gt[w];
+        tile_eq += sh_w_eq[w];
       }
     }
-    while (sh_count < top_k) dst[sh_count++] = -1;
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+      sh_count = base_out + tile_keep;
+      sh_eq_keep = tile_eq >= eq_rem ? 0U : (eq_rem - tile_eq);
+    }
+    __syncthreads();
+  }
+  for (std::uint32_t i = sh_count + threadIdx.x; i < top_k; i += kDsaThreads) {
+    dst[i] = -1;
   }
 }
 
@@ -710,6 +902,24 @@ cudaError_t LaunchDsaIndexerScore(const std::uint8_t* q_codes, const float* q_sc
     return cudaErrorInvalidValue;
   }
   const std::uint32_t gx = (num_cells + kDsaThreads - 1U) / kDsaThreads;
+  const bool can_tile4 = (idim % 4U) == 0U && idim <= 128U && ih <= 16U &&
+                         (reinterpret_cast<std::uintptr_t>(idx_cache) % 4U) == 0U &&
+                         (reinterpret_cast<std::uintptr_t>(q_codes) % 4U) == 0U;
+  if (can_tile4) {
+    for (std::uint32_t row0 = 0; row0 < rows; row0 += kDsaMaxGridY) {
+      const std::uint32_t chunk = (rows - row0) < kDsaMaxGridY ? (rows - row0) : kDsaMaxGridY;
+      const dim3 grid(gx, (chunk + 3U) / 4U);
+      DsaIndexerScoreTiled4Kernel<<<grid, kDsaThreads, 0, stream>>>(
+          q_codes + (static_cast<std::uint64_t>(row0) * ih * idim),
+          q_scales + (static_cast<std::uint64_t>(row0) * ih), idx_cache,
+          weights + (static_cast<std::uint64_t>(row0) * ih),
+          scores + (static_cast<std::uint64_t>(row0) * num_cells), idim, ih, num_cells,
+          first_cell + row0, chunk, positions != nullptr ? (positions + row0) : nullptr);
+      const cudaError_t err = cudaGetLastError();
+      if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+  }
   for (std::uint32_t row0 = 0; row0 < rows; row0 += kDsaMaxGridY) {
     const std::uint32_t chunk = (rows - row0) < kDsaMaxGridY ? (rows - row0) : kDsaMaxGridY;
     const dim3 grid(gx, chunk);

@@ -981,6 +981,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const std::uint8_t prev_branch = b.branch();
   const bool tag_branches = d.hidden > 0;
   if (tag_branches) b.SetBranch(1);
+  // When `!d.parallel && d.latent_dim > 0 && !d.rms_router`, emit `latent_in`
+  // right before the router projection so both MatMuls on `route_src` sit
+  // adjacent (with no intervening `Route` consumer) and fuse as BF16 siblings.
+  const bool early_latent_in = !d.parallel && d.latent_dim > 0 && !d.rms_router;
+  ir::TensorId early_expert_in =
+      early_latent_in ? b.MatMul(w(kLatentIn), route_src) : ir::TensorId{};
   moe::Routed routed{};
   if (d.dual_router && f.carry.valid()) {
     const std::uint64_t rows = b.tensor(in).ne(1);
@@ -1051,7 +1057,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     expert_scale = w(kDownScale);
   }
   const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : route_src;
-  const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
+  const ir::TensorId expert_in =
+      early_latent_in ? early_expert_in
+                      : (d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in);
   ir::TensorId reduced_raw = moe::EmitExperts(
       b, expert_in, routed, expert_gate, expert_up, w(kDownExperts), expert_scale,
       {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
@@ -1536,9 +1544,10 @@ const ComponentDef& SideHash() {
 }
 
 const ComponentDef& FfnMoe() {
-  static constexpr std::array kNumericalProductRoles{
-      std::string_view{"gate"}, std::string_view{"up"}, std::string_view{"down"},
-      std::string_view{"router"}, std::string_view{"shared_gate"}};
+  static constexpr std::array<std::string_view, 5> kNumericalProductRoles{"gate", "up", "down",
+                                                                          "router", "shared_gate"};
+  static constexpr std::array<std::string_view, 7> kMxfp8NumericalProductRoles{
+      "gate", "up", "down", "router", "shared_gate", "latent_in", "latent_out"};
   static constexpr std::array kNumericalExpertRoles{
       std::string_view{"gate_up_experts"}, std::string_view{"gate_experts"},
       std::string_view{"up_experts"}, std::string_view{"down_experts"}};
@@ -1568,7 +1577,7 @@ const ComponentDef& FfnMoe() {
       NumericalSite{.semantic = "product.mxfp8_input",
                     .change = ir::NumericalChange::kMxfp8ProductInput,
                     .anchors = numerics::kProductAnchors,
-                    .roles = kNumericalProductRoles,
+                    .roles = kMxfp8NumericalProductRoles,
                     .encodings = kMxfp8InputEncodings},
       NumericalSite{.semantic = "product.selected_block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,

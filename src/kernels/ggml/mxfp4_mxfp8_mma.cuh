@@ -29,6 +29,11 @@ cudaError_t LaunchMxfp4Mxfp8Mma(const mmq_args& args, cudaStream_t stream);
 cudaError_t LaunchMxfp4Mxfp8MmaGlu(const mmq_args& args, const float* gate, ggml_glu_op glu_op,
                                    float limit, void* mxfp8, cudaStream_t stream);
 
+// Launches the pipelined Blackwell MXFP4 x MXFP8 routed-MoE MMA kernel with
+// fused ungated Relu2 / ClampedRelu2 epilogue and MXFP8 prequantized write-back.
+cudaError_t LaunchMxfp4Mxfp8MmaRelu2Q8(const mmq_args& args, float clamp_scale, void* mxfp8,
+                                       cudaStream_t stream);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_MXFP4_MXFP8_MMA_CUH_

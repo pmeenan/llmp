@@ -2703,6 +2703,66 @@ __device__ __forceinline__ void Load32(const __nv_bfloat16* x, float v[32]) {
   }
 }
 
+__device__ __forceinline__ float ClampedRelu2QuantElem(float x, float clamp_scale) {
+  if (!(x > 0.0f)) return 0.0f;
+  if (clamp_scale > 0.0f) {
+    x = __bfloat162float(__float2bfloat16_rn(clamp_scale * tanhf(x / clamp_scale)));
+  }
+  return x * x;
+}
+
+// Warp-coalesced 8-lane subwarp MXFP8 quantizer (4 elements = 1 float4 per
+// thread, 8 consecutive lanes per 32-value block, 32 blocks per 256-thread CTA):
+// replaces 128-byte strided loads and 32-byte strided stores with 100%
+// contiguous warp transactions while remaining bit-identical to Mxfp8QuantizeKernel.
+template <bool kApplyRelu2>
+__global__ void Mxfp8QuantizeSubwarp8F32Kernel(const float* __restrict__ x, std::int64_t x_stride,
+                                               std::uint8_t* __restrict__ codes,
+                                               std::uint8_t* __restrict__ scales, int k, int rows,
+                                               std::int64_t items, float clamp_scale) {
+  const std::int64_t tid_global =
+      (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  const std::int64_t blk_idx = tid_global >> 3;
+  const int sub_lane = static_cast<int>(threadIdx.x) & 7;
+  if (blk_idx >= items) return;
+
+  const int blocks = k / 32;
+  const int r = static_cast<int>(blk_idx / blocks);
+  const int b = static_cast<int>(blk_idx % blocks);
+  const std::uint64_t at =
+      moe::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                    static_cast<std::uint64_t>(blocks));
+  if (r >= rows) {
+    if (sub_lane == 0) scales[at] = 0;
+    return;
+  }
+
+  const auto* row_f4 =
+      reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(r) * x_stride) + (b * 32));
+  float4 v4 = row_f4[sub_lane];
+  if constexpr (kApplyRelu2) {
+    v4.x = ClampedRelu2QuantElem(v4.x, clamp_scale);
+    v4.y = ClampedRelu2QuantElem(v4.y, clamp_scale);
+    v4.z = ClampedRelu2QuantElem(v4.z, clamp_scale);
+    v4.w = ClampedRelu2QuantElem(v4.w, clamp_scale);
+  }
+  const unsigned sub_mask = 0xffU << (threadIdx.x & 24U);
+  float amax = fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w)));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1));
+
+  const std::uint32_t e = mxfp8::ScaleCode(amax);
+  const float inverse = mxfp8::InverseScale(e);
+  const std::uint32_t packed = mxfp8::Pack4(v4.x, v4.y, v4.z, v4.w, inverse);
+  auto* out_u32 =
+      reinterpret_cast<std::uint32_t*>(codes + (static_cast<std::int64_t>(r) * k) + (b * 32));
+  out_u32[sub_lane] = packed;
+  if (sub_lane == 0) {
+    scales[at] = static_cast<std::uint8_t>(e);
+  }
+}
+
 // One 32-value block a thread (rows past `rows`, up to the scale atoms'
 // padding, write a zero scale): its E8M0 scale and 32 E4M3 codes.
 template <typename T>
@@ -3161,17 +3221,49 @@ std::expected<void, KernelFailure> RunMxfp8Quantize(LaunchContext& launch, ggml_
     auto* base = static_cast<std::uint8_t*>(node->data);
     const std::int64_t items = static_cast<std::int64_t>(mxfp8::PaddedRows(layout.rows)) * (k / 32);
     constexpr int kThreads = 256;
-    const auto grid = static_cast<unsigned>((items + kThreads - 1) / kThreads);
     const auto stride = static_cast<std::int64_t>(x->nb[1] / ggml_type_size(x->type));
     if (x->type == GGML_TYPE_BF16) {
+      const auto grid = static_cast<unsigned>((items + kThreads - 1) / kThreads);
       Mxfp8QuantizeKernel<<<grid, kThreads, 0, context.stream()>>>(
           static_cast<const __nv_bfloat16*>(x->data), stride, base + layout.codes(),
           base + layout.scales(), k, rows, items);
+    } else if ((stride % 4) == 0 && (reinterpret_cast<std::uintptr_t>(x->data) % 16U) == 0U &&
+               items <= (INT64_MAX / 8)) {
+      constexpr int kBlocksPerCta = kThreads / 8;
+      const auto grid = static_cast<unsigned>((items + kBlocksPerCta - 1) / kBlocksPerCta);
+      Mxfp8QuantizeSubwarp8F32Kernel<false><<<grid, kThreads, 0, context.stream()>>>(
+          static_cast<const float*>(x->data), stride, base + layout.codes(), base + layout.scales(),
+          k, rows, items, 0.0f);
     } else {
+      const auto grid = static_cast<unsigned>((items + kThreads - 1) / kThreads);
       Mxfp8QuantizeKernel<<<grid, kThreads, 0, context.stream()>>>(
           static_cast<const float*>(x->data), stride, base + layout.codes(), base + layout.scales(),
           k, rows, items);
     }
+  });
+}
+
+std::expected<void, KernelFailure> RunRelu2Mxfp8Quantize(LaunchContext& launch, ggml_tensor* act,
+                                                         ggml_tensor* quant) {
+  if (auto checked = CheckRelu2Mxfp8Quantize(act, quant); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [act, quant](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = act->src[0];
+    const float clamp_scale = LlmpOpOf(act) == LlmpOp::kClampedRelu2 ? LlmpOpFloat(act, 0) : 0.0f;
+    const int k = LlmpOpInt(quant, 0);
+    const int rows = LlmpOpInt(quant, 1);
+    const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(k),
+                                   .rows = static_cast<std::uint64_t>(rows)};
+    auto* base = static_cast<std::uint8_t*>(quant->data);
+    const std::int64_t items = static_cast<std::int64_t>(mxfp8::PaddedRows(layout.rows)) * (k / 32);
+    constexpr int kThreads = 256;
+    constexpr int kBlocksPerCta = kThreads / 8;
+    const auto grid = static_cast<unsigned>((items + kBlocksPerCta - 1) / kBlocksPerCta);
+    const auto stride = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
+    Mxfp8QuantizeSubwarp8F32Kernel<true><<<grid, kThreads, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), stride, base + layout.codes(), base + layout.scales(),
+        k, rows, items, clamp_scale);
   });
 }
 

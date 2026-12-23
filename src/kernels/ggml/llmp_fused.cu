@@ -7381,6 +7381,55 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+template <bool kBf16>
+__global__ void __launch_bounds__(256)
+    ConcatRowsVec4FlatKernel(ConcatSegs segs, void* __restrict__ dst, int n4, std::int64_t total) {
+  const std::int64_t idx =
+      (static_cast<std::int64_t>(blockIdx.x) * 256) + static_cast<std::int64_t>(threadIdx.x);
+  if (idx >= total) return;
+  const std::int64_t row = idx / n4;
+  const int col = static_cast<int>(idx - (row * n4));
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const auto* in4 = reinterpret_cast<const float4*>(segs.src[s]) + (local_row * n4);
+  if constexpr (kBf16) {
+    auto* out4 = reinterpret_cast<uint2*>(dst) + idx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __stcs(out4, ToBf16x4(__ldcs(&in4[col])));
+#else
+    *out4 = ToBf16x4(in4[col]);
+#endif
+  } else {
+    auto* out4 = reinterpret_cast<float4*>(dst) + idx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __stcs(out4, __ldcs(&in4[col]));
+#else
+    *out4 = in4[col];
+#endif
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    ConcatRowsBf16Vec8FlatKernel(ConcatSegs segs, void* __restrict__ dst, int n8,
+                                 std::int64_t total) {
+  const std::int64_t idx =
+      (static_cast<std::int64_t>(blockIdx.x) * 256) + static_cast<std::int64_t>(threadIdx.x);
+  if (idx >= total) return;
+  const std::int64_t row = idx / n8;
+  const int col = static_cast<int>(idx - (row * n8));
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const auto* in8 = reinterpret_cast<const uint4*>(segs.src[s]) + (local_row * n8);
+  auto* out8 = reinterpret_cast<uint4*>(dst) + idx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __stcs(out8, __ldcs(&in8[col]));
+#else
+  *out8 = in8[col];
+#endif
+}
+
 std::expected<void, KernelFailure> RunConcatRows(LaunchContext& launch,
                                                  std::span<ggml_tensor* const> nodes, bool bf16) {
   if (auto checked = CheckConcatRows(nodes, bf16); !checked) return checked;
@@ -7404,30 +7453,49 @@ std::expected<void, KernelFailure> RunConcatRows(LaunchContext& launch,
   vec = vec && ((reinterpret_cast<std::uintptr_t>(dst->data) & dst_align) == 0);
   const int width = static_cast<int>(dst->ne[0]);
   const unsigned rows = static_cast<unsigned>(dst->ne[1]);
-  return launch.Run(base::Bytes(0), [segs, dst, in_bf16, bf16, vec, width,
-                                     rows](ggml_backend_cuda_context& ctx) {
-    if (in_bf16) {
-      if (vec) {
-        ConcatRowsBf16Vec8Kernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 3);
-      } else {
-        ConcatRowsBf16ScalarKernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
-      }
-      return;
-    }
-    if (vec) {
-      if (bf16) {
-        ConcatRowsVec4Kernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 2);
-      } else {
-        ConcatRowsVec4Kernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 2);
-      }
-    } else {
-      if (bf16) {
-        ConcatRowsScalarKernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
-      } else {
-        ConcatRowsScalarKernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
-      }
-    }
-  });
+  return launch.Run(
+      base::Bytes(0), [segs, dst, in_bf16, bf16, vec, width, rows](ggml_backend_cuda_context& ctx) {
+        if (in_bf16) {
+          if (vec) {
+            const int n8 = width >> 3;
+            const std::int64_t total = static_cast<std::int64_t>(rows) * n8;
+            if (n8 > 0 && n8 < 128 && rows > 1) {
+              const auto blocks = static_cast<unsigned>((total + 255) / 256);
+              ConcatRowsBf16Vec8FlatKernel<<<blocks, 256, 0, ctx.stream()>>>(segs, dst->data, n8,
+                                                                             total);
+            } else {
+              ConcatRowsBf16Vec8Kernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, n8);
+            }
+          } else {
+            ConcatRowsBf16ScalarKernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+          }
+          return;
+        }
+        if (vec) {
+          const int n4 = width >> 2;
+          const std::int64_t total = static_cast<std::int64_t>(rows) * n4;
+          if (n4 > 0 && n4 < 128 && rows > 1) {
+            const auto blocks = static_cast<unsigned>((total + 255) / 256);
+            if (bf16) {
+              ConcatRowsVec4FlatKernel<true>
+                  <<<blocks, 256, 0, ctx.stream()>>>(segs, dst->data, n4, total);
+            } else {
+              ConcatRowsVec4FlatKernel<false>
+                  <<<blocks, 256, 0, ctx.stream()>>>(segs, dst->data, n4, total);
+            }
+          } else if (bf16) {
+            ConcatRowsVec4Kernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, n4);
+          } else {
+            ConcatRowsVec4Kernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, n4);
+          }
+        } else {
+          if (bf16) {
+            ConcatRowsScalarKernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+          } else {
+            ConcatRowsScalarKernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+          }
+        }
+      });
 }
 
 template <int kThreads>

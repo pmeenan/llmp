@@ -20,6 +20,7 @@
 //     half on DRAM-bound MoE shapes, while supporting both BN=64 and BN=128
 //     for fused GLU / GLU->MXFP8 write-back.
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -88,6 +89,14 @@ __device__ __forceinline__ uint32_t LoadUnalignedU32(const uint32_t* row_u32, ui
   const uint32_t lo = row_u32[w];
   const uint32_t hi = row_u32[w + 1];
   return __funnelshift_r(lo, hi, bit_shift);
+}
+
+__device__ __forceinline__ float ClampedRelu2MmaElem(float x, float clamp_scale) {
+  if (!(x > 0.0f)) return 0.0f;
+  if (clamp_scale > 0.0f) {
+    x = __bfloat162float(__float2bfloat16_rn(clamp_scale * tanhf(x / clamp_scale)));
+  }
+  return x * x;
 }
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -382,7 +391,7 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
 
 // Routed-MoE kernel: BM=128, BK_X=256 (8 blocks = 136B/row in 160B SMEM),
 // 2 stages of X + 2 stages of Y (128 K-elements each).
-template <int kBN, int kMinBlocks, bool kGlu, bool kGluMxfp8>
+template <int kBN, int kMinBlocks, bool kGlu, bool kGluMxfp8, bool kRelu2Mxfp8 = false>
 __launch_bounds__(kThreads, kMinBlocks) __global__
     void Mxfp4Mxfp8MoeKernel(const char* __restrict__ x, const int* __restrict__ y,
                              const int32_t* __restrict__ ids_dst,
@@ -637,7 +646,7 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
     }
   }
 
-  if constexpr (kGluMxfp8) {
+  if constexpr (kGluMxfp8 || kRelu2Mxfp8) {
     constexpr int kLd = kBM + 4;  // 132 floats
     float* const stage = reinterpret_cast<float*>(smem_raw);
     static_assert(static_cast<size_t>(kBN) * kLd * sizeof(float) <=
@@ -647,8 +656,8 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
     for (int n = 0; n < kNTiles; ++n) {
       const int j0 = warp_col0 + n * 8 + l * 2;
       const int j1 = j0 + 1;
-      const int dst_col0 = j0 < col_diff ? ids_dst_s[j0] : 0;
-      const int dst_col1 = j1 < col_diff ? ids_dst_s[j1] : 0;
+      const int dst_col0 = (kGluMxfp8 && j0 < col_diff) ? ids_dst_s[j0] : 0;
+      const int dst_col1 = (kGluMxfp8 && j1 < col_diff) ? ids_dst_s[j1] : 0;
 #pragma unroll
       for (int m = 0; m < kMTiles; ++m) {
         const int r0 = warp_row0 + m * 16 + g;
@@ -657,22 +666,38 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
         const int gr8 = row_base_global + r8;
         if (j0 < col_diff) {
           if (r0 < valid_rows) {
-            const float gv = gate[static_cast<int64_t>(dst_col0) * stride_col_dst + gr0];
-            stage[j0 * kLd + r0] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][0], glu_limit);
+            if constexpr (kRelu2Mxfp8) {
+              stage[j0 * kLd + r0] = ClampedRelu2MmaElem(acc[m][n][0], glu_limit);
+            } else {
+              const float gv = gate[static_cast<int64_t>(dst_col0) * stride_col_dst + gr0];
+              stage[j0 * kLd + r0] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][0], glu_limit);
+            }
           }
           if (r8 < valid_rows) {
-            const float gv = gate[static_cast<int64_t>(dst_col0) * stride_col_dst + gr8];
-            stage[j0 * kLd + r8] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][2], glu_limit);
+            if constexpr (kRelu2Mxfp8) {
+              stage[j0 * kLd + r8] = ClampedRelu2MmaElem(acc[m][n][2], glu_limit);
+            } else {
+              const float gv = gate[static_cast<int64_t>(dst_col0) * stride_col_dst + gr8];
+              stage[j0 * kLd + r8] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][2], glu_limit);
+            }
           }
         }
         if (j1 < col_diff) {
           if (r0 < valid_rows) {
-            const float gv = gate[static_cast<int64_t>(dst_col1) * stride_col_dst + gr0];
-            stage[j1 * kLd + r0] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][1], glu_limit);
+            if constexpr (kRelu2Mxfp8) {
+              stage[j1 * kLd + r0] = ClampedRelu2MmaElem(acc[m][n][1], glu_limit);
+            } else {
+              const float gv = gate[static_cast<int64_t>(dst_col1) * stride_col_dst + gr0];
+              stage[j1 * kLd + r0] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][1], glu_limit);
+            }
           }
           if (r8 < valid_rows) {
-            const float gv = gate[static_cast<int64_t>(dst_col1) * stride_col_dst + gr8];
-            stage[j1 * kLd + r8] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][3], glu_limit);
+            if constexpr (kRelu2Mxfp8) {
+              stage[j1 * kLd + r8] = ClampedRelu2MmaElem(acc[m][n][3], glu_limit);
+            } else {
+              const float gv = gate[static_cast<int64_t>(dst_col1) * stride_col_dst + gr8];
+              stage[j1 * kLd + r8] = ggml_cuda_op_glu_single(glu_op, gv, acc[m][n][3], glu_limit);
+            }
           }
         }
       }
@@ -810,14 +835,14 @@ cudaError_t DispatchDense(const mmq_args& args, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
-template <int kBN, int kMinBlocks, bool kGlu, bool kGluMxfp8>
+template <int kBN, int kMinBlocks, bool kGlu, bool kGluMxfp8, bool kRelu2Mxfp8 = false>
 cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu_op,
                         float glu_limit, void* mxfp8_out, cudaStream_t stream) {
   constexpr int kBM = 128;
   constexpr size_t kSmemBytes = 2 * static_cast<size_t>(kBM) * 160 +
                                 2 * static_cast<size_t>(kBN) * kColYBytes +
                                 static_cast<size_t>(kBN) * sizeof(int32_t);
-  auto kernel = Mxfp4Mxfp8MoeKernel<kBN, kMinBlocks, kGlu, kGluMxfp8>;
+  auto kernel = Mxfp4Mxfp8MoeKernel<kBN, kMinBlocks, kGlu, kGluMxfp8, kRelu2Mxfp8>;
   if constexpr (kSmemBytes > 48 * 1024) {
     static device::PerDeviceMaxSmem smem_cache;
     cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
@@ -831,9 +856,10 @@ cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu
   const int64_t total_x_bytes = (chan_span + row_span) * kBlockBytes;
   const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1);
   kernel<<<grid, kThreads, kSmemBytes, stream>>>(
-      args.x, args.y, args.ids_dst, args.tile_spec, static_cast<float*>(args.dst), args.add, gate, glu_op, glu_limit,
-      mxfp8_out, static_cast<int>(args.nrows_x), blocks_per_row, args.stride_row_x,
-      args.stride_channel_x, total_x_bytes, args.ncols_y, args.nrows_dst, args.stride_col_add);
+      args.x, args.y, args.ids_dst, args.tile_spec, static_cast<float*>(args.dst), args.add, gate,
+      glu_op, glu_limit, mxfp8_out, static_cast<int>(args.nrows_x), blocks_per_row,
+      args.stride_row_x, args.stride_channel_x, total_x_bytes, args.ncols_y, args.nrows_dst,
+      args.stride_col_add);
   return cudaGetLastError();
 }
 
@@ -929,6 +955,28 @@ cudaError_t LaunchMxfp4Mxfp8MmaGlu(const mmq_args& args, const float* gate, ggml
   return mxfp8 != nullptr
              ? DispatchMoe<128, 1, true, true>(args, gate, glu_op, limit, mxfp8, stream)
              : DispatchMoe<128, 1, true, false>(args, gate, glu_op, limit, nullptr, stream);
+}
+
+cudaError_t LaunchMxfp4Mxfp8MmaRelu2Q8(const mmq_args& args, float clamp_scale, void* mxfp8,
+                                       cudaStream_t stream) {
+  if (args.ids_dst == nullptr || args.tile_spec == nullptr || mxfp8 == nullptr ||
+      args.J_best <= 0 || args.J_best > 128 || args.nrows_x % 128 != 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (args.J_best <= 16) {
+    return DispatchMoe<16, 2, false, false, true>(args, nullptr, GGML_GLU_OP_COUNT, clamp_scale,
+                                                  mxfp8, stream);
+  }
+  if (args.J_best <= 32) {
+    return DispatchMoe<32, 2, false, false, true>(args, nullptr, GGML_GLU_OP_COUNT, clamp_scale,
+                                                  mxfp8, stream);
+  }
+  if (args.J_best <= 64) {
+    return DispatchMoe<64, 1, false, false, true>(args, nullptr, GGML_GLU_OP_COUNT, clamp_scale,
+                                                  mxfp8, stream);
+  }
+  return DispatchMoe<128, 1, false, false, true>(args, nullptr, GGML_GLU_OP_COUNT, clamp_scale,
+                                                 mxfp8, stream);
 }
 
 }  // namespace llmp::kernels::ggml

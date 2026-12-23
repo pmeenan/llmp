@@ -10925,6 +10925,27 @@ TEST(PlannerPatternCoverageTest, Relu2FusesUnaryReluAndSelfMulAndRefusesObserved
   }
 }
 
+TEST(PlannerPatternCoverageTest, ClampedRelu2FusesTanhClampBf16Relu2AndRefusesMismatchedScale) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.clamped_relu2", Any(ir::Fused(FusedKind::kClampedRelu2))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 4; ++mutation) {
+    ir::Builder b;
+    const auto x = b.Input(F32({16, 4}));
+    const float c = 16.0F;
+    const auto s0 = b.Scale(x, mutation == 1 ? (1.0F / 8.0F) : (1.0F / c));
+    const auto th = b.Unary(s0, mutation == 2 ? ir::UnaryFn::kSilu : ir::UnaryFn::kTanh);
+    const auto s1 = b.Scale(th, c);
+    const auto bf = b.Convert(b.Convert(s1, Encoding::kBF16), Encoding::kF32);
+    const auto r = b.Unary(bf, ir::UnaryFn::kRelu);
+    b.Output(b.Mul(r, r));
+    if (mutation == 3) b.Output(th);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("clamped_relu2", graph, registry, mutation == 0);
+    if (mutation == 0) CheckMatcherRewrites("clamped_relu2", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SsmScanStateFoldsPackedStateAndRefusesObserved) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
@@ -12091,6 +12112,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault",
        "PlannerPatternCoverageTest."
        "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault"},
+      {"clamped_relu2",
+       "PlannerPatternCoverageTest.ClampedRelu2FusesTanhClampBf16Relu2AndRefusesMismatchedScale",
+       "PlannerPatternCoverageTest.ClampedRelu2FusesTanhClampBf16Relu2AndRefusesMismatchedScale"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu",
        "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"cancel_transpose",
@@ -12214,6 +12238,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"matmul_relu2",
        "PlannerPatternCoverageTest."
        "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault"},
+      {"clamped_relu2",
+       "PlannerPatternCoverageTest.ClampedRelu2FusesTanhClampBf16Relu2AndRefusesMismatchedScale"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
       {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
@@ -15195,6 +15221,213 @@ TEST(PlannerTest, RoutedExpertsFusesSingleConsumerAddInPlaceAndGuardsAliasing) {
     }
     EXPECT_EQ(routed_nodes, 1);
     EXPECT_EQ(add_nodes, 1);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMixesAccumulateAndRespectsWritesAndConsumers) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.bf16_mm", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.bf16_sib", Any(ir::Fused(FusedKind::kBf16SiblingProducts))));
+  implementations.push_back(Fake("t.store", Any(ir::Primitive(Op::kCacheStore))));
+  const auto registry = Registry(std::move(implementations));
+
+  // 1. Mixed Accumulate::kDefault and Accumulate::kF32 fuse into one kBf16SiblingProducts
+  //    whose ProductParams::accumulate is promoted to kF32.
+  {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, 2})));
+    const auto w0 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 16})), W(0));
+    const auto w1 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 768})), W(1));
+    const auto w2 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 2304})), W(2));
+    b.Output(b.MatMul(w0, x, {.accumulate = ir::Accumulate::kDefault}));
+    b.Output(b.MatMul(w1, x, {.accumulate = ir::Accumulate::kF32}));
+    b.Output(b.MatMul(w2, x, {.accumulate = ir::Accumulate::kDefault}));
+    auto g = Finish(b);
+    CheckRegisteredRewrite("bf16_sibling_products", g, registry, true);
+    const auto planned = PlanOf(std::move(g), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "bf16_sibling_products", &Applied::pattern), 1);
+    std::size_t fused_count = 0;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+        EXPECT_EQ(n.nout, 3U);
+        EXPECT_EQ(n.Params<ir::ProductParams>().accumulate, ir::Accumulate::kF32);
+        ++fused_count;
+      }
+    }
+    EXPECT_EQ(fused_count, 1U);
+  }
+
+  // 2. Intervening consumer of sibling 0 splits the group cleanly while still promoting kF32.
+  {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, 2})));
+    const auto w0 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(0));
+    const auto w1 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(1));
+    const auto w2 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(2));
+    const auto y0 = b.MatMul(w0, x, {.accumulate = ir::Accumulate::kDefault});
+    const auto y1 = b.MatMul(w1, x, {.accumulate = ir::Accumulate::kF32});
+    const auto s0 = b.Scale(y0, 0.5F);
+    const auto y2 = b.MatMul(w2, x, {.accumulate = ir::Accumulate::kDefault});
+    b.Output(s0);
+    b.Output(y1);
+    b.Output(y2);
+    const auto planned = PlanOf(Finish(b), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "bf16_sibling_products", &Applied::pattern), 1);
+    std::size_t sib_nodes = 0;
+    std::size_t mm_nodes = 0;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+        EXPECT_EQ(n.nout, 2U);
+        EXPECT_EQ(n.Params<ir::ProductParams>().accumulate, ir::Accumulate::kF32);
+        ++sib_nodes;
+      } else if (n.key == ir::Primitive(Op::kMatMul)) {
+        ++mm_nodes;
+      }
+    }
+    EXPECT_EQ(sib_nodes, 1U);
+    EXPECT_EQ(mm_nodes, 1U);
+  }
+
+  // 3. Intervening CacheStore write to x's state root blocks fusing across the write,
+  //    while siblings after the write still fuse cleanly.
+  {
+    ir::Builder b;
+    const auto state = b.State(F32({2304, 2}), ir::StateRef{.tensor = 0});
+    const auto x = b.Reshape(state, ir::ShapeOf({2304, 2}));
+    const auto upd = b.Input(F32({2304, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    const auto w0 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 256})), W(0));
+    const auto w1 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 256})), W(1));
+    const auto w2 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 256})), W(2));
+    const auto y0 = b.MatMul(w0, x, {.accumulate = ir::Accumulate::kDefault});
+    b.CacheStore(state, upd, idx);
+    const auto y1 = b.MatMul(w1, x, {.accumulate = ir::Accumulate::kDefault});
+    const auto y2 = b.MatMul(w2, x, {.accumulate = ir::Accumulate::kF32});
+    b.Output(y0);
+    b.Output(y1);
+    b.Output(y2);
+    const auto planned = PlanOf(Finish(b), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "bf16_sibling_products", &Applied::pattern), 1);
+    std::size_t sib_nodes = 0;
+    std::size_t mm_nodes = 0;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+        EXPECT_EQ(n.nout, 2U);
+        EXPECT_EQ(n.Params<ir::ProductParams>().accumulate, ir::Accumulate::kF32);
+        ++sib_nodes;
+      } else if (n.key == ir::Primitive(Op::kMatMul)) {
+        ++mm_nodes;
+      }
+    }
+    EXPECT_EQ(sib_nodes, 1U);
+    EXPECT_EQ(mm_nodes, 1U);
+  }
+}
+
+TEST(PlannerPatternTest, GdnConvFusesGroupedHouseholderGdpAndRefusesInvalidHeadMultiples) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.gdn_conv", Any(ir::Fused(FusedKind::kGdnConv))));
+  implementations.push_back(Fake("t.gdn_history", Any(ir::Fused(FusedKind::kGdnHistory))));
+  implementations.push_back(Fake("t.gdp_rec", Any(ir::Fused(FusedKind::kGdpRecurrenceF32))));
+  const auto registry = Registry(std::move(implementations));
+  const Policy policy{};
+  const SelectionView selection(registry, kDevice, policy, false, false);
+
+  auto make_gdp_conv = [](std::uint64_t hk0, std::uint64_t hk1, bool with_recurrence,
+                          bool swap_qk_cat, bool mismatch_eps) {
+    constexpr std::uint64_t kHead = 4;
+    constexpr std::uint64_t kVHeads = 6;
+    constexpr std::uint64_t kVDim = 4;
+    constexpr std::uint64_t kVCh = kVHeads * 3 * kVDim;
+    constexpr std::uint64_t kN = 2;
+    constexpr std::uint64_t kTaps = 3;
+    const std::uint64_t ch = ((hk0 + hk1) * kHead) + kVCh;
+
+    ir::Builder b;
+    const TensorId state = b.State(F32({kTaps * ch, 1}), ir::StateRef{.tensor = 0});
+    const TensorId rows = b.Input(F32({ch, kN, 1}));
+    const TensorId weights = b.Weight(F32({kTaps + 1, ch}), W(0));
+    const TensorId input =
+        b.Concat(b.Reshape(state, ir::ShapeOf({kTaps, ch, 1})), b.Cont(b.Transpose(rows)), 0);
+    const TensorId tail =
+        b.View(input, ir::ShapeOf({kTaps, ch, 1}),
+               {4, (kTaps + kN) * 4, (kTaps + kN) * ch * 4, (kTaps + kN) * ch * 4}, kN * 4);
+    const TensorId ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    b.CacheStore(state, b.Reshape(b.Cont(tail), ir::ShapeOf({kTaps * ch, 1})), ids);
+
+    const TensorId convolution = b.SsmConv(input, weights);
+    const TensorId conv = b.Unary(convolution, ir::UnaryFn::kSilu);
+    const TensorId q_view =
+        b.View(conv, ir::ShapeOf({kHead, hk0, kN, 1}), {4, kHead * 4, ch * 4, ch * kN * 4}, 0);
+    const TensorId k_view = b.View(conv, ir::ShapeOf({kHead, hk1, kN, 1}),
+                                   {4, kHead * 4, ch * 4, ch * kN * 4}, kHead * hk0 * 4);
+    const TensorId q_norm = b.Scale(b.RmsNorm(b.Cont(q_view), 1e-6F), 0.5F);
+    const TensorId k_norm = b.Scale(b.RmsNorm(b.Cont(k_view), mismatch_eps ? 1e-3F : 1e-6F), 0.5F);
+    const TensorId q_rows = b.Reshape(q_norm, ir::ShapeOf({kHead * hk0, kN}));
+    const TensorId k_rows = b.Reshape(k_norm, ir::ShapeOf({kHead * hk1, kN}));
+    const TensorId both = swap_qk_cat ? b.Concat(k_rows, q_rows, 0) : b.Concat(q_rows, k_rows, 0);
+    const TensorId v_rows =
+        b.Cont(b.View(conv, ir::ShapeOf({kVCh, kN}), {4, ch * 4, ch * kN * 4, ch * kN * 4},
+                      (hk0 + hk1) * kHead * 4));
+    const TensorId packed_conv = b.Concat(both, v_rows, 0);
+    if (with_recurrence) {
+      const TensorId rec_state =
+          b.State(F32({kHead, kVDim, kVHeads, 1}), ir::StateRef{.tensor = 1});
+      const TensorId gate = b.Input(F32({1, kVHeads, kN, 1}));
+      const TensorId beta = b.Input(F32({1, kVHeads * 3, kN, 1}));
+      const TensorId rec =
+          b.Fused(FusedKind::kGdpRecurrenceF32, std::array{packed_conv, gate, beta, rec_state},
+                  ir::GdpRecurrenceParams{.k_heads = static_cast<std::uint32_t>(hk0),
+                                          .v_heads = static_cast<std::uint32_t>(kVHeads),
+                                          .k_head_dim = static_cast<std::uint32_t>(kHead),
+                                          .v_head_dim = static_cast<std::uint32_t>(kVDim),
+                                          .householder = 3,
+                                          .grouped = 1})[0];
+      b.Output(rec);
+    } else {
+      b.Output(packed_conv);
+    }
+    return std::pair{Finish(b), convolution};
+  };
+
+  // Positive: grouped Householder GDP (hk0=2, hk1=6, hk1 % hk0 == 0) feeding kGdpRecurrenceF32.
+  {
+    auto [g, conv_tid] = make_gdp_conv(2, 6, true, false, false);
+    const MatchContext c(g, selection, nullptr);
+    EXPECT_TRUE(fusions::GdnConvMatch(c, g.producer(conv_tid)).has_value());
+    CheckRegisteredRewrite("gdn_conv", g, registry, true);
+    const auto planned = PlanOf(std::move(g), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "gdn_conv", &Applied::pattern), 1);
+    bool saw_gdn_conv = false;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kGdnConv)) {
+        saw_gdn_conv = true;
+        EXPECT_EQ(n.Params<ir::GdnConvParams>().qk_channels, (2U + 6U) * 4U);
+        EXPECT_EQ(n.Params<ir::GdnConvParams>().head, 4U);
+      }
+    }
+    EXPECT_TRUE(saw_gdn_conv);
+  }
+
+  // Negative 1: hk1 % hk0 != 0 (hk0=2, hk1=5) is refused.
+  {
+    const auto [g, conv_tid] = make_gdp_conv(2, 5, false, false, false);
+    const MatchContext c(g, selection, nullptr);
+    EXPECT_FALSE(fusions::GdnConvMatch(c, g.producer(conv_tid)).has_value());
+  }
+
+  // Negative 2: swapped Concat(k_rows, q_rows) order is refused.
+  {
+    const auto [g, conv_tid] = make_gdp_conv(2, 6, false, true, false);
+    const MatchContext c(g, selection, nullptr);
+    EXPECT_FALSE(fusions::GdnConvMatch(c, g.producer(conv_tid)).has_value());
+  }
+
+  // Negative 3: mismatched RmsNorm eps between q and k slices is refused.
+  {
+    const auto [g, conv_tid] = make_gdp_conv(2, 6, false, false, true);
+    const MatchContext c(g, selection, nullptr);
+    EXPECT_FALSE(fusions::GdnConvMatch(c, g.producer(conv_tid)).has_value());
   }
 }
 

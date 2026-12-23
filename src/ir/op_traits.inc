@@ -759,6 +759,21 @@ LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, t
 // (w [K, N], x [K, R]): MatMul(w, x) followed by squared ReLU, max(y, 0)^2: F32 [N, R].
 LLMP_FUSED(kMatMulRelu2, "mul_mat_relu2", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeMatMulRelu2, kDecomposition, 0, -1, -1)
+// (x): ClampedRelu2Params: tanh-clamped squared ReLU max(0, BF16(c * tanh(x / c)))^2 (c > 0) or
+// max(0, x)^2 (c == 0): same shape F32.
+LLMP_FUSED(kClampedRelu2, "clamped_relu2", sizeof(ClampedRelu2Params), 1, 1, InferFused,
+           ValidateClampedRelu2, kFixed, kWhole, true, DecomposeClampedRelu2, kDecomposition, 0, -1,
+           -1)
+// (residual [W, S, R], read_logit [S], norm_w [W], sc_logit? [S], sc_norm_w? [W]):
+// WideReadNormParams: wide residual read + RMSNorm, returning [W, R] F32 (dual == 0) or
+// (stream [W, R], carry [W, R]) F32 (dual == 1).
+LLMP_FUSED(kWideReadNorm, "wide_read_norm", sizeof(WideReadNormParams), 3, 5, InferFused,
+           ValidateWideReadNorm, kFixed, kWhole, true, DecomposeWideReadNorm, kDecomposition, 0, -1,
+           -1)
+// (residual [W, S, R], block_out [W, R], write_logit [S], retention_logit [S]): WideWriteParams:
+// multi-stream wide residual update R'[s] = BF16(rho_s * R[s] + w_s * u): [W, S, R] F32.
+LLMP_FUSED(kWideWrite, "wide_write", sizeof(WideWriteParams), 4, 4, InferFused, ValidateWideWrite,
+           kFixed, kWhole, true, DecomposeWideWrite, kDecomposition, 0, -1, -1)
 // (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], addend? [C, O * n], hist_0 ..
 // hist_{O-1} [(K - 1) * C, 1]): ShortConvParams: causal depthwise convolution with optional
 // dynamic per-head taps, residual add, scale, optional post-scale addend, and in-place history
@@ -913,5 +928,5 @@ LLMP_FUSED(kDsaSparseMqaFp8Ds, "dsa_sparse_mqa_fp8_ds", sizeof(DsaSparseMqaParam
 // (conv_in F32 [ch, R], gate F32 [1, hv, R], beta F32 [1, hv*hh, R],
 // state F32 [dk, dv, hv]) -> F32 [dv*hv*R + dk*dv*hv] (attn_out | next_state).
 LLMP_FUSED(kGdpRecurrenceF32, "gdp_recurrence_f32", sizeof(GdpRecurrenceParams), 4, 4,
-           InferGdpRecurrenceF32, ValidateGdpRecurrenceF32, kFixed, kWhole, false,
-           NoDecomposition, kDirect, 0, -1, -1)
+           InferGdpRecurrenceF32, ValidateGdpRecurrenceF32, kFixed, kWhole, false, NoDecomposition,
+           kDirect, 0, -1, -1)

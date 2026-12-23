@@ -3217,8 +3217,10 @@ std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggm
       if (!IsStaticWeightLeaf(node->src[i])) allow_pdl = false;
     }
     const DeviceGemvProps props = GetDeviceGemvProps(context.device);
+    const bool use_warp =
+        k >= 1024 && (all_large_n || total_rows >= static_cast<std::int64_t>(32) * props.nsm);
     const bool warp_two_out = total_rows >= static_cast<std::int64_t>(128) * props.nsm;
-    const int rows_per_block = all_large_n ? (warp_two_out ? 8 : 4) : (rows <= 4 ? 4 : 2);
+    const int rows_per_block = use_warp ? (warp_two_out ? 8 : 4) : (rows <= 4 ? 4 : 2);
     Bf16SiblingsKernelParams params{};
     params.count = count;
     auto* base = static_cast<std::byte*>(node->data);
@@ -3238,10 +3240,10 @@ std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggm
     cudaStream_t stream = context.stream();
     if (node->src[0]->type == GGML_TYPE_F16) {
       DispatchFloat16Vec256Siblings<half>(params, total_blocks, x, k, rows, context.device, stream,
-                                          allow_pdl, all_large_n, warp_two_out);
+                                          allow_pdl, use_warp, warp_two_out);
     } else {
       DispatchFloat16Vec256Siblings<nv_bfloat16>(params, total_blocks, x, k, rows, context.device,
-                                                 stream, allow_pdl, all_large_n, warp_two_out);
+                                                 stream, allow_pdl, use_warp, warp_two_out);
     }
     CUDA_CHECK(cudaGetLastError());
   });

@@ -67,10 +67,6 @@ std::expected<void, std::string> CheckStreams(const Instance& in) {
   return {};
 }
 
-ir::TensorId RoundBf16Node(ir::Builder& b, ir::TensorId x) {
-  return b.Convert(b.Convert(x, format::Encoding::kBF16), format::Encoding::kF32);
-}
-
 // ----------------------------------------------------------------- wide.read
 
 constexpr std::array kReadParams{
@@ -122,29 +118,6 @@ std::expected<std::vector<RoleShape>, std::string> ReadShapes(const Instance& in
   return out;
 }
 
-ir::TensorId EmitWeightedRead(ir::Builder& b, ir::TensorId x, ir::TensorId logits,
-                              ir::TensorId norm_w, std::uint64_t w, std::uint64_t hc,
-                              std::uint64_t rows, float eps) {
-  const ir::TensorDesc xd = Desc(b, x);
-  const format::Shape one = Shape({w, rows});
-  const auto stream_view = [&](std::uint64_t s) {
-    return b.View(x, one, ViewStrides(xd.nb[0], xd.nb[2], 0, one), s * xd.nb[1]);
-  };
-  const ir::TensorId alpha = RoundBf16Node(b, b.Unary(logits, ir::UnaryFn::kSigmoid));
-  const ir::TensorDesc ad = Desc(b, alpha);
-  const format::Shape scalar_shape = Shape({1});
-  const auto alpha_s = [&](std::uint64_t s) {
-    return b.View(alpha, scalar_shape, ViewStrides(ad.nb[0], ad.nb[0], 0, scalar_shape),
-                  s * ad.nb[0]);
-  };
-  ir::TensorId sum = b.Mul(b.Cont(stream_view(0)), alpha_s(0));
-  for (std::uint64_t s = 1; s < hc; ++s) {
-    sum = b.Add(sum, b.Mul(b.Cont(stream_view(s)), alpha_s(s)));
-  }
-  const ir::TensorId mixed = RoundBf16Node(b, sum);
-  return b.Mul(b.RmsNorm(mixed, eps), NormScale(b, norm_w));
-}
-
 std::expected<FragmentOut, std::string> ReadEmit(Fragment& f) {
   if (!f.stream_needed && !f.carry_needed) return FragmentOut{};
   if (!f.residual.valid()) return std::unexpected("wide.read without residual streams");
@@ -162,17 +135,27 @@ std::expected<FragmentOut, std::string> ReadEmit(Fragment& f) {
     flat = b.GetRows(flat, f.step.OutputRows());
     x = b.Reshape(flat, Shape({w, hc, f.step.outputs()}));
   }
-  const std::uint64_t rows = Desc(b, x).ne(2);
   F32Parameters<kReadRoles.size()> params(f);
   FragmentOut out;
   out.narrowed = f.narrowed || gather;
-  if (f.stream_needed) {
-    out.stream =
-        EmitWeightedRead(b, x, f.Weight(kReadLogit), params.Get(kReadNorm), w, hc, rows, eps);
-  }
-  if (in.params.Flag("shortcut") && f.carry_needed) {
-    out.carry = EmitWeightedRead(b, x, f.Weight(kShortcutReadLogit), params.Get(kShortcutNorm), w,
-                                 hc, rows, eps);
+  const bool want_carry = in.params.Flag("shortcut") && f.carry_needed;
+  if (f.stream_needed && want_carry) {
+    const ir::Outputs outs =
+        b.Fused(ir::FusedKind::kWideReadNorm,
+                std::array{x, f.Weight(kReadLogit), NormScale(b, params.Get(kReadNorm)),
+                           f.Weight(kShortcutReadLogit), NormScale(b, params.Get(kShortcutNorm))},
+                ir::WideReadNormParams{.eps = eps, .dual = 1});
+    out.stream = outs[0];
+    out.carry = outs[1];
+  } else if (f.stream_needed) {
+    out.stream = b.Fused(ir::FusedKind::kWideReadNorm,
+                         std::array{x, f.Weight(kReadLogit), NormScale(b, params.Get(kReadNorm))},
+                         ir::WideReadNormParams{.eps = eps, .dual = 0})[0];
+  } else if (want_carry) {
+    out.carry = b.Fused(
+        ir::FusedKind::kWideReadNorm,
+        std::array{x, f.Weight(kShortcutReadLogit), NormScale(b, params.Get(kShortcutNorm))},
+        ir::WideReadNormParams{.eps = eps, .dual = 0})[0];
   }
   return out;
 }
@@ -261,19 +244,11 @@ std::expected<FragmentOut, std::string> WriteEmit(Fragment& f) {
   }
   ir::Builder& b = f.b;
   const Instance& in = f.instance;
-  const std::uint64_t w = in.stage.width;
-  const std::uint64_t hc = in.stage.streams;
-  const std::uint64_t rows = Desc(b, f.residual).ne(2);
   const float max_forget = F32(in.params.Real("max_forget"));
-
-  const ir::TensorId write_w = b.Reshape(
-      b.Scale(b.Unary(f.Weight(kWriteLogit), ir::UnaryFn::kSigmoid), 2.0F), Shape({1, hc, 1}));
-  const ir::TensorId ret_w = b.Reshape(
-      b.Scale(b.Unary(b.Unary(f.Weight(kRetentionLogit), ir::UnaryFn::kNeg), ir::UnaryFn::kSigmoid),
-              -max_forget, 1.0F),
-      Shape({1, hc, 1}));
-  const ir::TensorId u = b.Repeat(b.Reshape(f.stream, Shape({w, 1, rows})), Shape({w, hc, rows}));
-  const ir::TensorId updated = RoundBf16Node(b, b.Add(b.Mul(f.residual, ret_w), b.Mul(u, write_w)));
+  const ir::TensorId updated =
+      b.Fused(ir::FusedKind::kWideWrite,
+              std::array{f.residual, f.stream, f.Weight(kWriteLogit), f.Weight(kRetentionLogit)},
+              ir::WideWriteParams{.max_forget = max_forget})[0];
   return FragmentOut{.stream = f.stream, .residual = updated};
 }
 

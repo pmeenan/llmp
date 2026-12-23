@@ -3240,6 +3240,90 @@ bool AcceptsRelu2(const ex::CapabilityQuery& q) {
   return ok(x) && ok(out);
 }
 
+bool AcceptsClampedRelu2(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ClampedRelu2Params>(q);
+  if (!p || !std::isfinite(p->clamp_scale) || p->clamp_scale < 0.0F) return false;
+  return AcceptsRelu2(q);
+}
+
+constexpr std::array<Rule, 7> kWideReadNormRules = {
+    Rule{.operand = 0, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 1, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 2, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 3, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 4, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = kOut, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
+};
+
+bool AcceptsWideReadNorm(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::WideReadNormParams>(q);
+  const auto* r = Operand(q, 0);
+  const auto* rl = Operand(q, 1);
+  const auto* nw = Operand(q, 2);
+  const auto* out0 = Operand(q, kOut);
+  if (!Built(q) || !p || !r || !rl || !nw || !out0 || p->dual > 1U || !std::isfinite(p->eps) ||
+      p->eps <= 0.0F) {
+    return false;
+  }
+  const std::uint64_t w = r->ne[0];
+  const std::uint64_t s = r->ne[1];
+  const std::uint64_t rows = r->ne[2];
+  const auto packed = [](const ex::OperandFormat* op) {
+    return op != nullptr && (!op->memory || (op->memory->nb[0] == 4 && PackedOf(op, 4)));
+  };
+  if (w == 0 || w > INT32_MAX || s < 2 || s > 16 || rows == 0 || rows > INT32_MAX ||
+      r->ne[3] != 1 || rl->ne != std::array<std::uint64_t, 4>{s, 1, 1, 1} ||
+      nw->ne != std::array<std::uint64_t, 4>{w, 1, 1, 1} ||
+      out0->ne != std::array<std::uint64_t, 4>{w, rows, 1, 1} || !packed(r) || !packed(rl) ||
+      !packed(nw) || !packed(out0)) {
+    return false;
+  }
+  if (p->dual != 0U) {
+    const auto* srl = Operand(q, 3);
+    const auto* snw = Operand(q, 4);
+    const auto* out1 = Operand(q, kOut + 1);
+    return srl && snw && out1 && !Has(q, 5) && !Has(q, kOut + 2) &&
+           srl->ne == std::array<std::uint64_t, 4>{s, 1, 1, 1} &&
+           snw->ne == std::array<std::uint64_t, 4>{w, 1, 1, 1} &&
+           out1->ne == std::array<std::uint64_t, 4>{w, rows, 1, 1} && packed(srl) && packed(snw) &&
+           packed(out1);
+  }
+  return !Has(q, 3) && !Has(q, kOut + 1);
+}
+
+constexpr std::array<Rule, 5> kWideWriteRules = {
+    Rule{.operand = 0, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 1, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 2, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 3, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = kOut, .encodings = kF32, .layouts = kDense},
+};
+
+bool AcceptsWideWrite(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::WideWriteParams>(q);
+  const auto* r = Operand(q, 0);
+  const auto* u = Operand(q, 1);
+  const auto* wl = Operand(q, 2);
+  const auto* rl = Operand(q, 3);
+  const auto* out = Operand(q, kOut);
+  if (!Built(q) || !p || !r || !u || !wl || !rl || !out || Has(q, 4) || Has(q, kOut + 1) ||
+      !std::isfinite(p->max_forget) || p->max_forget < 0.0F || p->max_forget > 1.0F) {
+    return false;
+  }
+  const std::uint64_t w = r->ne[0];
+  const std::uint64_t s = r->ne[1];
+  const std::uint64_t rows = r->ne[2];
+  const auto packed = [](const ex::OperandFormat* op) {
+    return op != nullptr && (!op->memory || (op->memory->nb[0] == 4 && PackedOf(op, 4)));
+  };
+  return w > 0 && w <= INT32_MAX && s >= 2 && s <= 16 && rows > 0 && rows <= INT32_MAX &&
+         r->ne[3] == 1 && u->ne == std::array<std::uint64_t, 4>{w, rows, 1, 1} &&
+         wl->ne == std::array<std::uint64_t, 4>{s, 1, 1, 1} &&
+         rl->ne == std::array<std::uint64_t, 4>{s, 1, 1, 1} && out->ne == r->ne && packed(r) &&
+         packed(u) && packed(wl) && packed(rl) && packed(out);
+}
+
 constexpr std::array<Rule, 4> kDynamicConvRules = {
     Rule{.operand = 0, .encodings = kF32, .layouts = kDense},
     Rule{.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -8388,7 +8472,7 @@ ir::ProductArithmetic Q8VecQDenseArithmetic(const ex::CapabilityQuery& q) {
   return Q8ProductArithmetic(q);
 }
 
-// Routed IQ2_XXS and Q2_K: upstream ggml.mul_mat_id.mmvq /
+// Routed IQ2_XXS, Q2_K, and unfused MXFP4: upstream ggml.mul_mat_id.mmvq /
 // ggml.mul_mat_id_glu.mmvq_fused (mul_mat_vec_q_moe, 1 warp / 32 lanes per row
 // for all tokens >= 1 under GGML_LLMP) and llmp.vecq.experts /
 // llmp.vecq.experts_glu (kWarpRows=true variants 3/4/8/9, 1 warp / 32 lanes per
@@ -8403,9 +8487,11 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
   const auto* input = Operand(q, glu ? 2 : 1);
   const auto* ids = Operand(q, glu ? 3 : 2);
   const auto* output = Operand(q, ex::kOutputOperand);
+  const bool mxfp4_plain = !glu && weight != nullptr && weight->encoding == Encoding::kMxfp4;
   if (!weight || !input || !ids || !output || q.k == 0 || q.k > INT32_MAX - 511 || q.k % 32 != 0 ||
       q.rows == 0 || weight->layout != Layout::kGgmlBlocks ||
-      (weight->encoding != Encoding::kIQ2_XXS && weight->encoding != Encoding::kQ2_K) ||
+      (weight->encoding != Encoding::kIQ2_XXS && weight->encoding != Encoding::kQ2_K &&
+       !mxfp4_plain) ||
       weight->ne[0] != q.k || weight->ne[1] != q.n || weight->ne[2] == 0 || weight->ne[3] != 1 ||
       ids->encoding != Encoding::kI32 || ids->layout != Layout::kDense || ids->ne[0] == 0 ||
       ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || input->ne[0] != q.k ||
@@ -8976,6 +9062,14 @@ const std::array kEntries = {
           "; fused strictly-FP32 Householder-N GDP recurrence"},
     Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
           "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
+    Entry{kClampedRelu2Name,
+          Cap(F(FusedKind::kClampedRelu2), kL2ClipRules, &AcceptsClampedRelu2, true),
+          "; fused tanh-clamped squared-ReLU max(0, BF16(c * tanh(x / c)))^2 over packed F32"},
+    Entry{kWideReadNormName,
+          Cap(F(FusedKind::kWideReadNorm), kWideReadNormRules, &AcceptsWideReadNorm, true),
+          "; fused multi-stream wide residual read + RMSNorm (optional dual shortcut output)"},
+    Entry{kWideWriteName, Cap(F(FusedKind::kWideWrite), kWideWriteRules, &AcceptsWideWrite, true),
+          "; fused multi-stream wide residual write (in-place safe)"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
           "; fused causal depthwise short convolution with optional dynamic per-head taps, "
           "residual add, scale, optional addend, and in-place history updates for 1..6 owners"},

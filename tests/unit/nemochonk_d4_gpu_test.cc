@@ -47,6 +47,7 @@
 #include "kernels/ggml/dsa_ops.h"
 #include "kernels/ggml/gdp_householder.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/reference/exec.h"
 #include "spec/spec.h"
 
@@ -903,6 +904,674 @@ TEST(NemoChonkD4Gpu, LoweredDsaBf16KvFp8IndexerCrossing2048) {
       EXPECT_GT(uniform_err, 5e-4F) << "softmax Q*K sensitivity too small to distinguish uniform";
     }
     EXPECT_LT(max_err, 5e-5F) << "DSA GPU output diverged from independent FP32 reference";
+  }
+}
+
+TEST(NemoChonkD4Gpu, LoweredClampedRelu2AndWideResidualMatchCpuFp64Reference) {
+  namespace co = llmp::components;
+  namespace tg_ns = llmp::components::test_gpu;
+  namespace kg = llmp::kernels::ggml;
+  namespace kn = llmp::kernels;
+  namespace pl = llmp::planner;
+  namespace ex = llmp::execution;
+
+  auto& env = tg_ns::CatalogGpuEnvironment::Instance();
+  const ex::Registry& registry = env.registry();
+  const auto facts = QueryDeviceFacts(env.launch());
+  const auto choices = kg::DeviceChoicesOf(env.launch());
+
+  auto run_graph = [&](const ir::Graph& graph,
+                       const std::vector<std::pair<ir::TensorId, std::vector<float>>>& inputs,
+                       std::uint32_t rows, std::string_view expected_pattern,
+                       std::string_view expected_impl) -> std::vector<std::vector<float>> {
+    tg_ns::DeviceBufferScope mem{env.execution(), env.stream(), {}};
+    auto cloned = graph.Clone();
+    EXPECT_TRUE(cloned.has_value()) << cloned.error().detail;
+    co::StepGraph step{
+        .graph = std::move(*cloned),
+        .inputs = {},
+        .weights = {},
+        .state = {},
+        .logits = {},
+        .greedy = {},
+        .sampled = {},
+        .features = {},
+        .confidence = {},
+        .hidden = {},
+        .saves = {},
+        .owner_products = {},
+    };
+    std::vector<ir::TensorId> staged;
+    for (const auto& [tid, _] : inputs) {
+      step.inputs.push_back({.tensor = tid, .kind = co::InputKind::kFeatures});
+      staged.push_back(tid);
+    }
+    pl::StepShape shape{};
+    shape.phase = rows > 1 ? pl::Phase::kPrefill : pl::Phase::kDecode;
+    shape.read_align = 256;
+    shape.segments.push_back({.slot = 0,
+                              .rows = rows,
+                              .past = 0,
+                              .read_cells = 0,
+                              .outputs = rows,
+                              .group = 0,
+                              .want_head = false,
+                              .greedy = false});
+
+    auto plan = pl::Plan(step.graph.Clone(), registry, facts, pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .shape = &shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    EXPECT_TRUE(plan.has_value()) << plan.error().detail;
+    if (!expected_pattern.empty()) {
+      const bool saw_pat = std::ranges::any_of(
+          plan->applied, [&](const auto& a) { return a.pattern == expected_pattern; });
+      EXPECT_TRUE(saw_pat) << "missing planner pattern " << expected_pattern;
+    }
+
+    kn::Addresses measure_addrs;
+    measure_addrs.activation_alignment = 256;
+    measure_addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    measure_addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+    auto measured = kg::LowerStep({*plan, step, shape, measure_addrs, 0}, registry, choices, {});
+    EXPECT_TRUE(measured.has_value()) << measured.error().detail;
+
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    kn::Addresses bound_addrs = measure_addrs;
+    bound_addrs.activations = mem.Allocate(act_bytes);
+    bound_addrs.activation_bytes = act_bytes;
+    auto lowered = kg::LowerStep({*plan, step, shape, bound_addrs, 0}, registry, choices, {});
+    EXPECT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    if (!expected_impl.empty()) {
+      const bool saw_impl = std::ranges::any_of(
+          lowered->plan.steps, [&](const auto& s) { return s.implementation == expected_impl; });
+      EXPECT_TRUE(saw_impl) << "missing lowered implementation " << expected_impl;
+    }
+
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      for (const auto& [tid, payload] : inputs) {
+        if (slot.tensor == tid) {
+          mem.Upload(slot.device_address, std::as_bytes(std::span(payload)));
+        }
+      }
+    }
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    EXPECT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(env.launch());
+    EXPECT_TRUE(ran.has_value()) << ran.error().detail;
+    env.Finish();
+
+    std::vector<std::vector<float>> results;
+    for (std::size_t i = 0; i < step.graph.outputs().size(); ++i) {
+      results.push_back(mem.ReadTensorValues(lowered->keep.at(i)));
+    }
+    return results;
+  };
+
+  // 1. Primitive 7-node clamped_relu2 chain fused by planner into llmp.clamped_relu2
+  //    and verified against FP64 CPU reference.
+  {
+    constexpr std::uint32_t kCols = 256;
+    constexpr std::uint32_t kRows = 7;
+    constexpr float kClamp = 16.0F;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kCols, kRows})));
+    auto u = b.Scale(x, 1.0F / kClamp);
+    u = b.Unary(u, ir::UnaryFn::kTanh);
+    u = b.Scale(u, kClamp);
+    u = b.Convert(b.Convert(u, Encoding::kBF16), Encoding::kF32);
+    const auto r = b.Unary(u, ir::UnaryFn::kRelu);
+    const auto y = b.Mul(r, r);
+    b.Output(y);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    std::mt19937 rng(20261223);
+    std::uniform_real_distribution<float> dist(-40.0F, 40.0F);
+    std::vector<float> h_x(kCols * kRows);
+    for (auto& v : h_x) v = dist(rng);
+    h_x[0] = -0.0F;
+    h_x[1] = 0.0F;
+    h_x[2] = 16.0F;
+    h_x[3] = 1000.0F;
+
+    const auto outs = run_graph(*graph, {{x, h_x}}, kRows, "clamped_relu2", kg::kClampedRelu2Name);
+    ASSERT_EQ(outs.size(), 1U);
+    ASSERT_EQ(outs[0].size(), h_x.size());
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+      const double clamped_d =
+          static_cast<double>(kClamp) * std::tanh(static_cast<double>(h_x[i]) / kClamp);
+      const double rounded_d =
+          static_cast<double>(Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(clamped_d))));
+      const double rel_d = std::max(0.0, rounded_d);
+      const double want = rel_d * rel_d;
+      EXPECT_NEAR(static_cast<double>(outs[0][i]), want, 1e-4) << "at index " << i;
+    }
+  }
+
+  // 2. Dual-output kWideReadNorm + kWideWrite lowered end-to-end and verified
+  //    against independent FP64 CPU reference.
+  {
+    constexpr std::uint32_t kW = 128;
+    constexpr std::uint32_t kS = 3;
+    constexpr std::uint32_t kR = 5;
+    constexpr float kEps = 1e-5F;
+    constexpr float kMaxForget = 0.1F;
+
+    ir::Builder b;
+    const auto res = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kS, kR})));
+    const auto rl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto nw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})));
+    const auto srl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto snw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})));
+    const auto wl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto retl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto read_outs = b.Fused(ir::FusedKind::kWideReadNorm, std::array{res, rl, nw, srl, snw},
+                                   ir::WideReadNormParams{.eps = kEps, .dual = 1});
+    const auto written1 =
+        b.Fused(ir::FusedKind::kWideWrite, std::array{res, read_outs[0], wl, retl},
+                ir::WideWriteParams{.max_forget = kMaxForget})[0];
+    // Chain a second kWideReadNorm + kWideWrite on intermediate activation `written1`
+    // (not a graph output) so WithinRoot exercises in-place buffer aliasing (`Inside`).
+    const auto mid = b.Fused(ir::FusedKind::kWideReadNorm, std::array{written1, rl, nw},
+                             ir::WideReadNormParams{.eps = kEps, .dual = 0})[0];
+    const auto written2 = b.Fused(ir::FusedKind::kWideWrite, std::array{written1, mid, wl, retl},
+                                  ir::WideWriteParams{.max_forget = kMaxForget})[0];
+    b.Output(read_outs[0]);
+    b.Output(read_outs[1]);
+    b.Output(written2);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    std::mt19937 rng(5150);
+    std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+    std::vector<float> h_res(kW * kS * kR), h_rl(kS), h_nw(kW), h_srl(kS), h_snw(kW), h_wl(kS),
+        h_retl(kS);
+    for (auto* vec : {&h_res, &h_rl, &h_nw, &h_srl, &h_snw, &h_wl, &h_retl}) {
+      for (auto& v : *vec) v = dist(rng);
+    }
+
+    const auto outs = run_graph(*graph,
+                                {{res, h_res},
+                                 {rl, h_rl},
+                                 {nw, h_nw},
+                                 {srl, h_srl},
+                                 {snw, h_snw},
+                                 {wl, h_wl},
+                                 {retl, h_retl}},
+                                kR, "", kg::kWideReadNormName);
+    ASSERT_EQ(outs.size(), 3U);
+
+    auto round_bf16_d = [](double v) {
+      return static_cast<double>(Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(v))));
+    };
+    auto ref_read_from = [&](const std::vector<float>& src_res, const std::vector<float>& logits,
+                             const std::vector<float>& norm_w) {
+      std::vector<double> alpha(kS);
+      for (std::uint32_t s = 0; s < kS; ++s) {
+        alpha[s] = round_bf16_d(1.0 / (1.0 + std::exp(-static_cast<double>(logits[s]))));
+      }
+      std::vector<double> y(kW * kR);
+      for (std::uint32_t r = 0; r < kR; ++r) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < kW; ++i) {
+          double acc = 0.0;
+          for (std::uint32_t s = 0; s < kS; ++s) {
+            acc += alpha[s] * static_cast<double>(src_res[(((r * kS) + s) * kW) + i]);
+          }
+          const double m = round_bf16_d(acc);
+          y[(r * kW) + i] = m;
+          ss += m * m;
+        }
+        const double inv = 1.0 / std::sqrt((ss / kW) + static_cast<double>(kEps));
+        for (std::uint32_t i = 0; i < kW; ++i) {
+          y[(r * kW) + i] *= inv * static_cast<double>(norm_w[i]);
+        }
+      }
+      return y;
+    };
+    auto ref_write = [&](const std::vector<float>& src_res, const std::vector<double>& blk_out) {
+      std::vector<float> next(src_res.size());
+      for (std::uint32_t r = 0; r < kR; ++r) {
+        for (std::uint32_t s = 0; s < kS; ++s) {
+          const double w = 2.0 / (1.0 + std::exp(-static_cast<double>(h_wl[s])));
+          const double rho = 1.0 - (static_cast<double>(kMaxForget) /
+                                    (1.0 + std::exp(static_cast<double>(h_retl[s]))));
+          for (std::uint32_t i = 0; i < kW; ++i) {
+            const std::size_t idx = (((r * kS) + s) * kW) + i;
+            next[idx] = static_cast<float>(round_bf16_d((rho * static_cast<double>(src_res[idx])) +
+                                                        (w * blk_out[(r * kW) + i])));
+          }
+        }
+      }
+      return next;
+    };
+    const auto want_main = ref_read_from(h_res, h_rl, h_nw);
+    const auto want_sc = ref_read_from(h_res, h_srl, h_snw);
+    const auto want_w1 = ref_write(h_res, want_main);
+    const auto want_mid = ref_read_from(want_w1, h_rl, h_nw);
+    const auto want_w2 = ref_write(want_w1, want_mid);
+    for (std::size_t i = 0; i < want_main.size(); ++i) {
+      EXPECT_NEAR(static_cast<double>(outs[0][i]), want_main[i], 1e-4);
+      EXPECT_NEAR(static_cast<double>(outs[1][i]), want_sc[i], 1e-4);
+    }
+    for (std::size_t idx = 0; idx < want_w2.size(); ++idx) {
+      EXPECT_NEAR(outs[2][idx], want_w2[idx], 2e-4F);
+    }
+  }
+
+  // 3. Large NemoChonk full width (kW=3072, Vec4Reg), non-multiple-of-4 scalar
+  //    fallback (kW=130, WideReadNormKernel + WideWriteKernel), and multi-row
+  //    CTA loop (rows=65600 > 65535, exercising inter-iteration __syncthreads()
+  //    barrier in both Vec4Reg and scalar paths) with in-place kWideWrite.
+  struct WideShapeCase {
+    std::uint32_t w;
+    std::uint32_t s;
+    std::uint32_t r;
+  };
+  for (const auto [kW, kS, kR] : std::array<WideShapeCase, 4>{
+           WideShapeCase{3072, 3, 4},
+           WideShapeCase{130, 3, 3},
+           WideShapeCase{16, 3, 65600},
+           WideShapeCase{18, 3, 65600},
+       }) {
+    SCOPED_TRACE(std::format("wide w={} s={} r={}", kW, kS, kR));
+    constexpr float kEps = 1e-5F;
+    constexpr float kMaxForget = 0.1F;
+
+    ir::Builder b;
+    const auto res = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kS, kR})));
+    const auto rl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto nw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})));
+    const auto srl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto snw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})));
+    const auto wl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto retl = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kS})));
+    const auto read_outs = b.Fused(ir::FusedKind::kWideReadNorm, std::array{res, rl, nw, srl, snw},
+                                   ir::WideReadNormParams{.eps = kEps, .dual = 1});
+    const auto w1 = b.Fused(ir::FusedKind::kWideWrite, std::array{res, read_outs[0], wl, retl},
+                            ir::WideWriteParams{.max_forget = kMaxForget})[0];
+    const auto mid = b.Fused(ir::FusedKind::kWideReadNorm, std::array{w1, rl, nw},
+                             ir::WideReadNormParams{.eps = kEps, .dual = 0})[0];
+    const auto w2 = b.Fused(ir::FusedKind::kWideWrite, std::array{w1, mid, wl, retl},
+                            ir::WideWriteParams{.max_forget = kMaxForget})[0];
+    b.Output(read_outs[0]);
+    b.Output(read_outs[1]);
+    b.Output(w2);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    std::mt19937 rng(7777U + kW + kR);
+    std::uniform_real_distribution<float> dist(-1.5F, 1.5F);
+    std::vector<float> h_res(static_cast<std::size_t>(kW) * kS * kR);
+    std::vector<float> h_rl(kS), h_nw(kW), h_srl(kS), h_snw(kW), h_wl(kS), h_retl(kS);
+    for (auto& v : h_res) v = dist(rng);
+    for (auto* vec : {&h_rl, &h_nw, &h_srl, &h_snw, &h_wl, &h_retl}) {
+      for (auto& v : *vec) v = dist(rng);
+    }
+
+    const auto outs = run_graph(*graph,
+                                {{res, h_res},
+                                 {rl, h_rl},
+                                 {nw, h_nw},
+                                 {srl, h_srl},
+                                 {snw, h_snw},
+                                 {wl, h_wl},
+                                 {retl, h_retl}},
+                                kR, "", kg::kWideReadNormName);
+    ASSERT_EQ(outs.size(), 3U);
+
+    auto round_bf16_d = [](double v) {
+      return static_cast<double>(Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(v))));
+    };
+    std::vector<double> alpha_m(kS), alpha_s(kS), w_gate(kS), rho_gate(kS);
+    for (std::uint32_t s = 0; s < kS; ++s) {
+      alpha_m[s] = round_bf16_d(1.0 / (1.0 + std::exp(-static_cast<double>(h_rl[s]))));
+      alpha_s[s] = round_bf16_d(1.0 / (1.0 + std::exp(-static_cast<double>(h_srl[s]))));
+      w_gate[s] = 2.0 / (1.0 + std::exp(-static_cast<double>(h_wl[s])));
+      rho_gate[s] = 1.0 - (static_cast<double>(kMaxForget) /
+                           (1.0 + std::exp(static_cast<double>(h_retl[s]))));
+    }
+    // Check first 8 rows and last 8 rows (covering second grid-stride wave rows >= 65535).
+    std::vector<std::uint32_t> check_rows;
+    for (std::uint32_t r = 0; r < std::min<std::uint32_t>(kR, 8U); ++r) check_rows.push_back(r);
+    for (std::uint32_t r = (kR > 8U ? kR - 8U : 8U); r < kR; ++r) check_rows.push_back(r);
+    for (const std::uint32_t r : check_rows) {
+      const auto bf16_ulp = [](double v) {
+        return std::ldexp(1.0, std::ilogb(std::max(std::abs(v), 1e-6)) - 7);
+      };
+      std::vector<double> am_raw(kW), as_raw(kW), m0(kW), ms0(kW);
+      double ss_m = 0.0, ss_s = 0.0;
+      for (std::uint32_t i = 0; i < kW; ++i) {
+        double am = 0.0, as = 0.0;
+        for (std::uint32_t s = 0; s < kS; ++s) {
+          const double rv =
+              static_cast<double>(h_res[(((static_cast<std::size_t>(r) * kS) + s) * kW) + i]);
+          am += alpha_m[s] * rv;
+          as += alpha_s[s] * rv;
+        }
+        am_raw[i] = am;
+        as_raw[i] = as;
+        m0[i] = round_bf16_d(am);
+        ms0[i] = round_bf16_d(as);
+        ss_m += m0[i] * m0[i];
+        ss_s += ms0[i] * ms0[i];
+      }
+      const double inv_m = 1.0 / std::sqrt((ss_m / kW) + static_cast<double>(kEps));
+      const double inv_s = 1.0 / std::sqrt((ss_s / kW) + static_cast<double>(kEps));
+      std::vector<float> w1_row(static_cast<std::size_t>(kW) * kS);
+      for (std::uint32_t i = 0; i < kW; ++i) {
+        const double out_m = m0[i] * inv_m * static_cast<double>(h_nw[i]);
+        const double out_s = ms0[i] * inv_s * static_cast<double>(h_snw[i]);
+        const double tol_m = (1.05 * bf16_ulp(am_raw[i]) * inv_m * std::abs(h_nw[i])) + 2e-4;
+        const double tol_s = (1.05 * bf16_ulp(as_raw[i]) * inv_s * std::abs(h_snw[i])) + 2e-4;
+        EXPECT_NEAR(static_cast<double>(outs[0][(static_cast<std::size_t>(r) * kW) + i]), out_m,
+                    tol_m);
+        EXPECT_NEAR(static_cast<double>(outs[1][(static_cast<std::size_t>(r) * kW) + i]), out_s,
+                    tol_s);
+        for (std::uint32_t s = 0; s < kS; ++s) {
+          const double rv =
+              static_cast<double>(h_res[(((static_cast<std::size_t>(r) * kS) + s) * kW) + i]);
+          w1_row[(s * kW) + i] =
+              static_cast<float>(round_bf16_d((rho_gate[s] * rv) + (w_gate[s] * out_m)));
+        }
+      }
+      std::vector<double> am1_raw(kW), m1(kW);
+      double ss_m1 = 0.0;
+      for (std::uint32_t i = 0; i < kW; ++i) {
+        double am = 0.0;
+        for (std::uint32_t s = 0; s < kS; ++s)
+          am += alpha_m[s] * static_cast<double>(w1_row[(s * kW) + i]);
+        am1_raw[i] = am;
+        m1[i] = round_bf16_d(am);
+        ss_m1 += m1[i] * m1[i];
+      }
+      const double inv_m1 = 1.0 / std::sqrt((ss_m1 / kW) + static_cast<double>(kEps));
+      for (std::uint32_t s = 0; s < kS; ++s) {
+        for (std::uint32_t i = 0; i < kW; ++i) {
+          const double out_mid = m1[i] * inv_m1 * static_cast<double>(h_nw[i]);
+          const double pre_bf16 =
+              (rho_gate[s] * static_cast<double>(w1_row[(s * kW) + i])) + (w_gate[s] * out_mid);
+          const double w1_step = bf16_ulp(static_cast<double>(w1_row[(s * kW) + i]));
+          const double m1_step = bf16_ulp(am1_raw[i]) * inv_m1 * std::abs(h_nw[i]);
+          const double tol_w2 =
+              (1.05 * bf16_ulp(pre_bf16)) + (std::abs(rho_gate[s]) * w1_step) +
+              (std::abs(w_gate[s]) * (m1_step + (w1_step * inv_m1 * std::abs(h_nw[i])))) + 5e-4;
+          const std::size_t idx = (((static_cast<std::size_t>(r) * kS) + s) * kW) + i;
+          EXPECT_NEAR(static_cast<double>(outs[2][idx]), pre_bf16, tol_w2);
+        }
+      }
+    }
+  }
+
+  // 4. Lowered Relu2Mxfp8Quantize fusion vs unaligned F32 offset-view fallback.
+  //    Keep `flat_in` live as a second output so activation placement keeps `prep` disjoint from
+  //    `flat_in` (letting `llmp.relu2.mxfp8_quantize` fire whenever `x_view` is 16-byte aligned).
+  std::vector<std::uint8_t> aligned_codes;
+  std::vector<std::uint8_t> aligned_scales;
+  for (const bool unaligned_view : {false, true}) {
+    SCOPED_TRACE(std::format("unaligned_view={}", unaligned_view));
+    constexpr std::uint32_t kCols = 128;
+    constexpr std::uint32_t kRows = 5;
+    constexpr float kClamp = 16.0F;
+
+    ir::Builder b2;
+    const std::uint32_t total_floats = (kCols * kRows) + (unaligned_view ? 1U : 0U);
+    const auto flat_in = b2.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({total_floats})));
+    const auto x_view =
+        unaligned_view ? b2.View(flat_in, ir::ShapeOf({kCols, kRows}),
+                                 {sizeof(float), kCols * sizeof(float),
+                                  kCols * kRows * sizeof(float), kCols * kRows * sizeof(float)},
+                                 sizeof(float))
+                       : b2.Reshape(flat_in, ir::ShapeOf({kCols, kRows}));
+    const auto act = b2.Fused(ir::FusedKind::kClampedRelu2, std::array{x_view},
+                              ir::ClampedRelu2Params{.clamp_scale = kClamp})[0];
+    const auto prep = b2.Prepare(act, Encoding::kMxfp8, format::Layout::kScaleAtoms);
+    b2.Output(prep);
+    b2.Output(flat_in);
+    auto graph = std::move(b2).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    tg_ns::DeviceBufferScope mem{env.execution(), env.stream(), {}};
+    auto cloned = graph->Clone();
+    ASSERT_TRUE(cloned.has_value());
+    co::StepGraph step{
+        .graph = std::move(*cloned),
+        .inputs = {{.tensor = flat_in, .kind = co::InputKind::kFeatures}},
+        .weights = {},
+        .state = {},
+        .logits = {},
+        .greedy = {},
+        .sampled = {},
+        .features = {},
+        .confidence = {},
+        .hidden = {},
+        .saves = {},
+        .owner_products = {},
+    };
+    const std::vector<ir::TensorId> staged{flat_in};
+    pl::StepShape shape{};
+    shape.phase = pl::Phase::kPrefill;
+    shape.read_align = 256;
+    shape.segments.push_back({.slot = 0, .rows = kRows, .outputs = kRows});
+    auto plan = pl::Plan(step.graph.Clone(), registry, facts, pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .shape = &shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    kn::Addresses measure_addrs;
+    measure_addrs.activation_alignment = 256;
+    measure_addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    measure_addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+    auto measured = kg::LowerStep({*plan, step, shape, measure_addrs, 0}, registry, choices, {});
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    kn::Addresses bound_addrs = measure_addrs;
+    bound_addrs.activations = mem.Allocate(act_bytes);
+    bound_addrs.activation_bytes = act_bytes;
+    auto lowered = kg::LowerStep({*plan, step, shape, bound_addrs, 0}, registry, choices, {});
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    const bool saw_fused = std::ranges::any_of(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kRelu2Mxfp8QuantizeName;
+    });
+    EXPECT_EQ(saw_fused, !unaligned_view);
+
+    std::mt19937 rng(9911);
+    std::uniform_real_distribution<float> dist(-24.0F, 24.0F);
+    std::vector<float> h_flat(total_floats, 0.0F);
+    for (std::size_t i = 0; i < kCols * kRows; ++i) {
+      h_flat[i + (unaligned_view ? 1U : 0U)] = dist(rng);
+    }
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      if (slot.tensor == flat_in) mem.Upload(slot.device_address, std::as_bytes(std::span(h_flat)));
+    }
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(env.launch());
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    env.Finish();
+
+    const ggml_tensor* out_t = lowered->keep.at(0);
+    std::vector<std::uint8_t> out_bytes(ggml_nbytes(out_t));
+    ASSERT_EQ(cudaMemcpy(out_bytes.data(), out_t->data, out_bytes.size(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const kg::mxfp8::RowsLayout layout{.k = kCols, .rows = kRows};
+    ASSERT_EQ(out_bytes.size(), layout.bytes());
+    std::vector<std::uint8_t> codes(out_bytes.begin(),
+                                    out_bytes.begin() + static_cast<std::ptrdiff_t>(kCols * kRows));
+    std::vector<std::uint8_t> scales(
+        out_bytes.begin() + static_cast<std::ptrdiff_t>(layout.scales()), out_bytes.end());
+    if (!unaligned_view) {
+      aligned_codes = std::move(codes);
+      aligned_scales = std::move(scales);
+    } else {
+      EXPECT_EQ(codes, aligned_codes);
+      EXPECT_EQ(scales, aligned_scales);
+    }
+  }
+}
+
+TEST(NemoChonkD4Gpu, LoweredMxfp4MoeRelu2Q8HandlesCompactExpertsOffWithoutNullReadsDeref) {
+  namespace co = llmp::components;
+  namespace tg_ns = llmp::components::test_gpu;
+  namespace kg = llmp::kernels::ggml;
+  namespace kn = llmp::kernels;
+  namespace pl = llmp::planner;
+  namespace ex = llmp::execution;
+
+  auto& env = tg_ns::CatalogGpuEnvironment::Instance();
+  const ex::Registry& registry = env.registry();
+  const auto facts = QueryDeviceFacts(env.launch());
+  const auto choices = kg::DeviceChoicesOf(env.launch());
+
+  constexpr std::uint32_t kIn = 128;
+  constexpr std::uint32_t kHid = 128;
+  constexpr std::uint32_t kExp = 4;
+  constexpr std::uint32_t kUsed = 2;
+  constexpr std::uint32_t kRows = 64;
+
+  ir::Builder b;
+  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kIn, 1, kRows})));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
+  const auto w_up = b.Weight(format::TensorFormat{.encoding = Encoding::kMxfp4,
+                                                  .layout = format::Layout::kGgmlBlocks,
+                                                  .shape = ir::ShapeOf({kIn, kHid, kExp})},
+                             ir::WeightRef{.component = 0, .role = 0});
+  const auto w_down = b.Weight(format::TensorFormat{.encoding = Encoding::kMxfp4,
+                                                    .layout = format::Layout::kGgmlBlocks,
+                                                    .shape = ir::ShapeOf({kHid, kIn, kExp})},
+                               ir::WeightRef{.component = 0, .role = 1});
+  const auto up = b.MatMulId(w_up, x, ids);
+  const auto act = b.Fused(ir::FusedKind::kClampedRelu2, std::array{up},
+                           ir::ClampedRelu2Params{.clamp_scale = 16.0F})[0];
+  const auto down = b.MatMulId(w_down, act, ids);
+  b.Output(down);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+  std::vector<std::uint8_t> up_bytes(static_cast<std::size_t>(kIn / 32) * 17U * kHid * kExp, 0);
+  std::vector<std::uint8_t> down_bytes(static_cast<std::size_t>(kHid / 32) * 17U * kIn * kExp, 0);
+  for (std::size_t blk = 0; blk < up_bytes.size() / 17U; ++blk) {
+    up_bytes[blk * 17U] = 126U;  // scale 0.5
+    for (std::size_t j = 1; j < 17U; ++j)
+      up_bytes[blk * 17U + j] = static_cast<std::uint8_t>((blk + j) & 0x33U);
+  }
+  for (std::size_t blk = 0; blk < down_bytes.size() / 17U; ++blk) {
+    down_bytes[blk * 17U] = 126U;
+    for (std::size_t j = 1; j < 17U; ++j)
+      down_bytes[blk * 17U + j] = static_cast<std::uint8_t>((blk * 3U + j) & 0x33U);
+  }
+  std::vector<float> h_x(static_cast<std::size_t>(kIn) * kRows);
+  for (std::size_t i = 0; i < h_x.size(); ++i)
+    h_x[i] = std::sin(static_cast<float>(i) * 0.13F) * 2.0F;
+  std::vector<std::int32_t> h_ids(static_cast<std::size_t>(kUsed) * kRows);
+  for (std::size_t r = 0; r < kRows; ++r) {
+    h_ids[r * kUsed + 0] = static_cast<std::int32_t>(r % kExp);
+    h_ids[r * kUsed + 1] = static_cast<std::int32_t>((r + 1U) % kExp);
+  }
+
+  auto run_with_policy = [&](bool compact_experts, bool mxfp8_act, bool expect_fused) {
+    tg_ns::DeviceBufferScope mem{env.execution(), env.stream(), {}};
+    auto cloned = graph->Clone();
+    EXPECT_TRUE(cloned.has_value());
+    co::StepGraph step{
+        .graph = std::move(*cloned),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                   {.tensor = ids, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w_up,
+                     .ref = {.component = 0, .role = 0},
+                     .parts = {{"up", format::PartRole::kData}}},
+                    {.tensor = w_down,
+                     .ref = {.component = 0, .role = 1},
+                     .parts = {{"down", format::PartRole::kData}}}},
+        .state = {},
+        .logits = {},
+        .greedy = {},
+        .sampled = {},
+        .features = {},
+        .confidence = {},
+        .hidden = {},
+        .saves = {},
+        .owner_products = {},
+    };
+    const std::vector<ir::TensorId> staged{x, ids};
+    pl::StepShape shape{};
+    shape.phase = pl::Phase::kPrefill;
+    shape.read_align = 256;
+    shape.segments.push_back({.slot = 0, .rows = kRows, .outputs = kRows});
+    pl::Policy pol{};
+    pol.products.compact_experts = compact_experts;
+    pol.products.pair_glu = expect_fused;
+    pol.products.pair_glu_q8 = expect_fused;
+    pol.products.mxfp8_activations = mxfp8_act;
+
+    auto plan = pl::Plan(step.graph.Clone(), registry, facts, pol,
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .shape = &shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    EXPECT_TRUE(plan.has_value()) << plan.error().detail;
+
+    const std::uint64_t d_wup = mem.Allocate(up_bytes.size());
+    const std::uint64_t d_wdown = mem.Allocate(down_bytes.size());
+    mem.Upload(d_wup, std::as_bytes(std::span(up_bytes)));
+    mem.Upload(d_wdown, std::as_bytes(std::span(down_bytes)));
+
+    kn::Addresses measure_addrs;
+    measure_addrs.activation_alignment = 256;
+    measure_addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    measure_addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+    measure_addrs.weight = [&](const ir::WeightRef& ref, format::PartRole) -> std::uint64_t {
+      return ref.role == 0 ? d_wup : d_wdown;
+    };
+    auto measured = kg::LowerStep({*plan, step, shape, measure_addrs, 0}, registry, choices, {});
+    EXPECT_TRUE(measured.has_value()) << measured.error().detail;
+
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    kn::Addresses bound_addrs = measure_addrs;
+    bound_addrs.activations = mem.Allocate(act_bytes);
+    bound_addrs.activation_bytes = act_bytes;
+    auto lowered = kg::LowerStep({*plan, step, shape, bound_addrs, 0}, registry, choices, {});
+    EXPECT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    if (expect_fused && kg::mxfp8::Available()) {
+      const bool saw_relu2_q8 = std::ranges::any_of(lowered->plan.steps, [](const auto& s) {
+        return s.implementation == kg::kMulMatIdQCompactRelu2Q8;
+      });
+      EXPECT_TRUE(saw_relu2_q8);
+    }
+
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      if (slot.tensor == x) mem.Upload(slot.device_address, std::as_bytes(std::span(h_x)));
+      if (slot.tensor == ids) mem.Upload(slot.device_address, std::as_bytes(std::span(h_ids)));
+    }
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    EXPECT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(env.launch());
+    EXPECT_TRUE(ran.has_value()) << ran.error().detail;
+    env.Finish();
+    return mem.ReadTensorValues(lowered->keep.at(0));
+  };
+
+  // Exercises P0 path: compact_experts=false && mxfp8_activations=true must lazily emplace `reads`.
+  const auto fused_no_compact = run_with_policy(false, true, true);
+  const auto unfused_ref = run_with_policy(false, true, false);
+  ASSERT_EQ(fused_no_compact.size(), unfused_ref.size());
+  for (std::size_t i = 0; i < unfused_ref.size(); ++i) {
+    EXPECT_NEAR(fused_no_compact[i], unfused_ref[i], 1e-4F) << "at index " << i;
   }
 }
 

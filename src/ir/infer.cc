@@ -2488,6 +2488,38 @@ Checked ValidateGatedShortConv(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateClampedRelu2(const Ctx& c) {
+  const auto p = c.params<ClampedRelu2Params>();
+  if (!Finite(p.clamp_scale) || p.clamp_scale < 0.0f) {
+    return Fail(GraphError::kParams, c, "clamped_relu2 requires finite clamp_scale >= 0");
+  }
+  return {};
+}
+Checked ValidateWideReadNorm(const Ctx& c) {
+  LLMP_TRY(Bool(c, 4));
+  LLMP_TRY(Zero(c, 5, 3));
+  const auto p = c.params<WideReadNormParams>();
+  if (!Finite(p.eps) || p.eps <= 0.0f) {
+    return Fail(GraphError::kParams, c, "wide_read_norm requires finite eps > 0");
+  }
+  const std::size_t want = p.dual != 0 ? 5U : 3U;
+  if (c.count() != want) {
+    return Fail(GraphError::kArity, c, "wide_read_norm source count must match dual flag");
+  }
+  for (std::size_t i = 0; i < want; ++i) {
+    if (c.src(i) == nullptr) {
+      return Fail(GraphError::kArity, c, "wide_read_norm source must be present");
+    }
+  }
+  return {};
+}
+Checked ValidateWideWrite(const Ctx& c) {
+  const auto p = c.params<WideWriteParams>();
+  if (!Finite(p.max_forget) || p.max_forget < 0.0f || p.max_forget > 1.0f) {
+    return Fail(GraphError::kParams, c, "wide_write requires finite max_forget in [0, 1]");
+  }
+  return {};
+}
 Checked ValidateDynamicConv(const Ctx& c) {
   const auto p = c.params<DynamicConvParams>();
   if (p.side > 1 || p.taps == 0 || p.group == 0 || p.seg_rows == 0) {

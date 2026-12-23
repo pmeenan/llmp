@@ -17464,16 +17464,19 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
         // Standalone MulMatBf16Vec routes k >= 1024, n >= 256 to the 32-lane
         // warp kernel on PDL GPUs or when n >= 32 * nsm on non-PDL GPUs, and
         // otherwise to the 128/256-thread block kernel. MulMatBf16Siblings uses
-        // the 32-lane warp kernel whenever every sibling has n >= 256 and
-        // k >= 1024. They are bit-exact whenever both pick the same reduction
-        // tree, and match within FP32 tolerance when their reduction trees
-        // differ.
-        const bool all_large_n =
-            sc.k >= 1024 && std::ranges::all_of(sc.ns, [](std::int64_t n) { return n >= 256; });
+        // the 32-lane warp kernel whenever k >= 1024 and either every sibling
+        // has n >= 256 or total_rows >= 32 * nsm. They are bit-exact whenever
+        // both pick the same reduction tree, and match within FP32 tolerance
+        // when their reduction trees differ.
+        std::int64_t total_rows = 0;
+        for (const std::int64_t ni : sc.ns) total_rows += ni;
+        const bool siblings_uses_warp =
+            sc.k >= 1024 && (std::ranges::all_of(sc.ns, [](std::int64_t n) { return n >= 256; }) ||
+                             total_rows >= static_cast<std::int64_t>(32) * nsm);
         const bool standalone_uses_warp =
             sc.k >= 1024 && sc.ns[i] >= 256 &&
             (has_pdl || sc.ns[i] >= static_cast<std::int64_t>(32) * nsm);
-        if (standalone_uses_warp != all_large_n) {
+        if (standalone_uses_warp != siblings_uses_warp) {
           for (std::size_t j = 0; j < got.size(); ++j) {
             ASSERT_TRUE(std::isfinite(got[j]) && std::isfinite(want[j]))
                 << "non-finite case=" << ci << " sibling=" << i << " j=" << j;
@@ -20612,6 +20615,227 @@ TEST_F(GgmlExtOpsTest, DFlash2Bf16SwiGluIntermediatesRows32AccuracyMatchesFp64) 
       nmse, cos_sim, max_abs);
   EXPECT_LE(nmse, 1e-4);
   EXPECT_GE(cos_sim, 0.9999);
+}
+
+TEST_F(GgmlExtOpsTest, Relu2Mxfp8QuantizeMxfp4MmaRelu2Q8AndRoutedMxfp4ExactBounds) {
+  // 1. Direct RunRelu2Mxfp8Quantize parity (ClampedRelu2 with cs=16.0, cs=0.0, and Relu2)
+  //    plus unaligned 4-byte offset view rejection (both unbound and bound) vs 16-byte acceptance.
+  {
+    constexpr std::int64_t kCols = 128;
+    constexpr std::int64_t kRows = 5;
+    const auto x_vals = Uniform(9101, static_cast<std::size_t>(kCols * kRows), -24.0F, 24.0F);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCols, kRows), x_vals);
+
+    for (const int mode : {0, 1, 2}) {
+      SCOPED_TRACE(std::format("relu2_mxfp8 mode={}", mode));
+      ggml_tensor* act_fused = mode == 0   ? Place(kg::ClampedRelu2(c(), tx, 16.0F))
+                               : mode == 1 ? Place(kg::ClampedRelu2(c(), tx, 0.0F))
+                                           : Place(kg::Relu2(c(), tx));
+      ggml_tensor* q_fused = Place(kg::Mxfp8Quantize(c(), act_fused));
+      ASSERT_TRUE(kg::Relu2Mxfp8QuantizeFits(act_fused, q_fused));
+      ASSERT_TRUE(kg::CheckRelu2Mxfp8Quantize(act_fused, q_fused).has_value());
+      Launched(kg::RunRelu2Mxfp8Quantize(launch(), act_fused, q_fused), "fused relu2_mxfp8");
+
+      ggml_tensor* act_ref = mode == 0   ? Place(kg::ClampedRelu2(c(), tx, 16.0F))
+                             : mode == 1 ? Place(kg::ClampedRelu2(c(), tx, 0.0F))
+                                         : Place(kg::Relu2(c(), tx));
+      ggml_tensor* q_ref = Place(kg::Mxfp8Quantize(c(), act_ref));
+      if (mode == 2) {
+        Launched(kg::RunRelu2(launch(), act_ref), "unfused relu2");
+      } else {
+        Launched(kg::RunClampedRelu2(launch(), act_ref), "unfused clamped_relu2");
+      }
+      Launched(kg::RunMxfp8Quantize(launch(), q_ref), "unfused mxfp8_quantize");
+      ExpectSameBytes(Download<std::uint8_t>(q_fused), Download<std::uint8_t>(q_ref),
+                      "Relu2Mxfp8Quantize bit-exact vs unfused");
+    }
+
+    // Unbound and bound view alignment checks for Relu2Mxfp8QuantizeFits.
+    ggml_tensor* base_unbound = ggml_new_tensor_1d(c(), GGML_TYPE_F32, (kCols * kRows) + 8);
+    ggml_tensor* view_unaligned_unbound = ggml_view_2d(
+        c(), base_unbound, kCols, kRows, static_cast<std::size_t>(kCols) * sizeof(float), 4);
+    ggml_tensor* act_unaligned_u = kg::ClampedRelu2(c(), view_unaligned_unbound, 16.0F);
+    ggml_tensor* q_unaligned_u = kg::Mxfp8Quantize(c(), act_unaligned_u);
+    EXPECT_FALSE(kg::Relu2Mxfp8QuantizeFits(act_unaligned_u, q_unaligned_u));
+
+    ggml_tensor* view_aligned_unbound = ggml_view_2d(
+        c(), base_unbound, kCols, kRows, static_cast<std::size_t>(kCols) * sizeof(float), 16);
+    ggml_tensor* act_aligned_u = kg::ClampedRelu2(c(), view_aligned_unbound, 16.0F);
+    ggml_tensor* q_aligned_u = kg::Mxfp8Quantize(c(), act_aligned_u);
+    EXPECT_TRUE(kg::Relu2Mxfp8QuantizeFits(act_aligned_u, q_aligned_u));
+
+    ggml_tensor* base_bound =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, (kCols * kRows) + 8),
+              Uniform(9102, static_cast<std::size_t>((kCols * kRows) + 8), -10.0F, 10.0F));
+    ggml_tensor* view_unaligned_bound = ggml_view_2d(
+        c(), base_bound, kCols, kRows, static_cast<std::size_t>(kCols) * sizeof(float), 4);
+    ggml_tensor* act_unaligned_b = Place(kg::ClampedRelu2(c(), view_unaligned_bound, 16.0F));
+    ggml_tensor* q_unaligned_b = Place(kg::Mxfp8Quantize(c(), act_unaligned_b));
+    EXPECT_FALSE(kg::Relu2Mxfp8QuantizeFits(act_unaligned_b, q_unaligned_b));
+    EXPECT_FALSE(kg::CheckRelu2Mxfp8Quantize(act_unaligned_b, q_unaligned_b).has_value());
+  }
+
+  // 2. Direct MulMatIdQCompactRelu2Q8 (LaunchMxfp4Mxfp8MmaRelu2Q8) + MulMatIdQCompactPrequant
+  //    at tile-aligned (tokens=64) and unaligned tail (tokens=228) shapes vs unfused & FP64.
+  {
+    FreshArena();
+    constexpr std::int64_t kInner = 512;
+    constexpr std::int64_t kFfn = 512;
+    constexpr std::int64_t kOut = 256;
+    constexpr std::int64_t kExperts = 8;
+    constexpr std::int64_t kUsed = 2;
+
+    const auto w_up_q = Quantize(GGML_TYPE_MXFP4, kInner, kFfn * kExperts, 9201);
+    const auto w_dn_q = Quantize(GGML_TYPE_MXFP4, kFfn, kOut * kExperts, 9202);
+
+    for (const std::int64_t tokens : {std::int64_t{64}, std::int64_t{228}}) {
+      for (const bool clamped : {true, false}) {
+        FreshArena();
+        SCOPED_TRACE(std::format("mxfp4_relu2_q8 tokens={} clamped={}", tokens, clamped));
+        const auto x_vals = Uniform(static_cast<std::uint64_t>(9210 + tokens),
+                                    static_cast<std::size_t>(kInner * tokens), -1.5F, 1.5F);
+        std::vector<std::int32_t> ids_host(static_cast<std::size_t>(kUsed * tokens));
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          ids_host[static_cast<std::size_t>(t * kUsed + 0)] =
+              static_cast<std::int32_t>(t % kExperts);
+          ids_host[static_cast<std::size_t>(t * kUsed + 1)] =
+              static_cast<std::int32_t>((t * 3 + 1) % kExperts);
+        }
+
+        ggml_tensor* tw_up =
+            Place(ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kInner, kFfn, kExperts), w_up_q.bytes);
+        ggml_tensor* tw_dn =
+            Place(ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kFfn, kOut, kExperts), w_dn_q.bytes);
+        kg::MarkRowPaddingReadable(tw_up);
+        kg::MarkRowPaddingReadable(tw_dn);
+
+        ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, tokens), x_vals);
+        ggml_tensor* tids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), ids_host);
+
+        ggml_tensor* up_f = Place(ggml_mul_mat_id(c(), tw_up, tx, tids));
+        ASSERT_TRUE(ggml_prec_set_src(up_f, GGML_PREC_F8, 1));
+        ggml_tensor* act_f =
+            clamped ? Place(kg::ClampedRelu2(c(), up_f, 16.0F)) : Place(kg::Relu2(c(), up_f));
+        ggml_tensor* dn_f = Place(ggml_mul_mat_id(c(), tw_dn, act_f, tids));
+        ASSERT_TRUE(ggml_prec_set_src(dn_f, GGML_PREC_F8, 1));
+
+        if (!kg::MulMatIdQCompactRelu2Q8Supported(launch(), up_f)) {
+          EXPECT_FALSE(BlockScaledMmaDevice());
+          continue;
+        }
+        const auto scratch_up = kg::PlanMulMatIdQCompactRelu2Q8(launch(), up_f);
+        ASSERT_TRUE(scratch_up.has_value()) << scratch_up.error().detail;
+        Launched(kg::MulMatIdQCompactRelu2Q8(launch(), up_f, act_f), "MulMatIdQCompactRelu2Q8");
+        Launched(kg::MulMatIdQCompactPrequant(launch(), dn_f), "MulMatIdQCompactPrequant");
+        const auto got_fused = Download(dn_f);
+
+        ggml_tensor* up_u = Place(ggml_mul_mat_id(c(), tw_up, tx, tids));
+        ASSERT_TRUE(ggml_prec_set_src(up_u, GGML_PREC_F8, 1));
+        ggml_tensor* act_u =
+            clamped ? Place(kg::ClampedRelu2(c(), up_u, 16.0F)) : Place(kg::Relu2(c(), up_u));
+        ggml_tensor* dn_u = Place(ggml_mul_mat_id(c(), tw_dn, act_u, tids));
+        ASSERT_TRUE(ggml_prec_set_src(dn_u, GGML_PREC_F8, 1));
+
+        Launched(kg::MulMatIdQCompact(launch(), up_u), "unfused up");
+        if (clamped) {
+          Launched(kg::RunClampedRelu2(launch(), act_u), "unfused clamped_relu2");
+        } else {
+          Launched(kg::RunRelu2(launch(), act_u), "unfused relu2");
+        }
+        Launched(kg::MulMatIdQCompact(launch(), dn_u), "unfused down");
+        const auto got_unfused = Download(dn_u);
+
+        // Clamped fused epilogue multiplies by 1/c vs unfused division/FMA rounding before E4M3
+        // quantization, allowing isolated 1-code shifts (<= 1e-6 NMSE; unclamped is bit-exact).
+        std::vector<double> want_unfused_f64(got_unfused.begin(), got_unfused.end());
+        ExpectNmse(got_fused, want_unfused_f64, clamped ? 1e-6 : 1e-7,
+                   std::format("fused vs unfused tokens={} clamped={}", tokens, clamped));
+      }
+    }
+  }
+
+  // 3. Routed GGML_TYPE_MXFP4 RunVecQ on exact-byte odd-sized cudaMalloc allocations
+  //    (153B = 9 * 17B and 459B = 27 * 17B, zero trailing slack) + bit-exact token invariance.
+  {
+    FreshArena();
+    constexpr std::int64_t kRowsOut = 3;
+    constexpr std::int64_t kExperts = 3;
+    constexpr std::int64_t kUsed = 2;
+
+    for (const std::int64_t kInner : {std::int64_t{32}, std::int64_t{96}}) {
+      SCOPED_TRACE(std::format("routed_mxfp4_exact kInner={}", kInner));
+      const auto w_q = Quantize(GGML_TYPE_MXFP4, kInner, kRowsOut * kExperts,
+                                static_cast<std::uint64_t>(9300 + kInner));
+      ggml_tensor* tw = ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kInner, kRowsOut, kExperts);
+      const std::size_t exact_bytes = ggml_nbytes(tw);
+      ASSERT_EQ(exact_bytes, static_cast<std::size_t>((kInner / 32) * 17 * kRowsOut * kExperts));
+      ASSERT_NE(exact_bytes % 4U, 0U);
+      void* exact_dev = nullptr;
+      ASSERT_EQ(cudaMalloc(&exact_dev, exact_bytes), cudaSuccess);
+      device_.push_back(exact_dev);
+      ASSERT_EQ(cudaMemcpy(exact_dev, w_q.bytes.data(), exact_bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      TensorArena::Bind(tw, reinterpret_cast<std::uintptr_t>(exact_dev));
+
+      constexpr std::int64_t kMaxTok = 4;
+      const auto x_all = Uniform(static_cast<std::uint64_t>(9310 + kInner),
+                                 static_cast<std::size_t>(kInner * kMaxTok), -2.0F, 2.0F);
+      const std::array<std::int32_t, kUsed * kMaxTok> ids_all = {0, 2, 1, 2, 2, 0, 1, 0};
+
+      // Run 1-token reference per token t in 0..3.
+      std::array<std::vector<float>, kMaxTok> ref_tok;
+      for (std::int64_t t = 0; t < kMaxTok; ++t) {
+        const std::vector<float> x1(x_all.begin() + (t * kInner),
+                                    x_all.begin() + ((t + 1) * kInner));
+        const std::vector<std::int32_t> id1(ids_all.begin() + (t * kUsed),
+                                            ids_all.begin() + ((t + 1) * kUsed));
+        ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, 1), x1);
+        ggml_tensor* tq8_1 = Place(kg::QuantizeQ8(c(), tx1));
+        ggml_tensor* tid1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), id1);
+        ggml_tensor* tv1 = Place(kg::VecQ(c(), tw, tq8_1, tid1, 1, /*per_slot=*/false));
+        kg::SetVecQOneToken(tv1);
+        Launched(kg::RunQuantizeQ8(launch(), tq8_1), "q8 1tok");
+        Launched(kg::RunVecQ(launch(), tv1), "vecq routed mxfp4 1tok");
+        ref_tok[static_cast<std::size_t>(t)] = Download(tv1);
+
+        std::vector<double> want1(static_cast<std::size_t>(kRowsOut * kUsed), 0.0);
+        for (std::int64_t s = 0; s < kUsed; ++s) {
+          const std::int64_t e = id1[static_cast<std::size_t>(s)];
+          for (std::int64_t r = 0; r < kRowsOut; ++r) {
+            double acc = 0.0;
+            for (std::int64_t i = 0; i < kInner; ++i) {
+              acc += w_q.values[static_cast<std::size_t>((((e * kRowsOut) + r) * kInner) + i)] *
+                     static_cast<double>(x1[static_cast<std::size_t>(i)]);
+            }
+            want1[static_cast<std::size_t>(s * kRowsOut + r)] = acc;
+          }
+        }
+        ExpectNmse(ref_tok[static_cast<std::size_t>(t)], want1, kMulMatNmse,
+                   "vecq routed mxfp4 1tok vs fp64");
+      }
+
+      // Run multi-token waves (tokens = 2 and tokens = 4) and assert bit-for-bit identity!
+      for (const std::int64_t ntok : {std::int64_t{2}, std::int64_t{4}}) {
+        const std::vector<float> xn(x_all.begin(), x_all.begin() + (ntok * kInner));
+        const std::vector<std::int32_t> idn(ids_all.begin(), ids_all.begin() + (ntok * kUsed));
+        ggml_tensor* txn = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, ntok), xn);
+        ggml_tensor* tq8_n = Place(kg::QuantizeQ8(c(), txn));
+        ggml_tensor* tidn = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, ntok), idn);
+        ggml_tensor* tvn = Place(kg::VecQ(c(), tw, tq8_n, tidn, ntok, /*per_slot=*/false));
+        kg::SetVecQOneToken(tvn);
+        Launched(kg::RunQuantizeQ8(launch(), tq8_n), "q8 ntok");
+        Launched(kg::RunVecQ(launch(), tvn), "vecq routed mxfp4 ntok");
+        const auto got_n = Download(tvn);
+        for (std::int64_t t = 0; t < ntok; ++t) {
+          const std::vector<float> slice(got_n.begin() + (t * kRowsOut * kUsed),
+                                         got_n.begin() + ((t + 1) * kRowsOut * kUsed));
+          ExpectSameBytes(slice, ref_tok[static_cast<std::size_t>(t)],
+                          std::format("routed mxfp4 bit-exact ntok={} tok={}", ntok, t));
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

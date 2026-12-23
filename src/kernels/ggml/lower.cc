@@ -8557,6 +8557,27 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           }
         }
       }
+      if ((impl.name == kClampedRelu2Name || impl.name == kRelu2Name) && want.size() == 1) {
+        if (const auto next = next_real(i);
+            next && !consumed[*next] && plan_.steps[*next].lane == s.lane &&
+            plan_.steps[*next].group.empty() && wanted[*next].size() == 1 &&
+            registry_.at(plan_.steps[*next].implementation).name == kMxfp8QuantizeName &&
+            Relu2Mxfp8QuantizeFits(want[0], wanted[*next][0])) {
+          if (!reads) {
+            const auto index_bytes = detail::GraphReadIndex::ScratchBytes(out_.nodes, out_.keep);
+            if (index_bytes && *index_bytes <= options_.index_scratch_limit) {
+              reads.emplace(out_.nodes, out_.keep);
+            }
+          }
+          ggml_tensor* quant = wanted[*next][0];
+          if (dead_tensor(want[0], quant) && !overlaps(quant, want[0]->src[0], false)) {
+            const std::array origins{i, *next};
+            want.push_back(quant);
+            if (auto e = emit(kRelu2Mxfp8QuantizeName, std::move(want), origins); !e) return e;
+            continue;
+          }
+        }
+      }
       if (auto e = emit(impl.name, std::move(want), one); !e) return e;
       continue;
     }
@@ -8626,28 +8647,37 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
-      if (s.group == kMulMatIdGroupName && products.compact_experts && products.pair_glu &&
-          products.pair_glu_q8 && (*name == kMulMatIdQ || *name == kMulMatIdQCompact) &&
-          device_.compact_relu2_q8_fits && device_.compact_relu2_q8_fits(node)) {
+      const bool mxfp4_f8_relu2 = node->src[0] != nullptr &&
+                                  node->src[0]->type == GGML_TYPE_MXFP4 &&
+                                  node->op_params[3] == GGML_PREC_F8;
+      if (s.group == kMulMatIdGroupName && (products.compact_experts || mxfp4_f8_relu2) &&
+          products.pair_glu && products.pair_glu_q8 &&
+          (*name == kMulMatIdQ || *name == kMulMatIdQCompact) && device_.compact_relu2_q8_fits &&
+          device_.compact_relu2_q8_fits(node)) {
         auto* act = i + 1 < wanted.size() && wanted[i + 1].size() == 1 ? wanted[i + 1][0] : nullptr;
         auto* down =
             i + 2 < wanted.size() && wanted[i + 2].size() == 1 ? wanted[i + 2][0] : nullptr;
         const auto down_name = down && down->op == GGML_OP_MUL_MAT_ID
                                    ? product(down)
                                    : std::expected<std::string_view, KernelFailure>{kMulMatIdVecQ};
-        const bool relu2_q8_ok =
-            act && !consumed[i + 1] && plan_.steps[i + 1].lane == s.lane &&
-            MulMatIdQCompactRelu2Fits(node, act) && reads->OnlyReader(node, act) && down &&
+        if (act && !consumed[i + 1] && plan_.steps[i + 1].lane == s.lane &&
+            MulMatIdQCompactRelu2Fits(node, act) && down &&
             same_group(i + 2, kMulMatIdGroupName, s.lane) && down->op == GGML_OP_MUL_MAT_ID &&
             down_name && (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
-            MulMatIdQCompactPrequantFits(down, act) && CheckMulMatIdQCompact(down) &&
-            reads->OnlyReader(act, down);
-        if (relu2_q8_ok) {
-          const std::array up_origins{i, i + 1};
-          if (auto e = emit(kMulMatIdQCompactRelu2Q8, {node, act}, up_origins); !e) return e;
-          const std::array down_origin{i + 2};
-          if (auto e = emit(kMulMatIdQCompactPrequant, {down}, down_origin); !e) return e;
-          continue;
+            MulMatIdQCompactPrequantFits(down, act) && CheckMulMatIdQCompact(down)) {
+          if (!reads) {
+            const auto index_bytes = detail::GraphReadIndex::ScratchBytes(out_.nodes, out_.keep);
+            if (index_bytes && *index_bytes <= options_.index_scratch_limit) {
+              reads.emplace(out_.nodes, out_.keep);
+            }
+          }
+          if (reads && reads->OnlyReader(node, act) && reads->OnlyReader(act, down)) {
+            const std::array up_origins{i, i + 1};
+            if (auto e = emit(kMulMatIdQCompactRelu2Q8, {node, act}, up_origins); !e) return e;
+            const std::array down_origin{i + 2};
+            if (auto e = emit(kMulMatIdQCompactPrequant, {down}, down_origin); !e) return e;
+            continue;
+          }
         }
       }
       if (s.group == kMulMatGroupName && products.dense_pair && *name == kMulMatQ) {
@@ -9911,6 +9941,12 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kGdpRecurrenceF32Name;
     case FusedKind::kRelu2:
       return Selected(id) == kRelu2Name;
+    case FusedKind::kClampedRelu2:
+      return Selected(id) == kClampedRelu2Name;
+    case FusedKind::kWideReadNorm:
+      return Selected(id) == kWideReadNormName;
+    case FusedKind::kWideWrite:
+      return Selected(id) == kWideWriteName;
     case FusedKind::kShortConv:
       return Selected(id) == kShortConvName;
     case FusedKind::kGatedShortConv:
@@ -12064,6 +12100,55 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kClampedRelu2: {
+      const auto p = n.Params<ir::ClampedRelu2Params>();
+      ggml_tensor* t = ClampedRelu2(c_, src(0), p.clamp_scale);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "clamped_relu2"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kWideReadNorm: {
+      const auto p = n.Params<ir::WideReadNormParams>();
+      const bool dual = p.dual != 0;
+      if (n.nsrc != (dual ? 5U : 3U) || n.nout != (dual ? 2U : 1U)) {
+        return Refused("wide_read_norm arity mismatch");
+      }
+      ggml_tensor* sc_logit = dual ? src(3) : nullptr;
+      ggml_tensor* sc_norm_w = dual ? src(4) : nullptr;
+      ggml_tensor* t = WideReadNorm(c_, src(0), src(1), src(2), sc_logit, sc_norm_w, p.eps);
+      Node(t, id);
+      if (!dual) {
+        if (auto valid = Matches(p_.tensor(n.out[0]), t, "wide_read_norm"); !valid) return valid;
+        set(0, t);
+      } else {
+        const std::int64_t width = t->ne[0];
+        const std::int64_t rows = t->ne[1];
+        const std::size_t row_bytes = ggml_row_size(t->type, width);
+        const std::size_t plane_bytes = row_bytes * static_cast<std::size_t>(rows);
+        ggml_tensor* main_view = ggml_view_2d(c_, t, width, rows, row_bytes, 0);
+        ggml_tensor* sc_view = ggml_view_2d(c_, t, width, rows, row_bytes, plane_bytes);
+        Node(main_view, id);
+        Node(sc_view, id);
+        if (auto valid = Matches(p_.tensor(n.out[0]), main_view, "wide_read_norm main"); !valid)
+          return valid;
+        if (auto valid = Matches(p_.tensor(n.out[1]), sc_view, "wide_read_norm shortcut"); !valid)
+          return valid;
+        set(0, main_view);
+        set(1, sc_view);
+        placed_root_[n.out[0].v] = t;
+      }
+      return {};
+    }
+    case FusedKind::kWideWrite: {
+      const auto p = n.Params<ir::WideWriteParams>();
+      ggml_tensor* t = WideWrite(c_, src(0), src(1), src(2), src(3), p.max_forget);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "wide_write"); !valid) return valid;
+      if (const TensorId owner = Within(n.out[0]); owner.valid()) Inside(t, owner, 0);
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kDynamicConv: {
       const auto p = n.Params<ir::DynamicConvParams>();
       ggml_tensor* t = DynamicConv(c_, src(0), src(1), src(2), p.side, p.taps, p.group, p.seg_rows);
@@ -13281,6 +13366,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kVecQGluQ8Name) {
       if (step.nodes.size() != 2) return Refused("a vecq GLU/Q8_1 pair without its two nodes");
       if (!measuring) valid = CheckVecQGluQ8(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kRelu2Mxfp8QuantizeName) {
+      if (step.nodes.size() != 2)
+        return Refused("a relu2/mxfp8_quantize pair without its two nodes");
+      if (!measuring) valid = CheckRelu2Mxfp8Quantize(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kGemvBf16HcLoName) {
       if (step.nodes.size() != 2) return Refused("a GemvBf16/hc_lo pair without its two nodes");
       if (!measuring) valid = CheckGemvBf16HcLo(step.nodes[0], step.nodes[1]);
@@ -13485,6 +13574,15 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kRelu2:
             valid = CheckRelu2(node);
             break;
+          case LlmpOp::kClampedRelu2:
+            valid = CheckClampedRelu2(node);
+            break;
+          case LlmpOp::kWideReadNorm:
+            valid = CheckWideReadNorm(node);
+            break;
+          case LlmpOp::kWideWrite:
+            valid = CheckWideWrite(node);
+            break;
           case LlmpOp::kShortConv:
             valid = CheckShortConv(node);
             break;
@@ -13608,7 +13706,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualGateProjTanhMix) ||
           n.key == ir::Fused(FusedKind::kL2Clip) ||
           n.key == ir::Fused(FusedKind::kLlama4QueryScale) ||
-          n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kShortConv) ||
+          n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kClampedRelu2) ||
+          n.key == ir::Fused(FusedKind::kWideReadNorm) ||
+          n.key == ir::Fused(FusedKind::kWideWrite) || n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kGatedShortConv) ||
           n.key == ir::Fused(FusedKind::kDynamicConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
@@ -14680,17 +14780,19 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
       n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
       n.key == ir::Fused(FusedKind::kGatedShortConv) ||
-      n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
-      n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
+      n.key == ir::Fused(FusedKind::kWideReadNorm) || n.key == ir::Primitive(Op::kGatedDeltaNet) ||
+      n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kSsmChunk) ||
+      n.key == ir::Fused(FusedKind::kGdnChunk) ||
       n.key == ir::Fused(FusedKind::kBf16SiblingProducts) ||
       n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts) || SelectedRoutePlane(graph, n) != 0 ||
       n.key == ir::Fused(FusedKind::kSinkhornHcInit) ||
       n.key == ir::Fused(FusedKind::kSinkhornHcPostPre) || DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // In-place stream slot update: when every other reader of r (and its views)
-  // is a strict transitive ancestor of kWriteSlots and no written value aliases
-  // r, the output reuses r's buffer so only the modified slots are written.
-  if (n.key == ir::Fused(FusedKind::kWriteSlots) && root == n.out[0]) {
+  // is a strict transitive ancestor of kWriteSlots / kWideWrite and no written
+  // value aliases r, the output reuses r's buffer in place.
+  if ((n.key == ir::Fused(FusedKind::kWriteSlots) || n.key == ir::Fused(FusedKind::kWideWrite)) &&
+      root == n.out[0]) {
     const ir::TensorId src = n.src[0];
     const ir::TensorId src_root = graph.root(src);
     const auto escapes = [&](std::span<const ir::TensorId> list) {
@@ -14906,8 +15008,10 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     if (made.key == ir::Fused(FusedKind::kGdnGateProducts)) {
       return rows(1).ne(1) * rows(0).ne(1) * 2 * sizeof(float);
     }
-    if (made.key == ir::Fused(FusedKind::kGatedShortConv) &&
-        made.Params<ir::GatedShortConvParams>().save_bx != 0) {
+    if ((made.key == ir::Fused(FusedKind::kGatedShortConv) &&
+         made.Params<ir::GatedShortConvParams>().save_bx != 0) ||
+        (made.key == ir::Fused(FusedKind::kWideReadNorm) &&
+         made.Params<ir::WideReadNormParams>().dual != 0)) {
       const auto own = planner::RootBytes(t);
       if (!own || *own > std::numeric_limits<std::uint64_t>::max() / 2)
         return std::numeric_limits<std::uint64_t>::max();

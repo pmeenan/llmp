@@ -176,6 +176,9 @@ enum class LlmpOp : std::uint8_t {
   kL2Clip,
   kLlama4QueryScale,
   kRelu2,
+  kClampedRelu2,
+  kWideReadNorm,
+  kWideWrite,
   kShortConv,
   kGatedShortConv,
   kDynamicConv,
@@ -486,6 +489,26 @@ std::expected<void, KernelFailure> RunShortConvKvPrep(LaunchContext& launch,
 ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x);
 std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunRelu2(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.clamped_relu2 (ir kClampedRelu2): elementwise max(0, BF16(c * tanh(x / c)))^2 for packed
+// F32.
+ggml_tensor* ClampedRelu2(ggml_context* context, ggml_tensor* x, float clamp_scale);
+std::expected<void, KernelFailure> CheckClampedRelu2(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunClampedRelu2(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.wide.read_norm (ir kWideReadNorm): multi-stream wide residual read + RMSNorm
+// (with optional simultaneous shortcut read when sc_logit/sc_norm_w != nullptr).
+ggml_tensor* WideReadNorm(ggml_context* context, ggml_tensor* residual, ggml_tensor* read_logit,
+                          ggml_tensor* norm_w, ggml_tensor* sc_logit, ggml_tensor* sc_norm_w,
+                          float eps);
+std::expected<void, KernelFailure> CheckWideReadNorm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunWideReadNorm(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.wide.write (ir kWideWrite): multi-stream wide residual write (in-place safe).
+ggml_tensor* WideWrite(ggml_context* context, ggml_tensor* residual, ggml_tensor* block_out,
+                       ggml_tensor* write_logit, ggml_tensor* retention_logit, float max_forget);
+std::expected<void, KernelFailure> CheckWideWrite(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunWideWrite(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.attn.biased (ir kBiasedAttention): fused biased segment attention with
 // optional relative-position bias (either rel_table F32 [E, H, R], or factored
@@ -1934,10 +1957,15 @@ ggml_tensor* Mxfp8GemmAdd(ggml_context* context, ggml_tensor* a, ggml_tensor* co
 // disjoint from every operand; the product's operands the nodes of those
 // builders with its extents.
 std::expected<void, KernelFailure> CheckMxfp8Quantize(const ggml_tensor* node);
+bool Relu2Mxfp8QuantizeFits(const ggml_tensor* act, const ggml_tensor* quant);
+std::expected<void, KernelFailure> CheckRelu2Mxfp8Quantize(const ggml_tensor* act,
+                                                           const ggml_tensor* quant);
 std::expected<void, KernelFailure> CheckMxfp8Swizzle(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8GemmAdd(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8Quantize(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunRelu2Mxfp8Quantize(LaunchContext& launch, ggml_tensor* act,
+                                                         ggml_tensor* quant);
 std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_tensor* node);
 // The product runs on a compute capability 12.1 device only, and draws
 // CUTLASS's workspace from the pool: PlanMxfp8Gemm's bytes.

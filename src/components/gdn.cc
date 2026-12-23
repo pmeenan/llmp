@@ -321,8 +321,8 @@ ir::Outputs EmitHouseholderRecurrence(ir::Builder& b, ir::TensorId conv, ir::Ten
   if (d.state == format::Encoding::kF32 && (d.d * d.dv * 4ULL) <= ir::kGdpRecurrenceMaxSmemBytes) {
     ir::TensorId conv_in = packed_conv;
     if (!conv_in.valid()) {
-      const ir::TensorId q_rows = b.Reshape(b.Cont(q_norm), Shape({d.qk_channels(), n}));
-      const ir::TensorId k_rows = b.Reshape(b.Cont(k_all_norm), Shape({d.k_hh_channels(), n}));
+      const ir::TensorId q_rows = b.Reshape(q_norm, Shape({d.qk_channels(), n}));
+      const ir::TensorId k_rows = b.Reshape(k_all_norm, Shape({d.k_hh_channels(), n}));
       const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
       const format::Shape v_shape = Shape({d.v_hh_channels(), n});
       const ir::TensorId v_rows =
@@ -540,13 +540,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   const ir::TensorId alpha_raw = b.MatMul(w_alpha, in_stream);
   const ir::TensorId beta_raw = b.MatMul(w_beta, in_stream);
+  ir::TensorId q_raw{};
+  ir::TensorId k_raw{};
+  ir::TensorId v_raw{};
+  ir::TensorId qkv_single{};
+  if (d.split_qkv) {
+    q_raw = b.MatMul(w(kQ), in_stream);
+    k_raw = b.MatMul(w(kK), in_stream);
+    v_raw = b.MatMul(w(kV), in_stream);
+  } else {
+    qkv_single = b.MatMul(w(kQkv), in_stream);
+  }
+  const ir::TensorId z_raw = f.stream_needed ? b.MatMul(w(kGate), in_stream) : ir::TensorId{};
   const ir::TensorId qkv_raw =
-      d.split_qkv ? b.Concat(b.Concat(b.MatMul(w(kQ), in_stream), b.MatMul(w(kK), in_stream), 0),
-                             b.MatMul(w(kV), in_stream), 0)
-                  : b.MatMul(w(kQkv), in_stream);
+      d.split_qkv ? b.Concat(b.Concat(q_raw, k_raw, 0), v_raw, 0) : qkv_single;
   const ir::TensorId conv_w =
       d.split_qkv ? b.Concat(b.Concat(w(kQConv), w(kKConv), 1), w(kVConv), 1) : w(kConv);
-  const ir::TensorId z_raw = f.stream_needed ? b.MatMul(w(kGate), in_stream) : ir::TensorId{};
   const ir::TensorId qkv = b.Reshape(qkv_raw, Shape({ch, rows, 1}));
   // Each owner's convolution input: its history, then its rows transposed
   // into packed rows; the new history its last `hist` columns.

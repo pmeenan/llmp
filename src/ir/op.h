@@ -1241,6 +1241,28 @@ struct DynamicConvParams {
   std::uint32_t seg_rows = 0;
 };
 
+// fused.clamped_relu2's (op_traits.inc): tanh-clamped squared ReLU
+// max(0, BF16(clamp_scale * tanh(x / clamp_scale)))^2 when clamp_scale > 0,
+// else max(0, x)^2.
+struct ClampedRelu2Params {
+  float clamp_scale = 0.0f;
+};
+
+// fused.wide_read_norm's (op_traits.inc): multi-stream wide residual read +
+// RMSNorm, with optional simultaneous shortcut read (dual == 1) producing two
+// packed F32 [W, R] outputs from one pass over residual [W, S, R].
+struct WideReadNormParams {
+  float eps = 0.0f;
+  std::uint8_t dual = 0;  // 0: 3 sources -> 1 output; 1: 5 sources -> 2 outputs
+  std::array<std::uint8_t, 3> reserved{};
+};
+
+// fused.wide_write's (op_traits.inc): multi-stream wide residual update
+// R'[s] = BF16(rho_s * R[s] + w_s * u) from residual [W, S, R] and block_out [W, R].
+struct WideWriteParams {
+  float max_forget = 0.1f;
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -1287,10 +1309,12 @@ static_assert(
     kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
     kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
     kIsParams<Llama4QueryScaleParams> && kIsParams<ShortConvParams> &&
-    kIsParams<DynamicConvParams> && kIsParams<SsmScanParams> && kIsParams<SsmDtParams> &&
-    kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
-    kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
-static_assert(sizeof(DynamicConvParams) == 16);
+    kIsParams<DynamicConvParams> && kIsParams<ClampedRelu2Params> &&
+    kIsParams<WideReadNormParams> && kIsParams<WideWriteParams> && kIsParams<SsmScanParams> &&
+    kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
+    kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
+static_assert(sizeof(DynamicConvParams) == 16 && sizeof(ClampedRelu2Params) == 4 &&
+              sizeof(WideReadNormParams) == 8 && sizeof(WideWriteParams) == 4);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(KdaDecayGateParams) == 8 && sizeof(HcFoldParams) == 12 &&
               sizeof(PleMixParams) == 16 && sizeof(GdnConvParams) == 16 &&

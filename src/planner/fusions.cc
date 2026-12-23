@@ -1977,7 +1977,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
     }
   }
-  if (qk_count != qk.size() || !v.valid()) {
+  if (qk_count != qk.size() || (!v.valid() && !v2.valid())) {
     return std::nullopt;
   }
   std::ranges::sort(qk, {}, &L2::view);
@@ -1986,66 +1986,76 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
     }
   }
-  if (!b.Add(v)) {
+  if (v.valid() && !b.Add(v)) {
     return std::nullopt;
   }
   const ir::TensorDesc& qd = c.tensor(c.node(qk[0].view).out[0]);
   const std::uint64_t head = qd.ne(0);
-  const std::uint64_t hk = qd.ne(1);
+  const std::uint64_t hk0 = qd.ne(1);
+  const std::uint64_t hk1 = c.tensor(c.node(qk[1].view).out[0]).ne(1);
+  const std::uint64_t qk_ch = (hk0 + hk1) * head;
   const float eps = c.node(qk[0].norm).Params<ir::NormParams>().eps;
   const float scale = ScaleOf(c, qk[0].scale);
-  if (head == 0 || hk == 0 || 2 * head * hk >= ch || (ch - (2 * head * hk)) % head != 0) {
+  if (head == 0 || hk0 == 0 || hk1 == 0 || hk1 % hk0 != 0 || qk_ch >= ch ||
+      (v.valid() && (hk1 != hk0 || (ch - qk_ch) % head != 0))) {
     return std::nullopt;
   }
+  const std::array<std::uint64_t, 2> hks{hk0, hk1};
+  const std::array<std::uint64_t, 2> qk_offs{0, head * hk0 * 4};
   for (std::size_t i = 0; i < qk.size(); ++i) {
     const L2& l = qk[i];
     const ir::TensorDesc& td = c.tensor(c.node(l.view).out[0]);
     const auto sp = c.node(l.scale).Params<ir::ScaleParams>();
-    if (td.shape().ne != ir::ShapeOf({head, hk, n, 1}).ne || td.view_offset != i * head * hk * 4 ||
+    if (td.shape().ne != ir::ShapeOf({head, hks[i], n, 1}).ne || td.view_offset != qk_offs[i] ||
         td.nb[0] != 4 || td.nb[1] != head * 4 || td.nb[2] != ch * 4 ||
         c.node(l.norm).Params<ir::NormParams>().eps != eps || sp.scale != scale || sp.bias != 0.0F)
       return std::nullopt;
   }
-  const ir::TensorDesc& vd = c.tensor(c.node(v).out[0]);
-  if (vd.shape().ne != ir::ShapeOf({head, (ch - (2 * head * hk)) / head, n, 1}).ne ||
-      vd.view_offset != 2 * head * hk * 4 || vd.nb[0] != 4 || vd.nb[1] != head * 4 ||
-      vd.nb[2] != ch * 4)
-    return std::nullopt;
-  // A verify's save: q and k rows concatenated, then v's.
+  if (v.valid()) {
+    const ir::TensorDesc& vd = c.tensor(c.node(v).out[0]);
+    if (vd.shape().ne != ir::ShapeOf({head, (ch - qk_ch) / head, n, 1}).ne ||
+        vd.view_offset != qk_ch * 4 || vd.nb[0] != 4 || vd.nb[1] != head * 4 || vd.nb[2] != ch * 4)
+      return std::nullopt;
+  }
+  // A verify's save (or a Householder/rectangular GDP recurrence's packed
+  // [ch, n] input): q and k rows concatenated, then v's.
   NodeId saved{};
   if (v2.valid()) {
     const auto cv = OnlyOf(c, c.node(v2).out[0], Op::kCont);
     std::array<NodeId, 2> rq{};
     for (std::size_t i = 0; i < qk.size(); ++i) {
       const L2& l = qk[i];
-      // The save's [head * k_heads, n] rows (beside, in the key-grouped
+      // The save's [head * hks[i], n] rows (beside, in the key-grouped
       // value-head order, the recurrence's repeat's packing copy).
       std::optional<NodeId> rs;
       for (const NodeId r : c.readers(c.node(l.scale).out[0])) {
         if (Is(c, r, Op::kReshape) &&
-            c.tensor(c.node(r).out[0]).shape().ne == ir::ShapeOf({head * hk, n}).ne)
+            c.tensor(c.node(r).out[0]).shape().ne == ir::ShapeOf({head * hks[i], n}).ne)
           rs = r;
       }
       if (!rs) return std::nullopt;
       rq[i] = *rs;
     }
-    // q's and k's rows joined, then v's (the step's save: no reader).
+    // q's and k's rows joined, then v's. For standard GDN (v.valid()), this is
+    // a verify's save alone (no reader); for rectangular/Householder GDP
+    // (!v.valid()), saved is the packed [ch, n] input to kGdpRecurrenceF32.
     const auto cc1 = OnlyOf(c, c.node(rq[0]).out[0], Op::kConcat);
     const auto cc2 = cc1 ? OnlyOf(c, c.node(*cc1).out[0], Op::kConcat) : std::nullopt;
     if (!cv || !cc1 || !cc2 || Only(c, c.node(rq[1]).out[0]) != *cc1 ||
-        Only(c, c.node(*cv).out[0]) != *cc2 || !c.readers(c.node(*cc2).out[0]).empty()) {
+        Only(c, c.node(*cv).out[0]) != *cc2 ||
+        (v.valid() && !c.readers(c.node(*cc2).out[0]).empty())) {
       return std::nullopt;
     }
     const ir::TensorDesc& vrows = c.tensor(c.node(v2).out[0]);
     const ir::Node& first_cat = c.node(*cc1);
     const ir::Node& last_cat = c.node(*cc2);
-    if (c.tensor(c.node(rq[0]).out[0]).shape().ne != ir::ShapeOf({head * hk, n}).ne ||
-        c.tensor(c.node(rq[1]).out[0]).shape().ne != ir::ShapeOf({head * hk, n}).ne ||
+    if (c.tensor(c.node(rq[0]).out[0]).shape().ne != ir::ShapeOf({head * hk0, n}).ne ||
+        c.tensor(c.node(rq[1]).out[0]).shape().ne != ir::ShapeOf({head * hk1, n}).ne ||
         first_cat.Params<ir::ConcatParams>().dim != 0 || first_cat.src[0] != c.node(rq[0]).out[0] ||
         first_cat.src[1] != c.node(rq[1]).out[0] || last_cat.Params<ir::ConcatParams>().dim != 0 ||
         last_cat.src[0] != first_cat.out[0] || last_cat.src[1] != c.node(*cv).out[0] ||
-        vrows.shape().ne != ir::ShapeOf({ch - (2 * head * hk), n}).ne ||
-        vrows.view_offset != 2 * head * hk * 4 || vrows.nb[0] != 4 || vrows.nb[1] != ch * 4 ||
+        vrows.shape().ne != ir::ShapeOf({ch - qk_ch, n}).ne || vrows.view_offset != qk_ch * 4 ||
+        vrows.nb[0] != 4 || vrows.nb[1] != ch * 4 ||
         c.tensor(last_cat.out[0]).shape().ne != ir::ShapeOf({ch, n}).ne)
       return std::nullopt;
     const NodeId c1 = *cc1;
@@ -2064,9 +2074,13 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
   if (store.valid() && !Undisturbed(c, b, store, anchor, c.graph().root(state))) {
     return std::nullopt;
   }
-  std::array<TensorId, 5> outs{
-      c.node(qk[0].scale).out[0], c.node(qk[1].scale).out[0], c.node(v).out[0], {}, {}};
-  std::size_t out_count = 3;
+  std::array<TensorId, 5> outs{};
+  std::size_t out_count = 0;
+  if (v.valid()) {
+    outs[out_count++] = c.node(qk[0].scale).out[0];
+    outs[out_count++] = c.node(qk[1].scale).out[0];
+    outs[out_count++] = c.node(v).out[0];
+  }
   if (saved.valid()) outs[out_count++] = c.node(saved).out[0];
   if (store.valid()) outs[out_count++] = c.node(store).out[0];
   if (!b.Closed(std::span(outs).first(out_count))) {
@@ -2074,7 +2088,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
   }
   const ir::GdnConvParams params{.eps = eps,
                                  .scale = scale,
-                                 .qk_channels = static_cast<std::uint32_t>(2 * hk * head),
+                                 .qk_channels = static_cast<std::uint32_t>(qk_ch),
                                  .head = static_cast<std::uint32_t>(head)};
   const TensorId w = sc.src[1];
   const ir::TensorDesc rows_d = DenseDesc(rd.format.encoding, {ch, n});
@@ -2112,16 +2126,18 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
                   std::array{rows, with_history ? r.Map(state) : TensorId{}}, hparams)[0];
       r.Set(st.out[0], b.CacheStore(r.Map(state), hist, r.Map(st.src[2])));
     }
-    const std::uint64_t e = 4;
-    for (std::size_t i = 0; i < 3; ++i) {
-      const ir::TensorDesc& od = g.tensor(g.node(q_k_v[i]).out[0]);
-      const std::uint64_t first = [&] -> std::uint64_t {
-        if (i == 0) return 0;
-        if (i == 1) return hk * head;
-        return 2 * hk * head;
-      }();
-      r.Set(g.node(q_k_v[i]).out[0],
-            b.View(out, od.shape(), {e, head * e, ch * e, ch * n * e}, first * e));
+    if (v.valid()) {
+      const std::uint64_t e = 4;
+      for (std::size_t i = 0; i < 3; ++i) {
+        const ir::TensorDesc& od = g.tensor(g.node(q_k_v[i]).out[0]);
+        const std::uint64_t first = [&] -> std::uint64_t {
+          if (i == 0) return 0;
+          if (i == 1) return hk0 * head;
+          return qk_ch;
+        }();
+        r.Set(g.node(q_k_v[i]).out[0],
+              b.View(out, od.shape(), {e, head * e, ch * e, ch * n * e}, first * e));
+      }
     }
     if (saved.valid()) {
       r.Set(g.node(saved).out[0], out);
@@ -8049,6 +8065,76 @@ std::optional<Match> MatMulRelu2Match(const MatchContext& c, NodeId anchor) {
     r.Set(gr.node(anchor).out[0], out);
   };
   return b.Finish({{anchor, 0}}, std::move(emit), {w, x});
+}
+
+std::optional<Match> ClampedRelu2Match(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kMul) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& mul = c.node(anchor);
+  if (mul.src[0] != mul.src[1]) return std::nullopt;
+  const NodeId relu = Made(c, mul.src[0]);
+  if (!Is(c, relu, Op::kUnary) || c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+    return std::nullopt;
+  }
+  const NodeId conv_f32 = Made(c, c.node(relu).src[0]);
+  if (!Is(c, conv_f32, Op::kConvert) ||
+      c.tensor(c.node(conv_f32).out[0]).format.encoding != Encoding::kF32) {
+    return std::nullopt;
+  }
+  const NodeId conv_bf16 = Made(c, c.node(conv_f32).src[0]);
+  if (!Is(c, conv_bf16, Op::kConvert) ||
+      c.tensor(c.node(conv_bf16).out[0]).format.encoding != Encoding::kBF16) {
+    return std::nullopt;
+  }
+  const NodeId sc_hi = Made(c, c.node(conv_bf16).src[0]);
+  if (!Is(c, sc_hi, Op::kScale)) return std::nullopt;
+  const auto p_hi = c.node(sc_hi).Params<ir::ScaleParams>();
+  if (!std::isfinite(p_hi.scale) || p_hi.scale <= 0.0F || p_hi.bias != 0.0F) {
+    return std::nullopt;
+  }
+  const NodeId tanh_id = Made(c, c.node(sc_hi).src[0]);
+  if (!Is(c, tanh_id, Op::kUnary) ||
+      c.node(tanh_id).Params<ir::UnaryParams>().fn != ir::UnaryFn::kTanh) {
+    return std::nullopt;
+  }
+  const NodeId sc_lo = Made(c, c.node(tanh_id).src[0]);
+  if (!Is(c, sc_lo, Op::kScale)) return std::nullopt;
+  const auto p_lo = c.node(sc_lo).Params<ir::ScaleParams>();
+  if (p_lo.bias != 0.0F || p_lo.scale != (1.0F / p_hi.scale)) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({sc_lo, tanh_id, sc_hi, conv_bf16, conv_f32, relu, anchor})) return std::nullopt;
+  const TensorId x = c.node(sc_lo).src[0];
+  const ir::TensorDesc& xd = c.tensor(x);
+  const ir::TensorDesc& od = c.tensor(mul.out[0]);
+  if (xd.format.encoding != Encoding::kF32 || od.format.encoding != Encoding::kF32 ||
+      !ir::IsContiguous(xd) || !ir::IsContiguous(od) || xd.shape().ne != od.shape().ne) {
+    return std::nullopt;
+  }
+  for (const NodeId mid : {sc_lo, tanh_id, sc_hi, conv_bf16, conv_f32, relu}) {
+    const ir::TensorDesc& md = c.tensor(c.node(mid).out[0]);
+    const Encoding want = mid == conv_bf16 ? Encoding::kBF16 : Encoding::kF32;
+    if (md.format.encoding != want || !ir::IsContiguous(md) || md.shape().ne != od.shape().ne) {
+      return std::nullopt;
+    }
+  }
+  if (!Unwritten(c, sc_lo, anchor, x)) return std::nullopt;
+  const std::array<TensorId, 1> outs{mul.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const ir::ClampedRelu2Params params{.clamp_scale = p_hi.scale};
+  const std::array<const ir::TensorDesc*, 1> s = {&xd};
+  const std::array<const ir::TensorDesc*, 1> o = {&od};
+  if (!Has(c, ir::Fused(FusedKind::kClampedRelu2), s, o, ir::ToBytes(params))) return std::nullopt;
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    const TensorId out =
+        r.builder().Fused(FusedKind::kClampedRelu2, std::array{r.Map(x)}, params)[0];
+    r.Set(gr.node(anchor).out[0], out);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
 std::optional<Match> Relu2Match(const MatchContext& c, NodeId anchor) {

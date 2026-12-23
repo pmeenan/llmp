@@ -125,6 +125,18 @@ std::expected<void, KernelFailure> RunDsv4WeightedReduce(LaunchContext& launch,
           case 8:
             run.template operator()<8>();
             break;
+          case 9:
+            run.template operator()<9>();
+            break;
+          case 10:
+            run.template operator()<10>();
+            break;
+          case 11:
+            run.template operator()<11>();
+            break;
+          case 12:
+            run.template operator()<12>();
+            break;
           default:
             run.template operator()<0>();
             break;

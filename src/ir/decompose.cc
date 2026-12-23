@@ -1445,6 +1445,132 @@ Outputs DecomposeMatMulRelu2(D& d, const ParamBytes& /*params*/) {
   return One(b.Mul(r, r));
 }
 
+Outputs DecomposeClampedRelu2(D& d, const ParamBytes& params) {
+  if (!d.need(1, 1)) {
+    return {};
+  }
+  const auto p = Get<ClampedRelu2Params>(params);
+  if (!d.check(std::isfinite(p.clamp_scale) && p.clamp_scale >= 0.0f, GraphError::kParams,
+               "clamped_relu2 requires finite clamp_scale >= 0")) {
+    return {};
+  }
+  Builder& b = d.b();
+  TensorId u = d.s(0);
+  const TensorDesc& ud = d.t(u);
+  if (!d.check(ud.format.encoding == format::Encoding::kF32 && ud.ne(0) > 0, GraphError::kShape,
+               "clamped_relu2 expects an F32 tensor")) {
+    return {};
+  }
+  if (p.clamp_scale > 0.0f) {
+    u = b.Scale(u, 1.0f / p.clamp_scale);
+    u = b.Unary(u, UnaryFn::kTanh);
+    u = b.Scale(u, p.clamp_scale);
+    u = b.Convert(b.Convert(u, format::Encoding::kBF16), format::Encoding::kF32);
+  }
+  const TensorId r = b.Unary(u, UnaryFn::kRelu);
+  return One(b.Mul(r, r));
+}
+
+Outputs DecomposeWideReadNorm(D& d, const ParamBytes& params) {
+  const auto p = Get<WideReadNormParams>(params);
+  const bool dual = p.dual != 0;
+  const std::size_t arity = dual ? 5U : 3U;
+  if (!d.need(arity, arity)) {
+    return {};
+  }
+  if (!d.check(std::isfinite(p.eps) && p.eps > 0.0f, GraphError::kParams,
+               "wide_read_norm requires finite eps > 0")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorDesc& rd = d.t(d.s(0));
+  const std::uint64_t w = rd.ne(0);
+  const std::uint64_t hc = rd.ne(1);
+  const std::uint64_t rows = rd.ne(2);
+  const auto vec_f32 = [&](TensorId id, std::uint64_t n) {
+    const TensorDesc& td = d.t(id);
+    return td.format.encoding == format::Encoding::kF32 && td.ne(0) == n && td.ne(1) == 1 &&
+           td.ne(2) == 1 && td.ne(3) == 1;
+  };
+  if (!d.check(rd.format.encoding == format::Encoding::kF32 && w > 0 && hc >= 2 && rows > 0 &&
+                   rd.ne(3) == 1 && vec_f32(d.s(1), hc) && vec_f32(d.s(2), w) &&
+                   (!dual || (vec_f32(d.s(3), hc) && vec_f32(d.s(4), w))),
+               GraphError::kShape, "wide_read_norm expects F32 [W, S>=2, R], [S], [W]")) {
+    return {};
+  }
+  const TensorId x = d.Packed(d.s(0));
+  if (!b.ok()) return {};
+  const TensorDesc xd = d.t(x);
+  const format::Shape one = S(w, rows);
+  const auto emit_one = [&](TensorId logits_in, TensorId norm_in) -> TensorId {
+    const TensorId logits = d.Packed(logits_in);
+    const TensorId norm_w = d.Packed(norm_in);
+    const TensorId alpha_raw = b.Unary(logits, UnaryFn::kSigmoid);
+    const TensorId alpha =
+        b.Convert(b.Convert(alpha_raw, format::Encoding::kBF16), format::Encoding::kF32);
+    if (!b.ok()) return {};
+    const TensorDesc ad = d.t(alpha);
+    const format::Shape scalar = S(1);
+    const auto stream_view = [&](std::uint64_t s) {
+      return b.View(x, one, Nb{xd.nb[0], xd.nb[2], xd.nb[2] * rows, xd.nb[2] * rows}, s * xd.nb[1]);
+    };
+    const auto alpha_s = [&](std::uint64_t s) {
+      return b.View(alpha, scalar, Nb{ad.nb[0], ad.nb[0], ad.nb[0], ad.nb[0]}, s * ad.nb[0]);
+    };
+    TensorId sum = b.Mul(b.Cont(stream_view(0)), alpha_s(0));
+    for (std::uint64_t s = 1; s < hc; ++s) {
+      sum = b.Add(sum, b.Mul(b.Cont(stream_view(s)), alpha_s(s)));
+    }
+    const TensorId mixed =
+        b.Convert(b.Convert(sum, format::Encoding::kBF16), format::Encoding::kF32);
+    return b.Mul(b.RmsNorm(mixed, p.eps), norm_w);
+  };
+  const TensorId main_out = emit_one(d.s(1), d.s(2));
+  if (!dual || !b.ok()) return One(main_out);
+  const TensorId sc_out = emit_one(d.s(3), d.s(4));
+  if (!b.ok()) return {};
+  return Outputs{.ids = {main_out, sc_out}, .n = 2};
+}
+
+Outputs DecomposeWideWrite(D& d, const ParamBytes& params) {
+  if (!d.need(4, 4)) {
+    return {};
+  }
+  const auto p = Get<WideWriteParams>(params);
+  if (!d.check(std::isfinite(p.max_forget) && p.max_forget >= 0.0f && p.max_forget <= 1.0f,
+               GraphError::kParams, "wide_write requires finite max_forget in [0, 1]")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorDesc& rd = d.t(d.s(0));
+  const TensorDesc& ud = d.t(d.s(1));
+  const std::uint64_t w = rd.ne(0);
+  const std::uint64_t hc = rd.ne(1);
+  const std::uint64_t rows = rd.ne(2);
+  const auto vec_f32 = [&](TensorId id, std::uint64_t n) {
+    const TensorDesc& td = d.t(id);
+    return td.format.encoding == format::Encoding::kF32 && td.ne(0) == n && td.ne(1) == 1 &&
+           td.ne(2) == 1 && td.ne(3) == 1;
+  };
+  if (!d.check(rd.format.encoding == format::Encoding::kF32 && w > 0 && hc >= 2 && rows > 0 &&
+                   rd.ne(3) == 1 && ud.format.encoding == format::Encoding::kF32 &&
+                   ud.shape().ne == S(w, rows).ne && vec_f32(d.s(2), hc) && vec_f32(d.s(3), hc),
+               GraphError::kShape, "wide_write expects F32 [W, S>=2, R], [W, R], [S], [S]")) {
+    return {};
+  }
+  const TensorId res = d.Packed(d.s(0));
+  const TensorId blk = d.Packed(d.s(1));
+  const TensorId wl = d.Packed(d.s(2));
+  const TensorId rl = d.Packed(d.s(3));
+  const TensorId write_w = b.Reshape(b.Scale(b.Unary(wl, UnaryFn::kSigmoid), 2.0f), S(1, hc, 1));
+  const TensorId ret_w = b.Reshape(
+      b.Scale(b.Unary(b.Unary(rl, UnaryFn::kNeg), UnaryFn::kSigmoid), -p.max_forget, 1.0f),
+      S(1, hc, 1));
+  const TensorId u = b.Repeat(b.Reshape(blk, S(w, 1, rows)), S(w, hc, rows));
+  const TensorId sum = b.Add(b.Mul(res, ret_w), b.Mul(u, write_w));
+  return One(b.Convert(b.Convert(sum, format::Encoding::kBF16), format::Encoding::kF32));
+}
+
 Outputs DecomposeL2Clip(D& d, const ParamBytes& params) {
   if (!d.need(1, 1)) {
     return {};
