@@ -52,7 +52,7 @@
 // (the prototype's loader-open does parse it); the reader does not use
 // them, and whatever does must validate them.
 //
-// Caps bound every allocation by the documents' size limits: 2^18
+// Caps bound every allocation by the documents' size limits: 2^19
 // resources plus expert slices plus alias roles, 2^18 groups, 8 alias
 // roles per resource, 2^18 tensors named by v1's folds and relayouts,
 // 100,000,000-byte shard headers, 2^16 directory entries.
@@ -112,6 +112,9 @@ inline constexpr std::uint64_t kMaxMetadataBytes = std::uint64_t{64} << 20U;
 inline constexpr std::uint64_t kMaxMetadataTotal = std::uint64_t{128} << 20U;
 inline constexpr std::uint64_t kMaxShardHeader = 100'000'000;
 inline constexpr std::uint64_t kMaxEntries = std::uint64_t{1} << 18U;
+// One logical expert contributes a slice per physical part. Keep this
+// bound separate from the number of groups and unexpanded schema entries.
+inline constexpr std::uint64_t kMaxExpandedEntries = std::uint64_t{1} << 19U;
 inline constexpr std::uint64_t kMaxAliases = 8;
 inline constexpr std::uint64_t kMaxExperts = std::uint64_t{1} << 20U;
 inline constexpr std::uint64_t kMaxLayer = std::uint64_t{1} << 20U;

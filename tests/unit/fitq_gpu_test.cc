@@ -903,12 +903,13 @@ TEST(FitqGpuTest, FusedMoeGluSharedAndDistinctSignsMmaAndDecode) {
                     .a8_block_size = kBlk};
     }
 
-    // Expert 0: 1 pair (decode fast path), Expert 1: 0 pairs (empty), Expert 2: 20 pairs (MMA
-    // path).
-    const std::vector<std::uint32_t> offsets{0, 1, 1, 21};
+    // Expert 0 has one pair, Expert 1 is empty. Expert 2 spans both grid.z
+    // slices, a second iteration on one slice and a partial final tile.
+    const std::vector<std::uint32_t> offsets{0, 1, 1, 103};
     std::vector<std::int32_t> row_idx;
     row_idx.push_back(3);
-    for (std::uint32_t i = 0; i < 20; ++i) row_idx.push_back(static_cast<std::int32_t>(i));
+    for (std::uint32_t i = 0; i < 102; ++i)
+      row_idx.push_back(static_cast<std::int32_t>(i % kXRows));
     const std::uint64_t pairs = row_idx.size();
 
     DeviceBuf<FitqExpertDesc> dg(kExperts), du(kExperts);
@@ -977,9 +978,9 @@ TEST(FitqGpuTest, FusedMoeGluSharedAndDistinctSignsMmaAndDecode) {
 
 TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
   const auto features = QueryDeviceFeatures();
-  constexpr std::uint32_t kExperts = 3;
+  constexpr std::uint32_t kExperts = 4;
   constexpr std::uint64_t kN = 128;
-  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kK = 256;
   constexpr std::uint16_t kRotIn = 128;
   constexpr std::uint16_t kRotOut = 128;
   constexpr std::uint64_t kXRows = 1;
@@ -1011,20 +1012,24 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
   std::uniform_real_distribution<float> xdist(-6.0F, 6.0F);
   std::vector<float> x(kXRows * kK);
   for (auto& v : x) v = xdist(rng);
-  DeviceBuf<float> dx(x.size());
-  dx.Upload(x);
+  std::vector<float> two_rows = x;
+  two_rows.insert(two_rows.end(), x.begin(), x.end());
+  DeviceBuf<float> dx(two_rows.size());
+  dx.Upload(two_rows);
 
-  for (const std::uint16_t blk : {std::uint16_t{0}, std::uint16_t{128}}) {
+  for (const std::uint16_t blk : {std::uint16_t{0}, std::uint16_t{64}, std::uint16_t{128}}) {
     const bool imaj = blk > 0;
     const std::array<format::FitqCode, kExperts> g_codes = {
         blk == 0 ? format::FitqCode::kT4 : format::FitqCode::kFq4,
         format::FitqCode::kPlain8,
         blk == 0 ? format::FitqCode::kT5 : format::FitqCode::kFq4p5,
+        format::FitqCode::kPlain8,
     };
     const std::array<format::FitqCode, kExperts> u_codes = {
         format::FitqCode::kPlain8,
         blk == 0 ? format::FitqCode::kT4 : format::FitqCode::kFq3p5,
         blk == 0 ? format::FitqCode::kT4 : format::FitqCode::kFq4,
+        format::FitqCode::kPlain8,
     };
 
     std::vector<SynthMatrix> g_mats, u_mats;
@@ -1077,12 +1082,15 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
                     .a8_block_size = blk};
     }
 
-    // Expert 0: valid(0) + invalid(-1); Expert 1: empty; Expert 2: valid(0) + invalid(1 >= x_rows).
-    // Non-identity pair_out tests scatter ordering and sentinel zeroing.
-    const std::vector<std::uint32_t> offsets{0, 2, 2, 4};
-    const std::vector<std::int32_t> row_idx{0, -1, 0, 1};
-    const std::vector<std::int32_t> pair_out{3, 1, 0, 2};
-    const std::uint64_t pairs = row_idx.size();
+    // Two groups cross the 16-row MMA boundary (trellis and plain8).
+    // Include an empty interior group, both invalid sentinels and reverse scatter.
+    const std::vector<std::uint32_t> offsets{0, 20, 20, 22, 42};
+    const std::uint64_t pairs = offsets.back();
+    std::vector<std::int32_t> row_idx(pairs, 0);
+    row_idx[1] = -1;
+    row_idx.back() = 1;
+    std::vector<std::int32_t> pair_out(pairs);
+    for (std::size_t p = 0; p < pairs; ++p) pair_out[p] = static_cast<std::int32_t>(pairs - 1 - p);
 
     DeviceBuf<FitqExpertDesc> dg(kExperts), du(kExperts);
     dg.Upload(g_descs);
@@ -1093,6 +1101,15 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
     d_idx.Upload(row_idx);
     DeviceBuf<std::int32_t> d_pout(pair_out.size());
     d_pout.Upload(pair_out);
+
+    const auto check_rows = [&](const auto& decoded, const auto& grouped) {
+      for (std::size_t p = 0; p < pairs; ++p) {
+        if (row_idx[p] != 0) continue;
+        const auto base = static_cast<std::size_t>(pair_out[p]) * kN;
+        EXPECT_EQ(std::memcmp(decoded.data() + base, grouped.data() + base, kN * sizeof(float)), 0)
+            << "blk=" << blk << " p=" << p;
+      }
+    };
 
     // 1) RunFitqMoeGrouped decode fast path (x_rows=1, hits FitqMoeDecodeA8Kernel).
     {
@@ -1125,6 +1142,14 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
       ASSERT_TRUE(st) << st.error();
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       const auto y_gpu = dy.Download();
+      // The same pairs take the grouped MMA path with two input rows.
+      // The former out-of-range sentinel (1) now points at the duplicate row.
+      ASSERT_EQ(cudaMemset(dy.ptr, 0xff, dy.count * sizeof(float)), cudaSuccess);
+      mop.x_rows = 2;
+      st = RunFitqMoeGrouped(mop, features, nullptr);
+      ASSERT_TRUE(st) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      check_rows(y_gpu, dy.Download());
       for (std::uint32_t e = 0; e < kExperts; ++e) {
         for (std::uint32_t p = offsets[e]; p < offsets[e + 1]; ++p) {
           const auto slot = static_cast<std::size_t>(pair_out[p]);
@@ -1183,6 +1208,14 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
       ASSERT_TRUE(st) << st.error();
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       const auto y_gpu = dy.Download();
+      // The same pairs take the grouped MMA path with two input rows.
+      // The former out-of-range sentinel (1) now points at the duplicate row.
+      ASSERT_EQ(cudaMemset(dy.ptr, 0xff, dy.count * sizeof(float)), cudaSuccess);
+      op.x_rows = 2;
+      st = RunFitqMoeGluGrouped(op, features, nullptr);
+      ASSERT_TRUE(st) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      check_rows(y_gpu, dy.Download());
       for (std::uint32_t e = 0; e < kExperts; ++e) {
         for (std::uint32_t p = offsets[e]; p < offsets[e + 1]; ++p) {
           const auto slot = static_cast<std::size_t>(pair_out[p]);
@@ -1207,6 +1240,137 @@ TEST(FitqGpuTest, DecodeFastPathMoeAndAllGluKinds) {
           const float scale = std::max(1.0F, MaxAbs(ref_out));
           EXPECT_LT(MaxAbsErr(got, ref_out), 2e-3F * scale)
               << "blk=" << blk << " glu=" << int(gk) << " e=" << e;
+        }
+      }
+    }
+  }
+}
+
+TEST(FitqGpuTest, MoeSingleTokenPerLaneMatchesGroupedBitExact) {
+  const auto features = QueryDeviceFeatures();
+  constexpr std::uint32_t kExperts = 4;
+  constexpr std::uint64_t kN = 128;
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint16_t kRotIn = 128;
+  constexpr std::uint32_t kPairs = 3;
+  // Permuted row_indices and pair_out with x_rows == pairs > 1 (single-token down projection).
+  const std::vector<std::uint32_t> offsets = {0, 1, 2, 2, 3};
+  const std::vector<std::int32_t> row_idx = {2, 0, 1};
+  const std::vector<std::int32_t> pair_out = {1, 2, 0};
+
+  std::mt19937 rng(0x51A61E01U);
+  std::vector<float> x(static_cast<std::size_t>(kPairs) * kK);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    x[i] = std::uniform_real_distribution<float>(-1.5F, 1.5F)(rng);
+  }
+  DeviceBuf<float> dx(x.size());
+  dx.Upload(x);
+  DeviceBuf<std::uint32_t> d_off(offsets.size());
+  d_off.Upload(offsets);
+  DeviceBuf<std::int32_t> d_idx(row_idx.size());
+  d_idx.Upload(row_idx);
+  DeviceBuf<std::int32_t> d_pout(pair_out.size());
+  d_pout.Upload(pair_out);
+
+  for (const std::uint16_t rot_out : {std::uint16_t{64}, std::uint16_t{128}}) {
+    for (const std::uint16_t blk : {std::uint16_t{0}, std::uint16_t{128}}) {
+      const bool imaj = blk != 0U;
+      const std::array<format::FitqCode, kExperts> codes = {
+          blk == 0 ? format::FitqCode::kT4 : format::FitqCode::kFq4,
+          format::FitqCode::kPlain8,
+          blk == 0 ? format::FitqCode::kT5 : format::FitqCode::kFq4p5,
+          blk == 0 ? format::FitqCode::kT4 : format::FitqCode::kFq3p5,
+      };
+      std::vector<SynthMatrix> mats;
+      std::vector<FitqExpertDesc> descs;
+      std::vector<std::unique_ptr<DeviceBuf<std::byte>>> d_st, d_sr;
+      std::vector<std::unique_ptr<DeviceBuf<std::uint32_t>>> d_in, d_out;
+      mats.reserve(kExperts);
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        mats.push_back(MakeSynthMatrix(codes[e], kN, kK, format::AffineScale::kF32,
+                                       0x7700U + std::uint32_t{rot_out} * 13U + blk + e * 19U));
+        const auto& m = mats.back();
+        d_st.push_back(std::make_unique<DeviceBuf<std::byte>>(m.streams.size()));
+        d_st.back()->Upload(m.streams);
+        d_sr.push_back(std::make_unique<DeviceBuf<std::byte>>(m.s_row.size()));
+        d_sr.back()->Upload(m.s_row);
+        d_in.push_back(std::make_unique<DeviceBuf<std::uint32_t>>(m.in_signs.size()));
+        d_in.back()->Upload(m.in_signs);
+        d_out.push_back(std::make_unique<DeviceBuf<std::uint32_t>>(m.out_signs.size()));
+        d_out.back()->Upload(m.out_signs);
+        FitqExpertDesc d{};
+        d.streams = d_st.back()->ptr;
+        d.s_row = d_sr.back()->ptr;
+        d.in_signs = d_in.back()->ptr;
+        d.out_signs = d_out.back()->ptr;
+        d.unit = m.unit;
+        d.code = static_cast<std::uint8_t>(codes[e]);
+        d.scale_is_f32 = 1U;
+        d.input_major = imaj ? 1U : 0U;
+        d.a16_only = 0U;
+        d.rot_in = kRotIn;
+        d.rot_out = rot_out;
+        d.a8_block_size = blk;
+        descs.push_back(d);
+      }
+      DeviceBuf<FitqExpertDesc> dg(descs.size());
+      dg.Upload(descs);
+
+      const std::uint64_t scratch_bytes =
+          FitqMoeScratchBytes(kPairs, kK, blk, false, kPairs, true, false);
+      DeviceBuf<std::byte> d_scratch(scratch_bytes);
+      DeviceBuf<float> dy(static_cast<std::size_t>(kPairs) * kN);
+      FitqMoeOperands op{.experts = kExperts,
+                         .n = kN,
+                         .k = kK,
+                         .rot_in = kRotIn,
+                         .rot_out = rot_out,
+                         .a8_block_size = blk,
+                         .a16_only = false,
+                         .per_expert_in_signs = true,
+                         .mixed_a16 = false,
+                         .desc = dg.ptr,
+                         .group_offsets = d_off.ptr,
+                         .row_indices = d_idx.ptr,
+                         .pair_out = d_pout.ptr,
+                         .pairs = kPairs,
+                         .x = dx.ptr,
+                         .x_rows = kPairs,
+                         .x_stride = kK,
+                         .y = dy.ptr,
+                         .y_stride = kN,
+                         .scratch = d_scratch.ptr,
+                         .scratch_bytes = scratch_bytes,
+                         .single_token = true};
+      ASSERT_EQ(cudaMemset(dy.ptr, 0xff, dy.count * sizeof(float)), cudaSuccess);
+      auto st = RunFitqMoeGrouped(op, features, nullptr);
+      ASSERT_TRUE(st) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto y_decode = dy.Download();
+
+      ASSERT_EQ(cudaMemset(dy.ptr, 0xff, dy.count * sizeof(float)), cudaSuccess);
+      op.single_token = false;
+      st = RunFitqMoeGrouped(op, features, nullptr);
+      ASSERT_TRUE(st) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto y_grouped = dy.Download();
+
+      EXPECT_EQ(std::memcmp(y_decode.data(), y_grouped.data(), y_decode.size() * sizeof(float)), 0)
+          << "rot_out=" << rot_out << " blk=" << blk;
+
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        for (std::uint32_t p = offsets[e]; p < offsets[e + 1]; ++p) {
+          const auto slot = static_cast<std::size_t>(pair_out[p]);
+          const auto got = std::span<const float>(y_decode).subspan(slot * kN, kN);
+          const auto x_row =
+              std::span<const float>(x).subspan(static_cast<std::size_t>(row_idx[p]) * kK, kK);
+          std::vector<float> ref_out(kN);
+          ASSERT_TRUE(reference::fitq::A8MatVec(
+              codes[e], kN, kK, imaj, mats[e].unit, format::AffineScale::kF32, kRotIn, rot_out, blk,
+              mats[e].streams, mats[e].s_row, mats[e].in_signs, mats[e].out_signs, x_row, ref_out));
+          const float scale = std::max(1.0F, MaxAbs(ref_out));
+          EXPECT_LT(MaxAbsErr(got, ref_out), 1.5e-3F * scale)
+              << "rot_out=" << rot_out << " blk=" << blk << " e=" << e;
         }
       }
     }

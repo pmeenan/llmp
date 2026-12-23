@@ -8617,6 +8617,17 @@ the environment's part (D-073's amendment); a shard that is gone or of
 another size refuses the activation. Artifacts and the format are
 unchanged.
 
+**Expanded expert parts (2026-12-22, C5).** Bound resources, aliases
+and individual expert part slices together at 2^19. The text checkpoint
+in the [FITQ C5 experiment](experiments/prem4-fitq-c5/README.md) needs
+48 × 512 × 3 × 4 = 294,912 expert slices when gate and up have different
+rotations. The old 2^18 bound refused it. The serialized resource and
+array count, groups and applied tensor names retain their 2^18 limits.
+The writer still funds the conservative per-part chunk estimate. It
+checks the index chunk limit on the actual packed groups, where several
+parts share a chunk. The serialized representation and byte caps stay
+unchanged.
+
 **Reopen if.** A backend requires a conflicting layout; native asynchronous
 I/O shows that 4 KiB offsets cost more than their padding savings; a
 provider's backing cannot take a group from a 4 KiB-aligned run; tooling or

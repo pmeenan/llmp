@@ -6,8 +6,8 @@
 //   - Zero-SMEM Hadamard-128 warp fast path for FITQ 2.0 preparation (rot_in=128, blk=128).
 //   - Fused single-read gate+up preparation when gate and up have distinct `in_signs`.
 //   - Multi-pair prefill INT8 Tensor Core MMA (m16n8k32.s8, gated on kInt8Mma|kBf16Mma)
-//     decodes each expert weight tile ONCE per 16 pairs (16x fewer weight reads/decodes).
-//   - Coalesced 1-warp-per-row uint4 plain8 path.
+//     reuses decoded weight tiles across up to 32 routed pairs.
+//   - Four plain8 rows per warp and one contiguous sector per eight lanes in decode.
 //   - Register-only Hadamard-128/64 warp epilogue (zero SMEM barriers).
 //   - 100% CUDA-graph capturable (device-resident group_offsets, row_indices, active_experts).
 
@@ -266,7 +266,7 @@ __global__ void FitqMoePreparePerPairKernel(
     const float* __restrict__ x, std::uint64_t x_rows, std::uint64_t x_stride,
     std::int8_t* __restrict__ a_s8, float* __restrict__ a_scale, std::int32_t* __restrict__ a_sum,
     float* __restrict__ x_rot) {
-  extern __shared__ float smem[];  // [max(rot_in, a8_block_size)]
+  extern __shared__ __align__(16) float smem[];  // [max(rot_in, a8_block_size)]
   __shared__ float smax[32];
   __shared__ std::int32_t ssum[32];
 
@@ -458,30 +458,27 @@ __global__ void FitqMoePreparePerPairKernel(
   }
 }
 
-// Computes one [m_count <= 16, bn] MMA tile for an expert's A8 trellis matrix into `s_epi`.
-// Zero-sync K-loop: decodes B fragments directly into registers (1:1 m16n8k32 lane match)
-// and reads A fragments via __ldg (L1-cached across all 8 warps).
-template <std::uint8_t kCodeId>
-__device__ __forceinline__ void ExpertMmaA8TrellisTile(
+// Computes one [m_count <= 32, bn] MMA tile for an expert's A8 matrix into `s_epi`.
+// Warps share only the epilogue. Each warp decodes one B fragment per K step
+// and reuses it across its m16n8k32 operations.
+template <std::uint8_t kCodeId, unsigned kTiles>
+__device__ __forceinline__ void ExpertMmaA8Tile(
     const std::uint32_t* streams, bool input_major, const void* s_row, bool scale_is_f32,
     float unit, std::uint64_t n, std::uint64_t k, std::uint64_t n_base, std::uint32_t bn,
     std::uint32_t a8_block_size, const std::int8_t* a_s8, const float* a_scale,
     const std::int32_t* a_sum, const std::int32_t* row_indices, std::uint64_t x_rows,
     bool indexed_by_pair, std::uint32_t p_mbase, std::uint32_t m_count, std::int8_t s_b[128][32],
     float* s_epi) {
-  constexpr fitq_dev::CodeMeta m_info = fitq_dev::kCodes[kCodeId];
-  constexpr std::uint32_t kW = m_info.words_per_tile;
-  constexpr float bias_c = fitq_dev::BiasC<kCodeId>();
+  constexpr bool plain = fitq_dev::kCodes[kCodeId].family == fitq_dev::Family::kPlain8;
+  constexpr float bias_c = plain ? 0.0F : fitq_dev::BiasC<kCodeId>();
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t gid = lane >> 2U;
   const std::uint32_t tid_in_g = lane & 3U;
-  const std::uint64_t nt = n >> 4U;
-  const std::uint64_t kt = k >> 4U;
   const std::uint64_t n_blocks = a8_block_size > 0U ? (k / a8_block_size) : 1ULL;
   const std::uint64_t blk_k = a8_block_size > 0U ? a8_block_size : k;
 
-  // Reuse s_b[warp << 4][0..31] (512 B per warp >= 48 * 4 = 192 B) for warp-local tile words.
+  // Reuse s_b[warp << 4][0..31] (512 B per warp >= 96 * 4 = 384 B) for warp-local tile words.
   auto* s_tw_warp = reinterpret_cast<std::uint32_t*>(&s_b[warp << 4U][0]);
 
   const auto load_act_row = [&](std::uint32_t r) -> std::int64_t {
@@ -491,79 +488,75 @@ __device__ __forceinline__ void ExpertMmaA8TrellisTile(
     if (tok < 0 || static_cast<std::uint64_t>(tok) >= x_rows) return -1;
     return indexed_by_pair ? static_cast<std::int64_t>(p) : static_cast<std::int64_t>(tok);
   };
-  const std::int64_t act_r0 = load_act_row(gid);
-  const std::int64_t act_r1 = load_act_row(gid + 8U);
-  const std::uint64_t n_tile = (n_base >> 4U) + warp;
-  const bool n_valid = (n_base + (warp << 4U)) < n;
-
-  float y_acc[2][4] = {};
+  std::int64_t act[kTiles][2];
+#pragma unroll
+  for (unsigned mt = 0; mt < kTiles; ++mt) {
+    act[mt][0] = load_act_row(16U * mt + gid);
+    act[mt][1] = load_act_row(16U * mt + gid + 8U);
+  }
+  float y_acc[kTiles][2][4] = {};
   for (std::uint64_t b = 0; b < n_blocks; ++b) {
     const std::uint64_t k_blk_start = b * blk_k;
-    std::int32_t acc[2][4] = {};
+    std::int32_t acc[kTiles][2][4] = {};
     for (std::uint64_t k_off = 0; k_off < blk_k; k_off += 32ULL) {
       const std::uint64_t gk = k_blk_start + k_off;
       const std::uint64_t c0 = gk + (tid_in_g << 2U);
       const std::uint64_t c1 = c0 + 16ULL;
-      std::uint32_t a_frag[4];
-      a_frag[0] = (act_r0 >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
-                                      a_s8 + static_cast<std::uint64_t>(act_r0) * k + c0))
-                                : 0U;
-      a_frag[1] = (act_r1 >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
-                                      a_s8 + static_cast<std::uint64_t>(act_r1) * k + c0))
-                                : 0U;
-      a_frag[2] = (act_r0 >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
-                                      a_s8 + static_cast<std::uint64_t>(act_r0) * k + c1))
-                                : 0U;
-      a_frag[3] = (act_r1 >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
-                                      a_s8 + static_cast<std::uint64_t>(act_r1) * k + c1))
-                                : 0U;
-
       std::uint32_t b_frag[2][2] = {};
-      if (n_valid) {
-        const std::uint64_t kt0 = gk >> 4U;
+      fitq_dev::LoadMmaB<kCodeId>(streams, input_major, n, k, n_base + (warp << 4U), gk, s_tw_warp,
+                                  b_frag);
 #pragma unroll
-        for (std::uint32_t half = 0; half < 2U; ++half) {
-          const std::uint64_t kt_i = kt0 + half;
-          if (kt_i < kt) {
-            const std::uint64_t tile_idx =
-                input_major ? (kt_i * nt + n_tile) : (n_tile * kt + kt_i);
-            const std::uint32_t* tw = streams + tile_idx * kW;
-            if (lane < kW) s_tw_warp[lane] = __ldg(tw + lane);
-            if constexpr (kW > 32U) {
-              if (lane + 32U < kW) s_tw_warp[lane + 32U] = __ldg(tw + lane + 32U);
-            }
-            __syncwarp();
-            b_frag[0][half] = static_cast<std::uint32_t>(
-                fitq_dev::U8x4ToS8x4(fitq_dev::DecodeTileStepU8x4<kCodeId>(s_tw_warp, lane)));
-            b_frag[1][half] = static_cast<std::uint32_t>(
-                fitq_dev::U8x4ToS8x4(fitq_dev::DecodeTileStepU8x4<kCodeId>(s_tw_warp, lane + 32U)));
-            // Ensure all lanes finish reading s_tw_warp before next half/k_off overwrites it.
-            __syncwarp();
-          }
+      for (unsigned mt = 0; mt < kTiles; ++mt) {
+        if (16U * mt >= m_count) continue;
+        std::uint32_t a_frag[4];
+        a_frag[0] = (act[mt][0] >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
+                                            a_s8 + static_cast<std::uint64_t>(act[mt][0]) * k + c0))
+                                      : 0U;
+        a_frag[1] = (act[mt][1] >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
+                                            a_s8 + static_cast<std::uint64_t>(act[mt][1]) * k + c0))
+                                      : 0U;
+        a_frag[2] = (act[mt][0] >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
+                                            a_s8 + static_cast<std::uint64_t>(act[mt][0]) * k + c1))
+                                      : 0U;
+        a_frag[3] = (act[mt][1] >= 0) ? __ldg(reinterpret_cast<const std::uint32_t*>(
+                                            a_s8 + static_cast<std::uint64_t>(act[mt][1]) * k + c1))
+                                      : 0U;
+
+#pragma unroll
+        for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
+          fitq_dev::MmaM16N8K32S8(acc[mt][nt8], a_frag, b_frag[nt8], acc[mt][nt8]);
         }
       }
+    }
+#pragma unroll
+    for (unsigned mt = 0; mt < kTiles; ++mt) {
+      const float sx0 =
+          act[mt][0] >= 0 ? a_scale[static_cast<std::uint64_t>(act[mt][0]) * n_blocks + b] : 0.0F;
+      const float sx1 =
+          act[mt][1] >= 0 ? a_scale[static_cast<std::uint64_t>(act[mt][1]) * n_blocks + b] : 0.0F;
+      const float sa0 =
+          act[mt][0] >= 0
+              ? static_cast<float>(a_sum[static_cast<std::uint64_t>(act[mt][0]) * n_blocks + b])
+              : 0.0F;
+      const float sa1 =
+          act[mt][1] >= 0
+              ? static_cast<float>(a_sum[static_cast<std::uint64_t>(act[mt][1]) * n_blocks + b])
+              : 0.0F;
 #pragma unroll
       for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-        fitq_dev::MmaM16N8K32S8(acc[nt8], a_frag, b_frag[nt8], acc[nt8]);
+        y_acc[mt][nt8][0] =
+            __fadd_rn(y_acc[mt][nt8][0],
+                      __fmul_rn(sx0, __fmaf_rn(bias_c, sa0, static_cast<float>(acc[mt][nt8][0]))));
+        y_acc[mt][nt8][1] =
+            __fadd_rn(y_acc[mt][nt8][1],
+                      __fmul_rn(sx0, __fmaf_rn(bias_c, sa0, static_cast<float>(acc[mt][nt8][1]))));
+        y_acc[mt][nt8][2] =
+            __fadd_rn(y_acc[mt][nt8][2],
+                      __fmul_rn(sx1, __fmaf_rn(bias_c, sa1, static_cast<float>(acc[mt][nt8][2]))));
+        y_acc[mt][nt8][3] =
+            __fadd_rn(y_acc[mt][nt8][3],
+                      __fmul_rn(sx1, __fmaf_rn(bias_c, sa1, static_cast<float>(acc[mt][nt8][3]))));
       }
-    }
-
-    const float sx0 =
-        act_r0 >= 0 ? a_scale[static_cast<std::uint64_t>(act_r0) * n_blocks + b] : 0.0F;
-    const float sx1 =
-        act_r1 >= 0 ? a_scale[static_cast<std::uint64_t>(act_r1) * n_blocks + b] : 0.0F;
-    const float sa0 =
-        act_r0 >= 0 ? static_cast<float>(a_sum[static_cast<std::uint64_t>(act_r0) * n_blocks + b])
-                    : 0.0F;
-    const float sa1 =
-        act_r1 >= 0 ? static_cast<float>(a_sum[static_cast<std::uint64_t>(act_r1) * n_blocks + b])
-                    : 0.0F;
-#pragma unroll
-    for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-      y_acc[nt8][0] += sx0 * (static_cast<float>(acc[nt8][0]) + bias_c * sa0);
-      y_acc[nt8][1] += sx0 * (static_cast<float>(acc[nt8][1]) + bias_c * sa0);
-      y_acc[nt8][2] += sx1 * (static_cast<float>(acc[nt8][2]) + bias_c * sa1);
-      y_acc[nt8][3] += sx1 * (static_cast<float>(acc[nt8][3]) + bias_c * sa1);
     }
   }
 
@@ -579,10 +572,14 @@ __device__ __forceinline__ void ExpertMmaA8TrellisTile(
         n_base + ln1 < n ? unit * fitq_dev::LoadRowScale(
                                       s_row, static_cast<std::uint32_t>(n_base + ln1), scale_is_f32)
                          : 0.0F;
-    s_epi[gid * bn + ln0] = y_acc[nt8][0] * ws0;
-    s_epi[gid * bn + ln1] = y_acc[nt8][1] * ws1;
-    s_epi[(gid + 8U) * bn + ln0] = y_acc[nt8][2] * ws0;
-    s_epi[(gid + 8U) * bn + ln1] = y_acc[nt8][3] * ws1;
+#pragma unroll
+    for (unsigned mt = 0; mt < kTiles; ++mt) {
+      auto* tile = s_epi + 16U * mt * fitq_dev::MmaPitch(bn);
+      tile[gid * fitq_dev::MmaPitch(bn) + ln0] = __fmul_rn(y_acc[mt][nt8][0], ws0);
+      tile[gid * fitq_dev::MmaPitch(bn) + ln1] = __fmul_rn(y_acc[mt][nt8][1], ws1);
+      tile[(gid + 8U) * fitq_dev::MmaPitch(bn) + ln0] = __fmul_rn(y_acc[mt][nt8][2], ws0);
+      tile[(gid + 8U) * fitq_dev::MmaPitch(bn) + ln1] = __fmul_rn(y_acc[mt][nt8][3], ws1);
+    }
   }
 }
 
@@ -636,8 +633,9 @@ __device__ __forceinline__ float DotExpertA8Tile(const std::uint32_t* streams, b
     if (kt_in_blk == kt_per_blk) {
       const std::int32_t total = acc + __shfl_xor_sync(0xFFFFFFFFU, acc, 1);
       if (c_half == 0U) {
-        y_acc +=
-            x_scale[blk] * (static_cast<float>(total) + bias_c * static_cast<float>(x_sum[blk]));
+        y_acc = __fadd_rn(y_acc,
+                          __fmul_rn(x_scale[blk], __fmaf_rn(bias_c, static_cast<float>(x_sum[blk]),
+                                                            static_cast<float>(total))));
       }
       acc = 0;
       kt_in_blk = 0;
@@ -778,14 +776,15 @@ __device__ __forceinline__ void ComputeExpertPlain8(
             if (tok >= 0 && static_cast<std::uint64_t>(tok) < x_rows) {
               const std::uint64_t ar =
                   indexed_by_pair ? static_cast<std::uint64_t>(p) : static_cast<std::uint64_t>(tok);
-              y_acc[mi] += a_scale[ar * n_blocks + b] * static_cast<float>(total);
+              y_acc[mi] = __fadd_rn(
+                  y_acc[mi], __fmul_rn(a_scale[ar * n_blocks + b], static_cast<float>(total)));
             }
           }
         }
       }
       if (lane == 0U) {
         for (std::uint32_t mi = 0; mi < m_count; ++mi) {
-          s_epi[mi * bn + ln] = y_acc[mi] * w_scale;
+          s_epi[mi * fitq_dev::MmaPitch(bn) + ln] = __fmul_rn(y_acc[mi], w_scale);
         }
       }
     } else {
@@ -809,16 +808,17 @@ __device__ __forceinline__ void ComputeExpertPlain8(
       }
       for (std::uint32_t mi = 0; mi < m_count; ++mi) {
         const float total = WarpReduceSumMoeF32(acc[mi]);
-        if (lane == 0U) s_epi[mi * bn + ln] = total;
+        if (lane == 0U) s_epi[mi * fitq_dev::MmaPitch(bn) + ln] = total;
       }
     }
   }
 }
 
-// Compute one [m_count <= 16, bn] chunk of an expert projection into `s_epi` using:
+// Compute one [m_count <= 32, bn] chunk of an expert projection into `s_epi` using:
 //   - fast double-buffered __dp4a when m_count == 1
 //   - m16n8k32.s8 Tensor Core MMA when m_count >= 2 and can_int8_mma
 //   - batched A16 GEMV otherwise.
+template <unsigned kTiles>
 __device__ __forceinline__ void ComputeExpertTileToSmem(
     const FitqExpertDesc& desc, std::uint64_t n, std::uint64_t k, std::uint64_t n_base,
     std::uint32_t bn, bool expert_a8, bool can_int8_mma, std::uint32_t a8_block_size,
@@ -826,6 +826,19 @@ __device__ __forceinline__ void ComputeExpertTileToSmem(
     const std::int32_t* row_indices, std::uint64_t x_rows, bool indexed_by_pair,
     std::uint32_t p_mbase, std::uint32_t m_count, std::int8_t s_b[128][32], float* s_epi) {
   if (desc.code == static_cast<std::uint8_t>(format::FitqCode::kPlain8)) {
+    if (kTiles == 2U || (expert_a8 && can_int8_mma && m_count >= 2U)) {
+      const auto plain_mma = [&]<unsigned tiles>() {
+        ExpertMmaA8Tile<static_cast<std::uint8_t>(format::FitqCode::kPlain8), tiles>(
+            static_cast<const std::uint32_t*>(desc.streams), false, desc.s_row,
+            desc.scale_is_f32 != 0U, desc.unit, n, k, n_base, bn, a8_block_size, a_s8, a_scale,
+            a_sum, row_indices, x_rows, indexed_by_pair, p_mbase, m_count, s_b, s_epi);
+      };
+      if (m_count <= 16U)
+        plain_mma.template operator()<1U>();
+      else
+        plain_mma.template operator()<kTiles>();
+      return;
+    }
     ComputeExpertPlain8(desc, n, k, n_base, bn, expert_a8, a8_block_size, a_s8, a_scale, x_rot,
                         row_indices, x_rows, indexed_by_pair, p_mbase, m_count, s_epi);
     return;
@@ -850,9 +863,9 @@ __device__ __forceinline__ void ComputeExpertTileToSmem(
                                                       scale_is_f32))
                 : 0.0F;
 
-  if (expert_a8 && can_int8_mma && m_count >= 2U) {
+  if (kTiles == 2U || (expert_a8 && can_int8_mma && m_count >= 2U)) {
     fitq_dev::DispatchFitqTrellisCodeDev(desc.code, [&](auto code_tag) {
-      ExpertMmaA8TrellisTile<decltype(code_tag)::value>(
+      ExpertMmaA8Tile<decltype(code_tag)::value, kTiles>(
           streams, input_major, desc.s_row, scale_is_f32, desc.unit, n, k, n_base, bn,
           a8_block_size, a_s8, a_scale, a_sum, row_indices, x_rows, indexed_by_pair, p_mbase,
           m_count, s_b, s_epi);
@@ -878,7 +891,7 @@ __device__ __forceinline__ void ComputeExpertTileToSmem(
               a_s8 + act_row * k, a_scale + act_row * n_blocks, a_sum + act_row * n_blocks,
               s_tw_warp);
         });
-        out_val = y_acc * w_scale;
+        out_val = __fmul_rn(y_acc, w_scale);
       }
     }
     if (c_half == 0U && row_valid) s_epi[local_n] = out_val;
@@ -902,9 +915,9 @@ __device__ __forceinline__ void ComputeExpertTileToSmem(
               a_s8 + act_row * k, a_scale + act_row * n_blocks, a_sum + act_row * n_blocks,
               s_tw_warp);
         });
-        out_val = y_acc * w_scale;
+        out_val = __fmul_rn(y_acc, w_scale);
       }
-      if (c_half == 0U && row_valid) s_epi[off * bn + local_n] = out_val;
+      if (c_half == 0U && row_valid) s_epi[off * fitq_dev::MmaPitch(bn) + local_n] = out_val;
     }
   } else {
     for (std::uint32_t off = 0; off < m_count; off += kMoeVecBatch) {
@@ -921,15 +934,17 @@ __device__ __forceinline__ void ComputeExpertTileToSmem(
       }
       if (c_half == 0U && row_valid) {
         for (std::uint32_t mi = 0; mi < chunk; ++mi) {
-          s_epi[(off + mi) * bn + local_n] = acc[mi];
+          s_epi[(off + mi) * fitq_dev::MmaPitch(bn) + local_n] = acc[mi];
         }
       }
     }
   }
 }
 
-// Grid: (ceil(n / bn), num_groups). Dynamic SMEM: 16 * bn * sizeof(float) (8 KiB max).
-__global__ void FitqMoeGroupedKernel(
+// Partition each expert's row tiles across grid.z so a popular expert
+// cannot serialize a long prompt on just one CTA per column tile.
+template <unsigned kTiles>
+__global__ void __launch_bounds__(256, 2) FitqMoeGroupedKernel(
     std::uint32_t experts, std::uint32_t num_groups, std::uint64_t n, std::uint64_t k,
     std::uint32_t rot_out, const std::uint32_t* __restrict__ shared_out_signs,
     const FitqExpertDesc* __restrict__ descs, const std::uint32_t* __restrict__ active_experts,
@@ -940,7 +955,8 @@ __global__ void FitqMoeGroupedKernel(
     const std::int32_t* __restrict__ a_sum, const float* __restrict__ x_rot, float* __restrict__ y,
     std::uint64_t y_stride) {
   __shared__ __align__(16) std::int8_t s_b[128][32];
-  extern __shared__ float s_epi[];  // [16][bn]
+  constexpr unsigned kRows = 16U * kTiles;
+  extern __shared__ __align__(16) float s_epi[];  // [kRows][MmaPitch(bn)]
 
   const std::uint32_t g = blockIdx.y;
   if (g >= num_groups) return;
@@ -966,13 +982,13 @@ __global__ void FitqMoeGroupedKernel(
                        ((a8_block_size == 0U) || (a8_block_size % 32U == 0U));
   const std::uint32_t p_count = p_end - p_begin;
 
-  for (std::uint32_t m_off = 0; m_off < p_count; m_off += 16U) {
-    const std::uint32_t m_count = min(16U, p_count - m_off);
-    const std::uint32_t p_mbase = p_begin + m_off;
+  for (std::uint64_t m_off = blockIdx.z * kRows; m_off < p_count; m_off += gridDim.z * kRows) {
+    const std::uint32_t m_count = min(kRows, p_count - static_cast<unsigned>(m_off));
+    const std::uint32_t p_mbase = p_begin + static_cast<unsigned>(m_off);
 
-    ComputeExpertTileToSmem(desc, n, k, n_base, bn, expert_a8, can_mma, a8_block_size, a_s8,
-                            a_scale, a_sum, x_rot, row_indices, x_rows, indexed_by_pair, p_mbase,
-                            m_count, s_b, s_epi);
+    ComputeExpertTileToSmem<kTiles>(desc, n, k, n_base, bn, expert_a8, can_mma, a8_block_size, a_s8,
+                                    a_scale, a_sum, x_rot, row_indices, x_rows, indexed_by_pair,
+                                    p_mbase, m_count, s_b, s_epi);
     __syncthreads();
 
     if (rot_out <= 1U) {
@@ -981,7 +997,8 @@ __global__ void FitqMoeGroupedKernel(
         const std::uint64_t out_row =
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
         for (std::uint32_t ln = threadIdx.x; ln < bn; ln += blockDim.x) {
-          if (n_base + ln < n) y[out_row * y_stride + n_base + ln] = s_epi[mr * bn + ln];
+          if (n_base + ln < n)
+            y[out_row * y_stride + n_base + ln] = s_epi[mr * fitq_dev::MmaPitch(bn) + ln];
         }
       }
     } else if (rot_out == 128U && bn == 128U) {
@@ -989,32 +1006,34 @@ __global__ void FitqMoeGroupedKernel(
         const std::uint32_t p = p_mbase + mr;
         const std::uint64_t out_row =
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
-        fitq_dev::ApplyRotOutWarp128(s_epi + mr * bn, n_base, out_signs, y + out_row * y_stride);
+        fitq_dev::ApplyRotOutWarp128(s_epi + mr * fitq_dev::MmaPitch(bn), n_base, out_signs,
+                                     y + out_row * y_stride);
       }
     } else if (rot_out == 64U && bn == 64U) {
       for (std::uint32_t mr = warp; mr < m_count; mr += nwarps) {
         const std::uint32_t p = p_mbase + mr;
         const std::uint64_t out_row =
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
-        fitq_dev::ApplyRotOutWarp64(s_epi + mr * bn, n_base, out_signs, y + out_row * y_stride);
+        fitq_dev::ApplyRotOutWarp64(s_epi + mr * fitq_dev::MmaPitch(bn), n_base, out_signs,
+                                    y + out_row * y_stride);
       }
     } else {
       for (std::uint32_t mr = 0; mr < m_count; ++mr) {
         const std::uint32_t p = p_mbase + mr;
         const std::uint64_t out_row =
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
-        fitq_dev::ApplyRotOutEpilogueRow(s_epi + mr * bn, bn, n_base, n, rot_out, out_signs,
-                                         y + out_row * y_stride);
+        fitq_dev::ApplyRotOutEpilogueRow(s_epi + mr * fitq_dev::MmaPitch(bn), bn, n_base, n,
+                                         rot_out, out_signs, y + out_row * y_stride);
         if (mr + 1U < m_count) __syncthreads();
       }
     }
-    if (m_off + 16U < p_count) __syncthreads();
+    if (m_off + gridDim.z * kRows < p_count) __syncthreads();
   }
 }
 
 // Fused gate + up + R_out^{-1} + GLU activation MoE kernel.
-// Grid: (ceil(n / bn), num_groups). Dynamic SMEM: 2 * 16 * bn * sizeof(float) (16 KiB max).
-__global__ void FitqMoeGluGroupedKernel(
+template <unsigned kTiles>
+__global__ void __launch_bounds__(256, 2) FitqMoeGluGroupedKernel(
     std::uint32_t experts, std::uint32_t num_groups, std::uint64_t n, std::uint64_t k,
     std::uint32_t rot_out, std::uint8_t glu_kind, float glu_limit, float glu_up_limit,
     const std::uint32_t* __restrict__ shared_g_out_signs,
@@ -1030,7 +1049,9 @@ __global__ void FitqMoeGluGroupedKernel(
     const std::int32_t* __restrict__ u_sum, const float* __restrict__ u_xrot, float* __restrict__ y,
     std::uint64_t y_stride) {
   __shared__ __align__(16) std::int8_t s_b[128][32];
-  extern __shared__ float s_epi[];  // s_g[16][bn], then s_u[16][bn]
+  constexpr unsigned kRows = 16U * kTiles;
+  extern __shared__ __align__(
+      16) float s_epi[];  // s_g[kRows][MmaPitch(bn)], then s_u[kRows][MmaPitch(bn)]
 
   const std::uint32_t g = blockIdx.y;
   if (g >= num_groups) return;
@@ -1048,7 +1069,7 @@ __global__ void FitqMoeGluGroupedKernel(
   if (n_base >= n) return;
 
   float* s_g = s_epi;
-  float* s_u = s_epi + 16U * bn;
+  float* s_u = s_epi + kRows * fitq_dev::MmaPitch(bn);
 
   const FitqExpertDesc gd = g_descs[e];
   const FitqExpertDesc ud = u_descs[e];
@@ -1065,20 +1086,20 @@ __global__ void FitqMoeGluGroupedKernel(
                        ((a8_block_size == 0U) || (a8_block_size % 32U == 0U));
   const std::uint32_t p_count = p_end - p_begin;
 
-  for (std::uint32_t m_off = 0; m_off < p_count; m_off += 16U) {
-    const std::uint32_t m_count = min(16U, p_count - m_off);
-    const std::uint32_t p_mbase = p_begin + m_off;
+  for (std::uint64_t m_off = blockIdx.z * kRows; m_off < p_count; m_off += gridDim.z * kRows) {
+    const std::uint32_t m_count = min(kRows, p_count - static_cast<unsigned>(m_off));
+    const std::uint32_t p_mbase = p_begin + static_cast<unsigned>(m_off);
 
     // 1. Gate projection -> s_g
-    ComputeExpertTileToSmem(gd, n, k, n_base, bn, g_a8, can_mma, a8_block_size, g_s8, g_scale,
-                            g_sum, g_xrot, row_indices, x_rows, indexed_by_pair, p_mbase, m_count,
-                            s_b, s_g);
+    ComputeExpertTileToSmem<kTiles>(gd, n, k, n_base, bn, g_a8, can_mma, a8_block_size, g_s8,
+                                    g_scale, g_sum, g_xrot, row_indices, x_rows, indexed_by_pair,
+                                    p_mbase, m_count, s_b, s_g);
     __syncthreads();
 
     // 2. Up projection -> s_u (reuses s_b)
-    ComputeExpertTileToSmem(ud, n, k, n_base, bn, u_a8, can_mma, a8_block_size, u_s8, u_scale,
-                            u_sum, u_xrot, row_indices, x_rows, indexed_by_pair, p_mbase, m_count,
-                            s_b, s_u);
+    ComputeExpertTileToSmem<kTiles>(ud, n, k, n_base, bn, u_a8, can_mma, a8_block_size, u_s8,
+                                    u_scale, u_sum, u_xrot, row_indices, x_rows, indexed_by_pair,
+                                    p_mbase, m_count, s_b, s_u);
     __syncthreads();
 
     // 3. Fused R_out^{-1} + GLU -> single write to global y.
@@ -1090,7 +1111,8 @@ __global__ void FitqMoeGluGroupedKernel(
         for (std::uint32_t ln = threadIdx.x; ln < bn; ln += blockDim.x) {
           if (n_base + ln < n) {
             y[out_row * y_stride + n_base + ln] = fitq_dev::ApplyFitqGlu(
-                glu_kind, s_g[mr * bn + ln], s_u[mr * bn + ln], glu_limit, glu_up_limit);
+                glu_kind, s_g[mr * fitq_dev::MmaPitch(bn) + ln],
+                s_u[mr * fitq_dev::MmaPitch(bn) + ln], glu_limit, glu_up_limit);
           }
         }
       }
@@ -1101,8 +1123,10 @@ __global__ void FitqMoeGluGroupedKernel(
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
         float gv[4];
         float uv[4];
-        fitq_dev::ApplyRotOutWarp128ToReg(s_g + mr * bn, n_base, g_out_signs, gv);
-        fitq_dev::ApplyRotOutWarp128ToReg(s_u + mr * bn, n_base, u_out_signs, uv);
+        fitq_dev::ApplyRotOutWarp128ToReg(s_g + mr * fitq_dev::MmaPitch(bn), n_base, g_out_signs,
+                                          gv);
+        fitq_dev::ApplyRotOutWarp128ToReg(s_u + mr * fitq_dev::MmaPitch(bn), n_base, u_out_signs,
+                                          uv);
         const std::uint32_t c = lane << 2U;
         float* dst = y + out_row * y_stride + n_base + c;
         const float r0 = fitq_dev::ApplyFitqGlu(glu_kind, gv[0], uv[0], glu_limit, glu_up_limit);
@@ -1125,8 +1149,10 @@ __global__ void FitqMoeGluGroupedKernel(
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
         float gv[2];
         float uv[2];
-        fitq_dev::ApplyRotOutWarp64ToReg(s_g + mr * bn, n_base, g_out_signs, gv);
-        fitq_dev::ApplyRotOutWarp64ToReg(s_u + mr * bn, n_base, u_out_signs, uv);
+        fitq_dev::ApplyRotOutWarp64ToReg(s_g + mr * fitq_dev::MmaPitch(bn), n_base, g_out_signs,
+                                         gv);
+        fitq_dev::ApplyRotOutWarp64ToReg(s_u + mr * fitq_dev::MmaPitch(bn), n_base, u_out_signs,
+                                         uv);
         const std::uint32_t c = lane << 1U;
         float* dst = y + out_row * y_stride + n_base + c;
         dst[0] = fitq_dev::ApplyFitqGlu(glu_kind, gv[0], uv[0], glu_limit, glu_up_limit);
@@ -1137,8 +1163,8 @@ __global__ void FitqMoeGluGroupedKernel(
         const std::uint32_t p = p_mbase + mr;
         const std::uint64_t out_row =
             pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
-        float* g_row = s_g + mr * bn;
-        float* u_row = s_u + mr * bn;
+        float* g_row = s_g + mr * fitq_dev::MmaPitch(bn);
+        float* u_row = s_u + mr * fitq_dev::MmaPitch(bn);
         for (std::uint32_t sub = 0; sub < bn && n_base + sub < n; sub += rot_out) {
           fitq_dev::HadamardBlockSmem(g_row + sub, rot_out, threadIdx.x, blockDim.x);
           fitq_dev::HadamardBlockSmem(u_row + sub, rot_out, threadIdx.x, blockDim.x);
@@ -1157,13 +1183,63 @@ __global__ void FitqMoeGluGroupedKernel(
         }
       }
     }
-    if (m_off + 16U < p_count) __syncthreads();
+    if (m_off + gridDim.z * kRows < p_count) __syncthreads();
   }
 }
 
-// Single-row decode MoE A8 kernel (no MMA/A16; currently REG:101, STACK:16 due to inlined
-// trellis switch + kPlain8). Handles p_count > 1 sequentially when x_rows == 1.
-__global__ void FitqMoeDecodeA8Kernel(
+// Four rows per warp, with a 32-byte sector per row at each K step.
+// A partial row tile still participates in the shuffle reductions.
+__device__ __forceinline__ void DecodePlain8(const FitqExpertDesc& desc, std::uint64_t n,
+                                             std::uint64_t k, std::uint64_t first,
+                                             std::uint64_t blocks, std::uint32_t block_size,
+                                             const std::int8_t* x, const float* scales,
+                                             float* dst) {
+  const auto* w = static_cast<const std::uint8_t*>(desc.streams);
+  const std::uint64_t width = block_size ? block_size : k;
+  const unsigned lane = threadIdx.x & 31U;
+  for (unsigned i = lane >> 3U; i < 16U; i += 4U) {
+    const auto row = first + i;
+    float value = 0.0F;
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+      int acc = 0;
+      if (row < n) {
+        for (std::uint64_t j = 4U * (lane & 7U); j < width; j += 32U) {
+          const auto col = b * width + j;
+          const int ws =
+              fitq_dev::U8x4ToS8x4(*reinterpret_cast<const std::uint32_t*>(w + row * k + col));
+          acc = __dp4a(ws, *reinterpret_cast<const int*>(x + col), acc);
+        }
+      }
+#pragma unroll
+      for (int mask = 4; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFU, acc, mask);
+      value = __fadd_rn(value, __fmul_rn(scales[b], static_cast<float>(acc)));
+    }
+    if ((lane & 7U) == 0U && row < n) {
+      const float ws =
+          desc.unit * fitq_dev::LoadRowScale(desc.s_row, static_cast<std::uint32_t>(row),
+                                             desc.scale_is_f32 != 0U);
+      dst[i] = __fmul_rn(value, ws);
+    }
+  }
+}
+
+// Assign each decode CTA one pair. The common one-pair-per-slot route
+// needs two offset loads. Empty or repeated groups use upper_bound.
+__device__ __forceinline__ std::uint32_t DecodeGroup(const std::uint32_t* offsets,
+                                                     std::uint32_t groups, std::uint32_t p) {
+  if (p < groups && offsets[p] <= p && p < offsets[p + 1U]) return p;
+  std::uint32_t lo = 0;
+  while (lo < groups) {
+    const auto mid = lo + (groups - lo) / 2U;
+    if (offsets[mid + 1U] <= p)
+      lo = mid + 1U;
+    else
+      groups = mid;
+  }
+  return lo;
+}
+
+__global__ void __launch_bounds__(256, 3) FitqMoeDecodeA8Kernel(
     std::uint32_t experts, std::uint32_t num_groups, std::uint64_t n, std::uint64_t k,
     std::uint32_t rot_out, const std::uint32_t* __restrict__ shared_out_signs,
     const FitqExpertDesc* __restrict__ descs, const std::uint32_t* __restrict__ active_experts,
@@ -1175,13 +1251,11 @@ __global__ void FitqMoeDecodeA8Kernel(
   __shared__ std::uint32_t s_tw[8][96];  // per-warp double-buffered 48 uint32 tiles (3 KiB)
   __shared__ __align__(16) float s_epi[128];
 
-  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t p = blockIdx.y;
+  const std::uint32_t g = DecodeGroup(group_offsets, num_groups, p);
   if (g >= num_groups) return;
   const std::uint32_t e = active_experts ? active_experts[g] : g;
   if (e >= experts) return;
-  const std::uint32_t p_begin = group_offsets[g];
-  const std::uint32_t p_end = group_offsets[g + 1U];
-  if (p_begin >= p_end) return;
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -1209,7 +1283,7 @@ __global__ void FitqMoeDecodeA8Kernel(
                                                       scale_is_f32))
                 : 0.0F;
 
-  for (std::uint32_t p = p_begin; p < p_end; ++p) {
+  {
     const std::int32_t tok = row_indices[p];
     const std::uint64_t out_row =
         pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
@@ -1219,35 +1293,9 @@ __global__ void FitqMoeDecodeA8Kernel(
       const std::uint64_t ar =
           indexed_by_pair ? static_cast<std::uint64_t>(p) : static_cast<std::uint64_t>(tok);
       if (desc.code == static_cast<std::uint8_t>(format::FitqCode::kPlain8)) {
-        const auto* u8 = reinterpret_cast<const std::uint8_t*>(desc.streams);
-        const std::uint64_t blk_k = a8_block_size > 0U ? a8_block_size : k;
-        for (std::uint32_t lr = 0; lr < 16U && (n_base + (warp << 4U) + lr) < n; ++lr) {
-          const std::uint64_t r_idx = n_base + (warp << 4U) + lr;
-          float r_acc = 0.0F;
-          for (std::uint64_t b = 0; b < n_blocks; ++b) {
-            const std::uint64_t k0 = b * blk_k;
-            std::int32_t acc = 0;
-            for (std::uint64_t j = static_cast<std::uint64_t>(lane) * 4ULL; j < blk_k;
-                 j += 128ULL) {
-              const std::int32_t ws = fitq_dev::U8x4ToS8x4(
-                  *reinterpret_cast<const std::uint32_t*>(u8 + r_idx * k + k0 + j));
-              acc = __dp4a(ws, *reinterpret_cast<const int*>(a_s8 + ar * k + k0 + j), acc);
-            }
-            const std::int32_t total = WarpReduceSumMoe(acc);
-            if (lane == 0U) r_acc += a_scale[ar * n_blocks + b] * static_cast<float>(total);
-          }
-          if (lane == 0U) {
-            const float ws =
-                desc.unit *
-                fitq_dev::LoadRowScale(desc.s_row, static_cast<std::uint32_t>(r_idx), scale_is_f32);
-            const float val = r_acc * ws;
-            if (rot_out <= 1U) {
-              y[out_row * y_stride + r_idx] = val;
-            } else {
-              s_epi[(warp << 4U) + lr] = val;
-            }
-          }
-        }
+        DecodePlain8(desc, n, k, n_base + (warp << 4U), n_blocks, a8_block_size, a_s8 + ar * k,
+                     a_scale + ar * n_blocks,
+                     (rot_out <= 1U ? y + out_row * y_stride + n_base : s_epi) + (warp << 4U));
         wrote_plain8 = true;
       } else {
         float y_acc = 0.0F;
@@ -1257,7 +1305,7 @@ __global__ void FitqMoeDecodeA8Kernel(
               r_in_tile, c_half, a8_block_size, a_s8 + ar * k, a_scale + ar * n_blocks,
               a_sum + ar * n_blocks, s_tw[warp]);
         });
-        out_val = y_acc * w_scale;
+        out_val = __fmul_rn(y_acc, w_scale);
       }
     }
     if (!wrote_plain8) {
@@ -1279,15 +1327,14 @@ __global__ void FitqMoeDecodeA8Kernel(
         fitq_dev::ApplyRotOutEpilogueRow(s_epi, bn, n_base, n, rot_out, out_signs,
                                          y + out_row * y_stride);
       }
-      if (p + 1U < p_end) __syncthreads();
     }
   }
 }
 
 // 16-warp (bn=128) or 8-warp (bn=64) parallel gate+up decode MoE GLU A8 kernel.
 // Lower half of warps compute gate, upper half compute up simultaneously (single
-// __syncthreads() total; currently REG:128, STACK:16 due to inlined trellis switch + kPlain8).
-__global__ void FitqMoeGluDecodeA8Kernel(
+// __syncthreads() before the shared epilogue).
+__global__ void __launch_bounds__(512, 2) FitqMoeGluDecodeA8Kernel(
     std::uint32_t experts, std::uint32_t num_groups, std::uint64_t n, std::uint64_t k,
     std::uint32_t rot_out, std::uint8_t glu_kind, float glu_limit, float glu_up_limit,
     const std::uint32_t* __restrict__ shared_g_out_signs,
@@ -1304,13 +1351,11 @@ __global__ void FitqMoeGluDecodeA8Kernel(
   __shared__ __align__(16) float s_g[128];
   __shared__ __align__(16) float s_u[128];
 
-  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t p = blockIdx.y;
+  const std::uint32_t g = DecodeGroup(group_offsets, num_groups, p);
   if (g >= num_groups) return;
   const std::uint32_t e = active_experts ? active_experts[g] : g;
   if (e >= experts) return;
-  const std::uint32_t p_begin = group_offsets[g];
-  const std::uint32_t p_end = group_offsets[g + 1U];
-  if (p_begin >= p_end) return;
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -1350,7 +1395,7 @@ __global__ void FitqMoeGluDecodeA8Kernel(
                                                       scale_is_f32))
                 : 0.0F;
 
-  for (std::uint32_t p = p_begin; p < p_end; ++p) {
+  {
     const std::int32_t tok = row_indices[p];
     const std::uint64_t out_row =
         pair_out ? static_cast<std::uint64_t>(pair_out[p]) : static_cast<std::uint64_t>(p);
@@ -1360,30 +1405,8 @@ __global__ void FitqMoeGluDecodeA8Kernel(
       const std::uint64_t ar =
           indexed_by_pair ? static_cast<std::uint64_t>(p) : static_cast<std::uint64_t>(tok);
       if (desc.code == static_cast<std::uint8_t>(format::FitqCode::kPlain8)) {
-        const auto* u8 = reinterpret_cast<const std::uint8_t*>(desc.streams);
-        const std::uint64_t blk_k = a8_block_size > 0U ? a8_block_size : k;
-        for (std::uint32_t lr = 0; lr < 16U && (n_base + (lw << 4U) + lr) < n; ++lr) {
-          const std::uint64_t r_idx = n_base + (lw << 4U) + lr;
-          float r_acc = 0.0F;
-          for (std::uint64_t b = 0; b < n_blocks; ++b) {
-            const std::uint64_t k0 = b * blk_k;
-            std::int32_t acc = 0;
-            for (std::uint64_t j = static_cast<std::uint64_t>(lane) * 4ULL; j < blk_k;
-                 j += 128ULL) {
-              const std::int32_t ws = fitq_dev::U8x4ToS8x4(
-                  *reinterpret_cast<const std::uint32_t*>(u8 + r_idx * k + k0 + j));
-              acc = __dp4a(ws, *reinterpret_cast<const int*>(my_s8 + ar * k + k0 + j), acc);
-            }
-            const std::int32_t total = WarpReduceSumMoe(acc);
-            if (lane == 0U) r_acc += my_scale[ar * n_blocks + b] * static_cast<float>(total);
-          }
-          if (lane == 0U) {
-            const float ws =
-                desc.unit *
-                fitq_dev::LoadRowScale(desc.s_row, static_cast<std::uint32_t>(r_idx), scale_is_f32);
-            my_smem[(lw << 4U) + lr] = r_acc * ws;
-          }
-        }
+        DecodePlain8(desc, n, k, n_base + (lw << 4U), n_blocks, a8_block_size, my_s8 + ar * k,
+                     my_scale + ar * n_blocks, (my_smem) + (lw << 4U));
         wrote_plain8 = true;
       } else {
         float y_acc = 0.0F;
@@ -1393,7 +1416,7 @@ __global__ void FitqMoeGluDecodeA8Kernel(
               r_in_tile, c_half, a8_block_size, my_s8 + ar * k, my_scale + ar * n_blocks,
               my_sum + ar * n_blocks, s_tw[warp]);
         });
-        out_val = y_acc * w_scale;
+        out_val = __fmul_rn(y_acc, w_scale);
       }
     }
     if (!wrote_plain8 && c_half == 0U && row_valid) {
@@ -1458,7 +1481,6 @@ __global__ void FitqMoeGluDecodeA8Kernel(
         __syncthreads();
       }
     }
-    if (p + 1U < p_end) __syncthreads();
   }
 }
 
@@ -1589,22 +1611,36 @@ Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_feature
   const bool allow_int8_mma = (device_features & kInt8MmaSm80) == kInt8MmaSm80;
   const std::uint32_t bn = op.rot_out == 64U ? 64U : 128U;
   const std::uint32_t threads = (bn >> 4U) * 32U;
-  const std::size_t smem = static_cast<std::size_t>(16U) * bn * sizeof(float);
+  const std::size_t smem = 16ULL * fitq_dev::MmaPitch(bn) * sizeof(float);
   dim3 grid(static_cast<unsigned>((op.n + bn - 1U) / bn), num_groups);
 
-  const bool can_decode_fast = (op.x_rows == 1ULL) && use_a8 && !op.mixed_a16;
+  const bool can_decode_fast =
+      (op.x_rows == 1ULL || op.single_token) && use_a8 && !op.mixed_a16 && op.pairs <= 65535ULL;
   if (can_decode_fast) {
+    grid.y = static_cast<unsigned>(op.pairs);
     FitqMoeDecodeA8Kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
         op.experts, num_groups, op.n, op.k, op.rot_out,
         reinterpret_cast<const std::uint32_t*>(op.out_signs), op.desc, op.active_experts,
         op.group_offsets, op.row_indices, op.pair_out, op.x_rows, per_pair, op.a8_block_size, a_s8,
         a_scale, a_sum, op.y, op.y_stride);
   } else {
-    FitqMoeGroupedKernel<<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
-        op.experts, num_groups, op.n, op.k, op.rot_out,
-        reinterpret_cast<const std::uint32_t*>(op.out_signs), op.desc, op.active_experts,
-        op.group_offsets, op.row_indices, op.pair_out, op.x_rows, use_a8, allow_int8_mma, per_pair,
-        op.a8_block_size, a_s8, a_scale, a_sum, x_rot, op.y, op.y_stride);
+    const auto launch = [&]<unsigned kTiles>() {
+      // Round up the mean number of tiles per group. The device loop
+      // covers the tail even for extremely skewed routing.
+      const auto wave = static_cast<std::uint64_t>(num_groups) * 16U * kTiles;
+      grid.z = static_cast<unsigned>(std::min<std::uint64_t>(65535U, 1U + (op.pairs - 1U) / wave));
+      FitqMoeGroupedKernel<kTiles>
+          <<<grid, threads, kTiles * smem, static_cast<cudaStream_t>(stream)>>>(
+              op.experts, num_groups, op.n, op.k, op.rot_out,
+              reinterpret_cast<const std::uint32_t*>(op.out_signs), op.desc, op.active_experts,
+              op.group_offsets, op.row_indices, op.pair_out, op.x_rows, use_a8, allow_int8_mma,
+              per_pair, op.a8_block_size, a_s8, a_scale, a_sum, x_rot, op.y, op.y_stride);
+    };
+    if (use_a8 && !op.mixed_a16 && allow_int8_mma && op.k % 32U == 0U &&
+        op.a8_block_size % 32U == 0U && op.pairs > 16U)
+      launch.template operator()<2U>();
+    else
+      launch.template operator()<1U>();
   }
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));
@@ -1735,11 +1771,13 @@ Status RunFitqMoeGluGrouped(const FitqMoeGluOperands& op, std::uint32_t device_f
   const bool allow_int8_mma = (device_features & kInt8MmaSm80) == kInt8MmaSm80;
   const std::uint32_t bn = op.rot_out == 64U ? 64U : 128U;
   const std::uint32_t threads = (bn >> 4U) * 32U;
-  const std::size_t smem = static_cast<std::size_t>(32U) * bn * sizeof(float);
+  const std::size_t smem = 32ULL * fitq_dev::MmaPitch(bn) * sizeof(float);
   dim3 grid(static_cast<unsigned>((op.n + bn - 1U) / bn), num_groups);
 
-  const bool can_decode_fast = (op.x_rows == 1ULL) && use_a8 && !op.mixed_a16;
+  const bool can_decode_fast =
+      (op.x_rows == 1ULL) && use_a8 && !op.mixed_a16 && op.pairs <= 65535ULL;
   if (can_decode_fast) {
+    grid.y = static_cast<unsigned>(op.pairs);
     // Double thread count so gate and up execute simultaneously in separate warp halves.
     FitqMoeGluDecodeA8Kernel<<<grid, threads * 2U, 0, static_cast<cudaStream_t>(stream)>>>(
         op.experts, num_groups, op.n, op.k, op.rot_out, op.glu, op.limit, op.up_limit,
@@ -1748,13 +1786,25 @@ Status RunFitqMoeGluGrouped(const FitqMoeGluOperands& op, std::uint32_t device_f
         op.active_experts, op.group_offsets, op.row_indices, op.pair_out, op.x_rows, per_pair,
         op.a8_block_size, g_s8, g_scale, g_sum, u_s8, u_scale, u_sum, op.y, op.y_stride);
   } else {
-    FitqMoeGluGroupedKernel<<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
-        op.experts, num_groups, op.n, op.k, op.rot_out, op.glu, op.limit, op.up_limit,
-        reinterpret_cast<const std::uint32_t*>(op.gate_out_signs),
-        reinterpret_cast<const std::uint32_t*>(op.up_out_signs), op.gate_desc, op.up_desc,
-        op.active_experts, op.group_offsets, op.row_indices, op.pair_out, op.x_rows, use_a8,
-        allow_int8_mma, per_pair, op.a8_block_size, g_s8, g_scale, g_sum, g_xrot, u_s8, u_scale,
-        u_sum, u_xrot, op.y, op.y_stride);
+    const auto launch = [&]<unsigned kTiles>() {
+      // Round up the mean number of tiles per group. The device loop
+      // covers the tail even for extremely skewed routing.
+      const auto wave = static_cast<std::uint64_t>(num_groups) * 16U * kTiles;
+      grid.z = static_cast<unsigned>(std::min<std::uint64_t>(65535U, 1U + (op.pairs - 1U) / wave));
+      FitqMoeGluGroupedKernel<kTiles>
+          <<<grid, threads, kTiles * smem, static_cast<cudaStream_t>(stream)>>>(
+              op.experts, num_groups, op.n, op.k, op.rot_out, op.glu, op.limit, op.up_limit,
+              reinterpret_cast<const std::uint32_t*>(op.gate_out_signs),
+              reinterpret_cast<const std::uint32_t*>(op.up_out_signs), op.gate_desc, op.up_desc,
+              op.active_experts, op.group_offsets, op.row_indices, op.pair_out, op.x_rows, use_a8,
+              allow_int8_mma, per_pair, op.a8_block_size, g_s8, g_scale, g_sum, g_xrot, u_s8,
+              u_scale, u_sum, u_xrot, op.y, op.y_stride);
+    };
+    if (use_a8 && !op.mixed_a16 && allow_int8_mma && op.k % 32U == 0U &&
+        op.a8_block_size % 32U == 0U && op.pairs > 16U)
+      launch.template operator()<2U>();
+    else
+      launch.template operator()<1U>();
   }
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return std::unexpected(cudaGetErrorString(err));

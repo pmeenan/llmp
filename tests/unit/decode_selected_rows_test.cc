@@ -798,8 +798,13 @@ TEST(DecodeSelectedRows, CombinedRegistryPreservesOptionalExpertTensorScales) {
           [](const ggml_tensor*) -> std::expected<kg::QuantMulMatPath, kg::KernelFailure> {
         return kg::QuantMulMatPath::kTile;
       };
-      auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, choices,
-                                   {.selected_source = source.get()});
+      // The unscaled GGML path consumes the same padded expert slab as the
+      // selected path. Bind its physical stride explicitly.
+      const auto data = addresses.expert_part(ref.stage, parts.front().first).value();
+      auto lowered = kg::LowerStep(
+          {*plan, step, shape, addresses}, registry, choices,
+          {.selected_source = source.get(),
+           .expert_stride = [pitch = data.pitch](const ir::WeightRef&) { return pitch; }});
       ASSERT_TRUE(lowered) << lowered.error().detail;
       EXPECT_EQ(lowered->selected.size(), scale ? 1U : 0U);
     }

@@ -90,6 +90,7 @@ struct FitqMoeOperands {
   std::uint64_t y_stride = 0;
   void* scratch = nullptr;
   std::uint64_t scratch_bytes = 0;
+  bool single_token = false;  // Down projection has one activation row per routed expert.
 };
 
 // Fused heterogeneous MoE gate+up+GLU grouped product over compacted active-expert groups.

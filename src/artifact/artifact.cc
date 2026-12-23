@@ -1348,7 +1348,7 @@ class Opener {
       return Fail(Rule::kBounds, "more alias roles than the cap", i);
     }
     entries_ += roles.size() - 1;
-    if (entries_ > kMaxEntries) {
+    if (entries_ > kMaxExpandedEntries) {
       return Fail(Rule::kBounds, "more entries than the cap", i);
     }
     for (std::size_t k = 0; k < roles.size(); ++k) {
@@ -1521,7 +1521,7 @@ class Opener {
         return Pass(count);
       }
       entries_ += *count;
-      if (entries_ > kMaxEntries) {
+      if (entries_ > kMaxExpandedEntries) {
         return Fail(Rule::kBounds, "more resources and expert slices than the cap", i);
       }
       if (*count > artifact_.model_.expert_count) {

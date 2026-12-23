@@ -43,15 +43,11 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
                                 const float* __restrict__ a_scale,
                                 const std::int32_t* __restrict__ a_sum, std::uint64_t rows,
                                 float* __restrict__ y, std::uint64_t y_stride) {
-  constexpr fitq_dev::CodeMeta m_info = fitq_dev::kCodes[kCodeId];
   constexpr float bias_c = kPlain8 ? 0.0F : fitq_dev::BiasC<kCodeId>();
   constexpr std::uint32_t kBM = kBmTiles * 16U;
 
-  // SMEM only used for plain8 path (s_a/s_b) and rot_out epilogue (s_epi[16][bn]).
-  __shared__ __align__(16) std::int8_t s_a[kPlain8 ? kBM : 1U][32];
-  __shared__ __align__(16) std::int8_t s_b[kPlain8 ? 128U : 1U][32];
-  __shared__ std::uint32_t s_tw[kPlain8 ? 1U : 8U][kPlain8 ? 1U : 48U];
-  extern __shared__ float s_epi[];  // [16][bn]
+  __shared__ std::uint32_t s_tw[kPlain8 ? 1U : 8U][kPlain8 ? 1U : 96U];
+  extern __shared__ __align__(16) float s_epi[];  // [16][MmaPitch(bn)]
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -61,8 +57,6 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
   const std::uint64_t m_base = static_cast<std::uint64_t>(blockIdx.y) * kBM;
   if (n_base >= n || m_base >= rows) return;
 
-  const std::uint64_t nt = n >> 4U;
-  const std::uint64_t kt = k >> 4U;
   const std::uint64_t n_blocks = a8_block_size > 0U ? (k / a8_block_size) : 1ULL;
   const std::uint64_t blk_k = a8_block_size > 0U ? a8_block_size : k;
 
@@ -78,116 +72,29 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
     for (std::uint64_t k_off = 0; k_off < blk_k; k_off += 32ULL) {
       const std::uint64_t gk = k_blk_start + k_off;
 
-      if constexpr (kPlain8) {
-        const std::uint32_t k_valid = static_cast<std::uint32_t>(min(std::uint64_t{32}, k - gk));
-        for (std::uint32_t idx = threadIdx.x; idx < kBM * 8U; idx += blockDim.x) {
-          const std::uint32_t r = idx >> 3U;
-          const std::uint32_t c4 = (idx & 7U) << 2U;
-          std::uint32_t val = 0;
-          if (m_base + r < rows && c4 + 4U <= k_valid) {
-            val = *reinterpret_cast<const std::uint32_t*>(a_s8 + (m_base + r) * k + gk + c4);
-          } else if (m_base + r < rows) {
-            std::uint8_t bytes[4] = {};
-            for (std::uint32_t j = 0; j < 4U && c4 + j < k_valid; ++j) {
-              bytes[j] = static_cast<std::uint8_t>(a_s8[(m_base + r) * k + gk + c4 + j]);
-            }
-            val = bytes[0] | (bytes[1] << 8U) | (bytes[2] << 16U) | (bytes[3] << 24U);
-          }
-          *reinterpret_cast<std::uint32_t*>(&s_a[r][c4]) = val;
-        }
-        const auto* u8 = reinterpret_cast<const std::uint8_t*>(weight_ptr);
-        for (std::uint32_t idx = threadIdx.x; idx < bn * 8U; idx += blockDim.x) {
-          const std::uint32_t ln = idx >> 3U;
-          const std::uint32_t c4 = (idx & 7U) << 2U;
-          std::uint32_t val = 0;
-          if (n_base + ln < n && c4 + 4U <= k_valid) {
-            val = static_cast<std::uint32_t>(fitq_dev::U8x4ToS8x4(
-                *reinterpret_cast<const std::uint32_t*>(u8 + (n_base + ln) * k + gk + c4)));
-          }
-          *reinterpret_cast<std::uint32_t*>(&s_b[ln][c4]) = val;
-        }
-        __syncthreads();
-
-        std::uint32_t b_frag[2][2];
+      std::uint32_t b_frag[2][2] = {};
+      fitq_dev::LoadMmaB<kCodeId>(weight_ptr, kInputMajor, n, k, n_base + (warp << 4U), gk,
+                                  kPlain8 ? nullptr : s_tw[warp], b_frag);
 #pragma unroll
-        for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-          const std::uint32_t b_row = (warp << 4U) + (nt8 << 3U) + gid;
-          b_frag[nt8][0] = *reinterpret_cast<const std::uint32_t*>(&s_b[b_row][tid_in_g * 4U]);
-          b_frag[nt8][1] =
-              *reinterpret_cast<const std::uint32_t*>(&s_b[b_row][tid_in_g * 4U + 16U]);
-        }
+      for (std::uint32_t mt = 0; mt < kBmTiles; ++mt) {
+        const std::uint64_t mt_base = m_base + (mt << 4U);
+        if (mt_base < rows) {
+          const std::uint64_t r0 = mt_base + gid;
+          const std::uint64_t r1 = r0 + 8ULL;
+          const std::uint64_t c0 = gk + (tid_in_g << 2U);
+          const std::uint64_t c1 = c0 + 16ULL;
+          std::uint32_t a_frag[4];
+          a_frag[0] =
+              (r0 < rows) ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r0 * k + c0)) : 0U;
+          a_frag[1] =
+              (r1 < rows) ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r1 * k + c0)) : 0U;
+          a_frag[2] =
+              (r0 < rows) ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r0 * k + c1)) : 0U;
+          a_frag[3] =
+              (r1 < rows) ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r1 * k + c1)) : 0U;
 #pragma unroll
-        for (std::uint32_t mt = 0; mt < kBmTiles; ++mt) {
-          if (m_base + (mt << 4U) < rows) {
-            const std::uint32_t mr0 = (mt << 4U) + gid;
-            const std::uint32_t mr1 = mr0 + 8U;
-            std::uint32_t a_frag[4];
-            a_frag[0] = *reinterpret_cast<const std::uint32_t*>(&s_a[mr0][tid_in_g * 4U]);
-            a_frag[1] = *reinterpret_cast<const std::uint32_t*>(&s_a[mr1][tid_in_g * 4U]);
-            a_frag[2] = *reinterpret_cast<const std::uint32_t*>(&s_a[mr0][tid_in_g * 4U + 16U]);
-            a_frag[3] = *reinterpret_cast<const std::uint32_t*>(&s_a[mr1][tid_in_g * 4U + 16U]);
-#pragma unroll
-            for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-              fitq_dev::MmaM16N8K32S8(acc[mt][nt8], a_frag, b_frag[nt8], acc[mt][nt8]);
-            }
-          }
-        }
-        __syncthreads();
-      } else {
-        // Trellis fast path: ZERO __syncthreads(), direct register B-fragment decode!
-        const auto* streams = reinterpret_cast<const std::uint32_t*>(weight_ptr);
-        const std::uint64_t n_tile = (n_base >> 4U) + warp;
-        const std::uint64_t kt0 = gk >> 4U;
-        std::uint32_t b_frag[2][2] = {};
-        if (n_base + (warp << 4U) < n) {
-          constexpr std::uint32_t kW = m_info.words_per_tile;
-#pragma unroll
-          for (std::uint32_t half = 0; half < 2U; ++half) {
-            const std::uint64_t kt_i = kt0 + half;
-            if (kt_i < kt) {
-              const std::uint64_t tile_idx =
-                  kInputMajor ? (kt_i * nt + n_tile) : (n_tile * kt + kt_i);
-              const std::uint32_t* tw = streams + tile_idx * kW;
-              if (lane < kW) s_tw[warp][lane] = __ldg(tw + lane);
-              if constexpr (kW > 32U) {
-                if (lane + 32U < kW) s_tw[warp][lane + 32U] = __ldg(tw + lane + 32U);
-              }
-              __syncwarp();
-              // Exact 1:1 lane mapping: step = (nt8<<5)|lane -> row=nt8*8+gid, col=tid_in_g*4.
-              b_frag[0][half] = static_cast<std::uint32_t>(
-                  fitq_dev::U8x4ToS8x4(fitq_dev::DecodeTileStepU8x4<kCodeId>(s_tw[warp], lane)));
-              b_frag[1][half] = static_cast<std::uint32_t>(fitq_dev::U8x4ToS8x4(
-                  fitq_dev::DecodeTileStepU8x4<kCodeId>(s_tw[warp], lane + 32U)));
-              // Ensure all lanes finish reading s_tw[warp] before next half/k_off overwrites it.
-              __syncwarp();
-            }
-          }
-        }
-#pragma unroll
-        for (std::uint32_t mt = 0; mt < kBmTiles; ++mt) {
-          const std::uint64_t mt_base = m_base + (mt << 4U);
-          if (mt_base < rows) {
-            const std::uint64_t r0 = mt_base + gid;
-            const std::uint64_t r1 = r0 + 8ULL;
-            const std::uint64_t c0 = gk + (tid_in_g << 2U);
-            const std::uint64_t c1 = c0 + 16ULL;
-            std::uint32_t a_frag[4];
-            a_frag[0] = (r0 < rows)
-                            ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r0 * k + c0))
-                            : 0U;
-            a_frag[1] = (r1 < rows)
-                            ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r1 * k + c0))
-                            : 0U;
-            a_frag[2] = (r0 < rows)
-                            ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r0 * k + c1))
-                            : 0U;
-            a_frag[3] = (r1 < rows)
-                            ? __ldg(reinterpret_cast<const std::uint32_t*>(a_s8 + r1 * k + c1))
-                            : 0U;
-#pragma unroll
-            for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-              fitq_dev::MmaM16N8K32S8(acc[mt][nt8], a_frag, b_frag[nt8], acc[mt][nt8]);
-            }
+          for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
+            fitq_dev::MmaM16N8K32S8(acc[mt][nt8], a_frag, b_frag[nt8], acc[mt][nt8]);
           }
         }
       }
@@ -205,15 +112,24 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
         const float sa1 = r1 < rows ? static_cast<float>(a_sum[r1 * n_blocks + b]) : 0.0F;
 #pragma unroll
         for (std::uint32_t nt8 = 0; nt8 < 2U; ++nt8) {
-          y_acc[mt][nt8][0] += sx0 * (static_cast<float>(acc[mt][nt8][0]) + bias_c * sa0);
-          y_acc[mt][nt8][1] += sx0 * (static_cast<float>(acc[mt][nt8][1]) + bias_c * sa0);
-          y_acc[mt][nt8][2] += sx1 * (static_cast<float>(acc[mt][nt8][2]) + bias_c * sa1);
-          y_acc[mt][nt8][3] += sx1 * (static_cast<float>(acc[mt][nt8][3]) + bias_c * sa1);
+          y_acc[mt][nt8][0] = __fadd_rn(
+              y_acc[mt][nt8][0],
+              __fmul_rn(sx0, __fmaf_rn(bias_c, sa0, static_cast<float>(acc[mt][nt8][0]))));
+          y_acc[mt][nt8][1] = __fadd_rn(
+              y_acc[mt][nt8][1],
+              __fmul_rn(sx0, __fmaf_rn(bias_c, sa0, static_cast<float>(acc[mt][nt8][1]))));
+          y_acc[mt][nt8][2] = __fadd_rn(
+              y_acc[mt][nt8][2],
+              __fmul_rn(sx1, __fmaf_rn(bias_c, sa1, static_cast<float>(acc[mt][nt8][2]))));
+          y_acc[mt][nt8][3] = __fadd_rn(
+              y_acc[mt][nt8][3],
+              __fmul_rn(sx1, __fmaf_rn(bias_c, sa1, static_cast<float>(acc[mt][nt8][3]))));
         }
       }
     }
   }
 
+  const auto pitch = fitq_dev::MmaPitch(bn);
   for (std::uint32_t mt = 0; mt < kBmTiles; ++mt) {
     const std::uint64_t mt_base = m_base + (mt << 4U);
     if (mt_base >= rows) break;
@@ -243,10 +159,10 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
         if (mt_base + mr1 < rows && n_base + ln1 < n)
           y[(mt_base + mr1) * y_stride + n_base + ln1] = y_acc[mt][nt8][3] * ws1;
       } else {
-        s_epi[mr0 * bn + ln0] = y_acc[mt][nt8][0] * ws0;
-        s_epi[mr0 * bn + ln1] = y_acc[mt][nt8][1] * ws1;
-        s_epi[mr1 * bn + ln0] = y_acc[mt][nt8][2] * ws0;
-        s_epi[mr1 * bn + ln1] = y_acc[mt][nt8][3] * ws1;
+        s_epi[mr0 * pitch + ln0] = y_acc[mt][nt8][0] * ws0;
+        s_epi[mr0 * pitch + ln1] = y_acc[mt][nt8][1] * ws1;
+        s_epi[mr1 * pitch + ln0] = y_acc[mt][nt8][2] * ws0;
+        s_epi[mr1 * pitch + ln1] = y_acc[mt][nt8][3] * ws1;
       }
     }
     if (rot_out <= 1U) continue;
@@ -255,17 +171,17 @@ __global__ void FitqMmaA8Kernel(const void* __restrict__ weight_ptr, const void*
         static_cast<std::uint32_t>(min(std::uint64_t{16}, rows - mt_base));
     if (rot_out == 128U && bn == 128U) {
       for (std::uint32_t mr = warp; mr < m_count; mr += nwarps) {
-        fitq_dev::ApplyRotOutWarp128(s_epi + mr * bn, n_base, out_signs,
+        fitq_dev::ApplyRotOutWarp128(s_epi + mr * pitch, n_base, out_signs,
                                      y + (mt_base + mr) * y_stride);
       }
     } else if (rot_out == 64U && bn == 64U) {
       for (std::uint32_t mr = warp; mr < m_count; mr += nwarps) {
-        fitq_dev::ApplyRotOutWarp64(s_epi + mr * bn, n_base, out_signs,
+        fitq_dev::ApplyRotOutWarp64(s_epi + mr * pitch, n_base, out_signs,
                                     y + (mt_base + mr) * y_stride);
       }
     } else {
       for (std::uint32_t mr = 0; mr < m_count; ++mr) {
-        fitq_dev::ApplyRotOutEpilogueRow(s_epi + mr * bn, bn, n_base, n, rot_out, out_signs,
+        fitq_dev::ApplyRotOutEpilogueRow(s_epi + mr * pitch, bn, n_base, n, rot_out, out_signs,
                                          y + (mt_base + mr) * y_stride);
         if (mr + 1U < m_count) __syncthreads();
       }
@@ -290,7 +206,7 @@ __global__ void FitqMmaA16Kernel(const void* __restrict__ weight_ptr,
 
   __shared__ __align__(16) __nv_bfloat16 s_a[16][16];
   __shared__ __align__(16) __nv_bfloat16 s_b[128][16];
-  extern __shared__ float s_epi[];  // [16][bn]
+  extern __shared__ __align__(16) float s_epi[];  // [16][bn]
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -482,7 +398,7 @@ Status RunFitqMmaA8(const FitqLinearOperands& op, const std::int8_t* a_s8, const
   const std::uint32_t bn = ChooseBn(op.rot_out);
   const std::uint32_t nwarps = bn >> 4U;
   const std::uint32_t threads = nwarps * 32U;
-  const std::size_t smem = op.rot_out > 1U ? 16ULL * bn * sizeof(float) : 0;
+  const std::size_t smem = op.rot_out > 1U ? 16ULL * fitq_dev::MmaPitch(bn) * sizeof(float) : 0;
   const bool use_bm64 = rows > 32ULL;
   const std::uint64_t bm = use_bm64 ? 64ULL : 32ULL;
   dim3 grid(static_cast<unsigned>((op.n + bn - 1U) / bn),

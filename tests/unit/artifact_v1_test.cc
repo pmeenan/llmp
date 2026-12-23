@@ -471,7 +471,7 @@ TEST(ArtifactV1Test, ContainerViews) {
   EXPECT_EQ(dense.dtype, "BF16");
   EXPECT_EQ(dense.shape, (std::vector<std::uint64_t>{4, 8}));
   const auto e8m0 = artifact::ContainerViewOf(Dense(Encoding::kE8M0, {8}), PartRole::kData, 8);
-  EXPECT_EQ(e8m0.dtype, "U8");
+  EXPECT_EQ(e8m0.dtype, "F8_E8M0");
   const auto codes = artifact::ContainerViewOf(Mxfp8Split(64, 32), PartRole::kCodes, 2048);
   EXPECT_EQ(codes.dtype, "U8");
   EXPECT_EQ(codes.shape, (std::vector<std::uint64_t>{2048}));

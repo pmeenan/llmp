@@ -488,6 +488,42 @@ void AssertMetadataSortedAndSearchable(const import::Checkpoint& ckpt) {
   }
 }
 
+TEST(FitqReaderTest, Tp2StackRetainsIndependentGateAndUpRotations) {
+  const std::vector<std::byte> payload(4160, std::byte{0});
+  const auto image = [&](std::string_view writer) {
+    return BuildFitq1Image(
+        "model.layers.0.mlp.experts.0.gate_up",
+        R"("L":32,"V":4,"centre":126.35546875,"code":"t3","kS":12,"kind":"packed",)"
+        R"("parts":{"out_signs":[0,64],"s_row":[64,1024],"streams":[1088,3072]},)"
+        R"("role":"experts","rot_in":1,"rot_out":64,"shape":[512,16],"unit":1.0)",
+        "streams", payload, "1.0",
+        std::format(
+            R"("converter":{{"commit":"{}"}},"rotation":{{"had_block_out":128,"tp_safe":2}})",
+            writer));
+  };
+  const auto ordinary = import::ParseFitq(image("other"));
+  ASSERT_TRUE(ordinary) << ordinary.error().reason;
+  ASSERT_EQ(ordinary->tensors.size(), 3U);
+  EXPECT_EQ(ordinary->tensors.front().format.shape.ne[1], 512U);
+  const auto split = import::ParseFitq(image("pkg-abbf4e7018b1"));
+  ASSERT_TRUE(split) << split.error().reason;
+  ASSERT_EQ(split->tensors.size(), 6U);
+  for (std::size_t i = 0; i < 3; ++i) {
+    const auto& gate = split->tensors[i];
+    const auto& up = split->tensors[i + 3];
+    EXPECT_TRUE(gate.name.contains(".gate_proj.weight."));
+    EXPECT_TRUE(up.name.contains(".up_proj.weight."));
+    EXPECT_EQ(gate.format.shape.ne[1], 256U);
+    EXPECT_EQ(up.format.shape, gate.format.shape);
+    EXPECT_EQ(gate.format.params.rot_out, 64U);
+    EXPECT_EQ(up.format.params.rot_out, 128U);
+    EXPECT_EQ(gate.part, up.part);
+    EXPECT_EQ(gate.extent.bytes, up.extent.bytes);
+    EXPECT_EQ(gate.extent.offset + gate.extent.bytes, up.extent.offset);
+    EXPECT_EQ(gate.extent.bytes + up.extent.bytes, ordinary->tensors[i].extent.bytes);
+  }
+}
+
 TEST(FitqReaderTest, Fitq1ValidAndNegativeCases) {
   std::vector<std::byte> payload(64, std::byte{0x42});
   auto img = BuildFitq1Image("w",

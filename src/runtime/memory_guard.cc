@@ -78,7 +78,7 @@ std::expected<std::uint64_t, std::string> StartupBootstrapBytes(std::uint64_t al
   // strings copied into it are separately bounded by the document bytes.
   constexpr std::uint64_t documents = a::kMaxManifestBytes + a::kMaxIndexBytes + a::kMaxSpecBytes;
   constexpr std::uint64_t artifact_open =
-      (3 * canonical) + (8 * documents) + (4096 * a::kMaxEntries) +
+      (3 * canonical) + (8 * documents) + (4096 * a::kMaxExpandedEntries) +
       (3 * (a::kMaxShardHeader + a::kFileAlignment)) + (1536 * a::kMaxDirectoryEntries);
   constexpr base::json::Limits json;
   // General JSON node/kid/pending (20/value), duplicate-key string_view

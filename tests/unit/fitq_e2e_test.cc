@@ -1124,6 +1124,7 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
       const auto& impl = find(impl_name);
       auto call = (*source)->Lower(impl, node, inputs, outs);
       EXPECT_TRUE(call) << impl_name << ": " << call.error().detail;
+      EXPECT_EQ((*call)->launches(), rows == 1 ? 4U : 3U);
       auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
       EXPECT_TRUE(launch) << impl_name << ": " << launch.error().detail;
       const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
@@ -1465,6 +1466,7 @@ TEST(FitqE2eTest, MultiBlockRowInvarianceAndGroupedGluCudaGraph) {
         const auto& impl = find("llmp.decode.vector.fitq.tiles");
         auto call = (*source)->Lower(impl, node, inputs, outs);
         EXPECT_TRUE(call) << call.error().detail;
+        EXPECT_EQ((*call)->launches(), rows == 1 ? 3U : 2U);
         auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
         EXPECT_TRUE(launch) << launch.error().detail;
         const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;

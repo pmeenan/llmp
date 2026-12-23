@@ -1300,8 +1300,21 @@ class Call final : public SelectedCall {
     if (w4a8_)
       return 2 * std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
-        g && DecoderOf(g->weight.format) == DecoderId::kFitqTiles)
-      return 2 * g->batches2 * g->batches3;
+        g && DecoderOf(g->weight.format) == DecoderId::kFitqTiles) {
+      const auto& fp = g->weight.stored_format.params;
+      const bool a8 = !fp.fitq_a16_only && fp.rot_in > 1U;
+      const bool separate_quant = a8 && fp.fitq_a8_block_size == 0U &&
+                                  !(fp.rot_in >= 128U && fp.rot_in <= 4096U && fp.rot_in == g->k);
+      // Plain8 without output rotation streams whole rows. With rotation,
+      // count the vector-aligned case (alignment is known only at bind).
+      const bool split =
+          a8 && g->rows == 1 &&
+          (fp.fitq_code != format::FitqCode::kPlain8 ||
+           (fp.rot_out > 1U && g->k % 16U == 0U && fp.fitq_a8_block_size % 16U == 0U)) &&
+          FitqGemvSplitKFactor(g->outputs, g->k, fp.fitq_a8_block_size,
+                               fp.rot_out == 64U ? 64U : 128U) > 1U;
+      return (2U + separate_quant + split) * g->batches2 * g->batches3;
+    }
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorQ8)
       return 2 * g->batches2 * g->batches3;

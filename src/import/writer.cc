@@ -1056,7 +1056,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       return Bad("tensor name exceeds spec text cap", Rule::kBounds);
     tensor_name_bytes += t.name.size() + 1;
     const auto count = t.experts ? t.format.shape.ne[2] : 1;
-    if (count > artifact::kMaxEntries - expanded)
+    if (count > artifact::kMaxExpandedEntries - expanded)
       return Bad("expert expansion exceeds the artifact entry cap", Rule::kBounds);
     expanded += count;
     const auto parts = format::PartsOf(t.format);
@@ -1070,8 +1070,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   const std::uint64_t payload = std::max(plan.payload, output_bytes);
   if (payload > kMaxOutput) return Bad("source payload exceeds output cap", Rule::kBounds);
   const std::uint64_t chunk_bound = (payload / artifact::kChunkBytes) + (expanded * 2);
-  if (chunk_bound > artifact::kMaxIndexBytes / 128)
-    return Bad("output chunk metadata exceeds index cap", Rule::kBounds);
+  // This conservative workspace bound counts padding per part. Apply the
+  // index limit below to the actual chunks of the assembled groups.
   const std::uint64_t workspace = PublicationWorkspaceBytes(plan);
   if (workspace > kMaxOutput) return Bad("publication route workspace bound", Rule::kBounds);
   const std::uint64_t bound =
@@ -1476,6 +1476,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       out.shards.back().bytes += g.stored;
       g.first_chunk = next_chunk;
       next_chunk += (g.stored + artifact::kChunkBytes - 1) / artifact::kChunkBytes;
+      if (next_chunk > artifact::kMaxIndexBytes / 128)
+        return Bad("output chunk metadata exceeds index cap", Rule::kBounds);
       out.groups.push_back(std::move(g));
       return {};
     };

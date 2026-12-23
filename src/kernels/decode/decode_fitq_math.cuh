@@ -66,18 +66,19 @@ __device__ __constant__ constexpr CodeMeta kCodes[18] = {
     {Family::kPlain8, 0, 0, 0, 0, 1, 0, 32768},
 };
 
-// Normative SWAR multipliers (phase = step & 3).
+// Normative SWAR multipliers (phase = step & 3). Select immediates so
+// a variable lane phase does not materialize a four-word local array.
 __device__ __forceinline__ std::uint32_t SyAvK(std::uint32_t phase) {
-  constexpr std::uint32_t k[4] = {0x229C08B7U, 0x1721C301U, 0x1CBE79B1U, 0xEF93FDEDU};
-  return k[phase];
+  return phase < 2U ? (phase == 0U ? 0x229C08B7U : 0x1721C301U)
+                    : (phase == 2U ? 0x1CBE79B1U : 0xEF93FDEDU);
 }
 __device__ __forceinline__ std::uint32_t K0(std::uint32_t phase) {
-  constexpr std::uint32_t k[4] = {0xA4B0A0D3U, 0x56A38BFBU, 0x67BC822DU, 0xED744423U};
-  return k[phase];
+  return phase < 2U ? (phase == 0U ? 0xA4B0A0D3U : 0x56A38BFBU)
+                    : (phase == 2U ? 0x67BC822DU : 0xED744423U);
 }
 __device__ __forceinline__ std::uint32_t K1(std::uint32_t phase) {
-  constexpr std::uint32_t k[4] = {0xCA260199U, 0xE0A3BAE7U, 0x30541CA5U, 0x6764AA37U};
-  return k[phase];
+  return phase < 2U ? (phase == 0U ? 0xCA260199U : 0xE0A3BAE7U)
+                    : (phase == 2U ? 0x30541CA5U : 0x6764AA37U);
 }
 
 __device__ __forceinline__ std::uint32_t NibSum(std::uint32_t a) {
@@ -227,6 +228,60 @@ __device__ __forceinline__ std::uint32_t DecodeRingStepU8x4(const CodeMeta& m,
 // Convert 4 packed unsigned bytes q in [0, 255] to 4 packed signed int8 (q - 128).
 __device__ __forceinline__ std::int32_t U8x4ToS8x4(std::uint32_t u8x4) {
   return static_cast<std::int32_t>(u8x4 ^ 0x80808080U);
+}
+
+// Four adjacent lanes store eight columns per MMA row. Skew successive
+// rows across the 32 banks while keeping every float4 row aligned.
+__host__ __device__ constexpr std::uint32_t MmaPitch(std::uint32_t bn) { return bn + 8U; }
+
+// One warp owns 16 output rows. Load both K16 halves before consuming
+// either, with a single producer/consumer barrier and a reuse barrier.
+// K and the scale block are multiples of 32 on both MMA entry paths.
+template <std::uint8_t kCodeId>
+__device__ __forceinline__ void LoadMmaB(const void* weights, bool input_major, std::uint64_t n,
+                                         std::uint64_t k, std::uint64_t row, std::uint64_t gk,
+                                         std::uint32_t* words, std::uint32_t frag[2][2]) {
+  constexpr auto meta = kCodes[kCodeId];
+  const std::uint32_t lane = threadIdx.x & 31U;
+  if constexpr (meta.family == Family::kPlain8) {
+    const auto* bytes = static_cast<const std::uint8_t*>(weights);
+    const bool odd = (lane & 4U) != 0;
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+      // Eight adjacent lanes read all 32 bytes of each row. Exchange
+      // one word with the other four lanes to form the two K halves.
+      const auto r = row + 8U * i + ((lane >> 2U) & 6U);
+      const auto offset = r * k + gk + 4U * (lane & 7U);
+      const auto a = r < n ? __ldg(reinterpret_cast<const std::uint32_t*>(bytes + offset)) : 0U;
+      const auto b =
+          r + 1U < n ? __ldg(reinterpret_cast<const std::uint32_t*>(bytes + offset + k)) : 0U;
+      const auto other = __shfl_xor_sync(0xffffffffU, odd ? a : b, 4);
+      frag[i][0] = static_cast<std::uint32_t>(U8x4ToS8x4(odd ? other : a));
+      frag[i][1] = static_cast<std::uint32_t>(U8x4ToS8x4(odd ? b : other));
+    }
+  } else {
+    if (row >= n) return;
+    constexpr unsigned width = meta.words_per_tile;
+    const auto nt = n >> 4U;
+    const auto tile =
+        input_major ? (gk >> 4U) * nt + (row >> 4U) : (row >> 4U) * (k >> 4U) + (gk >> 4U);
+    const auto* first = static_cast<const std::uint32_t*>(weights) + tile * width;
+    const auto* second = first + (input_major ? nt * width : width);
+#pragma unroll
+    for (unsigned i = lane; i < width; i += 32U) {
+      words[i] = __ldg(first + i);
+      words[width + i] = __ldg(second + i);
+    }
+    __syncwarp();
+#pragma unroll
+    for (unsigned half = 0; half < 2; ++half) {
+      const auto* w = words + half * width;
+      frag[0][half] = static_cast<std::uint32_t>(U8x4ToS8x4(DecodeTileStepU8x4<kCodeId>(w, lane)));
+      frag[1][half] =
+          static_cast<std::uint32_t>(U8x4ToS8x4(DecodeTileStepU8x4<kCodeId>(w, lane + 32U)));
+    }
+    __syncwarp();
+  }
 }
 
 // Exact A8 bias correction for q_s8 = q - 128: (32768 - c256) / 256.0f.

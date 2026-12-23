@@ -1179,6 +1179,9 @@ std::expected<BuiltFitqDescs, Failure> BuildFitqExpertDescs(const Geometry& g) {
     if (!d.streams || !d.s_row || !ef) {
       return Reject("FITQ resident grouped missing codes or scales");
     }
+    if (ef->shape.ne[0] != g.format.shape.ne[0] || ef->shape.ne[1] != g.format.shape.ne[1]) {
+      return Reject("FITQ resident grouped expert K or N differs from layer");
+    }
     const auto& fp = ef->params;
     if (fp.fitq_code != format::FitqCode::kPlain8 && !format::IsFitqTrellisCode(fp.fitq_code)) {
       return Reject("FITQ resident grouped unsupported expert code");
@@ -1326,6 +1329,7 @@ class FitqResidentBoundCall final : public BoundSelectedCall {
         .y_stride = geometry_.format.shape.ne[1],
         .scratch = moe_scratch_,
         .scratch_bytes = moe_scratch_bytes_,
+        .single_token = geometry_.tokens == 1,
     };
     const std::uint32_t dev_features = execution::FeaturesForArch(AffineDeviceArch());
     if (auto st = RunFitqMoeGrouped(fop, dev_features, stream.handle); !st) return fail(st.error());

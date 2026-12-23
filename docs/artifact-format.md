@@ -951,7 +951,7 @@ Deep verification streams the data in chunk-sized pieces, so its memory
 does not grow with group size. Unexpected exceptions become `malformed`,
 and I/O errors become `io`, rather than crashing; this is a safety net, and
 the typed checks are meant to make that path unreachable. Before anything
-is expanded per expert, the verifier caps resources plus expert slices at
+is expanded per expert, the prototype verifier caps resources plus expert slices at
 2^18 per artifact and each shard header at the upstream 100,000,000 bytes.
 Manifests and indexes must be pure ASCII (canonical `dumps` output always
 is). Before any JSON is parsed, a linear, copy-free scan bounds nesting depth
@@ -983,7 +983,12 @@ its caller makes for the keys it reads (the architecture `qwen4exp` and
 `qwen4exp.expert_count` the profile's; another architecture's
 `*.expert_count` is only type-checked); the tokenizer's reader
 (`tokenizer/gguf.h`) applies its own subset. Each resource may carry at most 8
-alias roles, and aliases count toward the entry cap. Unkept arrays are skipped without being built.
+alias roles. The native reader and writer allow up to 2^19 resources,
+alias roles and expanded expert part slices combined (D-056, C5). The
+limits on unexpanded resources plus arrays, groups and fold bindings
+remain 2^18 each. The writer checks the chunk count after packing
+the parts in their groups, before allocating the hash table.
+Unkept arrays are skipped without being built.
 Single links are checked for every file in both modes. The prototype's 104 unit
 tests cover each rule with a negative case: the classes found by ten
 adversarial rounds (the last clean) and two reviews, plus determinism, the interrupted

@@ -672,6 +672,19 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
     return Fail(Rule::kBounds, "FITQ payload does not end exactly at last part");
   }
 
+  // This FITQ 1.0 writer's TP2 packed gate_up records declare the gate's
+  // TP-safe rotation for the whole stack. The up half kept the original
+  // output rotation. See the independent weight check in the C5 record.
+  const auto converter = meta.find("converter");
+  const auto rotation = meta.find("rotation");
+  const auto commit =
+      converter && converter->is_object() ? converter->find("commit") : std::nullopt;
+  const auto tp = rotation && rotation->is_object() ? rotation->find("tp_safe") : std::nullopt;
+  const auto hout =
+      rotation && rotation->is_object() ? rotation->find("had_block_out") : std::nullopt;
+  const bool split_tp2 = commit && commit->is_string() && commit->string() == "pkg-abbf4e7018b1" &&
+                         tp && tp->uint64() == 2U && hout && hout->uint64() == 128U;
+
   const auto a8_route = meta.find("activation_route");
   const bool force_a16 = a8_route && a8_route->is_string() && a8_route->string() == "a16";
 
@@ -825,34 +838,60 @@ std::expected<Checkpoint, Error> ParseHeaderAndBuild(
           .shape = {.ne = {k, n, 1, 1}, .rank = 2},
       };
       if (!format::Validate(tf)) return Fail(Rule::kContainer, "FITQ matrix format rejected");
-      const std::string base(tname);
-      ckpt.tensors.push_back(Tensor{.name = base + ".streams",
-                                    .format = tf,
-                                    .part = PartRole::kCodes,
-                                    .extent = *codes_ext,
-                                    .dtype = kind == "packed" ? "U32" : "U8",
-                                    .dims = *dims});
-      ckpt.tensors.push_back(Tensor{.name = base + ".s_row",
-                                    .format = tf,
-                                    .part = PartRole::kBlockScales,
-                                    .extent = *srow_ext,
-                                    .dtype = "F16",
-                                    .dims = {n}});
-      if (in_sign_ext) {
-        ckpt.tensors.push_back(Tensor{.name = base + ".in_signs",
-                                      .format = tf,
-                                      .part = PartRole::kInputSigns,
-                                      .extent = *in_sign_ext,
-                                      .dtype = "U32",
-                                      .dims = {*format::FitqSignWords(k)}});
-      }
-      if (out_sign_ext) {
-        ckpt.tensors.push_back(Tensor{.name = base + ".out_signs",
-                                      .format = tf,
-                                      .part = PartRole::kOutputSigns,
-                                      .extent = *out_sign_ext,
-                                      .dtype = "U32",
-                                      .dims = {*format::FitqSignWords(n)}});
+      const auto append = [&](const std::string& base, const format::TensorFormat& matrix,
+                              Extent codes, Extent scales, std::optional<Extent> signs) {
+        const auto rows = matrix.shape.ne[1];
+        ckpt.tensors.push_back(Tensor{.name = base + ".streams",
+                                      .format = matrix,
+                                      .part = PartRole::kCodes,
+                                      .extent = codes,
+                                      .dtype = kind == "packed" ? "U32" : "U8",
+                                      .dims = {rows, k}});
+        ckpt.tensors.push_back(Tensor{.name = base + ".s_row",
+                                      .format = matrix,
+                                      .part = PartRole::kBlockScales,
+                                      .extent = scales,
+                                      .dtype = "F16",
+                                      .dims = {rows}});
+        if (in_sign_ext) {
+          ckpt.tensors.push_back(Tensor{.name = base + ".in_signs",
+                                        .format = matrix,
+                                        .part = PartRole::kInputSigns,
+                                        .extent = *in_sign_ext,
+                                        .dtype = "U32",
+                                        .dims = {*format::FitqSignWords(k)}});
+        }
+        if (signs) {
+          ckpt.tensors.push_back(Tensor{.name = base + ".out_signs",
+                                        .format = matrix,
+                                        .part = PartRole::kOutputSigns,
+                                        .extent = *signs,
+                                        .dtype = "U32",
+                                        .dims = {*format::FitqSignWords(rows)}});
+        }
+      };
+      constexpr std::string_view suffix = "gate_up";
+      const auto role = rec.find("role");
+      if (split_tp2 && kind == "packed" && role && role->is_string() &&
+          role->string() == "experts" && tname.ends_with(".gate_up") && rot_out == 64U) {
+        // All three per-row streams are contiguous, output-major and
+        // word-aligned at the split. Both projections use the same input signs.
+        if (n % 256U != 0 || !out_sign_ext)
+          return Fail(Rule::kContainer, "FITQ TP2 gate_up has incomplete rotation blocks");
+        const auto half = [](Extent e, bool second) {
+          e.bytes /= 2U;
+          if (second) e.offset += e.bytes;
+          return e;
+        };
+        const std::string prefix(tname.substr(0, tname.size() - suffix.size()));
+        tf.shape.ne[1] = n / 2U;
+        append(prefix + "gate_proj.weight", tf, half(*codes_ext, false), half(*srow_ext, false),
+               half(*out_sign_ext, false));
+        tf.params.rot_out = 128U;
+        append(prefix + "up_proj.weight", tf, half(*codes_ext, true), half(*srow_ext, true),
+               half(*out_sign_ext, true));
+      } else {
+        append(std::string(tname), tf, *codes_ext, *srow_ext, out_sign_ext);
       }
     } else if (kind == "int8row") {
       if (dims->size() != 2) return Fail(Rule::kContainer, "FITQ int8row must be 2D");
