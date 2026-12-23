@@ -200,7 +200,7 @@ bool WeightReadable(const execution::OperandFormat& o) {
     format::TensorFormat stored = f;
     stored.stacked = o.binding.stored.stacked;
     stored.shape = ir::ShapeOf({o.ne[0], rows});
-    return ir::RowAddressable(stored);
+    return ir::RowAddressable(stored) || ir::Fp8BlockRegroupable(stored, f.shape);
   }
   return o.memory->nb == ir::NaturalStrides(f);
 }

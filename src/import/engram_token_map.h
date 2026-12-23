@@ -170,6 +170,25 @@ std::expected<void, Error> ComputeEngramHashes(const EngramTokenMap& map,
                                                std::size_t layer_index,
                                                std::span<std::int32_t> out_rows);
 
+struct BuildEngramTokenMapParams {
+  std::string_view tokenizer_json{};
+  base::Sha256Digest tokenizer_sha256{};
+  base::Sha256Digest config_sha256{};
+  std::vector<std::uint32_t> layer_ids{};
+  std::vector<std::uint32_t> num_embeddings{};
+  std::uint32_t order = 0;
+  std::uint32_t heads = 0;
+  std::uint32_t vocab_start = 0;
+  std::uint32_t pad_token_id = 0;
+  std::uint32_t expected_compressed_vocab = 0;
+};
+
+// Synthesizes a normative DSENGR01 `engram-token-map.bin` directly from a
+// checkpoint's `tokenizer.json` and Engram config (matching DeepSeek's
+// `inference/engram.py` bit-for-bit using pinned UCD 15.1.0 tables).
+std::expected<std::vector<std::byte>, Error> BuildEngramTokenMap(
+    const BuildEngramTokenMapParams& params);
+
 }  // namespace llmp::import
 
 #endif  // LLMP_IMPORT_ENGRAM_TOKEN_MAP_H_

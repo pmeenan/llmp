@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "artifact/engram_map.h"
 #include "base/bytes.h"
 #include "components/state_encoding.h"
 #include "components/step.h"
@@ -609,6 +611,37 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
         std::ranges::any_of(paged_rows, [](const engine::RunnerConfig::RowTable& row) {
           return row.weight.stage == 0 && row.weight.component == 0;
         });
+    std::function<std::expected<void, std::string>(std::uint32_t, std::span<const std::int32_t>,
+                                                   std::uint32_t, std::span<std::int32_t>)>
+        external_side_rows;
+    const bool needs_engram_map =
+        std::ranges::any_of(hold.spec.stages.at(stage).side, [](const spec::SideInput& s) {
+          const auto* dead = s.source.Find("dead_cuts_media");
+          return s.source.kind == "side.ngram" && dead != nullptr &&
+                 std::holds_alternative<bool>(dead->value) && std::get<bool>(dead->value) &&
+                 s.source.Find("multipliers") == nullptr;
+        });
+    if (needs_engram_map) {
+      const auto& stage_art =
+          hold.spec.stages.at(stage).artifact == 0 ? hold.prepared->target : hold.prepared->drafter;
+      if (!stage_art) return Error("artifact missing for external Engram token map");
+      auto map_bytes = stage_art->ReadMetadata(artifact::kEngramMapFilename);
+      if (!map_bytes) {
+        return Error(std::format("missing or invalid {}: {}", artifact::kEngramMapFilename,
+                                 map_bytes.error().ToString()));
+      }
+      auto parsed = artifact::ParseEngramMap(std::as_bytes(std::span(*map_bytes)));
+      if (!parsed) {
+        return Error(
+            std::format("invalid {}: {}", artifact::kEngramMapFilename, parsed.error().ToString()));
+      }
+      auto shared_map = std::make_shared<const artifact::EngramMap>(std::move(*parsed));
+      external_side_rows = [shared_map](std::uint32_t layer_id,
+                                        std::span<const std::int32_t> history,
+                                        std::uint32_t position, std::span<std::int32_t> out) {
+        return artifact::ComputeEngramRowsForLayer(*shared_map, layer_id, history, position, out);
+      };
+    }
     auto made = engine::ComponentStepSource::Create(
         {.spec = &hold.spec,
          .stage = static_cast<std::uint16_t>(stage),
@@ -637,7 +670,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
          .validate_program = options.validate_program,
          .compiler = hold.compiler,
          .compiler_bytes = hold.compiler_bytes,
-         .compiler_memo_bytes = hold.compiler_memo_bytes});
+         .compiler_memo_bytes = hold.compiler_memo_bytes,
+         .external_side_rows = std::move(external_side_rows)});
     if (!made) return Error(made.error());
     sources.push_back(std::move(*made));
   }

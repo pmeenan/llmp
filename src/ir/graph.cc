@@ -139,6 +139,16 @@ bool RowAddressable(const format::TensorFormat& format) {
   });
 }
 
+bool Fp8BlockRegroupable(const format::TensorFormat& stored, const format::Shape& reshaped) {
+  return stored.encoding == format::Encoding::kFp8Scaled &&
+         stored.layout == format::Layout::kSplit && stored.stacked == 1 &&
+         !stored.params.tensor_scale && stored.shape.rank >= 1 && stored.shape.rank <= 2 &&
+         stored.shape.ne[2] == 1 && stored.shape.ne[3] == 1 && stored.params.block_rows > 0 &&
+         reshaped.ne[0] == stored.shape.ne[0] && reshaped.ne[1] > 0 &&
+         (reshaped.ne[1] % stored.params.block_rows) == 0 &&
+         (stored.shape.ne[1] % reshaped.ne[1]) == 0 && Elements(reshaped) == Elements(stored.shape);
+}
+
 bool SameViewSource(const TensorDesc& was, const TensorDesc& now) {
   return was.format.shape == now.format.shape && was.format.encoding == now.format.encoding &&
          was.format.layout == now.format.layout && was.format.params == now.format.params &&

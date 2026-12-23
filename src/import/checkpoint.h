@@ -88,6 +88,9 @@ struct SourceFile {
   // Engram shards 47/48) outside the checkpoint directory and archive variant.
   bool external = false;
   std::optional<base::Sha256Digest> expected_sha256{};
+  // When non-empty, synthesized derived metadata bytes (e.g. DSENGR01 token
+  // map generated natively from tokenizer.json + config.json when absent).
+  std::vector<std::byte> embedded_bytes{};
 };
 
 // A file a reader would have kept verbatim but left out because it

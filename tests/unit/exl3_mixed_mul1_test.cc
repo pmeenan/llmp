@@ -184,13 +184,24 @@ TEST(Exl3MixedMul1Test, FormatJsonRoundTripAndGemvValidation) {
   EXPECT_FALSE(exl3::GemvRateCompiled(Codebook::kMcg, 1, false));
   EXPECT_FALSE(exl3::GemvRateCompiled(Codebook::k3Inst, 1, false));
 
-  // K=1 mul1 wide GEMV stays off by default until E5 records a matched GB10
-  // operator A/B (AGENTS.md rule 11).
-  const auto plan = exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, /*rows=*/1,
-                                         /*k=*/5120, /*n=*/5120, /*bits=*/1,
-                                         /*narrow_coresident=*/96, /*wide_coresident=*/96,
-                                         /*half_bit=*/false);
-  EXPECT_FALSE(plan.has_value());
+  // Mid-sized non-5120x5120 mul1 shapes (2304x5120, 4096x4096, 5120x2304)
+  // drop to 16-row packed GEMM where gemm3 beats GEMV on GB10. Square 5120x5120
+  // is excluded so it keeps wide GEMV where GEMV beats dispatched gemm3.
+  EXPECT_FALSE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, /*rows=*/1,
+                                    /*k=*/5120, /*n=*/2304, /*bits=*/1,
+                                    /*narrow_coresident=*/96, /*wide_coresident=*/96,
+                                    /*half_bit=*/false)
+                   .has_value());
+  EXPECT_FALSE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, 1, 2304, 5120, 2, 48, 80, true)
+                   .has_value());
+  EXPECT_FALSE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, 1, 4096, 4096, 2, 48, 64, false)
+                   .has_value());
+  EXPECT_TRUE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, 1, 5120, 5120, 1, 48, 80, true)
+                  .has_value());
+  EXPECT_TRUE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, 1, 5120, 5120, 3, 48, 80, false)
+                  .has_value());
+  EXPECT_TRUE(exl3::DeviceGemvPlan(/*arch=*/121U, Codebook::kMul1, 1, 21504, 5376, 2, 48, 96, false)
+                  .has_value());
 
   // CheckMoeCoopMixed and CheckMoeFusedMixed validation.
   exl3::MoeCoopMixedOperands coop{};
@@ -394,7 +405,10 @@ TEST(Exl3MixedMul1Test, ExternalMxfp8EngramWriteArtifactRoundTrip) {
   }
   {
     std::ofstream out(ckpt_dir / "config.json");
-    out << R"({"model_type":"deepseek_v41","quantization_config":{"quant_method":"exl3","codebook":"mul1"}})";
+    out << R"({"model_type":"deepseek_v41","quantization_config":{"quant_method":"exl3","codebook":"mul1"},)"
+        << R"("engram_layer_ids":[1],"engram_num_embeddings":[11],"engram_max_ngram_size":2,)"
+        << R"("engram_n_heads":1,"engram_vocab_size":10,"engram_pad_token_id":0,)"
+        << R"("engram_compressed_vocab_size":2})";
   }
   {
     std::ofstream out(ckpt_dir / "external_engram.json");
@@ -412,6 +426,17 @@ TEST(Exl3MixedMul1Test, ExternalMxfp8EngramWriteArtifactRoundTrip) {
        .bytes = ext_file.size(),
        .sha256_hex = ext_hex},
   }};
+  // Missing engram-token-map.bin and tokenizer.json must fail closed.
+  auto missing = import::ReadExl3(
+      ckpt_dir, {.engram_path = ext_dir, .verify_external_sha256 = true, .engram_pins = pins});
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(missing.error().rule, import::Rule::kConfig);
+
+  // Supplying tokenizer.json with engram_pad_token_id=0 synthesizes the map cleanly.
+  {
+    std::ofstream out(ckpt_dir / "tokenizer.json");
+    out << R"({"model":{"vocab":{"a":0,"b":1}}})";
+  }
   auto ckpt = import::ReadExl3(
       ckpt_dir, {.engram_path = ext_dir, .verify_external_sha256 = true, .engram_pins = pins});
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();

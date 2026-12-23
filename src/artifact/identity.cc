@@ -144,9 +144,9 @@ std::optional<std::string> CompositionIdentity(json::Value m) {
 }  // namespace
 
 bool IsWeightSourceName(std::string_view name) {
-  constexpr std::array<std::string_view, 10> kExtensions = {
-      ".safetensors", ".gguf", ".gguf_file", ".bin",  ".pt",
-      ".pth",         ".ckpt", ".npz",       ".exl3", ".fitq"};
+  constexpr std::array<std::string_view, 12> kExtensions = {
+      ".safetensors", ".gguf", ".gguf_file", ".bin",  ".pt",    ".pth",
+      ".ckpt",        ".npz",  ".exl3",      ".fitq", ".tffp6", ".tfq6"};
   return std::ranges::any_of(
       kExtensions, [name](std::string_view extension) { return name.ends_with(extension); });
 }

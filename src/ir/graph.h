@@ -155,6 +155,10 @@ std::array<std::uint64_t, format::kMaxDims> NaturalStrides(const format::TensorF
 // so regrouping its rows [K, N * G] into [K, N, G2, G3] needs no part views
 // or format conversion.
 bool RowAddressable(const format::TensorFormat& format);
+// Whether a 2D unstacked kFp8Scaled kSplit tensor can be regrouped into
+// [K, N, G2, G3] with zero copy because N divides its stored rows and is a
+// whole multiple of block_rows (every scale tile stays intact).
+bool Fp8BlockRegroupable(const format::TensorFormat& stored, const format::Shape& reshaped);
 
 // Whether its addressed units are packed in logical order. Strides of
 // singleton axes (one block on axis zero) are unobservable and may differ.

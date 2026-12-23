@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -22,6 +23,8 @@
 
 namespace {
 
+using llmp::import::BuildEngramTokenMap;
+using llmp::import::BuildEngramTokenMapParams;
 using llmp::import::ComputeEngramHashes;
 using llmp::import::ComputeEngramMultipliers;
 using llmp::import::DeriveEngramPrimes;
@@ -335,6 +338,72 @@ TEST(EngramTokenMapTest, ValidatesArchivedDsv41PackedMapIfPresent) {
   EXPECT_EQ(map->layers[1].layer_id, 14U);
   EXPECT_EQ(map->layers[1].rows, 384016682U);
   ASSERT_TRUE(ValidateEngramMapDerivation(*map, kDsv41EngramVocabStart).has_value());
+}
+
+TEST(EngramTokenMapTest, SynthesizesBitIdenticalDsv41PackedMapIfPresent) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/TensorFold/"
+      "DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw@8ad7784ba0d7b93e30e97a33f67be12369b1e308";
+  const auto tok_path = dir / "tokenizer.json";
+  const auto map_path = dir / "engram-token-map.bin";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(tok_path, ec) || ec ||
+      !std::filesystem::is_regular_file(map_path, ec) || ec) {
+    GTEST_SKIP() << "archived DeepSeek-V4.1 tokenizer/map not mounted on this host";
+  }
+  const auto read_all = [](const std::filesystem::path& p) {
+    std::vector<char> buf;
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return buf;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    buf.resize(static_cast<std::size_t>(sz));
+    const std::size_t got = std::fread(buf.data(), 1, buf.size(), f);
+    std::fclose(f);
+    if (got != buf.size()) buf.clear();
+    return buf;
+  };
+  const auto tok_bytes = read_all(tok_path);
+  const auto real_map = read_all(map_path);
+  ASSERT_FALSE(tok_bytes.empty());
+  ASSERT_EQ(real_map.size(), 517680U);
+  auto built = BuildEngramTokenMap(BuildEngramTokenMapParams{
+      .tokenizer_json = std::string_view(tok_bytes.data(), tok_bytes.size()),
+      .tokenizer_sha256 = HexToDigest(kDsv41EngramTokenizerSha256),
+      .config_sha256 = HexToDigest(kDsv41EngramConfigSha256),
+      .layer_ids = {1U, 14U},
+      .num_embeddings = {384006168U, 384016682U},
+      .order = 4U,
+      .heads = 8U,
+      .vocab_start = kDsv41EngramVocabStart,
+      .pad_token_id = 2U,
+      .expected_compressed_vocab = 99092U,
+  });
+  ASSERT_TRUE(built.has_value()) << built.error().ToString();
+  ASSERT_EQ(built->size(), real_map.size());
+  EXPECT_EQ(std::memcmp(built->data(), real_map.data(), real_map.size()), 0);
+  const auto sha = llmp::base::Sha256().Update(*built).Finish();
+  EXPECT_EQ(llmp::base::ToHex(sha), kDsv41EngramTokenMapSha256);
+}
+
+TEST(EngramTokenMapTest, RejectsConflictingDuplicateTokenIds) {
+  const std::string tok_json =
+      R"({"model":{"vocab":{"a":0,"b":1}},"added_tokens":[{"id":1,"content":"different"}]})";
+  const auto err = BuildEngramTokenMap(BuildEngramTokenMapParams{
+      .tokenizer_json = tok_json,
+      .tokenizer_sha256 = HexToDigest(kDsv41EngramTokenizerSha256),
+      .config_sha256 = HexToDigest(kDsv41EngramConfigSha256),
+      .layer_ids = {1U},
+      .num_embeddings = {128U},
+      .order = 2U,
+      .heads = 1U,
+      .vocab_start = 10U,
+      .pad_token_id = 0U,
+      .expected_compressed_vocab = 2U,
+  });
+  EXPECT_FALSE(err.has_value());
+  EXPECT_EQ(err.error().rule, llmp::import::Rule::kContainer);
 }
 
 }  // namespace

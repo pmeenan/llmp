@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -331,6 +332,37 @@ ParsedPrefix HashPrefixBytes(std::span<const std::byte> bytes) {
   return ParsedPrefix{.bytes = static_cast<std::uint64_t>(bytes.size()), .sha256 = hasher.Finish()};
 }
 
+bool ParseUintDigits(std::string_view text, std::uint32_t& out) {
+  if (text.empty()) return false;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') return false;
+  }
+  std::uint32_t val = 0;
+  const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), val);
+  if (ec != std::errc{} || ptr != text.data() + text.size()) return false;
+  out = val;
+  return true;
+}
+
+// Normalizes TensorFold TFQ6 MoE shard names (`moe_L00` + `e000.gate`) into
+// the canonical DeepSeek-V4.1 expert alias (`layers.0.ffn.experts.0.w1.weight`)
+// while leaving synthetic/non-MoE fixture names untouched.
+std::string CanonicalTfq6TensorName(std::string_view prefix, std::string_view name) {
+  if (prefix.starts_with("moe_L") && name.starts_with('e')) {
+    std::uint32_t layer = 0;
+    const auto dot = name.find('.');
+    std::uint32_t expert = 0;
+    if (dot != std::string_view::npos && ParseUintDigits(prefix.substr(5), layer) &&
+        ParseUintDigits(name.substr(1, dot - 1), expert)) {
+      const std::string_view proj = name.substr(dot + 1);
+      if (proj == "gate") return std::format("layers.{}.ffn.experts.{}.w1.weight", layer, expert);
+      if (proj == "up") return std::format("layers.{}.ffn.experts.{}.w3.weight", layer, expert);
+      if (proj == "down") return std::format("layers.{}.ffn.experts.{}.w2.weight", layer, expert);
+    }
+  }
+  return prefix.empty() ? std::string(name) : std::format("{}.{}", prefix, name);
+}
+
 void AppendShardTensors(const Tfp6ParsedShard& shard, std::uint32_t file_index,
                         std::string_view prefix, Checkpoint& out) {
   const bool hdr_a8 = (shard.header.flags & format::kTfq6FlagA8Hadamard) != 0U;
@@ -347,10 +379,29 @@ void AppendShardTensors(const Tfp6ParsedShard& shard, std::uint32_t file_index,
         .stacked = 1,
         .shape = {.ne = {ti.c, ti.r, 1, 1}, .rank = 2},
     };
-    const std::string base_name = prefix.empty() ? ti.name : std::format("{}.{}", prefix, ti.name);
+    const std::string base_name = CanonicalTfq6TensorName(prefix, ti.name);
+    const std::string stem =
+        base_name.ends_with(".weight") ? base_name.substr(0, base_name.size() - 7) : base_name;
     const auto push_part = [&](PartRole role, std::uint64_t off, std::uint64_t bytes) {
+      std::string part_name = base_name;
+      switch (role) {
+        case PartRole::kCodes:
+          part_name = base_name;
+          break;
+        case PartRole::kBlockScales:
+          part_name = stem + ".tfq6_scales";
+          break;
+        case PartRole::kInputSigns:
+          part_name = stem + ".su";
+          break;
+        case PartRole::kOutputSigns:
+          part_name = stem + ".sv";
+          break;
+        default:
+          break;
+      }
       out.tensors.push_back(Tensor{
-          .name = base_name,
+          .name = std::move(part_name),
           .format = fmt,
           .part = role,
           .extent = {.file = file_index, .offset = off, .bytes = bytes},

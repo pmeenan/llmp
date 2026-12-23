@@ -2028,8 +2028,9 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsNonRowAddressableFormat
       fmt::TensorFormat{.encoding = fmt::Encoding::kMxfp4,
                         .layout = fmt::Layout::kScaleAtoms,
                         .shape = ir::ShapeOf({256, 256})},
+      // Misaligned kFp8Scaled (128 is not a multiple of block_rows=256) splits a scale tile.
       fmt::TensorFormat{.encoding = fmt::Encoding::kFp8Scaled,
-                        .params = {.block_rows = 128, .block_cols = 128},
+                        .params = {.block_rows = 256, .block_cols = 128},
                         .layout = fmt::Layout::kSplit,
                         .shape = ir::ShapeOf({256, 256})},
   };

@@ -1699,8 +1699,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::set<std::string_view> source_names;
   for (const auto& file : source.files) {
     if (!artifact::schema::IsKeptName(file.name) || !source_names.insert(file.name).second ||
-        file.path.empty() || (file.parsed.bytes == 0 && file.bytes != 0) ||
-        file.parsed.bytes > file.bytes)
+        (file.path.empty() && file.embedded_bytes.empty()) ||
+        (file.parsed.bytes == 0 && file.bytes != 0) || file.parsed.bytes > file.bytes)
       return Bad("a parsed source lacks a valid identity receipt", Rule::kConfig);
   }
   std::error_code error;
@@ -1751,13 +1751,15 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                    : ((input.name.size() > 10 && input.name.ends_with(".gguf_file")) ? 10 : 0))
             : 0;
     const bool gguf = gguf_ext != 0;
-    const bool keep = gguf || ((input.name.ends_with(".json") || input.name.ends_with(".jinja") ||
-                                input.name == "tokenizer.model" || input.name == "tiktoken.model" ||
-                                input.name == "engram-token-map.bin" || input.name == "README.md" ||
-                                // A slow tokenizer's merges (vocab.json is
-                                // kept as JSON): runtime ReadChatAssets.
-                                input.name == "merges.txt") &&
-                               ResolvesInside(input.path.parent_path(), input.path));
+    const bool keep =
+        gguf ||
+        ((input.name.ends_with(".json") || input.name.ends_with(".jinja") ||
+          input.name == "tokenizer.model" || input.name == "tiktoken.model" ||
+          input.name == "engram-token-map.bin" || input.name == "README.md" ||
+          // A slow tokenizer's merges (vocab.json is
+          // kept as JSON): runtime ReadChatAssets.
+          input.name == "merges.txt") &&
+         (!input.embedded_bytes.empty() || ResolvesInside(input.path.parent_path(), input.path)));
     // External table-only shards (e.g. Mia's 203 GB Engram shards) have no
     // copy routes or semantic receipts and were already authenticated during
     // resolution; avoid streaming 203 GB unnecessarily.

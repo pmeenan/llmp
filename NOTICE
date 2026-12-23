@@ -54,9 +54,13 @@ src/llama-vocab.cpp, Copyright (c) 2023-2026 The ggml authors, under the
 MIT License (LICENSES/MIT.txt). The compiled regex engine is independent
 llmpalooza code under Apache-2.0.
 
-src/tokenizer/unicode_data.cc holds data generated from the Unicode
-Character Database 15.1.0, Copyright (c) 1991-2023 Unicode, Inc., under the
-Unicode License V3 (LICENSES/Unicode-3.0.txt).
+src/tokenizer/unicode_data.cc and src/import/engram_nfkd_data.h hold data
+generated from the Unicode Character Database 15.1.0, Copyright (c) 1991-2023
+Unicode, Inc., under the Unicode License V3 (LICENSES/Unicode-3.0.txt).
+
+src/format/tfq6.cc incorporates format geometry derived from TensorFold,
+Copyright 2026 TensorFold contributors, under the Apache License, Version 2.0
+(LICENSES/Apache-2.0.txt).
 
 src/chat/kokoro_g2p_us.tsv and src/chat/kokoro_g2p_gb.tsv hold American and
 British English IPA lexicon tables generated from hexgrad/misaki

@@ -1076,4 +1076,30 @@ TEST_F(ArtifactFilesTest, GgufFileSourceAcceptsKeptKvGgufAndWeightIdentity) {
   EXPECT_TRUE(opened->ReadMetadata("tiny.kv.gguf").has_value());
 }
 
+TEST_F(ArtifactFilesTest, Tfq6WeightExtensionsParticipateInStableId) {
+  EXPECT_TRUE(artifact::IsWeightSourceName("moe_L00.tffp6"));
+  EXPECT_TRUE(artifact::IsWeightSourceName("moe_L00.tfq6"));
+  std::string keep;
+  J m1 = Load(root_ / "manifest.json", keep);
+  J m2 = m1;
+  J entry = J::Of(json::Kind::kObject);
+  entry["name"] = J::Str("moe_L00.tffp6");
+  entry["bytes"] = J::Int(128);
+  entry["sha256"] = J::Str("1111111111111111111111111111111111111111111111111111111111111111");
+  m1["source"].items.push_back(entry);
+  entry["sha256"] = J::Str("2222222222222222222222222222222222222222222222222222222222222222");
+  m2["source"].items.push_back(entry);
+  const std::string c1 = m1.Canonical();
+  const std::string c2 = m2.Canonical();
+  const auto p1 = json::Parse(c1);
+  const auto p2 = json::Parse(c2);
+  ASSERT_TRUE(p1.has_value());
+  ASSERT_TRUE(p2.has_value());
+  const auto id1 = artifact::StableId(p1->root());
+  const auto id2 = artifact::StableId(p2->root());
+  ASSERT_TRUE(id1.has_value());
+  ASSERT_TRUE(id2.has_value());
+  EXPECT_NE(*id1, *id2);
+}
+
 }  // namespace

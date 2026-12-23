@@ -1133,6 +1133,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   std::set<std::string_view> kept_names;
   std::optional<base::Sha256Digest> config_sha256;
   std::optional<base::Sha256Digest> tokenizer_sha256;
+  std::optional<std::string> tokenizer_json_text;
   if (!sources.empty() && sources[0].name == kConfigName) {
     config_sha256 = sources[0].parsed.sha256;
   }
@@ -1164,6 +1165,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     if (!text) return std::unexpected(text.error());
     if (std::string_view(name) == "tokenizer.json") {
       tokenizer_sha256 = sources.back().parsed.sha256;
+      tokenizer_json_text = *text;
     }
     if (std::string_view(name) == "preprocessor_config.json") {
       MergeAuxiliaryConfig("preprocessor_config", *text, config->metadata);
@@ -1268,6 +1270,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   }
   // Validate and retain packed engram-token-map.bin when shipped alongside
   // the checkpoint (e.g. DeepSeek-V4.1 TFQ-Micro).
+  bool have_engram_map = false;
   std::optional<base::Sha256Digest> verified_engram_config_sha;
   {
     constexpr std::string_view kEngramMapName = "engram-token-map.bin";
@@ -1312,6 +1315,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
         return std::unexpected(parsed_map.error());
       }
       verified_engram_config_sha = parsed_map->config_sha256;
+      have_engram_map = true;
     }
   }
   // External Engram resolution for checkpoints that keep the 203 GB Engram
@@ -1502,6 +1506,78 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   } else if (options.engram_path.has_value()) {
     return Fail(Rule::kConfig,
                 "--engram was supplied, but this checkpoint does not use external Engram shards");
+  }
+  // When an external-Engram checkpoint omits `engram-token-map.bin` (e.g. Mia
+  // One-DGX-Spark), synthesize DSENGR01 natively from tokenizer.json + config.
+  if (external_spec && !have_engram_map) {
+    if (!tokenizer_json_text || !tokenizer_sha256 || !config_sha256) {
+      return Fail(Rule::kConfig,
+                  "external Engram checkpoint omits engram-token-map.bin and lacks "
+                  "tokenizer.json or config.json digest required to synthesize it");
+    }
+    const json::Value cfg_root = config->document.root();
+    const auto tc = cfg_root.find("text_config");
+    const json::Value engram_obj = (tc && tc->is_object()) ? *tc : cfg_root;
+    const auto read_u32 = [&](std::string_view k,
+                              bool allow_zero = false) -> std::optional<std::uint32_t> {
+      const auto v = engram_obj.find(k);
+      const std::int64_t min_val = allow_zero ? 0 : 1;
+      if (!v || !v->int64() || *v->int64() < min_val || *v->int64() > UINT32_MAX) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(*v->int64());
+    };
+    const auto read_u32_vec = [&](std::string_view k) -> std::optional<std::vector<std::uint32_t>> {
+      const auto v = engram_obj.find(k);
+      if (!v || !v->is_array() || v->size() == 0) return std::nullopt;
+      std::vector<std::uint32_t> vec;
+      vec.reserve(v->size());
+      for (std::size_t i = 0; i < v->size(); ++i) {
+        const auto item = v->at(i).int64();
+        if (!item || *item < 0 || *item > UINT32_MAX) return std::nullopt;
+        vec.push_back(static_cast<std::uint32_t>(*item));
+      }
+      return vec;
+    };
+    const auto layer_ids = read_u32_vec("engram_layer_ids");
+    const auto num_embeddings = read_u32_vec("engram_num_embeddings");
+    const auto order = read_u32("engram_max_ngram_size");
+    const auto heads = read_u32("engram_n_heads");
+    const auto vocab_start = read_u32("engram_vocab_size");
+    const auto pad_id = read_u32("engram_pad_token_id", /*allow_zero=*/true);
+    const auto comp_vocab = read_u32("engram_compressed_vocab_size");
+    if (!layer_ids) return Fail(Rule::kConfig, "invalid or missing engram_layer_ids");
+    if (!num_embeddings) return Fail(Rule::kConfig, "invalid or missing engram_num_embeddings");
+    if (!order) return Fail(Rule::kConfig, "invalid or missing engram_max_ngram_size");
+    if (!heads) return Fail(Rule::kConfig, "invalid or missing engram_n_heads");
+    if (!vocab_start) return Fail(Rule::kConfig, "invalid or missing engram_vocab_size");
+    if (!pad_id) return Fail(Rule::kConfig, "invalid or missing engram_pad_token_id");
+    if (!comp_vocab) return Fail(Rule::kConfig, "invalid or missing engram_compressed_vocab_size");
+    if (sources.size() >= kMaxSourceFiles) {
+      return Fail(Rule::kBounds, "more source files than the reader's cap");
+    }
+    auto built_map = BuildEngramTokenMap(BuildEngramTokenMapParams{
+        .tokenizer_json = *tokenizer_json_text,
+        .tokenizer_sha256 = *tokenizer_sha256,
+        .config_sha256 = *config_sha256,
+        .layer_ids = *layer_ids,
+        .num_embeddings = *num_embeddings,
+        .order = *order,
+        .heads = *heads,
+        .vocab_start = *vocab_start,
+        .pad_token_id = *pad_id,
+        .expected_compressed_vocab = *comp_vocab,
+    });
+    if (!built_map) return std::unexpected(built_map.error());
+    const auto map_sha = base::Sha256().Update(*built_map).Finish();
+    sources.push_back(SourceFile{
+        .name = "engram-token-map.bin",
+        .bytes = built_map->size(),
+        .parsed = {.bytes = built_map->size(), .sha256 = map_sha},
+        .expected_sha256 = map_sha,
+        .embedded_bytes = std::move(*built_map),
+    });
+    have_engram_map = true;
   }
   // EXL3 checkpoints may split indexed `mtp.*` tensors out into a sibling
   // `mtp*.safetensors` file and store hashed n-gram trellis shards in a

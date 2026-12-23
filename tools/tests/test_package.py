@@ -313,9 +313,11 @@ class InTreeUnits(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         root = pathlib.Path(scratch.name)
         license_tag = "SPDX-" + "License-Identifier:"  # split, so REUSE does not read it as this file's tag
-        # Every unit's files but the first's (the cases name and vary that one), as the tree holds them.
+        # Every unit's files (plus unit 0's headers; cases vary unit 0's files[0]), as the tree holds them.
         units = list(package.IN_TREE_UNITS.values())
-        files = {**{path: f"Apache-2.0 AND {unit['license']}" for unit in units[1:]
+        files = {**{path: f"Apache-2.0 AND {units[0]['license']}"
+                    for path in units[0].get("headers", ())},
+                 **{path: f"Apache-2.0 AND {unit['license']}" for unit in units[1:]
                     for path in (*unit["files"], *unit.get("headers", ()))},
                  **files}
         for path, expression in files.items():

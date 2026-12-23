@@ -110,6 +110,7 @@ TRANSLATION_UNITS = (".c", ".cc", ".cpp", ".cu")
 IN_TREE_UNITS = {
     "unicode-data": {
         "files": ("src/tokenizer/unicode_data.cc",),
+        "headers": ("src/import/engram_nfkd_data.h",),
         "name": "Unicode Character Database",
         "version": "15.1.0",
         "license": "Unicode-3.0",
@@ -179,7 +180,12 @@ CORE_LOCK_HOLDERS: dict[str, tuple[str, ...]] = {
     "libjpeg-turbo": ("D. R. Commander", "libjpeg-turbo", "Thomas G. Lane"),
 }
 # Third-party holders whose contributions enter only under Apache-2.0 (covered by LICENSE and NOTICE).
-APACHE_NOTICE_HOLDERS = ("Alibaba Cloud", "contributors to the vLLM project", "hexgrad (misaki)")
+APACHE_NOTICE_HOLDERS = (
+    "Alibaba Cloud",
+    "contributors to the vLLM project",
+    "hexgrad (misaki)",
+    "TensorFold contributors",
+)
 
 
 class PackageError(Exception):

@@ -15,6 +15,30 @@ std::expected<base::Sha256Digest, Error> StreamSource(const SourceFile& source, 
   const auto fail = [file](std::string_view reason) {
     return std::unexpected(Error{.rule = Rule::kIo, .reason = reason, .file = file});
   };
+  if (!source.embedded_bytes.empty()) {
+    if (source.embedded_bytes.size() != source.bytes || source.parsed.bytes > source.bytes) {
+      return fail("an embedded source has an inconsistent size");
+    }
+    const std::span<const std::byte> data(source.embedded_bytes);
+    const auto digest = base::Sha256().Update(data).Finish();
+    if (source.parsed.bytes != 0 &&
+        base::Sha256().Update(data.first(static_cast<std::size_t>(source.parsed.bytes))).Finish() !=
+            source.parsed.sha256) {
+      return fail("embedded source bytes changed before streaming");
+    }
+    if (expected && digest != *expected) {
+      return fail("an embedded source hash differs from its expected digest");
+    }
+    constexpr std::size_t kChunk = std::size_t{1} << 20U;
+    for (std::size_t offset = 0; offset < data.size();) {
+      const std::size_t n = std::min(kChunk, data.size() - offset);
+      if (auto copied = sink(offset, data.subspan(offset, n)); !copied) {
+        return std::unexpected(copied.error());
+      }
+      offset += n;
+    }
+    return digest;
+  }
   if (source.parsed.bytes > source.bytes || source.path.empty()) {
     return fail("a source has no valid file or parsed-prefix receipt");
   }

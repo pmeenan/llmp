@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -141,6 +142,14 @@ struct ComponentSourceOptions {
   // Memoization subset of compiler_bytes, separately included in its payment.
   // Zero disables caching for an unfunded diagnostic source.
   std::uint64_t compiler_memo_bytes = 0;
+  // Optional runtime override for external-hash side-row components (e.g.
+  // DeepSeek-V4.1's `side.ngram` backed by `meta/engram-token-map.bin`).
+  // Called with the side input's layer ID when `dead_cuts_media` is set and
+  // inline hash parameters are absent.
+  std::function<std::expected<void, std::string>(
+      std::uint32_t layer_id, std::span<const std::int32_t> history, std::uint32_t position,
+      std::span<std::int32_t> out)>
+      external_side_rows{};
 };
 // NOLINTEND(readability-redundant-member-init)
 

@@ -79,7 +79,8 @@ manifest (`src/artifact/identity.h`): for an artifact, `model.architecture`,
 `importer.mapping_architecture`, `options_sha256` (the options that select
 what is published: a drafter's draft head, a component) and `variant`; and
 the (name, SHA-256) set of the source's weight files (`.safetensors`,
-`.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`, `.npz`, `.exl3`; every source entry
+`.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`, `.npz`, `.exl3`, `.fitq`, `.tffp6`,
+`.tfq6`; every source entry
 when none is one). For a composition: `model.architecture`,
 `importer.options_sha256` and `variant`, and its (role, component ID) list.
 Importer version and build, mapping version, transformations (relayouts,

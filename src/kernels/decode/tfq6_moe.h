@@ -60,6 +60,14 @@ bool ResolveTfq6Mode(int dev, Tfq6KernelMode requested, std::uint32_t rows_m,
 int LaunchTfq6MatMul(int dev, const Tfq6MatrixDesc& mat, const float* x, float* y, std::uint32_t m,
                      Tfq6KernelMode mode, void* stream);
 
+// Packs strided routing tensors `[num_tokens, top_k]` into contiguous
+// `[num_tokens * top_k]` buffers (CUDA-graph capturable, zero syncs).
+// `dst_ids` and/or `dst_weights` may be null to skip packing that tensor.
+int LaunchTfq6PackRouting(const std::int32_t* src_ids, std::uint32_t ids_stride_elems,
+                          const float* src_weights, std::uint32_t weights_stride_elems,
+                          std::int32_t* dst_ids, float* dst_weights, std::uint32_t num_tokens,
+                          std::uint32_t top_k, void* stream);
+
 // Grouped MoE forward across `num_tokens` tokens with `top_k` routed slots per
 // token:
 //   - `experts`: device array of `num_experts` `Tfq6ExpertDesc` entries

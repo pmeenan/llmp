@@ -646,6 +646,16 @@ Status ComponentStepSource::SideRows(std::uint16_t stage, std::uint16_t componen
   if (stage != o_.stage) return std::unexpected("side rows name another stage");
   const auto found = std::ranges::find(side_, component, &components::Instance::index);
   if (found == side_.end()) return std::unexpected("side rows name no table component");
+  if (o_.external_side_rows && found->def->kind == "side.ngram" &&
+      found->params.Flag("dead_cuts_media") && !found->params.Given("multipliers")) {
+    const auto& spec_stage = o_.spec->stages.at(o_.stage);
+    for (const auto& s : spec_stage.side) {
+      if (&s.source == found->ref && s.layers.size() == 1) {
+        return o_.external_side_rows(s.layers.front(), history, position, out);
+      }
+    }
+    return std::unexpected("external side rows lack a unique layer ID in spec");
+  }
   return found->def->side_rows(*found, history, position, out);
 }
 

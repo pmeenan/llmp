@@ -250,6 +250,32 @@ TEST(IrTest, WholeWeightRowAddressableRegroupingReshapesDirectly) {
   ASSERT_TRUE(bad_view.ok());
   bad_view.Reshape(v1, ShapeOf({64, 8, 4}));
   EXPECT_EQ(ErrorOf(bad_view), GraphError::kShape);
+
+  // Block-row-aligned unstacked kFp8Scaled kSplit reshapes zero-copy (e.g.
+  // DeepSeek-V4.1 wo_a [4096, 8192] -> [4096, 1024, 8] with 32x32 blocks).
+  Builder fp8_ok;
+  const format::TensorFormat fp8_fmt{.encoding = Encoding::kFp8Scaled,
+                                     .params = {.block_rows = 32, .block_cols = 32},
+                                     .layout = Layout::kSplit,
+                                     .shape = ShapeOf({4096, 8192})};
+  const auto fp8_w = fp8_ok.Weight(fp8_fmt, WeightRef{.role = 5});
+  const auto fp8_r = fp8_ok.Reshape(fp8_w, ShapeOf({4096, 1024, 8}));
+  ASSERT_TRUE(fp8_ok.ok());
+  EXPECT_TRUE(fp8_ok.tensor(fp8_r).is_view());
+  EXPECT_EQ(fp8_ok.tensor(fp8_r).ne(0), 4096U);
+  EXPECT_EQ(fp8_ok.tensor(fp8_r).ne(1), 1024U);
+  EXPECT_EQ(fp8_ok.tensor(fp8_r).ne(2), 8U);
+
+  // Misaligned kFp8Scaled group rows (not a multiple of block_rows) fail.
+  Builder fp8_bad;
+  const format::TensorFormat fp8_bad_fmt{.encoding = Encoding::kFp8Scaled,
+                                         .params = {.block_rows = 32, .block_cols = 32},
+                                         .layout = Layout::kSplit,
+                                         .shape = ShapeOf({64, 128})};
+  const auto fp8_bw = fp8_bad.Weight(fp8_bad_fmt, WeightRef{.role = 6});
+  ASSERT_TRUE(fp8_bad.ok());
+  fp8_bad.Reshape(fp8_bw, ShapeOf({64, 16, 8}));
+  EXPECT_EQ(ErrorOf(fp8_bad), GraphError::kShape);
 }
 
 TEST(IrTest, StorageBytesUsesCheckedStridedEnvelopeAndMultipartParts) {

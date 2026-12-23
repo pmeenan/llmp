@@ -1529,10 +1529,19 @@ class Parser {
     }
     bool keywords = false;
     while (!IsOp(")")) {
-      if (IsOp("*") || IsOp("**")) {
-        return Fail(Code::kUnsupported, "*args or **kwargs in a call", Line());
+      if (IsOp("*")) {
+        return Fail(Code::kUnsupported, "*args in a call", Line());
       }
-      if (Is(Tok::kName) && IsOp("=", 1)) {
+      if (IsOp("**")) {
+        ++at_;
+        auto value = ParseExpression(true);
+        if (!value) {
+          return std::unexpected(value.error());
+        }
+        // Empty key marks a **mapping unpack, expanded and checked in EvalArgs.
+        node.kwargs.emplace_back(std::string{}, std::move(*value));
+        keywords = true;
+      } else if (Is(Tok::kName) && IsOp("=", 1)) {
         std::string key = t_[at_].text;
         at_ += 2;
         auto value = ParseExpression(true);
@@ -1572,7 +1581,7 @@ class Parser {
     // call that names a keyword twice.
     std::unordered_set<std::string_view> keywords;
     for (const auto& [key, unused] : (*call)->kwargs) {
-      if (!keywords.insert(key).second) {
+      if (!key.empty() && !keywords.insert(key).second) {
         return Fail(Code::kSyntax, "a keyword argument repeated", Line());
       }
     }

@@ -434,6 +434,10 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveFile
   std::vector<std::optional<base::Sha256Digest>> expected;
   expected.reserve(files.size());
   for (const auto& file : files) {
+    if (!file.embedded_bytes.empty()) {
+      expected.push_back(file.expected_sha256);
+      continue;
+    }
     if (file.external) {
       // TFQ-Micro lists external shards as non-present entries in archive.files;
       // verify identity against the manifest when listed. Mia omits them.
@@ -472,6 +476,7 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
   if (!expected) return expected;
   std::set<std::string> weights;
   for (const auto& file : source.files) {
+    if (!file.embedded_bytes.empty()) continue;
     if (file.external) {
       // Include listed external shards (TFQ-Micro) in variant matching; leave
       // unlisted external shards (Mia external_engram.json) excluded.
@@ -599,7 +604,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     return Bad("published artifact source list disagrees with the archive input");
   std::set<std::string> source_names;
   for (const auto& file : source.files) {
-    if (file.is_subrange) continue;
+    if (file.is_subrange || !file.embedded_bytes.empty()) continue;
     if (file.external) {
       if (const auto expected = archive.files.find(file.name); expected != archive.files.end()) {
         const auto actual =
@@ -642,6 +647,7 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
   if (archive.root.empty()) return {};
   std::set<std::string> weights;
   for (const auto& file : source.files) {
+    if (!file.embedded_bytes.empty()) continue;
     if (file.external) {
       if (archive.files.contains(file.name) && file.name.ends_with(".safetensors")) {
         weights.insert(file.name);
@@ -693,7 +699,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   if (composition.sources().size() != source.files.size())
     return Bad("published composition source list disagrees with the archive input");
   for (const auto& file : source.files) {
-    if (file.is_subrange || file.external) continue;
+    if (file.is_subrange || file.external || !file.embedded_bytes.empty()) continue;
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     const auto expected = archive.files.find(*relative);

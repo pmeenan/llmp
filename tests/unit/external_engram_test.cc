@@ -271,9 +271,16 @@ TEST(ExternalEngramTest, TfqAndMiaAccountingAndRefusals) {
        .sha256_hex = hex48},
   }};
 
+  const std::string synth_cfg =
+      R"({"model_type":"deepseek_v41","engram_layer_ids":[1,14],"engram_num_embeddings":[11,13],)"
+      R"("engram_max_ngram_size":2,"engram_n_heads":1,"engram_vocab_size":10,)"
+      R"("engram_pad_token_id":0,"engram_compressed_vocab_size":2})";
+  const std::string synth_tok = R"({"model":{"vocab":{"a":0,"b":1}}})";
+
   // 1. TFQ-style checkpoint: index references all 12 external tensors.
   const fs::path tfq_dir = tmp.path / "tfq";
-  WriteText(tfq_dir / "config.json", R"({"model_type":"deepseek_v41"})");
+  WriteText(tfq_dir / "config.json", synth_cfg);
+  WriteText(tfq_dir / "tokenizer.json", synth_tok);
   const auto local_tfq =
       MakeSafetensors({{"norm.weight", "BF16", {32}, std::vector<std::byte>(64, std::byte{0})}});
   WriteBytes(tfq_dir / "nonmoe-00001-of-00001.safetensors", local_tfq);
@@ -312,7 +319,8 @@ TEST(ExternalEngramTest, TfqAndMiaAccountingAndRefusals) {
 
   // 2. Mia-style checkpoint: local projections + external_engram.json tables only.
   const fs::path mia_dir = tmp.path / "mia";
-  WriteText(mia_dir / "config.json", R"({"model_type":"deepseek_v41"})");
+  WriteText(mia_dir / "config.json", synth_cfg);
+  WriteText(mia_dir / "tokenizer.json", synth_tok);
   const auto local_mia = MakeSafetensors({
       {"norm.weight", "BF16", {32}, std::vector<std::byte>(64, std::byte{0})},
       {"layers.1.engram.q_weight", "BF16", {4, 32}, std::vector<std::byte>(256, std::byte{0x03})},
@@ -798,7 +806,11 @@ TEST(ExternalEngramTest, ArchiveIdentitiesHandlesTfqMicroShape) {
             R"({"format":"llmp-archive-root","format_version":1})");
   WriteBytes(base_dir / "model-00047-of-00048.safetensors", s47);
   WriteBytes(base_dir / "model-00048-of-00048.safetensors", s48);
-  WriteText(rev / "config.json", R"({"model_type":"deepseek_v41"})");
+  WriteText(
+      rev / "config.json",
+      R"({"model_type":"deepseek_v41","engram_layer_ids":[1,14],"engram_num_embeddings":[11,13],)"
+      R"("engram_max_ngram_size":2,"engram_n_heads":1,"engram_vocab_size":10,)"
+      R"("engram_pad_token_id":0,"engram_compressed_vocab_size":2})");
   WriteBytes(rev / "nonmoe-00001-of-00001.safetensors", local);
   WriteText(rev / "model.safetensors.index.json", R"({
     "metadata": {},
@@ -827,6 +839,10 @@ TEST(ExternalEngramTest, ArchiveIdentitiesHandlesTfqMicroShape) {
   };
   const auto [cfg_sz, cfg_hex] = read_sha(rev / "config.json");
   const auto [idx_sz, idx_hex] = read_sha(rev / "model.safetensors.index.json");
+  WriteText(rev / "tokenizer.json", R"({"model":{"vocab":{"a":0,"b":1}}})");
+  const auto [tok_sz, tok_hex] = read_sha(rev / "tokenizer.json");
+  const std::vector<std::byte> tfq_bytes(64, std::byte{0x5A});
+  const std::string tfq_hex = ToHex(Sha256().Update(tfq_bytes).Finish());
   WriteText(rev / "llmp-archive.json",
             std::format(R"({{
     "format":"llmp-archive-checkpoint","format_version":1,"origin":"hf",
@@ -837,14 +853,16 @@ TEST(ExternalEngramTest, ArchiveIdentitiesHandlesTfqMicroShape) {
       {{"git_oid":null,"lfs":true,"path":"model-00047-of-00048.safetensors","present":false,"sha256":"{}","size":{}}},
       {{"git_oid":null,"lfs":true,"path":"model-00048-of-00048.safetensors","present":false,"sha256":"{}","size":{}}},
       {{"git_oid":null,"lfs":false,"path":"model.safetensors.index.json","present":true,"sha256":"{}","size":{}}},
-      {{"git_oid":null,"lfs":true,"path":"nonmoe-00001-of-00001.safetensors","present":true,"sha256":"{}","size":{}}}
+      {{"git_oid":null,"lfs":true,"path":"moe_L00.tffp6","present":true,"sha256":"{}","size":{}}},
+      {{"git_oid":null,"lfs":true,"path":"nonmoe-00001-of-00001.safetensors","present":true,"sha256":"{}","size":{}}},
+      {{"git_oid":null,"lfs":false,"path":"tokenizer.json","present":true,"sha256":"{}","size":{}}}
     ],
     "variants":[
       {{"id":"*","files":["model-00047-of-00048.safetensors","model-00048-of-00048.safetensors","nonmoe-00001-of-00001.safetensors"]}}
     ]
   }})",
                         cfg_hex, cfg_sz, hex47, s47.size(), hex48, s48.size(), idx_hex, idx_sz,
-                        hex_local, local.size()));
+                        tfq_hex, tfq_bytes.size(), hex_local, local.size(), tok_hex, tok_sz));
 
   const std::array<ExternalShardPin, 2> pins = {{
       {.filename = "model-00047-of-00048.safetensors",
@@ -858,11 +876,19 @@ TEST(ExternalEngramTest, ArchiveIdentitiesHandlesTfqMicroShape) {
   }};
   auto ckpt = ReadCheckpoint(rev, ReadOptions{.engram_path = base_dir, .engram_pins = pins});
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+  WriteBytes(rev / "moe_L00.tffp6", tfq_bytes);
+  ckpt->files.push_back(llmp::import::SourceFile{
+      .name = "moe_L00.tffp6",
+      .path = rev / "moe_L00.tffp6",
+      .bytes = tfq_bytes.size(),
+  });
   auto archive = llmp::import::FindArchiveInput(rev);
   ASSERT_TRUE(archive.has_value() && archive->has_value());
   auto ids = llmp::import::ArchiveIdentities(**archive, *ckpt);
   ASSERT_TRUE(ids.has_value()) << ids.error().ToString();
   EXPECT_EQ(ids->size(), ckpt->files.size());
+  ASSERT_TRUE(ids->back().has_value());
+  EXPECT_EQ(ToHex(*ids->back()), tfq_hex);
 }
 
 TEST(ExternalEngramTest, SafetyEdgeCasesSymlinkEscapeUnsupportedFlagAndUnpaddedTail) {

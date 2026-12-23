@@ -2986,8 +2986,9 @@ std::optional<TensorId> Lowering::WholeWeightReshape(TensorId tensor) const {
     });
     if (written) return std::nullopt;
   }
-  if (!ir::RowAddressable(whole_desc.format) || reshaped_desc.ne(0) != whole_desc.ne(0) ||
-      reshaped_desc.ne(1) == 0 ||
+  if ((!ir::RowAddressable(whole_desc.format) &&
+       !ir::Fp8BlockRegroupable(whole_desc.format, reshaped_desc.shape())) ||
+      reshaped_desc.ne(0) != whole_desc.ne(0) || reshaped_desc.ne(1) == 0 ||
       ir::Elements(reshaped_desc.shape()) != ir::Elements(whole_desc.shape()) ||
       reshaped_desc.ne(1) * format::Matrices(reshaped_desc.format) != whole_desc.ne(1))
     return std::nullopt;

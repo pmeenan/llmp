@@ -4249,15 +4249,22 @@ class Source final : public kernels::SelectedSource {
       const int d = (2 * call->bits_down) + (call->half_down ? 1 : 0);
       if (cb == 0 || !llmp_exl3::MoeFusedSupported(gu, gu, d, cb, call->k, call->n))
         return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
-      if (fp8_prefill &&
+      // Mixed-K2 EXL3 prefill MoE only has an F16 prompt kernel; when the
+      // planner sealed kMxfp8F32 before per-expert slice metadata was visible,
+      // fall back to higher-precision F16 activation prefill (skipping the
+      // unused heavy tier as well).
+      const bool effective_fp8_prefill = fp8_prefill && !call->mixed_coop;
+      if (effective_fp8_prefill &&
           (tokens < 128U || experts > static_cast<std::uint64_t>(kPromptMaxExperts))) {
         return Reject("EXL3 FP8 prefill MoE requires rows >= 128 and experts <= kPromptMaxExperts");
       }
-      call->fp8_prefill = fp8_prefill;
+      call->fp8_prefill = effective_fp8_prefill;
       call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
       if (call->groups < 1) return Reject("the device holds no fused prefill MoE expert group");
       const int rows =
-          fp8_prefill ? 0 : HeavyExpertRows(call->codebook, call->k, call->n, call->l2_cache_bytes);
+          (effective_fp8_prefill || call->mixed_coop)
+              ? 0
+              : HeavyExpertRows(call->codebook, call->k, call->n, call->l2_cache_bytes);
       const std::uint64_t sub_tokens = static_cast<std::uint64_t>(call->SubTokens());
       // The heavy tier runs where an expert can pass its bound (a router's top-k
       // experts are distinct, so an expert holds at most one row a token; were

@@ -646,7 +646,8 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
     if (t.is_view()) {
       const TensorDesc& root_desc = graph().tensor(graph().root(id));
       if (t.view_offset != 0 || t.ne(0) > root_desc.ne(0) ||
-          !ir::RowAddressable(root_desc.format) ||
+          (!ir::RowAddressable(root_desc.format) &&
+           !ir::Fp8BlockRegroupable(root_desc.format, t.shape())) ||
           t.ne(1) * format::Matrices(t.format) != root_desc.ne(1)) {
         return Fail(ExecError::kUnsupported, "an unsupported multipart view");
       }

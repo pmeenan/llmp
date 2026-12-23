@@ -561,7 +561,9 @@ execution::OperandBinding BindingOf(const ir::Graph& graph, ir::TensorId operand
     return other;
   if (reshaped_view) {
     const ir::TensorDesc& reshaped = graph.tensor(operand);
-    const bool regrouped = !ref->expert_array && ir::RowAddressable(weight.format) &&
+    const bool regrouped = !ref->expert_array &&
+                           (ir::RowAddressable(weight.format) ||
+                            ir::Fp8BlockRegroupable(weight.format, reshaped.shape())) &&
                            reshaped.ne(0) == weight.ne(0) &&
                            ir::Elements(reshaped.shape()) == ir::Elements(weight.shape());
     if (reshaped.view_offset != 0 || (!ir::IsContiguous(reshaped) && !regrouped)) return other;

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <format>
 #include <limits>
 #include <map>
 #include <memory>
@@ -108,6 +109,35 @@ bool DenseContig(const SelectedOperand& o, Encoding enc) {
   return static_cast<bool>(o.tensor) && o.parts.empty() && o.desc.format.encoding == enc &&
          o.desc.format.layout == Layout::kDense && ir::IsContiguous(o.desc) && o.desc.ne(2) == 1 &&
          o.desc.ne(3) == 1;
+}
+
+bool DenseRowPitched4B(const SelectedOperand& o, Encoding enc, std::uint64_t& out_stride_elems) {
+  if (!static_cast<bool>(o.tensor) || !o.parts.empty() || o.desc.format.encoding != enc ||
+      o.desc.format.layout != Layout::kDense || o.desc.ne(2) != 1 || o.desc.ne(3) != 1) {
+    return false;
+  }
+  const std::uint64_t cols = o.desc.ne(0);
+  const std::uint64_t rows = o.desc.ne(1);
+  if (cols == 0 || rows == 0) return false;
+  const auto facts = o.tensor.facts();
+  if (o.desc.nb[0] != 4 || facts.nb[0] != 4 || (o.desc.view_offset % 4) != 0) return false;
+  const std::uint64_t pitch_bytes = rows > 1 ? o.desc.nb[1] : cols * 4ULL;
+  if (rows > 1 &&
+      (pitch_bytes < cols * 4ULL || (pitch_bytes % 4) != 0 || facts.nb[1] != pitch_bytes)) {
+    return false;
+  }
+  std::uint64_t span_bytes = 0;
+  std::uint64_t col_bytes = 0;
+  if (__builtin_mul_overflow(rows - 1ULL, pitch_bytes, &span_bytes) ||
+      __builtin_mul_overflow(cols, 4ULL, &col_bytes) ||
+      __builtin_add_overflow(span_bytes, col_bytes, &span_bytes)) {
+    return false;
+  }
+  if (!facts.extent.has_value() || *facts.extent < span_bytes) return false;
+  const std::uint64_t stride_elems = pitch_bytes / 4ULL;
+  if (stride_elems > std::numeric_limits<std::uint32_t>::max()) return false;
+  out_stride_elems = stride_elems;
+  return true;
 }
 
 const SelectedPart* FindPart(const SelectedOperand& w, PartRole role) {
@@ -283,9 +313,11 @@ class BoundMoe final : public BoundSelectedCall {
  public:
   BoundMoe(Runtime& runtime, std::uint64_t experts_dev, std::uint32_t num_experts, TensorRef x,
            TensorRef ids, TensorRef weights, TensorRef out, std::uint64_t inter_dev,
-           std::uint64_t down_dev, std::uint32_t num_tokens, std::uint32_t top_k,
-           std::uint32_t hidden_dim, std::uint32_t inter_dim, Tfq6MoeActMode act_mode, float act_p0,
-           float act_p1, Tfq6KernelMode mode)
+           std::uint64_t down_dev, std::uint64_t packed_ids_dev, std::uint64_t packed_weights_dev,
+           std::uint32_t ids_stride_elems, std::uint32_t weights_stride_elems,
+           std::uint32_t num_tokens, std::uint32_t top_k, std::uint32_t hidden_dim,
+           std::uint32_t inter_dim, Tfq6MoeActMode act_mode, float act_p0, float act_p1,
+           Tfq6KernelMode mode)
       : runtime_(runtime),
         experts_dev_(experts_dev),
         num_experts_(num_experts),
@@ -295,6 +327,10 @@ class BoundMoe final : public BoundSelectedCall {
         out_(std::move(out)),
         inter_dev_(inter_dev),
         down_dev_(down_dev),
+        packed_ids_dev_(packed_ids_dev),
+        packed_weights_dev_(packed_weights_dev),
+        ids_stride_elems_(ids_stride_elems),
+        weights_stride_elems_(weights_stride_elems),
         num_tokens_(num_tokens),
         top_k_(top_k),
         hidden_dim_(hidden_dim),
@@ -315,6 +351,8 @@ class BoundMoe final : public BoundSelectedCall {
     const auto* experts = reinterpret_cast<const Tfq6ExpertDesc*>(experts_dev_);
     auto* inter = reinterpret_cast<float*>(inter_dev_);
     auto* down = reinterpret_cast<float*>(down_dev_);
+    auto* packed_ids = reinterpret_cast<std::int32_t*>(packed_ids_dev_);
+    auto* packed_wt = reinterpret_cast<float*>(packed_weights_dev_);
     // NOLINTEND(performance-no-int-to-ptr)
     const auto* x = static_cast<const float*>(x_.facts().data);
     const auto* ids = static_cast<const std::int32_t*>(ids_.facts().data);
@@ -322,6 +360,18 @@ class BoundMoe final : public BoundSelectedCall {
     auto* out = static_cast<float*>(out_.facts().data);
     if (!experts || !x || !ids || !wt || !out || !inter || !down) {
       return Reject("TFQ6 MoE received null buffer");
+    }
+    if (packed_ids != nullptr || packed_wt != nullptr) {
+      const int pack_rc =
+          LaunchTfq6PackRouting(ids, ids_stride_elems_, wt, weights_stride_elems_, packed_ids,
+                                packed_wt, num_tokens_, top_k_, stream.handle);
+      if (pack_rc != 0) {
+        runtime_.SetFailed();
+        return std::unexpected(
+            Failure{.error = KernelError::kUnknown, .detail = "LaunchTfq6PackRouting failed"});
+      }
+      if (packed_ids != nullptr) ids = packed_ids;
+      if (packed_wt != nullptr) wt = packed_wt;
     }
     const int rc = LaunchTfq6MoeForward(runtime_.device(), experts, num_experts_, x, ids, wt, inter,
                                         down, out, num_tokens_, top_k_, hidden_dim_, inter_dim_,
@@ -340,6 +390,8 @@ class BoundMoe final : public BoundSelectedCall {
   std::uint32_t num_experts_ = 0;
   TensorRef x_, ids_, weights_, out_;
   std::uint64_t inter_dev_ = 0, down_dev_ = 0;
+  std::uint64_t packed_ids_dev_ = 0, packed_weights_dev_ = 0;
+  std::uint32_t ids_stride_elems_ = 0, weights_stride_elems_ = 0;
   std::uint32_t num_tokens_ = 0, top_k_ = 0, hidden_dim_ = 0, inter_dim_ = 0;
   Tfq6MoeActMode act_mode_ = Tfq6MoeActMode::kSwigluClamp;
   float act_p0_ = 0.0F, act_p1_ = 0.0F;
@@ -435,6 +487,7 @@ class MoeCall final : public SelectedCall {
   MoeCall(const SelectedSource* owner, base::Sha256Digest identity,
           std::array<MatrixParts, 3> projs, TensorRef x, TensorRef ids, TensorRef weights,
           TensorRef out, std::uint32_t num_experts, std::uint32_t num_tokens, std::uint32_t top_k,
+          std::uint32_t ids_stride_elems, std::uint32_t weights_stride_elems,
           std::uint32_t hidden_dim, std::uint32_t inter_dim, Tfq6MoeActMode act_mode, float act_p0,
           float act_p1, Tfq6KernelMode mode)
       : SelectedCall(owner),
@@ -447,6 +500,8 @@ class MoeCall final : public SelectedCall {
         num_experts_(num_experts),
         num_tokens_(num_tokens),
         top_k_(top_k),
+        ids_stride_elems_(ids_stride_elems),
+        weights_stride_elems_(weights_stride_elems),
         hidden_dim_(hidden_dim),
         inter_dim_(inter_dim),
         act_mode_(act_mode),
@@ -456,14 +511,21 @@ class MoeCall final : public SelectedCall {
 
   std::uint64_t scratch_bytes() const override {
     const std::uint64_t slots = static_cast<std::uint64_t>(num_tokens_) * top_k_;
-    return Align256(slots * inter_dim_ * sizeof(float)) +
-           Align256(slots * hidden_dim_ * sizeof(float));
+    std::uint64_t bytes = Align256(slots * inter_dim_ * sizeof(float)) +
+                          Align256(slots * hidden_dim_ * sizeof(float));
+    if (ids_stride_elems_ != top_k_) bytes += Align256(slots * sizeof(std::int32_t));
+    if (weights_stride_elems_ != top_k_) bytes += Align256(slots * sizeof(float));
+    return bytes;
   }
   std::uint64_t host_bytes() const override {
     return sizeof(MoeCall) + sizeof(BoundMoe) +
            (static_cast<std::uint64_t>(num_experts_) * sizeof(Tfq6ExpertDesc)) + 256;
   }
-  std::uint64_t launches() const override { return mode_ == Tfq6KernelMode::kA8Mma ? 3U : 2U; }
+  std::uint64_t launches() const override {
+    const std::uint64_t pack =
+        (ids_stride_elems_ != top_k_ || weights_stride_elems_ != top_k_) ? 1U : 0U;
+    return pack + 3U;
+  }
 
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& impl, SelectedLaunch& launch,
@@ -533,17 +595,31 @@ class MoeCall final : public SelectedCall {
     if (!experts_dev) return std::unexpected(experts_dev.error());
     const std::uint64_t slots = static_cast<std::uint64_t>(num_tokens_) * top_k_;
     const std::uint64_t inter_bytes = Align256(slots * inter_dim_ * sizeof(float));
+    const std::uint64_t down_bytes = Align256(slots * hidden_dim_ * sizeof(float));
+    std::uint64_t cursor = workspace.base + inter_bytes + down_bytes;
+    std::uint64_t packed_ids_dev = 0;
+    if (ids_stride_elems_ != top_k_) {
+      packed_ids_dev = cursor;
+      cursor += Align256(slots * sizeof(std::int32_t));
+    }
+    std::uint64_t packed_weights_dev = 0;
+    if (weights_stride_elems_ != top_k_) {
+      packed_weights_dev = cursor;
+    }
     return std::make_unique<BoundMoe>(rt, *experts_dev, num_experts_, x_, ids_, weights_, out_,
-                                      workspace.base, workspace.base + inter_bytes, num_tokens_,
-                                      top_k_, hidden_dim_, inter_dim_, act_mode_, act_p0_, act_p1_,
-                                      mode_);
+                                      workspace.base, workspace.base + inter_bytes, packed_ids_dev,
+                                      packed_weights_dev, ids_stride_elems_, weights_stride_elems_,
+                                      num_tokens_, top_k_, hidden_dim_, inter_dim_, act_mode_,
+                                      act_p0_, act_p1_, mode_);
   }
 
  private:
   base::Sha256Digest identity_;
   std::array<MatrixParts, 3> projs_;
   TensorRef x_, ids_, weights_, out_;
-  std::uint32_t num_experts_ = 0, num_tokens_ = 0, top_k_ = 0, hidden_dim_ = 0, inter_dim_ = 0;
+  std::uint32_t num_experts_ = 0, num_tokens_ = 0, top_k_ = 0;
+  std::uint32_t ids_stride_elems_ = 0, weights_stride_elems_ = 0;
+  std::uint32_t hidden_dim_ = 0, inter_dim_ = 0;
   Tfq6MoeActMode act_mode_ = Tfq6MoeActMode::kSwigluClamp;
   float act_p0_ = 0.0F, act_p1_ = 0.0F;
   Tfq6KernelMode mode_ = Tfq6KernelMode::kAuto;
@@ -735,11 +811,47 @@ class Source final : public SelectedSource {
                                           static_cast<std::uint32_t>(inputs[1].desc.ne(1)), mode);
     }
     if (node.key == ir::Fused(ir::FusedKind::kRoutedExperts)) {
-      if (inputs.size() != 6 || outputs.size() != 1 || !ValidTfq6Weight(inputs[0]) ||
+      const bool optional_empty =
+          inputs.size() >= 6 && inputs.size() <= 11 &&
+          std::all_of(inputs.begin() + 6, inputs.end(), [](const SelectedOperand& o) {
+            return !static_cast<bool>(o.tensor) && o.parts.empty();
+          });
+      std::uint64_t ids_stride_elems = 0;
+      std::uint64_t weights_stride_elems = 0;
+      const bool ids_ok =
+          inputs.size() > 4 && DenseRowPitched4B(inputs[4], Encoding::kI32, ids_stride_elems);
+      const bool weights_ok =
+          inputs.size() > 5 && DenseRowPitched4B(inputs[5], Encoding::kF32, weights_stride_elems);
+      if (!optional_empty || outputs.size() != 1 || !ValidTfq6Weight(inputs[0]) ||
           !ValidTfq6Weight(inputs[1]) || !ValidTfq6Weight(inputs[2]) ||
-          !DenseContig(inputs[3], Encoding::kF32) || !DenseContig(inputs[4], Encoding::kI32) ||
-          !DenseContig(inputs[5], Encoding::kF32) || !DenseContig(outputs[0], Encoding::kF32)) {
-        return Reject("TFQ6 MoE requires exactly 6 inputs (no scale/bias/y_init) and 1 output");
+          !DenseContig(inputs[3], Encoding::kF32) || !ids_ok || !weights_ok ||
+          !DenseContig(outputs[0], Encoding::kF32)) {
+        std::string why = "TFQ6 MoE rejected:";
+        if (!optional_empty) why += std::format(" opt(nsrc={})", inputs.size());
+        if (outputs.size() != 1) why += std::format(" nout={}", outputs.size());
+        for (std::size_t i = 0; i < std::min<std::size_t>(3, inputs.size()); ++i) {
+          if (!ValidTfq6Weight(inputs[i])) {
+            why += std::format(" w{}(enc={},lay={},ne=[{},{}],r2={},parts={})", i,
+                               static_cast<int>(inputs[i].desc.format.encoding),
+                               static_cast<int>(inputs[i].desc.format.layout), inputs[i].desc.ne(0),
+                               inputs[i].desc.ne(1), inputs[i].desc.format.params.tfq6_rate_x2,
+                               inputs[i].parts.size());
+          }
+        }
+        const auto desc_op = [&](const char* label, const SelectedOperand& o, bool ok) {
+          if (!ok) {
+            why += std::format(
+                " {}(has={},enc={},lay={},contig={},ne=[{},{},{}],nb=[{},{},{}])", label,
+                static_cast<bool>(o.tensor), static_cast<int>(o.desc.format.encoding),
+                static_cast<int>(o.desc.format.layout), ir::IsContiguous(o.desc), o.desc.ne(0),
+                o.desc.ne(1), o.desc.ne(2), o.desc.nb[0], o.desc.nb[1], o.desc.nb[2]);
+          }
+        };
+        if (inputs.size() > 3) desc_op("x", inputs[3], DenseContig(inputs[3], Encoding::kF32));
+        if (inputs.size() > 4) desc_op("ids", inputs[4], ids_ok);
+        if (inputs.size() > 5) desc_op("weights", inputs[5], weights_ok);
+        if (!outputs.empty()) desc_op("out", outputs[0], DenseContig(outputs[0], Encoding::kF32));
+        return Reject(std::move(why));
       }
       const auto params = node.Params<ir::MoeExpertsParams>();
       Tfq6MoeActMode act_mode{};
@@ -772,8 +884,10 @@ class Source final : public SelectedSource {
       }
       return std::make_unique<MoeCall>(this, identity, std::move(projs), inputs[3].tensor,
                                        inputs[4].tensor, inputs[5].tensor, outputs[0].tensor,
-                                       num_experts, num_tokens, top_k, hidden_dim, inter_dim,
-                                       act_mode, p0, p1, mode);
+                                       num_experts, num_tokens, top_k,
+                                       static_cast<std::uint32_t>(ids_stride_elems),
+                                       static_cast<std::uint32_t>(weights_stride_elems), hidden_dim,
+                                       inter_dim, act_mode, p0, p1, mode);
     }
     return Reject("TFQ6 unsupported operation");
   }

@@ -79,7 +79,8 @@ inline std::expected<WeightGeometry, Failure> WeightOf(const SelectedOperand& w)
     return RefuseWeight("selected decoder weight format or index range is unsupported");
 
   if (w.regrouped_weight) {
-    if (!w.desc.is_view() || w.desc.view_offset != 0 || !ir::RowAddressable(stored))
+    if (!w.desc.is_view() || w.desc.view_offset != 0 ||
+        (!ir::RowAddressable(stored) && !ir::Fp8BlockRegroupable(stored, logical.shape)))
       return RefuseWeight(
           "regrouped weight view offset must be 0 and stored format must be row addressable");
     if (logical.encoding != stored.encoding || logical.layout != stored.layout ||

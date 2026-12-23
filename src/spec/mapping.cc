@@ -686,10 +686,28 @@ std::optional<std::string> CompanionStem(std::string_view name, format::PartRole
       part != format::PartRole::kCodebookMarker && part != format::PartRole::kInputOrder) {
     return std::nullopt;
   }
-  for (std::string_view suffix :
-       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-        ".weight_input_order", ".scales", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg",
-        ".mul1", ".streams", ".s_row", ".in_signs", ".out_signs"}) {
+  for (std::string_view suffix : {".weight_scale_2",
+                                  ".weight_scale_inv",
+                                  ".weight_scale",
+                                  ".weight_bias",
+                                  ".weight_zero",
+                                  ".weight_input_order",
+                                  ".scales",
+                                  ".biases",
+                                  ".zeros",
+                                  ".trellis",
+                                  ".suh",
+                                  ".svh",
+                                  ".mcg",
+                                  ".mul1",
+                                  ".streams",
+                                  ".s_row",
+                                  ".in_signs",
+                                  ".out_signs",
+                                  ".tfq6",
+                                  ".tfq6_scales",
+                                  ".su",
+                                  ".sv"}) {
     if (name.size() > suffix.size() && name.ends_with(suffix)) {
       const auto stem = name.substr(0, name.size() - suffix.size());
       return stem.ends_with(".weight") ? std::string(stem) : std::format("{}.weight", stem);

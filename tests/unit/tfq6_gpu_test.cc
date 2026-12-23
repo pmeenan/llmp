@@ -904,6 +904,79 @@ TEST(Tfq6GpuTest, SelectedTfq6MatMulAndMoeExecutionAndCaptureSafety) {
   ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
   EXPECT_LT(MaxRelErr(dmy.Download(), want_moe), 1e-5F);
 
+  // Pitched ids/weights (e.g. sliced top-k view into full router buffer).
+  constexpr std::uint32_t kPitchElems = 8U;
+  std::vector<std::int32_t> pitched_ids(static_cast<std::size_t>(kToks) * kPitchElems, -1);
+  std::vector<float> pitched_w(static_cast<std::size_t>(kToks) * kPitchElems, 99.0F);
+  for (std::uint32_t t = 0; t < kToks; ++t) {
+    for (std::uint32_t k = 0; k < kTopK; ++k) {
+      pitched_ids[(t * kPitchElems) + k] = mids[(t * kTopK) + k];
+      pitched_w[(t * kPitchElems) + k] = mw[(t * kTopK) + k];
+    }
+  }
+  DevBuf<std::int32_t> dpids(pitched_ids.size());
+  DevBuf<float> dpw(pitched_w.size());
+  dpids.Upload(pitched_ids);
+  dpw.Upload(pitched_w);
+  auto make_pitched_facts = [&](kernels::StorageType type, void* ptr) {
+    kernels::TensorFacts f = make_dense_facts(type, {kTopK, kToks, 1, 1}, ptr, 4);
+    f.nb[1] = static_cast<std::uint64_t>(kPitchElems) * 4ULL;
+    f.nb[2] = f.nb[1] * kToks;
+    f.nb[3] = f.nb[2];
+    f.row_bytes = f.nb[1];
+    f.bytes = f.nb[2];
+    f.extent = f.nb[2];
+    f.contiguous = false;
+    return f;
+  };
+  FakeTfqTensor fpids{.facts = make_pitched_facts(kernels::StorageType::kI32, dpids.ptr)};
+  FakeTfqTensor fpw{.facts = make_pitched_facts(kernels::StorageType::kF32, dpw.ptr)};
+  auto op_pids = make_dense_op(format::Encoding::kI32, {kTopK, kToks, 1, 1}, 4, fpids);
+  op_pids.desc.nb[1] = static_cast<std::uint64_t>(kPitchElems) * 4ULL;
+  op_pids.desc.nb[2] = op_pids.desc.nb[1] * kToks;
+  op_pids.desc.nb[3] = op_pids.desc.nb[2];
+  auto op_pw = make_dense_op(format::Encoding::kF32, {kTopK, kToks, 1, 1}, 4, fpw);
+  op_pw.desc.nb[1] = static_cast<std::uint64_t>(kPitchElems) * 4ULL;
+  op_pw.desc.nb[2] = op_pw.desc.nb[1] * kToks;
+  op_pw.desc.nb[3] = op_pw.desc.nb[2];
+  auto pitched_call = (*src)->Lower(
+      moe_dp4a, moe_node, std::array{op_g, op_u, op_d, op_mx, op_pids, op_pw}, std::array{op_my});
+  ASSERT_TRUE(pitched_call.has_value()) << pitched_call.error().detail;
+  EXPECT_GT((*pitched_call)->scratch_bytes(), (*moe_call)->scratch_bytes());
+  EXPECT_EQ((*moe_call)->launches(), 3U);
+  EXPECT_EQ((*pitched_call)->launches(), 4U);
+  DevBuf<std::byte> d_pscratch((*pitched_call)->scratch_bytes());
+  kernels::SelectedWorkspace pscr{.base = reinterpret_cast<std::uint64_t>(d_pscratch.ptr),
+                                  .bytes = (*pitched_call)->scratch_bytes()};
+  auto pitched_bound = (*pitched_call)->Bind(moe_dp4a, **launch, pscr);
+  ASSERT_TRUE(pitched_bound.has_value()) << pitched_bound.error().detail;
+  ASSERT_EQ(cudaMemsetAsync(dmy.ptr, 0, dmy.count * sizeof(float), cuda_stream), cudaSuccess);
+  ASSERT_TRUE((*pitched_bound)->Run(*native).has_value());
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_LT(MaxRelErr(dmy.Download(), want_moe), 1e-5F);
+
+  // Truncated backing extent on pitched ids must be rejected before launch.
+  FakeTfqTensor fpids_short = fpids;
+  fpids_short.facts.extent = ((static_cast<std::uint64_t>(kToks) - 1ULL) * op_pids.desc.nb[1]) +
+                             (static_cast<std::uint64_t>(kTopK) * 4ULL) - 1ULL;
+  auto op_pids_short = op_pids;
+  op_pids_short.tensor = MakeTfqRef(fpids_short);
+  EXPECT_FALSE((*src)
+                   ->Lower(moe_dp4a, moe_node,
+                           std::array{op_g, op_u, op_d, op_mx, op_pids_short, op_pw},
+                           std::array{op_my})
+                   .has_value());
+  // Absent backing extent on pitched ids must also be rejected.
+  FakeTfqTensor fpids_no_extent = fpids;
+  fpids_no_extent.facts.extent = std::nullopt;
+  auto op_pids_no_extent = op_pids;
+  op_pids_no_extent.tensor = MakeTfqRef(fpids_no_extent);
+  EXPECT_FALSE((*src)
+                   ->Lower(moe_dp4a, moe_node,
+                           std::array{op_g, op_u, op_d, op_mx, op_pids_no_extent, op_pw},
+                           std::array{op_my})
+                   .has_value());
+
   (void)cudaGraphExecDestroy(graph_exec);
   (void)cudaGraphDestroy(graph);
   (void)(*exec)->DestroyStream(*stream_id);

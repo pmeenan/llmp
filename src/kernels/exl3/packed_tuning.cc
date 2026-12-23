@@ -202,7 +202,15 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     // 1.017-1.035x faster non-overlapping on GB10).
     const bool mul1_b3_wide = codebook == format::Codebook::kMul1 && !half_bit && bits == 3 &&
                               std::max(k, n) >= 10240 && n >= 5120;
-    const int min_column_tiles = mul1_b3_wide ? 10 : kMinColumnTiles;
+    // Measured GB10 operator screen (e6b-mul1-rate-screen & e6b-mul1-guard-screen,
+    // cold 256 MiB weight span): for mul1 1..3 bpw (including 1.5/2.5 half-bit)
+    // with k >= 4096, shape 3 (16x32x256) beats shape 2 (16x32x128) at >= 9
+    // column tiles (n >= 2304, e.g. DeepSeek-V4.1 5120x2304 gate/up) by
+    // +7.1% to +34.3% across M=1..8. Shorter K (2816x2048) keeps 16 column tiles.
+    const bool mul1_deep_k = (features & execution::kHwFp4) != 0U &&
+                             codebook == format::Codebook::kMul1 &&
+                             ((bits == 1 || bits == 2) || (bits == 3 && !half_bit)) && k >= 4096;
+    const int min_column_tiles = mul1_b3_wide ? 10 : (mul1_deep_k ? 9 : kMinColumnTiles);
     const int wide_tie_column_tiles = mul1_b3_wide ? 10 : kWideTieColumnTiles;
     const bool wider_on_tie =
         (bits >= 2 && bits <= 4) || (!half_bit && bits >= 5 && bits <= 8 && n >= 65536);
@@ -512,6 +520,19 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   }
   const auto features = execution::FeaturesForArch(arch);
   const bool has_hw_fp4 = (features & execution::kHwFp4) != 0U;
+  // Measured GB10 operator screens (e6b-mul1-rate-screen, e6b-mul1-guard-screen,
+  // cold 256 MiB weight span): for mul1 1..3 bpw (excluding 2.5 bpw half-bit)
+  // on mid-sized matrices (k <= 5120, n <= 5120, max(k, n) >= 4096) with at
+  // least one side < 5120 (2304x5120, 5120x2304, 4096x4096), 16-row packed GEMM
+  // (gemm3, 48 CTAs) beats wide/narrow GEMV across M=1..8. Square 5120x5120 is
+  // excluded so it keeps wide GEMV where GEMV beats dispatched gemm3 (e.g.
+  // 1bpw: 35.26 vs 36.65 us; 1.5bpw: 39.54 vs 40.43 us in the matched screen).
+  // Larger Gemma-4-31B projections (e.g. 21504x5376) also keep GEMV.
+  if (has_hw_fp4 && codebook == format::Codebook::kMul1 &&
+      ((bits == 1 || bits == 2) || (bits == 3 && !half_bit)) && k <= 5120 && n <= 5120 &&
+      std::min(k, n) < 5120 && std::max(k, n) >= 4096) {
+    return std::nullopt;
+  }
   if (upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
     if (!has_hw_fp4 && upstream->config == 0 && n / GemvColumns(0) > narrow_coresident &&
         wide_coresident > 0 && n / GemvColumns(1) <= wide_coresident) {
@@ -526,9 +547,12 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
       return GemvPlan{.config = 1, .blocks = groups};
     }
   }
-  // Note: 1-bit mul1 (K2=2) wide GEMV kernel is instantiated in patch 0038,
-  // but default dispatch stays on the existing path until E5 records a matched
-  // GB10 operator A/B (AGENTS.md rule 11).
+  // Measured GB10 operator A/B (e6-k1-gemv-ab, e6b-mul1-rate-screen, cold
+  // 256 MiB weight span) for 1-bit mul1 (K2=2) wide GEMV (config 1, 64 cols/CTA):
+  //   - 5120x2304 (6,940 Mia matrices): V1 b=36 32.75-32.81 us vs G3 20.52-22.54 us -> OFF.
+  //   - 2304x5120 (2,488 Mia matrices): V1 b=80 20.67-20.77 us vs G3 20.51-20.57 us -> OFF.
+  //   - 5120x5120: V1 b=80 35.26-35.36 us vs dispatched G3 36.65-36.90 us (G4 34.85-38.97 us)
+  //     -> NOT excluded by the mid-sized rule above; stays on existing default fallback.
   // On Blackwell (sm_120+), half-integer mul1 rates (1.5/2.5/3.5 bpw) use the
   // 0-SMEM, 0-barrier wide GEMV path for large matrices (n >= 4096, e.g.
   // gemma-4-31b 5376/21504) when it fills at least half the device (single wave

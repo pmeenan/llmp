@@ -3216,6 +3216,19 @@ M3.10 brought up, paired, optimized (Waves 4A–4H + closeout roofline sweep, `1
 - **6-model `ml-drift` roofline sweep (`sm_86`, `sm_89`, `sm_121a`; declarative dense `qwen3` mapping `bdb32d84`):**
   - `gemma3:270m`, `gemma3:1b`, `gemma4:12b` (`unsloth Q4_0`), `qwen3:0.6b`, `qwen3:1.7b`, and `qwen3:8b` swept across RTX 3080 Ti (`sm_86`), RTX 4080 Super (`sm_89`), and GB10 (`sm_121a`): `Q40Q51Int8MmaKernel` (`f0f23a0b`) delivers `1.84×–2.07×` vs `ml-drift` on `sm_86` and `113–117 TFLOPS` on `sm_89`; `kQ4_0` `kQ8VectorReduction` (`9c8f1519`) adds `+10.3%` on `qwen3-0.6b-q4_0` (`sm_86`) and `+6.5–7.8%` on GB10; capability-gated `PrefersVectorDecode128` + `FlashAttnVec256Selected` and SM-scaled `Float16Vec256` (`998c483a`) close small-model decode headroom across all 3 GPUs.
 
+## In progress / unqualified (Pre-M4 Stream E6)
+
+Live single-Spark GB10 import, `llmp verify`, and generation smoke pass with
+`kUncountedMargin = 6.0 GiB` intact, but **no `PerformanceStatus::kQualified`
+entry** exists yet in `src/runtime/approvals.cc`
+([E6 report](experiments/prem4-dsv41-e6/README.md)):
+
+| Model | Status | Notes |
+| --- | --- | --- |
+| `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw@8ad7784b` | Unqualified (live smoke OK) | `84.27 GiB` res / `22.3 GiB` KV / `17.57` d (41t), `17.03` d / `317.1` p (1131t); `.tffp6` added to `StableId` (re-import needed for distinct ID). `tensorfold-native 1.4.0` refuses `deepseek_v41` (no `tfq6`). |
+| `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.00bpw@0332ca7c` | Unqualified (live smoke OK) | `74.83 GiB` res / `31.5–31.8 GiB` KV / `17.76` d (41t), `17.27` d / `327.7` p (1131t); `.tffp6` added to `StableId` (re-import needed for distinct ID). `tensorfold-native 1.4.0` refuses `deepseek_v41` (no `tfq6`). |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark@79cfc0c7` | Unqualified (live smoke OK) | `105.40 GiB` res / `0.86–0.93 GiB` KV / `22.04` d (41t, `history_rows=15`, `acc=0.000`), `19.84` d / `410.4` p (1131t, `acc=0.818`). `llmp-exl3-reference:20261207` lacks mixed-K2 fast path (`no_reconstruct=True` fallback coherent at `0.82 tok/s`). |
+
 ## Pinned, not run by llmpalooza
 
 Comparators only, for speed and swap time

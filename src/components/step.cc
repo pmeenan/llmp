@@ -2861,6 +2861,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       if (!out) {
         return Refused(std::format("layer {} {}: {}", l, in.def->kind, out.error()));
       }
+      if (const auto& e = sb.b().error()) {
+        return Refused(std::format("layer {} {}: the graph refused node {}: {} ({})", l,
+                                   in.def->kind, e->node, ir::GraphErrorName(e->error), e->detail));
+      }
       follow(flow, *out);
       if (next_layer_reads_shortcut && in.def->kind == "wide.read" && in.params.Flag("shortcut") &&
           out->carry.valid()) {

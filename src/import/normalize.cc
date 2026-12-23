@@ -77,7 +77,7 @@ constexpr std::string_view kUnclassifiedConfig =
 // unless classified (the mapping's, or spec::HfProvenanceKeys).
 bool HfConfigSource(std::string_view container) {
   return container == "safetensors" || container == "mlx" || container == "exl3" ||
-         container == "fitq" || container == "pytorch_zip";
+         container == "fitq" || container == "tfq6" || container == "pytorch_zip";
 }
 // A source value stated as JSON null: what the source states as "no value".
 bool IsNull(const MetaValue* value) {
@@ -90,8 +90,8 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   if ((container == "gguf" &&
        (key == "general.architecture" || key == "general.alignment" || key == "split.no" ||
         key == "split.count" || key == "split.tensors.count")) ||
-      ((container == "exl3" || container == "fitq" || container == "safetensors" ||
-        container == "mlx") &&
+      ((container == "exl3" || container == "fitq" || container == "tfq6" ||
+        container == "safetensors" || container == "mlx") &&
        key == "model_type"))
     return Key{.kind = MetadataClass::kStructural, .canonical = key};
   std::string_view nested = key;
@@ -362,7 +362,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       found = ResolvedName{rule.pattern,
                            match->digits,
                            (rule.any_part || container == "safetensors" || container == "mlx" ||
-                            container == "exl3" || container == "fitq")
+                            container == "exl3" || container == "fitq" || container == "tfq6")
                                ? source_part
                                : rule.part,
                            rule.experts,
@@ -389,7 +389,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
               alias.canonical,
               resolved_digits,
               (rule.any_part || container == "safetensors" || container == "mlx" ||
-               container == "exl3" || container == "fitq")
+               container == "exl3" || container == "fitq" || container == "tfq6")
                   ? source_part
                   : rule.part,
               rule.experts,
@@ -408,6 +408,30 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
           if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
+      }
+    }
+    if (container == "tfq6") {
+      for (std::string_view suffix : {".tfq6", ".tfq6_scales", ".su", ".sv"}) {
+        if (!name.ends_with(suffix)) continue;
+        const std::string base = std::string(name.substr(0, name.size() - suffix.size()));
+        if (auto weight = TensorName(t, container, base, layers, source_part, false, layer_base)) {
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
+        const std::string with_weight = base + ".weight";
+        if (auto weight =
+                TensorName(t, container, with_weight, layers, source_part, false, layer_base)) {
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - with_weight.data()),
                             weight->digits.size());
           weight->part = source_part;
           return weight;
@@ -582,6 +606,20 @@ std::string_view PartSuffix(format::PartRole part, format::Encoding encoding) {
         break;
     }
   }
+  if (encoding == format::Encoding::kTfq6) {
+    switch (part) {
+      case kCodes:
+        return ".tfq6";
+      case kBlockScales:
+        return ".tfq6_scales";
+      case kInputSigns:
+        return ".su";
+      case kOutputSigns:
+        return ".sv";
+      default:
+        break;
+    }
+  }
   switch (part) {
     case kBlockScales:
       return encoding == format::Encoding::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale";
@@ -635,7 +673,11 @@ std::string WeightName(std::string_view name, format::PartRole part) {
                                   ".streams",
                                   ".s_row",
                                   ".in_signs",
-                                  ".out_signs"})
+                                  ".out_signs",
+                                  ".tfq6",
+                                  ".tfq6_scales",
+                                  ".su",
+                                  ".sv"})
     if (stripped.ends_with(suffix)) {
       const auto stem = stripped.substr(0, stripped.size() - suffix.size());
       return stem.ends_with(".weight") ? std::string(stem) : std::string(stem) + ".weight";
@@ -644,7 +686,7 @@ std::string WeightName(std::string_view name, format::PartRole part) {
 }
 bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
   if (source.container == "safetensors" || source.container == "mlx" ||
-      source.container == "fitq" || source.container == "pytorch_zip")
+      source.container == "fitq" || source.container == "tfq6" || source.container == "pytorch_zip")
     return true;
   if (source.container == "exl3") {
     return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
@@ -931,6 +973,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         if (a.encoding == format::Encoding::kExl3Trellis &&
             a.layout == format::Layout::kExl3Tiles) {
           return a.params.ring_signs == b.params.ring_signs;
+        }
+        if (a.encoding == format::Encoding::kTfq6 && a.layout == format::Layout::kTfq6Tiles) {
+          return a.params.tfq6_a8 == b.params.tfq6_a8;
         }
         return false;
       };
@@ -1983,7 +2028,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto& f = s.files[i];
     if (f.name.empty() || f.name.size() > kMaxKeyBytes || !NoControlCharacters(f.name) ||
         json::FirstInvalidUtf8(f.name) || f.path.native().size() > 4096 ||
-        (f.path.empty() && (s.files.size() != 1 || f.device != 0 || f.inode != 0)) ||
+        (f.path.empty() &&
+         ((s.files.size() != 1 && f.embedded_bytes.empty()) || f.device != 0 || f.inode != 0)) ||
         (!f.path.empty() && (!f.path.is_absolute() || f.inode == 0)))
       return Bad("invalid source file identity", ItemKind::kShard, i);
   }
@@ -2114,6 +2160,14 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
           return Bad("FITQ trellis tensor disagrees with its role format", ItemKind::kTensor, i);
       } else if (!SourceDescriptor(tensor, false)) {
         return Bad("FITQ source physical descriptor disagrees with logical format",
+                   ItemKind::kTensor, i);
+      }
+    } else if (s.container == "tfq6") {
+      if (tensor.format.encoding == format::Encoding::kTfq6) {
+        if (tensor.format.shape.rank != 2 || !format::Validate(tensor.format))
+          return Bad("TFQ6 tensor disagrees with its role format", ItemKind::kTensor, i);
+      } else if (!SourceDescriptor(tensor, false)) {
+        return Bad("TFQ6 source physical descriptor disagrees with logical format",
                    ItemKind::kTensor, i);
       }
     } else if (IndexedSource(s, t)) {

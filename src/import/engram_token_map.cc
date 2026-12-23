@@ -11,14 +11,19 @@
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <map>
 #include <set>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "base/json.h"
 #include "base/sha256.h"
+#include "import/engram_nfkd_data.h"
 #include "import/error.h"
 #include "import/files.h"
+#include "tokenizer/unicode.h"
 
 namespace llmp::import {
 namespace {
@@ -498,6 +503,332 @@ std::expected<void, Error> ComputeEngramHashes(const EngramTokenMap& map,
     }
   }
   return {};
+}
+
+namespace {
+
+void WriteU32Le(std::vector<std::byte>& dst, std::uint32_t v) {
+  for (std::size_t i = 0; i < 4; ++i) {
+    dst.push_back(static_cast<std::byte>((v >> (8U * i)) & 0xFFU));
+  }
+}
+
+void WriteU64Le(std::vector<std::byte>& dst, std::uint64_t v) {
+  for (std::size_t i = 0; i < 8; ++i) {
+    dst.push_back(static_cast<std::byte>((v >> (8U * i)) & 0xFFU));
+  }
+}
+
+std::array<std::int16_t, 512> BuildInverseByteLevelMap() {
+  // Inverse of GPT-2/ByteLevel bytes_to_unicode() (code points 0..322).
+  std::array<std::int16_t, 512> map{};
+  map.fill(-1);
+  std::array<bool, 256> kept{};
+  const auto mark_range = [&](std::uint32_t lo, std::uint32_t hi) {
+    for (std::uint32_t b = lo; b <= hi; ++b) {
+      kept[b] = true;
+      map[b] = static_cast<std::int16_t>(b);
+    }
+  };
+  mark_range('!', '~');
+  mark_range(0xA1U, 0xACU);
+  mark_range(0xAEU, 0xFFU);
+  std::uint32_t next_cp = 256U;
+  for (std::uint32_t b = 0; b < 256U; ++b) {
+    if (!kept[b]) {
+      map[next_cp++] = static_cast<std::int16_t>(b);
+    }
+  }
+  return map;
+}
+
+void DecomposeNfkd(char32_t cp, std::vector<char32_t>& out) {
+  constexpr char32_t kSBase = 0xAC00U;
+  constexpr char32_t kLBase = 0x1100U;
+  constexpr char32_t kVBase = 0x1161U;
+  constexpr char32_t kTBase = 0x11A7U;
+  constexpr char32_t kLCount = 19U;
+  constexpr char32_t kVCount = 21U;
+  constexpr char32_t kTCount = 28U;
+  constexpr char32_t kNCount = kVCount * kTCount;
+  constexpr char32_t kSCount = kLCount * kNCount;
+  if (cp >= kSBase && cp < kSBase + kSCount) {
+    const char32_t s = cp - kSBase;
+    out.push_back(kLBase + (s / kNCount));
+    out.push_back(kVBase + ((s % kNCount) / kTCount));
+    if (s % kTCount != 0) {
+      out.push_back(kTBase + (s % kTCount));
+    }
+    return;
+  }
+  const auto it = std::ranges::lower_bound(kNfkdEntries, static_cast<std::uint32_t>(cp), {},
+                                           &NfkdEntry::code_point);
+  if (it == kNfkdEntries.end() || it->code_point != static_cast<std::uint32_t>(cp)) {
+    out.push_back(cp);
+    return;
+  }
+  for (std::size_t i = 0; i < it->length; ++i) {
+    out.push_back(static_cast<char32_t>(kNfkdParts[it->offset + i]));
+  }
+}
+
+std::string NormalizeEngramToken(std::string_view text) {
+  namespace uni = llmp::tokenizer::unicode;
+  std::vector<char32_t> cps;
+  if (!uni::DecodeUtf8(text, cps)) {
+    return std::string(text);
+  }
+  // NFKC followed by NFD is equivalent to NFKD (recursive compatibility
+  // decomposition + canonical ordering).
+  std::vector<char32_t> decomposed;
+  decomposed.reserve(cps.size() + (cps.size() / 4U));
+  for (const char32_t cp : cps) {
+    DecomposeNfkd(cp, decomposed);
+  }
+  for (std::size_t i = 0; i < decomposed.size();) {
+    if (uni::CombiningClass(decomposed[i]) == 0) {
+      ++i;
+      continue;
+    }
+    std::size_t j = i;
+    while (j < decomposed.size() && uni::CombiningClass(decomposed[j]) != 0) {
+      ++j;
+    }
+    if (j - i > 1) {
+      std::stable_sort(
+          decomposed.begin() + static_cast<std::ptrdiff_t>(i),
+          decomposed.begin() + static_cast<std::ptrdiff_t>(j),
+          [](char32_t a, char32_t b) { return uni::CombiningClass(a) < uni::CombiningClass(b); });
+    }
+    i = j;
+  }
+  // Rust tokenizers StripAccents() removes all Unicode Mark categories (Mn/Mc/Me).
+  std::vector<char32_t> lowered;
+  lowered.reserve(decomposed.size());
+  for (const char32_t cp : decomposed) {
+    if (uni::IsMark(cp)) continue;
+    const auto lm = uni::ToLowerFull(cp);
+    for (const char32_t lcp : lm.view()) {
+      lowered.push_back(lcp);
+    }
+  }
+  // Replace [ \t\r\n]+ with single space ' '.
+  std::vector<char32_t> collapsed;
+  collapsed.reserve(lowered.size());
+  bool in_ws = false;
+  for (const char32_t cp : lowered) {
+    if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n') {
+      if (!in_ws) {
+        collapsed.push_back(' ');
+        in_ws = true;
+      }
+    } else {
+      collapsed.push_back(cp);
+      in_ws = false;
+    }
+  }
+  // Preserve exact single space " ", otherwise strip leading/trailing whitespace.
+  std::size_t begin = 0;
+  std::size_t end = collapsed.size();
+  if (!(collapsed.size() == 1 && collapsed[0] == ' ')) {
+    while (begin < end && uni::IsWhiteSpace(collapsed[begin])) ++begin;
+    while (end > begin && uni::IsWhiteSpace(collapsed[end - 1])) --end;
+  }
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = begin; i < end; ++i) {
+    uni::AppendUtf8(collapsed[i], out);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::expected<std::vector<std::byte>, Error> BuildEngramTokenMap(
+    const BuildEngramTokenMapParams& params) {
+  if (params.tokenizer_json.empty() || params.layer_ids.empty() ||
+      params.layer_ids.size() > kMaxEngramLayers ||
+      params.num_embeddings.size() != params.layer_ids.size() || params.order < 2 ||
+      params.order > kMaxEngramOrder || params.heads == 0 || params.heads > kMaxEngramHeads ||
+      params.vocab_start == 0 || params.expected_compressed_vocab == 0) {
+    return Fail(Rule::kConfig, "invalid BuildEngramTokenMap parameters");
+  }
+  for (std::size_t i = 1; i < params.layer_ids.size(); ++i) {
+    if (params.layer_ids[i] <= params.layer_ids[i - 1]) {
+      return Fail(Rule::kConfig, "engram layer_ids must be strictly increasing");
+    }
+  }
+  constexpr std::size_t kMaxTokBytes = std::size_t{64} << 20U;
+  if (params.tokenizer_json.size() > kMaxTokBytes) {
+    return Fail(Rule::kBounds, "tokenizer.json exceeds engram token map builder cap");
+  }
+  auto doc = base::json::Parse(params.tokenizer_json, {.max_bytes = kMaxTokBytes,
+                                                       .max_depth = 32,
+                                                       .max_values = 1U << 21U,
+                                                       .max_string_bytes = kMaxTokBytes});
+  if (!doc || !doc->root().is_object()) {
+    return Fail(Rule::kContainer, "tokenizer.json is not a valid JSON object");
+  }
+  const auto model = doc->root().find("model");
+  const auto vocab = model && model->is_object() ? model->find("vocab") : std::nullopt;
+  if (!vocab || !vocab->is_object()) {
+    return Fail(Rule::kContainer, "tokenizer.json lacks model.vocab object");
+  }
+  std::uint64_t max_id = 0;
+  for (std::size_t i = 0; i < vocab->size(); ++i) {
+    const auto id = vocab->member(i).int64();
+    if (!id || *id < 0 || static_cast<std::uint64_t>(*id) >= kMaxEngramVocab) {
+      return Fail(Rule::kBounds, "tokenizer.json vocab token ID out of bounds");
+    }
+    max_id = std::max(max_id, static_cast<std::uint64_t>(*id));
+  }
+  const auto added = doc->root().find("added_tokens");
+  if (added && added->is_array()) {
+    for (std::size_t i = 0; i < added->size(); ++i) {
+      const auto entry = added->at(i);
+      const auto id = entry.is_object() ? entry.find("id") : std::nullopt;
+      const auto content = entry.is_object() ? entry.find("content") : std::nullopt;
+      if (!id || !id->int64() || *id->int64() < 0 ||
+          static_cast<std::uint64_t>(*id->int64()) >= kMaxEngramVocab || !content ||
+          !content->is_string()) {
+        return Fail(Rule::kContainer, "tokenizer.json has invalid added_tokens entry");
+      }
+      max_id = std::max(max_id, static_cast<std::uint64_t>(*id->int64()));
+    }
+  }
+  const std::uint32_t raw_vocab = static_cast<std::uint32_t>(max_id + 1U);
+  if (raw_vocab == 0 || raw_vocab > kMaxEngramVocab || params.pad_token_id >= raw_vocab) {
+    return Fail(Rule::kBounds, "engram tokenizer raw_vocab or pad_token_id out of bounds");
+  }
+  std::vector<std::string_view> id_to_token(raw_vocab);
+  std::vector<bool> filled(raw_vocab, false);
+  std::vector<bool> is_added(raw_vocab, false);
+  for (std::size_t i = 0; i < vocab->size(); ++i) {
+    const auto id = static_cast<std::uint32_t>(*vocab->member(i).int64());
+    if (filled[id]) {
+      return Fail(Rule::kContainer, "tokenizer.json vocab has duplicate token ID", id);
+    }
+    id_to_token[id] = vocab->key(i);
+    filled[id] = true;
+  }
+  if (added && added->is_array()) {
+    for (std::size_t i = 0; i < added->size(); ++i) {
+      const auto entry = added->at(i);
+      const auto id = static_cast<std::uint32_t>(*entry.find("id")->int64());
+      const std::string_view content = entry.find("content")->string();
+      if (filled[id] && id_to_token[id] != content) {
+        return Fail(Rule::kContainer,
+                    "tokenizer.json added_tokens conflicts with existing token ID", id);
+      }
+      id_to_token[id] = content;
+      filled[id] = true;
+      is_added[id] = true;
+    }
+  }
+  for (std::uint32_t id = 0; id < raw_vocab; ++id) {
+    if (!filled[id]) {
+      return Fail(Rule::kContainer, "tokenizer.json has a hole in token ID space", id);
+    }
+  }
+
+  const auto inv_b2u = BuildInverseByteLevelMap();
+  std::map<std::string, std::uint32_t, std::less<>> key_to_id;
+  std::vector<std::uint32_t> lookup(raw_vocab);
+  std::vector<char32_t> tok_cps;
+  std::string raw_bytes;
+  for (std::uint32_t id = 0; id < raw_vocab; ++id) {
+    std::string decoded;
+    if (is_added[id]) {
+      decoded.assign(id_to_token[id]);
+    } else {
+      tok_cps.clear();
+      if (!llmp::tokenizer::unicode::DecodeUtf8(id_to_token[id], tok_cps)) {
+        return Fail(Rule::kContainer, "tokenizer.json vocab token is not valid UTF-8", id);
+      }
+      raw_bytes.clear();
+      raw_bytes.reserve(tok_cps.size());
+      for (const char32_t cp : tok_cps) {
+        if (cp >= inv_b2u.size() || inv_b2u[cp] < 0) {
+          return Fail(Rule::kContainer, "tokenizer.json contains non-ByteLevel token character",
+                      id);
+        }
+        raw_bytes.push_back(static_cast<char>(static_cast<std::uint8_t>(inv_b2u[cp])));
+      }
+      decoded = llmp::tokenizer::unicode::ReplaceInvalidUtf8(raw_bytes);
+    }
+    std::string key;
+    if (decoded.contains("\xEF\xBF\xBD")) {
+      key.assign(id_to_token[id]);
+    } else {
+      std::string norm = NormalizeEngramToken(decoded);
+      key = norm.empty() ? std::move(decoded) : std::move(norm);
+    }
+    const auto [it, inserted] =
+        key_to_id.emplace(std::move(key), static_cast<std::uint32_t>(key_to_id.size()));
+    lookup[id] = it->second;
+  }
+  const auto compressed_vocab = static_cast<std::uint32_t>(key_to_id.size());
+  if (compressed_vocab != params.expected_compressed_vocab) {
+    return Fail(Rule::kContainer, "synthesized engram compressed_vocab disagrees with config.json");
+  }
+  const std::uint32_t compressed_pad_id = lookup[params.pad_token_id];
+  auto primes =
+      DeriveEngramPrimes(params.layer_ids, params.order, params.heads, params.vocab_start);
+  if (!primes) return std::unexpected(primes.error());
+
+  std::vector<std::byte> out;
+  const std::size_t hash_cols = static_cast<std::size_t>(params.order - 1U) * params.heads;
+  const std::size_t record_bytes = 8U + (std::size_t{params.order} * 8U) + (hash_cols * 8U);
+  out.reserve(kEngramMapHeaderBytes + (params.layer_ids.size() * record_bytes) +
+              (std::size_t{raw_vocab} * 4U));
+  for (const char c : kEngramMapMagic) out.push_back(static_cast<std::byte>(c));
+  WriteU32Le(out, raw_vocab);
+  WriteU32Le(out, compressed_vocab);
+  WriteU32Le(out, compressed_pad_id);
+  WriteU32Le(out, params.order);
+  WriteU32Le(out, params.heads);
+  WriteU32Le(out, static_cast<std::uint32_t>(params.layer_ids.size()));
+  const auto tok_sha_bytes = std::as_bytes(std::span(params.tokenizer_sha256));
+  const auto cfg_sha_bytes = std::as_bytes(std::span(params.config_sha256));
+  out.insert(out.end(), tok_sha_bytes.begin(), tok_sha_bytes.end());
+  out.insert(out.end(), cfg_sha_bytes.begin(), cfg_sha_bytes.end());
+
+  for (std::size_t li = 0; li < params.layer_ids.size(); ++li) {
+    const std::uint32_t layer_id = params.layer_ids[li];
+    std::uint64_t total_rows = 0;
+    std::vector<std::uint32_t> offsets;
+    offsets.reserve(hash_cols);
+    for (const std::uint32_t p : (*primes)[li]) {
+      if (total_rows > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+        return Fail(Rule::kBounds, "engram bucket offset exceeds signed row ID", li);
+      }
+      offsets.push_back(static_cast<std::uint32_t>(total_rows));
+      total_rows += p;
+    }
+    if (total_rows != params.num_embeddings[li]) {
+      return Fail(Rule::kConfig, "derived engram prime sum disagrees with engram_num_embeddings",
+                  li);
+    }
+    auto mults = ComputeEngramMultipliers(layer_id, params.order, compressed_vocab);
+    if (!mults) return std::unexpected(mults.error());
+    WriteU32Le(out, layer_id);
+    WriteU32Le(out, static_cast<std::uint32_t>(total_rows));
+    for (const std::uint64_t m : *mults) WriteU64Le(out, m);
+    for (const std::uint32_t p : (*primes)[li]) WriteU32Le(out, p);
+    for (const std::uint32_t off : offsets) WriteU32Le(out, off);
+  }
+  for (const std::uint32_t cid : lookup) WriteU32Le(out, cid);
+
+  // Self-verify against ParseEngramTokenMap before returning.
+  const EngramMapExpectations exp{
+      .tokenizer_sha256 = params.tokenizer_sha256,
+      .config_sha256 = params.config_sha256,
+      .vocab_start_for_derivation = params.vocab_start,
+  };
+  if (auto checked = ParseEngramTokenMap(out, exp); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return out;
 }
 
 }  // namespace llmp::import

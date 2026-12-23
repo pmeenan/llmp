@@ -159,6 +159,7 @@ char AsciiLower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A
 struct Args {
   std::vector<Value> positional;
   std::vector<std::pair<std::string, Value>> keywords;
+  bool keywords_trusted = true;
 
   // The argument at `index`, or the keyword `name`; null when absent.
   const Value* Get(std::size_t index, std::string_view name) const {
@@ -939,7 +940,65 @@ class Renderer {
       if (!v) {
         return std::unexpected(v.error());
       }
-      a.keywords.emplace_back(name, std::move(*v));
+      if (name.empty()) {
+        if (!v->is_dict()) {
+          return Fail(Code::kRuntime, "argument after ** must be a mapping");
+        }
+        const auto& dict = v->dict();
+        a.keywords_trusted = a.keywords_trusted && dict.keys_trusted;
+        const auto& members = dict.members;
+        if (!arena_.Work((members.size() + 1) * 16)) {
+          return Bound();
+        }
+        Held held(arena_);
+        std::size_t copied = 0;
+        for (const auto& [mk, unused] : members) {
+          copied += mk.size() + 32;
+        }
+        // Charge copied keyword keys and temporary duplicate-lookup set before allocating.
+        const std::size_t seen_bytes = (a.keywords.size() + members.size()) * 32;
+        if (!held.Add(copied + seen_bytes)) {
+          return Bound();
+        }
+        // Reserve before collecting string_views into a.keywords so emplace_back
+        // cannot reallocate and invalidate existing keys in `seen`.
+        a.keywords.reserve(a.keywords.size() + members.size());
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(a.keywords.size() + members.size());
+        std::uint64_t dup_work = 0;
+        for (const auto& [existing, unused] : a.keywords) {
+          dup_work += kEntryWork + existing.size();
+          seen.insert(existing);
+        }
+        if (!arena_.Work(dup_work)) {
+          return Bound();
+        }
+        for (const auto& [mk, mv] : members) {
+          if (!arena_.Work(kEntryWork + mk.size())) {
+            return Bound();
+          }
+          if (!seen.insert(mk).second) {
+            return Fail(Code::kRuntime, "got multiple values for keyword argument");
+          }
+          a.keywords.emplace_back(mk, mv);
+        }
+      } else {
+        std::uint64_t dup_work = 0;
+        for (const auto& [existing, unused] : a.keywords) {
+          dup_work += kEntryWork + (existing.size() == name.size() ? name.size() : 0);
+          if (existing == name) {
+            return Fail(Code::kRuntime, "got multiple values for keyword argument");
+          }
+        }
+        if (!arena_.Work(dup_work)) {
+          return Bound();
+        }
+        Held held(arena_);
+        if (!held.Add(name.size() + 32)) {
+          return Bound();
+        }
+        a.keywords.emplace_back(name, std::move(*v));
+      }
     }
     return a;
   }
@@ -1863,11 +1922,41 @@ class Renderer {
         }
         return Value::MakeNamespace(std::move(ns));
       }
-      case Callable::Type::kDict:
-        if (!args.positional.empty()) {
-          return Fail(Code::kUnsupported, "dict() with positional arguments");
+      case Callable::Type::kDict: {
+        if (args.positional.size() > 1) {
+          return Fail(Code::kRuntime, "dict expected at most 1 argument");
         }
-        return MakeDict(args.keywords, true);
+        std::vector<std::pair<std::string, Value>> members;
+        Held held(arena_);
+        bool trusted = args.keywords_trusted;
+        if (!args.positional.empty()) {
+          if (!args.positional[0].is_dict()) {
+            return Fail(Code::kUnsupported, "dict() with a non-mapping positional argument");
+          }
+          const Dict& src = args.positional[0].dict();
+          std::size_t copied = 0;
+          for (const auto& [mk, unused] : src.members) {
+            copied += mk.size() + 32;
+          }
+          if (!arena_.Work((src.members.size() + 1) * kEntryWork) || !held.Add(copied)) {
+            return Bound();
+          }
+          members = src.members;
+          trusted = trusted && src.keys_trusted;
+        }
+        for (const auto& [k, v] : args.keywords) {
+          Value* existing = FindMember(members, k, arena_);
+          if (existing != nullptr) {
+            *existing = v;
+          } else {
+            members.emplace_back(k, v);
+          }
+        }
+        if (!arena_.ok()) {
+          return Bound();
+        }
+        return MakeDict(std::move(members), trusted);
+      }
       case Callable::Type::kRaise:
         return Fail(Code::kRaised, "the chat template raised an exception");
       case Callable::Type::kStrftime:
@@ -1960,7 +2049,7 @@ class Renderer {
       if (!frame->Set("varargs", std::move(*varargs), arena_)) {
         return Bound();
       }
-      auto kwargs = MakeDict(std::move(extra), true);
+      auto kwargs = MakeDict(std::move(extra), args.keywords_trusted);
       if (!kwargs) {
         return kwargs;
       }
