@@ -1187,7 +1187,7 @@ class Call final : public SelectedCall {
         g && DecoderOf(g->weight.format) == DecoderId::kFitqTiles) {
       const auto& fp = g->weight.stored_format.params;
       const bool a16_only = fp.fitq_a16_only || fp.rot_in <= 1U;
-      return FitqLinearScratchBytes(g->rows, g->k, fp.fitq_a8_block_size, a16_only);
+      return FitqLinearScratchBytes(g->rows, g->k, fp.fitq_a8_block_size, a16_only, g->outputs);
     }
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorQ8)

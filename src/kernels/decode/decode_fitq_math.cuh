@@ -275,6 +275,29 @@ __device__ __forceinline__ void HadamardBlockSmem(float* smem, std::uint32_t blo
   __syncthreads();
 }
 
+// Register-only normalized Sylvester Walsh-Hadamard transform of 64 floats
+// across one warp (lane 0..31 holds elements [2*lane + 0..1]). Zero SMEM!
+__device__ __forceinline__ void Hadamard64Warp(float v[2]) {
+  const float a = v[0] + v[1];
+  const float b = v[0] - v[1];
+  v[0] = a;
+  v[1] = b;
+  const unsigned lane = threadIdx.x & 31U;
+#pragma unroll
+  for (unsigned shift = 0; shift < 5U; ++shift) {
+    const unsigned mask = 1U << shift;
+    const bool upper = (lane & mask) != 0U;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const float other = __shfl_xor_sync(0xFFFFFFFFU, v[i], static_cast<int>(mask));
+      v[i] = upper ? (other - v[i]) : (v[i] + other);
+    }
+  }
+  constexpr float kInvSqrt64 = 0.125F;  // 1 / sqrt(64)
+  v[0] *= kInvSqrt64;
+  v[1] *= kInvSqrt64;
+}
+
 // Register-only normalized Sylvester Walsh-Hadamard transform of 128 floats
 // across one warp (lane 0..31 holds elements [4*lane + 0..3]). Zero SMEM!
 __device__ __forceinline__ void Hadamard128Warp(float v[4]) {
@@ -301,6 +324,208 @@ __device__ __forceinline__ void Hadamard128Warp(float v[4]) {
   constexpr float kInvSqrt128 = 0.08838834764831845F;  // 1 / sqrt(128)
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] *= kInvSqrt128;
+}
+
+// Fast CTA Walsh-Hadamard transform for power-of-two `block >= 128`: runs the bottom 7
+// butterfly stages in registers via Hadamard128Warp (0 syncs), then only log2(block/128)
+// cross-warp stages in SMEM (cuts barriers from 12 -> 6 for N=2048, 10 -> 4 for N=512).
+// Caller must pass 16-byte aligned `smem`.
+__device__ __forceinline__ void HadamardPow2CtaFast(float* smem, std::uint32_t block,
+                                                    std::uint32_t tid, std::uint32_t nthreads) {
+  if (block < 128U || (nthreads & 31U) != 0U) {
+    HadamardBlockSmem(smem, block, tid, nthreads);
+    return;
+  }
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t nwarps = nthreads >> 5U;
+  const std::uint32_t n_chunks = block >> 7U;
+  for (std::uint32_t c = warp; c < n_chunks; c += nwarps) {
+    float4* p = reinterpret_cast<float4*>(smem + (c << 7U) + (lane << 2U));
+    const float4 raw = *p;
+    float v[4] = {raw.x, raw.y, raw.z, raw.w};
+    Hadamard128Warp(v);  // includes 1 / sqrt(128)
+    *p = make_float4(v[0], v[1], v[2], v[3]);
+  }
+  if (block == 128U) {
+    __syncthreads();
+    return;
+  }
+  __syncthreads();
+  const std::uint32_t half_pairs = block >> 1U;
+  for (std::uint32_t h = 128U; h < block; h <<= 1U) {
+    for (std::uint32_t p = tid; p < half_pairs; p += nthreads) {
+      const std::uint32_t i = ((p & ~(h - 1U)) << 1U) | (p & (h - 1U));
+      const float a = smem[i];
+      const float b = smem[i + h];
+      smem[i] = a + b;
+      smem[i + h] = a - b;
+    }
+    __syncthreads();
+  }
+  const float inv_sqrt = rsqrtf(static_cast<float>(n_chunks));
+  for (std::uint32_t i = tid; i < block; i += nthreads) {
+    smem[i] *= inv_sqrt;
+  }
+  __syncthreads();
+}
+
+// Single-warp register Hadamard-128 + output signs -> returns 4 elements for lane `lane`.
+// Caller must pass 16-byte aligned `smem_row`.
+__device__ __forceinline__ void ApplyRotOutWarp128ToReg(const float* smem_row, std::uint64_t n_base,
+                                                        const std::uint32_t* out_signs,
+                                                        float out[4]) {
+  const std::uint32_t c = (threadIdx.x & 31U) << 2U;
+  const float4 raw = *reinterpret_cast<const float4*>(smem_row + c);
+  out[0] = raw.x;
+  out[1] = raw.y;
+  out[2] = raw.z;
+  out[3] = raw.w;
+  Hadamard128Warp(out);
+  if (out_signs != nullptr) {
+    const auto gn = static_cast<std::uint32_t>(n_base + c);
+    const std::uint32_t word = out_signs[gn >> 5U] >> (gn & 31U);
+    out[0] = (word & 1U) ? -out[0] : out[0];
+    out[1] = (word & 2U) ? -out[1] : out[1];
+    out[2] = (word & 4U) ? -out[2] : out[2];
+    out[3] = (word & 8U) ? -out[3] : out[3];
+  }
+}
+
+__device__ __forceinline__ void ApplyRotOutWarp128(const float* smem_row, std::uint64_t n_base,
+                                                   const std::uint32_t* out_signs, float* y_row) {
+  float out[4];
+  ApplyRotOutWarp128ToReg(smem_row, n_base, out_signs, out);
+  const std::uint32_t c = (threadIdx.x & 31U) << 2U;
+  float* dst = y_row + n_base + c;
+  if ((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) {
+    *reinterpret_cast<float4*>(dst) = make_float4(out[0], out[1], out[2], out[3]);
+  } else {
+    dst[0] = out[0];
+    dst[1] = out[1];
+    dst[2] = out[2];
+    dst[3] = out[3];
+  }
+}
+
+__device__ __forceinline__ void ApplyRotOutWarp64ToReg(const float* smem_row, std::uint64_t n_base,
+                                                       const std::uint32_t* out_signs,
+                                                       float out[2]) {
+  const std::uint32_t c = (threadIdx.x & 31U) << 1U;
+  out[0] = smem_row[c + 0U];
+  out[1] = smem_row[c + 1U];
+  Hadamard64Warp(out);
+  if (out_signs != nullptr) {
+    const auto gn = static_cast<std::uint32_t>(n_base + c);
+    const std::uint32_t word = out_signs[gn >> 5U] >> (gn & 31U);
+    out[0] = (word & 1U) ? -out[0] : out[0];
+    out[1] = (word & 2U) ? -out[1] : out[1];
+  }
+}
+
+__device__ __forceinline__ void ApplyRotOutWarp64(const float* smem_row, std::uint64_t n_base,
+                                                  const std::uint32_t* out_signs, float* y_row) {
+  float out[2];
+  ApplyRotOutWarp64ToReg(smem_row, n_base, out_signs, out);
+  const std::uint32_t c = (threadIdx.x & 31U) << 1U;
+  float* dst = y_row + n_base + c;
+  dst[0] = out[0];
+  dst[1] = out[1];
+}
+
+// Cooperatively load one 16x16 trellis tile's W uint32 words into per-warp SMEM using __ldg.
+template <std::uint8_t kCodeId>
+__device__ __forceinline__ void LoadTileWarp(const std::uint32_t* tw, std::uint32_t* s_tw_warp) {
+  constexpr std::uint32_t kW = kCodes[kCodeId].words_per_tile;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  if (lane < kW) s_tw_warp[lane] = __ldg(tw + lane);
+  if constexpr (kW > 32U) {
+    if (lane + 32U < kW) s_tw_warp[lane + 32U] = __ldg(tw + lane + 32U);
+  }
+  __syncwarp();
+}
+
+// Shared PTX MMA helpers (gated by caller on execution::Feature::{kInt8Mma, kBf16Mma}).
+__device__ __forceinline__ void MmaM16N8K32S8(std::int32_t d[4], const std::uint32_t a[4],
+                                              const std::uint32_t b[2], const std::int32_t c[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c[0]), "r"(c[1]),
+        "r"(c[2]), "r"(c[3]));
+#else
+  (void)d;
+  (void)a;
+  (void)b;
+  (void)c;
+  __trap();
+#endif
+}
+
+__device__ __forceinline__ void MmaM16N8K16Bf16(float d[4], const std::uint32_t a[4],
+                                                const std::uint32_t b[2], const float c[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
+        "f"(c[2]), "f"(c[3]));
+#else
+  (void)d;
+  (void)a;
+  (void)b;
+  (void)c;
+  __trap();
+#endif
+}
+
+// Elementwise GLU activation matching ir::GluKind values:
+//   0 = kSwiGlu, 1 = kGeGluErf, 2 = kGeGluTanh, 3 = kSwiGluClamp,
+//   4 = kSwiGluOai, 5 = kSwiGluSoftcap, 6 = kSigmoidMul, 7 = kRelu2.
+__device__ __forceinline__ float ApplyFitqGlu(std::uint8_t glu_kind, float g, float u, float limit,
+                                              float up_limit) {
+  switch (glu_kind) {
+    case 0: {  // kSwiGlu
+      return (g / (1.0F + expf(-g))) * u;
+    }
+    case 1: {  // kGeGluErf
+      constexpr float kInvSqrt2 = 0.70710678118654752440F;
+      return (0.5F * g * (1.0F + erff(g * kInvSqrt2))) * u;
+    }
+    case 2: {  // kGeGluTanh
+      constexpr float kSqrt2OverPi = 0.79788456080286535588F;
+      const float x = kSqrt2OverPi * (g + 0.044715F * g * g * g);
+      return (0.5F * g * (1.0F + tanhf(x))) * u;
+    }
+    case 3: {  // kSwiGluClamp (matches reference/exec.cc: Silu(min(g, lim)) * clamp(u, -lim, lim))
+      const float cg = fminf(g, limit);
+      const float cu = fminf(fmaxf(u, -limit), limit);
+      return (cg / (1.0F + expf(-cg))) * cu;
+    }
+    case 4: {  // kSwiGluOai
+      constexpr float kAlpha = 1.702F;
+      const float cg = fminf(g, limit);
+      const float cu = fminf(fmaxf(u, -limit), limit);
+      return (cg / (1.0F + expf(-kAlpha * cg))) * (cu + 1.0F);
+    }
+    case 5: {  // kSwiGluSoftcap (matches reference/exec.cc: sigmoid uses original g)
+      const float gs = limit * tanhf(g / limit);
+      const float us = up_limit * tanhf(u / up_limit);
+      return (gs / (1.0F + expf(-g))) * us;
+    }
+    case 6: {  // kSigmoidMul
+      return (1.0F / (1.0F + expf(-g))) * u;
+    }
+    case 7: {  // kRelu2
+      const float r = fmaxf(0.0F, u);
+      return r * r;
+    }
+    default:
+      return (g / (1.0F + expf(-g))) * u;
+  }
 }
 
 // Apply inverse output Hadamard rotation + signs across all `rot_out` sub-blocks

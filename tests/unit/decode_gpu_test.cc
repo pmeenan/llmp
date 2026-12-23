@@ -4451,6 +4451,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const auto grouped_glu_rows = static_cast<std::size_t>(std::ranges::count_if(
       kGroupedGluDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // Base 6 per decoder (minus no_mma), plus:
+  // - -4 each for kExl3Ring and kFitqRows (emit only kRows), -2 for kFitqTiles (emits kVector,
+  //   kMatrix, kGrouped; its kGroupedGlu is counted below)
   // - 7 mixed GLUs + 3 Q8_0 I16 templates (= 10)
   // - 8 dequant GEMMs + 3 dequant GEMM GLUs (affine split/permuted + pre-Ada FP8) + 1 affine
   // dequant GEMM HC-mix
@@ -4460,17 +4462,18 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 5 vector_relu2 forms (fp8/mxfp8/nvfp4)
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu) + 8 NVFP4 .rows forms
-  // - 7 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
+  // - 7 grouped_glu + 1 grouped_glu (fitq.tiles) + 1 grouped_combine (affine.split) +
+  //   grouped_rows + grouped_glu_rows
   // - 5 declared W8A8 FP8 forms (dequant_gemm, dequant_gemm_glu, grouped, grouped_glu,
   //   grouped_combine .w8a8)
   // - 2 exact kBf16F32 NVFP4 dequant_gemm_glu forms (split + scale_atoms)
   // - 1 prepared_i16_product_glu form (q8_0.ggml_blocks)
   // - 6 FP8 GEMM forms (when available) + 7 FP4 GEMM forms (when available)
-  // - 6 FITQ delta: 4 actual (vector/matrix/grouped on kFitqTiles + rows on kFitqRows)
-  //   vs 10 from (2 * 6 - 2 no_mma)
+  // - 6 FITQ delta: 4 base (vector/matrix/grouped on kFitqTiles + rows on kFitqRows)
+  //   vs 10 from (2 * 6 - 2 no_mma); +1 for grouped_glu.fitq.tiles
   EXPECT_EQ(declared.size(),
             (kDecoders.size() * 6) - no_mma - 4 - 6 + 10 + 8 + 3 + 1 + 8 + 16 + 7 + 5 + 2 + 4 + 8 +
-                5 + 2 + 1 + kGroupedGluDecoders.size() + 1 + grouped_rows + grouped_glu_rows +
+                5 + 2 + 1 + kGroupedGluDecoders.size() + 1 + 1 + grouped_rows + grouped_glu_rows +
                 (decode::fp8::Available() ? 6 : 0) + (decode::fp4::Available() ? 7 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;

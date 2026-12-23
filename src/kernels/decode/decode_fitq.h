@@ -92,6 +92,44 @@ struct FitqMoeOperands {
   std::uint64_t scratch_bytes = 0;
 };
 
+// Fused heterogeneous MoE gate+up+GLU grouped product over compacted active-expert groups.
+// Supports both shared `gate.in_signs[e] == up.in_signs[e]` (1x rotation/quantization) and
+// distinct `gate`/`up` `in_signs` (fused single-read preparation). Output `y` is [pairs, n].
+struct FitqMoeGluOperands {
+  std::uint32_t experts = 0;
+  std::uint64_t n = 0;  // hidden/intermediate output width per projection (gate & up)
+  std::uint64_t k = 0;
+  std::uint16_t rot_in = 1;
+  std::uint16_t rot_out = 1;
+  std::uint16_t a8_block_size = 0;
+  bool a16_only = false;
+  bool per_expert_in_signs = false;
+  bool shared_gate_up_in_signs = false;  // true iff gate_desc[e].in_signs == up_desc[e].in_signs
+  bool mixed_a16 = false;
+  std::uint8_t glu = 0;  // static_cast<std::uint8_t>(ir::GluKind)
+  float limit = 0.0F;
+  float up_limit = 0.0F;
+  const FitqExpertDesc* gate_desc = nullptr;      // device array [experts]
+  const FitqExpertDesc* up_desc = nullptr;        // device array [experts]
+  const void* gate_in_signs = nullptr;            // optional shared fallback U32[ceil(k/32)]
+  const void* up_in_signs = nullptr;              // optional shared fallback U32[ceil(k/32)]
+  const void* gate_out_signs = nullptr;           // optional shared fallback U32[ceil(n/32)]
+  const void* up_out_signs = nullptr;             // optional shared fallback U32[ceil(n/32)]
+  const std::uint32_t* group_offsets = nullptr;   // device [num_groups + 1]
+  const std::int32_t* row_indices = nullptr;      // device [pairs]
+  const std::int32_t* pair_out = nullptr;         // optional device [pairs]
+  const std::uint32_t* active_experts = nullptr;  // optional device [num_groups]
+  std::uint32_t num_groups = 0;
+  std::uint64_t pairs = 0;
+  const float* x = nullptr;  // [x_rows, k]
+  std::uint64_t x_rows = 0;
+  std::uint64_t x_stride = 0;
+  float* y = nullptr;  // [pairs, n]
+  std::uint64_t y_stride = 0;
+  void* scratch = nullptr;
+  std::uint64_t scratch_bytes = 0;
+};
+
 // packedrow gather: out[i, 0..d-1] = (q - centre) * unit * F16ToF32(scale_f16[idx[i]]).
 struct FitqRowsOperands {
   format::FitqCode code = format::FitqCode::kNone;
@@ -108,12 +146,19 @@ struct FitqRowsOperands {
 
 // Scratch bytes required for RunFitqLinear / RunFitqLinearA16 / RunFitqMoeGrouped.
 // Alignment is 16 bytes for every sub-buffer.
+std::uint32_t FitqGemvSplitKFactor(std::uint64_t n, std::uint64_t k, std::uint16_t a8_block_size,
+                                   std::uint32_t bn);
 std::uint64_t FitqLinearScratchBytes(std::uint64_t rows, std::uint64_t k,
-                                     std::uint16_t a8_block_size, bool a16_only);
+                                     std::uint16_t a8_block_size, bool a16_only,
+                                     std::uint64_t n = 0);
 std::uint64_t FitqMoeScratchBytes(std::uint64_t x_rows, std::uint64_t k,
                                   std::uint16_t a8_block_size, bool a16_only,
                                   std::uint64_t pairs = 0, bool per_expert_in_signs = false,
                                   bool mixed_a16 = false);
+std::uint64_t FitqMoeGluScratchBytes(std::uint64_t x_rows, std::uint64_t k,
+                                     std::uint16_t a8_block_size, bool a16_only,
+                                     std::uint64_t pairs, bool per_expert_in_signs,
+                                     bool shared_gate_up_in_signs, bool mixed_a16);
 
 // Standalone rotation + A8 quantization (exposed for unit testing & shared sibling reuse).
 Status RunFitqRotateAndQuantizeA8(const float* x, std::uint64_t rows, std::uint64_t k,
@@ -144,7 +189,8 @@ Status RunFitqLinearA16(const FitqLinearOperands& op, const float* x, std::uint6
 // Internal GEMV and MMA launchers (used by RunFitqLinear and unit tests).
 Status RunFitqGemvA8(const FitqLinearOperands& op, const std::int8_t* a_s8, const float* a_scale,
                      const std::int32_t* a_sum, std::uint64_t rows, float* y,
-                     std::uint64_t y_stride, std::uint32_t device_features, Stream stream);
+                     std::uint64_t y_stride, std::uint32_t device_features, Stream stream,
+                     float* splitk_scratch = nullptr, std::uint64_t splitk_scratch_bytes = 0);
 Status RunFitqGemvA16(const FitqLinearOperands& op, const float* x_rot, std::uint64_t rows,
                       float* y, std::uint64_t y_stride, std::uint32_t device_features,
                       Stream stream);
@@ -156,6 +202,10 @@ Status RunFitqMmaA16(const FitqLinearOperands& op, const float* x_rot, std::uint
 
 // Heterogeneous MoE grouped product (mixed FITQ codes across experts in one layer).
 Status RunFitqMoeGrouped(const FitqMoeOperands& op, std::uint32_t device_features, Stream stream);
+
+// Fused heterogeneous MoE gate + up + GLU activation grouped product.
+Status RunFitqMoeGluGrouped(const FitqMoeGluOperands& op, std::uint32_t device_features,
+                            Stream stream);
 
 // packedrow gather (full + short-ring tail support).
 Status RunFitqRows(const FitqRowsOperands& op, Stream stream);

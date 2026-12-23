@@ -222,18 +222,19 @@ TEST(FitqE2eTest, RegistryContainsOnlyExpectedFitqDeclarations) {
   }
   std::ranges::sort(fitq_names);
   const std::vector<std::string> expected{
-      "llmp.decode.grouped.fitq.tiles",
-      "llmp.decode.matrix.fitq.tiles",
-      "llmp.decode.rows.fitq.rows",
+      "llmp.decode.grouped.fitq.tiles", "llmp.decode.grouped_glu.fitq.tiles",
+      "llmp.decode.matrix.fitq.tiles",  "llmp.decode.rows.fitq.rows",
       "llmp.decode.vector.fitq.tiles",
   };
   EXPECT_EQ(fitq_names, expected);
 
-  // Routed GroupedSelectedSource must not expose grouped.fitq.tiles (resident-only).
+  // Routed GroupedSelectedSource must not expose grouped.fitq.tiles or grouped_glu.fitq.tiles
+  // (resident-only).
   auto routed = GroupedSelectedSource();
   ASSERT_TRUE(routed) << routed.error();
   for (const auto& impl : (*routed)->Implementations()) {
     EXPECT_NE(impl.name, "llmp.decode.grouped.fitq.tiles");
+    EXPECT_NE(impl.name, "llmp.decode.grouped_glu.fitq.tiles");
   }
 
   // Verify capability gating (no SKU or arch==121 lock-in) & row invariance flags.
@@ -248,6 +249,11 @@ TEST(FitqE2eTest, RegistryContainsOnlyExpectedFitqDeclarations) {
       EXPECT_TRUE(impl.capability->row_invariant);
     } else if (impl.name == "llmp.decode.grouped.fitq.tiles") {
       EXPECT_EQ(impl.capability->device.needs, ex::kDp4a);
+    } else if (impl.name == "llmp.decode.grouped_glu.fitq.tiles") {
+      EXPECT_EQ(impl.capability->device.needs, ex::kDp4a);
+      EXPECT_EQ(impl.capability->shape.min_rows, 1U);
+      EXPECT_EQ(impl.capability->shape.k_multiple, 16U);
+      EXPECT_EQ(impl.capability->shape.n_multiple, 16U);
     } else if (impl.name == "llmp.decode.rows.fitq.rows") {
       EXPECT_EQ(impl.capability->device.needs, 0U);
       EXPECT_EQ(impl.capability->shape.k_multiple, 32U);
@@ -1337,6 +1343,361 @@ TEST(FitqE2eTest, VectorMatrixRowInvarianceAndRowsThroughLowerBindRun) {
                                      scales[r], y_ref));
       EXPECT_LT(MaxAbsDiff(std::span<const float>(out).subspan(i * kD, kD), y_ref), 1e-5F);
     }
+  }
+}
+
+TEST(FitqE2eTest, MultiBlockRowInvarianceAndGroupedGluCudaGraph) {
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev) << dev.error().detail;
+  const auto stream_id = dev->execution->CreateStream();
+  ASSERT_TRUE(stream_id) << stream_id.error().detail;
+  const auto stream = dev->execution->Submission(*stream_id);
+  ASSERT_TRUE(stream) << stream.error().detail;
+  auto cuda_stream = static_cast<cudaStream_t>(stream->handle);
+
+  auto source = DecodeResidentSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  DeviceBuf<std::byte> d_persist(std::max<std::uint64_t>(256ULL, persist_bytes));
+  const SelectedWorkspace persist_ws{
+      .base = persist_bytes > 0 ? reinterpret_cast<std::uint64_t>(d_persist.ptr) : 0ULL,
+      .bytes = persist_bytes};
+  auto reg = ex::Registry::Create((*source)->Implementations());
+  ASSERT_TRUE(reg) << reg.error().detail;
+  const auto find = [&](std::string_view name) -> const ex::Implementation& {
+    const auto idx = reg->Find(name);
+    EXPECT_TRUE(idx.has_value()) << name;
+    return reg->at(*idx);
+  };
+
+  Rng rng{0xF170C401U};
+
+  // 1) Multi-block bit-exact (0.0F) row invariance for a8_block_size = 64, 128 on BOTH trellis
+  // (kFq4) and kPlain8, comparing rows=1 (Split-K) vs rows=3 (sequential).
+  for (const FitqCode code : {FitqCode::kFq4, FitqCode::kPlain8}) {
+    for (const std::uint16_t blk : {std::uint16_t{64}, std::uint16_t{128}}) {
+      constexpr std::uint64_t kK = 256;
+      constexpr std::uint64_t kN = 128;
+      constexpr std::uint16_t kRotIn = 128;
+      constexpr std::uint16_t kRotOut = 128;
+      const bool imaj = code != FitqCode::kPlain8;
+      format::TensorFormat fmt{};
+      fmt.encoding = Encoding::kFitqTrellis;
+      fmt.layout = Layout::kFitqTiles;
+      fmt.shape = ir::ShapeOf({kK, kN});
+      fmt.stacked = 1;
+      fmt.params.fitq_code = code;
+      fmt.params.fitq_scale = AffineScale::kF32;
+      fmt.params.fitq_input_major = imaj;
+      fmt.params.fitq_a8_block_size = blk;
+      fmt.params.rot_in = kRotIn;
+      fmt.params.rot_out = kRotOut;
+      fmt.params.unit_bits = code == FitqCode::kPlain8 ? 0U : std::bit_cast<std::uint32_t>(0.04F);
+
+      const auto code_bytes = code == FitqCode::kPlain8
+                                  ? *format::FitqPlain8Bytes(kK, kN)
+                                  : *format::FitqTileStreamBytes(code, kK, kN);
+      std::vector<std::byte> codes(code_bytes);
+      for (auto& b : codes) b = std::byte(rng.Next() & 0xFFU);
+      std::vector<float> s_row(kN);
+      for (auto& v : s_row) v = rng.Uniform(0.5F, 1.5F);
+      std::vector<std::uint32_t> in_signs(kK / 32), out_signs(kN / 32);
+      for (auto& v : in_signs) v = rng.Next();
+      for (auto& v : out_signs) v = rng.Next();
+      std::vector<float> x3(3 * kK);
+      for (auto& v : x3) v = rng.Uniform(-1.0F, 1.0F);
+
+      DeviceBuf<std::byte> d_codes(codes.size());
+      DeviceBuf<float> d_scales(s_row.size());
+      DeviceBuf<std::uint32_t> d_in(in_signs.size()), d_out(out_signs.size());
+      DeviceBuf<float> d_x(x3.size());
+      d_codes.Upload(codes);
+      d_scales.Upload(s_row);
+      d_in.Upload(in_signs);
+      d_out.Upload(out_signs);
+      d_x.Upload(x3);
+
+      auto run_vec = [&](std::uint64_t rows) -> std::vector<float> {
+        DeviceBuf<float> d_y(rows * kN);
+        d_y.Zero();
+        HandleStore h;
+        ir::TensorDesc w_desc{};
+        w_desc.format = fmt;
+        w_desc.nb = {1, 1, 1, 1};
+        ir::TensorDesc x_desc{};
+        x_desc.format = {
+            .encoding = Encoding::kF32, .layout = Layout::kDense, .shape = ir::ShapeOf({kK, rows})};
+        x_desc.nb = {4, 4 * kK, 4 * kK * rows, 4 * kK * rows};
+        ir::TensorDesc y_desc{};
+        y_desc.format = {
+            .encoding = Encoding::kF32, .layout = Layout::kDense, .shape = ir::ShapeOf({kN, rows})};
+        y_desc.nb = {4, 4 * kN, 4 * kN * rows, 4 * kN * rows};
+        std::array<SelectedPart, 4> w_parts{{
+            {.role = PartRole::kCodes, .tensor = h.Make(ByteSpanFacts(codes.size(), d_codes.ptr))},
+            {.role = PartRole::kBlockScales,
+             .tensor = h.Make(ByteSpanFacts(s_row.size() * 4, d_scales.ptr))},
+            {.role = PartRole::kInputSigns,
+             .tensor = h.Make(ByteSpanFacts(in_signs.size() * 4, d_in.ptr))},
+            {.role = PartRole::kOutputSigns,
+             .tensor = h.Make(ByteSpanFacts(out_signs.size() * 4, d_out.ptr))},
+        }};
+        std::array<SelectedOperand, 2> inputs{{
+            {.id = ir::TensorId{0},
+             .desc = w_desc,
+             .parts = std::vector<SelectedPart>(w_parts.begin(), w_parts.end())},
+            {.id = ir::TensorId{1},
+             .desc = x_desc,
+             .tensor = h.Make(DenseFacts(StorageType::kF32, 4,
+                                         {kK, static_cast<std::int64_t>(rows), 1, 1}, d_x.ptr)),
+             .parts = {}},
+        }};
+        std::array<SelectedOperand, 1> outs{{
+            {.id = ir::TensorId{2},
+             .desc = y_desc,
+             .tensor = h.Make(DenseFacts(StorageType::kF32, 4,
+                                         {kN, static_cast<std::int64_t>(rows), 1, 1}, d_y.ptr)),
+             .parts = {}},
+        }};
+        ir::Node node{};
+        node.key = ir::Primitive(ir::Op::kMatMul);
+        node.nsrc = 2;
+        node.nout = 1;
+        const auto& impl = find("llmp.decode.vector.fitq.tiles");
+        auto call = (*source)->Lower(impl, node, inputs, outs);
+        EXPECT_TRUE(call) << call.error().detail;
+        auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
+        EXPECT_TRUE(launch) << launch.error().detail;
+        const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
+        DeviceBuf<std::byte> d_scratch(need);
+        auto bound =
+            (*call)->Bind(impl, **launch,
+                          SelectedWorkspace{.base = reinterpret_cast<std::uint64_t>(d_scratch.ptr),
+                                            .bytes = need});
+        EXPECT_TRUE(bound) << bound.error().detail;
+        EXPECT_TRUE((*bound)->Run(*stream));
+        EXPECT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        return d_y.Download();
+      };
+
+      const auto y1 = run_vec(1);
+      const auto y3 = run_vec(3);
+      EXPECT_EQ(MaxAbsDiff(y1, std::span<const float>(y3).first(kN)), 0.0F)
+          << "code=" << static_cast<int>(code) << " blk=" << blk;
+    }
+  }
+
+  // 2) llmp.decode.grouped_glu.fitq.tiles Lower/Bind/Run + CUDA graph capture & replay.
+  {
+    constexpr std::uint32_t kExperts = 3;
+    constexpr std::uint32_t kTokens = 1;
+    constexpr std::uint32_t kUsed = 2;
+    constexpr std::uint64_t kK = 128;
+    constexpr std::uint64_t kN = 128;
+    constexpr std::uint16_t kRotIn = 128;
+    constexpr std::uint16_t kRotOut = 128;
+    constexpr std::uint16_t kBlk = 128;
+    const std::array<FitqCode, kExperts> g_codes = {FitqCode::kFq4, FitqCode::kFq3p5,
+                                                    FitqCode::kFq4p5};
+    const std::array<FitqCode, kExperts> u_codes = {FitqCode::kFq3p5, FitqCode::kFq4,
+                                                    FitqCode::kFq4};
+    struct DevExp {
+      std::vector<std::byte> codes;
+      std::vector<float> s_row;
+      std::vector<std::uint32_t> in_signs;
+      std::vector<std::uint32_t> out_signs;
+      float unit = 0.04F;
+      std::unique_ptr<DeviceBuf<std::byte>> d_codes;
+      std::unique_ptr<DeviceBuf<float>> d_srow;
+      std::unique_ptr<DeviceBuf<std::uint32_t>> d_in, d_out;
+    };
+    auto make_exps = [&](const std::array<FitqCode, kExperts>& cs) {
+      std::vector<DevExp> out(kExperts);
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        auto& ed = out[e];
+        ed.codes.resize(*format::FitqTileStreamBytes(cs[e], kK, kN));
+        for (auto& b : ed.codes) b = std::byte(rng.Next() & 0xFFU);
+        ed.s_row.resize(kN);
+        for (auto& v : ed.s_row) v = rng.Uniform(0.5F, 1.5F);
+        ed.in_signs.resize(kK / 32);
+        ed.out_signs.resize(kN / 32);
+        for (auto& v : ed.in_signs) v = rng.Next();
+        for (auto& v : ed.out_signs) v = rng.Next();
+        ed.unit = rng.Uniform(0.02F, 0.06F);
+        ed.d_codes = std::make_unique<DeviceBuf<std::byte>>(ed.codes.size());
+        ed.d_codes->Upload(ed.codes);
+        ed.d_srow = std::make_unique<DeviceBuf<float>>(ed.s_row.size());
+        ed.d_srow->Upload(ed.s_row);
+        ed.d_in = std::make_unique<DeviceBuf<std::uint32_t>>(ed.in_signs.size());
+        ed.d_in->Upload(ed.in_signs);
+        ed.d_out = std::make_unique<DeviceBuf<std::uint32_t>>(ed.out_signs.size());
+        ed.d_out->Upload(ed.out_signs);
+      }
+      return out;
+    };
+    auto g_exps = make_exps(g_codes);
+    auto u_exps = make_exps(u_codes);
+    std::vector<float> x(kTokens * kK);
+    for (auto& v : x) v = rng.Uniform(-1.0F, 1.0F);
+    const std::vector<std::int32_t> ids{0, 2};
+    DeviceBuf<float> d_x(x.size()), d_y(kUsed * kTokens * kN);
+    DeviceBuf<std::int32_t> d_ids(ids.size());
+    d_x.Upload(x);
+    d_ids.Upload(ids);
+    d_y.Zero();
+
+    auto make_fmt = [&](FitqCode c, float unit) {
+      format::TensorFormat f{};
+      f.encoding = Encoding::kFitqTrellis;
+      f.layout = Layout::kFitqTiles;
+      f.shape = ir::ShapeOf({kK, kN});
+      f.stacked = 1;
+      f.params.fitq_code = c;
+      f.params.fitq_scale = AffineScale::kF32;
+      f.params.fitq_input_major = true;
+      f.params.fitq_a8_block_size = kBlk;
+      f.params.rot_in = kRotIn;
+      f.params.rot_out = kRotOut;
+      f.params.unit_bits = std::bit_cast<std::uint32_t>(unit);
+      return f;
+    };
+
+    HandleStore h;
+    std::vector<std::unique_ptr<DeviceBuf<std::byte>>> role_bufs;
+    auto pack_role = [&](PartRole role, const std::vector<DevExp>& exps,
+                         const std::array<FitqCode, kExperts>& cs, auto bytes_fn) -> SelectedPart {
+      std::vector<SelectedExpertSlice> slices;
+      std::vector<std::byte> packed;
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        const auto ef = make_fmt(cs[e], exps[e].unit);
+        const std::span<const std::byte> src = bytes_fn(exps[e]);
+        const std::uint64_t off = (packed.size() + 15ULL) & ~15ULL;
+        packed.resize(off + src.size());
+        std::memcpy(packed.data() + off, src.data(), src.size());
+        slices.push_back(SelectedExpertSlice{
+            .offset = off, .bytes = src.size(), .readable = src.size(), .format = ef});
+      }
+      auto dev_buf = std::make_unique<DeviceBuf<std::byte>>(packed.size());
+      dev_buf->Upload(packed);
+      auto* ptr = dev_buf->ptr;
+      role_bufs.push_back(std::move(dev_buf));
+      return SelectedPart{.role = role,
+                          .tensor = h.Make(ByteSpanFacts(packed.size(), ptr)),
+                          .expert_slices = std::move(slices)};
+    };
+    auto make_parts = [&](const std::vector<DevExp>& exps,
+                          const std::array<FitqCode, kExperts>& cs) {
+      std::vector<SelectedPart> parts;
+      parts.push_back(pack_role(PartRole::kCodes, exps, cs, [](const DevExp& e) {
+        return std::span<const std::byte>(e.codes);
+      }));
+      parts.push_back(pack_role(PartRole::kBlockScales, exps, cs,
+                                [](const DevExp& e) { return std::as_bytes(std::span(e.s_row)); }));
+      parts.push_back(pack_role(PartRole::kInputSigns, exps, cs, [](const DevExp& e) {
+        return std::as_bytes(std::span(e.in_signs));
+      }));
+      parts.push_back(pack_role(PartRole::kOutputSigns, exps, cs, [](const DevExp& e) {
+        return std::as_bytes(std::span(e.out_signs));
+      }));
+      return parts;
+    };
+
+    auto g_fmt = make_fmt(g_codes[0], g_exps[0].unit);
+    g_fmt.shape = ir::ShapeOf({kK, kN, kExperts});
+    auto u_fmt = make_fmt(u_codes[0], u_exps[0].unit);
+    u_fmt.shape = ir::ShapeOf({kK, kN, kExperts});
+    ir::TensorDesc g_desc{.format = g_fmt, .nb = {1, 1, 1, 1}};
+    ir::TensorDesc u_desc{.format = u_fmt, .nb = {1, 1, 1, 1}};
+    ir::TensorDesc x_desc{.format = {.encoding = Encoding::kF32,
+                                     .layout = Layout::kDense,
+                                     .shape = ir::ShapeOf({kK, kTokens})},
+                          .nb = {4, 4 * kK, 4 * kK * kTokens, 4 * kK * kTokens}};
+    ir::TensorDesc ids_desc{.format = {.encoding = Encoding::kI32,
+                                       .layout = Layout::kDense,
+                                       .shape = ir::ShapeOf({kUsed, kTokens})},
+                            .nb = {4, 4 * kUsed, 4 * kUsed * kTokens, 4 * kUsed * kTokens}};
+    ir::TensorDesc y_desc{.format = {.encoding = Encoding::kF32,
+                                     .layout = Layout::kDense,
+                                     .shape = ir::ShapeOf({kN, kUsed, kTokens})},
+                          .nb = {4, 4 * kN, 4 * kN * kUsed, 4 * kN * kUsed * kTokens}};
+
+    std::array<SelectedOperand, 4> inputs{{
+        {.id = ir::TensorId{0},
+         .desc = g_desc,
+         .tensor = {},
+         .parts = make_parts(g_exps, g_codes),
+         .expert_weight = ir::WeightRef{.stage = 0, .layer = 0, .expert_array = true}},
+        {.id = ir::TensorId{1},
+         .desc = u_desc,
+         .tensor = {},
+         .parts = make_parts(u_exps, u_codes),
+         .expert_weight = ir::WeightRef{.stage = 0, .layer = 0, .expert_array = true}},
+        {.id = ir::TensorId{2},
+         .desc = x_desc,
+         .tensor = h.Make(DenseFacts(StorageType::kF32, 4, {kK, kTokens, 1, 1}, d_x.ptr)),
+         .parts = {}},
+        {.id = ir::TensorId{3},
+         .desc = ids_desc,
+         .tensor = h.Make(DenseFacts(StorageType::kI32, 4, {kUsed, kTokens, 1, 1}, d_ids.ptr)),
+         .parts = {}},
+    }};
+    std::array<SelectedOperand, 1> outs{{
+        {.id = ir::TensorId{4},
+         .desc = y_desc,
+         .tensor = h.Make(DenseFacts(StorageType::kF32, 4, {kN, kUsed, kTokens, 1}, d_y.ptr)),
+         .parts = {}},
+    }};
+    ir::Node node{};
+    node.key = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+    node.nsrc = 4;
+    node.nout = 1;
+    node.SetParams(ir::MoeExpertsParams{.glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .hidden = static_cast<std::uint32_t>(kN)});
+    const auto& impl = find("llmp.decode.grouped_glu.fitq.tiles");
+    auto call = (*source)->Lower(impl, node, inputs, outs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto launch = (*source)->Launch(0, *dev->execution, *stream_id, persist_ws);
+    ASSERT_TRUE(launch) << launch.error().detail;
+    const std::uint64_t need = ((*call)->scratch_bytes() + 255ULL) & ~255ULL;
+    DeviceBuf<std::byte> d_scratch(need);
+    auto bound = (*call)->Bind(
+        impl, **launch,
+        SelectedWorkspace{.base = reinterpret_cast<std::uint64_t>(d_scratch.ptr), .bytes = need});
+    ASSERT_TRUE(bound) << bound.error().detail;
+    // Warm run uploads descriptor tables outside capture; then capture & replay.
+    ASSERT_TRUE((*bound)->Run(*stream));
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    ASSERT_TRUE((*bound)->Run(*stream));
+    ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    d_y.Zero();
+    ASSERT_EQ(cudaGraphLaunch(graph_exec, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto y_gpu = d_y.Download();
+    AssertAllFinite(y_gpu, "grouped_glu_graph");
+    for (std::uint32_t u = 0; u < kUsed; ++u) {
+      const auto e = static_cast<std::uint32_t>(ids[u]);
+      std::vector<float> g_ref(kN), u_ref(kN), ref_out(kN);
+      ASSERT_TRUE(ref::A8MatVec(g_codes[e], kN, kK, true, g_exps[e].unit, AffineScale::kF32, kRotIn,
+                                kRotOut, kBlk, g_exps[e].codes,
+                                std::as_bytes(std::span(g_exps[e].s_row)), g_exps[e].in_signs,
+                                g_exps[e].out_signs, x, g_ref));
+      ASSERT_TRUE(ref::A8MatVec(u_codes[e], kN, kK, true, u_exps[e].unit, AffineScale::kF32, kRotIn,
+                                kRotOut, kBlk, u_exps[e].codes,
+                                std::as_bytes(std::span(u_exps[e].s_row)), u_exps[e].in_signs,
+                                u_exps[e].out_signs, x, u_ref));
+      for (std::uint64_t i = 0; i < kN; ++i) {
+        ref_out[i] = (g_ref[i] / (1.0F + std::exp(-g_ref[i]))) * u_ref[i];
+      }
+      const float tol = 1.5e-3F * std::max(1.0F, MaxAbsVal(ref_out));
+      EXPECT_LT(MaxAbsDiff(std::span<const float>(y_gpu).subspan(u * kN, kN), ref_out), tol)
+          << "u=" << u << " e=" << e;
+    }
+    cudaGraphExecDestroy(graph_exec);
+    cudaGraphDestroy(graph);
   }
 }
 

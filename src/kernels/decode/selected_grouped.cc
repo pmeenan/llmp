@@ -1083,6 +1083,179 @@ class ResidentBoundCall final : public BoundSelectedCall {
   const void* non_fp8_slot_buf_ = nullptr;
   ResidentRuntime::PairedDownSlot paired_down_slot_;
 };
+struct BuiltFitqDescs {
+  std::vector<FitqExpertDesc> descs;
+  std::array<std::uint64_t, format::PartList::kMax> bound_bases{};
+  const void* shared_in_signs = nullptr;
+  bool per_expert_in_signs = false;
+  bool any_a8 = false;
+  bool any_a16 = false;
+};
+
+std::expected<BuiltFitqDescs, Failure> BuildFitqExpertDescs(const Geometry& g) {
+  const std::uint32_t experts = static_cast<std::uint32_t>(g.format.shape.ne[2]);
+  if (experts == 0 || experts > kMaxResidentExperts)
+    return Reject("FITQ resident grouped experts outside bound");
+  const auto parts = Parts(g);
+  if (!parts) return std::unexpected(parts.error());
+  BuiltFitqDescs out;
+  for (std::size_t i = 0; i < g.count; ++i) {
+    out.bound_bases[i] = (*parts)[i].address;
+    if (!g.part_slices[i].empty() && g.part_slices[i].size() != experts) {
+      return Reject("FITQ resident grouped slice vector length differs from expert count");
+    }
+  }
+  auto one_fmt = g.format;
+  one_fmt.shape.rank = 2;
+  one_fmt.shape.ne[2] = 1;
+  const auto base_extents = format::PartsOf(one_fmt);
+  if (!base_extents) return Reject("FITQ resident grouped base format parts invalid");
+
+  struct SliceInterval {
+    std::uint64_t addr = 0;
+    std::uint64_t end = 0;
+    format::PartRole role = format::PartRole::kData;
+  };
+  std::vector<SliceInterval> intervals;
+  intervals.reserve(static_cast<std::size_t>(experts) * g.count);
+  out.descs.resize(experts);
+  bool have_in = false;
+  for (std::uint32_t e = 0; e < experts; ++e) {
+    FitqExpertDesc d{};
+    const format::TensorFormat* ef = nullptr;
+    std::uint64_t code_bytes = 0;
+    std::uint64_t scale_bytes = 0;
+    std::uint64_t in_bytes = 0;
+    std::uint64_t out_bytes = 0;
+    std::array<const format::TensorFormat*, format::PartList::kMax> slice_fmts{};
+    for (std::size_t p = 0; p < g.count; ++p) {
+      const auto& sl = g.part_slices[p];
+      const auto role = (*parts)[p].role;
+      std::uint64_t addr = 0;
+      std::uint64_t bytes = 0;
+      if (!sl.empty()) {
+        addr = (*parts)[p].address + sl[e].offset;
+        bytes = sl[e].bytes;
+        slice_fmts[p] = &sl[e].format;
+      } else {
+        const auto ext = base_extents->Find(role);
+        if (!ext) return Reject("FITQ resident grouped missing base part extent");
+        addr = (*parts)[p].address + (static_cast<std::uint64_t>(e) * (*parts)[p].matrix_pitch);
+        bytes = ext->bytes;
+      }
+      if (bytes > UINT64_MAX - addr) {
+        return Reject("FITQ resident grouped slice address overflows");
+      }
+      intervals.push_back(SliceInterval{.addr = addr, .end = addr + bytes, .role = role});
+      const void* ptr = reinterpret_cast<const void*>(addr);  // NOLINT(performance-no-int-to-ptr)
+      switch (role) {
+        case format::PartRole::kCodes:
+          d.streams = ptr;
+          code_bytes = bytes;
+          ef = slice_fmts[p] != nullptr ? slice_fmts[p] : &g.format;
+          break;
+        case format::PartRole::kBlockScales:
+          d.s_row = ptr;
+          scale_bytes = bytes;
+          break;
+        case format::PartRole::kInputSigns:
+          d.in_signs = ptr;
+          in_bytes = bytes;
+          if (!have_in) {
+            out.shared_in_signs = ptr;
+            have_in = true;
+          } else if (ptr != out.shared_in_signs) {
+            out.per_expert_in_signs = true;
+          }
+          break;
+        case format::PartRole::kOutputSigns:
+          d.out_signs = ptr;
+          out_bytes = bytes;
+          break;
+        default:
+          return Reject("FITQ resident grouped unexpected part role");
+      }
+    }
+    if (!d.streams || !d.s_row || !ef) {
+      return Reject("FITQ resident grouped missing codes or scales");
+    }
+    const auto& fp = ef->params;
+    if (fp.fitq_code != format::FitqCode::kPlain8 && !format::IsFitqTrellisCode(fp.fitq_code)) {
+      return Reject("FITQ resident grouped unsupported expert code");
+    }
+    if (fp.rot_in != g.format.params.rot_in || fp.rot_out != g.format.params.rot_out ||
+        fp.fitq_a8_block_size != g.format.params.fitq_a8_block_size) {
+      return Reject(
+          "FITQ resident grouped expert rot_in, rot_out or a8_block_size differs from layer");
+    }
+    for (std::size_t p = 0; p < g.count; ++p) {
+      const auto* sf = slice_fmts[p];
+      if (!sf || (*parts)[p].role == format::PartRole::kCodes) continue;
+      const auto& sp = sf->params;
+      if (sf->encoding != ef->encoding || sf->layout != ef->layout ||
+          sf->shape.ne[0] != ef->shape.ne[0] || sf->shape.ne[1] != ef->shape.ne[1] ||
+          sp.fitq_code != fp.fitq_code || sp.fitq_scale != fp.fitq_scale ||
+          sp.rot_in != fp.rot_in || sp.rot_out != fp.rot_out ||
+          sp.fitq_a8_block_size != fp.fitq_a8_block_size ||
+          sp.fitq_input_major != fp.fitq_input_major || sp.fitq_a16_only != fp.fitq_a16_only ||
+          sp.unit_bits != fp.unit_bits) {
+        return Reject("FITQ resident grouped cross-part slice format mismatch");
+      }
+    }
+    const std::uintptr_t streams_addr = reinterpret_cast<std::uintptr_t>(d.streams);
+    const std::uintptr_t s_row_addr = reinterpret_cast<std::uintptr_t>(d.s_row);
+    const std::uintptr_t in_addr = reinterpret_cast<std::uintptr_t>(d.in_signs);
+    const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(d.out_signs);
+    const std::uintptr_t code_align = 4U;
+    const std::uintptr_t scale_align = fp.fitq_scale == format::AffineScale::kF32 ? 4U : 2U;
+    if ((streams_addr % code_align) != 0U || (s_row_addr % scale_align) != 0U ||
+        (d.in_signs != nullptr && (in_addr % 4U) != 0U) ||
+        (d.out_signs != nullptr && (out_addr % 4U) != 0U)) {
+      return Reject("FITQ resident grouped expert slice pointer is misaligned");
+    }
+    const std::uint64_t expected_scale_bytes =
+        g.format.shape.ne[1] * (fp.fitq_scale == format::AffineScale::kF32 ? 4ULL : 2ULL);
+    if (code_bytes == 0 || scale_bytes != expected_scale_bytes ||
+        (d.in_signs != nullptr && in_bytes < ((g.format.shape.ne[0] + 31ULL) / 32ULL) * 4ULL) ||
+        (d.out_signs != nullptr && out_bytes < ((g.format.shape.ne[1] + 31ULL) / 32ULL) * 4ULL)) {
+      return Reject("FITQ resident grouped expert slice byte size mismatch");
+    }
+    d.unit = fp.fitq_code == format::FitqCode::kPlain8 ? 1.0F : std::bit_cast<float>(fp.unit_bits);
+    d.code = static_cast<std::uint8_t>(fp.fitq_code);
+    d.scale_is_f32 = fp.fitq_scale == format::AffineScale::kF32 ? 1U : 0U;
+    d.input_major = fp.fitq_input_major ? 1U : 0U;
+    d.a16_only = fp.fitq_a16_only ? 1U : 0U;
+    d.rot_in = fp.rot_in;
+    d.rot_out = fp.rot_out;
+    d.a8_block_size = fp.fitq_a8_block_size;
+    if (d.a16_only)
+      out.any_a16 = true;
+    else
+      out.any_a8 = true;
+    out.descs[e] = d;
+  }
+
+  std::ranges::sort(intervals, [](const SliceInterval& a, const SliceInterval& b) {
+    if (a.addr != b.addr) return a.addr < b.addr;
+    if (a.end != b.end) return a.end < b.end;
+    return static_cast<int>(a.role) < static_cast<int>(b.role);
+  });
+  for (std::size_t i = 1; i < intervals.size(); ++i) {
+    const auto& prev = intervals[i - 1];
+    const auto& cur = intervals[i];
+    if (cur.addr < prev.end) {
+      const bool shared_sign = cur.role == prev.role &&
+                               (cur.role == format::PartRole::kInputSigns ||
+                                cur.role == format::PartRole::kOutputSigns) &&
+                               cur.addr == prev.addr && cur.end == prev.end;
+      if (!shared_sign) {
+        return Reject("FITQ resident grouped expert slices overlap");
+      }
+    }
+  }
+  return out;
+}
+
 class FitqResidentBoundCall final : public BoundSelectedCall {
  public:
   FitqResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, std::size_t desc_slot,
@@ -1267,181 +1440,12 @@ class FitqResidentCall final : public SelectedCall {
       return Reject("FITQ resident grouped selection lacks its declaration or its scratch");
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("FITQ resident grouped input is neither a row a token nor a row a slot");
-    const auto parts = Parts(g);
-    if (!parts) return std::unexpected(parts.error());
+    auto built = BuildFitqExpertDescs(g);
+    if (!built) return std::unexpected(built.error());
     const std::uint32_t experts = static_cast<std::uint32_t>(g.format.shape.ne[2]);
-    if (experts == 0 || experts > kMaxResidentExperts)
-      return Reject("FITQ resident grouped experts outside bound");
-    std::array<std::uint64_t, format::PartList::kMax> bound_bases{};
-    for (std::size_t i = 0; i < g.count; ++i) {
-      bound_bases[i] = (*parts)[i].address;
-      if (!g.part_slices[i].empty() && g.part_slices[i].size() != experts) {
-        return Reject("FITQ resident grouped slice vector length differs from expert count");
-      }
-    }
-
-    auto one_fmt = g.format;
-    one_fmt.shape.rank = 2;
-    one_fmt.shape.ne[2] = 1;
-    const auto base_extents = format::PartsOf(one_fmt);
-    if (!base_extents) return Reject("FITQ resident grouped base format parts invalid");
-
-    struct SliceInterval {
-      std::uint64_t addr = 0;
-      std::uint64_t end = 0;
-      format::PartRole role = format::PartRole::kData;
-    };
-    std::vector<SliceInterval> intervals;
-    intervals.reserve(static_cast<std::size_t>(experts) * g.count);
-
-    std::vector<FitqExpertDesc> descs(experts);
-    bool any_a8 = false;
-    bool any_a16 = false;
-    bool per_in = false;
-    const void* first_in = nullptr;
-    bool have_in = false;
-    for (std::uint32_t e = 0; e < experts; ++e) {
-      FitqExpertDesc d{};
-      const format::TensorFormat* ef = nullptr;
-      std::uint64_t code_bytes = 0;
-      std::uint64_t scale_bytes = 0;
-      std::uint64_t in_bytes = 0;
-      std::uint64_t out_bytes = 0;
-      std::array<const format::TensorFormat*, format::PartList::kMax> slice_fmts{};
-      for (std::size_t p = 0; p < g.count; ++p) {
-        const auto& sl = g.part_slices[p];
-        const auto role = (*parts)[p].role;
-        std::uint64_t addr = 0;
-        std::uint64_t bytes = 0;
-        if (!sl.empty()) {
-          addr = (*parts)[p].address + sl[e].offset;
-          bytes = sl[e].bytes;
-          slice_fmts[p] = &sl[e].format;
-        } else {
-          const auto ext = base_extents->Find(role);
-          if (!ext) return Reject("FITQ resident grouped missing base part extent");
-          addr = (*parts)[p].address + (static_cast<std::uint64_t>(e) * (*parts)[p].matrix_pitch);
-          bytes = ext->bytes;
-        }
-        if (bytes > UINT64_MAX - addr) {
-          return Reject("FITQ resident grouped slice address overflows");
-        }
-        intervals.push_back(SliceInterval{.addr = addr, .end = addr + bytes, .role = role});
-        const void* ptr = reinterpret_cast<const void*>(addr);  // NOLINT(performance-no-int-to-ptr)
-        switch (role) {
-          case format::PartRole::kCodes:
-            d.streams = ptr;
-            code_bytes = bytes;
-            ef = slice_fmts[p] != nullptr ? slice_fmts[p] : &g.format;
-            break;
-          case format::PartRole::kBlockScales:
-            d.s_row = ptr;
-            scale_bytes = bytes;
-            break;
-          case format::PartRole::kInputSigns:
-            d.in_signs = ptr;
-            in_bytes = bytes;
-            if (!have_in) {
-              first_in = ptr;
-              have_in = true;
-            } else if (ptr != first_in) {
-              per_in = true;
-            }
-            break;
-          case format::PartRole::kOutputSigns:
-            d.out_signs = ptr;
-            out_bytes = bytes;
-            break;
-          default:
-            return Reject("FITQ resident grouped unexpected part role");
-        }
-      }
-      if (!d.streams || !d.s_row || !ef) {
-        return Reject("FITQ resident grouped missing codes or scales");
-      }
-      const auto& fp = ef->params;
-      if (fp.fitq_code != format::FitqCode::kPlain8 && !format::IsFitqTrellisCode(fp.fitq_code)) {
-        return Reject("FITQ resident grouped unsupported expert code");
-      }
-      if (fp.rot_in != g.format.params.rot_in || fp.rot_out != g.format.params.rot_out ||
-          fp.fitq_a8_block_size != g.format.params.fitq_a8_block_size) {
-        return Reject(
-            "FITQ resident grouped expert rot_in, rot_out or a8_block_size differs from layer");
-      }
-      // Cross-part format consistency: every heterogeneous non-codes slice must agree with
-      // the expert's codes slice on encoding, layout, shape, code, scale, rotations, and flags.
-      for (std::size_t p = 0; p < g.count; ++p) {
-        const auto* sf = slice_fmts[p];
-        if (!sf || (*parts)[p].role == format::PartRole::kCodes) continue;
-        const auto& sp = sf->params;
-        if (sf->encoding != ef->encoding || sf->layout != ef->layout ||
-            sf->shape.ne[0] != ef->shape.ne[0] || sf->shape.ne[1] != ef->shape.ne[1] ||
-            sp.fitq_code != fp.fitq_code || sp.fitq_scale != fp.fitq_scale ||
-            sp.rot_in != fp.rot_in || sp.rot_out != fp.rot_out ||
-            sp.fitq_a8_block_size != fp.fitq_a8_block_size ||
-            sp.fitq_input_major != fp.fitq_input_major || sp.fitq_a16_only != fp.fitq_a16_only ||
-            sp.unit_bits != fp.unit_bits) {
-          return Reject("FITQ resident grouped cross-part slice format mismatch");
-        }
-      }
-      // Validate pointer alignment required by device kernels.
-      const std::uintptr_t streams_addr = reinterpret_cast<std::uintptr_t>(d.streams);
-      const std::uintptr_t s_row_addr = reinterpret_cast<std::uintptr_t>(d.s_row);
-      const std::uintptr_t in_addr = reinterpret_cast<std::uintptr_t>(d.in_signs);
-      const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(d.out_signs);
-      const std::uintptr_t code_align = fp.fitq_code == format::FitqCode::kPlain8 ? 1U : 4U;
-      const std::uintptr_t scale_align = fp.fitq_scale == format::AffineScale::kF32 ? 4U : 2U;
-      if ((streams_addr % code_align) != 0U || (s_row_addr % scale_align) != 0U ||
-          (d.in_signs != nullptr && (in_addr % 4U) != 0U) ||
-          (d.out_signs != nullptr && (out_addr % 4U) != 0U)) {
-        return Reject("FITQ resident grouped expert slice pointer is misaligned");
-      }
-      const std::uint64_t expected_scale_bytes =
-          g.format.shape.ne[1] * (fp.fitq_scale == format::AffineScale::kF32 ? 4ULL : 2ULL);
-      if (code_bytes == 0 || scale_bytes != expected_scale_bytes ||
-          (d.in_signs != nullptr && in_bytes < ((g.format.shape.ne[0] + 31ULL) / 32ULL) * 4ULL) ||
-          (d.out_signs != nullptr && out_bytes < ((g.format.shape.ne[1] + 31ULL) / 32ULL) * 4ULL)) {
-        return Reject("FITQ resident grouped expert slice byte size mismatch");
-      }
-      d.unit =
-          fp.fitq_code == format::FitqCode::kPlain8 ? 1.0F : std::bit_cast<float>(fp.unit_bits);
-      d.code = static_cast<std::uint8_t>(fp.fitq_code);
-      d.scale_is_f32 = fp.fitq_scale == format::AffineScale::kF32 ? 1U : 0U;
-      d.input_major = fp.fitq_input_major ? 1U : 0U;
-      d.a16_only = fp.fitq_a16_only ? 1U : 0U;
-      d.rot_in = fp.rot_in;
-      d.rot_out = fp.rot_out;
-      d.a8_block_size = fp.fitq_a8_block_size;
-      if (d.a16_only)
-        any_a16 = true;
-      else
-        any_a8 = true;
-      descs[e] = d;
-    }
-
-    // Reject inter-slice overlap across all parts and experts (identical read-only sign
-    // intervals shared across experts are allowed).
-    std::ranges::sort(intervals, [](const SliceInterval& a, const SliceInterval& b) {
-      if (a.addr != b.addr) return a.addr < b.addr;
-      if (a.end != b.end) return a.end < b.end;
-      return static_cast<int>(a.role) < static_cast<int>(b.role);
-    });
-    for (std::size_t i = 1; i < intervals.size(); ++i) {
-      const auto& prev = intervals[i - 1];
-      const auto& cur = intervals[i];
-      if (cur.addr < prev.end) {
-        const bool shared_sign = cur.role == prev.role &&
-                                 (cur.role == format::PartRole::kInputSigns ||
-                                  cur.role == format::PartRole::kOutputSigns) &&
-                                 cur.addr == prev.addr && cur.end == prev.end;
-        if (!shared_sign) {
-          return Reject("FITQ resident grouped expert slices overlap");
-        }
-      }
-    }
 
     auto& runtime = static_cast<ResidentRuntime&>(launch);
-    auto desc_slot = runtime.AddFitqDescTable(std::move(descs));
+    auto desc_slot = runtime.AddFitqDescTable(std::move(built->descs));
     if (!desc_slot) return std::unexpected(desc_slot.error());
 
     // Dummy first operand for PrepareResidentRoute (it only writes active_experts, offsets,
@@ -1482,13 +1486,257 @@ class FitqResidentCall final : public SelectedCall {
             reinterpret_cast<std::uint32_t*>(workspace.base + r_scratch.active_experts),
     };
     void* const moe_scratch = reinterpret_cast<void*>(workspace.base + r_scratch.bytes);  // NOLINT
-    return std::make_unique<FitqResidentBoundCall>(runtime, g, route, *desc_slot, first_in, per_in,
-                                                   any_a8 && any_a16, any_a16 && !any_a8,
-                                                   moe_scratch, m_bytes, bound_bases);
+    return std::make_unique<FitqResidentBoundCall>(
+        runtime, g, route, *desc_slot, built->shared_in_signs, built->per_expert_in_signs,
+        built->any_a8 && built->any_a16, built->any_a16 && !built->any_a8, moe_scratch, m_bytes,
+        built->bound_bases);
   }
 
  private:
   Geometry geometry_;
+  base::Sha256Digest identity_;
+};
+
+struct GluGeometry {
+  Geometry gate, up;
+  std::uint8_t glu = 0;
+  float limit = 0.0f;
+  float up_limit = 0.0f;
+  TensorRef up_scale;
+  std::uint64_t up_scale_bytes = 0;
+};
+
+class FitqResidentGluBoundCall final : public BoundSelectedCall {
+ public:
+  FitqResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
+                           std::size_t gate_desc_slot, std::size_t up_desc_slot,
+                           const void* gate_shared_in_signs, const void* up_shared_in_signs,
+                           bool per_expert_in_signs, bool shared_gate_up_in_signs, bool mixed_a16,
+                           bool all_a16, void* moe_scratch, std::uint64_t moe_scratch_bytes,
+                           std::array<std::uint64_t, format::PartList::kMax> gate_bound_bases,
+                           std::array<std::uint64_t, format::PartList::kMax> up_bound_bases)
+      : runtime_(r),
+        geometry_(std::move(g)),
+        route_(route),
+        gate_desc_slot_(gate_desc_slot),
+        up_desc_slot_(up_desc_slot),
+        gate_shared_in_signs_(gate_shared_in_signs),
+        up_shared_in_signs_(up_shared_in_signs),
+        per_expert_in_signs_(per_expert_in_signs),
+        shared_gate_up_in_signs_(shared_gate_up_in_signs),
+        mixed_a16_(mixed_a16),
+        all_a16_(all_a16),
+        moe_scratch_(moe_scratch),
+        moe_scratch_bytes_(moe_scratch_bytes),
+        gate_bound_bases_(gate_bound_bases),
+        up_bound_bases_(up_bound_bases) {}
+
+  std::expected<void, Failure> Run(providers::NativeStream stream) const override {
+    if (runtime_.failed || !runtime_.OwnsStream(stream))
+      return Reject("FITQ resident grouped GLU runtime or stream differs");
+    const auto g_parts = Parts(geometry_.gate);
+    if (!g_parts) return std::unexpected(g_parts.error());
+    const auto u_parts = Parts(geometry_.up);
+    if (!u_parts) return std::unexpected(u_parts.error());
+    for (std::size_t i = 0; i < geometry_.gate.count; ++i) {
+      if ((*g_parts)[i].address != gate_bound_bases_[i]) {
+        return Reject("FITQ resident grouped GLU gate base address changed after bind");
+      }
+    }
+    for (std::size_t i = 0; i < geometry_.up.count; ++i) {
+      if ((*u_parts)[i].address != up_bound_bases_[i]) {
+        return Reject("FITQ resident grouped GLU up base address changed after bind");
+      }
+    }
+    const auto d_gate =
+        runtime_.EnsureFitqDescs(gate_desc_slot_, stream, /*require_not_capturing=*/false);
+    if (!d_gate) return std::unexpected(d_gate.error());
+    const auto d_up =
+        runtime_.EnsureFitqDescs(up_desc_slot_, stream, /*require_not_capturing=*/false);
+    if (!d_up) return std::unexpected(d_up.error());
+    const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
+      runtime_.failed = true;
+      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
+    };
+    ResidentRoute run_route = route_;
+    run_route.ids = static_cast<const std::int32_t*>(DataOf(geometry_.gate.ids));
+    run_route.y = static_cast<float*>(DataOf(geometry_.gate.y));
+    if (auto st = PrepareResidentRoute(run_route, stream.handle); !st) return fail(st.error());
+    const auto& g = geometry_.gate;
+    const auto& fp = g.format.params;
+    const std::uint64_t pairs = g.used * g.tokens;
+    const FitqMoeGluOperands fop{
+        .experts = static_cast<std::uint32_t>(g.format.shape.ne[2]),
+        .n = g.format.shape.ne[1],
+        .k = g.format.shape.ne[0],
+        .rot_in = fp.rot_in,
+        .rot_out = fp.rot_out,
+        .a8_block_size = fp.fitq_a8_block_size,
+        .a16_only = all_a16_ || fp.rot_in <= 1U,
+        .per_expert_in_signs = per_expert_in_signs_,
+        .shared_gate_up_in_signs = shared_gate_up_in_signs_,
+        .mixed_a16 = mixed_a16_,
+        .glu = geometry_.glu,
+        .limit = geometry_.limit,
+        .up_limit = geometry_.up_limit,
+        .gate_desc = *d_gate,
+        .up_desc = *d_up,
+        .gate_in_signs = per_expert_in_signs_ ? nullptr : gate_shared_in_signs_,
+        .up_in_signs = per_expert_in_signs_ ? nullptr : up_shared_in_signs_,
+        .gate_out_signs = nullptr,
+        .up_out_signs = nullptr,
+        .group_offsets = reinterpret_cast<const std::uint32_t*>(run_route.offsets),
+        .row_indices = run_route.pair_rows,
+        .pair_out = run_route.pair_out,
+        .active_experts = run_route.active_experts,
+        .num_groups = run_route.groups,
+        .pairs = pairs,
+        .x = static_cast<const float*>(DataOf(g.x)),
+        .x_rows = g.tokens,
+        .x_stride = g.format.shape.ne[0],
+        .y = static_cast<float*>(DataOf(g.y)),
+        .y_stride = g.format.shape.ne[1],
+        .scratch = moe_scratch_,
+        .scratch_bytes = moe_scratch_bytes_,
+    };
+    const std::uint32_t dev_features = execution::FeaturesForArch(AffineDeviceArch());
+    if (auto st = RunFitqMoeGluGrouped(fop, dev_features, stream.handle); !st)
+      return fail(st.error());
+    return {};
+  }
+
+ private:
+  ResidentRuntime& runtime_;
+  GluGeometry geometry_;
+  ResidentRoute route_;
+  std::size_t gate_desc_slot_ = 0;
+  std::size_t up_desc_slot_ = 0;
+  const void* gate_shared_in_signs_ = nullptr;
+  const void* up_shared_in_signs_ = nullptr;
+  bool per_expert_in_signs_ = false;
+  bool shared_gate_up_in_signs_ = false;
+  bool mixed_a16_ = false;
+  bool all_a16_ = false;
+  void* moe_scratch_ = nullptr;
+  std::uint64_t moe_scratch_bytes_ = 0;
+  std::array<std::uint64_t, format::PartList::kMax> gate_bound_bases_{};
+  std::array<std::uint64_t, format::PartList::kMax> up_bound_bases_{};
+};
+
+class FitqResidentGluCall final : public SelectedCall {
+ public:
+  FitqResidentGluCall(const SelectedSource* owner, GluGeometry geometry,
+                      base::Sha256Digest identity)
+      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
+
+  std::uint64_t moe_scratch_bytes() const {
+    const auto gf = FitqResidentCall::AnalyzeFlags(geometry_.gate);
+    const auto uf = FitqResidentCall::AnalyzeFlags(geometry_.up);
+    const auto& fp = geometry_.gate.format.params;
+    const std::uint64_t pairs = geometry_.gate.used * geometry_.gate.tokens;
+    const bool per_in = gf.per_expert_in_signs || uf.per_expert_in_signs;
+    const bool mixed_a16 = gf.mixed_a16 || uf.mixed_a16 || (gf.all_a16 != uf.all_a16);
+    const bool all_a16 = (gf.all_a16 && uf.all_a16) || fp.rot_in <= 1U;
+    // Upper bound at planning time assumes distinct gate/up in_signs unless proven identical at
+    // Bind.
+    return Align256(FitqMoeGluScratchBytes(geometry_.gate.tokens, geometry_.gate.format.shape.ne[0],
+                                           fp.fitq_a8_block_size, all_a16, pairs, per_in,
+                                           /*shared_gate_up_in_signs=*/false, mixed_a16));
+  }
+  std::uint64_t scratch_bytes() const override {
+    return ScratchOf(geometry_.gate).bytes + moe_scratch_bytes();
+  }
+  std::uint64_t host_bytes() const override {
+    return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(FitqExpertDesc));
+  }
+  std::uint64_t launches() const override {
+    const auto s = ScratchOf(geometry_.gate);
+    // PrepareResidentRoute (1 or 3) + prepare (up to 2 when distinct non-warp128) + compute (1).
+    return (s.work_counts != 0 ? 3U : 1U) + 3U;
+  }
+  bool lane_safe() const override { return false; }
+
+  std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
+      const execution::Implementation& implementation, SelectedLaunch& launch,
+      SelectedWorkspace workspace) const override {
+    const auto native = decode::Bind(implementation);
+    const auto& g = geometry_.gate;
+    const auto r_scratch = ScratchOf(g);
+    const std::uint64_t m_bytes = moe_scratch_bytes();
+    const std::uint64_t total_bytes = r_scratch.bytes + m_bytes;
+    if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
+        !native || native->tmpl != Template::kGroupedGlu || DecoderOf(g.format) != native->gate ||
+        workspace.base == 0 || workspace.base % 256 || workspace.bytes < total_bytes)
+      return Reject("FITQ resident grouped GLU selection lacks its declaration or its scratch");
+    if (g.lanes != 1) return Reject("FITQ resident grouped GLU input is not a row a token");
+    if (geometry_.up.format.shape.ne[2] != g.format.shape.ne[2])
+      return Reject("FITQ resident grouped GLU weights differ in expert count");
+    auto gate_built = BuildFitqExpertDescs(g);
+    if (!gate_built) return std::unexpected(gate_built.error());
+    auto up_built = BuildFitqExpertDescs(geometry_.up);
+    if (!up_built) return std::unexpected(up_built.error());
+    const std::uint32_t experts = static_cast<std::uint32_t>(g.format.shape.ne[2]);
+    bool shared_gu = true;
+    for (std::uint32_t e = 0; e < experts; ++e) {
+      if (gate_built->descs[e].in_signs != up_built->descs[e].in_signs ||
+          gate_built->descs[e].a16_only != up_built->descs[e].a16_only) {
+        shared_gu = false;
+        break;
+      }
+    }
+    const bool per_in = gate_built->per_expert_in_signs || up_built->per_expert_in_signs;
+    const bool any_a8 = gate_built->any_a8 || up_built->any_a8;
+    const bool any_a16 = gate_built->any_a16 || up_built->any_a16;
+    auto& runtime = static_cast<ResidentRuntime&>(launch);
+    auto gate_slot = runtime.AddFitqDescTable(std::move(gate_built->descs));
+    if (!gate_slot) return std::unexpected(gate_slot.error());
+    auto up_slot = runtime.AddFitqDescTable(std::move(up_built->descs));
+    if (!up_slot) return std::unexpected(up_slot.error());
+
+    ResidentRoute route{
+        .first = Operand{},
+        .data_pitch = 0,
+        .scales_pitch = 0,
+        .tensor_scale_pitch = 0,
+        .biases_pitch = 0,
+        .input_order_pitch = 0,
+        .experts = experts,
+        .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
+        .ids_stride = g.ids_stride,
+        .used = static_cast<std::uint32_t>(g.used),
+        .tokens = static_cast<std::uint32_t>(g.tokens),
+        .per_slot_input = false,
+        .groups = static_cast<std::uint32_t>(r_scratch.groups),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .descriptors = reinterpret_cast<Operand*>(workspace.base),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .offsets = reinterpret_cast<std::int32_t*>(workspace.base + r_scratch.offsets),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + r_scratch.rows),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + r_scratch.out),
+        .y = static_cast<float*>(DataOf(g.y)),
+        .y_bf16 = nullptr,
+        .y_stride = g.format.shape.ne[1],
+        .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1]),
+        .work_counts =
+            r_scratch.work_counts != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::int32_t*>(workspace.base + r_scratch.work_counts)
+                : nullptr,
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .active_experts =
+            reinterpret_cast<std::uint32_t*>(workspace.base + r_scratch.active_experts),
+    };
+    void* const moe_scratch = reinterpret_cast<void*>(workspace.base + r_scratch.bytes);  // NOLINT
+    return std::make_unique<FitqResidentGluBoundCall>(
+        runtime, geometry_, route, *gate_slot, *up_slot, gate_built->shared_in_signs,
+        up_built->shared_in_signs, per_in, shared_gu, any_a8 && any_a16, any_a16 && !any_a8,
+        moe_scratch, m_bytes, gate_built->bound_bases, up_built->bound_bases);
+  }
+
+ private:
+  GluGeometry geometry_;
   base::Sha256Digest identity_;
 };
 
@@ -1602,14 +1850,6 @@ class ResidentCall final : public SelectedCall {
 // preparation compacts both tables slot for slot), then RunGroupedGlu into
 // y [F, U, T]. Act-order experts are not taken (their products gather the
 // input by each expert's order first).
-struct GluGeometry {
-  Geometry gate, up;
-  std::uint8_t glu = 0;
-  float limit = 0.0f;
-  float up_limit = 0.0f;
-  TensorRef up_scale;
-  std::uint64_t up_scale_bytes = 0;
-};
 std::expected<void, Failure> CheckUpScale(const GluGeometry& g) {
   if (!g.up_scale) return {};
   const auto sc = g.up_scale.facts();
@@ -1955,8 +2195,18 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   if (!gate) return std::unexpected(gate.error());
   auto up = ShapeOf(inputs[1], inputs[2], inputs[3], outputs[0], true);
   if (!up) return std::unexpected(up.error());
-  if (!(gate->format == up->format) || DecoderOf(gate->format) == DecoderId::kAffinePermuted)
+  if (dec == DecoderId::kFitqTiles) {
+    if (gate->format.encoding != up->format.encoding || gate->format.layout != up->format.layout ||
+        gate->format.shape != up->format.shape ||
+        gate->format.params.rot_in != up->format.params.rot_in ||
+        gate->format.params.rot_out != up->format.params.rot_out ||
+        gate->format.params.fitq_a8_block_size != up->format.params.fitq_a8_block_size) {
+      return Reject("FITQ grouped GLU gate and up differ in shape or rotation config");
+    }
+  } else if (!(gate->format == up->format) ||
+             DecoderOf(gate->format) == DecoderId::kAffinePermuted) {
     return Reject("grouped GLU gate and up differ in format, or are act-order");
+  }
   TensorRef up_scale;
   std::uint64_t up_scale_bytes = 0;
   if (n.nsrc == 5) {
@@ -2352,6 +2602,10 @@ class ResidentSource final : public SelectedSource {
           (!geometry->gate.format.params.fp8_inputs || !geometry->up.format.params.fp8_inputs))
         return Reject("resident grouped GLU w8a8 requires fp8_inputs");
       geometry->gate.fp8_w8a8 = bound->fp8_w8a8;
+      if (bound->gate == DecoderId::kFitqTiles) {
+        return std::make_unique<FitqResidentGluCall>(this, *geometry,
+                                                     execution::IdentityOf(implementation));
+      }
       return std::make_unique<ResidentGluCall>(this, *geometry,
                                                execution::IdentityOf(implementation));
     } else if (bound && bound->tmpl == Template::kGroupedCombine) {

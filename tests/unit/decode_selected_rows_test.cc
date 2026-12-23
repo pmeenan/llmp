@@ -1477,9 +1477,10 @@ struct ExlRetire {
   }
 };
 TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRemap) {
+  constexpr std::uint64_t kExlDomain = 384ULL << 20;
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available);
-  ASSERT_GE(*available, kDomain + (6ULL << 30));
+  ASSERT_GE(*available, kExlDomain + (6ULL << 30));
   std::unique_ptr<ExlModels, ExlRetire> life(new ExlModels);
   ASSERT_TRUE(life->node.Open());
   life->opened = true;
@@ -1513,7 +1514,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
         [paid = life->payment](std::uint64_t n) { return paid->Charge(n); },
         [paid = life->payment](std::uint64_t n) { paid->Release(n); }));
     const auto persistent = life->backends[model]->persistent_bytes();
-    ASSERT_EQ(persistent, 73'443'840U);
+    ASSERT_EQ(persistent, 114'338'304U);
     auto weights = std::make_unique<en::PagedWeights>();
     ASSERT_TRUE(weights->Open(artifact));
     auto* paged = weights.get();
@@ -1568,7 +1569,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
   // Pinned backing is charged in whole 2MiB extents PER retained model.
   const auto paid =
       2 * en::kPagedExtent * ((life->state[0].bytes + en::kPagedExtent - 1) / en::kPagedExtent);
-  EXPECT_EQ(paid, 144ULL << 20);
+  EXPECT_EQ(paid, 220ULL << 20);
   ASSERT_TRUE(life->node.MapWorkspace(activation_bytes, pool_bytes, 0, true));
   for (std::size_t model = 0; model < 2; ++model) {
     const auto& own = life->state[model];
@@ -1583,7 +1584,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
         {.base = life->node.pool().base, .size = Bytes(life->node.pool().bytes)},
         {own.base, own.bytes - 1}));
   }
-  ASSERT_TRUE(life->node.Start(Bytes(kDomain)));
+  ASSERT_TRUE(life->node.Start(Bytes(kExlDomain)));
   for (auto& runner : life->runners) {
     ASSERT_TRUE(runner->Register());
     ASSERT_TRUE(runner->Bind());

@@ -1695,7 +1695,8 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     };
     ir::Node node;
     node.nout = 1;
-    if (decoder != de::DecoderId::kExl3Ring) {
+    if (decoder != de::DecoderId::kExl3Ring && decoder != de::DecoderId::kFitqRows &&
+        decoder != de::DecoderId::kFitqTiles) {
       node.key = ir::Primitive(ir::Op::kMatMul);
       node.nsrc = 2;
       node.SetParams(ir::ProductParams{});

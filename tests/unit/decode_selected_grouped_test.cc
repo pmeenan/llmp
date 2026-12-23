@@ -86,9 +86,9 @@ TEST(DecodeSelectedGrouped, StackedPaddedExpertsRetainEveryPhysicalPart) {
   auto source = de::GroupedSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  // One tiles declaration per grouped-capable decoder (kExl3Ring is rows-only), a `.rows` one
-  // (Q35-C9b) for each decoder launch.h GroupedVectorRows admits at its screened K, plus the
-  // declared W8A8 FP8 grouped form.
+  // One tiles declaration per routed-grouped-capable decoder (kExl3Ring and kFitqRows are
+  // rows-only; kFitqTiles is resident-only), a `.rows` one (Q35-C9b) for each decoder launch.h
+  // GroupedVectorRows admits at its screened K, plus the declared W8A8 FP8 grouped form.
   std::size_t expected = 1U;
   for (std::size_t id = 0; id != static_cast<std::size_t>(de::DecoderId::kCount); ++id) {
     const auto decoder = static_cast<de::DecoderId>(id);
