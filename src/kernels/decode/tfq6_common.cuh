@@ -21,6 +21,8 @@
 
 namespace llmp::kernels::decode::tfq6_dev {
 
+inline constexpr std::uint32_t kPackedOnes = 0x01010101U;
+inline constexpr std::uint32_t kNibbleMask = 0x0F0F0F0FU;
 inline constexpr std::uint32_t kSeed = 0x9E375A5AU;
 inline constexpr std::uint32_t kMask = 0x3FFFFU;
 
@@ -53,6 +55,8 @@ LLMP_TFQ6_DEF_RATE(10U, 8U, 3U, 3U, 5U, 3U, 16U, 40U, 0x3CFDF3B6U)
 LLMP_TFQ6_DEF_RATE(11U, 6U, 4U, 3U, 2U, 8U, 12U, 44U, 0x3D1374BCU)
 LLMP_TFQ6_DEF_RATE(12U, 8U, 4U, 3U, 2U, 8U, 16U, 48U, 0x3D16BB99U)
 #undef LLMP_TFQ6_DEF_RATE
+
+inline constexpr std::uint32_t kSignBits = 0x80808080U;
 
 struct LaneDesc {
   std::uint32_t p0;
@@ -104,7 +108,7 @@ __device__ __forceinline__ LaneDesc MakeLaneDesc(std::uint32_t r2, std::uint32_t
     fi_lo = wc + (lane >> 3U);
     fi_hi = fi_lo + 4U;
     f_sh = lane & 7U;
-    f_mask = 0x01010101U;
+    f_mask = kPackedOnes;
   } else if (fb == 2U) {
     fi_lo = wc + (lane >> 2U);
     fi_hi = fi_lo + 8U;
@@ -114,12 +118,12 @@ __device__ __forceinline__ LaneDesc MakeLaneDesc(std::uint32_t r2, std::uint32_t
     fi_lo = wc + (lane >> 3U);
     fi_hi = fi_lo + 4U;
     f_sh = lane & 7U;
-    f_mask = 0x01010101U;
+    f_mask = kPackedOnes;
   } else if (fb == 4U) {
     fi_lo = wc + (lane >> 1U);
     fi_hi = fi_lo + 16U;
     f_sh = (lane & 1U) * 4U;
-    f_mask = 0x0F0F0F0FU;
+    f_mask = kNibbleMask;
   }
   const std::uint32_t widx_lo = b_lo >> 5U;
   const std::uint32_t p0 =
@@ -129,7 +133,7 @@ __device__ __forceinline__ LaneDesc MakeLaneDesc(std::uint32_t r2, std::uint32_t
   return {p0,
           p1,
           2U * static_cast<std::uint32_t>(kB[r2]),
-          static_cast<std::uint32_t>(kBias[r2]) * 0x01010101U,
+          static_cast<std::uint32_t>(kBias[r2]) * kPackedOnes,
           f_mask,
           __uint_as_float(kUnit[r2])};
 }
@@ -164,12 +168,12 @@ __device__ __forceinline__ void DecodeStepsI8(const std::uint32_t* __restrict__ 
   const std::uint32_t m1 = M1Ph(ph);
   const std::uint32_t a_lo = x_lo * m0;
   const std::uint32_t b_lo_w = Ror18_7(x_lo) * m1;
-  const std::uint32_t s4_lo = (a_lo & 0x0F0F0F0FU) + ((a_lo >> 4U) & 0x0F0F0F0FU) +
-                              (b_lo_w & 0x0F0F0F0FU) + ((b_lo_w >> 4U) & 0x0F0F0F0FU);
+  const std::uint32_t s4_lo = (a_lo & kNibbleMask) + ((a_lo >> 4U) & kNibbleMask) +
+                              (b_lo_w & kNibbleMask) + ((b_lo_w >> 4U) & kNibbleMask);
   const std::uint32_t a_hi = x_hi * m0;
   const std::uint32_t b_hi_w = Ror18_7(x_hi) * m1;
-  const std::uint32_t s4_hi = (a_hi & 0x0F0F0F0FU) + ((a_hi >> 4U) & 0x0F0F0F0FU) +
-                              (b_hi_w & 0x0F0F0F0FU) + ((b_hi_w >> 4U) & 0x0F0F0F0FU);
+  const std::uint32_t s4_hi = (a_hi & kNibbleMask) + ((a_hi >> 4U) & kNibbleMask) +
+                              (b_hi_w & kNibbleMask) + ((b_hi_w >> 4U) & kNibbleMask);
 
   std::uint32_t u_lo = s4_lo * R::kAMul;
   std::uint32_t u_hi = s4_hi * R::kAMul;
@@ -177,8 +181,8 @@ __device__ __forceinline__ void DecodeStepsI8(const std::uint32_t* __restrict__ 
   if constexpr (R::kFBits == 1U) {
     const std::uint32_t wi = R::kWC + (lane >> 3U);
     const std::uint32_t sh = lane & 7U;
-    u_lo += ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & 0x01010101U) * kB2;
-    u_hi += ((__shfl_sync(0xFFFFFFFFU, w0, wi + 4U) >> sh) & 0x01010101U) * kB2;
+    u_lo += ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & kPackedOnes) * kB2;
+    u_hi += ((__shfl_sync(0xFFFFFFFFU, w0, wi + 4U) >> sh) & kPackedOnes) * kB2;
   } else if constexpr (R::kFBits == 2U) {
     const std::uint32_t wi = R::kWC + (lane >> 2U);
     const std::uint32_t sh = (lane & 3U) * 2U;
@@ -188,24 +192,24 @@ __device__ __forceinline__ void DecodeStepsI8(const std::uint32_t* __restrict__ 
     const std::uint32_t wi = R::kWC + (lane >> 3U);
     const std::uint32_t sh = lane & 7U;
     const std::uint32_t f_lo =
-        ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & 0x01010101U) |
-        (((__shfl_sync(0xFFFFFFFFU, w0, wi + 8U) >> sh) & 0x01010101U) << 1U) |
-        (((ShflW(w0, w1, wi + 16U) >> sh) & 0x01010101U) << 2U);
+        ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & kPackedOnes) |
+        (((__shfl_sync(0xFFFFFFFFU, w0, wi + 8U) >> sh) & kPackedOnes) << 1U) |
+        (((ShflW(w0, w1, wi + 16U) >> sh) & kPackedOnes) << 2U);
     const std::uint32_t f_hi =
-        ((__shfl_sync(0xFFFFFFFFU, w0, wi + 4U) >> sh) & 0x01010101U) |
-        (((__shfl_sync(0xFFFFFFFFU, w0, wi + 12U) >> sh) & 0x01010101U) << 1U) |
-        (((ShflW(w0, w1, wi + 20U) >> sh) & 0x01010101U) << 2U);
+        ((__shfl_sync(0xFFFFFFFFU, w0, wi + 4U) >> sh) & kPackedOnes) |
+        (((__shfl_sync(0xFFFFFFFFU, w0, wi + 12U) >> sh) & kPackedOnes) << 1U) |
+        (((ShflW(w0, w1, wi + 20U) >> sh) & kPackedOnes) << 2U);
     u_lo += f_lo * kB2;
     u_hi += f_hi * kB2;
   } else if constexpr (R::kFBits == 4U) {
     const std::uint32_t wi = R::kWC + (lane >> 1U);
     const std::uint32_t sh = (lane & 1U) * 4U;
-    u_lo += ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & 0x0F0F0F0FU) * kB2;
-    u_hi += ((ShflW(w0, w1, wi + 16U) >> sh) & 0x0F0F0F0FU) * kB2;
+    u_lo += ((__shfl_sync(0xFFFFFFFFU, w0, wi) >> sh) & kNibbleMask) * kB2;
+    u_hi += ((ShflW(w0, w1, wi + 16U) >> sh) & kNibbleMask) * kB2;
   }
-  constexpr std::uint32_t kBiasSwar = R::kBiasByte * 0x01010101U;
-  pk_lo = (u_lo + kBiasSwar) ^ 0x80808080U;
-  pk_hi = (u_hi + kBiasSwar) ^ 0x80808080U;
+  constexpr std::uint32_t kBiasSwar = R::kBiasByte * kPackedOnes;
+  pk_lo = (u_lo + kBiasSwar) ^ kSignBits;
+  pk_hi = (u_hi + kBiasSwar) ^ kSignBits;
 }
 
 // Warp-cooperative runtime-rate 1..2-LDG zero-LUT IH-4 SWAR decode.
@@ -236,12 +240,12 @@ __device__ __forceinline__ void DecodeStepsI8Dyn(const std::uint32_t* __restrict
   const std::uint32_t m1 = M1Ph(ph);
   const std::uint32_t a_lo = x_lo * m0;
   const std::uint32_t b_lo_w = Ror18_7(x_lo) * m1;
-  const std::uint32_t s4_lo = (a_lo & 0x0F0F0F0FU) + ((a_lo >> 4U) & 0x0F0F0F0FU) +
-                              (b_lo_w & 0x0F0F0F0FU) + ((b_lo_w >> 4U) & 0x0F0F0F0FU);
+  const std::uint32_t s4_lo = (a_lo & kNibbleMask) + ((a_lo >> 4U) & kNibbleMask) +
+                              (b_lo_w & kNibbleMask) + ((b_lo_w >> 4U) & kNibbleMask);
   const std::uint32_t a_hi = x_hi * m0;
   const std::uint32_t b_hi_w = Ror18_7(x_hi) * m1;
-  const std::uint32_t s4_hi = (a_hi & 0x0F0F0F0FU) + ((a_hi >> 4U) & 0x0F0F0F0FU) +
-                              (b_hi_w & 0x0F0F0F0FU) + ((b_hi_w >> 4U) & 0x0F0F0F0FU);
+  const std::uint32_t s4_hi = (a_hi & kNibbleMask) + ((a_hi >> 4U) & kNibbleMask) +
+                              (b_hi_w & kNibbleMask) + ((b_hi_w >> 4U) & kNibbleMask);
 
   const std::uint32_t fi_lo = d.p1 & 0xFFU;
   const std::uint32_t fi_hi = (d.p1 >> 8U) & 0xFFU;
@@ -254,16 +258,16 @@ __device__ __forceinline__ void DecodeStepsI8Dyn(const std::uint32_t* __restrict
   } else {
     f_hi = (ShflW(w0, w1, fi_hi) >> f_sh) & d.f_mask;
     if (tw_n <= 40U) {
-      f_lo |= (((__shfl_sync(0xFFFFFFFFU, w0, fi_lo + 8U) >> f_sh) & 0x01010101U) << 1U) |
-              (((ShflW(w0, w1, fi_lo + 16U) >> f_sh) & 0x01010101U) << 2U);
-      f_hi |= (((__shfl_sync(0xFFFFFFFFU, w0, fi_hi + 8U) >> f_sh) & 0x01010101U) << 1U) |
-              (((ShflW(w0, w1, fi_hi + 16U) >> f_sh) & 0x01010101U) << 2U);
+      f_lo |= (((__shfl_sync(0xFFFFFFFFU, w0, fi_lo + 8U) >> f_sh) & kPackedOnes) << 1U) |
+              (((ShflW(w0, w1, fi_lo + 16U) >> f_sh) & kPackedOnes) << 2U);
+      f_hi |= (((__shfl_sync(0xFFFFFFFFU, w0, fi_hi + 8U) >> f_sh) & kPackedOnes) << 1U) |
+              (((ShflW(w0, w1, fi_hi + 16U) >> f_sh) & kPackedOnes) << 2U);
     }
   }
   const std::uint32_t u_lo = (s4_lo * a_mul) + (f_lo * d.b2);
   const std::uint32_t u_hi = (s4_hi * a_mul) + (f_hi * d.b2);
-  pk_lo = (u_lo + d.bias_swar) ^ 0x80808080U;
-  pk_hi = (u_hi + d.bias_swar) ^ 0x80808080U;
+  pk_lo = (u_lo + d.bias_swar) ^ kSignBits;
+  pk_hi = (u_hi + d.bias_swar) ^ kSignBits;
 }
 
 __device__ __forceinline__ float4 UnpackI8F4(std::uint32_t pk) {

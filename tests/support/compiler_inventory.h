@@ -23,8 +23,15 @@ constexpr std::uint64_t NativeBytes(std::uint64_t descriptors, std::uint64_t ten
 // Legacy first-screen derivation has seven overlapping graph inventories and
 // three-capacity growth. It already pays its old native arena/planner category;
 // the native arena is independently refused above 65,536 descriptors.
+// The inherited coefficients used 160-byte tensors, 72-byte formats,
+// 160-byte root identities, 176-byte keyed descriptors and 128-byte operands.
+// Pay each increase separately at full capacity, including one extra graph
+// for the observation arm and the transient selection vectors.
+inline constexpr std::uint64_t kLegacyDescriptorGrowth =
+    8ULL * 3 * ir::Graph::kMaxTensors * ((176 - 160) + (88 - 72) + (168 - 160) + (184 - 176)) +
+    3ULL * (ir::kMaxSources + ir::kMaxOutputs) * (136 - 128);
 inline constexpr std::uint64_t kLegacyCompilerGrowth =
-    7 * 3 * ir::Graph::kMaxNodes * planner::kConstructionAppliedGrowth +
+    kLegacyDescriptorGrowth + 7 * 3 * ir::Graph::kMaxNodes * planner::kConstructionAppliedGrowth +
     planner::NumericalConstructionBytes(ir::Graph::kMaxNodes).value() +
     2 * ir::Graph::kMaxTensors * sizeof(kernels::ggml::PhysicalRoot) +
     2 * 65536ULL * sizeof(kernels::ggml::PhysicalTensor);

@@ -1,0 +1,373 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -71 +71 @@
+-    if constexpr (WIDE) return bits == 2 || bits == 4;
++    if constexpr (WIDE) return bits == 1 || bits == 2 || bits == 4;
+@@ -497 +497 @@
+-template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = tile_warps<WIDE>(), int K_PF_ARG = tile_pf<WIDE>()>
++template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = tile_warps<WIDE>(), int K_PF_ARG = tile_pf<WIDE>(), bool MIXED_LOW = false>
+@@ -529,0 +530 @@
++    constexpr bool FOUR_PER_LOAD = WIDE && !HALF && bits == 1;
+@@ -534,2 +535,2 @@
+-    constexpr int LOADS = REG ? (TWO_PER_LOAD ? WNT_ / 2 : WNT_) : CEIL_DIVIDE(GWORDS, 32);
+-    constexpr int LSTRIDE = REG ? (TWO_PER_LOAD ? 2 * TWORDS : (TWORDS < 32 ? TWORDS : 32)) : 32;
++    constexpr int LOADS = FOUR_PER_LOAD ? 1 : REG ? (TWO_PER_LOAD ? WNT_ / 2 : WNT_) : CEIL_DIVIDE(GWORDS, 32);
++    constexpr int LSTRIDE = FOUR_PER_LOAD ? 32 : REG ? (TWO_PER_LOAD ? 2 * TWORDS : (TWORDS < 32 ? TWORDS : 32)) : 32;
+@@ -583 +584,7 @@
+-        if constexpr (VEC2_LOAD && bits == 2)
++        if constexpr (MIXED_LOW && bits == 1)
++        {
++            // Eight overlapping 16-bit windows occupy 27 bits ending at e7.
++            const uint32_t prev = (hi7 + TWORDS - 1) % TWORDS;
++            x_pack = (hi7 >> 1) | ((prev >> 1) << 5) | (s7 << 10) | ((hi7 & 1) << 15);
++        }
++        else if constexpr ((VEC2_LOAD || MIXED_LOW) && bits == 2)
+@@ -665 +672,10 @@
+-    constexpr int K_PF = K_PF_ARG;
++    // Each vector spans two adjacent words. Unzip into the same lane
++    // layout as scalar loads only when consumed, keeping the prefetch
++    // ring in packed form. K2=5 needs two vectors from each of 20 lanes.
++    constexpr bool WIDE_PAIR = MIXED_LOW && WIDE && (HALF || bits == 2);
++    auto load_pair = [&] (int i, int l) -> uint2
++    {
++        if (lane >= LSTRIDE) return make_uint2(0u, 0u);
++        return __ldcs(bp2 + (size_t) i * slice_stride2 + l * LSTRIDE);
++    };
++    constexpr int K_PF = MIXED_LOW && !RAW_MUL1 ? tile_pf<WIDE>() : K_PF_ARG;
+@@ -671 +687,11 @@
+-            if constexpr (VEC2_LOAD)
++            if constexpr (WIDE_PAIR)
++            {
++                #pragma unroll
++                for (int l = 0; l < LOADS / 2; ++l)
++                {
++                    const uint2 v = load_pair(d, l);
++                    pf[d][2 * l] = v.x;
++                    pf[d][2 * l + 1] = v.y;
++                }
++            }
++            else if constexpr (VEC2_LOAD)
+@@ -685 +711,5 @@
+-    [[maybe_unused]] FragC_h ch[RAW_MUL1 ? 1 : WNT_][2] = {};
++    [[maybe_unused]] FragC_h ch[RAW_MUL1 ? 1 : WNT_][2];
++    if constexpr (!RAW_MUL1) {
++        #pragma unroll
++        for (int t = 0; t < WNT_; ++t) ch[t][0] = ch[t][1] = FragC_h{};
++    }
+@@ -844 +874,11 @@
+-                if constexpr (VEC2_LOAD)
++                if constexpr (WIDE_PAIR)
++                {
++                    #pragma unroll
++                    for (int l = 0; l < LOADS / 2; ++l)
++                    {
++                        const uint2 v = load_pair(i + K_PF, l);
++                        pf[d][2 * l] = v.x;
++                        pf[d][2 * l + 1] = v.y;
++                    }
++                }
++                else if constexpr (VEC2_LOAD)
+@@ -870,2 +910,2 @@
+-            const half2 ah0 = r0_ok ? A2[a_row0 + a_col] : hzero;
+-            const half2 ah2 = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
++            const half2 ah0 = (MIXED_LOW || r0_ok) ? A2[a_row0 + a_col] : __float2half2_rn(0.f);
++            const half2 ah2 = (MIXED_LOW || r0_ok) ? A2[a_row0 + a_col + 4] : __float2half2_rn(0.f);
+@@ -895 +935,23 @@
+-                else if constexpr (VEC2_LOAD)
++                else if constexpr (WIDE_PAIR && HALF && bits == 1)
++                {
++                    const int base = t * 6;
++                    const int hi = x_pack & 31;
++                    const int prev = (x_pack >> 5) & 31;
++                    const bool odd = (x_pack >> 15) != 0;
++                    const uint32_t e = __shfl_sync(0xffffffffu, bw[0], base + hi);
++                    const uint32_t o = __shfl_sync(0xffffffffu, bw[1], base + (odd ? hi : prev));
++                    const uint32_t z = __funnelshift_r(odd ? o : e, odd ? e : o, (x_pack >> 10) & 31);
++                    exl3_gemv_ns::decode8<DQ_CB>((z >> 11) & 65535, (z >> 9) & 65535,
++                        (z >> 8) & 65535, (z >> 6) & 65535, (z >> 5) & 65535,
++                        (z >> 3) & 65535, (z >> 2) & 65535, z & 65535, f0, f1);
++                }
++                else if constexpr (WIDE_PAIR && !HALF)
++                {
++                    const int base = t * 8;
++                    const int hi = lane >> 2;
++                    const bool odd = lane & 2;
++                    const uint32_t e = __shfl_sync(0xffffffffu, bw[0], base + hi);
++                    const uint32_t o = __shfl_sync(0xffffffffu, bw[1], base + (odd ? hi : ((hi + 7) & 7)));
++                    exl3_gemv_ns::dq8_regs_2bits<DQ_CB>(odd ? e : o, odd ? o : e, lane << 3, f0, f1);
++                }
++                else if constexpr (VEC2_LOAD || WIDE_PAIR)
+@@ -899,3 +961,3 @@
+-                        const uint32_t base_l = t ? 10u : 0u;
+-                        const uint32_t e = __shfl_sync(0xffffffffu, bw[0], base_l + (x_pack & 15u));
+-                        const uint32_t o = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 5) & 15u));
++                        const uint32_t base_l = (t & 1) * 10u;
++                        const uint32_t e = __shfl_sync(0xffffffffu, bw[t & ~1], base_l + (x_pack & 15u));
++                        const uint32_t o = __shfl_sync(0xffffffffu, bw[t | 1], base_l + ((x_pack >> 5) & 15u));
+@@ -944,0 +1007,7 @@
++                else if constexpr (FOUR_PER_LOAD)
++                {
++                    const int src = lane >> 2;
++                    uint32_t a = __shfl_sync(0xffffffffu, bw[0], t * 8 + ((src + 7) & 7));
++                    uint32_t b = __shfl_sync(0xffffffffu, bw[0], t * 8 + src);
++                    exl3_gemv_ns::dq8_regs_1bit<DQ_CB>(a, b, lane << 3, f0, f1);
++                }
+@@ -1338 +1407 @@
+-        if (p.prepare_inline)
++        if (p.prepare_inline || p.mixed_k2)
+@@ -1384 +1453 @@
+-    if (p.prepare_inline)
++    if (p.prepare_inline || p.mixed_k2)
+@@ -2034 +2103 @@
+-template <bool WIDE, int CTA_WK, int K_PF_A>
++template <bool WIDE, int CTA_WK, int K_PF_A, int K2_MAX>
+@@ -2053,0 +2123 @@
++    if (k2 > K2_MAX) k2 = 0;
+@@ -2057 +2127 @@
+-            gemv_tile<1, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            gemv_tile<1, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2060 +2130 @@
+-            gemv_tile<1, 2, WIDE, true, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            gemv_tile<1, 2, WIDE, true, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2063 +2133 @@
+-            gemv_tile<2, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            gemv_tile<2, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2066 +2136 @@
+-            gemv_tile<2, 2, WIDE, true, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            gemv_tile<2, 2, WIDE, true, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2069 +2139 @@
+-            gemv_tile<3, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 6) gemv_tile<3, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2072 +2142 @@
+-            gemv_tile<3, 2, WIDE, true, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 7) gemv_tile<3, 2, WIDE, true, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2075 +2145 @@
+-            gemv_tile<4, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 8) gemv_tile<4, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2078 +2148 @@
+-            gemv_tile<5, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 10) gemv_tile<5, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2081 +2151 @@
+-            gemv_tile<6, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 12) gemv_tile<6, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2084 +2154 @@
+-            gemv_tile<7, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 14) gemv_tile<7, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2087 +2157 @@
+-            gemv_tile<8, 2, WIDE, false, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
++            if constexpr (K2_MAX >= 16) gemv_tile<8, 2, WIDE, false, false, CTA_WK, K_PF_A, K2_MAX == 5>(B32, A2, a_stride2, rows, nrows, C, c_stride, c_f32, k_begin, k_end, ntiles, group, sh_red, nullptr, a_global);
+@@ -2112,2 +2182,2 @@
+-template <int CTA_WK = 8>
+-__global__ __launch_bounds__(CTA_WK * 32, 1)
++template <int CTA_WK, int K2_MAX>
++__global__ __launch_bounds__(CTA_WK * 32, K2_MAX == 5 ? (CTA_WK == 4 ? 6 : 3) : 1)
+@@ -2121,3 +2191 @@
+-    half* sh_A = p.a_global ? nullptr : (half*) smem_dyn;
+-    const size_t sh_a_words = p.a_global ? 0 : static_cast<size_t>(p.Hi / 2);
+-    float* sh_red = (float*) (smem_dyn + sh_a_words);
++    float* sh_red = (float*) smem_dyn;
+@@ -2130 +2198 @@
+-    const int nproj = p.gated ? 2 : 1;
++    constexpr int nproj = 2;
+@@ -2143 +2211 @@
+-    const bool is_gate = p.gated && (rem2 % nproj) == 0;
++    const bool is_gate = (rem2 % nproj) == 0;
+@@ -2146 +2214,9 @@
+-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
++    // Short low-rate launches are single-token. Process each slot
++    // directly, including duplicates, and let slot_info reject inactive ones.
++    if constexpr (CTA_WK == 4 && K2_MAX == 5)
++    {
++        nrows = 1;
++        if (threadIdx.x == 0) sh_rows[0] = run_idx;
++        __syncthreads();
++    }
++    else if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+@@ -2167,19 +2243,2 @@
+-    const half* suh = moe_suh_ptr(p, is_gate ? 0 : 1, local);
+-    const half2* A2;
+-    size_t a_stride2;
+-    if (p.a_global)
+-    {
+-        A2 = (const half2*) (is_gate ? p.had_g : p.had_u);
+-        a_stride2 = (size_t) p.Hi / 2;
+-    }
+-    else
+-    {
+-        const SlotInfo si = slot_info(p, sh_rows[0]);
+-        const int c_begin = k_begin >> 3;
+-        const int c_end = (k_end + 7) >> 3;
+-        for (int c = c_begin + warp; c < c_end; c += WARPS)
+-            rotate_chunk(p, si.row, suh, c, sh_A, lane);
+-        __syncthreads();
+-        A2 = (const half2*) sh_A;
+-        a_stride2 = 0;
+-    }
++    const half2* A2 = (const half2*) (is_gate ? p.had_g : p.had_u);
++    const size_t a_stride2 = (size_t) p.Hi / 2;
+@@ -2189 +2248 @@
+-        const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
++        const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * sizeof(float);
+@@ -2191,3 +2250,3 @@
+-        gemv_tile_mixed_cb2<WIDE, CTA_WK, tile_pf<WIDE>()>(
+-            k2, B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32,
+-            k_begin, k_end, p.I / 16, group, sh_red, p.a_global);
++        gemv_tile_mixed_cb2<WIDE, CTA_WK, tile_pf<WIDE>(), K2_MAX>(
++            k2, B32, A2, a_stride2, sh_rows, nrows, C, p.I, true,
++            k_begin, k_end, p.I / 16, group, sh_red, true);
+@@ -2223,2 +2282,2 @@
+-                if (p.gu_f32) load_f4_cg(((const float*) buf) + q * pstride + off, t0, t1, t2, t3);
+-                else          load_h4_cg(((const half*) buf) + q * pstride + off, t0, t1, t2, t3);
++                load_f4_cg(((const float*) buf) + q * pstride + off, t0, t1, t2, t3);
++
+@@ -2235 +2293,0 @@
+-        if (p.gated)
+@@ -2242,4 +2300,4 @@
+-        float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
+-        float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit, p.act_limit2);
+-        float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit, p.act_limit2);
+-        float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit, p.act_limit2);
++        float a0 = act_gate(p.act, true, g0, u0, p.act_limit, p.act_limit2);
++        float a1 = act_gate(p.act, true, g1, u1, p.act_limit, p.act_limit2);
++        float a2 = act_gate(p.act, true, g2, u2, p.act_limit, p.act_limit2);
++        float a3 = act_gate(p.act, true, g3, u3, p.act_limit, p.act_limit2);
+@@ -2262,2 +2320,2 @@
+-template <int CTA_WK = 8>
+-__global__ __launch_bounds__(CTA_WK * 32, 1)
++template <int CTA_WK, int K2_MAX>
++__global__ __launch_bounds__(CTA_WK * 32, K2_MAX == 5 ? (CTA_WK == 4 ? 6 : 3) : 1)
+@@ -2301 +2359,9 @@
+-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
++    // Short low-rate launches are single-token. Process each slot
++    // directly, including duplicates, and let slot_info reject inactive ones.
++    if constexpr (CTA_WK == 4 && K2_MAX == 5)
++    {
++        nrows = 1;
++        if (threadIdx.x == 0) sh_rows[0] = run_idx;
++        __syncthreads();
++    }
++    else if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+@@ -2325 +2391 @@
+-        gemv_tile_mixed_cb2<WIDE, CTA_WK, tile_pf<WIDE>()>(
++        gemv_tile_mixed_cb2<WIDE, CTA_WK, tile_pf<WIDE>(), K2_MAX>(
+@@ -2398,0 +2465,57 @@
++        if (p.ksplit_b == 1)
++        {
++            for (int k = warp; k < p.topk; k += 2 * CTA_WK)
++            {
++                const int sk0 = row * p.topk + k;
++                const SlotInfo sj0 = slot_info(p, sk0);
++                const bool has1 = (k + CTA_WK < p.topk);
++                const int sk1 = row * p.topk + k + CTA_WK;
++                const SlotInfo sj1 = has1 ? slot_info(p, sk1) : SlotInfo{0, -1, 0.0f, false};
++
++                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++                uint2 svh0 = make_uint2(0u, 0u);
++                if (sj0.active)
++                {
++                    load_f4_cg(p.d_out + static_cast<size_t>(sk0) * p.Ho + col, a0, a1, a2, a3);
++                    svh0 = *reinterpret_cast<const uint2*>(moe_svh_ptr(p, 2, sj0.local) + col);
++                }
++                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
++                uint2 svh1 = make_uint2(0u, 0u);
++                if (sj1.active)
++                {
++                    load_f4_cg(p.d_out + static_cast<size_t>(sk1) * p.Ho + col, b0, b1, b2, b3);
++                    svh1 = *reinterpret_cast<const uint2*>(moe_svh_ptr(p, 2, sj1.local) + col);
++                }
++                if (sj0.active)
++                {
++                    had128(a0, a1, a2, a3, lane);
++                    const half2 s01 = *reinterpret_cast<const half2*>(&svh0.x);
++                    const half2 s23 = *reinterpret_cast<const half2*>(&svh0.y);
++                    a0 *= __low2float(s01);
++                    a1 *= __high2float(s01);
++                    a2 *= __low2float(s23);
++                    a3 *= __high2float(s23);
++                    if (const void* d_bp = moe_bias_ptr(p, 2, sj0.local)) add_bias4_bounded(d_bp, p.bias_f32, col, p.H_out, a0, a1, a2, a3);
++                    o0 += sj0.w * a0;
++                    o1 += sj0.w * a1;
++                    o2 += sj0.w * a2;
++                    o3 += sj0.w * a3;
++                }
++                if (sj1.active)
++                {
++                    had128(b0, b1, b2, b3, lane);
++                    const half2 s01 = *reinterpret_cast<const half2*>(&svh1.x);
++                    const half2 s23 = *reinterpret_cast<const half2*>(&svh1.y);
++                    b0 *= __low2float(s01);
++                    b1 *= __high2float(s01);
++                    b2 *= __low2float(s23);
++                    b3 *= __high2float(s23);
++                    if (const void* d_bp = moe_bias_ptr(p, 2, sj1.local)) add_bias4_bounded(d_bp, p.bias_f32, col, p.H_out, b0, b1, b2, b3);
++                    o0 += sj1.w * b0;
++                    o1 += sj1.w * b1;
++                    o2 += sj1.w * b2;
++                    o3 += sj1.w * b3;
++                }
++            }
++        }
++        else
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -108,0 +109,2 @@
++  int max_k2_gu = 0;
++  int max_k2_d = 0;
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -383,11 +383,15 @@
+-int MoeCoopMixedPrepare(int Hi) {
+-  const int smem_a = exl3_moe_coop_ns::smem_a_bytes<1, false, 8>(Hi, false);
+-  const int smem_b = exl3_moe_coop_ns::smem_b_bytes<1, false, 8>();
+-  const MoeCoopKernel ka{
+-      reinterpret_cast<void*>(&exl3_moe_coop_ns::exl3_moe_coop_a_mixed_cb2_kernel<8>), smem_a,
+-      256};
+-  const MoeCoopKernel kb{
+-      reinterpret_cast<void*>(&exl3_moe_coop_ns::exl3_moe_coop_b_mixed_cb2_kernel<8>), smem_b,
+-      256};
+-  if (const int r = OptIn(ka); r != 0) return r;
+-  return OptIn(kb);
++template<int WK, int Max>
++static MoeCoopKernel MixedKernel(bool down) {
++  using namespace exl3_moe_coop_ns;
++  if (down) return {reinterpret_cast<void*>(&exl3_moe_coop_b_mixed_cb2_kernel<WK, Max>),
++                    smem_b_bytes<1, false, WK>(), WK * 32};
++  return {reinterpret_cast<void*>(&exl3_moe_coop_a_mixed_cb2_kernel<WK, Max>),
++          smem_a_bytes<1, false, WK>(0, false), WK * 32};
++}
++
++int MoeCoopMixedPrepare(int) {
++  for (bool down : {false, true}) {
++    for (auto kernel : {MixedKernel<8, 16>(down), MixedKernel<4, 5>(down), MixedKernel<8, 5>(down)})
++      if (const int r = OptIn(kernel); r != 0) return r;
++  }
++  return 0;
+@@ -475,8 +479,11 @@
+-  const MoeCoopKernel ka{
+-      reinterpret_cast<void*>(&exl3_moe_coop_ns::exl3_moe_coop_a_mixed_cb2_kernel<8>),
+-      exl3_moe_coop_ns::smem_a_bytes<1, false, 8>(p.Hi, false), 256};
+-  const MoeCoopKernel kb{
+-      reinterpret_cast<void*>(&exl3_moe_coop_ns::exl3_moe_coop_b_mixed_cb2_kernel<8>),
+-      exl3_moe_coop_ns::smem_b_bytes<1, false, 8>(), 256};
+-  p.ksplit_a = PickKsplit(base_a, p.Hi / 16, max_split, sms, MoeCoopMaxBlocksPerSm(ka), 32);
+-  p.ksplit_b = PickKsplit(base_b, p.I / 16, max_split, sms, MoeCoopMaxBlocksPerSm(kb), 32);
++  auto choose = [&](bool down, int rate, int base, int slices, int& split) {
++    const bool low = rate > 0 && rate <= 5;
++    const auto kernel = !low ? MixedKernel<8, 16>(down) :
++        a.bsz == 1 && base >= 2 * sms ? MixedKernel<4, 5>(down) : MixedKernel<8, 5>(down);
++    const int per_sm = MoeCoopMaxBlocksPerSm(kernel);
++    split = low && base * 4 >= 3 * sms * per_sm ? 1 :
++        PickKsplit(base, slices, max_split, sms, per_sm, 32);
++    return kernel;
++  };
++  const auto ka = choose(false, a.max_k2_gu, base_a, p.Hi / 16, p.ksplit_a);
++  const auto kb = choose(true, a.max_k2_d, base_b, p.I / 16, p.ksplit_b);
+@@ -505,5 +511,0 @@
+-  // Always initialize ctr_a and ctr_b on-stream (CUDA-graph capturable) so
+-  // callers never rely on pre-zeroed scratch across replays or poisoned buffers.
+-  const size_t ctr_zero_bytes =
+-      static_cast<size_t>(p.ctr_a_len + p.ctr_b_len) * sizeof(int);
+-  if (cudaMemsetAsync(p.ctr_a, 0, ctr_zero_bytes, stream) != cudaSuccess) return 2;

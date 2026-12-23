@@ -366,6 +366,8 @@ std::expected<void, KernelFailure> CheckMixedMul1Rates(std::span<const std::uint
 // Mixed-K2 mul1 (cb=2) decode MoE: heterogeneous per-expert pointer tables
 // (g/u/d x trellis/suh/svh in `tables`) and per-expert K2 = 2*bits+half arrays.
 struct MoeCoopMixedOperands {
+  int max_k2_gu = 0;
+  int max_k2_d = 0;
   // NOLINTBEGIN(modernize-avoid-c-arrays): mirrors MoeCoopOperands.
   std::uint64_t trellis_ptrs[3]{}, suh_ptrs[3]{}, svh_ptrs[3]{};
   std::uint64_t expert_k2[3]{};

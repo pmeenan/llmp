@@ -11,6 +11,13 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+**Pre-M4 E7, routed decode (2026-12-23).** TFQ6 now reuses quantized
+activations across routed projections. Low-rate EXL3 experts use a smaller
+mixed-rate kernel. [GB10 measurements](docs/experiments/prem4-dsv41-e7/README.md)
+show faster routed decode for both formats at one, two and four tokens.
+TFQ6 generated different greedy sequences from the baseline on both
+DeepSeek-V4.1 Flash prompts.
+
 **Pre-M4 A5, speculative decode (2026-12-23).** Explicit `speculation = false`
 and `--plain` now disable history copies even without a drafter. Omitting the
 setting preserves automatic history proposals. Cold MoE verify probes

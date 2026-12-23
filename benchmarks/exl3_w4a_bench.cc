@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "execution/registry.h"
+#include "kernels/decode/tfq6_moe.h"
 #include "kernels/exl3/launch.h"
 #include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/validate.h"
@@ -264,6 +265,108 @@ struct MoeWeightPool {
     }
   }
 };
+
+// Quantile sample of the 40 x 384 expert rate histograms in the E6 store.
+// Rotate 24 disjoint top-6 sets per timing batch. Count packed codes, signs
+// and TFQ6 block scales once per selected projection.
+void RunMixedDecode(cudaStream_t stream, ex::LaunchContext& launch, bool tf, unsigned batch) {
+  namespace dq = llmp::kernels::decode;
+  constexpr unsigned w = 5120, f = 2304, n = 144, k = 6;
+  constexpr auto cap = ex::kMoeCoopMaxSlots;
+  const Buffer arena(1024ULL << 20U);
+  const Buffer scratch(32ULL << 20U);
+  Cuda(cudaMemsetAsync(arena.ptr(), 0x35, 1024ULL << 20U, stream));
+  scratch.ZeroAsync(stream);
+  std::uint64_t bytes = 0;
+  auto take = [&](unsigned size) {
+    auto addr = arena.address() + bytes;
+    bytes += size;
+    return addr;
+  };
+  std::vector<dq::Tfq6ExpertDesc> desc(n);
+  std::vector<std::uint64_t> tables(9 * n);
+  std::vector<std::uint8_t> rates(3 * n);
+  std::vector<std::int32_t> ids(n);
+  std::iota(ids.begin(), ids.end(), 0);
+  for (unsigned j = 0; j < 3; ++j) {
+    for (unsigned i = 0; i < n; ++i) {
+      unsigned q = ((i * 61 + j * (tf ? 37 : 0)) % n) * 15360 / n + 53;
+      const unsigned r =
+          tf ? (j == 2 ? 1 + (q >= 6024) + (q >= 8821) + (q >= 12143) + (q >= 14164) +
+                             (q >= 14964) + (q >= 15206) + (q >= 15265) + (q >= 15290)
+                       : 1 + (q >= 8240) + (q >= 11693) + (q >= 14168) + (q >= 15025) +
+                             (q >= 15242) + (q >= 15305) + (q >= 15330) + (q >= 15340))
+             : (j == 2 ? 2 + (q >= 2432) + (q >= 9563) + (q >= 12603)
+                       : 2 + (q >= 3384) + (q >= 13199) + (q >= 14898));
+      unsigned rows = j == 2 ? w : f, cols = j == 2 ? f : w;
+      auto code = take(w * f * r / 16), su = take(cols * 2), sv = take(rows * 2);
+      if (tf) {
+        auto& mat = j == 0 ? desc[i].gate : j == 1 ? desc[i].up : desc[i].down;
+        mat = {reinterpret_cast<const std::uint32_t*>(code),
+               reinterpret_cast<const std::uint16_t*>(take(w * f / 8192)),
+               reinterpret_cast<const std::uint16_t*>(su),
+               reinterpret_cast<const std::uint16_t*>(sv),
+               rows,
+               cols,
+               r};
+      } else {
+        rates[j * n + i] = static_cast<std::uint8_t>(r);
+        tables[3 * j * n + i] = code;
+        tables[(3 * j + 1) * n + i] = su;
+        tables[(3 * j + 2) * n + i] = sv;
+      }
+    }
+  }
+  Require(bytes <= (1024ULL << 20U), "weight arena");
+  const Buffer tbl(tables), rs(rates), ds(desc), sel(ids),
+      weights(std::vector<float>(k * batch, 1.0F / k)), input(std::vector<float>(w * batch, 0.01F));
+  ex::MoeCoopMixedOperands o{};
+  o.max_k2_gu = o.max_k2_d = 5;
+  for (unsigned j = 0; j < 3; ++j) {
+    o.trellis_ptrs[j] = tbl.address() + 3 * j * n * 8;
+    o.suh_ptrs[j] = o.trellis_ptrs[j] + n * 8;
+    o.svh_ptrs[j] = o.suh_ptrs[j] + n * 8;
+    o.expert_k2[j] = rs.address() + j * n;
+    o.expert_k2_host[j] = {rates.data() + j * n, n};
+  }
+  o.width = w;
+  o.hidden = f;
+  o.experts = n;
+  o.tokens = static_cast<int>(batch);
+  o.used = k;
+  o.slots_max = cap;
+  o.x = input.address();
+  o.x_is_f32 = true;
+  o.weights = weights.address();
+  o.y = scratch.address();
+  o.had_g = o.y + (1 << 20);
+  o.had_u = o.had_g + (3 << 20);
+  o.gu_g = o.had_u + (3 << 20);
+  o.gu_u = o.gu_g + (3 << 20);
+  o.act_out = o.gu_u + (3 << 20);
+  o.d_out = o.act_out + (3 << 20);
+  o.ctr = o.d_out + (6 << 20);
+  o.ctr_bytes = 1 << 20;
+  if (!tf) CheckResult(ex::LaunchContext::PrepareMoeCoopMixed(w), "mixed prepare");
+  auto stats = TimeKernelUs(stream, 24, 9, 48, [&](int iter) {
+    o.ids = sel.address() + (static_cast<unsigned>(iter) * batch % 24) * k * 4;
+    if (tf) {
+      Require(
+          dq::LaunchTfq6MoeForward(
+              0, static_cast<const dq::Tfq6ExpertDesc*>(ds.ptr()), n,
+              static_cast<const float*>(input.ptr()), reinterpret_cast<const std::int32_t*>(o.ids),
+              static_cast<const float*>(weights.ptr()), reinterpret_cast<float*>(o.gu_g),
+              reinterpret_cast<float*>(o.d_out), static_cast<float*>(scratch.ptr()), batch, k, w, f,
+              dq::Tfq6MoeActMode::kSwigluClamp, 10, 0, dq::Tfq6KernelMode::kA8Dp4a, stream,
+              DevicePtr(o.ctr)) == 0,
+          "TFQ6 decode");
+    } else
+      CheckResult(launch.MoeCoopMixed(o), "mixed decode");
+  });
+  std::println("{} C{} rotation={} bytes us={:.2f} [{:.2f},{:.2f}] GB/s={:.2f}",
+               tf ? "TFQ6" : "EXL3", batch, bytes, stats[0], stats[1], stats[2],
+               static_cast<double>(bytes) * batch / (24000 * stats[0]));
+}
 
 void RunMoeCoopBench(pr::DeviceExecution& execution, pr::StreamId stream_id, cudaStream_t native,
                      ex::LaunchContext& launch, const MoeWeightPool& pool) {
@@ -925,6 +1028,7 @@ void RunReconstructBench(cudaStream_t native, ex::LaunchContext& launch) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  bool mixed = false;
   bool run_moe_coop = false;
   bool run_gemv_gemm = false;
   bool run_prompt_moe = false;
@@ -934,7 +1038,9 @@ int main(int argc, char** argv) {
   } else {
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg(argv[i]);
-      if (arg == "--all") {
+      if (arg == "--mixed-decode")
+        mixed = true;
+      else if (arg == "--all") {
         run_moe_coop = run_gemv_gemm = run_prompt_moe = run_recon = true;
       } else if (arg == "--moe-coop") {
         run_moe_coop = true;
@@ -975,6 +1081,9 @@ int main(int argc, char** argv) {
   auto cap = ex::QueryPackedCapacity(0);
   Require(cap.has_value(), "query packed capacity");
 
+  if (mixed)
+    for (unsigned batch : {1U, 2U, 4U})
+      for (bool tf : {false, true}) RunMixedDecode(native, *launch, tf, batch);
   if (run_moe_coop || run_prompt_moe) {
     MoeWeightPool pool;
     if (run_moe_coop) RunMoeCoopBench(*execution, *stream, native, *launch, pool);

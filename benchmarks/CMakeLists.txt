@@ -512,7 +512,7 @@ if(LLMP_CUDA)
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
   add_executable(llmp_exl3_w4a_bench exl3_w4a_bench.cc)
-  target_link_libraries(llmp_exl3_w4a_bench PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+  target_link_libraries(llmp_exl3_w4a_bench PRIVATE llmp_decode_kernels llmp_exl3_kernels llmp_cuda_device_memory
                                                     llmp_warnings)
   target_link_options(llmp_exl3_w4a_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")

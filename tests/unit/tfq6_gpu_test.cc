@@ -107,6 +107,8 @@ float MaxRelErr(const std::vector<float>& got, const std::vector<float>& want) {
   float max_abs = 0.0F;
   float max_ref = 1.0F;
   for (std::size_t i = 0; i < got.size(); ++i) {
+    EXPECT_TRUE(std::isfinite(got[i])) << i;
+    EXPECT_TRUE(std::isfinite(want[i])) << i;
     max_abs = std::max(max_abs, std::fabs(got[i] - want[i]));
     max_ref = std::max(max_ref, std::fabs(want[i]));
   }
@@ -192,12 +194,11 @@ TEST(Tfq6GpuTest, SingleMatrixAllRatesMatchCpuRef) {
             cudaSuccess);
 }
 
-TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
+template <std::uint32_t kH, std::uint32_t kI>
+void CheckGroupedMoe(unsigned seed, float mean) {
   int dev = 0;
   ASSERT_EQ(cudaGetDevice(&dev), cudaSuccess);
-  constexpr std::uint32_t kE = 3;
-  constexpr std::uint32_t kH = 128;
-  constexpr std::uint32_t kI = 128;
+  constexpr std::uint32_t kE = 5;
   constexpr std::uint32_t kTopK = 2;
   constexpr std::uint32_t kToks = 20;  // exercises MMA tile + tail
   constexpr std::uint32_t kSlots = kToks * kTopK;
@@ -205,6 +206,8 @@ TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
       {1, 2, 3},
       {4, 1, 9},
       {5, 7, 1},
+      {6, 8, 10},
+      {11, 12, 2},
   }};
 
   std::vector<HostMatrix> gs, us, ds;
@@ -242,10 +245,10 @@ TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
     h_exp[e].down = upload_mat(ds.back());
   }
 
-  std::mt19937 rng(777);
+  std::mt19937 rng(seed);
   std::uniform_real_distribution<float> x_dist(-0.5F, 0.5F);
   std::vector<float> x(static_cast<std::size_t>(kToks) * kH);
-  for (float& v : x) v = x_dist(rng);
+  for (float& v : x) v = mean + x_dist(rng);
   std::vector<std::int32_t> topk_ids(kSlots);
   std::vector<float> topk_w(kSlots);
   for (std::uint32_t t = 0; t < kToks; ++t) {
@@ -316,35 +319,59 @@ TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
     EXPECT_LT(MaxRelErr(d_out.Download(), want_a8), 1e-5F);
   }
 
-  // A8 m16n8k32.s8 prefill + CUDA-graph capture, replay, & bit-exact determinism.
-  if (kd::ResolveTfq6Mode(dev, kd::Tfq6KernelMode::kA8Mma, kToks, chosen)) {
-    cudaStream_t stream = nullptr;
-    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
-    ASSERT_EQ(kd::LaunchTfq6MoeForward(dev, d_exp.ptr, kE, d_x.ptr, d_ids.ptr, d_w.ptr, d_inter.ptr,
-                                       d_down.ptr, d_out.ptr, kToks, kTopK, kH, kI,
-                                       kd::Tfq6MoeActMode::kSwigluClamp, 10.0F, 0.0F,
-                                       kd::Tfq6KernelMode::kA8Mma, stream),
-              cudaSuccess);
-    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
-    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
-    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
-    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-    const std::vector<float> run1 = d_out.Download();
-    EXPECT_LT(MaxRelErr(run1, want_a8), 1e-4F);
-    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
-    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-    const std::vector<float> run2 = d_out.Download();
-    ASSERT_EQ(run1.size(), run2.size());
-    EXPECT_EQ(std::memcmp(run1.data(), run2.data(), run1.size() * sizeof(float)), 0)
-        << "A8 MMA prefill must be bit-exact repeatable across runs";
-    (void)cudaGraphExecDestroy(exec);
-    (void)cudaGraphDestroy(graph);
-    (void)cudaStreamDestroy(stream);
+  DevBuf<std::uint8_t> aux(kd::Tfq6DecodeBytes(kSlots, kToks, kH, kI));
+  for (auto mode : {kd::Tfq6KernelMode::kA8Dp4a, kd::Tfq6KernelMode::kA8Mma}) {
+    if (kd::ResolveTfq6Mode(dev, mode, kToks, chosen)) {
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+      ASSERT_EQ(kd::LaunchTfq6MoeForward(dev, d_exp.ptr, kE, d_x.ptr, d_ids.ptr, d_w.ptr,
+                                         d_inter.ptr, d_down.ptr, d_out.ptr, kToks, kTopK, kH, kI,
+                                         kd::Tfq6MoeActMode::kSwigluClamp, 10.0F, 0.0F, mode,
+                                         stream, aux.ptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+      const auto replay = [&] {
+        ASSERT_EQ(cudaMemsetAsync(d_out.ptr, 0xff, d_out.count * sizeof(float), stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(aux.ptr, 0xff, aux.count, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(d_down.ptr, 0xff, d_down.count * sizeof(float), stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(d_inter.ptr, 0xff, d_inter.count * sizeof(float), stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      };
+      replay();
+      const std::vector<float> run1 = d_out.Download();
+      EXPECT_LT(MaxRelErr(run1, want_a8), mode == kd::Tfq6KernelMode::kA8Dp4a ? 1e-5F : 1e-4F)
+          << "mode=" << static_cast<int>(mode);
+      replay();
+      const std::vector<float> run2 = d_out.Download();
+      for (const float value : run2) ASSERT_TRUE(std::isfinite(value));
+      ASSERT_EQ(run1.size(), run2.size());
+      EXPECT_EQ(std::memcmp(run1.data(), run2.data(), run1.size() * sizeof(float)), 0)
+          << "A8 MoE must be bit-exact repeatable across runs";
+      if (mode == kd::Tfq6KernelMode::kA8Dp4a) {
+        auto invalid = topk_ids;
+        invalid[0] = -1;
+        invalid[3] = static_cast<std::int32_t>(kE);
+        d_ids.Upload(invalid);
+        replay();
+        const auto poisoned = d_out.Download();
+        for (std::size_t i = 0; i < 2 * kH; ++i) ASSERT_TRUE(std::isnan(poisoned[i]));
+        for (std::size_t i = 2 * kH; i < poisoned.size(); ++i)
+          ASSERT_TRUE(std::isfinite(poisoned[i]));
+        d_ids.Upload(topk_ids);
+      }
+      (void)cudaGraphExecDestroy(exec);
+      (void)cudaGraphDestroy(graph);
+      (void)cudaStreamDestroy(stream);
+    }
   }
-
   // Missing or mismatched selected expert must poison that token's output with NaN (D-008),
   // never silently drop the expert or read stale scratch.
   h_exp[0].down.words = nullptr;
@@ -352,11 +379,11 @@ TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
   for (const auto mode :
        {kd::Tfq6KernelMode::kA16, kd::Tfq6KernelMode::kA8Dp4a, kd::Tfq6KernelMode::kA8Mma}) {
     if (!kd::ResolveTfq6Mode(dev, mode, kToks, chosen)) continue;
-    ASSERT_EQ(
-        kd::LaunchTfq6MoeForward(dev, d_exp.ptr, kE, d_x.ptr, d_ids.ptr, d_w.ptr, d_inter.ptr,
-                                 d_down.ptr, d_out.ptr, kToks, kTopK, kH, kI,
-                                 kd::Tfq6MoeActMode::kSwigluClamp, 10.0F, 0.0F, mode, nullptr),
-        cudaSuccess);
+    ASSERT_EQ(kd::LaunchTfq6MoeForward(dev, d_exp.ptr, kE, d_x.ptr, d_ids.ptr, d_w.ptr, d_inter.ptr,
+                                       d_down.ptr, d_out.ptr, kToks, kTopK, kH, kI,
+                                       kd::Tfq6MoeActMode::kSwigluClamp, 10.0F, 0.0F, mode, nullptr,
+                                       aux.ptr),
+              cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const std::vector<float> got = d_out.Download();
     for (std::uint32_t t = 0; t < kToks; ++t) {
@@ -367,11 +394,18 @@ TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
       if (uses_e0) {
         EXPECT_TRUE(std::isnan(got[t * kH])) << "mode=" << static_cast<int>(mode) << " tok=" << t;
       } else {
-        EXPECT_TRUE(std::isfinite(got[t * kH]))
-            << "mode=" << static_cast<int>(mode) << " tok=" << t;
+        for (unsigned col = 0; col < kH; ++col)
+          EXPECT_TRUE(std::isfinite(got[t * kH + col]))
+              << "mode=" << static_cast<int>(mode) << " tok=" << t;
       }
     }
   }
+}
+
+TEST(Tfq6GpuTest, GroupedMoeIndependentRatesAndGraphCapture) {
+  CheckGroupedMoe<640, 384>(777, 0.0F);
+  CheckGroupedMoe<640, 384>(1234, 0.25F);
+  CheckGroupedMoe<384, 640>(5678, -0.25F);
 }
 
 TEST(Tfq6GpuTest, NanPropagationA8EligibleAndLargeM) {

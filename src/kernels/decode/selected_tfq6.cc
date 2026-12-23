@@ -373,9 +373,13 @@ class BoundMoe final : public BoundSelectedCall {
       if (packed_ids != nullptr) ids = packed_ids;
       if (packed_wt != nullptr) wt = packed_wt;
     }
-    const int rc = LaunchTfq6MoeForward(runtime_.device(), experts, num_experts_, x, ids, wt, inter,
-                                        down, out, num_tokens_, top_k_, hidden_dim_, inter_dim_,
-                                        act_mode_, act_p0_, act_p1_, mode_, stream.handle);
+    const int rc = LaunchTfq6MoeForward(
+        runtime_.device(), experts, num_experts_, x, ids, wt, inter, down, out, num_tokens_, top_k_,
+        hidden_dim_, inter_dim_, act_mode_, act_p0_, act_p1_, mode_, stream.handle,
+        UseTfq6SplitDecode(mode_, static_cast<std::uint64_t>(num_tokens_) * top_k_)
+            ? reinterpret_cast<void*>(down_dev_ + Align256(static_cast<std::uint64_t>(num_tokens_) *
+                                                           top_k_ * hidden_dim_ * 4))
+            : nullptr);
     if (rc != 0) {
       runtime_.SetFailed();
       return std::unexpected(
@@ -513,6 +517,8 @@ class MoeCall final : public SelectedCall {
     const std::uint64_t slots = static_cast<std::uint64_t>(num_tokens_) * top_k_;
     std::uint64_t bytes = Align256(slots * inter_dim_ * sizeof(float)) +
                           Align256(slots * hidden_dim_ * sizeof(float));
+    if (UseTfq6SplitDecode(mode_, slots))
+      bytes += Align256(Tfq6DecodeBytes(slots, num_tokens_, hidden_dim_, inter_dim_));
     if (ids_stride_elems_ != top_k_) bytes += Align256(slots * sizeof(std::int32_t));
     if (weights_stride_elems_ != top_k_) bytes += Align256(slots * sizeof(float));
     return bytes;
@@ -597,6 +603,8 @@ class MoeCall final : public SelectedCall {
     const std::uint64_t inter_bytes = Align256(slots * inter_dim_ * sizeof(float));
     const std::uint64_t down_bytes = Align256(slots * hidden_dim_ * sizeof(float));
     std::uint64_t cursor = workspace.base + inter_bytes + down_bytes;
+    if (UseTfq6SplitDecode(mode_, slots))
+      cursor += Align256(Tfq6DecodeBytes(slots, num_tokens_, hidden_dim_, inter_dim_));
     std::uint64_t packed_ids_dev = 0;
     if (ids_stride_elems_ != top_k_) {
       packed_ids_dev = cursor;

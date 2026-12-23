@@ -4738,7 +4738,7 @@ using llmp::format::Encoding;
 constexpr std::uint64_t kW = 2560, kStreams = 4, kRank = 320, kHw = kW * kStreams;
 constexpr std::uint64_t kRowBytes = kHw * sizeof(float);
 constexpr std::uint64_t kMatrixBytes = kHw * kRank * sizeof(std::uint16_t);
-constexpr std::uint64_t kActivation = 2U << 20, kPool = 64U << 20;
+constexpr std::uint64_t kActivation = 2U << 20, kPool = 16U << 20;
 constexpr std::uint64_t kHost = 64U << 20, kDevice = 192U << 20;
 constexpr std::uint64_t kPinned = kMatrixBytes + 8 * kRowBytes + 4 * kW * sizeof(float) + 256;
 static_assert(kPinned + (32U << 20) < kHost);
@@ -4879,10 +4879,11 @@ struct Environment {
     ASSERT_TRUE(facts);
     const auto cublas_bytes =
         CublasHandle::UpstreamWorkspace(static_cast<int>(facts->architecture));
-    // Complete device request known before the first allocation. The fixed
-    // buffers are reused only after retirement, at most three programs live.
-    constexpr auto fixed =
-        kPool + 3 * kActivation + 8 * kRowBytes + 2 * kMatrixBytes + kRowBytes + (32U << 20);
+    // Pay the fixed buffers and cuBLAS first. The selected sources report
+    // their persistent tables after declaration. Keep the complete device
+    // budget unchanged by sizing the pool for the four 1 MiB lanes plus
+    // serial scratch. Every lowered program checks its pool requirement.
+    constexpr auto fixed = kPool + 3 * kActivation + 9 * kRowBytes + 2 * kMatrixBytes;
     ASSERT_LE(cublas_bytes.value(), kDevice - fixed);
     allocations.reserve(8);
     const auto cublas_base = Allocate(cublas_bytes.value());
@@ -4927,7 +4928,7 @@ struct Environment {
       ASSERT_TRUE(owner->Ready());
     }
 
-    ASSERT_LE(backend->persistent_bytes(), 96U << 20);
+    ASSERT_LE(backend->persistent_bytes(), kDevice - fixed - cublas_bytes.value());
     selected_state.bytes = backend->persistent_bytes();
     selected_state.base = selected_state.bytes ? Allocate(selected_state.bytes) : 0;
     const auto pool = Allocate(kPool);

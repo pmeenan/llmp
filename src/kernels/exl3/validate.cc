@@ -1321,6 +1321,12 @@ std::expected<void, KernelFailure> CheckMoeCoopMixed(const MoeCoopMixedOperands&
                                     /*require_gu_equal=*/false);
       !ok)
     return ok;
+  for (std::size_t j = 0; j < 3; ++j) {
+    const int hint = j == 2 ? o.max_k2_d : o.max_k2_gu;
+    if (hint != 0 &&
+        std::ranges::any_of(o.expert_k2_host[j], [hint](int rate) { return rate > hint; }))
+      return Rejected("mixed EXL3 MoeCoop: underestimated expert K2 maximum");
+  }
   const std::uint64_t w = static_cast<std::uint64_t>(o.width);
   const std::uint64_t f = static_cast<std::uint64_t>(o.hidden);
   const std::uint64_t s = static_cast<std::uint64_t>(o.slots_max);

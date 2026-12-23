@@ -249,7 +249,8 @@ TEST(Exl3MixedMul1GpuTest, GemvMul1OneBitMatchesReference) {
   }
 }
 
-TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
+template <int kW = 256, int kF = 256, int kUsed = 4>
+void CheckMixedDecode(bool low) {
   if (!RequireF16Mma()) GTEST_SKIP() << "device lacks F16 MMA";
   auto exec = providers::cuda::OpenDeviceExecution(0);
   ASSERT_TRUE(exec) << exec.error().detail;
@@ -261,13 +262,10 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
   ASSERT_TRUE(launch) << launch.error().detail;
 
   constexpr std::size_t kExperts = 8;
-  constexpr int kW = 256;
-  constexpr int kF = 256;
-  constexpr int kUsed = 4;
   constexpr float kLimit = 10.0F;
   // Cover Mia K2 rates {2, 3, 4, 5} plus K2 >= 6 ({6, 8}) and unequal g/u vs d.
-  constexpr std::array<int, kExperts> kK2GU = {2, 3, 4, 5, 6, 8, 2, 3};
-  constexpr std::array<int, kExperts> kK2D = {2, 4, 6, 8, 3, 5, 5, 2};
+  const std::array<int, kExperts> kK2GU = {2, 3, 4, 5, low ? 3 : 6, low ? 5 : 8, 2, 3};
+  const std::array<int, kExperts> kK2D = {2, 4, low ? 3 : 6, low ? 5 : 8, 3, 5, 5, 2};
 
   std::vector<HostExl3Matrix> g_mats, u_mats, d_mats;
   std::array<std::vector<std::uint64_t>, 3> tr_ptrs, suh_ptrs, svh_ptrs;
@@ -304,7 +302,8 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
 
   ASSERT_TRUE(exl3::LaunchContext::PrepareMoeCoopMixed(kW).has_value());
 
-  for (const int tokens : {1, 4}) {
+  for (const int tokens : {1, 4, 16}) {
+    if (kUsed == 8 && tokens > 1) continue;
     std::mt19937 rng(0xE4C00U + static_cast<std::uint32_t>(tokens));
     std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
     std::vector<__half> hx(static_cast<std::size_t>(tokens * kW));
@@ -316,7 +315,7 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
       for (int u = 0; u < kUsed; ++u) {
         const auto idx = static_cast<std::size_t>((t * kUsed) + u);
         // Ensure distinct K2 rates appear within every token.
-        hids[idx] = (t + u * 2) % static_cast<int>(kExperts);
+        hids[idx] = (t + u * (kUsed == 8 ? 1 : 2)) % static_cast<int>(kExperts);
         hwt[idx] = 0.2F + 0.1F * static_cast<float>(u);
         sum += hwt[idx];
       }
@@ -374,13 +373,21 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
     dx.CopyFrom(hx.data(), hx.size() * 2U);
     dids.CopyFrom(hids.data(), hids.size() * 4U);
     dwt.CopyFrom(hwt.data(), hwt.size() * 4U);
-    ctr.Zero();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    // Poison counter scratch with 0xFF to prove MoeCoopMixedLaunch initializes
-    // counters on-stream (both eager and across CUDA graph replay).
-    ASSERT_EQ(cudaMemset(ctr.ptr, 0xFF, ctr_bytes), cudaSuccess);
+    auto native = (*exec)->Submission(*stream_id);
+    ASSERT_TRUE(native) << native.error().detail;
+    cudaStream_t raw_stream = static_cast<cudaStream_t>(native->handle);
+
+    // Poison counter scratch with 0xFF on the launch stream to prove
+    // MoeCoopMixedLaunch initializes counters on-stream (both eager and across
+    // CUDA graph replay) without racing the non-blocking stream.
+    ASSERT_EQ(cudaMemsetAsync(dy.ptr, 0, static_cast<std::size_t>(tokens * kW) * 4U, raw_stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(ctr.ptr, 0xFF, ctr_bytes, raw_stream), cudaSuccess);
 
     exl3::MoeCoopMixedOperands op;
+    op.max_k2_gu = op.max_k2_d = low ? 5 : 8;
     for (std::size_t j = 0; j < 3; ++j) {
       op.trellis_ptrs[j] = d_tr[j].addr();
       op.suh_ptrs[j] = d_suh[j].addr();
@@ -409,6 +416,12 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
     op.d_out = d_out.addr();
     op.ctr = ctr.addr();
     op.ctr_bytes = ctr_bytes;
+    auto underestimated = op;
+    underestimated.max_k2_gu = 4;
+    EXPECT_FALSE(exl3::CheckMoeCoopMixed(underestimated));
+    underestimated = op;
+    underestimated.max_k2_d = 4;
+    EXPECT_FALSE(exl3::CheckMoeCoopMixed(underestimated));
     op.slots_max = slots_max;
 
     auto ok = (*launch)->MoeCoopMixed(op);
@@ -420,9 +433,6 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
     EXPECT_LT(MaxRelError(ref_y, got_y), 0.015) << "tokens=" << tokens;
 
     // Verify CUDA graph capture + replay matches eager output even with poisoned ctr.
-    auto native = (*exec)->Submission(*stream_id);
-    ASSERT_TRUE(native) << native.error().detail;
-    cudaStream_t raw_stream = static_cast<cudaStream_t>(native->handle);
     if (raw_stream != nullptr) {
       cudaGraph_t graph = nullptr;
       cudaGraphExec_t graph_exec = nullptr;
@@ -431,8 +441,9 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
       ASSERT_EQ(cudaStreamEndCapture(raw_stream, &graph), cudaSuccess);
       ASSERT_TRUE(cap_ok) << cap_ok.error().detail;
       ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
-      dy.Zero();
-      ASSERT_EQ(cudaMemset(ctr.ptr, 0xFF, ctr_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(dy.ptr, 0, static_cast<std::size_t>(tokens * kW) * 4U, raw_stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(ctr.ptr, 0xFF, ctr_bytes, raw_stream), cudaSuccess);
       ASSERT_EQ(cudaGraphLaunch(graph_exec, raw_stream), cudaSuccess);
       ASSERT_EQ(cudaStreamSynchronize(raw_stream), cudaSuccess);
       std::vector<float> graph_y(static_cast<std::size_t>(tokens * kW));
@@ -448,11 +459,13 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
       for (std::size_t i = 0; i < hx.size(); ++i) hx_f32[i] = __half2float(hx[i]);
       DeviceBuf dx_f32(hx_f32.size() * 4U);
       dx_f32.CopyFrom(hx_f32.data(), hx_f32.size() * 4U);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       exl3::MoeCoopMixedOperands op_f32 = op;
       op_f32.x = dx_f32.addr();
       op_f32.x_is_f32 = true;
-      dy.Zero();
-      ASSERT_EQ(cudaMemset(ctr.ptr, 0xFF, ctr_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(dy.ptr, 0, static_cast<std::size_t>(tokens * kW) * 4U, raw_stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(ctr.ptr, 0xFF, ctr_bytes, raw_stream), cudaSuccess);
       auto ok_f32 = (*launch)->MoeCoopMixed(op_f32);
       ASSERT_TRUE(ok_f32) << ok_f32.error().detail;
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -462,6 +475,15 @@ TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
       EXPECT_LT(MaxRelError(ref_y, got_f32), 0.015) << "x_is_f32 tokens=" << tokens;
     }
   }
+}
+
+TEST(Exl3MixedMul1GpuTest, MoeCoopMixedK2MatchesReferenceAndGraphCaptures) {
+  CheckMixedDecode(false);
+}
+TEST(Exl3MixedMul1GpuTest, MoeCoopLowK2MatchesReferenceAndGraphCaptures) {
+  CheckMixedDecode(true);
+  // Exercise the single-token four-warp grid with all rates selected.
+  CheckMixedDecode<1536, 768, 8>(true);
 }
 
 TEST(Exl3MixedMul1GpuTest, PromptMoeMixedK2MatchesReferenceAndGraphCaptures) {

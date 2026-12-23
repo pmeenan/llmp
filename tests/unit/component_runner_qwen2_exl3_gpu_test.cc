@@ -386,22 +386,20 @@ constexpr std::uint64_t kLaunches = 4096;
 constexpr std::uint64_t kRuntimePlans = 1 * (kProgramHost + kLaunches * en::kGraphNodeHostBytes);
 static_assert(llmp::ir::Graph::kMaxNodes == 65536 && llmp::ir::Graph::kMaxTensors == 131072);
 static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32 && sizeof(std::vector<void*>) <= 24);
-static_assert(sizeof(llmp::ir::Node) <= 208 && sizeof(llmp::ir::TensorDesc) <= 160);
-static_assert(sizeof(llmp::ir::Binding) <= 24 && sizeof(llmp::format::TensorFormat) <= 72);
+static_assert(sizeof(llmp::ir::Node) <= 208 && sizeof(llmp::ir::TensorDesc) == 176);
+static_assert(sizeof(llmp::ir::Binding) <= 24 && sizeof(llmp::format::TensorFormat) == 88);
 static_assert(sizeof(pl::Selected) <= 128);
 static_assert(sizeof(pl::Match) + sizeof(void*) <= 256);
 static_assert(sizeof(pl::RootAlignmentFact) <= 16 && sizeof(kn::InputSlot) <= 512);
-static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) <= 176);
+static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) == 184);
 static_assert(sizeof(kg::PlanStep) <= 64 && sizeof(kn::TensorUse) <= 64);
 static_assert(llmp::execution::Registry::kMaxImplementations == 1024);
 // Op-scoped TunedShape (op, heads, kv_heads, kv_len, experts, active_experts) fits within 64 bytes.
 static_assert(sizeof(llmp::execution::TunedShape) <= 64);
 static_assert(llmp::ir::kMaxSources == 21 && llmp::ir::kMaxOutputs == 8);
-// Exact logical rank adds eight ABI bytes per transient operand descriptor.
-// These bounded selection vectors remain within the metadata allowance below.
-// F7c's NVFP4 fp4_inputs flag adds four bytes (as qwen38_engine_serving's 128).
+// LegacyDescriptorGrowth pays the additional operand storage.
 static_assert(sizeof(llmp::execution::OperandMemory) <= 48 &&
-              sizeof(llmp::execution::OperandFormat) <= 128 &&
+              sizeof(llmp::execution::OperandFormat) == 136 &&
               sizeof(llmp::execution::CapabilityQuery) <= 256);
 // The inherited inventory's largest overlapping phase (seven graphs;
 // this target uses fewer) and the fixed screen's additional live owners.

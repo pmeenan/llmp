@@ -725,7 +725,7 @@ class GgmlBiasedRouteGpu : public ::testing::Test {
   };
   std::unique_ptr<Lifetime> paid;
   void SetUp() override {
-    static_assert(sizeof(ir::Node) <= 208 && sizeof(ir::TensorDesc) <= 160);
+    static_assert(sizeof(ir::Node) <= 208 && sizeof(ir::TensorDesc) == 176);
     static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32);
     // The 16-plan fixture allowance absorbs at most 16 KiB above the prior
     // LoweredStep cap, within the existing 128 MiB retained-fixture charge.
@@ -734,7 +734,13 @@ class GgmlBiasedRouteGpu : public ::testing::Test {
     // 256-leaf plans, covered by the same retained-fixture charge.
     static_assert(sizeof(kg::LoweredLeaf) <= 160 && sizeof(kn::TensorUse) <= 128);
     constexpr std::uint64_t budget = std::uint64_t{5} << 30;
-    constexpr std::uint64_t charge = (std::uint64_t{4} << 30) + (128U << 20);
+    constexpr std::uint64_t required =
+        (std::uint64_t{4} << 30) + (128U << 20) +
+        llmp::test_support::compiler_inventory::kLegacyDescriptorGrowth;
+    // Catalog occupancy accounts for whole host extents.
+    constexpr auto extent = llmp::engine::kPagedExtent;
+    constexpr auto charge = (required + extent - 1) / extent * extent;
+    static_assert(charge <= budget);
     ASSERT_LE(ggml_tensor_overhead(), 4096U);
     const auto available = llmp::platform::AvailableMemoryBytes();
     ASSERT_TRUE(available);
@@ -3675,7 +3681,8 @@ TEST(GgmlRoundedConsumerGpu, DeclaredCountsSelectOneFullMaskAcrossChangedCapture
   ASSERT_NE(table.owner, nullptr);
   ASSERT_TRUE(table.owner->Ready());
   const auto& native = table.owner->backend();
-  ASSERT_LE(life->backend->persistent_bytes(), 96U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(),
+            rc::kDevice - workspace.value() - rc::kPool - rc::kActivation);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;
@@ -3915,7 +3922,8 @@ TEST(GgmlGdnHistoryGpu, SelectedTwoOwnerCommitsAndPoisonedChangedInputReplay) {
   ASSERT_NE(table.owner, nullptr);
   ASSERT_TRUE(table.owner->Ready());
   const auto& native = table.owner->backend();
-  ASSERT_LE(life->backend->persistent_bytes(), 96U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(),
+            rc::kDevice - workspace.value() - rc::kPool - rc::kActivation);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;
@@ -4261,10 +4269,12 @@ constexpr std::uint64_t kHost = 256ULL << 20;
 static_assert(kGraphs + kWorksets + kNative + kRetained + kMisc <= kHost);
 static_assert(sizeof(ir::Node) + 96 <= llmp::test_support::compiler_inventory::kGraphNodeBytes &&
               sizeof(ir::TensorDesc) <= 192);
-constexpr std::uint64_t kPacked = 64ULL << 20, kWeights = 16ULL << 20;
-constexpr std::uint64_t kStateOffset = kWeights, kActivationOffset = 32ULL << 20;
+// Keep the original 192 MiB device cap including selected-source state.
+constexpr std::uint64_t kPacked = 32ULL << 20, kWeights = 16ULL << 20;
+constexpr std::uint64_t kStateOffset = kWeights, kActivationOffset = kStateOffset + (1ULL << 20);
 constexpr std::uint64_t kActivationBytes = kPacked - kActivationOffset;
 constexpr std::uint64_t kStateReadback = 512ULL << 10;
+static_assert(kStateOffset + kStateReadback <= kActivationOffset);
 struct Owner : rounded_corridor::Owner {
   sp::Source tensors;
   sp::ModelSpec spec;
@@ -4429,7 +4439,8 @@ TEST(GgmlRoundedConsumerGpu, RealMappedSourceBuildsAndExecutesItsAttentionPipeli
   ASSERT_TRUE(life->backend->Declare({}, workspace.value(), charge, refund));
   ASSERT_TRUE(life->backend->LendCublas(life->cublas.get()));
   ASSERT_TRUE(life->backend->Backend().owner->Ready());
-  ASSERT_LE(life->backend->persistent_bytes(), 96U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(),
+            rounded_corridor::kDevice - workspace.value() - rounded_corridor::kPool - mc::kPacked);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;

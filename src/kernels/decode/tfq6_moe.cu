@@ -16,7 +16,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 #include "execution/registry.h"
@@ -1159,6 +1161,376 @@ __global__ void Tfq6MoeWeightedReduceKernel(const float* __restrict__ down_buf,
   out[(static_cast<std::uint64_t>(tok) * hidden_dim) + col] = acc;
 }
 
+// Four consecutive output rows per lane. At rates 1..4 each lane's
+// sixteen coarse steps occupy exactly R words. Only the preceding word
+// crosses a lane boundary, and each 16-row record resets to kSeed.
+struct alignas(16) QBlock {
+  unsigned q[32];
+  float scale;
+  int bias[2];
+};
+static_assert(sizeof(QBlock) == 144);
+struct DecodeArgs {
+  const Tfq6ExpertDesc* experts;
+  const int* ids;
+  const float* x;
+  const float* weights;
+  float* gate;
+  float* up;
+  float* down;
+  float* out;
+  QBlock* input;
+  QBlock* inter;
+  unsigned* gu_ctr;
+  unsigned* d_ctr;
+  unsigned count, k, h, f, act;
+  float p0, p1;
+  __device__ const Tfq6ExpertDesc* expert(unsigned slot) const {
+    int id = ids[slot];
+    if (id < 0 || static_cast<unsigned>(id) >= count) return nullptr;
+    const auto& e = experts[id];
+    return ValidMatDescShape(e.gate, f, h) && ValidMatDescShape(e.up, f, h) &&
+                   ValidMatDescShape(e.down, h, f)
+               ? &e
+               : nullptr;
+  }
+};
+
+__device__ void QuantBlock(float4 v, const unsigned short* su, unsigned col, QBlock& block) {
+  unsigned lane = threadIdx.x % 32;
+  v = dev::MulHalf4(v, su, col);
+  dev::Fwht128Simd4(v, lane);
+  unsigned q;
+  float scale;
+  dev::QuantA8Warp(v, q, scale);
+  block.q[lane] = q;
+  int sum = dev::Dp4aS8(q, dev::kPackedOnes, 0);
+  // Four lanes per column tile. Keep lane bit 2 (tile parity) separate.
+#pragma unroll
+  for (int d = 16; d; d /= 2)
+    if (d != 4) sum += __shfl_down_sync(0xffffffffU, sum, d);
+  if (!lane) block.scale = scale;
+  if (lane == 0 || lane == 4) block.bias[lane / 4] = -30 * sum;
+}
+
+__device__ void WaitDecode() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  asm volatile("" ::: "memory");
+#endif
+}
+
+__global__ void Tfq6MoePrepInputKernel(DecodeArgs a) {
+  WaitDecode();
+  unsigned s = blockIdx.x, bc = blockIdx.y * 4 + threadIdx.x / 32;
+  if (!blockIdx.z) {
+    for (unsigned i = blockIdx.y * 128 + threadIdx.x; i < a.f / 128; i += gridDim.y * 128)
+      a.gu_ctr[size_t(s) * (a.f / 128) + i] = 0;
+    if (s % a.k == 0)
+      for (unsigned i = blockIdx.y * 128 + threadIdx.x; i < a.h / 128; i += gridDim.y * 128)
+        a.d_ctr[size_t(s / a.k) * (a.h / 128) + i] = 0;
+  }
+  if (bc >= a.h / 128) return;
+  auto e = a.expert(s);
+  if (!e) return;
+  unsigned col = bc * 128 + threadIdx.x % 32 * 4;
+  auto v = *reinterpret_cast<const float4*>(a.x + size_t(s / a.k) * a.h + col);
+  QuantBlock(v, blockIdx.z ? e->up.su : e->gate.su, col,
+             a.input[(size_t(s) * 2 + blockIdx.z) * (a.h / 128) + bc]);
+}
+
+// Warp pairs split the eight column tiles by parity. Each warp applies
+// its own integer correction before scaling. Fine-bit rates carry their own offset.
+template <int Rate>
+__device__ __forceinline__ void ProjectRate(const Tfq6MatrixDesc& m, const QBlock* x,
+                                            float* partial) {
+  using T = dev::RateTraits<Rate>;
+  constexpr int R = T::kS_c / 2;
+  unsigned lane = threadIdx.x % 32;
+  unsigned n = m.cols / 128;
+  float acc[4] = {};
+  for (unsigned bc = threadIdx.x / 64; bc < n; bc += 2) {
+    size_t index = size_t(blockIdx.x) * n + bc;
+    const unsigned* p = m.words + index * 256 * Rate + (threadIdx.x / 32 % 2) * 32 * Rate;
+    int dot[4] = {};
+    auto get = [&](const unsigned* ptr, unsigned* v) {
+      if constexpr (Rate == 1)
+        v[0] = __ldcs(ptr + lane);
+      else if constexpr (Rate == 2) {
+        auto u = __ldcs(reinterpret_cast<const uint2*>(ptr) + lane);
+        v[0] = u.x;
+        v[1] = u.y;
+      } else if constexpr (Rate == 4) {
+        auto u = __ldcs(reinterpret_cast<const uint4*>(ptr) + lane);
+        v[0] = u.x;
+        v[1] = u.y;
+        v[2] = u.z;
+        v[3] = u.w;
+      } else {
+#pragma unroll
+        for (int j = 0; j < R; ++j) v[j] = __ldcs(ptr + lane / 4 * 4 * Rate + (lane % 4) * R + j);
+      }
+    };
+    unsigned next[R];
+    get(p, next);
+#pragma unroll 2
+    for (int tc = 0; tc < 4; ++tc, p += 64 * Rate) {
+      [[maybe_unused]] const unsigned* tile = p + (lane / 4) * 4 * Rate;
+      // Three-bit refinement uses three separate bit planes. At lower
+      // rates each lane owns contiguous words in the refinement stream.
+      unsigned fs[6];
+      if constexpr (T::kFBits == 3) {
+        for (int j = 0; j < 6; j++)
+          fs[j] = __ldcs(tile + 4 * R + (lane % 4) * 2 + (j / 2) * 8 + j % 2);
+      } else if constexpr (Rate > 4) {
+        for (int j = 0; j < 2 * T::kFBits; j++)
+          fs[j] = __ldcs(tile + 4 * R + (lane % 4) * 2 * T::kFBits + j);
+      }
+      unsigned w[R + 2];
+#pragma unroll
+      for (int j = 0; j < R; ++j) w[j + 1] = next[j];
+      if (tc < 3) get(p + 64 * Rate, next);
+      w[0] = __shfl_up_sync(0xffffffffU, w[R], 1);
+      if (lane % 4 == 0) w[0] = dev::kSeed;
+      w[R + 1] = 0;
+      auto q = *reinterpret_cast<const uint4*>(x[bc].q + (2 * tc + threadIdx.x / 32 % 2) * 4);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        constexpr unsigned mask = dev::kNibbleMask;
+        unsigned b = 14 + (i + 1) * 2 * R;
+        unsigned z = __funnelshift_l(w[b / 32 + 1], w[b / 32], b % 32) >> 14;
+        unsigned u = z * dev::M0Ph(i % 4), v = dev::Ror18_7(z) * dev::M1Ph(i % 4);
+        unsigned packed = (u & mask) + ((u >> 4) & mask) + (v & mask) + ((v >> 4) & mask);
+        if constexpr (Rate > 4) {
+          constexpr int bits = T::kFBits;
+
+          unsigned fine;
+          if constexpr (T::kFBits == 3) {
+            fine = 0;
+            for (int j = 0; j < 3; j++)
+              fine |= ((fs[2 * j + i / 8] >> (i % 8)) & dev::kPackedOnes) << j;
+          } else
+            fine = (fs[i / (8 / bits)] >> ((i % (8 / bits)) * bits)) &
+                   (((1U << bits) - 1) * dev::kPackedOnes);
+          packed = (packed * T::kAMul + fine * 2 * T::kBMul + T::kBiasByte * dev::kPackedOnes) ^
+                   dev::kSignBits;
+        }
+        dot[i / 4] = dev::Dp4aS8(packed,
+                                 i % 4 == 0   ? q.x
+                                 : i % 4 == 1 ? q.y
+                                 : i % 4 == 2 ? q.z
+                                              : q.w,
+                                 dot[i / 4]);
+      }
+    }
+    float sc = __half2float(reinterpret_cast<const half*>(m.scales)[index]) *
+               __uint_as_float(T::kUnitU32) * x[bc].scale;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      acc[i] = fmaf(float(dot[i] + (Rate <= 4 ? x[bc].bias[threadIdx.x / 32 % 2] : 0)), sc, acc[i]);
+  }
+  *reinterpret_cast<float4*>(partial + 4 * threadIdx.x) =
+      make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
+// High rates and unaligned inputs keep the general decoder and process two groups per warp.
+__device__ __forceinline__ void Fine(const Tfq6MatrixDesc& m, const QBlock* x, float* partial) {
+  unsigned lane = threadIdx.x % 32;
+  auto d = dev::MakeLaneDesc(m.rate_x2, lane);
+  unsigned n = m.cols / 128;
+  for (unsigned g = threadIdx.x / 32; g < 8; g += 4) {
+    float l = 0, h = 0;
+    for (unsigned bc = 0; bc < n; ++bc) {
+      size_t idx = size_t(blockIdx.x) * n + bc;
+      int lo = 0, hi = 0;
+#pragma unroll 1
+      for (unsigned tc = 0; tc < 8; ++tc) {
+        unsigned a, b;
+        auto p = m.words + (idx * 64 + tc * 8 + g) * d.tw();
+        if (m.rate_x2 > 8)
+          dev::DecodeStepsI8Dyn<true>(p, d, lane, a, b);
+        else
+          dev::DecodeStepsI8Dyn<false>(p, d, lane, a, b);
+        unsigned q = x[bc].q[tc * 4 + lane % 4];
+        lo = dev::Dp4aS8(a, q, lo);
+        hi = dev::Dp4aS8(b, q, hi);
+      }
+      for (int i = 1; i <= 2; i *= 2) {
+        lo += __shfl_xor_sync(0xffffffffU, lo, i);
+        hi += __shfl_xor_sync(0xffffffffU, hi, i);
+      }
+      float sc = __half2float(reinterpret_cast<const half*>(m.scales)[idx]) * d.unit * x[bc].scale;
+      l = fmaf(float(lo), sc, l);
+      h = fmaf(float(hi), sc, h);
+    }
+    if (lane % 4 == 0) {
+      partial[g * 16 + lane / 4] = l;
+      partial[g * 16 + lane / 4 + 8] = h;
+    }
+  }
+}
+
+__device__ __forceinline__ float4 Project(const Tfq6MatrixDesc& m, const QBlock* x) {
+  __shared__ float4 part[128];
+  auto p = reinterpret_cast<float*>(part);
+  // Imported tiles are aligned. Direct callers may supply word-aligned views.
+  const auto alignment = m.rate_x2 == 4 ? 16U : m.rate_x2 == 2 ? 8U : 4U;
+  const auto rate = reinterpret_cast<std::uintptr_t>(m.words) % alignment == 0 ? m.rate_x2 : 0U;
+  switch (rate) {
+    case 1:
+      ProjectRate<1>(m, x, p);
+      break;
+    case 2:
+      ProjectRate<2>(m, x, p);
+      break;
+    case 3:
+      ProjectRate<3>(m, x, p);
+      break;
+    case 4:
+      ProjectRate<4>(m, x, p);
+      break;
+    case 5:
+      ProjectRate<5>(m, x, p);
+      break;
+    case 6:
+      ProjectRate<6>(m, x, p);
+      break;
+    case 7:
+      ProjectRate<7>(m, x, p);
+      break;
+    case 8:
+      ProjectRate<8>(m, x, p);
+      break;
+    case 9:
+      ProjectRate<9>(m, x, p);
+      break;
+    case 10:
+      ProjectRate<10>(m, x, p);
+      break;
+    default:
+      Fine(m, x, p);
+      break;
+  }
+  __syncthreads();
+  unsigned lane = threadIdx.x;
+  if (lane >= 32) return {};
+  float4 v = part[lane];
+  if (rate != 0 && rate <= 10) {
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+      auto t = part[lane + 32 * i];
+      v.x += t.x;
+      v.y += t.y;
+      v.z += t.z;
+      v.w += t.w;
+    }
+  }
+  dev::Fwht128Simd4(v, lane);
+  return dev::MulHalf4(v, m.sv, blockIdx.x * 128 + lane * 4);
+}
+
+// Only warp zero publishes data. All its lanes release their stores
+// before lane zero increments the completion count.
+__device__ bool Last(unsigned* ctr, unsigned count) {
+  __threadfence();
+  __syncwarp();
+  unsigned done = threadIdx.x == 0 ? atomicAdd(ctr, 1U) : 0;
+  const bool is_last = __shfl_sync(0xffffffffU, done, 0) == count - 1;
+  if (is_last) __threadfence();
+  return is_last;
+}
+
+__global__ __launch_bounds__(128, 6) void Tfq6MoeGateUpSplit(DecodeArgs a) {
+  WaitDecode();
+  unsigned s = blockIdx.y, br = blockIdx.x;
+  auto e = a.expert(s);
+  if (!e) return;
+  auto v =
+      Project(blockIdx.z ? e->up : e->gate, a.input + (size_t(s) * 2 + blockIdx.z) * (a.h / 128));
+  if (threadIdx.x >= 32) return;
+  unsigned col = br * 128 + threadIdx.x * 4;
+  size_t off = size_t(s) * a.f + col;
+  *reinterpret_cast<float4*>((blockIdx.z ? a.up : a.gate) + off) = v;
+  size_t idx = size_t(s) * (a.f / 128) + br;
+  if (!Last(a.gu_ctr + idx, 2)) return;
+
+  float4 act;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    float val = dev::Activate(reinterpret_cast<volatile float*>(a.gate)[off + j],
+                              reinterpret_cast<volatile float*>(a.up)[off + j], a.act, a.p0, a.p1);
+    if (j == 0)
+      act.x = val;
+    else if (j == 1)
+      act.y = val;
+    else if (j == 2)
+      act.z = val;
+    else
+      act.w = val;
+  }
+  QuantBlock(act, e->down.su, col, a.inter[idx]);
+}
+
+__global__ __launch_bounds__(128, 6) void Tfq6MoeDownFinish(DecodeArgs a) {
+  WaitDecode();
+  unsigned s = blockIdx.y, br = blockIdx.x, tok = s / a.k;
+  auto e = a.expert(s);
+  float nan = nanf("");
+  float4 v =
+      e ? Project(e->down, a.inter + size_t(s) * (a.f / 128)) : make_float4(nan, nan, nan, nan);
+  if (threadIdx.x >= 32) return;
+  unsigned col = br * 128 + threadIdx.x * 4;
+  *reinterpret_cast<float4*>(a.down + size_t(s) * a.h + col) = v;
+  if (!Last(a.d_ctr + size_t(tok) * (a.h / 128) + br, a.k)) return;
+  float4 out = {};
+  for (unsigned k = 0; k < a.k; ++k) {
+    unsigned slot = tok * a.k + k;
+    const volatile float* p = a.down + size_t(slot) * a.h + col;
+    float w = a.weights[slot];
+    out.x = fmaf(w, p[0], out.x);
+    out.y = fmaf(w, p[1], out.y);
+    out.z = fmaf(w, p[2], out.z);
+    out.w = fmaf(w, p[3], out.w);
+  }
+  *reinterpret_cast<float4*>(a.out + size_t(tok) * a.h + col) = out;
+}
+
+template <auto Kernel>
+cudaError_t LaunchDecode(int device_id, dim3 grid, cudaStream_t stream, DecodeArgs a) {
+  struct Eligibility {
+    std::once_flag once;
+    bool enabled = false;
+  };
+  static std::array<Eligibility, 64> cache{};
+  auto probe = [device_id] {
+    cudaFuncAttributes attr{};
+    return device::SupportsPdl(device_id) && cudaFuncGetAttributes(&attr, Kernel) == cudaSuccess &&
+           attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+  };
+  bool pdl;
+  if (static_cast<unsigned>(device_id) < cache.size()) {
+    auto& entry = cache[static_cast<unsigned>(device_id)];
+    std::call_once(entry.once, [&] { entry.enabled = probe(); });
+    pdl = entry.enabled;
+  } else {
+    pdl = probe();
+  }
+  if (pdl) {
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = dim3(128);
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, Kernel, a);
+  }
+  Kernel<<<grid, 128, 0, stream>>>(a);
+  return cudaGetLastError();
+}
+
 // Packs strided routing tensors `[num_tokens, top_k]` into contiguous
 // `[num_tokens * top_k]` buffers so the hot MoE kernels keep dense indexing.
 __global__ void Tfq6PackRoutingKernel(const std::int32_t* __restrict__ src_ids,
@@ -1282,7 +1654,7 @@ int LaunchTfq6MoeForward(int dev_id, const Tfq6ExpertDesc* experts, std::uint32_
                          float* inter_buf, float* down_buf, float* out, std::uint32_t num_tokens,
                          std::uint32_t top_k, std::uint32_t hidden_dim, std::uint32_t inter_dim,
                          Tfq6MoeActMode act_mode, float act_p0, float act_p1, Tfq6KernelMode mode,
-                         void* stream) {
+                         void* stream, void* decode_scratch) {
   if (!experts || num_experts == 0U || !x || !topk_ids || !topk_weights || !inter_buf || !out ||
       num_tokens == 0U || top_k == 0U || hidden_dim == 0U || inter_dim == 0U ||
       (hidden_dim % 128U) != 0U || (inter_dim % 128U) != 0U || (hidden_dim / 128U) > 65535U ||
@@ -1299,6 +1671,43 @@ int LaunchTfq6MoeForward(int dev_id, const Tfq6ExpertDesc* experts, std::uint32_
     return static_cast<int>(cudaErrorNotSupported);
   }
   const auto cu_stream = static_cast<cudaStream_t>(stream);
+  // Consecutive CTAs walk one expert's output rows. Larger slot counts
+  // require the original grid with slots along x (CUDA y limit 65535).
+  if (UseTfq6SplitDecode(chosen, num_slots) && down_buf && decode_scratch) {
+    const auto h = hidden_dim / 128U, f = inter_dim / 128U;
+    auto input = static_cast<QBlock*>(decode_scratch);
+    auto inter = input + num_slots64 * 2 * h;
+    auto up =
+        inter_dim <= hidden_dim ? down_buf : reinterpret_cast<float*>(inter + num_slots64 * f);
+    auto ctr = reinterpret_cast<unsigned*>(inter + num_slots64 * f);
+    if (inter_dim > hidden_dim) ctr += num_slots64 * inter_dim;
+    DecodeArgs a{experts,
+                 topk_ids,
+                 x,
+                 topk_weights,
+                 inter_buf,
+                 up,
+                 down_buf,
+                 out,
+                 input,
+                 inter,
+                 ctr,
+                 ctr + num_slots64 * f,
+                 num_experts,
+                 top_k,
+                 hidden_dim,
+                 inter_dim,
+                 static_cast<unsigned>(act_mode),
+                 act_p0,
+                 act_p1};
+    auto err =
+        LaunchDecode<Tfq6MoePrepInputKernel>(dev_id, dim3(num_slots, (h + 3) / 4, 2), cu_stream, a);
+    if (err == cudaSuccess)
+      err = LaunchDecode<Tfq6MoeGateUpSplit>(dev_id, dim3(f, num_slots, 2), cu_stream, a);
+    if (err == cudaSuccess)
+      err = LaunchDecode<Tfq6MoeDownFinish>(dev_id, dim3(h, num_slots), cu_stream, a);
+    return static_cast<int>(err);
+  }
   if (chosen == Tfq6KernelMode::kA8Mma) {
     if (!down_buf) {
       return static_cast<int>(cudaErrorInvalidValue);

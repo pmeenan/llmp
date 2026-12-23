@@ -1092,6 +1092,8 @@ std::expected<void, KernelFailure> LaunchContext::MoeCoopMixed(const MoeCoopMixe
   a.rows_max = o.tokens;
   a.out = static_cast<float*>(Pointer(o.y));
   a.out_stride = lw;
+  a.max_k2_gu = o.max_k2_gu;
+  a.max_k2_d = o.max_k2_d;
   a.expert_k2_g = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[0]));
   a.expert_k2_u = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[1]));
   a.expert_k2_d = static_cast<const std::uint8_t*>(Pointer(o.expert_k2[2]));

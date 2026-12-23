@@ -3,6 +3,18 @@
 
 # Optimization inventory
 
+[Pre-M4 E7 routed decode](experiments/prem4-dsv41-e7/README.md) on GB10
+measured 183.6 GB/s at one token for mixed EXL3 and 167.2 GB/s for TFQ6
+1.00 bpw after review. Both operators improved at two and four tokens.
+TFQ6 remains below its 180 GB/s one-token target. Three interleaved
+blocks versus `7269fef7e` showed 5.7–6.3% faster TFQ6 decode. Short
+prefill reached parity after extending to six blocks. Splitting
+integer bias by warp parity preserves the 144-byte block but leaves
+FP32 reduction order changed. Greedy IDs diverged on both prompts.
+The initial Mia build improved plain decode by 7.0–8.5% and scored
+19/22 on GSM8K. Those runs preceded restoration of the original executor
+prefetch policy. Neither initial Mia trace showed prefetch across routing.
+
 This inventory covers the current model graph builders, kernel families and
 shared execution machinery. It also keeps rejected implementations in view:
 a useful preparation, scheduling or reduction step can survive a negative

@@ -199,11 +199,12 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
   // (D-092) query.
   auto registry = llmp::execution::Registry::Create(declarations);
   ASSERT_TRUE(registry.has_value());
-  const std::array<llmp::execution::OperandFormat, 3> operands{
+  std::array<llmp::execution::OperandFormat, 3> operands{
       llmp::execution::OperandFormat{.operand = 0,
                                      .encoding = Encoding::kExl3Trellis,
                                      .layout = fmt::Layout::kExl3Tiles,
-                                     .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg}},
+                                     .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg},
+                                     .ne = {896, 896, 1, 1}},
       llmp::execution::OperandFormat{
           .operand = 1, .encoding = Encoding::kF16, .layout = fmt::Layout::kDense},
       llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
@@ -214,6 +215,7 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
     for (const bool invariant : {false, true}) {
       llmp::execution::CapabilityQuery q;
       q.op = ir::Primitive(ir::Op::kMatMul);
+      operands[1].ne = operands[2].ne = {896, rows, 1, 1};
       q.operands = operands;
       q.rows = rows;
       q.k = 896;
@@ -359,7 +361,7 @@ TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
     EXPECT_EQ(tiles->capability->shape.max_rows, 767U);
     auto registry = llmp::execution::Registry::Create(declarations);
     ASSERT_TRUE(registry.has_value());
-    const std::array<llmp::execution::OperandFormat, 3> operands{
+    std::array<llmp::execution::OperandFormat, 3> operands{
         llmp::execution::OperandFormat{.operand = 0,
                                        .encoding = Encoding::kExl3Trellis,
                                        .layout = fmt::Layout::kExl3Tiles,
@@ -382,11 +384,14 @@ TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
     };
     for (const Case c :
          {Case{896, 896, 64}, Case{896, 4864, 192}, Case{4096, 4096, 768}, Case{896, 128, 145}}) {
+      operands[0].ne = {c.k, c.n, 1, 1};
       // Every row count has a candidate, and past the 16-row GEMM passes the
       // row tiles hold until the weight's own crossover.
       for (std::uint64_t rows = 1; rows <= 2048; ++rows) {
         llmp::execution::CapabilityQuery q;
         q.op = ir::Primitive(ir::Op::kMatMul);
+        operands[1].ne = {c.k, rows, 1, 1};
+        operands[2].ne = {c.n, rows, 1, 1};
         q.operands = operands;
         q.rows = rows;
         q.k = c.k;
@@ -407,6 +412,8 @@ TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
                                        192ULL, 767ULL, 768ULL, 1023ULL, 1024ULL}) {
         llmp::execution::CapabilityQuery q;
         q.op = ir::Primitive(ir::Op::kMatMul);
+        operands[1].ne = {c.k, rows, 1, 1};
+        operands[2].ne = {c.n, rows, 1, 1};
         q.operands = operands;
         q.rows = rows;
         q.k = c.k;

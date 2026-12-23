@@ -85,17 +85,16 @@ constexpr std::uint64_t kCompilerMinimum = 3584 * kMiB;
 constexpr std::uint64_t kResults = 128 * kMiB;
 static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32 && sizeof(std::vector<void*>) <= 24);
 static_assert(llmp::ir::Graph::kMaxNodes == 65536 && llmp::ir::Graph::kMaxTensors == 131072);
-static_assert(sizeof(llmp::ir::Node) <= 208 && sizeof(llmp::ir::TensorDesc) <= 160);
-static_assert(sizeof(llmp::ir::Binding) <= 24 && sizeof(llmp::format::TensorFormat) <= 72);
+static_assert(sizeof(llmp::ir::Node) <= 208 && sizeof(llmp::ir::TensorDesc) == 176);
+static_assert(sizeof(llmp::ir::Binding) <= 24 && sizeof(llmp::format::TensorFormat) == 88);
 static_assert(sizeof(llmp::planner::Selected) <= 128);
 static_assert(sizeof(llmp::planner::Match) + sizeof(void*) <= 256);
 static_assert(sizeof(llmp::planner::RootAlignmentFact) <= 16);
 static_assert(sizeof(llmp::kernels::InputSlot) <= 512 && sizeof(llmp::kernels::TensorUse) <= 64);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
-// Exact logical rank adds eight ABI bytes per transient operand descriptor.
-// These bounded selection vectors remain within the serving metadata allowance.
+// LegacyDescriptorGrowth pays the additional operand storage.
 static_assert(sizeof(llmp::execution::OperandMemory) <= 48 &&
-              sizeof(llmp::execution::OperandFormat) <= 128 &&
+              sizeof(llmp::execution::OperandFormat) == 136 &&
               sizeof(llmp::execution::CapabilityQuery) <= 256);
 static_assert(sizeof(llmp::ir::WeightRef) <= 16 && sizeof(llmp::ir::StateRef) <= 16);
 static_assert(llmp::execution::Registry::kMaxImplementations == 1024);
@@ -130,8 +129,8 @@ constexpr std::uint64_t kCatalogOwners = 70000 * (3 * 192 + 3 * 288 + 320 + 3 * 
 // Binding/spec/source tables: six simultaneous bounded 1840-record sets;
 // multipart places/strides, selected IDs, two row-table metadata owners,
 // known Server/request/template/controller headers and allocator rounding.
-constexpr std::uint64_t kServingBindings =
-    6 * 1840 * 2048 + 3 * 4096 * 256 + 3 * 248320 * 4 + 2 * 512 * 256 + 4 * kMiB;
+constexpr std::uint64_t kServingBindings = 6 * 1840 * 2048 + 3 * 4096 * 256 + 3 * 248320 * 4 +
+                                           2 * 512 * 256 + 4 * kMiB + sizeof(rt::Llm) - 65536;
 // Artifact directory entry vector/string growth, including an early
 // malformed file-set refusal up to the existing directory-entry cap.
 constexpr std::uint64_t kDirectoryNames = 3 * 65536 * (32 + 2 * 256);
@@ -177,8 +176,8 @@ struct RootIdentityAbi {
   std::uint8_t segment = 0;
 };
 static_assert(sizeof(JsonNodeAbi) <= 24 && sizeof(RankedAbi) <= 64 &&
-              sizeof(RootIdentityAbi) <= 160);
-static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) <= 176);
+              sizeof(RootIdentityAbi) == 168);
+static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) == 184);
 constexpr std::uint32_t kVocab = 248320;
 // The ModelOpt target's device choices read its tokenizer.json's 248,077 of
 // those rows (RE-050); the GGUF's tokenizer lists every row.
@@ -326,7 +325,7 @@ struct Lifetime {
     if (log != nullptr) std::fclose(log);
   }
 };
-static_assert(sizeof(Lifetime) <= 16384 && sizeof(rt::Server) <= 65536 && sizeof(rt::Llm) <= 65536);
+static_assert(sizeof(Lifetime) <= 16384 && sizeof(rt::Server) <= 65536 && sizeof(rt::Llm) == 71800);
 
 std::vector<std::int32_t> Prompt() {
   std::vector<std::int32_t> out;

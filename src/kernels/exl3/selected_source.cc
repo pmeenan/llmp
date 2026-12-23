@@ -1273,6 +1273,9 @@ class Call final : public SelectedCall {
           mo.svh_ptrs[j] = **slot + (((j * 3U) + 2U) * e_sz * sizeof(std::uint64_t));
           mo.expert_k2[j] = **slot + ptr_bytes + (j * e_sz);
           mo.expert_k2_host[j] = bound->mixed_k2_storage[j];
+          auto& maximum = j == 2 ? mo.max_k2_d : mo.max_k2_gu;
+          for (auto rate : mo.expert_k2_host[j])
+            maximum = std::max(maximum, static_cast<int>(rate));
         }
         mo.experts = experts;
         mo.width = k;

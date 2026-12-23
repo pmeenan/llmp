@@ -68,6 +68,11 @@ int LaunchTfq6PackRouting(const std::int32_t* src_ids, std::uint32_t ids_stride_
                           std::int32_t* dst_ids, float* dst_weights, std::uint32_t num_tokens,
                           std::uint32_t top_k, void* stream);
 
+// Row-major split grids put slots on CUDA grid.y, limited to 65535.
+constexpr bool UseTfq6SplitDecode(Tfq6KernelMode mode, std::uint64_t slots) {
+  return mode == Tfq6KernelMode::kA8Dp4a && slots <= 65535U;
+}
+
 // Grouped MoE forward across `num_tokens` tokens with `top_k` routed slots per
 // token:
 //   - `experts`: device array of `num_experts` `Tfq6ExpertDesc` entries
@@ -80,12 +85,20 @@ int LaunchTfq6PackRouting(const std::int32_t* src_ids, std::uint32_t ids_stride_
 //   - `out`: device FP32 `[num_tokens, hidden_dim]` (written deterministically)
 // Supports independent `gate`/`up`/`down` rates per expert (including half-bit
 // `rate_x2 = 1`), `swiglu_clamp(10.0)`, and CUDA-graph capture.
+// Optional 16-byte-aligned scratch for the split dp4a implementation.
+// Input and intermediate QBlocks, then gate/up and down counters.
+// Down storage doubles as the up projection when it is large enough.
+constexpr std::uint64_t Tfq6DecodeBytes(std::uint64_t slots, std::uint64_t tokens, std::uint64_t h,
+                                        std::uint64_t f) {
+  return (slots * (2 * h + f) / 128) * 144 + (slots * f / 128 + tokens * h / 128) * 4 +
+         (f > h ? slots * f * 4 : 0);
+}
 int LaunchTfq6MoeForward(int dev, const Tfq6ExpertDesc* experts, std::uint32_t num_experts,
                          const float* x, const std::int32_t* topk_ids, const float* topk_weights,
                          float* inter_buf, float* down_buf, float* out, std::uint32_t num_tokens,
                          std::uint32_t top_k, std::uint32_t hidden_dim, std::uint32_t inter_dim,
                          Tfq6MoeActMode act_mode, float act_p0, float act_p1, Tfq6KernelMode mode,
-                         void* stream);
+                         void* stream, void* decode_scratch = nullptr);
 
 // Queries whether `stream` is currently in CUDA graph capture mode.
 int Tfq6IsStreamCapturing(void* stream, bool& out_capturing);
