@@ -203,8 +203,44 @@ std::expected<Mistral5TensorBinding, std::string> BindMistral5Tensor(const Mistr
 std::expected<Mistral5InventorySummary, std::string> ValidateMistral5Inventory(
     const Mistral5Params& params, std::span<const std::string_view> tensor_names);
 
+// Declarative Pixtral image processor policy for Mistral 5 / NemoChonk
+// (verified against `mistral-common` `image.py` and `params.json`:
+// RGB + white alpha composition, longest side <= 1540, round up to 28-pixel
+// multiples, area resize, CLIP normalization, max_cells = 55x55 = 3025).
+struct Mistral5PixtralPolicy {
+  std::uint32_t patch_size = 14;
+  std::uint32_t spatial_merge_size = 2;
+  std::uint32_t max_image_size = 1540;
+  std::uint32_t align = 28;        // patch_size * spatial_merge_size
+  std::uint32_t max_cells = 3025;  // (1540 / 28)^2
+  std::uint64_t max_pixels = 3025ULL * 28ULL * 28ULL;
+  std::uint32_t vision_layers = 30;
+  std::uint32_t hidden_size = 2048;
+  std::uint32_t intermediate_size = 6144;
+  std::uint32_t heads = 16;
+  std::uint32_t image_token_id = 10;
+  std::uint32_t image_break_token_id = 12;
+  std::uint32_t image_end_token_id = 13;
+  std::string_view filter = "area";
+  std::string_view pad = "none";
+  bool white_alpha_bg = true;
+  bool gelu_tanh = true;
+  bool pre_mm_projector_norm = true;
+  bool adapter_bias = false;
+  double mean[3] = {0.48145466, 0.4578275, 0.40821073};
+  double std[3] = {0.26862954, 0.26130258, 0.27577711};
+};
+
+// Derives and validates the Pixtral policy directly from parsed Mistral 5 params.
+std::expected<Mistral5PixtralPolicy, std::string> DeriveMistral5PixtralPolicy(
+    const Mistral5Params& params);
+
 // Canonical declarative Mapping registered in spec/mapping.cc.
 const Mapping& Mistral5Mapping();
+// Companion 30-layer native safetensors Pixtral vision encoder mapping.
+const Mapping& Mistral5PixtralMapping();
+// Companion 1-layer, depth=3 single-stream MoE+DSA MTP drafter mapping.
+const Mapping& Mistral5MtpMapping();
 
 }  // namespace llmp::spec::mappings
 

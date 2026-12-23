@@ -48,19 +48,22 @@ cudaError_t LaunchUe8m0QuantE4m3(const float* x, std::uint8_t* out_codes, float*
 // For D=256: 256 + 256 + 16 = 528 B/tok.
 cudaError_t LaunchDsaKvStoreFp8Ds(const float* k, const float* v, std::uint8_t* kv_cache,
                                   std::uint32_t head_dim, std::uint32_t first_cell,
-                                  std::uint32_t rows, cudaStream_t stream);
+                                  std::uint32_t rows, cudaStream_t stream,
+                                  const std::int64_t* cells = nullptr, std::uint64_t num_cells = 0);
 
 // Quantizes and stores `rows` tokens of indexer K `[idim, rows]` into packed
 // FP8 indexer cache cells: `[idim B E4M3FN | 4 B F32 UE8M0 scale]`.
 // For idim=128: 132 B/tok.
 cudaError_t LaunchDsaIndexerStoreFp8(const float* idx_k, std::uint8_t* idx_cache,
                                      std::uint32_t idim, std::uint32_t first_cell,
-                                     std::uint32_t rows, cudaStream_t stream);
+                                     std::uint32_t rows, cudaStream_t stream,
+                                     const std::int64_t* cells = nullptr,
+                                     std::uint64_t num_cells = 0);
 
 // Computes causal FP8 lightning indexer scores:
 //   score[t, c] = sum_h ((w[t, h] * sq[t, h]) / sqrt(idim * ih))
 //                 * max(0, (Q_fp8[t, h] · K_fp8[c]) * sk[c])
-// for c <= first_cell + t (else -inf).
+// for c <= pos[t] (when `positions != nullptr`) or c <= first_cell + t (else -inf).
 // Shapes:
 //   q_codes:   U8  [idim, ih, rows]
 //   q_scales:  F32 [ih, rows]
@@ -71,7 +74,8 @@ cudaError_t LaunchDsaIndexerScore(const std::uint8_t* q_codes, const float* q_sc
                                   const std::uint8_t* idx_cache, const float* weights,
                                   float* scores, std::uint32_t idim, std::uint32_t ih,
                                   std::uint32_t num_cells, std::uint32_t first_cell,
-                                  std::uint32_t rows, cudaStream_t stream);
+                                  std::uint32_t rows, cudaStream_t stream,
+                                  const std::int32_t* positions = nullptr);
 
 // Deterministic top-K selection over causal scores `[num_cells, rows]`:
 // keeps the `top_k` highest values (ties broken by lower cell index),
@@ -83,13 +87,13 @@ cudaError_t LaunchDsaTopKSelect(const float* scores, std::int32_t* out_indices,
 // Causal MQA attention (`heads` Q / `kv_heads` KV, `head_dim`, NoPE,
 // scale = 1 / sqrt(head_dim)) reading packed `fp8_ds` KV cache cells.
 // If `selected_indices != nullptr`, attends only over the `top_k` cell indices
-// per query row; otherwise attends densely over [0, first_cell + t].
+// per query row; otherwise attends densely over [0, pos[t]] (or [0, first_cell + t]).
 cudaError_t LaunchDsaSparseMqaFp8Ds(const float* q, const std::uint8_t* kv_cache,
                                     const std::int32_t* selected_indices, float* out,
                                     std::uint32_t heads, std::uint32_t head_dim,
                                     std::uint32_t num_cells, std::uint32_t top_k,
                                     std::uint32_t first_cell, std::uint32_t rows,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream, const std::int32_t* positions = nullptr);
 
 }  // namespace llmp::kernels::ggml
 

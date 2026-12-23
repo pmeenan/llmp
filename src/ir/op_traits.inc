@@ -386,8 +386,8 @@ LLMP_FUSED(kHcFold, "hc_fold", sizeof(HcFoldParams), 2, 3, InferFused, ValidateH
 // (w_up [K, W · hc], lob [K, T], xn [W · hc, T]): HcFoldParams (prepared == false):
 // MatMul(w_up, lob) fused into 4-stream HcFold(xn, gate), returning F32 [W, T]
 // or BF16 [W, T] when `rounded` is true (W13B).
-LLMP_FUSED(kMatMulHcFold, "mul_mat_hc_fold", sizeof(HcFoldParams), 3, 3, InferFused,
-           ValidateHcFold, kFixed, kWhole, true, DecomposeMatMulHcFold, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kMatMulHcFold, "mul_mat_hc_fold", sizeof(HcFoldParams), 3, 3, InferFused, ValidateHcFold,
+           kFixed, kWhole, true, DecomposeMatMulHcFold, kDecomposition, 0, -1, -1)
 // (x [W, hc, T], out [W, T], logits [hc, T]): HcParams: x + out ·
 // 2 · sigmoid(logits / hc) on each stream (hc.combine's).
 LLMP_FUSED(kHcCombine, "hc_combine", sizeof(HcParams), 3, 3, InferFused, ValidateHcCombine, kFixed,
@@ -644,12 +644,12 @@ LLMP_FUSED(kGatedResidualModulateSplit, "gated_residual_modulate_split",
 //  dt [1, H, T, B], state [Sk, Sv, H, B]): Mamba2 SSD recurrence:
 // state = state · exp(gate) + outer(b · dt, x), out = state^T · c: [Sv, H, T, B],
 // and the updated state [Sk, Sv, H, B].
-LLMP_FUSED(kSsmScan, "ssm_scan", sizeof(SsmScanParams), 6, 6, InferSsmScan, ValidateSsmScan,
-           kFixed, kAttention, true, DecomposeSsmScan, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kSsmScan, "ssm_scan", sizeof(SsmScanParams), 6, 6, InferSsmScan, ValidateSsmScan, kFixed,
+           kAttention, true, DecomposeSsmScan, kDecomposition, 0, -1, -1)
 // (dt_raw [H, T, 1] (strided dim-1 allowed), dt_bias [H]): SsmDtParams:
 // clamp(softplus(dt_raw + dt_bias), dt_min, dt_max): [H, T, 1] F32.
-LLMP_FUSED(kSsmDt, "ssm_dt", sizeof(SsmDtParams), 2, 2, InferFused, ValidateSsmDt, kFixed,
-           kWhole, true, DecomposeSsmDt, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kSsmDt, "ssm_dt", sizeof(SsmDtParams), 2, 2, InferFused, ValidateSsmDt, kFixed, kWhole,
+           true, DecomposeSsmDt, kDecomposition, 0, -1, -1)
 // (y [D, T], z [D, T] (strided view allowed), norm_w [D]): SsmGateNormParams:
 // grouped or ungrouped rms_norm(y · silu(z), eps) · norm_w: [D, T] F32.
 LLMP_FUSED(kSsmGateNorm, "ssm_gate_norm", sizeof(SsmGateNormParams), 3, 3, InferFused,
@@ -748,7 +748,8 @@ LLMP_FUSED(kDualGateProjTanhMix, "dual_gate_proj_tanh_mix", 0, 5, 5, InferFused,
 // (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
 LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
            kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
-// (q [D, H, R], pos [R]): Llama4QueryScaleParams: q[d,h,r] *= 1 + beta*log1p(floor(pos[r]/orig_ctx)).
+// (q [D, H, R], pos [R]): Llama4QueryScaleParams: q[d,h,r] *= 1 +
+// beta*log1p(floor(pos[r]/orig_ctx)).
 LLMP_FUSED(kLlama4QueryScale, "llama4_query_scale", sizeof(Llama4QueryScaleParams), 2, 2,
            InferLlama4QueryScale, ValidateLlama4QueryScale, kFixed, kWhole, false, NoDecomposition,
            kDirect, 0, -1, -1)
@@ -863,9 +864,8 @@ LLMP_FUSED(kStatelessAttention, "stateless_attention", sizeof(StatelessAttnParam
 // MlaKvPrepParams: fused MLA latent RMSNorm * gamma + optional RoPE written
 // directly into 1..4 owners' F16 latent KV caches. Writes caches at slots
 // 3, 5, 7, 9 (mask 0x2A8); returns a 1-element F32 dummy joined output.
-LLMP_FUSED(kMlaKvPrep, "mla_kv_prep", sizeof(MlaKvPrepParams), 5, 11, InferFused,
-           ValidateMlaKvPrep, kFixed, kWhole, true, DecomposeMlaKvPrep, kDecomposition, 0x2A8, -1,
-           -1)
+LLMP_FUSED(kMlaKvPrep, "mla_kv_prep", sizeof(MlaKvPrepParams), 5, 11, InferFused, ValidateMlaKvPrep,
+           kFixed, kWhole, true, DecomposeMlaKvPrep, kDecomposition, 0x2A8, -1, -1)
 // (best I32 [top_groups, R], gmask F16 [read_groups|1, R], cm_rows F16 [read|1, R],
 // tail_ids? I32 [ratio - 1, R]): IndexerSparseMaskParams: expands group-level TopK
 // selections + group mask + optional tail token IDs + causal mask into F16 [read, R].
@@ -887,3 +887,25 @@ LLMP_FUSED(kGdnOwnersCommitHist, "gdn_owners_commit_hist", sizeof(GdnOwnersCommi
 LLMP_FUSED(kGdnOwnersCommitStep, "gdn_owners_commit_step", sizeof(GdnOwnersCommitStepParams), 5, 17,
            InferGdnOwnersCommitStep, ValidateGdnOwnersCommitStep, kFixed, kWhole, false,
            NoDecomposition, kNone, 0x2222, -1, -1)
+// DSA UE8M0 fp8_ds KV store: (kv_cache I8 [cell_bytes, C], k F32 [D, R],
+// v F32 [D, R], cells I64 [R]) -> 1-element F32 dummy (writes slot 0, mask 1).
+LLMP_FUSED(kDsaKvStoreFp8Ds, "dsa_kv_store_fp8_ds", sizeof(DsaKvStoreParams), 4, 4,
+           InferDsaKvStoreFp8Ds, ValidateDsaKvStoreFp8Ds, kFixed, kWhole, false, NoDecomposition,
+           kNone, 1, -1, -1)
+// DSA UE8M0 FP8 indexer K store: (idx_cache I8 [idim+4, C], idx_k F32 [idim, R],
+// cells I64 [R]) -> 1-element F32 dummy (writes slot 0, mask 1).
+LLMP_FUSED(kDsaIndexerStoreFp8, "dsa_indexer_store_fp8", sizeof(DsaIndexerStoreParams), 3, 3,
+           InferDsaIndexerStoreFp8, ValidateDsaIndexerStoreFp8, kFixed, kWhole, false,
+           NoDecomposition, kNone, 1, -1, -1)
+// DSA FP8 lightning indexer + deterministic radix top-K:
+// (idx_q F32 [idim, ih, R], idx_w F32 [ih, R], idx_cache I8 [idim+4, C],
+// positions I32 [R]) -> I32 [top_k, R].
+LLMP_FUSED(kDsaIndexerSelectFp8, "dsa_indexer_select_fp8", sizeof(DsaIndexerSelectParams), 4, 4,
+           InferDsaIndexerSelectFp8, ValidateDsaIndexerSelectFp8, kFixed, kWhole, false,
+           NoDecomposition, kNone, 0, -1, -1)
+// DSA causal MQA over packed fp8_ds KV cache:
+// (q F32 [D, H, R], kv_cache I8 [cell_bytes, C], positions I32 [R],
+// selected_indices? I32 [top_k, R]) -> F32 [D, H, R].
+LLMP_FUSED(kDsaSparseMqaFp8Ds, "dsa_sparse_mqa_fp8_ds", sizeof(DsaSparseMqaParams), 3, 4,
+           InferDsaSparseMqaFp8Ds, ValidateDsaSparseMqaFp8Ds, kFixed, kWhole, false,
+           NoDecomposition, kNone, 0, -1, -1)

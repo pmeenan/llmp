@@ -547,7 +547,194 @@ TEST(NemoChonkD2, IndexedPartPlanRoutesMistralMxfp4ToGgmlBlocks) {
   EXPECT_EQ(plan->outputs()[0].parts[0].bytes, kBlocks * import::kMxfp4GgmlBlockBytes);
 }
 
+TEST(NemoChonkD2, IndexedPartPlanStacksTwoMistralMxfp4ExpertsDeferred) {
+  constexpr std::uint64_t K = 64;
+  constexpr std::uint64_t N = 2;
+  constexpr std::uint64_t E = 2;
+  constexpr std::size_t kBlocks = (K / 32) * N;
+  constexpr std::size_t kCodeBytes = kBlocks * import::kMxfp4PackedBytesPerBlock;
+
+  import::Checkpoint ckpt;
+  ckpt.container = "safetensors";
+  ckpt.files.push_back({.path = "model-00001.safetensors", .bytes = E * (kCodeBytes + kBlocks)});
+
+  format::TensorFormat split_fmt{};
+  split_fmt.encoding = format::Encoding::kMxfp4;
+  split_fmt.layout = format::Layout::kSplit;
+  split_fmt.shape = ir::ShapeOf({K, N});
+
+  std::uint64_t off = 0;
+  for (std::uint64_t e = 0; e < E; ++e) {
+    import::Tensor codes_t{};
+    codes_t.name = "layers.0.experts." + std::to_string(e) + ".w1.weight";
+    codes_t.dtype = "U8";
+    codes_t.format = split_fmt;
+    codes_t.part = format::PartRole::kCodes;
+    codes_t.extent = {.file = 0, .offset = off, .bytes = kCodeBytes};
+    codes_t.mistral_mxfp4_packed = true;
+    codes_t.mistral_mxfp4_scale_extent =
+        import::Extent{.file = 0, .offset = off + kCodeBytes, .bytes = kBlocks};
+    off += kCodeBytes;
+
+    import::Tensor scales_t{};
+    scales_t.name = "layers.0.experts." + std::to_string(e) + ".w1.weight_scale";
+    scales_t.dtype = "U8";
+    scales_t.format = split_fmt;
+    scales_t.part = format::PartRole::kBlockScales;
+    scales_t.extent = {.file = 0, .offset = off, .bytes = kBlocks};
+    scales_t.mistral_mxfp4_packed = true;
+    off += kBlocks;
+
+    ckpt.tensors.push_back(std::move(codes_t));
+    ckpt.tensors.push_back(std::move(scales_t));
+  }
+
+  format::TensorFormat out_fmt = split_fmt;
+  out_fmt.layout = format::Layout::kGgmlBlocks;
+  out_fmt.shape = ir::ShapeOf({K, N, E});
+  out_fmt.stacked = 1;
+  const std::vector<import::TensorAssembly> outputs{{
+      .name = "blk.0.ffn_up_exps.weight",
+      .format = out_fmt,
+      .parts = {{.part = format::PartRole::kData,
+                 .kind = import::PartAssemblyKind::kMatrices,
+                 .sources = {0, 2}}},
+  }};
+  const std::vector<import::SourceDisposition> dispositions{
+      {import::SourceDispositionKind::kRouted, 0},
+      {import::SourceDispositionKind::kAuxiliary, 1},
+      {import::SourceDispositionKind::kRouted, 0},
+      {import::SourceDispositionKind::kAuxiliary, 1},
+  };
+  auto bound = import::IndexedPartPlan::Bound(ckpt, outputs);
+  ASSERT_TRUE(bound.has_value()) << bound.error().reason;
+  auto plan = import::IndexedPartPlan::Make(std::move(ckpt), outputs, dispositions, *bound);
+  ASSERT_TRUE(plan.has_value()) << plan.error().reason;
+  ASSERT_EQ(plan->outputs().size(), 1U);
+  EXPECT_EQ(plan->outputs()[0].format.layout, format::Layout::kGgmlBlocks);
+  EXPECT_EQ(plan->outputs()[0].format.encoding, format::Encoding::kMxfp4);
+  EXPECT_EQ(plan->outputs()[0].parts[0].bytes, E * kBlocks * import::kMxfp4GgmlBlockBytes);
+  ASSERT_EQ(plan->members().size(), 2U);
+  std::vector<std::byte> ws(plan->route_workspace_bytes());
+  for (std::size_t m = 0; m < 2; ++m) {
+    auto exec = plan->members()[m].route.Start(ws);
+    ASSERT_TRUE(exec.has_value()) << exec.error().reason;
+    EXPECT_TRUE(exec->needs_mistral_mxfp4_scales());
+    auto ok_scales =
+        std::make_shared<std::vector<std::uint8_t>>(kBlocks, static_cast<std::uint8_t>(127 + m));
+    ASSERT_TRUE(exec->SetMistralMxfp4Scales(ok_scales).has_value());
+    EXPECT_FALSE(exec->needs_mistral_mxfp4_scales());
+    exec->ClearMistralMxfp4Scales();
+    EXPECT_TRUE(exec->needs_mistral_mxfp4_scales());
+  }
+  // Verify Route::Consume deferred MXFP4 scale streaming across the 4096-block
+  // batch boundary (4095, 4096, and 4097 blocks).
+  for (const std::size_t n_blocks : {std::size_t{4095}, std::size_t{4096}, std::size_t{4097}}) {
+    const std::size_t code_bytes = n_blocks * import::kMxfp4PackedBytesPerBlock;
+    import::Checkpoint c2;
+    c2.container = "safetensors";
+    c2.files.push_back({.path = "m.safetensors", .bytes = code_bytes + n_blocks});
+    format::TensorFormat fmt2{};
+    fmt2.encoding = format::Encoding::kMxfp4;
+    fmt2.layout = format::Layout::kSplit;
+    fmt2.shape = ir::ShapeOf({32, static_cast<std::uint64_t>(n_blocks)});
+    import::Tensor ct{};
+    ct.name = "layers.0.experts.0.w1.weight";
+    ct.dtype = "U8";
+    ct.format = fmt2;
+    ct.part = format::PartRole::kCodes;
+    ct.extent = {.file = 0, .offset = 0, .bytes = code_bytes};
+    ct.mistral_mxfp4_packed = true;
+    ct.mistral_mxfp4_scale_extent =
+        import::Extent{.file = 0, .offset = code_bytes, .bytes = n_blocks};
+    import::Tensor st{};
+    st.name = "layers.0.experts.0.w1.weight_scale";
+    st.dtype = "U8";
+    st.format = fmt2;
+    st.part = format::PartRole::kBlockScales;
+    st.extent = {.file = 0, .offset = code_bytes, .bytes = n_blocks};
+    st.mistral_mxfp4_packed = true;
+    c2.tensors.push_back(std::move(ct));
+    c2.tensors.push_back(std::move(st));
+    format::TensorFormat out2 = fmt2;
+    out2.layout = format::Layout::kGgmlBlocks;
+    const std::vector<import::TensorAssembly> outs2{{
+        .name = "blk.0.ffn_up_exps.0.weight",
+        .format = out2,
+        .parts = {{.part = format::PartRole::kData,
+                   .kind = import::PartAssemblyKind::kCopy,
+                   .sources = {0}}},
+    }};
+    const std::vector<import::SourceDisposition> disps2{
+        {import::SourceDispositionKind::kRouted, 0},
+        {import::SourceDispositionKind::kAuxiliary, 1},
+    };
+    auto b2 = import::IndexedPartPlan::Bound(c2, outs2);
+    ASSERT_TRUE(b2.has_value()) << b2.error().reason;
+    auto p2 = import::IndexedPartPlan::Make(std::move(c2), outs2, disps2, *b2);
+    ASSERT_TRUE(p2.has_value()) << p2.error().reason;
+    std::vector<std::byte> ws2(p2->route_workspace_bytes());
+    auto ex2 = p2->members()[0].route.Start(ws2);
+    ASSERT_TRUE(ex2.has_value()) << ex2.error().reason;
+    auto sc = std::make_shared<std::vector<std::uint8_t>>(n_blocks);
+    for (std::size_t b = 0; b < n_blocks; ++b) (*sc)[b] = static_cast<std::uint8_t>(100 + (b % 50));
+    ASSERT_TRUE(ex2->SetMistralMxfp4Scales(sc).has_value());
+    std::vector<std::byte> src_bytes(code_bytes);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+      for (std::size_t i = 0; i < import::kMxfp4PackedBytesPerBlock; ++i) {
+        src_bytes[(b * import::kMxfp4PackedBytesPerBlock) + i] =
+            std::byte{static_cast<std::uint8_t>((b * 7 + i * 3) & 0xFFU)};
+      }
+    }
+    std::vector<std::byte> dst_bytes(n_blocks * import::kMxfp4GgmlBlockBytes);
+    auto sink = [&](std::uint64_t off,
+                    std::span<const std::byte> chunk) -> std::expected<void, import::Error> {
+      EXPECT_LE(off + chunk.size(), dst_bytes.size());
+      std::memcpy(dst_bytes.data() + off, chunk.data(), chunk.size());
+      return {};
+    };
+    ASSERT_TRUE(ex2->Consume(0, src_bytes, sink).has_value());
+    ASSERT_TRUE(ex2->Finish().has_value());
+    for (const std::size_t b : {std::size_t{0}, n_blocks / 2, n_blocks - 1}) {
+      std::array<std::byte, import::kMxfp4GgmlBlockBytes> want_blk{};
+      import::PackMxfp4Block(std::span<const std::byte, import::kMxfp4PackedBytesPerBlock>(
+                                 src_bytes.data() + (b * import::kMxfp4PackedBytesPerBlock),
+                                 import::kMxfp4PackedBytesPerBlock),
+                             (*sc)[b], want_blk);
+      EXPECT_EQ(std::memcmp(dst_bytes.data() + (b * import::kMxfp4GgmlBlockBytes), want_blk.data(),
+                            import::kMxfp4GgmlBlockBytes),
+                0)
+          << "packed block mismatch at n_blocks=" << n_blocks << " b=" << b;
+    }
+  }
+}
+
 // --------------------------------------------------- GDP Householder-3
+
+TEST(NemoChonkD2, GdpSeparateL2NormEps) {
+  const ComponentDef* gdn_def = Find("attention.gdn", 1);
+  ASSERT_NE(gdn_def, nullptr);
+  auto make_inst = [&](double l2_eps) {
+    auto p = ReadParams(*gdn_def, {{"output_gate", "silu"},
+                                   {"placement", "none"},
+                                   {"eps", 1e-5},
+                                   {"l2_norm_eps", l2_eps},
+                                   {"k_heads", std::int64_t{1}},
+                                   {"v_heads", std::int64_t{1}},
+                                   {"head_dim", std::int64_t{4}},
+                                   {"v_head_dim", std::int64_t{4}},
+                                   {"num_householder", std::int64_t{1}},
+                                   {"norm_before_gate", false},
+                                   {"a_log", true},
+                                   {"conv", std::int64_t{2}}});
+    EXPECT_TRUE(p.has_value());
+    return *p;
+  };
+  const auto p_default = make_inst(1e-5);
+  const auto p_gdp = make_inst(1e-6);
+  EXPECT_DOUBLE_EQ(p_default.Real("l2_norm_eps"), 1e-5);
+  EXPECT_DOUBLE_EQ(p_gdp.Real("l2_norm_eps"), 1e-6);
+}
 
 TEST(NemoChonkD2, GdpNanoStateFootprintAndDefaults) {
   const ComponentDef* gdn_def = Find("attention.gdn", 1);
@@ -735,6 +922,46 @@ TEST(NemoChonkD2, GdpHouseholder3NormAfterGateAndSingleDecay) {
       EXPECT_NEAR(after.state[0][1][i], S[i], 1e-6);
     }
   }
+  // Also verify split_qkv=true Emit & kHeadRoles covers kQ/kK/kV/kQConv/kKConv/kVConv.
+  {
+    StageFacts sp_stage{.width = W};
+    auto p_split = ReadParams(*gdn_def, {{"output_gate", "silu"},
+                                         {"placement", "none"},
+                                         {"eps", 1e-5},
+                                         {"k_heads", static_cast<std::int64_t>(HK)},
+                                         {"v_heads", static_cast<std::int64_t>(HV)},
+                                         {"head_dim", static_cast<std::int64_t>(DK)},
+                                         {"v_head_dim", static_cast<std::int64_t>(DV)},
+                                         {"num_householder", static_cast<std::int64_t>(HH)},
+                                         {"norm_before_gate", false},
+                                         {"a_log", true},
+                                         {"split_qkv", true},
+                                         {"conv", static_cast<std::int64_t>(K)}});
+    ASSERT_TRUE(p_split.has_value()) << p_split.error();
+    Instance sp_in{.def = gdn_def, .params = *p_split, .stage = sp_stage, .site = Site::kLayer};
+    auto sp_shapes = gdn_def->shapes(sp_in);
+    ASSERT_TRUE(sp_shapes.has_value()) << sp_shapes.error();
+    ASSERT_FALSE(gdn_def->splits.empty());
+    for (const auto& r : *sp_shapes) {
+      const bool covered = std::ranges::any_of(
+          gdn_def->splits[0].weights, [&](const RoleSplit& rs) { return rs.role == r.role; });
+      EXPECT_TRUE(covered) << "role " << r.role << " missing from kHeadRoles";
+    }
+    const format::TensorFormat dummy = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1}));
+    std::vector<format::TensorFormat> fmts(gdn_def->roles.size(), dummy);
+    for (const auto& r : *sp_shapes) {
+      format::Shape sh;
+      sh.rank = r.rank;
+      for (std::uint8_t d = 0; d < r.rank; ++d) sh.ne[d] = r.ne[d];
+      fmts[r.role] = ir::Dense(format::Encoding::kF32, sh);
+    }
+    const planner::StepShape st_shape{
+        .segments = {{.slot = 0, .rows = 2, .past = 0, .read_cells = 0, .outputs = 2}}};
+    const std::array<std::uint64_t, 2> st_cells{1, 1};
+    auto built_split = BuildComponent(sp_in, st_shape, fmts, st_cells);
+    ASSERT_TRUE(built_split.has_value()) << built_split.error();
+    EXPECT_TRUE(built_split->stream_out.valid());
+  }
 }
 
 // --------------------------------------------------- DSA sparse MQA
@@ -802,8 +1029,8 @@ TEST(NemoChonkD2, DsaStateBytesAffineLnAndUe8m0Ceiling) {
     };
     const std::array<std::uint64_t, 2> cells2{256, 256};
     const std::array<std::uint64_t, 3> cells3{256, 256, 256};
-    EXPECT_FALSE(BuildComponent(trunk_in, s_shape, dsa_fmts(trunk_in), cells2).has_value());
-    EXPECT_FALSE(BuildComponent(mtp_in, s_shape, dsa_fmts(mtp_in), cells3).has_value());
+    EXPECT_TRUE(BuildComponent(trunk_in, s_shape, dsa_fmts(trunk_in), cells2).has_value());
+    EXPECT_TRUE(BuildComponent(mtp_in, s_shape, dsa_fmts(mtp_in), cells3).has_value());
 
     StageFacts f16_stage{.width = 64, .context = 4096};
     auto p_f16 = ReadParams(*dsa_def, {{"heads", std::int64_t{4}},
@@ -841,6 +1068,138 @@ TEST(NemoChonkD2, DsaStateBytesAffineLnAndUe8m0Ceiling) {
     ASSERT_TRUE(d_ok.has_value()) << d_ok.error();
     auto s_ok = BuildComponent(f16_in, sparse_step, dsa_fmts(f16_in), cells16);
     ASSERT_TRUE(s_ok.has_value()) << s_ok.error();
+  }
+
+  // Verify DsaEmit for uncompressed bf16/f16 crossing position 2048 uses
+  // kSelectedMask (NOT kCacheStore), fp8_ds stores emit 1-element F32 dummies,
+  // and sharing="shared" validates producer presence & ordering even when read <= top_k.
+  {
+    const auto dsa_fmts = [&](const Instance& inst) {
+      const format::TensorFormat dummy = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1}));
+      std::vector<format::TensorFormat> fmts(inst.def->roles.size(), dummy);
+      for (const auto& r : *inst.def->shapes(inst)) {
+        format::Shape sh;
+        sh.rank = r.rank;
+        for (std::uint8_t d = 0; d < r.rank; ++d) sh.ne[d] = r.ne[d];
+        fmts[r.role] = ir::Dense(format::Encoding::kBF16, sh);
+      }
+      return fmts;
+    };
+
+    // MTP bf16 crossing position 2048 -> must use kSelectedMask, NOT kCacheStore on mask!
+    StageFacts mtp_stage{.width = 64, .context = 4096};
+    auto p_mtp_2k = ReadParams(*dsa_def, {{"heads", std::int64_t{4}},
+                                          {"kv_heads", std::int64_t{1}},
+                                          {"head_dim", std::int64_t{32}},
+                                          {"indexer_heads", std::int64_t{2}},
+                                          {"index_dim", std::int64_t{32}},
+                                          {"top_k", std::int64_t{2048}},
+                                          {"kv_encoding", "bf16"},
+                                          {"fp8_indexer", false},
+                                          {"sharing", "full"},
+                                          {"placement", "pre"},
+                                          {"shortcut", true}});
+    ASSERT_TRUE(p_mtp_2k.has_value()) << p_mtp_2k.error();
+    Instance mtp_2k_in{
+        .def = dsa_def, .params = *p_mtp_2k, .stage = mtp_stage, .site = Site::kLayer};
+    const planner::StepShape cross_2k{
+        .segments = {{.slot = 0, .rows = 4, .past = 2046, .read_cells = 2052, .outputs = 4}}};
+    const std::array<std::uint64_t, 3> cells_2k{4096, 4096, 4096};
+    auto built_2k = BuildComponent(mtp_2k_in, cross_2k, dsa_fmts(mtp_2k_in), cells_2k);
+    ASSERT_TRUE(built_2k.has_value()) << built_2k.error();
+    EXPECT_TRUE(built_2k->carry_out.valid());
+    const auto sel_masks =
+        std::ranges::count_if(built_2k->step.graph.nodes(),
+                              [](const ir::Node& n) { return n.key.op == ir::Op::kSelectedMask; });
+    EXPECT_EQ(sel_masks, 1);
+
+    // State-only (!stream_needed) with placement="pre" + shortcut=true:
+    // BuildComponent skips carry when outputs=0; direct Emit with
+    // stream_needed=false, carry_needed=true returns raw f.stream (NOT pre-normed x)
+    // and preserves carry!
+    const planner::StepShape no_out_2k{
+        .segments = {{.slot = 0, .rows = 2, .past = 0, .read_cells = 256, .outputs = 0}}};
+    auto built_no_out = BuildComponent(mtp_2k_in, no_out_2k, dsa_fmts(mtp_2k_in), cells_2k);
+    ASSERT_TRUE(built_no_out.has_value()) << built_no_out.error();
+    EXPECT_FALSE(built_no_out->stream_out.valid());
+    EXPECT_FALSE(built_no_out->carry_out.valid());
+    {
+      ir::Builder db;
+      StepContext dctx(db, {{.rows = 2, .outputs = 0}}, false);
+      const ir::TensorId raw_stream =
+          db.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({64, 2})), "stream");
+      std::vector<ir::TensorId> st_ids{
+          db.State(ir::Dense(format::Encoding::kBF16, ir::ShapeOf({32, 256})),
+                   ir::StateRef{.tensor = 0}, "k"),
+          db.State(ir::Dense(format::Encoding::kBF16, ir::ShapeOf({32, 256})),
+                   ir::StateRef{.tensor = 1}, "v"),
+          db.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({32, 256})),
+                   ir::StateRef{.tensor = 2}, "idx"),
+      };
+      const auto fmts_no = dsa_fmts(mtp_2k_in);
+      Fragment frag{.b = db,
+                    .instance = mtp_2k_in,
+                    .step = dctx,
+                    .stream = raw_stream,
+                    .weight =
+                        [&](std::uint16_t role) {
+                          return db.Weight(fmts_no[role], ir::WeightRef{.role = role});
+                        },
+                    .state = st_ids,
+                    .state_tensors = st_ids.size(),
+                    .stream_needed = false,
+                    .carry_needed = true};
+      auto direct = dsa_def->emit(frag);
+      ASSERT_TRUE(direct.has_value()) << direct.error();
+      EXPECT_EQ(direct->stream, raw_stream);
+      EXPECT_TRUE(direct->carry.valid());
+    }
+
+    // fp8_ds store outputs are 1-element F32 dummies; select/mqa receive read_cells=256 (not 4096).
+    StageFacts fp8_stage{.width = 64, .context = 4096};
+    auto p_fp8_s = ReadParams(*dsa_def, {{"heads", std::int64_t{2}},
+                                         {"kv_heads", std::int64_t{1}},
+                                         {"head_dim", std::int64_t{128}},
+                                         {"indexer_heads", std::int64_t{2}},
+                                         {"index_dim", std::int64_t{128}},
+                                         {"top_k", std::int64_t{2}},
+                                         {"kv_encoding", "fp8_ds"},
+                                         {"fp8_indexer", true},
+                                         {"sharing", "full"}});
+    ASSERT_TRUE(p_fp8_s.has_value()) << p_fp8_s.error();
+    Instance fp8_in{.def = dsa_def, .params = *p_fp8_s, .stage = fp8_stage, .site = Site::kLayer};
+    const planner::StepShape s256{
+        .segments = {{.slot = 0, .rows = 2, .past = 10, .read_cells = 256, .outputs = 2}}};
+    const std::array<std::uint64_t, 2> cells4k{4096, 4096};
+    auto built_fp8 = BuildComponent(fp8_in, s256, dsa_fmts(fp8_in), cells4k);
+    ASSERT_TRUE(built_fp8.has_value()) << built_fp8.error();
+    for (const ir::Node& n : built_fp8->step.graph.nodes()) {
+      if (n.key.op == ir::Op::kFused && (n.key.fused == ir::FusedKind::kDsaKvStoreFp8Ds ||
+                                         n.key.fused == ir::FusedKind::kDsaIndexerStoreFp8)) {
+        const ir::TensorDesc& out_d = built_fp8->step.graph.tensor(n.out[0]);
+        EXPECT_EQ(out_d.format.encoding, format::Encoding::kF32);
+        EXPECT_EQ(out_d.ne(0), 1ULL);
+      }
+      if (n.key.op == ir::Op::kFused && n.key.fused == ir::FusedKind::kDsaIndexerSelectFp8) {
+        EXPECT_EQ(n.Params<ir::DsaIndexerSelectParams>().read_cells, 256U);
+      }
+      if (n.key.op == ir::Op::kFused && n.key.fused == ir::FusedKind::kDsaSparseMqaFp8Ds) {
+        EXPECT_EQ(n.Params<ir::DsaSparseMqaParams>().read_cells, 256U);
+      }
+    }
+
+    // StepContext::SharedIndex enforces producer presence & layer order even when read <= top_k.
+    ir::Builder sb;
+    StepContext ctx(sb, {{.rows = 2, .outputs = 2}}, false);
+    EXPECT_FALSE(ctx.SharedIndex(0, "dsa", 16, 2048, 2, /*consumer_layer=*/5).has_value());
+    ctx.PublishSharedIndex(0, "dsa", ir::TensorId{}, 16, 2048, 2, /*producer_layer=*/5);
+    EXPECT_FALSE(ctx.SharedIndex(0, "dsa", 16, 2048, 2, /*consumer_layer=*/5).has_value());
+    EXPECT_FALSE(ctx.SharedIndex(0, "dsa", 16, 2048, 2, /*consumer_layer=*/4).has_value());
+    EXPECT_TRUE(ctx.SharedIndex(0, "dsa", 16, 2048, 2, /*consumer_layer=*/12).has_value());
+    EXPECT_FALSE(ctx.SharedIndex(0, "dsa", 16, 2048, 1, /*consumer_layer=*/12).has_value());
+    // When read > top_k, invalid indices must be refused.
+    ctx.PublishSharedIndex(0, "dsa", ir::TensorId{}, 4096, 2048, 2, /*producer_layer=*/5);
+    EXPECT_FALSE(ctx.SharedIndex(0, "dsa", 4096, 2048, 2, /*consumer_layer=*/12).has_value());
   }
 
   // sharing="shared" refuses honestly when side-channel absent.

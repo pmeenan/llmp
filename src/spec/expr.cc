@@ -379,11 +379,30 @@ class Evaluator {
       case ExprKind::kPerLayer: {
         const auto ints = Ints(v);
         const auto reals = Reals(v);
-        if (!ints && !reals) return std::move(v);
-        const auto size = ints ? ints->size() : reals->size();
+        const auto* text = std::get_if<std::string>(&v);
+        if (!ints && !reals && text == nullptr) return std::move(v);
         const auto layer = env_.Index("layer");
         const auto layers = env_.Index("layers");
         if (!layer || !layers || *layer >= *layers) return Bad("per-layer value outside a layer");
+        if (text != nullptr) {
+          std::vector<std::string_view> parts;
+          std::size_t pos = 0;
+          while (true) {
+            const std::size_t comma = text->find(',', pos);
+            if (comma == std::string::npos) {
+              parts.push_back(std::string_view(*text).substr(pos));
+              break;
+            }
+            parts.push_back(std::string_view(*text).substr(pos, comma - pos));
+            pos = comma + 1;
+          }
+          if (parts.size() != *layers) {
+            return Bad(
+                std::format("a comma list of {} values for {} layers", parts.size(), *layers));
+          }
+          return Value(std::string(parts[*layer]));
+        }
+        const auto size = ints ? ints->size() : reals->size();
         std::uint64_t index = *layer;
         if (size != *layers) {
           const auto trailing = env_.Index("trailing_layers");

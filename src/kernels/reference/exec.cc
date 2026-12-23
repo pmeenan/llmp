@@ -1172,8 +1172,8 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           for (std::uint64_t c = 0; c < cells; ++c) {
             const std::int64_t owner_c = (*c_tags)[(2 * c) + 0];
             const std::int64_t q_c = (*c_tags)[(2 * c) + 1];
-            const bool seen = (owner_r >= 0) && (owner_r == owner_c) &&
-                              (q_r == -2 || q_c < 0 || q_r == q_c);
+            const bool seen =
+                (owner_r >= 0) && (owner_r == owner_c) && (q_r == -2 || q_c < 0 || q_r == q_c);
             r[Ix(on, c, row, 0, 0)] = seen ? 0.0 : -inf;
           }
         }
@@ -2569,13 +2569,22 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           if (rp < static_cast<std::int64_t>(p.orig_ctx)) continue;
           const double bucket =
               std::floor(static_cast<double>(rp) / static_cast<double>(p.orig_ctx));
-          const double scale =
-              1.0 + (static_cast<double>(p.beta) * std::log1p(bucket));
+          const double scale = 1.0 + (static_cast<double>(p.beta) * std::log1p(bucket));
           for (std::uint64_t i = 0; i < row_elems; ++i) {
             result[(r * row_elems) + i] *= scale;
           }
         }
         return Store(out, result);
+      }
+      if (node.key.fused == ir::FusedKind::kDsaKvStoreFp8Ds ||
+          node.key.fused == ir::FusedKind::kDsaIndexerStoreFp8 ||
+          node.key.fused == ir::FusedKind::kDsaIndexerSelectFp8 ||
+          node.key.fused == ir::FusedKind::kDsaSparseMqaFp8Ds) {
+        // Quantized DSA FP8 byte caches use packed E4M3FN + F32 UE8M0 ceiling
+        // scales inside opaque byte buffers (verified against DsaReference in
+        // nemochonk_d2_gpu_test and executed directly via dsa_ops.cu on CUDA).
+        return Fail(ExecError::kUnsupported,
+                    "reference executor does not execute packed fp8_ds/fp8_indexer DSA fused ops");
       }
       if (node.key.fused == ir::FusedKind::kStatelessAttention) {
         LLMP_LOAD(q, node.src[0]);

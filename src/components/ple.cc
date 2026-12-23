@@ -838,10 +838,10 @@ std::expected<FragmentOut, std::string> EngramEmit(Fragment& f) {
   const format::Shape val_sh = Shape({w, 1, rows});
   const ir::TensorId value = b.View(
       kv, val_sh, {kvd.nb[0], kvd.nb[0] * w, kvd.nb[1], kvd.nb[1] * rows}, kvd.nb[0] * hc * w);
-  const ir::TensorId v3 = b.Repeat(value, Shape({w, hc, rows}));
+  const ir::TensorId v3 = b.Repeat(b.Cont(value), Shape({w, hc, rows}));
 
   const ir::TensorId h_norm = b.RmsNorm(b.Reshape(f.residual, Shape({w, hc, rows})), eps);
-  const ir::TensorId k_norm = b.RmsNorm(key, eps);
+  const ir::TensorId k_norm = b.RmsNorm(b.Cont(key), eps);
   const ir::TensorId qw = b.Reshape(parameters.Get(kEngramQ), Shape({w, hc, 1}));
   const ir::TensorId kw = b.Reshape(parameters.Get(kEngramK), Shape({w, hc, 1}));
   const ir::TensorId wt = b.Mul(qw, kw);

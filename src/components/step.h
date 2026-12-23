@@ -682,6 +682,24 @@ class StepContext {
   // The Hadamard matrix of `n`, F32 [n, n] (a constant).
   ir::TensorId Hadamard(std::uint64_t n);
 
+  // I32 [top_k, rows] top-K index side-channel shared across DSA layers
+  // (e.g. Mistral 5 Flash `sharing="shared"` reusing preceding `"full"` layer).
+  struct SharedIndexEntry {
+    ir::TensorId indices{};
+    std::uint64_t read_cells = 0;
+    std::uint64_t top_k = 0;
+    std::uint64_t rows = 0;
+    std::uint32_t producer_layer = 0;
+  };
+  void PublishSharedIndex(std::size_t segment, std::string_view key, ir::TensorId indices,
+                          std::uint64_t read_cells, std::uint64_t top_k, std::uint64_t rows,
+                          std::uint32_t producer_layer);
+  std::expected<SharedIndexEntry, std::string> SharedIndex(std::size_t segment,
+                                                           std::string_view key,
+                                                           std::uint64_t read_cells,
+                                                           std::uint64_t top_k, std::uint64_t rows,
+                                                           std::uint32_t consumer_layer) const;
+
   std::vector<StepInput> TakeInputs() { return std::move(inputs_); }
 
  private:
@@ -729,6 +747,7 @@ class StepContext {
   std::map<std::uint64_t, ir::TensorId> hadamard_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t>, ir::TensorId> block_cells_;
   std::map<std::uint8_t, ir::TensorId> save_rows_;  // by segment
+  std::map<std::pair<std::size_t, std::string>, SharedIndexEntry> shared_indices_;
   std::vector<StepInput> inputs_;
   std::vector<CommitSave> saves_;
   std::vector<ir::TensorId> owner_products_;

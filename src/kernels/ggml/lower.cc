@@ -9891,6 +9891,14 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kL2ClipName;
     case FusedKind::kLlama4QueryScale:
       return Selected(id) == kLlama4QueryScaleName;
+    case FusedKind::kDsaKvStoreFp8Ds:
+      return Selected(id) == kDsaKvStoreFp8DsName;
+    case FusedKind::kDsaIndexerStoreFp8:
+      return Selected(id) == kDsaIndexerStoreFp8Name;
+    case FusedKind::kDsaIndexerSelectFp8:
+      return Selected(id) == kDsaIndexerSelectFp8Name;
+    case FusedKind::kDsaSparseMqaFp8Ds:
+      return Selected(id) == kDsaSparseMqaFp8DsName;
     case FusedKind::kRelu2:
       return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
@@ -11985,6 +11993,49 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kDsaKvStoreFp8Ds: {
+      const auto p = n.Params<ir::DsaKvStoreParams>();
+      ggml_tensor* t = DsaKvStoreFp8Ds(c_, src(0), src(1), src(2), src(3), p.head_dim);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dsa kv store fp8_ds"); !valid) return valid;
+      Node(t, id);
+      stores_[src(0)] = t;
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kDsaIndexerStoreFp8: {
+      const auto p = n.Params<ir::DsaIndexerStoreParams>();
+      ggml_tensor* t = DsaIndexerStoreFp8(c_, src(0), src(1), src(2), p.index_dim);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dsa indexer store fp8"); !valid) {
+        return valid;
+      }
+      Node(t, id);
+      stores_[src(0)] = t;
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kDsaIndexerSelectFp8: {
+      const auto p = n.Params<ir::DsaIndexerSelectParams>();
+      ggml_tensor* t = DsaIndexerSelectFp8(c_, src(0), src(1), src(2), src(3), p.index_dim,
+                                           p.indexer_heads, p.top_k, p.read_cells);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dsa indexer select fp8"); !valid) {
+        return valid;
+      }
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kDsaSparseMqaFp8Ds: {
+      const auto p = n.Params<ir::DsaSparseMqaParams>();
+      ggml_tensor* sel = n.nsrc >= 4 && n.src[3].valid() ? src(3) : nullptr;
+      ggml_tensor* t = DsaSparseMqaFp8Ds(c_, src(0), src(1), src(2), sel, p.heads, p.head_dim,
+                                         p.top_k, p.read_cells);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dsa sparse mqa fp8_ds"); !valid) {
+        return valid;
+      }
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kRelu2: {
       ggml_tensor* t = Relu2(c_, src(0));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "relu2"); !valid) return valid;
@@ -13394,6 +13445,18 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kLlama4QueryScale:
             valid = CheckLlama4QueryScale(node);
+            break;
+          case LlmpOp::kDsaKvStoreFp8Ds:
+            valid = CheckDsaKvStoreFp8Ds(node);
+            break;
+          case LlmpOp::kDsaIndexerStoreFp8:
+            valid = CheckDsaIndexerStoreFp8(node);
+            break;
+          case LlmpOp::kDsaIndexerSelectFp8:
+            valid = CheckDsaIndexerSelectFp8(node);
+            break;
+          case LlmpOp::kDsaSparseMqaFp8Ds:
+            valid = CheckDsaSparseMqaFp8Ds(node);
             break;
           case LlmpOp::kRelu2:
             valid = CheckRelu2(node);

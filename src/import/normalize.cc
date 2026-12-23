@@ -2569,8 +2569,37 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                                             std::numeric_limits<std::uint32_t>::max());
       std::vector<Tensor> kept;
       std::vector<SourceDisposition> dispositions;
+      std::vector<bool> keep_companion(input.tensors.size(), false);
+      std::map<std::string_view, std::size_t> mistral_companion_idx;
       for (std::uint32_t ti = 0; ti < input.tensors.size(); ++ti) {
         if (assembled->dispositions[ti].kind == SourceDispositionKind::kAuxiliary) continue;
+        const auto& t = plan.source_.tensors[ti];
+        if (!((t.mistral_bf16_mxfp8 || t.mistral_mxfp4_packed) &&
+              t.part == format::PartRole::kCodes))
+          continue;
+        if (mistral_companion_idx.empty()) {
+          for (std::size_t si = 0; si < input.tensors.size(); ++si) {
+            const auto& st = plan.source_.tensors[si];
+            if ((st.mistral_bf16_mxfp8 || st.mistral_mxfp4_packed) &&
+                st.part == format::PartRole::kBlockScales) {
+              mistral_companion_idx.emplace(st.name, si);
+            }
+          }
+        }
+        constexpr std::string_view kWeightSuffix = ".weight";
+        if (!t.name.ends_with(kWeightSuffix)) continue;
+        const std::string companion_name =
+            t.name.substr(0, t.name.size() - kWeightSuffix.size()) +
+            (t.mistral_bf16_mxfp8 ? ".qscale_weight" : ".weight_scale");
+        if (const auto it = mistral_companion_idx.find(companion_name);
+            it != mistral_companion_idx.end()) {
+          keep_companion[it->second] = true;
+        }
+      }
+      for (std::uint32_t ti = 0; ti < input.tensors.size(); ++ti) {
+        if (assembled->dispositions[ti].kind == SourceDispositionKind::kAuxiliary &&
+            !keep_companion[ti])
+          continue;
         tensor_ids[ti] = static_cast<std::uint32_t>(kept.size());
         kept.push_back(std::move(plan.source_.tensors[ti]));
         dispositions.push_back(assembled->dispositions[ti]);
@@ -2966,11 +2995,13 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       plan.source_.tensors[ti].mistral_qscales = std::move(words);
     }
   }
-  // Mistral 5 / NemoChonk packed MXFP4 routed experts: load and validate the
-  // companion `.weight_scale` E8M0 bytes during planning so PackMxfp4Block can
-  // pack each 32-element block into Layout::kGgmlBlocks during routing.
+  // Mistral 5 / NemoChonk packed MXFP4 routed experts: validate the companion
+  // `.weight_scale` E8M0 bytes during planning using one reusable buffer, and
+  // record `mistral_mxfp4_scale_extent` so writer.cc streams each expert's
+  // scales lazily instead of holding all 29,696 scale tensors (~2.9 GB) in RAM.
   {
     std::map<std::string_view, std::size_t> mistral_exp_scales;
+    std::vector<std::byte> raw;
     for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
       const auto& t = plan.source_.tensors[ti];
       if (!t.mistral_mxfp4_packed || t.part != format::PartRole::kCodes) continue;
@@ -3004,19 +3035,16 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         return Bad("Mistral MXFP4 expert .weight_scale geometry or dtype disagrees with .weight",
                    ItemKind::kTensor, static_cast<std::uint32_t>(it->second), Rule::kQuantization);
       }
-      std::vector<std::byte> raw(static_cast<std::size_t>(st.extent.bytes));
+      raw.resize(static_cast<std::size_t>(st.extent.bytes));
       if (auto read = input.Read(st.extent, 0, raw); !read) return std::unexpected(read.error());
-      auto scales = std::make_shared<std::vector<std::uint8_t>>(raw.size());
       for (std::size_t b = 0; b < raw.size(); ++b) {
-        const std::uint8_t e8m0 = std::to_integer<std::uint8_t>(raw[b]);
-        if (e8m0 == 0xFFU) {
+        if (std::to_integer<std::uint8_t>(raw[b]) == 0xFFU) {
           return Bad("Mistral MXFP4 expert .weight_scale contains NaN E8M0 (0xFF)",
                      ItemKind::kTensor, static_cast<std::uint32_t>(it->second),
                      Rule::kQuantization);
         }
-        (*scales)[b] = e8m0;
       }
-      plan.source_.tensors[ti].mistral_mxfp4_scales = std::move(scales);
+      plan.source_.tensors[ti].mistral_mxfp4_scale_extent = st.extent;
     }
   }
   // compressed-tensors' weight_shape companions: the logical [N, K] of the

@@ -544,6 +544,14 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
         random(input.tensor == graph->carry2_in ? io.carry2 : io.carry, 1.0F);
         continue;
       case InputKind::kSide:
+        if (input.tensor == graph->image_mask_in) {
+          const std::uint64_t n = ir::Elements(graph->step.graph.tensor(input.tensor).shape());
+          std::vector<float> mask(static_cast<std::size_t>(n), 0.0F);
+          for (std::size_t i = 0; i < mask.size(); ++i) mask[i] = (i % 2 == 1) ? 1.0F : 0.0F;
+          ASSERT_TRUE(exec->BindValues(input.tensor, mask));
+          io.image_mask.assign(mask.begin(), mask.end());
+          continue;
+        }
         random(io.side, 1.0F);
         continue;
       case InputKind::kFeatures:

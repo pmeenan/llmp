@@ -101,6 +101,14 @@ constexpr std::array kParams{
               .least = 0,
               .most = 1024,
               .fallback = 0},
+    // Optional L2-norm epsilon for q and k (0: fall back to `eps`).
+    // Mistral 5 / NemoChonk GDP uses 1e-6 for q/k L2-norm and norm_eps=1e-5 for o_norm.
+    ParamSpec{.name = "l2_norm_eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 0.0},
     // Number of sequential Householder rank-1 delta updates per token (1: GDN; 3: GDP).
     ParamSpec{.name = "num_householder",
               .type = ParamType::kInt,
@@ -117,6 +125,13 @@ constexpr std::array kParams{
               .fallback = 1.0},
     // Source logarithmic A: compute -exp(A_log) in transient graph storage.
     ParamSpec{.name = "a_log",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    // Separate q/k/v projections and q_conv/k_conv/v_conv weights (Mistral 5 GDP).
+    ParamSpec{.name = "split_qkv",
               .type = ParamType::kBool,
               .required = false,
               .least = 0,
@@ -142,6 +157,12 @@ enum : std::uint16_t {
   kOutput,
   kInputNorm,
   kPostNorm,
+  kQ,
+  kK,
+  kV,
+  kQConv,
+  kKConv,
+  kVConv,
 };
 // The checkpoint convention groups value heads by key head; the
 // gdn.value_heads_tiled fold tiles them, which the importer applies where it
@@ -199,12 +220,19 @@ constexpr std::array kRoles{
                .encodings = kNormEncodings,
                .f32_read = true,
                .derived = kZeroCenteredNorm},
+    WeightRole{.name = "q"},
+    WeightRole{.name = "k"},
+    WeightRole{.name = "v"},
+    WeightRole{.name = "q_conv", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "k_conv", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "v_conv", .encodings = kNormEncodings, .f32_read = true},
 };
 
 struct Dims {
   std::uint64_t width, hk, hv, d, dv, hh, conv;
-  float eps;
+  float eps, l2_norm_eps;
   bool norm_before_gate;
+  bool split_qkv;
   std::string_view placement;
   format::Encoding state;  // the recurrent state's stored encoding (F32, F16, or Q16_0)
   std::uint64_t state_cell_bytes() const {
@@ -243,7 +271,9 @@ Dims DimsOf(const Instance& in) {
           .hh = hh,
           .conv = static_cast<std::uint64_t>(p.Int("conv")),
           .eps = F32(p.Real("eps")),
+          .l2_norm_eps = F32(p.Real("l2_norm_eps") > 0.0 ? p.Real("l2_norm_eps") : p.Real("eps")),
           .norm_before_gate = p.Flag("norm_before_gate"),
+          .split_qkv = p.Flag("split_qkv"),
           .placement = p.Name("placement"),
           .state = state};
 }
@@ -358,15 +388,25 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     }
   }
   const std::uint64_t w = d.width;
-  std::vector<RoleShape> out{Role(kQkv, {w, d.channels()}),
-                             Role(kGate, {w, d.hv * d.dv}),
-                             Role(kBeta, {w, d.beta_width()}),
-                             Role(kAlpha, {w, d.hv}),
-                             Role(kDtBias, {d.hv}),
-                             Role(kA, {d.hv}),
-                             Role(kConv, {d.conv, d.channels()}),
-                             Role(kNorm, {d.is_standard() ? d.d : (d.hv * d.dv)}),
-                             Role(kOutput, {d.hv * d.dv, w})};
+  std::vector<RoleShape> out;
+  if (d.split_qkv) {
+    out.push_back(Role(kQ, {w, d.qk_channels()}));
+    out.push_back(Role(kK, {w, d.k_hh_channels()}));
+    out.push_back(Role(kV, {w, d.v_hh_channels()}));
+    out.push_back(Role(kQConv, {d.conv, d.qk_channels()}));
+    out.push_back(Role(kKConv, {d.conv, d.k_hh_channels()}));
+    out.push_back(Role(kVConv, {d.conv, d.v_hh_channels()}));
+  } else {
+    out.push_back(Role(kQkv, {w, d.channels()}));
+    out.push_back(Role(kConv, {d.conv, d.channels()}));
+  }
+  out.push_back(Role(kGate, {w, d.hv * d.dv}));
+  out.push_back(Role(kBeta, {w, d.beta_width()}));
+  out.push_back(Role(kAlpha, {w, d.hv}));
+  out.push_back(Role(kDtBias, {d.hv}));
+  out.push_back(Role(kA, {d.hv}));
+  out.push_back(Role(kNorm, {d.is_standard() ? d.d : (d.hv * d.dv)}));
+  out.push_back(Role(kOutput, {d.hv * d.dv, w}));
   if (d.placement == "pre" || d.placement == "sandwich") {
     out.push_back(Role(kInputNorm, {w}));
   }
@@ -407,7 +447,10 @@ constexpr std::array kHeadRoles{
     RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
     RoleSplit{.role = kConv, .dim = 0xFF},     RoleSplit{.role = kNorm, .dim = 0xFF},
     RoleSplit{.role = kOutput, .dim = 0},      RoleSplit{.role = kInputNorm, .dim = 0xFF},
-    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF}, RoleSplit{.role = kQ, .dim = 0xFF},
+    RoleSplit{.role = kK, .dim = 0xFF},        RoleSplit{.role = kV, .dim = 0xFF},
+    RoleSplit{.role = kQConv, .dim = 0xFF},    RoleSplit{.role = kKConv, .dim = 0xFF},
+    RoleSplit{.role = kVConv, .dim = 0xFF},
 };
 constexpr std::uint32_t kState = 1;
 constexpr std::array kHeadState{StateSplit{.tensor = kState, .dim = 2}};
@@ -429,6 +472,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   F32Parameters<kRoles.size()> parameters(f);
   const auto w = [&](std::uint16_t role) {
     if (role == kInputNorm || role == kPostNorm) return parameters.Norm(role);
+    if (role == kQConv || role == kKConv || role == kVConv) return parameters.Get(role);
     return role >= kDtBias && role <= kNorm
                ? parameters.Get(role, role == kA && in.params.Flag("a_log"))
                : f.Weight(role);
@@ -468,7 +512,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   const ir::TensorId alpha_raw = b.MatMul(w_alpha, in_stream);
   const ir::TensorId beta_raw = b.MatMul(w_beta, in_stream);
-  const ir::TensorId qkv_raw = b.MatMul(w(kQkv), in_stream);
+  const ir::TensorId qkv_raw =
+      d.split_qkv ? b.Concat(b.Concat(b.MatMul(w(kQ), in_stream), b.MatMul(w(kK), in_stream), 0),
+                             b.MatMul(w(kV), in_stream), 0)
+                  : b.MatMul(w(kQkv), in_stream);
+  const ir::TensorId conv_w =
+      d.split_qkv ? b.Concat(b.Concat(w(kQConv), w(kKConv), 1), w(kVConv), 1) : w(kConv);
   const ir::TensorId z_raw = f.stream_needed ? b.MatMul(w(kGate), in_stream) : ir::TensorId{};
   const ir::TensorId qkv = b.Reshape(qkv_raw, Shape({ch, rows, 1}));
   // Each owner's convolution input: its history, then its rows transposed
@@ -519,7 +568,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId conv = b.Unary(b.SsmConv(inputs[s], w(kConv)), ir::UnaryFn::kSilu);
+    const ir::TensorId conv = b.Unary(b.SsmConv(inputs[s], conv_w), ir::UnaryFn::kSilu);
     const std::uint64_t n = segments[s].rows;
     const std::uint64_t el = 4;
     const auto head = [&](std::uint64_t heads, std::uint64_t first) {
@@ -528,7 +577,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     };
     const auto l2 = [&](ir::TensorId t) {
       const auto dims = static_cast<float>(d.d);
-      return b.Scale(b.RmsNorm(b.Cont(t), d.eps / dims), 1.0F / std::sqrt(dims));
+      return b.Scale(b.RmsNorm(b.Cont(t), d.l2_norm_eps / dims), 1.0F / std::sqrt(dims));
     };
     const ir::TensorId q = l2(head(d.hk, 0));
     const ir::TensorId k =
@@ -771,11 +820,36 @@ std::expected<void, std::string> Reference(RefIO& io) {
   if (d.placement == "pre" || d.placement == "sandwich") {
     RmsRows(in_stream, w, d.eps, weight(kInputNorm));
   }
-  const std::vector<double> qkv = Product(weight(kQkv), w, ch, in_stream);
+  std::vector<double> qkv;
+  std::vector<float> conv_w_buf;
+  std::span<const float> conv_w;
+  if (d.split_qkv) {
+    const std::vector<double> qr = Product(weight(kQ), w, d.qk_channels(), in_stream);
+    const std::vector<double> kr = Product(weight(kK), w, d.k_hh_channels(), in_stream);
+    const std::vector<double> vr = Product(weight(kV), w, d.v_hh_channels(), in_stream);
+    qkv.resize(rows * ch);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      std::copy_n(qr.data() + (r * d.qk_channels()), d.qk_channels(), qkv.data() + (r * ch));
+      std::copy_n(kr.data() + (r * d.k_hh_channels()), d.k_hh_channels(),
+                  qkv.data() + (r * ch) + d.qk_channels());
+      std::copy_n(vr.data() + (r * d.v_hh_channels()), d.v_hh_channels(),
+                  qkv.data() + (r * ch) + d.qk_channels() + d.k_hh_channels());
+    }
+    const auto qc = weight(kQConv);
+    const auto kc = weight(kKConv);
+    const auto vc = weight(kVConv);
+    conv_w_buf.reserve(qc.size() + kc.size() + vc.size());
+    conv_w_buf.insert(conv_w_buf.end(), qc.begin(), qc.end());
+    conv_w_buf.insert(conv_w_buf.end(), kc.begin(), kc.end());
+    conv_w_buf.insert(conv_w_buf.end(), vc.begin(), vc.end());
+    conv_w = conv_w_buf;
+  } else {
+    qkv = Product(weight(kQkv), w, ch, in_stream);
+    conv_w = weight(kConv);  // [conv, ch]: tap j of channel c at c · conv + j
+  }
   const std::vector<double> z = Product(weight(kGate), w, d.hv * d.dv, in_stream);
   const std::vector<double> braw = Product(weight(kBeta), w, d.beta_width(), in_stream);
   const std::vector<double> araw = Product(weight(kAlpha), w, d.hv, in_stream);
-  const auto conv_w = weight(kConv);  // [conv, ch]: tap j of channel c at c · conv + j
   std::vector<double> out(rows * d.hv * d.dv, 0.0);
   std::uint64_t first = 0;
   for (std::size_t si = 0; si < io.segments.size(); ++si) {
@@ -810,7 +884,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const auto l2 = [&](std::uint64_t at) {
         double ss = 0.0;
         for (std::uint64_t i = 0; i < d.d; ++i) ss += conv[at + i] * conv[at + i];
-        const double inv = 1.0 / std::sqrt(ss + static_cast<double>(d.eps));
+        const double inv = 1.0 / std::sqrt(ss + static_cast<double>(d.l2_norm_eps));
         for (std::uint64_t i = 0; i < d.d; ++i) conv[at + i] *= inv;
       };
       for (std::uint64_t h = 0; h < d.hk * (1 + d.hh); ++h) l2(h * d.d);

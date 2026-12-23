@@ -498,4 +498,53 @@ TEST(NemoChonkD2Gpu, DsaAffineLayerNormUe8m0KvAndSparseMqa) {
   }
 }
 
+TEST(NemoChonkD2Gpu, DsaStoreBoundsAndTopKCrossing2048) {
+  constexpr std::uint32_t D = 128;
+  constexpr std::uint32_t KV_BYTES = (2U * D) + 8U;
+  constexpr std::uint32_t IDX_BYTES = D + 4U;
+  constexpr std::uint32_t CELLS = 8;
+  constexpr std::uint32_t GUARD = 1;
+
+  // Allocate guard cell before and after the cache; write to cell=-1 and cell=CELLS
+  // and verify neither guard byte is modified.
+  std::vector<std::uint8_t> h_kv((CELLS + 2 * GUARD) * KV_BYTES, 0xA5U);
+  std::vector<std::uint8_t> h_idx((CELLS + 2 * GUARD) * IDX_BYTES, 0x5AU);
+  DeviceBuf<std::uint8_t> d_kv(h_kv), d_idx(h_idx);
+  std::vector<float> h_vec(2 * D, 1.5F);
+  std::vector<std::int64_t> h_cells{-1, static_cast<std::int64_t>(CELLS)};
+  DeviceBuf<float> d_vec(h_vec);
+  DeviceBuf<std::int64_t> d_cells(h_cells);
+
+  ASSERT_EQ(LaunchDsaKvStoreFp8Ds(d_vec.ptr, d_vec.ptr, d_kv.ptr + (GUARD * KV_BYTES), D, 0, 2,
+                                  nullptr, d_cells.ptr, CELLS),
+            cudaSuccess);
+  ASSERT_EQ(LaunchDsaIndexerStoreFp8(d_vec.ptr, d_idx.ptr + (GUARD * IDX_BYTES), D, 0, 2, nullptr,
+                                     d_cells.ptr, CELLS),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(d_kv.ToHost(), h_kv);
+  EXPECT_EQ(d_idx.ToHost(), h_idx);
+
+  // Top-K crossing position 2048 (top_k = 2048, num_cells = 2052):
+  // Row 0 sees 2047 cells -> 2047 valid sorted IDs + trailing -1 sentinel.
+  // Row 1 sees 2052 cells -> 2048 valid strictly ascending IDs (no -1).
+  constexpr std::uint32_t N = 2052;
+  constexpr std::uint32_t K = 2048;
+  std::vector<float> h_scores(2 * N, -INFINITY);
+  for (std::uint32_t c = 0; c < 2047; ++c) h_scores[c] = static_cast<float>(c) * 0.1F;
+  for (std::uint32_t c = 0; c < N; ++c) h_scores[N + c] = static_cast<float>((c * 17U) % N);
+  DeviceBuf<float> d_scores(h_scores);
+  DeviceBuf<std::int32_t> d_out(2 * K);
+  ASSERT_EQ(LaunchDsaTopKSelect(d_scores.ptr, d_out.ptr, N, K, 2, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto got = d_out.ToHost();
+  for (std::uint32_t i = 0; i < 2047; ++i) EXPECT_EQ(got[i], static_cast<std::int32_t>(i));
+  EXPECT_EQ(got[2047], -1);
+  for (std::uint32_t i = 0; i < K; ++i) {
+    EXPECT_GE(got[K + i], 0);
+    EXPECT_LT(got[K + i], static_cast<std::int32_t>(N));
+    if (i > 0) EXPECT_GT(got[K + i], got[K + i - 1]);
+  }
+}
+
 }  // namespace

@@ -73,7 +73,7 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
 
 // ---------------------------------------------------------------- image.input
 
-constexpr std::array<std::string_view, 3> kFilters{"bilinear", "bicubic", "lanczos"};
+constexpr std::array<std::string_view, 4> kFilters{"bilinear", "bicubic", "lanczos", "area"};
 constexpr std::array<std::string_view, 3> kPads{"none", "ceil", "nearest"};
 constexpr std::array<std::string_view, 3> kSpanLayers{"all", "windowed", "none"};
 constexpr std::array<std::string_view, 2> kVideoText{"mmss", "seconds"};
@@ -135,6 +135,12 @@ constexpr std::array kInputParams{
               .required = false,
               .least = 0,
               .most = 1LL << 32,
+              .fallback = 0},
+    ParamSpec{.name = "max_side",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
               .fallback = 0},
     // Which of the language model's attention layers see an image's rows
     // bidirectionally (the reference's rule for this projector, data for

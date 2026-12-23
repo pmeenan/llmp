@@ -92,6 +92,12 @@ class PartRouteExecution {
   // Memory the cursor allocates itself while it streams, outside the
   // workspace (a plane transpose's plane, band and atoms); 0 for the others.
   std::uint64_t held_bytes() const;
+  // Deferred Mistral MXFP4 scale attachment (releases peak host RAM across
+  // 29,696 routed expert tensors in writer.cc).
+  bool needs_mistral_mxfp4_scales() const;
+  std::expected<void, Error> SetMistralMxfp4Scales(
+      std::shared_ptr<const std::vector<std::uint8_t>> scales);
+  void ClearMistralMxfp4Scales();
 
  private:
   friend class PartRoutePlan;
@@ -218,6 +224,10 @@ class PartRoutePlan {
   // 17-byte Layout::kGgmlBlocks (`GGML_TYPE_MXFP4`) blocks via PackMxfp4Block.
   static std::expected<PartRoutePlan, Error> MistralMxfp4Blocks(
       std::uint64_t code_bytes, std::shared_ptr<const std::vector<std::uint8_t>> scales);
+  // Same as MistralMxfp4Blocks, but attaches scales lazily per cursor in
+  // writer.cc so ~2.9 GB of expert scales are never held simultaneously.
+  static std::expected<PartRoutePlan, Error> MistralMxfp4BlocksDeferred(std::uint64_t code_bytes,
+                                                                        std::uint64_t scale_bytes);
   std::uint64_t input_bytes() const { return input_bytes_; }
   // The bytes it writes, and the output range they lie in (a strided
   // route's rows · stride; otherwise the same).

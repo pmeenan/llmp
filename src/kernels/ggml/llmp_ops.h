@@ -181,6 +181,10 @@ enum class LlmpOp : std::uint8_t {
   kDynamicConv,
   kBiasedAttn,
   kStatelessAttn,
+  kDsaKvStoreFp8Ds,
+  kDsaIndexerStoreFp8,
+  kDsaIndexerSelectFp8,
+  kDsaSparseMqaFp8Ds,
   kSelect,
   kBf16Siblings,
   kRoundedIndexScore,
@@ -368,6 +372,29 @@ ggml_tensor* Llama4QueryScale(ggml_context* context, ggml_tensor* q, ggml_tensor
                               std::uint32_t orig_ctx);
 std::expected<void, KernelFailure> CheckLlama4QueryScale(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunLlama4QueryScale(LaunchContext& launch, ggml_tensor* node);
+// Mistral 5 / DeepSeek Sparse Attention (DSA) UE8M0 FP8 KV + indexer ops.
+ggml_tensor* DsaKvStoreFp8Ds(ggml_context* context, ggml_tensor* cache, ggml_tensor* k,
+                             ggml_tensor* v, ggml_tensor* cells, std::uint32_t head_dim);
+std::expected<void, KernelFailure> CheckDsaKvStoreFp8Ds(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDsaKvStoreFp8Ds(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* DsaIndexerStoreFp8(ggml_context* context, ggml_tensor* cache, ggml_tensor* idx_k,
+                                ggml_tensor* cells, std::uint32_t index_dim);
+std::expected<void, KernelFailure> CheckDsaIndexerStoreFp8(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDsaIndexerStoreFp8(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* DsaIndexerSelectFp8(ggml_context* context, ggml_tensor* idx_q, ggml_tensor* idx_w,
+                                 ggml_tensor* idx_cache, ggml_tensor* positions,
+                                 std::uint32_t index_dim, std::uint32_t indexer_heads,
+                                 std::uint32_t top_k, std::uint32_t read_cells);
+std::expected<void, KernelFailure> CheckDsaIndexerSelectFp8(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanDsaIndexerSelectFp8(const LaunchContext& launch,
+                                                                    const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDsaIndexerSelectFp8(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* DsaSparseMqaFp8Ds(ggml_context* context, ggml_tensor* q, ggml_tensor* kv_cache,
+                               ggml_tensor* positions, ggml_tensor* selected_indices,
+                               std::uint32_t heads, std::uint32_t head_dim, std::uint32_t top_k,
+                               std::uint32_t read_cells);
+std::expected<void, KernelFailure> CheckDsaSparseMqaFp8Ds(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDsaSparseMqaFp8Ds(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.fused_l2_clip: lowering fusion of optional unweighted ggml.rms_norm,
 // optional pre-clip ggml.mul (head/row weight), llmp.l2_clip, optional

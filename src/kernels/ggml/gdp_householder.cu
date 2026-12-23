@@ -255,7 +255,8 @@ cudaError_t LaunchGdpConvL2Norm(const float* conv_hist, const float* qkv, const 
 
   const std::uint32_t qk_vecs = geom.k_heads * (1U + geom.householder);
   const dim3 norm_grid(qk_vecs, rows);
-  GdpL2NormQkKernel<<<norm_grid, 64, 0, stream>>>(conv_out, ch, qk_vecs, geom.k_head_dim, geom.eps);
+  const float l2_eps = geom.l2_norm_eps > 0.0F ? geom.l2_norm_eps : geom.eps;
+  GdpL2NormQkKernel<<<norm_grid, 64, 0, stream>>>(conv_out, ch, qk_vecs, geom.k_head_dim, l2_eps);
   return cudaGetLastError();
 }
 

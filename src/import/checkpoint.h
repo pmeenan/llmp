@@ -212,8 +212,10 @@ struct Tensor {
   // into Layout::kGgmlBlocks (`GGML_TYPE_MXFP4`, 17 B/block).
   bool mistral_mxfp4_packed = false;
   // Validated E8M0 scale bytes accompanying a kCodes tensor when
-  // mistral_mxfp4_packed is true (loaded during planning, used by PartRoutePlan).
+  // mistral_mxfp4_packed is true (in-memory for unit tests, or loaded lazily
+  // from `mistral_mxfp4_scale_extent` in writer.cc to avoid holding ~2.9 GB in RAM).
   std::shared_ptr<const std::vector<std::uint8_t>> mistral_mxfp4_scales{};
+  std::optional<Extent> mistral_mxfp4_scale_extent{};
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
   // When true, this tensor is a huge external row table (e.g. DeepSeek-V4.1

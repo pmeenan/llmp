@@ -1737,6 +1737,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::size_t next_copy = 0;
   std::size_t next_semantic = 0;
   std::optional<std::size_t> active_cursor;
+  std::vector<FD> scale_fds(source.files.size());
   FD output;
   std::optional<std::uint32_t> output_shard;
   for (std::size_t f = 0; f < source.files.size(); ++f) {
@@ -1824,6 +1825,38 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                             .item = first + *bad});
               }
               if (!c.route) return Bad("copy route lacks its checked cursor");
+              // Lazily load per-expert Mistral MXFP4 E8M0 scale bytes right
+              // before consuming this cursor and release them on Finish() so
+              // all 29,696 scale tensors (~2.9 GB) are never held at once.
+              if (c.route->needs_mistral_mxfp4_scales()) {
+                if (!from.mistral_mxfp4_scale_extent) {
+                  return Bad("Mistral MXFP4 deferred cursor lacks scale extent", Rule::kConfig);
+                }
+                const Extent sext = *from.mistral_mxfp4_scale_extent;
+                if (sext.file >= source.files.size() || source.files[sext.file].path.empty()) {
+                  return Bad("Mistral MXFP4 scale shard path is unavailable", Rule::kIo);
+                }
+                FD& sfd = scale_fds[sext.file];
+                if (!sfd.valid()) {
+                  sfd = FD(::open(source.files[sext.file].path.c_str(), O_RDONLY | O_CLOEXEC));
+                  if (!sfd.valid()) {
+                    return Bad("cannot open shard for Mistral MXFP4 expert scales", Rule::kIo);
+                  }
+                }
+                auto scales = std::make_shared<std::vector<std::uint8_t>>(
+                    static_cast<std::size_t>(sext.bytes));
+                std::size_t got = 0;
+                while (got < scales->size()) {
+                  const ssize_t n = ::pread(sfd.get(), scales->data() + got, scales->size() - got,
+                                            static_cast<off_t>(sext.offset + got));
+                  if (n < 0 && errno == EINTR) continue;
+                  if (n <= 0) {
+                    return Bad("short read loading Mistral MXFP4 expert scales", Rule::kIo);
+                  }
+                  got += static_cast<std::size_t>(n);
+                }
+                if (auto ok = c.route->SetMistralMxfp4Scales(std::move(scales)); !ok) return ok;
+              }
               // Cursors that borrow no workspace (copies, a deinterleave's
               // two halves reading one source run) may interleave.
               if (c.route->borrows_workspace()) {
@@ -1872,6 +1905,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                 return ok;
             }
             if (c.route && c.route->Finish()) {
+              c.route->ClearMistralMxfp4Scales();
               if (active_cursor && *active_cursor == i) active_cursor.reset();
               while (next_copy < layout->copies.size() && layout->copies[next_copy].route &&
                      layout->copies[next_copy].route->Finish()) {

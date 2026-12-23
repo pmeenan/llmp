@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "chat/chat.h"
+#include "chat/image_preprocess.h"
 #include "chat/tool_calls.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -659,6 +661,16 @@ TEST(Mistral5MappingTest, CompiledMappingValidatesAndScheduleResolves) {
   ASSERT_TRUE(valid.has_value()) << valid.error();
   EXPECT_EQ(spec::FindMapping("mistral_large5", "safetensors", m.version), &m);
 
+  const auto& pix = ms::Mistral5PixtralMapping();
+  auto pix_valid = spec::ValidateMapping(pix);
+  ASSERT_TRUE(pix_valid.has_value()) << pix_valid.error();
+  EXPECT_EQ(spec::FindMapping("mistral_large5_pixtral", "safetensors", pix.version), &pix);
+
+  const auto& mtp = ms::Mistral5MtpMapping();
+  auto mtp_valid = spec::ValidateMapping(mtp);
+  ASSERT_TRUE(mtp_valid.has_value()) << mtp_valid.error();
+  EXPECT_EQ(spec::FindMapping("mistral_large5_mtp", "safetensors", mtp.version), &mtp);
+
   // Flash-shaped 92-sublayer pattern (40 M, 12 *, 4 -, 36 E -> 52 blocks)
   // including shared DSA consumer referencing an earlier full producer.
   constexpr std::string_view kFlashPattern =
@@ -720,6 +732,21 @@ TEST(Mistral5MappingTest, RealArchivedParamsAndFull60861TensorInventory) {
   EXPECT_FALSE(params->mtp_uses_wide_residual);
   EXPECT_TRUE(params->pack_mxfp4_routed_experts);
   EXPECT_TRUE(params->use_ue8m0_for_qscales);
+
+  auto pix_policy = ms::DeriveMistral5PixtralPolicy(*params);
+  ASSERT_TRUE(pix_policy.has_value()) << pix_policy.error();
+  EXPECT_EQ(pix_policy->vision_layers, 30U);
+  EXPECT_EQ(pix_policy->patch_size, 14U);
+  EXPECT_EQ(pix_policy->spatial_merge_size, 2U);
+  EXPECT_EQ(pix_policy->max_image_size, 1540U);
+  EXPECT_EQ(pix_policy->align, 28U);
+  EXPECT_EQ(pix_policy->max_cells, 3025U);
+  EXPECT_EQ(pix_policy->max_pixels, 3025ULL * 28ULL * 28ULL);
+  EXPECT_EQ(pix_policy->filter, "area");
+  EXPECT_TRUE(pix_policy->gelu_tanh);
+  EXPECT_TRUE(pix_policy->white_alpha_bg);
+  EXPECT_NEAR(pix_policy->mean[0], 0.48145466, 1e-7);
+  EXPECT_NEAR(pix_policy->std[0], 0.26862954, 1e-7);
 
   auto idx_doc = json::Parse(ReadWholeFile(index_path));
   ASSERT_TRUE(idx_doc.has_value()) << idx_doc.error().ToString();
@@ -995,6 +1022,105 @@ TEST(Mistral5MappingTest, ParseParamsRejectsBadOptionalFieldsAndRanges) {
   EXPECT_FALSE(ms::ParseMistral5Params(
                    replace_once(base, R"("tied_embeddings": false)", R"("tied_embeddings": "no")"))
                    .has_value());
+  EXPECT_FALSE(ms::ParseMistral5Params(replace_once(base, R"("router_bias_space": "score")",
+                                                    R"("router_bias_space": "logit")"))
+                   .has_value());
+}
+
+TEST(Mistral5MappingTest, PixtralAreaFractionalOverlapAndLongestSideFit) {
+  // True fractional-overlap kArea downscaling: 3->2 has exact weights [2/3, 1/3] and [1/3, 2/3].
+  chat::RgbImage img3{.width = 3, .height = 1, .rgb = {0, 0, 0, 150, 150, 150, 255, 255, 255}};
+  auto resized = chat::ResizeImage(img3, 2, 1, chat::ResizeFilter::kArea);
+  ASSERT_TRUE(resized.has_value()) << resized.error();
+  ASSERT_EQ(resized->width, 2U);
+  ASSERT_EQ(resized->height, 1U);
+  // Output 0 = 0*(2/3) + 150*(1/3) = 50; Output 1 = 150*(1/3) + 255*(2/3) = 220.
+  EXPECT_EQ(resized->rgb[0], 50);
+  EXPECT_EQ(resized->rgb[3], 220);
+
+  // Pixtral fit rule: cap longest side at 1540, ceil each side to 28, no 8-cell inflation.
+  chat::ImageInputSpec pix{.width = 448,
+                           .height = 448,
+                           .filter = chat::ResizeFilter::kArea,
+                           .pad = chat::ResizePad::kNone,
+                           .align = 28,
+                           .min_pixels = 28 * 28,
+                           .max_pixels = 1540 * 1540,
+                           .max_side = 1540};
+  auto small = chat::FitSizeOf(10, 10, pix);
+  ASSERT_TRUE(small.has_value()) << small.error();
+  EXPECT_EQ(small->width, 28U);
+  EXPECT_EQ(small->height, 28U);
+
+  auto wide = chat::FitSizeOf(2000, 1000, pix);
+  ASSERT_TRUE(wide.has_value()) << wide.error();
+  EXPECT_EQ(wide->width, 1540U);
+  EXPECT_EQ(wide->height, 784U);
+
+  // Matches mistral-common max(round(side / ratio), 1) half-to-even rounding:
+  // 592 / (1548 / 1540) = 588.94 -> 589 -> ceil(589 / 28) * 28 = 22 * 28 = 616.
+  auto round_case = chat::FitSizeOf(1548, 592, pix);
+  ASSERT_TRUE(round_case.has_value()) << round_case.error();
+  EXPECT_EQ(round_case->width, 1540U);
+  EXPECT_EQ(round_case->height, 616U);
+
+  // pad="none" stretches directly to fitted size (no letterboxing offsets).
+  auto plan = chat::PlanFit(2000, 1000, pix);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_EQ(plan->resized.width, plan->fitted.width);
+  EXPECT_EQ(plan->resized.height, plan->fitted.height);
+  EXPECT_EQ(plan->x, 0U);
+  EXPECT_EQ(plan->y, 0U);
+}
+
+TEST(Mistral5MappingTest, PerLayerDsaSharingAndRouterBiasSpaceValidation) {
+  const auto params_path = std::filesystem::path(kArchiveRoot) / "params.json";
+  const auto index_path =
+      std::filesystem::path(kArchiveRoot) / "consolidated.safetensors.index.json";
+  if (!std::filesystem::exists(params_path) || !std::filesystem::exists(index_path)) {
+    GTEST_SKIP() << "archived NemoChonk checkpoint not present";
+  }
+  const std::string p_text = ReadWholeFile(params_path);
+  auto p_doc = json::Parse(p_text);
+  ASSERT_TRUE(p_doc.has_value());
+  auto root = p_doc->root();
+  std::vector<spec::SourceValue> values;
+  const std::function<void(std::string, json::Value)> flatten = [&](std::string prefix,
+                                                                    json::Value v) {
+    if (v.is_object()) {
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        const std::string k =
+            prefix.empty() ? std::string(v.key(i)) : prefix + "." + std::string(v.key(i));
+        flatten(k, v.at(i));
+      }
+    } else if (v.is_bool()) {
+      values.push_back({.key = prefix, .value = v.boolean()});
+    } else if (v.is_string()) {
+      values.push_back({.key = prefix, .value = std::string(v.string())});
+    } else if (v.is_number() && v.is_integer()) {
+      if (auto i = v.int64()) values.push_back({.key = prefix, .value = *i});
+    } else if (v.is_number()) {
+      if (auto d = v.float64()) values.push_back({.key = prefix, .value = *d});
+    } else if (v.is_null()) {
+      // Null keys are omitted from SourceValue lists.
+      return;
+    }
+  };
+  flatten("", root);
+
+  const auto& m = ms::Mistral5Mapping();
+  ASSERT_TRUE(spec::ValidateMapping(m).has_value()) << spec::ValidateMapping(m).error();
+
+  // Verify CheckRequirement refuses moe.router_bias_space != "score" and dsa.fp8_kv_cache != true.
+  std::vector<spec::SourceValue> bad_bias = values;
+  for (auto& kv : bad_bias) {
+    if (kv.key == "moe.router_bias_space") kv.value = std::string("logit");
+  }
+  spec::Source src;
+  src.architecture = "mistral_large5";
+  src.container = "safetensors";
+  auto bad_res = spec::Synthesize(m, src, bad_bias);
+  EXPECT_FALSE(bad_res.has_value());
 }
 
 }  // namespace

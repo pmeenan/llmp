@@ -1014,6 +1014,27 @@ struct IndexerSparseMaskParams {
   std::uint32_t select_tail = 0;
 };
 
+// Mistral 5 / DeepSeek Sparse Attention (DSA) UE8M0 FP8 KV cache + lightning
+// indexer operations (backed by kernels/ggml/dsa_ops.cu on CUDA).
+struct DsaKvStoreParams {
+  std::uint32_t head_dim = 0;
+};
+struct DsaIndexerStoreParams {
+  std::uint32_t index_dim = 0;
+};
+struct DsaIndexerSelectParams {
+  std::uint32_t index_dim = 0;
+  std::uint32_t indexer_heads = 0;
+  std::uint32_t top_k = 0;
+  std::uint32_t read_cells = 0;
+};
+struct DsaSparseMqaParams {
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t top_k = 0;
+  std::uint32_t read_cells = 0;
+};
+
 // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
 // multi-owner decode conv/scan cohorts (up to 5 owners within kMaxSources = 11
 // when kSsmOwnersScan carries its optional fused-dt A parameter at slot 5).
@@ -1253,10 +1274,10 @@ static_assert(
     kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
     kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
     kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-    kIsParams<Llama4QueryScaleParams> &&
-    kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> && kIsParams<SsmScanParams> &&
-    kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
-    kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
+    kIsParams<Llama4QueryScaleParams> && kIsParams<ShortConvParams> &&
+    kIsParams<DynamicConvParams> && kIsParams<SsmScanParams> && kIsParams<SsmDtParams> &&
+    kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
+    kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(KdaDecayGateParams) == 8 && sizeof(HcFoldParams) == 12 &&

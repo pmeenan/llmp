@@ -31,12 +31,13 @@
 //
 // State rollback uses `Rollback::kTruncate` (append-only KV and indexer
 // caches), which safely supports unaligned 132 B/tok FP8 indexer cells.
-// `DsaEmit()` implements the full stateful, owner-isolated cached path
-// (including sparse top-K selection and state writes even when
-// `!f.stream_needed`) for uncompressed `bf16`/`f16` KV + `fp8_indexer=false`.
-// `sharing="shared"` (both Emit and Reference) and UE8M0 `fp8_ds` /
-// `fp8_indexer=true` graph emission refuse honestly until their respective
-// side-channel and fused IR ops land in D3.
+// `DsaEmit()` handles all three modes:
+//   - uncompressed `bf16`/`f16` KV + `fp8_indexer=false` (standard IR ops);
+//   - UE8M0 `fp8_ds` KV and/or `fp8_indexer=true` (fused IR ops lowered to
+//     `kernels/ggml/dsa_ops.cu` on CUDA);
+//   - `sharing="shared"` consuming the preceding `sharing="full"` layer's
+//     top-K indices from `StepContext::SharedIndex` (validated for owner
+//     segment, `read_cells`, `top_k`, and `rows`).
 
 #include <algorithm>
 #include <array>
@@ -66,6 +67,7 @@ using format::Encoding;
 
 constexpr std::array<std::string_view, 3> kDsaKvEncodings{"fp8_ds", "bf16", "f16"};
 constexpr std::array<std::string_view, 3> kDsaSharingModes{"full", "shared", "off"};
+constexpr std::array<std::string_view, 2> kDsaPlacements{"none", "pre"};
 constexpr std::uint64_t kDsaKvScaleBlock = 128;
 
 // UE8M0 upward power-of-two scale: 2^ceil(log2(max(amax, 1e-10) / 448.0)).
@@ -164,6 +166,16 @@ constexpr std::array kDsaParams{
               .type = ParamType::kName,
               .required = false,
               .choices = kDsaSharingModes},
+    ParamSpec{.name = "placement",
+              .type = ParamType::kName,
+              .required = false,
+              .choices = kDsaPlacements},
+    ParamSpec{.name = "shortcut",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 0.0},
 };
 
 enum : std::uint16_t {
@@ -178,6 +190,8 @@ enum : std::uint16_t {
   kIdxKNormW,
   kIdxKNormB,
   kIdxW,
+  kInputNorm,
+  kShortcutNorm,
 };
 
 constexpr std::array kDsaRoles{
@@ -193,6 +207,8 @@ constexpr std::array kDsaRoles{
     WeightRole{.name = "idx_k_norm_w", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "idx_k_norm_b", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "idx_w"},
+    WeightRole{.name = "input_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "shortcut_norm", .encodings = kNormEncodings, .f32_read = true},
 };
 
 struct DsaDims {
@@ -200,9 +216,12 @@ struct DsaDims {
   float eps, indexer_eps;
   std::string_view kv_encoding, sharing;
   bool fp8_indexer;
+  bool pre;
+  bool shortcut;
 
   bool is_fp8_kv() const { return kv_encoding == "fp8_ds"; }
   bool has_indexer() const { return sharing == "full"; }
+  bool uses_selection() const { return sharing != "off"; }
   Encoding uncompressed_kv_enc() const {
     return kv_encoding == "bf16" ? Encoding::kBF16 : Encoding::kF16;
   }
@@ -220,6 +239,8 @@ DsaDims DsaDimsOf(const Instance& in) {
       p.Given("kv_encoding") ? p.Name("kv_encoding") : std::string_view("fp8_ds");
   const std::string_view sharing =
       p.Given("sharing") ? p.Name("sharing") : std::string_view("full");
+  const std::string_view placement =
+      p.Given("placement") ? p.Name("placement") : std::string_view("none");
   return {.width = in.stage.width,
           .heads = static_cast<std::uint64_t>(p.Int("heads")),
           .kv_heads = static_cast<std::uint64_t>(p.Int("kv_heads")),
@@ -231,7 +252,9 @@ DsaDims DsaDimsOf(const Instance& in) {
           .indexer_eps = F32(p.Real("indexer_eps")),
           .kv_encoding = kv_enc,
           .sharing = sharing,
-          .fp8_indexer = p.Flag("fp8_indexer")};
+          .fp8_indexer = p.Flag("fp8_indexer"),
+          .pre = placement == "pre",
+          .shortcut = p.Flag("shortcut")};
 }
 
 std::expected<std::vector<RoleShape>, std::string> DsaShapes(const Instance& in) {
@@ -248,6 +271,12 @@ std::expected<std::vector<RoleShape>, std::string> DsaShapes(const Instance& in)
   if (d.has_indexer() && d.fp8_indexer && (d.idim % kDsaKvScaleBlock != 0)) {
     return std::unexpected("attention.dsa fp8_indexer requires index_dim % 128 == 0");
   }
+  if (d.shortcut && !d.pre) {
+    return std::unexpected("attention.dsa shortcut requires placement=pre");
+  }
+  if ((d.pre || d.shortcut) && d.eps <= 0.0F) {
+    return std::unexpected("attention.dsa placement=pre requires eps > 0");
+  }
   std::vector<RoleShape> out{
       Role(kQ, {d.width, d.heads * d.d}), Role(kK, {d.width, d.kv_heads * d.d}),
       Role(kV, {d.width, d.kv_heads * d.d}), Role(kOutput, {d.heads * d.d, d.width})};
@@ -260,6 +289,8 @@ std::expected<std::vector<RoleShape>, std::string> DsaShapes(const Instance& in)
     out.push_back(Role(kIdxKNormB, {d.idim}));
     out.push_back(Role(kIdxW, {d.width, d.ih}));
   }
+  if (d.pre) out.push_back(Role(kInputNorm, {d.width}));
+  if (d.shortcut) out.push_back(Role(kShortcutNorm, {d.width}));
   return out;
 }
 
@@ -302,28 +333,26 @@ std::vector<MaskUse> DsaMasks(const Instance& in) {
   const DsaDims d = DsaDimsOf(in);
   return {{.tensor = 0,
            .window = 0,
-           .selection_bytes = static_cast<std::uint8_t>(d.has_indexer() ? 4 : 0),
-           .selection_above = static_cast<std::uint32_t>(d.has_indexer() ? d.top_k : 0)}};
+           .selection_bytes = static_cast<std::uint8_t>(d.uses_selection() ? 4 : 0),
+           .selection_above = static_cast<std::uint32_t>(d.uses_selection() ? d.top_k : 0)}};
 }
 
 std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
   ir::Builder& b = f.b;
   const DsaDims d = DsaDimsOf(f.instance);
-  if (d.sharing == "shared") {
-    return std::unexpected(
-        "attention.dsa sharing=shared requires producer top-k index side-channel");
-  }
-  if (d.is_fp8_kv() || (d.has_indexer() && d.fp8_indexer)) {
-    return std::unexpected(
-        "attention.dsa UE8M0 fp8_ds/fp8_indexer IR emission is not wired yet; "
-        "use dsa_ops.cu or uncompressed bf16/f16 with fp8_indexer=false");
+  if (d.is_fp8_kv() && d.kv_heads != 1) {
+    return std::unexpected("attention.dsa fp8_ds currently supports kv_heads == 1 (MQA)");
   }
 
   const std::uint64_t rows = f.step.rows();
   const auto segments = f.step.segments();
-  const Encoding kv_enc = d.uncompressed_kv_enc();
-  const ir::TensorId x = f.stream;
   F32Parameters<kDsaRoles.size()> params(f);
+  ir::TensorId carry{};
+  if (d.shortcut && f.carry_needed) {
+    carry = b.Mul(b.RmsNorm(f.stream, d.eps), params.Get(kShortcutNorm));
+  }
+  const ir::TensorId x =
+      d.pre ? b.Mul(b.RmsNorm(f.stream, d.eps), params.Get(kInputNorm)) : f.stream;
 
   // Project K, V (and indexer K when enabled) over all joined rows first.
   const ir::TensorId k_all = b.MatMul(f.Weight(kK), x);
@@ -349,17 +378,31 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const CellKey k_key{.capacity = Desc(b, f.State(s, 0)).ne(1)};
     const ir::TensorId cells = f.step.StoreCells(s, k_key);
-    EmitKvCacheStore(b, f.State(s, 0), row_slice(k_all, seg), cells, kv_enc);
-    EmitKvCacheStore(b, f.State(s, 1), row_slice(v_all, seg), cells, kv_enc);
+    if (d.is_fp8_kv()) {
+      b.Fused(ir::FusedKind::kDsaKvStoreFp8Ds,
+              std::array{f.State(s, 0), row_slice(k_all, seg), row_slice(v_all, seg), cells},
+              ir::DsaKvStoreParams{.head_dim = static_cast<std::uint32_t>(d.d)});
+    } else {
+      const Encoding kv_enc = d.uncompressed_kv_enc();
+      EmitKvCacheStore(b, f.State(s, 0), row_slice(k_all, seg), cells, kv_enc);
+      EmitKvCacheStore(b, f.State(s, 1), row_slice(v_all, seg), cells, kv_enc);
+    }
     if (d.has_indexer()) {
-      const CellKey i_key{.capacity = Desc(b, f.State(s, 2)).ne(1)};
+      const std::uint16_t islot = d.idx_state_slot();
+      const CellKey i_key{.capacity = Desc(b, f.State(s, islot)).ne(1)};
       const ir::TensorId icells = f.step.StoreCells(s, i_key);
-      EmitKvCacheStore(b, f.State(s, 2), row_slice(idx_k_all, seg), icells, Encoding::kF16);
+      if (d.fp8_indexer) {
+        b.Fused(ir::FusedKind::kDsaIndexerStoreFp8,
+                std::array{f.State(s, islot), row_slice(idx_k_all, seg), icells},
+                ir::DsaIndexerStoreParams{.index_dim = static_cast<std::uint32_t>(d.idim)});
+      } else {
+        EmitKvCacheStore(b, f.State(s, islot), row_slice(idx_k_all, seg), icells, Encoding::kF16);
+      }
     }
     b.SetJoined();
   }
 
-  if (!f.stream_needed) return FragmentOut{.stream = x};
+  if (!f.stream_needed) return FragmentOut{.stream = f.stream, .carry = carry};
 
   // Query projections (plus indexer Q/weights when enabled).
   const ir::TensorId q_all = b.Reshape(b.MatMul(f.Weight(kQ), x), Shape({d.d, d.heads, rows}));
@@ -369,8 +412,9 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
     const ir::TensorId x_ln =
         b.Add(b.Mul(b.LayerNorm(x, d.indexer_eps), params.Get(kIdxQNormW)), params.Get(kIdxQNormB));
     idx_q_all = b.Reshape(b.MatMul(f.Weight(kIdxQB), x_ln), Shape({d.idim, d.ih, rows}));
-    idx_w_all =
-        b.Scale(b.MatMul(f.Weight(kIdxW), x), 1.0F / std::sqrt(static_cast<float>(d.idim * d.ih)));
+    idx_w_all = d.fp8_indexer ? b.MatMul(f.Weight(kIdxW), x)
+                              : b.Scale(b.MatMul(f.Weight(kIdxW), x),
+                                        1.0F / std::sqrt(static_cast<float>(d.idim * d.ih)));
   }
 
   const float scale = 1.0F / std::sqrt(static_cast<float>(d.d));
@@ -383,61 +427,135 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const CellKey kv_key{.capacity = Desc(b, f.State(s, 0)).ne(1)};
     const std::uint64_t read = f.step.ReadCells(s, kv_key);
-    const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.d, d.kv_heads, read);
-    const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), d.d, d.kv_heads, read);
-    auto mask_res = f.step.Mask(s, kv_key, 0);
-    if (!mask_res) return std::unexpected(mask_res.error());
-    ir::TensorId attn_mask = *mask_res;
+    ir::TensorId seg_pos{};
+    const auto ensure_seg_pos = [&]() -> ir::TensorId {
+      if (!seg_pos.valid()) seg_pos = b.Cont(f.step.SegmentPositions(s));
+      return seg_pos;
+    };
 
-    // Trim mask rows to exact `seg.rows` if padded by MaskBuild.
-    const ir::TensorDesc md0 = Desc(b, attn_mask);
-    if (md0.ne(1) != seg.rows) {
-      const format::Shape ms = Shape({md0.ne(0), seg.rows});
-      attn_mask = b.View(attn_mask, ms, ViewStrides(md0.nb[0], md0.nb[1], 0, ms), 0);
+    // Determine optional sparse top-K selection (produced when `full`,
+    // retrieved from StepContext side-channel when `shared`). Producer presence
+    // and layer ordering are verified even when `read <= top_k`.
+    ir::TensorId best{};
+    std::uint64_t top = 0;
+    if (d.uses_selection()) {
+      if (read > d.top_k) {
+        top = std::min(read, d.top_k);
+        if (d.has_indexer()) {
+          const ir::TensorDesc qd = Desc(b, idx_q_all);
+          const format::Shape q_shape = Shape({d.idim, d.ih, seg.rows, 1});
+          const ir::TensorId iq =
+              b.View(idx_q_all, q_shape, {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
+                     std::uint64_t{seg.first_row} * qd.nb[2]);
+          const ir::TensorDesc wd = Desc(b, idx_w_all);
+          const format::Shape w_shape = Shape({d.ih, seg.rows, 1, 1});
+          const ir::TensorId iw =
+              b.View(idx_w_all, w_shape, ViewStrides(wd.nb[0], wd.nb[1], 0, w_shape),
+                     std::uint64_t{seg.first_row} * wd.nb[1]);
+          const std::uint16_t islot = d.idx_state_slot();
+          if (d.fp8_indexer) {
+            best = b.Fused(
+                ir::FusedKind::kDsaIndexerSelectFp8,
+                std::array{b.Cont(iq), b.Cont(iw), f.State(s, islot), ensure_seg_pos()},
+                ir::DsaIndexerSelectParams{.index_dim = static_cast<std::uint32_t>(d.idim),
+                                           .indexer_heads = static_cast<std::uint32_t>(d.ih),
+                                           .top_k = static_cast<std::uint32_t>(top),
+                                           .read_cells = static_cast<std::uint32_t>(read)})[0];
+          } else {
+            auto mask_res = f.step.Mask(s, kv_key, 0);
+            if (!mask_res) return std::unexpected(mask_res.error());
+            ir::TensorId idx_mask = *mask_res;
+            const ir::TensorDesc md0 = Desc(b, idx_mask);
+            if (md0.ne(1) != seg.rows) {
+              const format::Shape ms = Shape({md0.ne(0), seg.rows});
+              idx_mask = b.View(idx_mask, ms, ViewStrides(md0.nb[0], md0.nb[1], 0, ms), 0);
+            }
+            const ir::TensorId ik = EmitKvCacheView(b, f.State(s, islot), d.idim, 1, read);
+            const ir::TensorDesc ikd = Desc(b, ik);
+            const ir::TensorId ik_view = b.View(ik, Shape({d.idim, 1, read, 1}),
+                                                {ikd.nb[0], ikd.nb[2], ikd.nb[2], ikd.nb[3]}, 0);
+            const ir::TensorId score = b.IndexScore(iq, ik_view, iw, idx_mask);
+            best = b.Cont(b.TopK(score, static_cast<std::uint32_t>(top)));
+          }
+          f.step.PublishSharedIndex(s, "dsa", best, read, d.top_k, seg.rows, f.instance.layer);
+        } else {
+          auto shared = f.step.SharedIndex(s, "dsa", read, d.top_k, seg.rows, f.instance.layer);
+          if (!shared) return std::unexpected(shared.error());
+          best = shared->indices;
+        }
+      } else {
+        if (d.has_indexer()) {
+          f.step.PublishSharedIndex(s, "dsa", ir::TensorId{}, read, d.top_k, seg.rows,
+                                    f.instance.layer);
+        } else {
+          auto shared = f.step.SharedIndex(s, "dsa", read, d.top_k, seg.rows, f.instance.layer);
+          if (!shared) return std::unexpected(shared.error());
+        }
+      }
     }
 
-    if (d.has_indexer() && read > d.top_k) {
-      const std::uint64_t top = std::min(read, d.top_k);
-      const ir::TensorDesc qd = Desc(b, idx_q_all);
-      const format::Shape q_shape = Shape({d.idim, d.ih, seg.rows, 1});
-      const ir::TensorId iq =
-          b.View(idx_q_all, q_shape, {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
-                 std::uint64_t{seg.first_row} * qd.nb[2]);
-      const ir::TensorId ik = EmitKvCacheView(b, f.State(s, 2), d.idim, 1, read);
-      const ir::TensorDesc ikd = Desc(b, ik);
-      const ir::TensorId ik_view =
-          b.View(ik, Shape({d.idim, 1, read, 1}), {ikd.nb[0], ikd.nb[2], ikd.nb[2], ikd.nb[3]}, 0);
-      const ir::TensorDesc wd = Desc(b, idx_w_all);
-      const format::Shape w_shape = Shape({d.ih, seg.rows, 1, 1});
-      const ir::TensorId iw =
-          b.View(idx_w_all, w_shape, ViewStrides(wd.nb[0], wd.nb[1], 0, w_shape),
-                 std::uint64_t{seg.first_row} * wd.nb[1]);
-      const ir::TensorId score = b.IndexScore(iq, ik_view, iw, attn_mask);
-      const ir::TensorId best = b.Cont(b.TopK(score, static_cast<std::uint32_t>(top)));
-      const ir::TensorDesc bd = Desc(b, best);
-      const ir::TensorId best3 =
-          b.View(best, Shape({top, seg.rows, 1, 1}), {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
-      const ir::TensorId zeros = b.Fill(Shape({1, top, seg.rows, 1}), 0.0F, Encoding::kF16);
-      const ir::TensorId all = b.Fill(Shape({read, seg.rows}), neg_inf, Encoding::kF16);
-      const ir::TensorDesc ad = Desc(b, all);
-      const ir::TensorId all4 =
-          b.View(all, Shape({1, read, seg.rows, 1}), {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
-      const ir::TensorId masked = b.CacheStore(all4, zeros, best3);
-      const ir::TensorDesc smd = Desc(b, masked);
-      const ir::TensorId sel_rows = b.View(masked, Shape({read, seg.rows, 1, 1}),
-                                           {smd.nb[0], smd.nb[2], smd.nb[3], smd.nb[3]}, 0);
-      attn_mask = b.Add(sel_rows, attn_mask);
-    }
+    if (d.is_fp8_kv()) {
+      // Slice q_all directly as [head_dim, heads, seg.rows] (no FlashAttention head/row swap).
+      const ir::TensorDesc qd0 = Desc(b, q_all);
+      const format::Shape q_seg_shape = Shape({d.d, d.heads, seg.rows});
+      const ir::TensorId queries =
+          b.Cont(b.View(q_all, q_seg_shape, {qd0.nb[0], qd0.nb[1], qd0.nb[2], qd0.nb[2] * seg.rows},
+                        std::uint64_t{seg.first_row} * qd0.nb[2]));
+      ir::TensorId attn{};
+      if (best.valid()) {
+        attn = b.Fused(ir::FusedKind::kDsaSparseMqaFp8Ds,
+                       std::array{queries, f.State(s, 0), ensure_seg_pos(), best},
+                       ir::DsaSparseMqaParams{.heads = static_cast<std::uint32_t>(d.heads),
+                                              .head_dim = static_cast<std::uint32_t>(d.d),
+                                              .top_k = static_cast<std::uint32_t>(top),
+                                              .read_cells = static_cast<std::uint32_t>(read)})[0];
+      } else {
+        attn = b.Fused(ir::FusedKind::kDsaSparseMqaFp8Ds,
+                       std::array{queries, f.State(s, 0), ensure_seg_pos()},
+                       ir::DsaSparseMqaParams{.heads = static_cast<std::uint32_t>(d.heads),
+                                              .head_dim = static_cast<std::uint32_t>(d.d),
+                                              .top_k = 0,
+                                              .read_cells = static_cast<std::uint32_t>(read)})[0];
+      }
+      outputs.push_back(b.Reshape(attn, Shape({d.heads * d.d, seg.rows})));
+    } else {
+      const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.d, d.kv_heads, read);
+      const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), d.d, d.kv_heads, read);
+      auto mask_res = f.step.Mask(s, kv_key, 0);
+      if (!mask_res) return std::unexpected(mask_res.error());
+      ir::TensorId attn_mask = *mask_res;
 
-    const ir::TensorId queries = EmitSegmentQueries(b, q_all, d.d, d.heads, seg,
-                                                    /*elide_single=*/false, /*rank4_view=*/true);
-    const ir::TensorId attn = b.Attention(queries, keys, values, attn_mask, {}, {.scale = scale});
-    outputs.push_back(b.Reshape(attn, Shape({d.heads * d.d, seg.rows})));
+      // Trim mask rows to exact `seg.rows` if padded by MaskBuild.
+      const ir::TensorDesc md0 = Desc(b, attn_mask);
+      if (md0.ne(1) != seg.rows) {
+        const format::Shape ms = Shape({md0.ne(0), seg.rows});
+        attn_mask = b.View(attn_mask, ms, ViewStrides(md0.nb[0], md0.nb[1], 0, ms), 0);
+      }
+
+      if (best.valid()) {
+        // Use SelectedMask so `-1` padding sentinels are ignored and duplicates
+        // are idempotent (never pass negative indices to CacheStore).
+        const ir::TensorId raw_pad = b.Fill(Shape({1, seg.rows}), neg_inf, Encoding::kF16);
+        const ir::TensorId masked = b.SelectedMask(
+            raw_pad, best, {.raw_cells = 1, .cells = static_cast<std::uint32_t>(read)});
+        const ir::TensorDesc smd = Desc(b, masked);
+        const ir::TensorId sel_rows =
+            b.Cont(b.View(masked, Shape({read, seg.rows, 1, 1}),
+                          {smd.nb[0], smd.nb[1], smd.nb[2], smd.nb[3]}, smd.nb[0]));
+        attn_mask = b.Add(sel_rows, attn_mask);
+      }
+
+      const ir::TensorId queries = EmitSegmentQueries(b, q_all, d.d, d.heads, seg,
+                                                      /*elide_single=*/false, /*rank4_view=*/true);
+      const ir::TensorId attn = b.Attention(queries, keys, values, attn_mask, {}, {.scale = scale});
+      outputs.push_back(b.Reshape(attn, Shape({d.heads * d.d, seg.rows})));
+    }
     b.SetJoined();
   }
 
   const ir::TensorId joined = JoinSegmentOutputs(b, outputs);
-  return FragmentOut{.stream = b.MatMul(f.Weight(kOutput), joined)};
+  const ir::TensorId projected = b.MatMul(f.Weight(kOutput), joined);
+  return FragmentOut{.stream = d.pre ? b.Add(f.stream, projected) : projected, .carry = carry};
 }
 
 std::expected<void, std::string> DsaReference(RefIO& io) {
@@ -451,11 +569,17 @@ std::expected<void, std::string> DsaReference(RefIO& io) {
   if (io.stream.size() != d.width * rows) {
     return std::unexpected("attention.dsa reference: stream shape mismatch");
   }
-  const std::vector<double> q = Product(io.weights.at(kQ), d.width, d.heads * d.d, io.stream);
-  const std::vector<double> k_raw =
-      Product(io.weights.at(kK), d.width, d.kv_heads * d.d, io.stream);
-  const std::vector<double> v_raw =
-      Product(io.weights.at(kV), d.width, d.kv_heads * d.d, io.stream);
+  std::vector<double> x_in = io.stream;
+  if (d.shortcut) {
+    io.carry = io.stream;
+    RmsRows(io.carry, d.width, d.eps, io.weights.at(kShortcutNorm));
+  }
+  if (d.pre) {
+    RmsRows(x_in, d.width, d.eps, io.weights.at(kInputNorm));
+  }
+  const std::vector<double> q = Product(io.weights.at(kQ), d.width, d.heads * d.d, x_in);
+  const std::vector<double> k_raw = Product(io.weights.at(kK), d.width, d.kv_heads * d.d, x_in);
+  const std::vector<double> v_raw = Product(io.weights.at(kV), d.width, d.kv_heads * d.d, x_in);
 
   // Quantize K/V according to per-stage `kv_encoding`.
   std::vector<double> k = k_raw;
@@ -491,14 +615,14 @@ std::expected<void, std::string> DsaReference(RefIO& io) {
   std::vector<double> idx_sq;
   std::vector<double> idx_sk;
   if (d.has_indexer()) {
-    std::vector<double> x_ln = io.stream;
+    std::vector<double> x_ln = x_in;
     AffineLayerRows(x_ln, d.width, d.indexer_eps, io.weights.at(kIdxQNormW),
                     io.weights.at(kIdxQNormB));
     idx_q = Product(io.weights.at(kIdxQB), d.width, d.ih * d.idim, x_ln);
-    idx_k = Product(io.weights.at(kIdxK), d.width, d.idim, io.stream);
+    idx_k = Product(io.weights.at(kIdxK), d.width, d.idim, x_in);
     AffineLayerRows(idx_k, d.idim, d.indexer_eps, io.weights.at(kIdxKNormW),
                     io.weights.at(kIdxKNormB));
-    idx_w = Product(io.weights.at(kIdxW), d.width, d.ih, io.stream);
+    idx_w = Product(io.weights.at(kIdxW), d.width, d.ih, x_in);
     idx_sq.assign(rows * d.ih, 1.0);
     idx_sk.assign(rows, 1.0);
     if (d.fp8_indexer) {
@@ -635,7 +759,11 @@ std::expected<void, std::string> DsaReference(RefIO& io) {
     seg_start += seg.rows;
   }
 
-  io.stream = Product(io.weights.at(kOutput), d.heads * d.d, d.width, attn_out);
+  std::vector<double> projected = Product(io.weights.at(kOutput), d.heads * d.d, d.width, attn_out);
+  if (d.pre) {
+    for (std::size_t i = 0; i < projected.size(); ++i) projected[i] += io.stream[i];
+  }
+  io.stream = std::move(projected);
   return {};
 }
 

@@ -631,7 +631,14 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             return std::unexpected(Bad("unsupported Mistral MXFP8 part role"));
           }
           if (mistral_mxfp4_ggml) {
-            return PartRoutePlan::MistralMxfp4Blocks(t.extent.bytes, t.mistral_mxfp4_scales);
+            if (t.mistral_mxfp4_scales) {
+              return PartRoutePlan::MistralMxfp4Blocks(t.extent.bytes, t.mistral_mxfp4_scales);
+            }
+            if (t.mistral_mxfp4_scale_extent) {
+              return PartRoutePlan::MistralMxfp4BlocksDeferred(t.extent.bytes,
+                                                               t.mistral_mxfp4_scale_extent->bytes);
+            }
+            return std::unexpected(Bad("Mistral MXFP4 block route missing scales or scale extent"));
           }
           if (t.scalar_storage) {
             return PartRoutePlan::Fold(

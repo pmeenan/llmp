@@ -1709,6 +1709,47 @@ ir::TensorId StepContext::SideRows(std::uint16_t component, std::uint64_t count)
   return id;
 }
 
+void StepContext::PublishSharedIndex(std::size_t segment, std::string_view key,
+                                     ir::TensorId indices, std::uint64_t read_cells,
+                                     std::uint64_t top_k, std::uint64_t rows,
+                                     std::uint32_t producer_layer) {
+  shared_indices_.insert_or_assign(std::pair{segment, std::string(key)},
+                                   SharedIndexEntry{.indices = indices,
+                                                    .read_cells = read_cells,
+                                                    .top_k = top_k,
+                                                    .rows = rows,
+                                                    .producer_layer = producer_layer});
+}
+
+std::expected<StepContext::SharedIndexEntry, std::string> StepContext::SharedIndex(
+    std::size_t segment, std::string_view key, std::uint64_t read_cells, std::uint64_t top_k,
+    std::uint64_t rows, std::uint32_t consumer_layer) const {
+  const auto it = shared_indices_.find(std::pair{segment, std::string(key)});
+  if (it == shared_indices_.end()) {
+    return Refused(std::format(
+        "shared index '{}' missing for segment {} (no preceding full producer)", key, segment));
+  }
+  const SharedIndexEntry& e = it->second;
+  if (e.producer_layer >= consumer_layer) {
+    return Refused(
+        std::format("shared index '{}' invalid layer order on segment {}: producer {} >= "
+                    "consumer {}",
+                    key, segment, e.producer_layer, consumer_layer));
+  }
+  if (e.read_cells != read_cells || e.top_k != top_k || e.rows != rows) {
+    return Refused(std::format(
+        "shared index '{}' geometry mismatch on segment {}: producer ({},{},{}) vs consumer "
+        "({},{},{})",
+        key, segment, e.read_cells, e.top_k, e.rows, read_cells, top_k, rows));
+  }
+  if (read_cells > top_k && !e.indices.valid()) {
+    return Refused(std::format(
+        "shared index '{}' missing selection tensor on segment {} for read={} > top_k={}", key,
+        segment, read_cells, top_k));
+  }
+  return e;
+}
+
 std::expected<std::uint64_t, std::string> CommitSaveBound(const spec::ModelSpec& model,
                                                           std::uint32_t owners) {
   if (owners == 0 || owners > kMaxSegments) return Refused("invalid commit-save owner envelope");
@@ -2771,8 +2812,17 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     }
   }
   bool narrowed = false;
+  bool preserve_shortcut_carry = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
-    flow.carry = {};  // a layer's own
+    const bool next_layer_reads_shortcut =
+        (l + 1 < instances->layers.size()) &&
+        std::ranges::any_of(instances->layers[l + 1], [](const Instance& cand) {
+          return cand.def->kind == "ffn.moe" && cand.params.Flag("shortcut_routed");
+        });
+    if (!preserve_shortcut_carry) {
+      flow.carry = {};  // a layer's own
+    }
+    preserve_shortcut_carry = false;
     flow.carry2 = {};
     bool captured_layer_mixed = false;
     for (std::size_t c = 0; c < instances->layers[l].size(); ++c) {
@@ -2800,8 +2850,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                         l, in.def->kind));
       }
       const bool narrow = narrow_at == std::pair{l, c};
-      // Whether a later component of the layer runs to read its carry.
-      carry_needed = std::any_of(needed[l].begin() + static_cast<std::ptrdiff_t>(c) + 1,
+      // Whether a later component of the layer (or an immediately following
+      // shortcut-routed MoE layer) runs to read its carry.
+      carry_needed = next_layer_reads_shortcut ||
+                     std::any_of(needed[l].begin() + static_cast<std::ptrdiff_t>(c) + 1,
                                  needed[l].end(), [](bool b) { return b; });
       auto out = emit(in, flow, state, st ? st->contract.tensors.size() : 0, needed[l][c], narrow,
                       narrowed);
@@ -2809,6 +2861,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         return Refused(std::format("layer {} {}: {}", l, in.def->kind, out.error()));
       }
       follow(flow, *out);
+      if (next_layer_reads_shortcut && in.def->kind == "wide.read" && in.params.Flag("shortcut") &&
+          out->carry.valid()) {
+        preserve_shortcut_carry = true;
+      }
       narrowed = narrowed || narrow;
       if (!captured_layer_mixed && in.def->kind == "hc.mix") {
         captured_layer_mixed = true;

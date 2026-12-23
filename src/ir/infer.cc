@@ -2309,6 +2309,113 @@ Checked ValidateLlama4QueryScale(const Ctx& c) {
   }
   return {};
 }
+Out InferDsaKvStoreFp8Ds(const Ctx& c) {
+  LLMP_TRY(Writable(c, 0));
+  const auto& cache = *c.src(0);
+  const auto& k = *c.src(1);
+  const auto& v = *c.src(2);
+  const auto& cells = *c.src(3);
+  const auto p = c.params<DsaKvStoreParams>();
+  LLMP_TRY(Want(cache.format.encoding == Encoding::kF8E4M3 && k.format.encoding == Encoding::kF32 &&
+                    v.format.encoding == Encoding::kF32 &&
+                    cells.format.encoding == Encoding::kI64 && p.head_dim > 0 &&
+                    (p.head_dim % 128U) == 0 && k.ne(0) == p.head_dim && v.ne(0) == p.head_dim &&
+                    k.ne(1) == v.ne(1) && cells.ne(0) == k.ne(1) &&
+                    cache.ne(0) == (2ULL * p.head_dim) + (4ULL * 2ULL * (p.head_dim / 128U)),
+                c, "dsa_kv_store_fp8_ds operand shape or encoding mismatch"));
+  return One(Fresh(S(1), Encoding::kF32), true);
+}
+Checked ValidateDsaKvStoreFp8Ds(const Ctx& c) {
+  const auto p = c.params<DsaKvStoreParams>();
+  if (p.head_dim == 0 || (p.head_dim % 128U) != 0 || p.head_dim > 512U) {
+    return Fail(GraphError::kParams, c,
+                "dsa_kv_store_fp8_ds requires head_dim a multiple of 128 in [128, 512]");
+  }
+  return {};
+}
+Out InferDsaIndexerStoreFp8(const Ctx& c) {
+  LLMP_TRY(Writable(c, 0));
+  const auto& cache = *c.src(0);
+  const auto& idx_k = *c.src(1);
+  const auto& cells = *c.src(2);
+  const auto p = c.params<DsaIndexerStoreParams>();
+  LLMP_TRY(Want(cache.format.encoding == Encoding::kF8E4M3 &&
+                    idx_k.format.encoding == Encoding::kF32 &&
+                    cells.format.encoding == Encoding::kI64 && p.index_dim > 0 &&
+                    (p.index_dim % 128U) == 0 && idx_k.ne(0) == p.index_dim &&
+                    cells.ne(0) == idx_k.ne(1) && cache.ne(0) == std::uint64_t{p.index_dim} + 4ULL,
+                c, "dsa_indexer_store_fp8 operand shape or encoding mismatch"));
+  return One(Fresh(S(1), Encoding::kF32), true);
+}
+Checked ValidateDsaIndexerStoreFp8(const Ctx& c) {
+  const auto p = c.params<DsaIndexerStoreParams>();
+  if (p.index_dim == 0 || (p.index_dim % 128U) != 0) {
+    return Fail(GraphError::kParams, c,
+                "dsa_indexer_store_fp8 requires index_dim a positive multiple of 128");
+  }
+  return {};
+}
+Out InferDsaIndexerSelectFp8(const Ctx& c) {
+  const auto& iq = *c.src(0);
+  const auto& iw = *c.src(1);
+  const auto& cache = *c.src(2);
+  const auto& pos = *c.src(3);
+  const auto p = c.params<DsaIndexerSelectParams>();
+  LLMP_TRY(Want(iq.format.encoding == Encoding::kF32 && iw.format.encoding == Encoding::kF32 &&
+                    cache.format.encoding == Encoding::kF8E4M3 &&
+                    pos.format.encoding == Encoding::kI32 && p.index_dim > 0 &&
+                    (p.index_dim % 128U) == 0 && p.indexer_heads > 0 && p.top_k > 0 &&
+                    p.read_cells > 0 && std::uint64_t{p.read_cells} <= cache.ne(1) &&
+                    iq.ne(0) == p.index_dim && iq.ne(1) == p.indexer_heads &&
+                    iw.ne(0) == p.indexer_heads && iw.ne(1) == iq.ne(2) && pos.ne(0) == iq.ne(2) &&
+                    cache.ne(0) == std::uint64_t{p.index_dim} + 4ULL,
+                c, "dsa_indexer_select_fp8 operand shape or encoding mismatch"));
+  return One(Fresh(ShapeOf({p.top_k, iq.ne(2)}), Encoding::kI32), false);
+}
+Checked ValidateDsaIndexerSelectFp8(const Ctx& c) {
+  const auto p = c.params<DsaIndexerSelectParams>();
+  if (p.index_dim == 0 || (p.index_dim % 128U) != 0 || p.indexer_heads == 0 || p.top_k == 0 ||
+      p.read_cells == 0) {
+    return Fail(
+        GraphError::kParams, c,
+        "dsa_indexer_select_fp8 requires positive index_dim%128==0, heads, top_k, and read_cells");
+  }
+  return {};
+}
+Out InferDsaSparseMqaFp8Ds(const Ctx& c) {
+  const auto& q = *c.src(0);
+  const auto& cache = *c.src(1);
+  const auto& pos = *c.src(2);
+  const auto p = c.params<DsaSparseMqaParams>();
+  LLMP_TRY(Want(q.format.encoding == Encoding::kF32 && cache.format.encoding == Encoding::kF8E4M3 &&
+                    pos.format.encoding == Encoding::kI32 && p.heads > 0 && p.head_dim > 0 &&
+                    (p.head_dim % 128U) == 0 && p.head_dim <= 512U && p.read_cells > 0 &&
+                    std::uint64_t{p.read_cells} <= cache.ne(1) && q.ne(0) == p.head_dim &&
+                    q.ne(1) == p.heads && pos.ne(0) == q.ne(2) &&
+                    cache.ne(0) == (2ULL * p.head_dim) + (4ULL * 2ULL * (p.head_dim / 128U)),
+                c, "dsa_sparse_mqa_fp8_ds operand shape or encoding mismatch"));
+  if (c.count() == 4) {
+    const auto& sel = *c.src(3);
+    LLMP_TRY(
+        Want(sel.format.encoding == Encoding::kI32 && sel.ne(0) == p.top_k && sel.ne(1) == q.ne(2),
+             c, "dsa_sparse_mqa_fp8_ds selected_indices shape or encoding mismatch"));
+  }
+  return One(Fresh(q.format.shape, Encoding::kF32), false);
+}
+Checked ValidateDsaSparseMqaFp8Ds(const Ctx& c) {
+  const auto p = c.params<DsaSparseMqaParams>();
+  if (p.heads == 0 || p.head_dim == 0 || (p.head_dim % 128U) != 0 || p.head_dim > 512U ||
+      p.read_cells == 0) {
+    return Fail(GraphError::kParams, c,
+                "dsa_sparse_mqa_fp8_ds requires heads > 0, read_cells > 0, and head_dim%128==0 "
+                "in [128, 512]");
+  }
+  if (c.count() == 4 && p.top_k == 0) {
+    return Fail(GraphError::kParams, c,
+                "dsa_sparse_mqa_fp8_ds with selected_indices requires top_k > 0");
+  }
+  return {};
+}
 Checked ValidateShortConv(const Ctx& c) {
   LLMP_TRY(Bool(c, 9));
   LLMP_TRY(Zero(c, 10, 2));
@@ -2833,7 +2940,11 @@ Out InferFused(const Ctx& c) {
                  FusedKind::kind == FusedKind::kRmsNormPrepareFp8 ||                      \
                  FusedKind::kind == FusedKind::kRmsNormPrepareFp4 ||                      \
                  FusedKind::kind == FusedKind::kGdnOwnersCommitHist ||                    \
-                 FusedKind::kind == FusedKind::kGdnOwnersCommitStep));
+                 FusedKind::kind == FusedKind::kGdnOwnersCommitStep ||                    \
+                 FusedKind::kind == FusedKind::kDsaKvStoreFp8Ds ||                        \
+                 FusedKind::kind == FusedKind::kDsaIndexerStoreFp8 ||                     \
+                 FusedKind::kind == FusedKind::kDsaIndexerSelectFp8 ||                    \
+                 FusedKind::kind == FusedKind::kDsaSparseMqaFp8Ds));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED

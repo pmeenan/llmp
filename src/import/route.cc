@@ -407,6 +407,7 @@ std::expected<void, Error> QuantizeOneBlock(format::Encoding source_encoding,
 }
 
 constexpr std::size_t kQuantizeBatchBlocks = 64;
+constexpr std::size_t kMxfp4BatchBlocks = 4096;
 }  // namespace
 
 std::expected<PartRoutePlan, Error> PartRoutePlan::Copy(std::uint64_t bytes) {
@@ -939,6 +940,46 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::MistralMxfp4Blocks(
   out.csf_exceptions_ = std::move(scales);
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::MistralMxfp4BlocksDeferred(
+    std::uint64_t code_bytes, std::uint64_t scale_bytes) {
+  if (code_bytes == 0 || (code_bytes % kMxfp4PackedBytesPerBlock) != 0 ||
+      scale_bytes != code_bytes / kMxfp4PackedBytesPerBlock) {
+    return Bad("Mistral MXFP4 deferred block route geometry disagrees", Rule::kQuantization);
+  }
+  std::uint64_t out_bytes = 0;
+  if (__builtin_mul_overflow(scale_bytes, std::uint64_t{kMxfp4GgmlBlockBytes}, &out_bytes)) {
+    return Bad("Mistral MXFP4 block route output size overflows");
+  }
+  PartRoutePlan out;
+  out.input_bytes_ = code_bytes;
+  out.output_bytes_ = out_bytes;
+  out.source_encoding_ = format::Encoding::kMxfp4;
+  out.quantize_target_ = 6U;
+  return out;
+}
+bool PartRouteExecution::needs_mistral_mxfp4_scales() const {
+  return quantize_target_ == 6U && (!csf_ || !csf_->mxfp4_scales);
+}
+std::expected<void, Error> PartRouteExecution::SetMistralMxfp4Scales(
+    std::shared_ptr<const std::vector<std::uint8_t>> scales) {
+  if (quantize_target_ != 6U || !scales ||
+      scales->size() != input_bytes_ / kMxfp4PackedBytesPerBlock) {
+    return Bad("Mistral MXFP4 deferred scales size mismatch", Rule::kQuantization);
+  }
+  for (std::size_t b = 0; b < scales->size(); ++b) {
+    if ((*scales)[b] == 0xFFU) {
+      return std::unexpected(Error{.rule = Rule::kQuantization,
+                                   .reason = "Mistral MXFP4 expert scale contains NaN E8M0 (0xFF)",
+                                   .item = b});
+    }
+  }
+  if (!csf_) csf_ = std::make_unique<CsfExecution>();
+  csf_->mxfp4_scales = std::move(scales);
+  return {};
+}
+void PartRouteExecution::ClearMistralMxfp4Scales() {
+  if (csf_) csf_->mxfp4_scales.reset();
+}
 std::uint64_t PartRouteExecution::held_bytes() const {
   if (!affine_unpack_) return 0;
   if (affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes) {
@@ -959,7 +1000,9 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
     return atom_blocks_ != 0 ? 4U + (2U * format::kScaleAtomRows * atom_blocks_) : 4U + 64U;
   }
   if (quantize_target_ == 5U) return 2U + 64U;
-  if (quantize_target_ == 6U) return kMxfp4PackedBytesPerBlock + kMxfp4GgmlBlockBytes;
+  if (quantize_target_ == 6U) {
+    return kMxfp4PackedBytesPerBlock + (kMxfp4BatchBlocks * kMxfp4GgmlBlockBytes);
+  }
   if (quantize_target_ != 0) {
     const auto& info = format::Info(QuantizeEncodingOf(quantize_target_));
     const std::uint64_t elem_bytes = source_encoding_ == format::Encoding::kF32 ? 4U : 2U;
@@ -2105,7 +2148,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       }
       const auto& scales = *csf_->mxfp4_scales;
       auto carry_buf = workspace_.first(kMxfp4PackedBytesPerBlock);
-      auto out_buf = workspace_.subspan(kMxfp4PackedBytesPerBlock, kMxfp4GgmlBlockBytes);
+      auto out_buf =
+          workspace_.subspan(kMxfp4PackedBytesPerBlock, kMxfp4BatchBlocks * kMxfp4GgmlBlockBytes);
       const auto emit_block = [&](std::span<const std::byte, kMxfp4PackedBytesPerBlock> in_blk)
           -> std::expected<void, Error> {
         const std::uint64_t block_idx = (received_ - quantize_carried_) / kMxfp4PackedBytesPerBlock;
@@ -2138,20 +2182,32 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         input = input.subspan(need);
         continue;
       }
-      if (input.size() < kMxfp4PackedBytesPerBlock) {
+      const std::size_t n_blocks =
+          std::min<std::size_t>(input.size() / kMxfp4PackedBytesPerBlock, kMxfp4BatchBlocks);
+      if (n_blocks == 0) {
         std::memcpy(carry_buf.data(), input.data(), input.size());
         quantize_carried_ = static_cast<std::uint16_t>(input.size());
         received_ += input.size();
         input = {};
         continue;
       }
-      if (auto ok = emit_block(std::span<const std::byte, kMxfp4PackedBytesPerBlock>(
-              input.data(), kMxfp4PackedBytesPerBlock));
-          !ok) {
-        return ok;
+      const std::uint64_t base_block = received_ / kMxfp4PackedBytesPerBlock;
+      if (base_block + n_blocks > scales.size()) {
+        return Bad("Mistral MXFP4 scale index out of bounds", Rule::kQuantization);
       }
-      received_ += kMxfp4PackedBytesPerBlock;
-      input = input.subspan(kMxfp4PackedBytesPerBlock);
+      for (std::size_t b = 0; b < n_blocks; ++b) {
+        std::span<const std::byte, kMxfp4PackedBytesPerBlock> src_blk(
+            input.data() + (b * kMxfp4PackedBytesPerBlock), kMxfp4PackedBytesPerBlock);
+        std::span<std::byte, kMxfp4GgmlBlockBytes> dst_blk(
+            out_buf.data() + (b * kMxfp4GgmlBlockBytes), kMxfp4GgmlBlockBytes);
+        PackMxfp4Block(src_blk, scales[static_cast<std::size_t>(base_block + b)], dst_blk);
+      }
+      const std::size_t out_bytes = n_blocks * kMxfp4GgmlBlockBytes;
+      if (auto ok = emit(acknowledged_, out_buf.first(out_bytes)); !ok) return ok;
+      acknowledged_ += out_bytes;
+      const std::size_t in_bytes = n_blocks * kMxfp4PackedBytesPerBlock;
+      received_ += in_bytes;
+      input = input.subspan(in_bytes);
       continue;
     }
     if (quantize_target_ != 0) {

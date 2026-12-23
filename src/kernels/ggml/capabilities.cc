@@ -3165,6 +3165,55 @@ bool AcceptsLlama4QueryScale(const ex::CapabilityQuery& q) {
          (!out->memory || PackedOf(out, 4));
 }
 
+constexpr std::array<Rule, 5> kDsaKvStoreRules = {
+    {{.operand = 0, .encodings = kFp8, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kI64, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kDsaIdxStoreRules = {
+    {{.operand = 0, .encodings = kFp8, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI64, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kDsaIdxSelectRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kFp8, .layouts = kDense},
+     {.operand = 3, .encodings = kI32, .layouts = kDense},
+     {.operand = kOut, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kDsaSparseMqaRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kFp8, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+
+bool AcceptsDsaKvStoreFp8Ds(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::DsaKvStoreParams>(q);
+  return Built(q) && p && p->head_dim > 0 && (p->head_dim % 128U) == 0 && p->head_dim <= 512U;
+}
+bool AcceptsDsaIndexerStoreFp8(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::DsaIndexerStoreParams>(q);
+  return Built(q) && p && p->index_dim > 0 && (p->index_dim % 128U) == 0;
+}
+bool AcceptsDsaIndexerSelectFp8(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::DsaIndexerSelectParams>(q);
+  const auto* cache = Operand(q, 2);
+  return Built(q) && p && cache && p->index_dim > 0 && (p->index_dim % 128U) == 0 &&
+         p->indexer_heads > 0 && p->top_k > 0 && p->read_cells > 0 &&
+         std::uint64_t{p->read_cells} <= cache->ne[1];
+}
+bool AcceptsDsaSparseMqaFp8Ds(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::DsaSparseMqaParams>(q);
+  const auto* cache = Operand(q, 1);
+  if (!Built(q) || !p || !cache || p->heads == 0 || p->head_dim == 0 || (p->head_dim % 128U) != 0 ||
+      p->head_dim > 512U || p->read_cells == 0 || std::uint64_t{p->read_cells} > cache->ne[1]) {
+    return false;
+  }
+  const auto* sel = Operand(q, 3);
+  return !sel || (sel->encoding == Encoding::kI32 && p->top_k > 0);
+}
+
 bool AcceptsRelu2(const ex::CapabilityQuery& q) {
   const auto* x = Operand(q, 0);
   const auto* out = Operand(q, ex::kOutputOperand);
@@ -8890,6 +8939,21 @@ const std::array kEntries = {
           Cap(F(FusedKind::kLlama4QueryScale), kLlama4QueryScaleRules, &AcceptsLlama4QueryScale,
               true),
           "; per-row Ministral3/Llama4 query scaling from runtime I32 positions"},
+    Entry{kDsaKvStoreFp8DsName,
+          Cap(F(FusedKind::kDsaKvStoreFp8Ds), kDsaKvStoreRules, &AcceptsDsaKvStoreFp8Ds, false),
+          "; DSA UE8M0 fp8_ds KV cache store"},
+    Entry{kDsaIndexerStoreFp8Name,
+          Cap(F(FusedKind::kDsaIndexerStoreFp8), kDsaIdxStoreRules, &AcceptsDsaIndexerStoreFp8,
+              false),
+          "; DSA UE8M0 FP8 indexer K cache store"},
+    Entry{kDsaIndexerSelectFp8Name,
+          Cap(F(FusedKind::kDsaIndexerSelectFp8), kDsaIdxSelectRules, &AcceptsDsaIndexerSelectFp8,
+              false),
+          "; DSA FP8 lightning indexer scoring + deterministic radix top-K"},
+    Entry{
+        kDsaSparseMqaFp8DsName,
+        Cap(F(FusedKind::kDsaSparseMqaFp8Ds), kDsaSparseMqaRules, &AcceptsDsaSparseMqaFp8Ds, false),
+        "; DSA causal MQA over packed fp8_ds KV cache"},
     Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
           "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),

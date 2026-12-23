@@ -2030,6 +2030,8 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::DeepSeek2Mapping(),
                                  &mappings::Mistral4Mapping(),
                                  &mappings::Mistral5Mapping(),
+                                 &mappings::Mistral5PixtralMapping(),
+                                 &mappings::Mistral5MtpMapping(),
                                  &mappings::Glm5NextMapping(),
                                  &mappings::QwenImageVaeMapping(),
                                  &mappings::MiniMaxH3VaeEncoderMapping(),
@@ -3199,8 +3201,9 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "layer index gate off a layer slot");
     }
     if (r.per_layer && (slot->site != Site::kLayer || r.key.empty() ||
-                        (r.type != ValueType::kInt && r.type != ValueType::kReal))) {
-      return Refuse(at, "a per-layer key of a layer slot's number");
+                        (r.type != ValueType::kInt && r.type != ValueType::kReal &&
+                         r.type != ValueType::kString))) {
+      return Refuse(at, "a per-layer key of a layer slot's number or string");
     }
   }
   for (const FoldRule& f : m.folds) {

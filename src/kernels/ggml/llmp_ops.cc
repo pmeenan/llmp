@@ -190,6 +190,10 @@ constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagDualGateProjTanhMix = std::to_array("llmp.dual_gate_proj_tanh_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
 constinit std::array kTagLlama4QueryScale = std::to_array("llmp.log_bucket_query_scale");
+constinit std::array kTagDsaKvStoreFp8Ds = std::to_array("llmp.dsa.kv_store_fp8_ds");
+constinit std::array kTagDsaIndexerStoreFp8 = std::to_array("llmp.dsa.indexer_store_fp8");
+constinit std::array kTagDsaIndexerSelectFp8 = std::to_array("llmp.dsa.indexer_select_fp8");
+constinit std::array kTagDsaSparseMqaFp8Ds = std::to_array("llmp.dsa.sparse_mqa_fp8_ds");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv");
@@ -392,6 +396,10 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDualGateProjTanhMix.data(), LlmpOp::kDualGateProjTanhMix},
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
       {kTagLlama4QueryScale.data(), LlmpOp::kLlama4QueryScale},
+      {kTagDsaKvStoreFp8Ds.data(), LlmpOp::kDsaKvStoreFp8Ds},
+      {kTagDsaIndexerStoreFp8.data(), LlmpOp::kDsaIndexerStoreFp8},
+      {kTagDsaIndexerSelectFp8.data(), LlmpOp::kDsaIndexerSelectFp8},
+      {kTagDsaSparseMqaFp8Ds.data(), LlmpOp::kDsaSparseMqaFp8Ds},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagGatedShortConv.data(), LlmpOp::kGatedShortConv},
@@ -8714,6 +8722,135 @@ std::expected<void, KernelFailure> CheckLlama4QueryScale(const ggml_tensor* node
   }
   if (!Disjoint(node, q, false) || !Disjoint(node, pos, false)) {
     return Rejected("llama4_query_scale output overlaps an input");
+  }
+  return {};
+}
+
+ggml_tensor* DsaKvStoreFp8Ds(ggml_context* context, ggml_tensor* cache, ggml_tensor* k,
+                             ggml_tensor* v, ggml_tensor* cells, std::uint32_t head_dim) {
+  auto* node = Custom(context, GGML_TYPE_F32, {1, 1, 1, 1}, {cache, k, v, cells},
+                      kTagDsaKvStoreFp8Ds.data());
+  return WithInt(node, 0, static_cast<std::int32_t>(head_dim));
+}
+
+std::expected<void, KernelFailure> CheckDsaKvStoreFp8Ds(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDsaKvStoreFp8Ds, 4); !checked) return checked;
+  const ggml_tensor* cache = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* cells = node->src[3];
+  const std::int32_t hd = LlmpOpInt(node, 0);
+  if (hd <= 0 || (hd % 128) != 0 || hd > 512 || AnyEmpty({node, cache, k, v, cells}) ||
+      !AllSane({node, cache, k, v, cells}) || !IsF32(node) || ggml_nelements(node) != 1 ||
+      cache->type != GGML_TYPE_I8 || !IsF32(k) || !IsF32(v) || cells->type != GGML_TYPE_I64 ||
+      !Packed(k) || !Packed(v) || !Packed(cells) || k->ne[0] != hd || v->ne[0] != hd ||
+      k->ne[1] != v->ne[1] || cells->ne[0] != k->ne[1] ||
+      cache->ne[0] != (2LL * hd) + (8LL * (hd / 128))) {
+    return Rejected("dsa_kv_store_fp8_ds operand shape or type mismatch");
+  }
+  return {};
+}
+
+ggml_tensor* DsaIndexerStoreFp8(ggml_context* context, ggml_tensor* cache, ggml_tensor* idx_k,
+                                ggml_tensor* cells, std::uint32_t index_dim) {
+  auto* node = Custom(context, GGML_TYPE_F32, {1, 1, 1, 1}, {cache, idx_k, cells},
+                      kTagDsaIndexerStoreFp8.data());
+  return WithInt(node, 0, static_cast<std::int32_t>(index_dim));
+}
+
+std::expected<void, KernelFailure> CheckDsaIndexerStoreFp8(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDsaIndexerStoreFp8, 3); !checked) return checked;
+  const ggml_tensor* cache = node->src[0];
+  const ggml_tensor* idx_k = node->src[1];
+  const ggml_tensor* cells = node->src[2];
+  const std::int32_t idim = LlmpOpInt(node, 0);
+  if (idim <= 0 || (idim % 128) != 0 || AnyEmpty({node, cache, idx_k, cells}) ||
+      !AllSane({node, cache, idx_k, cells}) || !IsF32(node) || ggml_nelements(node) != 1 ||
+      cache->type != GGML_TYPE_I8 || !IsF32(idx_k) || cells->type != GGML_TYPE_I64 ||
+      !Packed(idx_k) || !Packed(cells) || idx_k->ne[0] != idim || cells->ne[0] != idx_k->ne[1] ||
+      cache->ne[0] != idim + 4LL) {
+    return Rejected("dsa_indexer_store_fp8 operand shape or type mismatch");
+  }
+  return {};
+}
+
+ggml_tensor* DsaIndexerSelectFp8(ggml_context* context, ggml_tensor* idx_q, ggml_tensor* idx_w,
+                                 ggml_tensor* idx_cache, ggml_tensor* positions,
+                                 std::uint32_t index_dim, std::uint32_t indexer_heads,
+                                 std::uint32_t top_k, std::uint32_t read_cells) {
+  auto* node = Custom(context, GGML_TYPE_I32, {top_k, idx_q->ne[2], 1, 1},
+                      {idx_q, idx_w, idx_cache, positions}, kTagDsaIndexerSelectFp8.data());
+  WithInt(node, 0, static_cast<std::int32_t>(index_dim));
+  WithInt(node, 1, static_cast<std::int32_t>(indexer_heads));
+  WithInt(node, 2, static_cast<std::int32_t>(top_k));
+  return WithInt(node, 3, static_cast<std::int32_t>(read_cells));
+}
+
+std::expected<void, KernelFailure> CheckDsaIndexerSelectFp8(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDsaIndexerSelectFp8, 4); !checked) return checked;
+  const ggml_tensor* iq = node->src[0];
+  const ggml_tensor* iw = node->src[1];
+  const ggml_tensor* cache = node->src[2];
+  const ggml_tensor* pos = node->src[3];
+  const std::int32_t idim = LlmpOpInt(node, 0);
+  const std::int32_t ih = LlmpOpInt(node, 1);
+  const std::int32_t top_k = LlmpOpInt(node, 2);
+  const std::int32_t read_cells = LlmpOpInt(node, 3);
+  if (idim <= 0 || (idim % 128) != 0 || ih <= 0 || top_k <= 0 || read_cells <= 0 ||
+      AnyEmpty({node, iq, iw, cache, pos}) || !AllSane({node, iq, iw, cache, pos}) || !IsF32(iq) ||
+      !IsF32(iw) || cache->type != GGML_TYPE_I8 || pos->type != GGML_TYPE_I32 ||
+      node->type != GGML_TYPE_I32 || !Packed(iq) || !Packed(iw) || !Packed(pos) || !Packed(node) ||
+      static_cast<std::int64_t>(read_cells) > cache->ne[1] || iq->ne[0] != idim ||
+      iq->ne[1] != ih || iw->ne[0] != ih || iw->ne[1] != iq->ne[2] || pos->ne[0] != iq->ne[2] ||
+      cache->ne[0] != idim + 4LL || node->ne[0] != top_k || node->ne[1] != iq->ne[2]) {
+    return Rejected("dsa_indexer_select_fp8 operand shape or type mismatch");
+  }
+  return {};
+}
+
+ggml_tensor* DsaSparseMqaFp8Ds(ggml_context* context, ggml_tensor* q, ggml_tensor* kv_cache,
+                               ggml_tensor* positions, ggml_tensor* selected_indices,
+                               std::uint32_t heads, std::uint32_t head_dim, std::uint32_t top_k,
+                               std::uint32_t read_cells) {
+  ggml_tensor* node = nullptr;
+  if (selected_indices != nullptr) {
+    node = Custom(context, GGML_TYPE_F32, {head_dim, heads, q->ne[2], 1},
+                  {q, kv_cache, positions, selected_indices}, kTagDsaSparseMqaFp8Ds.data());
+  } else {
+    node = Custom(context, GGML_TYPE_F32, {head_dim, heads, q->ne[2], 1}, {q, kv_cache, positions},
+                  kTagDsaSparseMqaFp8Ds.data());
+  }
+  WithInt(node, 0, static_cast<std::int32_t>(heads));
+  WithInt(node, 1, static_cast<std::int32_t>(head_dim));
+  WithInt(node, 2, static_cast<std::int32_t>(top_k));
+  return WithInt(node, 3, static_cast<std::int32_t>(read_cells));
+}
+
+std::expected<void, KernelFailure> CheckDsaSparseMqaFp8Ds(const ggml_tensor* node) {
+  const int nsrc = (node->src[3] != nullptr) ? 4 : 3;
+  if (auto checked = CheckCustom(node, LlmpOp::kDsaSparseMqaFp8Ds, nsrc); !checked) return checked;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* cache = node->src[1];
+  const ggml_tensor* pos = node->src[2];
+  const std::int32_t heads = LlmpOpInt(node, 0);
+  const std::int32_t hd = LlmpOpInt(node, 1);
+  const std::int32_t top_k = LlmpOpInt(node, 2);
+  const std::int32_t read_cells = LlmpOpInt(node, 3);
+  if (heads <= 0 || hd <= 0 || (hd % 128) != 0 || hd > 512 || read_cells <= 0 ||
+      AnyEmpty({node, q, cache, pos}) || !AllSane({node, q, cache, pos}) || !IsF32(q) ||
+      !IsF32(node) || cache->type != GGML_TYPE_I8 || pos->type != GGML_TYPE_I32 || !Packed(q) ||
+      !Packed(pos) || !Packed(node) || static_cast<std::int64_t>(read_cells) > cache->ne[1] ||
+      q->ne[0] != hd || q->ne[1] != heads || pos->ne[0] != q->ne[2] ||
+      cache->ne[0] != (2LL * hd) + (8LL * (hd / 128)) || node->ne[0] != hd ||
+      node->ne[1] != heads || node->ne[2] != q->ne[2]) {
+    return Rejected("dsa_sparse_mqa_fp8_ds operand shape or type mismatch");
+  }
+  if (nsrc == 4) {
+    const ggml_tensor* sel = node->src[3];
+    if (top_k <= 0 || sel->type != GGML_TYPE_I32 || !Packed(sel) || sel->ne[0] != top_k ||
+        sel->ne[1] != q->ne[2]) {
+      return Rejected("dsa_sparse_mqa_fp8_ds selected_indices mismatch");
+    }
   }
   return {};
 }

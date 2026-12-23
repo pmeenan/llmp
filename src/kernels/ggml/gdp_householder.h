@@ -36,7 +36,8 @@ struct GdpGeometry {
   std::uint32_t householder = 1;  // hh (e.g. 3 for GDP)
   std::uint32_t conv_kernel = 4;  // K (history has K - 1 rows)
   float eps = 1e-5F;
-  bool grouped = false;  // true: h / (hv / hk); false: h % hk
+  float l2_norm_eps = 0.0F;  // 0: fall back to `eps` (GDP uses 1e-6 vs norm_eps=1e-5)
+  bool grouped = false;      // true: h / (hv / hk); false: h % hk
 
   constexpr std::uint32_t channels() const noexcept {
     return (k_heads * k_head_dim) + (k_heads * householder * k_head_dim) +

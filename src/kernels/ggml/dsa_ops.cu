@@ -8,13 +8,70 @@
 #include <cstdint>
 #include <cstring>
 
+#include "base/bytes.h"
+#include "common.cuh"
 #include "kernels/ggml/dsa_ops.h"
+#include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 
 namespace llmp::kernels::ggml {
 namespace {
 
 constexpr int kDsaThreads = 256;
 constexpr std::uint32_t kDsaKvScaleBlock = 128;
+constexpr std::uint32_t kDsaMaxGridY = 65535U;
+
+void RecordDsaError(const char* stmt, const char* func, int line, cudaError_t err) {
+  ggml_cuda_error(stmt, func, __FILE__, line, cudaGetErrorString(err));
+}
+
+struct DsaIndexerWorkspace {
+  std::uint64_t codes_bytes = 0;
+  std::uint64_t scales_bytes = 0;
+  std::uint64_t scores_bytes = 0;
+  std::uint64_t total_bytes = 0;
+};
+
+std::expected<DsaIndexerWorkspace, KernelFailure> DsaIndexerWorkspaceOf(const ggml_tensor* node) {
+  const ggml_tensor* iq = node->src[0];
+  const auto idim = static_cast<std::uint64_t>(LlmpOpInt(node, 0));
+  const auto ih = static_cast<std::uint64_t>(LlmpOpInt(node, 1));
+  const auto read_cells = static_cast<std::uint64_t>(LlmpOpInt(node, 3));
+  const auto rows = static_cast<std::uint64_t>(iq->ne[2]);
+  const auto reject = []() -> std::expected<DsaIndexerWorkspace, KernelFailure> {
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kRejected,
+                      .detail = "dsa_indexer_select_fp8 workspace byte count overflows"});
+  };
+  auto align_up = [](std::uint64_t v, std::uint64_t a, std::uint64_t& out) -> bool {
+    if (v > UINT64_MAX - (a - 1ULL)) return false;
+    out = (v + (a - 1ULL)) & ~(a - 1ULL);
+    return true;
+  };
+  std::uint64_t ih_rows = 0;
+  std::uint64_t codes_raw = 0;
+  std::uint64_t scales_raw = 0;
+  std::uint64_t scores_elems = 0;
+  std::uint64_t scores_raw = 0;
+  DsaIndexerWorkspace ws{};
+  if (__builtin_mul_overflow(ih, rows, &ih_rows) ||
+      __builtin_mul_overflow(idim, ih_rows, &codes_raw) ||
+      __builtin_mul_overflow(ih_rows, sizeof(float), &scales_raw) ||
+      __builtin_mul_overflow(read_cells, rows, &scores_elems) ||
+      __builtin_mul_overflow(scores_elems, sizeof(float), &scores_raw) ||
+      !align_up(codes_raw, 16ULL, ws.codes_bytes) ||
+      !align_up(scales_raw, 16ULL, ws.scales_bytes) ||
+      !align_up(scores_raw, 16ULL, ws.scores_bytes)) {
+    return reject();
+  }
+  std::uint64_t sum = 0;
+  if (__builtin_add_overflow(ws.codes_bytes, ws.scales_bytes, &sum) ||
+      __builtin_add_overflow(sum, ws.scores_bytes, &sum) ||
+      !align_up(sum, 256ULL, ws.total_bytes)) {
+    return reject();
+  }
+  return ws;
+}
 
 __device__ __forceinline__ float WarpSumF(float v) {
 #pragma unroll
@@ -134,10 +191,13 @@ __global__ void Ue8m0QuantE4m3Kernel(const float* __restrict__ x,
 
 __global__ void DsaKvStoreFp8DsKernel(const float* __restrict__ k, const float* __restrict__ v,
                                       std::uint8_t* __restrict__ kv_cache, std::uint32_t head_dim,
-                                      std::uint32_t first_cell) {
+                                      std::uint32_t first_cell,
+                                      const std::int64_t* __restrict__ cells,
+                                      std::uint64_t num_cells) {
   __shared__ float smem[4];  // 128 threads / 32
   const std::uint32_t t = blockIdx.x;
-  const std::uint32_t cell = first_cell + t;
+  const std::int64_t cell = cells != nullptr ? cells[t] : static_cast<std::int64_t>(first_cell + t);
+  if (cell < 0 || (num_cells > 0ULL && static_cast<std::uint64_t>(cell) >= num_cells)) return;
   const std::uint32_t n_blocks_per_vec = head_dim / kDsaKvScaleBlock;
   const std::uint64_t cell_bytes = (2ULL * head_dim) + (4ULL * 2ULL * n_blocks_per_vec);
   std::uint8_t* dst = kv_cache + (static_cast<std::uint64_t>(cell) * cell_bytes);
@@ -176,10 +236,13 @@ __global__ void DsaKvStoreFp8DsKernel(const float* __restrict__ k, const float* 
 
 __global__ void DsaIndexerStoreFp8Kernel(const float* __restrict__ idx_k,
                                          std::uint8_t* __restrict__ idx_cache, std::uint32_t idim,
-                                         std::uint32_t first_cell) {
+                                         std::uint32_t first_cell,
+                                         const std::int64_t* __restrict__ cells,
+                                         std::uint64_t num_cells) {
   __shared__ float smem[4];
   const std::uint32_t t = blockIdx.x;
-  const std::uint32_t cell = first_cell + t;
+  const std::int64_t cell = cells != nullptr ? cells[t] : static_cast<std::int64_t>(first_cell + t);
+  if (cell < 0 || (num_cells > 0ULL && static_cast<std::uint64_t>(cell) >= num_cells)) return;
   const std::uint64_t cell_bytes = static_cast<std::uint64_t>(idim) + 4ULL;
   std::uint8_t* dst = idx_cache + (static_cast<std::uint64_t>(cell) * cell_bytes);
   const float* src = idx_k + (static_cast<std::uint64_t>(t) * idim);
@@ -204,12 +267,15 @@ __global__ void DsaIndexerScoreKernel(const std::uint8_t* __restrict__ q_codes,
                                       const std::uint8_t* __restrict__ idx_cache,
                                       const float* __restrict__ weights, float* __restrict__ scores,
                                       std::uint32_t idim, std::uint32_t ih, std::uint32_t num_cells,
-                                      std::uint32_t first_cell) {
+                                      std::uint32_t first_cell,
+                                      const std::int32_t* __restrict__ positions) {
   const std::uint32_t c = (blockIdx.x * blockDim.x) + threadIdx.x;
   const std::uint32_t t = blockIdx.y;
   if (c >= num_cells) return;
   const std::uint64_t out_idx = (static_cast<std::uint64_t>(t) * num_cells) + c;
-  if (c > first_cell + t) {
+  const std::int32_t max_pos =
+      positions != nullptr ? positions[t] : static_cast<std::int32_t>(first_cell + t);
+  if (static_cast<std::int64_t>(c) > static_cast<std::int64_t>(max_pos)) {
     scores[out_idx] = -INFINITY;
     return;
   }
@@ -345,7 +411,8 @@ __global__ void DsaSparseMqaFp8DsKernel(const float* __restrict__ q,
                                         const std::int32_t* __restrict__ selected_indices,
                                         float* __restrict__ out, std::uint32_t heads,
                                         std::uint32_t head_dim, std::uint32_t num_cells,
-                                        std::uint32_t top_k, std::uint32_t first_cell) {
+                                        std::uint32_t top_k, std::uint32_t first_cell,
+                                        const std::int32_t* __restrict__ positions) {
   __shared__ float sh_q[512];  // supports head_dim <= 512
   __shared__ float sh_acc[512];
   __shared__ float sh_red[kDsaThreads / 32];
@@ -364,7 +431,11 @@ __global__ void DsaSparseMqaFp8DsKernel(const float* __restrict__ q,
   }
   __syncthreads();
 
-  const std::uint32_t count = (selected_indices != nullptr) ? top_k : (first_cell + t + 1U);
+  const std::int32_t max_pos_i =
+      positions != nullptr ? positions[t] : static_cast<std::int32_t>(first_cell + t);
+  const std::uint32_t max_pos = max_pos_i < 0 ? 0U : static_cast<std::uint32_t>(max_pos_i);
+  const std::uint32_t dense_count = (max_pos + 1U) < num_cells ? (max_pos + 1U) : num_cells;
+  const std::uint32_t count = (selected_indices != nullptr) ? top_k : dense_count;
   const std::int32_t* sel_row = (selected_indices != nullptr)
                                     ? (selected_indices + (static_cast<std::uint64_t>(t) * top_k))
                                     : nullptr;
@@ -374,7 +445,7 @@ __global__ void DsaSparseMqaFp8DsKernel(const float* __restrict__ q,
   for (std::uint32_t idx = 0; idx < count; ++idx) {
     const std::int32_t cell = (sel_row != nullptr) ? sel_row[idx] : static_cast<std::int32_t>(idx);
     if (cell < 0 || static_cast<std::uint32_t>(cell) >= num_cells ||
-        static_cast<std::uint32_t>(cell) > first_cell + t) {
+        static_cast<std::uint32_t>(cell) > max_pos || max_pos_i < 0) {
       continue;
     }
     const std::uint8_t* ptr = kv_cache + (static_cast<std::uint64_t>(cell) * cell_bytes);
@@ -429,24 +500,28 @@ cudaError_t LaunchUe8m0QuantE4m3(const float* x, std::uint8_t* out_codes, float*
 
 cudaError_t LaunchDsaKvStoreFp8Ds(const float* k, const float* v, std::uint8_t* kv_cache,
                                   std::uint32_t head_dim, std::uint32_t first_cell,
-                                  std::uint32_t rows, cudaStream_t stream) {
+                                  std::uint32_t rows, cudaStream_t stream,
+                                  const std::int64_t* cells, std::uint64_t num_cells) {
   if (rows == 0) return cudaSuccess;
   if (k == nullptr || v == nullptr || kv_cache == nullptr || head_dim == 0 ||
       (head_dim % kDsaKvScaleBlock) != 0) {
     return cudaErrorInvalidValue;
   }
-  DsaKvStoreFp8DsKernel<<<rows, 128, 0, stream>>>(k, v, kv_cache, head_dim, first_cell);
+  DsaKvStoreFp8DsKernel<<<rows, 128, 0, stream>>>(k, v, kv_cache, head_dim, first_cell, cells,
+                                                  num_cells);
   return cudaGetLastError();
 }
 
 cudaError_t LaunchDsaIndexerStoreFp8(const float* idx_k, std::uint8_t* idx_cache,
                                      std::uint32_t idim, std::uint32_t first_cell,
-                                     std::uint32_t rows, cudaStream_t stream) {
+                                     std::uint32_t rows, cudaStream_t stream,
+                                     const std::int64_t* cells, std::uint64_t num_cells) {
   if (rows == 0) return cudaSuccess;
   if (idx_k == nullptr || idx_cache == nullptr || idim == 0 || (idim % kDsaKvScaleBlock) != 0) {
     return cudaErrorInvalidValue;
   }
-  DsaIndexerStoreFp8Kernel<<<rows, 128, 0, stream>>>(idx_k, idx_cache, idim, first_cell);
+  DsaIndexerStoreFp8Kernel<<<rows, 128, 0, stream>>>(idx_k, idx_cache, idim, first_cell, cells,
+                                                     num_cells);
   return cudaGetLastError();
 }
 
@@ -454,16 +529,27 @@ cudaError_t LaunchDsaIndexerScore(const std::uint8_t* q_codes, const float* q_sc
                                   const std::uint8_t* idx_cache, const float* weights,
                                   float* scores, std::uint32_t idim, std::uint32_t ih,
                                   std::uint32_t num_cells, std::uint32_t first_cell,
-                                  std::uint32_t rows, cudaStream_t stream) {
+                                  std::uint32_t rows, cudaStream_t stream,
+                                  const std::int32_t* positions) {
   if (rows == 0 || num_cells == 0) return cudaSuccess;
   if (q_codes == nullptr || q_scales == nullptr || idx_cache == nullptr || weights == nullptr ||
       scores == nullptr || idim == 0 || ih == 0) {
     return cudaErrorInvalidValue;
   }
-  const dim3 grid((num_cells + kDsaThreads - 1U) / kDsaThreads, rows);
-  DsaIndexerScoreKernel<<<grid, kDsaThreads, 0, stream>>>(q_codes, q_scales, idx_cache, weights,
-                                                          scores, idim, ih, num_cells, first_cell);
-  return cudaGetLastError();
+  const std::uint32_t gx = (num_cells + kDsaThreads - 1U) / kDsaThreads;
+  for (std::uint32_t row0 = 0; row0 < rows; row0 += kDsaMaxGridY) {
+    const std::uint32_t chunk = (rows - row0) < kDsaMaxGridY ? (rows - row0) : kDsaMaxGridY;
+    const dim3 grid(gx, chunk);
+    DsaIndexerScoreKernel<<<grid, kDsaThreads, 0, stream>>>(
+        q_codes + (static_cast<std::uint64_t>(row0) * ih * idim),
+        q_scales + (static_cast<std::uint64_t>(row0) * ih), idx_cache,
+        weights + (static_cast<std::uint64_t>(row0) * ih),
+        scores + (static_cast<std::uint64_t>(row0) * num_cells), idim, ih, num_cells,
+        first_cell + row0, positions != nullptr ? (positions + row0) : nullptr);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+  }
+  return cudaSuccess;
 }
 
 cudaError_t LaunchDsaTopKSelect(const float* scores, std::int32_t* out_indices,
@@ -480,19 +566,142 @@ cudaError_t LaunchDsaSparseMqaFp8Ds(const float* q, const std::uint8_t* kv_cache
                                     std::uint32_t heads, std::uint32_t head_dim,
                                     std::uint32_t num_cells, std::uint32_t top_k,
                                     std::uint32_t first_cell, std::uint32_t rows,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, const std::int32_t* positions) {
   if (rows == 0 || heads == 0 || head_dim == 0) return cudaSuccess;
   if (q == nullptr || kv_cache == nullptr || out == nullptr || num_cells == 0 || head_dim > 512 ||
       (head_dim % kDsaKvScaleBlock) != 0) {
     return cudaErrorInvalidValue;
   }
-  if (selected_indices == nullptr && (first_cell + rows) > num_cells) {
+  if (selected_indices == nullptr && positions == nullptr && (first_cell + rows) > num_cells) {
     return cudaErrorInvalidValue;
   }
-  const dim3 grid(heads, rows);
-  DsaSparseMqaFp8DsKernel<<<grid, kDsaThreads, 0, stream>>>(
-      q, kv_cache, selected_indices, out, heads, head_dim, num_cells, top_k, first_cell);
-  return cudaGetLastError();
+  for (std::uint32_t row0 = 0; row0 < rows; row0 += kDsaMaxGridY) {
+    const std::uint32_t chunk = (rows - row0) < kDsaMaxGridY ? (rows - row0) : kDsaMaxGridY;
+    const dim3 grid(heads, chunk);
+    DsaSparseMqaFp8DsKernel<<<grid, kDsaThreads, 0, stream>>>(
+        q + (static_cast<std::uint64_t>(row0) * heads * head_dim), kv_cache,
+        selected_indices != nullptr
+            ? (selected_indices + (static_cast<std::uint64_t>(row0) * top_k))
+            : nullptr,
+        out + (static_cast<std::uint64_t>(row0) * heads * head_dim), heads, head_dim, num_cells,
+        top_k, first_cell + row0, positions != nullptr ? (positions + row0) : nullptr);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+  }
+  return cudaSuccess;
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanDsaIndexerSelectFp8(const LaunchContext& /*launch*/,
+                                                                    const ggml_tensor* node) {
+  if (auto checked = CheckDsaIndexerSelectFp8(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  auto ws = DsaIndexerWorkspaceOf(node);
+  if (!ws) return std::unexpected(ws.error());
+  return ws->total_bytes;
+}
+
+std::expected<void, KernelFailure> RunDsaKvStoreFp8Ds(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDsaKvStoreFp8Ds(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* cache = node->src[0];
+    const ggml_tensor* k = node->src[1];
+    const ggml_tensor* v = node->src[2];
+    const ggml_tensor* cells = node->src[3];
+    const auto hd = static_cast<std::uint32_t>(LlmpOpInt(node, 0));
+    const auto rows = static_cast<std::uint32_t>(k->ne[1]);
+    const auto num_cells = static_cast<std::uint64_t>(cache->ne[1]);
+    const cudaError_t err = LaunchDsaKvStoreFp8Ds(
+        static_cast<const float*>(k->data), static_cast<const float*>(v->data),
+        static_cast<std::uint8_t*>(cache->data), hd, 0, rows, ctx.stream(),
+        static_cast<const std::int64_t*>(cells->data), num_cells);
+    if (err != cudaSuccess) RecordDsaError("LaunchDsaKvStoreFp8Ds", __func__, __LINE__, err);
+  });
+}
+
+std::expected<void, KernelFailure> RunDsaIndexerStoreFp8(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDsaIndexerStoreFp8(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* cache = node->src[0];
+    const ggml_tensor* idx_k = node->src[1];
+    const ggml_tensor* cells = node->src[2];
+    const auto idim = static_cast<std::uint32_t>(LlmpOpInt(node, 0));
+    const auto rows = static_cast<std::uint32_t>(idx_k->ne[1]);
+    const auto num_cells = static_cast<std::uint64_t>(cache->ne[1]);
+    const cudaError_t err = LaunchDsaIndexerStoreFp8(
+        static_cast<const float*>(idx_k->data), static_cast<std::uint8_t*>(cache->data), idim, 0,
+        rows, ctx.stream(), static_cast<const std::int64_t*>(cells->data), num_cells);
+    if (err != cudaSuccess) RecordDsaError("LaunchDsaIndexerStoreFp8", __func__, __LINE__, err);
+  });
+}
+
+std::expected<void, KernelFailure> RunDsaIndexerSelectFp8(LaunchContext& launch,
+                                                          ggml_tensor* node) {
+  if (auto checked = CheckDsaIndexerSelectFp8(node); !checked) return checked;
+  auto ws_res = DsaIndexerWorkspaceOf(node);
+  if (!ws_res) return std::unexpected(ws_res.error());
+  const DsaIndexerWorkspace ws = *ws_res;
+  return launch.Run(base::Bytes(ws.total_bytes), [node, ws](ggml_backend_cuda_context& ctx) {
+    ggml_cuda_pool_alloc<std::uint8_t> tmp(ctx.pool());
+    std::uint8_t* base_ptr = tmp.alloc(ws.total_bytes);
+    if (base_ptr == nullptr) {
+      RecordDsaError("tmp.alloc", __func__, __LINE__, cudaErrorMemoryAllocation);
+      return;
+    }
+    std::uint8_t* q_codes = base_ptr;
+    auto* q_scales = reinterpret_cast<float*>(base_ptr + ws.codes_bytes);
+    auto* scores = reinterpret_cast<float*>(base_ptr + ws.codes_bytes + ws.scales_bytes);
+    const ggml_tensor* q_in = node->src[0];
+    const ggml_tensor* w_in = node->src[1];
+    const ggml_tensor* c_in = node->src[2];
+    const ggml_tensor* p_in = node->src[3];
+    const auto d = static_cast<std::uint32_t>(LlmpOpInt(node, 0));
+    const auto h = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+    const auto k = static_cast<std::uint32_t>(LlmpOpInt(node, 2));
+    const auto read_cells = static_cast<std::uint32_t>(LlmpOpInt(node, 3));
+    const auto r = static_cast<std::uint32_t>(q_in->ne[2]);
+    if (const cudaError_t err = LaunchUe8m0QuantE4m3(static_cast<const float*>(q_in->data), q_codes,
+                                                     q_scales, d, h * r, ctx.stream());
+        err != cudaSuccess) {
+      RecordDsaError("LaunchUe8m0QuantE4m3", __func__, __LINE__, err);
+      return;
+    }
+    if (const cudaError_t err =
+            LaunchDsaIndexerScore(q_codes, q_scales, static_cast<const std::uint8_t*>(c_in->data),
+                                  static_cast<const float*>(w_in->data), scores, d, h, read_cells,
+                                  0, r, ctx.stream(), static_cast<const std::int32_t*>(p_in->data));
+        err != cudaSuccess) {
+      RecordDsaError("LaunchDsaIndexerScore", __func__, __LINE__, err);
+      return;
+    }
+    if (const cudaError_t err = LaunchDsaTopKSelect(scores, static_cast<std::int32_t*>(node->data),
+                                                    read_cells, k, r, ctx.stream());
+        err != cudaSuccess) {
+      RecordDsaError("LaunchDsaTopKSelect", __func__, __LINE__, err);
+      return;
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunDsaSparseMqaFp8Ds(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDsaSparseMqaFp8Ds(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* q = node->src[0];
+    const ggml_tensor* cache = node->src[1];
+    const ggml_tensor* pos = node->src[2];
+    const ggml_tensor* sel = node->src[3];
+    const auto heads = static_cast<std::uint32_t>(LlmpOpInt(node, 0));
+    const auto hd = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+    const auto top_k = static_cast<std::uint32_t>(LlmpOpInt(node, 2));
+    const auto read_cells = static_cast<std::uint32_t>(LlmpOpInt(node, 3));
+    const auto rows = static_cast<std::uint32_t>(q->ne[2]);
+    const cudaError_t err = LaunchDsaSparseMqaFp8Ds(
+        static_cast<const float*>(q->data), static_cast<const std::uint8_t*>(cache->data),
+        sel != nullptr ? static_cast<const std::int32_t*>(sel->data) : nullptr,
+        static_cast<float*>(node->data), heads, hd, read_cells, top_k, 0, rows, ctx.stream(),
+        static_cast<const std::int32_t*>(pos->data));
+    if (err != cudaSuccess) RecordDsaError("LaunchDsaSparseMqaFp8Ds", __func__, __LINE__, err);
+  });
 }
 
 }  // namespace llmp::kernels::ggml

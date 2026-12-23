@@ -2547,6 +2547,33 @@ LLMP_GGML_RECIPE(kLlama4QueryScaleName, llmp::ir::Fused(llmp::ir::FusedKind::kLl
                    return RunLlama4QueryScale(launch, n[0]);
                  }))
 
+LLMP_GGML_RECIPE(kDsaKvStoreFp8DsName, llmp::ir::Fused(llmp::ir::FusedKind::kDsaKvStoreFp8Ds),
+                 "DSA UE8M0 fp8_ds KV cache store", 1,
+                 ([](ConstNodes n) { return CheckDsaKvStoreFp8Ds(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunDsaKvStoreFp8Ds(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kDsaIndexerStoreFp8Name, llmp::ir::Fused(llmp::ir::FusedKind::kDsaIndexerStoreFp8),
+                 "DSA UE8M0 FP8 indexer K cache store", 1,
+                 ([](ConstNodes n) { return CheckDsaIndexerStoreFp8(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDsaIndexerStoreFp8(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE(kDsaIndexerSelectFp8Name,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kDsaIndexerSelectFp8),
+                 "DSA FP8 lightning indexer scoring + deterministic radix top-K", 1,
+                 ([](ConstNodes n) { return CheckDsaIndexerSelectFp8(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDsaIndexerSelectFp8(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE(kDsaSparseMqaFp8DsName, llmp::ir::Fused(llmp::ir::FusedKind::kDsaSparseMqaFp8Ds),
+                 "DSA causal MQA over packed fp8_ds KV cache", 1,
+                 ([](ConstNodes n) { return CheckDsaSparseMqaFp8Ds(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDsaSparseMqaFp8Ds(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kFusedL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "L2ClipKernel: optional rms_norm + head_weight mul + l2_clip + post_scale + "
                  "row_scale in one pass with PDL; paired by lowering",

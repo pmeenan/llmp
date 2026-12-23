@@ -22,7 +22,9 @@
 #include <vector>
 
 #include "base/json.h"
+#include "spec/expr.h"
 #include "spec/mappings/rules.h"
+#include "spec/stage_recipe.h"
 
 namespace llmp::spec::mappings {
 namespace {
@@ -214,72 +216,179 @@ constexpr std::array kMistral5LayerTypeCodes{
 
 constexpr std::array kMistral5Slots = {
     SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
+    SlotRule{.slot = "streams", .site = Site::kMixing, .kind = "residual.hc"},
+    SlotRule{.slot = "attn_read", .site = Site::kLayer, .kind = "wide.read", .layer_types = "gs"},
     SlotRule{.slot = "gdp", .site = Site::kLayer, .kind = "attention.gdn", .layer_types = "g"},
     SlotRule{.slot = "dsa", .site = Site::kLayer, .kind = "attention.dsa", .layer_types = "s"},
+    SlotRule{.slot = "attn_write", .site = Site::kLayer, .kind = "wide.write", .layer_types = "gs"},
+    SlotRule{.slot = "ffn_read", .site = Site::kLayer, .kind = "wide.read", .layer_types = "ed"},
     SlotRule{.slot = "moe",
              .site = Site::kLayer,
              .kind = "ffn.moe",
              .layer_types = "e",
              .gate = "moe.num_experts"},
     SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu", .layer_types = "d"},
-    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "ffn_write", .site = Site::kLayer, .kind = "wide.write", .layer_types = "ed"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "wide.read"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
 };
 
 constexpr std::array kMistral5Tensors = {
     TensorRule{
         .pattern = "tok_embeddings.weight", .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention_connection.reader.read_logit",
+               .slot = "attn_read",
+               .role = "read_logit",
+               .layer_types = "gs"},
     TensorRule{.pattern = "layers.{layer}.attention_norm.weight",
+               .slot = "attn_read",
+               .role = "norm",
+               .layer_types = "gs"},
+    TensorRule{.pattern = "layers.{layer}.shortcut_moe_reader.read_logit",
+               .slot = "attn_read",
+               .role = "shortcut_read_logit",
+               .optional = true,
+               .layer_types = "gs"},
+    TensorRule{.pattern = "layers.{layer}.shortcut_moe_pre_norm.weight",
+               .slot = "attn_read",
+               .role = "shortcut_norm",
+               .optional = true,
+               .layer_types = "gs"},
+    TensorRule{.pattern = "layers.{layer}.attention_connection.writer.write_logit",
+               .slot = "attn_write",
+               .role = "write_logit",
+               .layer_types = "gs"},
+    TensorRule{.pattern = "layers.{layer}.attention_connection.writer.discount.retention_logit",
+               .slot = "attn_write",
+               .role = "retention_logit",
+               .layer_types = "gs"},
+    TensorRule{.pattern = "layers.{layer}.attention.wq.weight",
                .slot = "gdp",
-               .role = "input_norm",
+               .role = "q",
+               .layer_types = "g",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.wk.weight",
+               .slot = "gdp",
+               .role = "k",
+               .layer_types = "g",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.wv.weight",
+               .slot = "gdp",
+               .role = "v",
+               .layer_types = "g",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.q_conv1d.weight",
+               .slot = "gdp",
+               .role = "q_conv",
                .layer_types = "g"},
-    TensorRule{.pattern = "layers.{layer}.attention.wq.weight",
+    TensorRule{.pattern = "layers.{layer}.attention.k_conv1d.weight",
                .slot = "gdp",
-               .role = "q",
-               .layer_types = "g",
-               .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention.wk.weight",
+               .role = "k_conv",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.v_conv1d.weight",
                .slot = "gdp",
-               .role = "k",
-               .layer_types = "g",
-               .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention.wv.weight",
+               .role = "v_conv",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.w_beta.weight",
                .slot = "gdp",
-               .role = "v",
-               .layer_types = "g",
-               .any_part = true},
+               .role = "beta",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.w_decay.weight",
+               .slot = "gdp",
+               .role = "alpha",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.decay.A_log",
+               .slot = "gdp",
+               .role = "a",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.decay.dt_bias",
+               .slot = "gdp",
+               .role = "dt_bias",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.wo_gate.weight",
+               .slot = "gdp",
+               .role = "gate",
+               .layer_types = "g"},
+    TensorRule{.pattern = "layers.{layer}.attention.o_norm.weight",
+               .slot = "gdp",
+               .role = "norm",
+               .layer_types = "g"},
     TensorRule{.pattern = "layers.{layer}.attention.wo.weight",
                .slot = "gdp",
                .role = "output",
                .layer_types = "g",
                .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention_norm.weight",
+    TensorRule{.pattern = "layers.{layer}.attention.wq.weight",
                .slot = "dsa",
-               .role = "norm",
+               .role = "q",
+               .layer_types = "s",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.wk.weight",
+               .slot = "dsa",
+               .role = "k",
+               .layer_types = "s",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.wv.weight",
+               .slot = "dsa",
+               .role = "v",
+               .layer_types = "s",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.wo.weight",
+               .slot = "dsa",
+               .role = "output",
+               .layer_types = "s",
+               .any_part = true},
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.q_input_norm.weight",
+               .slot = "dsa",
+               .role = "idx_q_norm_w",
+               .optional = true,
                .layer_types = "s"},
-    TensorRule{.pattern = "layers.{layer}.attention.wq.weight",
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.q_input_norm.bias",
                .slot = "dsa",
-               .role = "q",
+               .role = "idx_q_norm_b",
+               .optional = true,
+               .layer_types = "s"},
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.wq_b.weight",
+               .slot = "dsa",
+               .role = "idx_q_b",
+               .optional = true,
                .layer_types = "s",
                .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention.wk.weight",
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.wk.weight",
                .slot = "dsa",
-               .role = "k",
-               .layer_types = "s",
-               .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention.wv.weight",
+               .role = "idx_k",
+               .optional = true,
+               .layer_types = "s"},
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.k_norm.weight",
                .slot = "dsa",
-               .role = "v",
-               .layer_types = "s",
-               .any_part = true},
-    TensorRule{.pattern = "layers.{layer}.attention.wo.weight",
+               .role = "idx_k_norm_w",
+               .optional = true,
+               .layer_types = "s"},
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.k_norm.bias",
                .slot = "dsa",
-               .role = "output",
-               .layer_types = "s",
-               .any_part = true},
+               .role = "idx_k_norm_b",
+               .optional = true,
+               .layer_types = "s"},
+    TensorRule{.pattern = "layers.{layer}.attention.indexer.weights_proj.weight",
+               .slot = "dsa",
+               .role = "idx_w",
+               .optional = true,
+               .layer_types = "s"},
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.reader.read_logit",
+               .slot = "ffn_read",
+               .role = "read_logit",
+               .layer_types = "d"},
     TensorRule{.pattern = "layers.{layer}.ffn_norm.weight",
-               .slot = "ffn",
+               .slot = "ffn_read",
                .role = "norm",
+               .layer_types = "d"},
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.writer.write_logit",
+               .slot = "ffn_write",
+               .role = "write_logit",
+               .layer_types = "d"},
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.writer.discount.retention_logit",
+               .slot = "ffn_write",
+               .role = "retention_logit",
                .layer_types = "d"},
     TensorRule{.pattern = "layers.{layer}.ffn.ffn.w1.weight",
                .slot = "ffn",
@@ -293,6 +402,26 @@ constexpr std::array kMistral5Tensors = {
                .any_part = true},
     // Megatron `E` sublayers store MoE parameters under the preceding mixer's
     // index (`L - 1`), expressed declaratively via `layer_offset = -1`.
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.reader.read_logit",
+               .slot = "ffn_read",
+               .role = "read_logit",
+               .layer_types = "e",
+               .layer_offset = -1},
+    TensorRule{.pattern = "layers.{layer}.ffn_norm.weight",
+               .slot = "ffn_read",
+               .role = "norm",
+               .layer_types = "e",
+               .layer_offset = -1},
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.writer.write_logit",
+               .slot = "ffn_write",
+               .role = "write_logit",
+               .layer_types = "e",
+               .layer_offset = -1},
+    TensorRule{.pattern = "layers.{layer}.ffn_connection.writer.discount.retention_logit",
+               .slot = "ffn_write",
+               .role = "retention_logit",
+               .layer_types = "e",
+               .layer_offset = -1},
     TensorRule{.pattern = "layers.{layer}.gate.weight",
                .slot = "moe",
                .role = "router",
@@ -319,6 +448,20 @@ constexpr std::array kMistral5Tensors = {
                .layer_types = "e",
                .any_part = true,
                .layer_offset = -1},
+    TensorRule{.pattern = "layers.{layer}.ffn_up_exps.weight",
+               .slot = "moe",
+               .role = "up_experts",
+               .experts = true,
+               .layer_types = "e",
+               .any_part = true,
+               .layer_offset = -1},
+    TensorRule{.pattern = "layers.{layer}.ffn_down_exps.weight",
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true,
+               .layer_types = "e",
+               .any_part = true,
+               .layer_offset = -1},
     TensorRule{.pattern = "layers.{layer}.routed_expert_down_proj.weight",
                .slot = "moe",
                .role = "latent_in",
@@ -339,7 +482,9 @@ constexpr std::array kMistral5Tensors = {
                .layer_types = "e",
                .any_part = true,
                .layer_offset = -1},
-    TensorRule{.pattern = "norm.weight", .slot = "final_norm", .role = "weight"},
+    TensorRule{
+        .pattern = "wide_residual_readout.read_logit", .slot = "final_norm", .role = "read_logit"},
+    TensorRule{.pattern = "norm.weight", .slot = "final_norm", .role = "norm"},
     TensorRule{.pattern = "output.weight", .slot = "output", .role = "weight", .any_part = true},
 };
 
@@ -351,39 +496,169 @@ constexpr std::array kMistral5Params = {
               .param = "streams",
               .key = "residual.wide_residual.num_residuals",
               .type = kInt},
-    ParamRule{.slot = "embedding", .param = "vocabulary", .key = "vocab_size", .type = kInt},
+    ParamRule{.slot = "streams", .param = "mix", .type = kString, .value = {.text = "wide"}},
+    ParamRule{.slot = "attn_read", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "attn_read",
+              .param = "shortcut",
+              .tensor = "layers.{layer}.shortcut_moe_reader.read_logit",
+              .type = kBool,
+              .optional = true},
+    ParamRule{.slot = "attn_read", .param = "shortcut", .type = kBool, .value = {.flag = false}},
+    ParamRule{.slot = "ffn_read", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "attn_write",
+              .param = "max_forget",
+              .key = "residual.wide_residual.retention.max_forget",
+              .type = kReal},
+    ParamRule{.slot = "ffn_write",
+              .param = "max_forget",
+              .key = "residual.wide_residual.retention.max_forget",
+              .type = kReal},
     ParamRule{.slot = "final_norm", .param = "eps", .key = "norm_eps", .type = kReal},
-    ParamRule{.slot = "output", .param = "vocabulary", .key = "vocab_size", .type = kInt},
     ParamRule{.slot = "dsa", .param = "heads", .key = "n_heads", .type = kInt},
     ParamRule{.slot = "dsa", .param = "kv_heads", .key = "n_kv_heads", .type = kInt},
     ParamRule{.slot = "dsa", .param = "head_dim", .key = "head_dim", .type = kInt},
-    ParamRule{.slot = "dsa", .param = "topk", .key = "dsa.topk", .type = kInt},
-    ParamRule{.slot = "gdp", .param = "qk_heads", .key = "gdp.n_qk_heads", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "indexer_heads", .key = "dsa.n_heads", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "index_dim", .key = "dsa.head_dim", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "indexer_eps", .key = "dsa.norm_eps", .type = kReal},
+    ParamRule{.slot = "dsa", .param = "top_k", .key = "dsa.topk", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "kv_encoding", .type = kString, .value = {.text = "fp8_ds"}},
+    ParamRule{.key = "dsa.fp8_kv_cache", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{.slot = "dsa",
+              .param = "sharing",
+              .key = "dsa.sharing",
+              .type = kString,
+              .optional = true,
+              .per_layer = true},
+    ParamRule{.slot = "dsa", .param = "sharing", .type = kString, .value = {.text = "full"}},
+    ParamRule{.key = "moe.router_bias_space",
+              .type = kString,
+              .value = {.text = "score"},
+              .optional = true},
+    ParamRule{.slot = "dsa", .param = "fp8_indexer", .key = "dsa.fp8_indexer", .type = kBool},
+    ParamRule{.slot = "gdp", .param = "placement", .type = kString, .value = {.text = "none"}},
+    ParamRule{.slot = "gdp", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "gdp", .param = "l2_norm_eps", .type = kReal, .value = {.real = 1e-6}},
+    ParamRule{.slot = "gdp", .param = "k_heads", .key = "gdp.n_qk_heads", .type = kInt},
     ParamRule{.slot = "gdp", .param = "v_heads", .key = "gdp.n_v_heads", .type = kInt},
     ParamRule{.slot = "gdp", .param = "head_dim", .key = "gdp.qk_head_dim", .type = kInt},
     ParamRule{.slot = "gdp", .param = "v_head_dim", .key = "gdp.v_head_dim", .type = kInt},
-    ParamRule{.slot = "gdp", .param = "householder", .key = "gdp.num_householder", .type = kInt},
+    ParamRule{.slot = "gdp", .param = "conv", .key = "gdp.conv_kernel_size", .type = kInt},
+    ParamRule{
+        .slot = "gdp", .param = "num_householder", .key = "gdp.num_householder", .type = kInt},
+    ParamRule{.slot = "gdp", .param = "norm_before_gate", .type = kBool, .value = {.flag = false}},
+    ParamRule{.slot = "gdp",
+              .param = "a_log",
+              .type = kBool,
+              .value = {.flag = true},
+              .unless_fold = "ssm.a_neg_exp"},
+    ParamRule{.slot = "gdp", .param = "split_qkv", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "gdp", .param = "output_gate", .type = kString, .value = {.text = "silu"}},
+    ParamRule{.slot = "moe", .param = "placement", .type = kString, .value = {.text = "none"}},
+    ParamRule{.slot = "moe", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "moe", .param = "router", .type = kString, .value = {.text = "sigmoid_topk"}},
+    ParamRule{.slot = "moe", .param = "router_input", .type = kString, .value = {.text = "stream"}},
+    ParamRule{.slot = "moe", .param = "router_f32", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "normalize", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "router_bias", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "latent_rms_norm", .type = kBool, .value = {.flag = true}},
     ParamRule{.slot = "moe", .param = "experts", .key = "moe.num_experts", .type = kInt},
-    ParamRule{.slot = "moe", .param = "active", .key = "moe.num_experts_per_tok", .type = kInt},
-    ParamRule{.slot = "moe", .param = "expert_dim", .key = "moe.expert_hidden_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "used", .key = "moe.num_experts_per_tok", .type = kInt},
+    ParamRule{
+        .slot = "moe", .param = "expert_hidden", .key = "moe.expert_hidden_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "hidden", .key = "moe.expert_hidden_dim", .type = kInt},
     ParamRule{.slot = "moe", .param = "latent_dim", .key = "moe.expert_latent_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "route_scale", .key = "moe.routed_scale", .type = kReal},
+    ParamRule{.slot = "moe",
+              .param = "clamp_scale",
+              .key = "squared_relu_tanh_clamp_scale",
+              .type = kReal},
+    ParamRule{.slot = "moe", .param = "ungated", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "activation", .type = kString, .value = {.text = "relu2"}},
+    ParamRule{.slot = "moe", .param = "shortcut_routed", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "ffn", .param = "placement", .type = kString, .value = {.text = "bare"}},
+    ParamRule{.slot = "ffn", .param = "eps", .key = "norm_eps", .type = kReal},
     ParamRule{.slot = "ffn", .param = "hidden", .key = "hidden_dim", .type = kInt},
+    ParamRule{.slot = "ffn", .param = "ungated", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "ffn", .param = "activation", .type = kString, .value = {.text = "relu2"}},
+    ParamRule{.slot = "ffn",
+              .param = "clamp_scale",
+              .key = "squared_relu_tanh_clamp_scale",
+              .type = kReal},
 };
 
 constexpr std::array kMistral5Auxiliary = {
     AuxiliaryNamespace{"model_type", "synthesized params.json architecture tag"},
+    AuxiliaryNamespace{"vocab_size", "vocabulary size inferred from token table"},
     AuxiliaryNamespace{"rope_theta", "global RoPE base retained as metadata"},
+    AuxiliaryNamespace{"nope", "NoPE attention flag retained as metadata"},
     AuxiliaryNamespace{"tied_embeddings", "embedding/head tying declaration"},
     AuxiliaryNamespace{"unemb_logits_in_fp32", "FP32 logit output declaration"},
     AuxiliaryNamespace{"ffn_type", "FFN activation family name"},
-    AuxiliaryNamespace{"squared_relu_tanh_clamp_scale", "clamped squared-ReLU scale"},
     AuxiliaryNamespace{"layer_naming_convention", "Megatron sublayer naming convention"},
     AuxiliaryNamespace{"ssmax_scaling", "scaling option retained as metadata"},
     AuxiliaryNamespace{"lerope", "RoPE variant flag retained as metadata"},
+    AuxiliaryNamespace{"dsa.rope_head_dim", "DSA NoPE dimension (0)"},
+    AuxiliaryNamespace{"dsa.match_nope", "DSA NoPE match flag"},
+    AuxiliaryNamespace{"dsa.ssmax_scaling", "DSA scaling option"},
+    AuxiliaryNamespace{"dsa.sharing", "DSA sharing schedule string"},
+    AuxiliaryNamespace{"dsa.fp8_kv_cache", "DSA FP8 KV cache mode flag"},
+    AuxiliaryNamespace{"gdp.output_gate", "GDP output gate family (mamba2/silu)"},
+    AuxiliaryNamespace{"gdp.decay.activation", "GDP decay activation (softplus)"},
+    AuxiliaryNamespace{"moe.expert_parallel", "training EP degree metadata"},
+    AuxiliaryNamespace{"moe.expert_model_parallel", "training EMP degree metadata"},
+    AuxiliaryNamespace{"moe.route_every_n", "MoE routing cadence metadata"},
+    AuxiliaryNamespace{"moe.first_k_dense_replace", "MoE dense prefix metadata"},
+    AuxiliaryNamespace{"moe.num_expert_groups", "MoE expert groups metadata"},
+    AuxiliaryNamespace{"moe.num_expert_groups_per_tok", "MoE active groups metadata"},
+    AuxiliaryNamespace{"moe.num_shared_experts", "MoE shared expert count"},
+    AuxiliaryNamespace{"moe.expert_latent_rms_norm", "MoE post-reduction RMSNorm flag"},
+    AuxiliaryNamespace{"moe.shortcut_moe_pos1", "shortcut MoE pre-mixer carry flag"},
+    AuxiliaryNamespace{"moe.experts_fake_quant", "routed expert encoding declaration"},
+    AuxiliaryNamespace{"moe.renorm_strategy", "router renormalization strategy"},
+    AuxiliaryNamespace{"moe.use_load_balancing_bias", "router bias enabled flag"},
+    AuxiliaryNamespace{"moe.router_bias_space", "router bias space (score)"},
+    AuxiliaryNamespace{"residual.wide_residual.wide_embedding", "wide embedding broadcast flag"},
+    AuxiliaryNamespace{"residual.wide_residual.write_init_scale", "training write init scale"},
+    AuxiliaryNamespace{"residual.wide_residual.retention.init", "training retention init"},
     AuxiliaryNamespace{"vision_encoder.", "Pixtral vision encoder metadata"},
     AuxiliaryNamespace{"mtp.", "embedded MTP drafter metadata"},
     AuxiliaryNamespace{"quantization.", "block-32 UE8M0 quantization metadata"},
     AuxiliaryNamespace{"converted.", "checkpoint conversion provenance flags"},
+};
+
+constexpr std::array<std::string_view, 15> kMistral5Nulls{
+    "ragged_attention",
+    "softmax_tanh_gating",
+    "llama_4_scaling",
+    "q_lora_rank",
+    "qk_rope_head_dim",
+    "qk_nope_head_dim",
+    "kv_lora_rank",
+    "v_head_dim",
+    "yarn",
+    "kv_sharing",
+    "residual.residual_discount",
+    "gdp.decay.lower_bound",
+    "mtp.ragged_attention",
+    "mtp.dspark",
+    "mtp.dsa.sharing",
+};
+
+constexpr std::array kMistral5TensorAliases{
+    TensorAlias{"layers.{layer}.experts.{expert}.w1.weight", "layers.{layer}.ffn_up_exps.weight"},
+    TensorAlias{"layers.{layer}.experts.{expert}.w2.weight", "layers.{layer}.ffn_down_exps.weight"},
+};
+
+constexpr std::array<std::string_view, 5> kMistral5IgnoredPrefixes{
+    "vision_encoder.",
+    "pre_mm_projector_norm.",
+    "patch_merger.",
+    "vision_language_adapter.",
+    "mtp_",
+};
+
+constexpr std::array kMistral5Folds = {
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "safetensors", .imported = true},
 };
 
 constexpr Mapping kMistral5Mapping{
@@ -397,9 +672,635 @@ constexpr Mapping kMistral5Mapping{
     .slots = kMistral5Slots,
     .tensors = kMistral5Tensors,
     .params = kMistral5Params,
+    .folds = kMistral5Folds,
     .containers = kMistral5Containers,
+    .tensor_aliases = kMistral5TensorAliases,
     .auxiliary = kMistral5Auxiliary,
     .extended_components = true,
+    .null_semantics = kMistral5Nulls,
+    .ignored_tensor_prefixes = kMistral5IgnoredPrefixes,
+};
+
+// ------------------------------------------------------------ Pixtral 30L native
+// Companion native safetensors Pixtral vision encoder for Mistral 5 / NemoChonk.
+// Policy verified against `mistral-common` `image.py` (area resize, CLIP norm,
+// white alpha composition, max_image_size = 1540, align = 28, max_cells = 3025,
+// gelu_tanh projector, bias-free layers).
+
+using PixK = ExprKind;
+constexpr RecipeValue PixKey(std::string_view k) { return ex::V(k); }
+constexpr RecipeValue PixInt(std::int64_t v) { return ex::I(v); }
+constexpr RecipeValue PixReal(double v) { return ex::R(v); }
+constexpr RecipeValue PixBool(bool v) { return ex::B(v); }
+constexpr RecipeValue PixStr(std::string_view s) { return ex::S(s); }
+constexpr RecipeValue PixBin(PixK k, const RecipeValue& a, const RecipeValue& b) {
+  return ex::E(k, a, b);
+}
+constexpr RecipeParam PixP(std::string_view n, const RecipeValue& v) {
+  return {.name = n, .value = v};
+}
+constexpr RecipeWeight PixW(std::string_view r, std::string_view t) {
+  return {.role = r, .tensor = t};
+}
+constexpr RecipeRef PixLink(std::string_view n) {
+  return {.kind = RecipeRefKind::kNamedValue, .name = n};
+}
+constexpr RecipeRef PixInput() { return {.kind = RecipeRefKind::kStageInput}; }
+
+constexpr auto kPix5One = PixInt(1);
+constexpr auto kPix5Width = PixKey("vision_encoder.hidden_size");
+constexpr auto kPix5Hidden = PixKey("vision_encoder.intermediate_size");
+constexpr auto kPix5Heads = PixKey("vision_encoder.num_attention_heads");
+constexpr auto kPix5Layers = PixKey("vision_encoder.num_hidden_layers");
+constexpr auto kPix5Patch = PixKey("vision_encoder.patch_size");
+constexpr auto kPix5Merge = PixKey("vision_encoder.spatial_merge_size");
+constexpr auto kPix5MaxSide = PixKey("vision_encoder.max_image_size");
+constexpr auto kPix5OutWidth = PixKey("dim");
+constexpr auto kPix5Channels = PixKey("vision_encoder.num_channels");
+constexpr auto kPix5Cell = PixBin(PixK::kMultiply, kPix5Patch, kPix5Merge);
+constexpr auto kPix5CellPixels = PixBin(PixK::kMultiply, kPix5Cell, kPix5Cell);
+constexpr auto kPix5MaxCellsPerSide = PixBin(PixK::kDivideExact, kPix5MaxSide, kPix5Cell);
+constexpr auto kPix5MaxCells = PixBin(PixK::kMultiply, kPix5MaxCellsPerSide, kPix5MaxCellsPerSide);
+constexpr auto kPix5MaxPixels = PixBin(PixK::kMultiply, kPix5MaxCells, kPix5CellPixels);
+constexpr auto kPix5WarmupCells = PixInt(16);
+constexpr auto kPix5WarmupSide = PixBin(PixK::kMultiply, kPix5WarmupCells, kPix5Cell);
+constexpr auto kPix5MergeArea = PixBin(PixK::kMultiply, kPix5Merge, kPix5Merge);
+constexpr auto kPix5MergedWidth = PixBin(PixK::kMultiply, kPix5MergeArea, kPix5Width);
+constexpr auto kPix5Eps = PixKey("norm_eps");
+
+std::vector<std::int64_t> Pix5Utf8(std::string_view text) { return {text.begin(), text.end()}; }
+const RecipeValue kPix5EndText{.literal = Pix5Utf8("[IMG_END]")};
+const std::array kPix5InputP{
+    PixP("width", kPix5WarmupSide),
+    PixP("height", kPix5WarmupSide),
+    PixP("mean_r", PixReal(0.48145466)),
+    PixP("mean_g", PixReal(0.4578275)),
+    PixP("mean_b", PixReal(0.40821073)),
+    PixP("std_r", PixReal(0.26862954)),
+    PixP("std_g", PixReal(0.26130258)),
+    PixP("std_b", PixReal(0.27577711)),
+    PixP("filter", PixStr("area")),
+    PixP("pad", PixStr("none")),
+    PixP("pad_r", PixInt(255)),
+    PixP("pad_g", PixInt(255)),
+    PixP("pad_b", PixInt(255)),
+    PixP("media_end", kPix5EndText),
+    PixP("align", kPix5Cell),
+    PixP("min_pixels", kPix5CellPixels),
+    PixP("max_pixels", kPix5MaxPixels),
+    PixP("max_side", kPix5MaxSide),
+    PixP("span_layers", PixStr("none")),
+};
+const RecipeNode kPix5Input{
+    .name = "input", .component_kind = "image.input", .params = kPix5InputP, .input = PixInput()};
+const std::array kPix5PatchP{
+    PixP("in_channels", kPix5Channels),
+    PixP("out_channels", kPix5Width),
+    PixP("kernel", kPix5Patch),
+    PixP("stride", kPix5Patch),
+};
+const std::array kPix5PatchW{PixW("kernel", "vision_encoder.patch_conv.weight")};
+const RecipeNode kPix5Patches{.name = "patches",
+                              .component_kind = "conv.spatial",
+                              .params = kPix5PatchP,
+                              .weights = kPix5PatchW,
+                              .input = PixLink("input")};
+const std::array kPix5NormP{PixP("channels", kPix5Width), PixP("eps", kPix5Eps)};
+const std::array kPix5PreLnW{PixW("weight", "vision_encoder.ln_pre.weight")};
+const RecipeNode kPix5PreLn{.name = "pre_ln",
+                            .component_kind = "norm.rms",
+                            .params = kPix5NormP,
+                            .weights = kPix5PreLnW,
+                            .input = PixLink("patches")};
+const std::array kPix5SquareP{PixP("in_channels", kPix5Width), PixP("out_channels", kPix5Width)};
+const std::array kPix5UpP{PixP("in_channels", kPix5Width), PixP("out_channels", kPix5Hidden)};
+const std::array kPix5DownP{PixP("in_channels", kPix5Hidden), PixP("out_channels", kPix5Width)};
+const std::array kPix5HeadsP{PixP("heads", kPix5Heads)};
+const std::array kPix5RopeP{
+    PixP("heads", kPix5Heads),
+    PixP("base", PixKey("vision_encoder.rope_theta")),
+    PixP("layout", PixStr("axes_normal_yx")),
+    PixP("interleave_freq", PixBool(true)),
+};
+const std::array kPix5GluP{PixP("activation", PixStr("silu"))};
+const std::array kPix5CatP{PixP("axis", PixInt(2))};
+const std::array kPix5Ln1W{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.attention_norm.weight")};
+const std::array kPix5QW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.attention.wq.weight")};
+const std::array kPix5KW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.attention.wk.weight")};
+const std::array kPix5VW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.attention.wv.weight")};
+const std::array kPix5OW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.attention.wo.weight")};
+const std::array kPix5Ln2W{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.ffn_norm.weight")};
+const std::array kPix5GateW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.feed_forward.w1.weight")};
+const std::array kPix5UpW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.feed_forward.w3.weight")};
+const std::array kPix5DownW{
+    PixW("weight", "vision_encoder.transformer.layers.{block}.feed_forward.w2.weight")};
+const std::array<RecipeWeight, 0> kPix5NoW{};
+
+const RecipeNode kPix5Ln1{.name = "ln1.{block}",
+                          .component_kind = "norm.rms",
+                          .params = kPix5NormP,
+                          .weights = kPix5Ln1W,
+                          .input = PixLink("stream.{block}")};
+const RecipeNode kPix5Q{.name = "q.{block}",
+                        .component_kind = "projection.spatial",
+                        .params = kPix5SquareP,
+                        .weights = kPix5QW,
+                        .input = PixLink("ln1.{block}")};
+const RecipeNode kPix5QRope{.name = "qr.{block}",
+                            .component_kind = "rope.spatial",
+                            .params = kPix5RopeP,
+                            .weights = kPix5NoW,
+                            .input = PixLink("q.{block}")};
+const RecipeNode kPix5K{.name = "k.{block}",
+                        .component_kind = "projection.spatial",
+                        .params = kPix5SquareP,
+                        .weights = kPix5KW,
+                        .input = PixLink("ln1.{block}")};
+const RecipeNode kPix5KRope{.name = "kr.{block}",
+                            .component_kind = "rope.spatial",
+                            .params = kPix5RopeP,
+                            .weights = kPix5NoW,
+                            .input = PixLink("k.{block}")};
+const RecipeNode kPix5V{.name = "v.{block}",
+                        .component_kind = "projection.spatial",
+                        .params = kPix5SquareP,
+                        .weights = kPix5VW,
+                        .input = PixLink("ln1.{block}")};
+const RecipeNode kPix5Qk{.name = "qk.{block}",
+                         .component_kind = "concat.spatial",
+                         .params = kPix5CatP,
+                         .input = PixLink("qr.{block}"),
+                         .auxiliary = PixLink("kr.{block}"),
+                         .has_auxiliary = true};
+const RecipeNode kPix5Qkv{.name = "qkv.{block}",
+                          .component_kind = "concat.spatial",
+                          .params = kPix5CatP,
+                          .input = PixLink("qk.{block}"),
+                          .auxiliary = PixLink("v.{block}"),
+                          .has_auxiliary = true};
+const RecipeNode kPix5Attend{.name = "attended.{block}",
+                             .component_kind = "attention.spatial",
+                             .params = kPix5HeadsP,
+                             .input = PixLink("qkv.{block}")};
+const RecipeNode kPix5O{.name = "o.{block}",
+                        .component_kind = "projection.spatial",
+                        .params = kPix5SquareP,
+                        .weights = kPix5OW,
+                        .input = PixLink("attended.{block}")};
+const RecipeNode kPix5Res1{.name = "res1.{block}",
+                           .component_kind = "residual.spatial",
+                           .input = PixLink("stream.{block}"),
+                           .auxiliary = PixLink("o.{block}"),
+                           .has_auxiliary = true};
+const RecipeNode kPix5Ln2{.name = "ln2.{block}",
+                          .component_kind = "norm.rms",
+                          .params = kPix5NormP,
+                          .weights = kPix5Ln2W,
+                          .input = PixLink("res1.{block}")};
+const RecipeNode kPix5Gate{.name = "gate.{block}",
+                           .component_kind = "projection.spatial",
+                           .params = kPix5UpP,
+                           .weights = kPix5GateW,
+                           .input = PixLink("ln2.{block}")};
+const RecipeNode kPix5Up{.name = "up.{block}",
+                         .component_kind = "projection.spatial",
+                         .params = kPix5UpP,
+                         .weights = kPix5UpW,
+                         .input = PixLink("ln2.{block}")};
+const RecipeNode kPix5Glu{.name = "glu.{block}",
+                          .component_kind = "glu.spatial",
+                          .params = kPix5GluP,
+                          .input = PixLink("gate.{block}"),
+                          .auxiliary = PixLink("up.{block}"),
+                          .has_auxiliary = true};
+const RecipeNode kPix5Down{.name = "down.{block}",
+                           .component_kind = "projection.spatial",
+                           .params = kPix5DownP,
+                           .weights = kPix5DownW,
+                           .input = PixLink("glu.{block}")};
+const RecipeNode kPix5Res2{.name = "next.{block}",
+                           .component_kind = "residual.spatial",
+                           .input = PixLink("res1.{block}"),
+                           .auxiliary = PixLink("down.{block}"),
+                           .has_auxiliary = true};
+
+const std::array kPix5BlockSteps{
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Ln1},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Q},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5QRope},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5K},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5KRope},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5V},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Qk},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Qkv},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Attend},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5O},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Res1},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Ln2},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Gate},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Up},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Glu},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Down},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Res2},
+};
+const RecipeRepeat kPix5BlocksRepeat{.index = "block",
+                                     .count = kPix5Layers,
+                                     .body = kPix5BlockSteps,
+                                     .input = PixLink("pre_ln"),
+                                     .input_name = "stream.{block}",
+                                     .body_yield = "next.{block}",
+                                     .yield = "blocks"};
+const std::array kPix5MmNormW{PixW("weight", "pre_mm_projector_norm.weight")};
+const RecipeNode kPix5MmNorm{.name = "mm_norm",
+                             .component_kind = "norm.rms",
+                             .params = kPix5NormP,
+                             .weights = kPix5MmNormW,
+                             .input = PixLink("blocks")};
+const std::array kPix5MergeP{PixP("kernel", kPix5Merge), PixP("order", PixStr("unfold"))};
+const RecipeNode kPix5Merged{.name = "merged",
+                             .component_kind = "merge.spatial",
+                             .params = kPix5MergeP,
+                             .input = PixLink("mm_norm")};
+const std::array kPix5MergerP{PixP("in_channels", kPix5MergedWidth),
+                              PixP("out_channels", kPix5Width)};
+const std::array kPix5MergerW{PixW("weight", "patch_merger.merging_layer.weight")};
+const RecipeNode kPix5Merger{.name = "patch_merger",
+                             .component_kind = "projection.spatial",
+                             .params = kPix5MergerP,
+                             .weights = kPix5MergerW,
+                             .input = PixLink("merged")};
+const std::array kPix5Fc1P{PixP("in_channels", kPix5Width), PixP("out_channels", kPix5OutWidth),
+                           PixP("gelu", PixBool(true))};
+const std::array kPix5Fc1W{PixW("weight", "vision_language_adapter.w_in.weight")};
+const RecipeNode kPix5Fc1{.name = "fc1",
+                          .component_kind = "projection.spatial",
+                          .params = kPix5Fc1P,
+                          .weights = kPix5Fc1W,
+                          .input = PixLink("patch_merger")};
+const std::array kPix5Fc2P{PixP("in_channels", kPix5OutWidth), PixP("out_channels", kPix5OutWidth)};
+const std::array kPix5Fc2W{PixW("weight", "vision_language_adapter.w_out.weight")};
+const RecipeNode kPix5Fc2{.name = "embeddings",
+                          .component_kind = "projection.spatial",
+                          .params = kPix5Fc2P,
+                          .weights = kPix5Fc2W,
+                          .input = PixLink("fc1")};
+const std::array kPix5Steps{
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Input},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Patches},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5PreLn},
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kPix5BlocksRepeat},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5MmNorm},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Merged},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Merger},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Fc1},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kPix5Fc2},
+};
+const RecipeSpatialOperand kPix5Primary{.shape = {.width = kPix5WarmupSide,
+                                                  .height = kPix5WarmupSide,
+                                                  .channels = kPix5Channels,
+                                                  .images = kPix5One}};
+const std::array kPix5Outputs{RecipeSpatialShape{.width = kPix5WarmupCells,
+                                                 .height = kPix5WarmupCells,
+                                                 .channels = kPix5OutWidth,
+                                                 .images = kPix5One}};
+const StageRecipe kMistral5PixtralRecipe{.name = "vision",
+                                         .role = StageRole::kEncoder,
+                                         .artifact = 0,
+                                         .stream_width = kPix5Channels,
+                                         .primary_input = kPix5Primary,
+                                         .steps = kPix5Steps,
+                                         .expected_outputs = kPix5Outputs};
+
+constexpr std::array<std::string_view, 1> kMistral5SourceArch{"mistral_large5"};
+
+constexpr std::array<std::string_view, 6> kMistral5PixtralIgnoredPrefixes{
+    "tok_embeddings.", "layers.", "norm.", "output.", "wide_residual_readout.", "mtp_",
+};
+
+constexpr std::array kMistral5PixtralAuxiliary = {
+    AuxiliaryNamespace{"model_type", "synthesized params.json architecture tag"},
+    AuxiliaryNamespace{"vocab_size", "vocabulary size inferred from token table"},
+    AuxiliaryNamespace{"rope_theta", "global RoPE base retained as metadata"},
+    AuxiliaryNamespace{"nope", "NoPE attention flag retained as metadata"},
+    AuxiliaryNamespace{"tied_embeddings", "embedding/head tying declaration"},
+    AuxiliaryNamespace{"unemb_logits_in_fp32", "FP32 logit output declaration"},
+    AuxiliaryNamespace{"ffn_type", "FFN activation family name"},
+    AuxiliaryNamespace{"layer_naming_convention", "Megatron sublayer naming convention"},
+    AuxiliaryNamespace{"hybrid_layer_pattern", "target trunk pattern"},
+    AuxiliaryNamespace{"hidden_dim", "target dense FFN width"},
+    AuxiliaryNamespace{"n_layers", "target trunk sublayer count"},
+    AuxiliaryNamespace{"n_heads", "target trunk head count"},
+    AuxiliaryNamespace{"n_kv_heads", "target trunk KV head count"},
+    AuxiliaryNamespace{"head_dim", "target trunk head dimension"},
+    AuxiliaryNamespace{"max_position_embeddings", "target trunk context length"},
+    AuxiliaryNamespace{"squared_relu_tanh_clamp_scale", "target trunk clamp scale"},
+    AuxiliaryNamespace{"ssmax_scaling", "scaling option retained as metadata"},
+    AuxiliaryNamespace{"lerope", "RoPE variant flag retained as metadata"},
+    AuxiliaryNamespace{"dsa.", "target trunk DSA metadata"},
+    AuxiliaryNamespace{"gdp.", "target trunk GDP metadata"},
+    AuxiliaryNamespace{"moe.", "target trunk MoE metadata"},
+    AuxiliaryNamespace{"residual.", "target trunk wide-residual metadata"},
+    AuxiliaryNamespace{"mtp.", "embedded MTP drafter metadata"},
+    AuxiliaryNamespace{"vision_encoder.adapter_bias", "bias-free Pixtral adapter flag"},
+    AuxiliaryNamespace{"vision_encoder.add_pre_mm_projector_layer_norm", "pre-projector norm flag"},
+    AuxiliaryNamespace{"vision_encoder.image_break_token_id", "image break token id"},
+    AuxiliaryNamespace{"vision_encoder.image_end_token_id", "image end token id"},
+    AuxiliaryNamespace{"vision_encoder.image_size", "image size metadata"},
+    AuxiliaryNamespace{"vision_encoder.image_token_id", "image placeholder token id"},
+    AuxiliaryNamespace{"vision_encoder.mm_projector_id", "projector kind id"},
+    AuxiliaryNamespace{"vision_encoder.projector_gelu_tanh_approximate", "gelu tanh flag"},
+    AuxiliaryNamespace{"vision_encoder.rope_theta", "Pixtral 2D RoPE base"},
+    AuxiliaryNamespace{"quantization.", "block-32 UE8M0 quantization metadata"},
+    AuxiliaryNamespace{"converted.", "checkpoint conversion provenance flags"},
+};
+
+constexpr Mapping kMistral5PixtralMapping{
+    .architecture = "mistral_large5_pixtral",
+    .source_architectures = kMistral5SourceArch,
+    .version = 1,
+    .pipeline = PipelineKind::kImage,
+    .role = StageRole::kEncoder,
+    .stage = "vision",
+    .stage_recipe = &kMistral5PixtralRecipe,
+    .containers = kMistral5Containers,
+    .auxiliary = kMistral5PixtralAuxiliary,
+    .null_semantics = kMistral5Nulls,
+    .ignored_tensor_prefixes = kMistral5PixtralIgnoredPrefixes,
+};
+
+// ------------------------------------------------------------ depth=3 MTP drafter
+// Companion 1-layer, depth=3 autoregressive MTP drafter for Mistral 5 / NemoChonk:
+//   - Single-stream residual (NO wide_residual, NO shortcut_moe_reader).
+//   - `embedding.mtp` (`joined=true`, `TapPoint::kPostFinalNorm`).
+//   - `attention.dsa` (`kv_encoding="bf16"`, `fp8_indexer=true`, `sharing="full"`).
+//   - `ffn.moe` (512E MXFP4 + MXFP8 shared + latent_norm + clamp_scale=16.0).
+
+constexpr std::array kMistral5MtpSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.mtp"},
+    SlotRule{.slot = "dsa", .site = Site::kLayer, .kind = "attention.dsa"},
+    SlotRule{.slot = "moe", .site = Site::kLayer, .kind = "ffn.moe"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kMistral5MtpTensors = {
+    TensorRule{
+        .pattern = "tok_embeddings.weight", .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{.pattern = "mtp_norm_e.weight", .slot = "embedding", .role = "norm_embd"},
+    TensorRule{.pattern = "mtp_norm_h.weight", .slot = "embedding", .role = "norm_hidden"},
+    TensorRule{.pattern = "mtp_linear.weight", .slot = "embedding", .role = "fc", .any_part = true},
+    TensorRule{
+        .pattern = "mtp_layers.{layer}.attention_norm.weight", .slot = "dsa", .role = "input_norm"},
+    TensorRule{.pattern = "mtp_layers.{layer}.shortcut_moe_pre_norm.weight",
+               .slot = "dsa",
+               .role = "shortcut_norm",
+               .optional = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.wq.weight",
+               .slot = "dsa",
+               .role = "q",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.wk.weight",
+               .slot = "dsa",
+               .role = "k",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.wv.weight",
+               .slot = "dsa",
+               .role = "v",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.wo.weight",
+               .slot = "dsa",
+               .role = "output",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.q_input_norm.weight",
+               .slot = "dsa",
+               .role = "idx_q_norm_w"},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.q_input_norm.bias",
+               .slot = "dsa",
+               .role = "idx_q_norm_b"},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.wq_b.weight",
+               .slot = "dsa",
+               .role = "idx_q_b",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.wk.weight",
+               .slot = "dsa",
+               .role = "idx_k"},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.k_norm.weight",
+               .slot = "dsa",
+               .role = "idx_k_norm_w"},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.k_norm.bias",
+               .slot = "dsa",
+               .role = "idx_k_norm_b"},
+    TensorRule{.pattern = "mtp_layers.{layer}.attention.indexer.weights_proj.weight",
+               .slot = "dsa",
+               .role = "idx_w"},
+    TensorRule{.pattern = "mtp_layers.{layer}.ffn_norm.weight", .slot = "moe", .role = "norm"},
+    TensorRule{.pattern = "mtp_layers.{layer}.gate.weight",
+               .slot = "moe",
+               .role = "router",
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.router_biases",
+               .slot = "moe",
+               .role = "router_bias",
+               .optional = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.routed_expert_down_proj.weight",
+               .slot = "moe",
+               .role = "latent_in",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.routed_expert_norm.weight",
+               .slot = "moe",
+               .role = "latent_norm",
+               .optional = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.routed_expert_up_proj.weight",
+               .slot = "moe",
+               .role = "latent_out",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.shared_experts.w1.weight",
+               .slot = "moe",
+               .role = "up",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.shared_experts.w2.weight",
+               .slot = "moe",
+               .role = "down",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.ffn_up_exps.weight",
+               .slot = "moe",
+               .role = "up_experts",
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_layers.{layer}.ffn_down_exps.weight",
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = "mtp_norm.weight", .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = "output.weight", .slot = "output", .role = "weight", .any_part = true},
+};
+
+constexpr std::array kMistral5MtpParams = {
+    ParamRule{
+        .slot = kStageSlot, .param = "context", .key = "max_position_embeddings", .type = kInt},
+    ParamRule{.slot = kStreamSlot, .param = "width", .key = "dim", .type = kInt},
+    ParamRule{.slot = "embedding", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{
+        .slot = "embedding", .param = "tap", .type = kString, .value = {.text = "features_0"}},
+    ParamRule{.slot = "embedding", .param = "joined", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "dsa", .param = "placement", .type = kString, .value = {.text = "pre"}},
+    ParamRule{.slot = "dsa",
+              .param = "shortcut",
+              .tensor = "mtp_layers.{layer}.shortcut_moe_pre_norm.weight",
+              .type = kBool,
+              .optional = true},
+    ParamRule{.slot = "dsa", .param = "shortcut", .type = kBool, .value = {.flag = false}},
+    ParamRule{.slot = "dsa", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "dsa", .param = "indexer_eps", .key = "mtp.dsa.norm_eps", .type = kReal},
+    ParamRule{.slot = "dsa", .param = "heads", .key = "n_heads", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "kv_heads", .key = "n_kv_heads", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "head_dim", .key = "head_dim", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "indexer_heads", .key = "mtp.dsa.n_heads", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "index_dim", .key = "mtp.dsa.head_dim", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "top_k", .key = "mtp.dsa.topk", .type = kInt},
+    ParamRule{.slot = "dsa", .param = "kv_encoding", .type = kString, .value = {.text = "bf16"}},
+    ParamRule{
+        .key = "mtp.dsa.fp8_kv_cache", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.slot = "dsa", .param = "fp8_indexer", .key = "mtp.dsa.fp8_indexer", .type = kBool},
+    ParamRule{.slot = "dsa", .param = "sharing", .type = kString, .value = {.text = "full"}},
+    ParamRule{.key = "moe.router_bias_space",
+              .type = kString,
+              .value = {.text = "score"},
+              .optional = true},
+    ParamRule{.slot = "moe", .param = "placement", .type = kString, .value = {.text = "pre"}},
+    ParamRule{.slot = "moe",
+              .param = "shortcut_routed",
+              .tensor = "mtp_layers.{layer}.shortcut_moe_pre_norm.weight",
+              .type = kBool,
+              .optional = true},
+    ParamRule{.slot = "moe", .param = "shortcut_routed", .type = kBool, .value = {.flag = false}},
+    ParamRule{.slot = "moe", .param = "eps", .key = "norm_eps", .type = kReal},
+    ParamRule{.slot = "moe", .param = "router", .type = kString, .value = {.text = "sigmoid_topk"}},
+    ParamRule{.slot = "moe", .param = "router_input", .type = kString, .value = {.text = "stream"}},
+    ParamRule{.slot = "moe", .param = "router_f32", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "normalize", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "router_bias", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "latent_rms_norm", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "experts", .key = "moe.num_experts", .type = kInt},
+    ParamRule{.slot = "moe", .param = "used", .key = "moe.num_experts_per_tok", .type = kInt},
+    ParamRule{
+        .slot = "moe", .param = "expert_hidden", .key = "moe.expert_hidden_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "hidden", .key = "moe.expert_hidden_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "latent_dim", .key = "moe.expert_latent_dim", .type = kInt},
+    ParamRule{.slot = "moe", .param = "route_scale", .key = "moe.routed_scale", .type = kReal},
+    ParamRule{.slot = "moe",
+              .param = "clamp_scale",
+              .key = "squared_relu_tanh_clamp_scale",
+              .type = kReal},
+    ParamRule{.slot = "moe", .param = "ungated", .type = kBool, .value = {.flag = true}},
+    ParamRule{.slot = "moe", .param = "activation", .type = kString, .value = {.text = "relu2"}},
+    ParamRule{.slot = "final_norm", .param = "eps", .key = "norm_eps", .type = kReal},
+};
+
+constexpr std::array kMistral5MtpReads = {
+    ReadRule{.kind = ReadKind::kTap, .name = "features_0", .point = TapPoint::kPostFinalNorm},
+};
+
+constexpr DraftRecipe kMistral5MtpDraft{.shape = DraftRecipe::Shape::kMtp,
+                                        .depth_key = "mtp.depth",
+                                        .target_architecture = "mistral_large5"};
+
+constexpr std::array kMistral5MtpTensorAliases{
+    TensorAlias{"mtp_layers.{layer}.experts.{expert}.w1.weight",
+                "mtp_layers.{layer}.ffn_up_exps.weight"},
+    TensorAlias{"mtp_layers.{layer}.experts.{expert}.w2.weight",
+                "mtp_layers.{layer}.ffn_down_exps.weight"},
+};
+
+constexpr std::array<std::string_view, 7> kMistral5MtpIgnoredPrefixes{
+    "layers.",
+    "norm.",
+    "wide_residual_readout.",
+    "vision_encoder.",
+    "pre_mm_projector_norm.",
+    "patch_merger.",
+    "vision_language_adapter.",
+};
+
+constexpr std::array kMistral5MtpAuxiliary = {
+    AuxiliaryNamespace{"model_type", "synthesized params.json architecture tag"},
+    AuxiliaryNamespace{"vocab_size", "vocabulary size inferred from token table"},
+    AuxiliaryNamespace{"rope_theta", "global RoPE base retained as metadata"},
+    AuxiliaryNamespace{"nope", "NoPE attention flag retained as metadata"},
+    AuxiliaryNamespace{"tied_embeddings", "embedding/head tying declaration"},
+    AuxiliaryNamespace{"unemb_logits_in_fp32", "FP32 logit output declaration"},
+    AuxiliaryNamespace{"ffn_type", "FFN activation family name"},
+    AuxiliaryNamespace{"layer_naming_convention", "Megatron sublayer naming convention"},
+    AuxiliaryNamespace{"hybrid_layer_pattern", "target trunk pattern"},
+    AuxiliaryNamespace{"hidden_dim", "target dense FFN width"},
+    AuxiliaryNamespace{"n_layers", "target trunk sublayer count"},
+    AuxiliaryNamespace{"ssmax_scaling", "scaling option retained as metadata"},
+    AuxiliaryNamespace{"lerope", "RoPE variant flag retained as metadata"},
+    AuxiliaryNamespace{"dsa.", "target trunk DSA metadata"},
+    AuxiliaryNamespace{"gdp.", "target trunk GDP metadata"},
+    AuxiliaryNamespace{"moe.expert_parallel", "training EP degree metadata"},
+    AuxiliaryNamespace{"moe.expert_model_parallel", "training EMP degree metadata"},
+    AuxiliaryNamespace{"moe.route_every_n", "MoE routing cadence metadata"},
+    AuxiliaryNamespace{"moe.first_k_dense_replace", "MoE dense prefix metadata"},
+    AuxiliaryNamespace{"moe.num_expert_groups", "MoE expert groups metadata"},
+    AuxiliaryNamespace{"moe.num_expert_groups_per_tok", "MoE active groups metadata"},
+    AuxiliaryNamespace{"moe.num_shared_experts", "MoE shared expert count"},
+    AuxiliaryNamespace{"moe.expert_latent_rms_norm", "MoE post-reduction RMSNorm flag"},
+    AuxiliaryNamespace{"moe.shortcut_moe_pos1", "shortcut MoE pre-mixer carry flag"},
+    AuxiliaryNamespace{"moe.experts_fake_quant", "routed expert encoding declaration"},
+    AuxiliaryNamespace{"moe.renorm_strategy", "router renormalization strategy"},
+    AuxiliaryNamespace{"moe.use_load_balancing_bias", "router bias enabled flag"},
+    AuxiliaryNamespace{"moe.router_bias_space", "router bias space (score)"},
+    AuxiliaryNamespace{"residual.", "target trunk wide-residual metadata"},
+    AuxiliaryNamespace{"vision_encoder.", "Pixtral vision encoder metadata"},
+    AuxiliaryNamespace{"mtp.target_activation_layers", "MTP tap layer selector"},
+    AuxiliaryNamespace{"mtp.nope", "MTP NoPE attention flag"},
+    AuxiliaryNamespace{"mtp.norm_strategy", "MTP norm strategy"},
+    AuxiliaryNamespace{"mtp.is_moe", "MTP MoE flag"},
+    AuxiliaryNamespace{"mtp.shortcut_moe", "MTP shortcut MoE flag"},
+    AuxiliaryNamespace{"mtp.dsa.rope_head_dim", "MTP DSA NoPE dimension (0)"},
+    AuxiliaryNamespace{"mtp.dsa.match_nope", "MTP DSA NoPE match flag"},
+    AuxiliaryNamespace{"mtp.dsa.ssmax_scaling", "MTP DSA scaling option"},
+    AuxiliaryNamespace{"mtp.dsa.fp8_kv_cache", "MTP DSA KV cache mode (false=bf16)"},
+    AuxiliaryNamespace{"quantization.", "block-32 UE8M0 quantization metadata"},
+    AuxiliaryNamespace{"converted.", "checkpoint conversion provenance flags"},
+};
+
+constexpr Mapping kMistral5MtpMapping{
+    .architecture = "mistral_large5_mtp",
+    .source_architectures = kMistral5SourceArch,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .unprefixed_keys = true,
+    .layer_count_key = "mtp.n_layers",
+    .context_key = "max_position_embeddings",
+    .layer_types = "a",
+    .slots = kMistral5MtpSlots,
+    .tensors = kMistral5MtpTensors,
+    .params = kMistral5MtpParams,
+    .role = StageRole::kDrafter,
+    .stage = "mistral5_mtp",
+    .reads = kMistral5MtpReads,
+    .draft = &kMistral5MtpDraft,
+    .containers = kMistral5Containers,
+    .tensor_aliases = kMistral5MtpTensorAliases,
+    .auxiliary = kMistral5MtpAuxiliary,
+    .extended_components = true,
+    .null_semantics = kMistral5Nulls,
+    .ignored_tensor_prefixes = kMistral5MtpIgnoredPrefixes,
 };
 
 }  // namespace
@@ -629,6 +1530,11 @@ std::expected<Mistral5Params, std::string> ParseMistral5Params(std::string_view 
     return std::unexpected(err);
   if (!ReadOptionalString(*moe, "router_bias_space", p.moe_router_bias_space, err))
     return std::unexpected(err);
+  if (!p.moe_router_bias_space.empty() && p.moe_router_bias_space != "score") {
+    return std::unexpected(
+        std::format("unsupported moe.router_bias_space '{}' (only 'score' is supported)",
+                    p.moe_router_bias_space));
+  }
 
   // Wide residual
   if (const auto res = root.find("residual"); res && !res->is_null()) {
@@ -1016,6 +1922,42 @@ std::expected<Mistral5InventorySummary, std::string> ValidateMistral5Inventory(
   return sum;
 }
 
+std::expected<Mistral5PixtralPolicy, std::string> DeriveMistral5PixtralPolicy(
+    const Mistral5Params& params) {
+  if (!params.has_vision) {
+    return std::unexpected("params.json does not declare vision_encoder");
+  }
+  if (params.vision_patch_size == 0 || params.vision_spatial_merge_size == 0 ||
+      params.vision_max_image_size == 0) {
+    return std::unexpected("vision_encoder patch/merge/max_image_size must be positive");
+  }
+  const std::uint32_t align = params.vision_patch_size * params.vision_spatial_merge_size;
+  if (params.vision_max_image_size % align != 0) {
+    return std::unexpected(
+        std::format("vision_encoder.max_image_size ({}) is not divisible by align ({})",
+                    params.vision_max_image_size, align));
+  }
+  const std::uint32_t side_cells = params.vision_max_image_size / align;
+  const std::uint32_t max_cells = side_cells * side_cells;
+  Mistral5PixtralPolicy p;
+  p.patch_size = params.vision_patch_size;
+  p.spatial_merge_size = params.vision_spatial_merge_size;
+  p.max_image_size = params.vision_max_image_size;
+  p.align = align;
+  p.max_cells = max_cells;
+  p.max_pixels = static_cast<std::uint64_t>(max_cells) * static_cast<std::uint64_t>(align) * align;
+  p.vision_layers = params.vision_layers;
+  p.hidden_size = params.vision_hidden_size;
+  p.intermediate_size = params.vision_intermediate_size;
+  p.heads = params.vision_heads;
+  p.image_token_id = params.image_token_id;
+  p.image_break_token_id = params.image_break_token_id;
+  p.image_end_token_id = params.image_end_token_id;
+  return p;
+}
+
 const Mapping& Mistral5Mapping() { return kMistral5Mapping; }
+const Mapping& Mistral5PixtralMapping() { return kMistral5PixtralMapping; }
+const Mapping& Mistral5MtpMapping() { return kMistral5MtpMapping; }
 
 }  // namespace llmp::spec::mappings

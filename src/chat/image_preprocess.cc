@@ -41,6 +41,8 @@ double FilterSupport(ResizeFilter filter) {
       return 2.0;
     case ResizeFilter::kLanczos:
       return 3.0;
+    case ResizeFilter::kArea:
+      return 0.5;
   }
   return 1.0;
 }
@@ -59,6 +61,7 @@ double Filter(ResizeFilter filter, double x) {
   }
   if (x < 0.0) x = -x;
   if (filter == ResizeFilter::kBilinear) return x < 1.0 ? 1.0 - x : 0.0;
+  if (filter == ResizeFilter::kArea) return x <= 0.5 ? 1.0 : 0.0;
   // Pillow's bicubic (a = -0.5).
   constexpr double a = -0.5;
   if (x < 1.0) return ((((a + 2.0) * x) - (a + 3.0)) * x * x) + 1;
@@ -76,9 +79,40 @@ constexpr std::size_t Z(int v) { return static_cast<std::size_t>(v); }
 // (bounds), and its ksize fixed-point weights.
 std::size_t Weights(ResizeFilter filter, int in, int out, std::vector<int>& bounds,
                     std::vector<std::int32_t>& weights) {
-  double filterscale = static_cast<double>(in) / out;
-  const double scale = filterscale;
-  filterscale = std::max(filterscale, 1.0);
+  const double scale = static_cast<double>(in) / out;
+  if (filter == ResizeFilter::kArea) {
+    // True box-area overlap weighting: output pixel xx covers [xx*scale, (xx+1)*scale],
+    // each input pixel x covers [x, x+1]. For 3->2 (scale=1.5): [2/3, 1/3] and [1/3, 2/3].
+    const std::size_t ksize = Z(static_cast<int>(std::ceil(scale))) + 2;
+    std::vector<double> pre(Z(out) * ksize);
+    bounds.resize(Z(out) * 2);
+    for (int xx = 0; xx < out; ++xx) {
+      const double l = static_cast<double>(xx) * scale;
+      const double r = static_cast<double>(xx + 1) * scale;
+      const int xmin = std::clamp(static_cast<int>(std::floor(l)), 0, in);
+      const int xmax_abs = std::clamp(static_cast<int>(std::ceil(r)), xmin, in);
+      const int xcnt = xmax_abs - xmin;
+      double* k = &pre[Z(xx) * ksize];
+      double ww = 0.0;
+      for (int i = 0; i < xcnt; ++i) {
+        const double px = static_cast<double>(xmin + i);
+        const double w = std::max(0.0, std::min(r, px + 1.0) - std::max(l, px));
+        k[i] = w;
+        ww += w;
+      }
+      if (ww > 0.0) {
+        for (int i = 0; i < xcnt; ++i) k[i] /= ww;
+      }
+      bounds[(Z(xx) * 2) + 0] = xmin;
+      bounds[(Z(xx) * 2) + 1] = xcnt;
+    }
+    weights.resize(Z(out) * ksize);
+    const double unit = std::ldexp(1.0, kPrecisionBits);
+    for (std::size_t i = 0; i < weights.size(); ++i)
+      weights[i] = static_cast<std::int32_t>((pre[i] * unit) + (pre[i] < 0 ? -0.5 : 0.5));
+    return ksize;
+  }
+  double filterscale = std::max(scale, 1.0);
   const double support = FilterSupport(filter) * filterscale;
   const std::size_t ksize = (Z(static_cast<int>(std::ceil(support))) * 2) + 1;
   std::vector<double> pre(Z(out) * ksize);
@@ -170,6 +204,7 @@ std::expected<ResizeFilter, std::string> ResizeFilterNamed(std::string_view name
   if (name == "bilinear") return ResizeFilter::kBilinear;
   if (name == "bicubic") return ResizeFilter::kBicubic;
   if (name == "lanczos") return ResizeFilter::kLanczos;
+  if (name == "area") return ResizeFilter::kArea;
   return std::unexpected(std::format("unknown resize filter '{}'", name));
 }
 
@@ -292,6 +327,32 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
   if (width == 0 || height == 0) return std::unexpected("an empty image cannot be resized");
   if (spec.align == 0) return FittedSize{.width = spec.width, .height = spec.height};
   if (width > 65536 || height > 65536) return std::unexpected("an image side past 65536");
+  // Longest-side cap + round-up-to-align mode (mistral-common image.py for Pixtral):
+  // cap max(w, h) at max_side while preserving aspect, then ceil each side to align.
+  if (spec.max_side > 0) {
+    double w_d = static_cast<double>(width);
+    double h_d = static_cast<double>(height);
+    const double max_s = static_cast<double>(spec.max_side);
+    const double ratio = std::max(w_d / max_s, h_d / max_s);
+    if (ratio > 1.0) {
+      const auto round_half_to_even = [](double x) {
+        const double fl = std::floor(x);
+        const double frac = x - fl;
+        if (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) return fl + 1.0;
+        return fl;
+      };
+      w_d = std::max(1.0, round_half_to_even(w_d / ratio));
+      h_d = std::max(1.0, round_half_to_even(h_d / ratio));
+    }
+    const auto align = static_cast<std::int64_t>(spec.align);
+    const double align_d = static_cast<double>(spec.align);
+    const auto w_bar = std::max(align, static_cast<std::int64_t>(std::ceil(w_d / align_d)) * align);
+    const auto h_bar = std::max(align, static_cast<std::int64_t>(std::ceil(h_d / align_d)) * align);
+    if (w_bar <= 0 || h_bar <= 0 || w_bar > 65536 || h_bar > 65536)
+      return std::unexpected("the image's fitted size is out of range");
+    return FittedSize{.width = static_cast<std::uint32_t>(w_bar),
+                      .height = static_cast<std::uint32_t>(h_bar)};
+  }
   // calc_size_preserved_ratio's arithmetic: int sides as floats, each
   // division and product rounded to float, std::round/floor/ceil.
   const int f = static_cast<int>(spec.align);

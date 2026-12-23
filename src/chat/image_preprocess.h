@@ -28,7 +28,7 @@
 
 namespace llmp::chat {
 
-enum class ResizeFilter : std::uint8_t { kBilinear, kBicubic, kLanczos };
+enum class ResizeFilter : std::uint8_t { kBilinear, kBicubic, kLanczos, kArea };
 // kNone stretches to the target; kCeil and kNearest keep the aspect ratio
 // (the scaled side rounded up or to nearest), centered on the pad color.
 enum class ResizePad : std::uint8_t { kNone, kCeil, kNearest };
@@ -47,6 +47,10 @@ struct ImageInputSpec {
   std::array<std::uint8_t, 3> pad_color{};
   std::uint32_t align = 0;
   std::uint64_t min_pixels = 0, max_pixels = 0;
+  // Longest-side cap for dynamic encoders (e.g. Pixtral's max_image_size=1540):
+  // when > 0 with align > 0, scales down proportionally if max(w, h) > max_side,
+  // then rounds each side up to a multiple of `align` (no min_pixels inflation).
+  std::uint32_t max_side = 0;
   // Multi-tile slicing (llama.cpp mtmd_image_preprocessor_llava_uhd, e.g.
   // Llama 4's 336x336 tiles up to 3x3 + overview; 0: single image).
   std::uint32_t max_tiles_per_side = 0;
