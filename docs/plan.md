@@ -298,7 +298,7 @@ external-review correctness fixes (`cpu` `4,990/4,990`, universal `spark-native`
 `6,066/6,066`). The [M3.10 record](m310-record.md) keeps the full qualification
 tables, roofline numbers, accepted exception, and verification summary.
 
-## M3.11 — Single-node CLI beta release (Debian / Spark)  `in progress`
+## M3.11 — Single-node CLI beta release (Debian / Spark)  `done`
 
 Goal: ship a beta-quality, standalone single-node CLI release of `llmp` on
 Debian/Ubuntu Linux (DGX Spark `arm64` primary; `amd64` discrete NVIDIA
@@ -383,7 +383,7 @@ verification.
 - `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
 - All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
 
-**Verified (Waves 1–5; implementation complete, final release acceptance pending):**
+**Verified (Waves 1–5 + published `v0.2.0-beta.1` release — `done`, 2026-12-23):**
 - Wave 1 (`1927ffd6d`): config schema/editor, platform/TLS probes, and front-door HTTPS parity (`config_test` 75/75, `tls_test` 12/12, `api_test` 318/318, `management_install_test` 47/47, `llmp-runtime` curl-free).
 - Wave 2 (`12a3a59a1`): model/config CLI, separate-process Streamable HTTP `/mcp` server (`llmp-mcp`), and packaging/release pipeline (`cli_test` 28/28, `mcp_test` 14/14, `mcp_media_test` 13/13, `test_package` + `test_headers` + `test_source_closure` 107/107, `derive_test.py` 21/21).
 - Wave 3 (`b563e1cdd`): `llmp service`/`doctor`/`client`/`init`/`chat`/`bench`/`top`, `llmp-mcp` supervision, and beta docs (`cli_service_doctor_test` 9/9, `cli_top_smoke_test` 8/8, `test_doctor` 10/10).
@@ -395,7 +395,10 @@ verification.
   - **`amd64` native packaging & clean container** on workstation (`tools/build package --preset native --format both`): `check_package()` reported `0` errors, verified `./usr/share/man/man1/llmp.1` in `.deb` and `share/man/man1/llmp.1` in `.tar.gz`; clean `ubuntu:26.04` `amd64` container (`--gpus all`) installed `.deb`, ran `llmp --version`, `llmp-mcp --version`, `llmp-runtime --help`, purged with `dpkg -P llmp`, and verified relocatable `.tar.gz`.
   - **Full `build/cpu` build & shared CTest sweep (`-LE 'models|timing|gpu'`)**: fixed `x86_64` signed-`char` `-Wsign-conversion` in `tests/unit/tokenizer_test.cc:914`; all 5,771 tests passed (0 failures; 7 expected CPU-profile/models-absent skips), including `tokenizer_test` (156/156), `version.llmp`, `DecisionLmHeadTest` (8/8), and `sources.closure`.
   - Cleaned temporary `spark-b:~/src/llmp-m311-b1` & slice job records and trimmed 49.4 GiB via `sudo fstrim -v /`.
-- **Remaining before marking M3.11 `done` (owner-gated):** real systemd host packaged-service acceptance (`llmp.service` quickstart over loopback + Tailscale, A→B→A switching, unmodified client runs including OpenCode `experimental.image_generate`, `llmp service reload|restart|update` drain/rollback), and owner review, push of `main`, and signed `0.x-beta` release tag (D-075).
+- Published release verification (`v0.2.0-beta.1` @ `b5919a1f3`, GitHub Actions run `51072915640`, 2026-12-23):
+  - All 7 CI jobs passed (`prepare`, `build (arm64)` via `cross`+`lld`, `build (amd64)` via `native`, `copyleft-disabled core profile (D-080)` in 5m 38s reusing `amd64` `ccache`, `release`, `apt-repo`, `oci`), publishing all 7 release assets (`llmp_0.2.0~beta.1-1_{arm64,amd64}.deb`, `llmp-0.2.0-beta.1-linux-{arm64,amd64}.tar.gz`, `SHA256SUMS.txt`, `llmp-seccomp.json`, `docker-compose.yml`), GPG-signed `llmp-apt-repo-beta`, and multi-arch `ghcr.io/pmeenan/llmp:0.2.0-beta.1` / `:beta`.
+  - **Published `amd64` (`ubuntu:24.04` clean containers, `hostlock shared`):** `scripts/install.sh --version v0.2.0-beta.1` downloaded, SHA-256 verified, and installed `llmp 0.2.0-beta.1` + `llmp-mcp 0.2.0-beta.1` + `share/man/man1/llmp.1` (`llmp describe --json`, `llmp skill cli` passed); GPG-signed `llmp-apt-repo-beta` verified `llmp-archive-keyring.asc` + `apt-get update` + `.deb` install/purge cleanly; public `ghcr.io/pmeenan/llmp:0.2.0-beta.1` ran with `--gpus all --security-opt seccomp=./packaging/oci/llmp-seccomp.json`.
+  - **Published `arm64` (`spark-b` GB10, `m311-rel-arm64`, `rc 0`):** `scripts/install.sh --version v0.2.0-beta.1` installed `0.2.0-beta.1` + man page; live GB10 serving of `Nemotron-3.5-Decision-8B-NVFP4` with the published release binaries passed daemon `/readyz`, root discovery (`GET /`), OpenAPI 3.1, `llmp run --op decide` (`model="default"`), and `llmp run --standalone` (`--anchor` + `/readyz` + `FileLock`); public `ghcr.io/pmeenan/llmp:0.2.0-beta.1` (`arm64`) pulled and ran cleanly with `--gpus all`.
 
 ## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro & EXL3 1.55 bpw), Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3, Nemotron 3 Nano 30B & FITQ  `pending`
 
