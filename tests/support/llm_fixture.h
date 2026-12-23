@@ -450,7 +450,7 @@ class LlmFixture : public ::testing::Test {
   // (DecodingMode::history_depth), built from the drafterless fake with the
   // verify shapes and rows the production build adds. The head walks a cycle
   // by position, the token after position p being 10 + (p + 1) % 4.
-  void StartHistoryOnly(std::uint32_t depth = 3) {
+  void StartHistoryOnly(std::uint32_t depth = 3, std::uint64_t budget_extents = 128) {
     auto build =
         [this, depth](
             const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
@@ -485,7 +485,7 @@ class LlmFixture : public ::testing::Test {
     ASSERT_TRUE(set) << Why(set);
     ASSERT_TRUE(
         node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
-    ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+    ASSERT_TRUE(node_->Start(Bytes(fixed + (budget_extents * kExtent))));
     ASSERT_TRUE(llm_->Register());
     node_->Run();
     ASSERT_TRUE(llm_->Bind());

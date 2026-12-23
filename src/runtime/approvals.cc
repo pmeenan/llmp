@@ -4168,14 +4168,11 @@ constexpr std::array kApprovals{
     // hard 16, near 54; depth (9,215) ppl 20.2557 (+0.441% vs truth 20.1667),
     // mean|dNLL| 0.10658 (vLLM 0.13755), top1 0.9360 (vLLM 0.9216), hard 51
     // (vLLM 84), near 539 (vLLM 638).
-    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, a4-abba-b8,
-    // unique_prompts=true, n=5 swap, --equiv-bound 0.01, greedy_ok=true,
-    // cache_n_violations=0): NOT_QUALIFIED / kUnresolved (prefill_8k 1.1658x,
-    // decode_8k 1.1498x, c1_decode 1.3412x faster, c2_decode 1.0285x
-    // 1sLB 0.9976x parity, c4_decode 0.9948x [0.9812, 1.0086] 1sLB 0.9844x <
-    // 0.9900x unresolved, c4_wall_tok_s 0.9828x slower; warm b2..b5_llmp_1
-    // 116.05-116.99 tok/s vs vLLM 113.72, fresh b1..b5_llmp_4 108.53-112.63).
-    // (Prior a4-abba-b6 unique_prompts=false cleared 8/8 faster.)
+    // A5 D-142 vs vLLM 0.35.0rc1 (spark, a5-joined, n=5 swap,
+    // --unique-prompts --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0).
+    // Prefill/decode 8K and C1/C2/C4 decode (prem4-nemotron-a5/README.md)
+    // 1.1729x, 1.1414x, 1.2399x, 1.0392x and 1.0190x (all faster).
+    // C4 wall 1.0089x parity.
     Approval{.name = "nvidia-nemotron-3-nano-30b-a3b-fp8",
              .label = "NVIDIA Nemotron 3 Nano 30B-A3B FP8",
              .architecture = "nemotron_h",
@@ -4190,7 +4187,7 @@ constexpr std::array kApprovals{
              .max_context = kNano330bContext,
              .max_slots = kNano330bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // NVIDIA-Nemotron-3-Nano-30B-A3B NVFP4 (Pre-M4 Stream A4,
     // docs/experiments/prem4-nemotron-a4/README.md):
     // nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4@6efb4a2a, artifact
@@ -4201,14 +4198,11 @@ constexpr std::array kApprovals{
     // top1 0.8710 (vLLM 0.8612), hard 54, near 78; depth (9,215) ppl 20.3745
     // (+1.218% vs truth 20.1294), mean|dNLL| 0.19585 (vLLM 0.20439), top1
     // 0.8899 (vLLM 0.8835), hard 291 (vLLM 331), near 724 (vLLM 743).
-    // D-142 interleaved ABBA vs vLLM 0.35.0rc1 (spark, a4-abba-b8,
-    // unique_prompts=true, n=5 swap, --equiv-bound 0.01, greedy_ok=false,
-    // cache_n_violations=0): NOT_QUALIFIED / kUnresolved (prefill_8k 1.1675x,
-    // decode_8k 1.1481x, c1_decode 1.2337x faster, c2_decode 1.0048x
-    // 1sLB 0.9914x parity, c4_decode 0.9951x [0.9733, 1.0173] 1sLB 0.9783x <
-    // 0.9900x unresolved, c4_wall_tok_s 0.9731x slower; warm b2..b5_llmp_1
-    // 164.47-166.46 tok/s vs vLLM 161.66, fresh b1..b5_llmp_4 155.29-160.81).
-    // (Prior a4-abba-b6 unique_prompts=false cleared 5/5 req faster.)
+    // A5 D-142 vs vLLM 0.35.0rc1 (spark, a5-joined, n=5 swap,
+    // --unique-prompts --equiv-bound 0.01, greedy_ok=false, cache_n_violations=0).
+    // Prefill/decode 8K and C1/C2/C4 decode (prem4-nemotron-a5/README.md)
+    // 1.1711x, 1.1662x, 1.2982x, 1.0448x and 1.0142x (all faster).
+    // C4 wall 0.9964x parity. Two solo comparisons outside the near-tie band.
     Approval{.name = "nvidia-nemotron-3-nano-30b-a3b-nvfp4",
              .label = "NVIDIA Nemotron 3 Nano 30B-A3B NVFP4",
              .architecture = "nemotron_h",
@@ -4224,7 +4218,7 @@ constexpr std::array kApprovals{
              .max_context = kNano330bContext,
              .max_slots = kNano330bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
     // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
     // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;

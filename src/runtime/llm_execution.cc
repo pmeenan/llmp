@@ -724,8 +724,8 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
       const std::size_t band = execution::VerifyWidthSelector::ContextBand(past);
       w_cap = std::min(w_cap, 1U + execution::VerifyWidthSelector::MoeBlockCap(w, band));
     }
-    const auto capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
-                                 : en::ModelRunner::PrewarmItem::Capture::kFull;
+    const auto capture = sampled && !history_only_ ? en::ModelRunner::PrewarmItem::Capture::kNone
+                                                   : en::ModelRunner::PrewarmItem::Capture::kFull;
     for (const std::uint32_t rows : {2U, 4U, 8U, 16U}) {
       if (rows > w_cap) continue;
       if (mode.drafters.empty() && w >= 2U && rows < 4U && w_cap >= 4U) continue;
@@ -1034,6 +1034,18 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     if (w <= slots_) {
       add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
                    en::ModelRunner::PrewarmItem::Capture::kFull);
+    }
+  }
+  // Cover the first decode after a short prompt as well as the first
+  // read class. With fine-grained KV reads these are distinct graph keys.
+  // Compose checks the stage and wave limits and push_unique folds aliases.
+  constexpr std::uint32_t kShortPrompt = 1024U;
+  if (history_only_ && context_ > kShortPrompt) {
+    for (const auto w : kWidths) {
+      if (w > slots_) continue;
+      add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kFull, kShortPrompt);
+      add_canonical_history_verify(w, false, kShortPrompt);
     }
   }
   // 3. Canonical uniform kVerify (greedy all + sampled hi), then hybrid
@@ -1398,6 +1410,28 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     }
   }
   if (device_sampling_) {
+    // Scored greedy requests use the sampler at temperature zero. Give
+    // the 8K greedy plans first claim on prewarm headroom. History hits
+    // can finish owners out of order, leaving noncontiguous decode slots.
+    if (history_only_ && context_ > kShortPrompt && !caps_.mixed_causal && !PaddedHead()) {
+      for (const auto w : kWidths) {
+        if (w > slots_) continue;
+        add_composed(0, planner::Phase::kDecode, w, 1U, 1U, true, true, false,
+                     en::ModelRunner::PrewarmItem::Capture::kFull, kShortPrompt);
+        add_canonical_history_verify(w, true, kShortPrompt);
+      }
+      // Only subsets of the canonical prewarmed wave, never 2^slots_.
+      std::array<std::uint32_t, 4> ids{};
+      const auto width = std::min<std::uint32_t>(slots_, ids.size());
+      for (unsigned mask = 1; mask < (1U << width) - 1U; ++mask) {
+        std::size_t count = 0;
+        for (unsigned i = 0; i < width; ++i) {
+          if (mask & (1U << i)) ids[count++] = i;
+        }
+        add_composed_slots(0, planner::Phase::kDecode, std::span(ids).first(count), 1U, 1U, true,
+                           true, false, en::ModelRunner::PrewarmItem::Capture::kFull, kShortPrompt);
+      }
+    }
     add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);
   }
@@ -1405,6 +1439,21 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
   // autoregressive drafter catch-up/drain plans) are queued after hot captured
   // decode/verify/long-context plans so they never starve captured plans under
   // tight plan_floor_bytes headroom.
+  // Joined prompts have a distinct lowering from the same total number
+  // of rows on one slot. Warm both output modes of the short read class,
+  // after decode graphs, so requesting logprobs does not pay to lower
+  // a second prefill plan on the first generation.
+  if (history_only_ && max_rows_ >= kShortPrompt) {
+    for (const auto w : kWidths) {
+      if (w > slots_) continue;
+      add_composed(0, planner::Phase::kPrefill, w, kShortPrompt, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, 0U);
+      if (device_greedy_) {
+        add_composed(0, planner::Phase::kPrefill, w, kShortPrompt, 1U, false, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kNone, 0U);
+      }
+    }
+  }
   const std::uint32_t prewarmed_chunk = add_doubled_prefill();
   add_tail_prefill();
   for (const auto& draft : mode.drafters) {

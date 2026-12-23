@@ -544,7 +544,7 @@ class DecodingOrchestrator {
   // True when a drafterless history-only wave has bucket 0 (plain) calibrated
   // and VerifyBucketCosts selects plain (chosen_k == 0, no wider probe due), so
   // the caller can dispatch RunPlain (Phase::kDecode) instead of 1-row kVerify.
-  bool HistoryPrefersPlain(std::span<const DecodeWork> work) const;
+  bool HistoryPrefersPlain(std::span<const DecodeWork> work);
   // True when a single-drafter adaptive_verify wave's VerifyWidthSelector
   // selects width == 0 (either for its one-time w == 0 plain calibration probe
   // or because calibrated plain beats draft+verify), so the caller can dispatch
@@ -583,6 +583,10 @@ class DecodingOrchestrator {
   std::vector<execution::AcceptanceProfile> history_profile_;  // by slot (unserialized)
   execution::VerifyWidthSelector verify_width_;
   execution::VerifyBucketCosts verify_buckets_;
+  // Count eligible partial waves once per decision, independent of bucket count.
+  std::array<std::array<unsigned, execution::VerifyBucketCosts::kContextBands>,
+             execution::VerifyBucketCosts::kMaxWaveWidth>
+      partial_history_waves_{};
   std::vector<DrafterChoice> choice_;  // by slot
 };
 

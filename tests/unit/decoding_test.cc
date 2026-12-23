@@ -6272,11 +6272,12 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDrops
 
 TEST_F(DenseVerifyDecodingTest4, HistoryPrefersPlainRoutesWeakMoEC4WavesToPlainDecode) {
   std::size_t current_match_len = 4U;
+  std::uint32_t proposers = 2U;
   auto policy = Policy();
   policy.history_propose_match = [&](std::uint32_t slot, std::span<const std::int32_t>,
                                      std::span<const std::int32_t> drafted, std::size_t want,
                                      std::size_t, std::size_t) -> en::HistoryProposal {
-    if (!drafted.empty() || slot > 1U) return {};
+    if (!drafted.empty() || slot >= proposers) return {};
     return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(3U, want), 77),
             .match_len = current_match_len,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
@@ -6303,16 +6304,30 @@ TEST_F(DenseVerifyDecodingTest4, HistoryPrefersPlainRoutesWeakMoEC4WavesToPlainD
 
   // Before bucket[0] is observed, HistoryPrefersPlain is false so baseline calibration runs.
   EXPECT_FALSE(o.HistoryPrefersPlain(work));
-  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
-  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
+  // A cold verify with one long match leaves three owners on anchors.
+  o.ObserveVerifyOnlyCost(4U, 32U, 0U, 10.0);
+  current_match_len = 16U;
+  proposers = 1U;
+  EXPECT_TRUE(o.HistoryPrefersPlain(work));
+  // Three strong matches must get a probe even if the fourth owner
+  // never proposes. A capture without a timing restarts the delay.
+  proposers = 3U;
+  for (unsigned i = 1; i < 15U; ++i) EXPECT_TRUE(o.HistoryPrefersPlain(work));
   EXPECT_FALSE(o.HistoryPrefersPlain(work));
+  EXPECT_TRUE(o.HistoryPrefersPlain(work));
+  proposers = 4U;
+  EXPECT_FALSE(o.HistoryPrefersPlain(work));
+  proposers = 2U;
+  current_match_len = 4U;
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
 
   // Once bucket[0] is observed from RunPlain (10 ms vs 25 ms for 4-row MoE verify,
   // settled), weak ragged matches (only 2 of 4 slots proposing) prefer plain decode.
   o.ObserveVerifyOnlyCost(4U, 32U, 0U, 10.0);
   EXPECT_TRUE(o.HistoryPrefersPlain(work));
 
-  // Even if all 4 slots have strong matches (match_len=16), if expected rate beats plain,
+  // Once the bucket is measured, even two strong matches can beat plain and
   // HistoryPrefersPlain returns false so 4-row verify runs.
   current_match_len = 16U;
   o.ObserveVerifyOnlyCost(4U, 32U, 3U, 12.0);

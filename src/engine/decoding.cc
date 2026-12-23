@@ -490,7 +490,7 @@ void DecodingOrchestrator::TickVerifyBuckets(std::uint32_t wave_width,
                            execution::VerifyWidthSelector::ContextBand(max_past_positions));
 }
 
-bool DecodingOrchestrator::HistoryPrefersPlain(std::span<const DecodeWork> work) const {
+bool DecodingOrchestrator::HistoryPrefersPlain(std::span<const DecodeWork> work) {
   const bool has_history_proposer = static_cast<bool>(policy_.history_propose_match) ||
                                     static_cast<bool>(policy_.history_propose);
   if (!mode_.drafters.empty() || mode_.history_depth == 0U || !has_history_proposer ||
@@ -584,7 +584,21 @@ bool DecodingOrchestrator::HistoryPrefersPlain(std::span<const DecodeWork> work)
     }
     return SnapHistoryDrafts(bounded);
   };
+  // Prefer a balanced first measurement: an anchor-only peer can force
+  // a new graph as the faster owners finish. Give persistent partial waves
+  // a chance at the normal rate comparison every 16 opportunities (the
+  // initial VerifyBucketCosts probe interval), even across short requests.
+  // Never defer a bucket whose cost is already known.
+  bool defer_partial = false;
+  if (mode_.is_moe && std::ranges::contains(avail, 0U)) {
+    auto& waves =
+        partial_history_waves_[std::min(wave_c, execution::VerifyBucketCosts::kMaxWaveWidth) - 1U]
+                              [wave_band];
+    waves = (waves + 1U) % 16U;
+    defer_partial = waves != 0U;
+  }
   const auto bucket_expected = [&](std::size_t k, bool optimistic) -> double {
+    if (defer_partial && !verify_buckets_.IsObserved(wave_c, wave_band, k)) return 0.0;
     const std::size_t k_drafts = execution::VerifyBucketCosts::kBucketDrafts[k];
     double total = 0.0;
     for (std::size_t i = 0; i < work.size(); ++i) {

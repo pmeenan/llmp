@@ -1136,6 +1136,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   // Speculation: with a drafter, unless turned off.
   if (plain) {
     s.speculation = {false, SettingSource::kOverride, "--plain"};
+  } else if (entry.Bool("speculation") == false) {
+    s.speculation = {false, SettingSource::kOverride, basis("speculation")};
   } else if (!entry.drafter) {
     s.speculation = {false, SettingSource::kDerived, "no drafter"};
     if (entry.Bool("speculation").value_or(false)) {
@@ -1587,6 +1589,13 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       hybrid_default ? "hybrid history-copy speculation alongside drafter"
                      : (by_default ? "a qualified verify without a drafter; waves by measured cost"
                                    : "off by default"));
+  // A derived false only means there is no neural drafter. An explicit
+  // opt-out (including --plain) also rules out history-copy verification.
+  if (!s.speculation.value && s.speculation.source == SettingSource::kOverride) {
+    if (s.history_rows.source == SettingSource::kOverride && s.history_rows.value != 0)
+      s.ignored.emplace_back("history_rows (speculation disabled)");
+    s.history_rows = {0U, SettingSource::kDerived, "speculation disabled"};
+  }
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
       facts.diagnostic_unqualified_verify) {
     s.history_rows.basis += " (diagnostic: an unqualified verify, for measurement)";

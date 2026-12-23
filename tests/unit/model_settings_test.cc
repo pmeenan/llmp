@@ -660,6 +660,19 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
     facts.attention_head_dims = {64};
     return facts;
   };
+  for (bool plain : {false, true}) {
+    auto disabled = entry;
+    if (!plain) disabled.overrides["speculation"] = false;
+    const auto off = ResolveSettings(disabled, dense("llama"), nullptr, plain);
+    ASSERT_TRUE(off) << off.error();
+    EXPECT_EQ(off->history_rows.value, 0U);
+    EXPECT_EQ(off->speculation.source, SettingSource::kOverride);
+    disabled.overrides["history_rows"] = std::int64_t{7};
+    const auto conflict = ResolveSettings(disabled, dense("llama"), nullptr, plain);
+    ASSERT_TRUE(conflict) << conflict.error();
+    EXPECT_EQ(conflict->history_rows.value, 0U);
+    EXPECT_THAT(conflict->ignored, ::testing::Contains("history_rows (speculation disabled)"));
+  }
   // Any head size on a qualified mapping gets default history_rows = 15.
   for (const std::vector<std::uint32_t>& heads :
        std::array<std::vector<std::uint32_t>, 3>{{{64}, {128}, {64, 128}}}) {

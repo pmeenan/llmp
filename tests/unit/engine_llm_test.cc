@@ -5340,6 +5340,52 @@ TEST_F(EngineLlmTest, VerifyBucketCostsPersistAcrossModelRestart) {
   EXPECT_NEAR(spec2->verify_buckets().EstimateMs(1U, 0U, 4U), 483.0, 1e-4);
 }
 
+TEST_F(EngineLlmTest, PrewarmHistoryCoversJoinedShortPromptReadClass) {
+  slot_count_ = 4;
+  chunk_rows_ = 1024;
+  context_rows_ = 16384;
+  native_outputs_ = true;
+  device_sampling_ = true;
+  StartHistoryOnly(3, 512);
+  ASSERT_TRUE(llm_->Prewarm());
+  std::size_t greedy8k = SIZE_MAX;
+  std::size_t scored_short = SIZE_MAX;
+  const auto& built = source_->built();
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    const auto& shape = built[i].shape;
+    if (shape.phase != pl::Phase::kDecode || shape.segments.empty()) continue;
+    const auto& first = shape.segments.front();
+    if (!first.sampled && first.past >= 8192U) greedy8k = std::min(i, greedy8k);
+    if (first.sampled && first.past == 1024U) scored_short = std::min(i, scored_short);
+  }
+  EXPECT_LT(greedy8k, scored_short);
+  EXPECT_NE(scored_short, SIZE_MAX);
+  bool drain = false;
+  std::array<bool, 2> prefill{};
+  std::array<bool, 2> decode{};
+  std::array<bool, 2> verify{};
+  rt::LlmTestAccess::Runner(*llm_)->plans().ForEach(
+      [&](const en::ModelRunner::Plans::Entry& entry) {
+        const auto& shape = entry.key.shape;
+        if (shape.phase == pl::Phase::kPrefill && shape.segments.size() == 4U &&
+            shape.rows() == 4096U)
+          prefill[shape.segments.front().greedy ? 1U : 0U] = true;
+        if (shape.phase == pl::Phase::kDecode && shape.segments.size() == 3U &&
+            shape.segments.front().sampled && shape.segments.front().read_cells == 1280U &&
+            shape.segments[0].slot == 0U && shape.segments[1].slot == 2U &&
+            shape.segments[2].slot == 3U)
+          drain = true;
+        if (shape.segments.size() != 4U || shape.segments.front().read_cells != 1280U) return;
+        const auto scored = shape.segments.front().sampled ? 1U : 0U;
+        if (shape.phase == pl::Phase::kDecode && shape.rows() == 4U) decode[scored] = true;
+        if (shape.phase == pl::Phase::kVerify && shape.rows() == 16U) verify[scored] = true;
+      });
+  EXPECT_TRUE(drain);
+  EXPECT_TRUE(prefill[0] && prefill[1]);
+  EXPECT_TRUE(decode[0] && decode[1]);
+  EXPECT_TRUE(verify[0] && verify[1]);
+}
+
 TEST_F(EngineLlmTest, PrewarmLongContextCoversDecode8kReadBucketAndVerifyWidths) {
   context_rows_ = 16384;
   auto base_build = Build(/*drafters=*/true);
