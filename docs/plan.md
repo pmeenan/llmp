@@ -77,7 +77,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale HTTPS endpoint/serve & TLS CLI ergonomics, tag-triggered GitHub Actions release automation (GitHub Releases, signed Debian/Ubuntu `apt` repository, multi-arch Docker Hub/GHCR images), and clean-machine install verification (`0.x-beta`) | M6 |
 | Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano, Muse Glimmer 1.5, Nemotron Cascade 3, Nemotron 3 Nano 30B & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark@79cfc0c7` (EXL3 `mul1` `1.55 bpw` + adaptive `1.50 bpw` DSpark + BF16 Vision, `108.5 GiB` / `107.6 GiB` active weights, MIT), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + archived official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), `Nemotron-Labs Cascade-3-30B-A3B` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B@69f8b672`, 63.18 GB BF16 `nemotron_h` 52-layer Mamba-2/MoE/Attention 1M-context agentic-coding model; plus quantized/drafter companions once released), `NVIDIA-Nemotron-3-Nano-30B-A3B` (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317`, 63.17 GB BF16 + archived official ModelOpt `NVFP4@6efb4a2a` 19.36 GB & `FP8@9bee1944` 32.70 GB companions, `nemotron_h` 52-layer Mamba-2/MoE/Attention), and **FITQ (`Morrowmake/fitq` FITQ 1.0 & FITQ 2.0)** trellis quantization support (pulled forward from M9.5: spec/license audit, native `.fitq` + FITQ 2.0 `safetensors`/`fitq_manifest.json` import + branchless LUT-free decode kernels, `peasantsmith/Qwen4-35B-A3B-FITQ@29ddf3ca` 4.0 bpw + DFlash2 6.0 bpw, `karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2@2fbd9748` 3.25 bpw, and FITQ 2.0 `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-{4bpw@934a62a7,3bpw@06976b6e,K3.5@7d4ab381}`), with quality verification and GB10/`sm_86`/`sm_89` roofline optimization | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
-| M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
+| M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
 | M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
@@ -941,18 +941,24 @@ and drop or park items that fail their predeclared threshold.
       attention for `M ∈ {16, 64, 128}` verify waves. *First gate:* benchmark
       `M = 16, 64, 128` verify step time and LM-head DRAM traffic on dense and
       MoE checkpoints.
-- [ ] **Online self-distilled tiny micro-drafter with 4K active-session
-      sub-vocab + library-wide byte/lexeme cold-start prior (all uncopied
-      text):** harvest already-computed `spec::FeatureTap` hidden states and
-      top-32 target logprobs from prefill and verify passes to train a ~1–16 MiB
-      Rank-32 MTP/LoRA adapter + 128-dim bottleneck 4,096-token dynamic
-      active-session sub-vocab head (97.4% empirical session lexeme coverage)
-      in `~3 ms` native C++/CUDA bursts during short idle gaps; persist
-      converged adapters as versioned `(model, workspace/session)` artifacts
-      promoted only when beating static drafters on held-out traffic, seeded by
-      a tiny tokenizer-agnostic byte/lexeme drafter shared across the model
-      library for instant cold-start on switches. *First gate:* offline trace
-      replay over 20 sessions measuring acceptance lift over base MTP and
+- [ ] **Online & long-running cross-session self-distilled tiny micro-drafter
+      with 4K active-session sub-vocab + library-wide byte/lexeme cold-start
+      prior (all uncopied text):** harvest already-computed `spec::FeatureTap`
+      hidden states and top-32 target logprobs from prefill and verify passes to
+      train a ~1–16 MiB Rank-32 MTP/LoRA adapter + 128-dim bottleneck
+      4,096-token dynamic active-session sub-vocab head (97.4% empirical session
+      lexeme coverage) in `~3 ms` native C++/CUDA bursts during short idle gaps;
+      extend with **long-running cross-session training/evolution** over actual
+      user prompt/response trajectories cached locally across sessions (bounded
+      opt-in replay state / distilled target summaries honoring `D-014`/`D-097`
+      privacy and retention limits, never logging raw prompts by default),
+      continuously evolving versioned `(model, user/workspace)` adapters during
+      longer idle windows and promoting checkpoints only when beating static and
+      previous-generation drafters on held-out traffic (with automatic rollback
+      on acceptance drift), seeded by a tiny tokenizer-agnostic byte/lexeme
+      drafter shared across the model library for instant cold-start on
+      switches. *First gate:* offline trace replay over 20 sessions measuring
+      single-session and multi-session acceptance lift over base MTP and
       `HistoryIndex`.
 - [ ] **Causal mid-network MoE verify funneling, costed per-layer width &
       drafterless hot-slab self-drafting (all fine-grained MoE prompts):**
@@ -998,6 +1004,30 @@ and drop or park items that fail their predeclared threshold.
 
 **Wave 2 — High impact, moderate complexity, multi-model / long-context / multi-turn reach:**
 
+- [ ] **FuseSpec-style fused verify + selective next-round parallel drafting &
+      cross-session adapter evolution ([arXiv:2612.37709](https://arxiv.org/abs/2612.37709),
+      dense/hybrid & selective MoE, exact):** combine exact target verification
+      (`h_t = 0`, causal mask) and $M$ selective next-round length-$B$ parallel
+      drafts (`h_t = 1`, row-gated LoRA on Q/K/V/O + hybrid GDN projections,
+      block-bidirectional draft mask) in a single $B + M \cdot B$ target forward
+      pass (`48–96` rows, below GB10's dense compute ridge point), guided by a
+      tiny 4-layer causal micro-verifier (`~2.5–3.3M` params) for prefix
+      selection and a top-256 bigram correction head (`~2.4–4.2M` params) for
+      logit refinement and partial tail reuse (eliminating separate drafter
+      forward passes and separate drafter KV cache, with dynamic $M$ backoff at
+      `C > 1`). Support both upstream released checkpoints once public and
+      license-cleared under `D-013`/`D-017` (`nvidia/FuseSpec-Qwen3.8-27B`,
+      `nvidia/FuseSpec-Gemma4-26B-A4B`, `Qwen3-8B/14B`) and **long-running
+      cross-session idle training/evolution** of the row-gated LoRA adapter,
+      micro-verifier, and bigram head on actual user prompt/response
+      trajectories cached across sessions (specializing released adapters to the
+      user's domain/codebase or bootstrapping/evolving adapters for models
+      without upstream checkpoints, with bounded local replay storage under
+      `D-014`/`D-097` and held-out acceptance promotion gates). *First gate:*
+      benchmark GB10 forward latency at `N = 16` vs. `48, 64, 96` (+ synthetic
+      row-gated rank-512 LoRA overhead) on `Qwen3.8-27B` and `Gemma4-26B-A4B`
+      (testing the MoE coupon-collector wall) to compute break-even $\tau$ vs.
+      DSpark/MTP, and track upstream checkpoint release & license.
 - [ ] **Materialized multi-model conversation views, outgoing-model switch
       drafting & unified idle-time scheduler (all model-switching workloads,
       `D-019`):** maintain a predicted working set of library models' 4-bit KV
@@ -1007,8 +1037,9 @@ and drop or park items that fail their predeclared threshold.
       if a switch hits a stale view, let the still-warm outgoing model draft
       the reply while the incoming model catches up and wide-verifies. Arbitrate
       all background consumers under one preemptible (`D-069`) idle scheduler
-      (short gaps → micro-drafter steps; long gaps → canonical stubs →
-      materialized views → KV object compilation). *First gate:* replay
+      (short gaps → micro-drafter bursts; long gaps → canonical stubs →
+      materialized views → KV object compilation → long-running cross-session
+      micro-drafter & FuseSpec adapter evolution). *First gate:* replay
       multi-model session logs with a next-model predictor to measure fresh-view
       hit rate and NVMe write budget.
 - [ ] **Cancellable speculative expert faults at causal boundaries (all
