@@ -325,9 +325,9 @@ std::uint32_t DecodingOrchestrator::CatchUpPrompt(std::span<const PromptCatchUp>
       std::uint32_t past = w.restart ? w.first : std::min(cursor, w.first);
       // A row reads the target's feature before it: only those this chunk's
       // own step tapped (none at position 0). The chunk's first row would
-      // read the previous step's carried feature, which a conversation
-      // restored after a restart does not hold, so it stays stale (one row
-      // a chunk) on every path alike and a restore continues exactly.
+      // need the previous step's carried feature, which is not always
+      // available. Leave it and earlier pending rows untouched on every
+      // path. Whole-conversation snapshots preserve those cells.
       if (spec.features) {
         const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
         if (!oldest) {

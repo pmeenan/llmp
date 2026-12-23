@@ -412,6 +412,12 @@ std::expected<bool, std::string> Llm::ReadStoreEntryInto(
   }
   const std::size_t stage_count = slots.stages();
   const std::uint32_t sealed = meta->count();
+  en::SlotTapRows taps;
+  if (expect_conversation) {
+    if (stage_count > taps.held.size()) return miss("too many tap stages");
+    taps.stages = static_cast<std::uint32_t>(stage_count);
+    taps.positions = sealed;
+  }
   std::size_t sum_shared = 0;
   std::size_t sum_private = 0;
   bool meta_ok = meta->stages.size() == stage_count && sealed != 0 &&
@@ -419,10 +425,36 @@ std::expected<bool, std::string> Llm::ReadStoreEntryInto(
                  (expect_conversation || meta->stages[0].packed || sealed == entry->tokens.size());
   for (std::size_t s = 0; meta_ok && s < stage_count; ++s) {
     const EntryStageMeta& st = meta->stages[s];
+    const auto& layout = slots.layout(s);
+    const auto* tap = model::FeatureTap(layout);
+    if (st.lag != 0 && !tap) {
+      meta_ok = false;
+      break;
+    }
+    if (expect_conversation && s != 0 && st.count > sealed) {
+      meta_ok = false;
+      break;
+    }
+    if (st.held != en::TapRows{} || st.previous != en::TapRows{}) {
+      const auto valid = [&](const en::TapRows& span) {
+        return span.first <= sealed && span.preceding <= span.first &&
+               span.preceding <= tap->contract.row_carry &&
+               std::uint64_t{span.first} + span.count <= layout.context &&
+               std::uint64_t{span.count} + tap->contract.row_carry <= tap->cells;
+      };
+      if (!expect_conversation || s == 0 || st.count == 0 || !tap ||
+          tap->contract.cells != model::CellRule::kPerRow || !valid(st.held) ||
+          !valid(st.previous)) {
+        meta_ok = false;
+        break;
+      }
+      taps.held[s] = st.held;
+      taps.previous[s] = st.previous;
+    }
     sum_shared += st.shared_blocks;
     sum_private += st.private_blocks;
     meta_ok = st.blocks.size() == std::size_t{st.shared_blocks} + st.private_blocks &&
-              st.count <= slots.layout(s).context;
+              st.count <= layout.context;
   }
   if (!meta_ok || sum_shared != entry->shared_blocks || sum_private != entry->private_blocks) {
     if (store_ended_) store_ended_(store_id, MissReason::kIntegrityFailure);
@@ -492,10 +524,14 @@ std::expected<bool, std::string> Llm::ReadStoreEntryInto(
     const bool skip_stage =
         s != 0 && (st.count == 0 || s_pos == 0 || layout.bytes == 0 ||
                    layout.extent != en::kPagedExtent || (st.packed && s_pos != st.count));
-    if (skip_stage) continue;
+    if (skip_stage) {
+      taps.held[s] = {};
+      taps.previous[s] = {};
+      continue;
+    }
     auto s_plan = slots.EntryRestorePlan(static_cast<std::uint32_t>(s), s_pos, st.packed);
     if (!s_plan) return miss(s_plan.error());
-    restored_stage_pos[s] = s_pos;
+    restored_stage_pos[s] = std::min(s_pos, st.count - st.lag);
     if (s_plan->is_packed) {
       any_packed_restored = true;
       std::vector<std::size_t> shared_pages;
@@ -713,6 +749,12 @@ std::expected<bool, std::string> Llm::ReadStoreEntryInto(
     abort_prepared_restore();
     return miss(completed.error());
   }
+  // CompleteRestore invalidates the old feature spans. The conversation
+  // restores the exact tap cells, including the previous verify's carry.
+  if (expect_conversation) {
+    if (auto restored = runner_->RestoreTapRows(slot, taps); !restored)
+      return miss(restored.error());
+  }
   // Per-stage drafter cursor catch-up (R5b2f2 follow-up): any skipped or
   // partial paged drafter stage gets its cursor set to min(positions, st.count)
   // (0 when skipped) so CatchUpPrompt rebuilds only the missing rows.
@@ -806,12 +848,13 @@ std::expected<Llm::BranchSpillPlan, std::string> Llm::PrepareBranchSpill(
     all_per_position = slots.layout(s).extent == en::kPagedExtent &&
                        en::SlotLifecycle::PerPositionOnly(slots.layout(s));
   }
+  std::vector<std::uint32_t> cursors;
   std::expected<PublishedBlocks, std::string> claimed =
       (all_per_position && !slots.owed(slot) && !slots.verify_pending(slot) &&
        positions == branch.history_.size())
           ? PublishBlocks(branch)
           : SnapshotEntryBlocks(branch, std::numeric_limits<std::uint64_t>::max(),
-                                /*describe=*/false);
+                                /*describe=*/false, /*count_input_end=*/true, &cursors);
   if (!claimed) return std::unexpected(claimed.error());
   if (claimed->claim == 0) return Error("no state blocks to spill");
   out.claim = claimed->claim;
@@ -839,6 +882,13 @@ std::expected<Llm::BranchSpillPlan, std::string> Llm::PrepareBranchSpill(
               ? count
               : 0U;
     }
+  }
+  const auto taps = runner_->SaveTapRows(slot);
+  for (std::size_t s = 1; s < taps.stages; ++s) {
+    if (meta.stages[s].count == 0) continue;
+    if (!cursors.empty()) meta.stages[s].lag = meta.stages[s].count - cursors[s];
+    meta.stages[s].held = taps.held[s];
+    meta.stages[s].previous = taps.previous[s];
   }
   const std::span<const std::int32_t> tokens(branch.history_.data(), positions);
   auto entry_plan = PrepareEntrySpill(out.claim, tokens, used_unix_ms, std::move(meta));

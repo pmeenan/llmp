@@ -3491,7 +3491,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                   cudaSuccess);
       }
 
-      for (const int batch_rows : {1, 2, 16, 64, 128}) {
+      for (const int batch_rows : {1, 2, 8, 9, 16, 17, 64, 128}) {
         const auto batch_plan =
             ex::DefaultGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN, var.bits,
                                 ex::Output::kF32, var.half_bit);
@@ -3587,7 +3587,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
           }
         }
       }
-      for (const int batch_rows : {1, 16, 128}) {
+      for (const int batch_rows : {1, 8, 9, 16, 17, 128}) {
         const auto mplan =
             ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN,
                                      var.bits, ex::Output::kF32, var.half_bit);

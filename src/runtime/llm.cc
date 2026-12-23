@@ -2036,9 +2036,9 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
     if (padded > most - file_bytes) return {};
     file_bytes += padded;
   }
-  // A reuse cache, written only under memory pressure, unless the
-  // conversation is kept across a restart (D-105: a durability write the
-  // configuration opts into; D-055 as amended 2026-12-17).
+  // A reuse cache, written only under memory pressure (D-055 as amended
+  // 2026-12-17); durability across a restart uses the whole-branch entry
+  // store (D-105).
   if (spill_writes_.pressure && !spill_writes_.pressure()) {
     return {};
   }

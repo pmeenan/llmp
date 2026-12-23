@@ -30,7 +30,7 @@ namespace llmp::test {
 struct KeptRestartPlan {
   std::uint32_t vocab = 0;
   // Two owners' first prompts: their lengths, and the stable boundary
-  // whose turn checkpoint the first turn leaves (it must be shorter than
+  // used for an alternate tail (it must be shorter than
   // both prompts).
   std::array<std::uint32_t, 2> rows{257, 258};
   std::uint32_t boundary = 128;
@@ -47,10 +47,10 @@ struct KeptRestartPlan {
 };
 
 // The conversation kept across a restart continues exactly. Two owners
-// each have a prompt (a turn checkpoint at its boundary) and a first turn
+// each have a prompt and a first turn
 // (lone generation); the uninterrupted control then runs the second turn
 // (the same two owners joined, after a new user message) and a fork from
-// the turn checkpoint. The first turn is run again, the conversations are
+// the stable prefix. The first turn is run again, the conversations are
 // spilled and kept, the server is stopped and a new one started on the
 // same directories (`Harness::Restart`), which adopts them. The owners are
 // restored, and the second turn and the fork run again. The restored
@@ -110,9 +110,8 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
       if (auto r = h.Branch(id).PreparePrompt(t.prompt[id], plan.boundary, t.head0[id], reused); !r)
         return r;
       if (reused != 0) return fail("a first prompt reused state");
-      if (h.Branch(id).turn_checkpoints() != 1)
-        return fail(std::format("owner {} left {} turn checkpoints, not 1", id,
-                                h.Branch(id).turn_checkpoints()));
+      if (h.Branch(id).turn_checkpoints() != 0)
+        return fail("unexpected pressure checkpoint on first prompt");
       rt::GenerateOptions options;
       options.max_tokens = plan.first_tokens;
       options.stop = false;
@@ -132,8 +131,9 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
   };
 
   // The second turn: each owner's history, its anchor token and a new
-  // message, both owners joined; then a fork from the first turn's
-  // checkpoint (the prompt's stable prefix and a different tail).
+  // message, both owners joined; then a fork from the prompt's
+  // stable prefix with a different tail. Without memory pressure the
+  // server saves no turn checkpoint, so this fork recomputes that prefix.
   const auto second_turn = [&](Turn& t) -> rt::Status {
     for (std::uint32_t id = 0; id < 2; ++id) {
       t.next[id] = t.history[id];
@@ -191,9 +191,8 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
       std::uint32_t reused = 0;
       if (auto r = h.Branch(id).PreparePrompt(t.alt[id], plan.boundary, t.fork[id], reused); !r)
         return r;
-      if (reused != plan.boundary)
-        return fail(std::format("owner {}'s fork reused {} tokens, not its checkpoint's {}", id,
-                                reused, plan.boundary));
+      if (reused != 0)
+        return fail(std::format("owner {} reused {} tokens without a checkpoint", id, reused));
     }
     return {};
   };
@@ -225,7 +224,7 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
           return fail(at("continuation row ") + std::to_string(r));
       }
       if (got.state2[id] != want.state2[id]) return fail(at("continuation state hash"));
-      if (!same(got.fork[id], want.fork[id])) return fail(at("checkpoint fork head"));
+      if (!same(got.fork[id], want.fork[id])) return fail(at("alternate fork head"));
       if (got.final_history[id] != want.final_history[id]) return fail(at("continuation history"));
     }
     return {};
@@ -256,6 +255,7 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
           return fail(std::format("owner {}'s first-turn row {} differs from its repeat", id, r));
     }
   }
+  std::array<std::uint64_t, 2> entries{};
   // Keep: end the requests, spill both, persist, stop.
   {
     const auto retired = h.server().RetireRequestBranches(h.model(), true);
@@ -263,20 +263,22 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
     if (!retired.references_retired) return fail("request references were not retired");
     for (std::uint32_t id = 0; id < 2; ++id) {
       if (auto r = h.model().SpillIdle(h.Branch(id)); !r) return r;
-      if (!h.Branch(id).spilled()) return fail("an idle conversation did not spill");
+      entries[id] = h.Branch(id).store_entry();
+      if (!entries[id] || !h.Branch(id).spilled())
+        return fail("an idle conversation did not spill");
     }
   }
   funding.reset();
   if (auto r = h.Restart(); !r) return fail("restart: " + r.error());
   if (auto r = fund(); !r) return r;
-  // Adopted: the history, the checkpoint, the state still on disk.
+  // Adopted: the same entry and history, with the state still on disk.
   for (std::uint32_t id = 0; id < 2; ++id) {
     if (h.Branch(id).history() != again.history[id])
       return fail(std::format("owner {}'s history was not adopted", id));
     if (!h.Branch(id).spilled()) return fail(std::format("owner {} was not adopted spilled", id));
-    if (h.Branch(id).turn_checkpoints() != 1)
-      return fail(std::format("owner {} adopted {} turn checkpoints, not 1", id,
-                              h.Branch(id).turn_checkpoints()));
+    if (h.Branch(id).store_entry() != entries[id] || !h.Branch(id).store_entry_clean() ||
+        !h.Branch(id).store_entry_evicted() || h.Branch(id).turn_checkpoints() != 0)
+      return fail(std::format("owner {} did not adopt its cold conversation entry", id));
   }
   // Restored from disk with no recomputation: the complete state is the
   // first turn's.

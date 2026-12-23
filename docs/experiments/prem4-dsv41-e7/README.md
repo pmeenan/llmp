@@ -459,8 +459,8 @@ The unmodified baseline test sources cannot compile with the old ABI
 bounds. Job `e7rfixtures` built controls using the same fixture accounting
 with production sources and the source lock restored to `7269fef7e`,
 then rebuilt C. All six execution failures reproduced with the same
-assertions and values on the controls. These remain open for the
-separate cleanup. No frozen hashes or numerical tolerances changed.
+assertions and values on the controls. The follow-up below covers those
+six failures. No frozen hashes or numerical tolerances changed.
 
 - `Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput` failed
   the dense four-bit GEMM row comparison at row 0, column 0, batch 16.
@@ -503,3 +503,46 @@ copies) to eliminate a pre-existing stream-ordering race exposed at
 passed 30/30 iterations (180/180 tests), `tfq6_gpu_test` passed 6/6,
 `exl3_selected_test` passed 36/36, and `sources.{lock,receipt,gemma_moe,focused_closure}`
 passed.
+
+### Follow-up on the six GPU failures (2026-12-23, spark)
+
+- ExLlamaV3 patch 0040 reduces both halves of the 16-row slot in the
+  same reverse split-K order, preserving intermediate FP16 rounding.
+  The exact comparison now also crosses the eight-row boundary at nine.
+- Both sides of the GGML update (`013c9375f` and `b7d2948e0`) reproduced
+  the frozen GGUF results. The first divergence was before spill.
+  `03baca17c` applied Engram's positive sign at zero to Qwen PLE,
+  changing its gate and preventing two `llmp.ple.mix` matches per
+  program. Restoring Qwen's `sgn` as in llama.cpp's `qwen4exp.cpp`
+  recovered all eleven digests unchanged. Engram keeps its own rule.
+- The three restart cases now follow the persisted whole-branch entry
+  through cold adoption (D-105). With no pressure there is no intermediate
+  turn checkpoint. This exposed two bugs. A short drafter region needed
+  a whole block for its snapshot pack, and the feature drafter needed
+  its anchor cells, cursor and feature spans preserved independently.
+  Otherwise catch-up could skip a row whose feature had rolled out.
+- BP-22 drains owner 1's excess two draft rows without a head before
+  joining both owners for two rows each. Missing the drain caused the
+  one-row verify fallback. The fixture funds both draft shapes and
+  checks both captures replay with changed inputs.
+
+On `spark`, `fix6full` passed all 23 serving cases. `fix6finaltests`
+passed all 30 EXL3 and the joined MTP case, all 24 `ctest -R sources`
+matches, 141 lifecycle, spill and retention cases and seven targeted
+component, planner and fused-kernel cases. The independent depth-2k check
+(`fix6ref`, `fix6qfinal`) used unsloth/Qwen3.8-Flash-Next-GGUF
+`38bb39ee` UD-IQ3_XXS, llama.cpp b13043 (`6606b17d`, 512 rows) and
+a 2,048-row native chunk. Across 2,047 targets the perplexity delta
+was −1.1963%, mean absolute ΔNLL 0.17930 and hard mismatches 84, within
+the [existing bounds](../m35-d3b-ggml-mmq/qgate/bounds-qwen38-gguf-depth2k.json).
+
+Post-review verification on the final merged binary (`main-fix6-verify` and
+`main-fix6-verify2` on `spark`, after adding `entry_spill.cc` corrupt-stage
+count/lag validation and updating the stale `llm.cc` comment): all 226 tests
+passed with 0 failures (`components_qwen38_test` 53/53, `slot_lifecycle_test`
+84/84, `retention_serving_test` 35/35, `component_runner_qwen2_exl3_gpu_test`
+30/30, `qwen38_engine_serving_gpu_test` 23/23, `qwen38_joined_mtp_gpu_test`
+1/1). Note: `dsv4_engine_serving_gpu_test` restart checks were not run (their
+artifacts `a7d4b845…` / `ece99a8e…` are not staged in `spark`'s store), and
+the `!c_fp32` (`kF16`) output leg of EXL3 patch `0040` was verified by code
+inspection.

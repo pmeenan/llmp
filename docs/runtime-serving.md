@@ -2224,7 +2224,13 @@ retiring per-slot spill files, `StateKeeper`, and the
 `llmp-kept-conversation` record under `conversations/` (one durable
 format, `entries/`, unified on `EntryMeta::stages` with `conversation`,
 `slot`, and `decoding` fields, re-adopted at startup when
-`keep_across_restart` is true and deleted otherwise). An entry's spill is gated on the blocks it newly
+`keep_across_restart` is true and deleted otherwise). Each stage's `taps`
+array records the current and previous feature spans (first position, row
+count and carried rows for each). A conversation restores these with the
+tap cells and the `lag` between saved cell count and catch-up cursor,
+so a lagging drafter reads the same features after restart.
+Older records missing these fields fail strict parsing and are recomputed.
+An entry's spill is gated on the blocks it newly
 writes, and an entry whose layout is not the serving model's is deleted
 at startup (R5b2d). Its writes and reads run on the node's storage lane
 through a few pinned staging slots set apart at the start, several in
@@ -2240,11 +2246,10 @@ write-back included) until it is swapped out or evicted, its next
 residency starting without it. Memory is node-wide, so a reclaim of any
 model's state marks every active (co-resident) model
 (`ModelResidency::pressure`; owner, 2026-12-17).
-Shared-prefix checkpoints, and turn checkpoints of conversations not
-kept across a restart, are reuse caches written only then; a kept
-conversation's turn checkpoints (`keep_across_restart`, D-105) are
-durability writes the configuration opts into, exempt from the pressure
-rule but still on the budget and its value gate.
+Shared-prefix and intermediate turn checkpoints are reuse caches captured
+under pressure. A kept conversation's whole-branch entry
+(`keep_across_restart`, D-105) is a durability write independent of
+pressure and subject to the budget and its value gate.
 
 **Retired per-slot files (pre-R5b2f3; D-105 as amended 2026-12-19).** Before
 R5b2f3 moved every conversation spill onto `entries/`, the runtime wrote

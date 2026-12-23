@@ -139,6 +139,9 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
     durable::AppendKey("count", out);
     durable::AppendNumber(st.count, out);
     out += ',';
+    durable::AppendKey("lag", out);
+    durable::AppendNumber(st.lag, out);
+    out += ',';
     durable::AppendKey("packed", out);
     out += st.packed ? "true" : "false";
     out += ',';
@@ -154,7 +157,12 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
       if (i != 0) out += ',';
       durable::AppendNumber(st.blocks[i], out);
     }
-    out += "]}";
+    out += "],";
+    AppendList("taps",
+               {st.held.first, st.held.count, st.held.preceding, st.previous.first,
+                st.previous.count, st.previous.preceding},
+               out);
+    out += '}';
   }
   out += "],";
   durable::AppendKey("conversation", out);
@@ -228,7 +236,8 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   if (!stages.is_array() || stages.size() == 0) return Bad("has no stages");
   for (std::size_t i = 0; i < stages.size(); ++i) {
     const json::Value s = stages.at(i);
-    if (!durable::HasExactly(s, {"count", "packed", "shared", "private", "blocks"})) {
+    if (!durable::HasExactly(s,
+                             {"count", "lag", "packed", "shared", "private", "blocks", "taps"})) {
       return Bad("has a bad stage object");
     }
     const auto scount = durable::Unsigned(At(s, "count"));
@@ -242,11 +251,26 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
         sblocks->size() != std::size_t{*sshared} + *sprivate) {
       return Bad("has a bad stage field");
     }
+    const auto lag = durable::Unsigned(At(s, "lag"));
+    if (!lag || *lag > *scount || (i == 0 && *lag != 0)) return Bad("has an invalid drafter lag");
+    const auto taps = Numbers(At(s, "taps"));
+    if (!taps || taps->size() != 6 || std::ranges::any_of(*taps, [](std::uint64_t v) {
+          return v > std::numeric_limits<std::uint32_t>::max();
+        }))
+      return Bad("has bad tap rows");
+    const auto rows = [&](std::size_t at) -> engine::TapRows {
+      return {.first = static_cast<std::uint32_t>((*taps)[at]),
+              .count = static_cast<std::uint32_t>((*taps)[at + 1]),
+              .preceding = static_cast<std::uint32_t>((*taps)[at + 2])};
+    };
     out.stages.push_back({.count = static_cast<std::uint32_t>(*scount),
                           .packed = spacked.boolean(),
                           .shared_blocks = static_cast<std::uint32_t>(*sshared),
                           .private_blocks = static_cast<std::uint32_t>(*sprivate),
-                          .blocks = *sblocks});
+                          .blocks = *sblocks,
+                          .held = rows(0),
+                          .previous = rows(3),
+                          .lag = static_cast<std::uint32_t>(*lag)});
   }
   if (out.stages[0].count == 0) return Bad("has an empty stage 0");
   const json::Value conv = At(root, "conversation");
@@ -258,7 +282,11 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   out.conversation = conv.boolean();
   out.slot = static_cast<std::uint32_t>(*slot);
   out.decoding = *decoding;
-  if (!out.conversation && (!out.decoding.empty() || out.slot != 0)) {
+  if (!out.conversation && (!out.decoding.empty() || out.slot != 0 ||
+                            std::ranges::any_of(out.stages, [](const auto& st) {
+                              return st.lag != 0 || st.held != engine::TapRows{} ||
+                                     st.previous != engine::TapRows{};
+                            }))) {
     return Bad("has conversation fields on a retention entry");
   }
   const json::Value session = At(root, "session");

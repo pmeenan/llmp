@@ -11,6 +11,13 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+**Conversation restore and EXL3 batching (2026-12-23).** Small drafter
+states can spill into a whole block. Restarting a conversation restores
+the feature positions needed for speculative decoding. Older spill records
+without feature positions are discarded and recomputed. EXL3 split-K GEMM
+now sums partial results in the same order across batch sizes. Qwen3.8
+again uses its fused PLE gate with a value of 0.5 at zero.
+
 **Pre-M4 E7, routed decode (2026-12-23).** TFQ6 now reuses quantized
 activations across routed projections. Low-rate EXL3 experts use a smaller
 mixed-rate kernel. [GB10 measurements](docs/experiments/prem4-dsv41-e7/README.md)

@@ -581,9 +581,13 @@
         {
           "path": "patches/exllamav3/0039-llmp-exl3-mixed-moe-decode-roofline.patch",
           "sha256": "dfdfd269651682c1df05b0d8119159b9d84ea5f8647dc6c66a38c69819de3df8"
+        },
+        {
+          "path": "patches/exllamav3/0040-llmp-gemm-slot-reduction-order.patch",
+          "sha256": "6b8e206aa55173dd65981498445ea1fd338a5fdf5c1ea2c6bb6a59c6a888e0f3"
         }
       ],
-      "tree_sha256": "b36b58e115cf3bfd93d9772c109a0b26f0f89bbfb0b5ebb6885fdff838a03994",
+      "tree_sha256": "d8fb922ced60d0b2fa8e868a56f141a0d64cfd55194fe4980c50393bc41747d5",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

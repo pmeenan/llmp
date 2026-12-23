@@ -479,7 +479,11 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
   for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
     const Region& r = regions_[ri];
     const Region& f = from->regions_[ri];
-    if (!r.growing || !f.growing || r.bytes != f.bytes ||
+    // A snapshot pack may use the last block's padding. Only explicit
+    // packed copies translate offsets, checked against each side below.
+    const bool packed =
+        (snapshot_pack() || from->snapshot_pack()) && !adoption.from_offsets.empty();
+    if (!r.growing || !f.growing || (!packed && r.bytes != f.bytes) ||
         r.mapped.extents.size() != f.mapped.extents.size()) {
       return Error("a fork's regions are not its source's");
     }

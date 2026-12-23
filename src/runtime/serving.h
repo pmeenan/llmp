@@ -1897,9 +1897,11 @@ class Llm : public Served {
   // claim (used by SnapshotEntryFor and Server::PublishPrefixEntry).
   // `describe`: false skips ClaimClosure when the caller needs no extent list.
   // `count_input_end`: false records under scoped_entry_snapshots_ instead.
+  // `conversation_cursors`: whole-branch spill only. Return logical cursors
+  // separately so the snapshot can retain pending feature-drafter cells.
   std::expected<PublishedBlocks, std::string> SnapshotEntryBlocks(
       Branch& branch, std::uint64_t max_bytes = UINT64_MAX, bool describe = true,
-      bool count_input_end = true);
+      bool count_input_end = true, std::vector<std::uint32_t>* conversation_cursors = nullptr);
   // R5b3: whether this model's entries are snapshots (one stage of state
   // blocks whose contract is no per-position state alone: rings,
   // recurrent, compressed), published at an input's end (SnapshotEntryFor)

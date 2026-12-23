@@ -19,10 +19,10 @@
 //   waves that returned rows (complete state, tokens, drafts, heads);
 //   joined draft/verify waves return the same with rows and with tokens;
 // - the conversation kept across a restart (D-105, D-112): two owners'
-//   prompts, a turn checkpoint each and a first turn, spilled and kept; the
+//   prompts and first turns, spilled and kept as entries; the
 //   server stopped and another started on the same directories adopts them,
 //   restores them and continues (joined, after a new message, and a fork from
-//   the checkpoint) exactly as an uninterrupted run does (the target alone;
+//   the stable prefix) exactly as an uninterrupted run does (the target alone;
 //   DSpark's joined plain and speculative wave forms, rows and device
 //   tokens): restored state hash, heads, tokens, drafts, every logit row,
 //   history and settled state hash (kept_restart_serving_checks.h);

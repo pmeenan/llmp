@@ -1132,11 +1132,23 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   conv.conversation = true;
   conv.slot = 2;
   conv.decoding = {1, 2, 3};
+  conv.stages[1].lag = 2;
+  conv.stages[1].held = {.first = 10, .count = 2, .preceding = 1};
+  conv.stages[1].previous = {.first = 8, .count = 2};
   parsed = rt::ParseEntryMeta(rt::EncodeEntryMeta(conv));
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
   EXPECT_TRUE(parsed->conversation);
   EXPECT_EQ(parsed->slot, 2U);
   EXPECT_EQ(parsed->decoding, conv.decoding);
+  EXPECT_EQ(parsed->stages, conv.stages);
+  auto malformed = rt::EncodeEntryMeta(conv);
+  constexpr std::string_view spans = "[10,2,1,8,2,0]";
+  ASSERT_NE(malformed.find(spans), std::string::npos);
+  malformed.replace(malformed.find(spans), spans.size(), "[10,2,1]");
+  EXPECT_FALSE(rt::ParseEntryMeta(malformed));
+  conv.stages[1].lag = conv.stages[1].count + 1;
+  EXPECT_FALSE(rt::ParseEntryMeta(rt::EncodeEntryMeta(conv)));
+  conv.stages[1].lag = 2;
   conv.conversation = false;
   EXPECT_FALSE(rt::ParseEntryMeta(rt::EncodeEntryMeta(conv)).has_value());
 }

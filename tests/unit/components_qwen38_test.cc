@@ -1447,6 +1447,10 @@ TEST(ComponentsQwen38Test, TheNgramSideInputAndItsBlockMatchTheirReferences) {
   const std::array<std::uint64_t, 1> cells{1};
   Compare(*ple, pf, cells, steps, kTolerance, kTolerance,
           {.inputs = {.residual = true, .side = 64}}, {{5, {-0.6F, 0.6F}}});
+  // Zero the query norm weights so every PLE dot is exactly zero. Its
+  // sigmoid gate must be 0.5 even though the magnitude has a positive floor.
+  Compare(*ple, pf, cells, steps, kTolerance, kTolerance,
+          {.inputs = {.residual = true, .side = 64}}, {{3, {0.0F, 0.0F}}, {5, {-0.6F, 0.6F}}});
 }
 
 TEST(ComponentsQwen38Test, TheNgramBlocksCommitLeavesTheStateItsKeptRowsWould) {

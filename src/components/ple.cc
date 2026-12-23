@@ -373,10 +373,9 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
   const ir::TensorId query = grouped(f.residual, kNormQuery);
   const ir::TensorId s =
       b.Scale(b.SumRows(b.Mul(key, query)), 1.0F / std::sqrt(static_cast<float>(d.width)));
-  // Match `copysign(sqrt(max(|s|, clamp_v)), s)` at `s == +0.0`: `kSgn(0) == 0`,
-  // so `kSgn(kSgn(s) + 0.5)` maps `s >= 0 -> +1` and `s < 0 -> -1`.
-  const ir::TensorId sign =
-      b.Unary(b.Scale(b.Unary(s, ir::UnaryFn::kSgn), 1.0F, 0.5F), ir::UnaryFn::kSgn);
+  // PLE uses sign(0) = 0, so an orthogonal key and query give a gate
+  // of exactly 0.5. Engram's copysign convention is local to EngramEmit.
+  const ir::TensorId sign = b.Unary(s, ir::UnaryFn::kSgn);
   const ir::TensorId magnitude =
       b.Unary(b.Clamp(b.Unary(s, ir::UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
               ir::UnaryFn::kSqrt);

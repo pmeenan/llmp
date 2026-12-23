@@ -56,7 +56,8 @@ constexpr std::uint32_t kVocabulary = 248320, kDraftLimit = 32768;
 // Factory: at most fourteen classes for each of lone/joined owners, including
 // both full-row and device-token prompt outputs and the device sampler's
 // decode (T6a-2) and verify (SampSpec). Actual
-// script: two lone prompts + two companion tails + three joined shapes.
+// script: two lone prompts + two companion tails + three joined shapes and a
+// headless drain of the longer pending span (BP-22).
 // Commit: three possible accepted widths for each of two real slots.
 // Plus the MTP catch-up prebuild (ComponentSetupShapes, b8898c61a): a lone
 // owner's draft of each accepted-row count 1..3 and the 3 x 3 joined pairs
@@ -64,7 +65,7 @@ constexpr std::uint32_t kVocabulary = 248320, kDraftLimit = 32768;
 constexpr std::size_t kVerifyRows = 3;
 constexpr std::size_t kFactoryClasses =
     2 * (2 + 2 + 4 + 4 + 2) + kVerifyRows + kVerifyRows * kVerifyRows;
-constexpr std::size_t kClasses = kFactoryClasses + 2 * 2 + 5 + 2 * 3;
+constexpr std::size_t kClasses = kFactoryClasses + 2 * 2 + 6 + 2 * 3;
 constexpr std::uint64_t kProgram = 64 * kMiB;
 constexpr std::uint64_t kNodes = llmp::ir::Graph::kMaxNodes;
 constexpr std::uint64_t kTensors = llmp::ir::Graph::kMaxTensors;
@@ -175,7 +176,8 @@ struct Lifetime {
   std::uint64_t state_capacity = 0, finite_rows = 0, exact_rows = 0, changed_rows = 0;
   std::uint32_t unit = 0, pass = 0, completed_units = 0, draft_width = 0;
   std::uint32_t restored_owners = 0, spilled_owners = 0;
-  std::uint64_t changed_unequal_runs = 0, changed_graph_replays = 0;
+  std::array<std::uint64_t, 2> catch_up_runs{};
+  std::uint64_t changed_graph_replays = 0;
   bool warmup = true, retirement_attempted = false, retired = false;
   fs::path scratch;
   bool Retire() {
@@ -472,7 +474,8 @@ en::Status SetUp(Lifetime& life) {
                                  Shape(1, pl::Phase::kDraft, {{0, 6}}, 0),
                                  Shape(1, pl::Phase::kDraft, {{1, 4}}, 0),
                                  Shape(1, pl::Phase::kDraft, {{0, 1}, {1, 1}}, 1),
-                                 Shape(1, pl::Phase::kDraft, {{0, 2}, {1, 4}}, 1),
+                                 Shape(1, pl::Phase::kDraft, {{1, 2}}, 0),
+                                 Shape(1, pl::Phase::kDraft, {{0, 2}, {1, 2}}, 1),
                                  Shape(0, pl::Phase::kVerify, {{0, 3}, {1, 3}}, 3)};
   auto composition = en::WaveComposer::Make(
       parts->caps, std::vector<en::StageReads>{{.context = 512, .read_align = 256},
@@ -719,10 +722,12 @@ en::Status Unit(Lifetime& life) {
     return std::unexpected("joined unit did not speculate");
   for (std::uint32_t slot = 0; slot < 2; ++slot) {
     const auto& out = report.outcomes[slot];
+    for (const auto& draft : out.drafts)
+      if (draft.refusal) return std::unexpected(draft.refusal->what);
     if (out.refusal) return std::unexpected(out.refusal->what);
-    if (out.drafts.size() != 1 || out.drafts[0].refusal || out.drafts[0].proposed != 2 ||
-        out.drafts[0].steps != 2 || out.kept != (slot == 0 ? 1U : 3U) ||
-        out.tokens.size() != out.kept || life.draft_pass[slot] != 2)
+    if (out.drafts.size() != 1 || out.drafts[0].proposed != 2 || out.drafts[0].steps != 2 ||
+        out.kept != (slot == 0 ? 1U : 3U) || out.tokens.size() != out.kept ||
+        life.draft_pass[slot] != 2)
       return std::unexpected("joined unit omitted a full selected proposal/verdict");
     life.history[slot].insert(life.history[slot].end(), out.tokens.begin(), out.tokens.end());
     if (auto x = slots.Settle(slot); !x) return x;
@@ -808,14 +813,23 @@ en::Status Restore(Lifetime& life) {
   }
   return {};
 }
-Record* Unequal(Lifetime& life) {
-  auto records = std::span(life.records).first(life.count);
-  auto at = std::ranges::find_if(records, [](const auto& r) {
-    return r.shape.stage == 1 && r.shape.phase == pl::Phase::kDraft &&
-           r.shape.segments.size() == 2 && r.shape.segments[0].rows == 2 &&
-           r.shape.segments[1].rows == 4;
-  });
-  return at == records.end() ? nullptr : &*at;
+// BP-22 drains the excess two rows of owner 1 without a head, then
+// advances both owners together. Both captures must survive changed anchors.
+std::array<Record*, 2> CatchUp(Lifetime& life) {
+  std::array<Record*, 2> result{};
+  for (auto& record : std::span(life.records).first(life.count)) {
+    const auto& s = record.shape;
+    if (s.stage != 1 || s.phase != pl::Phase::kDraft) continue;
+    const auto& owners = s.segments;
+    if (owners.size() == 1 && owners[0].slot == 1 && owners[0].rows == 2 && !owners[0].want_head)
+      result[0] = &record;
+    if (owners.size() == 2 && owners[0].slot == 0 && owners[1].slot == 1 &&
+        std::ranges::all_of(owners, [](const auto& o) {
+          return o.rows == 2 && o.outputs == 1 && o.want_head && !o.greedy && !o.sampled;
+        }))
+      result[1] = &record;
+  }
+  return result;
 }
 en::Status FinalState(Lifetime& life) {
   auto& slots = life.runner->slots();
@@ -893,12 +907,14 @@ TEST(Qwen38JoinedMtpGpu, OwnedUnequalPendingRestoresAndChangedInputCapture) {
             if (auto x = PromptTail(*life, false, life->pass == 2); !x) return x;
           }
           // Continue from the completed replay without invalidating its plans.
-          // Changed anchors must use the already-retained unequal capture.
+          // Changed anchors must reuse both catch-up captures.
           if (life->pass == 3) {
-            auto* record = Unequal(*life);
-            if (!record || !record->selected.runs)
-              return std::unexpected("unequal selected program was not run");
-            life->changed_unequal_runs = record->selected.runs;
+            const auto programs = CatchUp(*life);
+            for (std::size_t i = 0; i < programs.size(); ++i) {
+              if (!programs[i] || !programs[i]->selected.runs)
+                return std::unexpected("catch-up program was not run");
+              life->catch_up_runs[i] = programs[i]->selected.runs;
+            }
             life->changed_graph_replays = life->runner->graph_stats().replayed;
             for (auto& history : life->history)
               history.back() = (history.back() + 1) % static_cast<std::int32_t>(kVocabulary);
@@ -919,13 +935,15 @@ TEST(Qwen38JoinedMtpGpu, OwnedUnequalPendingRestoresAndChangedInputCapture) {
   EXPECT_EQ(life->runner->coverage().violations, 0U);
   EXPECT_GT(life->runner->graph_stats().captured, 0U);
   EXPECT_GT(life->runner->graph_stats().replayed, 0U);
-  const auto* record = Unequal(*life);
-  ASSERT_NE(record, nullptr);
-  EXPECT_GT(record->selected.runs, 0U);
-  EXPECT_EQ(record->selected.runs, life->changed_unequal_runs)
-      << "changed-anchor unequal drafts must replay the retained capture, not rerun eagerly";
+  const auto programs = CatchUp(*life);
+  for (std::size_t i = 0; i < programs.size(); ++i) {
+    ASSERT_NE(programs[i], nullptr);
+    EXPECT_GT(programs[i]->selected.runs, 0U);
+    EXPECT_EQ(programs[i]->selected.runs, life->catch_up_runs[i])
+        << "changed-anchor catch-up must replay both retained captures";
+    EXPECT_FALSE(programs[i]->selected.implementations.empty());
+  }
   EXPECT_GT(life->runner->graph_stats().replayed, life->changed_graph_replays);
-  EXPECT_FALSE(record->selected.implementations.empty());
   std::string plans;
   bool checked_serial_peak = false, checked_state_only = false;
   for (const auto& r : std::span(life->records).first(life->count)) {
@@ -974,8 +992,10 @@ TEST(Qwen38JoinedMtpGpu, OwnedUnequalPendingRestoresAndChangedInputCapture) {
   testing::Test::RecordProperty("host_payment_bytes", std::to_string(kHost));
   testing::Test::RecordProperty("compiler_construction_bytes", std::to_string(kCompiler));
   testing::Test::RecordProperty("state_copy_capacity", std::to_string(life->state_capacity));
+  testing::Test::RecordProperty("drain_bound_identity",
+                                llmp::base::ToHex(programs[0]->selected.identity));
   testing::Test::RecordProperty("unequal_bound_identity",
-                                llmp::base::ToHex(record->selected.identity));
+                                llmp::base::ToHex(programs[1]->selected.identity));
   testing::Test::RecordProperty("captured", std::to_string(life->runner->graph_stats().captured));
   testing::Test::RecordProperty("replayed", std::to_string(life->runner->graph_stats().replayed));
   EXPECT_TRUE(life->Retire());

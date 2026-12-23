@@ -4533,6 +4533,39 @@ class MultiStageSnapshotEntryTest : public ForkSlotTest {
   }
 };
 
+class ShortDrafterSnapshotTest : public MultiStageSnapshotEntryTest {
+ protected:
+  std::vector<en::StageState> MakeStages() const override {
+    auto stages = ExtentStages();
+    const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+        {0, {.tensors = {{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 64}}}}};
+    stages[1].layout = md::ExtentLayout(layers, 16384, 64, kExtent).value();
+    return stages;
+  }
+};
+
+TEST_F(ShortDrafterSnapshotTest, PacksAndRestoresLessThanOneWholeExtent) {
+  ASSERT_LT(slots().layout(1).bytes, kExtent);
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Range{.region = 1, .offset = 0, .bytes = kN * 64}};
+  Fill(0, kv, 0xA3);
+  const auto expected = ReadStage(0, 1);
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  Hold();
+  auto claim = slots().SnapshotEntry(0, settled);
+  ASSERT_TRUE(claim) << claim.error();
+  Drop();
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kN, kN, settled);
+  ASSERT_TRUE(forked) << forked.error();
+  Drop();
+  EXPECT_EQ(ReadStage(1, 1), expected);
+  End(*claim);
+}
+
 TEST_F(MultiStageSnapshotEntryTest, SnapshotsAndForksEveryStageAtItsOwnSettledCount) {
   constexpr std::uint32_t kCursor =
       5000;  // drafter lags target (kN = 9000): extent 0 whole, 1 tail

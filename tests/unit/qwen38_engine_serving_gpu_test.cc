@@ -55,6 +55,7 @@
 #include "kept_restart_serving_checks.h"
 #include "kernels/common/step_program.h"
 #include "kernels/ggml/plan_step.h"
+#include "llm_test_access.h"
 #include "plain_token_serving_checks.h"
 #include "planner/plan.h"
 #include "platform/host_probe.h"
@@ -924,7 +925,7 @@ rt::Status Generate(OwnerLike& owner, const std::array<std::vector<float>, 2>& h
 }  // namespace
 
 // The native ModelOpt target and its MTP drafter, two owners, through the
-// ordinary Server with its default options and keeper: both conversations
+// ordinary Server with its default options and entry store: both conversations
 // spilled and kept, then adopted by a second Server and continued with no
 // prefix recomputation (NativeC2ServerDefaultOptionsReopen).
 namespace c2_server {
@@ -940,6 +941,7 @@ TEST(Qwen38EngineServingGpu, DerivedServerStartupExtentPaysCompleteConstruction)
       rt::CheckStartupHostAllowance(kStartupExtent - 1, kBudget, kBudget + rt::kUncountedMargin));
 }
 struct Evidence {
+  std::array<std::uint64_t, 2> entries{};
   std::array<rt::Generation, 2> generations;
   std::array<std::vector<std::int32_t>, 2> history;
   llmp::base::Sha256Digest identity{};
@@ -1035,13 +1037,9 @@ rt::Status Run(Owner& owner, bool reopen) {
     // restorable, until the prompt below hydrates it.
     for (std::uint32_t slot = 0; slot < 2; ++slot)
       if (owner.Branch(slot).history() != evidence.history[slot] || !owner.Branch(slot).spilled() ||
-          !llm.runner().slots().restorable(slot) || owner.Branch(slot).turn_checkpoints() != 1)
-        return std::unexpected(std::format(
-            "Server did not adopt both pending stages and the turn checkpoint (slot {}: history "
-            "{}/{} tokens, spilled {}, restorable {}, turn checkpoints {})",
-            slot, owner.Branch(slot).history().size(), evidence.history[slot].size(),
-            owner.Branch(slot).spilled(), llm.runner().slots().restorable(slot),
-            owner.Branch(slot).turn_checkpoints()));
+          owner.Branch(slot).store_entry() != evidence.entries[slot] ||
+          !owner.Branch(slot).store_entry_clean() || !owner.Branch(slot).store_entry_evicted())
+        return std::unexpected(std::format("Server did not adopt slot {}'s cold entry", slot));
   }
   rt::SwapParts parts;
   if (auto s = server.Activate(llm, parts); !s) return s;
@@ -1068,8 +1066,8 @@ rt::Status Run(Owner& owner, bool reopen) {
       return std::unexpected("Server durable hydration recomputed its prefix");
     heads[slot] = session->last();
     if (auto s = session->Finish(); !s) return s;
-    if (owner.Branch(slot).turn_checkpoints() != 1)
-      return std::unexpected("default Server turn checkpoint was not saved");
+    if (owner.Branch(slot).turn_checkpoints() != 0)
+      return std::unexpected("unexpected pressure checkpoint on default Server");
   }
   const auto after = llm.runner().graph_stats();
   if (reopen && (after.eager != before.eager || after.replayed != before.replayed))
@@ -1093,8 +1091,16 @@ rt::Status Run(Owner& owner, bool reopen) {
     }
   }
   if (auto s = server.EndRequestBranches(llm); !s) return s;
-  for (auto* branch : branches)
-    if (auto s = llm.SpillIdle(*branch); !s) return s;
+  if (!reopen) {
+    for (auto* branch : branches)
+      if (auto s = llm.SpillIdle(*branch); !s) return s;
+    server.Persist(rt::Clock::now() + std::chrono::seconds(120), {});
+    for (std::size_t slot = 0; slot < branches.size(); ++slot) {
+      evidence.entries[slot] = branches[slot]->store_entry();
+      if (!evidence.entries[slot] || !branches[slot]->spilled())
+        return std::unexpected("Server did not persist both conversation entries");
+    }
+  }
   return {};
 }
 
@@ -1121,7 +1127,7 @@ TEST(Qwen38EngineServingGpu, NativeC2ServerDefaultOptionsReopen) {
   ASSERT_TRUE(second->Retire());
   RecordProperty("server_owners", 2);
   RecordProperty("server_hydrated_conversations", 2);
-  RecordProperty("server_kept_turn_checkpoints", 2);
+  RecordProperty("server_kept_conversation_entries", 2);
   RecordProperty("server_fresh_continuation_heads", 8);
   second.reset();
   fs::remove_all(root);
@@ -1130,7 +1136,7 @@ TEST(Qwen38EngineServingGpu, NativeC2ServerDefaultOptionsReopen) {
 
 // The GGUF import's conversations kept across a restart (D-105, D-112),
 // through the ordinary Server with its default options (the service's, with
-// conversations kept): two owners' prompts, a turn checkpoint each and a
+// conversations kept): two owners' prompts and a
 // first turn, spilled and kept; the server stopped and another started on
 // the same directories adopts, restores and continues them exactly as an
 // uninterrupted run does (kept_restart_serving_checks.h).
@@ -1267,7 +1273,8 @@ class Qwen38GgufKeptGpu : public testing::Test {
 
   // Every stage's used state of `slot`, hashed. A copied range's region is
   // the stage (each stage's state is one region).
-  std::expected<llmp::base::Sha256Digest, std::string> StateHash(std::uint32_t slot) {
+  std::expected<llmp::base::Sha256Digest, std::string> StateHash(std::uint32_t slot,
+                                                                 bool entry = false) {
     auto& slots = Engine().runner().slots();
     auto& node = life->server->node();
     constexpr std::uint64_t kPart = 1ULL << 20U;
@@ -1277,6 +1284,17 @@ class Qwen38GgufKeptGpu : public testing::Test {
     llmp::base::Sha256 hash;
     std::uint64_t bytes = 0;
     for (std::size_t stage = 0; stage < slots.stages(); ++stage) {
+      if (entry) {
+        // Compare the cursor and feature spans beside every used page.
+        const auto* decoder = rt::LlmTestAccess::Speculative(Engine());
+        const auto count = decoder ? decoder->Settled(slot, stage) : slots.positions(slot);
+        hash.Update(std::as_bytes(std::span(&count, 1)));
+        const auto taps = Engine().runner().SaveTapRows(slot);
+        for (const auto& tap : {taps.held[stage], taps.previous[stage]}) {
+          const std::array span{tap.first, tap.count, tap.preceding};
+          hash.Update(std::as_bytes(std::span(span)));
+        }
+      }
       for (const auto& range : slots.live(slot, stage).used_ranges()) {
         for (std::uint64_t at = 0; at < range.bytes; at += kPart) {
           const en::LiveState::Range part{.region = stage,
@@ -1309,7 +1327,7 @@ void Qwen38GgufKeptGpu::CheckKeptRestartContinuesExactly(bool expect_drafts) {
     rt::Llm& model() { return *test.model; }
     rt::Llm::Branch& Branch(std::uint32_t id) { return test.Branch(id); }
     std::expected<llmp::base::Sha256Digest, std::string> StateHash(std::uint32_t slot) {
-      return test.StateHash(slot);
+      return test.StateHash(slot, /*entry=*/test.mtp);
     }
     std::string Log() const { return test.Log(); }
     rt::Status Restart() {

@@ -29,6 +29,7 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/tap_rows.h"
 #include "runtime/retention_index.h"
 
 namespace llmp::runtime {
@@ -39,6 +40,9 @@ struct EntryStageMeta {
   std::uint32_t shared_blocks = 0;      // count of shared whole blocks for this stage
   std::uint32_t private_blocks = 0;     // count of private blocks for this stage
   std::vector<std::uint64_t> blocks{};  // region (or pack order) indices, shared then private
+  // The two per-row feature spans beside a conversation's saved tap cells.
+  engine::TapRows held{}, previous{};
+  std::uint32_t lag = 0;  // saved cells beyond the drafter's catch-up cursor
   bool operator==(const EntryStageMeta&) const noexcept = default;
 };
 

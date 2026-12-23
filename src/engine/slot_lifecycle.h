@@ -812,8 +812,10 @@ class SlotLifecycle {
                                                  LiveState::SpillPlace* name_later = nullptr);
   // A free region holder of `stage` (none of its blocks held, nothing
   // used), made (spill file in `directory`, places pinned) when none is.
+  // Snapshot packs need whole extents even for a sub-extent drafter.
   std::expected<LiveState*, std::string> FreeHolder(std::size_t stage,
-                                                    const std::filesystem::path& directory);
+                                                    const std::filesystem::path& directory,
+                                                    std::size_t pack_extents = 0);
   // A region holder no slot will use: its regions released (no
   // reservation, catalog extent or host charge left), or kept for teardown
   // where that cleanup is not proven.

@@ -512,11 +512,10 @@ write-back included) until it is swapped out or evicted, its next
 residency starting without it. Memory is node-wide, so a reclaim of any
 model's state marks every active (co-resident) model
 (`ModelResidency::pressure`; owner, 2026-12-17).
-Shared-prefix checkpoints, and turn checkpoints of conversations not
-kept across a restart, are reuse caches written only then; a kept
-conversation's turn checkpoints (`keep_across_restart`, D-105) are
-durability writes the configuration opts into, exempt from the pressure
-rule but still on the budget and its value gate. An idle
+Shared-prefix and intermediate turn checkpoints are captured under pressure.
+A kept conversation's whole-branch entry (`keep_across_restart`, D-105)
+is a durability write independent of pressure and subject to the budget
+and its value gate. An idle
 conversation's write, and a paused request's, passes the value gate first
 (its recompute at the model's measured rate against writing and restoring
 it at the pager's), then the bucket, all or nothing, its level kept before
@@ -871,8 +870,12 @@ handling store-evicted outgoing models). `EntryMeta` is unified onto non-empty
 strict-validated `conversation`, `slot`, and `decoding` fields). All three
 restore paths in `src/runtime/entry_spill.cc` share one read-ring helper
 (`Llm::ReadStoreEntryInto`), and skipped/partial drafter stages restore their
-per-stage cursor (`min(positions, st.count)`) via
-`DecodingOrchestrator::SetStageCursor`. Per-slot spill files, `StateKeeper`,
+per-stage cursor (`min(positions, st.count - st.lag)`) via
+`DecodingOrchestrator::SetStageCursor`. A whole-branch snapshot keeps a
+feature drafter's cells through the target prefix, including its pending
+anchor. Its `lag` records how far the cursor trails those cells and
+`taps` locates the current and previous feature spans. Reusable prefixes
+still stop at each stage's settled count with zero lag. Per-slot spill files, `StateKeeper`,
 and D-105's `llmp-kept-conversation` record (`conversations/`) are retired:
 the entry spill store (`entries/`) is the single durable spill format,
 re-adopted at startup when `keep_across_restart` is true and deleted at

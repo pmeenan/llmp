@@ -261,6 +261,12 @@
   code), and upstream marks them unvalidated elsewhere. Worth suggesting
   upstream key them on a property (half-rate FP32-accumulate HMMA) rather
   than one architecture.
+  Patch `0040-llmp-gemm-slot-reduction-order.patch` keeps the D-092
+  reduction order for both halves of a 16-row GEMM tile. Patch 0026 used
+  the upper half as scratch for up to eight rows and switched to forward
+  summation for nine through sixteen. Independent accumulators now fold
+  nonempty slots in reverse order with the same intermediate rounding
+  as the non-slot path. This restores llmpalooza's exact-mode invariant.
 - **Last upstream check:** 2026-12-21, release v1.7.5 = `030a1bd4e710`
   (rebased all 37 patches onto v1.7.5 and verified build and EXL3 tests).
 

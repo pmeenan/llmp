@@ -366,10 +366,9 @@ bool Llm::SnapshotEntries() const {
   return false;
 }
 
-std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& branch,
-                                                                     std::uint64_t max_bytes,
-                                                                     bool describe,
-                                                                     bool count_input_end) {
+std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(
+    Branch& branch, std::uint64_t max_bytes, bool describe, bool count_input_end,
+    std::vector<std::uint32_t>* conversation_cursors) {
   if (!runner_ || node_ == nullptr) return Error("no runner");
   en::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
@@ -379,6 +378,19 @@ std::expected<PublishedBlocks, std::string> Llm::SnapshotEntryBlocks(Branch& bra
   }
   std::vector<std::uint32_t> settled =
       EntrySettledCounts(slots, speculative_ ? &*speculative_ : nullptr, reset_, slot, positions);
+  if (conversation_cursors) {
+    // A whole conversation resumes in place. A feature drafter can have
+    // written its anchor at the cursor, and prompt catch-up skips rows whose
+    // features have rolled out. Preserve those cells through the committed
+    // target prefix, separately from where the drafter must resume. Reusable
+    // prefix entries still claim only independently settled rows.
+    *conversation_cursors = settled;
+    for (std::size_t s = 1; s < settled.size(); ++s) {
+      if (settled[s] != 0 && model::FeatureTap(slots.layout(s))) {
+        settled[s] = std::max(settled[s], std::min(positions, slots.layout(s).context));
+      }
+    }
+  }
   const auto started = std::chrono::steady_clock::now();
   auto claim = slots.stages() == 1 ? slots.SnapshotEntry(slot, max_bytes)
                                    : slots.SnapshotEntry(slot, settled, max_bytes);

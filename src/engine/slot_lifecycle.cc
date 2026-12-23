@@ -1895,13 +1895,16 @@ void SlotLifecycle::Retire(std::unique_ptr<LiveState> holder) {
 }
 
 std::expected<LiveState*, std::string> SlotLifecycle::FreeHolder(
-    std::size_t stage, const std::filesystem::path& directory) {
+    std::size_t stage, const std::filesystem::path& directory, std::size_t pack_extents) {
+  // Packs hold whole blocks. A short layout may have no whole block at
+  // all. Keep enlarged packs out of ordinary slot swaps (exact layout).
+  const auto bytes = std::max(options_.stages[stage].layout.bytes, pack_extents * kPagedExtent);
   // A free holder: none of its blocks held, nothing used, no zero backing
   // kept (an adoption and a spill file's replacement start empty).
   CollectRetired(stage);
   LiveState* free = nullptr;
   for (auto& holder : pool_[stage]) {
-    if (holder->has_detached() || !holder->extents().empty()) continue;
+    if (holder->bytes(0) != bytes || holder->has_detached() || !holder->extents().empty()) continue;
     if (!holder->kept_extents().empty() || holder->quarantined()) {
       if (!holder->DiscardGrowingState(node_)) continue;
     }
@@ -1918,7 +1921,7 @@ std::expected<LiveState*, std::string> SlotLifecycle::FreeHolder(
             node_,
             std::format("{} {} state region {}", options_.model, options_.stages[stage].name,
                         options_.slots + pool_[stage].size()),
-            options_.stages[stage].layout.bytes, owner_);
+            bytes, owner_);
         !added) {
       // Its reservation, where the node kept one it could not take back,
       // released again or kept for teardown.
@@ -3218,7 +3221,7 @@ std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(
         find();
       }
       if (pack == nullptr) {
-        auto made = FreeHolder(snap.stage, {});
+        auto made = FreeHolder(snap.stage, {}, snap.pack_extents);
         if (!made) {
           (void)discard_packs(/*retire_created=*/true);
           return std::unexpected(made.error());

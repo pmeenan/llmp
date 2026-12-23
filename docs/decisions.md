@@ -3194,6 +3194,17 @@ SHA-256, computed inline with turn-checkpoint writes and verified before branch
 mutation on restore ([evidence](experiments/m35-xxh3-integrity/README.md)).
 Prepared artifacts retain SHA-256 under D-054.
 
+**Amended 2026-12-23 (feature drafter restart).** Whole-branch entries
+must preserve the drafter cells through the target prefix and the cursor
+independently. Prompt catch-up can skip an already written anchor when
+its input feature has rolled out. Persisting only cells below the cursor
+lost that row on restart. The strict stage record adds `lag` (cell count
+minus cursor) and `taps` (current and previous feature spans). Older
+records are recomputed. Reusable prefix claims still stop at each
+stage's settled count. The durability exception to the pressure rule
+applies to the whole-branch entry. Intermediate turn checkpoints are
+pressure-driven reuse caches.
+
 **Amended 2026-12-19 (M6 R5b2f3, retired into the unified entry spill store).**
 The per-slot spill files (`conversations/<artifact>/slot-N.state`,
 `slot-N.stage-S.state`), `StateKeeper` (`src/runtime/state_keeper.{h,cc}`), and
@@ -8941,18 +8952,19 @@ serving") has the detail.
 **Amended by the owner, 2026-12-15/17 (M6 R5a: the spill write budget and one
 durable spill format).** The spill write budget is no longer pinned from a
 drive's rated endurance: writes are "minimized but available when needed",
-device-agnostic. Spill writes happen only under memory pressure (lazy spill
-stands; R5b: memory pressure is set per residency: from the first persistable reclaim
+device-agnostic. Spill writes normally happen only under memory pressure.
+R5b tracks pressure per residency, from the first persistable reclaim
 after a model becomes resident (the server spilled, wrote back or dropped an
 idle conversation's state to make room, a parked co-resident model's
 write-back included) until it is swapped out or evicted, its next
 residency starting without it. Memory is node-wide, so a reclaim of any
 model's state marks every active (co-resident) model
-(`ModelResidency::pressure`; owner, 2026-12-17). Shared-prefix checkpoints, and turn checkpoints of conversations not kept across a
-restart, are reuse caches written only then; a kept conversation's turn
-checkpoints (`keep_across_restart`, D-105) are durability writes the
-configuration opts into, exempt from the pressure rule but still on the
-budget and its value gate); a block already on disk is never written twice (block-granular,
+(`ModelResidency::pressure`; owner, 2026-12-17). Shared-prefix and
+intermediate turn checkpoints are reuse caches written only then.
+A kept conversation's whole-branch entry (`keep_across_restart`, D-105
+as amended 2026-12-23) is a durability write the configuration opts
+into, exempt from the pressure rule but still on the budget and its
+value gate. A block already on disk is never written twice (block-granular,
 content-identified spill: shared blocks keyed by catalog lineage and content
 generation are written and charged once, and a restored block keeps its slot
 so evicting it again writes nothing); a **value gate** spills only when
