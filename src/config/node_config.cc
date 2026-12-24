@@ -2488,6 +2488,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .choices = kFp8ActivationEncodings,
      .summary = "block-FP8 weights whose checkpoint declares FP8 activations: fp8 (the "
                 "declared W8A8 prefill, the default) or bf16 (W8A16 tile products)"},
+    {.key = "yoco_keep_rows",
+     .least = 1,
+     .most = kU32Max,
+     .unit = " rows",
+     .summary = "opt into approximate YOCO prefill truncation (unset keeps exact windows)"},
     {.key = "prefill_chunk",
      .least = 1,
      .most = kMaxPrefillChunk,

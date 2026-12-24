@@ -1414,6 +1414,26 @@ the matched speed gate remain separate; see the
 [ordinary service result](experiments/m36-shared-spatial-execution/README.md#ordinary-installed-source-image-service). See the
 [complete generation evidence](experiments/m36-shared-spatial-execution/README.md#complete-shared-image-generation).
 
+For single-owner causal prefill, `BuildStep` also uses the planner's
+backward window calculation for a suffix of MQA layers sharing compressed
+state. The source writes every compressed KV and index key before cutting
+its query stream. Each consumer retains its requested rows and window
+dependencies. All-row taps prevent cuts through the tapped layer. Scoring,
+injected drafters and multi-owner steps retain full width. Chunk-end state
+is already exact under default pruning. Callers can explicitly opt out of
+pruning with `StepOptions::snapshot_boundary`. The optional
+`StepOptions::yoco_keep_rows` cap respects
+requested outputs and the window needed by the next decode. This
+approximation defaults off.
+
+Above the configured candidate budget, the source indexer publishes a
+per-query mask from block maxima, always including the last visible block.
+Later independent indexers apply it before cell selection. They and layers
+that reuse their IDs also apply it to the final attention mask so a partial
+block cannot promote excluded cells. The graph still computes
+dense scores before masking. Sparse scoring and device qualification remain
+open.
+
 The head reads only the step's output rows, so `BuildStep` narrows (slice
 G1b): with a head, the stage's last component that mixes rows (a
 definition's `row_local` false; `attention.dense`, whose `narrows` says it

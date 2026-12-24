@@ -72,10 +72,35 @@ std::uint64_t SpecParamInt(const spec::ComponentRef& comp, std::string_view name
   return fallback;
 }
 
-ArtifactFacts::PrefillGeometry ExtractPrefillGeometry(const spec::ModelSpec& spec) {
+ArtifactFacts::PrefillGeometry ExtractPrefillGeometry(const spec::ModelSpec& spec,
+                                                      std::uint32_t context = 0,
+                                                      bool rounded_selection = true) {
   ArtifactFacts::PrefillGeometry g{};
   if (spec.stages.empty()) return g;
   const spec::Stage& stage = spec.stages.front();
+  // Use the same padded compressed width and fusion cutoff as StagePrefillRows.
+  if (context) {
+    if (auto instances = components::InstancesOf(spec, 0)) {
+      for (const auto& layer : instances->layers) {
+        for (const auto& in : layer) {
+          if (!in.def->masks || !in.def->state) continue;
+          for (const auto& mask : in.def->masks(in)) {
+            if (!mask.indexer_selected || !mask.selection_bytes) continue;
+            const auto state = in.def->state(in);
+            if (mask.tensor >= state.tensors.size()) continue;
+            const auto& tensor = state.tensors[mask.tensor];
+            const auto pad =
+                components::CompressedReadCellPad(tensor.cell_pad, 256, tensor.block_ratio);
+            const auto read = components::CompressedReadCells(context, tensor.block_ratio, pad);
+            if (read > mask.selection_above &&
+                (!rounded_selection || read > mask.rounded_fusion_limit))
+              g.selection_row_bytes =
+                  std::max(g.selection_row_bytes, MulSat(read, mask.selection_bytes));
+          }
+        }
+      }
+    }
+  }
   g.valid = true;
   g.hidden = stage.stream.width;
   g.streams = std::max<std::uint64_t>(1U, stage.stream.streams);
@@ -129,7 +154,8 @@ std::uint64_t PrefillScratchBoundFromGeometry(const ArtifactFacts::PrefillGeomet
              MulSat(std::uint64_t{context}, std::max<std::uint64_t>(1U, g.max_mask_plane_bytes))),
       static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
   const std::uint64_t op_peak = std::max({dense_bytes, moe_bytes, attn_bytes});
-  const std::uint64_t raw = AddSat(AddSat(stream_bytes, op_peak), mask_bytes);
+  const std::uint64_t raw = AddSat(AddSat(stream_bytes, op_peak),
+                                   AddSat(mask_bytes, MulSat(rows, g.selection_row_bytes)));
   return AddSat(AddSat(raw, raw / 4U), kKernelWorkspace);
 }
 
@@ -563,15 +589,16 @@ std::expected<std::string, std::string> ReadRegularFile(const fs::path& path, st
 }
 
 std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t context,
-                                  std::uint32_t chunk_rows) {
-  return PrefillScratchBoundFromGeometry(ExtractPrefillGeometry(spec), context, chunk_rows);
+                                  std::uint32_t chunk_rows, bool rounded_selection) {
+  return PrefillScratchBoundFromGeometry(ExtractPrefillGeometry(spec, context, rounded_selection),
+                                         context, chunk_rows);
 }
 
 std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t context,
                                  std::uint64_t free_workspace_budget,
                                  std::uint64_t l2_cache_bytes) {
   if (spec.stages.empty() || context == 0) return 0;
-  const auto g = ExtractPrefillGeometry(spec);
+  const auto g = ExtractPrefillGeometry(spec, context);
   const std::uint32_t chunk_sat = ChunkSaturationTarget(g);
   const std::uint32_t stage_ctx =
       spec.stages.front().context != 0 ? std::min(context, spec.stages.front().context) : context;
@@ -1289,6 +1316,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
         "the engine's default, measured on a GB10{}",
         bounded ? std::format(" (outside a qualified {} envelope)", recipe.family) : std::string());
   }();
+  if (const auto keep = U32(entry.Integer("yoco_keep_rows"))) {
+    s.yoco_keep_rows = {*keep, SettingSource::kOverride, basis("yoco_keep_rows")};
+  }
   s.prefill_chunk = Pick<std::uint32_t>(U32(entry.Integer("prefill_chunk")), basis("prefill_chunk"),
                                         cal.prefill_chunk, cal.basis, {}, {}, rows, prefill_reason);
   s.max_slots = Pick<std::uint32_t>(
@@ -1757,6 +1787,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, context);
     } else if (k == "speculation") {
       add(k, speculation);
+    } else if (k == "yoco_keep_rows") {
+      add(k, yoco_keep_rows);
     } else if (k == "prefill_chunk") {
       add(k, prefill_chunk);
     } else if (k == "max_slots") {

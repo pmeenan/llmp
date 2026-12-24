@@ -521,6 +521,12 @@ class StepContext {
 
   std::span<const SegmentRows> segments() const { return segments_; }
   std::uint32_t rows() const { return rows_; }
+  // Single-owner causal prefill. Input leaves retain their original shape.
+  void KeepSuffix(std::uint32_t rows);
+  // A compressor owner must finish its full-row stores before the cut.
+  void SetQueryRows(std::uint32_t rows) { query_rows_ = rows; }
+  std::uint32_t query_rows() const { return query_rows_; }
+  std::uint32_t skipped() const { return skipped_; }
   std::uint32_t outputs() const { return outputs_; }
   // Whether the head picks each output row's token (every segment greedy).
   bool greedy() const { return greedy_; }
@@ -708,7 +714,7 @@ class StepContext {
                      const ir::InputParams& fact = {});
   ir::Builder& b_;
   std::vector<SegmentRows> segments_;
-  std::uint32_t rows_ = 0;
+  std::uint32_t rows_ = 0, skipped_ = 0, query_rows_ = 0;
   std::uint32_t outputs_ = 0;
   bool greedy_ = false;
   bool sampled_ = false;
@@ -880,6 +886,10 @@ struct StepOptions {
   // A vocabulary-parallel greedy step may omit the full logits output.
   bool greedy_only = false;
   bool narrow = true;
+  // Preserve the whole prompt at an in-prompt checkpoint. Otherwise exact
+  // suffix pruning is enabled with narrow. A smaller cap trades quality for speed.
+  bool snapshot_boundary = false;
+  std::optional<std::uint32_t> yoco_keep_rows{};
   std::uint64_t vocabulary = 0;  // 0: every row of the head
   // A segment's bidirectional spans (an injected image's rows) reach its
   // windowed (sliding) masks only, its full masks staying causal: Gemma 4
@@ -1044,6 +1054,8 @@ struct YocoRowLiveness {
   std::vector<std::uint64_t> row_count;
 };
 
+YocoRowLiveness StageYocoRowLiveness(const spec::Stage& stage, const YocoChunkQuery& query,
+                                     std::span<const std::uint32_t> taps);
 YocoRowLiveness ComputeYocoRowLiveness(std::span<const YocoLayerInfo> layers,
                                        const YocoChunkQuery& query);
 

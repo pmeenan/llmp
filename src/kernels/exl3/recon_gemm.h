@@ -75,12 +75,11 @@ class ReconGemm {
 
  private:
   struct Prepared;
-  // Unpinned GEMMs' heuristic choices, one per distinct GEMM (recon_gemm.cc).
+  // Immutable descriptors and algorithms, one per distinct GEMM (recon_gemm.cc).
   struct Heuristics;
   ReconGemm(cublasLtContext* handle, std::unique_ptr<Heuristics> heuristics);
-  std::expected<std::unique_ptr<Prepared>, KernelFailure> Prepare(const ReconGemmOperands& operands,
-                                                                  const LtAlgorithm& algorithm,
-                                                                  int sm_count) const;
+  std::expected<std::shared_ptr<const Prepared>, KernelFailure> Prepare(
+      const ReconGemmOperands& operands, const LtAlgorithm& algorithm, int sm_count) const;
 
   cublasLtContext* handle_;
   std::unique_ptr<Heuristics> heuristics_;

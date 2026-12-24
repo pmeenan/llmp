@@ -334,6 +334,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
   }
   const Dims d = DimsOf(in);
+  if (d.candidate_topk_blocks && (d.candidate_source_layer < 0 || !d.candidate_block_size))
+    return std::unexpected("candidate filtering requires a source layer and block size");
   if (d.kv_encoding == Encoding::kQ8_0 && (d.d != 256 && d.d != 512)) {
     return std::unexpected("Q8_0 KV requires head_dim 256 or 512");
   }
@@ -500,11 +502,16 @@ std::vector<MaskUse> Masks(const Instance& in) {
                             .window = static_cast<std::uint32_t>(d.window),
                             .ahead = d.cache == Cache::kInjected}};
   if (d.ratio != 0)
-    out.push_back({.tensor = kCompressed,
-                   .window = 0,
-                   .indexer_selected = d.indexer,
-                   .join_previous = true,
-                   .selection_bytes = static_cast<std::uint8_t>(d.indexer ? 4 : 0)});
+    out.push_back(
+        {.tensor = kCompressed,
+         .window = 0,
+         .indexer_selected = d.indexer,
+         .join_previous = true,
+         .selection_bytes = static_cast<std::uint8_t>(d.indexer ? 4 : 0),
+         .rounded_fusion_limit =
+             d.candidate_topk_blocks && std::cmp_greater_equal(in.layer, d.candidate_source_layer)
+                 ? d.candidate_topk_blocks * d.candidate_block_size
+                 : UINT32_MAX});
   return out;
 }
 
@@ -803,26 +810,77 @@ ir::TensorId Emitter::IndexerQueries() {
   return iq_;
 }
 
+// Last completed cell's block, per query. Positions are runtime data even
+// when a captured graph is reused with the same padded read length.
+constexpr HostInputDef kLastBlock{
+    .name = "last_candidate_block",
+    .count = [](const HostInputSpec&, std::span<const SegmentRows> segs, std::uint8_t owner,
+                const CellKey& key) -> std::uint64_t { return segs[owner].rows - key.first_row; },
+    .emit = [](const StepInput& input, const planner::StepShape& shape,
+               InputValueSink& out) -> std::expected<void, std::string> {
+      const auto& c = input.cells;
+      if (input.segment >= shape.segments.size() || !input.ratio || !c.block ||
+          c.block > INT32_MAX || !c.capacity || c.capacity > INT32_MAX || !c.positions || c.ring ||
+          c.frozen || c.fixed || c.per_row || c.recent || !c.cell_pad || input.sections != 1 ||
+          input.overlap || input.ring != c.capacity)
+        return std::unexpected("invalid candidate geometry");
+      const auto& seg = shape.segments[input.segment];
+      if (seg.packed || c.first_row >= seg.rows ||
+          (std::uint64_t{seg.past} + seg.rows) / c.block > c.capacity)
+        return std::unexpected("candidate rows outside position cache");
+      for (std::uint64_t i = input.cells.first_row; i < seg.rows; ++i) {
+        const auto visible = (seg.past + i + 1) / input.cells.block;
+        out.push_back(static_cast<std::int64_t>((visible ? visible - 1 : 0) / input.ratio));
+      }
+      return out.Finish();
+    }};
+
 std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::TensorId mask,
                                                             ir::TensorId raw) {
   const SegmentRows& seg = f_.step.segments()[s];
   const CellKey cells = KeyOf(s, kIndex);
   const std::uint64_t read = f_.step.ReadCells(s, cells);
-  if (d_.candidate_topk_blocks > 0 && d_.candidate_block_size > 0) {
-    const std::uint64_t cap =
-        static_cast<std::uint64_t>(d_.candidate_topk_blocks) * d_.candidate_block_size;
-    if (read > cap) {
-      return std::unexpected(
-          std::format("attention.mqa: CSA2 candidate pre-filter required for read={} > {} "
-                      "(candidate_topk_blocks={} * candidate_block_size={})",
-                      read, cap, d_.candidate_topk_blocks, d_.candidate_block_size));
-    }
-  }
   const std::uint64_t top = std::min(read, d_.top_k);
   const float neg_inf = -std::numeric_limits<float>::infinity();
   const bool rounded = f_.step.rounded_indexer_context() != 0;
   const bool owns_idx_sel =
       d_.index_source_layer < 0 || std::cmp_equal(d_.index_source_layer, f_.instance.layer);
+
+  const std::uint64_t width = d_.candidate_block_size;
+  const auto count = d_.candidate_topk_blocks;
+  const auto source = d_.candidate_source_layer;
+  const auto owner =
+      owns_idx_sel ? static_cast<std::int32_t>(f_.instance.layer) : d_.index_source_layer;
+  const bool hierarchy = count && read > width * count && owner >= source;
+  const auto blocks = hierarchy ? (read + width - 1) / width : 0;
+  ir::TensorId prior{};
+  if (hierarchy && owner > source) {
+    if (f_.shared_candidates) prior = f_.shared_candidates(source, s);
+    if (!prior.valid() || Desc(b_, prior).ne(0) != blocks || Desc(b_, prior).ne(1) != seg.rows)
+      return std::unexpected("missing or incompatible CSA2 candidate mask");
+  }
+  // TopK fills every slot even when the forced last block is partial. Intersect
+  // the final mask with the candidates, including when reusing another layer's IDs.
+  const auto finish = [&](ir::TensorId selected) {
+    if (!prior.valid()) return selected;
+    // Broadcast directly over the grouped mask. The rounded form also
+    // includes a raw window prefix, which is outside candidate selection.
+    if (rounded) {
+      const auto desc = Desc(b_, selected);
+      selected = b_.Cont(
+          b_.View(selected, Shape({read, seg.rows}), desc.nb, Desc(b_, raw).ne(0) * desc.nb[0]));
+    }
+    if (width * blocks != read)
+      selected = b_.Concat(
+          selected, b_.Fill(Shape({width * blocks - read, seg.rows}), neg_inf, Encoding::kF16), 0);
+    const auto grouped = b_.Reshape(selected, Shape({width, blocks, seg.rows}));
+    const auto allowed =
+        b_.Reshape(b_.Convert(prior, Encoding::kF16), Shape({1, blocks, seg.rows}));
+    auto flat = b_.Reshape(b_.Add(grouped, allowed), Shape({width * blocks, seg.rows}));
+    if (width * blocks != read)
+      flat = b_.Cont(b_.View(flat, Shape({read, seg.rows}), Desc(b_, flat).nb, 0));
+    return rounded ? b_.Concat(raw, flat, 0) : flat;
+  };
 
   ir::TensorId best{};
   if (!owns_idx_sel) {
@@ -837,9 +895,9 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
           d_.index_source_layer, s));
     }
     if (rounded) {
-      return b_.SelectedMask(raw, best,
-                             {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
-                              .cells = static_cast<std::uint32_t>(read)});
+      return finish(b_.SelectedMask(raw, best,
+                                    {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
+                                     .cells = static_cast<std::uint32_t>(read)}));
     }
     const ir::TensorDesc bd = Desc(b_, best);
     const std::uint64_t shared_top = bd.ne(0);
@@ -861,7 +919,7 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
     const ir::TensorDesc md = Desc(b_, masked);
     const ir::TensorId rows =
         b_.View(masked, Shape({read, seg.rows, 1, 1}), {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
-    return b_.Add(rows, mask);
+    return finish(b_.Add(rows, mask));
   }
 
   // build_top_k_mask: zeros stored at the selected cells of a -inf fill of
@@ -890,23 +948,58 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
   const format::Shape w_shape = Shape({d_.ih, seg.rows, 1, 1});
   const ir::TensorId weights = b_.View(iw_, w_shape, ViewStrides(wd.nb[0], wd.nb[1], 0, w_shape),
                                        std::uint64_t{seg.first_row} * wd.nb[1]);
+  // The first indexer publishes the block mask but selects its own
+  // cells from the original scores. Later indexers apply it before top-K.
+  const auto filter = [&](ir::TensorId scores) -> std::expected<ir::TensorId, std::string> {
+    if (!hierarchy) return scores;
+    auto padded = scores;
+    if (blocks * width != read)
+      padded = b_.Concat(b_.Reshape(scores, Shape({read, seg.rows})),
+                         b_.Fill(Shape({blocks * width - read, seg.rows}), neg_inf), 0);
+    const auto grouped = b_.Reshape(padded, Shape({width, blocks, seg.rows}));
+    if (std::cmp_greater(f_.instance.layer, source)) {
+      // Broadcast the block mask across cells without retaining a second
+      // context-sized score tensor for the lifetime of the consumer stack.
+      const auto filtered = b_.Add(grouped, b_.Reshape(prior, Shape({1, blocks, seg.rows})));
+      const auto flat = b_.Reshape(filtered, Shape({width * blocks, seg.rows}));
+      if (width * blocks == read) return flat;
+      return b_.Cont(b_.View(flat, Shape({read, seg.rows}), Desc(b_, flat).nb, 0));
+    }
+    if (!f_.publish_candidates) return std::unexpected("no CSA2 candidate publisher");
+    const auto maxima =
+        b_.GetRows(b_.Reshape(grouped, Shape({1, width, blocks, seg.rows})), b_.TopK(grouped, 1));
+    auto last_cells = cells;
+    last_cells.first_row = f_.step.skipped();
+    const auto last = b_.Reshape(
+        f_.step.HostInput({.def = &kLastBlock, .ratio = d_.candidate_block_size}, s, last_cells),
+        Shape({1, seg.rows}));
+    const auto forced = b_.CacheStore(b_.Reshape(maxima, Shape({1, blocks, seg.rows})),
+                                      b_.Fill(Shape({1, 1, seg.rows}), -neg_inf), last);
+    const auto ids = b_.TopK(b_.Reshape(forced, Shape({blocks, seg.rows})), count);
+    const auto selected = b_.CacheStore(b_.Fill(Shape({1, blocks, seg.rows}), neg_inf),
+                                        b_.Fill(Shape({1, count, seg.rows}), 0.0F), ids);
+    f_.publish_candidates(source, s, b_.Reshape(selected, Shape({blocks, seg.rows})));
+    return scores;
+  };
   if (rounded) {
     // Completed blocks exclude the logical tail and all padding/dummy cells.
     // The selected IDs belong to these scores, not to the ordinary TopK path.
     auto counts =
         f_.step.VisibleCells(s, cells, read, f_.step.rounded_indexer_context() / d_.ratio);
     if (!counts) return std::unexpected(counts.error());
-    const auto score = b_.RoundedIndexScore(q, keys, weights, *counts);
-    best = b_.VisibleTopK(score, *counts, static_cast<std::uint32_t>(top));
+    auto score = filter(b_.RoundedIndexScore(q, keys, weights, *counts));
+    if (!score) return std::unexpected(score.error());
+    best = b_.VisibleTopK(*score, *counts, static_cast<std::uint32_t>(top));
     if (f_.publish_index_ids) {
       f_.publish_index_ids(static_cast<std::int32_t>(f_.instance.layer), s, best);
     }
-    return b_.SelectedMask(raw, best,
-                           {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
-                            .cells = static_cast<std::uint32_t>(read)});
+    return finish(b_.SelectedMask(raw, best,
+                                  {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
+                                   .cells = static_cast<std::uint32_t>(read)}));
   }
-  const ir::TensorId score = b_.IndexScore(q, keys, weights, mask);
-  best = b_.Cont(b_.TopK(score, static_cast<std::uint32_t>(top)));
+  auto score = filter(b_.IndexScore(q, keys, weights, mask));
+  if (!score) return std::unexpected(score.error());
+  best = b_.Cont(b_.TopK(*score, static_cast<std::uint32_t>(top)));
   if (f_.publish_index_ids) {
     f_.publish_index_ids(static_cast<std::int32_t>(f_.instance.layer), s, best);
   }
@@ -921,7 +1014,7 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
   const ir::TensorDesc md = Desc(b_, masked);
   const ir::TensorId rows =
       b_.View(masked, Shape({read, seg.rows, 1, 1}), {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
-  return b_.Add(rows, mask);
+  return finish(b_.Add(rows, mask));
 }
 
 std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
@@ -949,6 +1042,27 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
   auto window_mask = f_.step.Mask(s, window_cells, static_cast<std::uint32_t>(d_.window),
                                   d_.cache == Cache::kInjected);
   if (!window_mask) return std::unexpected(window_mask.error());
+  // Keep the original typed mask and take only its live queries. Padding
+  // may have to be rebuilt when the dropped row count is not aligned.
+  const auto suffix_mask = [&](ir::TensorId full) {
+    const auto d = Desc(b_, full);
+    auto suffix = b_.View(full, Shape({d.ne(0), seg.rows}), d.nb, d.nb[1] * f_.step.skipped());
+    if (seg.rows >= 1024 && seg.rows % kMaskRowAlign) {
+      suffix = b_.Concat(suffix,
+                         b_.Fill(Shape({d.ne(0), kMaskRowAlign - seg.rows % kMaskRowAlign}),
+                                 -std::numeric_limits<float>::infinity(), Encoding::kF16),
+                         1);
+    }
+    return suffix;
+  };
+  if (f_.step.skipped()) {
+    // Only this suffix was written. Hide all other window slots, including
+    // stale ring entries for the discarded prefix.
+    const auto written = b_.CacheStore(
+        b_.Fill(Shape({1, window_read}), -std::numeric_limits<float>::infinity(), Encoding::kF16),
+        b_.Fill(Shape({1, seg.rows}), 0.0F, Encoding::kF16), f_.step.StoreCells(s, window_cells));
+    window_mask = b_.Add(suffix_mask(*window_mask), b_.Reshape(written, Shape({window_read, 1})));
+  }
   ir::TensorId mask = *window_mask;
   std::uint32_t n_kv_max = 0;
   const bool rounded = f_.step.rounded_indexer_context() != 0;
@@ -980,6 +1094,7 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
     } else {
       auto compressed_mask = f_.step.Mask(s, KeyOf(s, kCompressed), 0);
       if (!compressed_mask) return std::unexpected(compressed_mask.error());
+      if (f_.step.skipped()) compressed_mask = suffix_mask(*compressed_mask);
       const std::uint64_t mask_rows =
           seg.rows >= 1024 && seg.rows % kMaskRowAlign != 0
               ? ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign
@@ -1020,7 +1135,6 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
   if (d_.placement == "pre" || d_.placement == "sandwich") {
     in_stream_ = b_.Mul(b_.RmsNorm(f_.stream, d_.eps), parameters_.Norm(kNorm));
   }
-  const std::uint64_t rows = f_.step.rows();
   const auto segments = f_.step.segments();
   const Comp comp_c{.kv = kCompKv,
                     .gate = kCompGate,
@@ -1096,6 +1210,15 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
     // The compressors' stores and ring rows first.
     if (owns_kv) Compressor(comp_c, 0);
     if (owns_idx_k) Compressor(idx_c, 0);
+    if (const auto keep = f_.step.query_rows(); keep && keep < f_.step.rows()) {
+      const auto suffix = [&](ir::TensorId id) {
+        const auto d = Desc(b_, id);
+        return b_.View(id, Shape({d.ne(0), keep}), d.nb, (d.ne(1) - keep) * d.nb[1]);
+      };
+      f_.stream = suffix(f_.stream);
+      in_stream_ = suffix(in_stream_);
+      f_.step.KeepSuffix(keep);
+    }
     if (f_.stream_needed && !q_.valid()) q_ = Query();
     if (!kv_.valid()) kv_ = Key();
     StoreWindow(0);
@@ -1106,6 +1229,7 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
     outs.push_back(*one);
   }
   const ir::TensorId joined = JoinSegmentOutputs(b_, outs);
+  const std::uint64_t rows = f_.step.rows();
   // Each head rotated back, then the grouped output product.
   ir::TensorId out = b_.Reshape(joined, Shape({d_.d, d_.heads, rows}));
   out = b_.Rope(out, f_.step.Positions(), {}, Rotation(d_, d_.d, true));
@@ -1504,23 +1628,26 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (d.ratio != 0) {
       compressed_read = std::min<std::uint64_t>(
           io.state_cells.at(kCompressed), CompressedReadCells(end, d.ratio, CompressedCellPad()));
-      if (d.candidate_topk_blocks > 0 && d.candidate_block_size > 0) {
-        const std::uint64_t cap =
-            static_cast<std::uint64_t>(d.candidate_topk_blocks) * d.candidate_block_size;
-        if (compressed_read > cap) {
-          return std::unexpected(std::format(
-              "attention.mqa reference: CSA2 candidate pre-filter required for "
-              "compressed_read={} > {} (candidate_topk_blocks={} * candidate_block_size={})",
-              compressed_read, cap, d.candidate_topk_blocks, d.candidate_block_size));
-        }
-      }
+    }
+    const auto source = d.candidate_source_layer;
+    const bool hierarchy =
+        owns_idx_sel && source >= 0 && d.candidate_block_size && d.candidate_topk_blocks &&
+        compressed_read > std::uint64_t{d.candidate_block_size} * d.candidate_topk_blocks;
+    RefIO::Candidates candidates;
+    const RefIO::Candidates* prior = nullptr;
+    if (hierarchy && std::cmp_equal(in.layer, source)) {
+      if (!io.publish_candidates) return std::unexpected("missing CSA2 candidate publisher");
+      candidates.resize(seg.rows);
+    } else if (hierarchy && std::cmp_greater(in.layer, source)) {
+      prior = io.shared_candidates ? io.shared_candidates(source, si) : nullptr;
+      if (!prior || prior->size() < seg.rows) return std::unexpected("missing CSA2 candidates");
     }
     std::vector<std::vector<std::int32_t>> seg_selected;
     if (owns_idx_sel && io.publish_index_ids) seg_selected.resize(seg.rows);
     const std::vector<std::vector<std::int32_t>>* shared_sel = nullptr;
     if (d.indexer && !owns_idx_sel) {
       shared_sel = io.shared_index_ids(d.index_source_layer, si);
-      if (!shared_sel || shared_sel->size() != seg.rows) {
+      if (!shared_sel || shared_sel->size() < seg.rows) {
         return std::unexpected(std::format(
             "attention.mqa reference: index source layer {} missing shared top-K ids for segment "
             "{}",
@@ -1542,12 +1669,16 @@ std::expected<void, std::string> Reference(RefIO& io) {
       if (d.ratio != 0) {
         const std::uint64_t visible = std::min<std::uint64_t>((pos + 1) / d.ratio, compressed_read);
         std::vector<bool> keep(visible, true);
-        if (owns_idx_sel && visible > d.top_k) {
+        if (owns_idx_sel && (visible > d.top_k || prior || !candidates.empty())) {
           // The indexer's best top_k of the visible rows (the lower first
           // among equals).
           std::vector<std::pair<double, std::uint64_t>> scored;
           const auto& keys = st.at(kIndex);
+          const auto* allowed = prior ? &(*prior)[prior->size() - seg.rows + t] : nullptr;
+          if (allowed && allowed->size() != visible)
+            return std::unexpected("incompatible CSA2 candidates");
           for (std::uint64_t c = 0; c < visible; ++c) {
+            if (allowed && !(*allowed)[c]) continue;
             double s = 0.0;
             for (std::uint64_t h = 0; h < d.ih; ++h) {
               double dot = 0.0;
@@ -1558,10 +1689,16 @@ std::expected<void, std::string> Reference(RefIO& io) {
             }
             scored.emplace_back(s, c);
           }
+          if (!candidates.empty()) {
+            std::vector<float> logits;
+            for (const auto& entry : scored) logits.push_back(static_cast<float>(entry.first));
+            candidates[t] = SelectCandidateBlocks(logits, visible, d.candidate_topk_blocks,
+                                                  d.candidate_block_size);
+          }
           std::ranges::stable_sort(scored,
                                    [](const auto& a, const auto& b) { return a.first > b.first; });
           std::ranges::fill(keep, false);
-          for (std::uint64_t i = 0; i < d.top_k; ++i) {
+          for (std::uint64_t i = 0; i < std::min<std::uint64_t>(d.top_k, scored.size()); ++i) {
             keep[scored[i].second] = true;
             if (!seg_selected.empty()) {
               seg_selected[t].push_back(static_cast<std::int32_t>(scored[i].second));
@@ -1571,9 +1708,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
           for (std::uint64_t c = 0; c < visible; ++c) {
             seg_selected[t].push_back(static_cast<std::int32_t>(c));
           }
-        } else if (d.indexer && !owns_idx_sel && visible > d.top_k) {
+        } else if (d.indexer && !owns_idx_sel) {
           std::ranges::fill(keep, false);
-          for (const std::int32_t id : (*shared_sel)[t]) {
+          for (const std::int32_t id : (*shared_sel)[shared_sel->size() - seg.rows + t]) {
             if (id >= 0 && static_cast<std::uint64_t>(id) < visible) {
               keep[static_cast<std::size_t>(id)] = true;
             }
@@ -1588,6 +1725,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
                              d.d, attn_scale, weight(kSinks), out_row);
       RotateHeads(out_row, d.heads, d.d, rope_inv, static_cast<std::int64_t>(pos));
     }
+    if (!candidates.empty()) io.publish_candidates(source, si, candidates);
     if (owns_idx_sel && io.publish_index_ids) {
       io.publish_index_ids(static_cast<std::int32_t>(in.layer), si, seg_selected);
     }

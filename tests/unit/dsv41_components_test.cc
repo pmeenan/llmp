@@ -850,6 +850,87 @@ TEST(Dsv41ComponentsTest, Csa2CrossLayerIndexSharingReference) {
   for (std::size_t i = 0; i < cio.stream.size(); ++i) {
     EXPECT_NEAR(cio.stream[i], pio.stream[i], 1e-12);
   }
+  // With tied scores the first 2047 blocks and the last block must win.
+  // Make an excluded cell the next indexer's strongest match.
+  constexpr std::uint32_t kCells = 20480;
+  auto hierarchical = ref;
+  hierarchical.params.push_back({.name = "candidate_source_layer", .value = std::int64_t{20}});
+  hierarchical.params.push_back({.name = "candidate_topk_blocks", .value = std::int64_t{2048}});
+  hierarchical.params.push_back({.name = "candidate_block_size", .value = std::int64_t{8}});
+  hierarchical.params.push_back({.name = "indexer_hadamard", .value = false});
+  const components::StageFacts large{.width = kW, .context = kCells, .streams = 1};
+  auto source = components::MakeInstance(hierarchical, large, components::Site::kLayer, 20, 0);
+  ASSERT_TRUE(source) << source.error();
+  auto missing = hierarchical;
+  std::erase_if(missing.params, [](const auto& p) { return p.name == "candidate_source_layer"; });
+  EXPECT_FALSE(components::MakeInstance(missing, large, components::Site::kLayer, 20, 0));
+
+  // Above 2048 x 8 cells the rounded mask no longer fuses selection.
+  spec::Stage admission{.name = "target", .context = 262144};
+  admission.stream.width = kW;
+  admission.layers.resize(21);
+  admission.layers.back().components.push_back(hierarchical);
+  const spec::ModelSpec model_spec{.stages = {admission}};
+  auto bound = components::StagePrefillRows(model_spec, 0, 262144, 4096, true);
+  ASSERT_TRUE(bound) << bound.error();
+  EXPECT_EQ(*bound, 2047U);
+  components::RefIO producer;
+  producer.instance = &*source;
+  producer.segments = {{.rows = 1, .past = kCells - 1, .read_cells = kCells}};
+  producer.stream.assign(kW, 0.25);
+  fill_weights(*prod_shapes, producer.weights);
+  for (auto& w : producer.weights) std::ranges::fill(w, 0.0F);
+  producer.state_cells = {kCells, kCells, 1, 1, kCells, 1, 1};
+  producer.state = pio.state;
+  for (auto index : {0U, 1U, 4U}) producer.state[0][index].resize(kCells * kD);
+  components::RefIO::Candidates masks;
+  producer.publish_candidates = [&](std::int32_t layer, std::size_t segment, const auto& rows) {
+    EXPECT_EQ(layer, 20);
+    EXPECT_EQ(segment, 0U);
+    masks = rows;
+  };
+  auto published = source->def->reference(producer);
+  ASSERT_TRUE(published) << published.error();
+  ASSERT_EQ(masks.size(), 1U);
+  ASSERT_EQ(masks[0].size(), kCells);
+  for (std::size_t c = 0; c < kCells; ++c)
+    ASSERT_EQ(masks[0][c], c < 2047 * 8 || c >= kCells - 8) << c;
+
+  for (auto& param : hierarchical.params)
+    if (param.name == "index_source_layer") param.value = std::int64_t{24};
+  auto next = components::MakeInstance(hierarchical, large, components::Site::kLayer, 24, 0);
+  ASSERT_TRUE(next) << next.error();
+  auto next_shapes = next->def->shapes(*next);
+  ASSERT_TRUE(next_shapes) << next_shapes.error();
+  auto consumer = producer;
+  consumer.instance = &*next;
+  consumer.stream.assign(kW, 0.25);
+  fill_weights(*next_shapes, consumer.weights);
+  consumer.state[0][4][0] = 10;
+  consumer.state[0][4][18000 * kIdim] = 1000;
+  consumer.shared_candidates = [&](std::int32_t layer, std::size_t segment) {
+    EXPECT_EQ(layer, 20);
+    EXPECT_EQ(segment, 0U);
+    return &masks;
+  };
+  consumer.publish_index_ids = pio.publish_index_ids;
+  auto unfiltered = consumer;
+  auto filtered = next->def->reference(consumer);
+  ASSERT_TRUE(filtered) << filtered.error();
+  EXPECT_EQ(shared.at({24, 0}).at(0).at(0), 0);
+  auto partial = hierarchical;
+  for (auto& param : partial.params)
+    if (param.name == "top_k") param.value = std::int64_t{2};
+  auto sparse = components::MakeInstance(partial, large, components::Site::kLayer, 24, 0);
+  ASSERT_TRUE(sparse) << sparse.error();
+  consumer.instance = &*sparse;
+  std::ranges::fill(masks[0], 0);
+  masks[0].back() = 1;
+  ASSERT_TRUE(sparse->def->reference(consumer));
+  EXPECT_EQ(shared.at({24, 0}).at(0), std::vector<std::int32_t>{kCells - 1});
+  std::ranges::fill(masks[0], 1);
+  ASSERT_TRUE(next->def->reference(unfiltered));
+  EXPECT_EQ(shared.at({24, 0}).at(0).at(0), 18000);
 }
 
 TEST(Dsv41ComponentsTest, ValidateImportMappingAcceptsTfq6Container) {

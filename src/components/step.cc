@@ -1206,8 +1206,9 @@ std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec
         if (cells > limit / mask.plane_bytes / padded_rows ||
             bank > limit / mask.plane_bytes / rows)
           return false;
-        if ((!rounded_selection || !mask.indexer_selected) && mask.selection_bytes &&
-            cells > mask.selection_above && cells > limit / mask.selection_bytes / rows)
+        if ((!rounded_selection || !mask.indexer_selected || cells > mask.rounded_fusion_limit) &&
+            mask.selection_bytes && cells > mask.selection_above &&
+            cells > limit / mask.selection_bytes / rows)
           return false;
       }
     }
@@ -1289,6 +1290,26 @@ ir::TensorId StepContext::Tokens() {
   return tokens_;
 }
 
+void StepContext::KeepSuffix(std::uint32_t rows) {
+  base::Check(segments_.size() == 1 && rows >= outputs_ && rows > 0 && rows < rows_,
+              "valid prompt suffix");
+  const auto drop = rows_ - rows;
+  skipped_ += drop;
+  segments_[0].past += drop;
+  segments_[0].rows = rows_ = rows;
+  const auto slice = [&](ir::TensorId id) {
+    const auto d = b_.tensor(id);
+    return b_.View(id, ir::ShapeOf({rows}), d.nb, drop * d.nb[0]);
+  };
+  positions_ = slice(Positions());
+  segment_positions_[0] = positions_;
+  for (auto& [key, id] : store_cells_) id = slice(id);
+  for (auto& [key, id] : visible_cells_) id = slice(id);
+  // Rebase only the gather indices. Absolute positions and state addresses
+  // above still refer to the original prompt.
+  output_rows_ = {};
+}
+
 ir::TensorId StepContext::Positions() {
   if (!positions_.valid()) {
     positions_ = Input(InputKind::kPositions, ir::kJoinedSegment,
@@ -1299,6 +1320,22 @@ ir::TensorId StepContext::Positions() {
 }
 
 ir::TensorId StepContext::OutputRows() {
+  if (skipped_) {
+    static constexpr HostInputDef kSuffixOutputs{
+        .name = "suffix_outputs",
+        .joined = true,
+        .count = [](const HostInputSpec&, std::span<const SegmentRows> segments, std::uint8_t,
+                    const CellKey&) -> std::uint64_t { return segments.front().outputs; },
+        .emit = [](const StepInput& input, const planner::StepShape& shape,
+                   InputValueSink& out) -> std::expected<void, std::string> {
+          if (shape.segments.size() != 1 || input.ratio < shape.outputs() ||
+              input.ratio > shape.rows())
+            return Refused("invalid suffix outputs");
+          for (auto i = input.ratio - shape.outputs(); i < input.ratio; ++i) out.push_back(i);
+          return out.Finish();
+        }};
+    return HostInput({.def = &kSuffixOutputs, .ratio = rows_});
+  }
   if (!output_rows_.valid()) {
     output_rows_ =
         Input(InputKind::kOutputRows, ir::kJoinedSegment,
@@ -1418,12 +1455,14 @@ ir::TensorId StepContext::LabelIds(std::size_t segment) {
 ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) {
   const auto key = std::pair{segment, cells};
   if (const auto at = store_cells_.find(key); at != store_cells_.end()) return at->second;
-  const ir::TensorId id =
-      Input(InputKind::kStoreCells, static_cast<std::uint8_t>(segment),
-            ir::Dense(format::Encoding::kI64, ir::ShapeOf({segments_.at(segment).rows})), cells, 0,
-            std::format("cells.{}.{}{}", segment, cells.capacity, cells.ring ? ".ring" : ""));
-  store_cells_.emplace(key, id);
-  return id;
+  const ir::TensorId id = Input(
+      InputKind::kStoreCells, static_cast<std::uint8_t>(segment),
+      ir::Dense(format::Encoding::kI64, ir::ShapeOf({segments_.at(segment).rows + skipped_})),
+      cells, 0, std::format("cells.{}.{}{}", segment, cells.capacity, cells.ring ? ".ring" : ""));
+  const auto active =
+      skipped_ ? b_.View(id, ir::ShapeOf({rows_}), b_.tensor(id).nb, 8ULL * skipped_) : id;
+  store_cells_.emplace(key, active);
+  return active;
 }
 
 ir::TensorId StepContext::SubStoreCells(std::size_t segment, const CellKey& cells,
@@ -1640,12 +1679,15 @@ std::expected<ir::TensorId, std::string> StepContext::VisibleCells(std::size_t s
   if (auto values = InputValues(input, shape, {}); !values) return std::unexpected(values.error());
   const auto key = std::tuple{segment, cells, read, visible_capacity};
   if (const auto at = visible_cells_.find(key); at != visible_cells_.end()) return at->second;
-  const auto id = Input(InputKind::kVisibleCells, static_cast<std::uint8_t>(segment),
-                        ir::Dense(format::Encoding::kI32, ir::ShapeOf({seg.rows})), cells, read,
-                        std::format("visible.{}.{}.{}", segment, read, visible_capacity));
+  const auto id =
+      Input(InputKind::kVisibleCells, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({seg.rows + skipped_})), cells, read,
+            std::format("visible.{}.{}.{}", segment, read, visible_capacity));
   inputs_.back().visible_capacity = visible_capacity;
-  visible_cells_.emplace(key, id);
-  return id;
+  const auto active =
+      skipped_ ? b_.View(id, ir::ShapeOf({rows_}), b_.tensor(id).nb, 4ULL * skipped_) : id;
+  visible_cells_.emplace(key, active);
+  return active;
 }
 
 ir::TensorId StepContext::SegmentPositions(std::size_t segment) {
@@ -1881,7 +1923,16 @@ ir::TensorId StepContext::HostInput(const HostInputSpec& spec, std::size_t segme
       segment >= segments_.size() ? ir::kJoinedSegment : static_cast<std::uint8_t>(segment);
   const auto key = std::tuple{spec, static_cast<std::size_t>(seg), cells};
   if (const auto at = host_inputs_.find(key); at != host_inputs_.end()) return at->second;
-  const std::uint64_t count = spec.def->count(spec, segments_, seg, cells);
+  // Providers describe their input against the uncut step shape, the
+  // same shape used when the runner stages this leaf.
+  SegmentRows original;
+  if (skipped_) {
+    original = segments_.front();
+    original.past -= skipped_;
+    original.rows += skipped_;
+  }
+  const std::uint64_t count = spec.def->count(
+      spec, skipped_ ? std::span<const SegmentRows>(&original, 1) : segments(), seg, cells);
   const std::string label = [&] {
     if (seg == ir::kJoinedSegment) return std::format("{}.{}", spec.def->name, spec.ratio);
     if (cells.capacity == 0) return std::format("{}.{}.{}", spec.def->name, seg, spec.ratio);
@@ -2464,6 +2515,16 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
 
   std::map<std::string, ir::TensorId, std::less<>> sides;
   std::map<std::pair<std::int32_t, std::size_t>, ir::TensorId> shared_index_ids;
+  decltype(shared_index_ids) shared_candidates;
+  const auto lookup_rows = [&](const auto& table, std::int32_t layer, std::size_t segment) {
+    const auto it = table.find({layer, segment});
+    if (it == table.end()) return ir::TensorId{};
+    const auto d = sb.b().tensor(it->second);
+    const auto rows = ctx.segments()[segment].rows;
+    if (d.ne(1) < rows) return ir::TensorId{};
+    if (d.ne(1) == rows) return it->second;
+    return sb.b().View(it->second, ir::ShapeOf({d.ne(0), rows}), d.nb, (d.ne(1) - rows) * d.nb[1]);
+  };
   struct Flow {
     ir::TensorId stream{};
     ir::TensorId residual{};
@@ -2532,8 +2593,15 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                                  ir::TensorId ids) { shared_index_ids[{layer, segment}] = ids; },
         .shared_index_ids =
             [&](std::int32_t layer, std::size_t segment) {
-              const auto it = shared_index_ids.find({layer, segment});
-              return it == shared_index_ids.end() ? ir::TensorId{} : it->second;
+              return lookup_rows(shared_index_ids, layer, segment);
+            },
+        .publish_candidates =
+            [&](std::int32_t layer, std::size_t segment, ir::TensorId mask) {
+              shared_candidates[{layer, segment}] = mask;
+            },
+        .shared_candidates =
+            [&](std::int32_t layer, std::size_t segment) {
+              return lookup_rows(shared_candidates, layer, segment);
             },
         .side = side,
         .carry_needed = carry_needed};
@@ -2812,9 +2880,77 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
     }
   }
+  if (options.yoco_keep_rows == 0) return Refused("YOCO keep count must be positive");
+  std::vector<std::uint64_t> live;
+  std::optional<std::pair<std::size_t, std::uint32_t>> query_cut;
+  const bool gathers = !instances->output || !instances->output->def->gathers ||
+                       instances->output->def->gathers(*instances->output);
+  if (options.narrow && head && gathers && !options.snapshot_boundary && !row_final_tap &&
+      !instances->layers.empty() &&
+      std::ranges::any_of(instances->layers.back(),
+                          [](const Instance& in) {
+                            return in.def->kind == "attention.mqa" &&
+                                   in.params.Int("kv_source_layer") >= 0;
+                          }) &&
+      shape.phase == planner::Phase::kPrefill && !shape.row_invariant &&
+      shape.segments.size() == 1 && !has_embeds && !shape.segments.front().packed &&
+      !shape.segments.front().decision && !shape.segments.front().spans && injections->empty() &&
+      ctx.outputs() < ctx.rows()) {
+    live = StageYocoRowLiveness(self,
+                                {.chunk_rows = ctx.rows(),
+                                 .total_prompt_rows = ctx.rows(),
+                                 .requested_outputs = ctx.outputs()},
+                                {})
+               .row_count;
+    // Only cut a suffix of shared-compressor layers. Any independent state
+    // writer or all-row tap is a barrier for it and every earlier layer.
+    std::uint64_t required = ctx.outputs();
+    for (std::size_t l = live.size(); l-- > 0;) {
+      bool consumer = false;
+      bool source = false;
+      std::uint64_t window = 0;
+      bool barrier = layer_tap(l);
+      for (const auto& in : instances->layers[l]) {
+        if (in.def->kind == "attention.mqa") {
+          barrier |= consumer || source;
+          const auto owner = in.params.Int("kv_source_layer");
+          consumer = owner >= 0 && std::cmp_less(owner, l) && in.params.Int("ratio") > 0 &&
+                     in.params.Name("cache") != "injected";
+          source = std::cmp_equal(owner, l) &&
+                   std::cmp_equal(in.params.Int("candidate_source_layer"), l) &&
+                   in.params.Int("ratio") == 1;
+          window = static_cast<std::uint64_t>(in.params.Int("window"));
+          barrier |= !consumer && !source;
+          // A following decode must find its entire preceding window.
+          required = std::max(required, static_cast<std::uint64_t>(in.params.Int("window") - 1));
+        } else if (!RowLocal(in) || in.def->side_count ||
+                   (in.def->side_input && !in.def->side_input(in).empty()) || in.def->state)
+          barrier = true;
+      }
+      if (source && !barrier && required < ctx.rows()) {
+        auto keep = std::min<std::uint64_t>(ctx.rows(), required + window - 1);
+        if (options.yoco_keep_rows)
+          keep = std::max(required, std::min<std::uint64_t>(keep, *options.yoco_keep_rows));
+        if (keep < ctx.rows()) query_cut = std::pair{l, static_cast<std::uint32_t>(keep)};
+      }
+      if (barrier || !consumer) required = ctx.rows();
+      if (options.yoco_keep_rows)
+        live[l] = std::min<std::uint64_t>(live[l], *options.yoco_keep_rows);
+      live[l] = required = std::max(required, live[l]);
+    }
+  }
   bool narrowed = false;
   bool preserve_shortcut_carry = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
+    if (!live.empty() && live[l] < ctx.rows()) {
+      sb.b().SetComponent(kFrameworkComponent);
+      sb.b().SetJoined();
+      for (auto* id :
+           {&flow.stream, &flow.residual, &flow.pre_mix, &flow.image_mask, &flow.carry}) {
+        if (id->valid()) *id = SliceTailRows(sb.b(), *id, ctx.segments(), live[l], false);
+      }
+      ctx.KeepSuffix(static_cast<std::uint32_t>(live[l]));
+    }
     const bool next_layer_reads_shortcut =
         (l + 1 < instances->layers.size()) &&
         std::ranges::any_of(instances->layers[l + 1], [](const Instance& cand) {
@@ -2856,8 +2992,18 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       carry_needed = next_layer_reads_shortcut ||
                      std::any_of(needed[l].begin() + static_cast<std::ptrdiff_t>(c) + 1,
                                  needed[l].end(), [](bool b) { return b; });
+      const bool cut = query_cut && query_cut->first == l && in.def->kind == "attention.mqa";
+      if (cut) {
+        ctx.SetQueryRows(query_cut->second);
+        for (auto* id :
+             {&flow.residual, &flow.carry, &flow.carry2, &flow.pre_mix, &flow.image_mask}) {
+          if (id->valid())
+            *id = SliceTailRows(sb.b(), *id, ctx.segments(), query_cut->second, false);
+        }
+      }
       auto out = emit(in, flow, state, st ? st->contract.tensors.size() : 0, needed[l][c], narrow,
                       narrowed);
+      if (cut) ctx.SetQueryRows(0);
       if (!out) {
         return Refused(std::format("layer {} {}: {}", l, in.def->kind, out.error()));
       }
@@ -4301,6 +4447,47 @@ std::vector<std::uint8_t> SelectCandidateBlocks(std::span<const float> logits,
     for (std::uint64_t i = start; i < end; ++i) keep[i] = 1;
   }
   return keep;
+}
+
+YocoRowLiveness StageYocoRowLiveness(const spec::Stage& stage, const YocoChunkQuery& query,
+                                     std::span<const std::uint32_t> dspark_tap_layers) {
+  std::vector<YocoLayerInfo> info(stage.layers.size());
+  for (std::size_t l = 0; l < stage.layers.size(); ++l) {
+    YocoLayerInfo li;
+    li.is_dspark_tap = std::ranges::contains(dspark_tap_layers, static_cast<std::uint32_t>(l));
+    for (const auto& c : stage.layers[l].components) {
+      if (c.kind != "attention.mqa") continue;
+      if (const spec::Param* p = c.Find("window"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) {
+          li.sliding_window = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const spec::Param* p = c.Find("ratio"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v >= 0) {
+          li.compress_ratio = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const spec::Param* p = c.Find("kv_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.kv_source_layer = static_cast<std::int32_t>(*v);
+          li.is_kv_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+      if (const spec::Param* p = c.Find("index_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.index_source_layer = static_cast<std::int32_t>(*v);
+          li.is_index_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+      if (const spec::Param* p = c.Find("candidate_source_layer"); p != nullptr) {
+        if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr) {
+          li.is_candidate_source = (*v >= 0 && std::cmp_equal(*v, l));
+        }
+      }
+    }
+    info[l] = li;
+  }
+  return ComputeYocoRowLiveness(info, query);
 }
 
 YocoRowLiveness ComputeYocoRowLiveness(std::span<const YocoLayerInfo> layers,

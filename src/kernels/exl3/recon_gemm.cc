@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -122,15 +123,19 @@ std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult
 
 }  // namespace
 
-// The heuristic's algorithm for each unpinned GEMM a plan has checked or run.
-// One entry per distinct (m, k, n, ldc, output, SMs, per-operand alignments,
-// workspace): bounded by the shapes the bound plans hold (m at most kMaxRows),
-// about 100 bytes each, with no count cap.
+// Callers retain descriptors through submission, even after eviction.
+// Include the pin and every input to heuristic selection, never raw addresses.
 struct ReconGemm::Heuristics {
   using Key = std::tuple<int, int, int, int, int, int, std::uint32_t, std::uint32_t, std::uint32_t,
-                         std::uint64_t>;
+                         std::uint64_t, decltype(LtAlgorithm::config)>;
   std::mutex mutex;
-  std::map<Key, cublasLtMatmulAlgo_t> chosen;
+  static constexpr std::size_t kCapacity = 4096;
+  struct Entry {
+    std::shared_ptr<const Prepared> prepared;
+    std::list<Key>::iterator position;
+  };
+  std::list<Key> recent;
+  std::map<Key, Entry> chosen;
 };
 
 ReconGemm::ReconGemm(cublasLtContext* handle, std::unique_ptr<Heuristics> heuristics)
@@ -157,7 +162,10 @@ std::expected<std::unique_ptr<ReconGemm>, KernelFailure> ReconGemm::Create() {
   return std::unique_ptr<ReconGemm>(new ReconGemm(handle, std::make_unique<Heuristics>()));
 }
 
-ReconGemm::~ReconGemm() { (void)cublasLtDestroy(handle_); }
+ReconGemm::~ReconGemm() {
+  heuristics_.reset();
+  (void)cublasLtDestroy(handle_);
+}
 
 // The GEMM's descriptors and its pinned algorithm, checked by cuBLASLt.
 struct ReconGemm::Prepared {
@@ -165,7 +173,7 @@ struct ReconGemm::Prepared {
   cublasLtMatmulAlgo_t algo{};
 };
 
-std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Prepare(
+std::expected<std::shared_ptr<const ReconGemm::Prepared>, KernelFailure> ReconGemm::Prepare(
     const ReconGemmOperands& o, const LtAlgorithm& algorithm, int sm_count) const {
   if (auto checked = CheckReconGemm(o); !checked) {
     return std::unexpected(checked.error());
@@ -183,7 +191,37 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
         algorithm.output == Output::kF32 ? "HSS" : "HSH", o.m, o.k, o.n, o.ldc,
         o.output == Output::kF32 ? "HSS" : "HSH"));
   }
-  auto prepared = std::make_unique<Prepared>();
+  const std::uint32_t align_a = OperandAlignment(o.w);
+  const std::uint32_t align_b = OperandAlignment(o.x);
+  const std::uint32_t align_d = OperandAlignment(o.y);
+  const Heuristics::Key key{o.m,
+                            o.k,
+                            o.n,
+                            o.ldc,
+                            static_cast<int>(o.output),
+                            sm_count,
+                            align_a,
+                            align_b,
+                            align_d,
+                            o.workspace_bytes,
+                            algorithm.config};
+  const std::scoped_lock lock(heuristics_->mutex);
+  if (const auto found = heuristics_->chosen.find(key); found != heuristics_->chosen.end()) {
+    auto& recent = heuristics_->recent;
+    recent.splice(recent.begin(), recent, found->second.position);
+    return found->second.prepared;
+  }
+  auto prepared = std::make_shared<Prepared>();
+  const auto publish = [&]() -> std::shared_ptr<const Prepared> {
+    auto& cache = *heuristics_;
+    if (cache.chosen.size() == Heuristics::kCapacity) {
+      cache.chosen.erase(cache.recent.back());
+      cache.recent.pop_back();
+    }
+    cache.recent.push_front(key);
+    cache.chosen.emplace(key, Heuristics::Entry{prepared, cache.recent.begin()});
+    return prepared;
+  };
   Descriptors& descriptors = prepared->descriptors;
   const cudaDataType_t out_type = o.output == Output::kF32 ? CUDA_R_32F : CUDA_R_16F;
   cublasStatus_t status =
@@ -219,18 +257,6 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
     // cuBLASLt assumes 256-byte operands unless told otherwise and never sees
     // the addresses; pass each operand's own alignment (clamped to [16, 256])
     // so 256B-aligned A/B in scratch are not downgraded when only D is 16B/64B.
-    const std::uint32_t align_a = OperandAlignment(o.w);
-    const std::uint32_t align_b = OperandAlignment(o.x);
-    const std::uint32_t align_d = OperandAlignment(o.y);
-    const Heuristics::Key key{o.m,      o.k,     o.n,     o.ldc,   static_cast<int>(o.output),
-                              sm_count, align_a, align_b, align_d, o.workspace_bytes};
-    {
-      const std::scoped_lock lock(heuristics_->mutex);
-      if (const auto found = heuristics_->chosen.find(key); found != heuristics_->chosen.end()) {
-        algo = found->second;
-        return prepared;
-      }
-    }
     cublasLtMatmulPreference_t pref = nullptr;
     status = cublasLtMatmulPreferenceCreate(&pref);
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -272,9 +298,7 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
       return Rejected("cuBLASLt found no heuristic algorithm within the workspace for this GEMM");
     }
     algo = heuristics[pick].algo;
-    const std::scoped_lock lock(heuristics_->mutex);
-    heuristics_->chosen.emplace(key, algo);
-    return prepared;
+    return publish();
   }
   const std::uint64_t algo_id = algorithm.config[0];
   if (algo_id > INT32_MAX) {
@@ -309,7 +333,7 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
     return Rejected(std::format("the pinned algorithm needs {} bytes of workspace; none is given",
                                 checked.workspaceSize));
   }
-  return prepared;
+  return publish();
 }
 
 std::expected<void, KernelFailure> ReconGemm::Check(const ReconGemmOperands& operands,

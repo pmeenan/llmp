@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Added optional per-model `yoco_keep_rows` for approximate YOCO prompt
+truncation (minor configuration addition). Exact pruning remains the default.
+
 Added the optional, disabled-by-default `[dev_pair]` configuration for M4
 development on a trusted direct link (unencrypted control protocol).
 

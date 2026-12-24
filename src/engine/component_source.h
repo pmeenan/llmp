@@ -110,6 +110,8 @@ struct ComponentSourceOptions {
   // encoder states so, D-129); its plans' key and execution identity name
   // it.
   bool windowed_spans = false;
+  // Alias-specific approximate prefill. Absent keeps exact windows.
+  std::optional<std::uint32_t> yoco_keep_rows{};
   // Route embedding.token through kSideRows when its table is row-paged off GPU.
   bool paged_embedding = false;
   // The architecture's mapping, whose default policy for the source's

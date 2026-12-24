@@ -1708,6 +1708,169 @@ TEST(ComponentsTest, ChannelNormRefusesInvalidParametersAndWeightShapes) {
   EXPECT_FALSE(MakeInstance(C("norm.channel", {}), wide, Site::kLayer, 0, 1));
 }
 
+TEST(ComponentsTest, YocoSuffixPreservesLogitsAndScores) {
+  spec::Stage stage{.name = "target", .context = 256};
+  stage.stream.width = 8;
+  stage.embedding = C("embedding.token", {});
+  stage.embedding->weights = {{.role = "table", .tensor = "tokens"}};
+  stage.heads.output = C("head.linear", {});
+  stage.heads.output->weights = {{.role = "weight", .tensor = "tokens"}};
+  std::vector<spec::SourceTensor> tensors{
+      {.name = "tokens", .format = Matrix(Encoding::kF32, 8, 16)}};
+  // The V4.1 consumer stack with small widths and windows. The input to
+  // layer 20 comes directly from the embedding in this fixture.
+  stage.layers.resize(20);
+  for (std::uint32_t l = 20; l < 40; ++l) {
+    auto mqa = C("attention.mqa", {P("placement", N("pre")),
+                                   P("eps", R(1e-6)),
+                                   P("heads", I(2)),
+                                   P("head_dim", I(4)),
+                                   P("rope_dims", I(2)),
+                                   P("q_rank", I(4)),
+                                   P("o_rank", I(4)),
+                                   P("o_groups", I(1)),
+                                   P("window", I(4)),
+                                   P("rope_base", R(10000)),
+                                   P("ratio", I(1)),
+                                   P("no_ape", true),
+                                   P("indexer", true),
+                                   P("indexer_hadamard", false),
+                                   P("indexer_heads", I(2)),
+                                   P("index_dim", I(4)),
+                                   P("top_k", I(2)),
+                                   P("kv_source_layer", I(20)),
+                                   P("index_source_layer", I(l - l % 4)),
+                                   P("candidate_source_layer", I(20)),
+                                   P("candidate_topk_blocks", I(1)),
+                                   P("candidate_block_size", I(4)),
+                                   P("cache", N("ring"))});
+    auto in = MakeInstance(mqa, {.width = 8, .context = 256, .streams = 1}, Site::kLayer, l, 0);
+    ASSERT_TRUE(in) << in.error();
+    auto roles = in->def->shapes(*in);
+    ASSERT_TRUE(roles) << roles.error();
+    for (const auto& r : *roles) {
+      const std::string role(in->def->roles[r.role].name);
+      const auto name = std::format("l{}.{}", l, role);
+      tensors.push_back(
+          {.name = name, .format = ir::Dense(Encoding::kF32, {.ne = r.ne, .rank = r.rank})});
+      mqa.weights.push_back({.role = role, .tensor = name});
+    }
+    std::ranges::sort(mqa.weights, {}, &spec::WeightBinding::role);
+    stage.layers.push_back({.components = {mqa}});
+  }
+  std::ranges::sort(tensors, {}, &spec::SourceTensor::name);
+  spec::ModelSpec model_spec{.stages = {stage}};
+  auto layout = StageLayoutUniform(model_spec, 0, 256, 96, kExtent);
+  ASSERT_TRUE(layout) << layout.error();
+  planner::StepShape shape{.segments = {Seg(0, 96, 0, 256, 2)}};
+  using Cache = std::map<std::size_t, std::vector<float>>;
+  Cache full_cache, exact_cache, approx_cache;
+  auto run = [&](StepOptions options, std::vector<std::uint64_t> expected,
+                 std::vector<float>& result, Cache& cache) {
+    auto step = BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout}, options);
+    ASSERT_TRUE(step) << step.error();
+    std::vector<std::uint64_t> widths;
+    for (const auto& node : step->graph.nodes())
+      if (node.key.op == ir::Op::kIndexScore || node.key.op == ir::Op::kRoundedIndexScore)
+        widths.push_back(step->graph.tensor(node.src[0]).ne(2));
+    EXPECT_EQ(widths, expected);
+    auto exec = ref::Executor::Create(step->graph);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    std::mt19937 rng(1729);
+    for (const auto& w : step->weights) {
+      std::vector<float> values(ir::Elements(step->graph.tensor(w.tensor).shape()));
+      for (float& x : values) x = std::uniform_real_distribution<float>(-0.5F, 0.5F)(rng);
+      ASSERT_TRUE(exec->BindValues(w.tensor, values));
+    }
+    for (const auto& state : step->state) {
+      auto& values = cache[state.item];
+      values.resize(ir::Elements(step->graph.tensor(state.tensor).shape()));
+      ASSERT_TRUE(exec->BindValues(state.tensor, values));
+    }
+    std::vector<std::int32_t> tokens(shape.segments.front().rows);
+    for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>(i % 16);
+    for (const auto& input : step->inputs) {
+      auto values = InputValues(input, shape, tokens);
+      ASSERT_TRUE(values) << values.error();
+      ASSERT_TRUE(exec->BindInts(input.tensor, *values));
+    }
+    auto ran = exec->Run();
+    ASSERT_TRUE(ran) << ran.error().detail;
+    auto logits = exec->Values(step->logits);
+    ASSERT_TRUE(logits);
+    result = *logits;
+    for (const auto& state : step->state) {
+      auto values = exec->Values(state.tensor);
+      ASSERT_TRUE(values);
+      cache[state.item] = *values;
+    }
+    // At position 92 only cell 92 in the forced last block is visible.
+    // Neither the next indexer nor consumers of its IDs may revive a second cell.
+    if (!shape.segments.front().past && options.snapshot_boundary) {
+      unsigned attention = 0;
+      for (const auto& node : step->graph.nodes()) {
+        if (node.key.op != ir::Op::kAttention || ++attention < 5) continue;
+        const auto mask = node.src[3];
+        const auto stride = step->graph.tensor(mask).ne(0);
+        auto values = exec->Values(mask);
+        ASSERT_TRUE(values);
+        const auto bank = std::span(*values).subspan(93 * stride - 256, 256);
+        EXPECT_EQ(bank[92], 0.0F);
+        EXPECT_EQ(std::ranges::count(bank, 0.0F), 1);
+      }
+      EXPECT_EQ(attention, 20U);
+    }
+  };
+  std::vector<float> full, exact, approx;
+  run({.snapshot_boundary = true}, {96, 96, 96, 96, 96}, full, full_cache);
+  run({}, {80, 65, 49, 33, 17}, exact, exact_cache);
+  ASSERT_EQ(exact.size(), 32U);
+  EXPECT_EQ(exact, full);
+  run({.yoco_keep_rows = 4}, {4, 4, 4, 4, 4}, approx, approx_cache);
+  EXPECT_EQ(approx.size(), full.size());
+  Cache rounded_cache;
+  std::vector<float> rounded;
+  StepOptions rounded_options{.snapshot_boundary = true};
+  rounded_options.rounded_index_mask = true;
+  run(rounded_options, {96, 96, 96, 96, 96}, rounded, rounded_cache);
+  shape.segments.front() = Seg(0, 96, 96, 256, 2);
+  run({.snapshot_boundary = true}, {96, 96, 96, 96, 96}, full, full_cache);
+  run({}, {80, 65, 49, 33, 17}, exact, exact_cache);
+  EXPECT_EQ(exact, full);
+  shape = {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 192, 256, 1)}};
+  run({.snapshot_boundary = true}, {1, 1, 1, 1, 1}, full, full_cache);
+  run({}, {1, 1, 1, 1, 1}, exact, exact_cache);
+  EXPECT_EQ(exact, full);
+  shape = {.segments = {Seg(0, 96, 0, 256, 2)}};
+  const planner::StepShape scored{.phase = planner::Phase::kScore,
+                                  .segments = {Seg(0, 32, 0, 256, 32)}};
+  auto scores = BuildStep(model_spec, 0, scored, {.tensors = tensors, .state = &*layout},
+                          {.yoco_keep_rows = 4});
+  ASSERT_TRUE(scores) << scores.error();
+  EXPECT_EQ(scores->graph.tensor(scores->logits).ne(1), 32U);
+  // A drafter's per-row tap forces the layer and all predecessors to run
+  // at full width, even when the approximate cap was requested.
+  model_spec.stages[0].taps.push_back({.name = "hidden", .layer = 39});
+  spec::Stage draft{.name = "draft", .role = spec::StageRole::kDrafter, .context = 256};
+  draft.stream.width = 8;
+  draft.layers.resize(1);
+  draft.embedding =
+      C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("hidden")), P("joined", true)});
+  draft.reads.push_back({.stage = "target", .name = "hidden"});
+  model_spec.stages.push_back(draft);
+  auto draft_layout = StageLayoutUniform(model_spec, 1, 256, 96, kExtent);
+  ASSERT_TRUE(draft_layout) << draft_layout.error();
+  const std::array<const model::StateLayoutDerived*, 2> layouts{&*layout, &*draft_layout};
+  auto tapped =
+      BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout, .stages = layouts},
+                {.yoco_keep_rows = 4});
+  ASSERT_TRUE(tapped) << tapped.error();
+  EXPECT_TRUE(std::ranges::any_of(tapped->state, &StepState::tap));
+  for (const auto& node : tapped->graph.nodes()) {
+    if (node.key.op == ir::Op::kIndexScore) EXPECT_EQ(tapped->graph.tensor(node.src[0]).ne(2), 96U);
+  }
+}
+
 TEST(ComponentsTest, ChannelNormBuildsInACompleteStatelessSpec) {
   spec::Stage stage{.name = "target", .context = 256};
   stage.stream.width = 2;

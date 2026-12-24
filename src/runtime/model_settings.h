@@ -207,6 +207,7 @@ struct ArtifactFacts {
     std::uint64_t moe_hidden_x_used = 0;
     std::uint64_t attn_width = 0;
     std::uint64_t max_mask_plane_bytes = 2;
+    std::uint64_t selection_row_bytes = 0;
   };
   PrefillGeometry prefill_geometry{};
   // Whether the target's or the drafter's artifact holds FP4 (MXFP4 or
@@ -307,7 +308,7 @@ using StartupArtifactFunder =
 // Analytical prefill workspace/scratch bound for `chunk_rows` at `context` on
 // `spec`'s target stage (overflow-safe, saturates to UINT64_MAX).
 std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t context,
-                                  std::uint32_t chunk_rows);
+                                  std::uint32_t chunk_rows, bool rounded_selection = true);
 
 // Dynamically derives the prompt prefill chunk size from `spec`, `context`,
 // `free_workspace_budget` (0 = unbounded), and `l2_cache_bytes` (0 = unknown),
@@ -435,6 +436,7 @@ struct ModelSettings {
       "declared FP8 activations (W8A8) where the checkpoint declares them"};
   Setting<std::uint32_t> context;
   Setting<bool> speculation;
+  Setting<std::uint32_t> yoco_keep_rows{0, SettingSource::kFallback, "exact prompt windows"};
   Setting<std::uint32_t> prefill_chunk;  // before the model caps it at its context
   Setting<std::uint32_t> max_slots;
   Setting<std::uint32_t> prefill_floor_tok_s;

@@ -91,6 +91,7 @@ std::string MeasuredWith(const ModelSettings& s) {
       s.speculation.value, s.draft_rows.value, s.prefill_chunk.value, s.max_slots.value, form(),
       s.prefill_chunk.source == SettingSource::kOverride,
       s.max_slots.source == SettingSource::kOverride, s.context.value);
+  if (s.yoco_keep_rows.value) measured += std::format(" yoco_keep_rows={}", s.yoco_keep_rows.value);
   if (SupportsWaveCosts(s)) {
     measured += " wave_costs=[";
     for (std::size_t i = 0; i < s.wave_costs.value.size(); ++i) {

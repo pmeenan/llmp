@@ -400,6 +400,9 @@ struct Fragment {
   std::function<void(std::int32_t layer, std::size_t segment, ir::TensorId ids)>
       publish_index_ids{};
   std::function<ir::TensorId(std::int32_t layer, std::size_t segment)> shared_index_ids{};
+  // Additive [blocks, rows] block mask shared by later independent indexers.
+  std::function<void(std::int32_t, std::size_t, ir::TensorId)> publish_candidates{};
+  std::function<ir::TensorId(std::int32_t, std::size_t)> shared_candidates{};
   // The stage's side inputs by name (made after the embedding, in name
   // order); invalid for a name the stage has not.
   std::function<ir::TensorId(std::string_view name)> side{};
@@ -486,6 +489,9 @@ struct RefIO {
   std::function<const std::vector<std::vector<std::int32_t>>*(std::int32_t layer,
                                                               std::size_t segment)>
       shared_index_ids{};
+  using Candidates = std::vector<std::vector<std::uint8_t>>;
+  std::function<void(std::int32_t, std::size_t, const Candidates&)> publish_candidates{};
+  std::function<const Candidates*(std::int32_t, std::size_t)> shared_candidates{};
   std::vector<double> side{};
   std::vector<std::int64_t> side_rows{};
   // A side input of integers (a token-hash side input's expert ids,
@@ -556,6 +562,8 @@ struct MaskUse {
   // Unoptimized selection's additional plane; 0 when none. Rounded selected
   // masks replace it, as declared by the same component's lowering option.
   std::uint8_t selection_bytes = 0;
+  // Rounded selection fuses away the score plane only through this width.
+  std::uint32_t rounded_fusion_limit = UINT32_MAX;
   std::uint32_t selection_above = 0;  // selection exists only above these read cells
 };
 

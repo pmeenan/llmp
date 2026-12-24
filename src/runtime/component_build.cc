@@ -464,7 +464,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
     const ja::Artifact& artifact, const ja::Artifact* drafter,
     const Setting<std::string>& fp4_activation_encoding,
-    const Setting<std::string>& fp8_activation_encoding,
+    const Setting<std::string>& fp8_activation_encoding, std::uint32_t yoco_keep_rows,
     std::span<const engine::RunnerConfig::RowTable> paged_rows) {
   // The target's policy: a harness's matched recipe or the rule admission
   // chose (AdmittedPolicy); where it chose none
@@ -652,6 +652,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
          .windowed_spans = stage == 0 && options.injected_prompts && options.windowed_spans,
+         .yoco_keep_rows =
+             stage == 0 && yoco_keep_rows != 0 ? std::optional{yoco_keep_rows} : std::nullopt,
          .paged_embedding = paged_embedding,
          .mapping = stage == 0 ? nullptr : drafter_mapping,
          .policy_context = {hold.sources.at(artifact_index).architecture,
@@ -1288,7 +1290,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         }
         committed = AddSat(committed, kAdaptiveSafeHeadroomBytes);
         const std::uint64_t scratch_need =
-            PrefillScratchBound(hold->spec, settings.context.value, candidate_chunk);
+            PrefillScratchBound(hold->spec, settings.context.value, candidate_chunk, indexed_masks);
         if (avail_budget > committed && scratch_need <= avail_budget - committed) {
           wanted_chunk = candidate_chunk;
         }
@@ -1874,7 +1876,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto sealed = SealComponentSources(
         *hold, options, composition, forced, speculate, drafter_mapping, *bound, slots, context,
         execution_domain, *artifact, drafter ? &*drafter : nullptr,
-        settings.fp4_activation_encoding, settings.fp8_activation_encoding, stored_bindings->rows);
+        settings.fp4_activation_encoding, settings.fp8_activation_encoding,
+        settings.yoco_keep_rows.value, stored_bindings->rows);
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;

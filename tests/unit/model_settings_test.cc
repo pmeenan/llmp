@@ -454,6 +454,15 @@ TEST(ModelSettings, DflashCompositionResolvesSettingsAndCapabilities) {
   EXPECT_EQ(plain->bound_spec, facts.target_spec);
 }
 
+TEST(ModelSettings, ApproximateYocoIsAnAliasOverride) {
+  auto entry = Model("compact");
+  EXPECT_EQ(Resolved(entry, Facts("deepseek4")).yoco_keep_rows.value, 0U);
+  entry.overrides["yoco_keep_rows"] = std::int64_t{140};
+  const auto resolved = Resolved(entry, Facts("deepseek4"));
+  EXPECT_EQ(resolved.yoco_keep_rows.value, 140U);
+  EXPECT_EQ(resolved.yoco_keep_rows.source, SettingSource::kOverride);
+}
+
 TEST(ModelSettings, FallbacksWhenTheArtifactSaysNothing) {
   const ModelSettings s = Resolved(Model("ds"), Facts("deepseek4"));
   EXPECT_EQ(s.context.value, 262144U);
@@ -2311,6 +2320,40 @@ TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
   sp::Canonicalize(ds_attn);
   EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_attn, 1048576, 0), 512U);
   EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_attn, 524288, 0), 1024U);
+
+  // Rounded selection saves the F32 score plane only through the block budget.
+  sp::Stage indexed{.name = "target", .context = 262144};
+  indexed.stream.width = 8;
+  sp::ComponentRef mqa{.kind = "attention.mqa",
+                       .params = {{"placement", std::string("none")},
+                                  {"eps", 1e-6},
+                                  {"heads", std::int64_t{2}},
+                                  {"head_dim", std::int64_t{4}},
+                                  {"rope_dims", std::int64_t{2}},
+                                  {"rope_base", 10000.0},
+                                  {"q_rank", std::int64_t{4}},
+                                  {"o_rank", std::int64_t{4}},
+                                  {"o_groups", std::int64_t{1}},
+                                  {"window", std::int64_t{4}},
+                                  {"ratio", std::int64_t{1}},
+                                  {"indexer", true},
+                                  {"no_ape", true},
+                                  {"indexer_heads", std::int64_t{2}},
+                                  {"index_dim", std::int64_t{4}},
+                                  {"top_k", std::int64_t{2}},
+                                  {"candidate_source_layer", std::int64_t{0}},
+                                  {"candidate_topk_blocks", std::int64_t{2048}},
+                                  {"candidate_block_size", std::int64_t{8}}}};
+  indexed.layers.push_back({.components = {mqa}});
+  sp::ModelSpec hierarchical{.stages = {indexed}};
+  sp::Canonicalize(hierarchical);
+  const auto scratch = [&](std::uint32_t context, bool rounded) {
+    return llmp::runtime::PrefillScratchBound(hierarchical, context, 1024, rounded);
+  };
+  // The estimate includes 25% headroom on the additional plane.
+  EXPECT_EQ(scratch(16384, false) - scratch(16384, true), 5ULL * 16384 * 1024);
+  EXPECT_EQ(scratch(262144, true), scratch(262144, false));
+  EXPECT_GT(scratch(262144, true), 6ULL * 262144 * 1024);
 
   // Context smaller than chunk_sat -> floored to power-of-2 <= context.
   EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_moe, 3000, 0), 2048U);

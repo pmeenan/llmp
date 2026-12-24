@@ -201,6 +201,13 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
     patterns.Update(std::format("vocabulary:{};", source->o_.vocabulary));
     key.patterns = patterns.Finish();
   }
+  if (source->o_.yoco_keep_rows) {
+    if (*source->o_.yoco_keep_rows == 0) return std::unexpected("YOCO keep count must be positive");
+    base::Sha256 patterns;
+    patterns.Update(std::as_bytes(std::span(key.patterns)));
+    patterns.Update(std::format("yoco-keep-rows:{};", *source->o_.yoco_keep_rows));
+    key.patterns = patterns.Finish();
+  }
   if (source->o_.windowed_spans) {
     // Spans on windowed masks only plan other graphs.
     base::Sha256 patterns;
@@ -372,6 +379,8 @@ ComponentStepSource::SealExecution(std::span<ComponentStepSource* const> stages)
     hash.Update(
         std::format("{}:{}:{};", stage->o_.stage, stage->o_.slots, stage->o_.require_capture));
     if (stage->o_.vocabulary != 0) hash.Update(std::format("vocabulary:{};", stage->o_.vocabulary));
+    if (stage->o_.yoco_keep_rows)
+      hash.Update(std::format("yoco-keep-rows:{};", *stage->o_.yoco_keep_rows));
     if (stage->o_.windowed_spans) hash.Update("windowed-spans;");
     if (stage->o_.paged_embedding) hash.Update("paged-embedding;");
   }
@@ -789,6 +798,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                   : components::BuildStep(
                         *o_.spec, o_.stage, shape, o_.bindings,
                         {.narrow = !planner::Disabled(policy_, "narrow_final"),
+                         .yoco_keep_rows = o_.yoco_keep_rows,
                          .vocabulary = o_.vocabulary,
                          .windowed_spans = o_.windowed_spans,
                          .paged_embedding = o_.paged_embedding,
