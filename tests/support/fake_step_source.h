@@ -196,6 +196,7 @@ struct FakeSourceOptions {
   bool features = false;
   // Verify saves each row's fixed-state hash; a generated commit restores its kept last row.
   bool commits = false;
+  bool replicated_draft = false;
   // Input slots added to every program (their address and bytes set by the
   // fake: bytes from the slot's `bytes`), and what the last run staged in
   // each.

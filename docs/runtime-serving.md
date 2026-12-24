@@ -4566,8 +4566,12 @@ Each plain prefill or decode phase carries token IDs, position and segment
 information, a digest of the collective schedule and a session-scoped wire
 counter. Only the output owner reads back logits or greedy token IDs.
 Rank 0 releases its result after a matching follower completion and a
-healthy link check. Speculative steps, device sampling and mixed-origin
-batches are outside this development path.
+healthy link check. Readiness compares the drafter identity and composition.
+A draft runs on both ranks, with a local plan for replicated weights.
+Verify rows remain tentative until rank 0 sends the transaction and accepted
+prefix length for each slot. Both ranks settle state before output, and the
+follower appends only accepted input rows. Device sampling and mixed-origin
+batches remain outside this development path.
 
 Conversation spill identifies each rank's state by the common model and
 assignment, slot, cursor and token history. The follower retains the input
@@ -4594,10 +4598,11 @@ succeeded in the same session. On every abort both ranks checked catalog
 invariants, unchanged occupancy by class, zero held bytes and no remaining
 activation lease or scheduler hold.
 
-The control protocol uses the following framing. `llmp-dev-pair/2` frames have a big-endian 32-bit
+The control protocol uses the following framing. `llmp-dev-pair/3` frames have a big-endian 32-bit
 payload length, a one-byte variant tag and at most 4 MiB including that tag.
 Paired steps verify the SHA-256 digest of each batch's ordered token histories
-through the submitted cursors. Only live continuations and coordinated restores
+through the submitted cursors (the committed target cursor during drafts).
+Only live continuations and coordinated restores
 can reuse state. Regeneration and other prefix hits prefill from the start.
 Prompt scoring returns HTTP 400 before activation. A refused phase returns
 HTTP 503 for that request. Both ranks release or restore state after Go.

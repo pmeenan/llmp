@@ -29,6 +29,7 @@ Service::~Service() {
       if (item->llm()) {
         auto& model = static_cast<Llm&>(*item);
         model.runner().SetStepCoordinator({});
+        model.runner().SetStateCoordinator({});
         model.SetPairStore({}, 0, {});
       }
   (void)Shutdown();
@@ -43,6 +44,14 @@ Status Service::Open() {
     if (!item->llm()) return std::unexpected("pair requires a text model");
     auto& m = static_cast<Llm&>(*item);
     if (config_.rank == 0 && hooks_.collective) {
+      m.runner().SetStateCoordinator([this, &m](engine::ModelRunner::StateAction action,
+                                                std::span<const std::uint32_t> ids,
+                                                std::uint32_t keep) -> Status {
+        if (!active() || server_.resident() != &m) return std::unexpected("paired model inactive");
+        auto result = hooks_.CoordinateState(*root_, sequence_, action, ids, keep);
+        if (!root_->pair_ready()) ready_ = false;
+        return result;
+      });
       m.runner().SetStepCoordinator(
           [this, &m](const engine::StepRequest& request) -> engine::ModelRunner::StepResult {
             if (!active() || server_.resident() != &m)
@@ -57,21 +66,39 @@ Status Service::Open() {
         summary->partition->world_size != 2)
       return std::unexpected("missing or mismatched rank artifact");
     auto& p = *summary->partition;
+    std::string composition = std::format("spec={}:rows={}:stages={}", m.speculative(),
+                                          m.drafter_verify_rows(), m.runner().slots().stages());
+    if (m.speculative() || m.paired_drafter())
+      composition += std::format(":depth={}:vocab={}:exact={}", m.settings().draft_rows.value,
+                                 m.settings().draft_vocab.value, m.settings().exact_verify.value);
+    if (m.paired_drafter()) {
+      auto d = ShallowCheckArtifact(server_.roles_.installed / *m.paired_drafter());
+      if (!d) return std::unexpected("missing paired drafter");
+      if (d->partition) {
+        if (d->partition->rank != config_.rank || d->partition->world_size != 2)
+          return std::unexpected("mismatched drafter rank");
+        composition +=
+            ":partition:" + d->partition->base_model_id + ":" + d->partition->assignment_sha256;
+      } else
+        composition += ":replicated:" + *m.paired_drafter();
+    }
     if (hooks_.collective) {
       Llm::PairAction action;
       if (config_.rank == 0)
         action = [this, &m](Verb verb, const PairEntry& entry) {
           return (verb == Verb::kDrop || server_.resident() == &m) && CoordinateEntry(verb, entry);
         };
-      m.SetPairStore(p.base_model_id + p.assignment_sha256, config_.rank, std::move(action));
+      m.SetPairStore(p.base_model_id + p.assignment_sha256 + composition, config_.rank,
+                     std::move(action));
     }
-    auto schema = base::ToHex(base::Sha256()
-                                  .Update(std::format("step-record/2:{}:{}:{}", m.architecture(),
-                                                      m.logit_width(), m.choice_vocabulary()))
-                                  .Finish());
+    auto schema = base::ToHex(
+        base::Sha256()
+            .Update(std::format("step-record/3:{}:{}:{}:{}", composition, m.architecture(),
+                                m.logit_width(), m.choice_vocabulary()))
+            .Finish());
     if (!hooks_.Add({&m,
                      {0, config_.rank, p.base_model_id, p.assignment_sha256, m.artifact_content(),
-                      m.KeptLayout(), schema, m.usable_context(), m.slots(), 0}}))
+                      m.KeptLayout(), schema, m.context(), m.slots(), 0}}))
       return std::unexpected("invalid or duplicate pair shard");
   }
   if (config_.rank == 0) {

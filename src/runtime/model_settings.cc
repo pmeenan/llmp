@@ -827,7 +827,7 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
   }
   std::optional<ja::Artifact> drafter;
   if (entry.drafter) {
-    auto opened = OpenInstalled(store, *entry.drafter);
+    auto opened = OpenInstalled(store, *entry.drafter, dev_pair);
     if (!opened) {
       return std::unexpected(opened.error());
     }

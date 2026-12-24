@@ -3310,11 +3310,24 @@ std::expected<const kernels::StepProgram*, std::string> ModelRunner::CollectiveP
   auto entry = Planned(shape);
   if (!entry) return Error(entry.error());
   auto* program = (*entry)->planned->program.get();
-  if (!program->collective() || !program->wire_ops()) return Error("missing collective program");
+  if ((!program->collective() || !program->wire_ops()) && shape.phase != pl::Phase::kDraft)
+    return Error("missing collective program");
   return program;
 }
 std::expected<StepReport, StepRefusal> ModelRunner::RunStep(const StepRequest& request) {
-  if (coordinator_ && !request.collective_phase) return coordinator_(request);
+  if (coordinator_) return coordinator_(request);
+  return RunCoordinatedStep(request);
+}
+Status ModelRunner::ApplyState(StateAction action, std::span<const std::uint32_t> ids,
+                               std::uint32_t keep) {
+  if (state_coordinator_) return state_coordinator_(action, ids, keep);
+  if (action == StateAction::kSelect) return slots_.SelectSlots(ids);
+  if (ids.size() != 1) return Error("expected one state owner");
+  if (action == StateAction::kAccept) return slots_.Accept(ids.front(), keep);
+  if (action == StateAction::kDiscard) return slots_.DiscardVerify(ids.front());
+  return slots_.Settle(ids.front());
+}
+ModelRunner::StepResult ModelRunner::RunCoordinatedStep(const StepRequest& request) {
   if (batch_active_ && request.batch.data_ != batch_active_)
     return Refused("the runner is inside another owned complete batch");
   if (step_flight_.held()) return Refused("a step retains unproven effects", false);
@@ -3331,6 +3344,7 @@ std::expected<StepReport, StepRefusal> ModelRunner::RunStep(const StepRequest& r
 
 std::expected<ChainedDraftReport, ChainedDraftError> ModelRunner::RunChainedDraft(
     std::span<const ChainedDraftPass> passes) {
+  if (coordinated()) return std::unexpected(ChainedDraftError{.fallback = true});
   return StepTransaction::RunChainedDraft(*this, passes);
 }
 

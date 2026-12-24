@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+The experimental `dev_pair` protocol now coordinates speculative drafts,
+verification and rollback. Both ranks must use `llmp-dev-pair/3`.
+
 Added experimental per-alias `indexer_precision = "fp4"` for sparse index
 scoring. The default remains `"f16"`.
 

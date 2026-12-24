@@ -42,6 +42,8 @@ class ServingHooks : public Hooks {
   std::shared_ptr<providers::CollectiveProvider> collective;
   engine::ModelRunner::StepResult RunStep(Conductor&, std::uint64_t& sequence,
                                           const engine::StepRequest&);
+  Status CoordinateState(Conductor&, std::uint64_t&, engine::ModelRunner::StateAction,
+                         std::span<const std::uint32_t>, std::uint32_t);
   void AbortCollective() override;
   bool FenceAfterStop() override;
   const SwapCommit& agreed() const { return agreed_; }
@@ -67,7 +69,17 @@ class ServingHooks : public Hooks {
   std::vector<std::uint64_t> cumulative_;
   std::size_t loaded_ = 0;
   SwapCommit agreed_;
+  engine::SlotMask selected_ = 0;  // Last selection acknowledged by the follower.
   std::uint64_t seq_base_ = 0;
+  struct Tentative {
+    std::uint64_t txn;
+    std::uint32_t past;
+    std::vector<std::int32_t> tokens;
+    engine::SlotTapRows before;
+  };
+  std::map<std::uint32_t, Tentative> verifies_;
+  std::map<std::uint32_t, engine::SlotTapRows> taps_;
+  Status ExecuteState(const StateRecord&);
   const engine::StepRequest* local_request_ = nullptr;
   std::optional<engine::ModelRunner::StepResult> local_result_;
   std::expected<planner::StepShape, std::string> Shape(const StepRecord&) const;

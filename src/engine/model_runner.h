@@ -750,6 +750,14 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   void set_layer_swap(LayerSwapContext* ctx) noexcept { layer_swap_ = ctx; }
   LayerSwapContext* layer_swap() const noexcept { return layer_swap_; }
   using StepResult = std::expected<StepReport, StepRefusal>;
+  enum class StateAction { kSelect, kAccept, kDiscard, kSettle };
+  using StateCoordinator =
+      std::function<Status(StateAction, std::span<const std::uint32_t>, std::uint32_t)>;
+  void SetStateCoordinator(StateCoordinator fn) { state_coordinator_ = std::move(fn); }
+  bool coordinated() const { return static_cast<bool>(coordinator_); }
+  Status ApplyState(StateAction action, std::span<const std::uint32_t> slots,
+                    std::uint32_t keep = 0);
+  StepResult RunCoordinatedStep(const StepRequest&);
   using StepCoordinator = std::function<StepResult(const StepRequest&)>;
   void SetStepCoordinator(StepCoordinator coordinator) { coordinator_ = std::move(coordinator); }
   // Borrowed until the next plan cache mutation.
@@ -1055,6 +1063,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // proves its end (ReleaseRetired); one left unproven, only with a fence of
   // the runner's stream (AcknowledgeFence, RetireAfterFence).
   StepCoordinator coordinator_;
+  StateCoordinator state_coordinator_;
   RetainedFlight<StepTransaction> step_flight_;
   RetainedFlight<RoutedFlight> routed_flight_;
   // Whether a retained step's end is unproven, or a routed flight is held.

@@ -63,17 +63,95 @@ TEST(PairProtocol, EveryMessage) {
   }
 }
 TEST(PairProtocol, Records) {
-  Exercise(Record{StepRecord{2,   1,   1,     true,  false, {1, 2}, {3, 4},
-                             {0}, 42,  0.7F,  0.95F, 10,    {123},  77,
-                             {2}, {1}, {256}, {3},   256,   true,   std::string(64, 'a')}},
-           EncodeRecord, DecodeRecord);
-  for (unsigned i = 0; i <= static_cast<unsigned>(Verb::kDrop); ++i)
-    Exercise(Record{StateRecord{static_cast<Verb>(i), {0, 1}, {17, 18}, 12, 4, 2, {1, 2}}},
-             EncodeRecord, DecodeRecord);
+  StepRecord step{.rows = 2,
+                  .outputs = 1,
+                  .batch = 1,
+                  .greedy = true,
+                  .phase = execution::Phase::kPrefill,
+                  .token_ids = {1, 2},
+                  .positions = {3, 4},
+                  .slot_ids = {0},
+                  .seed = 42,
+                  .temperature = 0.7F,
+                  .top_p = 0.95F,
+                  .top_k = 10,
+                  .pair_entry_ids = {123},
+                  .positions_hash = 77,
+                  .segment_rows = {2},
+                  .segment_outputs = {1},
+                  .read_cells = {256},
+                  .flags = {3},
+                  .row_invariant = true,
+                  .history_digest = std::string(64, 'a'),
+                  .txn_id = 2};
+  Exercise(Record{step}, EncodeRecord, DecodeRecord);
+  for (unsigned i = 0; i <= static_cast<unsigned>(Verb::kDrop); ++i) {
+    StateRecord state{static_cast<Verb>(i), {0, 1}, {17, 18}, 12, 4, 2, {1, 2}, 1};
+    if (state.verb == Verb::kAccept || state.verb == Verb::kDiscardVerify) {
+      state.pair_entry_ids.clear();
+      state.offset = 0;
+      state.tap_rows.clear();
+    }
+    if (state.verb == Verb::kAccept) state.keep = {1, 4};
+    Exercise(Record{state}, EncodeRecord, DecodeRecord);
+  }
   Exercise(Record{StateRecord{.verb = Verb::kReleaseModel}}, EncodeRecord, DecodeRecord);
   Exercise(Record{StateRecord{.verb = Verb::kDropCorrupt, .pair_entry_ids = {9}}}, EncodeRecord,
            DecodeRecord);
   EXPECT_FALSE(EncodeRecord(StepRecord{}));
+}
+TEST(PairProtocol, SpeculativeBounds) {
+  StepRecord step{.rows = 2,
+                  .outputs = 2,
+                  .batch = 1,
+                  .phase = execution::Phase::kDraft,
+                  .token_ids = {3, 4},
+                  .positions = {1, 2},
+                  .slot_ids = {0},
+                  .pair_entry_ids = {0},
+                  .segment_rows = {2},
+                  .segment_outputs = {2},
+                  .read_cells = {256},
+                  .flags = {1},
+                  .history_digest = std::string(64, 'a'),
+                  .stage = 1,
+                  .advance = false,
+                  .txn_id = 9,
+                  .feature_kind = {1},
+                  .feature_position = {0},
+                  .history_sizes = {2},
+                  .history_tokens = {3, 4}};
+  Exercise(Record{step}, EncodeRecord, DecodeRecord);
+  step.feature_kind[0] = 3;
+  EXPECT_FALSE(EncodeRecord(step));
+  step.feature_kind.clear();
+  step.feature_position.clear();
+  step.phase = execution::Phase::kVerify;
+  EXPECT_FALSE(EncodeRecord(step));
+  step.stage = 0;
+  Exercise(Record{step}, EncodeRecord, DecodeRecord);
+  step.advance = true;
+  EXPECT_FALSE(EncodeRecord(step));
+  step.advance = false;
+  step.history_sizes[0] = UINT32_MAX;
+  EXPECT_FALSE(EncodeRecord(step));
+  step.history_sizes[0] = 2;
+  step.positions[1] = 3;
+  EXPECT_FALSE(EncodeRecord(step));
+  step.positions[1] = 2;
+  step.txn_id = 0;
+  EXPECT_FALSE(EncodeRecord(step));
+  StateRecord verdict{
+      .verb = Verb::kAccept, .slot_ids = {0, 1}, .rows = 2, .txn_id = 9, .keep = {1, 2}};
+  Exercise(Record{verdict}, EncodeRecord, DecodeRecord);
+  verdict.keep = {0, 2};
+  EXPECT_FALSE(EncodeRecord(verdict));
+  verdict.keep = {1, 3};
+  EXPECT_FALSE(EncodeRecord(verdict));
+  verdict.keep = {1};
+  EXPECT_FALSE(EncodeRecord(verdict));
+  verdict.verb = Verb::kDiscardVerify;
+  EXPECT_FALSE(EncodeRecord(verdict));
 }
 TEST(PairProtocol, StateStructure) {
   for (unsigned i = 0; i <= static_cast<unsigned>(Verb::kDrop); ++i)

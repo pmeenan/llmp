@@ -108,7 +108,21 @@ PrecheckReply ServingHooks::PrecheckActivate(const Precheck& p) {
 }
 Status ServingHooks::Release() {
   if (active_) {
-    if (auto f = node_.FenceStream(active_->model->paged().stream()); !f) return f;
+    auto& model = *active_->model;
+    if (auto f = node_.FenceStream(model.paged().stream()); !f) return f;
+    // The link can die between verify and its verdict. Roll back locally
+    // while the shard is still leased, without another wire phase.
+    auto& runner = model.runner();
+    for (const auto& [slot, tentative] : verifies_) {
+      if (!runner.slots().verify_pending(slot)) continue;
+      auto discard = [&]() -> Status {
+        if (auto s = runner.slots().DiscardVerify(slot); !s) return s;
+        return runner.RestoreTapRows(slot, tentative.before);
+      };
+      auto status = node_.WithRequest(model.paged().stream(), model.request_closure(),
+                                      "discard abandoned paired verify", discard);
+      if (!status) return status;
+    }
   }
   std::vector<catalog::ExtentId> resident;
   auto listed = node_.Call(
@@ -131,6 +145,9 @@ Status ServingHooks::Release() {
     publish_(nullptr);
     active_ = nullptr;
     agreed_ = {};
+    selected_ = 0;
+    verifies_.clear();
+    taps_.clear();
   }
   if (resident.empty()) return {};
   return node_.Evict(std::move(resident));
@@ -187,7 +204,21 @@ Status ServingHooks::Load(std::span<const catalog::ExtentId> ids) {
 Status ServingHooks::Admit(const catalog::Closure& closure) {
   return node_.Call(
       [&]() -> Status {
-        auto grant = node_.catalog().AcquireLease(closure);
+        // On reactivation the model closure also contains old conversations.
+        // Their request leases must be able to shrink for a clear or restore.
+        auto& catalog = node_.catalog();
+        std::vector<catalog::ExtentId> fixed;
+        for (auto [id, generation] : closure.extents) {
+          auto view = catalog.Describe(id);
+          if (!view || view->content_generation != generation)
+            return std::unexpected("stale paired activation");
+          if (view->descriptor.memory_class != catalog::MemoryClass::kLiveState &&
+              view->descriptor.memory_class != catalog::MemoryClass::kRetainedState)
+            fixed.push_back(id);
+        }
+        auto shard = catalog.ClosureOfExtents(fixed);
+        if (!shard) return std::unexpected("invalid pair closure");
+        auto grant = catalog.AcquireLease(*shard);
         if (!grant) return std::unexpected("pair admission failed");
         lease_ = *grant;
         return {};
@@ -234,8 +265,9 @@ std::optional<std::string> HistoryDigest(Llm& model, const planner::StepShape& s
     auto branch = model.branch(segment.slot);
     if (!branch) return {};
     auto tokens = model.PairHistory(**branch);
-    if (tokens.size() < segment.past) return {};
-    hash.Update(std::as_bytes(tokens.first(segment.past)));
+    auto prefix = shape.stage ? model.runner().slots().positions(segment.slot) : segment.past;
+    if (tokens.size() < prefix) return {};
+    hash.Update(std::as_bytes(tokens.first(prefix)));
   }
   return base::ToHex(hash.Finish());
 }
@@ -254,17 +286,21 @@ std::uint64_t PositionsHash(const StepRecord& record) {
 
 std::expected<planner::StepShape, std::string> ServingHooks::Shape(const StepRecord& record) const {
   if (!active_ || !collective || !collective->Health().connected || !record.batch ||
+      record.stage >= active_->model->runner().slots().stages() ||
       record.batch > agreed_.agreed_slots || record.rows != record.token_ids.size() ||
       record.rows != record.positions.size() || record.slot_ids.size() != record.batch ||
       record.segment_rows.size() != record.batch || record.segment_outputs.size() != record.batch ||
       record.read_cells.size() != record.batch || record.flags.size() != record.batch ||
+      (!record.history_sizes.empty() && record.history_sizes.size() != record.batch) ||
+      (record.stage && (record.feature_kind.size() != record.batch ||
+                        record.feature_position.size() != record.batch)) ||
       record.positions_hash != PositionsHash(record))
     return std::unexpected("invalid paired step");
-  planner::StepShape shape{
-      .phase = record.decode ? planner::Phase::kDecode : planner::Phase::kPrefill,
-      .segments = {},
-      .row_invariant = record.row_invariant,
-      .read_align = record.read_align};
+  planner::StepShape shape{.stage = record.stage,
+                           .phase = record.phase,
+                           .segments = {},
+                           .row_invariant = record.row_invariant,
+                           .read_align = record.read_align};
   std::size_t offset = 0;
   for (std::size_t i = 0; i < record.batch; ++i) {
     auto rows = record.segment_rows[i], slot = record.slot_ids[i], flags = record.flags[i];
@@ -273,7 +309,21 @@ std::expected<planner::StepShape, std::string> ServingHooks::Shape(const StepRec
         record.segment_outputs[i] > rows)
       return std::unexpected("invalid paired segment");
     auto past = record.positions[offset];
-    if (std::uint64_t{past} + rows > agreed_.agreed_kv_capacity)
+    if (record.stage) {
+      const auto& slots = active_->model->runner().slots();
+      auto end = std::uint64_t{past} + rows;
+      auto committed = slots.positions(slot);
+      if (((flags & 1U) && end < committed) ||
+          end > std::uint64_t{committed} + slots.layout(record.stage).max_rows ||
+          (record.feature_kind[i] == static_cast<std::uint32_t>(engine::FeatureFrom::Kind::kTap) &&
+           record.feature_position[i] >= agreed_.agreed_kv_capacity))
+        return std::unexpected("invalid paired draft cursor");
+    }
+    if ((!record.history_sizes.empty() &&
+         std::uint64_t{record.stage ? active_->model->runner().slots().positions(slot) : past} +
+                 record.history_sizes[i] >
+             agreed_.agreed_kv_capacity) ||
+        std::uint64_t{past} + rows > agreed_.agreed_kv_capacity)
       return std::unexpected("paired segment exceeds negotiated context");
     for (std::uint32_t j = 0; j < rows; ++j)
       if (record.positions[offset + j] != past + j || record.token_ids[offset + j] > INT32_MAX)
@@ -296,23 +346,47 @@ std::expected<planner::StepShape, std::string> ServingHooks::Shape(const StepRec
 engine::ModelRunner::StepResult ServingHooks::RunStep(Conductor& root, std::uint64_t& sequence,
                                                       const engine::StepRequest& request) {
   const auto& shape = request.shape;
-  if (!active_ || !collective || shape.stage || request.batch || !request.advance ||
-      shape.segments.empty() || shape.segments.size() != request.work.size() ||
-      (shape.phase != planner::Phase::kDecode && shape.phase != planner::Phase::kPrefill))
+  if (!active_ || !collective || request.batch || !request.step_bytes.empty() ||
+      !request.side_rows.empty() || shape.segments.empty() ||
+      shape.segments.size() != request.work.size() ||
+      shape.stage >= active_->model->runner().slots().stages())
     return std::unexpected(engine::StepRefusal{"unsupported paired step"});
   StepRecord record{.rows = shape.rows(),
                     .outputs = shape.outputs(),
                     .batch = static_cast<std::uint32_t>(shape.segments.size()),
                     .greedy = shape.segments.front().greedy,
-                    .decode = shape.phase == planner::Phase::kDecode,
+                    .phase = shape.phase,
                     .read_align = shape.read_align,
-                    .row_invariant = shape.row_invariant};
+                    .row_invariant = shape.row_invariant,
+                    .stage = shape.stage,
+                    .advance = request.advance,
+                    .txn_id = sequence + 1};
   for (std::size_t i = 0; i < request.work.size(); ++i) {
     const auto& s = shape.segments[i];
     const auto& work = request.work[i];
-    if (s.sampled || s.hidden || s.embeds || s.spans || s.packed || s.decision || s.origin_phase ||
-        work.tokens.size() != s.rows || !work.side.empty() || !work.rotary.empty())
+    if (s.slot >= agreed_.agreed_slots || s.sampled || s.hidden || s.embeds || s.spans ||
+        s.packed || s.decision || s.origin_phase || work.tokens.size() != s.rows ||
+        !work.side.empty() || !work.rotary.empty() || work.sampled_verify || !work.sample.empty() ||
+        work.draft_stash_row >= 0 || !work.bytes.empty() || !work.positions.empty() ||
+        !work.output_rows.empty())
       return std::unexpected(engine::StepRefusal{"unsupported paired inputs"});
+    if (shape.stage) {
+      record.feature_kind.push_back(static_cast<std::uint32_t>(work.feature.kind));
+      record.feature_position.push_back(work.feature.position);
+    }
+    if (active_->model->runner().ReadsHistory(shape.stage)) {
+      auto prefix = shape.stage ? active_->model->runner().slots().positions(s.slot) : s.past;
+      if (prefix > agreed_.agreed_kv_capacity || work.history.size() < prefix ||
+          work.history.size() - prefix > agreed_.agreed_kv_capacity - prefix)
+        return std::unexpected(engine::StepRefusal{"invalid paired history"});
+      record.history_sizes.push_back(static_cast<std::uint32_t>(work.history.size() - prefix));
+      auto branch = active_->model->branch(s.slot);
+      if (!branch || !std::ranges::starts_with(active_->model->PairHistory(**branch),
+                                               work.history.first(prefix)))
+        return std::unexpected(engine::StepRefusal{"paired history differs from step input"});
+      auto suffix = work.history.subspan(prefix);
+      record.history_tokens.insert(record.history_tokens.end(), suffix.begin(), suffix.end());
+    }
     record.slot_ids.push_back(s.slot);
     record.segment_rows.push_back(s.rows);
     record.segment_outputs.push_back(s.outputs);
@@ -351,7 +425,7 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
   auto& model = *active_->model;
   auto& runner = model.runner();
   auto run = [&]() -> Status {
-    if (rank_) {
+    if (rank_ && record.advance) {
       for (auto& s : shape->segments) {
         if (!s.past && runner.slots().positions(s.slot)) {
           if (auto cleared = runner.slots().Clear(s.slot); !cleared) return cleared;
@@ -360,35 +434,73 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     }
     std::vector<std::int32_t> tokens(record.token_ids.begin(), record.token_ids.end());
     std::vector<engine::SegmentWork> work;
+    std::vector<std::vector<std::int32_t>> histories(record.batch);
+    std::vector<engine::StateBorrow> borrows;
+    std::size_t history_offset = 0;
     std::size_t offset = 0;
     for (const auto& s : shape->segments) {
+      auto i = work.size();
       work.push_back({.tokens = std::span(tokens).subspan(offset, s.rows)});
+      if (record.stage) {
+        work.back().feature = {static_cast<engine::FeatureFrom::Kind>(record.feature_kind[i]),
+                               record.feature_position[i]};
+        if (rank_ && !runner.slots().layout(record.stage).borrowed.empty()) {
+          if (auto settled = runner.slots().Settle(s.slot); !settled) return settled;
+          auto borrow = runner.slots().Borrow(s.slot, 0);
+          if (!borrow) return std::unexpected(borrow.error());
+          borrows.push_back(std::move(*borrow));
+        }
+      }
+      if (rank_ && !record.history_sizes.empty()) {
+        auto branch = model.branch(s.slot);
+        if (!branch) return std::unexpected(branch.error());
+        auto prefix = record.stage ? runner.slots().positions(s.slot) : s.past;
+        auto history = model.PairHistory(**branch);
+        if (prefix > history.size()) return std::unexpected("short paired history");
+        histories[i].assign(history.begin(), history.begin() + prefix);
+        auto suffix =
+            std::span(record.history_tokens).subspan(history_offset, record.history_sizes[i]);
+        histories[i].insert(histories[i].end(), suffix.begin(), suffix.end());
+        history_offset += suffix.size();
+        work.back().history = histories[i];
+      }
+      if (record.phase == planner::Phase::kVerify) {
+        auto rows = work.back().tokens;
+        verifies_.emplace(
+            s.slot,
+            Tentative{
+                record.txn_id, s.past, {rows.begin(), rows.end()}, runner.SaveTapRows(s.slot)});
+      }
       offset += s.rows;
     }
     engine::StepRequest request;
     if (rank_) {
       request.shape = *shape;
       request.work = work;
+      request.advance = record.advance;
     } else
       request = *local_request_;
     request.pipeline = {};
     request.ahead = {};
     providers::PhaseControl control{.seq_base = phase.seq_base, .phase_id = phase.phase_id};
-    request.collective_phase = &control;
+
     auto plan = runner.CollectivePlan(*shape);
-    if (!plan || (*plan)->collective() != collective.get() ||
+    if (!plan || ((*plan)->collective() && (*plan)->collective() != collective.get()) ||
         phase.schedule_digest != base::ToHex((*plan)->schedule_digest()))
       return std::unexpected("paired plan changed");
     std::vector<engine::StepRequest::PartitionConstant> bindings;
     for (const auto& c : (*plan)->partition_constants()) bindings.push_back({c.tensor, c.bytes});
     request.partition_constants = bindings;
-    auto result = runner.RunStep(request);
+    request.collective_phase = (*plan)->collective() ? &control : nullptr;
+    auto result = runner.RunCoordinatedStep(request);
     if (!result) return std::unexpected(result.error().what);
     if (!collective->Health().connected) return std::unexpected("collective disconnected");
     for (const auto& s : shape->segments)
-      if (runner.slots().positions(s.slot) != s.past + s.rows)
-        return std::unexpected("paired step did not advance");
-    if (rank_) {
+      if ((!record.stage &&
+           runner.slots().positions(s.slot) != s.past + (record.advance ? s.rows : 0)) ||
+          (record.phase == planner::Phase::kVerify && runner.slots().verify_rows(s.slot) != s.rows))
+        return std::unexpected("paired step published inconsistent state");
+    if (rank_ && record.advance) {
       for (std::size_t i = 0; i < work.size(); ++i) {
         const auto& segment = shape->segments[i];
         if (auto saved = model.RecordFollowerTokens(segment.slot, segment.past, work[i].tokens);
@@ -410,6 +522,98 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
           status ? std::string{} : status.error()};
 }
 
+namespace {
+bool StateVerb(Verb verb) {
+  return verb == Verb::kSelectSlots || verb == Verb::kAccept || verb == Verb::kDiscardVerify ||
+         verb == Verb::kSettle || verb == Verb::kSaveTapRows || verb == Verb::kRestoreTapRows;
+}
+}  // namespace
+Status ServingHooks::CoordinateState(Conductor& root, std::uint64_t& sequence,
+                                     engine::ModelRunner::StateAction action,
+                                     std::span<const std::uint32_t> ids, std::uint32_t keep) {
+  using enum engine::ModelRunner::StateAction;
+  if (!active_ || !collective) return std::unexpected("inactive paired state");
+  StateRecord state{.slot_ids = {ids.begin(), ids.end()}, .txn_id = agreed_.txn_id};
+  engine::SlotMask mask = 0;
+  switch (action) {
+    case kSelect: {
+      auto& model = *active_->model;
+      auto& slots = model.runner().slots();
+      for (auto id : ids) {
+        if (id >= agreed_.agreed_slots || id >= engine::kMaxRequestSlots)
+          return std::unexpected("invalid paired slot");
+        mask |= engine::SlotMask{1} << id;
+      }
+      if (ids.empty() || mask == selected_) return slots.SelectSlots(ids);
+      state.verb = Verb::kSelectSlots;
+      break;
+    }
+    case kSettle:
+      state.verb = Verb::kSettle;
+      break;
+    case kAccept:
+    case kDiscard: {
+      if (ids.size() != 1 || !verifies_.contains(ids.front()))
+        return std::unexpected("missing paired verify");
+      const auto& v = verifies_.at(ids.front());
+      state.txn_id = v.txn;
+      state.rows = static_cast<std::uint32_t>(v.tokens.size());
+      state.verb = action == kAccept ? Verb::kAccept : Verb::kDiscardVerify;
+      if (action == kAccept) state.keep = {keep};
+      break;
+    }
+  }
+  auto bytes = EncodeRecord(state);
+  if (!bytes ||
+      !root.Phase({++sequence, seq_base_, "paired state", state.positions_hash, std::move(*bytes)}))
+    return std::unexpected("paired state refused");
+  if (action == kSelect) selected_ = mask;
+  return {};
+}
+Status ServingHooks::ExecuteState(const StateRecord& state) {
+  auto& model = *active_->model;
+  auto& runner = model.runner();
+  auto& slots = runner.slots();
+  if (state.verb == Verb::kSelectSlots) return slots.SelectSlots(state.slot_ids);
+  auto run = [&]() -> Status {
+    for (std::size_t i = 0; i < state.slot_ids.size(); ++i) {
+      auto slot = state.slot_ids[i];
+      if (state.verb == Verb::kSaveTapRows) {
+        taps_[slot] = runner.SaveTapRows(slot);
+        continue;
+      }
+      if (state.verb == Verb::kRestoreTapRows) {
+        if (auto s = runner.RestoreTapRows(slot, taps_.at(slot)); !s) return s;
+        taps_.erase(slot);
+        continue;
+      }
+      if (state.verb == Verb::kSettle) {
+        if (auto s = slots.Settle(slot); !s) return s;
+        continue;
+      }
+      const auto& v = verifies_.at(slot);
+      if (state.verb == Verb::kAccept) {
+        if (auto s = slots.Accept(slot, state.keep[i]); !s) return s;
+        if (auto s = slots.Settle(slot); !s) return s;
+        if (rank_) {
+          if (auto s = model.RecordFollowerTokens(slot, v.past,
+                                                  std::span(v.tokens).first(state.keep[i]));
+              !s)
+            return s;
+        }
+      } else {
+        if (auto s = slots.DiscardVerify(slot); !s) return s;
+        if (auto s = runner.RestoreTapRows(slot, v.before); !s) return s;
+      }
+      verifies_.erase(slot);
+    }
+    return {};
+  };
+  return rank_ ? node_.WithRequest(model.paged().stream(), model.request_closure(),
+                                   "paired verdict", run)
+               : run();
+}
+
 PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
   if (auto* step = std::get_if<StepRecord>(&record)) {
     auto shape = Shape(*step);
@@ -417,19 +621,47 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
     auto& runner = active_->model->runner();
     if (HistoryDigest(*active_->model, *shape) != step->history_digest)
       return {phase.phase_id, false, "rank token history differs"};
-    if (rank_ && !runner.slots().SelectSlots(step->slot_ids))
-      return {phase.phase_id, false, "follower slot selection failed"};
+    if (step->txn_id != phase.phase_id ||
+        runner.ReadsHistory(step->stage) != !step->history_sizes.empty())
+      return {phase.phase_id, false, "invalid paired transaction or history"};
     for (const auto& segment : shape->segments)
-      if ((segment.past || !rank_) && runner.slots().positions(segment.slot) != segment.past)
+      if (verifies_.contains(segment.slot) ||
+          (!step->stage && (segment.past || !rank_ || !step->advance) &&
+           runner.slots().positions(segment.slot) != segment.past))
         return {phase.phase_id, false, "rank state position differs"};
     auto plan = runner.CollectivePlan(*shape);
-    if (!plan || (*plan)->collective() != collective.get() || phase.seq_base != seq_base_ ||
-        !providers::AdvanceSeqBase(seq_base_, (*plan)->wire_ops()) ||
+    if (!plan || ((*plan)->collective() && (*plan)->collective() != collective.get()) ||
+        phase.seq_base != seq_base_ || !providers::AdvanceSeqBase(seq_base_, (*plan)->wire_ops()) ||
         phase.schedule_digest != base::ToHex((*plan)->schedule_digest()))
       return {phase.phase_id, false, "rank collective schedule differs"};
     return {phase.phase_id, true, {}};
   }
   const auto* state = std::get_if<StateRecord>(&record);
+  if (state && StateVerb(state->verb)) {
+    if (!active_ || !collective || !collective->Health().connected || phase.seq_base != seq_base_ ||
+        phase.schedule_digest != "paired state" || state->slot_ids.empty() ||
+        state->slot_ids.size() > agreed_.agreed_slots)
+      return {phase.phase_id, false, "invalid paired state"};
+    auto& slots = active_->model->runner().slots();
+    for (std::size_t i = 0; i < state->slot_ids.size(); ++i) {
+      auto slot = state->slot_ids[i];
+      if (slot >= agreed_.agreed_slots ||
+          std::ranges::contains(std::span(state->slot_ids).first(i), slot))
+        return {phase.phase_id, false, "invalid paired slot"};
+      if (state->verb == Verb::kAccept || state->verb == Verb::kDiscardVerify) {
+        auto it = verifies_.find(slot);
+        if (it == verifies_.end() || it->second.txn != state->txn_id ||
+            it->second.tokens.size() != state->rows || slots.verify_rows(slot) != state->rows ||
+            slots.positions(slot) != it->second.past ||
+            (state->verb == Verb::kAccept && (state->keep.size() != state->slot_ids.size() ||
+                                              !state->keep[i] || state->keep[i] > state->rows)))
+          return {phase.phase_id, false, "invalid paired verdict"};
+      } else if (state->txn_id != agreed_.txn_id ||
+                 (state->verb == Verb::kRestoreTapRows && !taps_.contains(slot)))
+        return {phase.phase_id, false, "stale paired state"};
+    }
+    return {phase.phase_id, true, {}};
+  }
   if (state && state->verb == Verb::kReleaseModel) return {phase.phase_id, active_ != nullptr, {}};
   if (state && state->verb == Verb::kClear) {
     bool valid = active_ && collective && state->slot_ids.size() == 1 &&
@@ -481,6 +713,11 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
 PhaseDone ServingHooks::Execute(const PhaseBegin& phase, const Record& record) {
   if (auto* step = std::get_if<StepRecord>(&record)) return ExecuteStep(phase, *step);
   const auto& state = std::get<StateRecord>(record);
+  if (StateVerb(state.verb)) {
+    auto status = ExecuteState(state);
+    return {phase.phase_id, status.has_value(), phase.positions_hash,
+            status ? std::string{} : status.error()};
+  }
   if (state.verb == Verb::kReleaseModel)
     return {phase.phase_id, Release().has_value(), phase.positions_hash, {}};
   if (state.verb == Verb::kClear) {
@@ -517,7 +754,11 @@ PhaseDone ServingHooks::Execute(const PhaseBegin& phase, const Record& record) {
         return {};
       };
       // Rank zero already holds its request and slot selection.
-      ok = rank_ ? model.runner().slots().SelectSlots(std::span(&slot, 1)).has_value() &&
+      auto& slots = model.runner().slots();
+      std::vector<std::uint32_t> selected{slot};
+      for (std::uint32_t i = 0; i < slots.slots(); ++i)
+        if (i != slot && (slots.active() & (engine::SlotMask{1} << i))) selected.push_back(i);
+      ok = rank_ ? slots.SelectSlots(selected).has_value() &&
                        node_
                            .WithRequest(model.paged().stream(), model.request_closure(),
                                         "paired restore", restore)

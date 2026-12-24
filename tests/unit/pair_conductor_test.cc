@@ -73,10 +73,24 @@ struct Rank final : Hooks {
 };
 PrepareSwap Request(std::uint64_t id) { return {id, "model", "assignment", id}; }
 PhaseBegin Step() {
-  return {2, 0, "schedule", 11,
-          *EncodeRecord(StepRecord{1,   1,   1,     true, true, {1},   {0},
-                                   {0}, 0,   0,     1,    0,    {42},  11,
-                                   {1}, {1}, {256}, {3},  256,  false, std::string(64, 'a')})};
+  StepRecord step{.rows = 1,
+                  .outputs = 1,
+                  .batch = 1,
+                  .greedy = true,
+                  .phase = execution::Phase::kDecode,
+                  .token_ids = {1},
+                  .positions = {0},
+                  .slot_ids = {0},
+                  .top_p = 1,
+                  .pair_entry_ids = {42},
+                  .positions_hash = 11,
+                  .segment_rows = {1},
+                  .segment_outputs = {1},
+                  .read_cells = {256},
+                  .flags = {3},
+                  .history_digest = std::string(64, 'a'),
+                  .txn_id = 2};
+  return {2, 0, "schedule", 11, *EncodeRecord(step)};
 }
 void Cycle(PairTransport& root, PairTransport& peer, Fault fault) {
   Rank a(0), b(1);

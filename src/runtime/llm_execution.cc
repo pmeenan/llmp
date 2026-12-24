@@ -1610,6 +1610,13 @@ Status Llm::CheckConversation(const chat::Conversation& conversation) const {
   return {};
 }
 
+void Llm::CatchUpPrompt(std::span<const en::PromptCatchUp> chunks) {
+  if (chunks.empty() || !speculative_) return;
+  catching_up_ = chunks;
+  speculative_->CatchUpPrompt(chunks);
+  catching_up_ = {};
+}
+
 Status Llm::SelectBranches(std::span<Branch* const> active) {
   if (auto built = Built(); !built) return built;
   if (active.size() > slots_) return Error(std::format("too many {} conversation owners", name_));
@@ -1620,8 +1627,10 @@ Status Llm::SelectBranches(std::span<Branch* const> active) {
     }
     ids[i] = Slot(*active[i]);
   }
-  active_branches_.assign(active.begin(), active.end());
-  return runner_->slots().SelectSlots(std::span(ids).first(active.size()));
+  auto selected = runner_->ApplyState(en::ModelRunner::StateAction::kSelect,
+                                      std::span(ids).first(active.size()));
+  if (selected) active_branches_.assign(active.begin(), active.end());
+  return selected;
 }
 
 std::uint32_t Llm::StatePositions(const Branch& branch) const {
@@ -4113,7 +4122,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   }
   // Each drafter that keeps prompt rows of its own writes them now, while
   // the target's tap still holds their features.
-  if (!drafted_prompts.empty() && speculative_) speculative_->CatchUpPrompt(drafted_prompts);
+  CatchUpPrompt(drafted_prompts);
   // Every prompt dispatch: its steps, the chunks they ran and their rows
   // (alone and joined alike; the report's view of how prompts joined).
   counts_.prefill_steps += report.steps;
@@ -4724,7 +4733,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       }
     }
   }
-  if (!drafted_prompts.empty() && speculative_) speculative_->CatchUpPrompt(drafted_prompts);
+  CatchUpPrompt(drafted_prompts);
 
   if (mixed_wave_steps > 0) {
     ++counts_.joined_causal_steps;
@@ -4978,7 +4987,10 @@ Status Llm::SettleFor(Branch& branch) {
   const std::uint32_t slot = Slot(branch);
   en::SlotLifecycle& slots = runner_->slots();
   if (!slots.spilled(slot) && slots.owed(slot)) {
-    if (auto settled = slots.Settle(slot); !settled) return settled;
+    if (auto settled =
+            runner_->ApplyState(en::ModelRunner::StateAction::kSettle, std::span(&slot, 1));
+        !settled)
+      return settled;
   }
   return slots.usable(slot) ? Status{}
                             : Error(std::format("{}'s conversation state is unusable", name_));

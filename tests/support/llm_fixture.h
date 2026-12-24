@@ -252,6 +252,15 @@ class LlmFixture : public ::testing::Test {
           drafters, context_rows_, drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_,
           cell_bytes_, extent_layouts_, snapshot_contract_, drafter_cell_bytes_);
       ts::FakeSourceOptions o;
+      if (drafters && recurrent_commit_) {
+        stages.front() = StageStates(false, context_rows_, std::max(chunk_rows_, kVerifyRows),
+                                     cell_bytes_, extent_layouts_, true)
+                             .front();
+        stages.front().layout.items[1].contract.rollback = md::Rollback::kCommit;
+        o.commits = true;
+        o.replicated_draft = replicated_draft_;
+        o.collective = collective_;
+      }
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
       o.host_bytes = plan_host_bytes_;
@@ -676,7 +685,10 @@ class LlmFixture : public ::testing::Test {
   std::uint64_t drafter_cell_bytes_ = 256;
   // Each plan's host bytes (FakeSourceOptions::host_bytes).
   std::uint64_t plan_host_bytes_ = 4096;
-  bool extent_layouts_ = false;     // StageStates' by_extent
+  bool extent_layouts_ = false;  // StageStates' by_extent
+  bool recurrent_commit_ = false;
+  bool replicated_draft_ = false;
+  providers::CollectiveProvider* collective_ = nullptr;
   bool snapshot_contract_ = false;  // StageStates' snapshot (KV + fixed recurrent)
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
   std::uint32_t head_rows_ = 0;

@@ -138,7 +138,10 @@ class FakeProgram final : public kn::StepProgram {
   // The extra inputs' slots (their indices in inputs()), recorded each run.
   void SetExtra(std::vector<std::size_t> extra) { extra_ = std::move(extra); }
 
-  providers::CollectiveProvider* collective() const override { return options_->collective; }
+  providers::CollectiveProvider* collective() const override {
+    return phase_ == pl::Phase::kDraft && options_->replicated_draft ? nullptr
+                                                                     : options_->collective;
+  }
   std::uint64_t wire_ops() const override { return collective() ? 2 : 0; }
   std::uint64_t scratch_bytes() const override { return scratch_; }
   std::uint64_t pool_bytes() const override { return options_->pool_bytes; }
@@ -411,7 +414,10 @@ pl::PlanKey FakeStepSource::KeyBase() const {
 
 std::expected<std::vector<engine::CommitBuffer>, std::string> FakeStepSource::CommitBuffers(
     std::uint16_t stage, std::uint32_t /*rows*/) const {
-  if (!options_.commits || stage >= options_.layouts.size())
+  if (!options_.commits || stage >= options_.layouts.size() ||
+      !std::ranges::any_of(options_.layouts[stage].items, [](const auto& item) {
+        return item.contract.rollback == model::Rollback::kCommit;
+      }))
     return std::vector<engine::CommitBuffer>{};
   return std::vector<engine::CommitBuffer>{
       {.layer = 0, .component = 0, .what = "hash", .row_bytes = 8}};

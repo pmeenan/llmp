@@ -12,6 +12,22 @@ using namespace test_support::llm_fixture;
 struct Inject final : ServingHooks {
   using ServingHooks::ServingHooks;
   std::atomic<unsigned> fault{};
+  PhaseVote Vote(const PhaseBegin& p, const Record& r) override {
+    if (fault == 3 && std::holds_alternative<StepRecord>(r)) {
+      fault = 0;
+      return {p.phase_id, false, "injected pre-Go refusal"};
+    }
+    return ServingHooks::Vote(p, r);
+  }
+  PhaseDone Execute(const PhaseBegin& p, const Record& r) override {
+    auto result = ServingHooks::Execute(p, r);
+    if (fault == 4 && std::holds_alternative<StateRecord>(r)) {
+      fault = 0;
+      result.ok = false;
+      result.error = "injected post-Go failure";
+    }
+    return result;
+  }
   Status Load(std::span<const catalog::ExtentId> ids) override {
     if (fault == 1) {
       fault = 0;
@@ -34,6 +50,8 @@ struct Side : LlmFixture {
   using LlmFixture::node_;
   using LlmFixture::Open;
   using LlmFixture::Turn;
+  void NativeDraft() { native_outputs_ = true; }
+  void ReplicateDraft() { replicated_draft_ = true; }
   void UseExtents() {
     cell_bytes_ = 8192;
     extent_layouts_ = true;
@@ -42,7 +60,8 @@ struct Side : LlmFixture {
   std::unique_ptr<Inject> hooks;
   std::atomic<Served*> current{};
   catalog::Occupancy baseline;
-  void Init(unsigned rank, providers::fake::FakeFabric* fabric = nullptr) {
+  void Init(unsigned rank, providers::fake::FakeFabric* fabric = nullptr,
+            bool speculative = false) {
     entry_.name = "A";
     spec_ = base::Sha256().Update(std::string_view("pair")).Finish();
     roles_.spill =
@@ -57,7 +76,10 @@ struct Side : LlmFixture {
       ASSERT_TRUE(node_->CommunicationPool(provider));
     }
     auto fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
-    llm_ = std::make_unique<Llm>(*node_, entry_, Settings(false), roles_, 0, Build(false));
+    recurrent_commit_ = speculative;
+    collective_ = provider.get();
+    llm_ =
+        std::make_unique<Llm>(*node_, entry_, Settings(speculative), roles_, 0, Build(speculative));
     auto other = entry_;
     other.name = "B";
     second = std::make_unique<Llm>(*node_, other, Settings(false), roles_, 1, Build(false));
@@ -72,9 +94,10 @@ struct Side : LlmFixture {
     hooks = std::make_unique<Inject>(*node_, rank, [this](Served* m) { current = m; });
     hooks->collective = std::move(provider);
     for (auto* m : {llm_.get(), second.get()}) {
-      ASSERT_TRUE(hooks->Add({m,
-                              {0, rank, m == llm_.get() ? "A" : "B", "assignment",
-                               std::to_string(rank), "layout", "io", 512 - rank, 2 - rank, 0}}));
+      ASSERT_TRUE(hooks->Add(
+          {m,
+           {0, rank, m == llm_.get() ? "A" : "B", "assignment", std::to_string(rank), "layout",
+            "io", native_outputs_ ? m->context() : 512 - rank, rank == 1 ? 1U : 2U, 0}}));
     }
   }
   void Check() {
@@ -98,6 +121,259 @@ struct Side : LlmFixture {
     fs::remove_all(roles_.spill);
   }
 };
+TEST(PairSwap, SpeculativeTurnPublishesOnlyAcceptedHistory) {
+  providers::fake::FakeFabric fabric;
+  Side a, b;
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, true));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric, true));
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_TRUE(peer.Run(link.peer)); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t seq = 1;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  auto& runner = a.llm_->runner();
+  unsigned refusals = 0, catchups = 0;
+  runner.SetStepCoordinator([&](const en::StepRequest& request) {
+    auto result = a.hooks->RunStep(root, seq, request);
+    if (!result) {
+      ++refusals;
+      ADD_FAILURE() << result.error().what;
+    }
+    if (request.shape.stage == kMtp && request.shape.rows() > 2) ++catchups;
+    return result;
+  });
+  runner.SetStateCoordinator([&](auto action, auto ids, auto keep) {
+    return a.hooks->CoordinateState(root, seq, action, ids, keep);
+  });
+  auto prompt = Prompt(32, 3);
+  auto turn = a.Turn(0, prompt, 12);
+  EXPECT_EQ(turn.out.tokens, Chain(prompt, 12));
+  EXPECT_GT(turn.out.drafted, 0U);
+  EXPECT_GT(catchups, 0U);
+  auto next = a.BranchAt(0).history();
+  const auto processed = next.size();
+  next.push_back(19);
+  auto resumed = a.Turn(0, next, 6);
+  EXPECT_EQ(resumed.reused, processed);
+  EXPECT_EQ(resumed.out.tokens, Chain(next, 6));
+  EXPECT_EQ(a.BranchAt(0).history(), b.BranchAt(0).history());
+  EXPECT_EQ(runner.slots().positions(0), b.llm_->runner().slots().positions(0));
+  EXPECT_EQ(refusals, 0U);
+  runner.SetStepCoordinator({});
+  runner.SetStateCoordinator({});
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  a.Finish();
+  b.Finish();
+}
+TEST(PairSwap, DraftUsesMarginAtContextLimit) {
+  providers::fake::FakeFabric fabric;
+  Side a, b, control;
+  for (auto* side : {&a, &b, &control}) side->NativeDraft();
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, true));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric, true));
+  ASSERT_NO_FATAL_FAILURE(control.Init(2, nullptr, true));
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_TRUE(peer.Run(link.peer)); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t seq = 1;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  auto& runner = a.llm_->runner();
+  bool used_margin = false;
+  runner.SetStepCoordinator([&](const en::StepRequest& request) {
+    for (const auto& segment : request.shape.segments)
+      if (segment.past + segment.rows > a.llm_->usable_context()) used_margin = true;
+    auto result = a.hooks->RunStep(root, seq, request);
+    EXPECT_TRUE(result) << result.error().what;
+    return result;
+  });
+  runner.SetStateCoordinator([&](auto action, auto ids, auto keep) {
+    return a.hooks->CoordinateState(root, seq, action, ids, keep);
+  });
+  EXPECT_EQ(a.llm_->usable_context(), control.llm_->usable_context());
+  auto prompt = Prompt(control.llm_->usable_context() - 3, 7);
+  auto expected = control.Turn(0, prompt, 3);
+  auto turn = a.Turn(0, prompt, 3);
+  EXPECT_TRUE(used_margin);
+  EXPECT_EQ(turn.out.tokens, expected.out.tokens);
+  EXPECT_EQ(turn.out.drafted, expected.out.drafted);
+  EXPECT_EQ(a.BranchAt(0).history(), b.BranchAt(0).history());
+  runner.SetStepCoordinator({});
+  runner.SetStateCoordinator({});
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  a.Finish();
+  b.Finish();
+  control.Finish();
+}
+void ExerciseVerifyFailure(bool lose_link) {
+  providers::fake::FakeFabric fabric;
+  Side a, b, control;
+  a.ReplicateDraft();
+  b.ReplicateDraft();
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, true));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric, true));
+  ASSERT_NO_FATAL_FAILURE(control.Init(2, nullptr, true));
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_FALSE(peer.Run(link.peer)); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t seq = 1;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  auto& runner = a.llm_->runner();
+  runner.SetStepCoordinator(
+      [&](const en::StepRequest& request) { return a.hooks->RunStep(root, seq, request); });
+  runner.SetStateCoordinator([&](auto action, auto ids, auto keep) {
+    return a.hooks->CoordinateState(root, seq, action, ids, keep);
+  });
+  a.Open({&a.BranchAt(0)});
+  control.Open({&control.BranchAt(0)});
+  auto run = [](Side& side, pl::Phase phase, std::span<const std::int32_t> tokens) {
+    auto& r = side.llm_->runner();
+    auto n = static_cast<std::uint32_t>(tokens.size());
+    auto shape = Wide(0, phase, n, 256, 256, 1);
+    shape.segments.front().past = r.slots().positions(0);
+    if (phase == pl::Phase::kDraft) {
+      shape.stage = kMtp;
+      shape.read_align = 512;
+      shape.segments.front().read_cells = 512;
+    }
+    const en::SegmentWork work{.tokens = tokens};
+    return r.RunStep({.shape = shape,
+                      .work = std::span(&work, 1),
+                      .advance = phase == pl::Phase::kDecode,
+                      .ahead = {}});
+  };
+  auto exercise = [&] {
+    const std::array<std::uint32_t, 1> ids{0};
+    const std::array<std::int32_t, 4> proposal{7, 11, 23, 36};
+    using enum en::ModelRunner::StateAction;
+    const std::array<std::int32_t, 1> seed{2};
+    const auto before = seq;
+    ASSERT_TRUE(runner.ApplyState(kSelect, ids));
+    EXPECT_EQ(seq, before);
+    auto shape = Wide(0, pl::Phase::kVerify, 4, 256, 256, 1);
+    shape.segments.front().past = 0;
+    for (const auto& work :
+         {en::SegmentWork{.tokens = proposal, .sampled_verify = true},
+          en::SegmentWork{.tokens = proposal, .sample = seed},
+          en::SegmentWork{.tokens = proposal, .draft_stash_row = 0},
+          en::SegmentWork{.tokens = proposal, .bytes = std::as_bytes(std::span(seed))},
+          en::SegmentWork{.tokens = proposal, .positions = proposal},
+          en::SegmentWork{.tokens = proposal, .output_rows = seed}}) {
+      auto unsupported = a.hooks->RunStep(
+          root, seq, {.shape = shape, .work = std::span(&work, 1), .advance = false, .ahead = {}});
+      ASSERT_FALSE(unsupported);
+      EXPECT_TRUE(unsupported.error().clean);
+      EXPECT_EQ(unsupported.error().what, "unsupported paired inputs");
+      EXPECT_EQ(seq, before);
+    }
+    ASSERT_TRUE(run(a, pl::Phase::kDecode, seed));
+    ASSERT_TRUE(run(control, pl::Phase::kDecode, seed));
+    ASSERT_TRUE(a.llm_->RecordFollowerTokens(0, 0, seed));
+    b.hooks->fault = 3;
+    auto refused = run(a, pl::Phase::kVerify, proposal);
+    ASSERT_FALSE(refused);
+    EXPECT_TRUE(refused.error().clean);
+    EXPECT_TRUE(root.pair_ready() && root.active());
+    for (auto* side : {&a, &b}) EXPECT_FALSE(side->llm_->runner().slots().verify_pending(0));
+    for (std::uint32_t keep = 0; !lose_link && keep <= proposal.size(); ++keep) {
+      SCOPED_TRACE(keep);
+      auto past = runner.slots().positions(0);
+      auto draft = run(a, pl::Phase::kDraft, proposal);
+      ASSERT_TRUE(draft) << draft.error().what;
+      auto verify = run(a, pl::Phase::kVerify, proposal);
+      ASSERT_TRUE(verify) << verify.error().what;
+      for (auto* side : {&a, &b}) {
+        EXPECT_EQ(side->llm_->runner().slots().positions(0), past);
+        EXPECT_EQ(side->BranchAt(0).history().size(), past);
+      }
+      auto verdict = runner.ApplyState(keep ? kAccept : kDiscard, ids, keep);
+      ASSERT_TRUE(verdict) << Why(verdict);
+      auto accepted = std::span(proposal).first(keep);
+      ASSERT_TRUE(a.llm_->RecordFollowerTokens(0, past, accepted));
+      for (auto token : accepted) {
+        auto plain = run(control, pl::Phase::kDecode, std::span(&token, 1));
+        ASSERT_TRUE(plain) << plain.error().what;
+      }
+      auto check = [&] {
+        auto& ref = control.llm_->runner().slots();
+        for (auto* side : {&a, &b}) {
+          auto& slots = side->llm_->runner().slots();
+          EXPECT_FALSE(slots.verify_pending(0));
+          EXPECT_FALSE(slots.owed(0));
+          EXPECT_EQ(slots.positions(0), ref.positions(0));
+          EXPECT_EQ(side->BranchAt(0).history(), a.BranchAt(0).history());
+          EXPECT_EQ(side->llm_->runner().SaveTapRows(0), control.llm_->runner().SaveTapRows(0));
+          for (std::size_t stage = 0; stage < slots.stages(); ++stage) {
+            for (auto& item : slots.layout(stage).items) {
+              if (stage && !item.contract.target_writes) continue;
+              const auto bytes = item.contract.kind == md::StateKind::kKv
+                                     ? ref.positions(0) * item.contract.cell_bytes
+                                     : item.bytes;
+              auto data = [&](auto& owner) {
+                return reinterpret_cast<const void*>(owner.live(0, stage).base(0) + item.offset);
+              };
+              EXPECT_EQ(std::memcmp(data(slots), data(ref), bytes), 0)
+                  << stage << " " << item.contract.name;
+            }
+          }
+        }
+      };
+      check();
+      const std::array<std::int32_t, 1> continuation{42};
+      auto resumed = run(a, pl::Phase::kDecode, continuation);
+      ASSERT_TRUE(resumed) << resumed.error().what;
+      auto expected = run(control, pl::Phase::kDecode, continuation);
+      ASSERT_TRUE(expected) << expected.error().what;
+      EXPECT_TRUE(std::ranges::equal(resumed->outputs.at(0), expected->outputs.at(0)));
+      ASSERT_TRUE(a.llm_->RecordFollowerTokens(0, past + keep, continuation));
+      check();
+    }
+    ASSERT_TRUE(run(a, pl::Phase::kVerify, proposal));
+    if (lose_link)
+      link.root.Close();
+    else
+      b.hooks->fault = 4;
+    EXPECT_FALSE(runner.ApplyState(kAccept, ids, 2));
+    EXPECT_FALSE(root.pair_ready());
+    EXPECT_FALSE(root.active());
+    EXPECT_FALSE(run(a, pl::Phase::kDecode, seed));
+  };
+  exercise();
+  EXPECT_FALSE(a.node_->InRequest(a.llm_->paged().stream()));
+  control.Close();
+  if (root.pair_ready()) (void)root.Shutdown();
+  worker.join();
+  if (lose_link) {
+    for (auto* side : {&a, &b}) EXPECT_FALSE(side->llm_->runner().slots().verify_pending(0));
+    Channel next;
+    Follower restarted(*b.hooks, {"build", 4}, 5s);
+    std::jthread replacement([&] { EXPECT_TRUE(restarted.Run(next.peer)); });
+    EXPECT_TRUE(root.Rendezvous(next.root, 5));
+    ++seq;
+    EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+    auto prompt = Prompt(32, 3);
+    auto turn = a.Turn(0, prompt, 12);
+    EXPECT_EQ(turn.out.tokens, Chain(prompt, 12));
+    EXPECT_GT(turn.out.drafted, 0U);
+    EXPECT_EQ(a.BranchAt(0).history(), b.BranchAt(0).history());
+    EXPECT_TRUE(root.Shutdown());
+    replacement.join();
+  }
+  runner.SetStepCoordinator({});
+  runner.SetStateCoordinator({});
+  a.Finish();
+  b.Finish();
+  control.Finish();
+}
+TEST(PairSwap, ForcedRejectionAtEveryDepth) { ExerciseVerifyFailure(false); }
+TEST(PairSwap, LinkLostBeforeAcceptDiscardsVerifyAndReconnects) { ExerciseVerifyFailure(true); }
 TEST(PairSwap, LiveHistoryOnlyAndRefusedSpill) {
   providers::fake::FakeFabric fabric;
   Side a, b;
@@ -146,7 +422,7 @@ TEST(PairSwap, LiveHistoryOnlyAndRefusedSpill) {
   StepRecord step{.rows = 1,
                   .outputs = 1,
                   .batch = 1,
-                  .decode = true,
+                  .phase = execution::Phase::kDecode,
                   .token_ids = {1},
                   .positions = {static_cast<std::uint32_t>(history.size())},
                   .slot_ids = {0},

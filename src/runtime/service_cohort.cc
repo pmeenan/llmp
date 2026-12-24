@@ -11,6 +11,7 @@
 
 #include "base/work_pulse.h"
 #include "base/xxh3.h"
+#include "runtime/pair_service.h"
 #include "runtime/service_backend.h"
 #include "runtime/turn_reuse.h"
 
@@ -1222,6 +1223,15 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
   if (auto selected = SelectCohort(); !selected) {
     if (server_.node().TakeHangCancelled()) {
       return HangCohort("selecting the native chat cohort");
+    }
+    if (config_.dev_pair.enabled && (!server_.pair_service() || !server_.pair_service()->active() ||
+                                     server_.resident() != lane_->model)) {
+      for (auto* frame : lane_->cohort)
+        if (frame && !frame->terminal()) frame->error = pair::Unavailable().error;
+      selected_prompt_ = nullptr;
+      selected_prefill_count_ = 0;
+      selected_decode_.clear();
+      return {};
     }
     Fail("selecting the native chat cohort: " + selected.error());
     return selected;

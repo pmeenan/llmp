@@ -470,30 +470,36 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   // chose (AdmittedPolicy); where it chose none
   // (an approval's kNone, or no rule holds), the engine's default. Its
   // step source never chooses a rule again from its mapping.
-  std::shared_ptr<const planner::Assignment> assignment;
-  if (const auto& partition = artifact.partition(); partition && options.collective) {
-    auto facts = options.collective->Facts();
-    if (partition->world_size != 2 || facts.world_size != 2 || facts.rank != partition->rank ||
-        hold.spec.stages.size() != 1)
-      return Error("incompatible paired stage or provider");
-    auto model = planner::ModelOf(hold.spec, 0, hold.tables.at(0));
-    if (!model) return Error(model.error());
-    // Reproduce the importer's --tp 2 traffic-only topology and require
-    // every recorded placement to agree before using the local weights.
-    auto plan = planner::AssignPipeline(
-        *model, {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}}, .links = {{1, 0, 25e9, 2e-6}}}, {},
-        {.stages = {{0, 1}}, .first_layer = {0}});
-    if (!plan) return Error(plan.error());
-    std::size_t count = plan->embedding.has_value() + plan->side.size() + plan->mixing.has_value() +
-                        plan->final_norm.has_value() + plan->output.has_value();
-    for (const auto& layer : plan->per_layer) count += layer.size();
-    if (count != partition->choices.size()) return Error("incomplete partition assignment");
-    for (const auto& choice : partition->choices) {
-      const auto* placed = plan->Find(choice.component);
-      if (!placed || placed->option != choice.option || placed->devices != choice.devices)
-        return Error("stored partition differs from reconstructed assignment");
+  std::vector<std::shared_ptr<const planner::Assignment>> assignments(hold.spec.stages.size());
+  for (std::size_t stage = 0; stage < assignments.size(); ++stage) {
+    const auto index = hold.spec.stages[stage].artifact;
+    const auto* source = index == 0 ? &artifact : drafter;
+    if (!source) return Error("missing stage artifact");
+    if (const auto& partition = source->partition(); partition && options.collective) {
+      auto facts = options.collective->Facts();
+      if (partition->world_size != 2 || facts.world_size != 2 || facts.rank != partition->rank)
+        return Error("incompatible paired stage or provider");
+      auto model =
+          planner::ModelOf(hold.spec, static_cast<std::uint16_t>(stage), hold.tables.at(index));
+      if (!model) return Error(model.error());
+      // Reproduce the importer's --tp 2 traffic-only topology and require
+      // every recorded placement to agree before using the local weights.
+      auto plan = planner::AssignPipeline(
+          *model, {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}}, .links = {{1, 0, 25e9, 2e-6}}},
+          {}, {.stages = {{0, 1}}, .first_layer = {0}});
+      if (!plan) return Error(plan.error());
+      std::size_t count = plan->embedding.has_value() + plan->side.size() +
+                          plan->mixing.has_value() + plan->final_norm.has_value() +
+                          plan->output.has_value();
+      for (const auto& layer : plan->per_layer) count += layer.size();
+      if (count != partition->choices.size()) return Error("incomplete partition assignment");
+      for (const auto& choice : partition->choices) {
+        const auto* placed = plan->Find(choice.component);
+        if (!placed || placed->option != choice.option || placed->devices != choice.devices)
+          return Error("stored partition differs from reconstructed assignment");
+      }
+      assignments[stage] = std::make_shared<planner::Assignment>(std::move(*plan));
     }
-    assignment = std::make_shared<planner::Assignment>(std::move(*plan));
   }
   planner::Policy target_policy;
   if (!composition.text.empty() || options.target_policy || forced) {
@@ -675,8 +681,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                       .state = &hold.layouts.at(stage),
                       .stages = hold.stages,
                       .artifacts = hold.tables},
-         .assignment = assignment,
-         .collective = assignment ? options.collective : nullptr,
+         .assignment = assignments.at(stage),
+         .collective = assignments.at(stage) ? options.collective : nullptr,
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
          .windowed_spans = stage == 0 && options.injected_prompts && options.windowed_spans,
@@ -998,14 +1004,20 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       }
     }
     if ((prepared->target && prepared->target->partition().has_value() && !options.dev_pair) ||
-        (prepared->drafter && prepared->drafter->partition().has_value()))
+        (prepared->drafter && prepared->drafter->partition() &&
+         (!options.dev_pair || !prepared->target || !prepared->target->partition() ||
+          prepared->drafter->partition()->rank != prepared->target->partition()->rank ||
+          prepared->drafter->partition()->world_size != 2)))
       return Error("partitioned artifacts require a dev_pair target");
     if (!prepared->payment || !prepared->target ||
         (prepared->target->partition() ? prepared->target->content_digest()
                                        : prepared->target->id()) != id ||
         !prepared->target_admission ||
-        (!drafter_id.empty() && (!prepared->drafter || prepared->drafter->id() != drafter_id ||
-                                 !prepared->drafter_admission)))
+        (!drafter_id.empty() &&
+         (!prepared->drafter ||
+          (prepared->drafter->partition() ? prepared->drafter->content_digest()
+                                          : prepared->drafter->id()) != drafter_id ||
+          !prepared->drafter_admission)))
       return Error("prepared model differs from its configured artifacts/admissions");
     const auto artifact = std::shared_ptr<const ja::Artifact>(prepared, &*prepared->target);
     const auto* pre_admitted = &*prepared->target_admission;

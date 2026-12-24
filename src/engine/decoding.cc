@@ -2057,9 +2057,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
       }
     }
-    bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
-                     !policy_.confidence_early_stop && !DraftLogitsReadbackEnabled(*runner_) &&
-                     !runner_->ReadsHistory(spec.stage);
+    bool can_chain = !runner_->coordinated() && !block && passes >= 2 && spec.device_tokens &&
+                     !spec.features_dynamic && !policy_.confidence_early_stop &&
+                     !DraftLogitsReadbackEnabled(*runner_) && !runner_->ReadsHistory(spec.stage);
     const auto unit_samples_draft = [&](std::size_t i) {
       return work[i].greedy && work[i].sample_drafts && spec.device_sampling &&
              work[i].sample.size() == execution::kSampleRowWords;
@@ -3145,7 +3145,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     } else if (verdict->keep == 0 || verdict->keep > rows) {
       refused = std::format("a verdict keeps {} of {} rows", verdict->keep, rows);
     } else if (!plain_decode_wave) {
-      if (auto accepted = slots.Accept(slot, verdict->keep); !accepted) {
+      if (auto accepted = runner_->ApplyState(ModelRunner::StateAction::kAccept,
+                                              std::span(&slot, 1), verdict->keep);
+          !accepted) {
         refused = accepted.error();
       }
     }
@@ -3156,7 +3158,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       out.discarded = !plain_decode_wave;
       out.anchor_committed = plain_decode_wave;
       if (!plain_decode_wave) {
-        if (auto discarded = slots.DiscardVerify(slot); !discarded) {
+        if (auto discarded =
+                runner_->ApplyState(ModelRunner::StateAction::kDiscard, std::span(&slot, 1));
+            !discarded) {
           refused += "; " + discarded.error();
         }
       }

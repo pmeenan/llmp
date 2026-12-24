@@ -1094,7 +1094,7 @@ component closure or approves any of these for llmpalooza's core.
 ## Fast-swap models and baselines (M3, M4)
 
 D-087's models and baselines. M3's are pinned and audited below (checked
-**2026-09-28**); M4's rows [at the end](#still-owed) are still owed.
+**2026-09-28**); see the [M4 archive](#m4-archived-checkpoints) for later weight pins.
 "Cleared" means confirmed from the license texts themselves; a declared
 license is recorded as declared, and D-080's rule separates a project's
 own code from included files that state a different license for
@@ -1220,13 +1220,41 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | `humming-kernels` 0.1.12, the `b12x` extra | Other vLLM candidates | PyPI declares no license for `humming-kernels`; `b12x` not checked. Unknown until needed |
 | Humming `v0.1.21.post1` (`vllm-project/humming@4d4bbbf72f855c312cf46f848ae736ddbb289918`; previously `3f2fa22`, screened at `5b500b4`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
 
+### M4 archived checkpoints
+
+Checked 2026-12-24 against the archived model cards, licenses and notices
+under `/mnt/llm/checkpoints/hf`. These records cover weights for local use
+and benchmarking (D-087). Recipe and kernel provenance is separate.
+
+| Repository and revision | Archived evidence |
+| --- | --- |
+| `Mia-AiLab/GLM-5.3-Flash-EXL3-v2-4bpw@d07468e7` | MIT, © 2026 Z.AI Co., Ltd |
+| `incoai/GLM-5.3-Flash-DFlash2@bf582e4e` | Card declares CC BY-NC-ND 4.0. The 2026-11-10 comparison recorded byte-identical weights at `6cc6c481`, with only the card changed to Apache-2.0. The owner allowed artifact and benchmark use on 2026-09-28. |
+| `nvidia/GLM-5.3-Flash-NVFP4@da920bb0` | MIT on the card |
+| `local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd` | `LicenseRef-LIL-1.0`, © 2026 Local Inference Lab, Inc., plus upstream MIT |
+| `TensorFold/GLM-5.3-Flash-MLX-4bit-MTP@76add2a3` | MIT, © 2026 Z.AI Co., Ltd |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@deadcf39` | MIT, © 2023 DeepSeek |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaa` | MIT, © 2023 DeepSeek |
+| `unsloth/DeepSeek-V4.1-Flash-1214-GGUF@d84dcdef` | MIT on the card |
+
+The earlier M4 baseline used `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6`
+(MIT). The 1214 revision above is a separate checkpoint.
+
+The LIL archive's `LICENSE` and `NOTICE` permit evaluation and copies on
+storage under our control. Do not reupload the work or substantially similar
+copies (including conversions) without authorization. Link to the original
+location. Covered project pages, including READMEs and model cards for a
+project that runs the work, must begin with the attribution supplied in
+`NOTICE`. Preserve notices, identifying marks and upstream terms. Breach
+terminates the license. The earlier MIT-only revisions identified in
+`NOTICE` do not include this pin.
+
 ### Still owed
 
 | Item | Found | To do |
 | --- | --- | --- |
 | Qwen3.8 Dual repository | Our pin `d2f54b78` (below); HEAD `2c86a1d0` | Re-audit only if its configuration becomes a baseline |
-| `MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks` (M4) | Pinned below at `c1b7d4c9`; HEAD `943912cd` is 65 commits ahead. The checkpoint mirror's license is not verified. Its DFlash2 drafter's weights were CC BY-NC-ND 4.0 and are now Apache-2.0 (relicensed Apache-2.0 at `6cc6c481`, 2026-11-10; the weights are byte-identical to `bf582e4e`, only the card changed) | Re-audit the recipe if the baseline moves to HEAD; record the mirror's and the drafter's licenses for information. The drafter is allowed in artifacts and benchmarks (owner, 2026-09-28) |
-| DeepSeek v4.1 Flash EXL3 checkpoint (M4; weights, informational) | `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6`, MIT; the recipe is pinned below at its HEAD | Record the checkpoint pin |
+| `MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks` (M4) | Recipe pinned below at `c1b7d4c9`, archived weights listed above | Re-audit the recipe if the baseline moves to `943912cd` or later |
 | Kernels from Mia's recipes (M4) | E3 fat-expert and cooperative MoE: AGPL or mixed provenance (below) | Under D-080 once copyleft is confirmed; mixed provenance blocks until clarified |
 | Wider GGML closure (M3) | llama.cpp MIT at the locked pin; widened for DeepSeek V4 Flash and Qwen3.8 Flash on 2026-09-28: the added ggml-cuda units carry no header of their own, and cite only upstream PRs, CCCL issues and the stream-k paper (arXiv 2301.03598) by reference | Done for these models' operations (lock `license.scope`), the NVFP4 MMQ instance unit Qwen3.8's A/B chose included; audit again for the image pipeline's operations. CUTLASS 4.7.1's headers became a lock component of their own for Qwen3.8's prefill ([above](#what-builds-llmpalooza)) |
 | stable-diffusion.cpp graph code (M3) | MIT at `c92d73c4`; its GGML fork's patches are separate | Audit the ported code; audit the fork's patches before any is used |

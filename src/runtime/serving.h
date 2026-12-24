@@ -1388,7 +1388,8 @@ class Llm : public Served {
   // What a conversation may use of the context: its speculative steps may
   // need rows past the last token (Qwen3.8's MTP drafts).
   std::uint32_t usable_context() const {
-    return std::min(context_ - std::min(context_, context_margin_), pair_context_.load());
+    const auto capacity = std::min(context_, pair_context_.load());
+    return capacity - std::min(capacity, context_margin_);
   }
   void SetPairLimits(std::uint64_t context, std::uint32_t slots) {
     pair_context_.store(static_cast<std::uint32_t>(std::min<std::uint64_t>(context, UINT32_MAX)));
@@ -1398,6 +1399,7 @@ class Llm : public Served {
   // `branch`'s state holds in its slot (0 unbuilt).
   std::uint32_t slots() const { return std::min(slots_, pair_slots_.load()); }
   std::uint32_t StatePositions(const Branch& branch) const;
+  const auto& paired_drafter() const { return entry_.drafter; }
   bool speculative() const { return speculate_; }
   // Speculating with drafters: a decode unit then costs a verify's rows, and
   // prompts cannot join, run media or hidden rows.
@@ -1972,6 +1974,9 @@ class Llm : public Served {
   // Decode publishes branch history on Finish. Until then the session
   // holds the processed prefix plus its pending anchor.
   std::span<const std::int32_t> PairHistory(const Branch& branch) const {
+    // Catch-up runs before the prompt session publishes this chunk.
+    for (const auto& chunk : catching_up_)
+      if (chunk.slot == Slot(branch)) return chunk.history;
     return branch.generation_session_ ? branch.generation_session_->all_ : branch.history_;
   }
   Status RecordFollowerTokens(std::uint32_t slot, std::uint32_t past,
@@ -2994,6 +2999,8 @@ class Llm : public Served {
   std::optional<base::Sha256Digest> execution_identity_;
   std::optional<engine::WaveComposer> composer_;
   std::optional<engine::DecodingOrchestrator> plain_;
+  void CatchUpPrompt(std::span<const engine::PromptCatchUp> chunks);
+  std::span<const engine::PromptCatchUp> catching_up_{};
   std::optional<engine::DecodingOrchestrator> speculative_;
   std::optional<engine::AdaptiveDraftPrior> adaptive_draft_prior_;
   std::string adaptive_drafter_kind_;
