@@ -317,3 +317,44 @@ finding remains within this baseline's stated scope. Combined host rates
 remain sums of separately timed overlapping streams; exact copy volumes,
 latency tails and M4/M8 execution/failure behavior remain unproven. Changes
 remain uncommitted for the human commit gate.
+
+## M4 Wave 2B host-staged collectives, 2026-12-24
+
+Built `collective_bench` with the Spark-native preset narrowed to 121 and
+SDK aarch64-deb566c1b3e8c436. Run ranks 0 and 1 concurrently on spark and
+spark-b under paired exclusive jobs. The benchmark exchanges memory keys
+over trusted direct-link TCP (10.100.208.2 port 19382). Use only on an
+isolated fabric. The optional CUDA target needs system libibverbs headers
+and library and can be disabled with `-DLLMP_RDMA=OFF`.
+
+F32 sum, out of place, per-rank payload. Device timing includes the phase
+copy. Each sample takes the longer of the two rank times before computing
+quantiles over 101 iterations after 10 warmups. Both modes use 2 MiB
+chunks, depth two and four slots. Chunks through 16 KiB use one rail.
+These are standalone measurements, without an interleaved comparator.
+
+| KiB | Eager median µs | p95 µs | GB/s | Graph median µs | p95 µs | GB/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 18.53 | 18.88 | 0.442 | 18.53 | 18.85 | 0.442 |
+| 16 | 19.52 | 22.72 | 0.839 | 22.59 | 24.45 | 0.725 |
+| 32 | 27.52 | 29.66 | 1.191 | 29.09 | 31.55 | 1.127 |
+| 64 | 33.54 | 35.81 | 1.954 | 38.69 | 39.49 | 1.694 |
+| 256 | 55.39 | 59.46 | 4.733 | 57.50 | 59.23 | 4.559 |
+| 1024 | 132.13 | 134.43 | 7.936 | 133.12 | 135.17 | 7.877 |
+| 4096 | 300.16 | 304.83 | 13.974 | 299.07 | 303.26 | 14.024 |
+| 16384 | 787.01 | 797.38 | 21.318 | 786.40 | 796.70 | 21.334 |
+
+Both ranks verified every word of 10,000 changing 64 KiB dual-rail
+exchanges, eager and captured operations, and an eight-chunk ring wrap.
+Rank 0 observed a 100.079 ms timeout with rank 1 idle and a 10.308 ms
+abort with a 10 ms delay. The original graph replayed across both
+reconnections and rejected a stale session.
+
+After the Wave 2B review fixes, a paired `spark-local` rerun passed the
+same checks plus null-input non-root broadcasts on both ranks (including
+an eight-chunk transfer), healthy disconnect immediately after stream
+completion, refusal to queue after a fault and rejection of session 1
+after session 2. Rank 0 measured 100.086 ms for timeout and 10.406 ms
+for abort. At 8 KiB the eager and graph medians were 16.51 and 20.38 µs
+(p95 18.69 and 20.99 µs). At 16 MiB they were 809.76 and 790.72 µs
+(p95 822.82 and 798.91 µs), or 20.719 and 21.218 GB/s respectively.

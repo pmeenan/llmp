@@ -53,3 +53,20 @@ target_include_directories(llmp_fake_device_runtime PUBLIC "${PROJECT_SOURCE_DIR
 target_link_libraries(llmp_fake_device_runtime PUBLIC llmp_fake_providers PRIVATE llmp_warnings)
 set_target_properties(llmp_fake_device_runtime PROPERTIES INTERFACE_LLMP_DEVICE_BACKEND fake
                       COMPATIBLE_INTERFACE_STRING LLMP_DEVICE_BACKEND)
+
+if(LLMP_CUDA)
+  option(LLMP_RDMA "Build the RoCE collective provider when verbs is available" ON)
+  if(LLMP_RDMA)
+    find_path(VERBS_INCLUDE infiniband/verbs.h)
+    find_library(VERBS_LIBRARY ibverbs)
+    if(VERBS_INCLUDE AND VERBS_LIBRARY)
+      add_library(llmp_roce STATIC rdma/verbs_link.cc rdma/rdma_proxy.cc rdma/rdma_collective.cc
+                                   cuda/cuda_collective.cu)
+      target_include_directories(llmp_roce SYSTEM PRIVATE "${VERBS_INCLUDE}"
+                                 "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+      target_link_libraries(llmp_roce PUBLIC llmp_collective PRIVATE llmp_platform llmp_warnings "${VERBS_LIBRARY}")
+    else()
+      message(STATUS "Skipping LLMP_RDMA because libibverbs headers or library are missing")
+    endif()
+  endif()
+endif()

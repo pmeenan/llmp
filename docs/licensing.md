@@ -1691,3 +1691,13 @@ for these documentation-only changes.
 [agpl13]: https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks/blob/c1b7d4c9f98c16af65640fef05fa493bbde52ccf/LICENSE#L540-L559
 [agpl1]: https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks/blob/c1b7d4c9f98c16af65640fef05fa493bbde52ccf/LICENSE#L101-L140
 [agpl4]: https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks/blob/c1b7d4c9f98c16af65640fef05fa493bbde52ccf/LICENSE#L185-L328
+
+## Optional RoCE provider (M4)
+
+The CUDA build can use the system rdma-core libibverbs driver interface
+(D-017 platform dependency, permissive core path). Spark packages
+`libibverbs-dev` and `libibverbs1` were 50.0-2ubuntu0.2 on 2026-12-24.
+The installed `infiniband/verbs.h` offers the OpenIB.org BSD option,
+which we select. The library is dynamically linked and supplied by the
+host. Retain the upstream copyright, conditions and disclaimer with any
+redistribution of the header or binaries containing its implementation.

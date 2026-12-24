@@ -636,3 +636,8 @@ if(LLMP_CUDA)
   target_link_options(llmp_verify_equiv_check PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 endif()
+
+if(TARGET llmp_roce)
+  add_executable(collective_bench collective_bench.cc)
+  target_link_libraries(collective_bench PRIVATE llmp_roce llmp_device_runtime llmp_warnings)
+endif()
