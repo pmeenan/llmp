@@ -328,6 +328,8 @@ struct SplitOption {
   std::uint64_t (*bytes_per_step)(const SplitStep& step) = nullptr;
   std::span<const RoleSplit> weights{};
   std::span<const StateSplit> state{};
+  // Extra gathers needed to redistribute grouped inputs and outputs.
+  std::array<std::uint64_t, 2> (*gather_bytes)(const SplitStep&) = nullptr;
 };
 // NOLINTEND(readability-redundant-member-init)
 

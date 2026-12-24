@@ -1200,6 +1200,31 @@ std::expected<void, KernelFailure> LaunchContext::MoeFusedMixed(const MoeFusedMi
                          : Fault("the mixed-K2 mul1 PromptMoE launch failed"));
 }
 
+std::expected<void, KernelFailure> LaunchContext::ReconstructBatch(const Weights& w,
+                                                                   std::uint64_t dst,
+                                                                   std::uint64_t table,
+                                                                   unsigned pitch, unsigned count) {
+  const void* kernel =
+      llmp_exl3::ReconstructHadBatchKernel(UpstreamCodebook(w.codebook), w.bits, w.half_bit);
+  if (!kernel || !count || count > pitch || pitch > kMaxRoutedExperts || !table || table % 8 ||
+      (features_ & execution::kF16Mma) == 0U)
+    return Rejected("invalid batched EXL3 reconstruction");
+  if (auto ok = CheckReconstruct({.weights = w, .w = dst, .columns = w.n, .fused = true}); !ok)
+    return ok;
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  void* unpacked = Pointer(dst);
+  void* packed = Pointer(table);
+  void* suh = Pointer(table + 8ULL * pitch);
+  void* svh = Pointer(table + 16ULL * pitch);
+  int blocks = w.n / 16;
+  std::size_t stride = static_cast<std::size_t>(w.k) * static_cast<unsigned>(w.n);
+  auto args = Arguments(unpacked, packed, suh, svh, blocks, stride);
+  return End(Launched(cudaLaunchKernel(
+      kernel, dim3(static_cast<unsigned>(w.n / 128), static_cast<unsigned>(w.k / 128), count),
+      dim3(256), args.data(), 0, static_cast<cudaStream_t>(*stream))));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;

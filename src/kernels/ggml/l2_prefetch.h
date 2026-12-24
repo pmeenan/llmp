@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Capability-gated CUDA-graph L2 side-stream prefetch for C1 decode and small
-// verify batches (M <= 16).
+// Capability-gated CUDA-graph L2 side-stream prefetch for single-row decode.
 //
 // Pre-warms immediately upcoming small F16/BF16/F32 weight matrices (bounded by
 // min(l2_cache_bytes / 2, 16 MiB)) into a large L2 cache (>= 16 MiB) during
@@ -37,7 +36,7 @@ inline constexpr std::uint64_t kL2PrefetchMinL2Bytes = 16ULL << 20;
 // L2 capacity without thrashing L2 or saturating DRAM.
 inline constexpr std::uint64_t kL2PrefetchMinWeightBytes = 64ULL << 10;
 inline constexpr std::uint64_t kL2PrefetchMaxWeightCapBytes = 16ULL << 20;
-inline constexpr std::int64_t kL2PrefetchMaxBatchRows = 16;
+inline constexpr std::int64_t kL2PrefetchMaxBatchRows = 1;
 
 // Contiguous device memory range to pre-warm into L2.
 struct L2PrefetchSpan {

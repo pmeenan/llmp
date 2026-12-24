@@ -8249,6 +8249,17 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
                                      nullptr)
                       .has_value());
 
+      // Explicit wide descriptors include a partial last tile per expert.
+      const std::uint32_t tile_m = pairs_per_expert >= 64 ? 128U : 64U;
+      std::vector<decode::GroupedTileDesc> descs;
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        const auto end = static_cast<std::uint32_t>(offsets[e + 1]);
+        for (auto m = static_cast<std::uint32_t>(offsets[e]); m < end; m += tile_m)
+          descs.push_back(
+              {.group = e, .m_start = m, .m_count = std::min(tile_m, end - m), .pad = 0});
+      }
+      const Buffer d_descs(descs);
+      const Buffer d_count(std::vector<std::uint32_t>{static_cast<std::uint32_t>(descs.size())});
       // Plain grouped pipe (tile_form = 2): BM=64 or BM=128.
       const Buffer y_pipe(pairs * kOut * sizeof(float));
       ASSERT_TRUE(decode::RunGrouped({.format = one,
@@ -8259,6 +8270,9 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
                                       .offsets = dev_offsets.as<std::int32_t>(),
                                       .pair_rows = dev_pair_rows.as<std::int32_t>(),
                                       .pair_out = dev_pair_out.as<std::int32_t>(),
+                                      .tile_descs = d_descs.as<decode::GroupedTileDesc>(),
+                                      .tile_count = d_count.as<std::uint32_t>(),
+                                      .tile_m = tile_m,
                                       .pairs = pairs,
                                       .x = x.device->as<float>(),
                                       .x_rows = pairs,

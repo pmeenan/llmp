@@ -1594,6 +1594,105 @@ void ReadPlaced(const artifact::Artifact& artifact, const std::filesystem::path&
   ASSERT_LE(place.offset.value() + result.size(), whole.size());
   std::memcpy(result.data(), whole.data() + place.offset.value(), result.size());
 }
+TEST_F(ImportWriterTest, GroupedProjectionFromColumnAndGroupBands) {
+  auto base = Plan(true);
+  ASSERT_TRUE(base);
+  Checkpoint checkpoint{.container = "safetensors",
+                        .architecture = "gemma4",
+                        .files = {{.name = "model.safetensors"}}};
+  ComponentPlan plan{
+      .checkpoint = checkpoint, .canonical = base->canonical(), .spec = base->spec()};
+  auto& mqa = plan.spec.stages.front().layers.front().components.emplace_back();
+  mqa.kind = "attention.mqa";
+  mqa.params = {{"cache", std::string("full")},
+                {"eps", 1e-6},
+                {"head_dim", std::int64_t{32}},
+                {"heads", std::int64_t{8}},
+                {"o_groups", std::int64_t{8}},
+                {"o_rank", std::int64_t{16}},
+                {"placement", std::string("pre")},
+                {"q_rank", std::int64_t{32}},
+                {"rope_base", 10000.0},
+                {"rope_dims", std::int64_t{8}},
+                {"window", std::int64_t{6}}};
+  auto& tensors = plan.canonical.tensors;
+  const auto add = [&](std::string role, std::initializer_list<std::uint64_t> dims) {
+    auto name = "mqa." + role;
+    mqa.weights.push_back({role, name});
+    tensors.push_back(
+        {.name = name,
+         .format = {.encoding = Encoding::kF32, .shape = *format::ShapeOf(std::span(dims))}});
+  };
+  add("kv", {8, 32});
+  add("kv_norm", {32});
+  add("norm", {8});
+  add("out_a", {32, 16, 8});
+  add("out_b", {128, 8});
+  add("q_a", {8, 32});
+  add("q_b", {32, 256});
+  add("q_norm", {32});
+  add("sinks", {8});
+  auto valid = components::ValidateSpec(plan.spec, tensors, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(valid) << valid.error();
+  std::vector<float> expected(32 * 16 * 8);
+  for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<float>(i);
+  auto& file = checkpoint.files.front();
+  for (const auto& t : tensors) {
+    auto size = format::PartsOf(t.format)->Find(t.part)->bytes;
+    Extent extent{0, file.bytes, size};
+    file.bytes += size;
+    file.embedded_bytes.resize(file.bytes);
+    if (t.name == "mqa.out_a")
+      std::memcpy(file.embedded_bytes.data() + extent.offset, expected.data(), size);
+    plan.routes.push_back({static_cast<std::uint32_t>(checkpoint.tensors.size()), extent});
+    checkpoint.tensors.push_back({.name = t.name,
+                                  .format = t.format,
+                                  .part = t.part,
+                                  .experts = t.experts,
+                                  .extent = extent,
+                                  .dtype = "F32",
+                                  .dims = {size / 4}});
+  }
+  file.parsed = {.bytes = file.bytes,
+                 .sha256 = base::Sha256().Update(file.embedded_bytes).Finish()};
+  file.expected_sha256 = file.parsed.sha256;
+  planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                             .links = {{0, 1, 25e9, 2e-6}}};
+  const std::array pins{planner::PlacementPin{"attention.mqa", 0, 1, 0}};
+  for (bool legacy : {true, false}) {
+    SCOPED_TRACE(legacy);
+    auto result = legacy ? publication_detail::WriteCells(plan, Options("legacy"), pins)
+                         : WriteArtifact(plan, Options());
+    ASSERT_TRUE(result) << result.error().ToString();
+    auto whole = artifact::Artifact::Open(result->path);
+    ASSERT_TRUE(whole) << whole.error().ToString();
+    auto idx = whole->FindResource("mqa.out_a");
+    ASSERT_TRUE(idx);
+    ASSERT_EQ(whole->resources()[*idx].band_dim, legacy ? 1 : 2);
+    auto model = planner::CellModelOf(*whole, plan.spec, 0, tensors);
+    ASSERT_TRUE(model) << model.error();
+    auto tp = planner::ResolvePlacement(*model, topology, {.mode = "tp2"}, whole->index_digest());
+    ASSERT_TRUE(tp) << tp.error();
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      auto view = planner::ActivateCells(result->path, *whole, *model, *tp, rank);
+      ASSERT_TRUE(view) << view.error();
+      const auto& resource = view->resources()[*idx];
+      ASSERT_TRUE(resource.slice);
+      ASSERT_EQ(resource.slice->dim, 2);
+      EXPECT_EQ(resource.slice->band, rank);
+      EXPECT_EQ(resource.format->shape.ne[2], 4U);
+      auto place = view->ResourcePlacement(*idx);
+      ASSERT_TRUE(place);
+      std::vector<float> got(expected.size() / 2);
+      ASSERT_EQ(place->bytes.value(), got.size() * sizeof(float));
+      ASSERT_NO_FATAL_FAILURE(
+          ReadPlaced(*view, result->path, *place, std::as_writable_bytes(std::span(got))));
+      for (std::size_t i = 0; i < got.size(); ++i)
+        ASSERT_EQ(got[i], expected[rank * got.size() + i]) << i;
+    }
+  }
+}
+
 TEST_F(ImportWriterTest, PairedTargetAndDrafterUseIndependentCellViews) {
   auto target = Plan(true);
   ASSERT_TRUE(target);

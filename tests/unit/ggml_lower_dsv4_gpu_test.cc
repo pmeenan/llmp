@@ -3551,6 +3551,54 @@ TEST_F(GgmlLowerDsv4Gpu, NativeRoundedScoreRetainsOriginalScratchGroupBoundary) 
   ScoreOracle(65536, 513, true);
 }
 
+TEST_F(GgmlLowerDsv4Gpu, NativeRoundedScore32HeadsMatchesCpuAcrossPartialTiles) {
+  constexpr std::uint64_t heads = 32, cells = 67;
+  for (const std::uint32_t rows : {1U, 3U, 5U}) {
+    ir::Builder b;
+    const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, heads, rows})));
+    const auto k = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({128, 1, cells})));
+    const auto w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({heads, rows})));
+    const auto counts = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})));
+    const auto scores = b.RoundedIndexScore(q, k, w, counts);
+    b.Output(scores);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    // Small integers keep every partial dot product and head sum exact.
+    std::vector<float> queries(128 * heads * rows), keys(128 * cells), weights(heads * rows);
+    std::vector<std::int64_t> visible(rows);
+    for (std::size_t i = 0; i < queries.size(); ++i) queries[i] = static_cast<float>(i % 7) - 3.0F;
+    for (std::size_t i = 0; i < keys.size(); ++i) keys[i] = static_cast<float>(i % 11) - 5.0F;
+    for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<float>(i % 13);
+    for (std::size_t r = 0; r < rows; ++r) visible[r] = static_cast<std::int64_t>(cells - r * 15);
+    auto ref = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(ref);
+    ASSERT_TRUE(ref->BindValues(q, queries));
+    ASSERT_TRUE(ref->BindValues(k, keys));
+    ASSERT_TRUE(ref->BindValues(w, weights));
+    ASSERT_TRUE(ref->BindInts(counts, visible));
+    ASSERT_TRUE(ref->Run());
+    const auto expected = ref->Values(scores);
+    ASSERT_TRUE(expected);
+    std::vector<co::StepInput> inputs;
+    for (auto id : {q, k, w, counts})
+      inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = rows}}};
+    auto* step = Lower(std::move(*graph), std::move(inputs), shape, nullptr, true);
+    ASSERT_NE(step, nullptr);
+    ASSERT_EQ(kg::LlmpOpOf(step->keep[0]), kg::LlmpOp::kRoundedIndexScore);
+    std::vector<ggml_fp16_t> half(keys.size());
+    ggml_fp32_to_fp16_row(keys.data(), half.data(), static_cast<std::int64_t>(keys.size()));
+    Upload(Leaf(*step, q), queries);
+    Upload(Leaf(*step, k), half);
+    Upload(Leaf(*step, w), weights);
+    Upload(Leaf(*step, counts), std::vector<std::int32_t>(visible.begin(), visible.end()));
+    RunAndReplay(*step);
+    const auto actual = Read(step->keep[0]);
+    ASSERT_EQ(actual.size(), expected->size());
+    for (std::size_t i = 0; i < actual.size(); ++i) ASSERT_EQ(actual[i], (*expected)[i]) << i;
+  }
+}
+
 TEST_F(GgmlLowerDsv4Gpu, NativeRoundedScoreLowersWithOwnedAlignedRootsAndRestagesCapture) {
   ir::Builder b;
   const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 64, 3})));

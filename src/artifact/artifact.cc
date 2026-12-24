@@ -1734,6 +1734,7 @@ class Opener {
     out.format = d->format;
     out.part = d->part;
     if (auto ok = ReadSlice(r, d->format, out.slice); !ok) return ok;
+    if (out.slice) out.band_dim = out.slice->dim;
     if (out.is_external()) {
       const auto& table = artifact_.external_tables_[*out.external_table];
       if (out.slice &&
@@ -2528,8 +2529,8 @@ class Opener {
       std::ranges::sort(list, {}, [](auto& m) { return m.offset->value(); });
       std::uint64_t used = 0;
       for (auto& m : list) {
-        if (!*m.slice || (*m.slice)->band != 0 || (*m.slice)->bands != 2 || (*m.slice)->dim > 1 ||
-            m.count != n)
+        if (!*m.slice || (*m.slice)->band != 0 || (*m.slice)->bands != 2 ||
+            (*m.slice)->dim > (g.expert ? 1 : 2) || m.count != n)
           return Fail(Rule::kSchema, "invalid band member");
         auto f = *m.format;
         auto slice = **m.slice;
@@ -2548,7 +2549,27 @@ class Opener {
           return Fail(Rule::kRepr, "unsupported cell stripes");
         const auto dest = AlignUp(used, kMemberAlignment);
         auto requested = options_.local_slices.find(*m.name);
-        if (one || requested != options_.local_slices.end()) {
+        std::uint64_t source_skip = 0;
+        if (!one && requested != options_.local_slices.end() && !g.expert && slice.dim == 1 &&
+            requested->second.dim == 2) {
+          // Older cells stripe each group across both column bands. A rank
+          // needs the same contiguous group range from each physical band.
+          auto cut = requested->second;
+          auto local = format::SliceFormat(f, 2, 2);
+          if (!local || f.shape.rank != 3 || cut.bands != 2 || cut.band >= 2 ||
+              cut.stacked != slice.stacked)
+            return Fail(Rule::kRepr, "invalid group projection");
+          auto local_parts = format::PartsOf(*local);
+          auto projected = local_parts ? local_parts->Find(m.role) : std::nullopt;
+          if (!projected || projected->bytes * 2 != part->bytes ||
+              projected->bytes % stripe->period)
+            return Fail(Rule::kRepr, "group cut crosses a band stripe");
+          source_skip = cut.band * (projected->bytes / copies);
+          cut.global_shape = f.shape;
+          *m.slice = cut;
+          f = *local;
+          part = projected;
+        } else if (one || requested != options_.local_slices.end()) {
           if (requested == options_.local_slices.end() || requested->second.dim != slice.dim ||
               requested->second.stacked != slice.stacked || requested->second.band > 1 ||
               (one && requested->second.band != (second ? 1U : 0U)))
@@ -2570,6 +2591,8 @@ class Opener {
           used = dest + m.readable->value();
           *m.offset = Bytes(dest);
           continue;
+        } else {
+          m.slice->reset();
         }
         if (part->readable > schema::kMaxInt - dest)
           return Fail(Rule::kBounds, "virtual extent overflow");
@@ -2580,8 +2603,9 @@ class Opener {
             const auto& physical = groups[b ? peers[id] : id];
             const auto& shard = artifact_.layout_.shards[physical.shard];
             artifact_.band_runs_[id].push_back(
-                {shard.data_offset.value() + physical.offset.value() + m.offset->value(),
-                 dest + b * stripe->width, stripe->width, m.bytes->value(), physical.shard,
+                {shard.data_offset.value() + physical.offset.value() + m.offset->value() +
+                     source_skip,
+                 dest + b * stripe->width, stripe->width, part->bytes / copies, physical.shard,
                  replicated ? stripe->width : 0});
           }
           tail(id, dest, part->bytes, part->readable);
@@ -2591,7 +2615,6 @@ class Opener {
         *m.bytes = Bytes(part->bytes);
         *m.readable = Bytes(part->readable);
         *m.format = f;
-        m.slice->reset();
       }
       for (std::uint32_t e = 0; e < n; ++e) {
         auto id = first + e;

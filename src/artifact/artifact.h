@@ -246,6 +246,8 @@ struct Resource {
   std::optional<std::uint32_t> external_table{};
   ExternalTablePart external_part = ExternalTablePart::kNone;
   std::optional<TensorSliceRecord> slice{};
+  // Physical axis retained when the whole view clears its logical slice.
+  std::optional<std::uint8_t> band_dim{};
   bool is_external() const noexcept { return external_table.has_value(); }
 };
 

@@ -1880,6 +1880,88 @@ void UploadWeight(DeviceBuffers& buffers, Product& product, std::size_t operand,
   }
 }
 
+TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
+  const auto packed = Checked(ex::QueryPackedCapacity(0));
+  const auto gemv = Checked(ex::QueryGemvCapacity(0));
+  const auto source = Checked(ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true));
+  const auto declarations = source->Implementations();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  DeviceBuffers buffers;
+  const auto persistent = source->persistent_bytes();
+  auto launch = Checked(source->Launch(0, *execution, stream,
+                                       {.base = buffers.Take(persistent), .bytes = persistent}));
+  constexpr unsigned k = 256, n = 128, rows = 1024, groups = 8;
+  auto arena = Checked(kg::TensorArena::Create(256));
+  auto* ctx = arena.context();
+  auto full = Make(ctx, rows, k, n, Encoding::kF32);
+  for (auto& part : full.inputs[0].parts)
+    part.tensor = kg::Ref(
+        ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ggml_nelements(kg::TensorOf(part.tensor)), groups));
+  UploadWeight(buffers, full, 0, 39);
+  const auto x = buffers.Upload(SmallValues(groups * rows * k, true, 13));
+  const auto impl =
+      std::ranges::find(declarations, "exl3.device.linear.reconstruct_fused.f32_input",
+                        &llmp::execution::Implementation::name);
+  ASSERT_NE(impl, declarations.end());
+  std::vector<float> reference(groups * rows * n);
+  // Independent 2D calls, two four-group rank slices, and one eight-group call
+  // share a handle to catch descriptor cache collisions between batch counts.
+  for (unsigned batch : {1U, 4U, 8U}) {
+    for (unsigned first = 0; first < groups; first += batch) {
+      auto product = Make(ctx, rows, k, n, Encoding::kF32);
+      auto& weight = product.inputs[0];
+      if (batch > 1) weight.desc.format.shape = ir::ShapeOf({k, n, batch});
+      for (std::size_t j = 0; j < weight.parts.size(); ++j) {
+        const auto* all = kg::TensorOf(full.inputs[0].parts[j].tensor);
+        auto* part = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, all->ne[0], batch);
+        part->data = static_cast<std::byte*>(all->data) + first * all->nb[1];
+        weight.parts[j].tensor = kg::Ref(part);
+      }
+      weight.tensor = weight.parts[0].tensor;
+      const auto dense = [&](kg::SelectedOperand& operand, unsigned width, std::uint64_t address) {
+        operand.desc.format = ir::Dense(Encoding::kF32, ir::ShapeOf({width, rows, batch}));
+        operand.desc.nb = ir::NaturalStrides(operand.desc.format);
+        auto* tensor = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, rows, batch);
+        tensor->data = reinterpret_cast<void*>(address);
+        operand.tensor = kg::Ref(tensor);
+      };
+      dense(product.inputs[1], k, x + first * rows * k * sizeof(float));
+      const auto bytes = batch * rows * n * sizeof(float);
+      const auto y = buffers.Take(bytes);
+      dense(product.output, n, y);
+      auto call = source->Lower(*impl, product.node, product.inputs, std::span(&product.output, 1));
+      ASSERT_TRUE(call) << call.error().detail;
+      const auto size = (*call)->scratch_bytes();
+      auto bound = (*call)->Bind(*impl, *launch, {.base = buffers.Take(size), .bytes = size});
+      ASSERT_TRUE(bound) << bound.error().detail;
+      auto ran = (*bound)->Run(native);
+      ASSERT_TRUE(ran) << ran.error().detail;
+      ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+      std::vector<float> values(batch * rows * n);
+      ASSERT_EQ(
+          cudaMemcpy(values.data(), reinterpret_cast<void*>(y), bytes, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      auto start = reference.begin() + first * rows * n;
+      if (batch == 1)
+        std::ranges::copy(values, start);
+      else
+        for (float value : values) {
+          const float expected = *start++;
+          EXPECT_NEAR(value, expected, 1e-5F * (1.0F + std::abs(expected)));
+        }
+    }
+  }
+  EXPECT_TRUE(std::ranges::any_of(reference, [](float v) { return v != 0; }));
+  const auto fence = Checked(execution->Record(stream));
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+  EXPECT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE(execution->Release(fence));
+  launch.reset();
+  EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
 struct ReplayCase {
   std::string implementation;
   ir::Node node;

@@ -9735,6 +9735,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     physical_regions_.push_back({.first = static_cast<std::uint32_t>(physical_prefix + r.first),
                                  .last = static_cast<std::uint32_t>(physical_prefix + r.last)});
   scheduled_ = true;
+  gp.rows = in_.token ? in_.token->shape.rows() : 0;
   out_.plan = std::move(gp);
   return {};
 }

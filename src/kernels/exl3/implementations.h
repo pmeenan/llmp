@@ -87,6 +87,9 @@ bool Fp8PromptMoeCompiledForDevice(std::uint32_t arch);
 bool CompiledArchitecturesSatisfy(std::string_view arch_list, std::uint32_t arch,
                                   std::uint32_t required_version = 0);
 
+// Generic devices can reconstruct whole batches. Frozen pins cover single GEMMs only.
+bool AcceptsDeviceLinear(const execution::CapabilityQuery& q);
+
 // What this module declares to the registry.
 std::vector<execution::Implementation> Implementations();
 

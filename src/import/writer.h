@@ -23,7 +23,8 @@
 
 namespace llmp::planner {
 struct Topology;
-}
+struct PlacementPin;
+}  // namespace llmp::planner
 namespace llmp::import {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ComponentPlan {
@@ -151,6 +152,9 @@ std::expected<WriteResult, Error> WriteArtifact(const ComponentPlan& plan,
 std::expected<void, Error> ValidateCompositionFiles(std::span<const SourceFile> files);
 std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions& options);
 namespace publication_detail {
+// Reproduce an existing physical layout independently of runtime placement.
+std::expected<WriteResult, Error> WriteCells(const ComponentPlan& plan, const WriteOptions& options,
+                                             std::span<const planner::PlacementPin> pins);
 std::expected<WriteResult, Error> WriteIndexed(
     const IndexedPartPlan& parts, const spec::Source& source, const spec::ModelSpec& model,
     std::uint64_t payload, std::span<const NormalizedPartBinding> bindings,

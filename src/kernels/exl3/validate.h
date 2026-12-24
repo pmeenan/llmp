@@ -662,6 +662,7 @@ struct ReconGemmOperands {
   // which lets the heuristic take algorithms that need one (slice D2f-1).
   std::uint64_t workspace = 0;
   std::uint64_t workspace_bytes = 0;
+  int batch = 1;  // consecutive full matrices, no inter-batch padding
 };
 // The workspace one reconstruction linear's unpinned GEMMs share (upstream's
 // heuristic gives cuBLASLt 16 MiB).

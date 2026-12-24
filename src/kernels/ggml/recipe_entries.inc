@@ -2473,7 +2473,7 @@ LLMP_GGML_RECIPE("llmp.fp4_rounded_index_score",
                  ([](ConstNodes n) { return CheckFp4IndexScore(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunFp4IndexScore(launch, n[0]); }))
 LLMP_GGML_RECIPE("llmp.rounded_index_score", llmp::ir::Primitive(llmp::ir::Op::kIndexScore),
-                 "one full-output literal -Inf fill, then unchanged LidScoreKernel<R>; "
+                 "one full-output literal -Inf fill, then LidScoreKernel<R,H> for 32 or 64 heads; "
                  "original 128MiB group boundaries, R1/2/4, 256/1024-key blocks; "
                  "half RN query, eight MMA steps and native FTZ/FMA head reduction; no scratch",
                  1, ([](ConstNodes n) { return CheckRoundedIndexScore(n[0]); }),

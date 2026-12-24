@@ -402,6 +402,15 @@ std::expected<void, KernelFailure> Takes(const Kernel::Entry& entry, Path path,
 
 }  // namespace
 
+bool AcceptsDeviceLinear(const execution::CapabilityQuery& q) {
+  const auto* w = OperandOf(q, 0);
+  if (!w || !AcceptsLinear(q)) return false;
+  if (w->ne[2] == 1) return true;
+  // reconstruct_had_batch writes complete slabs, with no column offset.
+  return (q.features & execution::kF16Mma) != 0U && w->ne[2] > 1 && w->ne[2] <= kMaxRoutedExperts &&
+         q.n <= kReconstructSliceColumns;
+}
+
 bool CompiledForDevice(std::uint32_t arch) { return CompiledFor(arch); }
 
 bool Fp8PromptMoeCompiledForDevice(std::uint32_t arch) { return CompiledFor(arch, 89U); }

@@ -63,8 +63,8 @@ inline std::expected<std::map<std::string, artifact::TensorSliceRecord>, std::st
       if (!role) return std::unexpected("missing placement role");
       for (auto split : in.def->splits[p->option].weights) {
         if (split.role != *role || split.dim == 0xff) continue;
-        if (split.dim > 1 &&
-            !(split.dim == 2 && weight.experts && p->split == components::SplitKind::kExperts))
+        if (split.dim > 2 ||
+            (split.dim == 2 && weight.experts && p->split != components::SplitKind::kExperts))
           return std::unexpected("unsupported split axis for " + weight.tensor);
         artifact::TensorSliceRecord request{
             .dim = split.dim, .band = rank, .bands = 2, .stacked = split.stacked};
@@ -100,7 +100,9 @@ inline std::expected<std::string, std::string> CellClosure(const artifact::Artif
     if (cut == cuts->end() || cut->second.dim == 2) whole_experts[a.layer] = true;
   }
   for (const auto& r : artifact.resources()) {
-    if (r.is_external() || cuts->contains(r.name)) continue;
+    if (r.is_external()) continue;
+    auto cut = cuts->find(r.name);
+    if (cut != cuts->end() && r.band_dim == cut->second.dim) continue;
     const auto& c = artifact.cells()[artifact.groups()[r.group].shard];
     if (c.band && c.layer && *c.layer < whole.size()) whole[*c.layer] = true;
   }
@@ -156,7 +158,9 @@ inline std::expected<artifact::Artifact, std::string> ActivateCells(
   auto local = LocalSlices(model, assignment, assignment.topology.devices[rank].id);
   if (!local) return std::unexpected(local.error());
   auto stripes = *local;
-  std::erase_if(stripes, [](const auto& item) { return item.second.dim == 2; });
+  std::erase_if(stripes, [&](const auto& item) {
+    return item.second.dim == 2 && source.FindExpertArray(item.first);
+  });
   auto result = artifact::Artifact::Open(path, {.expected_id = source.id(),
                                                 .expected_content = source.content_digest(),
                                                 .selected = *mask,
@@ -167,8 +171,7 @@ inline std::expected<artifact::Artifact, std::string> ActivateCells(
     auto resource = result->FindResource(name);
     auto array = result->FindExpertArray(name);
     if (!resource && !array) return std::unexpected("missing split weight " + name);
-    if (cut.dim == 2) {
-      if (!array) return std::unexpected("missing expert array " + name);
+    if (cut.dim == 2 && array) {
       const auto& a = result->expert_arrays()[*array];
       if (a.slice || a.count * 2 != a.global_expert_count || a.first_expert != rank * a.count)
         return std::unexpected("missing expert half for " + name);

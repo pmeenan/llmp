@@ -1027,7 +1027,7 @@ TEST(Exl3MixedMul1GpuTest, SelectedSourceMixedK2AndBatchedOutA) {
   }
 
   // --- 1b. MQA 3D out_a planner reachability at rows=1 (GEMV) and rows=1024 (GEMM;
-  //         reconstruct/reconstruct_fused MUST refuse ne[2]>1!) ---
+  //         only fused reconstruction supports batched weights) ---
   {
     const auto* gemm_decl = find_decl("exl3.device.linear.gemm");
     const auto* recon_decl = find_decl("exl3.device.linear.reconstruct");
@@ -1062,15 +1062,10 @@ TEST(Exl3MixedMul1GpuTest, SelectedSourceMixedK2AndBatchedOutA) {
     };
     EXPECT_TRUE(check_3d_accept(gemv_decl, 1));
     EXPECT_TRUE(check_3d_accept(gemm_decl, 1024));
-    for (const auto& d : decls) {
-      if (d.name.contains(".linear.reconstruct")) {
-        EXPECT_FALSE(check_3d_accept(&d, 1024)) << d.name;
-      }
-    }
-    (void)recon_decl;
-    (void)recon_fused_decl;
-
-    // Lower MQA 3D out_a at rows=1024 (above reconstruction crossover) via GEMM.
+    ASSERT_NE(recon_decl, nullptr);
+    ASSERT_NE(recon_fused_decl, nullptr);
+    EXPECT_FALSE(check_3d_accept(recon_decl, 1024));
+    EXPECT_TRUE(check_3d_accept(recon_fused_decl, 1024));
     constexpr int kBigRows = 1024;
     DeviceBuf dx_big(static_cast<std::uint64_t>(kB) * kBigRows * kK * 2U);
     DeviceBuf dy_big(static_cast<std::uint64_t>(kB) * kBigRows * kN * 4U);

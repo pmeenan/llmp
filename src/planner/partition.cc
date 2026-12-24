@@ -478,7 +478,11 @@ Traffic OptionTraffic(const Net& net, const Info& info, const SplitOption& o,
                                    .outputs = outputs,
                                    .ways = static_cast<std::uint32_t>(group.size()),
                                    .greedy = greedy};
-  return Collective(net, o.collective, group, o.bytes_per_step(step));
+  auto traffic = Collective(net, o.collective, group, o.bytes_per_step(step));
+  if (o.gather_bytes)
+    for (auto bytes : o.gather_bytes(step))
+      if (bytes) Add(traffic, Collective(net, Op::kAllGather, group, bytes));
+  return traffic;
 }
 
 double ExecutionSeconds(const Net& net, const Info& info, std::uint8_t choice,

@@ -153,6 +153,11 @@ class LaunchContext {
   static void FreePinnedStaging(void* ptr);
   std::expected<void, KernelFailure> WriteDeviceBytes(std::uint64_t dst, const void* pinned_src,
                                                       std::size_t bytes);
+  // Fused reconstruction of consecutive whole matrices of one rate from three device pointer
+  // arrays.
+  std::expected<void, KernelFailure> ReconstructBatch(const Weights& weights, std::uint64_t dst,
+                                                      std::uint64_t table, unsigned pitch,
+                                                      unsigned count);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

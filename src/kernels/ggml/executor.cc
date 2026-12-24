@@ -773,6 +773,7 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
   }
   BoundGraph result(std::move(*bound), std::move(steps), plan.regions);
   result.routed_ = routed;
+  result.single_row_ = plan.rows == 1;
   result.native_launch_ = native;
 
   return result;
@@ -1116,7 +1117,8 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
         },
         steps_[idx].kernel);
   };
-  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  const bool allow_prefetch =
+      launch.capturing() && single_row_ && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1202,7 +1204,8 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
         },
         steps_[idx].kernel);
   };
-  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  const bool allow_prefetch =
+      launch.capturing() && single_row_ && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1315,7 +1318,8 @@ std::expected<void, KernelFailure> BoundGraph::RunRangeImpl(LaunchContext& launc
         },
         steps_[idx].kernel);
   };
-  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  const bool allow_prefetch =
+      launch.capturing() && single_row_ && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1487,7 +1491,8 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         },
         steps_[idx].kernel);
   };
-  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  const bool allow_prefetch =
+      launch.capturing() && single_row_ && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::optional<std::size_t> prefetch_join_at;

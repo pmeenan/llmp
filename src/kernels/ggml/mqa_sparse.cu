@@ -7,7 +7,7 @@
 // Each is deterministic (fixed summation orders, no atomics whose order
 // reaches a result), so a model's runs repeat bit for bit (RE-031).
 //
-//   LidScoreKernel<R>  R rows' 64 query heads (M = 64·R) against 64 keys a
+//   LidScoreKernel<R,H>  R rows' H query heads (M = H·R) against 64 keys a
 //                      step, tensor cores (mma.sync m16n8k16, F16 in, F32
 //                      accumulated; the query rounded to F16 as GGML's WMMA
 //                      indexer rounds it), each score's heads' ReLU times
@@ -44,7 +44,6 @@ namespace llmp::kernels::ggml {
 namespace {
 
 constexpr int kLidDim = 128;   // the indexer's head
-constexpr int kLidHeads = 64;  // its heads
 constexpr int kTileKeys = 64;  // keys a step
 constexpr int kKeyPad = 136;   // halves a key's row takes in shared memory
 constexpr int kTopKThreads = 512;
@@ -91,12 +90,12 @@ __device__ __forceinline__ std::uint32_t PackHalf2(float lo, float hi) {
 // ---------------------------------------------------------------- scores
 
 struct LidScoreArgs {
-  const float* q = nullptr;  // [128, 64, rows]
+  const float* q = nullptr;  // [128, H, rows]
   int q_head = 0;            // floats between heads
   int q_row = 0;             // between rows
   const half* k = nullptr;   // [128, n_kv]
   int k_row = 0;             // halves between keys
-  const float* w = nullptr;  // [64, rows]
+  const float* w = nullptr;  // [H, rows]
   int w_row = 0;
   const std::int32_t* visible = nullptr;  // [rows]
   float* out = nullptr;                   // [n_kv, rows] (row r at r · out_row)
@@ -107,11 +106,11 @@ struct LidScoreArgs {
 };
 
 // Block (x, y): keys [x · keys_per_block, +keys_per_block) of rows
-// [y · R, +R). Warp v computes 16 heads ((v % 4) · 16 on) of row v / 4
-// against every key, so a row's four warps hold its 64 heads.
-template <int R>
-__global__ void __launch_bounds__(128 * R) LidScoreKernel(const LidScoreArgs a) {
-  constexpr int kWarps = 4 * R;
+// [y · R, +R). Each warp scores 16 consecutive heads against every key.
+template <int R, int kLidHeads>
+__global__ void __launch_bounds__(2 * kLidHeads * R) LidScoreKernel(const LidScoreArgs a) {
+  constexpr int kPerRow = kLidHeads / 16;
+  constexpr int kWarps = kPerRow * R;
   constexpr int kThreads = 32 * kWarps;
   __shared__ __align__(16) half keys[2][kTileKeys * kKeyPad];
   __shared__ float part[kWarps][kTileKeys];
@@ -152,9 +151,9 @@ __global__ void __launch_bounds__(128 * R) LidScoreKernel(const LidScoreArgs a) 
 
   // The warp's query rows as A fragments, rounded to F16, for all 8 steps
   // of k.
-  const int r = warp / 4;
+  const int r = warp / kPerRow;
   const int row = row0 + r;
-  const int head_a = ((warp % 4) * 16) + (lane / 4);
+  const int head_a = ((warp % kPerRow) * 16) + (lane / 4);
   const int head_b = head_a + 8;
   std::uint32_t qa[8][4];
   {
@@ -240,14 +239,14 @@ __global__ void __launch_bounds__(128 * R) LidScoreKernel(const LidScoreArgs a) 
     if (t + 1 == tiles) {
       ggml_cuda_pdl_lc();
     }
-    // A row's four warps' sums, in order, for the keys it sees.
+    // A row's warps' sums, in order, for the keys it sees.
     for (int i = tid; i < R * kTileKeys; i += kThreads) {
       const int rr = i / kTileKeys;
       const int key = key0 + (t * kTileKeys) + (i % kTileKeys);
       if (key < seen[rr]) {
-        const float sum = ((part[4 * rr][i % kTileKeys] + part[(4 * rr) + 1][i % kTileKeys]) +
-                           part[(4 * rr) + 2][i % kTileKeys]) +
-                          part[(4 * rr) + 3][i % kTileKeys];
+        float sum = part[kPerRow * rr][i % kTileKeys];
+#pragma unroll
+        for (int j = 1; j < kPerRow; ++j) sum += part[kPerRow * rr + j][i % kTileKeys];
         a.out[(static_cast<std::int64_t>(row0 + rr) * a.out_row) + key] = sum;
       }
     }
@@ -696,19 +695,23 @@ void LaunchLidScores(ggml_backend_cuda_context& context, const ggml_tensor* q, c
     return dim3(static_cast<unsigned>((n_kv + s.keys_per_block - 1) / s.keys_per_block),
                 static_cast<unsigned>((g_rows + per - 1) / per));
   };
-  if (g_rows >= 4) {
-    ggml_cuda_kernel_launch(LidScoreKernel<4>,
-                            ggml_cuda_kernel_launch_params(grid(4), dim3(512), 0, context.stream()),
-                            s);
-  } else if (g_rows >= 2) {
-    ggml_cuda_kernel_launch(LidScoreKernel<2>,
-                            ggml_cuda_kernel_launch_params(grid(2), dim3(256), 0, context.stream()),
-                            s);
-  } else {
-    ggml_cuda_kernel_launch(LidScoreKernel<1>,
-                            ggml_cuda_kernel_launch_params(grid(1), dim3(128), 0, context.stream()),
-                            s);
-  }
+  const auto run = [&]<int R, int H>() {
+    ggml_cuda_kernel_launch(
+        (LidScoreKernel<R, H>),
+        ggml_cuda_kernel_launch_params(grid(R), dim3(2 * H * R), 0, context.stream()), s);
+  };
+  const auto dispatch = [&]<int H>() {
+    if (g_rows >= 4)
+      run.template operator()<4, H>();
+    else if (g_rows >= 2)
+      run.template operator()<2, H>();
+    else
+      run.template operator()<1, H>();
+  };
+  if (q->ne[1] == 32)
+    dispatch.template operator()<32>();
+  else
+    dispatch.template operator()<64>();
 }
 
 // One paid initialization launch, no scratch: all score tails are defined

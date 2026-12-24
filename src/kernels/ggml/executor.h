@@ -165,6 +165,7 @@ class BoundGraph {
   std::expected<void, KernelFailure> RunRangeImpl(LaunchContext& launch, std::size_t first,
                                                   std::size_t end) const;
   bool routed_ = false;
+  bool single_row_ = false;
   struct Step {
     std::variant<Kernel, RmsNormMulKernel, std::unique_ptr<BoundSelectedCall>> kernel;
     std::vector<ggml_tensor*> nodes;

@@ -541,7 +541,6 @@ struct Check {
   std::uint32_t outputs = 0;
   double tolerance = 0.0;
   bool traffic = true;  // the collectives held against the model
-  Traffic extra{};      // layout-specific gathers absent from a shape-free fragment
   std::optional<std::uint32_t> driver{};
 };
 
@@ -663,9 +662,8 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
   // The collectives carry what the model counts.
   if (!check.traffic) return;
   const Traffic modelled = ModelTraffic(model, a, check.rows, check.outputs);
-  EXPECT_EQ(parts->traffic.bytes, modelled.bytes + check.extra.bytes);
-  EXPECT_NEAR(parts->traffic.seconds, modelled.seconds + check.extra.seconds,
-              1e-12 + (1e-9 * modelled.seconds));
+  EXPECT_EQ(parts->traffic.bytes, modelled.bytes);
+  EXPECT_NEAR(parts->traffic.seconds, modelled.seconds, 1e-12 + (1e-9 * modelled.seconds));
 }
 
 // The tiny Gemma's weights, random and fixed by name.
@@ -2097,7 +2095,7 @@ void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t
   for (const auto& node : graph->nodes()) {
     if (node.key.op != ir::Op::kWeight && node.key.op != ir::Op::kInput) continue;
     auto t = node.out[0];
-    if (leaves.ints.contains(t.v)) continue;
+    if (leaves.ints.contains(t.v) || leaves.floats.contains(t.v)) continue;
     auto& values = leaves.floats[t.v];
     values.resize(ir::Elements(graph->tensor(t).shape()));
     for (auto& v : values) v = rand(rng);
@@ -2121,23 +2119,17 @@ void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t
                                .split = def.splits[option].kind,
                                .option = option,
                                .devices = {0, 1}}}}};
-  Traffic extra{};
   if (definition.kind == "attention.mqa") {
     auto parts = Partition(*graph, a);
     ASSERT_TRUE(parts) << parts.error();
     for (const auto& device : parts->devices) {
+      for (const auto& node : device.graph.nodes()) EXPECT_NE(node.key.op, ir::Op::kAllGather);
       for (const auto& leaf : device.leaves) {
         const auto& desc = graph->tensor(leaf.source);
         const auto* weight = std::get_if<ir::WeightRef>(&desc.binding);
         if (weight && weight->role == *components::RoleIndex(def, "out_a")) {
-          EXPECT_EQ(leaf.slice.dim, 1);
+          EXPECT_EQ(leaf.slice.dim, desc.shape().rank == 3 ? 2 : 1);
           EXPECT_EQ(leaf.slice.parts, 2U);
-          if (desc.shape().rank == 3) {
-            // Two 16 x 2 F32 all-gathers, one before the grouped
-            // product, one to join each group's column shards.
-            constexpr auto bytes = 16U * 2U * sizeof(float);
-            extra = {.bytes = 2 * bytes, .seconds = 2 * (2e-6 + bytes / 2 / 50e9)};
-          }
         }
       }
     }
@@ -2164,9 +2156,8 @@ void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t
              {.results = {out},
               .rows = 2,
               .outputs = 2,
-              .tolerance = 1e-5,
-              .traffic = traffic,
-              .extra = extra});
+              .tolerance = definition.kind == "attention.mqa" ? 0.0 : 1e-5,
+              .traffic = traffic});
 }
 
 TEST(PartitionTest, GluHalvesRequireBandedProjection) {
@@ -2253,8 +2244,20 @@ TEST(PartitionTest, MqaAndDsaSingleKvHeadSplit) {
       auto grouped = b.Permute(b.Reshape(att, ir::ShapeOf({8, 2, 2})), {0, 2, 1, 3});
       att = b.Cont(b.Permute(b.MatMul(groups, grouped), {0, 2, 1, 3}));
     }
-    auto out = b.MatMul(w(mqa ? "out_b" : "output", {16, 4}), b.Reshape(att, ir::ShapeOf({16, 2})));
-    CheckSplitFragment(*def, 0, std::move(b), out);
+    const auto projection = w(mqa ? "out_b" : "output", {16, 4});
+    auto out = b.MatMul(projection, b.Reshape(att, ir::ShapeOf({16, 2})));
+    Leaves leaves;
+    if (mqa) {
+      // One contribution from each group per output keeps the addition order
+      // identical across ranks, so this checks group alignment exactly.
+      auto& values = leaves.floats[projection.v];
+      values.resize(16 * 4);
+      for (unsigned j = 0; j < 4; ++j) {
+        values[j * 16 + j] = 1;
+        values[j * 16 + 15 - j] = -0.5F;
+      }
+    }
+    CheckSplitFragment(*def, variant == 2 ? 1 : 0, std::move(b), out, leaves);
   }
 }
 

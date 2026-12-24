@@ -1844,7 +1844,8 @@ std::expected<void, Error> PrepareHeadSplits(const PublicationView& plan, const 
 }
 std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layout& global,
                                          const planner::Topology& topology,
-                                         const std::string& placement, bool physical = false) {
+                                         const std::string& placement, bool physical = false,
+                                         std::span<const planner::PlacementPin> pins = {}) {
   if (plan.spec().stages.size() != 1 || topology.devices.size() < 2 || !planner::Validate(topology))
     return Bad("invalid parallel stage", Rule::kConfig);
   auto spec = plan.spec();
@@ -1861,8 +1862,9 @@ std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layo
     pipeline.stages.front().push_back(d.id);
     devices.push_back(N(d.id));
   }
-  auto assignment =
-      planner::ResolvePlacement(*model, topology, {.mode = placement, .pipeline = pipeline}, {});
+  auto assignment = planner::ResolvePlacement(
+      *model, topology,
+      {.mode = placement, .pipeline = pipeline, .pins = {pins.begin(), pins.end()}}, {});
   if (!assignment)
     return std::unexpected(Error{.rule = Rule::kUnsupported,
                                  .reason = "parallel assignment failed",
@@ -2460,7 +2462,8 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
   return published;
 }
 std::expected<WriteResult, Error> Publish(const PublicationView& plan,
-                                          const WriteOptions& requested) {
+                                          const WriteOptions& requested,
+                                          std::span<const planner::PlacementPin> pins = {}) {
   auto options = requested;
   if (requested.placement != "auto") {
     if (!requested.topology) return Bad("missing placement topology", Rule::kConfig);
@@ -2541,7 +2544,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                           {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
                            .links = {{1, 0, 25e9, 2e-6}},
                            .prefer_columns = true},
-                          "tp2", true);
+                          "tp2", true, pins);
       if (tp) {
         std::map<std::uint32_t, components::RoleSplit> cuts;
         auto local = plan.canonical();
@@ -2554,8 +2557,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
           for (const auto& m : group.members) {
             const auto& t = tensors[m.tensor];
             auto split = tp->splits.find(t.name);
-            if (split == tp->splits.end() || split->second.dim > 1 ||
-                !layout->aliases[m.tensor].empty() ||
+            if (split == tp->splits.end() || split->second.dim > 2 ||
+                (group.expert && split->second.dim == 2) || !layout->aliases[m.tensor].empty() ||
                 t.format.layout == format::Layout::kRowInterleaved ||
                 t.format.layout == format::Layout::kPermutedSplit ||
                 (plan.parts && m.tensor < plan.bindings.size() &&
@@ -3030,6 +3033,11 @@ std::expected<WriteResult, Error> WriteArtifact(const NormalizedPlan& plan,
 }
 std::expected<WriteResult, Error> WriteArtifact(const ComponentPlan& plan,
                                                 const WriteOptions& options) {
+  return publication_detail::WriteCells(plan, options, {});
+}
+std::expected<WriteResult, Error> publication_detail::WriteCells(
+    const ComponentPlan& plan, const WriteOptions& options,
+    std::span<const planner::PlacementPin> pins) {
   return Publish({.checkpoint = plan.checkpoint,
                   .canonical_source = plan.canonical,
                   .model_spec = plan.spec,
@@ -3039,7 +3047,7 @@ std::expected<WriteResult, Error> WriteArtifact(const ComponentPlan& plan,
                   .groups = plan.groups,
                   .mapping_architecture = plan.mapping_architecture,
                   .mapping_version = plan.mapping_version},
-                 options);
+                 options, pins);
 }
 
 std::expected<WriteResult, Error> publication_detail::WriteIndexed(

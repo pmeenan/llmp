@@ -2081,8 +2081,7 @@ TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
     EXPECT_EQ(cudaMalloc(&dev_out, out_words * sizeof(std::int32_t)), cudaSuccess);
     std::vector<SampledVerifyRowDesc> patched = host_descs;
     for (std::size_t i = 0; i < count; ++i) {
-      patched[i].out_record =
-          reinterpret_cast<std::uint64_t>(dev_out + (i * kSampleRecordWords));
+      patched[i].out_record = reinterpret_cast<std::uint64_t>(dev_out + (i * kSampleRecordWords));
     }
     EXPECT_EQ(cudaMemcpy(dev_descs, patched.data(), count * sizeof(SampledVerifyRowDesc),
                          cudaMemcpyHostToDevice),
@@ -2099,9 +2098,7 @@ TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
     recs.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
       recs.push_back(llmp::execution::UnpackSampleRecord(
-          std::span(host_out)
-              .subspan(i * kSampleRecordWords)
-              .first<kSampleRecordWords>()));
+          std::span(host_out).subspan(i * kSampleRecordWords).first<kSampleRecordWords>()));
     }
     return recs;
   };
@@ -2142,9 +2139,8 @@ TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
       ASSERT_EQ(recs[t].status, 0);
       EXPECT_EQ(recs[t].token, drafts[t]) << "P == Q must accept draft at trial " << t;
       if (descs[t].score_top > 0) {
-        const auto want =
-            llmp::execution::SampleRow(p_host, params, {.seed = 777, .position = t}, scratch,
-                                       recs[t].token, descs[t].score_top);
+        const auto want = llmp::execution::SampleRow(p_host, params, {.seed = 777, .position = t},
+                                                     scratch, recs[t].token, descs[t].score_top);
         EXPECT_EQ(recs[t].count, want.count);
         EXPECT_EQ(recs[t].rank, want.rank);
         for (std::uint32_t k = 0; k < want.count; ++k) {
@@ -2203,9 +2199,8 @@ TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
       ASSERT_LT(recs[i].token, kVocab);
       ++counts[static_cast<std::size_t>(recs[i].token)];
       if (recs[i].token != drafts[i]) ++rejected;
-      auto pit = llmp::execution::RandomizedPit(p_host, recs[i].token, params,
-                                                {.seed = 9001, .stream = 0, .position = i},
-                                                scratch);
+      auto pit = llmp::execution::RandomizedPit(
+          p_host, recs[i].token, params, {.seed = 9001, .stream = 0, .position = i}, scratch);
       if (pit) {
         pits.push_back(*pit);
       } else {
@@ -2278,9 +2273,8 @@ TEST_F(GgmlOpsTest, VerifySampledDraftRowsMatchesReferenceAndUniformPit) {
     ASSERT_EQ(cudaMalloc(&dev_q_ninf, kVocab * sizeof(float)), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(dev_q_nan, q_nan.data(), kVocab * sizeof(float), cudaMemcpyHostToDevice),
               cudaSuccess);
-    ASSERT_EQ(
-        cudaMemcpy(dev_q_ninf, q_ninf.data(), kVocab * sizeof(float), cudaMemcpyHostToDevice),
-        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dev_q_ninf, q_ninf.data(), kVocab * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
     std::vector<SampledVerifyRowDesc> q_bad{
         {.p_logits = reinterpret_cast<std::uint64_t>(dev_p),
          .q_logits = reinterpret_cast<std::uint64_t>(dev_q_nan),
@@ -4169,16 +4163,14 @@ TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
   auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
 
-  // Test kVerify batch sizes M in {4, 6, 8, 16} (must fork when eligible and
-  // weight_bytes <= max_bytes) and M = 17 (above kL2PrefetchMaxBatchRows, must
-  // not fork). Use a 6.25 MiB F16 weight (5120 x 640 x 2 B) to also verify the
+  // Verify batches must never fork. Use a 6.25 MiB F16 weight (5120 x 640 x 2 B) to also verify the
   // capability-scaled cap above the old 4 MiB limit on >= 16 MiB L2 devices.
   constexpr std::int64_t kK = 5120;
   constexpr std::int64_t kN = 640;  // 5120 * 640 * 2 = 6,553,600 B (6.25 MiB)
   constexpr std::int64_t kExperts = 256;
   constexpr std::int64_t kUsed = 8;
 
-  for (const std::int64_t rows : {4, 6, 8, 16, 17}) {
+  for (const std::int64_t rows : {1, 4, 6, 8, 16, 17}) {
     auto arena = Checked(TensorArena::Create(32));
     ggml_context* ctx = arena.context();
 
@@ -4235,7 +4227,7 @@ TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
     EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), 0U) << "rows=" << rows;
     const std::vector<float> eager_y = Download(y);
 
-    // CUDA-graph capture forks for rows <= 16 when weight fits capability-scaled L2 cap.
+    // CUDA-graph capture forks for one row when weight fits capability-scaled L2 cap.
     llmp::kernels::ggml::ResetL2PrefetchForkCount();
     auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
     ASSERT_TRUE(graph.has_value()) << "rows=" << rows << ": " << graph.error().detail;

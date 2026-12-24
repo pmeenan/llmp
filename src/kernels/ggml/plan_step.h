@@ -149,6 +149,7 @@ struct GraphPlan {
     std::uint32_t last = 0;
   };
   std::vector<Region> regions;
+  std::uint64_t rows = 1;
 
   // The plan as the registry takes it (execution/registry.h).
   std::vector<execution::Choice> Choices() const;

@@ -68,13 +68,13 @@
 //    touches them only then (lines 134-194).
 //
 // Ordinary kernels, launched on a normal grid and waiting on no other
-// block: reconstruct_kernel and reconstruct_had_kernel (quant/
+// block: reconstruct_kernel, reconstruct_had_kernel and reconstruct_had_batch_kernel (quant/
 // reconstruct.cu), had_hf_r_128_kernel and had_ff_r_128_kernel
 // (quant/hadamard.cu) and add_kernel_hhh (add.cu), the ones llmpalooza's
 // linear launches (launch.h), with upstream's grids and block sizes. The
 // kept files also define kernels llmpalooza never launches, and instantiates
 // only where a kept file does so itself: reconstruct_batch_kernel,
-// reconstruct_had_batch_kernel, had_hf_r_128_dual_kernel,
+// had_hf_r_128_dual_kernel,
 // had_ff_r_128_dual_kernel, had_hf_r_128_batch_kernel,
 // had_ff_r_128_batch_kernel, had_hf_r_128_mma_kernel,
 // had_hf_r_128_dual_mma_kernel, had_hf_r_128_batch_mma_kernel,

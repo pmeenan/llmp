@@ -382,6 +382,12 @@ enum class Kind : std::uint8_t {
   kMoeFused
 };
 
+struct BatchReconstruction {
+  std::uint64_t table = 0;
+  std::vector<std::uint64_t> words;
+  ReconGemmOperands product;
+};
+
 class Bound final : public BoundSelectedCall {
  public:
   Bound(Runtime& runtime, Kernel kernel, Kind kind)
@@ -520,7 +526,12 @@ class Bound final : public BoundSelectedCall {
         break;
       case Kind::kReconstruct:
       case Kind::kFused:
-        ran = kernel_.Run(*runtime_.launch, *runtime_.gemm, recon, algorithms);
+        if (!batch_recon) {
+          ran = kernel_.Run(*runtime_.launch, *runtime_.gemm, recon, algorithms);
+          break;
+        }
+        ran = RunBatch();
+
         break;
       case Kind::kDenseMxfp8:
         ran = runtime_.launch->DenseMxfp8(dense_mxfp8);
@@ -550,6 +561,34 @@ class Bound final : public BoundSelectedCall {
     if (convert_elements != 0) ran = runtime_.launch->AfterQueued(std::move(ran));
     if (!ran) return std::unexpected(Convert(ran.error()));
     return {};
+  }
+  std::expected<void, KernelFailure> RunBatch() const {
+    const auto& b = *batch_recon;
+    auto& launch = *runtime_.launch;
+    for (std::size_t i = 0; i < b.words.size(); i += 8) {
+      auto write = launch.WritePointerTable(
+          b.table + i * 8,
+          std::span(b.words).subspan(i, std::min<std::size_t>(8, b.words.size() - i)));
+      if (!write) return i == 0 ? write : launch.AfterQueued(std::move(write));
+    }
+    // A heterogeneous artifact can change rate between adjacent groups.
+    // Reconstruct each run into its own contiguous part of the same slab.
+    const auto count = static_cast<unsigned>(batch_count);
+    const auto stride =
+        2ULL * static_cast<unsigned>(b.product.k) * static_cast<unsigned>(b.product.n);
+    for (unsigned i = 0; i < count;) {
+      const auto& w = batch_weights[i];
+      unsigned end = i + 1;
+      while (end < count && batch_weights[end].bits == w.bits &&
+             batch_weights[end].half_bit == w.half_bit)
+        ++end;
+      auto reconstructed =
+          launch.ReconstructBatch(w, b.product.w + stride * i, b.table + 8ULL * i, count, end - i);
+      if (!reconstructed) return launch.AfterQueued(std::move(reconstructed));
+      i = end;
+    }
+    return launch.AfterQueued(
+        runtime_.gemm->Run(launch, b.product, algorithms.front(), launch.sm_count()));
   }
   std::size_t PrefetchSpans(std::int64_t max_batch_rows, std::uint64_t max_weight_bytes,
                             std::span<SelectedPrefetchSpan> out) const override {
@@ -655,6 +694,7 @@ class Bound final : public BoundSelectedCall {
   LinearOperands linear{};
   GemmPlan plan{};
   ReconstructedOperands recon{};
+  std::unique_ptr<BatchReconstruction> batch_recon;
   DenseMxfp8Operands dense_mxfp8{};
   struct DenseMxfp8GluInfo {
     std::uint64_t gate = 0;
@@ -878,6 +918,9 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGemm || kind == Kind::kGemv) return conversion + input;
     const auto slice = Align(static_cast<std::uint64_t>(k) *
                              static_cast<unsigned>(std::min(n, kReconstructSliceColumns)) * 2U);
+    if (batch_count > 1)
+      return conversion + Align(24ULL * static_cast<unsigned>(batch_count)) +
+             slice * static_cast<unsigned>(batch_count) + WorkspaceBytes();
     return conversion + slice + WorkspaceBytes() + (kind == Kind::kFused ? 0 : input);
   }
   std::uint64_t host_bytes() const override {
@@ -891,7 +934,8 @@ class Call final : public SelectedCall {
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
     static_assert(kMaxDimension <= 16 * kReconstructSliceColumns);
-    return 16384;
+    return 16384 +
+           (batch_count > 1 ? static_cast<std::uint64_t>(batch_count) * (sizeof(Weights) + 64) : 0);
   }
   std::uint64_t launches() const override {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
@@ -951,6 +995,10 @@ class Call final : public SelectedCall {
                                             kReconstructSliceColumns);
       }
       return total;
+    }
+    if (batch_count > 1) {
+      const auto count = static_cast<unsigned>(batch_count);
+      return (convert_input ? 1U : 0U) + (3U * count + 7U) / 8U + count + 1U;
     }
     return 1U + (convert_input ? 1U : 0U) +
            (2U *
@@ -1758,7 +1806,7 @@ class Call final : public SelectedCall {
         bound->multi.svh_table = **slot + 32;
         bound->persistent_table_ = **slot;
       }
-    } else if (kind == Kind::kGemm || kind == Kind::kGemv) {
+    } else if (kind == Kind::kGemm || kind == Kind::kGemv || batch_count > 1) {
       bound->linear = {.weights = weights,
                        .x = product_input,
                        .a_had = scratch.base,
@@ -1787,7 +1835,7 @@ class Call final : public SelectedCall {
             !batch_slice_k2.empty() &&
             std::ranges::any_of(batch_slice_k2, [&](std::uint8_t r) { return r != rep_k2; });
         bound->batch_weights.reserve(static_cast<std::size_t>(batch_count));
-        if (mixed_batch_rates) {
+        if (mixed_batch_rates && kind != Kind::kFused && kind != Kind::kReconstruct) {
           if (kind == Kind::kGemv) {
             bound->batch_gemv_plans.reserve(static_cast<std::size_t>(batch_count));
           } else {
@@ -1818,7 +1866,7 @@ class Call final : public SelectedCall {
           }
           if (auto checked = CheckWeights(sw); !checked)
             return std::unexpected(Convert(checked.error()));
-          if (mixed_batch_rates) {
+          if (mixed_batch_rates && kind != Kind::kFused && kind != Kind::kReconstruct) {
             LinearOperands slice_lin = bound->linear;
             slice_lin.weights = sw;
             slice_lin.x += static_cast<std::uint64_t>(b) * bound->batch_x_stride;
@@ -1863,6 +1911,43 @@ class Call final : public SelectedCall {
           }
           bound->batch_weights.push_back(sw);
         }
+      }
+      if (kind == Kind::kFused) {
+        if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
+          return Reject("batched reconstruction scratch overlaps operands");
+        const auto count = static_cast<unsigned>(batch_count);
+        auto& batch = *(bound->batch_recon = std::make_unique<BatchReconstruction>());
+        batch.table = scratch.base;
+        batch.words.resize(3U * count);
+        const auto slab = batch.table + Align(24ULL * count);
+        const auto bytes = 2ULL * static_cast<unsigned>(k) * static_cast<unsigned>(n);
+        for (unsigned i = 0; i < count; ++i) {
+          const auto& sw = bound->batch_weights[i];
+          batch.words[i] = sw.trellis;
+          batch.words[count + i] = sw.suh;
+          batch.words[2U * count + i] = sw.svh;
+          if (auto ok = CheckReconstruct(
+                  {.weights = sw, .w = slab + i * bytes, .columns = n, .fused = true});
+              !ok)
+            return std::unexpected(Convert(ok.error()));
+        }
+        batch.product = {.w = slab,
+                         .x = product_input,
+                         .y = Address(y),
+                         .m = rows,
+                         .k = k,
+                         .n = n,
+                         .ldc = n,
+                         .output = output,
+                         .workspace = WorkspaceBytes() == 0 ? 0 : slab + bytes * count,
+                         .workspace_bytes = WorkspaceBytes(),
+                         .batch = batch_count};
+        bound->algorithms = algorithms;
+        if (auto ok =
+                runtime.gemm->Check(batch.product, algorithms.front(), runtime.launch->sm_count());
+            !ok)
+          return std::unexpected(Convert(ok.error()));
+        return bound;
       }
       bound->plan = plan;
       if (kind == Kind::kGemv) {
@@ -2901,17 +2986,12 @@ std::uint16_t UnfusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
 
 // Generic reconstruction accepts only where DevicePath selects the same path
 // that Lower() enforces, so Candidates() never admits a shape Lower() rejects.
-std::atomic<bool (*)(const execution::CapabilityQuery&)> g_linear_accepts{nullptr};
-
 template <LinearPath Expected>
 bool AcceptsDeviceReconstruct(const execution::CapabilityQuery& q) {
-  auto* const broad = g_linear_accepts.load(std::memory_order_acquire);
-  if (broad == nullptr || !broad(q)) return false;
-  if (const auto it =
-          std::ranges::find(q.operands, std::uint8_t{0}, &execution::OperandFormat::operand);
-      it != q.operands.end() && it->ne[2] != 1) {
-    return false;
-  }
+  if (!AcceptsDeviceLinear(q)) return false;
+  if constexpr (Expected != LinearPath::kReconstructFused)
+    for (const auto& op : q.operands)
+      if (op.operand == 0 && op.ne[2] > 1) return false;
   if (q.rows < 1 || q.rows > static_cast<std::uint64_t>(kMaxRows)) return false;
   return DevicePath(q.arch, static_cast<int>(q.rows), q.k, q.n) == Expected;
 }
@@ -3142,7 +3222,6 @@ class Source final : public kernels::SelectedSource {
         if (!declaration.capability) continue;
         if (declaration.name.ends_with(".linear.reconstruct")) {
           if (declaration.capability->accepts != nullptr) {
-            g_linear_accepts.store(declaration.capability->accepts, std::memory_order_release);
             declaration.capability->accepts = &AcceptsDeviceReconstruct<LinearPath::kReconstruct>;
           }
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
@@ -3153,7 +3232,6 @@ class Source final : public kernels::SelectedSource {
           if (by_size) declaration.capability->priority_for = &UnfusedAtDeviceCrossover;
         } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
           if (declaration.capability->accepts != nullptr) {
-            g_linear_accepts.store(declaration.capability->accepts, std::memory_order_release);
             declaration.capability->accepts =
                 &AcceptsDeviceReconstruct<LinearPath::kReconstructFused>;
           }
@@ -3773,8 +3851,9 @@ class Source final : public kernels::SelectedSource {
     call->x = x.tensor;
     call->y = out.tensor;
     if (batch > 1) {
-      if (kind != Kind::kGemv && kind != Kind::kGemm)
-        return Reject("3D batched EXL3 MatMul supports only GEMV/GEMM kernels");
+      if (kind != Kind::kGemv && kind != Kind::kGemm &&
+          (!generic_ || kind != Kind::kFused || call->n > kReconstructSliceColumns))
+        return Reject("3D batched EXL3 reconstruction requires whole matrices and generic tuning");
       call->batch_count = static_cast<int>(batch);
       call->batch_x_stride = x.desc.nb[2];
       call->batch_y_stride = out.desc.nb[2];
@@ -3912,7 +3991,8 @@ class Source final : public kernels::SelectedSource {
         if (dev_arch == 0U)
           return Reject("generic EXL3 reconstruction requires a queried device architecture");
         if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, dev_sms, call->rows,
-                                                   call->k, call->n, call->output)) {
+                                                   call->k, call->n, call->output);
+            batch == 1 && pinned) {
           call->algorithms = std::move(*pinned);
         } else {
           for (const int columns : ReconstructSlices(call->n)) {

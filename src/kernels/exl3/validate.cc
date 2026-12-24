@@ -796,8 +796,12 @@ std::expected<void, KernelFailure> CheckReconGemm(const ReconGemmOperands& o) {
   if (auto extent = CheckExtent(o.m, o.ldc, 1); !extent) {
     return extent;
   }
-  const auto m = static_cast<std::uint64_t>(o.m);
-  const Range w{"w", o.w, Half(static_cast<std::uint64_t>(o.k) * static_cast<std::uint64_t>(o.n))};
+  if (o.batch < 1 || o.batch > kMaxRoutedExperts || (o.batch > 1 && o.ldc != o.n))
+    return Rejected("invalid reconstruction batch or non-packed output");
+  const auto batch = static_cast<std::uint64_t>(o.batch);
+  const auto m = static_cast<std::uint64_t>(o.m) * batch;
+  const Range w{"w", o.w,
+                Half(batch * static_cast<std::uint64_t>(o.k) * static_cast<std::uint64_t>(o.n))};
   const Range x{"x", o.x, Half(m * static_cast<std::uint64_t>(o.k))};
   const Range y{"y", o.y,
                 (((m - 1) * static_cast<std::uint64_t>(o.ldc)) + static_cast<std::uint64_t>(o.n)) *

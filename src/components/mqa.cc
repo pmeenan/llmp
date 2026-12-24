@@ -205,16 +205,35 @@ constexpr std::array kHeadRoles{
     RoleSplit{.role = kIdxKv, .dim = 0xFF},   RoleSplit{.role = kIdxGate, .dim = 0xFF},
     RoleSplit{.role = kIdxApe, .dim = 0xFF},  RoleSplit{.role = kIdxNorm, .dim = 0xFF},
     RoleSplit{.role = kNorm, .dim = 0xFF},    RoleSplit{.role = kPostNorm, .dim = 0xFF}};
-constexpr std::array kHeadOptions{SplitOption{
-    .kind = SplitKind::kHeads,
-    .collective = ir::Op::kAllReduce,
-    .units =
-        [](const Instance& in) { return static_cast<std::uint32_t>(in.params.Int("o_groups")); },
-    .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
-      return 4ULL * s.rows * s.instance->stage.width;
-    },
-    .weights = kHeadRoles,
-    .state = {}}};
+// Prefer whole output groups when the checkpoint stores the group axis.
+// A flat output projection has no axis 2 and uses the column split instead.
+constexpr auto kGroupedRoles = [] {
+  auto roles = kHeadRoles;
+  for (auto& role : roles)
+    if (role.role == kOutA) role.dim = 2;
+  return roles;
+}();
+constexpr SplitOption HeadOption(std::span<const RoleSplit> roles) {
+  return SplitOption{
+      .kind = SplitKind::kHeads,
+      .collective = ir::Op::kAllReduce,
+      .units =
+          [](const Instance& in) { return static_cast<std::uint32_t>(in.params.Int("o_groups")); },
+      .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+        return 4ULL * s.rows * s.instance->stage.width;
+      },
+      .weights = roles,
+      .state = {}};
+}
+constexpr auto kHeadOptions = [] {
+  auto columns = HeadOption(kHeadRoles);
+  columns.gather_bytes = [](const SplitStep& s) -> std::array<std::uint64_t, 2> {
+    if (s.weights.size() <= kOutA || s.weights[kOutA].rank != 3) return {};
+    const auto& ne = s.weights[kOutA].ne;
+    return {4ULL * s.rows * ne[0] * ne[2], 4ULL * s.rows * ne[1] * ne[2]};
+  };
+  return std::array{columns, HeadOption(kGroupedRoles)};
+}();
 constexpr std::array kRoles{
     WeightRole{.name = "q_a"},
     WeightRole{.name = "q_norm",

@@ -126,8 +126,8 @@ std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult
 // Callers retain descriptors through submission, even after eviction.
 // Include the pin and every input to heuristic selection, never raw addresses.
 struct ReconGemm::Heuristics {
-  using Key = std::tuple<int, int, int, int, int, int, std::uint32_t, std::uint32_t, std::uint32_t,
-                         std::uint64_t, decltype(LtAlgorithm::config)>;
+  using Key = std::tuple<int, int, int, int, int, int, int, std::uint32_t, std::uint32_t,
+                         std::uint32_t, std::uint64_t, decltype(LtAlgorithm::config)>;
   std::mutex mutex;
   static constexpr std::size_t kCapacity = 4096;
   struct Entry {
@@ -182,7 +182,8 @@ std::expected<std::shared_ptr<const ReconGemm::Prepared>, KernelFailure> ReconGe
     return Rejected(std::format("{} SMs targeted", sm_count));
   }
   // A pin runs only the GEMM it was pinned for (validate.h, LtAlgorithm).
-  if (algorithm.m != o.m || algorithm.k != o.k || algorithm.n != o.n || algorithm.ldc != o.ldc ||
+  if ((o.batch > 1 && algorithm.config != decltype(algorithm.config){}) || algorithm.m != o.m ||
+      algorithm.k != o.k || algorithm.n != o.n || algorithm.ldc != o.ldc ||
       algorithm.output != o.output) {
     return Rejected(std::format(
         "the algorithm was pinned for m = {}, k = {}, n = {}, ldc = {} ({}), not m = {}, k = {}, "
@@ -194,7 +195,8 @@ std::expected<std::shared_ptr<const ReconGemm::Prepared>, KernelFailure> ReconGe
   const std::uint32_t align_a = OperandAlignment(o.w);
   const std::uint32_t align_b = OperandAlignment(o.x);
   const std::uint32_t align_d = OperandAlignment(o.y);
-  const Heuristics::Key key{o.m,
+  const Heuristics::Key key{o.batch,
+                            o.m,
                             o.k,
                             o.n,
                             o.ldc,
@@ -242,6 +244,19 @@ std::expected<std::shared_ptr<const ReconGemm::Prepared>, KernelFailure> ReconGe
   if (status == CUBLAS_STATUS_SUCCESS) {
     status = cublasLtMatrixLayoutCreate(&descriptors.d, out_type, static_cast<std::uint64_t>(o.n),
                                         static_cast<std::uint64_t>(o.m), o.ldc);
+  }
+  if (o.batch > 1) {
+    const auto batched = [&](cublasLtMatrixLayout_t layout, std::int64_t stride) {
+      if (status == CUBLAS_STATUS_SUCCESS)
+        status = cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                                                  &o.batch, sizeof(o.batch));
+      if (status == CUBLAS_STATUS_SUCCESS)
+        status = cublasLtMatrixLayoutSetAttribute(
+            layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride));
+    };
+    batched(descriptors.a, static_cast<std::int64_t>(o.k) * o.n);
+    batched(descriptors.b, static_cast<std::int64_t>(o.m) * o.k);
+    batched(descriptors.d, static_cast<std::int64_t>(o.m) * o.ldc);
   }
   if (status != CUBLAS_STATUS_SUCCESS) {
     return Rejected("describing the GEMM failed: " + Status(status));

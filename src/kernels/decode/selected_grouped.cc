@@ -515,7 +515,7 @@ struct ResidentScratch {
   std::uint64_t x_bf16 = 0, x_bf16_bytes = 0;  // pre-converted BF16 input for AffineGroupedPipe
   std::uint64_t fp8_q = 0, fp8_q_bytes = 0;  // quantized E4M3 input + scales for Fp8MmaGroupedPipe
 };
-ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
+ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true, bool bf16_mma = false) {
   ResidentScratch s;
   const std::uint64_t pairs = g.used * g.tokens;
   const std::uint64_t experts = g.format.shape.ne[2];
@@ -531,8 +531,13 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
        dec == DecoderId::kBf16Dense || dec == DecoderId::kNvfp4Split ||
        dec == DecoderId::kNvfp4Atoms) &&
       g.tokens > 16) {
-    s.tile_m = dec == DecoderId::kAffineSplit ? AffineGroupedPipeTileM(pairs, s.groups)
-                                              : kAffineGroupedPipeBM;
+    // Planning reserves the larger descriptor table for BM=64. At bind
+    // the wide NVFP4 pipe can use fewer descriptors in that same space.
+    const bool wide_nv = bf16_mma &&
+                         (dec == DecoderId::kNvfp4Split || dec == DecoderId::kNvfp4Atoms) &&
+                         pairs >= s.groups * kAffineGroupedPipeBM;
+    s.tile_m = (dec == DecoderId::kAffineSplit || wide_nv) ? AffineGroupedPipeTileM(pairs, s.groups)
+                                                           : kAffineGroupedPipeBM;
     const std::uint64_t max_tiles = MaxGroupedTiles(pairs, s.groups, s.tile_m);
     if (max_tiles > 0) {
       s.tile_descs = s.bytes;
@@ -708,8 +713,10 @@ class ResidentRuntime final : public SelectedLaunch {
     std::uint32_t groups = 0;
     std::uint32_t tile_m = 0;
   };
-  ResidentRuntime(const SelectedSource* owner, providers::NativeStream stream, int device = 0)
-      : SelectedLaunch(owner, stream), device_(device) {}
+  ResidentRuntime(const SelectedSource* owner, providers::NativeStream stream, int device = 0,
+                  bool mma = false)
+      : SelectedLaunch(owner, stream), bf16_mma(mma), device_(device) {}
+  const bool bf16_mma;
   ~ResidentRuntime() override {
     const std::scoped_lock lock(fitq_desc_mutex_);
     for (auto& slot : fitq_desc_slots_) {
@@ -1764,7 +1771,8 @@ class ResidentCall final : public SelectedCall {
       SelectedWorkspace workspace) const override {
     const auto native = decode::Bind(implementation);
     const auto& g = geometry_;
-    const auto scratch = ScratchOf(g);
+    const auto scratch = ScratchOf(
+        g, true, launch.owner() == owner() && static_cast<ResidentRuntime&>(launch).bf16_mma);
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
         !native || native->tmpl != Template::kGrouped ||
 
@@ -2072,7 +2080,9 @@ class ResidentGluCall final : public SelectedCall {
       SelectedWorkspace workspace) const override {
     const auto native = decode::Bind(implementation);
     const auto& g = geometry_.gate;
-    const auto scratch = base_scratch();
+    const auto scratch =
+        ScratchOf(g, geometry_.glu == 0,
+                  launch.owner() == owner() && static_cast<ResidentRuntime&>(launch).bf16_mma);
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
         !native || native->tmpl != Template::kGroupedGlu || DecoderOf(g.format) != native->gate ||
         workspace.base == 0 || workspace.base % 256 || workspace.bytes < scratch_bytes() ||
@@ -2440,7 +2450,8 @@ class ResidentCombineCall final : public SelectedCall {
       SelectedWorkspace workspace) const override {
     const auto native = decode::Bind(implementation);
     const auto& g = geometry_.base;
-    const auto scratch = ScratchOf(g);
+    const auto scratch = ScratchOf(
+        g, true, launch.owner() == owner() && static_cast<ResidentRuntime&>(launch).bf16_mma);
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
         !native || native->tmpl != Template::kGroupedCombine ||
         DecoderOf(g.format) != native->gate || workspace.base == 0 || workspace.base % 256 ||
@@ -2645,7 +2656,9 @@ class ResidentSource final : public SelectedSource {
     const auto native = execution.Submission(stream);
     if (!facts || !CompiledFor(facts->architecture / 10) || !native || persistent.bytes)
       return Reject("resident grouped source device or workspace differs");
-    return std::make_unique<ResidentRuntime>(this, *native, device);
+    return std::make_unique<ResidentRuntime>(
+        this, *native, device,
+        (execution::FeaturesForArch(facts->architecture / 10) & execution::kBf16Mma) != 0U);
   }
 
  private:
