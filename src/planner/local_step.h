@@ -12,8 +12,8 @@ namespace llmp::planner {
 inline std::expected<components::StepGraph, std::string> LocalStep(
     const components::StepGraph& whole, DeviceGraph& device, std::span<const PlacedTensor> outputs,
     bool local_side_rows = false) {
-  if (!whole.saves.empty() || !whole.owner_products.empty())
-    return std::unexpected("partition does not bind commit saves or owner products");
+  if (!whole.owner_products.empty())
+    return std::unexpected("partition does not bind owner products");
   components::StepGraph local{
       .graph = std::move(device.graph), .inputs = {}, .weights = {}, .state = {}};
   for (const auto& leaf : device.leaves) {
@@ -32,19 +32,33 @@ inline std::expected<components::StepGraph, std::string> LocalStep(
   }
   auto output = [&](ir::TensorId source, ir::TensorId& target) {
     if (!source.valid()) return true;
+    bool found = false;
     for (const auto& placed : outputs) {
       if (placed.source != source) continue;
       // Only the output owner reads back a result. Peers still run every collective.
-      if (placed.device != device.device) return true;
+      found = true;
+      if (placed.device != device.device) continue;
       target = placed.local;
       return true;
     }
-    return false;
+    return found;
   };
   if (!output(whole.logits, local.logits) || !output(whole.greedy, local.greedy) ||
       !output(whole.sampled, local.sampled) || !output(whole.hidden, local.hidden) ||
       !output(whole.features, local.features) || !output(whole.confidence, local.confidence))
     return std::unexpected("partition missing rank-local step output");
+  for (const auto& save : whole.saves) {
+    auto& bound = local.saves.emplace_back(save);
+    bound.tensor = {};
+    bound.rows = {};
+    for (const auto& placed : outputs)
+      if (placed.source == save.tensor && placed.device == device.device)
+        bound.tensor = placed.local;
+    for (const auto& leaf : device.leaves)
+      if (leaf.source == save.rows) bound.rows = leaf.local;
+    if (!bound.tensor.valid() || !bound.rows.valid())
+      return std::unexpected("partition missing rank-local commit save or store indices");
+  }
   return local;
 }
 }  // namespace llmp::planner

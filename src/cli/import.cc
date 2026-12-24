@@ -748,6 +748,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       } else {
         if (n < 2 || n > planner::kMaxDevices) return usage();
         topology.emplace();
+        topology->prefer_columns = true;
         for (std::uint32_t a = 0; a < n; ++a) {
           topology->devices.push_back({a, UINT64_MAX});
           for (std::uint32_t b = 0; b < a; ++b) topology->links.push_back({a, b, 25e9, 2e-6});
@@ -815,11 +816,11 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::optional<artifact::Artifact> opened_target;
   if (!target_id.empty()) {
     auto opened = artifact::Artifact::Open(store / target_id);
-    if (!opened || opened->id() != target_id)
+    if (!opened || (opened->partition() ? opened->content_digest() : opened->id()) != target_id)
       return Failure(err, {.rule = import::Rule::kUnsupported,
                            .reason = "--target does not name a readable artifact in --store"});
     auto model = spec::StoredSpec(*opened);
-    auto tensors = spec::SourceOf(*opened);
+    auto tensors = spec::BindingSourceOf(*opened);
     if (!model || !tensors)
       return Failure(err, {.rule = import::Rule::kUnsupported,
                            .reason = "--target requires a valid stored version-1 target spec"});

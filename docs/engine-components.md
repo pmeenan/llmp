@@ -4921,14 +4921,13 @@ table fits each stage's devices whole).
   them (before the post norm or the residual add); a split tensor read
   whole is gathered; a tensor read on devices outside its group is sent
   and received (a pipeline cut). Expert parallelism keeps routing whole on
-  every device: each device's routed products run its own experts for
-  every slot, ids mapped to its own by a constant table (other experts'
-  slots computing with its first expert), and the weighted sum masks the
-  other experts' slots by a constant 0/1 scale, so each sum is a partial
-  sum the all-reduce completes. Each device still runs every routed slot's
-  products (others' with its first expert, then masked): the split divides
-  the experts' memory and weight reads, not the routed compute, and a
-  masked slot's product must stay finite. Dispatch needs no all-to-all
+  every device. A constant table maps global IDs to local indices. For
+  EXL3 tile MatMulId, a foreign slot maps to -1. Both per-pair and grouped
+  products skip that matrix multiply and produce a zero row. Other readers,
+  including indexed bias, use a valid fallback index of zero. A separate
+  ownership mask selects literal zeros for foreign products and routing
+  weights before reduction, keeping even nonfinite foreign values out of
+  the partial sum. The all-reduce completes it. Dispatch needs no all-to-all
   while the routed tokens are whole on every device; an all-to-all
   dispatch pays only once attention splits by rows (data-parallel
   attention), which no component declares yet, and the op set's

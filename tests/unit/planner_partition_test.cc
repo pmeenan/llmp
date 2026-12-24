@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "components/component.h"
+#include "components/defs.h"
 #include "components/moe.h"
 #include "components/step.h"
 #include "families/gemma.h"
@@ -44,6 +45,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/reference/exec.h"
+#include "planner/local_step.h"
 #include "planner/partition.h"
 #include "planner/step_shape.h"
 #include "spec/mapping.h"
@@ -952,6 +954,197 @@ TEST(PartitionTest, ManyEqualCostExpertChoicesStayWithinSearchBound) {
       AssignPipeline(model, Uniform(2, kAmple, 25e9), {}, {.stages = {{0, 1}}, .first_layer = {0}});
   ASSERT_TRUE(a.has_value()) << a.error();
   for (const auto& layer : a->per_layer) EXPECT_EQ(layer[0].split, SplitKind::kExperts);
+}
+
+TEST(PartitionTest, PrimitiveKdaCommitMatchesWholeForEveryKeptPrefix) {
+  Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+  assignment.per_layer.push_back({ComponentPlacement{.component = 1,
+                                                     .def = &components::defs::AttentionKda(),
+                                                     .split = SplitKind::kHeads,
+                                                     .option = 0,
+                                                     .state_bands = 3,
+                                                     .devices = {0, 1}}});
+  // Four heads of width two, three history taps. Primitive commit graphs
+  // are built for the actual number of accepted rows.
+  for (std::uint64_t keep = 1; keep <= 16; ++keep) {
+    SCOPED_TRACE(keep);
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto history = b.State(Format(Encoding::kF32, {72, 1}), {.tensor = 0});
+    const auto state = b.State(Format(Encoding::kF32, {16, 1}), {.tensor = 1});
+    const auto row = b.Input(Format(Encoding::kI64, {1}));
+    const auto qkv = b.Input(Format(Encoding::kF32, {24, keep}));
+    const auto h = b.Reshape(history, ir::ShapeOf({3, 24, 1}));
+    const auto joined = b.Concat(h, b.Cont(b.Transpose(qkv)), 0);
+    const auto desc = b.tensor(joined);
+    const auto tail = b.View(joined, ir::ShapeOf({3, 24, 1}), desc.nb, keep * desc.nb[0]);
+    b.CacheStore(history, b.Reshape(b.Cont(tail), ir::ShapeOf({72, 1})), row);
+    const auto conv = b.Input(Format(Encoding::kF32, {24, keep}));
+    const auto head = [&](std::uint64_t first) {
+      return b.View(conv, ir::ShapeOf({2, 4, keep, 1}), {4, 8, 96, 96 * keep}, first * 4);
+    };
+    const auto gate = b.Input(Format(Encoding::kF32, {8, keep}));
+    const auto beta = b.Input(Format(Encoding::kF32, {4, keep}));
+    const auto ran = b.GatedDeltaNet(
+        head(0), head(8), head(16), b.Reshape(gate, ir::ShapeOf({2, 4, keep, 1})),
+        b.Reshape(beta, ir::ShapeOf({1, 4, keep, 1})), b.Reshape(state, ir::ShapeOf({2, 2, 4, 1})));
+    b.CacheStore(state, b.Reshape(ran[1], ir::ShapeOf({16, 1})), row);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    Leaves leaves;
+    leaves.ints[row.v] = {0};
+    for (auto t : {history, state, qkv, conv, gate, beta}) {
+      auto& data = leaves.floats[t.v];
+      data.resize(ir::Elements(graph->tensor(t).shape()));
+      for (std::size_t j = 0; j < data.size(); ++j)
+        data[j] = (t == gate ? -1.F : 1.F) * static_cast<float>(j + 1) / 1024.F;
+    }
+    // Equivalent reassembles each rank's state from its banded leaf slices.
+    ASSERT_NO_FATAL_FAILURE(
+        Equivalent(*graph, leaves, assignment, {}, {.state = {history, state}, .traffic = false}));
+  }
+}
+
+TEST(PartitionTest, CommitSlicesEachSavedQkvBandForTheLocalHeads) {
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto positions = b.Input(Format(Encoding::kI32, {8}));
+  const auto history = b.State(Format(Encoding::kF32, {4608, 1}), {.tensor = 0});
+  const auto state = b.State(Format(Encoding::kF32, {65536, 1}), {.tensor = 1});
+  const auto qkv = b.Input(Format(Encoding::kF32, {1536, 8}));
+  const auto conv = b.Input(Format(Encoding::kF32, {1536, 8}));
+  const auto gate = b.Input(Format(Encoding::kF32, {512, 8}));
+  const auto beta = b.Input(Format(Encoding::kF32, {4, 8}));
+  b.Fused(ir::FusedKind::kGdnOwnersCommitHist, std::array{positions, history, qkv},
+          ir::GdnOwnersCommitHistParams{.owners = 1, .max_rows = 8, .taps = 3});
+  b.Fused(ir::FusedKind::kGdnOwnersCommitStep, std::array{positions, state, conv, gate, beta},
+          ir::GdnOwnersCommitStepParams{.owners = 1, .k_heads = 4, .head = 128, .max_rows = 8});
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+  assignment.per_layer.push_back({ComponentPlacement{.component = 1,
+                                                     .def = &components::defs::AttentionKda(),
+                                                     .split = SplitKind::kHeads,
+                                                     .option = 0,
+                                                     .state_bands = 3,
+                                                     .devices = {0, 1}}});
+  auto parts = Partition(*graph, assignment);
+  ASSERT_TRUE(parts) << parts.error();
+  EXPECT_TRUE(parts->groups.empty());
+  ASSERT_EQ(parts->devices.size(), 2U);
+  for (const auto& device : parts->devices) {
+    const auto& local = device.graph;
+    unsigned commits = 0;
+    for (const auto& node : local.nodes()) {
+      if (node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitStep)) {
+        EXPECT_EQ(node.Params<ir::GdnOwnersCommitStepParams>().k_heads, 2U);
+        EXPECT_EQ(local.tensor(node.src[1]).ne(0), 32768U);
+        EXPECT_EQ(local.tensor(node.src[3]).ne(0), 256U);
+        EXPECT_EQ(local.tensor(node.src[4]).ne(0), 2U);
+      } else if (node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist)) {
+        EXPECT_EQ(local.tensor(node.src[1]).ne(0), 2304U);
+      } else {
+        continue;
+      }
+      ++commits;
+      EXPECT_EQ(local.tensor(node.src[2]).ne(0), 768U);
+      const auto& view = local.node(local.producer(node.src[2]));
+      ASSERT_EQ(view.key.op, ir::Op::kCont);
+      const auto& band = local.tensor(view.src[0]);
+      EXPECT_EQ(band.ne(0), 256U);
+      EXPECT_EQ(band.ne(1), 3U);
+      EXPECT_EQ(band.view_offset, device.device * 256U * sizeof(float));
+    }
+    EXPECT_EQ(commits, 2U);
+  }
+}
+
+TEST(PartitionTest, ReplicatedInjectionAndCommitSavesBelongToBothRanks) {
+  ir::Builder b;
+  b.SetComponent(1);
+  // A drafter component shares a target ordinal but has no expert axis.
+  const auto w =
+      b.Weight(Format(Encoding::kF32, {16, 2}), {.stage = 1, .component = 1, .role = moe::kGate});
+  const auto rows = b.Input(Format(Encoding::kI64, {2}));
+  b.Keep(rows);
+  const auto save = b.Scale(w, 2.0F);
+  b.Output(save);
+  const auto logits = b.Scale(save, 3.0F);
+  b.Output(logits);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  components::StepGraph step{
+      .graph = std::move(*graph),
+      .inputs = {},
+      .weights = {},
+      .state = {},
+      .logits = logits,
+      .hidden = save,
+      .saves = {{.component = 1, .what = "conv", .tensor = save, .rows = rows}}};
+  Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+  assignment.per_layer.push_back({ComponentPlacement{.component = 1,
+                                                     .def = &moe::Def(),
+                                                     .split = SplitKind::kExperts,
+                                                     .option = 0,
+                                                     .devices = {0, 1}}});
+  auto parts = Partition(step.graph, assignment, step.saves);
+  ASSERT_TRUE(parts) << parts.error();
+  ASSERT_EQ(parts->devices.size(), 2U);
+  for (auto& device : parts->devices) {
+    auto local = LocalStep(step, device, parts->outputs);
+    ASSERT_TRUE(local) << local.error();
+    ASSERT_EQ(local->saves.size(), 1U);
+    EXPECT_TRUE(std::ranges::contains(local->graph.outputs(), local->saves.front().tensor));
+    EXPECT_TRUE(std::ranges::contains(local->graph.keep(), local->saves.front().rows));
+    EXPECT_EQ(local->hidden, local->saves.front().tensor);
+    EXPECT_EQ(local->logits.valid(), device.device == 0);
+  }
+}
+
+TEST(PartitionTest, Exl3ExpertShardsSkipOnlyForeignProducts) {
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto matrix = b.Weight({.encoding = Encoding::kExl3Trellis,
+                                .params = {.k_bits = 4, .codebook = format::Codebook::kMcg},
+                                .layout = format::Layout::kExl3Tiles,
+                                .shape = ir::ShapeOf({256, 256, moe::kExperts})},
+                               {.component = 1, .role = moe::kGate});
+  const auto input = b.Input(Format(Encoding::kF32, {256, 1, 1}));
+  const auto ids = b.Input(Format(Encoding::kI32, {2, 1}));
+  const auto weights = b.Input(Format(Encoding::kF32, {2, 1}));
+  b.Output(b.ExpertReduce(b.MatMulId(matrix, input, ids), weights, ids, {}));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+  assignment.per_layer.push_back({ComponentPlacement{.component = 1,
+                                                     .def = &moe::Def(),
+                                                     .split = SplitKind::kExperts,
+                                                     .option = 0,
+                                                     .devices = {0, 1}}});
+  auto partition = Partition(*graph, assignment);
+  ASSERT_TRUE(partition) << partition.error();
+  for (const auto& device : partition->devices) {
+    const auto& constants = device.constants;
+    auto table = std::ranges::find_if(
+        constants, [](const auto& c) { return std::ranges::contains(c.ints, -1); });
+    ASSERT_NE(table, constants.end());
+    ASSERT_EQ(table->ints.size(), moe::kExperts);
+    constexpr auto own = static_cast<std::int32_t>(moe::kExperts / 2);
+    for (std::int32_t e = 0; e < 2 * own; ++e)
+      EXPECT_EQ(table->ints[static_cast<std::size_t>(e)],
+                e / own == static_cast<std::int32_t>(device.device) ? e % own : -1);
+  }
+}
+
+TEST(PartitionTest, TensorPreferenceBreaksEqualTrafficExpertTieWithoutRenumbering) {
+  auto topology = Uniform(2, kAmple);
+  topology.prefer_columns = true;
+  auto plan =
+      AssignPipeline(moe::Model(), topology, Mix(), {.stages = {{0, 1}}, .first_layer = {0}});
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  ASSERT_EQ(plan->per_layer[0][0].split, SplitKind::kColumns);
+  EXPECT_EQ(plan->per_layer[0][0].option, 1);
+  MoeStep(*plan, 1e-5);
 }
 
 TEST(PartitionTest, ExpertParallelOverFourAndSixDevices) {

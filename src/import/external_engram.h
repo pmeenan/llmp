@@ -57,7 +57,7 @@ namespace llmp::import {
 std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
     const artifact::ExternalTableRef& global, const std::filesystem::path& source,
     const std::filesystem::path& store, std::span<const std::uint64_t> boundaries,
-    std::uint32_t rank, std::uint32_t ways);
+    std::uint32_t rank, std::uint32_t ways, std::vector<std::filesystem::path>* created = nullptr);
 
 // Pinned trusted identity for one external Engram shard.
 struct ExternalShardPin {

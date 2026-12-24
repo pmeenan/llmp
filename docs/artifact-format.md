@@ -1409,8 +1409,11 @@ rank opens and verifies independently of peer directories.
 
 `--tp N` requests a single group of N devices numbered from zero, with a
 symmetric RoCE cost model (25 GB/s, 2 µs per link, no memory constraint).
-These are planning assumptions. Supply `--topology FILE` instead for a
-JSON object with `devices` in rank order (integer `id` and `memory` in bytes)
+These are planning assumptions. On a traffic tie between feasible MoE
+splits, `--tp` prefers column shards so each rank works on every selected
+expert without masking foreign slots. With `--topology FILE`, traffic
+ties follow declaration order (experts first for `ffn.moe`). The execution
+cost model prefers columns on ties. The topology file is a JSON object with `devices` in rank order (integer `id` and `memory` in bytes)
 and undirected `links` (integer `a`, `b`, `bytes_per_s` and `latency_ns`).
 The planner chooses component splits and replication within that group.
 

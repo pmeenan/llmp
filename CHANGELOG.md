@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+New `--tp` imports prefer column shards when MoE splits tie on traffic.
+The experimental pair can also load the earlier expert-first assignments.
+EXL3 routed matrix products now support CUDA graph replay.
+
 The experimental `dev_pair` protocol now coordinates speculative drafts,
 verification and rollback. Both ranks must use `llmp-dev-pair/3`.
 

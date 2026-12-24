@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 
+#include "artifact/external_table.h"
 #include "artifact/identity.h"
 #include "artifact/verify.h"
 #include "artifact_writer.h"
@@ -369,6 +370,37 @@ TEST_F(ImportWriterTest, MoEWithUnequalExternalEngramHeads) {
   options.topology = &topology;
   std::vector<WriteResult> results;
   options.results = &results;
+  // Both rank tables have been published by the first grant request.
+  const auto tables = options.store / artifact::kSharedTablesDir;
+  bool requested = false;
+  options.publish_grant = [&](auto, auto) -> std::expected<void, Error> {
+    requested = true;
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(tables),
+                            std::filesystem::directory_iterator{}),
+              2);
+    return std::unexpected(Error{.rule = Rule::kIo, .reason = "deny publication"});
+  };
+  EXPECT_FALSE(WriteArtifact(plan, options));
+  ASSERT_TRUE(requested);
+  EXPECT_TRUE(std::filesystem::is_empty(tables));
+  // When rank zero publishes first, its table survives both the failure
+  // on rank one and another failed attempt that reuses rank zero.
+  options.publish_grant = [&](auto, auto) -> std::expected<void, Error> {
+    if (results.empty()) return {};
+    return std::unexpected(Error{.rule = Rule::kIo, .reason = "deny rank one"});
+  };
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    EXPECT_FALSE(WriteArtifact(plan, options));
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(tables),
+                            std::filesystem::directory_iterator{}),
+              1);
+    std::vector roots{options.store};
+    EXPECT_TRUE(
+        artifact::VerifyArtifactDeep(results.front().path, {.external_table_roots = roots}));
+    results.clear();
+  }
+  options.publish_grant = {};
   auto result = WriteArtifact(plan, options);
   ASSERT_TRUE(result) << result.error().ToString();
   ASSERT_EQ(results.size(), 2U);

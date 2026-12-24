@@ -1046,12 +1046,16 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const Ne& bn = ne(1);
       const Ne& in = ne(2);
       const Ne& on = out_ne();
+      const auto& matrix = graph().tensor(node.src[0]).format;
+      const bool masked =
+          matrix.encoding == Encoding::kExl3Trellis && matrix.layout == format::Layout::kExl3Tiles;
       // Only the selected matrices are decoded (an expert array's few).
       std::map<std::uint64_t, Vec> matrices;
       Vec r(Count(on));
       for (std::uint64_t t = 0; t < in[1]; ++t) {
         for (std::uint64_t u = 0; u < in[0]; ++u) {
           const double id = ids[Ix(in, u, t, 0, 0)];
+          if (masked && id == -1.0) continue;  // zero row for a foreign EP slot
           if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(an[2])) {
             return Fail(ExecError::kIndex, std::format("expert {} of {}", id, an[2]));
           }

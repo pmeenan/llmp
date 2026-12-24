@@ -1694,7 +1694,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 0);
     }
     if (native_name == "exl3.device.moe.matmul_id") {
-      EXPECT_FALSE(impl.capability->capturable);
+      EXPECT_TRUE(impl.capability->capturable);
     }
     if (native_name == "exl3.device.linear.gemv" || native_name == "exl3.device.linear.gemm" ||
         native_name == "exl3.device.linear.reconstruct" ||

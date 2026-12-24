@@ -529,22 +529,32 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
       auto model =
           planner::ModelOf(planning, static_cast<std::uint16_t>(stage), hold.tables.at(index));
       if (!model) return Error(model.error());
-      // Reproduce the importer's --tp 2 traffic-only topology and require
-      // every recorded placement to agree before using the local weights.
-      auto plan = planner::AssignPipeline(
-          *model, {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}}, .links = {{1, 0, 25e9, 2e-6}}},
-          {}, {.stages = {{0, 1}}, .first_layer = {0}});
+      // Reconstruct the entire assignment under one tie policy. Explicit
+      // topologies and earlier imports can retain expert-first ties.
+      const auto reconstruct = [&](bool prefer_columns) {
+        return planner::AssignPipeline(*model,
+                                       {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                                        .links = {{1, 0, 25e9, 2e-6}},
+                                        .prefer_columns = prefer_columns},
+                                       {}, {.stages = {{0, 1}}, .first_layer = {0}});
+      };
+      const auto matches = [&](const planner::Assignment& plan) {
+        std::size_t count = plan.embedding.has_value() + plan.side.size() +
+                            plan.mixing.has_value() + plan.final_norm.has_value() +
+                            plan.output.has_value();
+        for (const auto& layer : plan.per_layer) count += layer.size();
+        if (count != partition->choices.size()) return false;
+        for (const auto& choice : partition->choices) {
+          const auto* placed = plan.Find(choice.component);
+          if (!placed || placed->option != choice.option || placed->devices != choice.devices)
+            return false;
+        }
+        return true;
+      };
+      auto plan = reconstruct(true);
+      if (!plan || !matches(*plan)) plan = reconstruct(false);
       if (!plan) return Error(plan.error());
-      std::size_t count = plan->embedding.has_value() + plan->side.size() +
-                          plan->mixing.has_value() + plan->final_norm.has_value() +
-                          plan->output.has_value();
-      for (const auto& layer : plan->per_layer) count += layer.size();
-      if (count != partition->choices.size()) return Error("incomplete partition assignment");
-      for (const auto& choice : partition->choices) {
-        const auto* placed = plan->Find(choice.component);
-        if (!placed || placed->option != choice.option || placed->devices != choice.devices)
-          return Error("stored partition differs from reconstructed assignment");
-      }
+      if (!matches(*plan)) return Error("stored partition differs from reconstructed assignment");
       assignments[stage] = std::make_shared<planner::Assignment>(std::move(*plan));
     }
   }
@@ -715,7 +725,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
             std::format("invalid {}: {}", artifact::kEngramMapFilename, parsed.error().ToString()));
       }
       auto shared_map = std::make_shared<const artifact::EngramMap>(std::move(*parsed));
-      const auto rank = assignment ? std::optional(options.collective->Facts().rank) : std::nullopt;
+      const auto rank =
+          assignments.at(stage) ? std::optional(options.collective->Facts().rank) : std::nullopt;
       external_side_rows = [shared_map, rank](
                                std::uint32_t layer_id, std::span<const std::int32_t> history,
                                std::uint32_t position,
@@ -1497,8 +1508,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       return Error("a candidate selector's walk needs its device tokens");
     // A verify's rows: the anchor and the wider of drafter or history proposals
     // (hybrid mode runs one or the other per step, never summed in one verify).
-    std::uint32_t history_rows =
-        (speculate || drafter_id.empty()) ? settings.history_rows.value : 0U;
+    // Paired execution has no history-copy proposer. Match Llm::Policy so
+    // a block drafter never requests a second, unavailable proposal source.
+    std::uint32_t history_rows = !artifact->partition() && (speculate || drafter_id.empty())
+                                     ? settings.history_rows.value
+                                     : 0U;
     // A derived default never builds a verify the stages' contracts refuse;
     // an override wider than they admit is refused as asked.
     const std::uint32_t max_verify = model::VerifyRowsBound(hold->layouts);

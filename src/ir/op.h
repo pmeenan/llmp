@@ -55,6 +55,8 @@
 //       3 (B2 % A2 == 0: b's matrix i reads a's i / (B2 / A2), ggml_mul_mat).
 //   kMatMulId (as [K, N, E], b [K, B1, T], ids [U, T]): [N, U, T], out[:, u,
 //       t] = as[ids[u, t]] · b[:, u % B1, t] (ggml_mul_mat_id).
+//       On expert shards, id -1 marks a foreign expert. Write zeros for
+//       that slot without reading an expert. Other IDs must be in [0, E).
 //   A product's accumulation and hint (and attention's, AttnParams) do not
 //   change its definition: they are the choices production makes per node
 //   (GGML's ggml_prec_set_acc and ggml_mul_mat_set_hint), hashed so that a

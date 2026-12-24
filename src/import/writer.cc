@@ -2310,7 +2310,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   }
   if (options.rank && (!options.topology || *options.rank >= world))
     return Bad("invalid rank", Rule::kConfig);
-  std::uint64_t required = 0;
+  std::uint64_t required = 0, max_slice = 0;
   for (std::uint32_t r = 0; r < world; ++r) {
     if (options.rank && r != *options.rank) continue;
     std::array<std::byte, 32> random{};
@@ -2360,20 +2360,33 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         });
         if (row == output.local.external_resources.end())
           return Bad("unbound external table", Rule::kConfig);
-        auto rows = tensors[static_cast<std::size_t>(row - output.local.external_resources.begin())]
-                        .format.shape.ne[1];
-        std::uint64_t bytes = 0;
-        if (__builtin_mul_overflow(rows, ref.data_row_bytes + ref.scale_row_bytes, &bytes) ||
-            __builtin_add_overflow(required, bytes, &required))
-          return Bad("external table size overflow", Rule::kBounds);
+        const auto index = static_cast<std::size_t>(row - output.local.external_resources.begin());
+        if (output.stripes[index] && !ref.head_count) {
+          std::uint64_t stride = 0, bytes = 0;
+          if (__builtin_add_overflow(ref.data_row_bytes, ref.scale_row_bytes, &stride) ||
+              __builtin_mul_overflow(tensors[index].format.shape.ne[1], stride, &bytes))
+            return Bad("external table size overflow", Rule::kBounds);
+          max_slice = std::max(max_slice, bytes);
+        }
       }
     }
     for (auto& shard : (options.topology ? output.local : *layout).shards)
-      required += shard.header.size() + shard.bytes;
+      if (__builtin_add_overflow(required, shard.header.size(), &required) ||
+          __builtin_add_overflow(required, shard.bytes, &required))
+        return Bad("partition shard size overflow", Rule::kBounds);
   }
+  std::uint64_t peak = 0;
+  if (__builtin_add_overflow(required, max_slice, &peak))
+    return Bad("external table size overflow", Rule::kBounds);
   if (options.check_free_space)
-    if (auto ok = CheckImportSpace(options.store, required, options.space_reserve_bytes); !ok)
+    if (auto ok = CheckImportSpace(options.store, peak, options.space_reserve_bytes); !ok)
       return std::unexpected(ok.error());
+  struct PendingTables {
+    std::vector<fs::path> paths;
+    ~PendingTables() {
+      for (const auto& path : paths) (void)::unlink(path.c_str());
+    }
+  } pending;
   for (auto& output : outputs) {
     if (options.topology) {
       auto& tensors = output.canonical.tensors;
@@ -2387,8 +2400,20 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
           auto file = std::ranges::find(source.files, ref.shard_filename, &SourceFile::name);
           if (heads == ranks.heads.end() || file == source.files.end())
             return Bad("missing external head boundaries", Rule::kConfig);
+          // Only one external slice is staged at a time. Its publication
+          // may replace an identical content-addressed table. Recheck free
+          // space for each slice plus all pending shards after the previous
+          // rename, so a reused table is never charged a second time.
+          std::uint64_t stride = 0, bytes = 0;
+          if (__builtin_add_overflow(ref.data_row_bytes, ref.scale_row_bytes, &stride) ||
+              __builtin_mul_overflow(tensors[i].format.shape.ne[1], stride, &bytes) ||
+              __builtin_add_overflow(bytes, required, &bytes))
+            return Bad("external table size overflow", Rule::kBounds);
+          if (options.check_free_space)
+            if (auto ok = CheckImportSpace(options.store, bytes, options.space_reserve_bytes); !ok)
+              return std::unexpected(ok.error());
           auto sliced = WriteSlicedExternalEngramTable(ref, file->path, options.store,
-                                                       heads->second, r, world);
+                                                       heads->second, r, world, &pending.paths);
           if (!sliced) return std::unexpected(sliced.error());
           ref = std::move(*sliced);
         }
@@ -2619,6 +2644,12 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     if (options.topology) view.rank_source = &rank.canonical;
     auto sealed = SealRank(view, options, rank, options.topology ? &rank.local : &*layout, *layout,
                            ranks, files, sources);
+    // Each rank publishes independently. Once visible (even on a later
+    // directory sync error), its tables must survive a subsequent failure.
+    if (rank.cleanup.path.empty())
+      for (const auto& ref : rank.local.external_tables)
+        std::erase(pending.paths,
+                   artifact::SharedExternalTablePath(options.store, ref.file_sha256));
     if (!sealed) return std::unexpected(sealed.error());
     result = *sealed;
     if (options.results) options.results->push_back(result);

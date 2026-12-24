@@ -2023,6 +2023,7 @@ bool Runtime::capturable(const kernels::SelectedCall& call) const {
     case Kind::kMulti:
     case Kind::kSibling:
     case Kind::kBias:
+    case Kind::kRouted:
     case Kind::kCoop:
       return true;
     case Kind::kMoeFused:
@@ -3224,7 +3225,7 @@ class Source final : public kernels::SelectedSource {
               .rung = execution::Rung::kOnChipDecode,
               .expansion = execution::Expansion::kNone,
               .row_invariant = true,
-              .capturable = false,
+              .capturable = true,
               .priority = 0,
               .needs_tuning = false,
               .accepts = &AcceptsRouted};

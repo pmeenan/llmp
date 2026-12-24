@@ -820,7 +820,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   std::vector<planner::CollectiveGroup> groups;
   std::vector<planner::ConstantValues> constants;
   if (o_.assignment) {
-    auto parts = planner::Partition(step->graph, *o_.assignment);
+    auto parts = planner::Partition(step->graph, *o_.assignment, step->saves);
     if (!parts) return std::unexpected(parts.error());
     auto device = std::ranges::find(parts->devices, o_.collective->Facts().rank,
                                     &planner::DeviceGraph::device);

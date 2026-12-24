@@ -2275,20 +2275,24 @@ TEST(ComponentRunnerExl3Gpu, SameImplementation45OCheckpointSpillContinuation) {
 TEST(ComponentRunnerExl3Gpu, OptimizedKeptStateAdoptsIntoFreshOwner) {
   auto proof = std::make_shared<KeptRestart>();
   RunControl(true, false, false, true, true, proof);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   ASSERT_TRUE(proof->retired);
   ASSERT_EQ(proof->oracle.size(), kFullOracleBytes);
   RunControl(true, false, false, true, true, proof, true);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   EXPECT_TRUE(proof->complete);
 }
 TEST(ComponentRunnerExl3Gpu, MixedRateOptimizedKeptStateAdoptsIntoFreshOwner) {
   auto proof = std::make_shared<KeptRestart>();
   RunControl(true, false, true, true, true, proof);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   ASSERT_TRUE(proof->retired);
   ASSERT_EQ(proof->oracle.size(), kFullOracleBytes);
   RunControl(true, false, true, true, true, proof, true);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   EXPECT_TRUE(proof->complete);
 }
@@ -2297,10 +2301,12 @@ TEST(ComponentRunnerExl3Gpu, MixedRateOptimizedKeptStateAdoptsIntoFreshOwner) {
 void RunReloadControl(bool mixed_rate, bool optimized) {
   auto proof = std::make_shared<KeptRestart>();
   RunControl(true, false, mixed_rate, true, optimized, proof, false, true);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   ASSERT_TRUE(proof->retired);
   ASSERT_EQ(proof->oracle.size(), kFullOracleBytes);
   RunControl(true, false, mixed_rate, true, optimized, proof, true, true);
+  if (testing::Test::IsSkipped()) return;
   ASSERT_FALSE(testing::Test::HasFailure());
   EXPECT_TRUE(proof->complete);
 }
@@ -2548,7 +2554,7 @@ constexpr std::array<RoutedCase, 4> kSmallRoutedCases{{
 // Routes x through one MatMulId of EXL3 expert weights by the planner and the
 // selected source, then compares every checked pair with the CPU trellis +
 // Hadamard reference (DecodeExl3ExpertRowsCpu).
-void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
+void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases, bool replay = false) {
   namespace ex = llmp::kernels::exl3;
   namespace fmt = llmp::format;
   namespace ir = llmp::ir;
@@ -2815,7 +2821,7 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     policy.vector_rows = 16;
     policy.row_invariant = cfg.row_invariant;
     const pl::StepShape shape{
-        .phase = pl::Phase::kPrefill,
+        .phase = replay && cfg.tokens == 1 ? pl::Phase::kDecode : pl::Phase::kPrefill,
         .segments = {{.slot = 0,
                       .rows = cfg.step_rows != 0 ? cfg.step_rows : cfg.used * cfg.tokens,
                       .past = 0,
@@ -2957,6 +2963,7 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
         lowered->selected[0].call->Bind(*lowered->selected[0].implementation, **launch,
                                         {.base = d_scratch, .bytes = scratch_bytes});
     ASSERT_TRUE(bound_call.has_value()) << bound_call.error().detail;
+    EXPECT_EQ(lowered->selected[0].call->capturable(**launch), !expect_grouped);
 
     // The legacy-stream weight copies above are not ordered with the
     // non-blocking work stream (CatFlake).
@@ -2972,6 +2979,47 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     ASSERT_EQ(cudaMemcpy(got_y.data(), reinterpret_cast<const void*>(d_y), y_bytes,
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
+
+    if (replay) {
+      ASSERT_FALSE(expect_grouped);
+      const auto cuda_stream = static_cast<cudaStream_t>(native_stream->handle);
+      cudaGraph_t captured_graph = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+      auto capture = (*bound_call)->Run(*native_stream);
+      ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &captured_graph), cudaSuccess);
+      ASSERT_TRUE(capture) << capture.error().detail;
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, captured_graph, 0), cudaSuccess);
+      std::vector<float> eager(got_y.size()), replayed(got_y.size());
+      auto ids = host_ids;
+      for (int id : {0, -1, 2}) {
+        ids.front() = id;
+        ASSERT_EQ(cudaMemcpyAsync(reinterpret_cast<void*>(d_ids), ids.data(), ids_bytes,
+                                  cudaMemcpyHostToDevice, cuda_stream),
+                  cudaSuccess);
+        for (bool use_graph : {false, true}) {
+          ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(d_y), use_graph ? 0x7f : 0x55, y_bytes,
+                                    cuda_stream),
+                    cudaSuccess);
+          if (use_graph) {
+            ASSERT_EQ(cudaGraphLaunch(exec, cuda_stream), cudaSuccess);
+          } else {
+            ASSERT_TRUE((*bound_call)->Run(*native_stream));
+          }
+          ASSERT_EQ(cudaMemcpyAsync((use_graph ? replayed : eager).data(),
+                                    reinterpret_cast<const void*>(d_y), y_bytes,
+                                    cudaMemcpyDeviceToHost, cuda_stream),
+                    cudaSuccess);
+          ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        }
+        EXPECT_EQ(replayed, eager);
+        if (id == -1) {
+          for (std::size_t j = 0; j < cfg.n; ++j) EXPECT_EQ(replayed[j], 0.F);
+        }
+      }
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(captured_graph), cudaSuccess);
+    }
 
     double diff_sq = 0.0;
     double ref_sq = 0.0;
@@ -3027,6 +3075,14 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
     EXPECT_LT(rel_rms, 1.5e-3);
   }
+}
+
+TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdReplaysChangingForeignSlots) {
+  auto cases = kSmallRoutedCases;
+  cases.back().tokens = 1;
+  cases.back().used = 1;
+  cases.back().x_lanes = 1;
+  RunRoutedMatMulIdCases(cases, true);
 }
 
 // Gemma 4 26B-A4B's routed experts (width 2816, expert hidden 704 padded to

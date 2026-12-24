@@ -490,11 +490,10 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
       return std::unexpected("paired plan changed");
     // Side-table lookups use the complete token prefix including this step.
     // Keep the follower's committed branch untouched until execution succeeds.
-    std::vector<std::vector<std::int32_t>> histories;
-    if (rank_ && std::ranges::any_of((*plan)->inputs(), [](const auto& input) {
+    if (rank_ && record.history_sizes.empty() &&
+        std::ranges::any_of((*plan)->inputs(), [](const auto& input) {
           return input.kind == kernels::InputKind::kSideRows;
         })) {
-      histories.resize(work.size());
       for (std::size_t i = 0; i < work.size(); ++i) {
         const auto& segment = shape->segments[i];
         auto branch = model.branch(segment.slot);

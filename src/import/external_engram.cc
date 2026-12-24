@@ -918,7 +918,7 @@ std::expected<void, Error> ValidateExternalShardTensors(
 std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
     const artifact::ExternalTableRef& global, const std::filesystem::path& source,
     const std::filesystem::path& store, std::span<const std::uint64_t> boundaries,
-    std::uint32_t rank, std::uint32_t ways) {
+    std::uint32_t rank, std::uint32_t ways, std::vector<std::filesystem::path>* created) {
   if (rank >= ways || ways < 2 || global.head_count != 0 || !global.per_head_row_offsets.empty() ||
       !artifact::ValidateExternalTableRef(global) || boundaries.size() < 2 ||
       (boundaries.size() - 1) % ways || boundaries.size() - 1 > UINT32_MAX ||
@@ -1016,8 +1016,13 @@ std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
   if (!sync(file.get())) return Fail(Rule::kIo, "cannot sync external slice file");
   ref.file_sha256 = hash.Finish();
   auto path = artifact::SharedExternalTablePath(store, ref.file_sha256);
+  // The import lock serializes this check with publication and rollback.
+  struct stat existing{};
+  const bool absent = created && ::lstat(path.c_str(), &existing) != 0;
+  if (absent && errno != ENOENT) return Fail(Rule::kIo, "cannot inspect external table slice");
   if (::rename(temp.c_str(), path.c_str()) != 0)
     return Fail(Rule::kIo, "cannot publish external table slice");
+  if (absent) created->push_back(path);
   artifact::FileDescriptor dir(::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
   if (!dir.valid() || !sync(dir.get())) return Fail(Rule::kIo, "cannot sync external table slice");
   return ref;

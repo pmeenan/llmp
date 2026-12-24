@@ -96,6 +96,7 @@ class Net {
   }
   std::uint32_t Id(std::size_t slot) const { return ids_[slot]; }
   std::uint64_t Memory(std::size_t slot) const { return memory_[slot]; }
+  bool PreferColumns() const { return topology_.prefer_columns || Execution(); }
   bool Execution() const { return topology_.cost_model == CostModel::kExecution; }
   const std::optional<DevicePerformance>& Performance(std::size_t slot) const {
     return topology_.devices[slot].performance;
@@ -684,6 +685,12 @@ double ActiveExperts(std::uint64_t slots, std::uint64_t local, std::uint32_t way
   return expected;
 }
 
+// Both EXL3 per-pair and grouped launches define -1 as a zero-output slot.
+bool SkipsForeignSlots(const format::TensorFormat& matrix) {
+  return matrix.encoding == format::Encoding::kExl3Trellis &&
+         matrix.layout == format::Layout::kExl3Tiles;
+}
+
 // Derive work from actual primitive graphs. Source-backed models use BuildStep,
 // including real narrowing/head gathers. Framework dependencies such as masks
 // are charged with every consuming component: a conservative no-reuse bound,
@@ -754,6 +761,12 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
       if (op == Op::kMatMulId && si == 0) {
         const auto experts = tensor.ne(2);
         const auto& ids = graph.tensor(node.src[2]);
+        if (expert_ways > 1 && SkipsForeignSlots(tensor.format)) {
+          // Compute follows the busiest rank's slots, including duplicates.
+          // Only the weight read estimate is capped by the local expert count.
+          const auto slots = ir::Elements(ids.shape());
+          term.units *= ActiveExperts(slots, slots, expert_ways) / static_cast<double>(slots);
+        }
         // Column shards already carry only their fraction of each expert.
         reads *= ActiveExperts(ir::Elements(ids.shape()), experts, expert_ways) /
                  static_cast<double>(experts);
@@ -993,6 +1006,14 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
       if (!Fits(info, info.in->def->splits[option], ways)) continue;
       const auto choice = static_cast<std::uint8_t>(option);
       choices.emplace_back(choice, ComponentCost(net, workload, info, choice, group));
+    }
+    // Keep option indices stable in artifacts. Move columns before experts only
+    // when both passed the physical slice checks. Cost still sorts first.
+    if (net.PreferColumns()) {
+      const auto kind = [&](const auto& c) { return info.in->def->splits[c.first].kind; };
+      auto expert = std::ranges::find(choices, SplitKind::kExperts, kind);
+      auto column = std::ranges::find(expert, choices.end(), SplitKind::kColumns, kind);
+      if (column != choices.end()) std::rotate(expert, column, column + 1);
     }
     if (net.Execution() || choices.empty() || !layers.contains(id)) {
       auto pos = info.in->def->side_source ? choices.end() : choices.begin();
@@ -1839,7 +1860,7 @@ class Partitioner {
         stateful_(g.tensor_count(), false),
         holders_(g.tensor_count()) {}
 
-  std::expected<Partitioned, std::string> Run();
+  std::expected<Partitioned, std::string> Run(std::span<const components::CommitSave> saves);
 
  private:
   struct Where {
@@ -1882,11 +1903,11 @@ class Partitioner {
                                             std::uint32_t parts, std::uint32_t part);
   std::expected<TensorId, std::string> FullOn(TensorId t, std::size_t slot);
   std::expected<std::vector<TensorId>, std::string> MakeFull(TensorId t);
-  std::expected<TensorId, std::string> SliceOf(TensorId t, std::size_t slot, std::uint8_t dim,
+  std::expected<TensorId, std::string> SliceOf(TensorId t, std::size_t slot, Lay lay,
                                                std::uint32_t part, std::uint32_t parts);
   std::expected<TensorId, std::string> LocalIds(TensorId ids, std::size_t slot, std::uint32_t rank,
                                                 std::uint32_t parts, std::uint32_t experts,
-                                                std::uint16_t component);
+                                                std::uint16_t component, bool skip_foreign);
   std::expected<std::pair<TensorId, TensorId>, std::string> ExpertMask(
       TensorId ids, std::size_t slot, std::uint32_t rank, std::uint32_t parts,
       std::uint32_t experts, std::uint16_t component);
@@ -1904,10 +1925,14 @@ class Partitioner {
   std::vector<std::vector<std::size_t>> holders_;
   std::map<std::pair<std::uint32_t, std::size_t>, TensorId> full_;
   std::map<std::pair<std::uint32_t, std::size_t>, LeafAt> leaf_;
-  std::map<std::tuple<std::uint32_t, std::size_t, std::uint8_t, std::uint32_t, std::uint32_t>,
+  std::map<std::tuple<std::uint32_t, std::size_t, std::uint8_t, std::uint32_t, std::uint32_t,
+                      std::uint8_t>,
            TensorId>
       slices_;
-  std::map<std::tuple<std::uint32_t, std::size_t, std::uint32_t, std::uint32_t>, TensorId> ids_;
+  std::map<
+      std::tuple<std::uint32_t, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t, bool>,
+      TensorId>
+      ids_;
   std::map<std::uint16_t, Place> places_;
   std::set<std::uint32_t> bounded_choices_;
   std::map<std::uint32_t, std::size_t> view_readers_;
@@ -1964,6 +1989,9 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
   const ir::TensorDesc& t = g_.tensor(src);
   if (prod.key.op == Op::kWeight && place.option != nullptr) {
     const auto& ref = std::get<ir::WeightRef>(t.binding);
+    // A replicated drafter injects its own leaves into target steps. Component
+    // and state ordinals are local to their stage.
+    if (ref.stage != a_.stage) return kFull;
     std::optional<std::uint16_t> role;
     if (ref.component == node.component) {
       role = ref.role;
@@ -1982,6 +2010,7 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
   }
   if (prod.key.op == Op::kState && place.option != nullptr) {
     const auto& ref = std::get<ir::StateRef>(t.binding);
+    if (ref.stage != a_.stage) return kFull;
     if (ref.tensor >= place.p->state_first) {
       for (const components::StateSplit& ss : place.option->state) {
         if (ss.tensor == ref.tensor - place.p->state_first) {
@@ -2493,7 +2522,7 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
     if (have.lay == lay && have.parts == parts && have.part == part) return have.local;
     if (have.lay == kFull && split && lay.bands == 1 && prod.key.op == Op::kWeight) {
       // A part of a weight the device holds whole: a view of it.
-      const auto key = std::tuple{src.v, slot, lay.dim, part, parts};
+      const auto key = std::tuple{src.v, slot, lay.dim, part, parts, lay.bands};
       if (const auto s = slices_.find(key); s != slices_.end()) return s->second;
       const ir::TensorDesc whole = b.tensor(have.local);
       const format::Shape shape = LocalShape(whole.shape(), lay, parts);
@@ -2660,10 +2689,10 @@ std::expected<TensorId, std::string> Partitioner::FullOn(TensorId t, std::size_t
   return got;
 }
 
-std::expected<TensorId, std::string> Partitioner::SliceOf(TensorId t, std::size_t slot,
-                                                          std::uint8_t dim, std::uint32_t part,
-                                                          std::uint32_t parts) {
-  const auto key = std::tuple{t.v, slot, dim, part, parts};
+std::expected<TensorId, std::string> Partitioner::SliceOf(TensorId t, std::size_t slot, Lay lay,
+                                                          std::uint32_t part, std::uint32_t parts) {
+  const auto dim = lay.dim;
+  const auto key = std::tuple{t.v, slot, dim, part, parts, lay.bands};
   if (!stateful_[t.v]) {
     if (const auto at = slices_.find(key); at != slices_.end()) return at->second;
   }
@@ -2678,8 +2707,21 @@ std::expected<TensorId, std::string> Partitioner::SliceOf(TensorId t, std::size_
   const ir::Node& prod = Producer(t);
   b.SetComponent(prod.component);
   b.SetJoined();
-  const TensorId v =
-      b.Cont(b.View(*x, shape, whole.nb, part * shape.ne.at(dim) * whole.nb.at(dim)));
+  TensorId v;
+  if (lay.bands == 1) {
+    v = b.Cont(b.View(*x, shape, whole.nb, part * shape.ne.at(dim) * whole.nb.at(dim)));
+  } else {
+    if (!lay.bands || shape.ne.at(dim) % lay.bands) return Refused("incomplete local band");
+    // Collapse the faster axes into each band and keep the slower axes as rows.
+    std::uint64_t width = shape.ne.at(dim) / lay.bands, rows = 1;
+    for (std::size_t i = 0; i < dim; ++i) width *= shape.ne.at(i);
+    for (std::size_t i = dim + 1; i < shape.ne.size(); ++i) rows *= shape.ne.at(i);
+    const auto dense = ir::IsContiguous(whole) ? *x : b.Cont(*x);
+    const auto bands = b.Reshape(dense, ir::ShapeOf({width * parts, lay.bands, rows}));
+    const auto nb = b.tensor(bands).nb;
+    v = b.Cont(b.View(bands, ir::ShapeOf({width, lay.bands, rows}), nb, part * width * nb[0]),
+               shape);
+  }
   if (auto ok = Ok(slot, prod); !ok) return std::unexpected(ok.error());
   if (!stateful_[t.v]) slices_.emplace(key, v);
   return v;
@@ -2699,14 +2741,15 @@ std::expected<TensorId, std::string> Partitioner::Materialize(TensorId src, std:
   if (want.kind != LayKind::kSplit) {
     return Refused(std::format("{} is not where its reader needs it", g_.name(src)));
   }
-  return SliceOf(src, slot, want.dim, rank, parts);
+  return SliceOf(src, slot, want, rank, parts);
 }
 
 std::expected<TensorId, std::string> Partitioner::LocalIds(TensorId ids, std::size_t slot,
                                                            std::uint32_t rank, std::uint32_t parts,
                                                            std::uint32_t experts,
-                                                           std::uint16_t component) {
-  const auto key = std::tuple{ids.v, slot, rank, parts};
+                                                           std::uint16_t component,
+                                                           bool skip_foreign) {
+  const auto key = std::tuple{ids.v, slot, rank, parts, experts, skip_foreign};
   if (const auto at = ids_.find(key); at != ids_.end()) return at->second;
   auto whole = FullOn(ids, slot);
   if (!whole) return whole;
@@ -2718,12 +2761,14 @@ std::expected<TensorId, std::string> Partitioner::LocalIds(TensorId ids, std::si
   const std::uint64_t tokens = d.ne(1);
   const TensorId dense = ir::IsContiguous(d) ? *whole : b.Cont(*whole);
   const TensorId flat = b.Reshape(dense, ir::ShapeOf({used * tokens}));
-  // Each expert's index among the device's own; another's, 0 (its slot is
-  // masked out of the sum).
+  // EXL3 routed and grouped products skip -1 slots and write zeros. Other
+  // consumers (including indexed bias) require a valid local index. The
+  // reduction still masks foreign slots before arithmetic in both cases.
+  const std::int32_t foreign = skip_foreign ? -1 : 0;
   ConstantValues values{.local = {}, .ints = {}, .values = {}};
   const std::uint32_t own = experts / parts;
   for (std::uint32_t e = 0; e < experts; ++e) {
-    values.ints.push_back(static_cast<std::int32_t>(e / own == rank ? e - (rank * own) : 0));
+    values.ints.push_back(e / own == rank ? static_cast<std::int32_t>(e - (rank * own)) : foreign);
   }
   // Each rank's table digests by its values (ir Builder::Constant).
   const TensorId table = b.Constant(ir::Dense(format::Encoding::kI32, ir::ShapeOf({1, experts})),
@@ -2873,6 +2918,31 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
                                    [](const Lay& l) { return l.kind == LayKind::kFull; });
   std::optional<Rule> rule;
   if (!whole) rule = RuleOf(node, cur, place);
+  const bool commit_hist = node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist);
+  const bool commit_step = node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitStep);
+  if (!whole && (commit_hist || commit_step)) {
+    // Commit saves are full rows. Each head shard updates only its local
+    // state, taking the same rank's slice within each Q, K and V band.
+    if (place.p->state_bands != 3) return Refused("commit needs three equal QKV bands");
+    const std::size_t stride = commit_hist ? 2 : 4;
+    for (std::size_t i = 0; i < node.nsrc; ++i) {
+      if (i && (i - 1) % stride == 0) {
+        if (cur.at(i).kind != LayKind::kSplit) return Refused("commit needs sharded state");
+      } else if (cur.at(i).kind != LayKind::kFull) {
+        return Refused("commit needs full positions and saves");
+      }
+    }
+    if (commit_step) {
+      const auto p = node.Params<ir::GdnOwnersCommitStepParams>();
+      for (std::size_t i = 4; i < node.nsrc; i += stride)
+        if (g_.tensor(node.src.at(i)).ne(0) != p.k_heads)
+          return Refused("commit beta head mismatch");
+      if (p.k_heads % g || p.grouped)
+        return Refused("commit needs equal, shardable QKV head counts");
+    }
+    rule.emplace();
+    rule->want = cur;
+  }
   const bool fallback = !whole && !rule;
   if (fallback) {
     // Its sources gathered, it runs whole on each device of the group.
@@ -2940,7 +3010,10 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
     }
     std::size_t nsrc = node.nsrc;
     if (experts_ids) {
-      auto ids = LocalIds(node.src[2], slot, rank, g, rule->out.experts, node.component);
+      const auto& matrix = g_.tensor(node.src[0]).format;
+      const bool skip_foreign = node.key.op == Op::kMatMulId && SkipsForeignSlots(matrix);
+      auto ids =
+          LocalIds(node.src[2], slot, rank, g, rule->out.experts, node.component, skip_foreign);
       if (!ids) return std::unexpected(ids.error());
       sources[2] = *ids;
     }
@@ -2988,6 +3061,33 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
         }
       }
     }
+    if (rule && (commit_hist || commit_step)) {
+      const std::size_t stride = commit_hist ? 2 : 4;
+      for (std::size_t i = 1; i < nsrc; ++i) {
+        const auto field = (i - 1) % stride;
+        if (field == 0) continue;
+        const auto input = sources.at(i);
+        const auto desc = b.tensor(input);
+        const auto bands = field == 1 ? 3U : 1U;
+        if (desc.ne(0) % (bands * g)) return Refused("unaligned commit rows");
+        const auto width = desc.ne(0) / (bands * g);
+        const auto rows = desc.ne(1);
+        const auto view = b.Reshape(ir::IsContiguous(desc) ? input : b.Cont(input),
+                                    ir::ShapeOf({width * g, bands, rows}));
+        const auto nb = b.tensor(view).nb;
+        sources.at(i) =
+            b.Cont(b.View(view, ir::ShapeOf({width, bands, rows}), nb, rank * width * nb[0]),
+                   ir::ShapeOf({width * bands, rows}));
+      }
+      if (commit_step) {
+        auto p = node.Params<ir::GdnOwnersCommitStepParams>();
+        p.k_heads /= g;
+        const auto result = b.Fused(node.key.fused, std::span(sources).first(nsrc), p);
+        if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());
+        locals[0].push_back(result[0]);
+        continue;
+      }
+    }
     const ir::Outputs outs = b.Emit(node.key, node.params, std::span(sources).first(nsrc),
                                     requested, node.nout > 0 ? g_.name(node.out[0]) : "");
     if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());
@@ -3000,11 +3100,14 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
   return {};
 }
 
-std::expected<Partitioned, std::string> Partitioner::Run() {
+std::expected<Partitioned, std::string> Partitioner::Run(
+    std::span<const components::CommitSave> saves) {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
     if (op == Op::kFused && node.key.fused != ir::FusedKind::kAddId &&
         node.key.fused != ir::FusedKind::kSsmScan && node.key.fused != ir::FusedKind::kMlaKvPrep &&
+        node.key.fused != ir::FusedKind::kGdnOwnersCommitHist &&
+        node.key.fused != ir::FusedKind::kGdnOwnersCommitStep &&
         node.key.fused != ir::FusedKind::kIndexerSparseMask) {
       return Refused(
           std::format("a fused node ({}): partition the primitive graph, before patterns",
@@ -3049,20 +3152,32 @@ std::expected<Partitioned, std::string> Partitioner::Run() {
   const auto home = [&](TensorId t) -> std::size_t {
     return placed_[t.v] ? placed_[t.v]->slots.front() : 0;
   };
-  for (const TensorId t : g_.outputs()) {
-    const std::size_t slot = home(t);
-    auto local = FullOn(t, slot);
-    if (!local) return std::unexpected(local.error());
-    b_[slot].Output(*local);
-    out.outputs.push_back({.source = t, .device = net_.Id(slot), .local = *local});
-  }
-  for (const TensorId t : g_.keep()) {
-    const std::size_t slot = home(t);
-    auto local = FullOn(t, slot);
-    if (!local) return std::unexpected(local.error());
-    b_[slot].Keep(*local);
-    out.kept.push_back({.source = t, .device = net_.Id(slot), .local = *local});
-  }
+  // Every rank commits its own recurrent state. Keep full-width saved rows
+  // and their store indices live on each rank, including the non-logit owner.
+  if (!saves.empty() && a_.stages.size() != 1)
+    return Refused("commit saves require one pipeline stage");
+  const auto publish = [&](TensorId t, bool keep) -> std::expected<void, std::string> {
+    const bool replicated = std::ranges::any_of(
+        saves, [&](const auto& save) { return (keep ? save.rows : save.tensor) == t; });
+    for (std::size_t slot = 0; slot < net_.size(); ++slot) {
+      if (slot != home(t) &&
+          (!replicated || !std::ranges::contains(a_.stages.front(), net_.Id(slot))))
+        continue;
+      auto local = FullOn(t, slot);
+      if (!local) return std::unexpected(local.error());
+      if (keep)
+        b_[slot].Keep(*local);
+      else
+        b_[slot].Output(*local);
+      (keep ? out.kept : out.outputs)
+          .push_back({.source = t, .device = net_.Id(slot), .local = *local});
+    }
+    return {};
+  };
+  for (const TensorId t : g_.outputs())
+    if (auto ok = publish(t, false); !ok) return std::unexpected(ok.error());
+  for (const TensorId t : g_.keep())
+    if (auto ok = publish(t, true); !ok) return std::unexpected(ok.error());
   for (std::size_t slot = 0; slot < net_.size(); ++slot) {
     if (b_[slot].node_count() == 0) continue;
     auto graph = std::move(b_[slot]).Finish();
@@ -3088,10 +3203,11 @@ std::expected<Partitioned, std::string> Partitioner::Run() {
 }  // namespace
 
 std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
-                                                  const Assignment& assignment) {
+                                                  const Assignment& assignment,
+                                                  std::span<const components::CommitSave> saves) {
   if (auto v = Validate(assignment.topology); !v) return std::unexpected(v.error());
   Partitioner p(graph, assignment);
-  return p.Run();
+  return p.Run(saves);
 }
 
 components::YocoRowLiveness ComputeStageYocoRowLiveness(

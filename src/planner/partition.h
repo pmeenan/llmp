@@ -135,6 +135,9 @@ struct Topology {
   std::vector<Device> devices{};
   std::vector<Link> links{};
   CostModel cost_model = CostModel::kTraffic;
+  // On equal costs, prefer tensor shards to computing masked foreign expert slots.
+  // kExecution also prefers columns on ties regardless of this flag.
+  bool prefer_columns = false;
 };
 // Ids unique, at most kMaxDevices devices, every link between two known
 // distinct devices, at most one a pair, a positive bandwidth and a
@@ -308,7 +311,7 @@ struct PlacedTensor {
 struct Partitioned {
   std::vector<DeviceGraph> devices{};  // the devices with nodes, in topology order
   std::vector<CollectiveGroup> groups{};
-  std::vector<PlacedTensor> outputs{};  // the primitive graph's, in order
+  std::vector<PlacedTensor> outputs{};  // one owner per result, all ranks for commit saves
   std::vector<PlacedTensor> kept{};
   Traffic traffic{};  // its collectives', as ModelTraffic counts them
 };
@@ -317,8 +320,9 @@ struct Partitioned {
 // The primitive graph's per-device graphs under `assignment`; refused for
 // a fused node or a collective in it, a node of a component the
 // assignment does not place, or a split that cannot pass (above).
-std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
-                                                  const Assignment& assignment);
+std::expected<Partitioned, std::string> Partition(
+    const ir::Graph& graph, const Assignment& assignment,
+    std::span<const components::CommitSave> saves = {});
 
 // Derives exact YOCO backward row-liveness from a stage's declared component
 // specs (attention.mqa `kv_source_layer`, `index_source_layer`,
