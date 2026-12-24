@@ -12,6 +12,7 @@
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/reference/exec.h"
+#include "planner/local_step.h"
 #include "providers/collective_schedule.h"
 #include "providers/fake/fake_collective.h"
 #include "providers/fake/fake_device_execution.h"
@@ -226,7 +227,10 @@ TEST(GgmlShardedStep, Transformer) {
     ASSERT_TRUE(model) << model.error();
     for (unsigned rank = 0; rank < 2; ++rank) {
       providers::fake::FakeCollectiveProvider provider(fabric, rank);
-      auto step = model->Local(rank);
+      auto local =
+          planner::LocalStep(model->whole, model->parts.devices.at(rank), model->parts.outputs);
+      ASSERT_TRUE(local) << local.error();
+      auto& step = *local;
       const planner::DeviceFacts facts{.device_class = "sm_121", .arch = 121};
       auto plan = planner::Plan(step.graph.Clone(), *registry, facts, {},
                                 {.capturable = true,

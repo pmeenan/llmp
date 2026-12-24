@@ -813,6 +813,22 @@ std::expected<bool, std::string> Llm::RestoreEntryFor(Branch& branch,
                             conversation, /*expect_conversation=*/false);
 }
 
+Status Llm::RecordFollowerTokens(std::uint32_t slot, std::uint32_t past,
+                                 std::span<const std::int32_t> tokens) {
+  auto owner = branch(slot);
+  if (!owner) return Error(owner.error());
+  auto& b = **owner;
+  if (past > b.history_.size() ||
+      !ReserveTokens(b, b.history_, b.history_charge_, past + tokens.size()))
+    return Error("cannot retain paired history");
+  b.history_.resize(past);
+  b.history_.insert(b.history_.end(), tokens.begin(), tokens.end());
+  b.needs_clear_ = false;
+  b.store_entry_clean_ = false;
+  b.store_entry_evicted_ = false;
+  return {};
+}
+
 std::expected<Llm::BranchSpillPlan, std::string> Llm::PrepareBranchSpill(
     Branch& branch, std::int64_t used_unix_ms) {
   CheckBranch(branch);
@@ -893,16 +909,63 @@ std::expected<Llm::BranchSpillPlan, std::string> Llm::PrepareBranchSpill(
     meta.stages[s].previous = taps.previous[s];
   }
   const std::span<const std::int32_t> tokens(branch.history_.data(), positions);
+  if (!pair_domain_.empty()) {
+    auto digest = base::Sha256()
+                      .Update(pair_domain_)
+                      .Update(std::format("/{}:{}/", slot, positions))
+                      .Update(std::as_bytes(tokens))
+                      .Finish();
+    std::uint64_t id = 0;
+    for (unsigned i = 0; i < 8; ++i) id = (id << 8) | digest[i];
+    meta.pair =
+        PairEntry{id, base::ToHex(digest), pair_rank_, (std::uint64_t{slot} << 32) | positions};
+  }
   auto entry_plan = PrepareEntrySpill(out.claim, tokens, used_unix_ms, std::move(meta));
   if (!entry_plan) return std::unexpected(entry_plan.error());
   out.entry = std::move(*entry_plan);
   return out;
 }
 
+Status Llm::SpillForPairSwap(Branch& branch, std::uint64_t& written) {
+  if (!pair_action_) return Error("missing pair coordinator");
+  if (has_entry_store()) {
+    auto plan = PrepareBranchSpill(branch, serving_support::UnixMs(LastUsed(branch)));
+    if (!plan) return Error(plan.error());
+    auto result = WriteBranchSpill(branch, std::move(*plan));
+    if (result.store && branch.store_entry_evicted_) {
+      written += result.written;
+      return {};
+    }
+  }
+  // A refused write on either rank leaves the live state in place. Retire
+  // any previous backing before Go so DropUnwritten cannot nest a phase.
+  DropStoreEntry(branch);
+  if (!pair_action_(pair::Verb::kClear,
+                    {0, "drop unwritten branch", 0, std::uint64_t{Slot(branch)} << 32}))
+    return Error("paired state drop failed");
+  return {};
+}
+
+bool Llm::CommitPairedSpill(Branch& branch, std::uint64_t id) {
+  branch.store_entry_ = id;
+  SourceChanged(branch, SourceChange::kLost);
+  branch.store_entry_clean_ = true;
+  if (!ReleaseIdleStateFor(branch, false)) {
+    branch.needs_clear_ = true;
+    return false;
+  }
+  branch.store_entry_evicted_ = true;
+  return true;
+}
+
 Llm::EntrySpillResult Llm::WriteBranchSpill(Branch& branch, BranchSpillPlan plan, bool drop_state) {
   EntrySpillResult out{.store = 0, .refused = MissReason::kEvicted, .written = 0};
   const auto started = Clock::now();
   if (plan.already_clean && branch.store_entry_ != 0) {
+    if (pair_action_ && drop_state && !branch.store_entry_evicted_) {
+      auto identity = entry_store_->PairVote(branch.store_entry_);
+      if (!identity || !pair_action_(pair::Verb::kSpill, *identity)) return out;
+    }
     out.store = branch.store_entry_;
     out.refused = MissReason::kNone;
     branch.store_entry_clean_ = true;
@@ -929,10 +992,22 @@ Llm::EntrySpillResult Llm::WriteBranchSpill(Branch& branch, BranchSpillPlan plan
   DropTempClaim(node_, plan.claim);
   if (runner_) runner_->slots().CollectRetiredState();
   if (out.store == 0) return out;
+  if (pair_action_) {
+    auto identity = entry_store_->PairVote(out.store);
+    if (!identity || !pair_action_(pair::Verb::kSpill, *identity)) {
+      (void)entry_store_->Drop(out.store);
+      out.store = 0;
+      out.refused = MissReason::kEvicted;
+      return out;
+    }
+  }
   branch.store_entry_ = out.store;
   branch.store_entry_clean_ = true;
   if (old_store != 0 && old_store != out.store && entry_store_ != nullptr) {
-    std::ignore = entry_store_->Drop(old_store);
+    if (pair_action_) {
+      if (auto old = entry_store_->PairVote(old_store)) (void)pair_action_(pair::Verb::kDrop, *old);
+    } else
+      std::ignore = entry_store_->Drop(old_store);
   }
   const double spill_seconds = Seconds(Clock::now() - started);
   ++spill_stats_.spills;
@@ -940,7 +1015,7 @@ Llm::EntrySpillResult Llm::WriteBranchSpill(Branch& branch, BranchSpillPlan plan
   spill_stats_.spill_seconds += spill_seconds;
   branch.paged_.spilled_bytes += out.written;
   branch.paged_.spill_seconds += spill_seconds;
-  if (drop_state) {
+  if (drop_state && !pair_action_) {
     SourceChanged(branch, SourceChange::kLost);
     branch.store_entry_clean_ = true;
     if (auto released = ReleaseIdleStateFor(branch, /*may_write_orphaned=*/false); !released) {
@@ -957,6 +1032,17 @@ std::expected<bool, std::string> Llm::RestoreBranchFromStore(Branch& branch) {
   CheckBranch(branch);
   if (branch.store_entry_ == 0 || !has_entry_store()) return false;
   const std::uint64_t store_id = branch.store_entry_;
+  if (pair_action_) {
+    auto identity = entry_store_->PairVote(store_id);
+    if (!identity || !pair_action_(pair::Verb::kRestore, *identity))
+      return Error("paired restore verification failed");
+    return true;
+  }
+  return RestoreLocalBranch(branch);
+}
+
+std::expected<bool, std::string> Llm::RestoreLocalBranch(Branch& branch) {
+  const auto store_id = branch.store_entry_;
   const auto started = Clock::now();
   EntryMeta meta;
   auto restored = ReadStoreEntryInto(branch, store_id, /*position=*/0, /*prompt=*/nullptr,
@@ -1014,6 +1100,11 @@ void Llm::DropStoreEntry(Branch& branch) {
   branch.store_entry_evicted_ = false;
   branch.release_.reset();
   if (id != 0 && entry_store_ != nullptr) {
+    if (pair_action_) {
+      if (auto identity = entry_store_->PairVote(id);
+          identity && pair_action_(pair::Verb::kDrop, *identity))
+        return;
+    }
     std::ignore = entry_store_->Drop(id);
   }
 }

@@ -35,6 +35,7 @@
 #include "engine/execution_contract.h"
 #include "engine/model_runner.h"
 #include "kernels/common/lower.h"
+#include "planner/partition.h"
 #include "planner/policy.h"
 #include "planner/step_shape.h"
 #include "spec/mapping.h"
@@ -98,6 +99,8 @@ struct ComponentSourceOptions {
   const spec::ModelSpec* spec = nullptr;
   std::uint16_t stage = 0;
   components::Bindings bindings{};
+  std::shared_ptr<const planner::Assignment> assignment{};
+  providers::CollectiveProvider* collective = nullptr;
   // The spec bound to its artifacts (spec.h BoundDigest).
   base::Sha256Digest bound_digest{};
   // The model's tokenizer vocabulary where its head is wider (RE-050): the

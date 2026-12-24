@@ -63,9 +63,10 @@ TEST(PairProtocol, EveryMessage) {
   }
 }
 TEST(PairProtocol, Records) {
-  Exercise(
-      Record{StepRecord{2, 1, 1, true, false, {1, 2}, {3, 4}, {0}, 42, 0.7F, 0.95F, 10, {123}, 77}},
-      EncodeRecord, DecodeRecord);
+  Exercise(Record{StepRecord{2,   1,   1,     true,  false, {1, 2}, {3, 4},
+                             {0}, 42,  0.7F,  0.95F, 10,    {123},  77,
+                             {2}, {1}, {256}, {3},   256,   true,   std::string(64, 'a')}},
+           EncodeRecord, DecodeRecord);
   for (unsigned i = 0; i <= static_cast<unsigned>(Verb::kDrop); ++i)
     Exercise(Record{StateRecord{static_cast<Verb>(i), {0, 1}, {17, 18}, 12, 4, 2, {1, 2}}},
              EncodeRecord, DecodeRecord);

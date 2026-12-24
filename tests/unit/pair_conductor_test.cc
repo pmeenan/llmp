@@ -74,7 +74,9 @@ struct Rank final : Hooks {
 PrepareSwap Request(std::uint64_t id) { return {id, "model", "assignment", id}; }
 PhaseBegin Step() {
   return {2, 0, "schedule", 11,
-          *EncodeRecord(StepRecord{1, 1, 1, true, true, {1}, {0}, {0}, 0, 0, 1, 0, {42}, 11})};
+          *EncodeRecord(StepRecord{1,   1,   1,     true, true, {1},   {0},
+                                   {0}, 0,   0,     1,    0,    {42},  11,
+                                   {1}, {1}, {256}, {3},  256,  false, std::string(64, 'a')})};
 }
 void Cycle(PairTransport& root, PairTransport& peer, Fault fault) {
   Rank a(0), b(1);
@@ -86,10 +88,15 @@ void Cycle(PairTransport& root, PairTransport& peer, Fault fault) {
   ASSERT_TRUE(c.Ping(7));
   ASSERT_TRUE(c.Swap(Request(1)));
   EXPECT_EQ(c.Phase(Step()), fault != Fault::kVote);
+  if (fault == Fault::kVote) {
+    EXPECT_TRUE(c.pair_ready() && c.active());
+    EXPECT_TRUE(c.Ping(8));
+    EXPECT_TRUE(c.Swap(Request(3)));
+  }
   EXPECT_TRUE(c.Shutdown());
   worker.join();
   EXPECT_TRUE(a.drained && b.drained);
-  EXPECT_EQ(a.capacity, (SwapCommit{1, 80, 2}));
+  EXPECT_EQ(a.capacity, (SwapCommit{fault == Fault::kVote ? 3U : 1U, 80, 2}));
   EXPECT_EQ(a.capacity, b.capacity);
   EXPECT_EQ(a.executions, fault == Fault::kVote ? 0 : 1);
   EXPECT_EQ(a.executions, b.executions);

@@ -47,6 +47,11 @@ struct StepRecord {
   std::uint32_t top_k{};
   std::vector<std::uint64_t> pair_entry_ids{};
   std::uint64_t positions_hash{};
+  std::vector<std::uint32_t> segment_rows{}, segment_outputs{}, read_cells{}, flags{};
+  std::uint32_t read_align = 256;
+  bool row_invariant = false;
+  // SHA-256 over the ordered token prefixes through each segment's past.
+  std::string history_digest{};
   bool operator==(const StepRecord&) const = default;
 };
 struct StateRecord {

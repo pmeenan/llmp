@@ -13,7 +13,8 @@ struct Fields {
     if constexpr (std::is_same_v<T, StepRecord>)
       return codec(v.rows, v.outputs, v.batch, v.greedy, v.decode, v.token_ids, v.positions,
                    v.slot_ids, v.seed, v.temperature, v.top_p, v.top_k, v.pair_entry_ids,
-                   v.positions_hash);
+                   v.positions_hash, v.segment_rows, v.segment_outputs, v.read_cells, v.flags,
+                   v.read_align, v.row_invariant, v.history_digest);
     if constexpr (std::is_same_v<T, StateRecord>)
       return codec(v.verb, v.slot_ids, v.pair_entry_ids, v.positions_hash, v.rows, v.offset,
                    v.tap_rows);
@@ -21,9 +22,12 @@ struct Fields {
 };
 bool Valid(const Record& record) {
   if (auto* s = std::get_if<StepRecord>(&record))
-    return s->rows > 0 && s->batch > 0 && s->batch <= s->rows && s->outputs <= s->rows &&
-           s->token_ids.size() == s->rows && s->positions.size() == s->rows &&
-           s->slot_ids.size() == s->batch && s->pair_entry_ids.size() == s->batch &&
+    return s->history_digest.size() == 64 && s->rows > 0 && s->batch > 0 && s->batch <= s->rows &&
+           s->outputs <= s->rows && s->token_ids.size() == s->rows &&
+           s->positions.size() == s->rows && s->slot_ids.size() == s->batch &&
+           s->pair_entry_ids.size() == s->batch && s->segment_rows.size() == s->batch &&
+           s->segment_outputs.size() == s->batch && s->read_cells.size() == s->batch &&
+           s->flags.size() == s->batch && s->read_align && s->read_align % 256 == 0 &&
            s->temperature >= 0 && s->top_p >= 0 && s->top_p <= 1;
   const auto& state = std::get<StateRecord>(record);
   if (state.rows > UINT32_MAX - state.offset) return false;

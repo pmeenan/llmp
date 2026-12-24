@@ -61,6 +61,10 @@ if(LLMP_CUDA)
                                                       llmp_sampling
                         PRIVATE llmp_base llmp_build_info llmp_management llmp_platform
                                 llmp_warnings)
+  if(TARGET llmp_roce)
+    target_link_libraries(llmp_runtime_serving PRIVATE llmp_roce)
+    target_compile_definitions(llmp_runtime_serving PRIVATE LLMP_HAVE_ROCE=1)
+  endif()
   llmp_add_std_pch(llmp_runtime_serving)
 else()
   add_library(llmp_runtime_serving STATIC serving_none.cc)

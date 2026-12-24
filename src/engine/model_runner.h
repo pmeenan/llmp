@@ -749,6 +749,12 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   Status PrepareStep(const planner::StepShape& shape);
   void set_layer_swap(LayerSwapContext* ctx) noexcept { layer_swap_ = ctx; }
   LayerSwapContext* layer_swap() const noexcept { return layer_swap_; }
+  using StepResult = std::expected<StepReport, StepRefusal>;
+  using StepCoordinator = std::function<StepResult(const StepRequest&)>;
+  void SetStepCoordinator(StepCoordinator coordinator) { coordinator_ = std::move(coordinator); }
+  // Borrowed until the next plan cache mutation.
+  std::expected<const kernels::StepProgram*, std::string> CollectivePlan(
+      const planner::StepShape& shape);
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
   void CancelPipelined();
   Status DrainPipelined(bool discard_if_ran = false);
@@ -1048,6 +1054,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // step's flight (unproven_work.h). Each goes when its own retirement
   // proves its end (ReleaseRetired); one left unproven, only with a fence of
   // the runner's stream (AcknowledgeFence, RetireAfterFence).
+  StepCoordinator coordinator_;
   RetainedFlight<StepTransaction> step_flight_;
   RetainedFlight<RoutedFlight> routed_flight_;
   // Whether a retained step's end is unproven, or a routed flight is held.

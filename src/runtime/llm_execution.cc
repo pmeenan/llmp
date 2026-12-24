@@ -129,6 +129,7 @@ Status Llm::Setup() {
   // (the tests') has no chat turns. Nor has a token stage whose rows take
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
+  const bool paired = parts->target_artifact && parts->target_artifact->partition().has_value();
   const bool matches_target =
       parts->target_artifact && entry_.artifact &&
       (parts->target_artifact->partition() ? parts->target_artifact->content_digest()
@@ -170,7 +171,7 @@ Status Llm::Setup() {
   caps_ = parts->caps;
   prefill_ = parts->prefill;
   device_greedy_ = parts->device_greedy;
-  device_sampling_ = parts->device_greedy && parts->device_sampling;
+  device_sampling_ = !paired && parts->device_greedy && parts->device_sampling;
   device_verify_ = parts->device_verify;
   branch_depth_ = parts->branch_depth;
   if (branch_depth_) depth_cost_ratio_ = settings_.depth_cost_ratio.value;
@@ -250,8 +251,8 @@ Status Llm::Setup() {
     return Error(std::format("model {}: speculation is on but its parts have no drafter", name_));
   }
   // History-copy speculation: alone (history_only_) or hybrid alongside drafters.
-  has_history_ =
-      parts->mode.kind == en::DecodingMode::Kind::kSpeculative && parts->mode.history_depth != 0;
+  has_history_ = !paired && parts->mode.kind == en::DecodingMode::Kind::kSpeculative &&
+                 parts->mode.history_depth != 0;
   history_only_ = has_history_ && parts->mode.drafters.empty();
   const bool speculate = (drafters && settings_.speculation.value) || history_only_;
   if (!speculate) {

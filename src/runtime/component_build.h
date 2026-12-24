@@ -42,6 +42,7 @@ namespace llmp::runtime {
 // (planner/policy.h), in place of its mapping's default.
 struct ComponentBuildOptions {
   bool dev_pair = false;
+  providers::CollectiveProvider* collective = nullptr;
   std::optional<std::string> target_policy{};  // NOLINT(readability-redundant-member-init)
   // The same for a drafter stage (a diagnostic: its mapping's default
   // otherwise).

@@ -4543,19 +4543,61 @@ Replace both example addresses with direct-link IPs. Rank 1 exchanges
 ports. Link-local IPv6 addresses require an interface scope and are unsupported.
 Rank 0 listens and checks the peer IP. Rank 1 binds its local IP
 with an ephemeral source port and connects to its peer. The data backend
-defaults to `rdma`, with `fake` for testing. Rails default to an empty list.
+defaults to `rdma`, with `fake` for testing. With an empty rail list the provider uses the two
+interfaces shown above. An explicit list must contain exactly two rails.
+The node charges the pinned communication pool before sizing models. The
+rendezvous exchanges provider offers before either side announces readiness.
+The fake backend in the CLI exercises only control traffic.
 The two ranks default to world size 2 and the omitted rank defaults to 0.
 
 Configure each rank with its own artifact content digest. The service checks
 the partition rank and joins shards by base model and assignment. Rank 0
 serves HTTP and returns 503 while rendezvous is incomplete. Rank 1 runs the
 follower without a client listener. The driver coordinates activation before
-generation. This checkout has no paired token execution provider, so generation
-returns an unsupported error after activation. The control tests exercise
-activation and paired store votes on fake devices, without qualifying inference.
+generation. The experimental RoCE path reconstructs the two-device
+assignment used by `--tp 2` and checks each placement against the artifact.
+Each plain prefill or decode phase carries token IDs, position and segment
+information, a digest of the collective schedule and a session-scoped wire
+counter. Only the output owner reads back logits or greedy token IDs.
+Rank 0 releases its result after a matching follower completion and a
+healthy link check. Speculative steps, device sampling and mixed-origin
+batches are outside this development path.
 
-The control protocol uses the following framing. `llmp-dev-pair/1` frames have a big-endian 32-bit
+Conversation spill identifies each rank's state by the common model and
+assignment, slot, cursor and token history. The follower retains the input
+tokens it actually executed. A swap writes both local entries before
+releasing state. A restore requires both host integrity votes before
+either rank may copy its local state to the device. These mechanisms are
+experimental and do not establish model or performance qualification.
+
+**Two-Spark smoke test (2026-12-24, W3C on 8b370e4ad).** With two RoCE
+rails, one slot, context 1024 and prefill chunks of 128, the chat route
+ran Qwen2.5-0.5B-Instruct FP16 GGUF (9217f5db), Qwen3-1.7B Q8_0 GGUF
+(d7f544ee), then a continuation of the first chat. All three plain
+requests returned 200. In an instrumented repeat, all 22 greedy token IDs
+(7, 8, 7) matched the single-rank run. Both ranks compared 12,582,912
+bytes of restored device state against their own verified host payloads
+with zero differences. The continuation reused 41 of 56 prompt tokens.
+Activation took 124.070 ms going to the second model and 148.110 ms
+returning, including spill but excluding the subsequent lazy restore.
+These are single observations.
+
+Test-only injections after a load batch and before memory admission on
+each rank produced four HTTP 503s in 38–101 ms of server time. Each retry
+succeeded in the same session. On every abort both ranks checked catalog
+invariants, unchanged occupancy by class, zero held bytes and no remaining
+activation lease or scheduler hold.
+
+The control protocol uses the following framing. `llmp-dev-pair/2` frames have a big-endian 32-bit
 payload length, a one-byte variant tag and at most 4 MiB including that tag.
+Paired steps verify the SHA-256 digest of each batch's ordered token histories
+through the submitted cursors. Only live continuations and coordinated restores
+can reuse state. Regeneration and other prefix hits prefill from the start.
+Prompt scoring returns HTTP 400 before activation. A refused phase returns
+HTTP 503 for that request. Both ranks release or restore state after Go.
+If either rank refuses spill space or write budget during a swap, both drop
+the branch and the next turn prefills it. Graceful shutdown persists live
+conversations before closing the link.
 Unload and idle release use a coordinated release phase before local eviction.
 A failed restore vote reports all pair entry IDs sharing corrupt slots so both ranks can withdraw them.
 The readiness timer measures inactivity per rank. Only advancing byte counts

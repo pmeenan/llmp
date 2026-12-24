@@ -456,6 +456,14 @@ class StepProgram {
   virtual providers::CollectiveProvider* collective() const { return nullptr; }
   virtual bool AllowsStream(providers::NativeStream) const { return true; }
   virtual std::uint64_t wire_ops() const { return 0; }
+  struct PartitionConstant {
+    ir::TensorId tensor;
+    std::vector<std::byte> bytes;
+  };
+  void AddPartitionConstant(ir::TensorId tensor, std::span<const std::byte> bytes) {
+    constants_.push_back({tensor, {bytes.begin(), bytes.end()}});
+  }
+  virtual std::span<const PartitionConstant> partition_constants() const { return constants_; }
 
   bool HoldResources(ExecutionResources owner) {
     if (!owner || resources_) return false;
@@ -625,6 +633,7 @@ class StepProgram {
  private:
   ExecutionResources resources_;
   std::shared_ptr<void> construction_;
+  std::vector<PartitionConstant> constants_;
 };
 
 class ForwardingStepProgram : public StepProgram {
@@ -642,6 +651,11 @@ class ForwardingStepProgram : public StepProgram {
     return program_ && program_->AllowsStream(stream);
   }
   std::uint64_t wire_ops() const override { return program_ ? program_->wire_ops() : 0; }
+  std::span<const PartitionConstant> partition_constants() const override {
+    if (!StepProgram::partition_constants().empty() || !program_)
+      return StepProgram::partition_constants();
+    return program_->partition_constants();
+  }
   void ConstructionPaid() override {
     if (program_) program_->ConstructionPaid();
     StepProgram::ConstructionPaid();

@@ -184,6 +184,8 @@ StepAhead PromptBatch::Ahead(const planner::StepShape& shape) const {
 }
 
 bool PromptBatch::DeclaredFor(const ModelRunner& runner) {
+  // A coordinated step stages its own phase control only after both ranks vote.
+  if (runner.coordinator_) return false;
   for (std::size_t stage = 0; stage < runner.slots_.stages(); ++stage)
     if (!runner.source_->ResourceBackend(static_cast<std::uint16_t>(stage))) return false;
   return runner.slots_.stages() != 0;

@@ -5,6 +5,7 @@
 #include "runtime/pair_conductor.h"
 #include "runtime/serving.h"
 namespace llmp::runtime::pair {
+std::uint64_t PositionsHash(const StepRecord& record);
 // Owned by the driver. Only CommitActivate publishes the prepared model.
 inline RegistrationRefusal Unavailable() {
   return {{503, "service_unavailable", "pair is not ready", "model", "pair_unavailable"}, 1};
@@ -38,7 +39,11 @@ class ServingHooks : public Hooks {
   // Rank zero orders the same terminal action on both sides even on a local miss.
   bool CoordinateEntry(Conductor&, std::uint64_t& sequence, Verb, const PairEntry&);
   void StopIntakeAndDrain() override;
-  bool FenceAfterStop() override { return Release().has_value(); }
+  std::shared_ptr<providers::CollectiveProvider> collective;
+  engine::ModelRunner::StepResult RunStep(Conductor&, std::uint64_t& sequence,
+                                          const engine::StepRequest&);
+  void AbortCollective() override;
+  bool FenceAfterStop() override;
   const SwapCommit& agreed() const { return agreed_; }
   const SwapReady* Lookup(const Served&) const;
 
@@ -62,6 +67,11 @@ class ServingHooks : public Hooks {
   std::vector<std::uint64_t> cumulative_;
   std::size_t loaded_ = 0;
   SwapCommit agreed_;
+  std::uint64_t seq_base_ = 0;
+  const engine::StepRequest* local_request_ = nullptr;
+  std::optional<engine::ModelRunner::StepResult> local_result_;
+  std::expected<planner::StepShape, std::string> Shape(const StepRecord&) const;
+  PhaseDone ExecuteStep(const PhaseBegin&, const StepRecord&);
 };
 }  // namespace llmp::runtime::pair
 #endif

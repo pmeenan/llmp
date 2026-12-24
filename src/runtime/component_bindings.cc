@@ -47,7 +47,7 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
     auto model = spec::StoredSpec(artifact);
     if (!model) return std::unexpected(model.error());
     out.model = std::move(*model);
-    auto source = spec::SourceOf(artifact);
+    auto source = spec::BindingSourceOf(artifact);
     if (!source) return std::unexpected(source.error());
     out.source = std::move(*source);
   }
@@ -78,8 +78,9 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
             if (!array.format || array.format->shape.rank > 2)
               return Refuse("stored expert has no supported source slice");
             auto full = *array.format;
+            if (array.slice) full.shape = array.slice->global_shape;
             full.shape.rank = 3;
-            full.shape.ne[2] = array.count;
+            full.shape.ne[2] = artifact.partition() ? array.global_expert_count : array.count;
             if (full != weight.format || array.part != role)
               return Refuse("stored expert role format or count differs from its source");
             const auto& matrix = *array.format;
@@ -109,10 +110,13 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
             }
           } else {
             const auto& resource = artifact.resources()[*index];
-            const auto parts = format::PartsOf(weight.format);
+            if (!resource.format) return Refuse("stored resource has no format");
+            auto global = *resource.format;
+            if (resource.slice) global.shape = resource.slice->global_shape;
+            const auto parts = format::PartsOf(*resource.format);
             const auto part = parts ? parts->Find(role) : std::optional<format::PartExtent>{};
-            if (!resource.format || *resource.format != weight.format || resource.part != role ||
-                !part || part->bytes != resource.bytes.value())
+            if (global != weight.format || resource.part != role || !part ||
+                part->bytes != resource.bytes.value())
               return Refuse("stored role format or extent differs from its source");
           }
           const ComponentWeightPlace place{.artifact = static_cast<std::uint16_t>(weight.artifact),

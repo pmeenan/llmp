@@ -1228,7 +1228,6 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         auto ran = http->Run(signals.descriptor(), on_wake);
         http->ClearControlCallbacks();
         http->CloseNodeQueries();  // no node worker outlives the driver
-        if (paired && !paired->Shutdown()) status = kExitFailure;
         if (mgmt_server) {
           mgmt_server->Stop();
           mgmt_server.reset();
@@ -1256,6 +1255,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           server.Persist(Clock::now() + kPersistLongest, extend);
           extend();  // and the teardown that follows
         }
+        if (paired && !paired->Shutdown()) status = kExitFailure;
       }
     }
     if (http) {

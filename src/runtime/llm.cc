@@ -1607,6 +1607,7 @@ std::size_t Llm::ReusablePrefix(const Branch& branch, std::span<const std::int32
   if (common == branch.history_.size() && common < tokens.size()) {
     return common;
   }
+  if (pair_action_) return 0;
   std::vector<TurnBoundary> boundaries;
   boundaries.reserve(branch.turn_checkpoints_.size());
   for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
@@ -2008,7 +2009,7 @@ std::uint64_t Llm::Branch::turn_checkpoint_bytes() const {
 
 Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
                                   const PromptSession* prompt) {
-  if (!turn_checkpoint_capture_ || branch.history_.empty()) {
+  if (pair_action_ || !turn_checkpoint_capture_ || branch.history_.empty()) {
     return {};
   }
   const std::size_t position = branch.history_.size();
@@ -2153,7 +2154,7 @@ std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_
       CommonPrefix(branch.history_, tokens) == tokens.size()) {
     return static_cast<std::uint32_t>(tokens.size());
   }
-  if (turnless_) return 0;  // its tokens identify no prefix (ReusePrompt)
+  if (pair_action_ || turnless_) return 0;  // its tokens identify no prefix (ReusePrompt)
   std::size_t best = ReusableSharedPrefix(tokens);
   if (tokens.size() > 1 && branch_count_ > 1) {
     const auto now = Clock::now();
@@ -2213,7 +2214,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     if (prompt != nullptr) common = prompt->MediaSafePrefix(static_cast<std::uint32_t>(common));
     live = !branch.history_.empty() && common == branch.history_.size() &&
            (common < tokens.size() || (resume && common == tokens.size()));
-    if (!live) {
+    if (!live && !pair_action_) {
       std::vector<TurnBoundary> boundaries;
       boundaries.reserve(branch.turn_checkpoints_.size());
       for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
@@ -2256,7 +2257,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   // would (the live history, a turn checkpoint, a shared-prefix checkpoint
   // or a peer's pages; a tie goes to them); a miss (the entry gone
   // meanwhile) falls through to the paths below, the branch cleared.
-  if (offer && !fresh && !turnless_ && offer->reuse < tokens.size() &&
+  if (!pair_action_ && offer && !fresh && !turnless_ && offer->reuse < tokens.size() &&
       offer->prefix == base::Xxh3_128(std::as_bytes(tokens.first(offer->reuse))) &&
       (prompt == nullptr ||
        prompt->MediaSafePrefix(static_cast<std::uint32_t>(offer->reuse)) == offer->reuse)) {
@@ -2322,7 +2323,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   if (live) {
     if (bool refused = false; SpilledFor(branch)) {
       if (auto restored = RestoreSpilled(branch, refused); !restored) {
-        if (refused) {
+        if (refused || pair_action_) {
           return restored;
         }
         Say(
@@ -2337,6 +2338,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     branch.history_used_ = now;
     return {};
   }
+
+  // Only the live cursor (including a paired restore) exists on both ranks.
+  // A local checkpoint, store offer or peer fork would move just this rank.
+  if (pair_action_) return Clear(branch, prompt, conversation);
 
   if (match) {
     if (bool refused = false; SpilledFor(branch)) {
@@ -2669,7 +2674,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
 
 Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
                                           const PromptSession* prompt) {
-  if (branch.history_.empty()) {
+  if (pair_action_ || branch.history_.empty()) {
     return {};
   }
   const std::size_t position = branch.history_.size();

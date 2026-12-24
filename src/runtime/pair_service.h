@@ -30,6 +30,7 @@ class Service {
   ServingHooks hooks_;
   std::unique_ptr<TcpPairLink> listener_, link_;
   std::optional<Conductor> root_;
+  std::uint16_t transport_session_ = 0;
   std::uint64_t sequence_ = 0;
   Deadline heartbeat_{};
   std::atomic<bool> ready_{false};

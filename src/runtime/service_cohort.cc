@@ -192,7 +192,9 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   std::size_t best = 0;
   bool best_empty = false;
   Clock::time_point best_used;
-  for (std::size_t i = 0; i < model.branches() && i < lane_->cohort.size(); ++i) {
+  for (std::size_t i = 0;
+       i < std::min<std::size_t>(model.branches(), model.slots()) && i < lane_->cohort.size();
+       ++i) {
     if (lane_->cohort[i] != nullptr) {
       continue;
     }

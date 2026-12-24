@@ -14,7 +14,9 @@
 #include "format/tensor_format.h"
 #include "ir/graph.h"
 #include "ir/infer.h"
+#include "planner/local_step.h"
 #include "planner/plan.h"
+#include "providers/collective.h"
 
 namespace llmp::engine {
 
@@ -251,6 +253,11 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
         tune.experts, tune.active_experts, tune.glu_kind ? static_cast<int>(*tune.glu_kind) : -1));
   }
   key.backend = facts.Finish();
+  if (source->o_.assignment) {
+    if (!source->o_.collective) return std::unexpected("missing partition provider");
+    key.partition =
+        planner::PartitionDigest(*source->o_.assignment, source->o_.collective->Facts().rank);
+  }
   source->key_base_ = std::move(key);
   source->semantic_identity_ = source->o_.spec->Digest();
   const auto add = [&](const components::Instance& in) {
@@ -807,6 +814,19 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                          .mla_prefill = MlaPrefillOf(policy_),
                          .device_arch = Backend().device.arch});
   if (!step) return std::unexpected(std::move(step.error()));
+  std::vector<planner::CollectiveGroup> groups;
+  std::vector<planner::ConstantValues> constants;
+  if (o_.assignment) {
+    auto parts = planner::Partition(step->graph, *o_.assignment);
+    if (!parts) return std::unexpected(parts.error());
+    auto device = std::ranges::find(parts->devices, o_.collective->Facts().rank,
+                                    &planner::DeviceGraph::device);
+    if (device == parts->devices.end()) return std::unexpected("missing device graph");
+    step = planner::LocalStep(*step, *device, parts->outputs);
+    if (!step) return std::unexpected(step.error());
+    groups = std::move(parts->groups);
+    constants = std::move(device->constants);
+  }
   // Keep the existing placement set. Cell positions are synthesized by
   // masks; commit rows retain their legacy reserved place but are bound to
   // external saved rows, so receive no arena alignment guarantee.
@@ -819,6 +839,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     if (!held && input.kind != components::InputKind::kCommitRows)
       aligned_staged.push_back(input.tensor);
   }
+  for (const auto& constant : constants) staged.push_back(constant.local);
   planner::LaneTags lane_tags;
   if (Backend().lanes.count != 0 &&
       (shape.phase == planner::Phase::kDecode || shape.phase == planner::Phase::kVerify ||
@@ -966,9 +987,18 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     inference.Release();
     memo_payment.Release();
   }
-  const kernels::LowerInput input{*plan, io, addresses, token};
+  kernels::LowerInput input{*plan, io, addresses, token};
+  input.collective = o_.collective;
+  input.groups = groups;
   auto program = LowerComponentPlan(input, Backend(), step_policy, o_.validate_program,
                                     o_.backend.owner, resources);
+  if (program) {
+    for (const auto& constant : constants) {
+      auto bytes = constant.ints.empty() ? std::as_bytes(std::span(constant.values))
+                                         : std::as_bytes(std::span(constant.ints));
+      (**program).AddPartitionConstant(constant.local, bytes);
+    }
+  }
   if (program && compiler) {
     auto held = std::make_shared<SharedCompilerAllowance::Use>(std::move(*compiler));
     if (!(**program).HoldConstruction(std::move(held)))

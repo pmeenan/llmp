@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 namespace llmp::runtime::pair {
-inline constexpr char kProtocol[] = "llmp-dev-pair/1";
+inline constexpr char kProtocol[] = "llmp-dev-pair/2";
 inline constexpr std::size_t kMaxPayload = 4U << 20;
 using Bytes = std::vector<std::uint8_t>;
 struct Hello {

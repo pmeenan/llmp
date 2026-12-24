@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "engine/file_transfers.h"
 #include "llm_fixture.h"
 #include "pair_channel.h"
+#include "providers/fake/fake_collective.h"
 #include "runtime/pair_serving.h"
 #include "spill_fixture.h"
 namespace llmp::runtime::pair {
@@ -26,11 +28,21 @@ struct Inject final : ServingHooks {
 };
 struct Side : LlmFixture {
   void TestBody() override {}
+  using LlmFixture::BranchAt;
+  using LlmFixture::Close;
+  using LlmFixture::llm_;
+  using LlmFixture::node_;
+  using LlmFixture::Open;
+  using LlmFixture::Turn;
+  void UseExtents() {
+    cell_bytes_ = 8192;
+    extent_layouts_ = true;
+  }
   std::unique_ptr<Llm> second;
   std::unique_ptr<Inject> hooks;
   std::atomic<Served*> current{};
   catalog::Occupancy baseline;
-  void Init(unsigned rank) {
+  void Init(unsigned rank, providers::fake::FakeFabric* fabric = nullptr) {
     entry_.name = "A";
     spec_ = base::Sha256().Update(std::string_view("pair")).Finish();
     roles_.spill =
@@ -39,6 +51,11 @@ struct Side : LlmFixture {
     node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
         .compute_streams = 2, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
     ASSERT_TRUE(node_->Open());
+    std::shared_ptr<providers::CollectiveProvider> provider;
+    if (fabric) {
+      provider = std::make_shared<providers::fake::FakeCollectiveProvider>(*fabric, rank);
+      ASSERT_TRUE(node_->CommunicationPool(provider));
+    }
     auto fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
     llm_ = std::make_unique<Llm>(*node_, entry_, Settings(false), roles_, 0, Build(false));
     auto other = entry_;
@@ -53,6 +70,7 @@ struct Side : LlmFixture {
     ASSERT_TRUE(llm_->Bind() && second->Bind());
     baseline = node_->catalog().OccupancyOf(node_->domain());
     hooks = std::make_unique<Inject>(*node_, rank, [this](Served* m) { current = m; });
+    hooks->collective = std::move(provider);
     for (auto* m : {llm_.get(), second.get()}) {
       ASSERT_TRUE(hooks->Add({m,
                               {0, rank, m == llm_.get() ? "A" : "B", "assignment",
@@ -80,10 +98,115 @@ struct Side : LlmFixture {
     fs::remove_all(roles_.spill);
   }
 };
-TEST(PairSwap, LostPhaseReleasesBeforeReconnectAndUnload) {
+TEST(PairSwap, LiveHistoryOnlyAndRefusedSpill) {
+  providers::fake::FakeFabric fabric;
   Side a, b;
-  ASSERT_NO_FATAL_FAILURE(a.Init(0));
-  ASSERT_NO_FATAL_FAILURE(b.Init(1));
+  a.UseExtents();
+  b.UseExtents();
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric));
+  Dir d0(Scratch("budget-left")), d1(Scratch("budget-right"));
+  auto settings = ::Settings(8);
+  settings.slot_bytes = kExtent;
+  settings.capacity_bytes = 8 * kExtent;
+  auto left = spill::SpillStore::Open(d0.fd, settings);
+  auto right = spill::SpillStore::Open(d1.fd, settings);
+  ASSERT_TRUE(left && right);
+  auto budget = Budget(), refused = Budget(1);
+  auto io = std::make_unique<en::FileTransfers>(*a.node_);
+  auto peer_io = std::make_unique<en::FileTransfers>(*b.node_);
+  ASSERT_TRUE(io->Open(2, kExtent));
+  ASSERT_TRUE(peer_io->Open(2, kExtent));
+  a.hooks->store = left->get();
+  b.hooks->store = right->get();
+  a.llm_->set_entry_store(left->get(), &budget, {}, io.get());
+  b.llm_->set_entry_store(right->get(), &refused, {}, peer_io.get());
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_TRUE(peer.Run(link.peer)); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t sequence = 1;
+  EXPECT_TRUE(root.Swap({sequence, "A", "assignment", sequence}));
+  a.llm_->SetPairStore("A", 0, [&](Verb v, const PairEntry& e) {
+    return a.hooks->CoordinateEntry(root, sequence, v, e);
+  });
+  b.llm_->SetPairStore("A", 1, {});
+  a.llm_->set_turn_checkpoints(true);
+  auto first = Prompt(64, 3), other = first;
+  other.back() += 1;
+  // The fixture runs local fake kernels. Drive both slots to the same
+  // position with distinct tokens before exercising the real vote.
+  for (const auto& prompt : {first, other, first, first})
+    EXPECT_EQ(a.Turn(0, prompt, 2, false, 32).reused, 0U);
+  b.Turn(0, other, 2);
+  auto history = a.BranchAt(0).history();
+  EXPECT_EQ(history.size(), b.BranchAt(0).history().size());
+  EXPECT_NE(history, b.BranchAt(0).history());
+  StepRecord step{.rows = 1,
+                  .outputs = 1,
+                  .batch = 1,
+                  .decode = true,
+                  .token_ids = {1},
+                  .positions = {static_cast<std::uint32_t>(history.size())},
+                  .slot_ids = {0},
+                  .pair_entry_ids = {0},
+                  .segment_rows = {1},
+                  .segment_outputs = {1},
+                  .read_cells = {256},
+                  .flags = {1},
+                  .history_digest = base::ToHex(
+                      base::Sha256().Update(std::as_bytes(std::span(history))).Finish())};
+  step.positions_hash = PositionsHash(step);
+  EXPECT_EQ(b.hooks->Vote({2, 0, "schedule", step.positions_hash, {}}, step).error,
+            "rank token history differs");
+  history.push_back(7);
+  EXPECT_EQ(a.Turn(0, history, 2).reused, history.size() - 1);
+  b.Turn(0, history, 2);
+  std::uint64_t written = 0;
+  auto before = sequence;
+  auto dropped = a.llm_->SpillForPairSwap(a.BranchAt(0), written);
+  EXPECT_TRUE(dropped) << Why(dropped);
+  // The follower declined a real spill, then both ranks withdrew its
+  // store identity and released the live branch.
+  EXPECT_EQ(sequence, before + 3);
+  EXPECT_EQ(written, 0U);
+  EXPECT_TRUE(a.BranchAt(0).history().empty() && b.BranchAt(0).history().empty());
+  EXPECT_TRUE((*left)->entries().empty() && (*right)->entries().empty());
+  EXPECT_TRUE(root.Swap({++sequence, "B", "assignment", sequence}));
+  EXPECT_TRUE(root.Swap({++sequence, "A", "assignment", sequence}));
+  auto peer_budget = Budget();
+  b.llm_->set_entry_store(right->get(), &peer_budget, {}, peer_io.get());
+  a.hooks->verification_slot = {io->memory(0), kExtent};
+  b.hooks->verification_slot = {peer_io->memory(0), kExtent};
+  a.Turn(0, first, 4);
+  b.Turn(0, first, 4);
+  EXPECT_TRUE(a.llm_->SpillForPairSwap(a.BranchAt(0), written));
+  EXPECT_GT(written, 0U);
+  EXPECT_TRUE(a.BranchAt(0).store_entry_evicted() && b.BranchAt(0).store_entry_evicted());
+  a.Open({&a.BranchAt(0)});
+  auto restored = a.llm_->RestoreBranchFromStore(a.BranchAt(0));
+  EXPECT_TRUE(restored && *restored);
+  a.Close();
+  EXPECT_FALSE(a.BranchAt(0).store_entry_evicted() || b.BranchAt(0).store_entry_evicted());
+  auto prior = written;
+  EXPECT_TRUE(a.llm_->SpillForPairSwap(a.BranchAt(0), written));
+  EXPECT_EQ(written, prior);
+  EXPECT_TRUE(a.BranchAt(0).store_entry_evicted() && b.BranchAt(0).store_entry_evicted());
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  a.llm_->set_entry_store(nullptr, nullptr, {}, nullptr);
+  b.llm_->set_entry_store(nullptr, nullptr, {}, nullptr);
+  peer_io.reset();
+  io.reset();
+  a.Finish();
+  b.Finish();
+}
+TEST(PairSwap, LostPhaseReleasesBeforeReconnectAndUnload) {
+  providers::fake::FakeFabric fabric;
+  Side a, b;
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric));
   Dir d0(Scratch("reconnect-left")), d1(Scratch("reconnect-right"));
   auto left = spill::SpillStore::Open(d0.fd, ::Settings(8)),
        right = spill::SpillStore::Open(d1.fd, ::Settings(8));
@@ -95,18 +218,29 @@ TEST(PairSwap, LostPhaseReleasesBeforeReconnectAndUnload) {
   Follower peer(*b.hooks, {"build", 2}, 5s);
   std::jthread worker([&] { EXPECT_FALSE(peer.Run(link.peer)); });
   EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  for (auto* side : {&a, &b}) {
+    auto health = side->hooks->collective->Health();
+    EXPECT_TRUE(health.connected);
+    EXPECT_EQ(health.session, 3);
+  }
   EXPECT_TRUE(root.Swap({1, "A", "assignment", 1}));
   link.root.Close();
   std::uint64_t sequence = 1;
   EXPECT_FALSE(a.hooks->CoordinateEntry(root, sequence, Verb::kDrop, {9, "digest", 0, 42}));
   worker.join();
   EXPECT_FALSE(root.pair_ready());
+  for (auto* side : {&a, &b}) EXPECT_FALSE(side->hooks->collective->Health().connected);
   a.Check();
   b.Check();
   Channel next;
   Follower restarted(*b.hooks, {"build", 4}, 5s);
   std::jthread replacement([&] { EXPECT_TRUE(restarted.Run(next.peer)); });
   EXPECT_TRUE(root.Rendezvous(next.root, 5));
+  for (auto* side : {&a, &b}) {
+    auto health = side->hooks->collective->Health();
+    EXPECT_TRUE(health.connected);
+    EXPECT_EQ(health.session, 5);
+  }
   EXPECT_FALSE(root.active());
   EXPECT_EQ(a.current.load(), nullptr);
   EXPECT_TRUE(root.Swap({3, "A", "assignment", 3}));

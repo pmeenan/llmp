@@ -79,11 +79,15 @@ class SlotProgram final : public kernels::StepProgram {
   std::span<const std::uint8_t> slots() const { return slots_; }
 
   void ConstructionPaid() override;
+  base::Sha256Digest schedule_digest() const override { return program().schedule_digest(); }
   providers::CollectiveProvider* collective() const override { return program().collective(); }
   bool AllowsStream(providers::NativeStream stream) const override {
     return program().AllowsStream(stream);
   }
   std::uint64_t wire_ops() const override { return program().wire_ops(); }
+  std::span<const PartitionConstant> partition_constants() const override {
+    return program().partition_constants();
+  }
   std::uint64_t scratch_bytes() const override { return program().scratch_bytes(); }
   std::uint64_t pool_bytes() const override { return program().pool_bytes(); }
   std::uint64_t private_pool_bytes() const override { return program().private_pool_bytes(); }

@@ -91,6 +91,9 @@ std::expected<ModelSpec, std::string> StoredSpec(
 // source's folds (so that a spec synthesized from it lists them). Any other
 // format version is refused (D-118: re-import a v0 artifact).
 std::expected<Source, std::string> SourceOf(const artifact::Artifact& artifact);
+// The global spec binds before partitioning. Physical placement still uses
+// SourceOf and the rank-local descriptors validated by the artifact reader.
+std::expected<Source, std::string> BindingSourceOf(const artifact::Artifact& artifact);
 
 // ------------------------------------------------- composite pipelines (I4)
 

@@ -118,6 +118,7 @@
 #include "runtime/runtime_tuning_store.h"
 #include "runtime/snapshot_store.h"
 #include "runtime/spill_store.h"
+#include "runtime/step_record.h"
 #include "runtime/turn_reuse.h"
 #include "runtime/warm_jobs.h"
 #include "runtime/watchdog.h"
@@ -1962,6 +1963,19 @@ class Llm : public Served {
     store_ended_ = std::move(ended);
     entry_io_ = io;
   }
+  using PairAction = std::function<bool(pair::Verb, const PairEntry&)>;
+  void SetPairStore(std::string domain, std::uint32_t rank, PairAction action) {
+    pair_domain_ = std::move(domain);
+    pair_rank_ = rank;
+    pair_action_ = std::move(action);
+  }
+  // Decode publishes branch history on Finish. Until then the session
+  // holds the processed prefix plus its pending anchor.
+  std::span<const std::int32_t> PairHistory(const Branch& branch) const {
+    return branch.generation_session_ ? branch.generation_session_->all_ : branch.history_;
+  }
+  Status RecordFollowerTokens(std::uint32_t slot, std::uint32_t past,
+                              std::span<const std::int32_t> tokens);
   bool has_entry_store() const { return entry_store_ != nullptr && static_cast<bool>(runner_); }
   // Spilling the retained entry whose claim `claim` holds its whole state
   // (`tokens`, its count) onto the entry store, block by block: each whole
@@ -2027,6 +2041,10 @@ class Llm : public Served {
                                                                  std::int64_t used_unix_ms);
   EntrySpillResult WriteBranchSpill(Branch& branch, BranchSpillPlan plan, bool drop_state = true);
   std::expected<bool, std::string> RestoreBranchFromStore(Branch& branch);
+  // Inside PhaseGo, both ranks perform only the local half (no nested phase).
+  bool CommitPairedSpill(Branch& branch, std::uint64_t id);
+  std::expected<bool, std::string> RestoreLocalBranch(Branch& branch);
+  Status SpillForPairSwap(Branch& branch, std::uint64_t& written);
   void DropStoreEntry(Branch& branch);
   void MarkStoreEntryDirty(Branch& branch);
   void StoreEntryEnded(std::uint64_t store, MissReason reason);
@@ -2861,6 +2879,9 @@ class Llm : public Served {
   spill::SpillStore* entry_store_ = nullptr;
   memory::SpillWriteBudget* entry_writes_ = nullptr;
   StoreEndedHook store_ended_;
+  std::string pair_domain_;
+  std::uint32_t pair_rank_ = 0;
+  PairAction pair_action_;
   EntryTransferHook entry_transfer_;
   engine::FileTransfers* entry_io_ = nullptr;
   int EntryFd(int fd, bool write) const {
@@ -4012,6 +4033,7 @@ class Server {
   // it: its files still hold what they held, so the engine is not told
   // otherwise) or there is none.
   // `m` the only active model and the resident one (nullptr: none).
+  std::shared_ptr<providers::CollectiveProvider> pair_collective_;
   pair::Service* pair_service_ = nullptr;
   void SetResident(Served* m);
   // `m` active beside the models already active, and the resident one.

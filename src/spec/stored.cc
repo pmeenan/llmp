@@ -462,6 +462,27 @@ std::expected<ModelSpec, std::string> StoredSpec(
   return spec;
 }
 
+std::expected<Source, std::string> BindingSourceOf(const artifact::Artifact& artifact) {
+  auto source = SourceOf(artifact);
+  if (!source || !artifact.partition()) return source;
+  for (auto& tensor : source->tensors) {
+    if (tensor.experts) {
+      auto index = artifact.FindExpertArray(tensor.name);
+      if (!index) return std::unexpected("missing partition expert");
+      const auto& a = artifact.expert_arrays()[*index];
+      if (a.slice) tensor.format.shape = a.slice->global_shape;
+      tensor.format.shape.rank = 3;
+      tensor.format.shape.ne[2] = a.global_expert_count;
+    } else {
+      auto index = artifact.FindResource(tensor.name);
+      if (!index) return std::unexpected("missing partition resource");
+      const auto& r = artifact.resources()[*index];
+      if (r.slice) tensor.format.shape = r.slice->global_shape;
+    }
+  }
+  return source;
+}
+
 std::expected<Source, std::string> SourceOf(const artifact::Artifact& artifact) {
   if (artifact.format_version() != 1) {
     return Refuse(std::format("artifact {}", artifact.id()),

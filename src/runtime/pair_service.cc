@@ -24,23 +24,49 @@ Service::Service(Server& server, const config::DevPair& cfg)
   hooks_.open_files = [&server](Llm& m) { return server.ActivateFiles(m); };
 }
 Service::~Service() {
+  if (config_.rank == 0 && hooks_.collective)
+    for (const auto& item : server_.models())
+      if (item->llm()) {
+        auto& model = static_cast<Llm&>(*item);
+        model.runner().SetStepCoordinator({});
+        model.SetPairStore({}, 0, {});
+      }
   (void)Shutdown();
   server_.pair_service_ = nullptr;
 }
 Status Service::Open() {
+  hooks_.collective = server_.pair_collective_;
   hooks_.store = server_.entry_store();
   if (auto* io = server_.entry_io_.get(); io && io->usable_slots())
     hooks_.verification_slot = {io->memory(0), io->slot_bytes()};
   for (const auto& item : server_.models()) {
     if (!item->llm()) return std::unexpected("pair requires a text model");
     auto& m = static_cast<Llm&>(*item);
+    if (config_.rank == 0 && hooks_.collective) {
+      m.runner().SetStepCoordinator(
+          [this, &m](const engine::StepRequest& request) -> engine::ModelRunner::StepResult {
+            if (!active() || server_.resident() != &m)
+              return std::unexpected(engine::StepRefusal{"paired model inactive"});
+            auto result = hooks_.RunStep(*root_, sequence_, request);
+            if (!root_->pair_ready()) ready_ = false;
+            return result;
+          });
+    }
     auto summary = ShallowCheckArtifact(server_.roles_.installed / m.artifact_content());
     if (!summary || !summary->partition || summary->partition->rank != config_.rank ||
         summary->partition->world_size != 2)
       return std::unexpected("missing or mismatched rank artifact");
     auto& p = *summary->partition;
+    if (hooks_.collective) {
+      Llm::PairAction action;
+      if (config_.rank == 0)
+        action = [this, &m](Verb verb, const PairEntry& entry) {
+          return (verb == Verb::kDrop || server_.resident() == &m) && CoordinateEntry(verb, entry);
+        };
+      m.SetPairStore(p.base_model_id + p.assignment_sha256, config_.rank, std::move(action));
+    }
     auto schema = base::ToHex(base::Sha256()
-                                  .Update(std::format("step-record/0:{}:{}:{}", m.architecture(),
+                                  .Update(std::format("step-record/2:{}:{}:{}", m.architecture(),
                                                       m.logit_width(), m.choice_vocabulary()))
                                   .Finish());
     if (!hooks_.Add({&m,
@@ -83,7 +109,8 @@ void Service::Poll() {
     if (!listener_->Readable(Clock::now() + Timeout(1))) return;
     if (!hooks_.FenceAfterStop()) return;
     auto next = listener_->Accept(Clock::now() + timeout_);
-    if (next && root_->Rendezvous(*next, identity_.incarnation + (++sequence_))) {
+    if (next && transport_session_ != UINT16_MAX &&
+        root_->Rendezvous(*next, ++transport_session_)) {
       link_ = std::move(next);
       ready_ = true;
       heartbeat_ = Clock::now() + std::chrono::seconds(10);

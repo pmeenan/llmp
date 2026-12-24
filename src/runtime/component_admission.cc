@@ -422,7 +422,7 @@ std::expected<void, std::string> CheckComponentArtifactAdmission(
   if (auto checked = CheckArtifactPrerequisites(artifact); !checked) return checked;
   auto stored = spec::StoredSpec(artifact);
   if (!stored) return Refused(stored.error());
-  auto source = spec::SourceOf(artifact);
+  auto source = spec::BindingSourceOf(artifact);
   if (!source) return Refused(source.error());
   if (stored->stages.size() == 2 && stored->stages.back().role == spec::StageRole::kDrafter)
     return CheckComponentDrafterAdmission(*stored, *source, artifact.sources());
@@ -669,7 +669,7 @@ std::expected<ComponentAdmission, std::string> ReadComponentAdmission(
     return std::unexpected(checked.error());
   auto model = spec::StoredSpec(artifact);
   if (!model) return Refused(model.error());
-  auto source = spec::SourceOf(artifact);
+  auto source = spec::BindingSourceOf(artifact);
   if (!source) return Refused(source.error());
   if (auto checked = CheckComponentAdmission(*model, *source, artifact.sources()); !checked)
     return std::unexpected(checked.error());

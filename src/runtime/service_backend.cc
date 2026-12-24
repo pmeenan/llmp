@@ -566,6 +566,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (server_.node().TakeHangCancelled()) {
       return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
     }
+    if (config_.dev_pair.enabled) return std::unexpected(Failure(503, ran.error()));
     Fail(std::format("{}'s request: {}", m->name(), ran.error()));
     return std::unexpected(Failure(500, "the generation failed; the runtime is stopping"));
   }
@@ -650,6 +651,8 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
   auto& llm = static_cast<Llm&>(*model);
+  if (config_.dev_pair.enabled && (request.prompt_logprobs || (request.echo && request.logprobs)))
+    return std::unexpected(Failure(400, "paired models do not support prompt scoring"));
   // A response's most: what the request memory holds (D-102); its score
   // rows are charged to it before any work (below).
   const auto response_bytes = static_cast<std::size_t>(memory_->capacity());
@@ -853,6 +856,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
     if (server_.node().TakeHangCancelled()) {
       return std::unexpected(RecoverFromHang(*model, "a literal completion"));
     }
+    if (config_.dev_pair.enabled) return std::unexpected(Failure(503, ran.error()));
     Fail("the literal completion failed: " + ran.error());
     return std::unexpected(Failure(500, "the completion failed; the runtime is stopping"));
   }
@@ -2658,7 +2662,9 @@ std::optional<api::Error> NodeBackend::ActivateFor(Served& m, std::string_view w
       return pair::Unavailable().error;
     SwapParts paired;
     if (auto r = server_.Activate(m, paired); !r) return Failure(503, r.error());
-    return Failure(400, "paired phase execution provider unavailable", "unsupported");
+    if (config_.dev_pair.backend != "rdma")
+      return Failure(400, "paired phase execution provider unavailable", "unsupported");
+    return std::nullopt;
   }
   if (server_.resident() == &m) {
     return std::nullopt;  // no swap: preserve the preceding activation's measurement

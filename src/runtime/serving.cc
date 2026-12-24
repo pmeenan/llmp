@@ -52,6 +52,7 @@
 #include "platform/kept_files.h"
 #include "platform/memory_pressure.h"
 #include "providers/device_runtime.h"
+#include "providers/roce.h"
 #include "runtime/component_build.h"
 #include "runtime/component_build_pipeline.h"
 #include "runtime/component_build_vision.h"
@@ -294,6 +295,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
         ComponentBuildOptions build_options{
             .dev_pair = config_.dev_pair.enabled,
+            .collective = pair_collective_.get(),
             .target_policy = options_.diagnostic_target_policy,
             .drafter_policy = options_.diagnostic_drafter_policy,
             .capture_first_verify = options_.diagnostic_capture_first_verify,
@@ -845,6 +847,21 @@ Status Server::Start(bool snapshot) {
   }
   if (!prepaid) {
     if (auto r = node_.Open(); !r) return r;
+  }
+  // Account for pinned communication memory before computing the model budget.
+  if (const auto& pair = config_.dev_pair; pair.enabled && pair.backend == "rdma") {
+#ifdef LLMP_HAVE_ROCE
+    if (pair.rails.empty())
+      pair_collective_ = providers::MakeRoceProvider(pair.rank);
+    else if (pair.rails.size() == 2)
+      pair_collective_ = providers::MakeRoceProvider(pair.rank, {}, {pair.rails[0], pair.rails[1]});
+    else
+      return std::unexpected("dev_pair requires two RoCE rails");
+    auto pool = node_.CommunicationPool(pair_collective_);
+    if (!pool) return std::unexpected(pool.error());
+#else
+    return std::unexpected("dev_pair requires a build with RoCE support");
+#endif
   }
   if (!roles_.state.empty()) {
     if (pager_device_fingerprint_.empty()) {

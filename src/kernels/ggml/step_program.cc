@@ -224,7 +224,9 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   std::uint64_t lane_scratch_bytes() const override { return lane_scratch_; }
   std::uint64_t host_bytes() const override {
     const std::uint64_t arena_bytes = lowered_.arena ? lowered_.arena->bytes() : 0;
-    return arena_bytes + (nodes_ * kPlanNodeHostBytes) + selected_host_;
+    std::uint64_t constants = 0;
+    for (const auto& c : partition_constants()) constants += sizeof(c) + c.bytes.capacity();
+    return arena_bytes + (nodes_ * kPlanNodeHostBytes) + selected_host_ + constants;
   }
   std::uint64_t launches() const override { return launches_; }
   kernels::PlanCoverage plan_coverage() const override {

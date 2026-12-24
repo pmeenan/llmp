@@ -3304,7 +3304,17 @@ std::expected<void, StepRefusal> ModelRunner::Admit(const pl::Segment& segment, 
   return {};
 }
 
+std::expected<const kernels::StepProgram*, std::string> ModelRunner::CollectivePlan(
+    const pl::StepShape& shape) {
+  if (auto checked = CheckShape(shape); !checked) return Error(checked.error());
+  auto entry = Planned(shape);
+  if (!entry) return Error(entry.error());
+  auto* program = (*entry)->planned->program.get();
+  if (!program->collective() || !program->wire_ops()) return Error("missing collective program");
+  return program;
+}
 std::expected<StepReport, StepRefusal> ModelRunner::RunStep(const StepRequest& request) {
+  if (coordinator_ && !request.collective_phase) return coordinator_(request);
   if (batch_active_ && request.batch.data_ != batch_active_)
     return Refused("the runner is inside another owned complete batch");
   if (step_flight_.held()) return Refused("a step retains unproven effects", false);

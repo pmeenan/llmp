@@ -2542,6 +2542,18 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     last_activity_ = Clock::now();
     if (resident() == &m) return {};
     parts.requested = Clock::now();
+    if (auto* outgoing = resident();
+        outgoing && outgoing->llm() && config_.dev_pair.backend == "rdma") {
+      auto& model = static_cast<Llm&>(*outgoing);
+      for (std::size_t i = 0; i < std::min<std::size_t>(model.branches(), model.slots()); ++i) {
+        auto owner = model.branch(i);
+        if (!owner || !(*owner)->HasRetainedState() || (*owner)->store_entry_evicted() ||
+            !model.ResidentStateBytes(**owner))
+          continue;
+        if (auto spilled = model.SpillForPairSwap(**owner, parts.spilled_bytes); !spilled)
+          return spilled;
+      }
+    }
     auto activated = pair_service_->Activate(m);
     parts.ready = last_activity_ = Clock::now();
     parts.total = Seconds(parts.ready - parts.requested);

@@ -470,6 +470,31 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   // chose (AdmittedPolicy); where it chose none
   // (an approval's kNone, or no rule holds), the engine's default. Its
   // step source never chooses a rule again from its mapping.
+  std::shared_ptr<const planner::Assignment> assignment;
+  if (const auto& partition = artifact.partition(); partition && options.collective) {
+    auto facts = options.collective->Facts();
+    if (partition->world_size != 2 || facts.world_size != 2 || facts.rank != partition->rank ||
+        hold.spec.stages.size() != 1)
+      return Error("incompatible paired stage or provider");
+    auto model = planner::ModelOf(hold.spec, 0, hold.tables.at(0));
+    if (!model) return Error(model.error());
+    // Reproduce the importer's --tp 2 traffic-only topology and require
+    // every recorded placement to agree before using the local weights.
+    auto plan = planner::AssignPipeline(
+        *model, {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}}, .links = {{1, 0, 25e9, 2e-6}}}, {},
+        {.stages = {{0, 1}}, .first_layer = {0}});
+    if (!plan) return Error(plan.error());
+    std::size_t count = plan->embedding.has_value() + plan->side.size() + plan->mixing.has_value() +
+                        plan->final_norm.has_value() + plan->output.has_value();
+    for (const auto& layer : plan->per_layer) count += layer.size();
+    if (count != partition->choices.size()) return Error("incomplete partition assignment");
+    for (const auto& choice : partition->choices) {
+      const auto* placed = plan->Find(choice.component);
+      if (!placed || placed->option != choice.option || placed->devices != choice.devices)
+        return Error("stored partition differs from reconstructed assignment");
+    }
+    assignment = std::make_shared<planner::Assignment>(std::move(*plan));
+  }
   planner::Policy target_policy;
   if (!composition.text.empty() || options.target_policy || forced) {
     auto parsed =
@@ -649,6 +674,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                       .state = &hold.layouts.at(stage),
                       .stages = hold.stages,
                       .artifacts = hold.tables},
+         .assignment = assignment,
+         .collective = assignment ? options.collective : nullptr,
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
          .windowed_spans = stage == 0 && options.injected_prompts && options.windowed_spans,
@@ -1198,7 +1225,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // The spec bound to the artifacts its stages run from (each stage's
     // index into them; D-105's layout identity and the plans' key): the
     // target's ID, then the drafter's.
-    std::vector<std::string_view> artifacts{id};
+    std::vector<std::string_view> artifacts{artifact->id()};
     if (speculate) artifacts.emplace_back(drafter_id);
     auto bound = spec::BoundDigest(hold->spec, artifacts);
     if (!bound) return Error(bound.error());
