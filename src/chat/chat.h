@@ -373,9 +373,14 @@ struct Conversation {
       std::string end;
       bool wrap_clip = false;
       bool wrap_outer = false;
+      bool timestamp_after = false;
+      // The encoder supplies both boundary rows, with no text tokens outside them.
+      bool embedded_boundaries = false;
+      std::string outer_begin{}, outer_end{};
     };
     // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<Wrap> part_wraps = {};
+    std::string block_separator{};
   };
   const MediaRender* media = nullptr;
 };

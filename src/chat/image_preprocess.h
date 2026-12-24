@@ -31,7 +31,8 @@ namespace llmp::chat {
 enum class ResizeFilter : std::uint8_t { kBilinear, kBicubic, kLanczos, kArea };
 // kNone stretches to the target; kCeil and kNearest keep the aspect ratio
 // (the scaled side rounded up or to nearest), centered on the pad color.
-enum class ResizePad : std::uint8_t { kNone, kCeil, kNearest };
+// kBottomRight rounds the canvas up to alignment and anchors content at (0,0).
+enum class ResizePad : std::uint8_t { kNone, kCeil, kNearest, kBottomRight };
 
 std::expected<ResizeFilter, std::string> ResizeFilterNamed(std::string_view name);
 std::expected<ResizePad, std::string> ResizePadNamed(std::string_view name);

@@ -56,6 +56,7 @@
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_dsv41.h"
+#include "spec/mappings/vision_glm5.h"
 #include "spec/mappings/vision_inkling.h"
 #include "spec/mappings/vision_muse_glimmer.h"
 #include "spec/mappings/vision_qwen_omni.h"
@@ -1614,7 +1615,7 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   }
   // The trailing layers the stage does not hold (Mapping::trailing_layers_key).
   std::uint64_t trailing_layers = 0;
-  if (!mapping.trailing_layers_key.empty()) {
+  if (!mapping.trailing_layers_key.empty() && source.container == "gguf") {
     if (const ParamValue* tv = FindValue(mapping, by_key, mapping.trailing_layers_key);
         tv != nullptr) {
       const auto trailing = Count(tv, mapping.trailing_layers_key, 0, kMaxLayers);
@@ -2029,7 +2030,9 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Qwen38MtpMapping(),
                                  &mappings::Dsv4Mapping(),
                                  &mappings::DsparkMapping(),
+                                 &mappings::Dspark41GgufMapping(),
                                  &mappings::Dsv41Mapping(),
+                                 &mappings::Dsv41GgufMapping(),
                                  &mappings::DsparkV41Mapping(),
                                  &mappings::Qwen2Mapping(),
                                  &mappings::Qwen3Mapping(),
@@ -2051,6 +2054,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Mistral5PixtralMapping(),
                                  &mappings::Mistral5MtpMapping(),
                                  &mappings::Glm5NextMapping(),
+                                 &mappings::Glm5MtpMapping(),
                                  &mappings::QwenImageVaeMapping(),
                                  &mappings::MiniMaxH3VaeEncoderMapping(),
                                  &mappings::MingTransformerMapping(),
@@ -2059,6 +2063,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::VisionQwen3VlTrellisMapping(),
                                  &mappings::VisionRadioMapping(),
                                  &mappings::VisionDsv41Mapping(),
+                                 &mappings::VisionGlm5Mapping(),
                                  &mappings::VisionInklingMapping(),
                                  &mappings::VisionMuseGlimmerMapping(),
                                  &mappings::VisionQwenOmniMapping(),

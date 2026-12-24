@@ -49,11 +49,13 @@ namespace llmp::spec::mappings {
 
 const Mapping& Dsv4Mapping();
 const Mapping& DsparkMapping();
+const Mapping& Dspark41GgufMapping();
 // DeepSeek-V4.1-Flash-1214 (HF safetensors): 40 layers, CSA2 four-owner
 // compressed KV source layers ({2,8,14,20}) + YOCO consumers, shifted
 // Sinkhorn hyper-connections, attn_sink, Engram layers {1,14}, per-modality
 // routing bias (`gate.bias_vl`), and DSpark MTP `mtp.0..2`.
 const Mapping& Dsv41Mapping();
+const Mapping& Dsv41GgufMapping();
 const Mapping& DsparkV41Mapping();
 
 // Independent product schedule choices and the caller's owner-row arithmetic

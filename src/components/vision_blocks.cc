@@ -74,9 +74,9 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
 // ---------------------------------------------------------------- image.input
 
 constexpr std::array<std::string_view, 4> kFilters{"bilinear", "bicubic", "lanczos", "area"};
-constexpr std::array<std::string_view, 3> kPads{"none", "ceil", "nearest"};
+constexpr std::array<std::string_view, 4> kPads{"none", "ceil", "nearest", "bottom_right"};
 constexpr std::array<std::string_view, 3> kSpanLayers{"all", "windowed", "none"};
-constexpr std::array<std::string_view, 2> kVideoText{"mmss", "seconds"};
+constexpr std::array<std::string_view, 3> kVideoText{"mmss", "seconds", "seconds_after"};
 constexpr ParamSpec Real(std::string_view name) {
   return {.name = name, .type = ParamType::kReal, .least = -1.0e6, .most = 1.0e6};
 }
@@ -158,6 +158,12 @@ constexpr std::array kInputParams{
               .least = 0,
               .most = 1LL << 32,
               .fallback = 0},
+    ParamSpec{.name = "row_end_merge",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4,
+              .fallback = 0},
     ParamSpec{.name = "max_side",
               .type = ParamType::kInt,
               .required = false,
@@ -188,6 +194,18 @@ constexpr std::array kInputParams{
               .least = 0,
               .most = 1 << 16,
               .fallback = 0},
+    ParamSpec{.name = "video_begin",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
+    ParamSpec{
+        .name = "video_end", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
+    ParamSpec{.name = "block_separator",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
     ParamSpec{.name = "video_cells",
               .type = ParamType::kInt,
               .required = false,
@@ -275,9 +293,13 @@ std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialS
     // image, or 2 for a temporal pair of video frames), each side whole
     // multiples of the alignment, within the pixel bound.
     const auto most = static_cast<std::uint64_t>(in.params.Int("max_pixels"));
+    const auto merge = static_cast<std::uint64_t>(in.params.Int("row_end_merge"));
+    if (merge && align % merge != 0)
+      return std::unexpected("merge does not divide image alignment");
+    const auto patch = merge ? align / merge : align;
     if (auxiliary || !SpatialElements(shape) || shape.channels != 3 ||
         (shape.images != 1 && shape.images != 2) || shape.width == 0 || shape.height == 0 ||
-        shape.width % align != 0 || shape.height % align != 0 ||
+        shape.width % patch != 0 || shape.height % patch != 0 ||
         (most != 0 && shape.width * shape.height > most))
       return std::unexpected(
           "a dynamic image input is one or two RGB images' planes, F32 [width, height, 3, images], "
@@ -892,11 +914,12 @@ bool RowTransposedOrder(const Instance& in) { return in.params.Name("order") == 
 std::expected<SpatialShape, std::string> MergeShape(const Instance& in, SpatialShape shape,
                                                     std::optional<SpatialShape> auxiliary) {
   const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
-  if (auxiliary || !SpatialElements(shape) || shape.images != 1 || shape.width % k != 0 ||
-      shape.height % k != 0 || shape.channels > (std::uint64_t{1} << 20U))
+  if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
+      (!UnfoldOrder(in) && (shape.width % k != 0 || shape.height % k != 0)) ||
+      shape.channels > (std::uint64_t{1} << 20U))
     return std::unexpected("a spatial merge's kernel does not tile its value");
-  const std::uint64_t wk = shape.width / k;
-  const std::uint64_t hk = shape.height / k;
+  const std::uint64_t wk = (shape.width + k - 1) / k;
+  const std::uint64_t hk = (shape.height + k - 1) / k;
   shape.width = RowTransposedOrder(in) ? hk : wk;
   shape.height = RowTransposedOrder(in) ? wk : hk;
   shape.channels *= k * k;
@@ -909,12 +932,18 @@ std::expected<SpatialValue, std::string> MergeEmit(SpatialFragment& f) {
   auto& b = f.builder;
   const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
   if (UnfoldOrder(f.instance)) {
-    const std::uint64_t w = f.shape.width;
-    const std::uint64_t h = f.shape.height;
+    const std::uint64_t wk = out->width;
+    const std::uint64_t hk = out->height;
+    const std::uint64_t w = wk * k;
+    const std::uint64_t h = hk * k;
     const std::uint64_t c = f.shape.channels;
-    const std::uint64_t wk = w / k;
-    const std::uint64_t hk = h / k;
-    const auto x = b.Cont(f.input);
+    auto x = b.Cont(f.input);
+    if (w != f.shape.width || h != f.shape.height) {
+      ir::PadParams pad{};
+      pad.hi = {static_cast<std::uint32_t>(w - f.shape.width),
+                static_cast<std::uint32_t>(h - f.shape.height), 0, 0};
+      x = b.Pad(x, pad);
+    }
     ir::TensorId merged{};
     for (std::uint64_t dy = 0; dy < k; ++dy) {
       const auto rows = b.Cont(
@@ -967,14 +996,15 @@ std::expected<void, std::string> MergeReference(SpatialRefIO& io) {
   const bool unfold = UnfoldOrder(io.instance);
   const bool column = ColumnOrder(io.instance);
   const bool row_transposed = RowTransposedOrder(io.instance);
-  const std::uint64_t wk = w / k;
-  const std::uint64_t hk = h / k;
+  const std::uint64_t wk = (w + k - 1) / k;
+  const std::uint64_t hk = (h + k - 1) / k;
   io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
   for (std::uint64_t y = 0; y < hk; ++y)
     for (std::uint64_t x = 0; x < wk; ++x)
       for (std::uint64_t dy = 0; dy < k; ++dy)
         for (std::uint64_t dx = 0; dx < k; ++dx)
           for (std::uint64_t ch = 0; ch < c; ++ch) {
+            if (x * k + dx >= w || y * k + dy >= h) continue;
             const std::uint64_t channel =
                 unfold ? (ch * k * k) + (dy * k) + dx
                        : (((column ? (dx * k) + dy : (dy * k) + dx) * c) + ch);
@@ -1517,6 +1547,12 @@ constexpr std::array<std::string_view, 4> kGluActivations{"gelu_tanh", "gelu_erf
 constexpr float kGeluQuickCoefficient = 1.702F;
 bool GeluQuick(const Instance& in) { return in.params.Name("activation") == "gelu_quick"; }
 constexpr std::array kGluParams{
+    ParamSpec{.name = "limit",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0,
+              .most = 1e6,
+              .fallback = 0},
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kGluActivations}};
 
 std::expected<SpatialShape, std::string> GluShape(const Instance& /*in*/, SpatialShape shape,
@@ -1529,6 +1565,7 @@ ir::GluKind GluKindOf(const Instance& in) {
   const auto a = in.params.Name("activation");
   if (a == "gelu_tanh") return ir::GluKind::kGeGluTanh;
   if (a == "gelu_erf") return ir::GluKind::kGeGluErf;
+  if (in.params.Real("limit") > 0) return ir::GluKind::kSwiGluClamp;
   return ir::GluKind::kSwiGlu;
 }
 std::expected<SpatialValue, std::string> GluEmit(SpatialFragment& f) {
@@ -1543,7 +1580,10 @@ std::expected<SpatialValue, std::string> GluEmit(SpatialFragment& f) {
     const auto sigmoid = b.Unary(b.Scale(gate, kGeluQuickCoefficient), ir::UnaryFn::kSigmoid);
     return SpatialValue{b.Mul(b.Mul(gate, sigmoid), up), *shape};
   }
-  return SpatialValue{b.Glu(gate, up, {.kind = GluKindOf(f.instance)}), *shape};
+  return SpatialValue{b.Glu(gate, up,
+                            {.kind = GluKindOf(f.instance),
+                             .limit = static_cast<float>(f.instance.params.Real("limit"))}),
+                      *shape};
 }
 std::expected<void, std::string> GluReference(SpatialRefIO& io) {
   auto shape = GluShape(io.instance, io.shape, io.auxiliary_shape);
@@ -1554,7 +1594,9 @@ std::expected<void, std::string> GluReference(SpatialRefIO& io) {
   const auto kind = GluKindOf(io.instance);
   io.output.resize(io.input.size());
   for (std::size_t i = 0; i < io.input.size(); ++i) {
-    const double g = io.input[i];
+    const double limit = io.instance.params.Real("limit");
+    const bool clamp = kind == ir::GluKind::kSwiGluClamp;
+    const double g = clamp ? std::min<double>(io.input[i], limit) : io.input[i];
     double a = 0;
     if (GeluQuick(io.instance))
       a = g / (1 + std::exp(-double{kGeluQuickCoefficient} * g));
@@ -1564,7 +1606,8 @@ std::expected<void, std::string> GluReference(SpatialRefIO& io) {
       a = 0.5 * g * (1 + std::erf(g / std::numbers::sqrt2));
     else
       a = g / (1 + std::exp(-g));
-    io.output[i] = a * io.auxiliary[i];
+    io.output[i] =
+        a * (clamp ? std::clamp<double>(io.auxiliary[i], -limit, limit) : io.auxiliary[i]);
   }
   return {};
 }
@@ -1636,7 +1679,12 @@ const SpatialOps kStandardize{StandardizeShape, StandardizeEmit, StandardizeRefe
 //   [1, count + w * h, c, 1] (RADIO's CLS + register prefix tokens).
 // - "row_break": appends 1 token after each row 0 .. h - 2 of the grid,
 //   outputting [1, w * h + h - 1, c, 1] (Pixtral's [IMG_BREAK] separator).
-constexpr std::array<std::string_view, 3> kTokenModes{"append", "prepend", "row_break"};
+// - "row_end": like row_break, including the last row.
+constexpr std::array<std::string_view, 4> kTokenModes{"append", "prepend", "row_break", "row_end"};
+bool RowToken(const Instance& in) {
+  const auto mode = in.params.Name("mode");
+  return mode == "row_break" || mode == "row_end";
+}
 constexpr std::array kTokenParams{
     ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "mode", .type = ParamType::kName, .choices = kTokenModes},
@@ -1659,8 +1707,7 @@ std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in
   if (in.site != Site::kLayer) return std::unexpected("a spatial token requires a layer");
   const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
   const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
-  if (in.params.Name("mode") == "row_break" && count != 1)
-    return std::unexpected("row_break spatial token requires count == 1");
+  if (RowToken(in) && count != 1) return std::unexpected("a row token requires count == 1");
   if (in.params.Flag("with_position")) {
     if (count > 1) return std::vector<RoleShape>{Role(0, {c, count}), Role(1, {c, count})};
     return std::vector<RoleShape>{Role(0, {c}), Role(1, {c})};
@@ -1672,12 +1719,12 @@ std::expected<SpatialShape, std::string> TokenShape(const Instance& in, SpatialS
                                                     std::optional<SpatialShape> auxiliary) {
   const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
   if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
-      std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
-      (in.params.Name("mode") == "row_break" && count != 1))
+      std::cmp_not_equal(shape.channels, in.params.Int("channels")) || (RowToken(in) && count != 1))
     return std::unexpected("a spatial token's geometry differs");
   const std::uint64_t n = shape.width * shape.height;
   const std::uint64_t out_rows =
-      in.params.Name("mode") == "row_break" ? n + shape.height - 1 : n + count;
+      RowToken(in) ? n + shape.height - (in.params.Name("mode") == "row_break" ? 1U : 0U)
+                   : n + count;
   SpatialShape out{1, out_rows, shape.channels, 1};
   if (!SpatialElements(out)) return std::unexpected("a spatial token's output overflows");
   return out;
@@ -1697,10 +1744,12 @@ std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
   const auto mode = f.instance.params.Name("mode");
   auto tok = NormScale(b, f.weights[0]);  // F32 [c] or [c, count]
   if (with_pos) tok = b.Add(tok, NormScale(b, f.weights[1]));
-  if (mode == "row_break") {
+  if (RowToken(f.instance)) {
     const auto tok_rep =
         b.Repeat(b.Reshape(tok, ir::ShapeOf({1, 1, c, 1})), ir::ShapeOf({1, h, c, 1}));
     const auto cat = b.Concat(b.Cont(f.input), tok_rep, 0);  // [w + 1, h, c, 1]
+    if (mode == "row_end")
+      return SpatialValue{b.Reshape(cat, ir::ShapeOf({1, out->height, c, 1})), *out};
     const std::uint64_t full = (w + 1) * h;
     const auto flat = b.Reshape(cat, ir::ShapeOf({full, c}));
     const auto sliced = b.Cont(
@@ -1751,13 +1800,13 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
   const std::uint64_t c = io.shape.channels;
   const std::uint64_t out_rows = out->height;
   io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
-  if (mode == "row_break") {
+  if (RowToken(io.instance)) {
     for (std::uint64_t ch = 0; ch < c; ++ch) {
       std::uint64_t dst = 0;
       for (std::uint64_t y = 0; y < h; ++y) {
         for (std::uint64_t x = 0; x < w; ++x)
           io.output[dst++ + (out_rows * ch)] = io.input[x + (w * (y + (h * ch)))];
-        if (y + 1 < h) io.output[dst++ + (out_rows * ch)] = tok[ch];
+        if (mode == "row_end" || y + 1 < h) io.output[dst++ + (out_rows * ch)] = tok[ch];
       }
     }
     return {};

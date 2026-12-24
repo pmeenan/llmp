@@ -95,6 +95,7 @@ constexpr std::array kConvParams{
     // Sum all temporal taps of a 5-D kernel instead of viewing only the last
     // tap (HF Qwen3-VL safetensors patch_embed.proj: temporal_patch_size = 2
     // over a duplicated single image frame).
+    ParamSpec{.name = "temporal_pair", .type = ParamType::kBool, .required = false, .fallback = 0},
     ParamSpec{.name = "temporal_sum", .type = ParamType::kBool, .required = false, .fallback = 0},
     // Multi-frame 3D spatial-temporal convolution over the images axis (T frames)
     // with replicate temporal padding (symmetric by default, causal when
@@ -186,6 +187,10 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   // The bias is the checkpoint's when it has one (a ViT patch embedding
   // without one, Gemma 4's, binds only the kernel).
   const bool bias = ConvHasBias(in);
+  if (in.params.Flag("temporal_pair") &&
+      (taps != 2 || !in.params.Flag("temporal_sum") || in.params.Flag("flat_kernel") ||
+       in.params.Flag("channel_last")))
+    return std::unexpected("a temporal pair needs two channel-first kernel taps");
   if (in.params.Flag("channel_last") && !in.params.Flag("flat_kernel") &&
       !(taps != 0 && in.params.Flag("temporal_sum")))
     return std::unexpected("channel_last spatial convolution requires flat_kernel or temporal_sum");
@@ -289,7 +294,7 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
       return std::unexpected("spatial convolution reflect padding must be shorter than input");
   }
   const bool paired = in.params.Flag("paired");
-  const bool temporal_flat = IsTemporalFlat(in);
+  const bool temporal_flat = IsTemporalFlat(in) || in.params.Flag("temporal_pair");
   if ((paired || temporal_flat) && s.images != 1 && s.images != 2)
     return std::unexpected("paired or flat-temporal spatial convolution takes 1 or 2 images");
   const bool must_divide =
@@ -442,6 +447,10 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       return SpatialValue{acc, *out};
     }
     if (f.instance.params.Flag("temporal_sum")) {
+      const bool pair = f.instance.params.Flag("temporal_pair") && f.shape.images == 2;
+      if (pair)
+        input = f.builder.Reshape(f.builder.Cont(input),
+                                  ir::ShapeOf({f.shape.width, f.shape.height, 2 * ci, 1}));
       const bool ch_last = f.instance.params.Flag("channel_last");
       const std::uint64_t per_tap = ch_last ? 4 : 3;
       if ((per_tap * taps) + 2 > kConvMaxNodes)
@@ -486,7 +495,8 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
             return std::unexpected("a temporal convolution kernel's view offset overflows");
           ir::TensorId slice = f.builder.Cont(
               f.builder.View(wf32, ir::ShapeOf({k, k, ci, co}), f32_strides, offset));
-          acc = t == 0 ? slice : f.builder.Add(acc, slice);
+          acc =
+              t == 0 ? slice : (pair ? f.builder.Concat(acc, slice, 2) : f.builder.Add(acc, slice));
         }
       }
       kernel = acc;
@@ -782,6 +792,15 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                                           static_cast<std::uint64_t>(iy), ci,
                                           temporal_flat_pair ? 1 : n)] *
                            wt1;
+                  continue;
+                }
+                if (io.instance.params.Flag("temporal_pair") && io.shape.images == 2) {
+                  for (std::uint64_t t = 0; t < 2; ++t) {
+                    const auto weight = kx + k * (ky + k * (t + 2 * (ci + io.shape.channels * c)));
+                    value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
+                                            static_cast<std::uint64_t>(iy), ci, t)] *
+                             io.kernel[weight];
+                  }
                   continue;
                 }
                 if (temporal_sum) {

@@ -295,6 +295,15 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
     }
     budget.metadata -= Cost(kv);
     auto [it, inserted] = out.metadata.emplace(std::string(kv.key), ValueOf(kv));
+    // Unsloth aligns each shard independently for reflink staging. Only
+    // whitespace padding is shard-local, never model metadata.
+    if (inserted && kv.key == "unsloth.reflink_pad") {
+      const auto* pad = std::get_if<std::string>(&it->second);
+      if (pad && pad->find_first_not_of(' ') == std::string::npos) {
+        out.metadata.erase(it);
+        continue;
+      }
+    }
     if (!inserted) {
       return Fail(Rule::kContainer, "duplicate metadata key", file, ItemKind::kKey, k);
     }
@@ -850,6 +859,53 @@ std::expected<Checkpoint, Error> Assemble(
   c.metadata.reserve(meta.size());
   for (auto& [key, value] : meta) {
     c.metadata.push_back({.key = key, .value = std::move(value)});
+  }
+  // GGUF concatenates per-layer Engram rows in ple.layers order. Expose
+  // disjoint source extents without decoding or copying the row payload.
+  if (c.architecture == "deepseek41") {
+    auto table = std::ranges::find(c.tensors, "per_layer_token_embd.weight", &Tensor::name);
+    const auto list = [&](std::string_view key) {
+      return std::get_if<std::vector<std::int64_t>>(c.FindValue(key));
+    };
+    const auto* layers = list("deepseek41.ple.layers");
+    const auto* offsets = list("deepseek41.ple.head_offsets");
+    const auto* sizes = list("deepseek41.ple.head_vocab_sizes");
+    if (table == c.tensors.end() || table->dims.size() != 2 || !table->dims[1] || !layers ||
+        layers->empty() || !offsets || !sizes || sizes->empty() ||
+        sizes->size() != offsets->size() || sizes->size() % layers->size() != 0 ||
+        layers->size() > kMaxTensors - c.tensors.size() - c.skipped_tensors.size() + 1 ||
+        table->extent.bytes % table->dims[1] != 0)
+      return Fail(Rule::kContainer, "invalid concatenated Engram table", 0);
+    const auto heads = sizes->size() / layers->size();
+    const auto row_bytes = table->extent.bytes / table->dims[1];
+    std::uint64_t row = 0;
+    std::vector<Tensor> slices;
+    std::set<std::string, std::less<>> tensor_names;
+    for (const auto& tensor : c.tensors) tensor_names.insert(tensor.name);
+    for (std::size_t index = 0; index < layers->size(); ++index) {
+      const auto start = row;
+      for (std::size_t j = index * heads; j < (index + 1) * heads; ++j) {
+        if (!std::cmp_equal((*offsets)[j], row) || (*sizes)[j] <= 0 ||
+            std::cmp_greater((*sizes)[j], table->dims[1] - row))
+          return Fail(Rule::kContainer, "Engram head range outside its row table", 0);
+        row += static_cast<std::uint64_t>((*sizes)[j]);
+      }
+      Tensor slice = *table;
+      slice.name = std::format("blk.{}.engram_table.weight", (*layers)[index]);
+      if ((*layers)[index] < 0 || !tensor_names.insert(slice.name).second)
+        return Fail(Rule::kContainer, "invalid or duplicate Engram layer", 0);
+      slice.extent.offset += start * row_bytes;
+      slice.extent.bytes = (row - start) * row_bytes;
+      slice.dims[1] = slice.format.shape.ne[1] = row - start;
+      slices.push_back(std::move(slice));
+    }
+    if (row != table->dims[1]) return Fail(Rule::kContainer, "unused rows in Engram table", 0);
+    auto pos = c.tensors.erase(table);
+    c.tensors.insert(pos, slices.begin(), slices.end());
+    // Split header validation used the physical count. The normalized inventory counts slices.
+    for (auto& entry : c.metadata)
+      if (entry.key == kSplitTensors)
+        entry.value = static_cast<std::int64_t>(c.tensors.size() + c.skipped_tensors.size());
   }
   return c;
 }

@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -25,6 +26,7 @@
 #include "import/reader.h"
 #include "import/source_mapping.h"
 #include "import/stage_recipe.h"
+#include "kernels/reference/exec.h"
 #include "spec/mapping.h"
 
 namespace {
@@ -34,6 +36,184 @@ namespace sp = llmp::spec;
 const std::filesystem::path kMmproj =
     "/mnt/llm/checkpoints/hf/ggml-org/gemma-3-4b-it-qat-GGUF@"
     "bbcac0d065076c47042838c0675c602411b0dd4c/mmproj-model-f16-4B.gguf";
+
+TEST(VisionMapping, Glm5SyntheticImageAndTemporalForward) {
+  namespace comp = llmp::components;
+  im::Checkpoint c;
+  c.container = "safetensors";
+  c.architecture = "glm5_next";
+  c.files = {{.name = "model.safetensors", .path = "model.safetensors", .bytes = 1ULL << 24U}};
+  c.metadata = {{"vision_config.temporal_patch_size", std::int64_t{2}},
+                {"vision_config.depth", std::int64_t{1}},
+                {"vision_config.hidden_size", std::int64_t{8}},
+                {"vision_config.num_heads", std::int64_t{1}},
+                {"vision_config.intermediate_size", std::int64_t{16}},
+                {"vision_config.patch_size", std::int64_t{14}},
+                {"vision_config.spatial_merge_size", std::int64_t{2}},
+                {"vision_config.out_hidden_size", std::int64_t{8}},
+                {"vision_config.projection_intermediate_size", std::int64_t{16}},
+                {"vision_config.rms_norm_eps", 1e-6},
+                {"vision_config.swiglu_limit", 10.0},
+                {"vision_config.image_size", std::int64_t{112}}};
+  std::uint64_t offset = 0;
+  auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
+    im::Tensor t;
+    t.name = std::move(name);
+    t.dtype = "F32";
+    t.dims = dims;
+    t.format.encoding = llmp::format::Encoding::kF32;
+    t.format.layout = llmp::format::Layout::kDense;
+    const std::size_t rank = dims.size();
+    t.format.shape.rank = static_cast<std::uint8_t>(std::min<std::size_t>(rank, 4U));
+    t.format.shape.ne = {1, 1, 1, 1};
+    std::uint64_t elems = 1;
+    for (std::size_t d = 0; d < rank; ++d) {
+      const std::uint64_t dim = dims[rank - 1 - d];
+      elems *= dim;
+      if (d < 4U)
+        t.format.shape.ne[d] = dim;
+      else
+        t.format.shape.ne[3] *= dim;
+    }
+    t.extent = {.file = 0, .offset = offset, .bytes = elems * 4U};
+    offset += t.extent.bytes;
+    c.tensors.push_back(std::move(t));
+  };
+
+  add("model.visual.patch_embed.proj.weight", {8, 3, 2, 14, 14});
+  add("model.visual.patch_embed.proj.bias", {8});
+  const std::string block = "model.visual.blocks.0.";
+  for (const auto* suffix : {"norm1.weight", "norm2.weight", "attn.q_norm.weight",
+                             "attn.k_norm.weight", "attn.proj.bias", "mlp.down_proj.bias"})
+    add(block + suffix, {8});
+  add(block + "attn.qkv.weight", {24, 8});
+  add(block + "attn.qkv.bias", {24});
+  add(block + "attn.proj.weight", {8, 8});
+  for (const auto* proj : {"gate_proj", "up_proj"}) {
+    add(block + "mlp." + proj + ".weight", {16, 8});
+    add(block + "mlp." + proj + ".bias", {16});
+    add(std::string("model.visual.merger.") + proj + ".weight", {16, 8});
+  }
+  add(block + "mlp.down_proj.weight", {8, 16});
+  add("model.visual.post_layernorm.weight", {8});
+  add("model.visual.downsample.weight", {8, 8, 2, 2});
+  add("model.visual.downsample.bias", {8});
+  add("model.visual.merger.proj.weight", {8, 8});
+  add("model.visual.merger.post_projection_norm.weight", {8});
+  add("model.visual.merger.post_projection_norm.bias", {8});
+  add("model.visual.merger.down_proj.weight", {8, 16});
+  const auto* mapping = im::FindImportMapping(c.container, c.architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  auto plan = im::PlanSpatialComponent(c, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const auto& stage = plan->spec.stages.front();
+  const std::array<std::span<const comp::BoundTensor>, 1> tables{plan->canonical.tensors};
+  const comp::SpatialPayment payment{[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
+  for (std::uint32_t frames : {1U, 2U}) {
+    const std::array owners{comp::SpatialOwner{0, {112, 112, 3, frames}}};
+    auto graph = comp::BuildSpatialStep(plan->spec, tables, owners, payment,
+                                        {.links = stage.links, .exports = stage.exports});
+    ASSERT_TRUE(graph) << graph.error();
+    auto exec = llmp::kernels::reference::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec) << exec.error().detail;
+    for (const auto& w : graph->weights()) {
+      const auto* t = c.FindTensor(w.parts[0].first);
+      ASSERT_NE(t, nullptr) << w.parts[0].first;
+      std::vector<float> values(t->extent.bytes / 4);
+      for (std::size_t j = 0; j < values.size(); ++j)
+        values[j] = static_cast<float>(static_cast<int>(j % 19) - 8) / 32.0F;
+      ASSERT_TRUE(exec->BindValues(w.tensor, values));
+    }
+    std::vector<float> pixels(112 * 112 * 3 * frames, 0.3F);
+    if (frames == 2) std::fill(pixels.begin() + 112 * 112 * 3, pixels.end(), 0.7F);
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], pixels));
+    auto ran = exec->Run();
+    ASSERT_TRUE(ran) << ran.error().detail;
+    auto result = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->size(), 16U * 8U);
+    EXPECT_TRUE(std::ranges::all_of(*result, [](float x) { return std::isfinite(x); }));
+    EXPECT_TRUE(std::ranges::any_of(*result, [](float x) { return x != 0; }));
+  }
+}
+
+void CheckGlmVision(const std::filesystem::path& path, std::string_view container) {
+  if (!std::filesystem::exists(path)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  auto source = im::ReadCheckpoint(path);
+  ASSERT_TRUE(source) << source.error().ToString();
+  ASSERT_EQ(source->container, container);
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto shape = llmp::components::InferSpatialStage(plan->spec, {448, 448, 3, 1});
+  ASSERT_TRUE(shape) << shape.error();
+  EXPECT_EQ(shape->channels, 4096U);
+  EXPECT_EQ(shape->width * shape->height, 256U);
+  auto video = llmp::components::InferSpatialStage(plan->spec, {448, 448, 3, 2});
+  ASSERT_TRUE(video) << video.error();
+  EXPECT_EQ(video->images, 1U);
+  EXPECT_EQ(video->width * video->height, 256U);
+}
+
+TEST(VisionMapping, Glm5NextExl3Tower) {
+  CheckGlmVision(
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "GLM-5.3-Flash-EXL3-v2-4bpw@d07468e7a82c6e9949cdb6c2a81eae530fa89d74",
+      "exl3");
+}
+TEST(VisionMapping, Glm5NextNvidiaTower) {
+  CheckGlmVision(
+      "/mnt/llm/checkpoints/hf/nvidia/GLM-5.3-Flash-NVFP4@da920bb0b9f4a06727223a349e55468e38352348",
+      "safetensors");
+}
+TEST(VisionMapping, Glm5NextCsfTower) {
+  CheckGlmVision(
+      "/mnt/llm/checkpoints/hf/local-inference-lab/"
+      "GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd33efa73c3bb7c95b74eee10cad34f9be",
+      "safetensors");
+}
+TEST(VisionMapping, DeepSeek1214Exl3Tower) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@deadcf390b3057d7d4b359ba26dc42fb9a071635";
+  if (!std::filesystem::exists(path)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  auto source = im::ReadCheckpoint(path);
+  ASSERT_TRUE(source) << source.error().ToString();
+  ASSERT_EQ(source->container, "exl3");
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto shape = llmp::components::InferSpatialStage(plan->spec, {672, 672, 3, 1});
+  ASSERT_TRUE(shape) << shape.error();
+  EXPECT_EQ(shape->channels, 5120U);
+  EXPECT_EQ(shape->width * shape->height, 274U);
+  auto partial = llmp::components::InferSpatialStage(plan->spec, {686, 700, 3, 1});
+  ASSERT_TRUE(partial) << partial.error();
+  EXPECT_EQ(partial->height, 17U * 18U + 2U);
+}
+
+TEST(VisionMapping, DeepSeek1214GgufTower) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "DeepSeek-V4.1-Flash-1214-GGUF@d84dcdef7b153330554f89c54070152486b12b8f/mmproj-BF16.gguf";
+  if (!std::filesystem::exists(path)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  auto source = im::ReadCheckpoint(path);
+  ASSERT_TRUE(source) << source.error().ToString();
+  ASSERT_EQ(source->container, "gguf");
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto shape = llmp::components::InferSpatialStage(plan->spec, {672, 672, 3, 1});
+  ASSERT_TRUE(shape) << shape.error();
+  EXPECT_EQ(shape->channels, 5120U);
+  EXPECT_EQ(shape->width * shape->height, 274U);
+  auto partial = llmp::components::InferSpatialStage(plan->spec, {686, 700, 3, 1});
+  ASSERT_TRUE(partial) << partial.error();
+  EXPECT_EQ(partial->height, 17U * 18U + 2U);
+}
 
 TEST(VisionMapping, Gemma3MmprojPlansOneEncoderStage) {
   auto source = im::ReadCheckpoint(kMmproj);

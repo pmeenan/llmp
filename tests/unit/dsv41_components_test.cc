@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -38,6 +39,7 @@
 
 #include "base/json.h"
 #include "components/component.h"
+#include "components/image_grid.h"
 #include "components/step.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -72,6 +74,7 @@ TEST(Dsv41ComponentsTest, MappingsValidateCleanly) {
 
   EXPECT_EQ(dsv41.architecture, "deepseek_v41");
   EXPECT_EQ(dspark.architecture, "dspark_v41");
+  EXPECT_TRUE(import::ValidateImportMapping(vision, "exl3").has_value());
   EXPECT_EQ(vision.architecture, "deepseek_v41_vision");
   EXPECT_EQ(dspark.role, spec::StageRole::kDrafter);
   EXPECT_EQ(vision.role, spec::StageRole::kEncoder);
@@ -86,6 +89,23 @@ TEST(Dsv41ComponentsTest, MappingsValidateCleanly) {
   EXPECT_TRUE(v2.has_value()) << (v2 ? "" : v2.error());
   const auto v3 = spec::ValidateMapping(vision);
   EXPECT_TRUE(v3.has_value()) << (v3 ? "" : v3.error());
+}
+
+TEST(Dsv41ComponentsTest, DsparkConfidenceProjectionUsesSharedOutputRole) {
+  const auto& mapping = spec::mappings::DsparkV41Mapping();
+  const auto alias = std::ranges::find(mapping.tensor_aliases, "mtp.2.confidence_head.proj.weight",
+                                       &spec::TensorAlias::source);
+  ASSERT_NE(alias, mapping.tensor_aliases.end());
+  EXPECT_EQ(alias->canonical, "conf_proj.weight");
+  const auto rule =
+      std::ranges::find(mapping.tensors, alias->canonical, &spec::TensorRule::pattern);
+  ASSERT_NE(rule, mapping.tensors.end());
+  EXPECT_EQ(rule->slot, "output");
+  EXPECT_EQ(rule->role, "conf_proj");
+  EXPECT_FALSE(rule->unbound);
+  EXPECT_TRUE(std::ranges::any_of(mapping.params, [&](const auto& p) {
+    return p.slot == "output" && p.param == "confidence" && p.tensor == alias->canonical;
+  }));
 }
 
 TEST(Dsv41ComponentsTest, HfQuantAcceptsUe8m0AndFp4Experts) {
@@ -542,7 +562,7 @@ TEST(Dsv41ComponentsTest, VisionImageGridAndReadingOrder) {
   EXPECT_TRUE(saw_input);
   EXPECT_TRUE(saw_rope);
   // Large 4096x4096 image must shrink to <= 1024 LLM tokens.
-  const auto big = spec::mappings::Dsv41PlanImageGrid(4096, 4096);
+  const auto big = llmp::components::PlanImageGrid(4096, 4096, 14, 3, 1024, 295936, 0);
   EXPECT_LE(spec::mappings::Dsv41NumImageTokens(big.llm_h, big.llm_w), 1024U);
   EXPECT_EQ(big.vit_h * 14U, big.best_height);
   EXPECT_EQ(big.vit_w * 14U, big.best_width);
@@ -558,6 +578,97 @@ TEST(Dsv41ComponentsTest, VisionImageGridAndReadingOrder) {
   EXPECT_EQ(types[4], spec::mappings::Dsv41ImageTokenType::kImageNewline);
   EXPECT_EQ(types[8], spec::mappings::Dsv41ImageTokenType::kImageNewline);
   EXPECT_EQ(types[9], spec::mappings::Dsv41ImageTokenType::kImageEnd);
+}
+
+TEST(Dsv41ComponentsTest, Gguf1214Backbone) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "DeepSeek-V4.1-Flash-1214-GGUF@d84dcdef7b153330554f89c54070152486b12b8f";
+  const auto path = dir / "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf";
+  if (!std::filesystem::exists(path)) GTEST_SKIP() << "GGUF archive absent";
+  auto source = import::ReadCheckpoint(path);
+  ASSERT_TRUE(source) << source.error().ToString();
+  constexpr import::NormalizationLimits limits{4ULL << 30U, 1ULL << 48U};
+  auto plan = import::Normalize(*source, limits);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  EXPECT_EQ(plan->spec().stages.front().layers.size(), 40U);
+  auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  ASSERT_TRUE(valid) << valid.error();
+  const auto* a = source->FindTensor("blk.1.engram_table.weight");
+  const auto* b = source->FindTensor("blk.14.engram_table.weight");
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(a->format.encoding, Encoding::kIQ4_NL);
+  EXPECT_EQ(b->format.encoding, Encoding::kIQ4_NL);
+  EXPECT_EQ(a->extent.offset + a->extent.bytes, b->extent.offset);
+  const import::NormalizationTarget target{&spec::mappings::Dsv41GgufMapping(), plan->spec(),
+                                           plan->canonical()};
+  auto dspark = import::ReadCheckpoint(dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
+  ASSERT_TRUE(dspark) << dspark.error().ToString();
+  auto draft = import::Normalize(*dspark, limits, &target, {.component = "dspark_v41"});
+  ASSERT_TRUE(draft) << draft.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{plan->canonical().tensors,
+                                                                  draft->canonical().tensors};
+  auto composed =
+      components::ValidateSpec(draft->spec(), tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(composed) << composed.error();
+}
+
+TEST(Dsv41ComponentsTest, Dspark1214ConfidenceBinding) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@deadcf390b3057d7d4b359ba26dc42fb9a071635";
+  if (!std::filesystem::exists(path)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  import::ReadOptions opts{.archive_roots = {"/mnt/llm/checkpoints"}};
+  auto ckpt = import::ReadCheckpoint(path, opts);
+  ASSERT_TRUE(ckpt) << ckpt.error().ToString();
+  // Mia omits the embedding tables entirely, including from its index.
+  // Resolve upstream shard descriptors via the TFQ manifest for this metadata check.
+  const std::filesystem::path upstream =
+      "/mnt/llm/checkpoints/hf/TensorFold/"
+      "DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw@8ad7784ba0d7b93e30e97a33f67be12369b1e308";
+  if (!std::filesystem::exists(upstream)) GTEST_SKIP() << "external Engram tables absent";
+  auto official = import::ReadSafetensors(upstream, opts);
+  ASSERT_TRUE(official) << official.error().ToString();
+  for (auto t : official->tensors) {
+    if (!t.name.contains(".engram.embed.") || ckpt->FindTensor(t.name)) continue;
+    auto f = official->files[t.extent.file];
+    auto it = std::ranges::find(ckpt->files, f.path, &import::SourceFile::path);
+    t.extent.file = static_cast<std::uint32_t>(it - ckpt->files.begin());
+    if (it == ckpt->files.end()) ckpt->files.push_back(f);
+    ckpt->tensors.push_back(std::move(t));
+  }
+  constexpr import::NormalizationLimits limits{4ULL << 30U, 1ULL << 48U};
+  auto plan = import::Normalize(*ckpt, limits);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const import::NormalizationTarget target{&spec::mappings::Dsv41Mapping(), plan->spec(),
+                                           plan->canonical()};
+  const auto validate = [&](const auto& composed) {
+    const std::array<std::span<const spec::SourceTensor>, 2> tables{plan->canonical().tensors,
+                                                                    composed.canonical().tensors};
+    auto valid =
+        components::ValidateSpec(composed.spec(), tables, components::ValidationPurpose::kImport);
+    EXPECT_TRUE(valid) << valid.error();
+  };
+  const std::filesystem::path gguf =
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "DeepSeek-V4.1-Flash-1214-GGUF@d84dcdef7b153330554f89c54070152486b12b8f/"
+      "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
+  if (std::filesystem::exists(gguf)) {
+    auto source = import::ReadCheckpoint(gguf);
+    ASSERT_TRUE(source) << source.error().ToString();
+    auto q8 = import::Normalize(*source, limits, &target, {.component = "dspark_v41"});
+    EXPECT_TRUE(q8) << q8.error().ToString();
+    if (q8) {
+      EXPECT_EQ(q8->spec().stages.back().layers.size(), 3U);
+      validate(*q8);
+    }
+  }
+  auto draft = import::Normalize(*ckpt, limits, &target, {.component = "dspark"});
+  ASSERT_TRUE(draft) << draft.error().ToString();
+  validate(*draft);
+  EXPECT_TRUE(std::ranges::any_of(draft->canonical().tensors,
+                                  [](const auto& t) { return t.name == "conf_proj.weight"; }));
 }
 
 TEST(Dsv41ComponentsTest, RealCheckpointNormalizeSynthesizeAndInstances) {
@@ -686,14 +797,15 @@ TEST(Dsv41ComponentsTest, RealCheckpointVisionRecipeExpands) {
   auto ckpt = import::ReadCheckpoint(tfq_root, opts);
   ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
 
-  // Filter to the real vision.* + aligner.* tensors (263 tensors).
+  // The tower, aligner and three learned boundary tokens.
   std::vector<import::Tensor> vis_tensors;
   for (const auto& t : ckpt->tensors) {
-    if (t.name.starts_with("vision.") || t.name.starts_with("aligner.")) {
+    if (t.name.starts_with("vision.") || t.name.starts_with("aligner.") ||
+        t.name.starts_with("image_")) {
       vis_tensors.push_back(t);
     }
   }
-  ASSERT_EQ(vis_tensors.size(), 263U);
+  ASSERT_EQ(vis_tensors.size(), 266U);
 
   const auto& vision = spec::mappings::VisionDsv41Mapping();
   ASSERT_NE(vision.stage_recipe, nullptr);

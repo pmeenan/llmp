@@ -671,8 +671,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     }
     // The wrap of the request's media: its one kind's, or with both each
     // part's own (part_wraps).
-    const bool per_part_wraps = mixed || (images && image_contract->video.wrap_outer);
+    const bool per_part_wraps =
+        mixed ||
+        (images && (image_contract->video.wrap_outer || image_contract->row_end_merge != 0));
     const VisionContract& wrap = images ? *image_contract : *audio_contract;
+    media_render.block_separator = wrap.block_separator;
     media_render.begin = wrap.begin;
     media_render.end = wrap.end;
     media_render.audio = clips;
@@ -722,11 +725,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
       }
       const auto& input = image_contract->input;
       if (per_part_wraps)
-        media_render.part_wraps.push_back({.begin = image_contract->begin,
-                                           .end = image_contract->end,
-                                           .wrap_clip = input.max_tiles_per_side != 0,
-                                           .wrap_outer = item.kind == chat::MediaKind::kVideo &&
-                                                         image_contract->video.wrap_outer});
+        media_render.part_wraps.push_back(
+            {.begin = image_contract->begin,
+             .end = image_contract->end,
+             .wrap_clip = input.max_tiles_per_side != 0,
+             .wrap_outer = item.kind == chat::MediaKind::kVideo && image_contract->video.wrap_outer,
+             .timestamp_after = item.kind == chat::MediaKind::kVideo &&
+                                image_contract->video.text == chat::VideoText::kSecondsAfter,
+             .embedded_boundaries = image_contract->row_end_merge != 0,
+             .outer_begin = image_contract->video_begin,
+             .outer_end = image_contract->video_end});
       media_render.spans.push_back(1);
       if (item.kind == chat::MediaKind::kVideo) {
         // A video's sampled frames (slice P5), each one span of its
@@ -1081,6 +1089,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     // placeholder (its begin token), between its wrap tokens: its part's
     // own (MediaRender::part_wraps) where a request mixes kinds.
     struct SpanWrap {
+      bool embedded_boundaries = false;
       std::optional<std::int32_t> begin, end;
       bool wrap_clip = false;
       std::size_t part = 0;
@@ -1096,7 +1105,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
             own ? media_render.part_wraps[part] : chat::Conversation::MediaRender::Wrap{};
         const std::string& begin_str = own ? w.begin : media_render.begin;
         const std::string& end_str = own ? w.end : media_render.end;
-        const SpanWrap wrap{.begin = begin_str.empty() ? std::optional<std::int32_t>{}
+        const SpanWrap wrap{.embedded_boundaries = own && w.embedded_boundaries,
+                            .begin = begin_str.empty() ? std::optional<std::int32_t>{}
                                                        : model.tokenizer().Find(begin_str),
                             .end = model.tokenizer().Find(end_str),
                             .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
@@ -1149,8 +1159,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
                                                    (*rendered)[first + rows] == *row_break_id));
       const bool begin_ok =
           !begin || prev_adjoins || (first > 0 && (*rendered)[first - 1] == *begin);
-      if (first + rows >= rendered->size() || !begin_ok ||
-          ((*rendered)[first + rows] != *end && !next_adjoins) ||
+      if (first + rows > rendered->size() ||
+          (!span_wraps[i].embedded_boundaries &&
+           (first + rows == rendered->size() || !begin_ok ||
+            ((*rendered)[first + rows] != *end && !next_adjoins))) ||
           !std::all_of(rendered->begin() + static_cast<std::ptrdiff_t>(first),
                        rendered->begin() + static_cast<std::ptrdiff_t>(first + rows),
                        [&](std::int32_t id) { return id == placeholder; }))
@@ -1247,8 +1259,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
           span += sampling->spans();
           continue;
         }
-        auto fitted = chat::FitSizeOf(item.width, item.height,
-                                      chat::WithMostPixels(image_contract->input, item.fit_pixels));
+        auto fitted =
+            chat::FitSizeOf(item.width, item.height,
+                            ImageFit(*image_contract, item.width, item.height, item.fit_pixels));
         if (!fitted)
           return std::unexpected(Failure(400, fitted.error(), "invalid_media", "messages"));
         const std::uint32_t item_spans =
@@ -1948,7 +1961,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
         return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
     } else {
       auto fitted = chat::FitSizeOf(item.width, item.height,
-                                    chat::WithMostPixels(contract.input, item.fit_pixels));
+                                    ImageFit(contract, item.width, item.height, item.fit_pixels));
       auto image_rows = model.RowsOf(item.width, item.height, item.fit_pixels);
       if (!fitted || !image_rows)
         return std::unexpected(Failure(400, !fitted ? fitted.error() : image_rows.error(),
@@ -2157,8 +2170,8 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
       continue;
     }
     if (image >= rendered.media_first.size()) break;
-    const auto fitted = chat::FitSizeOf(item.width, item.height,
-                                        chat::WithMostPixels(contract->input, item.fit_pixels));
+    const auto fitted = chat::FitSizeOf(
+        item.width, item.height, ImageFit(*contract, item.width, item.height, item.fit_pixels));
     const auto digest = MediaDigest(*contract, item.bytes, contract->spans != VisionSpans::kNone,
                                     fitted.value_or(chat::FittedSize{}));
     // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).

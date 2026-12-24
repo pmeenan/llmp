@@ -14,6 +14,7 @@
 #include <variant>
 
 #include "chat/media_decode.h"
+#include "components/image_grid.h"
 #include "runtime/vision_input.h"
 
 namespace llmp::runtime {
@@ -146,6 +147,28 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                      .rows = rows,
                      .width = width,
                      .identity = {}};
+  if (first.Find("block_separator")) {
+    auto separator = Text(first, "block_separator");
+    if (!separator) return Error(separator.error());
+    out.block_separator = std::move(*separator);
+  }
+  if (first.Find("video_begin") || first.Find("video_end")) {
+    auto start = Text(first, "video_begin");
+    auto stop = Text(first, "video_end");
+    if (!start || !stop) return Error("invalid outer video delimiters");
+    out.video_begin = std::move(*start);
+    out.video_end = std::move(*stop);
+  }
+  if (const auto* merge = first.Find("row_end_merge")) {
+    const auto* value = std::get_if<std::int64_t>(&merge->value);
+    if (!value || *value < 2 || *value > 4 || input->align == 0 || input->align % *value != 0 ||
+        input->max_pixels == 0 || input->min_pixels > UINT32_MAX)
+      return Error("invalid learned row-ending geometry");
+    const auto budget = input->max_pixels / input->align / input->align;
+    if (budget < 4 || rows < 4) return Error("no room for a row and its boundary tokens");
+    out.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, rows));
+    out.row_end_merge = static_cast<std::uint32_t>(*value);
+  }
   // How its rows attend in the LLM (absent: every layer, as before).
   if (const spec::Param* p = first.Find("span_layers"); p != nullptr) {
     const auto* name = std::get_if<std::string>(&p->value);
@@ -166,9 +189,11 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
     const auto* cells = c != nullptr ? std::get_if<std::int64_t>(&c->value) : nullptr;
     const auto* text = t != nullptr ? std::get_if<std::string>(&t->value) : nullptr;
     if (n == nullptr || *n < 0 || *n > (1 << 16) || cells == nullptr || *cells <= 0 ||
-        text == nullptr || (*text != "mmss" && *text != "seconds") || out.input.align == 0)
+        text == nullptr || (*text != "mmss" && *text != "seconds" && *text != "seconds_after") ||
+        out.input.align == 0)
       return Error(
-          "image.input's video_frames needs video_cells, video_text mmss|seconds and an align");
+          "image.input's video_frames needs video_cells, video_text mmss|seconds|seconds_after and "
+          "an align");
     const auto opt_int = [&](std::string_view name, std::int64_t fb) -> std::int64_t {
       const spec::Param* fp = first.Find(name);
       const auto* v = fp != nullptr ? std::get_if<std::int64_t>(&fp->value) : nullptr;
@@ -179,8 +204,10 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
       const auto* v = fp != nullptr ? std::get_if<double>(&fp->value) : nullptr;
       return v != nullptr ? *v : fb;
     };
-    const bool is_seconds = *text == "seconds";
-    const auto video_text = is_seconds ? chat::VideoText::kSeconds : chat::VideoText::kMmSs;
+    const bool is_seconds = *text != "mmss";
+    const auto video_text = *text == "seconds_after" ? chat::VideoText::kSecondsAfter
+                            : is_seconds             ? chat::VideoText::kSeconds
+                                                     : chat::VideoText::kMmSs;
     out.video = {.frames = static_cast<std::uint32_t>(*n),
                  .cells = static_cast<std::uint32_t>(*cells),
                  .align = out.input.align,
@@ -196,6 +223,7 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                      0, opt_int("video_max_pixels", is_seconds ? 25165824 : 0))),
                  .max_frame_pixels = out.input.max_pixels,
                  .wrap_outer = is_seconds,
+                 .pad = out.input.pad,
                  .qualified = VideoQualified(video_text, out.width, artifact)};
   } else if (out.input.align != 0 && out.spans == VisionSpans::kNone) {
     // Paired temporal-patch-2 vision tower (Qwen3-VL / Qwen3.5 qwen3vl_merger):
@@ -293,12 +321,31 @@ components::SpatialShape EncoderInputShape(const VisionContract& contract, std::
   return {width, height, 3, std::max<std::uint32_t>(1, frames)};
 }
 
+// Use the same patch grid for planning, reduced decode and actual resize.
+// The merger pads partial cells after the transformer, never in pixel space.
+chat::ImageInputSpec ImageFit(const VisionContract& contract, std::uint32_t width,
+                              std::uint32_t height, std::uint64_t most) {
+  auto input = chat::WithMostPixels(contract.input, most);
+  if (contract.row_end_merge == 0 || width == 0 || height == 0 || width > 65536 || height > 65536)
+    return input;
+  const auto cell = input.align;
+  const auto limit = std::min<std::uint64_t>(contract.rows, input.max_pixels / cell / cell);
+  if (limit < 4) return input;
+  const auto plan = components::PlanImageGrid(
+      width, height, cell / contract.row_end_merge, contract.row_end_merge,
+      static_cast<std::uint32_t>(limit), static_cast<std::uint32_t>(input.min_pixels), 0);
+  input.width = plan.best_width;
+  input.height = plan.best_height;
+  input.align = 0;
+  return input;
+}
+
 std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& contract,
                                                       std::uint32_t width, std::uint32_t height,
                                                       std::uint64_t most) {
   if (contract.input.align == 0) return EncoderGrid{};
   if (!contract.stage) return Error("the encoder's contract holds no stage");
-  auto fitted = chat::FitSizeOf(width, height, chat::WithMostPixels(contract.input, most));
+  auto fitted = chat::FitSizeOf(width, height, ImageFit(contract, width, height, most));
   if (!fitted) return Error(fitted.error());
   auto out = components::InferSpatialStage(
       *contract.stage, EncoderInputShape(contract, fitted->width, fitted->height));
@@ -427,7 +474,7 @@ chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::ui
                                          std::uint32_t height, std::uint64_t most) {
   chat::ImageDecodeOptions out{.white_alpha_bg = contract.input.white_alpha_bg};
   if (!contract.reduced_decode || contract.input.max_tiles_per_side != 0) return out;
-  auto plan = chat::PlanFit(width, height, chat::WithMostPixels(contract.input, most));
+  auto plan = chat::PlanFit(width, height, ImageFit(contract, width, height, most));
   if (!plan) return out;
   out.least_width = plan->resized.width;
   out.least_height = plan->resized.height;
@@ -1013,7 +1060,7 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   // the upright source's).
   auto plan = chat::InspectImage(bytes, bounds.max_bytes, bounds.max_pixels);
   if (!plan) return Error(plan.error());
-  const auto spec = chat::WithMostPixels(own.input, most);
+  const auto spec = ImageFit(own, plan->width, plan->height, most);
   auto options = DecodeOptionsOf(own, plan->width, plan->height, most);
   options.cancelled = cancelled;
   const auto decode_start = std::chrono::steady_clock::now();
@@ -1141,14 +1188,22 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
   std::uint64_t resize_ns = 0;
   std::vector<float> pending_planes;
+  chat::ImageInputSpec frame_input{.width = sampling.frame.width,
+                                   .height = sampling.frame.height,
+                                   .pad = chat::ResizePad::kNone};
+  if (own.video.pad == chat::ResizePad::kBottomRight) {
+    auto input = chat::PaddedFrameInput(own.video, sampling.sampled_frames);
+    if (!input) return Error(input.error());
+    frame_input = *input;
+  }
+  frame_input.filter = own.input.filter;
   // Each frame resized as it decodes: one source frame held at a time.
   // For temporal_patch == 2, consecutive frames are paired into one
   // VisionImage (frames = 2); an odd trailing frame is repeated onto itself.
   const std::function<std::expected<void, std::string>(std::size_t, chat::RgbImage&&)> sink =
       [&](std::size_t i, chat::RgbImage&& frame) -> std::expected<void, std::string> {
     const auto start = std::chrono::steady_clock::now();
-    auto resized =
-        chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height, own.input.filter);
+    auto resized = chat::FitImage(frame, frame_input);
     if (!resized) return std::unexpected(resized.error());
     frame = {};
     auto planes = chat::PlanarUnit(*resized);

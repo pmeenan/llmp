@@ -28,6 +28,20 @@ namespace im = llmp::import;
 namespace rt = llmp::runtime;
 namespace sp = llmp::spec;
 
+TEST(VisionContract, PartialMergeCellsKeepPatchResolution) {
+  rt::VisionContract contract{};
+  contract.input = {.pad = llmp::chat::ResizePad::kNone,
+                    .align = 42,
+                    .min_pixels = 295936,
+                    .max_pixels = 1024 * 42 * 42};
+  contract.rows = 1024;
+  contract.row_end_merge = 3;
+  auto input = rt::ImageFit(contract, 680, 680, contract.input.max_pixels);
+  auto fit = llmp::chat::FitSizeOf(680, 680, input);
+  ASSERT_TRUE(fit);
+  EXPECT_EQ(fit->width, 686U);
+  EXPECT_EQ(fit->height, 686U);
+}
 std::expected<rt::VisionContract, std::string> ContractOf(const std::filesystem::path& mmproj,
                                                           std::uint32_t rows, std::uint32_t width) {
   auto source = im::ReadCheckpoint(mmproj);

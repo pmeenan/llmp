@@ -87,7 +87,7 @@ struct VisionContract {
   // (image.input's media_break, e.g. Pixtral's `[IMG_BREAK]`), and optional
   // placeholder token repeated for each patch row (media_placeholder, e.g.
   // `[IMG]`).
-  std::string row_break{}, placeholder{};
+  std::string row_break{}, placeholder{}, video_begin{}, video_end{}, block_separator{};
   // NOLINTEND(readability-redundant-member-init)
   // The encoder's rows an image (its output's width x height): every
   // image's for a fixed geometry; for a dynamic one (input.align) the most
@@ -96,6 +96,7 @@ struct VisionContract {
   std::uint32_t rows = 0;
   std::uint32_t width = 0;  // a row's values (its output's channels)
   VisionSpans spans = VisionSpans::kAll;
+  std::uint32_t row_end_merge = 0;  // Patches per merged cell with learned row endings.
   // The encoder's stage alone (its shapes: EncoderRowsOf).
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::shared_ptr<const spec::ModelSpec> stage{};
@@ -152,6 +153,9 @@ std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& co
 // chunk; causal rows (kNone) any chunk may split. nullopt: it can.
 std::optional<std::string> MediaChunkRefusal(VisionSpans spans, std::uint32_t chunk,
                                              std::uint32_t rows);
+// Resolve the same source geometry for charging, cache keys, decode and execution.
+chat::ImageInputSpec ImageFit(const VisionContract& contract, std::uint32_t width,
+                              std::uint32_t height, std::uint64_t most);
 // Its rows' grid (the encoder output's width x height, raster, x fastest:
 // a multi-section rotary target's placement of them, M-RoPE); 0 x 0 for a
 // fixed geometry, whose rows state no grid.

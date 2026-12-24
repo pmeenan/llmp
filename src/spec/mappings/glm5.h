@@ -9,6 +9,7 @@
 namespace llmp::spec::mappings {
 
 const Mapping& Glm5NextMapping();
+const Mapping& Glm5MtpMapping();
 
 }  // namespace llmp::spec::mappings
 

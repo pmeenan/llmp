@@ -794,6 +794,12 @@ TEST(StructuredContent, MixedImagesAndClipsRenderEachInItsOwnWrap) {
   ASSERT_TRUE(rendered) << rendered.error().ToString();
   EXPECT_EQ(rendered->text, "<s><sa><sa><sa><ea><sa><sa><ea><si><si><si><ei>t<sa><sa><ea><e>");
   EXPECT_EQ(rendered->media, (std::vector<std::size_t>{2, 6, 9, 13}));
+  // Learned image delimiters occupy the first and last injected rows.
+  media.part_wraps[1].embedded_boundaries = true;
+  auto embedded = interpreter->Render(c);
+  ASSERT_TRUE(embedded) << embedded.error().ToString();
+  EXPECT_EQ(embedded->text, "<s><sa><sa><sa><ea><sa><sa><ea><si><si>t<sa><sa><ea><e>");
+  media.part_wraps[1].embedded_boundaries = false;
   // A clip's windows in one wrap, its own part's choice.
   media.part_wraps[0].wrap_clip = true;
   auto wrapped = interpreter->Render(c);
@@ -807,6 +813,36 @@ TEST(StructuredContent, MixedImagesAndClipsRenderEachInItsOwnWrap) {
       .begin = "<sa>", .end = "<ea>", .rows = {2, 1, 2, 1}, .audio = true, .spans = {2, 1, 1}};
   c.media = &audio_only;
   EXPECT_FALSE(interpreter->Render(c));
+}
+
+TEST(StructuredContent, TemporalPairsCarryTheirTimestampAfterTheImage) {
+  chat::Conversation c;
+  c.messages.push_back({.role = chat::Role::kUser,
+                        .content = std::vector<chat::MessagePart>{
+                            chat::VideoPart{"video/mp4", "data:,never-decoded"}}});
+  chat::Conversation::MediaRender media{.begin = "<si>",
+                                        .end = "<ei>",
+                                        .rows = {1, 2},
+                                        .spans = {2},
+                                        .video = true,
+                                        .span_text = {"0.0 seconds", "1.0 seconds"},
+                                        .part_wraps = {{.begin = "<si>",
+                                                        .end = "<ei>",
+                                                        .wrap_outer = true,
+                                                        .timestamp_after = true,
+                                                        .outer_begin = "<|begin_of_video|>",
+                                                        .outer_end = "<|end_of_video|>"}}};
+  c.media = &media;
+  auto interpreter = chat::ChatTemplate::ForText(
+      "<s>{{ messages[0].content }}<e>",
+      {.bos = std::nullopt, .eos = std::nullopt, .control = {"<s>", "<e>"}});
+  ASSERT_TRUE(interpreter);
+  auto rendered = interpreter->Render(c);
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(
+      rendered->text,
+      "<s><|begin_of_video|><si><si><ei>0.0 seconds<si><si><si><ei>1.0 seconds<|end_of_video|><e>");
+  EXPECT_EQ(rendered->media, (std::vector<std::size_t>{3, 6}));
 }
 
 TEST(StructuredContent, VisionImagesRenderAsTheirRowsBetweenWrapTokens) {

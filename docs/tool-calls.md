@@ -93,6 +93,8 @@ objects, tagged parameters and object notation are generic syntax encodings:
   `7d135667…` (`Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6`),
   `b6f8261e…` and `e643c31f…` (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`), and
   `87249207…` (`antirez/deepseek-v4-gguf@f71f23d5`).
+  The 1214 templates `fdcec095…` (Mia-AiLab DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+  at `deadcf39`) and `0bafd715…` (Unsloth GGUF) use spaced DSML tags and the shorter `calls` wrapper.
 - **Gemma 4 (`GemmaToolCalls`, `<|tool_call>call:NAME{…}<tool_call|>`):**
   `94899c0f…` (`nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`,
   `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`),

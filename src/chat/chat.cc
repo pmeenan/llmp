@@ -215,8 +215,21 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
   // Bound the projection before copying or parsing. Serving funds its storage
   // from request memory (max_projection_bytes); direct callers retain the
   // render bound.
+  const auto separator_bytes = [&](const Message& message) -> std::uint64_t {
+    const auto* parts = message.content.parts();
+    if (!media || !conversation.media || conversation.media->block_separator.empty() || !parts ||
+        parts->size() < 2 || !std::ranges::any_of(*parts, [](const MessagePart& p) {
+          return std::holds_alternative<ImagePart>(p);
+        }))
+      return 0;
+    return MultiplyBytes(parts->size() - 1, conversation.media->block_separator.size());
+  };
+  std::uint64_t separators = 0;
   std::uint64_t payload = 0;
   for (const Message& m : conversation.messages) {
+    const auto extra = separator_bytes(m);
+    separators = AddBytes(separators, extra);
+    payload = AddBytes(payload, extra);
     payload = AddBytes(payload, m.content.PayloadBytes());
     if (payload > conversation.max_render_bytes) {
       return std::unexpected(Error{.rule = Rule::kUnsupported,
@@ -224,7 +237,8 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
                                    .bound = true});
     }
   }
-  const std::uint64_t storage = ProjectionStorageBytes(conversation);
+  const std::uint64_t storage =
+      AddBytes(ProjectionStorageBytes(conversation), MultiplyBytes(4, separators));
   if (conversation.max_projection_bytes != 0 && storage > conversation.max_projection_bytes) {
     return std::unexpected(Error{.rule = Rule::kUnsupported,
                                  .reason = "message projection exceeds its funded storage",
@@ -276,7 +290,9 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
     m.tool_calls.reserve(uses);
     ids.clear();
     if (uses > 1) ids.reserve(uses);
+    const bool separate = media && separator_bytes(m) != 0;
     for (const MessagePart& part : *parts) {
+      if (separate && has_text) text += conversation.media->block_separator;
       if (const auto* t = std::get_if<TextPart>(&part)) {
         if (calls) {
           return fail("text after tool use cannot be represented by this template boundary");

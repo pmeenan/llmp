@@ -157,7 +157,11 @@ constexpr auto kOne = I(1);
 // The text around an image's rows in a prompt, llama.cpp mtmd's
 // (tools/mtmd/mtmd.cpp, PROJECTOR_TYPE_GEMMA3): <start_of_image> (the
 // image's rows) <end_of_image>, as UTF-8 bytes (a spec string is a name).
-std::vector<std::int64_t> Utf8(std::string_view text) { return {text.begin(), text.end()}; }
+std::vector<std::int64_t> Utf8(std::string_view text) {
+  std::vector<std::int64_t> bytes;
+  for (char ch : text) bytes.push_back(static_cast<unsigned char>(ch));
+  return bytes;
+}
 const RecipeValue kBeginText{.literal = Utf8("<start_of_image>")};
 const RecipeValue kEndText{.literal = Utf8("<end_of_image>")};
 const std::array kInputP{P("width", kImageSize),
@@ -1217,6 +1221,112 @@ const RecipeIf kByOtherProjector{.condition = kIsQwen3vl,
 const std::array kOtherSteps{
     RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByOtherProjector}};
 
+// DeepSeek-V4.1 uses the fused QKV path and separate SwiGLU matrices.
+// The final spatial rows include the three learned token types.
+constexpr std::array<std::string_view, 6> kOtherDs{"gemma3",  "gemma4v", "qwen3vl_merger",
+                                                   "pixtral", "llama4",  "muse-glimmer-1.5"};
+constexpr Expr kMatchDs{.kind = K::kMatchText,
+                        .literal = true,
+                        .name = "deepseek41v",
+                        .left = &kProjector,
+                        .names = kOtherDs};
+constexpr auto kIsDs = ex::First(kMatchDs, kFalse);
+constexpr auto kDsCell = E(K::kMultiply, kPatch, kMerge);
+constexpr auto kDsArea = E(K::kMultiply, kDsCell, kDsCell);
+constexpr auto kDsBudget = I(1024);
+constexpr auto kDsPixels = E(K::kMultiply, kDsArea, kDsBudget);
+constexpr auto kDsGroup = E(K::kMultiply, kMerge, kMerge);
+constexpr auto kDsChannels = E(K::kMultiply, kDsGroup, kWidth);
+constexpr auto kDsLine = E(K::kAdd, kMerged, kOne);
+constexpr auto kDsGrid = E(K::kMultiply, kDsLine, kMerged);
+constexpr auto kDsRows = E(K::kAdd, kDsGrid, kTwo);
+const RecipeValue kDsMarker{.literal = Utf8("<｜deepseek_image｜>")};
+const std::array kDsInputP{
+    P("width", kImageSize),        P("height", kImageSize),
+    P("mean_r", ex::At(kMean, 0)), P("mean_g", ex::At(kMean, 1)),
+    P("mean_b", ex::At(kMean, 2)), P("std_r", ex::At(kStd, 0)),
+    P("std_g", ex::At(kStd, 1)),   P("std_b", ex::At(kStd, 2)),
+    P("filter", S("bicubic")),     P("pad", S("none")),
+    P("align", kDsCell),           P("min_pixels", Key("clip.vision.image_min_pixels")),
+    P("max_pixels", kDsPixels),    P("row_end_merge", kMerge),
+    P("span_layers", S("none")),   P("on_demand_encoder", B(true)),
+    P("media_begin", kDsMarker),   P("media_end", kDsMarker)};
+const RecipeNode kDsInput{
+    .name = "input", .component_kind = "image.input", .params = kDsInputP, .input = Input()};
+const std::array kDsBody{Node(kPixLn1), Node(kQQkv),   Node(kQRope),   Node(kQAttend),
+                         Node(kQO),     Node(kRes1),   Node(kPixLn2),  Node(kPixGate),
+                         Node(kPixUp),  Node(kPixGlu), Node(kPixDown), Node(kRes2)};
+const RecipeRepeat kDsRepeat{.index = "block",
+                             .count = kBlocks,
+                             .body = kDsBody,
+                             .input = Link("patches"),
+                             .input_name = "stream.{block}",
+                             .body_yield = "next.{block}",
+                             .yield = "blocks"};
+const std::array kDsNormW{W("weight", "v.post_ln.weight")};
+const RecipeNode kDsNorm{.name = "post",
+                         .component_kind = "norm.rms",
+                         .params = kG4NormP,
+                         .weights = kDsNormW,
+                         .input = Link("blocks")};
+const std::array kDsMergeP{P("kernel", kMerge), P("order", S("unfold"))};
+const RecipeNode kDsMerge{.name = "merged",
+                          .component_kind = "merge.spatial",
+                          .params = kDsMergeP,
+                          .input = Link("post")};
+const std::array kDsFc1P{P("in_channels", kDsChannels), P("out_channels", kOutWidth),
+                         P("bias", B(true))};
+const std::array kDsFc1W{W("weight", "mm.1.weight"), W("bias", "mm.1.bias")};
+const RecipeNode kDsFc1{.name = "fc1",
+                        .component_kind = "projection.spatial",
+                        .params = kDsFc1P,
+                        .weights = kDsFc1W,
+                        .input = Link("merged")};
+const std::array kDsActP{P("activation", S("gelu_erf"))};
+const RecipeNode kDsAct{.name = "act",
+                        .component_kind = "activation.elementwise",
+                        .params = kDsActP,
+                        .input = Link("fc1")};
+const std::array kDsFc2P{P("in_channels", kOutWidth), P("out_channels", kOutWidth),
+                         P("bias", B(true))};
+const std::array kDsFc2W{W("weight", "mm.2.weight"), W("bias", "mm.2.bias")};
+const RecipeNode kDsFc2{.name = "fc2",
+                        .component_kind = "projection.spatial",
+                        .params = kDsFc2P,
+                        .weights = kDsFc2W,
+                        .input = Link("act")};
+const std::array kDsBreakP{P("channels", kOutWidth), P("mode", S("row_end"))};
+const std::array kDsBreakW{W("token", "v.image_newline")};
+const RecipeNode kDsBreak{.name = "lines",
+                          .component_kind = "token.spatial",
+                          .params = kDsBreakP,
+                          .weights = kDsBreakW,
+                          .input = Link("fc2")};
+const std::array kDsStartP{P("channels", kOutWidth), P("mode", S("prepend"))};
+const std::array kDsStartW{W("token", "v.token_embd.img_start")};
+const RecipeNode kDsStart{.name = "start",
+                          .component_kind = "token.spatial",
+                          .params = kDsStartP,
+                          .weights = kDsStartW,
+                          .input = Link("lines")};
+const std::array kDsEndP{P("channels", kOutWidth), P("mode", S("append"))};
+const std::array kDsEndW{W("token", "v.token_embd.img_end")};
+const RecipeNode kDsEnd{.name = "embeddings",
+                        .component_kind = "token.spatial",
+                        .params = kDsEndP,
+                        .weights = kDsEndW,
+                        .input = Link("start")};
+const std::array kDsSteps{Node(kDsInput),
+                          Node(kPatches),
+                          RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kDsRepeat},
+                          Node(kDsNorm),
+                          Node(kDsMerge),
+                          Node(kDsFc1),
+                          Node(kDsAct),
+                          Node(kDsFc2),
+                          Node(kDsBreak),
+                          Node(kDsStart),
+                          Node(kDsEnd)};
 const RecipeIf kByProjector{.condition = kIsGemma3,
                             .then_steps = kGemma3Steps,
                             // gemma4v, qwen3vl_merger, pixtral or llama4
@@ -1227,7 +1337,16 @@ const RecipeIf kByProjector{.condition = kIsGemma3,
                             .else_yield = "other",
                             .yield = "tower",
                             .input_name = "image"};
-const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByProjector}};
+const std::array kOtherTowers{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByProjector}};
+const RecipeIf kByDs{.condition = kIsDs,
+                     .then_steps = kDsSteps,
+                     .else_steps = kOtherTowers,
+                     .input = Input(),
+                     .then_yield = "embeddings",
+                     .else_yield = "tower",
+                     .yield = "encoder",
+                     .input_name = "pixels"};
+const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByDs}};
 // The image's pixels as rows (image.input), the stage's stream three
 // channels wide (a request edge's input takes the stream's width); a
 // dynamic geometry's (gemma4v, qwen3vl_merger, pixtral) are its planes,
@@ -1248,10 +1367,14 @@ constexpr auto kNonPixOutputSide = ex::Select(kIsFixed, kFixedOutputSide, kDynam
 constexpr auto kOutputWidth = ex::Select(kIsPixtral, kOne, kNonPixOutputSide);
 constexpr auto kOutputHeight = ex::Select(kIsPixtral, kPixOutRows, kNonPixOutputSide);
 const RecipeSpatialOperand kPrimary{
-    .shape = {
-        .width = kPrimaryWidth, .height = kPrimaryHeight, .channels = kThree, .images = kOne}};
-const std::array kOutputs{RecipeSpatialShape{
-    .width = kOutputWidth, .height = kOutputHeight, .channels = kOutWidth, .images = kOne}};
+    .shape = {.width = ex::Select(kIsDs, kImageSize, kPrimaryWidth),
+              .height = ex::Select(kIsDs, kImageSize, kPrimaryHeight),
+              .channels = kThree,
+              .images = kOne}};
+const std::array kOutputs{RecipeSpatialShape{.width = ex::Select(kIsDs, kOne, kOutputWidth),
+                                             .height = ex::Select(kIsDs, kDsRows, kOutputHeight),
+                                             .channels = kOutWidth,
+                                             .images = kOne}};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,

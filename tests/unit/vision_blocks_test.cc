@@ -419,7 +419,7 @@ TEST(VisionBlocks, SpatialMergeUnfoldAndRowTransposed) {
                          .params = {{"kernel", std::int64_t{2}}, {"order", std::string("unfold")}}},
            .tensors = {},
            .values = {},
-           .owners = {{4, 2, 3, 1}, {6, 4, 5, 1}}});
+           .owners = {{4, 2, 3, 1}, {6, 4, 5, 1}, {5, 3, 2, 1}}});
   RunCase({.name = "merge.spatial row_transposed",
            .component = {.kind = "merge.spatial",
                          .params = {{"kernel", std::int64_t{2}},
@@ -462,6 +462,14 @@ TEST(VisionBlocks, SpatialTokenAppendAndRowBreak) {
       {.name = "token.spatial row_break",
        .component = {.kind = "token.spatial",
                      .params = {{"channels", std::int64_t{4}}, {"mode", std::string("row_break")}},
+                     .weights = {{.role = "token", .tensor = "tok"}}},
+       .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+       .values = {Values(4, 16)},
+       .owners = {{3, 2, 4, 1}, {2, 4, 4, 1}}});
+  RunCase(
+      {.name = "token.spatial row_end",
+       .component = {.kind = "token.spatial",
+                     .params = {{"channels", std::int64_t{4}}, {"mode", std::string("row_end")}},
                      .weights = {{.role = "token", .tensor = "tok"}}},
        .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
        .values = {Values(4, 16)},
@@ -813,6 +821,22 @@ TEST(VisionBlocks, TemporalSumChannelLastAndF16ConvMatchesReference) {
                        {"k", ir::Dense(format::Encoding::kF16, ir::ShapeOf({3, 3, 2, 12}))}},
            .values = {Values(4, 44), Values(3 * 3 * 2 * 12, 43)},
            .owners = {{6, 9, 3, 1}, {9, 6, 3, 1}}});
+  RunCase({.name = "conv.spatial temporal_pair F16",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{3}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"padding", std::int64_t{0}},
+                                    {"stride", std::int64_t{3}},
+                                    {"temporal_kernel", std::int64_t{2}},
+                                    {"temporal_pair", true},
+                                    {"temporal_sum", true}},
+                         .weights = {{.role = "bias", .tensor = "b"},
+                                     {.role = "kernel", .tensor = "k"}}},
+           .tensors = {{"b", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"k", ir::Dense(format::Encoding::kF16, ir::ShapeOf({3, 3, 2, 12}))}},
+           .values = {Values(4, 44), Values(3 * 3 * 2 * 12, 43)},
+           .owners = {{6, 9, 3, 1}, {9, 6, 3, 2}}});
 }
 
 TEST(VisionBlocks, RopeSpatialOneIndexedAxesNormalAndYx) {

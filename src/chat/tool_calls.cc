@@ -2877,6 +2877,22 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8")
     return &QwenJsonToolCalls();
 
+  // Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@deadcf39.
+  if (sha256 == "0bafd715f47eba5e428028ee0f274e4774c9b15f4aae5bc31195b32c6eeb6b74" ||
+      sha256 == "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910") {
+    static const ToolCallFormat spaced = [] {
+      auto format = DsmlToolCalls();
+      format.block_begin = "<｜DSML｜ calls>";
+      format.block_end = "</｜DSML｜ calls>";
+      format.call_begin = "<｜DSML｜ invoke name=\"";
+      format.call_end = "</｜DSML｜ invoke>";
+      format.parameter_begin = "<｜DSML｜ parameter name=\"";
+      format.parameter_end = "</｜DSML｜ parameter>";
+      return format;
+    }();
+    return &spaced;
+  }
+
   // DeepSeek DSML (`<｜DSML｜function_calls>\n<｜DSML｜invoke name="...">`):
   // - 7d135667...: Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6 (chat_template.jinja)
   // - b6f8261e...: unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93

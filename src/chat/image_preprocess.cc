@@ -211,6 +211,7 @@ std::expected<ResizeFilter, std::string> ResizeFilterNamed(std::string_view name
 std::expected<ResizePad, std::string> ResizePadNamed(std::string_view name) {
   if (name == "none") return ResizePad::kNone;
   if (name == "ceil") return ResizePad::kCeil;
+  if (name == "bottom_right") return ResizePad::kBottomRight;
   if (name == "nearest") return ResizePad::kNearest;
   return std::unexpected(std::format("unknown resize pad '{}'", name));
 }
@@ -359,7 +360,9 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
   const auto by = [f](float x, auto op) {
     return static_cast<int>(op(x / static_cast<float>(f))) * f;
   };
-  const auto round = [](float x) { return std::round(x); };
+  const auto round = [&](float x) {
+    return spec.pad == ResizePad::kBottomRight ? std::ceil(x) : std::round(x);
+  };
   const auto floor = [](float x) { return std::floor(x); };
   const auto ceil = [](float x) { return std::ceil(x); };
   const int w = static_cast<int>(width);
@@ -410,6 +413,12 @@ std::expected<FitPlan, std::string> PlanFit(std::uint32_t width, std::uint32_t h
   if (!size) return std::unexpected(size.error());
   FitPlan plan{.fitted = *size, .resized = *size};
   if ((width == size->width && height == size->height) || spec.pad == ResizePad::kNone) return plan;
+  // Alignment alone adds empty pixels without enlarging the source.
+  if (spec.pad == ResizePad::kBottomRight && width <= size->width && height <= size->height &&
+      size->width - width < spec.align && size->height - height < spec.align) {
+    plan.resized = {width, height};
+    return plan;
+  }
   // The reference's float arithmetic: an int side times a float scale.
   const float scale_w = static_cast<float>(size->width) / static_cast<float>(width);
   const float scale_h = static_cast<float>(size->height) / static_cast<float>(height);
@@ -424,6 +433,7 @@ std::expected<FitPlan, std::string> PlanFit(std::uint32_t width, std::uint32_t h
   if (new_w <= 0 || new_h <= 0) return std::unexpected("the image scales to nothing");
   plan.resized = {.width = static_cast<std::uint32_t>(new_w),
                   .height = static_cast<std::uint32_t>(new_h)};
+  if (spec.pad == ResizePad::kBottomRight) return plan;
   plan.x = static_cast<std::uint32_t>(
       nearest ? static_cast<int>(std::round(static_cast<float>(target_w - new_w) / 2.0F))
               : (target_w - new_w) / 2);

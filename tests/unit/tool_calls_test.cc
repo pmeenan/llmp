@@ -350,6 +350,91 @@ TEST(ToolCalls, PlainStringQuotesDoNotHideParameterBoundaries) {
   ASSERT_EQ(out.calls.size(), 1U);
   EXPECT_EQ(out.calls[0].input_json, R"({"s":"an unmatched \" quote"})");
 }
+TEST(ToolCalls, DeepSeek1214ParallelCalls) {
+  const auto* format =
+      c::ToolCallsForTemplate("fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910");
+  ASSERT_EQ(
+      c::ToolCallsForTemplate("0bafd715f47eba5e428028ee0f274e4774c9b15f4aae5bc31195b32c6eeb6b74"),
+      format);
+  ASSERT_NE(format, nullptr);
+  const std::string text = R"(<｜DSML｜ calls>
+<｜DSML｜ invoke name="lookup">
+<｜DSML｜ parameter name="n" string="true">12</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="lookup">
+<｜DSML｜ parameter name="n" string="false">12</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>)";
+  for (bool stream : {false, true}) {
+    c::ToolInterpreter parser(*format, Request(), Limits());
+    Output out;
+    if (stream) {
+      for (const char ch : text) ASSERT_TRUE(parser.Push(std::string_view(&ch, 1), out.Sink()));
+    } else {
+      ASSERT_TRUE(parser.Push(text, out.Sink()));
+    }
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 2U);
+    EXPECT_EQ(out.calls[0].input_json, R"({"n":"12"})");
+    EXPECT_EQ(out.calls[1].input_json, R"({"n":12})");
+  }
+}
+TEST(ToolCalls, DeepSeek1214HistoryRoundTrip) {
+  std::ifstream in(
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@deadcf390b3057d7d4b359ba26dc42fb9a071635/"
+      "chat_template.jinja",
+      std::ios::binary);
+  if (!in) GTEST_SKIP() << "NAS chat template absent";
+  const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto compiled = c::ChatTemplate::ForText(source, {});
+  ASSERT_TRUE(compiled) << compiled.error();
+  ASSERT_EQ(compiled->sha256(), "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910");
+  ASSERT_NE(compiled->tool_calls(), nullptr);
+  c::Conversation mixed;
+  mixed.messages = {
+      {.role = c::Role::kUser,
+       .content = std::vector<c::MessagePart>{
+           c::TextPart{"before"}, c::ImagePart{"image/png", "data:,x"}, c::TextPart{"after"}}}};
+  c::Conversation::MediaRender media{
+      .begin = "<img>",
+      .end = "</img>",
+      .rows = {2},
+      .part_wraps = {{.begin = "<img>", .end = "</img>", .embedded_boundaries = true}},
+      .block_separator = "\n\n"};
+  mixed.media = &media;
+  auto prompt = compiled->Render(mixed);
+  ASSERT_TRUE(prompt) << prompt.error().ToString();
+  EXPECT_NE(prompt->text.find("before\n\n<img><img>\n\nafter"), std::string::npos) << prompt->text;
+  auto a = j::Parse(R"({"s":"first"})");
+  auto b = j::Parse(R"({"n":12})");
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  c::Conversation history;
+  history.messages = {{.role = c::Role::kUser, .content = "lookup"},
+                      {.role = c::Role::kAssistant,
+                       .content = std::nullopt,
+                       .tool_calls = {{.name = "lookup", .arguments = a->root(), .id = "a"},
+                                      {.name = "lookup", .arguments = b->root(), .id = "b"}}},
+                      {.role = c::Role::kTool, .content = "a result", .tool_call_id = "a"},
+                      {.role = c::Role::kTool, .content = "b result", .tool_call_id = "b"}};
+  auto rendered = compiled->Render(history);
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  const auto& format = *compiled->tool_calls();
+  const auto start = rendered->text.find(format.block_begin);
+  const auto end = rendered->text.find(format.block_end, start);
+  ASSERT_NE(start, std::string::npos);
+  ASSERT_NE(end, std::string::npos);
+  c::ToolInterpreter parser(format, Request(), Limits());
+  Output out;
+  ASSERT_TRUE(parser.Push(
+      std::string_view(rendered->text).substr(start, end - start + format.block_end.size()),
+      out.Sink()));
+  ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+  ASSERT_EQ(out.calls.size(), 2U);
+  EXPECT_EQ(out.calls[0].input_json, R"({"s":"first"})");
+  EXPECT_EQ(out.calls[1].input_json, R"({"n":12})");
+}
 TEST(ToolCalls, DsmlDeclaresExplicitStringAndJsonEncodings) {
   const std::string text =
       "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"lookup\">\n"

@@ -514,34 +514,23 @@ bool TailIgnored(const spec::Mapping& table, std::string_view name, std::uint32_
 // source-prefix-stripped spelling.
 bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint32_t layers,
                    std::uint32_t trailing = 0, std::uint32_t layer_base = 0) {
-  // A trailing layer the stage does not hold (spec::Mapping::trailing_layers_key):
-  // every tensor under `blk.<n>.` with layers <= n < layers + trailing; one beyond
-  // them is no layer of the source's own count and stays unmapped (refused).
-  if (!table.trailing_layers_key.empty() && name.starts_with("blk.")) {
-    const auto dot = name.find('.', 4);
-    if (dot != std::string_view::npos && dot + 1 < name.size()) {
-      const auto digits = name.substr(4, dot - 4);
-      std::uint32_t value = 0;
-      const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-      if (!digits.empty() && parsed.ec == std::errc{} &&
-          parsed.ptr == digits.data() + digits.size() && (digits.size() == 1 || digits[0] != '0') &&
-          value >= layers && value - layers < trailing)
-        return true;
-    }
-  }
-  // A trunk layer before a trailing stage's own layers (spec::Mapping::source_layers_key):
-  // when a single GGUF holds both the trunk (`blk.0 .. blk.<layer_base - 1>`) and its
-  // trailing NextN block(s), importing the trailing stage ignores only the trunk blocks.
-  if (!table.source_layers_key.empty() && layer_base > 0 && name.starts_with("blk.")) {
-    const auto dot = name.find('.', 4);
-    if (dot != std::string_view::npos && dot + 1 < name.size()) {
-      const auto digits = name.substr(4, dot - 4);
-      std::uint32_t value = 0;
-      const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-      if (!digits.empty() && parsed.ec == std::errc{} &&
-          parsed.ptr == digits.data() + digits.size() && (digits.size() == 1 || digits[0] != '0') &&
-          value < layer_base)
-        return true;
+  // NextN layers are disjoint from their trunk. Accept only canonical
+  // decimal layer numbers within the declared source range.
+  if (trailing || layer_base) {
+    auto local = spec::StripSourceTensorPrefix(table, name);
+    const std::string_view prefix = table.containers.front() == "gguf" ? "blk." : "model.layers.";
+    if (local.starts_with(prefix)) {
+      local.remove_prefix(prefix.size());
+      const auto dot = local.find('.');
+      if (dot != std::string_view::npos && dot != 0 && dot + 1 < local.size() &&
+          (dot == 1 || local.front() != '0')) {
+        std::uint32_t n = 0;
+        const auto digits = local.substr(0, dot);
+        const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), n);
+        if (result.ec == std::errc{} && result.ptr == digits.data() + digits.size() &&
+            (n < layer_base || (n >= layers && n - layers < trailing)))
+          return true;
+      }
     }
   }
   const auto stripped = spec::StripSourceTensorPrefix(table, name);
@@ -898,6 +887,7 @@ struct AssemblyInventory {
 std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
                                                  const spec::Mapping& table, std::uint32_t layers,
                                                  std::uint32_t trailing, std::uint32_t ignored_tail,
+                                                 std::uint32_t layer_base,
                                                  const TensorAssembly* selection = nullptr) {
   // NOLINTBEGIN(readability-redundant-member-init)
   struct Group {
@@ -909,9 +899,6 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
   std::map<std::string, Group, std::less<>> groups;
   AssemblyInventory inventory;
   inventory.dispositions.resize(source.tensors.size());
-  // A stage of trailing source layers (spec::Mapping::source_layers_key) is
-  // never an indexed source: Bound refuses the pair, so names here are the
-  // stage's own (no layer base).
   for (std::uint32_t ti = 0; ti < source.tensors.size(); ++ti) {
     const auto& tensor = source.tensors[ti];
     if (selection && std::ranges::any_of(selection->parts, [&](const auto& part) {
@@ -926,8 +913,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       inventory.dispositions[ti] = {SourceDispositionKind::kSemantic, 1};
       continue;
     }
-    auto name = TensorName(table, source.container, tensor.name, layers, tensor.part);
-    if ((!name && IgnoredTensor(table, tensor.name, layers, trailing)) ||
+    auto name =
+        TensorName(table, source.container, tensor.name, layers, tensor.part, true, layer_base);
+    if ((!name && IgnoredTensor(table, tensor.name, layers, trailing, layer_base)) ||
         TailIgnored(table, tensor.name, layers, ignored_tail)) {
       inventory.dispositions[ti] = {SourceDispositionKind::kAuxiliary, 1};
       continue;
@@ -1564,9 +1552,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
           *integer > 0)
         source_layers = static_cast<std::uint64_t>(*integer);
       if (!m.trailing_layers_key.empty() &&
-          spec::MatchesCanonicalKey(m, m.trailing_layers_key, key->canonical) && integer &&
-          *integer >= 0)
+          spec::MatchesCanonicalKey(m, m.trailing_layers_key, key->canonical)) {
+        if (!integer || *integer < 0) return Bad("invalid NextN layer count");
         trailing_layers = static_cast<std::uint64_t>(*integer);
+      }
       if (!m.trailing_ignored_key.empty() &&
           spec::MatchesCanonicalKey(m, m.trailing_ignored_key, key->canonical) && integer &&
           *integer >= 0)
@@ -1770,10 +1759,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     if (layers > kLayerLimit || trailing_layers > kLayerLimit)
       return Bad("source layer count or width is outside component bounds", ItemKind::kNone,
                  kNoItem, Rule::kBounds);
-    if (trailing_layers >= layers)
+    const bool gguf = s.container == "gguf";
+    if (gguf && trailing_layers >= layers)
       return Bad("source trailing layers leave the stage no layer", ItemKind::kNone, kNoItem,
                  Rule::kBounds);
-    layers -= trailing_layers;
+    if (gguf) layers -= trailing_layers;
     // A trailing layer is left out as a NextN (MTP) block only when it is
     // one: it holds a tensor of llama.cpp's NextN head (LLM_TENSOR_NEXTN_
     // EH_PROJ, ENORM, HNORM). Otherwise the count would drop a trunk layer.
@@ -1782,8 +1772,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     std::vector<bool> marked(static_cast<std::size_t>(trailing_layers), false);
     for (const Tensor& tensor : s.tensors) {
       auto name = spec::StripSourceTensorPrefix(t, tensor.name);
-      if (!name.starts_with("blk.")) continue;
-      name.remove_prefix(4);
+      const std::string_view prefix = gguf ? "blk." : "model.layers.";
+      if (!name.starts_with(prefix)) continue;
+      name.remove_prefix(prefix.size());
       const auto dot = name.find('.');
       if (dot == std::string_view::npos || dot == 0) continue;
       std::uint64_t n = 0;
@@ -1794,8 +1785,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         continue;
       // NOLINTEND(bugprone-suspicious-stringview-data-usage)
       const auto rest = name.substr(dot + 1);
-      if (rest.starts_with("nextn.eh_proj.") || rest.starts_with("nextn.enorm.") ||
-          rest.starts_with("nextn.hnorm.") || rest.starts_with("nextn.hc_head_"))
+      if ((!gguf && rest == "eh_proj.weight") || rest.starts_with("nextn.eh_proj.") ||
+          rest.starts_with("nextn.enorm.") || rest.starts_with("nextn.hnorm.") ||
+          rest.starts_with("nextn.hc_head_"))
         marked[static_cast<std::size_t>(n - layers)] = true;
     }
     if (std::ranges::find(marked, false) != marked.end())
@@ -1835,10 +1827,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   // trunk): its total states them, and names them past the trunk's.
   std::uint64_t layer_base = 0;
   if (!m.source_layers_key.empty()) {
-    if (source_layers < layers || source_layers > kLayerLimit || IndexedSource(s, t))
+    if (!source_layers || source_layers > kLayerLimit ||
+        (s.container == "gguf" ? source_layers < layers : source_layers > kLayerLimit - layers))
       return Bad("source layer total does not hold the stage's trailing layers", ItemKind::kNone,
                  kNoItem, Rule::kBounds);
-    layer_base = source_layers - layers;
+    layer_base = s.container == "gguf" ? source_layers - layers : source_layers;
   }
   std::size_t list_elements = 0;
   for (const auto& rule : t.lists) {
@@ -2584,7 +2577,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   std::optional<AssemblyInventory> assembled;
   if (IndexedSource(input, table)) {
     auto inventory = Assemble(input, table, cost->layers, cost->trailing, cost->ignored_tail,
-                              selected_output ? &*selected_output : nullptr);
+                              cost->layer_base, selected_output ? &*selected_output : nullptr);
     if (!inventory) return std::unexpected(inventory.error());
     assembled = std::move(*inventory);
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));

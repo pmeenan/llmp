@@ -31,6 +31,8 @@ enum class VideoText : std::uint8_t {
   // "<t.t seconds>" before each temporal pair's wrap, where t is the mean
   // timestamp (in seconds) of the pair's first and last frames.
   kSeconds,
+  // Timestamp of the first frame in each temporal patch, after its image.
+  kSecondsAfter,
 };
 
 // A model's video recipe (VisionContract::video).
@@ -50,6 +52,7 @@ struct VideoFrameSpec {
   // Extra begin/end wrap around the whole video's timestamped spans
   // (Qwen3VLProcessor's chat_template + replace_video_token).
   bool wrap_outer = false;
+  ResizePad pad = ResizePad::kNone;
   // Served only once the model's video path has passed its reply-score gate
   // (G4, docs/experiments/m35-p5-video/bounds-g4.json). Set by the runtime
   // from the encoder's recipe family, never by the artifact (so that
@@ -76,6 +79,10 @@ std::expected<FittedSize, std::string> AspectPreservingCellSize(std::uint32_t wi
                                                                 std::uint32_t height,
                                                                 std::uint32_t align,
                                                                 std::uint32_t cells);
+
+// Per-frame bounds for a clip padded to whole temporal patches.
+std::expected<ImageInputSpec, std::string> PaddedFrameInput(const VideoFrameSpec& spec,
+                                                            std::uint32_t count);
 
 // Qwen3VLVideoProcessor's smart_resize with cap_pixels_per_frame=True:
 // per-frame pixel budget capped at min(cells * align^2, max_pixels / n) and

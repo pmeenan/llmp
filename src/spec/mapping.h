@@ -833,7 +833,8 @@ struct Mapping {
   // Container metadata may nest the same semantic dialect (HF text_config).
   std::string_view source_key_prefix{};
   std::string_view layer_count_key{};
-  // Optional: the source's total layer count, of which the stage's layers
+  // Optional: HF counts trunk layers only, so the first NextN layer uses
+  // that source index. GGUF states a total layer count, of which the stage's layers
   // (layer_count_key's) are the last, each named by its source index: a
   // GGUF's MTP heads, stored after its trunk (llama.cpp's `blk.<n_layer + i>`
   // with `nextn_predict_layers` of them). The importer names them from 0
@@ -844,6 +845,8 @@ struct Mapping {
   // head after the trunk: llama.cpp's `nextn_predict_layers`). The stage's
   // layers are the total less this count; a source layer `blk.<n>` at or past
   // them is not the stage's and is left out (another stage's, or none).
+  // In HF sources layer_count_key counts the trunk alone; trailing
+  // model.layers.<n> blocks follow it without reducing the count.
   std::string_view trailing_layers_key{};
   std::string_view context_key{};
   std::string_view softcap_key{};

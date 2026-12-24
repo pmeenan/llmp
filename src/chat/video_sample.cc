@@ -41,6 +41,21 @@ std::vector<std::uint64_t> LinspaceFrameIndices(std::uint64_t total, std::uint32
   return out;
 }
 
+std::expected<ImageInputSpec, std::string> PaddedFrameInput(const VideoFrameSpec& spec,
+                                                            std::uint32_t count) {
+  const auto temporal = std::max(1U, spec.temporal_patch);
+  const auto frames =
+      ((std::uint64_t{std::max(count, temporal)} + temporal - 1) / temporal) * temporal;
+  auto cap = spec.max_pixels ? spec.max_pixels / frames : spec.max_frame_pixels;
+  if (spec.max_frame_pixels) cap = std::min(cap, spec.max_frame_pixels);
+  if (spec.align == 0 ||
+      ((spec.max_pixels || spec.max_frame_pixels) && cap < std::uint64_t{spec.align} * spec.align))
+    return std::unexpected("video exceeds its pixel budget");
+  return ImageInputSpec{.pad = spec.pad,
+                        .align = spec.align,
+                        .min_pixels = spec.min_pixels / frames + (spec.min_pixels % frames != 0),
+                        .max_pixels = cap};
+}
 std::expected<FittedSize, std::string> SmartResizeVideo(std::uint32_t num_frames,
                                                         std::uint32_t width, std::uint32_t height,
                                                         const VideoFrameSpec& spec) {
@@ -51,6 +66,11 @@ std::expected<FittedSize, std::string> SmartResizeVideo(std::uint32_t num_frames
   const std::uint32_t n = std::max(num_frames, temporal);
   double h = static_cast<double>(height);
   double w = static_cast<double>(width);
+  if (spec.pad == ResizePad::kBottomRight) {
+    auto input = PaddedFrameInput(spec, n);
+    if (!input) return std::unexpected(input.error());
+    return FitSizeOf(width, height, *input);
+  }
   if (h < factor || w < factor) {
     const double scale = std::max(static_cast<double>(factor) / h, static_cast<double>(factor) / w);
     h = std::floor(h * scale);
@@ -163,7 +183,9 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
                                                       std::uint32_t width, std::uint32_t height,
                                                       std::uint64_t total, double fps,
                                                       std::uint32_t most_frames) {
-  if (spec.frames == 0 || (spec.text != VideoText::kMmSs && spec.text != VideoText::kSeconds))
+  const bool after = spec.text == VideoText::kSecondsAfter;
+  if (spec.frames == 0 ||
+      (!after && spec.text != VideoText::kMmSs && spec.text != VideoText::kSeconds))
     return std::unexpected("this model takes no video");
   if (total == 0) return std::unexpected("the video holds no frames");
   if (!(fps > 0) || !std::isfinite(fps)) return std::unexpected("the video states no frame rate");
@@ -171,7 +193,7 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
   // least 1 / INT_MAX, so FFmpeg's never come near).
   if (!(static_cast<double>(total) / fps < 9.0e18))
     return std::unexpected("the video's duration passes its timestamps' range");
-  if (spec.text == VideoText::kSeconds) {
+  if (after || spec.text == VideoText::kSeconds) {
     const std::uint32_t temporal = std::max<std::uint32_t>(1, spec.temporal_patch);
     const double target_fps = spec.fps > 0.0 ? spec.fps : 2.0;
     const double raw = (static_cast<double>(total) / fps) * target_fps;
@@ -186,7 +208,17 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
     auto size = SmartResizeVideo(static_cast<std::uint32_t>(n), width, height, spec);
     if (!size) return std::unexpected(size.error());
     VideoSampling out;
-    out.indices = LinspaceFrameIndices(total, static_cast<std::uint32_t>(n));
+    if (after) {
+      // The GLM processor floors the evenly spaced indices.
+      out.indices.reserve(n);
+      for (std::uint64_t i = 0; i < n; ++i)
+        out.indices.push_back(
+            n == 1 ? 0
+                   : static_cast<std::uint64_t>((static_cast<unsigned __int128>(i) * (total - 1)) /
+                                                (n - 1)));
+    } else {
+      out.indices = LinspaceFrameIndices(total, static_cast<std::uint32_t>(n));
+    }
     out.sampled_frames = static_cast<std::uint32_t>(out.indices.size());
     out.temporal_patch = temporal;
     while (out.indices.size() % temporal != 0) out.indices.push_back(out.indices.back());
@@ -197,7 +229,9 @@ std::expected<VideoSampling, std::string> SampleVideo(const VideoFrameSpec& spec
     for (std::size_t s = 0; s < spans; ++s) {
       const std::uint64_t first = out.indices[s * temporal];
       const std::uint64_t last = out.indices[(s * temporal) + temporal - 1];
-      out.prefix.push_back(SecondsText(first, last, fps));
+      out.prefix.push_back(
+          after ? std::format("{:.1f} seconds", std::floor(static_cast<double>(first) / fps))
+                : SecondsText(first, last, fps));
     }
     return out;
   }

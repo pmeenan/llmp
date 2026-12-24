@@ -87,6 +87,57 @@ TEST(VideoSample, RatesWithoutTimestampsAreRefused) {
   EXPECT_TRUE(chat::SampleVideo(spec, 320, 240, 50, 1.0 / 2147483647.0).has_value());
 }
 
+TEST(VideoSample, GlmTemporalPairsHaveTrailingSeconds) {
+  constexpr chat::VideoFrameSpec spec{.frames = 2048,
+                                      .cells = 240000,
+                                      .align = 28,
+                                      .text = chat::VideoText::kSecondsAfter,
+                                      .fps = 2.0,
+                                      .min_frames = 2,
+                                      .temporal_patch = 2,
+                                      .min_pixels = 25088,
+                                      .max_pixels = 376320000,
+                                      .max_frame_pixels = 6272000,
+                                      .wrap_outer = true,
+                                      .pad = chat::ResizePad::kBottomRight};
+  auto sample = chat::SampleVideo(spec, 448, 448, 10, 4.0);
+  ASSERT_TRUE(sample) << sample.error();
+  EXPECT_EQ(sample->indices, (std::vector<std::uint64_t>{0, 2, 4, 6, 9, 9}));
+  EXPECT_EQ(sample->prefix,
+            (std::vector<std::string>{"0.0 seconds", "1.0 seconds", "2.0 seconds"}));
+  EXPECT_EQ(sample->rows, 256U);
+  auto odd = chat::SampleVideo(spec, 448, 40, 5, 2.0);
+  ASSERT_TRUE(odd);
+  EXPECT_EQ(odd->indices, (std::vector<std::uint64_t>{0, 1, 2, 3, 4, 4}));
+  EXPECT_EQ(odd->frame.width, 448U);
+  EXPECT_EQ(odd->frame.height, 56U);
+  auto tight = spec;
+  tight.max_pixels = 5 * 448 * 448;
+  auto bounded = chat::SampleVideo(tight, 448, 448, 5, 2.0);
+  ASSERT_TRUE(bounded);
+  EXPECT_EQ(bounded->frame.width, 392U);
+  EXPECT_EQ(bounded->frame.height, 392U);
+}
+
+TEST(VideoSample, GlmImageAndFramePadRightAndBottom) {
+  chat::ImageInputSpec input{.pad = chat::ResizePad::kBottomRight,
+                             .align = 28,
+                             .min_pixels = 12544,
+                             .max_pixels = 6272000};
+  for (auto width : {447U, 448U}) {
+    chat::RgbImage source{
+        .width = width, .height = 40, .rgb = std::vector<std::uint8_t>(width * 40 * 3, 255)};
+    auto image = chat::FitImage(source, input);
+    ASSERT_TRUE(image);
+    ASSERT_EQ(image->width, 448U);
+    ASSERT_EQ(image->height, 56U);
+    EXPECT_EQ(image->rgb.front(), 255);
+    EXPECT_EQ(image->rgb[(39 * 448 + width - 1) * 3], 255);
+    EXPECT_EQ(image->rgb[(39 * 448 + width) * 3], 0);
+    EXPECT_EQ(image->rgb[40 * 448 * 3], 0);
+  }
+}
+
 TEST(VideoSample, Qwen3VlSamplingAndTimestampsMatchProcessor) {
   // Qwen3VLVideoProcessor defaults for Qwen3.8-27B: 2 fps, min 4, max 768,
   // temporal_patch 2, align 32, cells 768, min_pixels 4096, max_pixels 25165824.

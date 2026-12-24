@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 #include "spec/mapping.h"
 #include "spec/mappings/names.h"
@@ -75,9 +76,16 @@ constexpr std::array kGlm5Tensors = {
     Plain("blk.{layer}.hc_attn_base.weight", "attn_mix", "base"),
     Plain("blk.{layer}.hc_attn_scale.weight", "attn_mix", "scale"),
     Plain(names::kAttnNorm.gguf, "attn_mix", "post_norm"),
-    // 'k' attention (KDA with fused qkv_proj and conv1d)
-    Plain("blk.{layer}.attn_qkv.weight", "kda_attn", "qkv", "k"),
-    Plain("blk.{layer}.ssm_conv1d.weight", "kda_attn", "conv", "k"),
+    // KDA checkpoints use either separate projections and convolutions or a fused pair.
+    Plain("blk.{layer}.attn_q.weight", "kda_attn", "q", "k", true),
+    Plain("blk.{layer}.attn_q_conv.weight", "kda_attn", "q_conv", "k", true),
+    Plain("blk.{layer}.attn_k.weight", "kda_attn", "k", "k", true),
+    Plain("blk.{layer}.attn_k_conv.weight", "kda_attn", "k_conv", "k", true),
+    Plain("blk.{layer}.attn_v.weight", "kda_attn", "v", "k", true),
+    Plain("blk.{layer}.attn_v_conv.weight", "kda_attn", "v_conv", "k", true),
+
+    Plain("blk.{layer}.attn_qkv.weight", "kda_attn", "qkv", "k", true),
+    Plain("blk.{layer}.ssm_conv1d.weight", "kda_attn", "conv", "k", true),
     Plain("blk.{layer}.ssm_f_a.weight", "kda_attn", "f_a", "k"),
     Plain("blk.{layer}.ssm_f_b.weight", "kda_attn", "f_b", "k"),
     Plain("blk.{layer}.ssm_dt.bias", "kda_attn", "dt_bias", "k"),
@@ -114,9 +122,13 @@ constexpr std::array kGlm5Tensors = {
     // moe_ffn (sparse MoE layers)
     Plain(names::kFfnGateInp.gguf, "moe_ffn", "router"),
     Plain("blk.{layer}.exp_probs_b.bias", "moe_ffn", "router_bias"),
-    Experts(names::kFfnGateExps.gguf, "moe_ffn", "gate_experts"),
-    Experts(names::kFfnUpExps.gguf, "moe_ffn", "up_experts"),
+    Experts(names::kFfnGateUpExpsFused.gguf, "moe_ffn", "gate_up_experts", {}, true),
+    Experts(names::kFfnGateExps.gguf, "moe_ffn", "gate_experts", {}, true),
+    Experts(names::kFfnUpExps.gguf, "moe_ffn", "up_experts", {}, true),
     Experts(names::kFfnDownExps.gguf, "moe_ffn", "down_experts"),
+    Plain("blk.{layer}.ffn_gate_exps.weight_scale_2", "moe_ffn", "gate_scale", {}, true),
+    Plain("blk.{layer}.ffn_up_exps.weight_scale_2", "moe_ffn", "up_scale", {}, true),
+    Plain("blk.{layer}.ffn_down_exps.weight_scale_2", "moe_ffn", "down_scale", {}, true),
     Plain(names::kFfnGateShexp.gguf, "moe_ffn", "gate"),
     Plain(names::kFfnUpShexp.gguf, "moe_ffn", "up"),
     Plain(names::kFfnDownShexp.gguf, "moe_ffn", "down"),
@@ -163,7 +175,8 @@ constexpr std::array kGlm5Params = {
               .type = kBool,
               .value = {.flag = true},
               .unless_fold = "ssm.a_neg_exp"},
-    Flag("kda_attn", "fused_qkv", true, "k"),
+    FromTensor("kda_attn", "fused_qkv", "blk.{layer}.attn_qkv.weight", "k"),
+    Flag("kda_attn", "fused_qkv", false, "k"),
     FromKey("kda_attn", "gate_lower_bound", "kda.gate_lower_bound", kReal, Transform::kNone, "k"),
     // mla_attn (DSA)
     Name("mla_attn", "placement", "none", "m"),
@@ -204,6 +217,13 @@ constexpr std::array kGlm5Params = {
     FromKey("moe_ffn", "route_scale", "expert_weights_scale", kReal),
     Flag("moe_ffn", "router_bias", true),
     Flag("moe_ffn", "router_f32", true),
+    FromTensor("moe_ffn", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
+    Flag("moe_ffn", "gate_scale", false),
+    FromTensor("moe_ffn", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
+    Flag("moe_ffn", "up_scale", false),
+    FromTensor("moe_ffn", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
+    Flag("moe_ffn", "down_scale", false),
+    FromTensor("moe_ffn", "stacked", names::kFfnGateUpExpsFused.gguf),
     Flag("moe_ffn", "stacked", false),
     FromKey("moe_ffn", "limit", "swiglu_limit", kReal),
     FromKey("moe_ffn", "shared_limit", "swiglu_limit", kReal),
@@ -221,6 +241,12 @@ constexpr auto kGlm5HfTensors = Aliases(
     TensorAlias{"model.layers.{layer}.hc_ffn_base", "blk.{layer}.hc_ffn_base.weight"},
     TensorAlias{"model.layers.{layer}.hc_ffn_scale", "blk.{layer}.hc_ffn_scale.weight"},
     // KDA
+    TensorAlias{"model.layers.{layer}.self_attn.q_proj.weight", "blk.{layer}.attn_q.weight"},
+    TensorAlias{"model.layers.{layer}.self_attn.q_conv1d.weight", "blk.{layer}.attn_q_conv.weight"},
+    TensorAlias{"model.layers.{layer}.self_attn.k_proj.weight", "blk.{layer}.attn_k.weight"},
+    TensorAlias{"model.layers.{layer}.self_attn.k_conv1d.weight", "blk.{layer}.attn_k_conv.weight"},
+    TensorAlias{"model.layers.{layer}.self_attn.v_proj.weight", "blk.{layer}.attn_v.weight"},
+    TensorAlias{"model.layers.{layer}.self_attn.v_conv1d.weight", "blk.{layer}.attn_v_conv.weight"},
     TensorAlias{"model.layers.{layer}.self_attn.qkv_proj.weight", "blk.{layer}.attn_qkv.weight"},
     TensorAlias{"model.layers.{layer}.self_attn.conv1d.weight", "blk.{layer}.ssm_conv1d.weight"},
     TensorAlias{"model.layers.{layer}.self_attn.f_a_proj.weight", "blk.{layer}.ssm_f_a.weight"},
@@ -340,17 +366,46 @@ constexpr std::array<std::string_view, 1> kGlm5IgnoredPrefixes{"model.visual."};
 // Quantized matrices that an EXL3 checkpoint may store as trellis parts
 // (.trellis, .suh, .svh, .mul1/.mcg).
 constexpr std::array kGlm5MatrixParts{
-    TensorPartOverride{"kda_attn", "qkv"},         TensorPartOverride{"kda_attn", "output"},
-    TensorPartOverride{"mla_attn", "q_a"},         TensorPartOverride{"mla_attn", "q_b"},
-    TensorPartOverride{"mla_attn", "kv_a"},        TensorPartOverride{"mla_attn", "output"},
-    TensorPartOverride{"mla_attn", "idx_q"},       TensorPartOverride{"dense_ffn", "gate"},
-    TensorPartOverride{"dense_ffn", "up"},         TensorPartOverride{"dense_ffn", "down"},
-    TensorPartOverride{"moe_ffn", "gate_experts"}, TensorPartOverride{"moe_ffn", "up_experts"},
-    TensorPartOverride{"moe_ffn", "down_experts"}, TensorPartOverride{"moe_ffn", "gate"},
-    TensorPartOverride{"moe_ffn", "up"},           TensorPartOverride{"moe_ffn", "down"},
+    TensorPartOverride{"moe_ffn", "gate_up_experts"},
+    TensorPartOverride{"kda_attn", "q"},
+    TensorPartOverride{"kda_attn", "k"},
+    TensorPartOverride{"kda_attn", "v"},
+    TensorPartOverride{"kda_attn", "f_a"},
+    TensorPartOverride{"kda_attn", "f_b"},
+    TensorPartOverride{"kda_attn", "beta"},
+    TensorPartOverride{"kda_attn", "g_a"},
+    TensorPartOverride{"kda_attn", "g_b"},
+    TensorPartOverride{"mla_attn", "kv_b"},
+    TensorPartOverride{"mla_attn", "idx_k"},
+    TensorPartOverride{"mla_attn", "idx_weights"},
+
+    TensorPartOverride{"kda_attn", "qkv"},
+    TensorPartOverride{"kda_attn", "output"},
+    TensorPartOverride{"mla_attn", "q_a"},
+    TensorPartOverride{"mla_attn", "q_b"},
+    TensorPartOverride{"mla_attn", "kv_a"},
+    TensorPartOverride{"mla_attn", "output"},
+    TensorPartOverride{"mla_attn", "idx_q"},
+    TensorPartOverride{"dense_ffn", "gate"},
+    TensorPartOverride{"dense_ffn", "up"},
+    TensorPartOverride{"dense_ffn", "down"},
+    TensorPartOverride{"moe_ffn", "gate_experts"},
+    TensorPartOverride{"moe_ffn", "up_experts"},
+    TensorPartOverride{"moe_ffn", "down_experts"},
+    TensorPartOverride{"moe_ffn", "gate"},
+    TensorPartOverride{"moe_ffn", "up"},
+    TensorPartOverride{"moe_ffn", "down"},
     TensorPartOverride{"output", "weight"},
 };
 
+constexpr std::array<std::string_view, 6> kActivationScales{
+    "model.layers.{layer}.mlp.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.down_proj.input_scale",
+    "model.layers.{layer}.mlp.up_proj.input_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.down_proj.input_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.up_proj.input_scale",
+};
 constexpr std::array kGlm5HfExtras{
     Require("hidden_act", "silu", true),
     Require("scoring_func", "sigmoid", true),
@@ -359,7 +414,6 @@ constexpr std::array kGlm5HfExtras{
     RequireInt("n_group", 1, true),
     RequireInt("topk_group", 1, true),
     RequireInt("n_shared_experts", 1, true),
-    RequireInt("num_nextn_predict_layers", 0, true),
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{
         .key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
@@ -384,6 +438,21 @@ constexpr auto kGlm5BaseAuxiliary = [] {
 constexpr auto kGlm5HfAuxiliary = Concat(
     kGlm5BaseAuxiliary,
     std::array{
+        AuxiliaryNamespace{"linear_conv_kernel_dim", "duplicate of linear_attn_config"},
+        AuxiliaryNamespace{"linear_head_dim", "duplicate of linear_attn_config"},
+        AuxiliaryNamespace{"linear_lower_bound", "duplicate of linear_attn_config"},
+        AuxiliaryNamespace{"linear_num_heads", "duplicate of linear_attn_config"},
+        AuxiliaryNamespace{"base_model_ep_plan.", "transformers export metadata"},
+        AuxiliaryNamespace{"base_model_ep_plan", "transformers export metadata"},
+        AuxiliaryNamespace{"chunk_size_feed_forward", "transformers export metadata"},
+        AuxiliaryNamespace{"id2label.", "transformers export metadata"},
+        AuxiliaryNamespace{"label2id.", "transformers export metadata"},
+        AuxiliaryNamespace{"is_encoder_decoder", "transformers export metadata"},
+        AuxiliaryNamespace{"output_attentions", "transformers export metadata"},
+        AuxiliaryNamespace{"output_hidden_states", "transformers export metadata"},
+        AuxiliaryNamespace{"problem_type", "transformers export metadata"},
+        AuxiliaryNamespace{"return_dict", "transformers export metadata"},
+        AuxiliaryNamespace{"_name_or_path", "transformers export metadata"},
         AuxiliaryNamespace{"quantization_config.", "checkpoint quantization metadata"},
         AuxiliaryNamespace{"vision_config.", "vision tower outside this text-only import"},
         AuxiliaryNamespace{"image_token_id", "vision token outside this text-only import"},
@@ -414,7 +483,7 @@ constexpr auto kGlm5HfAuxiliary = Concat(
         AuxiliaryNamespace{"text_config.indexer_rope_interleave",
                            "unused when qk_rope_head_dim is 0"},
         AuxiliaryNamespace{"text_config.index_share_for_mtp_iteration",
-                           "MTP-only flag (num_nextn_predict_layers is 0)"},
+                           "index sharing during MTP iteration"},
         AuxiliaryNamespace{"text_config.indexer_types", "all DSA layers use full indexer"},
         AuxiliaryNamespace{"text_config.mlp_layer_types",
                            "redundant with first_k_dense_replace leading dense layers"},
@@ -443,6 +512,7 @@ constexpr SourceDialect Glm5Dialect(std::string_view architecture, std::string_v
       .tensor_aliases = kGlm5HfTensors,
       .key_aliases = kGlm5HfKeys,
       .auxiliary = kGlm5HfAuxiliary,
+      .ignored_tensors = kActivationScales,
       .ignored_tensor_prefixes = kGlm5IgnoredPrefixes,
   };
 }
@@ -473,6 +543,7 @@ constexpr Mapping kGlm5NextMapping = {
     .version = 1,
     .pipeline = PipelineKind::kLlm,
     .layer_count_key = "block_count",
+    .trailing_layers_key = "num_nextn_predict_layers",
     .layer_types = "km",
     .layer_type_key = "layer_types",
     .layer_type_codes = kGlm5LayerCodes,
@@ -486,8 +557,152 @@ constexpr Mapping kGlm5NextMapping = {
     .dialects = kGlm5Dialects,
 };
 
+// NextN uses the same sparse attention and expert projections as the trunk,
+// with ordinary pre-norm residuals and one stream after the target's collapse.
+template <const auto& Rules, auto Keep>
+consteval auto SelectRules() {
+  constexpr auto count = [] {
+    std::size_t n = 0;
+    for (const auto& r : Rules)
+      if (Keep(r)) ++n;
+    return n;
+  }();
+  std::array<typename std::remove_cvref_t<decltype(Rules)>::value_type, count> out{};
+  std::size_t i = 0;
+  for (const auto& r : Rules)
+    if (Keep(r)) out[i++] = r;
+  return out;
+}
+constexpr auto kBlockRule = [](const auto& r) {
+  return r.slot == "mla_attn" || r.slot == "moe_ffn";
+};
+constexpr std::array kMtpSlots{
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.mtp"},
+    SlotRule{.slot = "mla_attn", .site = Site::kLayer, .kind = "attention.mla"},
+    SlotRule{.slot = "moe_ffn", .site = Site::kLayer, .kind = "ffn.moe"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"}};
+constexpr auto kMtpTensors = [] {
+  auto rules = SelectRules<kGlm5Tensors, kBlockRule>();
+  for (auto& r : rules) {
+    for (const auto& part : kGlm5MatrixParts)
+      if (part.slot == r.slot && part.role == r.role) r.any_part = true;
+  }
+  return Concat(rules, std::array{TensorRule{.pattern = names::kTokenEmbd.gguf,
+                                             .slot = "embedding",
+                                             .role = "table",
+                                             .target = true},
+                                  Plain("enorm.weight", "embedding", "norm_embd"),
+                                  Plain("hnorm.weight", "embedding", "norm_hidden"),
+                                  TensorRule{.pattern = "eh_proj.weight",
+                                             .slot = "embedding",
+                                             .role = "fc",
+                                             .any_part = true},
+                                  Plain(names::kAttnNorm.gguf, "mla_attn", "norm"),
+                                  Plain(names::kFfnNorm.gguf, "moe_ffn", "norm"),
+                                  Plain("shared_head.norm.weight", "final_norm", "weight"),
+                                  TensorRule{.pattern = names::kOutput.gguf,
+                                             .slot = "output",
+                                             .role = "weight",
+                                             .target = true,
+                                             .any_part = true}});
+}();
+constexpr auto kMtpParams = Concat(
+    SelectRules<kGlm5Params,
+                [](const auto& r) { return kBlockRule(r) && r.param != "placement"; }>(),
+    std::array{FromKey(kStageSlot, "context", "context_length", kInt),
+               FromKey(kStreamSlot, "width", "embedding_length", kInt),
+               FromKey("embedding", "eps", "attention.layer_norm_rms_epsilon", kReal),
+               Name("embedding", "tap", "features"), Flag("embedding", "joined", true),
+               Name("mla_attn", "placement", "pre", "m"), Name("moe_ffn", "placement", "pre"),
+               FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+               Flag("final_norm", "features", true),
+               RequireInt("num_nextn_predict_layers", 1, false)});
+constexpr auto kMtpAliases =
+    Concat(SelectRules<kGlm5HfTensors,
+                       [](const auto& a) {
+                         for (const auto& r : kMtpTensors)
+                           if (!r.target && a.canonical == r.pattern) return true;
+                         return false;
+                       }>(),
+           std::array{TensorAlias{.source = "model.layers.{layer}.enorm.weight",
+                                  .canonical = "enorm.weight",
+                                  .stage_layer = true},
+                      TensorAlias{.source = "model.layers.{layer}.hnorm.weight",
+                                  .canonical = "hnorm.weight",
+                                  .stage_layer = true},
+                      TensorAlias{.source = "model.layers.{layer}.eh_proj.weight",
+                                  .canonical = "eh_proj.weight",
+                                  .stage_layer = true},
+                      TensorAlias{.source = "model.layers.{layer}.shared_head.norm.weight",
+                                  .canonical = "shared_head.norm.weight",
+                                  .stage_layer = true}});
+constexpr auto kMtpKeys = SelectRules<kGlm5HfKeys, [](const auto& a) {
+  if (a.canonical == "block_count") return true;
+  for (const auto& r : kMtpParams)
+    if (a.canonical == r.key) return true;
+  return false;
+}>();
+constexpr auto kMtpAux = Concat(
+    SelectRules<kGlm5HfAuxiliary,
+                [](const auto& a) {
+                  return a.equals_tensor.empty() &&
+                         !a.prefix.starts_with("text_config.linear_attn_config.");
+                }>(),
+    std::array{AuxiliaryNamespace{"text_config.linear_attn_config.", "KDA only in target"},
+               AuxiliaryNamespace{"text_config.vocab_size", "checked by target token embedding"},
+               AuxiliaryNamespace{"text_config.hc_mult", "target stream count"},
+               AuxiliaryNamespace{"text_config.hc_eps", "target stream mixing"},
+               AuxiliaryNamespace{"text_config.hc_sinkhorn_iters", "target stream mixing"},
+               AuxiliaryNamespace{"text_config.first_k_dense_replace", "target dense prefix"},
+               AuxiliaryNamespace{"text_config.intermediate_size", "target dense width"},
+               AuxiliaryNamespace{"text_config.layer_types", "target attention schedule"},
+               AuxiliaryNamespace{"text_config.mhc", "target residuals"},
+               AuxiliaryNamespace{"text_config.index_kpool_compress", "target indexer profile"},
+               AuxiliaryNamespace{"text_config.attention_bias", "target bias configuration"},
+               AuxiliaryNamespace{"text_config.tie_word_embeddings", "target head"},
+               AuxiliaryNamespace{"text_config.hidden_act", "target activation"},
+               AuxiliaryNamespace{"text_config.scoring_func", "target routing"},
+               AuxiliaryNamespace{"text_config.topk_method", "target routing"},
+               AuxiliaryNamespace{"text_config.moe_router_dtype", "target routing"},
+               AuxiliaryNamespace{"text_config.n_group", "target routing"},
+               AuxiliaryNamespace{"text_config.topk_group", "target routing"},
+               AuxiliaryNamespace{"text_config.n_shared_experts", "target routing"}});
+constexpr std::array<std::string_view, 4> kMtpIgnored{"model.visual.",
+                                                      "model.language_model.embed_tokens.",
+                                                      "model.language_model.norm.", "lm_head."};
+constexpr std::array<std::string_view, 1> kMtpSources{"glm5_next"};
+constexpr std::array kMtpReads{
+    ReadRule{.kind = ReadKind::kTap, .name = "features", .point = TapPoint::kPostFinalNorm}};
+constexpr DraftRecipe kMtpDraft{.shape = DraftRecipe::Shape::kMtp,
+                                .target_architecture = "glm5_next"};
+constexpr Mapping kGlm5MtpMapping{.architecture = "glm5_next_mtp",
+                                  .source_architectures = kMtpSources,
+                                  .version = 1,
+                                  .pipeline = PipelineKind::kLlm,
+                                  .key_prefix = "text_config",
+                                  .source_key_prefix = "text_config.",
+                                  .layer_count_key = "num_nextn_predict_layers",
+                                  .source_layers_key = "block_count",
+                                  .layer_types = "m",
+                                  .slots = kMtpSlots,
+                                  .tensors = kMtpTensors,
+                                  .params = kMtpParams,
+                                  .role = StageRole::kDrafter,
+                                  .stage = "mtp",
+                                  .reads = kMtpReads,
+                                  .policies = kDensePolicies,
+                                  .draft = &kMtpDraft,
+                                  .containers = kGlm5Containers,
+                                  .tensor_aliases = kMtpAliases,
+                                  .key_aliases = kMtpKeys,
+                                  .auxiliary = kMtpAux,
+                                  .extended_components = true,
+                                  .ignored_tensor_prefixes = kMtpIgnored};
+
 }  // namespace
 
+const Mapping& Glm5MtpMapping() { return kGlm5MtpMapping; }
 const Mapping& Glm5NextMapping() { return kGlm5NextMapping; }
 
 }  // namespace llmp::spec::mappings

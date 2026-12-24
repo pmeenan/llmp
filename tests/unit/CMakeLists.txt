@@ -2660,7 +2660,7 @@ llmp_gtest(import_test TEST_PREFIX unit.
 
 # The clip mapping on the archived Gemma 3 mmproj (slice P3a).
 add_executable(vision_mapping_test vision_mapping_test.cc)
-target_link_libraries(vision_mapping_test PRIVATE llmp_import llmp_components llmp_gguf llmp_spec llmp_test_expected
+target_link_libraries(vision_mapping_test PRIVATE llmp_reference_kernels llmp_import llmp_components llmp_gguf llmp_spec llmp_test_expected
                       llmp_json)
 llmp_gtest(vision_mapping_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 

@@ -400,6 +400,51 @@ constexpr Mapping kDsparkMapping{
     .extended_components = true,
 };
 
+// The 1214 GGUF stores a shifted HC drafter with a collapsed output,
+// sharing the target's embedding and output instead of storing its own.
+constexpr auto kDspark41GgufTensors = [] {
+  std::array<TensorRule, kDsparkTensors.size() - 3> rules{};
+  std::size_t i = 0;
+  for (auto rule : kDsparkTensors) {
+    if (rule.pattern.starts_with("output_hc_")) continue;
+    if (rule.target) {
+      rule.pattern = rule.slot == "embedding" ? "embed.weight" : "head.weight";
+      rule.any_part = true;
+    }
+    if (rule.pattern == "conf_proj.weight") rule = Plain("conf_proj.weight", "output", "conf_proj");
+    rules[i++] = rule;
+  }
+  return rules;
+}();
+constexpr auto kDspark41GgufParams = Concat(
+    kDsparkParams, std::array{
+                       FromKey("attn_mix", "shifted", "hyper_connection.single_pass", kBool),
+                       FromKey("ffn_mix", "shifted", "hyper_connection.single_pass", kBool),
+                       FromKey("output_mix", "shifted", "hyper_connection.single_pass", kBool),
+                       Flag("output_mix", "head_collapse", true),
+                       Flag("attention", "q_post_norm", false),
+                       FromKey("output", "confidence", "has_confidence_head", kBool),
+                   });
+constexpr std::array<std::string_view, 1> kDspark41Sources{"dflash"};
+constexpr std::array<std::string_view, 1> kGguf41Targets{"deepseek41"};
+constexpr DraftRecipe kDspark41GgufDraft{.shape = DraftRecipe::Shape::kBlock,
+                                         .depth_key = "dflash.block_size",
+                                         .fill_key = "tokenizer.ggml.mask_token_id",
+                                         .sample_from_anchor_key = "sample_from_anchor",
+                                         .target_architecture = "deepseek_v41",
+                                         .target_architectures = kGguf41Targets};
+constexpr auto kDspark41GgufMapping = [] {
+  auto m = kDsparkMapping;
+  m.architecture = "dspark_v41_gguf";
+  m.source_architectures = kDspark41Sources;
+  m.key_prefix = "dflash";
+  m.stage = "dspark_v41";
+  m.tensors = kDspark41GgufTensors;
+  m.params = kDspark41GgufParams;
+  m.draft = &kDspark41GgufDraft;
+  return m;
+}();
+
 #undef LLMP_DSV4_BLOCK_SLOTS
 #undef LLMP_DSV4_BLOCK_TENSORS
 #undef LLMP_DSV4_MOE_TENSORS
@@ -409,6 +454,7 @@ constexpr Mapping kDsparkMapping{
 }  // namespace
 
 const Mapping& Dsv4Mapping() { return kMapping; }
+const Mapping& Dspark41GgufMapping() { return kDspark41GgufMapping; }
 const Mapping& DsparkMapping() { return kDsparkMapping; }
 
 // ------------------------------------------------------------ deepseek_v41
@@ -524,6 +570,7 @@ constexpr std::array kDsv41Tensors = {
     Scales("layers.{layer}.attn.wo_b.scale", "attention", "out_b"),
     AnyPart("layers.{layer}.attn.compressor.wkv.weight", "attention", "comp_kv", "cy", true),
     AnyPart("layers.{layer}.attn.compressor.wgate.weight", "attention", "comp_gate", "c", true),
+    OptionalPlain("layers.{layer}.attn.compressor.ape", "attention", "comp_ape", "cy"),
     OptionalPlain("layers.{layer}.attn.compressor.norm.weight", "attention", "comp_norm", "cy"),
     AnyPart("layers.{layer}.attn.indexer.wq_b.weight", "attention", "idx_q", "cy", true),
     Scales("layers.{layer}.attn.indexer.wq_b.scale", "attention", "idx_q", "cy"),
@@ -627,6 +674,8 @@ constexpr std::array kDsv41Params = {
     Flag("attention", "q_post_norm", false),
     Flag("attention", "overlap", false, "cy"),
     Flag("attention", "no_ape", true, "cy"),
+    FromTensor("attention", "compressor_ape", "layers.{layer}.attn.compressor.ape", "cy"),
+    Flag("attention", "compressor_ape", false, "cy"),
     Flag("attention", "indexer_hadamard", false, "cy"),
     Int("attention", "ratio", 0, "w"),
     Int("attention", "ratio", 2, "c"),
@@ -851,6 +900,175 @@ constexpr Mapping kDsv41Mapping{
     .ignored_tensor_prefixes = kDsv41IgnoredPrefixes,
 };
 
+// The GGUF dialect carries the same CSA2 ownership and shifted HC math.
+// Keep one set of per-layer policies and translate only the source keys.
+constexpr auto kGguf41Slots = [] {
+  auto slots = kDsv41Slots;
+  for (auto& slot : slots)
+    if (slot.layers_key == "text_config.engram_layer_ids") slot.layers_key = "ple.layers";
+  return slots;
+}();
+constexpr auto kGguf41Params = [] {
+  auto rules = kDsv41Params;
+  for (auto& r : rules) {
+    if (r.tensor == "layers.{layer}.attn.compressor.ape")
+      r.tensor = "blk.{layer}.attn_compressor_ape.weight";
+    if (r.key.empty()) continue;
+    if (r.key == "text_config.swiglu_limit") {
+      r = PerLayer("moe", r.param, r.param == "limit" ? "swiglu_clamp_exp" : "swiglu_clamp_shexp",
+                   kReal);
+    } else if (r.key == "text_config.scoring_func")
+      r = RequireInt("expert_gating_func", 4, false);
+    else if (r.key == "text_config.max_position_embeddings")
+      r.key = "context_length";
+    else if (r.key == "text_config.hidden_size")
+      r.key = "embedding_length";
+    else if (r.key == "text_config.hc_mult")
+      r.key = "hyper_connection.count";
+    else if (r.key == "text_config.engram_max_ngram_size")
+      r.key = "ple.ngram_size";
+    else if (r.key == "text_config.engram_n_heads")
+      r.key = "ple.heads_per_ngram";
+    else if (r.key == "text_config.engram_head_dim")
+      r.key = "embedding_length_per_layer_input";
+    else if (r.key == "text_config.engram_pad_token_id")
+      r.key = "engram.pad_token_id";
+    else if (r.key == "text_config.rms_norm_eps")
+      r.key = "attention.layer_norm_rms_epsilon";
+    else if (r.key == "text_config.hc_eps")
+      r.key = "hyper_connection.epsilon";
+    else if (r.key == "text_config.hc_sinkhorn_iters")
+      r.key = "hyper_connection.sinkhorn_iterations";
+    else if (r.key == "text_config.num_attention_heads")
+      r.key = "attention.head_count";
+    else if (r.key == "text_config.head_dim")
+      r.key = "attention.key_length";
+    else if (r.key == "text_config.qk_rope_head_dim")
+      r.key = "rope.dimension_count";
+    else if (r.key == "text_config.q_lora_rank")
+      r.key = "attention.q_lora_rank";
+    else if (r.key == "text_config.o_lora_rank")
+      r.key = "attention.output_lora_rank";
+    else if (r.key == "text_config.o_groups")
+      r.key = "attention.output_group_count";
+    else if (r.key == "text_config.sliding_window")
+      r.key = "attention.sliding_window";
+    else if (r.key == "text_config.rope_theta")
+      r.key = "rope.freq_base";
+    else if (r.key == "text_config.compress_rope_theta")
+      r.key = "attention.compress_rope_freq_base";
+    else if (r.key == "text_config.rope_scaling.factor")
+      r.key = "rope.scaling.factor";
+    else if (r.key == "text_config.rope_scaling.original_max_position_embeddings")
+      r.key = "rope.scaling.original_context_length";
+    else if (r.key == "text_config.rope_scaling.beta_fast")
+      r.key = "rope.scaling.yarn_beta_fast";
+    else if (r.key == "text_config.rope_scaling.beta_slow")
+      r.key = "rope.scaling.yarn_beta_slow";
+    else if (r.key == "text_config.index_n_heads")
+      r.key = "attention.indexer.head_count";
+    else if (r.key == "text_config.index_head_dim")
+      r.key = "attention.indexer.key_length";
+    else if (r.key == "text_config.index_topk")
+      r.key = "attention.indexer.top_k";
+    else if (r.key == "text_config.candidate_source_layer_id")
+      r.key = "attention.indexer.candidate_source_layer";
+    else if (r.key == "text_config.candidate_topk_blocks")
+      r.key = "attention.indexer.candidate_top_k_blocks";
+    else if (r.key == "text_config.candidate_block_size")
+      r.key = "attention.indexer.candidate_block_size";
+    else if (r.key == "text_config.moe_intermediate_size")
+      r.key = "expert_feed_forward_length";
+    else if (r.key == "text_config.n_routed_experts")
+      r.key = "expert_count";
+    else if (r.key == "text_config.num_experts_per_tok")
+      r.key = "expert_used_count";
+    else if (r.key == "text_config.norm_topk_prob")
+      r.key = "expert_weights_norm";
+    else if (r.key == "text_config.routed_scaling_factor")
+      r.key = "expert_weights_scale";
+    else if (r.key == "text_config.num_key_value_heads")
+      r.key = "attention.head_count_kv";
+    else if (r.key == "text_config.n_shared_experts")
+      r.key = "expert_shared_count";
+    else if (r.key == "text_config.rope_scaling.rope_type")
+      r.key = "rope.scaling.type";
+  }
+  return Concat(rules, std::array{Flag("engram", "folded_gate", true),
+                                  RequireInt("hash_layer_count", 0, false)});
+}();
+constexpr auto kGguf41Tensors = [] {
+  constexpr auto keep = [](const TensorRule& r) {
+    return r.slot != "hash" && r.slot != "moe_hash" && !r.pattern.starts_with("output_hc_") &&
+           r.role != "idx_gate" && r.role != "idx_ape";
+  };
+  constexpr auto count = std::ranges::count_if(kTensors, keep);
+  std::array<TensorRule, count> rules{};
+  std::size_t i = 0;
+  for (auto r : kTensors) {
+    if (!keep(r)) continue;
+    if (r.slot == "attention" && !r.layer_types.empty()) {
+      r.layer_types = r.role == "comp_gate" ? "c" : "cy";
+      r.optional = true;
+      if (r.role == "idx_kv") r.pattern = "blk.{layer}.indexer.attn_k.weight";
+      if (r.role == "idx_norm") r.pattern = "blk.{layer}.indexer.k_norm.weight";
+    }
+    if (r.slot == "embedding") r.pattern = "embed.weight";
+    if (r.slot == "output") r.pattern = "head.weight";
+    rules[i++] = r;
+  }
+  return Concat(rules, std::array{Plain("blk.{layer}.engram_table.weight", "engram_side", "table"),
+                                  Plain("blk.{layer}.engram_gate.weight", "engram", "q_weight"),
+                                  Plain("blk.{layer}.engram_kv.weight", "engram", "wkv"),
+                                  Plain("blk.{layer}.exp_probs_b_vl.bias", "moe", "router_bias_vl"),
+                                  TensorRule{.pattern = names::kFfnGateUpExpsFused.gguf,
+                                             .slot = "moe",
+                                             .role = "gate_up_experts",
+                                             .experts = true,
+                                             .optional = true}});
+}();
+constexpr std::array kGguf41Aliases{TensorAlias{"token_embd.weight", "embed.weight"},
+                                    TensorAlias{"output.weight", "head.weight"}};
+constexpr auto kGguf41Aux = Concat(
+    kGgufAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"deepseek41.ple.head_offsets",
+                           "offsets checked when splitting the shared table"},
+        AuxiliaryNamespace{"deepseek41.ple.head_vocab_sizes",
+                           "sizes checked when splitting the shared table"},
+        AuxiliaryNamespace{"deepseek41.ple.layer_multipliers", "Engram hash metadata"},
+        AuxiliaryNamespace{"deepseek41.engram.token_map", "Engram token compression"},
+        AuxiliaryNamespace{"deepseek41.engram.vocab_size", "Engram vocabulary"},
+        AuxiliaryNamespace{"deepseek41.engram.compressed_vocab_size", "Engram vocabulary"},
+        AuxiliaryNamespace{"deepseek41.embedding_length_out", "HC stream width"},
+        AuxiliaryNamespace{"deepseek41.attention.kv_source_layers", "CSA2 owner schedule"},
+        AuxiliaryNamespace{"deepseek41.attention.indexer.source_layers", "CSA2 index schedule"},
+        AuxiliaryNamespace{"deepseek41.dspark.", "separate drafter"}});
+constexpr std::array kGguf41Lists{
+    ListRequirement{.key = "attention.compress_ratios",
+                    .size = kLayerLimit,
+                    .min_size = 1,
+                    .per_layer = true,
+                    .allow_unstated_extra = true},
+    ListRequirement{.key = "ple.layers", .size = kLayerLimit, .min_size = 1}, kDsv4Lists[1],
+    kDsv4Lists[2]};
+constexpr Mapping kGguf41Mapping{.architecture = "deepseek41",
+                                 .version = 1,
+                                 .pipeline = PipelineKind::kLlm,
+                                 .layer_count_key = "block_count",
+                                 .layer_types = "wcy",
+                                 .layer_type_key = "attention.compress_ratios",
+                                 .layer_type_codes = kDsv41Codes,
+                                 .slots = kGguf41Slots,
+                                 .tensors = kGguf41Tensors,
+                                 .params = kGguf41Params,
+                                 .serving = &kServingV41,
+                                 .containers = kGgufContainers,
+                                 .tensor_aliases = kGguf41Aliases,
+                                 .auxiliary = kGguf41Aux,
+                                 .requirements = kDsv4Requirements,
+                                 .lists = kGguf41Lists,
+                                 .extended_components = true};
 // ------------------------------------------------------------ dspark_v41
 
 constexpr std::array kDsparkV41Slots = {
@@ -894,7 +1112,7 @@ constexpr std::array kDsparkV41Tensors = {
     Plain("mtp.{layer}.ffn_norm.weight", "ffn_mix", "post_norm"),
     Plain("mtp.{layer}.ffn.gate.weight", "moe", "router"),
     Plain("mtp.{layer}.ffn.gate.bias", "moe", "router_bias"),
-    Plain("mtp.{layer}.ffn.gate.bias_vl", "moe", "router_bias_vl"),
+    OptionalPlain("mtp.{layer}.ffn.gate.bias_vl", "moe", "router_bias_vl"),
     TensorRule{.pattern = names::kFfnGateUpExpsFused.gguf,
                .slot = "moe",
                .role = "gate_up_experts",
@@ -921,7 +1139,11 @@ constexpr std::array kDsparkV41Tensors = {
                .any_part = true},
     Plain("mtp.2.markov_head.embed.weight", "output", "markov_w1"),
     Plain("mtp.2.markov_head.head.weight", "output", "markov_w2"),
-    TensorRule{.pattern = "mtp.2.confidence_head.proj.weight", .slot = "output", .unbound = true},
+    TensorRule{.pattern = "conf_proj.weight",
+               .slot = "output",
+               .role = "conf_proj",
+               .optional = true,
+               .any_part = true},
 };
 
 constexpr std::array kDsparkV41Params = {
@@ -976,13 +1198,16 @@ constexpr std::array kDsparkV41Params = {
     FromKey("moe", "normalize", "text_config.norm_topk_prob", kBool),
     FromKey("moe", "route_scale", "text_config.routed_scaling_factor", kReal),
     Flag("moe", "router_f32", true),
-    Flag("moe", "router_bias_vl", true),
+    FromTensor("moe", "router_bias_vl", "mtp.{layer}.ffn.gate.bias_vl"),
+    Flag("moe", "router_bias_vl", false),
     FromKey("moe", "limit", "text_config.swiglu_limit", kReal),
     FromKey("moe", "shared_limit", "text_config.swiglu_limit", kReal),
     FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
     Flag("moe", "stacked", false),
     Flag("output", "gather", false),
     Flag("output", "markov", true),
+    FromTensor("output", "confidence", "conf_proj.weight"),
+    Flag("output", "confidence", false),
 };
 
 constexpr std::array kDsparkV41Reads = {
@@ -1012,10 +1237,11 @@ constexpr DraftRecipe kDsparkV41Draft{.shape = DraftRecipe::Shape::kBlock,
                                       .target_architecture = "deepseek_v41"};
 
 constexpr std::array kDsparkV41Policies = {PolicyRule{.text = kDsparkServingPolicy}};
-constexpr std::array<std::string_view, 3> kDsparkV41IgnoredPrefixes{"layers.", "vision.",
-                                                                    "aligner."};
+constexpr std::array<std::string_view, 6> kDsparkV41IgnoredPrefixes{
+    "embed.", "norm.", "head.", "layers.", "vision.", "aligner."};
 
 constexpr std::array kDsparkV41Aliases{
+    TensorAlias{"mtp.2.confidence_head.proj.weight", "conf_proj.weight"},
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w1.weight", names::kFfnGateExps.gguf},
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w3.weight", names::kFfnUpExps.gguf},
     TensorAlias{"mtp.{layer}.ffn.experts.{expert}.w2.weight", names::kFfnDownExps.gguf},
@@ -1082,9 +1308,12 @@ constexpr std::array kDsparkV41Auxiliary{
                        "external Engram compressed token vocab size"},
 };
 
+constexpr std::array<std::string_view, 2> kDsparkSources{"DeepseekV41ForCausalLM", "deepseek_v41"};
+constexpr std::array kDsparkV41Lists{
+    ListRequirement{.key = "text_config.dspark_target_layer_ids", .size = 3, .min_size = 3}};
 constexpr Mapping kDsparkV41Mapping{
     .architecture = "dspark_v41",
-    .source_architectures = kDsv41SourceArchitectures,
+    .source_architectures = kDsparkSources,
     .version = 1,
     .pipeline = PipelineKind::kLlm,
     .key_prefix = "text_config",
@@ -1102,6 +1331,7 @@ constexpr Mapping kDsparkV41Mapping{
     .containers = kDsv41Containers,
     .tensor_aliases = kDsparkV41Aliases,
     .auxiliary = kDsparkV41Auxiliary,
+    .lists = kDsparkV41Lists,
     .extended_components = true,
     .ignored_tensors = kDsv41IgnoredTensors,
     .ignored_tensor_prefixes = kDsparkV41IgnoredPrefixes,
@@ -1109,6 +1339,7 @@ constexpr Mapping kDsparkV41Mapping{
 
 }  // namespace
 
+const Mapping& Dsv41GgufMapping() { return kGguf41Mapping; }
 const Mapping& Dsv41Mapping() { return kDsv41Mapping; }
 const Mapping& DsparkV41Mapping() { return kDsparkV41Mapping; }
 

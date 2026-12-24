@@ -783,6 +783,7 @@ const ComponentDef& SideNgram() {
 // ------------------------------------------------------------ residual.engram
 
 constexpr std::array kEngramParams{
+    ParamSpec{.name = "folded_gate", .type = ParamType::kBool, .required = false},
     ParamSpec{.name = "input", .type = ParamType::kName},
     ParamSpec{.name = "input_width",
               .type = ParamType::kInt,
@@ -814,6 +815,9 @@ std::expected<std::vector<RoleShape>, std::string> EngramShapes(const Instance& 
   if (w == 0 || hc == 0) return std::unexpected("engram requires positive stage width/streams");
   const std::uint64_t in_w =
       in.params.Given("input_width") ? static_cast<std::uint64_t>(in.params.Int("input_width")) : 0;
+  if (in.params.Flag("folded_gate"))
+    return std::vector<RoleShape>{Role(kEngramQ, {w, hc}),
+                                  Role(kEngramWkv, {in_w, (1ULL + hc) * w})};
   return std::vector<RoleShape>{Role(kEngramQ, {w, hc}), Role(kEngramK, {w, hc}),
                                 Role(kEngramWkv, {in_w, (1ULL + hc) * w})};
 }
@@ -848,8 +852,9 @@ std::expected<FragmentOut, std::string> EngramEmit(Fragment& f) {
   const ir::TensorId h_norm = b.RmsNorm(b.Reshape(f.residual, Shape({w, hc, rows})), eps);
   const ir::TensorId k_norm = b.RmsNorm(b.Cont(key), eps);
   const ir::TensorId qw = b.Reshape(parameters.Get(kEngramQ), Shape({w, hc, 1}));
-  const ir::TensorId kw = b.Reshape(parameters.Get(kEngramK), Shape({w, hc, 1}));
-  const ir::TensorId wt = b.Mul(qw, kw);
+  const ir::TensorId wt = in.params.Flag("folded_gate")
+                              ? qw
+                              : b.Mul(qw, b.Reshape(parameters.Get(kEngramK), Shape({w, hc, 1})));
   const ir::TensorId s =
       b.Scale(b.SumRows(b.Mul(b.Mul(h_norm, wt), k_norm)), 1.0F / std::sqrt(static_cast<float>(w)));
   // Match `copysign(sqrt(max(|s|, clamp_v)), s)` at `s == +0.0`: `kSgn(0) == 0`,
@@ -882,7 +887,7 @@ std::expected<void, std::string> EngramReference(RefIO& io) {
   const double clamp_v = in.params.Real("clamp_value");
   const double inv_sqrt_w = 1.0 / std::sqrt(static_cast<double>(w));
   const auto& qw = io.weights.at(kEngramQ);
-  const auto& kw = io.weights.at(kEngramK);
+  const bool folded = in.params.Flag("folded_gate");
   const auto& wkv = io.weights.at(kEngramWkv);
   const std::uint64_t kv_rows = (1ULL + hc) * w;
   for (std::uint64_t r = 0; r < rows; ++r) {
@@ -908,7 +913,8 @@ std::expected<void, std::string> EngramReference(RefIO& io) {
           const double hv = io.residual[h_base + i];
           const double k_val = kv[k_base + i];
           const double wt =
-              static_cast<double>(qw[w_base + i]) * static_cast<double>(kw[w_base + i]);
+              static_cast<double>(qw[w_base + i]) *
+              (folded ? 1.0 : static_cast<double>(io.weights.at(kEngramK)[w_base + i]));
           sq_h += hv * hv;
           sq_k += k_val * k_val;
           dot += hv * wt * k_val;

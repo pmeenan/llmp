@@ -1121,11 +1121,22 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
       std::string_view begin, end;
       bool wrap_clip;
       bool wrap_outer;
+      bool after;
+      bool embedded_boundaries;
+      std::string_view outer_begin, outer_end;
     };
     if (media.part_wraps.empty())
-      return View{media.begin, media.end, media.wrap_clip, media.wrap_outer};
+      return View{media.begin, media.end, media.wrap_clip, media.wrap_outer,
+                  false,       false,     media.begin,     media.end};
     const auto& w = media.part_wraps[m];
-    return View{w.begin, w.end, w.wrap_clip, w.wrap_outer};
+    return View{w.begin,
+                w.end,
+                w.wrap_clip,
+                w.wrap_outer,
+                w.timestamp_after,
+                w.embedded_boundaries,
+                w.outer_begin.empty() ? w.begin : w.outer_begin,
+                w.outer_end.empty() ? w.end : w.outer_end};
   };
   for (const std::size_t at : markers)
     for (const auto& special : in.specials)
@@ -1139,7 +1150,7 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     if (wrap.end.empty()) return refuse("the vision model names no text around an image");
     const std::string_view placeholder = wrap.begin.empty() ? wrap.end : wrap.begin;
     if (wrap.wrap_outer &&
-        __builtin_add_overflow(added, wrap.begin.size() + wrap.end.size(), &added))
+        __builtin_add_overflow(added, wrap.outer_begin.size() + wrap.outer_end.size(), &added))
       return refuse("the images' rows overflow the rendering");
     const std::string_view part_placeholder =
         !media.placeholder.empty() ? std::string_view(media.placeholder) : placeholder;
@@ -1185,16 +1196,20 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     const std::string_view raw_placeholder = wrap.begin.empty() ? wrap.end : wrap.begin;
     const std::string_view placeholder =
         !media.placeholder.empty() ? std::string_view(media.placeholder) : raw_placeholder;
-    if (wrap.wrap_outer && !wrap.begin.empty()) mark(wrap.begin);
+    if (wrap.wrap_outer && !wrap.outer_begin.empty()) mark(wrap.outer_begin);
     for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
-      if (!media.span_text.empty()) out.text.append(media.span_text[span]);
+      if (!wrap.after && !media.span_text.empty()) out.text.append(media.span_text[span]);
       if (!media.row_break.empty() && span > first_span[m]) mark(media.row_break);
-      if (!wrap.begin.empty() && (!wrap.wrap_clip || span == first_span[m])) mark(wrap.begin);
+      if (!wrap.embedded_boundaries && !wrap.begin.empty() &&
+          (!wrap.wrap_clip || span == first_span[m]))
+        mark(wrap.begin);
       out.media.push_back(out.specials.size());
       for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(placeholder);
-      if (!wrap.wrap_clip || span + 1 == first_span[m + 1]) mark(wrap.end);
+      if (!wrap.embedded_boundaries && (!wrap.wrap_clip || span + 1 == first_span[m + 1]))
+        mark(wrap.end);
+      if (wrap.after && !media.span_text.empty()) out.text.append(media.span_text[span]);
     }
-    if (wrap.wrap_outer) mark(wrap.end);
+    if (wrap.wrap_outer) mark(wrap.outer_end);
     from = at + kMediaMarker.size();
   }
   copy_specials(in.text.size() + 1);

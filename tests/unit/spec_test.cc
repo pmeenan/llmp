@@ -6712,6 +6712,44 @@ TEST(SpecTest, Glm5NextRealNasCheckpointNormalizes) {
   EXPECT_EQ(real_plan->spec().stages[0].layers.size(), 45U);
 }
 
+void CheckGlm5Mtp(const std::filesystem::path& checkpoint) {
+  auto valid = ValidateMapping(mappings::Glm5MtpMapping());
+  ASSERT_TRUE(valid) << valid.error();
+  if (!std::filesystem::exists(checkpoint)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  auto real_ckpt = import::ReadCheckpoint(checkpoint);
+  ASSERT_TRUE(real_ckpt.has_value()) << real_ckpt.error().ToString();
+  auto real_plan = import::Normalize(*real_ckpt, {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(real_plan.has_value()) << real_plan.error().ToString();
+  auto real_valid = components::ValidateSpec(real_plan->spec(), real_plan->canonical().tensors);
+  ASSERT_TRUE(real_valid.has_value()) << real_valid.error();
+  ASSERT_EQ(real_plan->spec().stages.size(), 1U);
+  EXPECT_EQ(real_plan->spec().stages[0].layers.size(), 45U);
+  const import::NormalizationTarget target{&mappings::Glm5NextMapping(), real_plan->spec(),
+                                           real_plan->canonical()};
+  auto draft =
+      import::Normalize(*real_ckpt, {4ULL << 30U, 1ULL << 48U}, &target, {.component = "mtp"});
+  ASSERT_TRUE(draft) << draft.error().ToString();
+  const std::array<std::span<const SourceTensor>, 2> tables{real_plan->canonical().tensors,
+                                                            draft->canonical().tensors};
+  auto checked =
+      components::ValidateSpec(draft->spec(), tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(checked) << checked.error();
+  ASSERT_EQ(draft->spec().stages.size(), 2U);
+  EXPECT_EQ(draft->spec().stages.back().layers.size(), 1U);
+}
+TEST(SpecTest, Glm5NextNvidiaCheckpointNormalizes) {
+  const std::filesystem::path checkpoint =
+      "/mnt/llm/checkpoints/hf/nvidia/GLM-5.3-Flash-NVFP4@da920bb0b9f4a06727223a349e55468e38352348";
+  CheckGlm5Mtp(checkpoint);
+}
+
+TEST(SpecTest, Glm5NextCsfCheckpointNormalizes) {
+  const std::filesystem::path checkpoint =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/"
+      "GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd33efa73c3bb7c95b74eee10cad34f9be";
+  CheckGlm5Mtp(checkpoint);
+}
+
 TEST(SpecTest, Glm5NextDflash2RealNasCheckpointComposesAndValidates) {
   const std::array<std::filesystem::path, 2> kTargetCkpts = {
       "/mnt/llm/checkpoints/hf/Mia-AiLab/"

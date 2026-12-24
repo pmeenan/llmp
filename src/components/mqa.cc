@@ -162,6 +162,7 @@ constexpr std::array kParams{
     Optional("q_post_norm", ParamType::kBool, 0, 1, 1),
     Optional("indexer_hadamard", ParamType::kBool, 0, 1, 1),
     Optional("yarn_unit_magnitude", ParamType::kBool, 0, 1, 0),
+    Optional("compressor_ape", ParamType::kBool, 0, 1, 0),
     Optional("no_ape", ParamType::kBool, 0, 1, 0),
     Optional("kv_source_layer", ParamType::kInt, -1, 1024, -1),
     Optional("index_source_layer", ParamType::kInt, -1, 1024, -1),
@@ -272,7 +273,7 @@ struct Dims {
   std::uint64_t width, heads, d, rope_dims, q_rank, o_rank, groups, window;
   std::uint32_t ratio;
   bool overlap, indexer;
-  bool q_post_norm, indexer_hadamard, no_ape;
+  bool q_post_norm, indexer_hadamard, no_ape, compressor_ape;
   std::int32_t kv_source_layer, index_source_layer, candidate_source_layer;
   std::uint32_t candidate_topk_blocks, candidate_block_size;
   std::uint64_t ih, idim, top_k;
@@ -300,6 +301,7 @@ Dims DimsOf(const Instance& in) {
           .q_post_norm = p.Flag("q_post_norm"),
           .indexer_hadamard = p.Flag("indexer_hadamard"),
           .no_ape = p.Flag("no_ape"),
+          .compressor_ape = !p.Flag("no_ape") || p.Flag("compressor_ape"),
           .kv_source_layer = static_cast<std::int32_t>(p.Int("kv_source_layer")),
           .index_source_layer = static_cast<std::int32_t>(p.Int("index_source_layer")),
           .candidate_source_layer = static_cast<std::int32_t>(p.Int("candidate_source_layer")),
@@ -378,8 +380,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
       out.push_back(Role(kCompKv, {w, c}));
       if (d.ratio > 1) {
         out.push_back(Role(kCompGate, {w, c}));
-        if (!d.no_ape) out.push_back(Role(kCompApe, {c, d.ratio}));
       }
+      // A singleton block has a constant softmax, but some exports keep its phase weight.
+      if (d.compressor_ape) out.push_back(Role(kCompApe, {c, d.ratio}));
       out.push_back(Role(kCompNorm, {d.d}));
     }
   }
@@ -695,7 +698,7 @@ void Emitter::Compressor(const Comp& c, std::size_t s) {
       if (scores && !score.valid()) {
         b_.SetJoined();
         const ir::TensorId gate = b_.MatMul(f_.Weight(c.gate), x);
-        if (d_.no_ape) {
+        if (!d_.compressor_ape) {
           score = gate;
         } else {
           const ir::TensorId ape =
@@ -1169,7 +1172,7 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
       comp_kv_ = b_.MatMul(f_.Weight(kCompKv), in_stream_);
       if (d_.ratio > 1) {
         const ir::TensorId gate = b_.MatMul(f_.Weight(kCompGate), in_stream_);
-        if (d_.no_ape) {
+        if (!d_.compressor_ape) {
           comp_score_ = gate;
         } else {
           const ir::TensorId ape =
@@ -1523,8 +1526,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
       };
   if (owns_kv) {
-    projections(kCompKv, kCompGate, kCompApe, coff * d.d, ckv, cscore, d.ratio > 1, !d.no_ape,
-                in_stream, w);
+    projections(kCompKv, kCompGate, kCompApe, coff * d.d, ckv, cscore, d.ratio > 1,
+                d.compressor_ape, in_stream, w);
   }
   if (owns_idx_k && !d.no_ape) {
     projections(kIdxKv, kIdxGate, kIdxApe, 2ULL * d.idim, ikv, iscore, true, true, in_stream, w);

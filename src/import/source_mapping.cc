@@ -361,11 +361,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     }
     return found ? std::expected<void, Error>{} : Invalid();
   }
-  // Trailing NextN layers are a GGUF convention (llama.cpp stores the head as
-  // `blk.<n>` after the trunk); no other container states them that way.
-  if (!table.trailing_layers_key.empty() &&
-      (container != "gguf" || table.containers.empty() ||
-       !std::ranges::all_of(table.containers, [](std::string_view c) { return c == "gguf"; })))
+  if (!table.trailing_layers_key.empty() && container != "gguf" && container != "safetensors" &&
+      container != "exl3")
     return Invalid();
   if (table.stage_recipe != nullptr) {
     if ((container != "gguf" && container != "safetensors" && container != "mlx" &&

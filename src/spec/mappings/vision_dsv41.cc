@@ -35,7 +35,7 @@
 namespace llmp::spec::mappings {
 namespace {
 
-constexpr std::array<std::string_view, 1> kContainers{"safetensors"};
+constexpr std::array<std::string_view, 2> kContainers{"safetensors", "exl3"};
 constexpr std::array<std::string_view, 2> kSourceArchitectures{"DeepseekV41ForCausalLM",
                                                                "deepseek_v41"};
 
@@ -99,13 +99,25 @@ const RecipeValue kBeginText{.literal = Utf8("<\xEF\xBD\x9C"
                                              "deepseek_image\xEF\xBD\x9C>")};
 const RecipeValue kEndText{.literal = Utf8("<\xEF\xBD\x9C"
                                            "deepseek_image\xEF\xBD\x9C>")};
-const std::array kInputP{
-    P("width", kDefaultSide),     P("height", kDefaultSide),   P("mean_r", R(0.5)),
-    P("mean_g", R(0.5)),          P("mean_b", R(0.5)),         P("std_r", R(0.5)),
-    P("std_g", R(0.5)),           P("std_b", R(0.5)),          P("filter", S("bicubic")),
-    P("pad", S("none")),          P("align", kCell),           P("min_pixels", kMinPixels),
-    P("max_pixels", kMaxPixels),  P("span_layers", S("none")), P("on_demand_encoder", B(true)),
-    P("media_begin", kBeginText), P("media_end", kEndText)};
+const std::array kInputP{P("width", kDefaultSide),
+                         P("height", kDefaultSide),
+                         P("mean_r", R(0.5)),
+                         P("mean_g", R(0.5)),
+                         P("mean_b", R(0.5)),
+                         P("std_r", R(0.5)),
+                         P("std_g", R(0.5)),
+                         P("std_b", R(0.5)),
+                         P("filter", S("bicubic")),
+                         P("pad", S("none")),
+                         P("align", kCell),
+                         P("min_pixels", kMinPixels),
+                         P("max_pixels", kMaxPixels),
+                         P("span_layers", S("none")),
+                         P("on_demand_encoder", B(true)),
+                         P("row_end_merge", kDownsample),
+                         P("block_separator", RecipeValue{.literal = Utf8("\n\n")}),
+                         P("media_begin", kBeginText),
+                         P("media_end", kEndText)};
 const RecipeNode kInput{
     .name = "image", .component_kind = "image.input", .params = kInputP, .input = Input()};
 
@@ -248,6 +260,28 @@ const RecipeNode kAlignerW2{.name = "embeddings",
                             .weights = kAlignerW2W,
                             .input = Link("aligner_act")};
 
+const std::array kImageNewlineP{P("channels", kOutWidth), P("mode", S("row_end"))};
+const std::array kImageNewlineW{W("token", "image_newline")};
+const RecipeNode kImageNewline{.name = "image_newline",
+                               .component_kind = "token.spatial",
+                               .params = kImageNewlineP,
+                               .weights = kImageNewlineW,
+                               .input = Link("embeddings")};
+const std::array kImageStartP{P("channels", kOutWidth), P("mode", S("prepend"))};
+const std::array kImageStartW{W("token", "image_start")};
+const RecipeNode kImageStart{.name = "image_start",
+                             .component_kind = "token.spatial",
+                             .params = kImageStartP,
+                             .weights = kImageStartW,
+                             .input = Link("image_newline")};
+const std::array kImageEndP{P("channels", kOutWidth), P("mode", S("append"))};
+const std::array kImageEndW{W("token", "image_end")};
+const RecipeNode kImageEnd{.name = "image_end",
+                           .component_kind = "token.spatial",
+                           .params = kImageEndP,
+                           .weights = kImageEndW,
+                           .input = Link("image_start")};
+
 const std::array kSteps{
     Node(kInput),
     Node(kPatches),
@@ -257,12 +291,18 @@ const std::array kSteps{
     Node(kAlignerW1),
     Node(kAlignerAct),
     Node(kAlignerW2),
+    Node(kImageNewline),
+    Node(kImageStart),
+    Node(kImageEnd),
 };
 
 const RecipeSpatialOperand kPrimary{
     .shape = {.width = kDefaultSide, .height = kDefaultSide, .channels = kThree, .images = kOne}};
-const std::array kOutputs{RecipeSpatialShape{
-    .width = kDefaultCells, .height = kDefaultCells, .channels = kOutWidth, .images = kOne}};
+constexpr auto kRowLength = E(K::kAdd, kDefaultCells, kOne);
+constexpr auto kGridRows = E(K::kMultiply, kRowLength, kDefaultCells);
+constexpr auto kRows = E(K::kAdd, kGridRows, kTwo);
+const std::array kOutputs{
+    RecipeSpatialShape{.width = kOne, .height = kRows, .channels = kOutWidth, .images = kOne}};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
@@ -302,64 +342,6 @@ const Mapping kMapping{.architecture = "deepseek_v41_vision",
 }  // namespace
 
 const Mapping& VisionDsv41Mapping() { return kMapping; }
-
-Dsv41ImagePlan Dsv41PlanImageGrid(std::uint32_t width, std::uint32_t height,
-                                  std::uint32_t patch_size, std::uint32_t downsample_ratio,
-                                  std::uint32_t max_image_tokens, std::uint32_t min_pixels,
-                                  std::uint32_t max_wh_ratio) {
-  auto ceil_div = [](std::uint32_t a, std::uint32_t b) { return (a + b - 1) / b; };
-  std::uint32_t w = width;
-  std::uint32_t h = height;
-  if (max_wh_ratio != 0 && w > h * max_wh_ratio) {
-    w = h * max_wh_ratio;
-  }
-  const std::uint64_t area = std::uint64_t{w} * h;
-  if (area > 0 && area < min_pixels) {
-    const double ratio = std::sqrt(static_cast<double>(min_pixels) / static_cast<double>(area));
-    w = static_cast<std::uint32_t>(static_cast<double>(w) * ratio);
-    h = static_cast<std::uint32_t>(static_cast<double>(h) * ratio);
-  }
-  if (w == 0) w = 1;
-  if (h == 0) h = 1;
-  std::uint32_t best_w = ceil_div(w, patch_size) * patch_size;
-  std::uint32_t best_h = ceil_div(h, patch_size) * patch_size;
-  std::uint32_t llm_h = ceil_div(best_h / patch_size, downsample_ratio);
-  std::uint32_t llm_w = ceil_div(best_w / patch_size, downsample_ratio);
-
-  if (Dsv41NumImageTokens(llm_h, llm_w) > max_image_tokens) {
-    const double r = static_cast<double>(h) / static_cast<double>(w);
-    const double max_w_f = std::sqrt((static_cast<double>(max_image_tokens - 2) / r) + 0.25) - 0.5;
-    const double max_h_f = max_w_f * r;
-    const std::uint32_t cell = patch_size * downsample_ratio;
-    if (max_w_f < 1.0) {
-      best_h = ((max_image_tokens - 2) / 2) * cell;
-      best_w = cell;
-    } else if (max_h_f < 1.0) {
-      best_h = cell;
-      best_w = (max_image_tokens - 3) * cell;
-    } else {
-      const double beta =
-          std::min(std::floor(max_w_f) * static_cast<double>(cell) / static_cast<double>(w),
-                   std::floor(max_h_f) * static_cast<double>(cell) / static_cast<double>(h));
-      best_h = static_cast<std::uint32_t>(
-                   std::floor(static_cast<double>(h) * beta / static_cast<double>(patch_size))) *
-               patch_size;
-      best_w = static_cast<std::uint32_t>(
-                   std::floor(static_cast<double>(w) * beta / static_cast<double>(patch_size))) *
-               patch_size;
-    }
-    if (best_h < patch_size) best_h = patch_size;
-    if (best_w < patch_size) best_w = patch_size;
-    llm_h = ceil_div(best_h / patch_size, downsample_ratio);
-    llm_w = ceil_div(best_w / patch_size, downsample_ratio);
-  }
-  return {.llm_h = llm_h,
-          .llm_w = llm_w,
-          .vit_h = best_h / patch_size,
-          .vit_w = best_w / patch_size,
-          .best_height = best_h,
-          .best_width = best_w};
-}
 
 std::vector<Dsv41ImageTokenType> Dsv41BuildImageTokenTypes(std::uint32_t llm_h,
                                                            std::uint32_t llm_w) {

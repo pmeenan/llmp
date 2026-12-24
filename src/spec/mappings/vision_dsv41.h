@@ -25,24 +25,9 @@ enum class Dsv41ImageTokenType : std::int8_t {
   kImageEnd = 3,
 };
 
-struct Dsv41ImagePlan {
-  std::uint32_t llm_h = 0;
-  std::uint32_t llm_w = 0;
-  std::uint32_t vit_h = 0;
-  std::uint32_t vit_w = 0;
-  std::uint32_t best_height = 0;
-  std::uint32_t best_width = 0;
-};
-
 inline std::uint32_t Dsv41NumImageTokens(std::uint32_t llm_h, std::uint32_t llm_w) {
   return (llm_h * (llm_w + 1)) + 2;
 }
-
-Dsv41ImagePlan Dsv41PlanImageGrid(std::uint32_t width, std::uint32_t height,
-                                  std::uint32_t patch_size = 14, std::uint32_t downsample_ratio = 3,
-                                  std::uint32_t max_image_tokens = 1024,
-                                  std::uint32_t min_pixels = 295936,
-                                  std::uint32_t max_wh_ratio = 0);
 
 // Reading-order token layout:
 // [IMAGE_START] + ([IMAGE] * llm_w + [IMAGE_NEW_LINE]) * llm_h + [IMAGE_END].

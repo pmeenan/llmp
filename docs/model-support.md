@@ -2650,7 +2650,32 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   Absorbed MLA attention runs GGML's D576/512 tensor-core kernel (`ggml.flash_attn_ext.mma_mla`).
   D-142 ABBA × 3 vs `llama.cpp v1.0.0` (`track1-qkg-abba`, [report](experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md)): **`QUALIFIED`** (`8/8 faster`, `prefill_8k` `1.8305×`, `decode_8k` `1.0169×`, C1/C2/C4 dec `1.0639×`/`1.0756×`/`1.0693×`, wall `1.0824×`/`1.0955×`/`1.0950×`, `greedy_ok=true`, `cache_n_violations=0`).
 
+## DeepSeek-V4.1-Flash-1214 import checks
+
+The Unsloth GGUF archive (`d84dcdef`) maps the `deepseek41` target,
+`dspark_v41` Q8_0 component and `clip` projector. The target splits the
+concatenated IQ4_NL table into disjoint row ranges for layers 1 and 14 and
+uses the exporter’s folded Engram gate. The Mia EXL3 archive (`deadcf39`)
+has a separate `vision` component and embedded `dspark` stage. Its index
+omits the external Engram tables, so the CPU composition fixture supplies
+the upstream shard descriptors via the TensorFold manifest. Reading the
+Mia directory alone does not supply those tables. The learned start,
+newline and end rows count toward the 1,024-row image budget.
+
+These checks establish header normalization and component binding. They
+do not qualify GGUF Engram lookup, drafting or vision output for serving.
+
 ## GLM-5.3-Flash EXL3 2.5 bpw and DFlash2 Drafter
+
+The NVIDIA NVFP4 (`da920bb0`) and CSF-QAD (`dec48abd`) headers also map
+a 45-layer target and an optional one-layer `mtp` stage at source layer 45.
+The shared vision recipe describes both towers and the Mia EXL3 v2 4 bpw
+tower. Video sampling targets 2 fps and labels each temporal pair with its
+first frame’s timestamp. These are import and preprocessing checks only.
+Video serving still requires qualification. Vision setup refuses a composed
+drafter because the draft path cannot consume the injected image embeddings.
+Use separate vision and speculative text configurations. The runtime does
+not pause and resume speculation across vision prefill.
 
 - **Architecture:** `glm5_next` (`spec/mappings/glm5.cc`): 45 layers (34 `attention.kda` + 11 NoPE `attention.mla` with lightning indexer, 3 dense `ffn.glu` + 42 routed `ffn.moe` with shared expert, 4-stream `hc.mix` Sinkhorn Hyper-Connections, `154,880` vocabulary) paired with `dflash2` (`spec/mappings/drafters.cc`, 5-layer block drafter with dynamic conv and rank-256 candidate selector).
 - **Checkpoints:**
