@@ -954,7 +954,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         return StartupArtifactPayment::Admit(node.catalog(), node.domain(), *bytes, *cap,
                                              platform::AvailableMemoryBytes().value_or(0));
       };
-      auto facts = ReadArtifactFacts(configured, store, owner.get(), funder);
+      auto facts = ReadArtifactFacts(configured, store, owner.get(), funder, options.dev_pair);
       if (!facts) return Error(facts.error());
       if (settings.speculation.value && !owner->composition)
         return Error(facts->composed_spec_error);
@@ -967,7 +967,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         preparation->prepared_draft_vocab = settings.draft_vocab.value;
       }
     }
-    if (!prepared->payment || !prepared->target || prepared->target->id() != id ||
+    if ((prepared->target && prepared->target->partition().has_value() && !options.dev_pair) ||
+        (prepared->drafter && prepared->drafter->partition().has_value()))
+      return Error("partitioned artifacts require a dev_pair target");
+    if (!prepared->payment || !prepared->target ||
+        (prepared->target->partition() ? prepared->target->content_digest()
+                                       : prepared->target->id()) != id ||
         !prepared->target_admission ||
         (!drafter_id.empty() && (!prepared->drafter || prepared->drafter->id() != drafter_id ||
                                  !prepared->drafter_admission)))

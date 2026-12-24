@@ -53,7 +53,8 @@ scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint6
 
 bool NodeBackend::Supports(const api::CooperativeBackend::Request& request) const {
   Served* model = server_.Find(request.options.model);
-  return model != nullptr && model->llm() && Llm::supports_generation_waves();
+  return !config_.dev_pair.enabled && model != nullptr && model->llm() &&
+         Llm::supports_generation_waves();
 }
 
 std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBackend::Start(
@@ -1371,8 +1372,8 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
                        !frame->rendered.grammar && !frame->exchange.Paused() &&
                        !frame->exchange.Yielding();
     frame->output.SetDeferDrain(defer);
-    frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr ||
-                                                  cohort_blocks_pipeline);
+    frame->generation_session->SetDisablePipeline(
+        config_.dev_pair.enabled || frame->request.stop != nullptr || cohort_blocks_pipeline);
   }
   const auto wave_start = Clock::now();
   auto advanced = lane_->model->RunGenerationWave(sessions, true);

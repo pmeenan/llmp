@@ -29,6 +29,7 @@
 #include "runtime/engine_pipeline.h"
 #include "runtime/engine_video.h"
 #include "runtime/node_diagnostics.h"
+#include "runtime/pair_service.h"
 #include "runtime/serving_trace.h"
 #include "runtime/voice.h"
 
@@ -198,6 +199,8 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
 
 std::optional<RegistrationRefusal> NodeBackend::CheckRegistrationReady(
     std::string_view model) const {
+  if (config_.dev_pair.enabled && (!server_.pair_service() || !server_.pair_service()->ready()))
+    return pair::Unavailable();
   if (server_.lifecycle().Contains(model)) {
     return server_.CheckRegistrationReady(model);
   }
@@ -2568,6 +2571,7 @@ void NodeBackend::ReportSwap(api::Exchange& exchange, Clock::time_point began) c
 void NodeBackend::AfterResponse() { CollectSwaps(); }
 
 void NodeBackend::Maintain() {
+  if (auto* pair = server_.pair_service()) pair->Poll();
   CollectSwaps();
   if (failure_.empty()) {
     // The request memory grown to what the I/O and parse threads wanted
@@ -2649,6 +2653,13 @@ void NodeBackend::Fail(std::string what) {
 
 std::optional<api::Error> NodeBackend::ActivateFor(Served& m, std::string_view what) {
   swap_paging_ = {};
+  if (config_.dev_pair.enabled) {
+    if (!server_.pair_service() || !server_.pair_service()->ready())
+      return pair::Unavailable().error;
+    SwapParts paired;
+    if (auto r = server_.Activate(m, paired); !r) return Failure(503, r.error());
+    return Failure(400, "paired phase execution provider unavailable", "unsupported");
+  }
   if (server_.resident() == &m) {
     return std::nullopt;  // no swap: preserve the preceding activation's measurement
   }
@@ -2941,7 +2952,9 @@ std::optional<api::Error> NodeBackend::WarmOnNode::Refusal(std::string_view mode
   // Never an implicit download (D-041): an alias the node does not serve,
   // still registering or whose artifact failed is refused as a request is.
   const std::string_view resolved = backend_.ResolveModelName(model);
-  if (auto refusal = backend_.server_.CheckRegistrationReady(resolved)) return refusal->error;
+  if (auto refusal = backend_.CheckRegistrationReady(resolved)) return refusal->error;
+  if (backend_.config_.dev_pair.enabled)
+    return Failure(400, "local warming unavailable for paired models", "unsupported");
   Served* const m = backend_.server_.Find(resolved);
   if (m == nullptr) return Failure(404, "no such model");
   if (m->weights().empty()) return Failure(400, "the model has no paged weights to warm");

@@ -264,8 +264,14 @@ bool KeyAppliesTo(const config::ModelKeySpec& spec, const ModelSettings& setting
 
 // An installed artifact, opened and its ID checked (who may change the
 // store is the filesystem's business, D-073 as amended on 2026-10-09).
+std::expected<artifact::Artifact, std::string> OpenRankArtifact(const std::filesystem::path& store,
+                                                                std::string_view base_id,
+                                                                std::string_view assignment,
+                                                                std::uint32_t rank);
+
 std::expected<artifact::Artifact, std::string> OpenInstalled(const std::filesystem::path& store,
-                                                             const std::string& id);
+                                                             const std::string& id,
+                                                             bool dev_pair = false);
 
 // A file the configuration names, or a record the runtime wrote: opened
 // as any file is (links followed), a regular file of at most `limit`
@@ -325,7 +331,8 @@ std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t cont
 // OpenInstalled does, their stored specs and admissions read once.
 std::expected<ArtifactFacts, std::string> ReadArtifactFacts(
     const config::ModelEntry& entry, const std::filesystem::path& store,
-    OpenedModelArtifacts* opened_out = nullptr, const StartupArtifactFunder& funder = {});
+    OpenedModelArtifacts* opened_out = nullptr, const StartupArtifactFunder& funder = {},
+    bool dev_pair = false);
 // The same from an opened artifact (and its drafter's, if any).
 std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
     const artifact::Artifact& target, const artifact::Artifact* drafter,

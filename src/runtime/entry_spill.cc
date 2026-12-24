@@ -364,7 +364,9 @@ Llm::EntrySpillResult Llm::WriteEntrySpill(EntrySpillPlan plan) {
     if (id != begun->entry && store_ended_) store_ended_(id, MissReason::kSpillFull);
   }
   const spill::SpilledEntry* spilled = store.Find(begun->entry);
-  if (spilled == nullptr || spilled->state != spill::EntryState::kSpilled) {
+  // Pair writes return their local ID to the coordinator. The store refuses
+  // reads until both writes and both host verification votes have passed.
+  if (spilled == nullptr || spilled->state == spill::EntryState::kWriting) {
     std::ignore = store.Drop(begun->entry);
     Say(std::format("{}: a retained entry of {} tokens was not spilled ({}): it is dropped", name_,
                     tokens, why.empty() ? "a slot's write did not complete" : why));

@@ -37,6 +37,7 @@
 #include "runtime/approvals.h"
 #include "runtime/calibration.h"
 #include "runtime/component_admission.h"
+#include "runtime/model_index_cache.h"
 #include "spec/mapping.h"
 #include "spec/stored.h"
 #include "tokenizer/gguf.h"
@@ -488,14 +489,39 @@ bool KeyAppliesTo(const config::ModelKeySpec& spec, const ModelSettings& setting
   return KeyAppliesTo(spec.key, settings);
 }
 
-std::expected<ja::Artifact, std::string> OpenInstalled(const fs::path& store,
-                                                       const std::string& id) {
-  ja::OpenOptions options;
-  options.expected_id = id;
-  auto opened = ja::Artifact::Open(store / id, options);
+std::expected<artifact::Artifact, std::string> OpenRankArtifact(const std::filesystem::path& store,
+                                                                std::string_view base_id,
+                                                                std::string_view assignment,
+                                                                std::uint32_t rank) {
+  std::error_code ec;
+  std::optional<std::string> found;
+  for (fs::directory_iterator it(store, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->path().filename().string().size() != 64) continue;
+    auto summary = ShallowCheckArtifact(it->path());
+    if (!summary || !summary->partition) continue;
+    const auto& p = *summary->partition;
+    if (p.base_model_id != base_id || p.assignment_sha256 != assignment || p.rank != rank ||
+        p.world_size != 2)
+      continue;
+    if (found) return Error("ambiguous rank artifact");
+    found = summary->content_sha256;
+  }
+  if (ec || !found) return Error("rank artifact unavailable");
+  return OpenInstalled(store, *found, true);
+}
+
+std::expected<ja::Artifact, std::string> OpenInstalled(const fs::path& store, const std::string& id,
+                                                       bool dev_pair) {
+  if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos)
+    return Error("invalid artifact id");
+  // Open checks the directory against the stable ID for ordinary artifacts
+  // and against the canonical content digest for rank artifacts.
+  auto opened = ja::Artifact::Open(store / id);
   if (!opened) {
     return Error(std::format("artifact {}: {}", id, opened.error().ToString()));
   }
+  if (opened->partition().has_value() && !dev_pair)
+    return Error("partitioned artifact requires dev_pair");
   return std::move(*opened);
 }
 
@@ -737,7 +763,8 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
 std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelEntry& entry,
                                                             const fs::path& store,
                                                             OpenedModelArtifacts* opened_out,
-                                                            const StartupArtifactFunder& funder) {
+                                                            const StartupArtifactFunder& funder,
+                                                            bool dev_pair) {
   if (opened_out != nullptr &&
       (opened_out->payment || opened_out->target || opened_out->drafter ||
        opened_out->target_admission || opened_out->drafter_admission || opened_out->composition))
@@ -759,7 +786,7 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
     }
     return pipeline;
   }
-  auto target = OpenInstalled(store, entry.artifact.value_or(""));
+  auto target = OpenInstalled(store, entry.artifact.value_or(""), dev_pair);
   if (!target) {
     return std::unexpected(target.error());
   }
@@ -1828,7 +1855,7 @@ int PrintSettings(const config::NodeConfig& config, bool json_output, std::FILE*
   bool first = true;
   for (const config::ModelEntry& entry : config.models) {
     OpenedModelArtifacts opened;
-    auto facts = ReadArtifactFacts(entry, store, &opened);
+    auto facts = ReadArtifactFacts(entry, store, &opened, {}, config.dev_pair.enabled);
     if (!facts) {
       say(std::format("model {}: {}", entry.name, facts.error()));
       failed = true;

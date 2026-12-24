@@ -177,7 +177,19 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
     if (i != 0) out += ',';
     durable::AppendNumber(meta.decoding[i], out);
   }
-  out += "]}";
+  out += ']';
+  if (meta.pair) {
+    const auto& p = *meta.pair;
+    out += R"(,"pair_entry_id":)";
+    durable::AppendNumber(p.pair_entry_id, out);
+    out += R"(,"pair_digest":)";
+    json::AppendQuoted(p.pair_digest, out);
+    out += R"(,"rank":)";
+    durable::AppendNumber(p.rank, out);
+    out += R"(,"positions_hash":)";
+    durable::AppendNumber(p.positions_hash, out);
+  }
+  out += '}';
   return out;
 }
 
@@ -189,12 +201,25 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   auto parsed = json::Parse(text, limits);
   if (!parsed) return Bad("is not JSON");
   const json::Value root = parsed->root();
-  if (!durable::HasExactly(root, {"class", "artifact", "plan", "conditioning", "rule", "lowest",
-                                  "snapshots", "input_end", "scope", "session", "agent", "stages",
-                                  "conversation", "slot", "decoding"})) {
+  EntryMeta out;
+  if (durable::HasExactly(
+          root, {"class", "artifact", "plan", "conditioning", "rule", "lowest", "snapshots",
+                 "input_end", "scope", "session", "agent", "stages", "conversation", "slot",
+                 "decoding", "pair_entry_id", "pair_digest", "rank", "positions_hash"})) {
+    auto id = durable::Unsigned(At(root, "pair_entry_id")),
+         rank = durable::Unsigned(At(root, "rank")),
+         positions = durable::Unsigned(At(root, "positions_hash"));
+    auto digest = At(root, "pair_digest");
+    if (!id || !*id || !rank || *rank > 1 || !positions || !digest.is_string() ||
+        digest.string().empty())
+      return Bad("invalid pair identity");
+    out.pair =
+        PairEntry{*id, std::string(digest.string()), static_cast<std::uint32_t>(*rank), *positions};
+  } else if (!durable::HasExactly(root, {"class", "artifact", "plan", "conditioning", "rule",
+                                         "lowest", "snapshots", "input_end", "scope", "session",
+                                         "agent", "stages", "conversation", "slot", "decoding"})) {
     return Bad("is not an object of its fields");
   }
-  EntryMeta out;
   const json::Value cls = At(root, "class");
   if (!cls.is_string() || (cls.string() != "prefix" && cls.string() != "continuation")) {
     return Bad("names no entry class");

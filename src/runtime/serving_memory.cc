@@ -25,6 +25,7 @@
 #include "memory/reclaim.h"
 #include "platform/memory_pressure.h"
 #include "runtime/node_diagnostics.h"
+#include "runtime/pair_service.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
 #include "runtime/serving_support.h"
@@ -466,8 +467,8 @@ bool Server::CaptureScopedSnapshot(Llm& owner, Llm::Branch& branch, std::uint64_
                                    std::size_t boundary) {
   ServingRetention* retention = retention_entries();
   if (retention == nullptr || !owner.SnapshotEntries() ||
-      !retention->CanPublishScopedSnapshot(request_id) ||
-      branch.history().size() != boundary || boundary < retention->min_prefix_tokens()) {
+      !retention->CanPublishScopedSnapshot(request_id) || branch.history().size() != boundary ||
+      boundary < retention->min_prefix_tokens()) {
     return false;
   }
   const auto now = RetentionClock::now();
@@ -1830,10 +1831,9 @@ struct Server::Reclamation {
         const std::uint64_t charged =
             host ? (unified ? server.node_.host_charged() : server.node_.device_graph_charged())
                  : 0;
-        const std::uint64_t asked =
-            host ? (unified ? server.node_.host_reclaimable()
-                            : server.node_.device_graph_reclaimable())
-                 : 0;
+        const std::uint64_t asked = host ? (unified ? server.node_.host_reclaimable()
+                                                    : server.node_.device_graph_reclaimable())
+                                         : 0;
         got = server.models_[c.owner]->Reclaim(c.kind, c.id);
         if (before_charge) {
           const auto after = Occupancy();
@@ -2654,6 +2654,9 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   if (const Served* active = resident(); active != nullptr) {
     report.evicted_model = active->name();
     report.evicted_models.push_back(active->name());
+  }
+  if (pair_service_) {
+    if (auto r = pair_service_->Release(); !r) return std::unexpected(r.error());
   }
   SetResident(nullptr);
   for (const auto& m : models_) {

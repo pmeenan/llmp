@@ -129,8 +129,11 @@ Status Llm::Setup() {
   // (the tests') has no chat turns. Nor has a token stage whose rows take
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
-  if (parts->target_artifact && entry_.artifact && parts->target_artifact->id() == *entry_.artifact)
-    artifact_content_ = parts->target_artifact->content_digest();
+  const bool matches_target =
+      parts->target_artifact && entry_.artifact &&
+      (parts->target_artifact->partition() ? parts->target_artifact->content_digest()
+                                           : parts->target_artifact->id()) == *entry_.artifact;
+  if (matches_target) artifact_content_ = parts->target_artifact->content_digest();
   turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
   side_steps_ = turnless_ && parts->side_steps;
   if (parts->chat_assets) {
@@ -140,7 +143,7 @@ Status Llm::Setup() {
     if (!used) return used;
   } else if (entry_.artifact) {
     std::shared_ptr<const artifact::Artifact> artifact;
-    if (parts->target_artifact && parts->target_artifact->id() == *entry_.artifact) {
+    if (matches_target) {
       artifact = std::move(parts->target_artifact);
     } else {
       auto opened = OpenInstalled(store_, *entry_.artifact);
@@ -1650,10 +1653,10 @@ std::expected<std::uint64_t, std::string> Llm::StateBytesThrough(std::uint32_t p
   return total;
 }
 
-std::size_t Llm::generation_wave_capacity() const { return slots_; }
+std::size_t Llm::generation_wave_capacity() const { return slots(); }
 
 std::size_t Llm::prefill_wave_capacity() const {
-  return caps_.join_prefill ? std::min<std::size_t>(slots_, std::max(caps_.max_segments, 1U)) : 1;
+  return caps_.join_prefill ? std::min<std::size_t>(slots(), std::max(caps_.max_segments, 1U)) : 1;
 }
 
 bool Llm::CompatiblePrefill(std::uint32_t past, std::uint32_t rows, std::uint32_t peer_past,

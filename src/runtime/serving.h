@@ -1386,10 +1386,16 @@ class Llm : public Served {
   std::uint32_t context() const { return context_; }
   // What a conversation may use of the context: its speculative steps may
   // need rows past the last token (Qwen3.8's MTP drafts).
-  std::uint32_t usable_context() const { return context_ - std::min(context_, context_margin_); }
+  std::uint32_t usable_context() const {
+    return std::min(context_ - std::min(context_, context_margin_), pair_context_.load());
+  }
+  void SetPairLimits(std::uint64_t context, std::uint32_t slots) {
+    pair_context_.store(static_cast<std::uint32_t>(std::min<std::uint64_t>(context, UINT32_MAX)));
+    pair_slots_.store(slots);
+  }
   // Its request slots (conversations that run together), and the positions
   // `branch`'s state holds in its slot (0 unbuilt).
-  std::uint32_t slots() const { return slots_; }
+  std::uint32_t slots() const { return std::min(slots_, pair_slots_.load()); }
   std::uint32_t StatePositions(const Branch& branch) const;
   bool speculative() const { return speculate_; }
   // Speculating with drafters: a decode unit then costs a verify's rows, and
@@ -2849,7 +2855,7 @@ class Llm : public Served {
   PrefixEntryHook scoped_snapshot_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
-  std::uint64_t entry_snapshots_ = 0;  // R5b3: snapshots taken at an input's end
+  std::uint64_t entry_snapshots_ = 0;         // R5b3: snapshots taken at an input's end
   std::uint64_t scoped_entry_snapshots_ = 0;  // BP-19: snapshots at stable_boundary_
   double entry_snapshot_seconds_ = 0;
   spill::SpillStore* entry_store_ = nullptr;
@@ -3020,6 +3026,7 @@ class Llm : public Served {
   bool device_sampling_ = false;  // LlmBuildParts::device_sampling
   bool device_verify_ = false;
   std::uint32_t branch_depth_ = 0;
+  std::atomic<std::uint32_t> pair_context_{UINT32_MAX}, pair_slots_{UINT32_MAX};
   std::uint32_t context_margin_ = 0;
   std::vector<engine::DrafterSpec> drafter_specs_;
   LlmBuildParts::ChatSlice chat_;
@@ -3260,14 +3267,14 @@ std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node);
 inline void FilterReclaimCandidatesForDomain(std::vector<memory::ReclaimCandidate>& candidates,
                                              std::size_t first, bool unified, bool host_reclaim) {
   if (unified || first >= candidates.size()) return;
-  const auto keep_end = std::remove_if(
-      candidates.begin() + static_cast<std::ptrdiff_t>(first), candidates.end(),
-      [host_reclaim](const memory::ReclaimCandidate& c) {
-        const bool is_host_only = !c.in_device_domain &&
-                                  (c.kind == memory::ReclaimKind::kPlan ||
-                                   c.kind == memory::ReclaimKind::kTokenHistory);
-        return host_reclaim ? !is_host_only : is_host_only;
-      });
+  const auto keep_end =
+      std::remove_if(candidates.begin() + static_cast<std::ptrdiff_t>(first), candidates.end(),
+                     [host_reclaim](const memory::ReclaimCandidate& c) {
+                       const bool is_host_only =
+                           !c.in_device_domain && (c.kind == memory::ReclaimKind::kPlan ||
+                                                   c.kind == memory::ReclaimKind::kTokenHistory);
+                       return host_reclaim ? !is_host_only : is_host_only;
+                     });
   candidates.erase(keep_end, candidates.end());
 }
 // Runs one reclaim `step` and credits what it actually freed: the drop in
@@ -3341,7 +3348,11 @@ bool RoomFor(std::uint64_t needed, std::optional<std::uint64_t> free,
 
 // The node with the configured models on it.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
+namespace pair {
+class Service;
+}
 class Server {
+  friend class pair::Service;
   friend struct ServerTestAccess;
 
  public:
@@ -3357,6 +3368,7 @@ class Server {
   // a lazy pinned copy of initialized LLM state (snapshot()), for
   // a check that saves a state and puts it back. Once.
   Status Start(bool snapshot);
+  pair::Service* pair_service() const { return pair_service_; }
   // Called by Start after each step that made progress (a model set up, a
   // kept conversation checked): the service tells its manager to extend
   // its start timeout (EXTEND_TIMEOUT_USEC), so a slow start is never cut
@@ -4000,6 +4012,7 @@ class Server {
   // it: its files still hold what they held, so the engine is not told
   // otherwise) or there is none.
   // `m` the only active model and the resident one (nullptr: none).
+  pair::Service* pair_service_ = nullptr;
   void SetResident(Served* m);
   // `m` active beside the models already active, and the resident one.
   void AddResident(Served& m);

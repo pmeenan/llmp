@@ -26,7 +26,9 @@ enum class Verb : std::uint8_t {
   kRestoreTapRows,
   kSpill,
   kRestore,
-  kDrop
+  kDrop,
+  kDropCorrupt,
+  kReleaseModel
 };
 // Step inputs are per row, slots and entry IDs per batch member.
 // State verbs carry source then destination IDs and optional row ranges.

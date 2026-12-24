@@ -25,6 +25,7 @@
 #include "format/tensor_format.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_index_cache.h"
+#include "runtime/model_settings.h"
 
 namespace llmp::runtime {
 namespace {
@@ -232,6 +233,49 @@ TEST(ModelIndexCacheTest, DiscardsCorruptTruncatedAndVersionMismatchedCache) {
   EXPECT_FALSE(r3.loaded_from_disk);
   EXPECT_TRUE(r3.discarded_corrupt);
   EXPECT_TRUE(r3.cache.empty());
+}
+
+TEST(ModelLifecycleTest, RankDirectoriesUseContentAndRequireExactAssignment) {
+  TempDir tmp;
+  const auto store = tmp.path();
+  auto original = PublishToyArtifact(store, "rank");
+  const auto base_id = original.filename().string();
+  ASSERT_TRUE(OpenInstalled(store, base_id));
+  std::ifstream file(original / "manifest.json");
+  std::string doc(std::istreambuf_iterator<char>{file}, {});
+  const std::string assignment =
+      R"({"choices":[{"component":0,"devices":[0,1],"option":0}],"devices":[0,1],"plan":")" +
+      base_id + R"("})";
+  const auto digest = base::ToHex(base::Sha256().Update(assignment).Finish());
+  auto at = doc.find(R"("source":)");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(at, R"("partition":{"assignment":)" + assignment + R"(,"assignment_sha256":")" +
+                     digest + R"(","base_model_id":")" + base_id +
+                     R"(","rank":1,"world_size":2},)");
+  auto parsed = artifact::json::Parse(doc);
+  ASSERT_TRUE(parsed);
+  const auto content = artifact::ContentDigestHex(parsed->root());
+  const auto rank = store / content;
+  fs::copy(original, rank, fs::copy_options::recursive);
+  std::ofstream(rank / "manifest.json") << doc;
+  std::ofstream(rank / "content.sha256") << artifact::ContentRecord(content);
+  auto shallow = ShallowCheckArtifact(rank);
+  ASSERT_TRUE(shallow) << shallow.error();
+  ASSERT_TRUE(shallow->partition);
+  auto opened = OpenRankArtifact(store, base_id, digest, 1);
+  ASSERT_TRUE(opened) << opened.error();
+  EXPECT_EQ(opened->content_digest(), content);
+  EXPECT_FALSE(OpenInstalled(store, content));
+  config::ModelEntry entry;
+  entry.artifact = content;
+  EXPECT_FALSE(ReadArtifactFacts(entry, store));
+  entry.artifact = base_id;
+  entry.drafter = content;
+  EXPECT_FALSE(ReadArtifactFacts(entry, store, nullptr, {}, true));
+  EXPECT_FALSE(OpenRankArtifact(store, base_id, digest, 0));
+  EXPECT_FALSE(OpenRankArtifact(store, base_id, base_id, 1));
+  EXPECT_FALSE(ShallowCheckArtifact(rank, base_id));
+  EXPECT_FALSE(ShallowCheckArtifact(original, content));
 }
 
 TEST(ModelLifecycleTest, ShallowCheckValidatesAndRejectsTamperedArtifacts) {

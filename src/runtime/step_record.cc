@@ -33,8 +33,12 @@ bool Valid(const Record& record) {
     case Verb::kForkEntry:
     case Verb::kSnapshotEntry:
       return !state.slot_ids.empty() && !state.pair_entry_ids.empty();
+    case Verb::kReleaseModel:
+      return state.slot_ids.empty() && state.pair_entry_ids.empty() && !state.rows &&
+             !state.offset && state.tap_rows.empty();
     case Verb::kSpill:
     case Verb::kRestore:
+    case Verb::kDropCorrupt:
     case Verb::kDrop:
       return !state.pair_entry_ids.empty();
     case Verb::kSelectSlots:

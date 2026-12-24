@@ -4545,9 +4545,18 @@ with an ephemeral source port and connects to its peer. The data backend
 defaults to `rdma`, with `fake` for testing. Rails default to an empty list.
 The two ranks default to world size 2 and the omitted rank defaults to 0.
 
-The control library exposes hooks for serving integration. Config parsing
-alone starts no listener. `llmp-dev-pair/0` frames have a big-endian 32-bit
+Configure each rank with its own artifact content digest. The service checks
+the partition rank and joins shards by base model and assignment. Rank 0
+serves HTTP and returns 503 while rendezvous is incomplete. Rank 1 runs the
+follower without a client listener. The driver coordinates activation before
+generation. This checkout has no paired token execution provider, so generation
+returns an unsupported error after activation. The control tests exercise
+activation and paired store votes on fake devices, without qualifying inference.
+
+The control protocol uses the following framing. `llmp-dev-pair/1` frames have a big-endian 32-bit
 payload length, a one-byte variant tag and at most 4 MiB including that tag.
+Unload and idle release use a coordinated release phase before local eviction.
+A failed restore vote reports all pair entry IDs sharing corrupt slots so both ranks can withdraw them.
 The readiness timer measures inactivity per rank. Only advancing byte counts
 extend preparation. Each rank checks the assignment's shard-specific digests
 and the conductor compares the common graph schema and takes both capacity

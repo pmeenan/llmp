@@ -72,9 +72,18 @@ std::optional<Message> Conductor::Next(Deadline end) {
   }
   return {};
 }
+bool Conductor::ReleaseActive(std::uint64_t phase) {
+  if (!active()) return hooks_.FenceAfterStop();
+  auto record = EncodeRecord(StateRecord{.verb = Verb::kReleaseModel});
+  if (!record || !Phase({phase, phase, "release paired model", 0, std::move(*record)}))
+    return ready_ ? Fence() : false;
+  active_ = false;
+  return true;
+}
 bool Conductor::Fence() {
   ready_ = active_ = false;
   link_->Close();
+  (void)hooks_.FenceAfterStop();
   return false;
 }
 bool Conductor::AwaitRelease() {
@@ -174,7 +183,7 @@ bool Conductor::Swap(const PrepareSwap& p) {
   active_ = true;
   return true;
 }
-bool Conductor::Phase(const PhaseBegin& p) {
+bool Conductor::Phase(const PhaseBegin& p, std::vector<std::uint64_t>* dropped) {
   if (!ready_ || !active_ || p.phase_id <= phase_) return false;
   // Check the entire frame payload, including the envelope around the record.
   if (!EncodeMessage(p)) return false;
@@ -182,12 +191,18 @@ bool Conductor::Phase(const PhaseBegin& p) {
   if (!record || !ValidRecord(p, *record)) return false;
   phase_ = p.phase_id;
   auto local = hooks_.Vote(p, *record);
-  if (!local.ok || local.phase_id != phase_) return false;
+  if (!local.ok || local.phase_id != phase_) {
+    if (dropped) *dropped = std::move(local.dropped);
+    return false;
+  }
   if (!link_->Send(p, End())) return Fence();
   auto m = Next(End());
   auto* vote = m ? std::get_if<PhaseVote>(&*m) : nullptr;
   if (!vote || vote->phase_id != phase_) return Fence();
-  if (!vote->ok) return false;
+  if (!vote->ok) {
+    if (dropped) *dropped = std::move(vote->dropped);
+    return false;
+  }
   auto abort_phase = [&] {
     hooks_.AbortCollective();
     return Fence();
@@ -226,7 +241,8 @@ bool Conductor::Shutdown() {
       }
     }
   }
+  const bool fenced = hooks_.FenceAfterStop();
   link_->Close();
-  return ok;
+  return ok && fenced;
 }
 }  // namespace llmp::runtime::pair

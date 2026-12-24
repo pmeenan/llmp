@@ -73,9 +73,10 @@ class HangLadder {
  public:
   using Clock = std::chrono::steady_clock;
   enum class Rung : std::uint8_t {
-    kWatching,  // nothing confirmed
-    kCancel,    // rung 1: the stuck work cancelled, its draining awaited
-    kRestart,   // rung 3: the last resort has run (the process exits)
+    kWatching,       // nothing confirmed
+    kCancel,         // rung 1: the stuck work cancelled, its draining awaited
+    kResetPairLink,  // After cancellation drains, invalidate both ranks.
+    kRestart,        // rung 3: the last resort has run (the process exits)
   };
   // Runs once, on the thread that entered rung 3, with why; the runtime's
   // exits the process. A test's may return: the ladder then stays at rung 3.
@@ -133,6 +134,10 @@ class HangLadder {
   std::optional<std::string> Resetting(std::string_view model);
   void Served(std::string_view model);
 
+  void set_pair_reset(std::function<void()> reset) {
+    std::scoped_lock lock(mutex_);
+    pair_reset_ = std::move(reset);
+  }
   // Any thread.
   Rung rung() const { return rung_.load(std::memory_order_acquire); }
   // Rung 1s entered so far, and those whose cancellation drained.
@@ -143,6 +148,7 @@ class HangLadder {
   Clock::time_point cancelled_at() const;
 
  private:
+  std::function<void()> pair_reset_;
   // With mutex_ held: rung 3 entered; its line, passed to the last resort
   // before logging, both once mutex_ is released.
   std::string EnterRestart(std::string why);

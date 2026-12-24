@@ -24,7 +24,7 @@ class PairTransport {
 class TcpPairLink final : public PairTransport {
  public:
   static std::unique_ptr<TcpPairLink> Listen(const config::DevPair&);
-  static std::unique_ptr<TcpPairLink> Connect(const config::DevPair&, Deadline);
+  static std::unique_ptr<TcpPairLink> Connect(const config::DevPair&, Deadline, int stop_fd = -1);
   std::unique_ptr<TcpPairLink> Accept(Deadline);
   ~TcpPairLink() override;
   TcpPairLink(const TcpPairLink&) = delete;
@@ -36,7 +36,9 @@ class TcpPairLink final : public PairTransport {
 
  private:
   explicit TcpPairLink(int fd) : fd_(fd) {}
-  static std::unique_ptr<TcpPairLink> Open(const config::DevPair&, Deadline, bool listener);
+  static std::unique_ptr<TcpPairLink> Open(const config::DevPair&, Deadline, bool listener,
+                                           int stop_fd = -1);
+  int stop_fd_ = -1;
   int fd_;
   std::string expected_ip_;
 };

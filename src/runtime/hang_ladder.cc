@@ -25,6 +25,8 @@ std::string_view RungName(HangLadder::Rung rung) {
       return "watching";
     case HangLadder::Rung::kCancel:
       return "rung 1 (cancel the stuck work)";
+    case HangLadder::Rung::kResetPairLink:
+      return "Reset pair link";
     case HangLadder::Rung::kRestart:
       return "rung 3 (restart the process)";
   }
@@ -95,6 +97,7 @@ std::optional<HangLadder::Rung> HangLadder::Check(Clock::time_point now) {
   // The rung entered now and its line, decided under mutex_ and said (and
   // the last resort run) once it is released.
   std::string line;
+  std::function<void()> reset;
   const std::optional<Rung> entered = [&]() -> std::optional<Rung> {
     const std::scoped_lock lock(mutex_);
     const Rung current = rung_.load(std::memory_order_acquire);
@@ -132,7 +135,8 @@ std::optional<HangLadder::Rung> HangLadder::Check(Clock::time_point now) {
             "model is recovered in place",
             RungName(Rung::kCancel), Seconds(now - cancel_at_),
             cancelled_wait_ ? "node wait" : "CPU work");
-        return Rung::kWatching;
+        reset = pair_reset_;
+        return reset ? Rung::kResetPairLink : Rung::kWatching;
       }
       if (stuck_io) {
         if (now - cancel_at_ < grace_) {
@@ -185,6 +189,10 @@ std::optional<HangLadder::Rung> HangLadder::Check(Clock::time_point now) {
   }();
   if (!entered) {
     return std::nullopt;
+  }
+  if (*entered == Rung::kResetPairLink) {
+    Say(RungName(*entered));
+    reset();
   }
   if (*entered == Rung::kRestart && last_resort_) {
     // Arm the last resort before anything that can block, including the

@@ -64,6 +64,7 @@
 #include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
 #include "runtime/memory_guard.h"
+#include "runtime/pair_service.h"
 #include "runtime/prefill.h"
 #include "runtime/reasoning_sig.h"
 #include "runtime/runtime.h"
@@ -292,6 +293,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
         if (AutomaticStartup() && !compiler_)
           compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
         ComponentBuildOptions build_options{
+            .dev_pair = config_.dev_pair.enabled,
             .target_policy = options_.diagnostic_target_policy,
             .drafter_policy = options_.diagnostic_drafter_policy,
             .capture_first_verify = options_.diagnostic_capture_first_verify,
@@ -761,7 +763,8 @@ Status Server::Start(bool snapshot) {
       return StartupArtifactPayment::Admit(node_.catalog(), node_.domain(), *bytes, startup_cap_,
                                            MemorySampler::Available());
     };
-    auto facts = ReadArtifactFacts(entry, roles_.installed, opened.get(), funder);
+    auto facts =
+        ReadArtifactFacts(entry, roles_.installed, opened.get(), funder, config_.dev_pair.enabled);
     if (!facts) {
       return Error(std::format("model {}: {}", entry.name, facts.error()));
     }
@@ -1412,7 +1415,8 @@ Status Server::Start(bool snapshot) {
             return {};
           },
           "measuring pre-existing host-domain occupancy");
-      node_.SetHostBudget(base::Bytes(read_host ? add_sat(host_fixed, host_headroom) : host_headroom));
+      node_.SetHostBudget(
+          base::Bytes(read_host ? add_sat(host_fixed, host_headroom) : host_headroom));
     }
   }
   node_.SetReclaimer([this](std::uint64_t needed, engine::PagedNode::ReclaimFor what,
@@ -1875,8 +1879,8 @@ bool Server::SetRequestMemory(std::uint64_t to) {
   }
   for (int attempt = 0; attempt < 3 && shortfall != 0; ++attempt) {
     const std::uint64_t ask = ((shortfall + kExtent - 1) / kExtent * kExtent) + kExtent;
-    if (Reclaim(ask, true, "request memory", nullptr, std::nullopt, false, nullptr, 0, {},
-                nullptr, true, /*host_domain=*/!unified_) == 0) {
+    if (Reclaim(ask, true, "request memory", nullptr, std::nullopt, false, nullptr, 0, {}, nullptr,
+                true, /*host_domain=*/!unified_) == 0) {
       break;
     }
     shortfall = 0;
@@ -2462,8 +2466,18 @@ void Server::Maintain() {
   if (entry_store_ != nullptr && now >= next_entry_persist_ && !HasActiveTurnWork()) {
     next_entry_persist_ = now + kEntryPersistInterval;
     const auto kept_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_);
-    if (const auto ended = entry_store_->SweepExpired(NowUnixMs(), kept_ms.count());
-        !ended.empty()) {
+    const auto now_ms = NowUnixMs();
+    if (pair_service_ && config_.dev_pair.rank == 0 && pair_service_->active()) {
+      for (auto id : entry_store_->entries()) {
+        const auto* e = entry_store_->Find(id);
+        if (e && e->pair && e->used_unix_ms <= now_ms - kept_ms.count()) {
+          const auto identity = *e->pair;
+          (void)pair_service_->CoordinateEntry(pair::Verb::kDrop, identity);
+          if (!pair_service_->active()) break;
+        }
+      }
+    }
+    if (const auto ended = entry_store_->SweepExpired(now_ms, kept_ms.count()); !ended.empty()) {
       for (const spill::EntryId id : ended) {
         NotifyStoreEnded(id, MissReason::kExpired);
       }

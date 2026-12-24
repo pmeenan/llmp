@@ -46,7 +46,15 @@ struct EntryStageMeta {
   bool operator==(const EntryStageMeta&) const noexcept = default;
 };
 
+struct PairEntry {
+  std::uint64_t pair_entry_id{};
+  std::string pair_digest{};
+  std::uint32_t rank{};
+  std::uint64_t positions_hash{};
+  bool operator==(const PairEntry&) const = default;
+};
 struct EntryMeta {
+  std::optional<PairEntry> pair{};
   EntryClass entry_class = EntryClass::kContinuation;
   PrefixDomain domain;
   RestorePoints restore;

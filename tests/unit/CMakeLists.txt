@@ -2960,3 +2960,13 @@ foreach(target IN ITEMS pair_protocol_test pair_conductor_test)
   target_link_libraries(${target} PRIVATE llmp_pair)
   llmp_gtest(${target} TEST_PREFIX unit. PROPERTIES LABELS unit)
 endforeach()
+add_executable(pair_spill_test pair_spill_test.cc)
+target_link_libraries(pair_spill_test PRIVATE llmp_runtime llmp_memory llmp_platform llmp_base)
+llmp_gtest(pair_spill_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+add_executable(pair_swap_test pair_swap_test.cc)
+target_link_libraries(pair_swap_test PRIVATE llmp_runtime_llm llmp_engine_core
+                                               llmp_fake_step_source llmp_fake_device_backend
+                                               llmp_platform)
+llmp_gtest(pair_swap_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")

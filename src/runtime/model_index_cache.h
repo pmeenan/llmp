@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "artifact/identity.h"
 #include "catalog/catalog.h"
 #include "runtime/api.h"
 
@@ -121,6 +122,7 @@ struct ModelIndexEntry {
 // Result of running shallow checks on an installed artifact directory without
 // opening or parsing index.json, spec.json, or shard headers.
 struct ShallowArtifactSummary {
+  std::optional<artifact::IdentityPartition> partition{};
   std::string artifact_id;
   std::string content_sha256;
   std::string architecture;

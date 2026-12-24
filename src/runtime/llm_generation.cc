@@ -248,9 +248,9 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     bool defer_capacity) {
   base::Check(!prepared_ && !done(), "preparing a generation without a next step");
   refusal_.clear();
-  if (position_ + 1 >= model_.context_) {
-    ran_ = Error(
-        std::format("{}'s conversation reached its context of {}", model_.name_, model_.context_));
+  if (position_ + 1 >= model_.usable_context()) {
+    ran_ = Error(std::format("{}'s conversation reached its context of {}", model_.name_,
+                             model_.usable_context()));
     failed_prefix_valid_ = true;
     return std::unexpected(ran_.error());
   }

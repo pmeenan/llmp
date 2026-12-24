@@ -65,6 +65,7 @@
 #include "runtime/hang_ladder.h"
 #include "runtime/intake_limits.h"
 #include "runtime/metrics.h"
+#include "runtime/pair_service.h"
 #include "runtime/prefill.h"
 #include "runtime/reasoning_sig.h"
 #include "runtime/runtime.h"
@@ -123,8 +124,7 @@ class ScopedMcpProcess {
   ScopedMcpProcess() = default;
   ScopedMcpProcess(const ScopedMcpProcess&) = delete;
   ScopedMcpProcess& operator=(const ScopedMcpProcess&) = delete;
-  ScopedMcpProcess(ScopedMcpProcess&& other) noexcept
-      : pid_(std::exchange(other.pid_, -1)) {}
+  ScopedMcpProcess(ScopedMcpProcess&& other) noexcept : pid_(std::exchange(other.pid_, -1)) {}
   ScopedMcpProcess& operator=(ScopedMcpProcess&& other) noexcept {
     if (this != &other) {
       Stop();
@@ -139,11 +139,8 @@ class ScopedMcpProcess {
              std::FILE* log) {
     Stop();
     std::vector<std::string> args = {
-        binary.string(),
-        "--listen",
-        std::format("127.0.0.1:{}", listen_port),
-        "--upstream",
-        upstream_url,
+        binary.string(), "--listen",   std::format("127.0.0.1:{}", listen_port),
+        "--upstream",    upstream_url,
     };
     if (!ca_cert_path.empty()) {
       args.emplace_back("--ca-cert");
@@ -360,9 +357,8 @@ std::expected<std::vector<config::ApiKeyEntry>, std::string> LoadClientKeyEntrie
   }
   auto file_entries = config::LoadApiKeyEntries(*client.api_key_file);
   if (!file_entries) {
-    return std::unexpected(
-        std::format("[client] api_key_file {}: {}", client.api_key_file->string(),
-                    file_entries.error()));
+    return std::unexpected(std::format("[client] api_key_file {}: {}",
+                                       client.api_key_file->string(), file_entries.error()));
   }
   if (entries.size() + file_entries->size() > config::kMaxApiKeys) {
     return std::unexpected(std::format("[client] api_key_file {} exceeds maximum of {} API keys",
@@ -503,6 +499,14 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     Say(log, configured.error());
     return kExitFailure;
   }
+  if (config.dev_pair.enabled) {
+    if (serving.per_layer_swap_overlap || serving.deferred_drafter || serving.overlapped_lanes ||
+        serving.coresident_switch_skip) {
+      Say(log, "dev_pair requires synchronous single-resident activation");
+      return kExitFailure;
+    }
+    serving.single_resident_control = true;
+  }
   int status = kExitOk;
   // Hang recovery (D-102; hang_ladder.h): one ladder for the chat route's
   // watch and the node's waits, outliving both (the teardown's waits are
@@ -602,6 +606,13 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                            reconciled.error()));
     }
     auto started = server.Start(false);
+    std::optional<pair::Service> paired;
+    const bool follower = config.dev_pair.enabled && config.dev_pair.rank == 1;
+    if (started && config.dev_pair.enabled) {
+      paired.emplace(server, config.dev_pair);
+      started = paired->Open();
+      ladder.set_pair_reset(paired->ResetCallback());
+    }
     // A cancellation drains only once nothing submitted before it is still
     // in flight (a read a drive holds does not end when cancelled).
     ladder.set_operations([&server] { return server.node().oldest_io(); });
@@ -632,8 +643,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         auto loaded = config::LoadNodeConfig(config::LoadOptions{
             .main_file = config_path,
             .main_file_optional = config_optional,
-            .anchor = anchor_path.empty() ? std::filesystem::path(config::kDefaultAnchor)
-                                          : anchor_path});
+            .anchor =
+                anchor_path.empty() ? std::filesystem::path(config::kDefaultAnchor) : anchor_path});
         if (!loaded) {
           std::string msg = "failed to reload node config";
           if (!loaded.error().empty()) {
@@ -650,8 +661,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       auto keys = LoadClientKeyEntries(active->client);
       if (!keys) {
         Say(log, std::format("reload warning: {} (keeping previous API keys)", keys.error()));
-        return std::unexpected(
-            management::NodeRefusal{.status = 500, .message = keys.error()});
+        return std::unexpected(management::NodeRefusal{.status = 500, .message = keys.error()});
       }
       const bool auth_required =
           !active->client.api_keys.empty() || active->client.api_key_file.has_value();
@@ -670,11 +680,10 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                            tls_summary, key_count, active->client.cors_allowed_origins.size()));
       std::string tls_quoted;
       base::json::AppendQuoted(tls_summary, tls_quoted);
-      return std::format(
-          "{{\"status\":\"reloaded\",\"tls\":{},\"cors_origins\":{}}}\n", tls_quoted,
-          active->client.cors_allowed_origins.size());
+      return std::format("{{\"status\":\"reloaded\",\"tls\":{},\"cors_origins\":{}}}\n", tls_quoted,
+                         active->client.cors_allowed_origins.size());
     };
-    if (started) {
+    if (started && !follower) {
       if (!roles.spill.empty()) {
         if (auto key_ok = api::InitPersistentReasoningSigningKey(roles.spill); !key_ok) {
           Say(log, std::format("warning: persistent reasoning signing key unavailable ({}); "
@@ -932,8 +941,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         }
       }
       if (started) {
-        options.unload_model = [&http](std::string_view model)
-            -> std::expected<std::string, api::Error> {
+        options.unload_model =
+            [&http](std::string_view model) -> std::expected<std::string, api::Error> {
           if (!http) {
             return std::unexpected(api::Error{.status = 503,
                                               .type = "server_error",
@@ -949,13 +958,12 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         options.reload_config = [do_reload]() -> std::expected<std::string, api::Error> {
           auto reply = do_reload();
           if (!reply) {
-            return std::unexpected(api::Error{.status = reply.error().status,
-                                              .type = reply.error().status >= 500
-                                                          ? "server_error"
-                                                          : "invalid_request_error",
-                                              .message = reply.error().message,
-                                              .param = {},
-                                              .code = {}});
+            return std::unexpected(api::Error{
+                .status = reply.error().status,
+                .type = reply.error().status >= 500 ? "server_error" : "invalid_request_error",
+                .message = reply.error().message,
+                .param = {},
+                .code = {}});
           }
           return std::move(*reply);
         };
@@ -963,8 +971,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           management::JobManager* const jobs_ptr = &*mgmt_jobs;
           management::ArtifactLeaseTracker* const leases_ptr = &*mgmt_leases;
           const std::filesystem::path installed_dir = roles.installed;
-          options.submit_install_job = [jobs_ptr](std::string_view body)
-              -> std::expected<std::string, api::Error> {
+          options.submit_install_job =
+              [jobs_ptr](std::string_view body) -> std::expected<std::string, api::Error> {
             auto parsed = ParseInstallJobRequest(body);
             if (!parsed) return std::unexpected(parsed.error());
             auto submitted = jobs_ptr->SubmitInstallJob(*parsed);
@@ -989,8 +997,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             out += "]}\n";
             return out;
           };
-          options.get_job = [jobs_ptr](std::string_view job_id)
-              -> std::expected<std::string, api::Error> {
+          options.get_job =
+              [jobs_ptr](std::string_view job_id) -> std::expected<std::string, api::Error> {
             auto job = jobs_ptr->GetJob(job_id);
             if (!job) {
               return std::unexpected(api::Error{.status = 404,
@@ -1001,18 +1009,19 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             }
             return management::SerializeJobRecord(*job);
           };
-          options.delete_model = [installed_dir, leases_ptr](std::string_view artifact_id)
-              -> std::expected<std::string, api::Error> {
-            auto removed = management::RemoveArtifactQuiesced(
-                installed_dir, artifact_id, *leases_ptr, std::chrono::seconds(5));
+          options.delete_model =
+              [installed_dir,
+               leases_ptr](std::string_view artifact_id) -> std::expected<std::string, api::Error> {
+            auto removed = management::RemoveArtifactQuiesced(installed_dir, artifact_id,
+                                                              *leases_ptr, std::chrono::seconds(5));
             if (!removed) {
               const int code = removed.error().ends_with("not found in store") ? 404 : 409;
-              return std::unexpected(api::Error{.status = code,
-                                                .type = code == 404 ? "not_found_error"
-                                                                    : "conflict_error",
-                                                .message = removed.error(),
-                                                .param = {},
-                                                .code = {}});
+              return std::unexpected(
+                  api::Error{.status = code,
+                             .type = code == 404 ? "not_found_error" : "conflict_error",
+                             .message = removed.error(),
+                             .param = {},
+                             .code = {}});
             }
             std::string quoted_id;
             base::json::AppendQuoted(artifact_id, quoted_id);
@@ -1022,7 +1031,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         std::optional<std::filesystem::path> spawn_mcp_bin;
         std::uint16_t spawn_mcp_port = 0;
         std::filesystem::path spawn_mcp_ca;
-        if (const char* env_mcp = std::getenv("LLMP_MCP_UPSTREAM");  // NOLINT(concurrency-mt-unsafe)
+        if (const char* env_mcp =
+                std::getenv("LLMP_MCP_UPSTREAM");  // NOLINT(concurrency-mt-unsafe)
             env_mcp != nullptr && env_mcp[0] != '\0') {
           options.mcp_upstream_url = env_mcp;
           Say(log, std::format("mcp: using configured upstream {}", options.mcp_upstream_url));
@@ -1072,17 +1082,16 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             if (up_addr == "::" || up_addr == "[::]") up_addr = "::1";
             const bool needs_brackets =
                 (up_addr.find(':') != std::string::npos) && !up_addr.starts_with('[');
-            const std::string up_host =
-                needs_brackets ? std::format("[{}]", up_addr) : up_addr;
+            const std::string up_host = needs_brackets ? std::format("[{}]", up_addr) : up_addr;
             const std::uint16_t up_port = (*ports)[selected];
             const std::string self_url =
                 std::format("{}://{}:{}", selected_tls ? "https" : "http", up_host, up_port);
             const std::filesystem::path mcp_ca =
                 selected_tls ? spawn_mcp_ca : std::filesystem::path{};
             if (mcp_child.Start(*spawn_mcp_bin, spawn_mcp_port, self_url, mcp_ca, log)) {
-              Say(log, std::format("mcp: started {} (pid {}) on 127.0.0.1:{} -> {}",
-                                   spawn_mcp_bin->string(), mcp_child.pid(), spawn_mcp_port,
-                                   self_url));
+              Say(log,
+                  std::format("mcp: started {} (pid {}) on 127.0.0.1:{} -> {}",
+                              spawn_mcp_bin->string(), mcp_child.pid(), spawn_mcp_port, self_url));
             }
           }
         }
@@ -1171,6 +1180,22 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     if (!started) {
       Say(log, "refusing to serve: " + started.error());
       status = kExitFailure;
+    } else if (follower) {
+      constexpr std::array watched = {SIGTERM, SIGINT};
+      const auto signals = platform::SignalWatch::Open(watched);
+      if (!signals.valid()) {
+        Say(log, "cannot watch signals");
+        status = kExitFailure;
+      } else {
+        if (auto notified =
+                platform::NotifyServiceManager("READY=1\nSTATUS=following pair conductor");
+            !notified)
+          Say(log, notified.error());
+        if (!paired->Follow(signals.descriptor()) && signals.Take() == 0) {
+          Say(log, "pair follower disconnected without a clean stop");
+          status = kExitFailure;
+        }
+      }
     } else if (!backend.has_value() || !http.has_value()) {
       Say(log, "refusing to serve: the chat route was not set up");  // not reached
       status = kExitFailure;
@@ -1203,6 +1228,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         auto ran = http->Run(signals.descriptor(), on_wake);
         http->ClearControlCallbacks();
         http->CloseNodeQueries();  // no node worker outlives the driver
+        if (paired && !paired->Shutdown()) status = kExitFailure;
         if (mgmt_server) {
           mgmt_server->Stop();
           mgmt_server.reset();
@@ -1245,6 +1271,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     active_artifact_leases.clear();
     mcp_child.Stop();
     http.reset();
+    ladder.set_pair_reset({});
+    paired.reset();
     for (const auto& model : server.models())
       if (model->llm())
         Say(log, std::format("serving final {}: {}", model->name(), model->extra()));

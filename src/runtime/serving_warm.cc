@@ -19,6 +19,7 @@
 
 #include "catalog/catalog.h"
 #include "platform/memory_pressure.h"
+#include "runtime/pair_service.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
 #include "runtime/warm_jobs.h"
@@ -245,8 +246,8 @@ std::expected<api::ReleaseReport, std::string> Server::UnloadModel(std::string_v
         branches.push_back(*b);
       }
     }
-    std::ranges::sort(branches,
-                      [&l](Llm::Branch* a, Llm::Branch* b) { return l.LastUsed(*a) > l.LastUsed(*b); });
+    std::ranges::sort(
+        branches, [&l](Llm::Branch* a, Llm::Branch* b) { return l.LastUsed(*a) > l.LastUsed(*b); });
     for (Llm::Branch* branch : branches) {
       const std::uint64_t held = l.ResidentStateBytes(*branch);
       if (held == 0) continue;
@@ -274,6 +275,9 @@ std::expected<api::ReleaseReport, std::string> Server::UnloadModel(std::string_v
     }
   }
 
+  if (pair_service_ && resident() == m) {
+    if (auto r = pair_service_->Release(); !r) return std::unexpected(r.error());
+  }
   Deactivate(*m);
   std::uint64_t moved = 0;
   const auto evicted = EvictPaged(*m, true, &moved);

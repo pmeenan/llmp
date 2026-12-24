@@ -289,6 +289,11 @@ int Run(std::span<const std::string_view> args, std::FILE* log, ServeFunction se
   options->command.serving.config_path = options->config;
   options->command.serving.config_optional = !options->config_given;
   options->command.serving.anchor_path = options->anchor;
+  if (started->config.dev_pair.enabled &&
+      (options->command.command != Command::kService || started->config.models.empty())) {
+    Log(log, "dev_pair requires service mode and configured rank artifacts");
+    return kExitRefused;
+  }
   if (options->command.command != Command::kService) {
     // A serving command in this process: no readiness, no waiting. Run by
     // hand, it stops on SIGINT or SIGTERM at once (their default action,

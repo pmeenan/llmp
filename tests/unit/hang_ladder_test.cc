@@ -45,6 +45,21 @@ struct Recorded {
   std::vector<std::string> lines;
 };
 
+TEST(HangLadder, DrainedPairCancellationResetsTheLinkOnce) {
+  const Clock::time_point now{};
+  Recorded r(now);
+  unsigned resets = 0;
+  r.ladder.set_pair_reset([&] { ++resets; });
+  r.ladder.Unit(true, seconds(1), "pair", now);
+  r.ladder.BeginWait();
+  EXPECT_EQ(r.ladder.Check(now + kHang), Rung::kCancel);
+  r.ladder.Activity(1, now + kHang + seconds(1));
+  r.ladder.EndWait();
+  EXPECT_EQ(r.ladder.Check(now + kHang + seconds(2)), Rung::kResetPairLink);
+  EXPECT_EQ(resets, 1U);
+  EXPECT_EQ(r.ladder.rung(), Rung::kWatching);
+}
+
 TEST(HangLadder, NothingIsWatchedWhileIdle) {
   const Clock::time_point t0{};
   Recorded r(t0);

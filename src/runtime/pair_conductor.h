@@ -28,6 +28,7 @@ struct Hooks {
   // Unblock the peer if Go may have reached it before the control link failed.
   virtual void AbortCollective() {}
   virtual void StopIntakeAndDrain() = 0;
+  virtual bool FenceAfterStop() { return true; }
 };
 struct Identity {
   std::string build_id;
@@ -45,7 +46,9 @@ class Conductor {
       : hooks_(hooks), self_(std::move(self)), timeout_(timeout) {}
   bool Rendezvous(PairTransport&, std::uint64_t session);
   bool Swap(const PrepareSwap&);
-  bool Phase(const PhaseBegin&);
+  bool Phase(const PhaseBegin&, std::vector<std::uint64_t>* dropped = nullptr);
+  bool active() const { return ready_ && active_; }
+  bool ReleaseActive(std::uint64_t phase);
   bool Ping(std::uint64_t now);
   bool Shutdown();
   bool pair_ready() const { return ready_; }

@@ -110,6 +110,9 @@ bool Follower::Handle(const Message& m) {
   if (auto* go = std::get_if<PhaseGo>(&m)) {
     if (!begin_ || go->phase_id != phase_ || !link_->Send(*go, End())) return false;
     auto done = hooks_.Execute(*begin_, *record_);
+    if (auto* state = std::get_if<StateRecord>(&*record_);
+        state && state->verb == Verb::kReleaseModel)
+      active_ = false;
     record_.reset();
     begin_.reset();
     return link_->Send(done, End()) && done.ok && done.phase_id == phase_;
@@ -151,7 +154,7 @@ bool Follower::Run(PairTransport& link, Timeout idle) {
       if (std::holds_alternative<Stop>(*msg)) {
         if (pending_ || begin_) return false;
         hooks_.StopIntakeAndDrain();
-        return link.Send(StopAck{}, End());
+        return hooks_.FenceAfterStop() && link.Send(StopAck{}, End());
       }
       if (auto* progress = std::get_if<SwapProgress>(&*msg);
           progress && progress->txn_id == high_ && ready_) {
@@ -175,7 +178,10 @@ bool Follower::Run(PairTransport& link, Timeout idle) {
     ack_ = hooks_.Abort({high_, "link lost"});
     pending_ = false;
   }
-  if (!ok) hooks_.StopIntakeAndDrain();
+  if (!ok) {
+    hooks_.StopIntakeAndDrain();
+    (void)hooks_.FenceAfterStop();
+  }
   checked_.reset();
   ready_.reset();
   begin_.reset();

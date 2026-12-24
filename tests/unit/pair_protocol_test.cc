@@ -49,7 +49,7 @@ TEST(PairProtocol, EveryMessage) {
       SwapAbort{123456789012ULL, "abc"},
       SwapAbortAck{123456789012ULL, 123456789012ULL, {3, 4}},
       PhaseBegin{123456789012ULL, 123456789012ULL, "abc", 123456789012ULL, {1, 0, 255}},
-      PhaseVote{123456789012ULL, true, "abc"},
+      PhaseVote{123456789012ULL, false, "abc", {9, 10}},
       PhaseGo{123456789012ULL},
       PhaseDone{123456789012ULL, true, 123456789012ULL, "abc"},
       Heartbeat{123456789012ULL},
@@ -69,6 +69,9 @@ TEST(PairProtocol, Records) {
   for (unsigned i = 0; i <= static_cast<unsigned>(Verb::kDrop); ++i)
     Exercise(Record{StateRecord{static_cast<Verb>(i), {0, 1}, {17, 18}, 12, 4, 2, {1, 2}}},
              EncodeRecord, DecodeRecord);
+  Exercise(Record{StateRecord{.verb = Verb::kReleaseModel}}, EncodeRecord, DecodeRecord);
+  Exercise(Record{StateRecord{.verb = Verb::kDropCorrupt, .pair_entry_ids = {9}}}, EncodeRecord,
+           DecodeRecord);
   EXPECT_FALSE(EncodeRecord(StepRecord{}));
 }
 TEST(PairProtocol, StateStructure) {

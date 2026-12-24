@@ -506,10 +506,11 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
   }
 
   const auto stable_id = artifact::StableId(m);
-  if (!stable_id || *stable_id != want_id) {
+  const auto partition = artifact::ReadIdentityPartition(m);
+  const std::string content_hex = artifact::ContentDigestHex(m);
+  if (!stable_id || (partition ? content_hex : *stable_id) != want_id) {
     return std::unexpected("artifact directory name does not match manifest identity digest");
   }
-  const std::string content_hex = artifact::ContentDigestHex(m);
   if (content_read->content != artifact::ContentRecord(content_hex)) {
     return std::unexpected("content.sha256 does not match manifest content digest");
   }
@@ -587,6 +588,7 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
   }
 
   return ShallowArtifactSummary{
+      .partition = partition,
       .artifact_id = want_id,
       .content_sha256 = content_hex,
       .architecture = std::string(arch->string()),

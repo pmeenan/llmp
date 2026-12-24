@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 namespace llmp::runtime::pair {
-inline constexpr char kProtocol[] = "llmp-dev-pair/0";
+inline constexpr char kProtocol[] = "llmp-dev-pair/1";
 inline constexpr std::size_t kMaxPayload = 4U << 20;
 using Bytes = std::vector<std::uint8_t>;
 struct Hello {
@@ -104,6 +104,7 @@ struct PhaseVote {
   std::uint64_t phase_id{};
   bool ok{};
   std::string error{};
+  std::vector<std::uint64_t> dropped{};
   bool operator==(const PhaseVote&) const = default;
 };
 struct PhaseGo {
@@ -132,7 +133,7 @@ struct Stop {
 struct StopAck {
   bool operator==(const StopAck&) const = default;
 };
-// Variant order is the wire tag in version 0.
+// Variant order is the wire tag in version 1.
 using Message =
     std::variant<Hello, TransportOffer, PairUp, Precheck, PrecheckReply, PrepareSwap, SwapProgress,
                  SwapReady, SwapCommit, SwapCommitted, SwapAbort, SwapAbortAck, PhaseBegin,

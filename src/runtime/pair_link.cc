@@ -15,13 +15,13 @@
 #include "platform/sockets.h"
 namespace llmp::runtime::pair {
 namespace {
-bool Wait(int fd, short events, Deadline end) {
+bool Wait(int fd, short events, Deadline end, int stop_fd = -1) {
   while (fd >= 0) {
     auto left = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count();
     if (left <= 0) return false;
-    pollfd p{fd, events, 0};
-    int rc = ::poll(&p, 1, static_cast<int>(std::min<std::int64_t>(left, INT_MAX)));
-    if (rc > 0) return (p.revents & (events | POLLERR | POLLHUP)) != 0;
+    pollfd p[] = {{fd, events, 0}, {stop_fd, POLLIN, 0}};
+    int rc = ::poll(p, 2, static_cast<int>(std::min<std::int64_t>(left, INT_MAX)));
+    if (rc > 0) return !p[1].revents && (p[0].revents & (events | POLLERR | POLLHUP)) != 0;
     if (rc < 0 && errno != EINTR) return false;
   }
   return false;
@@ -53,7 +53,7 @@ struct Address {
 bool Retry() { return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK; }
 }  // namespace
 std::unique_ptr<TcpPairLink> TcpPairLink::Open(const config::DevPair& cfg, Deadline end,
-                                               bool listener) {
+                                               bool listener, int stop_fd) {
   auto local = config::ParseBindEntry(cfg.listen), remote = config::ParseBindEntry(cfg.peer);
   auto valid = [](const auto& entry) {
     return entry && entry->kind == config::BindEntry::Kind::kAddress && entry->endpoint.port &&
@@ -68,13 +68,14 @@ std::unique_ptr<TcpPairLink> TcpPairLink::Open(const config::DevPair& cfg, Deadl
   int fd = platform::OpenStreamSocket(here.storage.ss_family);
   if (fd < 0) return {};
   auto link = std::unique_ptr<TcpPairLink>(new TcpPairLink(fd));
+  link->stop_fd_ = stop_fd;
   if (!Option(fd, SOL_SOCKET, SO_REUSEADDR) || ::bind(fd, here.Get(), here.size) != 0) return {};
   if (listener) {
     if (::listen(fd, 1) != 0) return {};
     link->expected_ip_ = remote->endpoint.address;
   } else {
     if (::connect(fd, there.Get(), there.size) != 0 &&
-        (errno != EINPROGRESS || !Wait(fd, POLLOUT, end)))
+        (errno != EINPROGRESS || !Wait(fd, POLLOUT, end, stop_fd)))
       return {};
     int err = 0;
     socklen_t size = sizeof(err);
@@ -87,8 +88,9 @@ std::unique_ptr<TcpPairLink> TcpPairLink::Open(const config::DevPair& cfg, Deadl
 std::unique_ptr<TcpPairLink> TcpPairLink::Listen(const config::DevPair& cfg) {
   return Open(cfg, {}, true);
 }
-std::unique_ptr<TcpPairLink> TcpPairLink::Connect(const config::DevPair& cfg, Deadline end) {
-  return Open(cfg, end, false);
+std::unique_ptr<TcpPairLink> TcpPairLink::Connect(const config::DevPair& cfg, Deadline end,
+                                                  int stop_fd) {
+  return Open(cfg, end, false, stop_fd);
 }
 std::unique_ptr<TcpPairLink> TcpPairLink::Accept(Deadline end) {
   sockaddr_storage peer{};
@@ -124,7 +126,7 @@ bool TcpPairLink::Send(const Message& m, Deadline end) {
   if (!frame) return false;
   std::span<const std::uint8_t> tail(*frame);
   while (!tail.empty()) {
-    if (!Wait(fd_, POLLOUT, end)) {
+    if (!Wait(fd_, POLLOUT, end, stop_fd_)) {
       Close();
       return false;
     }
@@ -142,7 +144,7 @@ std::optional<Message> TcpPairLink::Receive(Deadline end) {
   Bytes frame(4);
   std::size_t pos = 0;
   while (pos < frame.size()) {
-    if (!Wait(fd_, POLLIN, end)) {
+    if (!Wait(fd_, POLLIN, end, stop_fd_)) {
       if (pos) Close();
       return {};
     }

@@ -35,7 +35,7 @@ struct Fields {
     if constexpr (std::is_same_v<T, PhaseBegin>)
       return codec(v.phase_id, v.seq_base, v.schedule_digest, v.positions_hash,
                    v.step_record_bytes);
-    if constexpr (std::is_same_v<T, PhaseVote>) return codec(v.phase_id, v.ok, v.error);
+    if constexpr (std::is_same_v<T, PhaseVote>) return codec(v.phase_id, v.ok, v.error, v.dropped);
     if constexpr (std::is_same_v<T, PhaseGo>) return codec(v.phase_id);
     if constexpr (std::is_same_v<T, PhaseDone>)
       return codec(v.phase_id, v.ok, v.positions_hash, v.error);

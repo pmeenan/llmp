@@ -26,6 +26,7 @@
 #include "memory/reclaim.h"
 #include "platform/interfaces.h"
 #include "platform/memory_pressure.h"
+#include "runtime/pair_service.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
 #include "runtime/serving_support.h"
@@ -929,6 +930,9 @@ Status Server::RecoverModel(Served& m) {
   }
   // Evicted, so its next activation loads it whole: its weights, and the
   // state it kept (idle conversations) written back.
+  if (pair_service_ && resident() == &m) {
+    if (auto r = pair_service_->Release(); !r) return r;
+  }
   if (auto evicted = EvictPaged(m); !evicted) {
     return Error(std::format("evicting it: {}", evicted.error()));
   }
@@ -2532,6 +2536,17 @@ Status Server::FinishInFlightSwap() {
 }
 
 Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_state) {
+  if (config_.dev_pair.enabled) {
+    parts = {};
+    if (!pair_service_ || !pair_service_->ready()) return Error("pair unavailable");
+    last_activity_ = Clock::now();
+    if (resident() == &m) return {};
+    parts.requested = Clock::now();
+    auto activated = pair_service_->Activate(m);
+    parts.ready = last_activity_ = Clock::now();
+    parts.total = Seconds(parts.ready - parts.requested);
+    return activated;
+  }
   if (auto prev = FinishInFlightSwap(); !prev) {
     Log(std::format("previous in-flight swap ended with error before activating {}: {}", m.name(),
                     prev.error()));

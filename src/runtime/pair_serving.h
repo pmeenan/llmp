@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+#ifndef LLMP_RUNTIME_PAIR_SERVING_H_
+#define LLMP_RUNTIME_PAIR_SERVING_H_
+#include "runtime/pair_conductor.h"
+#include "runtime/serving.h"
+namespace llmp::runtime::pair {
+// Owned by the driver. Only CommitActivate publishes the prepared model.
+inline RegistrationRefusal Unavailable() {
+  return {{503, "service_unavailable", "pair is not ready", "model", "pair_unavailable"}, 1};
+}
+class ServingHooks : public Hooks {
+ public:
+  struct Shard {
+    Llm* model;
+    SwapReady ready;
+  };
+  ServingHooks(engine::PagedNode& node, std::uint32_t rank, std::function<void(Served*)> publish)
+      : node_(node), rank_(rank), publish_(std::move(publish)) {}
+  std::function<Status(Llm&)> open_files;
+  spill::SpillStore* store = nullptr;
+  std::function<void(spill::EntryId, MissReason)> notify;
+  bool Add(Shard shard);
+  Bytes Offer(std::uint64_t session) override;
+  bool Join(const TransportOffer&) override;
+  PrecheckReply Check(const Precheck& p) override { return PrecheckActivate(p); }
+  Preparation Prepare(const PrepareSwap& p) override { return PrepareActivate(p); }
+  void Commit(const SwapCommit& c) override { CommitActivate(c); }
+  SwapAbortAck Abort(const SwapAbort& a) override { return AbortActivate(a); }
+  PrecheckReply PrecheckActivate(const Precheck&);
+  Preparation PrepareActivate(const PrepareSwap&);
+  void CommitActivate(const SwapCommit&);
+  SwapAbortAck AbortActivate(const SwapAbort&);
+  bool MatchesShard(const SwapReady&) override;
+  std::span<std::byte> verification_slot{};
+  PhaseVote Vote(const PhaseBegin&, const Record&) override;
+  PhaseDone Execute(const PhaseBegin&, const Record&) override;
+  // Rank zero orders the same terminal action on both sides even on a local miss.
+  bool CoordinateEntry(Conductor&, std::uint64_t& sequence, Verb, const PairEntry&);
+  void StopIntakeAndDrain() override;
+  bool FenceAfterStop() override { return Release().has_value(); }
+  const SwapCommit& agreed() const { return agreed_; }
+  const SwapReady* Lookup(const Served&) const;
+
+ protected:
+  virtual Status Load(std::span<const catalog::ExtentId> ids);
+  virtual Status Admit(const catalog::Closure& closure);
+
+ private:
+  using Key = std::pair<std::string, std::string>;
+  Status Release();
+  engine::PagedNode& node_;
+  std::uint32_t rank_;
+  std::function<void(Served*)> publish_;
+  std::map<Key, Shard> shards_;
+  std::map<Key, SwapReady> peer_;
+  std::uint64_t session_ = 0;
+  Shard* pending_ = nullptr;
+  Shard* active_ = nullptr;
+  std::optional<catalog::LeaseId> lease_;
+  std::vector<catalog::ExtentId> owned_;
+  std::vector<std::uint64_t> cumulative_;
+  std::size_t loaded_ = 0;
+  SwapCommit agreed_;
+};
+}  // namespace llmp::runtime::pair
+#endif

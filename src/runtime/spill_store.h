@@ -93,6 +93,7 @@
 #include "config/storage_roles.h"
 #include "memory/spill_budget.h"
 #include "platform/kept_files.h"
+#include "runtime/entry_meta.h"
 
 namespace llmp::runtime::spill {
 
@@ -159,11 +160,13 @@ struct EntrySpec {
 };
 
 enum class EntryState : std::uint8_t {
+  kAwaitingPeer,
   kWriting,  // some of its slots are still being written
   kSpilled,  // every slot published: restorable
 };
 
 struct SpilledEntry {
+  std::optional<PairEntry> pair{};
   std::string artifact;
   std::string layout;
   std::vector<std::int32_t> tokens;
@@ -298,7 +301,22 @@ class SpillStore {
   // Ends an entry (released, expired, evicted, or not wanted after
   // adoption): its slots no other entry uses are freed. False if unknown.
   bool Drop(EntryId entry);
-  // Ends the entries last used at or before now - retention.
+  // A missing vote (including a failed write) withdraws the local half.
+  bool ConfirmPairedEntry(EntryId id, const std::optional<PairEntry>& peer);
+  std::optional<PairEntry> PairVote(EntryId id) const;
+  EntryId PairedId(std::uint64_t pair_entry_id) const;
+  bool ConfirmPairedRestore(EntryId id, const std::optional<PairEntry>& peer);
+  std::optional<PairEntry> RestoreVote(EntryId id) const;
+  void ReconcilePairedEntries(std::span<const std::uint64_t> peer_entry_ids);
+  // Verify the entire entry on host before either rank begins device copies.
+  struct DroppedEntry {
+    EntryId id;
+    std::optional<PairEntry> pair;
+  };
+  std::expected<void, std::vector<DroppedEntry>> VerifyPairedEntry(
+      EntryId id, std::span<std::byte> aligned_slot);
+  // Ends unpaired entries last used at or before now - retention. Paired entries expire by
+  // coordinated drop.
   std::vector<EntryId> SweepExpired(std::int64_t now_unix_ms, std::int64_t retention_ms);
   void Touch(EntryId entry, std::int64_t used_unix_ms);
   // A published shared block (a restore transfer's slot) is also known by
@@ -382,6 +400,8 @@ class SpillStore {
   };
   struct Entry {
     SpilledEntry info;
+    bool locally_verified = false;
+    bool restore_allowed = false;
     std::vector<std::uint32_t> shared;    // slots, in lineage order
     std::vector<std::uint32_t> privates;  // slots, in blob order
     std::uint32_t pending = 0;            // slots still being written
@@ -390,6 +410,7 @@ class SpillStore {
     bool unrecordable = false;            // its record is past most_record_bytes
   };
 
+  std::expected<std::vector<Transfer>, Refusal> HoldReads(EntryId id, RestoreScope scope);
   SpillStore(int dir, StoreSettings settings);
   void Adopt(std::vector<std::string>* notes);
   std::string RecordOf(const Entry& e) const;

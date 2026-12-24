@@ -504,6 +504,15 @@ bool SpillStore::Charge(memory::SpillWriteBudget& budget, std::uint64_t bytes,
 std::expected<SpillPlan, Refusal> SpillStore::BeginSpill(
     EntrySpec spec, memory::SpillWriteBudget& budget,
     memory::SpillWriteBudget::Clock::time_point now, std::int64_t now_unix_ms) {
+  std::optional<PairEntry> pair;
+  if (spec.meta.find("\"pair_entry_id\":") != std::string::npos) {
+    auto meta = ParseEntryMeta(spec.meta);
+    if (!meta || !meta->pair) return std::unexpected(Refusal::kIo);
+    pair = meta->pair;
+    for (const auto& [id, e] : entries_)
+      if (e.info.pair && e.info.pair->pair_entry_id == pair->pair_entry_id)
+        return std::unexpected(Refusal::kIo);
+  }
   // Which shared blocks are new and which are on disk already (a key
   // named twice is one block). A spill that writes nothing passes even a
   // disabled budget.
@@ -592,8 +601,9 @@ std::expected<SpillPlan, Refusal> SpillStore::BeginSpill(
       }
     }
   }
+  entry.info.pair = std::move(pair);
   if (entry.pending == 0) {
-    entry.info.state = EntryState::kSpilled;
+    entry.info.state = entry.info.pair ? EntryState::kAwaitingPeer : EntryState::kSpilled;
   }
   entries_.emplace(id, std::move(entry));
   return plan;
@@ -628,8 +638,8 @@ SpillStore::Settled SpillStore::FinishWrite(SlotRef ref, WriteOutcome outcome,
     for (const EntryId id : s->users) {
       Entry& e = entries_.at(id);
       if (--e.pending == 0) {
-        e.info.state = EntryState::kSpilled;
-        settled.spilled.push_back(id);
+        e.info.state = e.info.pair ? EntryState::kAwaitingPeer : EntryState::kSpilled;
+        if (!e.info.pair) settled.spilled.push_back(id);
       }
     }
     if (s->users.empty() && s->holds == 0) {
@@ -657,6 +667,14 @@ SpillStore::Settled SpillStore::FinishWrite(SlotRef ref, WriteOutcome outcome,
 
 std::expected<std::vector<Transfer>, Refusal> SpillStore::BeginRestore(EntryId id,
                                                                        RestoreScope scope) {
+  auto it = entries_.find(id);
+  if (it != entries_.end() && it->second.info.pair &&
+      !std::exchange(it->second.restore_allowed, false))
+    return std::unexpected(Refusal::kNotSpilled);
+  return HoldReads(id, std::move(scope));
+}
+std::expected<std::vector<Transfer>, Refusal> SpillStore::HoldReads(EntryId id,
+                                                                    RestoreScope scope) {
   const auto found = entries_.find(id);
   if (found == entries_.end()) {
     return std::unexpected(Refusal::kUnknownEntry);
@@ -742,9 +760,85 @@ bool SpillStore::Drop(EntryId entry) {
   return true;
 }
 
+std::optional<PairEntry> SpillStore::PairVote(EntryId id) const {
+  const auto* e = Find(id);
+  return e && e->state != EntryState::kWriting ? e->pair : std::nullopt;
+}
+
+bool SpillStore::ConfirmPairedEntry(EntryId id, const std::optional<PairEntry>& peer) {
+  auto local = PairVote(id);
+  if (local) local->rank ^= 1U;
+  if (!local || local != peer) {
+    if (const auto* e = Find(id); e && e->pair) Drop(id);
+    return false;
+  }
+  auto& e = entries_.at(id);
+  e.locally_verified = e.restore_allowed = false;
+  e.info.state = EntryState::kSpilled;
+  return true;
+}
+
+void SpillStore::ReconcilePairedEntries(std::span<const std::uint64_t> peer_entry_ids) {
+  const std::set<std::uint64_t> ids(peer_entry_ids.begin(), peer_entry_ids.end());
+  for (auto id : entries()) {
+    const auto& p = entries_.at(id).info.pair;
+    if (p && !ids.contains(p->pair_entry_id)) Drop(id);
+  }
+}
+
+std::expected<void, std::vector<SpillStore::DroppedEntry>> SpillStore::VerifyPairedEntry(
+    EntryId id, std::span<std::byte> buffer) {
+  std::vector<DroppedEntry> dropped;
+  if (!PairVote(id) || buffer.size() != slot_bytes()) return std::unexpected(std::move(dropped));
+  entries_.at(id).locally_verified = false;
+  entries_.at(id).restore_allowed = false;
+  auto reads = HoldReads(id, {});
+  if (!reads) return std::unexpected(std::move(dropped));
+  bool valid = true;
+  for (const auto& t : *reads) {
+    if (!platform::TransferDirectFile(t.fd, t.offset, buffer, false) || !Verify(t, buffer)) {
+      valid = false;
+      std::map<EntryId, std::optional<PairEntry>> identities;
+      if (auto* slot = Current(t.slot))
+        for (auto user : slot->users)
+          if (auto* info = Find(user)) identities.emplace(user, info->pair);
+      for (auto ended : Corrupt(t.slot)) dropped.push_back({ended, identities.at(ended)});
+    }
+    EndRead(t.slot);
+  }
+  if (valid) entries_.at(id).locally_verified = true;
+  if (!valid) return std::unexpected(std::move(dropped));
+  return {};
+}
+
+EntryId SpillStore::PairedId(std::uint64_t pair_entry_id) const {
+  for (const auto& [id, e] : entries_)
+    if (e.info.pair && e.info.pair->pair_entry_id == pair_entry_id) return id;
+  return 0;
+}
+
+std::optional<PairEntry> SpillStore::RestoreVote(EntryId id) const {
+  auto it = entries_.find(id);
+  return it != entries_.end() && it->second.locally_verified ? it->second.info.pair : std::nullopt;
+}
+
+bool SpillStore::ConfirmPairedRestore(EntryId id, const std::optional<PairEntry>& peer) {
+  auto local = RestoreVote(id);
+  if (local) local->rank ^= 1U;
+  if (!local || local != peer) {
+    if (auto* e = Find(id); e && e->pair) Drop(id);
+    return false;
+  }
+  auto& e = entries_.at(id);
+  e.locally_verified = false;
+  e.restore_allowed = true;
+  return true;
+}
+
 std::vector<EntryId> SpillStore::SweepExpired(std::int64_t now_unix_ms, std::int64_t retention_ms) {
   std::vector<EntryId> ended;
   for (const auto& [id, e] : entries_) {
+    if (e.info.pair) continue;
     if (e.info.used_unix_ms <= now_unix_ms - retention_ms) {
       ended.push_back(id);
     }
@@ -1099,6 +1193,12 @@ std::expected<ReadRecord, std::string> ParseRecord(std::string_view text,
   // now, so retention still ends it.
   out.info.used_unix_ms = std::min(*At(root, "used_unix_ms").int64(), settings.now_unix_ms);
   out.info.state = EntryState::kSpilled;
+  if (out.info.meta.find("\"pair_entry_id\":") != std::string::npos) {
+    auto meta = ParseEntryMeta(out.info.meta);
+    if (!meta || !meta->pair) return Bad("invalid pair metadata");
+    out.info.pair = meta->pair;
+    out.info.state = EntryState::kAwaitingPeer;
+  }
   out.info.adopted = true;
   const json::Value tokens = At(root, "tokens");
   out.info.tokens.reserve(tokens.size());
@@ -1170,7 +1270,8 @@ void SpillStore::Adopt(std::vector<std::string>* notes) {
     auto text = platform::ReadPrivateFile(dir_, entry.name.c_str(), settings_.most_record_bytes);
     auto record = text ? ParseRecord(*text, settings_, capacity_slots_)
                        : std::expected<ReadRecord, std::string>(Bad(Errno(text.error())));
-    if (record && record->info.used_unix_ms <= settings_.now_unix_ms - settings_.retention_ms) {
+    if (record && !record->info.pair &&
+        record->info.used_unix_ms <= settings_.now_unix_ms - settings_.retention_ms) {
       ++expired;
       record = Bad("expired");
     } else if (!record) {
