@@ -200,6 +200,7 @@ struct FakeSourceOptions {
   // fake: bytes from the slot's `bytes`), and what the last run staged in
   // each.
   std::function<std::vector<kernels::InputSlot>(const planner::StepShape&)> extra_inputs;
+  providers::CollectiveProvider* collective = nullptr;
   bool side_rows_are_token_ids = false;
   std::uint32_t head_rows = 0;
   bool head_supports_label_gather = false;

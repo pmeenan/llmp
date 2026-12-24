@@ -28,6 +28,7 @@
 #include "execution/sampling.h"
 #include "kernels/paging/paging.h"
 #include "model/state_contract.h"
+#include "providers/collective_schedule.h"
 #include "providers/device_runtime.h"
 #include "providers/storage.h"
 
@@ -890,7 +891,8 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   }
 
   const auto& program = *entry.planned->program;
-  if (program.routed() != nullptr || entry.planned->positioned) return false;
+  if (program.collective() || program.routed() != nullptr || entry.planned->positioned)
+    return false;
 
   // Collect head output and token input device addresses.
   std::array<std::uint64_t, providers::ConditionalRelayParams::kMaxSegments> head_out_dev{};
@@ -1625,6 +1627,18 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
   const auto& shape = request.shape;
   auto& entry = *frame.entry;
   auto& program = *entry.planned->program;
+  if (auto* link = program.collective()) {
+    const auto* phase = request.collective_phase;
+    const auto health = link->Health();
+    if (frame.batch || request.pipeline.enabled || !phase || !phase->timeout_ns ||
+        !health.connected || health.error != providers::CollectiveError::kNone ||
+        health.session != providers::SeqSession(phase->seq_base) ||
+        !providers::AdvanceSeqBase(phase->seq_base, program.wire_ops()))
+      return Refused("invalid collective phase, session or execution mode");
+    frame.report.wire_ops = program.wire_ops();
+  } else if (request.collective_phase) {
+    return Refused("collective phase on a local program");
+  }
   auto& side_rows = frame.side_rows;
   auto& row_reads = frame.row_reads;
   auto& copies = frame.copies;
@@ -1996,6 +2010,12 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         return {};
       }
       case kn::InputKind::kStepBytes:
+        if (in.phase_control) {
+          if (!request.collective_phase || out.size() != sizeof(providers::PhaseControl))
+            return Error("invalid phase slot");
+          std::memcpy(out.data(), request.collective_phase, out.size());
+          return {};
+        }
         if (request.step_bytes.size() > out.size())
           return Error("the step's bytes exceed their slot");
         std::ranges::copy(request.step_bytes, out.begin());
@@ -3263,7 +3283,7 @@ void StepTransaction::Queue(Frame& frame) {
         }
         const GraphStats graphs_before = runner_.graph_stats_;
         const providers::ConditionalRelayParams* cond_params_dev =
-            (!frame.batch && runner_.CanPipelineConditional(shape))
+            (!program.collective() && !frame.batch && runner_.CanPipelineConditional(shape))
                 ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                       support::Pointer(runner_.pipe_dev_ctrl_.base))
                 : nullptr;
@@ -3365,7 +3385,8 @@ void StepTransaction::Queue(Frame& frame) {
         if (upcoming != nullptr) {
           const GraphStats ahead_before = runner_.graph_stats_;
           const providers::ConditionalRelayParams* ahead_cond_params_dev =
-              runner_.CanPipelineConditional(upcoming->key.shape)
+              !upcoming->planned->program->collective() &&
+                      runner_.CanPipelineConditional(upcoming->key.shape)
                   ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                         support::Pointer(runner_.pipe_dev_ctrl_.base))
                   : nullptr;
@@ -3516,6 +3537,19 @@ std::expected<void, StepRefusal> StepTransaction::Settle(Frame& frame) {
   }
   if (!prefixes || !partial.empty()) {
     if (failure.empty()) failure = !prefixes ? prefixes.error() : "an owed prefix was only partial";
+  }
+  // Health acquires the sticky device and host words after retirement.
+  if (auto* link = frame.entry->planned->program->collective()) {
+    const auto health = link->Health();
+    if (!health.connected || health.error != providers::CollectiveError::kNone ||
+        health.session != providers::SeqSession(request.collective_phase->seq_base)) {
+      if (failure.empty()) failure = "collective failed during step";
+      unknown = true;
+    } else if (own_wrote && (!posted || !failure.empty() || frame.execution.launch()->faulted() ||
+                             !preparation || unproven)) {
+      // No successful report will advance the conductor's sequence.
+      link->Abort(providers::CollectiveError::kLocalAbort);
+    }
   }
   unknown = unknown || unproven;
   if (!posted || !failure.empty() || frame.execution.launch()->faulted()) {
@@ -4169,7 +4203,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     if (!planned) return fallback();
     entries[p] = *planned;
     const auto& program = *entries[p]->planned->program;
-    if (program.routed() != nullptr || entries[p]->planned->positioned) return fallback();
+    if (program.collective() || program.routed() != nullptr || entries[p]->planned->positioned)
+      return fallback();
     for (const kn::OutputSlot& out : program.outputs()) {
       if (out.kind == kn::OutputKind::kHidden) {
         return fallback();

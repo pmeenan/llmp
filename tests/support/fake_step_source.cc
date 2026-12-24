@@ -138,6 +138,8 @@ class FakeProgram final : public kn::StepProgram {
   // The extra inputs' slots (their indices in inputs()), recorded each run.
   void SetExtra(std::vector<std::size_t> extra) { extra_ = std::move(extra); }
 
+  providers::CollectiveProvider* collective() const override { return options_->collective; }
+  std::uint64_t wire_ops() const override { return collective() ? 2 : 0; }
   std::uint64_t scratch_bytes() const override { return scratch_; }
   std::uint64_t pool_bytes() const override { return options_->pool_bytes; }
   std::uint64_t lane_scratch_bytes() const override { return lane_; }

@@ -3170,7 +3170,7 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
       auto outputs = OutputCopies(program);
       if (layout && outputs) {
         const providers::ConditionalRelayParams* cond_params_dev =
-            CanPipelineConditional(shape)
+            !program.collective() && CanPipelineConditional(shape)
                 ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                       support::Pointer(pipe_dev_ctrl_.base))
                 : nullptr;

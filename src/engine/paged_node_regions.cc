@@ -1077,6 +1077,52 @@ Status PagedNode::RetireBacking(Mapped& mapped, bool pinned,
 std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int owner,
                                                     std::vector<ExtentId>& staging,
                                                     bool* over_budget, bool host_domain) {
+  return AllocatePinnedRegion(bytes, owner, staging, over_budget, host_domain,
+                              MemoryClass::kStaging);
+}
+
+std::expected<providers::CollectivePool, std::string> PagedNode::CommunicationPool(
+    const std::shared_ptr<providers::CollectiveProvider>& provider,
+    providers::CollectiveLimits limits) {
+  if (torn_down_ || !provider || provider->Facts().limits != limits ||
+      (collective_ && collective_ != provider))
+    return std::unexpected("invalid node communication provider");
+  const auto bytes = provider->PoolBytes(limits);
+  if (!bytes || (communication_.host && bytes > communication_.bytes))
+    return std::unexpected("invalid or incompatible communication pool size");
+  if (!communication_.host) {
+    std::vector<ExtentId> extents;
+    auto allocation =
+        AllocatePinnedRegion(bytes, kShared, extents, nullptr, true, MemoryClass::kCommunication);
+    if (!allocation) return std::unexpected(allocation.error());
+    communication_.host = static_cast<std::byte*>(*allocation);
+    communication_.bytes = bytes;
+  }
+  const auto rollback =
+      [&](std::string detail) -> std::expected<providers::CollectivePool, std::string> {
+    auto freed = FreePinnedRegion(communication_.host, MemoryClass::kCommunication);
+    if (!freed) return std::unexpected(freed.error());
+    communication_ = {};
+    collective_.reset();
+    return std::unexpected(std::move(detail));
+  };
+  if (!communication_.device) {
+    auto address = providers::PinnedDeviceAddress(communication_.host);
+    if (!address) return rollback("mapping communication pool");
+    communication_.device = *address;
+  }
+  // Disconnect drops registration but leaves this node's allocation intact.
+  auto registered = provider->Register(communication_);
+  if (!registered) return rollback(registered.error().detail);
+  collective_ = provider;
+  return communication_;
+}
+
+std::expected<void*, std::string> PagedNode::AllocatePinnedRegion(std::uint64_t bytes, int owner,
+                                                                  std::vector<ExtentId>& staging,
+                                                                  bool* over_budget,
+                                                                  bool host_domain,
+                                                                  MemoryClass kind) {
   if (over_budget) *over_budget = false;
   refused_shortfall_ = 0;
   bytes = std::max<std::uint64_t>(bytes, 256);
@@ -1085,7 +1131,7 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
   const bool in_device_domain = target_domain == domain_;
   const auto add_extent = [&]() -> std::expected<ExtentId, std::string> {
     auto extent = catalog_.AddExtent({.domain = target_domain,
-                                      .memory_class = MemoryClass::kStaging,
+                                      .memory_class = kind,
                                       .recovery = catalog::Recovery::kPinned,
                                       .size = Bytes(bytes),
                                       .content = {}},
@@ -1099,7 +1145,7 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
     AddSpan({.base = Address(pointer),
              .size = bytes,
              .extent = extent,
-             .memory_class = MemoryClass::kStaging,
+             .memory_class = kind,
              .device = false,
              .owner = owner});
   };

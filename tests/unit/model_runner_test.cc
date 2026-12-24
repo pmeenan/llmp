@@ -74,7 +74,9 @@
 #include "model/state_contract.h"
 #include "plan_report.h"
 #include "planner/step_shape.h"
+#include "providers/collective_schedule.h"
 #include "providers/device_runtime.h"
+#include "providers/fake/fake_collective.h"
 #include "providers/fake/fake_device_execution.h"
 #include "providers/fake/fake_device_memory.h"
 #include "providers/fake/fake_device_runtime.h"
@@ -1672,6 +1674,100 @@ TEST_F(HiddenPortTest, HiddenRowsReachThePortPackedAndBadPortsAreRefused) {
   }
 }
 
+class CollectiveRunnerTest : public ModelRunnerTest {
+ protected:
+  llmp::providers::fake::FakeFabric fabric;
+  std::uint32_t status[2]{};
+  llmp::providers::fake::FakeCollectiveProvider left{fabric, 0}, right{fabric, 1};
+  std::shared_ptr<std::vector<std::vector<std::byte>>> seen;
+  bool fail = false;
+  ts::FakeSourceOptions SourceOptions() override {
+    auto options = ModelRunnerTest::SourceOptions();
+    options.collective = &left;
+    seen = options.seen_inputs;
+    options.extra_inputs = [](const auto&) {
+      return std::vector<kn::InputSlot>{{.bytes = sizeof(llmp::providers::PhaseControl),
+                                         .kind = kn::InputKind::kStepBytes,
+                                         .phase_control = true}};
+    };
+    options.after_execute = [this](auto) {
+      if (fail)
+        std::atomic_ref(status[0]).store(
+            static_cast<unsigned>(llmp::providers::CollectiveError::kDesync),
+            std::memory_order_release);
+    };
+    return options;
+  }
+};
+TEST_F(CollectiveRunnerTest, GreedyPrewarmAndDecode) {
+  using namespace llmp::providers;
+  ASSERT_TRUE(left.Register(
+      {reinterpret_cast<std::byte*>(&status[0]), reinterpret_cast<std::uint64_t>(&status[0]), 4}));
+  ASSERT_TRUE(right.Register(
+      {reinterpret_cast<std::byte*>(&status[1]), reinterpret_cast<std::uint64_t>(&status[1]), 4}));
+  auto a = left.Offer(1), b = right.Offer(1);
+  ASSERT_TRUE(a && b && left.Connect(*b) && right.Connect(*a));
+  PhaseControl phase{.seq_base = MakeSeqBase(1, 0)};
+  auto seg = Seg(0, 0, 1, 1);
+  seg.greedy = true;
+  const auto shape = Shape(pl::Phase::kDecode, {seg});
+  const std::array<en::ModelRunner::PrewarmItem, 1> items{
+      {{.shape = shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull}}};
+  auto warm = runner_->PrewarmHotPlans(items);
+  ASSERT_TRUE(warm) << warm.error();
+  EXPECT_EQ(warm->captured, 1U);
+  auto tokens = Tokens(1, 42);
+  std::array<en::SegmentWork, 1> work{{{.tokens = tokens, .bytes = {}}}};
+  auto report =
+      runner_->RunStep({.shape = shape, .work = work, .ahead = {}, .collective_phase = &phase});
+  ASSERT_TRUE(report) << report.error().what;
+  EXPECT_EQ(report->path, en::RunPath::kReplayed);
+}
+TEST_F(CollectiveRunnerTest, ReplayReadsFreshPhaseAndStickyDeviceErrorBlocksPublication) {
+  using namespace llmp::providers;
+  ASSERT_TRUE(left.Register(
+      {reinterpret_cast<std::byte*>(&status[0]), reinterpret_cast<std::uint64_t>(&status[0]), 4}));
+  ASSERT_TRUE(right.Register(
+      {reinterpret_cast<std::byte*>(&status[1]), reinterpret_cast<std::uint64_t>(&status[1]), 4}));
+  auto a = left.Offer(1), b = right.Offer(1);
+  ASSERT_TRUE(a && b && left.Connect(*b) && right.Connect(*a));
+  PhaseControl phase{.seq_base = MakeSeqBase(1, 0)};
+  for (unsigned i = 0; i < 4; ++i) {
+    auto tokens = Tokens(1, 42);
+    std::array<en::SegmentWork, 1> work{{{.tokens = tokens, .bytes = {}}}};
+    phase.phase_id = i + 1;
+    fail = i == 3;
+    auto report = runner_->RunStep({.shape = Shape(pl::Phase::kDecode, {Seg(0, i, 1, 1)}),
+                                    .work = work,
+                                    .ahead = {},
+                                    .collective_phase = &phase});
+    ASSERT_EQ(seen->size(), 1U);
+    ASSERT_EQ(seen->front().size(), sizeof(phase));
+    EXPECT_EQ(std::memcmp(seen->front().data(), &phase, sizeof(phase)), 0);
+    if (fail) {
+      ASSERT_FALSE(report);
+      EXPECT_EQ(report.error().what, "collective failed during step");
+      EXPECT_NE(runner_->slots().positions(0), 4U);
+    } else {
+      ASSERT_TRUE(report) << report.error().what;
+      EXPECT_EQ(report->wire_ops, 2U);
+      if (i == 2) EXPECT_EQ(report->path, en::RunPath::kReplayed);
+      phase.seq_base = *AdvanceSeqBase(phase.seq_base, report->wire_ops);
+    }
+  }
+}
+TEST_F(ModelRunnerTest, LocalProgramRefusesCollectivePhase) {
+  llmp::providers::PhaseControl phase{.seq_base = llmp::providers::MakeSeqBase(1, 0)};
+  auto tokens = Tokens(1, 42);
+  std::array<en::SegmentWork, 1> work{{{.tokens = tokens, .bytes = {}}}};
+  auto report = runner_->RunStep({.shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}),
+                                  .work = work,
+                                  .ahead = {},
+                                  .collective_phase = &phase});
+  ASSERT_FALSE(report);
+  EXPECT_EQ(report.error().what, "collective phase on a local program");
+  EXPECT_EQ(runner_->slots().positions(0), 0U);
+}
 TEST_F(ModelRunnerTest, CapturesOnTheSecondRunAndReplays) {
   std::vector<std::int32_t> all;
   std::vector<en::RunPath> paths;

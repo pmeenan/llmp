@@ -20,7 +20,9 @@ namespace {
 
 class FakeDeviceBackend final : public DeviceBackend {
  public:
-  explicit FakeDeviceBackend(execution::Registry registry) : registry_(std::move(registry)) {
+  FakeDeviceBackend(providers::DeviceExecution& execution, providers::StreamId stream,
+                    execution::Registry registry)
+      : execution_(execution), stream_(stream), registry_(std::move(registry)) {
     facts_.device_class = "fake";
   }
 
@@ -68,6 +70,13 @@ class FakeDeviceBackend final : public DeviceBackend {
   }
 
  private:
+  std::optional<providers::NativeStream> MainStream() const override {
+    auto s = execution_.Submission(stream_);
+    if (!s) return {};
+    return *s;
+  }
+  providers::DeviceExecution& execution_;
+  providers::StreamId stream_;
   execution::Registry registry_;
   planner::DeviceFacts facts_{};
   bool bound_ = false;
@@ -81,13 +90,13 @@ std::expected<std::vector<std::shared_ptr<const SelectedSource>>, std::string> S
 }
 
 std::expected<std::unique_ptr<DeviceBackend>, std::string> Create(
-    int /*device*/, providers::DeviceExecution& /*execution*/, providers::StreamId /*stream*/,
+    int /*device*/, providers::DeviceExecution& execution, providers::StreamId stream,
     DeviceBackendOptions options) {  // NOLINT(performance-unnecessary-value-param)
   if (options.selected || options.lower.selected_source)
     return std::unexpected("the fake backend owns no kernel source");
   auto registry = execution::Registry::Create({});
   if (!registry) return std::unexpected(registry.error().detail);
-  return std::make_unique<FakeDeviceBackend>(std::move(*registry));
+  return std::make_unique<FakeDeviceBackend>(execution, stream, std::move(*registry));
 }
 
 constexpr KernelSet kFake{.name = "the fake kernels",

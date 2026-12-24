@@ -16,6 +16,7 @@
 #include "execution/registry.h"
 #include "kernels/common/lower.h"
 #include "kernels/common/selected_operation.h"
+#include "kernels/common/sharded_program.h"
 #include "kernels/common/step_program.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
@@ -49,9 +50,18 @@ class DeviceBackend {
   DeviceBackend(DeviceBackend&&) = delete;
   DeviceBackend& operator=(DeviceBackend&&) = delete;
   virtual ~DeviceBackend() = default;
+  std::expected<std::unique_ptr<ShardedProgram>, std::string> LowerShard(
+      const ir::Graph& graph, std::span<const planner::CollectiveGroup> groups,
+      ShardBinding binding) const {
+    const auto main = MainStream();
+    if (!main || main->handle != binding.main.handle)
+      return std::unexpected("invalid collective main stream");
+    return ShardedProgram::Lower(graph, groups, std::move(binding));
+  }
 
  protected:
   DeviceBackend() = default;
+  virtual std::optional<providers::NativeStream> MainStream() const { return {}; }
 
  public:
   virtual std::uint64_t library_workspace_bytes() const = 0;

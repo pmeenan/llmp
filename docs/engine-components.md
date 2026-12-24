@@ -4762,12 +4762,27 @@ traffic; the planner chooses the assignment that minimizes cross-device
 bytes for the topology, which usually means pipeline cuts between layers,
 experts placed whole on a device (expert parallelism) rather than split,
 and attention split by heads. Collectives are IR ops with their own
-implementations (NCCL over RDMA on the Sparks today). Only two Sparks exist
+implementations behind `providers::CollectiveProvider`. Only two Sparks exist
 for testing; the planner and its tests assume any count. M4's two-Spark
 swap is the first consumer.
 
-**As built** (`planner/partition.h`, 2026-10-09; CPU only, two-Spark
-execution is M4's). A component's split options are data
+**Rank execution** (M4). `DeviceBackend::LowerShard` binds a partition's
+local kernel ranges and contiguous operands to the backend's main stream.
+`ShardedProgram` orders them with reductions, row-wise gathers and paired
+two-rank sends and receives (broadcast with a read-only sender). Lowering
+requires each group to list provider ranks in ascending order and each
+operand range to be covered by a bound tensor use. Compare schedule
+digests before starting a phase. Each runner stages the conductor's
+`PhaseControl` in its input copies and checks link health after retirement.
+Advance the sequence by `wire_ops` after success. The node registers its
+pinned communication pool once per connection and disconnects after fencing
+its streams. A local failure after queueing a collective aborts the session.
+Reconnect with a fresh session before reusing the pool.
+`collective_bench <rank> sharded` checks a tensor-parallel FFN with small
+CUDA test kernels over RoCE, eagerly and on replay. This exercises the
+binding separately from full-model partition selection and serving.
+
+**Partition rewrite** (`planner/partition.h`). A component's split options are data
 (`components::SplitOption`): the weight roles and state tensors a split
 divides and along which dim, the collective that joins the parts, the
 units the ways must divide (attention's KV heads, so a query head's KV

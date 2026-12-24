@@ -1486,6 +1486,11 @@ class GgmlDeviceBackend final : public DeviceBackend {
   }
 
  private:
+  std::optional<providers::NativeStream> MainStream() const override {
+    auto s = execution_.Submission(stream_);
+    if (!s) return {};
+    return *s;
+  }
   int device_;
   providers::DeviceExecution& execution_;
   providers::StreamId stream_;

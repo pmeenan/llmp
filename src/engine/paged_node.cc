@@ -435,6 +435,13 @@ Status PagedNode::ReleaseQuarantinedPinned(void* pointer) {
 }
 
 Status PagedNode::FreePinned(void* pointer) {
+  return FreePinnedRegion(pointer, MemoryClass::kStaging);
+}
+
+Status PagedNode::FreePinnedRegion(void* pointer, MemoryClass kind) {
+  const auto mutate = [&](std::function<Status()> fn, std::string_view what) {
+    return scheduler_ ? RegionCatalog(std::move(fn), what) : fn();
+  };
   if (pointer == nullptr) {
     return {};
   }
@@ -442,33 +449,33 @@ Status PagedNode::FreePinned(void* pointer) {
     return Error("the pinned allocation is not owned or its completion is unproven");
   }
   catalog::Ticket ticket;
-  auto checked = RegionCatalog(
+  auto checked = mutate(
       [&]() -> Status {
         const auto span = std::ranges::find(spans_, Address(pointer), &Span::base);
-        if (span == spans_.end() || span->device || span->memory_class != MemoryClass::kStaging) {
-          return Error("no pinned staging extent at this address");
+        if (span == spans_.end() || span->device || span->memory_class != kind) {
+          return Error("no pinned region extent at this address");
         }
         auto retiring = catalog_.BeginRetirePinned(span->extent);
-        if (!retiring) return Error("pinned staging is still held or referenced");
+        if (!retiring) return Error("pinned region is still held or referenced");
         ticket = *retiring;
         return {};
       },
-      "checking retired pinned staging");
+      "checking retired pinned region");
   if (!checked) {
     return checked;
   }
   providers::FreePinned(pointer);
   std::erase(pinned_, pointer);
-  auto forgotten = RegionCatalog(
+  auto forgotten = mutate(
       [&]() -> Status {
         if (!catalog_.CompleteEvict(ticket) || !catalog_.RemoveExtent(ticket.extent)) {
-          return Error("forgetting retired pinned staging");
+          return Error("forgetting retired pinned region");
         }
         EraseSpans([&](const Span& s) { return s.extent == ticket.extent; });
         return {};
       },
-      "forgetting pinned staging");
-  base::Check(forgotten.has_value(), "freed pinned staging must leave the catalog");
+      "forgetting pinned region");
+  base::Check(forgotten.has_value(), "freed pinned region must leave the catalog");
   return {};
 }
 
@@ -1128,10 +1135,15 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
   if (auto released = ReleaseQuarantine(std::nullopt); !released) {
     problems.push_back(released.error());
   }
+  if (collective_) {
+    collective_->Disconnect();
+    collective_.reset();
+  }
   for (void* pointer : pinned_) {
     providers::FreePinned(pointer);
   }
   pinned_.clear();
+  communication_ = {};
   return Joined(problems);
 }
 

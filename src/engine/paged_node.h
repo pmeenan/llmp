@@ -132,6 +132,7 @@
 #include "engine/supplemental_run.h"
 #include "engine/unproven_work.h"
 #include "kernels/common/execution_resources.h"
+#include "providers/collective.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
 #include "providers/device_runtime.h"
@@ -790,6 +791,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::expected<void*, std::string> Pinned(std::uint64_t bytes, int owner,
                                            std::vector<catalog::ExtentId>& staging,
                                            bool* over_budget = nullptr, bool host_domain = false);
+  // Registers once. TearDown disconnects after fencing all users of this node.
+  std::expected<providers::CollectivePool, std::string> CommunicationPool(
+      const std::shared_ptr<providers::CollectiveProvider>& provider,
+      providers::CollectiveLimits limits = {});
   // Pinned staging set apart once, at the runtime's start, for one user at
   // a time (a turn checkpoint's capture or restore, engine/
   // checkpoint_file.h), so a budget full of reclaimable plans, graphs and
@@ -1370,6 +1375,13 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   Status Alias(scheduler::RegionWork work, std::string_view what);
 
  private:
+  std::shared_ptr<providers::CollectiveProvider> collective_;
+  providers::CollectivePool communication_{};
+  Status FreePinnedRegion(void* pointer, catalog::MemoryClass kind);
+  std::expected<void*, std::string> AllocatePinnedRegion(std::uint64_t bytes, int owner,
+                                                         std::vector<catalog::ExtentId>& staging,
+                                                         bool* over_budget, bool host_domain,
+                                                         catalog::MemoryClass kind);
   friend struct PagedWeightsTestAccess;
   friend class LiveState;
   friend class ModelRunner;

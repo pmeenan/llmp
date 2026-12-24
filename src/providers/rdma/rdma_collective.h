@@ -13,7 +13,7 @@ class RdmaCollectiveProvider final : public CollectiveProvider {
   RdmaCollectiveProvider(unsigned rank, CollectiveLimits limits, std::array<std::string, 2> names)
       : rank_(rank), limits_(limits), names_(std::move(names)) {}
   ~RdmaCollectiveProvider() override { Disconnect(); }
-  CollectiveFacts Facts() const override { return {"roce-v1", rank_, 2, true, true}; }
+  CollectiveFacts Facts() const override { return {"roce-v1", rank_, 2, true, true, limits_}; }
   uint64_t PoolBytes(CollectiveLimits) const override;
   std::expected<void, Failure> Register(CollectivePool) override;
   std::expected<std::vector<std::byte>, Failure> Offer(uint16_t) override;

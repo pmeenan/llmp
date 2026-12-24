@@ -18,6 +18,7 @@ uint64_t RdmaCollectiveProvider::PoolBytes(CollectiveLimits l) const {
 std::expected<void, Failure> RdmaCollectiveProvider::Register(CollectivePool p) {
   std::lock_guard lock(lifecycle_);
   auto bytes = PoolBytes(limits_);
+  if (pool_.host && pool_.host == p.host && pool_.device == p.device && p.bytes >= bytes) return {};
   if (pool_.host || rank_ > 1 || !p.host || !p.device || !bytes || p.bytes < bytes ||
       (reinterpret_cast<uint64_t>(p.host) | p.device) % 64)
     return std::unexpected(Failure{ProviderError::kInvalid, "invalid pool"});

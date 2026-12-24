@@ -147,7 +147,8 @@ __global__ void Process(Work w) {
           Copy(out, rx, w.bytes, i);
           break;
         case Op::kBroadcast:
-          Copy(out, w.call.root ? b : a, w.bytes, i);
+          if (w.rank != w.call.root || w.call.input != w.call.output)
+            Copy(out, w.call.root ? b : a, w.bytes, i);
           break;
         case Op::kBarrier:
           break;

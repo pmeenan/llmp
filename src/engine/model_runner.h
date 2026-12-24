@@ -540,10 +540,13 @@ struct StepRequest {
     std::array<std::span<const std::int32_t>, 16> next_sample{};
   };
   PipelineHint pipeline{};
+  // Borrowed until RunStep returns. The conductor advances by wire_ops on success.
+  const providers::PhaseControl* collective_phase = nullptr;
 };
 // NOLINTEND(readability-redundant-member-init)
 
 struct StepReport {
+  std::uint64_t wire_ops = 0;
   RunPath path = RunPath::kEager;
   HostOutputs outputs;  // immutable paid descriptors/payload, by segment
   HostBuffer joined;    // shares the same private paid backing

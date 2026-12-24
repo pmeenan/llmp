@@ -155,7 +155,10 @@ struct FakeFabric::State {
     }
     for (std::size_t i = 0; i < ranks.size(); ++i) {
       std::size_t source = 0;
-      if (c.op == Op::kBroadcast) source = c.root;
+      if (c.op == Op::kBroadcast) {
+        if (i == c.root && ranks[i].pending->input == ranks[i].pending->output) continue;
+        source = c.root;
+      }
       if (c.op == Op::kSendRecv) source = (i + ranks.size() - 1) % ranks.size();
       std::memcpy(Address(ranks[i].pending->output), data.data() + source * bytes,
                   c.op == Op::kAllGather ? data.size() : bytes);
@@ -308,7 +311,10 @@ FakeCollectiveProvider::~FakeCollectiveProvider() {
   state_->ranks[rank_].owned = false;
 }
 CollectiveFacts FakeCollectiveProvider::Facts() const {
-  return {.backend_name = "fake", .rank = rank_, .world_size = state_->limits.world_size};
+  return {.backend_name = "fake",
+          .rank = rank_,
+          .world_size = state_->limits.world_size,
+          .limits = state_->limits};
 }
 std::uint64_t FakeCollectiveProvider::PoolBytes(CollectiveLimits) const {
   return sizeof(std::uint32_t);
@@ -316,6 +322,9 @@ std::uint64_t FakeCollectiveProvider::PoolBytes(CollectiveLimits) const {
 std::expected<void, Failure> FakeCollectiveProvider::Register(CollectivePool pool) {
   const std::scoped_lock lock(state_->mutex);
   auto& r = state_->ranks[rank_];
+  if (r.pool.host && r.pool.host == pool.host && r.pool.device == pool.device &&
+      r.pool.bytes == pool.bytes)
+    return {};
   if (!pool.host || reinterpret_cast<std::uintptr_t>(pool.host) % alignof(std::uint32_t) != 0 ||
       pool.bytes < PoolBytes(state_->limits) || !r.offer.empty())
     return Invalid("invalid or busy collective pool");
@@ -392,7 +401,13 @@ std::expected<void, Failure> FakeCollectiveProvider::Queue(NativeStream stream,
 }
 LinkHealth FakeCollectiveProvider::Health() const {
   const std::scoped_lock lock(state_->mutex);
-  return state_->ranks[rank_].health;
+  const auto& rank = state_->ranks[rank_];
+  auto health = rank.health;
+  if (rank.pool.host && health.error == Error::kNone)
+    health.error =
+        static_cast<Error>(std::atomic_ref(*reinterpret_cast<std::uint32_t*>(rank.pool.host))
+                               .load(std::memory_order_acquire));
+  return health;
 }
 void FakeCollectiveProvider::Abort(Error error) {
   const std::scoped_lock lock(state_->mutex);

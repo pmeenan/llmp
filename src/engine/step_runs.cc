@@ -341,6 +341,9 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureAhead(
     std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
     const std::function<bool(providers::NativeStream)>& between, bool warm,
     const providers::ConditionalRelayParams* conditional_params_dev) const {
+  if (program.collective() && (!program.AllowsStream(native) || inputs.empty() ||
+                               runs.conditional || conditional_params_dev))
+    return std::unexpected(kn::StepFailure{.detail = "collective requires ordinary staged inputs"});
   if (program.routed() || runs.has_routed_graph())
     return std::unexpected(
         kn::StepFailure{.detail = "ordinary capture refuses routed programs or recordings"});
@@ -366,6 +369,14 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
                            bool warm,
                            const providers::ConditionalRelayParams* conditional_params_dev) const {
   StepQueued q;
+  // Replay bypasses Run, so enforce the same stream rule here.
+  // The phase copy is part of the recording, so require its staged input.
+  if (program.collective() && (!program.AllowsStream(native) || inputs.empty() ||
+                               runs.conditional || conditional_params_dev)) {
+    q.result =
+        std::unexpected(kn::StepFailure{.detail = "collective requires ordinary staged inputs"});
+    return q;
+  }
   if (program.routed() || runs.has_routed_graph()) {
     q.result = std::unexpected(
         kn::StepFailure{.detail = "ordinary queue refuses routed programs or recordings"});

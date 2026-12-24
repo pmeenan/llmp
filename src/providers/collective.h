@@ -50,6 +50,7 @@ struct CollectiveLimits {
   std::uint64_t max_chunk_bytes = 2 * 1024 * 1024;
   std::uint32_t pipeline_depth = 2;
   std::uint32_t ring_slots = 4;
+  bool operator==(const CollectiveLimits&) const = default;
 };
 struct CollectiveFacts {
   std::string backend_name;
@@ -57,6 +58,7 @@ struct CollectiveFacts {
   std::uint32_t world_size = 1;
   bool graphs_survive_reconnect = false;
   bool supports_graph_capture = false;
+  CollectiveLimits limits{};  // Actual chunking used by Queue, including captured calls.
 };
 struct LinkHealth {
   bool connected = false;
@@ -85,10 +87,12 @@ class CollectiveProvider {
   virtual CollectiveFacts Facts() const = 0;
   virtual std::uint64_t PoolBytes(CollectiveLimits limits) const = 0;
   // The caller owns both views of the same pool through Disconnect.
+  // Re-registering the same pool is idempotent, including during an active session.
   virtual std::expected<void, Failure> Register(CollectivePool pool) = 0;
   virtual std::expected<std::vector<std::byte>, Failure> Offer(std::uint16_t session) = 0;
   virtual std::expected<void, Failure> Connect(std::span<const std::byte> peer) = 0;
   virtual std::expected<void, Failure> Queue(NativeStream stream, const CollectiveCall& call) = 0;
+  // After the stream fence this includes the device-visible sticky error.
   virtual LinkHealth Health() const = 0;
   virtual void Abort(CollectiveError error) = 0;
   virtual void Disconnect() = 0;

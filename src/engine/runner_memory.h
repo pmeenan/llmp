@@ -13,7 +13,9 @@
 // only after the node's teardown fenced the model's stream and stopped the
 // scheduler, and after everything that names this memory (plans, graphs, a
 // launch context) is gone. The staging is the node's to free
-// (PagedNode::Pinned), at its close.
+// (PagedNode::Pinned), at its close. The registered communication pool
+// belongs to PagedNode across runner swaps. A runner maps only its own
+// PhaseControl slot in the activation workspace.
 
 #ifndef LLMP_ENGINE_RUNNER_MEMORY_H_
 #define LLMP_ENGINE_RUNNER_MEMORY_H_

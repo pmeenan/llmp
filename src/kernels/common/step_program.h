@@ -45,7 +45,8 @@
 
 namespace llmp::providers {
 struct ConditionalRelayParams;
-}
+class CollectiveProvider;
+}  // namespace llmp::providers
 namespace llmp::components {
 struct HostInputDef;
 }
@@ -236,6 +237,7 @@ struct InputSlot {
   // The same between consecutive runs (planner/plan.h PlanOptions::
   // invariant): a warm run (RunWarm) neither copies nor reads it anew.
   bool invariant = false;
+  bool phase_control = false;  // kStepBytes supplied by the conductor
 };
 
 // What an output slot holds, which decides where the engine sends it
@@ -448,6 +450,9 @@ class StepProgram {
   StepProgram(StepProgram&&) = delete;
   StepProgram& operator=(StepProgram&&) = delete;
   virtual ~StepProgram() = default;
+  virtual providers::CollectiveProvider* collective() const { return nullptr; }
+  virtual bool AllowsStream(providers::NativeStream) const { return true; }
+  virtual std::uint64_t wire_ops() const { return 0; }
 
   bool HoldResources(ExecutionResources owner) {
     if (!owner || resources_) return false;
@@ -624,6 +629,13 @@ class ForwardingStepProgram : public StepProgram {
   explicit ForwardingStepProgram(std::unique_ptr<StepProgram> program = nullptr)
       : program_(std::move(program)) {}
 
+  providers::CollectiveProvider* collective() const override {
+    return program_ ? program_->collective() : nullptr;
+  }
+  bool AllowsStream(providers::NativeStream stream) const override {
+    return program_ && program_->AllowsStream(stream);
+  }
+  std::uint64_t wire_ops() const override { return program_ ? program_->wire_ops() : 0; }
   void ConstructionPaid() override {
     if (program_) program_->ConstructionPaid();
     StepProgram::ConstructionPaid();

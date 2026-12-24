@@ -12,9 +12,14 @@
 #include <cstring>
 #include <thread>
 
+#include "kernels/common/recording_launch.h"
+#include "kernels/common/sharded_program.h"
 #include "providers/collective_schedule.h"
 #include "providers/device_runtime.h"
 #include "providers/roce.h"
+#include "support/sharded_step.h"
+bool ShardKernel(void*, bool, bool, std::uint64_t, std::uint64_t, std::uint64_t, unsigned, unsigned,
+                 unsigned);
 namespace {
 using namespace llmp::providers;
 using namespace std::chrono_literals;
@@ -65,7 +70,8 @@ int Rendezvous(unsigned rank) {
 }
 }  // namespace
 int main(int argc, char** argv) {
-  CHECK_OK(argc == 2);
+  const bool sharded = argc == 3 && std::string_view(argv[2]) == "sharded";
+  CHECK_OK(argc == 2 || sharded);
   unsigned rank = argv[1][0] == '1' ? 1u : 0u;
   int fd = Rendezvous(rank);
   auto exchange = [&](std::vector<std::byte> data) {
@@ -136,6 +142,104 @@ int main(int argc, char** argv) {
     }
     phase->seq_base += WireOpsFor(c, limits);
   };
+  auto cleanup = [&] {
+    FreePinned(host);
+    FreePinned(src);
+    FreePinned(dst);
+    FreePinned(phase);
+    CHECK_OK(exec.DestroyStream(id) && mem.Unmap(va, {}, size) && mem.Release(backing) &&
+             mem.Free(va));
+    close(fd);
+  };
+  if (sharded) {
+    using Ir = llmp::ir::Op;
+    llmp::kernels::RecordingLaunch launch;
+    for (unsigned rows : {5U, 1U}) {
+      auto data = llmp::test_support::ShardCase::Make(rows, 123);
+      CHECK_OK(data);
+      auto& d = data->parts.devices.at(rank);
+      const auto& g = d.graph;
+      CHECK_OK(g.tensor_count() < 256);
+      auto address = [&](llmp::ir::TensorId id) { return in + 4096ULL * id.v; };
+      auto local = [&](NativeStream s, std::size_t start, std::size_t end) {
+        for (const auto& n : g.nodes().subspan(start, end - start)) {
+          const auto op = n.key.op;
+          if (op == Ir::kInput || op == Ir::kWeight) continue;
+          if (op != Ir::kMatMul && op != Ir::kUnary && op != Ir::kMul && op != Ir::kArgmax)
+            return false;
+          auto& x = g.tensor(n.src[0]);
+          auto count = llmp::ir::Elements(g.tensor(n.out[0]).shape());
+          if (count > 1024 ||
+              !ShardKernel(s.handle, op == Ir::kMatMul, op == Ir::kArgmax, address(n.src[0]),
+                           op == Ir::kMatMul || op == Ir::kMul ? address(n.src[1]) : 0,
+                           address(n.out[0]), static_cast<unsigned>(count),
+                           static_cast<unsigned>(x.ne(0)), static_cast<unsigned>(x.ne(1))))
+            return false;
+        }
+        return true;
+      };
+      std::vector<llmp::kernels::TensorUse> uses;
+      for (std::uint32_t t = 0; t < g.tensor_count(); ++t)
+        uses.push_back({.address = address({t}), .bytes = 4096});
+      auto program = llmp::kernels::ShardedProgram::Lower(
+          g, data->parts.groups,
+          {*link, limits, stream, base, address, local, {}, {}, std::move(uses)});
+      CHECK_OK(program && (*program)->wire_ops() == 1);
+      const auto digest = (*program)->digest();
+      auto bytes_view = std::as_bytes(std::span(&digest, 1));
+      std::vector<std::byte> fingerprint(bytes_view.begin(), bytes_view.end());
+      CHECK_OK(exchange(fingerprint) == fingerprint);
+      RecordedWork graph;
+      for (unsigned pass = 0; pass < 3; ++pass) {
+        auto inputs = llmp::test_support::ShardCase::Make(rows, 123 + pass);
+        CHECK_OK(inputs);
+        for (const auto& leaf : d.leaves) {
+          auto values = inputs->Leaf(d, leaf);
+          auto* buf = src + 1024 * leaf.local.v;
+          std::memcpy(buf, values.data(), values.size() * sizeof(float));
+          copy(address(leaf.local), buf, values.size() * sizeof(float));
+        }
+        phase->phase_id++;
+        copy(base, phase, sizeof(*phase));
+        if (pass == 1) {
+          CHECK_OK(BeginRecording(stream).ok());
+          CHECK_OK((*program)->Run(launch, stream));
+          graph = Get(EndRecording(stream));
+        }
+        if (pass)
+          CHECK_OK(Replay(graph, stream).ok());
+        else
+          CHECK_OK((*program)->Run(launch, stream));
+        for (const auto& output : data->parts.outputs) {
+          if (output.device != rank) continue;
+          auto n = llmp::ir::Elements(g.tensor(output.local).shape());
+          CHECK_OK(CopyAsync(stream, dst + 1024 * output.local.v,
+                             reinterpret_cast<void*>(address(output.local)), n * 4,
+                             CopyKind::kDeviceToHost)
+                       .ok());
+        }
+        wait();
+        CHECK_OK(link->Health().error == CollectiveError::kNone);
+        for (unsigned i = 0; i < 2; ++i) {
+          auto& output = data->parts.outputs.at(i);
+          if (output.device != rank) continue;
+          const auto* result = dst + 1024 * output.local.v;
+          if (!i)
+            CHECK_OK(!std::memcmp(result, inputs->logits.data(), inputs->logits.size() * 4));
+          else
+            for (unsigned j = 0; j < rows; ++j)
+              CHECK_OK(result[j] == static_cast<unsigned>(inputs->tokens[j]));
+        }
+        sync();
+        printf("rank %u rows %u %s seq %lu passed\n", rank, rows, pass ? "replay" : "eager",
+               SeqCounter(phase->seq_base));
+        phase->seq_base = *AdvanceSeqBase(phase->seq_base, (*program)->wire_ops());
+      }
+    }
+    link->Disconnect();
+    cleanup();
+    return 0;
+  }
   CollectiveCall call{Op::kSendRecv, El::kByte, 0, 0, 65536, in, out, base};
   auto persistent = capture(call);
   for (unsigned iter = 0; iter < 10000; ++iter) {
@@ -311,11 +415,5 @@ int main(int argc, char** argv) {
   puts("stale session refused");
   link->Disconnect();
   puts("reconnect and replay passed");
-  FreePinned(host);
-  FreePinned(src);
-  FreePinned(dst);
-  FreePinned(phase);
-  CHECK_OK(exec.DestroyStream(id) && mem.Unmap(va, {}, size) && mem.Release(backing) &&
-           mem.Free(va));
-  close(fd);
+  cleanup();
 }
