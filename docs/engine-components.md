@@ -4782,6 +4782,20 @@ Reconnect with a fresh session before reusing the pool.
 CUDA test kernels over RoCE, eagerly and on replay. This exercises the
 binding separately from full-model partition selection and serving.
 
+The GGML backend also accepts a provider and ordered groups on `LowerInput`.
+Its ordinary step plan interleaves native compute and communication on the
+main stream. A multi-row gather uses one rank-major exchange followed by
+device copies that interleave the rank bands. The activation extent includes
+the largest such temporary and the staged phase slot. The provider must
+outlive all replays and the final stream fence. For a greedy-only vocabulary
+split, set `StepOptions::greedy_only`. Mixed output segments retain logits.
+Bind each partition constant (including the global ID table) by local tensor
+in `StepRequest::partition_constants` with the exact bytes from
+`DeviceGraph::constants`. A missing, duplicate or short binding fails staging.
+Compare `StepProgram::schedule_digest()` across ranks before submission.
+`collective_bench <rank> ggml-sharded` compares a two-layer attention and
+MoE graph against a single-rank GGML run, then checks advancing replays.
+
 **Partition rewrite** (`planner/partition.h`). A component's split options are data
 (`components::SplitOption`): the weight roles and state tensors a split
 divides and along which dim, the collective that joins the parts, the

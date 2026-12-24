@@ -9254,6 +9254,10 @@ const std::array kEntries = {
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
           "; selectable for the build's SASS architectures: causal, window, ahead, bidirectional "
           "and decision masks"},
+    Entry{"llmp.all_reduce", Cap(P(Op::kAllReduce), {}, &AcceptsAny, true), kBuilt},
+    Entry{"llmp.all_gather", Cap(P(Op::kAllGather), {}, &AcceptsAny, true), kBuilt},
+    Entry{"llmp.send", Cap(P(Op::kSend), {}, &AcceptsAny, true), kBuilt},
+    Entry{"llmp.recv", Cap(P(Op::kRecv), {}, &AcceptsAny, true), kBuilt},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},
     Entry{"llmp.sample", Cap(P(Op::kSample), kSampleRules, &AcceptsSample, true), kBuilt},
     Entry{"llmp.mqa.lid_mask",

@@ -210,6 +210,10 @@ struct Rebinding {
 };
 
 struct LoweredStep {
+  providers::CollectiveProvider* collective = nullptr;
+  std::uint64_t wires = 0;
+  base::Sha256Digest schedule_digest{};
+
   std::optional<TensorArena> arena;  // owns every tensor below
   std::vector<ggml_tensor*> nodes;   // computed nodes and views, in execution order
   std::vector<ggml_tensor*> keep;    // the step's outputs and kept tensors

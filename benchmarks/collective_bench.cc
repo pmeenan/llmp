@@ -6,17 +6,22 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <thread>
 
+#include "kernels/common/device_backend.h"
 #include "kernels/common/recording_launch.h"
 #include "kernels/common/sharded_program.h"
+#include "kernels/compose/kernel_set.h"
 #include "providers/collective_schedule.h"
 #include "providers/device_runtime.h"
 #include "providers/roce.h"
+#include "support/ggml_sharded.h"
 #include "support/sharded_step.h"
 bool ShardKernel(void*, bool, bool, std::uint64_t, std::uint64_t, std::uint64_t, unsigned, unsigned,
                  unsigned);
@@ -36,7 +41,9 @@ using El = CollectiveElement;
 template <class T, class E>
 T Get(std::expected<T, E> v) {
   if (!v) {
-    if constexpr (std::is_same_v<E, Failure>)
+    if constexpr (std::is_same_v<E, std::string>)
+      fprintf(stderr, "%s\n", v.error().c_str());
+    else if constexpr (requires { v.error().detail; })
       fprintf(stderr, "%s\n", v.error().detail.c_str());
     else
       fprintf(stderr, "%s\n", v.error().text());
@@ -71,7 +78,8 @@ int Rendezvous(unsigned rank) {
 }  // namespace
 int main(int argc, char** argv) {
   const bool sharded = argc == 3 && std::string_view(argv[2]) == "sharded";
-  CHECK_OK(argc == 2 || sharded);
+  const bool ggml_sharded = argc == 3 && std::string_view(argv[2]) == "ggml-sharded";
+  CHECK_OK(argc == 2 || sharded || ggml_sharded);
   unsigned rank = argv[1][0] == '1' ? 1u : 0u;
   int fd = Rendezvous(rank);
   auto exchange = [&](std::vector<std::byte> data) {
@@ -93,7 +101,19 @@ int main(int argc, char** argv) {
     CHECK_OK(exec.Release(fence));
   };
   constexpr unsigned mib = 1 << 20;
-  Bytes size{64 * mib};
+  namespace kn = llmp::kernels;
+  std::unique_ptr<kn::DeviceBackend> backend;
+  const auto aligned = [&](std::uint64_t bytes) {
+    auto granularity = mem.Granularity().value();
+    return (bytes + granularity - 1) / granularity * granularity;
+  };
+  std::uint64_t capacity = 64 * mib;
+  if (ggml_sharded) {
+    CHECK_OK(kn::RegisterBuildKernels());
+    backend = Get(kn::CreateDeviceBackend(0, exec, id, {}));
+    capacity += aligned(backend->library_workspace_bytes()) + aligned(backend->persistent_bytes());
+  }
+  Bytes size{capacity};
   auto va = Get(mem.Reserve(size));
   auto backing = Get(mem.Create(0, size));
   CHECK_OK(mem.Map(va, {}, backing) && mem.SetAccess(va, {}, size, Access::kReadWrite));
@@ -151,6 +171,187 @@ int main(int argc, char** argv) {
              mem.Free(va));
     close(fd);
   };
+  if (ggml_sharded) {
+    namespace co = llmp::components;
+    namespace fixture = llmp::test_support::sharded;
+    CHECK_OK(backend->FundConstruction([](std::uint64_t) { return true; }, [](std::uint64_t) {}));
+    std::vector<std::uint64_t> workspaces{base + 64 * mib};
+    if (backend->persistent_bytes())
+      workspaces.push_back(workspaces.front() + aligned(backend->library_workspace_bytes()));
+    auto bound_workspaces = backend->BindWorkspaces(workspaces);
+    if (!bound_workspaces) fprintf(stderr, "%s\n", bound_workspaces.error().c_str());
+    CHECK_OK(bound_workspaces);
+    auto api = backend->Backend();
+    auto launch = Get(backend->Launch({base + 32 * mib, Bytes(32 * mib)}));
+    for (bool greedy : {false, true}) {
+      auto model = Get(fixture::Make(greedy));
+      auto local = model.Local(rank);
+      const auto& part = model.parts.devices.at(rank);
+      std::vector<std::vector<unsigned>> reference;
+      for (bool partitioned : {false, true}) {
+        const auto& step = partitioned ? local : model.whole;
+        const auto& g = step.graph;
+        auto plan = Get(llmp::planner::Plan(g.Clone(), backend->registry(), backend->device(), {},
+                                            {.capturable = true,
+                                             .staged = fixture::Staged(step),
+                                             .written = api.written,
+                                             .within = api.within,
+                                             .shape = &model.shape}));
+        std::map<llmp::ir::WeightRef, std::uint64_t> weights;
+        std::map<llmp::ir::StateRef, std::uint64_t> states;
+        std::uint64_t next = 0;
+        auto upload = [&](const void* data, std::size_t n) {
+          CHECK_OK(next + n <= 16 * mib);
+          const auto addr = in + next;
+          auto* buf = reinterpret_cast<std::byte*>(src) + next;
+          std::memcpy(buf, data, n);
+          copy(addr, buf, n);
+          next += (n + 255) & ~255ULL;
+          return addr;
+        };
+        for (const auto& w : step.weights) {
+          const auto& t = g.tensor(w.tensor);
+          const auto leaf =
+              std::ranges::find(part.leaves, w.tensor, &llmp::planner::LeafBinding::local);
+          CHECK_OK(!partitioned || leaf != part.leaves.end());
+          const auto slice = partitioned ? leaf->slice : llmp::planner::Slice{};
+          CHECK_OK(slice.stacked == 1);
+          const auto values = fixture::Weights(t, w.ref, slice);
+          if (t.format.encoding == llmp::format::Encoding::kQ8_0) {
+            // Fixed 2^-10 scale in binary16, followed by 32 signed codes.
+            CHECK_OK(values.size() % 32 == 0);
+            std::vector<std::int8_t> packed(values.size() / 32 * 34);
+            for (std::size_t i = 0; i < values.size(); ++i) {
+              const auto block = i / 32 * 34;
+              packed[block + 1] = 0x14;
+              packed[block + 2 + i % 32] = static_cast<std::int8_t>(std::round(values[i] * 1024.F));
+            }
+            weights[w.ref] = upload(packed.data(), packed.size());
+          } else {
+            CHECK_OK(t.format.encoding == llmp::format::Encoding::kF32);
+            weights[w.ref] = upload(values.data(), values.size() * sizeof(float));
+          }
+        }
+        for (const auto& st : step.state) {
+          const auto& t = g.tensor(st.tensor);
+          std::vector<std::byte> zero(llmp::ir::Elements(t.shape()) *
+                                      llmp::ir::UnitBytes(t.format));
+          states[st.ref] = upload(zero.data(), zero.size());
+        }
+        wait();
+        kn::Addresses addresses{};
+        addresses.activations = out;
+        addresses.activation_bytes = 15 * mib;
+        addresses.weight = [&](const auto& ref, auto) { return weights.at(ref); };
+        addresses.state = [&](const auto& ref) { return states.at(ref); };
+        kn::LowerInput input(plan, step, model.shape, addresses, fixture::kContext);
+        if (partitioned) {
+          input.collective = link.get();
+          input.groups = model.parts.groups;
+        }
+        auto program = Get(api.lower(input));
+        CHECK_OK(program->collective() == input.collective && program->AllowsStream(stream));
+        CHECK_OK(!partitioned || (program->wire_ops() >= 5 && !program->AllowsStream({})));
+        auto bound = program->Bind(*launch);
+        if (!bound) fprintf(stderr, "bind: %s\n", bound.error().detail.c_str());
+        CHECK_OK(bound && program->capturable());
+        std::unique_ptr<kn::Recorded> graph;
+        CHECK_OK(program->outputs().size() ==
+                 (partitioned ? static_cast<std::size_t>(model.parts.outputs.front().device == rank)
+                              : 1U));
+        if (partitioned) sync();
+        for (unsigned pass = 0; pass < 4; ++pass) {
+          const std::array<std::int32_t, 2> tokens{static_cast<int>(pass + 3),
+                                                   static_cast<int>(pass + 9)};
+          next = 0;
+          for (const auto& slot : program->inputs()) {
+            if (slot.phase_control) {
+              ++phase->phase_id;
+              continue;
+            }
+            std::vector<std::int64_t> values;
+            auto entry = std::ranges::find(step.inputs, slot.tensor, &co::StepInput::tensor);
+            if (entry != step.inputs.end())
+              values = Get(co::InputValues(*entry, model.shape, tokens));
+            else {
+              auto c = std::ranges::find(part.constants, slot.tensor,
+                                         &llmp::planner::ConstantValues::local);
+              CHECK_OK(partitioned && c != part.constants.end());
+              values.assign(c->ints.begin(), c->ints.end());
+            }
+            CHECK_OK(next + slot.bytes <= 16 * mib);
+            auto* buf = reinterpret_cast<std::byte*>(src) + next;
+            if (slot.bytes == values.size() * 8)
+              std::memcpy(buf, values.data(), slot.bytes);
+            else {
+              CHECK_OK(slot.bytes == values.size() * 4);
+              for (auto v : values) {
+                auto i = static_cast<std::int32_t>(v);
+                std::memcpy(buf, &i, 4);
+                buf += 4;
+              }
+            }
+
+            next += slot.bytes;
+          }
+          auto submit = [&] {
+            std::size_t offset = 0;
+            for (const auto& slot : program->inputs()) {
+              if (slot.phase_control)
+                copy(slot.device_address, phase, sizeof(*phase));
+              else {
+                copy(slot.device_address, reinterpret_cast<std::byte*>(src) + offset, slot.bytes);
+                offset += slot.bytes;
+              }
+            }
+            return program->Run(*launch, stream);
+          };
+          if (partitioned && pass == 1) graph = Get(launch->Capture(stream, submit));
+          auto ran = graph ? launch->Launch(stream, *graph) : submit();
+          if (!ran) fprintf(stderr, "run: %s\n", ran.error().detail.c_str());
+          CHECK_OK(ran);
+          for (const auto& slot : program->outputs()) {
+            CHECK_OK(slot.bytes == (greedy ? 2 : 2 * fixture::kVocab) * 4);
+            CHECK_OK(CopyAsync(stream, dst, reinterpret_cast<void*>(slot.device_address),
+                               slot.bytes, CopyKind::kDeviceToHost)
+                         .ok());
+          }
+          wait();
+          CHECK_OK(link->Health().error == CollectiveError::kNone);
+          if (!partitioned) {
+            CHECK_OK(program->outputs().size() == 1);
+            reference.emplace_back(dst, dst + program->outputs().front().bytes / 4);
+            continue;
+          }
+          float worst = 0;
+          if (!program->outputs().empty()) {
+            for (std::size_t i = 0; i < reference[pass].size(); ++i) {
+              if (greedy)
+                CHECK_OK(dst[i] == reference[pass][i]);
+              else {
+                const float delta = std::abs(std::bit_cast<float>(dst[i]) -
+                                             std::bit_cast<float>(reference[pass][i]));
+                CHECK_OK(std::isfinite(delta) && delta <= 0.002F);
+                worst = std::max(worst, delta);
+              }
+            }
+          }
+          sync();
+          printf("GGML rank %u %s %s seq %lu wires %lu outputs %zu max-error %.8g passed\n", rank,
+                 greedy ? "greedy" : "logits", pass ? "replay" : "eager",
+                 SeqCounter(phase->seq_base), program->wire_ops(), program->outputs().size(),
+                 static_cast<double>(worst));
+          phase->seq_base = *AdvanceSeqBase(phase->seq_base, program->wire_ops());
+        }
+      }
+    }
+    launch.reset();
+    backend->ReleaseWorkspaces();
+    backend.reset();
+    link->Disconnect();
+    cleanup();
+    return 0;
+  }
   if (sharded) {
     using Ir = llmp::ir::Op;
     llmp::kernels::RecordingLaunch launch;

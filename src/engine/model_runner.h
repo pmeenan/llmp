@@ -542,6 +542,12 @@ struct StepRequest {
   PipelineHint pipeline{};
   // Borrowed until RunStep returns. The conductor advances by wire_ops on success.
   const providers::PhaseControl* collective_phase = nullptr;
+  // Exact bytes from DeviceGraph::constants, keyed by partition-local tensor.
+  struct PartitionConstant {
+    ir::TensorId tensor;
+    std::span<const std::byte> bytes;
+  };
+  std::span<const PartitionConstant> partition_constants{};
 };
 // NOLINTEND(readability-redundant-member-init)
 

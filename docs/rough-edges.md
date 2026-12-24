@@ -28,6 +28,16 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-160: A cached Clang PCH can still refer to a removed Spark checkout (2026-12-24, status: worked-around)
+
+On Spark with SDK `aarch64-deb566c1b3e8c436`, a fresh `spark-native`
+build reused a components precompiled header referring to another checkout's
+`build/spark-local/src/components/CMakeFiles/llmp_components.dir/cmake_pch.hxx.cxx`.
+Clang reported a malformed or corrupted precompiled file because that tree
+had been removed. Removing the affected build's generated `.pch` and
+rebuilding with `CCACHE_DISABLE=1` succeeded. No source restoration or
+shared cache purge was needed.
+
 ## RE-159: Deferring `cudaGraphExecDestroy` into `DirectStep`'s `active_meanwhile` sped up Llama 1B C4 but regressed Qwen2.5 C2/C4  (2026-12-19, status: fixed)
 
 **Environment:** `spark-b` GB10, `spark-native` narrowed to sm_121; M6 P4f,

@@ -3053,7 +3053,11 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       sampled = out->sampled;
       if (out->features.valid()) features = out->features;
       confidence = out->confidence;
-      sb.b().Output(logits);
+      if (!options.greedy_only || !greedy.valid() ||
+          std::ranges::any_of(shape.segments, [](const auto& s) { return s.outputs && !s.greedy; }))
+        sb.b().Output(logits);
+      else
+        logits = {};
       if (greedy.valid()) sb.b().Output(greedy);
       if (sampled.valid()) sb.b().Output(sampled);
       if (ctx.sampled() && !sampled.valid())

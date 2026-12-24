@@ -38,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/sha256.h"
 #include "execution/step_shape.h"
 #include "format/encoding.h"
 #include "ir/graph.h"
@@ -237,7 +238,8 @@ struct InputSlot {
   // The same between consecutive runs (planner/plan.h PlanOptions::
   // invariant): a warm run (RunWarm) neither copies nor reads it anew.
   bool invariant = false;
-  bool phase_control = false;  // kStepBytes supplied by the conductor
+  bool partition_constant = false;  // Requires its own exact kStepBytes binding.
+  bool phase_control = false;       // kStepBytes supplied by the conductor
 };
 
 // What an output slot holds, which decides where the engine sends it
@@ -450,6 +452,7 @@ class StepProgram {
   StepProgram(StepProgram&&) = delete;
   StepProgram& operator=(StepProgram&&) = delete;
   virtual ~StepProgram() = default;
+  virtual base::Sha256Digest schedule_digest() const { return {}; }
   virtual providers::CollectiveProvider* collective() const { return nullptr; }
   virtual bool AllowsStream(providers::NativeStream) const { return true; }
   virtual std::uint64_t wire_ops() const { return 0; }
@@ -629,6 +632,9 @@ class ForwardingStepProgram : public StepProgram {
   explicit ForwardingStepProgram(std::unique_ptr<StepProgram> program = nullptr)
       : program_(std::move(program)) {}
 
+  base::Sha256Digest schedule_digest() const override {
+    return program_ ? program_->schedule_digest() : base::Sha256Digest{};
+  }
   providers::CollectiveProvider* collective() const override {
     return program_ ? program_->collective() : nullptr;
   }

@@ -39,6 +39,7 @@
 #include "ir/op.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/collective.h"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_owner.h"
@@ -66,6 +67,7 @@
 #include "planner/placement.h"
 #include "planner/plan.h"
 #include "planner/select.h"
+#include "providers/collective_schedule.h"
 
 namespace llmp::kernels::ggml {
 
@@ -103,6 +105,7 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
     return;
   }
   const auto stays = [&](std::string_view implementation) {
+    if (IsCollective(implementation)) return true;
     return on_stream
                ? on_stream(implementation)
                : implementation == kMulMatCublas || implementation == kMulMatCublasQ ||
@@ -1305,6 +1308,16 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
       out_.leaves.push_back({.tensor = t, .primitive = prim});
       return t;
     }
+    if (in_.collective && d.role == ir::Role::kConstant && !inputs_.contains(prim.v)) {
+      auto* t = ggml_new_tensor(c_, *type, rank, ne.data());
+      input_leaves_.emplace_back(
+          t, InputSlot{.tensor = prim,
+                       .kind = InputKind::kStepBytes,
+                       .invariant = std::ranges::contains(plan_.invariant, prim),
+                       .partition_constant = true});
+      out_.leaves.push_back({.tensor = t, .primitive = prim});
+      return t;
+    }
     const auto at = inputs_.find(prim.v);
     if (at == inputs_.end()) return Refused("an input the step does not list");
     const co::StepInput& input = *at->second;
@@ -2196,7 +2209,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
   const auto ne = [&](std::size_t d) { return static_cast<std::int64_t>(out.ne(d)); };
   switch (n.key.op) {
     case Op::kBitCast: {
-      auto* view = ggml_view_tensor(c_, s[0]);
+      auto* view = ggml_view_4d(c_, s[0], ne(0), ne(1), ne(2), ne(3), s[0]->nb[1], s[0]->nb[2],
+                                s[0]->nb[3], 0);
+      view->nb[0] = s[0]->nb[0];
       view->type = out.format.encoding == Encoding::kI32 ? GGML_TYPE_I32 : GGML_TYPE_F32;
       return view;
     }
@@ -3239,6 +3254,82 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
   if (options_.selected_source && options_.selected_source->Owns(Selected(id)))
     return MakeSelected(id, n);
   switch (n.key.op) {
+    case Op::kSend:
+    case Op::kRecv:
+    case Op::kAllReduce:
+    case Op::kAllGather: {
+      if (!in_.collective) return Refused("missing collective provider");
+      const auto facts = in_.collective->Facts();
+      const auto params = n.Params<ir::CollectiveParams>();
+      const auto group =
+          std::ranges::find(in_.groups, params.group, &planner::CollectiveGroup::group);
+      if (group == in_.groups.end() ||
+          std::ranges::count(in_.groups, params.group, &planner::CollectiveGroup::group) != 1 ||
+          group->devices.size() != facts.world_size || facts.rank >= facts.world_size ||
+          facts.limits.world_size != facts.world_size)
+        return Refused("invalid collective group");
+      for (std::size_t rank = 0; rank < group->devices.size(); ++rank)
+        if (group->devices[rank] != rank)
+          return Refused("collective group differs from provider rank order");
+      const bool send = n.key.op == Op::kSend, recv = n.key.op == Op::kRecv;
+      const auto& t = p_.tensor(recv ? n.out[0] : n.src[0]);
+      const auto& result = send ? t : p_.tensor(n.out[0]);
+      const auto type = TypeOf(t.format.encoding);
+      if (!type || !ir::IsContiguous(t) || !ir::IsContiguous(result))
+        return Refused("collective requires dense buffers");
+      using El = providers::CollectiveElement;
+      using Wire = providers::CollectiveOp;
+      providers::CollectiveCall call{
+          .op = Wire::kAllReduceSum, .element = El::kF32, .count = ir::Elements(t.shape())};
+      switch (t.format.encoding) {
+        case Encoding::kF32:
+          break;
+        case Encoding::kI32:
+          call.element = El::kI32;
+          break;
+        case Encoding::kBF16:
+          call.element = El::kBf16;
+          break;
+        case Encoding::kF16:
+          call.element = El::kF16;
+          break;
+        default:
+          return Refused("unsupported collective encoding");
+      }
+      std::uint64_t row = 0;
+      if (send || recv) {
+        if (facts.world_size != 2 || params.peer != 1 - facts.rank)
+          return Refused("invalid point transfer peer");
+        call.op = Wire::kBroadcast;
+        call.root = static_cast<std::uint8_t>(send ? facts.rank : params.peer);
+      } else if (n.key.op == Op::kAllGather) {
+        call.op = Wire::kAllGather;
+        if (params.dim >= 4 || result.ne(params.dim) / facts.world_size != t.ne(params.dim) ||
+            result.ne(params.dim) % facts.world_size)
+          return Refused("invalid gather dimension");
+        row = ir::UnitBytes(t.format);
+        for (unsigned d = 0; d <= params.dim; ++d) row *= t.ne(d);
+        if (row == call.count * ir::UnitBytes(t.format)) row = 0;
+      }
+      const auto wires = providers::WireOpsFor(call, facts.limits);
+      if (!wires || wires > UINT32_MAX - out_.wires) return Refused("invalid collective schedule");
+      auto* x = recv ? nullptr : made_.at(n.src[0].v);
+      if (!recv && (!x || x->type != *type || !ggml_is_contiguous(x)))
+        return Refused("invalid collective source");
+      auto* marker = send ? ggml_view_tensor(c_, x)
+                          : ggml_new_tensor_4d(c_, *type, static_cast<std::int64_t>(result.ne(0)),
+                                               static_cast<std::int64_t>(result.ne(1)),
+                                               static_cast<std::int64_t>(result.ne(2)),
+                                               static_cast<std::int64_t>(result.ne(3)));
+      marker->src[0] = x;
+      SetCollective(marker, {in_.collective, 0, 0, row, static_cast<std::uint32_t>(out_.wires),
+                             facts.world_size, call.op, call.element, call.root});
+      out_.collective = in_.collective;
+      out_.wires += wires;
+      Node(marker, id);
+      if (!send) made_.at(n.out[0].v) = marker;
+      return {};
+    }
     case Op::kReshape: {
       if (mxfp8_passthrough_reshapes_.contains(id.v)) {
         ggml_tensor* src = made_.at(n.src[0].v);
@@ -10085,7 +10176,8 @@ void Lowering::Needed() {
   for (std::uint32_t i = 0; i < p_.nodes().size(); ++i) {
     const ir::Node& n = p_.nodes()[i];
     // A write in place: a fused node's always, a cache store's into state.
-    bool writes = false;
+    bool writes = n.key.op == Op::kSend || n.key.op == Op::kRecv || n.key.op == Op::kAllReduce ||
+                  n.key.op == Op::kAllGather;
     ir::ForEachWrite(p_, n, [&](TensorId r) {
       writes = writes || n.key.op == Op::kFused || p_.tensor(r).role == ir::Role::kState;
     });
@@ -13944,6 +14036,12 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       switch (n.key.op) {
         case Op::kInput:
         case Op::kWeight:
+        case Op::kAllReduce:
+        case Op::kAllGather:
+        case Op::kSend:
+        case Op::kRecv:
+        case Op::kArgmax:
+        case Op::kBitCast:
         case Op::kConv2d:
         case Op::kUpsample:
         case Op::kConv1d:
@@ -14444,6 +14542,59 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
                 static_cast<std::uint64_t>(save.packed->ne[3])},
          .nb = {save.packed->nb[0], save.packed->nb[1], save.packed->nb[2], save.packed->nb[3]},
          .encoding = Encoding::kF32});
+  }
+  if (out_.collective) {
+    // The phase and largest rank-major gather share the activation lifetime.
+    const auto base = in_.addresses.measuring() ? kDistinct : in_.addresses.activations;
+    const auto offset = Round(out_.extent, 256);
+    constexpr auto bytes = sizeof(providers::PhaseControl);
+    if (offset < out_.extent || offset > UINT64_MAX - bytes || base > UINT64_MAX - offset - bytes ||
+        (base + offset) % 64)
+      return Refused("invalid phase address");
+    const auto phase = base + offset;
+    std::uint64_t scratch = 0, ordinal = 0;
+    const auto facts = out_.collective->Facts();
+    std::vector<providers::CollectiveCall> schedule;
+    for (const auto& step : out_.plan.steps) {
+      const auto op = step.operation.op;
+      if (op != Op::kAllReduce && op != Op::kAllGather && op != Op::kSend && op != Op::kRecv)
+        continue;
+      if (step.lane || step.nodes.size() != 1)
+        return Refused("collectives require the main stream");
+      auto* marker = step.nodes.front();
+      auto d = GetCollective(marker);
+      if (d.ordinal != ordinal || d.provider != out_.collective)
+        return Refused("collective execution order changed");
+      auto* x = marker->src[0];
+      schedule.push_back({.op = d.op,
+                          .element = d.element,
+                          .root = d.root,
+                          .ordinal = d.ordinal,
+                          .count = static_cast<std::uint64_t>(ggml_nelements(x ? x : marker))});
+      ordinal += providers::WireOpsFor(schedule.back(), facts.limits);
+      d.phase = phase;
+      if (d.row_bytes) {
+        d.scratch = phase + bytes;
+        scratch = std::max<std::uint64_t>(scratch, ggml_nbytes(marker));
+      }
+      SetCollective(marker, d);
+    }
+    if (ordinal != out_.wires || scratch > UINT64_MAX - phase - bytes)
+      return Refused("invalid collective extent or order");
+    out_.schedule_digest = providers::ScheduleDigest(schedule, facts.backend_name, facts.limits);
+    out_.extent = offset + bytes + scratch;
+    if (!in_.addresses.measuring() && out_.extent > in_.addresses.activation_bytes)
+      return Refused("collective workspace exceeds activation capacity");
+    out_.inputs.push_back({.device_address = phase,
+                           .bytes = bytes,
+                           .kind = InputKind::kStepBytes,
+                           .phase_control = true});
+    out_.tensors.push_back({phase, bytes, ir::Role::kInput, false});
+    out_.rebinding.uses.push_back(nullptr);
+    if (scratch) {
+      out_.tensors.push_back({phase + bytes, scratch, ir::Role::kActivation, false});
+      out_.rebinding.uses.push_back(nullptr);
+    }
   }
   out_.measuring = in_.addresses.measuring();
   if (auto recorded = RecordRebinding(); !recorded) return std::unexpected(recorded.error());
@@ -15516,7 +15667,7 @@ std::expected<LowerConstructionInventory, KernelFailure> LowerConstructionOf(
     if (node.key == ir::Primitive(Op::kRoute) && !add(10))
       return Refused("route descriptor inventory overflows");
     if ((node.key == ir::Primitive(Op::kMatMulId) || node.key == ir::Primitive(Op::kFill) ||
-         node.key == ir::Primitive(Op::kConvert)) &&
+         node.key == ir::Primitive(Op::kConvert) || node.key == ir::Primitive(Op::kSend)) &&
         !add(1))
       return Refused("native auxiliary descriptor inventory overflows");
     if (node.key == ir::Primitive(Op::kConv2d) && !add(2))

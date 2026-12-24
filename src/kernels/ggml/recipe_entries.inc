@@ -1860,6 +1860,26 @@ LLMP_GGML_RECIPE("llmp.mul_mat.bf16_siblings",
                  1, ([](ConstNodes n) { return CheckBf16Siblings(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatBf16Siblings(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.all_reduce", llmp::ir::Primitive(llmp::ir::Op::kAllReduce),
+                 "Stream-ordered provider all_reduce", 1,
+                 ([](ConstNodes n) { return CheckCollective(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunCollective(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.all_gather", llmp::ir::Primitive(llmp::ir::Op::kAllGather),
+                 "Stream-ordered provider all_gather", 1,
+                 ([](ConstNodes n) { return CheckCollective(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunCollective(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.send", llmp::ir::Primitive(llmp::ir::Op::kSend),
+                 "Stream-ordered provider send", 1,
+                 ([](ConstNodes n) { return CheckCollective(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunCollective(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.recv", llmp::ir::Primitive(llmp::ir::Op::kRecv),
+                 "Stream-ordered provider recv", 1,
+                 ([](ConstNodes n) { return CheckCollective(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunCollective(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.argmax", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  "ArgmaxKernel<probability>: a block a row, the highest value, the lowest index "
                  "among equals; optionally its softmax probability, a second pass in a fixed "

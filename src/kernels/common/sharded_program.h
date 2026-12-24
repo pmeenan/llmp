@@ -29,7 +29,8 @@ class ShardedProgram final : public StepProgram {
       const ir::Graph&, std::span<const planner::CollectiveGroup>, ShardBinding);
   std::uint64_t wire_ops() const override { return wires_; }
   providers::CollectiveProvider* collective() const override { return &binding_.provider; }
-  auto digest() const {
+  base::Sha256Digest schedule_digest() const override { return digest(); }
+  base::Sha256Digest digest() const {
     return providers::ScheduleDigest(calls_, binding_.provider.Facts().backend_name,
                                      binding_.limits);
   }

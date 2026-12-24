@@ -30,9 +30,11 @@
 #include "kernels/common/execution_resources.h"
 #include "kernels/common/selected_operation.h"
 #include "kernels/common/step_program.h"
+#include "planner/partition.h"
 #include "planner/plan.h"
 #include "planner/select.h"
 #include "planner/step_shape.h"
+#include "providers/collective.h"
 
 namespace llmp::kernels {
 
@@ -54,6 +56,11 @@ struct LowerInput {
   components::GraphBuildIO io;
   const Addresses& addresses;
   std::optional<TokenLowerInput> token;
+
+  // Groups are borrowed during lowering. The provider must outlive the program
+  // and every captured replay, including its last stream fence.
+  providers::CollectiveProvider* collective = nullptr;
+  std::span<const planner::CollectiveGroup> groups{};
 
   LowerInput(const planner::StepPlan& p, components::GraphBuildIO graph_io, const Addresses& a,
              std::optional<TokenLowerInput> tokens = std::nullopt)

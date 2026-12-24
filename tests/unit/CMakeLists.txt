@@ -2970,3 +2970,8 @@ target_link_libraries(pair_swap_test PRIVATE llmp_runtime_llm llmp_engine_core
                                                llmp_platform)
 llmp_gtest(pair_swap_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+add_executable(ggml_sharded_step_test ggml_sharded_step_test.cc)
+target_include_directories(ggml_sharded_step_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(ggml_sharded_step_test PRIVATE llmp_ggml_tensors llmp_fake_providers llmp_reference_kernels)
+llmp_gtest(ggml_sharded_step_test TEST_PREFIX unit. PROPERTIES LABELS unit)

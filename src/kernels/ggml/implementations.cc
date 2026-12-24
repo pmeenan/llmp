@@ -20,6 +20,7 @@
 #include "ggml.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/collective.h"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_owner.h"

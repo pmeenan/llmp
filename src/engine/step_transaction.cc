@@ -2010,6 +2010,18 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         return {};
       }
       case kn::InputKind::kStepBytes:
+        if (in.partition_constant) {
+          std::span<const std::byte> value;
+          for (const auto& binding : request.partition_constants) {
+            if (binding.tensor != in.tensor) continue;
+            if (!value.empty() || binding.bytes.empty() || binding.bytes.size() != out.size())
+              return Error("duplicate or invalid partition constant");
+            value = binding.bytes;
+          }
+          if (value.empty()) return Error("missing partition constant");
+          std::ranges::copy(value, out.begin());
+          return {};
+        }
         if (in.phase_control) {
           if (!request.collective_phase || out.size() != sizeof(providers::PhaseControl))
             return Error("invalid phase slot");
@@ -2844,10 +2856,10 @@ void StepTransaction::Queue(Frame& frame) {
     return std::nullopt;
   };
   if (LayerSwapContext* swap = runner_.layer_swap(); swap != nullptr) {
-    const bool can_slice = shape.phase == pl::Phase::kPrefill && !frame.batch &&
-                           program.routed() == nullptr && row_reads.empty() && features->empty() &&
-                           runner_.node_.InLoadingRequest(runner_.stream_) && swap->progress &&
-                           !swap->groups.empty();
+    const bool can_slice = !program.collective() && shape.phase == pl::Phase::kPrefill &&
+                           !frame.batch && program.routed() == nullptr && row_reads.empty() &&
+                           features->empty() && runner_.node_.InLoadingRequest(runner_.stream_) &&
+                           swap->progress && !swap->groups.empty();
     std::vector<catalog::ExtentId> deferred_group_extents;
     std::vector<catalog::ExtentId> base_required_extents;
     std::vector<kn::StepSlice> slices;
@@ -4388,6 +4400,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
           break;
         }
         case kn::InputKind::kStepBytes:
+          if (in.partition_constant || in.phase_control) return fallback();
           std::fill(out.begin(), out.end(), std::byte{0});
           break;
         case kn::InputKind::kBlockPositions: {

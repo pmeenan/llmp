@@ -193,6 +193,8 @@ class LaunchContext {
   }
   // Where the next Run launches: 0, the context's stream, or a lane.
   void SelectLane(std::uint32_t lane);
+  // Reset at each bound submission. Set before any post-exchange copies.
+  bool any_collective_queued = false;
   std::uint32_t active_lane() const { return active_; }
   void* StreamOf(std::uint32_t lane) const;
   providers::NativeStream active_stream() const {

@@ -23,6 +23,7 @@
 #include "execution/registry.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/collective.h"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
@@ -118,11 +119,13 @@ std::uint64_t ScopedBaseOf(const LoweredStep& lowered, std::uint64_t scratch,
 
 class GgmlStepProgram final : public StepProgram, public RoutedProgram {
  public:
-  GgmlStepProgram(const GgmlStepLaunch* const* launch, const std::uint64_t* generation,
-                  const execution::Registry& registry, LoweredStep lowered, std::uint64_t pool,
-                  std::uint64_t private_pool, kernels::LaneConfiguration lanes,
-                  std::uint64_t lane_scratch, std::shared_ptr<const kernels::BackendOwner> owner)
-      : launch_(launch),
+  GgmlStepProgram(providers::NativeStream main, const GgmlStepLaunch* const* launch,
+                  const std::uint64_t* generation, const execution::Registry& registry,
+                  LoweredStep lowered, std::uint64_t pool, std::uint64_t private_pool,
+                  kernels::LaneConfiguration lanes, std::uint64_t lane_scratch,
+                  std::shared_ptr<const kernels::BackendOwner> owner)
+      : main_(main),
+        launch_(launch),
         generation_(generation),
         registry_(registry),
         lowered_(std::move(lowered)),
@@ -131,6 +134,11 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
         lanes_(lanes),
         lane_scratch_(lane_scratch),
         owner_(std::move(owner)) {
+    if (collective()) {
+      capturable_ = collective()->Facts().supports_graph_capture;
+      // Stage and finish each chunk. The loop below adds the gather copies.
+      launches_ = 2 * wire_ops();
+    }
     for (const PlanStep& step : lowered_.plan.steps) {
       nodes_ += step.nodes.size();
       const auto selected =
@@ -145,7 +153,12 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
           }
         }
       }
-      if (step.implementation == kAttentionF32) {
+      if (collective() &&
+          (step.operation.op == ir::Op::kAllReduce || step.operation.op == ir::Op::kAllGather ||
+           step.operation.op == ir::Op::kSend || step.operation.op == ir::Op::kRecv)) {
+        const auto descriptor = GetCollective(step.nodes.front());
+        if (descriptor.scratch) launches_ += descriptor.ranks;
+      } else if (step.implementation == kAttentionF32) {
         launches_ += AttentionF32Plan::kLaunchBound;
       } else if (step.implementation == kConv2dTiledF32) {
         // Lowering and physical admission have checked this descriptor already.
@@ -189,6 +202,12 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     }
   }
 
+  base::Sha256Digest schedule_digest() const override { return lowered_.schedule_digest; }
+  providers::CollectiveProvider* collective() const override { return lowered_.collective; }
+  std::uint64_t wire_ops() const override { return lowered_.wires; }
+  bool AllowsStream(providers::NativeStream stream) const override {
+    return !collective() || stream.handle == main_.handle;
+  }
   bool capturable() const override {
     if (!capturable_) return false;
     if (lowered_.selected.empty()) return true;
@@ -348,6 +367,27 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     return {};
   }
 
+  template <typename Submit>
+  std::expected<void, StepFailure> SubmitBound(Submit submit) const {
+    auto& context = (*launch_)->context();
+    auto* link = collective();
+    if (link) {
+      const auto health = link->Health();
+      if (!health.connected || health.error != providers::CollectiveError::kNone)
+        return std::unexpected(StepFailure{.detail = "collective link unavailable"});
+      context.any_collective_queued = false;
+    }
+    if (auto ran = submit(context); !ran) {
+      auto failure = Failure(ran.error());
+      if (link && context.any_collective_queued) {
+        link->Abort(providers::CollectiveError::kLocalAbort);
+        failure.error = StepError::kUnknown;
+      }
+      return std::unexpected(std::move(failure));
+    }
+    return {};
+  }
+
   std::expected<void, StepFailure> Run(StepLaunch& launch,
                                        providers::NativeStream stream) const override {
     if (!lowered_.routing.empty())
@@ -360,16 +400,13 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       return std::unexpected(StepFailure{.detail = "the step is not bound to this launch"});
     }
     if (auto same = SameStream((*launch_)->context(), stream); !same) return same;
-    if (auto ran = bound_->Run((*launch_)->context()); !ran) {
-      return std::unexpected(Failure(ran.error()));
-    }
-    return {};
+    return SubmitBound([&](LaunchContext& context) { return bound_->Run(context); });
   }
 
   std::size_t step_count() const override { return lowered_.plan.steps.size(); }
 
   std::vector<StepSlice> Slices(const GroupLookup& lookup) const override {
-    if (!lowered_.routing.empty() || !lookup || lowered_.plan.steps.empty()) {
+    if (collective() || !lowered_.routing.empty() || !lookup || lowered_.plan.steps.empty()) {
       return {};
     }
     // Index every kWeight TensorUse so we can verify complete attribution:
@@ -518,10 +555,8 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       return std::unexpected(StepFailure{.detail = "the step is not bound to this launch"});
     }
     if (auto same = SameStream((*launch_)->context(), stream); !same) return same;
-    if (auto ran = bound_->RunSlice((*launch_)->context(), first_step, end_step); !ran) {
-      return std::unexpected(Failure(ran.error()));
-    }
-    return {};
+    return SubmitBound(
+        [&](LaunchContext& context) { return bound_->RunSlice(context, first_step, end_step); });
   }
 
   bool warm() const override {
@@ -541,10 +576,8 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       return std::unexpected(StepFailure{.detail = "the step is not bound to this launch"});
     }
     if (auto same = SameStream((*launch_)->context(), stream); !same) return same;
-    if (auto ran = bound_->RunSkipping((*launch_)->context(), lowered_.prologue); !ran) {
-      return std::unexpected(Failure(ran.error()));
-    }
-    return {};
+    return SubmitBound(
+        [&](LaunchContext& context) { return bound_->RunSkipping(context, lowered_.prologue); });
   }
 
   std::optional<std::span<const RoutedWeight>> weight_reads() const override {
@@ -641,13 +674,11 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     const auto begin = segment == 0 ? 0 : lowered_.routing[segment - 1].cut;
     const auto end =
         segment == groups() ? lowered_.plan.steps.size() : lowered_.routing[segment].cut;
-    auto& context = (*launch_)->context();
-    if (auto ran = bound_->RunRange(context, begin, end); !ran)
-      return std::unexpected(Failure(ran.error()));
-    if (segment < groups())
-      if (auto route = RunMoeRoute(context, lowered_.routing[segment].preparation); !route)
-        return std::unexpected(Failure(route.error()));
-    return {};
+    return SubmitBound([&](LaunchContext& context) -> std::expected<void, KernelFailure> {
+      if (auto ran = bound_->RunRange(context, begin, end); !ran) return ran;
+      if (segment < groups()) return RunMoeRoute(context, lowered_.routing[segment].preparation);
+      return {};
+    });
   }
   std::expected<void, StepFailure> CompleteSegment(const RoutedAccess& access) override {
     if (!access.Names(this, progress_.epoch()) || recording_ ||
@@ -760,6 +791,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   RoutedProgress progress_;
   bool recording_ = false;
   std::span<std::byte> pinned_;
+  const providers::NativeStream main_;
   const GgmlStepLaunch* const* launch_;
   const std::uint64_t* generation_;
   std::uint64_t bound_generation_ = 0;
@@ -1243,6 +1275,7 @@ kernels::StepBackend GgmlBackend::PlainBackend() {
                 // Non-lane-safe selected native calls (cuBLAS / GEMM / routed)
                 // stay on the main stream; lane-safe decode calls may run on
                 // concurrent lanes with per-lane workspace slices.
+                if (IsCollective(implementation)) return true;
                 if (options_.selected && options_.selected->Owns(implementation)) {
                   return !options_.selected->LaneSafe(implementation);
                 }
@@ -1398,9 +1431,9 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
     pool = std::max(pool, scoped_end);
     private_pool = std::max(private_pool, scoped_end);
   }
-  auto program =
-      std::make_unique<GgmlStepProgram>(launch, generation, *registry_, std::move(*lowered), pool,
-                                        private_pool, options_.lanes, lane_scratch, declaration_);
+  auto program = std::make_unique<GgmlStepProgram>(
+      measuring_->native_stream(), launch, generation, *registry_, std::move(*lowered), pool,
+      private_pool, options_.lanes, lane_scratch, declaration_);
   if (!program->HoldConstruction(payment))
     return std::unexpected("native construction payment could not follow its program");
   return program;

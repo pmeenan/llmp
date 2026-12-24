@@ -877,6 +877,8 @@ std::expected<void, std::string> CheckMappedStateAccess(
 // is never a greedy choice; its logits keep every row (head.linear; a head
 // of selected rows and a drafter's Markov head are unaffected).
 struct StepOptions {
+  // A vocabulary-parallel greedy step may omit the full logits output.
+  bool greedy_only = false;
   bool narrow = true;
   std::uint64_t vocabulary = 0;  // 0: every row of the head
   // A segment's bidirectional spans (an injected image's rows) reach its

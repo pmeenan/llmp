@@ -54,7 +54,7 @@ target_sources(llmp_ggml_tensors PRIVATE fattn_owner.cc fattn_owner_common.cc)
 target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc kv_fp8.cc)
 # The module's capabilities (capabilities.h) and the lowering of planned IR
 # steps onto GGML graphs (lower.h).
-target_sources(llmp_ggml_tensors PRIVATE capabilities.cc lower.cc history_bounds.cc)
+target_sources(llmp_ggml_tensors PRIVATE collective.cc capabilities.cc lower.cc history_bounds.cc)
 set_source_files_properties(capabilities.cc PROPERTIES COMPILE_DEFINITIONS
   "LLMP_GGML_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_BLOCK_SCALED_MMA_ARCHITECTURES=\"${cutlass_architecture_text}\"")
 target_link_libraries(llmp_ggml_tensors PUBLIC llmp_base llmp_ggml_base llmp_execution
@@ -129,7 +129,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE ds4_product_raw.cu ds4_attention.cu)
   target_sources(llmp_ggml_objects PRIVATE weighted_reduce.cu topk_moe.cu)
   target_sources(llmp_ggml_objects PRIVATE qhead.cu)
-  target_sources(llmp_ggml_objects PRIVATE media_ops.cu)
+  target_sources(llmp_ggml_objects PRIVATE collective.cu media_ops.cu)
   target_sources(llmp_ggml_objects PRIVATE hc_norm.cu hc_sinkhorn.cu engram_gate.cu sinkhorn.cu sinkhorn_corridor.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
@@ -228,7 +228,7 @@ if(LLMP_CUDA)
                    topk_moe.h topk_moe.cc topk_moe.cu
                    graph_read_index.h graph_read_index.cc topk_moe_fusion.h topk_moe_fusion.cc
                    qhead.h qhead.cc qhead.cu
-                   media_ops.cu
+                   collective.h collective.cc collective.cu media_ops.cu
                    hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu sinkhorn_corridor.h sinkhorn_corridor.cc sinkhorn_corridor.cu
                    mul_mat_q_glu.cuh mul_mat_q_glu.cu mxfp4_mxfp8_mma.cuh mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cuh q4k_q80_int8_mma_common.cuh q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu
                    outa.h outa.cc outa.cu
