@@ -3406,6 +3406,71 @@ std::expected<void, KernelFailure> CheckBatchBf16ToF32(std::span<const ggml_tens
   return {};
 }
 
+bool SoftcapPairs(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() != 3 && nodes.size() != 4) return false;
+  const auto* x = nodes.front() ? nodes.front()->src[0] : nullptr;
+  if (!x || !IsF32(x) || !ggml_is_contiguous(x) || ggml_nelements(x) % 4 ||
+      ggml_nelements(x) > INT32_MAX)
+    return false;
+  const auto* prev = x;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    const auto* n = nodes[i];
+    if (!n || n->src[0] != prev || !IsF32(n) || !ggml_is_contiguous(n) ||
+        !ggml_are_same_shape(x, n))
+      return false;
+    if (i + 2 == nodes.size()) {
+      if (n->op != GGML_OP_UNARY || ggml_get_unary_op(n) != GGML_UNARY_OP_TANH) return false;
+    } else if (n->op != GGML_OP_SCALE || ParamF32(n, 1) != 0 || !std::isfinite(ParamF32(n, 0)))
+      return false;
+    prev = n;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckSoftcap(std::span<const ggml_tensor* const> nodes) {
+  if (!SoftcapPairs(nodes)) return Rejected("expected packed F32 scales around tanh");
+  for (const auto* n : nodes) {
+    if (auto r = n->op == GGML_OP_SCALE ? CheckScale(n) : CheckUnary(n); !r) return r;
+  }
+  const auto* x = nodes.front()->src[0];
+  if (!Disjoint(nodes.back(), x, true)) return Rejected("partial softcap overlap");
+  return {};
+}
+
+bool NormRopePairs(const ggml_tensor* norm, const ggml_tensor* rope, const ggml_tensor* scale) {
+  if (!norm || !rope || norm->op != GGML_OP_RMS_NORM || rope->op != GGML_OP_ROPE ||
+      rope->src[0] != norm || !rope->src[1] || rope->src[2] ||
+      rope->op_params[2] != GGML_ROPE_TYPE_NEOX || ParamF32(rope, 7) != 0.0f ||
+      rope->op_params[11] || rope->op_params[12] || rope->op_params[13] || rope->op_params[14])
+    return false;
+  const auto* x = norm->src[0];
+  if (!x || !IsF32(x) || !IsF32(norm) || !IsF32(rope) || !ggml_are_same_shape(x, rope) ||
+      // A complete set of NeoX pairs per warp, with at most eight values per lane.
+      x->ne[0] < 64 || x->ne[0] > 256 || x->ne[0] % 64 || x->ne[0] != rope->op_params[1] ||
+      x->nb[0] != sizeof(float) || !ggml_is_contiguous(rope) || ggml_nrows(x) > INT32_MAX ||
+      !std::isfinite(ParamF32(rope, 5)) || ParamF32(rope, 5) <= 0 ||
+      !std::isfinite(ParamF32(rope, 6)) || !std::isfinite(ParamF32(rope, 8)))
+    return false;
+  return !scale || (scale->op == GGML_OP_SCALE && scale->src[0] == rope && IsF32(scale) &&
+                    ggml_are_same_shape(rope, scale) && ggml_is_contiguous(scale) &&
+                    std::isfinite(ParamF32(scale, 0)) && ParamF32(scale, 1) == 0.0f);
+}
+
+std::expected<void, KernelFailure> CheckNormRope(const ggml_tensor* norm, const ggml_tensor* rope,
+                                                 const ggml_tensor* scale) {
+  if (!NormRopePairs(norm, rope, scale))
+    return Rejected("requires unweighted full-width F32 NeoX rotation");
+  if (auto r = CheckRmsNorm(norm); !r) return r;
+  if (auto r = CheckRope(rope); !r) return r;
+  if (scale) {
+    if (auto r = CheckScale(scale); !r) return r;
+  }
+  const auto* dst = scale ? scale : rope;
+  if (Overlap(dst, norm->src[0]) || Overlap(dst, rope->src[1]))
+    return Rejected("norm/RoPE output overlaps a source");
+  return {};
+}
+
 bool GemmaNormRopeScalePairs(const ggml_tensor* norm, const ggml_tensor* mul,
                              const ggml_tensor* rope, const ggml_tensor* scale) {
   if (norm == nullptr || mul == nullptr || rope == nullptr || scale == nullptr ||

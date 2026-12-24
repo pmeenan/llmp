@@ -500,6 +500,20 @@ TEST(ModelSettings, FallbacksWhenTheArtifactSaysNothing) {
   EXPECT_EQ(b.wave_read_buckets.source, SettingSource::kOverride);
 }
 
+TEST(ModelSettings, MuseUsesMappedPromptChunkBeforeQualification) {
+  auto facts = Facts("muse-glimmer");
+  facts.context_ceiling = 16384;
+  facts.container = "safetensors";
+  facts.source_architecture = "muse_glimmer";
+  facts.target_spec = llmp::base::Sha256Digest{};
+  auto entry = Model("muse");
+  entry.overrides["max_slots"] = std::int64_t{4};
+  EXPECT_EQ(Resolved(entry, facts).prefill_chunk.value, 2048U);
+  EXPECT_TRUE(Resolved(entry, facts).prefill_chunk.basis.starts_with("mapped "));
+  entry.overrides["prefill_chunk"] = std::int64_t{512};
+  EXPECT_EQ(Resolved(entry, facts).prefill_chunk.value, 512U);
+}
+
 TEST(ModelSettings, GemmaCohortPreferencesDoNotManufactureOrRestrictPhysicalCapabilities) {
   for (const auto* architecture : {"gemma2", "gemma3", "gemma4"}) {
     SCOPED_TRACE(architecture);

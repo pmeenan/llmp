@@ -214,6 +214,8 @@ struct DecodingMode {
   // True when the target model contains Mixture-of-Experts layers; enables
   // MoE-aware verify step-up guardrails above 8 rows.
   bool is_moe = false;
+  // Full-block verification assumes the target matrices are bandwidth-bound.
+  bool half_precision_target = false;
   // A verify's most rows: the anchor and the wider of drafter proposals
   // (summed for cascade, maxed for alternatives) or history_depth.
   std::uint32_t verify_rows() const;

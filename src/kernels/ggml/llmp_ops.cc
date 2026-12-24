@@ -7838,6 +7838,31 @@ bool VecQSiblingsEligible(const ggml_tensor* node) {
   return true;
 }
 
+bool CompactSiblingsEligible(const ggml_tensor* n) {
+  if (!n || LlmpOpOf(n) != LlmpOp::kGemmBf16 || !n->src[0] || !n->src[1] || GemmBf16Pinned(n) ||
+      UsesGemvBf16Vector(n))
+    return false;
+  const auto* x = n->src[1];
+  return x->type == GGML_TYPE_BF16 && n->src[0]->type == GGML_TYPE_BF16 && x->ne[1] >= 9 &&
+         x->ne[1] <= 64 && x->ne[0] % 128 == 0 && n->ne[0] % 32 == 0;
+}
+std::expected<void, KernelFailure> CheckCompactSiblings(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > 4) return Rejected("requires two to four BF16 products");
+  for (const auto* n : nodes) {
+    if (!CompactSiblingsEligible(n) || n->src[1] != nodes.front()->src[1] ||
+        n->type != nodes.front()->type)
+      return Rejected("incompatible BF16 siblings");
+    if (auto r = CheckGemmBf16(n); !r) return r;
+  }
+  for (std::size_t i = 0; i < nodes.size(); ++i)
+    for (std::size_t j = 0; j < nodes.size(); ++j) {
+      if (i != j &&
+          (!Disjoint(nodes[i], nodes[j], false) || !Disjoint(nodes[i], nodes[j]->src[0], false)))
+        return Rejected("BF16 sibling destination overlaps a peer");
+    }
+  return {};
+}
+
 bool VecQSiblingsCompatible(const ggml_tensor* a, const ggml_tensor* b) {
   if (!VecQSiblingsEligible(a) || !VecQSiblingsEligible(b)) return false;
   if (a == b || a->src[1] != b->src[1]) return false;

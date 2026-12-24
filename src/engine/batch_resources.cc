@@ -282,7 +282,9 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     if (!entry.cached) {
       if (runner.activation_bytes() != 0) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto built = runner.source_->Build(shape, runner.AddressesFor(shape, false));
+        auto places = runner.AddressesFor(shape, false);
+        places.activation_bytes = runner.node_.activations(runner.owner_).capacity_bytes;
+        auto built = runner.source_->Build(shape, places);
         if (built && *built) {
           build_seconds = support::Seconds(std::chrono::steady_clock::now() - t0);
           measured = std::move(*built);
@@ -310,7 +312,8 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
       data->route_bytes = std::max(data->route_bytes, route->pinned_bytes());
       private_route = private_route || !runner.CheckRouting(candidate);
     }
-    if (built_for_shared && !private_route && envelope->scratch <= runner.activation_bytes() &&
+    if (built_for_shared && !private_route &&
+        envelope->scratch <= runner.node_.activations(runner.owner_).capacity_bytes &&
         runner.launch_pool_reserve_ <= runner.pool_bytes() &&
         envelope->pool <= runner.pool_bytes() - runner.launch_pool_reserve_ &&
         envelope->inputs <= runner.programs_.runs().staging_bytes() &&
@@ -338,10 +341,19 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
   if (maximum.lanes != 0 && maximum.lanes > runner.lane_scratch_)
     return fail(kn::ResourceError::kBounds,
                 "a batch step's lane scratch exceeds the launch's lanes");
-  data->private_resources = private_route || maximum.scratch > runner.activation_bytes() ||
-                            maximum.pool > runner.pool_bytes() ||
+  data->private_resources = private_route || runner.launch_pool_reserve_ > runner.pool_bytes() ||
+                            maximum.pool > runner.pool_bytes() - runner.launch_pool_reserve_ ||
                             maximum.inputs > runner.programs_.runs().staging_bytes() ||
                             maximum.outputs > runner.outputs_staging_bytes_;
+  if (!data->private_resources && maximum.scratch > runner.activation_bytes()) {
+    // Shared addresses stay stable when extended. Only a capacity refusal
+    // permits retrying with private resources.
+    bool capacity = false;
+    if (auto grown = runner.EnsureActivationBytes(maximum.scratch, &capacity); !grown) {
+      if (!capacity) return fail(kn::ResourceError::kFault, grown.error());
+      data->private_resources = true;
+    }
+  }
   if (data->private_resources) {
     for (auto& entry : data->entries) {
       entry.built_program.reset();
@@ -471,6 +483,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     if (!program || !*program)
       return fail(kn::ResourceError::kBounds,
                   program ? "private lowering returned no program" : program.error());
+    auto& entry = data->entries[i];
     auto actual = ProgramEnvelope::Measure(**program);
     if (!actual) return fail(kn::ResourceError::kBounds, actual.error());
     const auto& measured = data->entries[i].measured;
@@ -486,7 +499,6 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
       return fail(kn::ResourceError::kBounds, "private installed plan extent overflows");
     auto installed = runner.node_.PrepayHost(host);
     if (!installed) return fail(kn::ResourceError::kCapacity, installed.error());
-    auto& entry = data->entries[i];
     entry.payment = std::move(*installed);
     entry.plan.planned = std::make_unique<StepPlanned>();
     entry.plan.planned->program = std::move(*program);

@@ -6151,6 +6151,47 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
   EXPECT_EQ(invariant_shape.segments[3].read_cells, 1280U);
 }
 
+TEST_F(DenseVerifyDecodingTest4, DenseAnchorExcludesClippedPeer) {
+  auto block = Block(15);
+  block.anchor_row = true;
+  block.adaptive_verify = true;
+  auto policy = Policy();
+  policy.depth = [](std::uint32_t slot, std::size_t) { return slot == 0 ? 15U : 3U; };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .half_precision_target = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 2> prompts{40, 41};
+  Prefill(prompts, &o);
+  accept_ = {0U, 0U};
+  const auto rep = Unit(o, {0, 1});
+  ASSERT_EQ(rep.outcomes.size(), 2U);
+  for (const auto& out : rep.outcomes) ASSERT_FALSE(out.refusal) << out.refusal->what;
+  EXPECT_EQ(rep.outcomes[0].proposed.size(), 15U);
+  EXPECT_TRUE(rep.outcomes[1].proposed.empty());
+  EXPECT_TRUE((draft_rows_[{1, 0}].empty()));
+}
+
+TEST_F(DenseVerifyDecodingTest4, DenseAnchorBlockStartsAtFullWidthAcrossFourSlots) {
+  auto block = Block(15);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .half_precision_target = true},
+                Policy());
+  const std::array<std::uint32_t, 4> prompts{40, 41, 42, 43};
+  Prefill(prompts, &o);
+  accept_ = {0U, 0U, 0U, 0U};
+  const auto rep = Unit(o, {0, 1, 2, 3});
+  ASSERT_EQ(rep.outcomes.size(), 4U);
+  for (const auto& out : rep.outcomes) {
+    ASSERT_FALSE(out.refusal) << out.refusal->what;
+    EXPECT_EQ(out.proposed.size(), 15U);
+  }
+}
+
 TEST_F(DenseVerifyDecodingTest4, BlockDrafterAdaptiveVerifyAllowsDepth15AndRejects17) {
   auto make_mode = [](std::uint32_t depth) {
     return en::DecodingMode{
@@ -7220,7 +7261,7 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   constexpr std::uint32_t kNumSlots = 2;
   constexpr std::uint32_t kDraftDepth = 3;
   constexpr std::uint32_t kLocalVerifyRows = kDraftDepth + 2;  // room for hybrid suffix
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");      // NOLINT(concurrency-mt-unsafe)
   ASSERT_NE(scratch, nullptr);
   std::filesystem::create_directories(scratch);
 
@@ -7247,11 +7288,11 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   };
   o.sample = [](pl::Phase, std::int32_t, std::int32_t, std::span<const std::int32_t> row,
                 std::int32_t chosen) {
-    const auto params = llmp::execution::SamplingParams{
-        .temperature = std::bit_cast<float>(row[0]),
-        .top_k = std::bit_cast<std::uint32_t>(row[1]),
-        .top_p = std::bit_cast<float>(row[2]),
-        .min_p = std::bit_cast<float>(row[3])};
+    const auto params =
+        llmp::execution::SamplingParams{.temperature = std::bit_cast<float>(row[0]),
+                                        .top_k = std::bit_cast<std::uint32_t>(row[1]),
+                                        .top_p = std::bit_cast<float>(row[2]),
+                                        .min_p = std::bit_cast<float>(row[3])};
     const llmp::execution::SamplingKey key{
         .seed = std::uint64_t{std::bit_cast<std::uint32_t>(row[4])} |
                 (std::uint64_t{std::bit_cast<std::uint32_t>(row[5])} << 32U),
@@ -7310,8 +7351,8 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   ASSERT_TRUE(created.has_value()) << created.error();
   auto runner = std::move(*created);
   ASSERT_TRUE(runner->Setup());
-  ASSERT_TRUE(node.MapWorkspace(runner->activations_needed(),
-                                std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(
+      node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
   ASSERT_TRUE(node.Start(Bytes(fixed + (64 * kExtent))));
   ASSERT_TRUE(runner->Register());
   node.Run();
@@ -7328,9 +7369,9 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   spec.device_sampling = true;
 
   en::DecodingPolicy policy;
-  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte> out,
-                      std::uint32_t want, std::span<const float>)
-      -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte> out, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     std::vector<std::int32_t> tokens(want);
     std::memcpy(tokens.data(), out.data(), tokens.size() * sizeof(std::int32_t));
     return tokens;
@@ -7342,8 +7383,7 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
     if (out.size() == rows * sizeof(std::int32_t)) {
       std::memcpy(target_tokens.data(), out.data(), out.size());
     } else {
-      constexpr std::size_t kRecBytes =
-          llmp::execution::kSampleRecordWords * sizeof(std::int32_t);
+      constexpr std::size_t kRecBytes = llmp::execution::kSampleRecordWords * sizeof(std::int32_t);
       if (out.size() != rows * kRecBytes) {
         return std::unexpected("unexpected verify output bytes");
       }
@@ -7364,8 +7404,8 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   };
 
   auto dec = en::DecodingOrchestrator::Make(
-      *runner, *composer,
-      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}}, std::move(policy));
+      *runner, *composer, {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+      std::move(policy));
   ASSERT_TRUE(dec.has_value()) << dec.error();
 
   std::vector<std::vector<std::int32_t>> histories(kNumSlots);
@@ -7418,7 +7458,8 @@ TEST(ChainedGreedyDraftTest, ChainedSampledDraftAndGpuVerify) {
   EXPECT_EQ(runner->chained_drafts(), 2U);
   EXPECT_EQ(c2_rep.outcomes[0].kept, kDraftDepth + 1U);
   EXPECT_EQ(c2_rep.outcomes[1].proposed.size(), kDraftDepth);
-  EXPECT_EQ(node.TakeTimes(0).steps, 3U);  // 1 drain (slot 0 kept all 4) + 1 chained draft + 1 verify
+  EXPECT_EQ(node.TakeTimes(0).steps,
+            3U);  // 1 drain (slot 0 kept all 4) + 1 chained draft + 1 verify
 
   EXPECT_TRUE(node.EndRequest(0));
   std::array<en::PagedModel*, 1> models = {runner.get()};

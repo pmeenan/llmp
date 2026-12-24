@@ -218,7 +218,15 @@ TEST(ComponentSetupTest, AutomaticMeasurementsFollowTheActualScheduleAndComponen
   batching[0].max_step_rows = 32;
   const auto measured = rt::ComponentSetupShapes(layouts, batching, 4, 256, {});
   ASSERT_TRUE(measured) << measured.error();
-  EXPECT_EQ(measured->size(), 6U);  // Prompt and lone/joined decode in both modes.
+  EXPECT_EQ(measured->size(), 12U);  // Four prompt widths and two decode widths, both modes.
+  for (const auto width : {2U, 3U, 4U}) {
+    for (const bool greedy : {false, true}) {
+      EXPECT_TRUE(std::ranges::any_of(*measured, [=](const auto& shape) {
+        return shape.phase == pl::Phase::kPrefill && shape.segments.size() == width &&
+               shape.segments.front().greedy == greedy && shape.rows() == width * (32U / width);
+      }));
+    }
+  }
   for (const bool greedy : {false, true})
     EXPECT_TRUE(std::ranges::any_of(*measured, [greedy](const auto& shape) {
       return shape.phase == pl::Phase::kPrefill && shape.segments.front().greedy == greedy;

@@ -7891,6 +7891,89 @@ std::expected<void, KernelFailure> RunBatchBf16ToF32(LaunchContext& launch,
   });
 }
 
+template <bool Vector>
+__global__ void ScaledTanhScaleKernel(const float* x, float* out, int count, float first,
+                                      float second, float cap) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= count / 4) return;
+  // Avoid the reduced-precision tanh approximation under fast math.
+  const auto apply = [&](float v) {
+    const float z = (v * first) * second;
+    // Avoid cancellation in 1 - exp(-2|z|) near zero.
+    if (fabsf(z) < 1.0e-3f) return cap * tanhf(z);
+    const float e = expf(-2.0f * fabsf(z));
+    return cap * copysignf((1.0f - e) / (1.0f + e), z);
+  };
+  if constexpr (Vector) {
+    const float4 v = reinterpret_cast<const float4*>(x)[i];
+    reinterpret_cast<float4*>(out)[i] = make_float4(apply(v.x), apply(v.y), apply(v.z), apply(v.w));
+  } else {
+    for (int j = 0; j < 4; ++j) out[i * 4 + j] = apply(x[i * 4 + j]);
+  }
+}
+
+std::expected<void, KernelFailure> RunSoftcap(LaunchContext& launch,
+                                              std::span<ggml_tensor* const> nodes) {
+  if (auto r = CheckSoftcap(nodes); !r) return r;
+  const auto* x = static_cast<const float*>(nodes.front()->src[0]->data);
+  auto* out = static_cast<float*>(nodes.back()->data);
+  const int count = static_cast<int>(ggml_nelements(nodes.back()));
+  const auto factor = [](const ggml_tensor* node) {
+    float f;
+    std::memcpy(&f, node->op_params, sizeof(f));
+    return f;
+  };
+  const float first = factor(nodes.front()), second = nodes.size() == 4 ? factor(nodes[1]) : 1.0F,
+              cap = factor(nodes.back());
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    const auto grid = static_cast<unsigned>((count / 4 + 255) / 256);
+    if (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(out)) & 15U) == 0)
+      ScaledTanhScaleKernel<true>
+          <<<grid, 256, 0, ctx.stream()>>>(x, out, count, first, second, cap);
+    else
+      ScaledTanhScaleKernel<false>
+          <<<grid, 256, 0, ctx.stream()>>>(x, out, count, first, second, cap);
+  });
+}
+
+// One warp owns a head. Keep both halves in registers so rotation needs
+// neither shared memory nor a second read of the source row.
+template <int Width>
+__global__ void NormRopeWarpKernel(const char* x, const int* pos, float* dst, unsigned rows,
+                                   std::int64_t heads, std::int64_t tokens, std::size_t nb1,
+                                   std::size_t nb2, std::size_t nb3, float eps, float theta_scale,
+                                   float freq_scale, float attn_factor, float q_scale) {
+  const auto row = blockIdx.x * 4U + threadIdx.x / 32U;
+  if (row >= rows) return;
+  const auto token = (row / heads) % tokens;
+  const auto* src = reinterpret_cast<const float*>(x + (row % heads) * nb1 + token * nb2 +
+                                                   (row / heads / tokens) * nb3);
+  auto* out = dst + static_cast<std::size_t>(row) * Width;
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  float v[Width / 32];
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < Width / 32; ++i) {
+    v[i] = src[i * 32 + lane];
+    sum += v[i] * v[i];
+  }
+  const float factor = rsqrtf(WarpSum(sum) / Width + eps);
+#pragma unroll
+  for (int i = 0; i < Width / 64; ++i) {
+    const int pair = i * 32 + lane;
+    float sn, cs;
+    sincosf(
+        static_cast<float>(pos[token]) * powf(theta_scale, static_cast<float>(pair)) * freq_scale,
+        &sn, &cs);
+    sn *= attn_factor;
+    cs *= attn_factor;
+    const float a = v[i] * factor;
+    const float b = v[i + Width / 64] * factor;
+    out[pair] = (a * cs - b * sn) * q_scale;
+    out[pair + Width / 2] = (a * sn + b * cs) * q_scale;
+  }
+}
+
 __global__ void __launch_bounds__(256)
     GemmaNormRopeScaleKernel(const char* x_bytes, const float* __restrict__ weight, float eps,
                              const std::int32_t* __restrict__ pos_data, char* dst_bytes,
@@ -7956,10 +8039,12 @@ __global__ void __launch_bounds__(256)
 std::expected<void, KernelFailure> RunGemmaNormRopeScale(LaunchContext& launch, ggml_tensor* norm,
                                                          ggml_tensor* mul, ggml_tensor* rope,
                                                          ggml_tensor* scale) {
-  if (auto checked = CheckGemmaNormRopeScale(norm, mul, rope, scale); !checked) return checked;
+  if (auto checked =
+          mul ? CheckGemmaNormRopeScale(norm, mul, rope, scale) : CheckNormRope(norm, rope, scale);
+      !checked)
+    return checked;
   return launch.Run(base::Bytes(0), [norm, mul, rope, scale](ggml_backend_cuda_context& ctx) {
     const ggml_tensor* x = norm->src[0];
-    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     const auto* pos = static_cast<const std::int32_t*>(rope->src[1]->data);
     const float eps = NormEps(norm);
     float freq_base = 0.0f;
@@ -7969,15 +8054,39 @@ std::expected<void, KernelFailure> RunGemmaNormRopeScale(LaunchContext& launch, 
     std::memcpy(&freq_base, rope->op_params + 5, sizeof(float));
     std::memcpy(&freq_scale, rope->op_params + 6, sizeof(float));
     std::memcpy(&attn_factor, rope->op_params + 8, sizeof(float));
-    std::memcpy(&q_scale, scale->op_params + 0, sizeof(float));
+    const auto* dst = scale ? scale : rope;
+    if (scale) std::memcpy(&q_scale, scale->op_params + 0, sizeof(float));
     const float theta_scale = std::pow(freq_base, -2.0F / static_cast<float>(x->ne[0]));
     const bool neox = (rope->op_params[2] & GGML_ROPE_TYPE_NEOX) != 0;
     const auto blocks = static_cast<unsigned>(x->ne[1] * x->ne[2] * x->ne[3]);
+    if (!mul) {
+      const auto run = [&]<int Width>() {
+        NormRopeWarpKernel<Width><<<(blocks + 3) / 4, 128, 0, ctx.stream()>>>(
+            static_cast<const char*>(x->data), pos, static_cast<float*>(dst->data), blocks,
+            x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], eps, theta_scale, freq_scale,
+            attn_factor, q_scale);
+      };
+      switch (x->ne[0]) {
+        case 64:
+          run.template operator()<64>();
+          break;
+        case 128:
+          run.template operator()<128>();
+          break;
+        case 192:
+          run.template operator()<192>();
+          break;
+        case 256:
+          run.template operator()<256>();
+          break;
+      }
+      return;
+    }
+    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     GemmaNormRopeScaleKernel<<<blocks, 256, 0, ctx.stream()>>>(
         static_cast<const char*>(x->data), static_cast<const float*>(w->data), eps, pos,
-        static_cast<char*>(scale->data), x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3],
-        scale->nb[1], scale->nb[2], scale->nb[3], theta_scale, freq_scale, attn_factor, q_scale,
-        neox);
+        static_cast<char*>(dst->data), x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3],
+        dst->nb[1], dst->nb[2], dst->nb[3], theta_scale, freq_scale, attn_factor, q_scale, neox);
   });
 }
 

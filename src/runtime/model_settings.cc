@@ -1309,11 +1309,18 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                                  recipe.wide_context)};
     }
   }
-  if (bounded ||
+  // A mapping can name its own prompt chunk even before an artifact has a
+  // performance receipt. Apply it consistently on both sides of qualification.
+  const auto* mapping = facts.target_spec ? spec::FindMapping(arch, facts.container) : nullptr;
+  const bool mapped_chunk =
+      mapping && std::ranges::any_of(mapping->policies, [](const spec::PolicyRule& rule) {
+        return rule.prefill_chunk != 0U;
+      });
+  if (bounded || mapped_chunk ||
       (facts.approval != nullptr &&
        spec::FindMapping(facts.approval->architecture, facts.approval->container) != nullptr)) {
     // A recipe qualified at a prompt chunk (Gemma 4's bounded recipes: a
-    // context of at most 8,192 and four owners; Muse Glimmer's 1,024 rows)
+    // context of at most 8,192 and four owners; Muse Glimmer's 2,048 rows)
     // names it in its mapping's policy rule for the envelope (spec/mapping.h
     // PolicyRule::prefill_chunk); larger contexts and cohorts take the default.
     std::uint32_t recipe_chunk = 0;
@@ -1324,8 +1331,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       if (!rule) return Error(rule.error());
       if (*rule != nullptr) recipe_chunk = (*rule)->prefill_chunk;
     } else if (facts.target_spec.has_value()) {
-      if (const spec::Mapping* mapping = spec::FindMapping(arch, facts.container);
-          mapping != nullptr) {
+      if (mapping != nullptr) {
         const auto rule = spec::DefaultRule(
             *mapping, facts.policy_gates, {.context = context, .slots = s.max_slots.value},
             {.architecture = facts.source_architecture, .container = facts.container});
@@ -1335,7 +1341,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
     }
     if (recipe_chunk != 0 && s.prefill_chunk.source == SettingSource::kFallback) {
       s.prefill_chunk.value = recipe_chunk;
-      s.prefill_chunk.basis = std::format("qualified {} serving envelope", label);
+      s.prefill_chunk.basis = facts.approval ? std::format("qualified {} serving envelope", label)
+                                             : std::format("mapped {} serving envelope", label);
     }
   }
   // Settings never assert component/backend capacity. The common serving

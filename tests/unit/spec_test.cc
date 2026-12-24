@@ -1496,6 +1496,25 @@ TEST(MappingTest, Qwen35PromptsJoinUnder2048) {
   }
 }
 
+TEST(MappingTest, MuseGlimmerPromptsJoinUnder4096) {
+  auto legacy = DefaultRule(mappings::MuseGlimmerMapping(), {}, {.context = 131072, .slots = 12},
+                            {.architecture = "muse-glimmer", .container = "gguf"});
+  ASSERT_TRUE(legacy && *legacy);
+  EXPECT_TRUE((*legacy)->prompts_alone);
+  EXPECT_EQ((*legacy)->prefill_chunk, 1024U);
+  const std::vector<SourceValue> none;
+  for (const std::string_view container : {"gguf", "safetensors", "exl3"}) {
+    SCOPED_TRACE(container);
+    auto rule = DefaultRule(mappings::MuseGlimmerMapping(), none, {.context = 12288, .slots = 4},
+                            {.architecture = "muse-glimmer", .container = container});
+    ASSERT_TRUE(rule.has_value() && *rule != nullptr);
+    EXPECT_FALSE((*rule)->prompts_alone);
+    EXPECT_EQ((*rule)->joined_prompt_rows, 4096U);
+    EXPECT_EQ((*rule)->prefill_chunk, 2048U);
+    EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\nenable owner_solo_prompts\n");
+  }
+}
+
 TEST(MappingTest, Mistral4PromptsJoinUnder4096) {
   const std::vector<SourceValue> none;
   for (const std::string_view container : {"gguf", "safetensors", "exl3"}) {

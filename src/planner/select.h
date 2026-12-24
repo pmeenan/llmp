@@ -175,6 +175,7 @@ class SelectionView {
   const execution::Registry& registry() const { return registry_; }
   const Policy& policy() const { return policy_; }
   bool row_invariant() const { return row_invariant_; }
+  std::uint32_t features() const { return device_.features; }
 
   // The candidates (registry indices, in Candidates()' order) for a node
   // of `key` over `sources` with `outputs` and parameters `params` (its

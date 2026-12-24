@@ -93,7 +93,8 @@ inline bool OwnerCommonGrouped16Decode(std::int64_t kd, std::int64_t vd, std::in
 
 // The decode tile of eight query heads of one KV head (no softcap): the owner
 // MMA's grouped form, which reads each KV head's cells once for its eight heads.
-// Head size 64 or 128 at a GQA ratio a multiple of 8 (one row); head size 512 at
+// Head size 64 uses one row. Head size 128 covers 1..16 rows at a GQA ratio
+// divisible by eight. Head size 512 at
 // a multiple of 8 and head size 256 at any ratio above 4 (not a multiple of 8,
 // e.g. Qwen3.8-27B's 24 over 4) for 1..8 rows per owner (matching solo decode
 // and multi-row speculative verify on Gemma 4 12B/26B-A4B/31B and Qwen3.8-27B).
@@ -106,7 +107,8 @@ inline int OwnerCommonGrouped8Columns(std::int64_t rows) {
 }
 inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
-  if (rows < 1 || rows > 8 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0)
+  if (rows < 1 || rows > (kd == 128 ? 16 : 8) || softcap != 0.0F || kv_heads <= 0 ||
+      q_heads % kv_heads != 0)
     return false;
   const std::int64_t ratio = q_heads / kv_heads;
   if (kd == 192 && vd == 128) return rows == 1 && ratio % 8 == 0 && ratio % 16 != 0;
@@ -116,7 +118,7 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   // while multi-row verify (rows = 2..8) uses Group = 8 to avoid 8x KV rereads.
   // Head size 512 at a multiple of 8 (Gemma 4 12B/26B-A4B/31B global layers)
   // and head size 256 at GQA 5..7 (Qwen3.8-27B) support 1..8 rows per owner.
-  if (rows == 1 && ((kd == 128 && ratio % 8 == 0) || (kd == 64 && ratio > 4))) return true;
+  if ((kd == 128 && ratio % 8 == 0) || (rows == 1 && kd == 64 && ratio > 4)) return true;
   return (kd == 512 && ratio % 8 == 0) || (kd == 256 && ratio > 4 && (ratio % 8 != 0 || rows >= 2));
 }
 // Multi-row MQA Split-K (D = 512, kv_heads = 1, q_heads = 64, rows = 1..4,
@@ -194,16 +196,18 @@ inline bool OwnerCommonGrouped2Decode(std::int64_t kd, std::int64_t vd, std::int
 // ratios, 4 to 7 (6 lies between measured ratios; each extra query head
 // rereads the cells), refuses: ratios 2 and 3 (Gemma 3 27B's 32 over 16),
 // ratios past 8, other head sizes and softcapped scores are not measured and
-// keep their selections.
+// keep their one-row selections. For multiple rows the measured loss is limited
+// to the 16-row D128 drafter with four query heads per KV head.
 inline constexpr std::int64_t kOwnerGroupOneLosesMinRatio = 4;
 inline constexpr std::int64_t kOwnerGroupOneLosesMaxRatio = 7;
 inline bool OwnerCommonGroupOneDecodeLoses(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                            std::int64_t q_heads, std::int64_t kv_heads,
                                            float softcap) {
-  if (kd != 128 || vd != kd || rows != 1 || softcap != 0.0F || kv_heads <= 0 ||
+  if (kd != 128 || vd != kd || rows < 1 || softcap != 0.0F || kv_heads <= 0 ||
       q_heads % kv_heads != 0)
     return false;
   const std::int64_t ratio = q_heads / kv_heads;
+  if (rows > 1) return rows == 16 && ratio == 4;
   return ratio >= kOwnerGroupOneLosesMinRatio && ratio <= kOwnerGroupOneLosesMaxRatio;
 }
 inline bool OwnerCommonD64SplitKDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,

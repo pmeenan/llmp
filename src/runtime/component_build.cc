@@ -1493,7 +1493,14 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
               .row_invariant = settings.exact_verify.value,
               .history_depth = history_rows,
               .adaptive_history = true,
-              .is_moe = is_moe};
+              .is_moe = is_moe,
+              .half_precision_target =
+                  std::ranges::all_of(hold->sources.at(hold->spec.stages.front().artifact).tensors,
+                                      [](const spec::SourceTensor& t) {
+                                        return t.format.shape.rank < 2 ||
+                                               t.format.encoding == format::Encoding::kBF16 ||
+                                               t.format.encoding == format::Encoding::kF16;
+                                      })};
     else if (history_rows != 0)
       mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
               .drafters = {},

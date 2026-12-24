@@ -5793,6 +5793,41 @@ TEST_F(PrivateBatchTest, ProductionPromptCallerUsesTheActualPrivateProducerAndCl
   EXPECT_EQ(rows.back().token, 19);
 }
 
+TEST_F(PrivateBatchTest, FailedSharedGrowthReleasesConstructionBeforePrivateRetry) {
+  auto composer = en::WaveComposer::For(Caps(), owned_->slots());
+  ASSERT_TRUE(composer);
+  // Model a compiler allowance that can cover exactly one uninstalled plan.
+  auto ticket = std::make_shared<std::weak_ptr<void>>();
+  source_->options().construction_owner = [ticket]() -> std::shared_ptr<void> {
+    EXPECT_TRUE(ticket->expired());
+    auto use = std::make_shared<int>(1);
+    *ticket = use;
+    return use;
+  };
+  const auto before = owned_->activation_bytes();
+  const auto free = node_.FreeBytes();
+  ASSERT_TRUE(free);
+  ASSERT_GT(*free, kExtent);
+  std::vector<llmp::catalog::ExtentId> pressure_extents;
+  auto pressure = node_.Pinned(((*free / kExtent) - 1) * kExtent, 0, pressure_extents);
+  ASSERT_TRUE(pressure) << pressure.error();
+  source_->options().extra_activation_bytes = 2 * kExtent;
+  const std::array pending{Decode(0, 0)};
+  const std::array<std::int32_t, 1> tokens{4};
+  const std::array work{en::SegmentWork{.tokens = tokens, .bytes = {}, .history = tokens}};
+  const std::array<std::span<const std::int32_t>, 1> histories{tokens};
+  auto refused = en::RunPromptWave(*owned_, *composer, pending, work, histories);
+  EXPECT_TRUE(refused.outcomes[0].refusal);
+  EXPECT_EQ(owned_->activation_bytes(), before);
+  EXPECT_EQ(source_->queued(), 0U);
+  EXPECT_TRUE(ticket->expired());
+  EXPECT_FALSE(owned_->slots().faulted());
+  ASSERT_TRUE(node_.FreePinned(*pressure));
+  auto retry = en::RunPromptWave(*owned_, *composer, pending, work, histories);
+  ASSERT_FALSE(retry.outcomes[0].refusal) << retry.outcomes[0].refusal->what;
+  EXPECT_GT(owned_->activation_bytes(), before);
+}
+
 TEST_F(PrivateBatchTest, OrdinaryFitKeepsItsCachedGraphAndPredictionAtOriginalAddresses) {
   auto composer = en::WaveComposer::For(Caps(), owned_->slots());
   ASSERT_TRUE(composer);

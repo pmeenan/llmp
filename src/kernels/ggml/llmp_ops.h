@@ -1587,6 +1587,21 @@ inline constexpr std::string_view kBatchBf16ToF32Name = "llmp.batch_bf16_to_f32"
 
 // Track2-BF16: fuse QK-norm + RoPE (ggml.rms_norm_mul_rope.fused) with the
 // trailing scalar query scale (ggml.scale, bias 0) into one 128-thread pass.
+inline constexpr std::string_view kGemmBf16SiblingsMmaName = "llmp.gemm.bf16.siblings_mma";
+bool CompactSiblingsEligible(const ggml_tensor* n);
+std::expected<void, KernelFailure> CheckCompactSiblings(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunCompactSiblings(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kSoftcapName = "llmp.scale_tanh_scale";
+bool SoftcapPairs(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckSoftcap(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunSoftcap(LaunchContext& launch,
+                                              std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kNormRopeName = "llmp.rms_norm_rope";
+inline constexpr std::string_view kNormRopeScaleName = "llmp.rms_norm_rope_scale";
+bool NormRopePairs(const ggml_tensor* norm, const ggml_tensor* rope, const ggml_tensor* scale);
+std::expected<void, KernelFailure> CheckNormRope(const ggml_tensor* norm, const ggml_tensor* rope,
+                                                 const ggml_tensor* scale);
 bool GemmaNormRopeScalePairs(const ggml_tensor* norm, const ggml_tensor* mul,
                              const ggml_tensor* rope, const ggml_tensor* scale);
 std::expected<void, KernelFailure> CheckGemmaNormRopeScale(const ggml_tensor* norm,

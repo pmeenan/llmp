@@ -163,7 +163,11 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
                         : 1U,
                     mode_.drafters.size() == 1 &&
                         mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive,
-                    mode_.is_moe) {
+                    mode_.is_moe,
+                    mode_.drafters.size() == 1U &&
+                        mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
+                        mode_.half_precision_target && mode_.drafters[0].anchor_row &&
+                        runner.slots().slots() <= 64U / (1U + mode_.drafters[0].max_depth)) {
   const std::uint32_t slots = runner.slots().slots();
   cursor_.assign(std::size_t{slots} * mode_.drafters.size(), 0);
   std::vector<double> costs;
@@ -700,7 +704,7 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
     }
     const std::uint32_t room = pos < drafter_context ? drafter_context - pos : 0U;
     const std::uint32_t depth = spec.draft_before_limit ? want : std::min({want, budget, room});
-    if (depth == 0U) continue;
+    if (depth == 0U || (verify_width_.full_block() && depth < spec.max_depth)) continue;
     const execution::AcceptanceProfile* prof =
         policy_.profile ? policy_.profile(w.slot, 0) : &adaptive_.at(At(w.slot, 0)).profile();
     if (prof == nullptr) prof = &adaptive_.at(At(w.slot, 0)).profile();
@@ -716,11 +720,11 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
       const std::uint32_t cap = std::max<std::uint32_t>(drafter_verify, 4U);
       return std::min(mode_.verify_rows(), cap);
     }();
-    const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
-    std::uint32_t cap = multi_slot_setup_verify_rows > 1U
-                            ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
-                                                      multi_slot_setup_verify_rows - 1U)
-                            : 4U;
+    const std::uint32_t compact_cap = verify_width_.compact_wave_cap(live_units);
+    std::uint32_t cap =
+        multi_slot_setup_verify_rows > 1U
+            ? std::min<std::uint32_t>(compact_cap, multi_slot_setup_verify_rows - 1U)
+            : 4U;
     if (mode_.is_moe) {
       const std::uint32_t total_verify_rows = std::min<std::uint32_t>(
           32U, static_cast<std::uint32_t>(live_units) * (1U + spec.max_depth));
@@ -1101,9 +1105,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     bool slot_padded = false;                 // verify rows padded to wave_fill_width
     bool verify_width_managed = false;        // governed by VerifyWidthSelector this wave
     execution::ProposalSource history_source = execution::ProposalSource::kHistoryCopy;
-    std::uint32_t drafted_count = 0;  // neural-drafted proposals before chained tail
+    std::uint32_t drafted_count = 0;        // neural-drafted proposals before chained tail
     std::uint32_t sampled_draft_count = 0;  // neural drafts with stashed draft logits in VRAM
-    std::uint32_t chained_count = 0;  // bonus history tokens appended post-drafter
+    std::uint32_t chained_count = 0;        // bonus history tokens appended post-drafter
     execution::ProposalSource chained_source = execution::ProposalSource::kHistoryCopy;
     std::optional<std::size_t> alternative;  // the drafter chosen
     // The history through the proposals so far, copied once a unit, for
@@ -1743,6 +1747,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     for (std::size_t i = 0; i < work.size(); ++i) {
       const Unit& u = units[i];
       if (!u.live || u.depth[0] == 0) continue;
+      // A clipped anchor changes every proposal in a non-causal block.
+      if (verify_width_.full_block() && u.depth[0] < mode_.drafters[0].max_depth) {
+        units[i].depth[0] = 0;
+        units[i].full_depth = 0;
+        continue;
+      }
       const std::uint32_t slot = work[i].slot;
       const execution::AcceptanceProfile* prof =
           policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
@@ -1759,11 +1769,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         // compact_wave_cap() / multi_slot_setup_verify_rows (and on MoE models,
         // allow up to 32 total verify rows so C4 can reach b=4..7 / M=20..32
         // while keeping C >= 8 bounded, agreeing with PrewarmHotPlans).
-        const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
-        std::uint32_t cap = multi_slot_setup_verify_rows > 1U
-                                ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
-                                                          multi_slot_setup_verify_rows - 1U)
-                                : 4U;
+        const std::uint32_t compact_cap = verify_width_.compact_wave_cap(live_units);
+        std::uint32_t cap =
+            multi_slot_setup_verify_rows > 1U
+                ? std::min<std::uint32_t>(compact_cap, multi_slot_setup_verify_rows - 1U)
+                : 4U;
         if (mode_.is_moe) {
           const std::uint32_t total_verify_rows = std::min<std::uint32_t>(
               32U, static_cast<std::uint32_t>(live_units) * (1U + mode_.drafters[0].max_depth));
@@ -2126,8 +2136,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const std::span<const std::size_t> chunk_active =
             std::span(active).subspan(start, std::min(chunk_max, active.size() - start));
         bool chunk_can_chain = true;
-        const bool chunk_any_sampled = std::ranges::any_of(
-            chunk_active, [&](std::size_t i) { return unit_samples_draft(i); });
+        const bool chunk_any_sampled =
+            std::ranges::any_of(chunk_active, [&](std::size_t i) { return unit_samples_draft(i); });
         std::vector<std::vector<std::int32_t>> pass0_tokens(chunk_active.size());
         std::vector<std::array<std::int32_t, execution::kSampleRowWords>> pass_sample_rows;
         if (chunk_any_sampled) {
@@ -2295,10 +2305,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 const std::size_t elem_idx = (std::size_t{p} * seg_count) + s;
                 if (chunk_any_sampled && elem_idx < chained->statuses.size() &&
                     chained->statuses[elem_idx] != 0) {
-                  run.refusal = Refusal(
-                      std::format("a sampled draft failed with status {}",
-                                  chained->statuses[elem_idx]),
-                      work[i].slot);
+                  run.refusal = Refusal(std::format("a sampled draft failed with status {}",
+                                                    chained->statuses[elem_idx]),
+                                        work[i].slot);
                   drafting[i] = false;
                   continue;
                 }
@@ -2428,8 +2437,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         tokens.push_back(std::move(in));
         if (pass_any_sampled) {
           if (unit_samples_draft(i)) {
-            draft_sample_rows.push_back(
-                make_draft_sample_row(w, std::uint64_t{last} + 1));
+            draft_sample_rows.push_back(make_draft_sample_row(w, std::uint64_t{last} + 1));
             draft_stash_rows.push_back(static_cast<std::int32_t>(u.proposed.size()));
           } else {
             draft_sample_rows.push_back(kGreedyDraftSampleRow);
@@ -2453,14 +2461,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       std::vector<SegmentWork> segments;
       segments.reserve(tokens.size());
       for (std::size_t j = 0; j < tokens.size(); ++j) {
-        segments.push_back(
-            {.tokens = tokens[j],
-             .bytes = {},
-             .feature = features[j],
-             .history = histories[j],
-             .sample = pass_any_sampled ? std::span<const std::int32_t>(draft_sample_rows[j])
-                                        : std::span<const std::int32_t>{},
-             .draft_stash_row = pass_any_sampled ? draft_stash_rows[j] : -1});
+        segments.push_back({.tokens = tokens[j],
+                            .bytes = {},
+                            .feature = features[j],
+                            .history = histories[j],
+                            .sample = pass_any_sampled
+                                          ? std::span<const std::int32_t>(draft_sample_rows[j])
+                                          : std::span<const std::int32_t>{},
+                            .draft_stash_row = pass_any_sampled ? draft_stash_rows[j] : -1});
       }
       std::vector<StepAuthorization> authorization(pending.size());
       for (std::size_t j = 0; j < pending.size(); ++j) {
@@ -2522,8 +2530,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           std::span<const std::byte> propose_bytes = ran.outputs;
           std::int32_t sampled_tok = 0;
           if (pending[j].sampled) {
-            constexpr std::size_t kRecBytes =
-                execution::kSampleRecordWords * sizeof(std::int32_t);
+            constexpr std::size_t kRecBytes = execution::kSampleRecordWords * sizeof(std::int32_t);
             if (ran.outputs.size() < kRecBytes) {
               run.refusal = Refusal("a sampled draft returned no complete record", work[i].slot);
               drafting[i] = false;
@@ -2533,9 +2540,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             std::memcpy(&sampled_tok, ran.outputs.data(), sizeof(sampled_tok));
             std::memcpy(&status, ran.outputs.data() + sizeof(sampled_tok), sizeof(status));
             if (status != 0) {
-              run.refusal =
-                  Refusal(std::format("a sampled draft failed with status {}", status),
-                          work[i].slot);
+              run.refusal = Refusal(std::format("a sampled draft failed with status {}", status),
+                                    work[i].slot);
               drafting[i] = false;
               continue;
             }
@@ -2588,8 +2594,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (keep[j] >= u.proposed.size()) continue;
       const std::size_t cut = u.proposed.size() - keep[j];
       u.proposed.resize(keep[j]);
-      u.sampled_draft_count =
-          std::min(u.sampled_draft_count, static_cast<std::uint32_t>(keep[j]));
+      u.sampled_draft_count = std::min(u.sampled_draft_count, static_cast<std::uint32_t>(keep[j]));
       if (any_history) u.history.resize(u.history.size() - cut);
       u.full.assign(u.full.size(), false);
     }
@@ -3053,17 +3058,16 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         std::ranges::any_of(mode_.drafters, [](const DrafterSpec& spec) {
           return spec.device_sampling && spec.shape == DrafterSpec::Shape::kAutoregressive;
         });
-    segments.push_back({.tokens = verified[i],
-                        .bytes = {},
-                        .history = histories[i],
-                        .rotary = work[wi].rotary,
-                        .sample = sample_rows[i],
-                        .sampled_verify = use_gpu_sampled_verify,
-                        .sampled_verify_drafts = verify_drafts[i],
-                        .sampled_verify_neural_rows =
-                            use_gpu_sampled_verify ? units[wi].sampled_draft_count : 0U,
-                        .sampled_verify_vocab =
-                            use_gpu_sampled_verify ? work[wi].choice_vocabulary : 0U});
+    segments.push_back(
+        {.tokens = verified[i],
+         .bytes = {},
+         .history = histories[i],
+         .rotary = work[wi].rotary,
+         .sample = sample_rows[i],
+         .sampled_verify = use_gpu_sampled_verify,
+         .sampled_verify_drafts = verify_drafts[i],
+         .sampled_verify_neural_rows = use_gpu_sampled_verify ? units[wi].sampled_draft_count : 0U,
+         .sampled_verify_vocab = use_gpu_sampled_verify ? work[wi].choice_vocabulary : 0U});
   }
   // When VerifyWidthSelector chose width == 0 and every live unit has zero
   // proposals (no history fallback fired), run Stage 0 in Phase::kDecode with

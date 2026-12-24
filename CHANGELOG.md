@@ -11,6 +11,20 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+**Pre-M4 B6, Muse Glimmer 1.5 BF16 roofline & joined prefill (2026-12-23).**
+Retiled compact BF16 MMA through `M = 64` with horizontal sibling projections,
+multi-row grouped `D = 128` owner attention (`ratio = 16`, `rows <= 16`),
+fused unweighted `RMSNorm + NeoX RoPE (+ Scale)`, two-stage small TopK, and
+cancellation-safe 1-pass logit softcap. Fixed joined-prefill setup sizing and
+shared activation growth inside VA reservations, added multi-slot tail-drain
+graph prewarm, and scoped full-block anchor-drafter scheduling to
+half-precision dense targets (`<= 64` verify rows). Against
+`llmp-sglang-reference:20261207` (`n = 5` swap ABBA, `256` tokens), Muse 1.5
+BF16 + DFlash-2 closed all slower cells (`4 faster, 2 parity, 6 unresolved,
+0 slower`; `c4_1k_prefill 1.0343×`, `c4_8k_decode 1.0327×`, `c1_1k_decode
+1.1392×`; remains `NOT_QUALIFIED` with `approvals.cc` unchanged). See
+`docs/experiments/prem4-muse15-b6/README.md`.
+
 **Conversation restore and EXL3 batching (2026-12-23).** Small drafter
 states can spill into a whole block. Restarting a conversation restores
 the feature positions needed for speculative decoding. Older spill records

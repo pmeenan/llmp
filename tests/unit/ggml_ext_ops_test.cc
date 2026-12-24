@@ -3691,8 +3691,8 @@ TEST_F(GgmlExtOpsTest, StableTopKKeepsTheLowerIndexAmongTiesAndRepeats) {
   struct Case {
     std::int64_t rows, cells, k;
   };
-  for (const Case& t : {Case{3, 600, 64}, Case{12, 20000, 512}, Case{4, 9000, 2051},
-                        Case{2, 70000, 512}, Case{5, 1500, 1500}}) {
+  for (const Case& t : {Case{3, 600, 64}, Case{16, 20000, 16}, Case{12, 20000, 512},
+                        Case{4, 9000, 2051}, Case{2, 70000, 512}, Case{5, 1500, 1500}}) {
     SCOPED_TRACE(std::format("rows {} cells {} k {}", t.rows, t.cells, t.k));
     const auto width = static_cast<std::size_t>(t.cells);
     std::vector<float> scores(width * static_cast<std::size_t>(t.rows));
@@ -11387,11 +11387,13 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
   cases.push_back({256, 1, 8, 4, 2, 50});
   cases.push_back({512, 1, 32, 4, 4, 0});
   // Head size 128, a ratio of a multiple of 8, one row an owner: eight query heads a tile (F3,
-  // Muse Glimmer's 32 over 2); two rows an owner and a ratio of 5 keep the group-one tile.
+  // Muse Glimmer's 32 over 2). The multi-row cases exercise the grouped verify tiles.
   cases.push_back({128, 1, 32, 2, 4, 0});
   cases.push_back({128, 1, 32, 2, 2, 0});
   cases.push_back({128, 1, 16, 2, 3, 0});
   cases.push_back({128, 2, 32, 2, 3, 0});
+  cases.push_back({128, 9, 32, 2, 4, 0});
+  cases.push_back({128, 16, 32, 2, 4, 0});
   // Head sizes 256 and 512, GQA ratio 4, one row an owner: four query heads a tile
   // (Columns = 2, Group = 4; F16e-E4B-CT-SPEED).
   cases.push_back({256, 1, 8, 2, 4, 0});
@@ -11482,7 +11484,7 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
         : ((sd == 256 || sd == 512) && srows == 1 && skv > 0 && sheads == skv * 2) ? 2
                                                                                    : 1;
     EXPECT_EQ(geometry->group, expected_group);
-    if (expected_group == 8 && (sd == 256 || sd == 512)) {
+    if (expected_group == 8 && (sd == 128 || sd == 256 || sd == 512)) {
       const int expected_columns = srows == 1 ? 1 : kg::OwnerCommonGrouped8Columns(srows);
       EXPECT_EQ(geometry->columns, expected_columns);
     } else if (expected_group == 4) {
@@ -12657,6 +12659,7 @@ TEST(GgmlOwnerCapabilityTest, GroupOneDecodeKeepsEachOwnersAttention) {
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 15, 5, 0.0F));   // GQA 3
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 96, 8, 0.0F));   // GQA 12
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 2, 40, 8, 0.0F));   // two rows
+  EXPECT_TRUE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 16, 32, 8, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(256, 256, 1, 40, 8, 0.0F));   // D256
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(64, 64, 1, 40, 8, 0.0F));     // D64
   EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 40, 8, 50.0F));  // softcap
@@ -18249,6 +18252,75 @@ TEST_F(GgmlExtOpsTest, VecQGluQ8MatchesSeparateGluAndQuantize) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, PackedSoftcapPreservesTinyReciprocalInputs) {
+  const std::vector<float> input{1.0f, -1.0f, 0.5f, -0.5f};
+  auto* x = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 4), input);
+  std::vector<ggml_tensor*> chain{Place(ggml_scale(c(), x, 1e-9f))};
+  chain.push_back(Place(ggml_tanh(c(), chain.back())));
+  chain.push_back(Place(ggml_scale(c(), chain.back(), 1e9f)));
+  Launched(kg::RunSoftcap(launch(), chain), "softcap");
+  const auto output = Download<float>(chain.back());
+  ASSERT_EQ(output.size(), input.size());
+  for (std::size_t i = 0; i < input.size(); ++i) EXPECT_NEAR(output[i], input[i], 1e-6);
+}
+
+TEST_F(GgmlExtOpsTest, PackedSoftcapScalesAndTanh) {
+  const auto input = Normal(984, 8196, 5.0f);
+  auto* x = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 8196), input);
+  for (bool twice : {false, true}) {
+    std::vector<ggml_tensor*> chain{Place(ggml_scale(c(), x, 0.25f))};
+    if (twice) chain.push_back(Place(ggml_scale(c(), chain.back(), 0.5f)));
+    chain.push_back(Place(ggml_tanh(c(), chain.back())));
+    chain.push_back(Place(ggml_scale(c(), chain.back(), 4.0f)));
+    Launched(kg::RunSoftcap(launch(), chain), "softcap");
+    const auto output = Download<float>(chain.back());
+    ASSERT_EQ(output.size(), input.size());
+    for (std::size_t i = 0; i < input.size(); ++i)
+      EXPECT_NEAR(output[i], 4.0 * std::tanh(input[i] * (twice ? 0.125 : 0.25)), 1e-6);
+  }
+}
+
+TEST_F(GgmlExtOpsTest, UnweightedNormRopeWithOptionalScale) {
+  for (const int kWidth : {64, 128, 192, 256}) {
+    constexpr int kHeads = 1;
+    constexpr float kEps = 1e-5f;
+    const std::vector<std::int32_t> positions{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 127};
+    const auto input =
+        Normal(783, static_cast<std::size_t>(kWidth * kHeads) * positions.size(), 1.0f);
+    auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHeads, 13), input);
+    auto* pos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 13), positions);
+    auto* norm = Place(ggml_rms_norm(c(), x, kEps));
+    auto* rope = Place(ggml_rope_ext(c(), norm, pos, nullptr, kWidth, GGML_ROPE_TYPE_NEOX, 4096,
+                                     10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f));
+    auto* scaled = Place(ggml_scale(c(), rope, 0.125f));
+    for (bool scale : {false, true}) {
+      auto* dst = scale ? scaled : rope;
+      Launched(kg::RunGemmaNormRopeScale(launch(), norm, nullptr, rope, scale ? scaled : nullptr),
+               "unweighted norm/RoPE");
+      const auto output = Download<float>(dst);
+      ASSERT_EQ(output.size(), input.size());
+      for (std::size_t off = 0; off < input.size(); off += static_cast<std::size_t>(kWidth)) {
+        double sum = 0;
+        for (std::size_t j = 0; j < static_cast<std::size_t>(kWidth); ++j)
+          sum += static_cast<double>(input[off + j]) * input[off + j];
+        const double factor = (scale ? 0.125 : 1.0) / std::sqrt(sum / kWidth + kEps);
+        for (std::size_t j = 0; j < static_cast<std::size_t>(kWidth) / 2; ++j) {
+          const double theta = positions[off / static_cast<std::size_t>(kWidth * kHeads)] *
+                               std::pow(10000.0, -2.0 * static_cast<double>(j) / kWidth);
+          const double a = input[off + j],
+                       b = input[off + j + static_cast<std::size_t>(kWidth / 2)];
+          EXPECT_NEAR(output[off + j], factor * (a * std::cos(theta) - b * std::sin(theta)),
+                      0.00015);
+          EXPECT_NEAR(output[off + j + static_cast<std::size_t>(kWidth / 2)],
+                      factor * (b * std::cos(theta) + a * std::sin(theta)), 0.00015);
+        }
+      }
+    }
+    rope->op_params[1] = kWidth / 2;
+    EXPECT_FALSE(kg::NormRopePairs(norm, rope, scaled));
+  }
+}
+
 // D-092: a row-invariant plan's norm/RoPE (SetNormRopeOneToken) gives each of
 // several tokens its one-token launch's row bit for bit, at positions past 0
 // (where the rotation is not the identity) and for heads of 128 and 256.
@@ -20007,6 +20079,36 @@ TEST_F(GgmlExtOpsTest, DISABLED_BenchMxfp8CompactMmaVsWide) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Bf16CompactMmaSiblingsPreserveIndependentOutputs) {
+  for (int m : {9, 32, 64}) {
+    for (int k : {384, 768}) {
+      const auto operand = [&](int rows, float value) {
+        return Place(
+            ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, rows),
+            std::vector<ggml_bf16_t>(static_cast<std::size_t>(rows * k), ggml_fp32_to_bf16(value)));
+      };
+      auto* x = operand(m, 0.5f);
+      std::vector<ggml_tensor*> nodes;
+      for (int j = 1; j <= 4; ++j)
+        nodes.push_back(
+            Place(kg::GemmBf16(c(), operand(j * 32, static_cast<float>(j)), x, GGML_TYPE_F32)));
+      ASSERT_TRUE(kg::CheckCompactSiblings(nodes));
+      auto graph =
+          launch().Capture([&](auto& context) { return kg::RunCompactSiblings(context, nodes); });
+      ASSERT_TRUE(graph) << graph.error().detail;
+      ASSERT_TRUE(launch().Launch(*graph));
+      for (std::size_t j = 0; j < nodes.size(); ++j) {
+        const auto got = Download<float>(nodes[j]);
+        EXPECT_TRUE(std::ranges::all_of(got, [&](float v) {
+          return v == 0.5f * static_cast<float>(k) * static_cast<float>(j + 1);
+        }));
+      }
+      nodes[1] = nodes[0];
+      EXPECT_FALSE(kg::CheckCompactSiblings(nodes));
+    }
+  }
+}
+
 TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
   int major = 0;
   int minor = 0;
@@ -20014,7 +20116,8 @@ TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
   ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
-  if ((major * 10 + minor) < 80) {
+  if ((llmp::execution::FeaturesForArch(static_cast<std::uint32_t>(major * 10 + minor)) &
+       llmp::execution::kBf16Mma) == 0U) {
     GTEST_SKIP() << "Bf16CompactMma requires sm_80+";
   }
 
@@ -20029,22 +20132,30 @@ TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
     std::int64_t n;
     std::int64_t t;
     bool bf16_out;
+    bool f32_in = false;
   };
-  const std::array<Case, 10> cases = {{
+  std::vector<Case> cases = {
       {64, n_bn16, 2, false},    // BN=16 F32, num_k_stages=1, tail-N
       {128, n_bn16, 7, true},    // BN=16 BF16, num_k_stages=2, tail-N
       {64, n_bn32, 5, false},    // BN=32 F32, num_k_stages=1, tail-N
       {128, n_bn32, 9, true},    // BN=32 BF16, num_k_stages=2, tail-N
       {128, n_bn64, 11, false},  // BN=64 F32, num_k_stages=2, tail-N
       {64, n_bn64, 15, true},    // BN=64 BF16, num_k_stages=1, tail-N
-      {320, 10240, 2, true},     // hc_up BF16 BN=64
-      {320, 10240, 6, true},     // hc_up BF16 BN=64
-      {320, 10240, 12, true},    // hc_up BF16 BN=64
-      {320, 10240, 16, true},    // hc_up BF16 BN=64
-  }};
+      {768, 1024, 2, true},     {768, 1024, 8, false}, {320, 10240, 2, true},  // hc_up BF16 BN=64
+      {320, 10240, 6, true},                                                   // hc_up BF16 BN=64
+      {320, 10240, 12, true},                                                  // hc_up BF16 BN=64
+      {320, 10240, 16, true},                                                  // hc_up BF16 BN=64
+  };
+  for (const int n : {1024, 4096, 19968}) {
+    for (const int t : {9, 15, 16, 17, 32, 48, 64}) {
+      cases.push_back({t > 16 ? 768 : 384, n, t, true});
+      cases.push_back({t > 16 ? 768 : 384, n, t, false});
+      if (t <= 16) cases.push_back({192, n, t, false, true});
+    }
+  }
 
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
-    const auto [k, n, t, bf16_out] = cases[ci];
+    const auto [k, n, t, bf16_out, f32_in] = cases[ci];
     const std::vector<float> w_f =
         Normal(42000U + ci * 13U, static_cast<std::size_t>(k * n), 0.25f);
     const std::vector<float> x_f = Normal(43000U + ci * 13U, static_cast<std::size_t>(k * t), 0.5f);
@@ -20054,11 +20165,16 @@ TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
     for (std::size_t i = 0; i < x_f.size(); ++i) x_bf16[i] = ggml_fp32_to_bf16(x_f[i]);
 
     ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, n), w_bf16);
-    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, t), x_bf16);
+    ggml_tensor* tx = f32_in ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_f)
+                             : Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, t), x_bf16);
     const ggml_type out_type = bf16_out ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    ggml_tensor* ty = Place(kg::GemmBf16(c(), tw, tx, out_type));
-    ASSERT_TRUE(kg::CheckGemmBf16(ty).has_value());
-    Launched(kg::RunGemmBf16(launch(), ty), "bf16_compact_mma");
+    ggml_tensor* ty =
+        Place(f32_in ? ggml_mul_mat(c(), tw, tx) : kg::GemmBf16(c(), tw, tx, out_type));
+    auto captured = launch().Capture([&](auto& context) {
+      return f32_in ? kg::MulMatF(context, ty) : kg::RunGemmBf16(context, ty);
+    });
+    ASSERT_TRUE(captured) << captured.error().detail;
+    ASSERT_TRUE(launch().Launch(*captured));
 
     std::vector<float> got(static_cast<std::size_t>(n * t));
     if (bf16_out) {

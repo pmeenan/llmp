@@ -979,6 +979,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
                                   std::uint64_t measuring_activation_floor = 0) const;
   std::expected<void, std::string> CheckShape(const planner::StepShape& shape) const;
   // A plan found, or built, bound, checked and cached.
+  Status EnsureActivationBytes(std::uint64_t bytes, bool* capacity = nullptr);
   std::expected<Plans::Entry*, std::string> Planned(const planner::StepShape& shape);
   // A plan built ahead (or now) bound, checked and cached; `transfer` hands
   // its lookahead grant to the cache's charge.

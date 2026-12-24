@@ -349,6 +349,10 @@ std::optional<Match> NormRopeSectionsMatch(const MatchContext& c, NodeId anchor)
   return match;
 }
 
+std::uint64_t Bf16VectorRows(const MatchContext& c) {
+  return !c.view().row_invariant() && (c.view().features() & execution::kBf16Mma) != 0U ? 8U : 16U;
+}
+
 // bf16_glu: a split SwiGLU of two products of BF16 weights (each read by
 // it alone, through reshapes), whose result only products of BF16 weights
 // read (through reshapes): each products' input converted to BF16 once,
@@ -401,7 +405,8 @@ std::optional<Match> Bf16GluMatch(const MatchContext& c, NodeId anchor) {
         return std::nullopt;
       const TensorId x = n.src[1];
       const ir::TensorDesc& xd = c.tensor(x);
-      if (xd.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(xd) || xd.ne(1) <= 16)
+      if (xd.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(xd) ||
+          xd.ne(1) <= Bf16VectorRows(c))
         return std::nullopt;
       if (!std::ranges::contains(std::span(plan->inputs).first(plan->input_count), x)) {
         if (plan->input_count == plan->inputs.size()) return std::nullopt;
@@ -592,7 +597,7 @@ std::optional<Match> QkAttentionMatch(const MatchContext& c, NodeId anchor) {
     const ir::TensorDesc& x = c.tensor(n.src[1]);
     if ((x.format.encoding != format::Encoding::kF32 &&
          x.format.encoding != format::Encoding::kBF16) ||
-        !ir::IsContiguous(x) || x.ne(1) <= 16)
+        !ir::IsContiguous(x) || x.ne(1) <= Bf16VectorRows(c))
       return std::nullopt;
     if (!std::ranges::contains(std::span(plan->inputs).first(plan->input_count), n.src[1])) {
       if (plan->input_count == plan->inputs.size()) return std::nullopt;
@@ -3517,7 +3522,7 @@ std::optional<Match> Bf16DenseGluMatch(const MatchContext& c, NodeId anchor) {
     return (we == format::Encoding::kBF16 || we == format::Encoding::kAffine ||
             we == format::Encoding::kNvfp4) &&
            c.tensor(n.src[1]).format.encoding == format::Encoding::kBF16 &&
-           c.tensor(n.src[1]).ne(1) > 16;
+           c.tensor(n.src[1]).ne(1) > (we == format::Encoding::kBF16 ? Bf16VectorRows(c) : 16U);
   };
   const ir::Node& gn = c.node(gate_id);
   const ir::Node& un = c.node(up_id);
@@ -5178,9 +5183,15 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
            ((layer.kd == 576 && layer.vd == 512) || (layer.kd == 512 && layer.vd == 512) ||
             (layer.kd == 320 && layer.vd == 256));
   });
+  const bool grouped = std::ranges::all_of(plan->layers, [&](const OwnerPlan::Layer& layer) {
+    return layer.kd == 128 && layer.vd == 128 && layer.kv_heads > 0 &&
+           plan->heads % (8 * layer.kv_heads) == 0 && layer.attn.softcap == 0.0F &&
+           !layer.attn.sinks;
+  });
   const bool verify =
-      mla_layers && plan->rows >= 2 && plan->rows <= 8 && shape != nullptr &&
-      shape->segments.size() == n &&
+      ((mla_layers && plan->rows <= 8) ||
+       (grouped && plan->rows <= 16 && shape != nullptr && shape->phase == Phase::kVerify)) &&
+      plan->rows >= 2 && shape != nullptr && shape->segments.size() == n &&
       std::ranges::all_of(shape->segments, [&](const Segment& s) { return s.rows == plan->rows; });
   if (!decode && !prefill && !verify) {
     return std::nullopt;

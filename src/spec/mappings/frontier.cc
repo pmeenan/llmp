@@ -1351,10 +1351,14 @@ constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
 // archived, and its norm convention is unverified).
 constexpr std::array<std::string_view, 3> kMuseContainers{"gguf", "safetensors", "exl3"};
 
-// Muse Glimmer's dense policy at the prompt chunk it was measured at (F3): 1,024 rows
-// are both faster than the benchmark's 4,096 (8K prefill +10.8% against llama.cpp) and
-// hold the workspace to 0.42 GiB (shared-mode memory 1.072x), where 4,096 is 1.131x.
+// Join independent prompts within the batch budget while limiting each long prompt to 2K rows.
 constexpr std::array kMusePolicies = {
+    PolicyRule{.max_context = 16384,
+               .max_slots = 4,
+               .text = "max_decode_rows 16\nvector_rows 16\nenable owner_solo_prompts\n",
+               .prompts_alone = false,
+               .joined_prompt_rows = 4096,
+               .prefill_chunk = 2048},
     PolicyRule{.text = "max_decode_rows 16\nvector_rows 16\n",
                .prompts_alone = true,
                .prefill_chunk = 1024},

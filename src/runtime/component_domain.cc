@@ -84,18 +84,25 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // diagnostic entries add exactly their separately prepaid vector capacity.
   const bool target_dense = wants_dense_qsa(0);
   const std::size_t verify_buckets = (verify == 0) ? 0U : 1U;
+  const auto& target = batching.front();
+  const auto joined_width = std::min(owners, target.max_segments);
+  const auto joined_cap = target.max_prompt_step_rows == 0
+                              ? target.max_step_rows
+                              : (target.max_step_rows == 0
+                                     ? target.max_prompt_step_rows
+                                     : std::min(target.max_prompt_step_rows, target.max_step_rows));
+  const auto frontier = target.join_prefill ? std::min(joined_width, joined_cap) : 0U;
   std::size_t capacity =
-      8 + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
-      (hidden_prompts && injected_prompts ? 2U : 0U) +
+      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 8 + (4U * verify_buckets) +
+      (injected_prompts ? 4U : 0U) + (hidden_prompts && injected_prompts ? 2U : 0U) +
       (device_sampling ? (2U + (2U * verify_buckets)) : 0U) + (side_steps ? 4U : 0U) +
       (target_dense
            ? (4U + (4U * verify_buckets) + (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
            : 0U);
   for (const auto& draft : mode.drafters) {
     const bool draft_dense = wants_dense_qsa(draft.stage);
-    const bool draft_sampled =
-        device_sampling && draft.device_sampling &&
-        draft.shape == engine::DrafterSpec::Shape::kAutoregressive;
+    const bool draft_sampled = device_sampling && draft.device_sampling &&
+                               draft.shape == engine::DrafterSpec::Shape::kAutoregressive;
     std::size_t extra = std::size_t{4} + (draft_dense ? 4U : 0U) +
                         (draft_sampled ? (2U + (draft_dense ? 2U : 0U)) : 0U) +
                         (draft.catch_up ? 8U : 0U);
@@ -191,6 +198,20 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     if (auto result = add(0, planner::Phase::kPrefill, 1U, chunk, max_out, false); !result)
       return Error(result.error());
     return shapes;
+  }
+  // At the same total row count each owner adds masks and independent state.
+  // A full chunk per owner can split before we measure the joined frontier.
+  if (frontier > 1U) {
+    for (std::uint32_t width = 2; width <= frontier; ++width) {
+      const auto rows = std::min(chunk, joined_cap / width);
+      for (const bool greedy : {false, true}) {
+        if (greedy && !device_tokens) continue;
+        if (auto result =
+                add(0, planner::Phase::kPrefill, width, rows, all_outputs ? rows : 1U, greedy);
+            !result)
+          return Error(result.error());
+      }
+    }
   }
   for (const auto width : {1U, std::min(owners, batching.front().max_segments)}) {
     for (const bool greedy : {false, true}) {
@@ -301,8 +322,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
               !result)
             return Error(result.error());
         if (!block && greedy && device_sampling && draft.device_sampling) {
-          if (auto result = add(draft.stage, planner::Phase::kDraft, width, 1U, 1U, true, false,
-                                false, true);
+          if (auto result =
+                  add(draft.stage, planner::Phase::kDraft, width, 1U, 1U, true, false, false, true);
               !result)
             return Error(result.error());
           if (wants_dense_qsa(draft.stage))

@@ -14,6 +14,7 @@
 #include "cpy.cuh"
 #include "getrows.cuh"
 #include "kernels/ggml/binary_shift.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/rope_scaled.cuh"
@@ -366,6 +367,13 @@ std::expected<void, KernelFailure> MulMatF(LaunchContext& launch, ggml_tensor* n
                                 weights->nb, static_cast<int>(node->src[1]->ne[1]),
                                 /*mul_mat_id=*/false)) {
     return Rejected("upstream does not select MMF for these operands");
+  }
+  const auto* input = node->src[1];
+  if (weights->type == GGML_TYPE_BF16 && input->type == GGML_TYPE_F32 &&
+      node->type == GGML_TYPE_F32 && input->ne[1] >= 9 && input->ne[1] <= 16 && node->ne[2] == 1 &&
+      node->ne[3] == 1 && ggml_is_contiguous(weights) && ggml_is_contiguous(input) &&
+      ggml_is_contiguous(node)) {
+    if (auto compact = TryRunBf16CompactMma(launch, node)) return *compact;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     ggml_cuda_mul_mat_f(context, node->src[0], node->src[1], nullptr, node);

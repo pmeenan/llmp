@@ -219,10 +219,17 @@ std::uint32_t RepaymentInterval(const VerifyWidthSelector::LinearCost& cost, std
 
 }  // namespace
 
-VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive, bool is_moe)
+VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive, bool is_moe,
+                                         bool anchor_block)
     : max_depth_(std::clamp(max_depth, 1U, kMaxDepth)),
       autoregressive_(autoregressive),
-      is_moe_(is_moe) {
+      is_moe_(is_moe),
+      dense_anchor_block_(anchor_block && !autoregressive && !is_moe) {
+  if (dense_anchor_block_) {
+    // Every row participates in the non-causal draft. Only a full block or plain decode is valid.
+    buckets_ = {0U, max_depth_};
+    return;
+  }
   static constexpr std::array<std::uint32_t, 9> kCanonicalBuckets{0U, 1U, 2U,  3U, 4U,
                                                                   5U, 7U, 11U, 15U};
   buckets_.reserve(kCanonicalBuckets.size() + 1U);
@@ -248,7 +255,8 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   // context band adds KV-read slope; C >= 4's compact cap separately bounds
   // C * (1 + w). For w == 0 (drafter skipped), plain_ms is strictly smaller
   // than c_0 because no drafter forward pass runs.
-  const double prior_plain_ratio = std::max(0.65, 0.85 - (0.015 * static_cast<double>(c - 1U)));
+  const double prior_plain_ratio =
+      dense_anchor_block_ ? 0.88 : std::max(0.65, 0.85 - (0.015 * static_cast<double>(c - 1U)));
 
   const auto has_pos_obs = [](const CostCell& other) noexcept {
     if (other.seeded_calibrated) return true;
@@ -258,7 +266,8 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     return false;
   };
   const auto fit_direct = [&](std::size_t b) noexcept -> LinearCost {
-    const double base_slope = (is_moe_ && !autoregressive_)
+    const double base_slope = dense_anchor_block_ ? 0.008 * static_cast<double>(c)
+                              : (is_moe_ && !autoregressive_)
                                   ? (0.16 * static_cast<double>(c))
                                   : (0.11 + (0.005 * static_cast<double>(c - 1U)));
     const double b_prior_c1 = base_slope * (1.0 + (0.15 * static_cast<double>(b)));
@@ -549,6 +558,18 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   const CostCell& cell = costs_[WaveIndex(wave_width)][band];
   const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
 
+  if (dense_anchor_block_) {
+    if (max_allowed_width < max_depth_ || compact_wave_cap(wave_width) == 0U)
+      return Selection{.width = allow_plain ? 0U : std::min(max_depth_, max_allowed_width)};
+    if (min_profile_steps < kColdStartSteps) {
+      return Selection{.width = max_depth_, .cold_start = true};
+    }
+    // Wait for evidence of low acceptance before paying for a plain calibration wave.
+    if (!has_direct_plain && AvgExpectedTokens(profiles, max_depth_) >= 1.35) {
+      return Selection{.width = max_depth_};
+    }
+  }
+
   // Multi-slot (C >= 2) plain-first calibration: measure 1 steady plain wave
   // (w == 0) before running speculative cold-start or uncalibrated multi-slot
   // waves, since plain C2/C4 is cheap and avoids burning speculative waves and
@@ -708,7 +729,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   if (allow_plain && best_w > 0U && state.steps_since_probe >= 1U &&
       min_profile_steps >= kColdStartSteps &&
       (wave_width == 1U || (is_moe_ && autoregressive_ && wave_width >= 2U)) &&
-      AvgExpectedTokens(profiles, best_w) < 3.0) {
+      AvgExpectedTokens(profiles, best_w) < (dense_anchor_block_ ? 1.35 : 3.0)) {
     if (!has_direct_plain && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
       for (std::size_t w = 1; w < cell.timings.size(); ++w) {

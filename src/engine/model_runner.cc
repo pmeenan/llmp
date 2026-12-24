@@ -2871,6 +2871,29 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Install(
   return &entry;
 }
 
+Status ModelRunner::EnsureActivationBytes(std::uint64_t bytes, bool* capacity) {
+  if (capacity) *capacity = false;
+  if (bytes > activation_bytes()) {
+    if (bytes > node_.activations(owner_).capacity_bytes) {
+      if (capacity) *capacity = true;
+      return Error("the selected step exceeds its activation virtual reservation");
+    }
+    const auto needed = Round(bytes, kPagedExtent);
+    if (auto grown = node_.GrowWorkspace(owner_, needed, node_.pool(owner_).bytes, capacity);
+        !grown)
+      return Error(grown.error());
+    const auto count = static_cast<std::size_t>(needed / kPagedExtent);
+    if (auto held = slots_.TryExtendShared(
+            std::span(node_.activations(owner_).extents).first(count), capacity);
+        !held)
+      return Error(held.error());
+    // Only a positively admitted prefix becomes this model's high water.
+    // Existing plans keep their places and the launch/pool never changes.
+    activations_needed_ = needed;
+  }
+  return {};
+}
+
 std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
     const pl::StepShape& shape) {
   if (auto identity = source_->ExecutionIdentity(); !identity) return Error(identity.error());
@@ -2908,22 +2931,7 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
                     envelope->lanes, lane_scratch_));
   if (envelope->inputs > inputs_staging_bytes_ || envelope->outputs > outputs_staging_bytes_)
     return Error("the selected step exceeds its fixed host staging capacity");
-  if (envelope->scratch > activation_bytes()) {
-    if (envelope->scratch > node_.activations(owner_).capacity_bytes)
-      return Error("the selected step exceeds its activation virtual reservation");
-    const auto needed = Round(envelope->scratch, kPagedExtent);
-    if (auto grown = node_.GrowWorkspace(owner_, needed, node_.pool(owner_).bytes); !grown)
-      return Error(grown.error());
-    const auto count = static_cast<std::size_t>(needed / kPagedExtent);
-    bool over_budget = false;
-    if (auto held = slots_.TryExtendShared(
-            std::span(node_.activations(owner_).extents).first(count), &over_budget);
-        !held)
-      return Error(held.error());
-    // Only a positively admitted prefix becomes this model's high water.
-    // Existing plans keep their places and the launch/pool never changes.
-    activations_needed_ = needed;
-  }
+  if (auto grown = EnsureActivationBytes(envelope->scratch); !grown) return Error(grown.error());
   auto planned = std::make_unique<StepPlanned>();
   planned->program = std::move(*program);
   const auto lowered = std::chrono::steady_clock::now();

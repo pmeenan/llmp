@@ -705,6 +705,8 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
   const auto& mode = speculative_->mode();
   if (mode.drafters.empty() && mode.history_depth == 0) return {};
   const bool adaptive_verify = mode.drafters.size() == 1 && mode.drafters[0].adaptive_verify;
+  const bool full_block = adaptive_verify && mode.drafters[0].anchor_row &&
+                          speculative_->verify_width().buckets().size() == 2U;
   const bool moe_block_drafter = adaptive_verify && speculative_->verify_width().is_moe() &&
                                  mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
   std::uint32_t drafter_rows = 0;
@@ -1069,7 +1071,7 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
       }
     }
   }
-  // Long-context (8K) C=1 bucket(s) whenever ReadCellsFor diverges past 8192
+  // Long-context (8K) buckets whenever ReadCellsFor diverges past 8192
   // (either via read_buckets or read_align stepping) so the first 8K decode
   // request avoids cold lowering/capture. Placed ahead of sampled/mixed verify
   // shapes so greedy 8K plans land before secondary verify shapes exhaust
@@ -1082,8 +1084,10 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     const std::uint32_t base_cells = execution::ReadCellsFor(2U, align0, buckets0, ctx);
     if (execution::ReadCellsFor(8193U, align0, buckets0, ctx) != base_cells) {
       const std::uint32_t margin = std::max<std::uint32_t>(verify_rows_, 1U);
-      const std::uint32_t long_past =
-          ctx > margin ? std::min<std::uint32_t>(8192U + 256U, ctx - margin) : 1U;
+      // Start at the first verify after an 8K prompt. Adding 256 can cross
+      // the next read boundary before a single decoding wave has run.
+      const std::uint32_t desired_past = full_block ? 8192U : 8192U + 256U;
+      const std::uint32_t long_past = ctx > margin ? std::min(desired_past, ctx - margin) : 1U;
       long_past_opt = long_past;
       const auto add_long_context = [&](std::uint32_t past_pos, bool include_secondary) {
         add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
@@ -1134,6 +1138,22 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
         }
         if (adaptive_verify) {
           const auto buckets = speculative_->verify_width().buckets();
+          // The dense anchor block has only two operating points. Warm both at
+          // each joined width in the same read bucket as the single-slot graph.
+          if (include_secondary && full_block) {
+            const auto& draft = mode.drafters[0];
+            const auto full = en::ModelRunner::PrewarmItem::Capture::kFull;
+            for (const auto w : kWidths) {
+              if (w == 1U || w > slots_) continue;
+              const auto b = buckets.back();
+              add_composed(draft.stage, planner::Phase::kDraft, w, b + 1U, b,
+                           draft.device_tokens && device_greedy_, false, false, full, past_pos);
+              for (const auto rows : {1U, b + 1U}) {
+                add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, false,
+                             mode.row_invariant, full, past_pos);
+              }
+            }
+          }
           const auto add_long_bucket = [&](std::uint32_t b,
                                            en::ModelRunner::PrewarmItem::Capture cap) {
             if (std::ranges::find(buckets, b) == buckets.end()) return;
@@ -1276,6 +1296,7 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
           }
           for (const std::optional<std::uint32_t> past_opt : {long_past_opt, below_past_opt}) {
             if (!past_opt) continue;
+            if (full_block) add_slot_draft(max_b, *past_opt);
             for (const std::uint32_t b : {3U, 2U, 1U}) {
               add_slot_draft(b, *past_opt);
             }
@@ -1299,6 +1320,7 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
         }
         for (const std::optional<std::uint32_t> past_opt : {long_past_opt, below_past_opt}) {
           if (!past_opt) continue;
+          if (full_block) add_slot_verify(max_b, *past_opt);
           for (const std::uint32_t b : {0U, 3U, 2U, 1U}) {
             add_slot_verify(b, *past_opt);
           }
@@ -1318,12 +1340,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
         if (below_past_opt) add_slot_history_verify(*below_past_opt);
       }
     }
-    // Multi-slot C=2 & C=3 drain combinations on MoE parallel block drafters
-    // when slots_ >= 3: using shared_plans (0 extra lowered plans), pre-capture
-    // all C=2 pairs (b in {1..5} draft, {0..5} verify) and C=3 triples (b in
-    // {1..2} draft, {0..2} verify) plus kCommit and kDecode so C4 tail-drain
-    // hits zero live graph captures.
-    if (moe_block_drafter && slots_ >= 3U) {
+    // C4 can drain to any pair or triple. Dense anchor blocks need their
+    // full draft and verify shapes at both short and long read boundaries.
+    if ((moe_block_drafter || full_block) && slots_ >= 3U) {
       const std::uint32_t drain_slots = std::min<std::uint32_t>(slots_, 4U);
       const auto buckets = speculative_->verify_width().buckets();
       const auto& draft = mode.drafters[0];
@@ -1344,21 +1363,27 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
           }
           push_unique(std::move(shape), en::ModelRunner::PrewarmItem::Capture::kFull);
         }
-        add_composed_slots(0, planner::Phase::kDecode, slot_ids, 1U, 1U, device_greedy_, false,
-                           false, en::ModelRunner::PrewarmItem::Capture::kFull);
-        for (std::uint32_t b = max_bucket; b >= 1U; --b) {
-          if (b > draft.max_depth || std::ranges::find(buckets, b) == buckets.end()) continue;
-          add_composed_slots(draft.stage, planner::Phase::kDraft, slot_ids, b + anchor, b,
-                             draft_greedy, false, false,
-                             en::ModelRunner::PrewarmItem::Capture::kFull);
-        }
-        for (std::uint32_t b = 0U; b <= max_bucket; ++b) {
-          if (std::ranges::find(buckets, b) == buckets.end()) continue;
-          const std::uint32_t rows = 1U + b;
-          const bool invariant = mode.row_invariant && (rows > 1U || slot_ids.size() > 1U);
-          add_composed_slots(0, planner::Phase::kVerify, slot_ids, rows, rows, device_greedy_,
-                             false, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
-        }
+        if (full_block) max_bucket = draft.max_depth;
+        const auto add_at = [&](std::uint32_t past) {
+          add_composed_slots(0, planner::Phase::kDecode, slot_ids, 1U, 1U, device_greedy_, false,
+                             false, en::ModelRunner::PrewarmItem::Capture::kFull, past);
+          for (std::uint32_t b = max_bucket; b >= 1U; --b) {
+            if (b > draft.max_depth || std::ranges::find(buckets, b) == buckets.end()) continue;
+            add_composed_slots(draft.stage, planner::Phase::kDraft, slot_ids, b + anchor, b,
+                               draft_greedy, false, false,
+                               en::ModelRunner::PrewarmItem::Capture::kFull, past);
+          }
+          for (std::uint32_t b = 0U; b <= max_bucket; ++b) {
+            if (std::ranges::find(buckets, b) == buckets.end()) continue;
+            const std::uint32_t rows = 1U + b;
+            const bool invariant = mode.row_invariant && (rows > 1U || slot_ids.size() > 1U);
+            add_composed_slots(0, planner::Phase::kVerify, slot_ids, rows, rows, device_greedy_,
+                               false, invariant, en::ModelRunner::PrewarmItem::Capture::kFull,
+                               past);
+          }
+        };
+        add_at(1U);
+        if (full_block && long_past_opt) add_at(*long_past_opt);
       };
       for (std::uint32_t s0 = 0U; s0 < drain_slots; ++s0) {
         for (std::uint32_t s1 = s0 + 1U; s1 < drain_slots; ++s1) {

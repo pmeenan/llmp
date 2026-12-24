@@ -7167,6 +7167,51 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kNormAddNormScaleBf16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kScaleName && want.size() == 1 && i + 2 < plan_.steps.size()) {
+      const std::size_t count =
+          registry_.at(plan_.steps[i + 1].implementation).name == kScaleName ? 4U : 3U;
+      std::vector<ggml_tensor*> chain{want[0]};
+      std::vector<std::size_t> origins{i};
+      for (std::size_t k = i + 1; k < i + count && k < plan_.steps.size(); ++k) {
+        const auto expected = k + 2 == i + count ? kUnaryName : kScaleName;
+        if (consumed[k] || !same_context(i, k) || wanted[k].size() != 1 ||
+            registry_.at(plan_.steps[k].implementation).name != expected ||
+            wanted[k][0]->src[0] != chain.back() || !only_read_by(chain.back(), wanted[k][0]))
+          break;
+        chain.push_back(wanted[k][0]);
+        origins.push_back(k);
+      }
+      if (chain.size() == count && SoftcapPairs(chain) &&
+          !overlaps(chain.back(), want[0]->src[0], true)) {
+        if (auto e = emit(kSoftcapName, std::move(chain), origins); !e) return e;
+        continue;
+      }
+    }
+    if (impl.name == kRmsNormName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] && same_context(i, i + 1) && wanted[i + 1].size() == 1 &&
+        registry_.at(plan_.steps[i + 1].implementation).name == "ggml.rope.neox" &&
+        NormRopePairs(want[0], wanted[i + 1][0], nullptr) &&
+        only_read_by(want[0], wanted[i + 1][0])) {
+      auto* rope = wanted[i + 1][0];
+      auto clear = [&](const ggml_tensor* dst) {
+        return !overlaps(dst, want[0]->src[0], false) && !overlaps(dst, rope->src[1], false);
+      };
+      if (i + 2 < plan_.steps.size() && !consumed[i + 2] && same_context(i, i + 2) &&
+          wanted[i + 2].size() == 1 &&
+          registry_.at(plan_.steps[i + 2].implementation).name == "ggml.scale" &&
+          NormRopePairs(want[0], rope, wanted[i + 2][0]) && only_read_by(rope, wanted[i + 2][0]) &&
+          clear(wanted[i + 2][0])) {
+        const std::array origins{i, i + 1, i + 2};
+        if (auto e = emit(kNormRopeScaleName, {want[0], rope, wanted[i + 2][0]}, origins); !e)
+          return e;
+        continue;
+      }
+      if (clear(rope)) {
+        const std::array origins{i, i + 1};
+        if (auto e = emit(kNormRopeName, {want[0], rope}, origins); !e) return e;
+        continue;
+      }
+    }
     // A row-invariant plan's rows each take the one-token norm/RoPE launch.
     if (impl.name == kGemmaNormRopeName && want.size() == 3 &&
         (device_.row_invariant || plan_.owner_row_invariant))
@@ -8295,6 +8340,28 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       return std::nullopt;
     };
+    if (impl.name == kGemmBf16Name && want.size() == 1 && CompactSiblingsEligible(want[0])) {
+      std::vector<ggml_tensor*> siblings{want[0]};
+      std::vector<std::size_t> origins{i};
+      for (std::size_t k = i + 1; k < plan_.steps.size() && siblings.size() < 4; ++k) {
+        if (consumed[k] || !same_context(i, k) || wanted[k].size() != 1 ||
+            registry_.at(plan_.steps[k].implementation).name != kGemmBf16Name)
+          break;
+        auto* n = wanted[k][0];
+        if (!CompactSiblingsEligible(n) || n->src[1] != want[0]->src[1] ||
+            n->type != want[0]->type || std::ranges::any_of(siblings, [&](const auto* p) {
+              return overlaps(n, p, false) || overlaps(n, p->src[0], false) ||
+                     overlaps(p, n->src[0], false);
+            }))
+          break;
+        siblings.push_back(n);
+        origins.push_back(k);
+      }
+      if (siblings.size() > 1) {
+        if (auto e = emit(kGemmBf16SiblingsMmaName, std::move(siblings), origins); !e) return e;
+        continue;
+      }
+    }
     // Fuse 2-3 sibling dense llmp.vecq projections sharing the same Q8_1 input
     // (e.g. Q+K+V, ssm_in siblings, drafter projections) into one
     // llmp.vecq.siblings launch with safe PDL.
@@ -13009,6 +13076,17 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
         valid = CheckBatchBf16ToF32(cnodes);
       }
+    } else if (step.implementation == kGemmBf16SiblingsMmaName) {
+      if (step.nodes.size() < 2 || step.nodes.size() > 4) return Refused("invalid BF16 siblings");
+      if (!measuring) valid = CheckCompactSiblings(step.nodes);
+    } else if (step.implementation == kSoftcapName) {
+      if (!SoftcapPairs(step.nodes)) return Refused("invalid softcap fusion");
+      if (!measuring) valid = CheckSoftcap(step.nodes);
+    } else if (step.implementation == kNormRopeName || step.implementation == kNormRopeScaleName) {
+      const bool scaled = step.implementation == kNormRopeScaleName;
+      if (step.nodes.size() != (scaled ? 3U : 2U)) return Refused("incorrect norm/RoPE node count");
+      if (!measuring)
+        valid = CheckNormRope(step.nodes[0], step.nodes[1], scaled ? step.nodes[2] : nullptr);
     } else if (step.implementation == kGemmaNormRopeScaleName) {
       if (step.nodes.size() != 4) return Refused("a norm/RoPE/scale step without its four nodes");
       if (!measuring)

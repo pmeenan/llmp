@@ -155,6 +155,31 @@ TEST(DraftScheduleTest, LoadRefusesWordsNoStateCouldGive) {
   EXPECT_TRUE(refused(7 + AcceptanceProfile::kMaxDepth, 129));  // seen past the memory
 }
 
+TEST(VerifyWidthSelectorTest, DenseAnchorBlocksUseWholePassOrPlainAcrossBands) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(15U, false, false, true);
+  ASSERT_EQ(sel.buckets().size(), 2U);
+  EXPECT_EQ(sel.buckets().front(), 0U);
+  EXPECT_EQ(sel.buckets().back(), 15U);
+  AcceptanceProfile profile;
+  const std::array<const AcceptanceProfile*, 4> wave{&profile, &profile, &profile, &profile};
+  for (const auto past : {1024U, 8192U}) {
+    for (int step = 0; step < 8; ++step) {
+      EXPECT_EQ(sel.Choose(wave, past, 15U).width, 15U);
+      profile.Observe(ProposalSource::kLearnedDrafter, 15U, 3U);
+    }
+  }
+  EXPECT_EQ(sel.Choose(wave, 8192U, 7U, false).width, 7U);
+  EXPECT_EQ(sel.compact_wave_cap(5U), 0U);
+  AcceptanceProfile rejected;
+  for (int step = 0; step < 32; ++step) rejected.Observe(ProposalSource::kLearnedDrafter, 15U, 0U);
+  const std::array<const AcceptanceProfile*, 2> poor{&rejected, &rejected};
+  EXPECT_EQ(sel.Choose(poor, 8192U, 15U).width, 0U);
+  EXPECT_EQ(sel.Choose(poor, 8192U, 15U, false).width, 15U);
+  EXPECT_GT(VerifyWidthSelector(15U, false, true, true).buckets().size(), 2U);
+  EXPECT_GT(VerifyWidthSelector(15U, true, false, true).buckets().size(), 2U);
+}
+
 TEST(VerifyWidthSelectorTest, BucketsAndContextBands) {
   using llmp::execution::VerifyWidthSelector;
   const VerifyWidthSelector sel7(7);
@@ -279,8 +304,7 @@ TEST(VerifyWidthSelectorTest, MoeAutoregressiveMultiSlotPlainProbeRespectsAccept
       sel.ObserveStep(ptrs, /*max_past_positions=*/256U, c);
       sel.ObserveCost(wave_width, 0U, c.width, 30.0 + (3.0 * static_cast<double>(c.width)));
       for (auto& p : profs) {
-        p.Observe(ProposalSource::kLearnedDrafter, c.width,
-                  std::min(accepted_per_step, c.width));
+        p.Observe(ProposalSource::kLearnedDrafter, c.width, std::min(accepted_per_step, c.width));
       }
     }
     // Advance two post-cold-start steady steps (matching

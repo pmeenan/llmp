@@ -649,8 +649,9 @@ std::int64_t SliceKeys(std::int64_t n_kv) {
   const std::int64_t per = (((n_kv + 31) / 32) + 1023) / 1024 * 1024;
   return std::max<std::int64_t>(2048, per);
 }
-std::int64_t Slices(std::int64_t rows, std::int64_t n_kv) {
-  if (rows > kTwoStageRows) {
+std::int64_t Slices(std::int64_t rows, std::int64_t n_kv, std::int64_t top = 0) {
+  const bool small_top = top > 0 && top <= 16 && n_kv >= 16384 && rows <= 64;
+  if (rows > kTwoStageRows && !small_top) {
     return 0;
   }
   const std::int64_t slices = (n_kv + SliceKeys(n_kv) - 1) / SliceKeys(n_kv);
@@ -883,7 +884,7 @@ std::expected<std::uint64_t, KernelFailure> PlanStableTopK(const LaunchContext& 
                                                            const ggml_tensor* node) {
   if (auto checked = CheckStableTopK(node); !checked) return std::unexpected(checked.error());
   const auto rows = ggml_nrows(node->src[0]);
-  const auto slices = Slices(rows, node->src[0]->ne[0]);
+  const auto slices = Slices(rows, node->src[0]->ne[0], node->ne[0]);
   const auto bytes = static_cast<std::uint64_t>(rows * slices * node->ne[0]) * 4;
   return (bytes + 255) / 256 * 256;
 }
@@ -905,7 +906,7 @@ std::expected<void, KernelFailure> RunStableTopK(LaunchContext& launch, ggml_ten
     a.out = static_cast<std::int32_t*>(node->data);
     a.cells = static_cast<int>(scores->ne[0]);
     a.top = static_cast<int>(node->ne[0]);
-    a.slices = static_cast<int>(Slices(rows, scores->ne[0]));
+    a.slices = static_cast<int>(Slices(rows, scores->ne[0], node->ne[0]));
     a.slice = static_cast<int>(SliceKeys(scores->ne[0]));
     ggml_cuda_pool_alloc<std::int32_t> candidates;
     if (a.slices > 0) {

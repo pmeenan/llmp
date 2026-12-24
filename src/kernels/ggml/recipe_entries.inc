@@ -270,6 +270,29 @@ LLMP_GGML_RECIPE(kBatchBf16ToF32Name, llmp::ir::Primitive(llmp::ir::Op::kConvert
                  0, ([](ConstNodes n) { return CheckBatchBf16ToF32(n); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBatchBf16ToF32(launch, n); }))
 
+LLMP_GGML_RECIPE(kGemmBf16SiblingsMmaName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Sibling BF16 products on a common activation", 0,
+                 ([](ConstNodes n) { return CheckCompactSiblings(n); }),
+                 ([](LaunchContext& l, Nodes n) { return RunCompactSiblings(l, n); }))
+
+LLMP_GGML_RECIPE(kSoftcapName, llmp::ir::Primitive(llmp::ir::Op::kScale),
+                 "Packed F32 scales around tanh in one pass", 0,
+                 ([](ConstNodes n) { return CheckSoftcap(n); }),
+                 ([](LaunchContext& l, Nodes n) { return RunSoftcap(l, n); }))
+
+LLMP_GGML_RECIPE(kNormRopeName, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "Unweighted RMS norm and full NeoX rotation", 2,
+                 ([](ConstNodes n) { return CheckNormRope(n[0], n[1], nullptr); }),
+                 ([](LaunchContext& l, Nodes n) {
+                   return RunGemmaNormRopeScale(l, n[0], nullptr, n[1], nullptr);
+                 }))
+LLMP_GGML_RECIPE(kNormRopeScaleName, llmp::ir::Primitive(llmp::ir::Op::kScale),
+                 "Unweighted RMS norm, full NeoX rotation and scalar scale", 3,
+                 ([](ConstNodes n) { return CheckNormRope(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& l, Nodes n) {
+                   return RunGemmaNormRopeScale(l, n[0], nullptr, n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kGemmaNormRopeScaleName, llmp::ir::Primitive(llmp::ir::Op::kScale),
                  "GemmaNormRopeScaleKernel: ggml.rms_norm_mul_rope.fused + ggml.scale in one "
                  "128-thread pass; paired by lowering",

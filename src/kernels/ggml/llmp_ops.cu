@@ -23,6 +23,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "dequantize.cuh"
+#include "execution/registry.h"
 #include "kernels/device/device_features.cuh"
 #include "kernels/device/float_formats.cuh"
 #include "kernels/device/sample_rows.cuh"
@@ -3744,14 +3745,16 @@ std::expected<void, KernelFailure> RunMxfp8GemmAdd(LaunchContext& launch, ggml_t
 
 namespace {
 
-// Compact 2-warp (BN=16) or 4-warp (BN=32/64) m16n8k16 BF16 MMA kernel for
-// small-M (2..16), medium-N (512..16384) BF16 projections (such as hc_up
-// [320, 10240]), beating legacy sm_80 WMMA cuBLASLt with zero memsets, zero
-// atomics, STACK:0, 0 PDL hazards, and bit-deterministic accumulation.
-template <int kBN, int kStages, bool kBf16Out>
-__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >= 3) ? 3 : 4)
-    Bf16CompactMmaKernel(const __nv_bfloat16* a, const __nv_bfloat16* b, void* d, int m, int n,
-                         int k) {
+struct CompactPanels {
+  const __nv_bfloat16* weight[4]{};
+  void* out[4]{};
+  int width[4]{};
+};
+
+// One CTA covers all activation rows so each weight panel is streamed once.
+template <int kBM, int kBN, int kStages, bool kBf16Out, bool kF32Act, int BK = 64>
+__global__ void __launch_bounds__(kBN == 16 ? 64 : 128)
+    Bf16CompactMmaKernel(const void* a, CompactPanels panels, int m, int k) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kWarps = (kBN == 16) ? 2 : 4;
   constexpr int kThreads = kWarps * 32;
@@ -3759,39 +3762,70 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >=
   static_assert(kBN == 16 || kBN == 32 || kBN == 64);
   static_assert(kStages >= 2 && kStages <= 3);
 
-  alignas(16) __shared__ uint4 smem_a[kStages][16][8];
-  alignas(16) __shared__ uint4 smem_b[kStages][kBN][8];
+  constexpr int vectors = BK / 8;
+  extern __shared__ uint4 storage[];
+  auto smem_a = reinterpret_cast<uint4(*)[kBM][vectors]>(storage);
+  auto smem_b = reinterpret_cast<uint4(*)[kBN][vectors]>(storage + kStages * kBM * vectors);
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int g = lane >> 2;
   const int l = lane & 3;
-  const int n0 = static_cast<int>(blockIdx.x) * kBN;
+  unsigned tile = blockIdx.x;
+  const auto* b = panels.weight[0];
+  void* d = panels.out[0];
+  int n = panels.width[0];
+  // Use constant offsets into the launch arguments, avoiding a per-thread
+  // copy of all four descriptors for dynamic indexing.
+  if constexpr (BK >= 128) {
+#pragma unroll
+    for (int peer = 1; peer < 4; ++peer) {
+      const auto tiles = static_cast<unsigned>(1 + (n - 1) / kBN);
+      if (tile >= tiles) {
+        tile -= tiles;
+        b = panels.weight[peer];
+        d = panels.out[peer];
+        n = panels.width[peer];
+      }
+    }
+  }
+  const int n0 = static_cast<int>(tile) * kBN;
   if (n0 >= n) {
     return;
   }
 
-  const int num_k_stages = k >> 6;  // k % 64 == 0
+  const int num_k_stages = k / BK;
   if (num_k_stages <= 0) {
     return;
   }
 
   ggml_cuda_pdl_sync();
 
-  constexpr int kRowsPerStep = kThreads / 8;  // 4 for 32T, 8 for 64T, 16 for 128T
-  const int ar0 = tid >> 3;
-  const int ac = tid & 7;
+  constexpr int kRowsPerStep = kThreads / vectors;
+  const int ar0 = tid / vectors;
+  const int ac = tid % vectors;
 
   auto issue_stage = [&](int ks, int buf) {
-    const std::int64_t k_off = static_cast<std::int64_t>(ks) << 6;
+    const std::int64_t k_off = static_cast<std::int64_t>(ks) * BK;
 #pragma unroll
-    for (int i = 0; i < (16 / kRowsPerStep); ++i) {
+    for (int i = 0; i < (kBM / kRowsPerStep); ++i) {
       const int ar = (i * kRowsPerStep) + ar0;
       const int ac_swz = ac ^ (ar & 7);
       if (ar < m) {
-        Mxfp8CpAsyncCg16(&smem_a[buf][ar][ac_swz],
-                         a + (static_cast<std::int64_t>(ar) * k) + k_off + (ac << 3));
+        const auto offset = static_cast<std::int64_t>(ar) * k + k_off + (ac << 3);
+        if constexpr (kF32Act) {
+          const auto* src = reinterpret_cast<const float4*>(static_cast<const float*>(a) + offset);
+          auto* dst = reinterpret_cast<__nv_bfloat162*>(&smem_a[buf][ar][ac_swz]);
+#pragma unroll
+          for (int v = 0; v < 2; ++v) {
+            const float4 f = src[v];
+            dst[2 * v] = __float22bfloat162_rn(make_float2(f.x, f.y));
+            dst[2 * v + 1] = __float22bfloat162_rn(make_float2(f.z, f.w));
+          }
+        } else {
+          Mxfp8CpAsyncCg16(&smem_a[buf][ar][ac_swz], static_cast<const __nv_bfloat16*>(a) + offset);
+        }
       } else {
         Mxfp8CpAsyncCg16Zero(&smem_a[buf][ar][ac_swz], a);
       }
@@ -3802,8 +3836,14 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >=
       const int bc_swz = ac ^ (br & 7);
       const int gn = n0 + br;
       if (gn < n) {
-        Mxfp8CpAsyncCg16(&smem_b[buf][br][bc_swz],
-                         b + (static_cast<std::int64_t>(gn) * k) + k_off + (ac << 3));
+        auto* dst = &smem_b[buf][br][bc_swz];
+        const auto* src = b + (static_cast<std::int64_t>(gn) * k) + k_off + (ac << 3);
+        if constexpr (BK == 256) {
+          const auto addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+          asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;" ::"r"(addr), "l"(src)
+                       : "memory");
+        } else
+          Mxfp8CpAsyncCg16(dst, src);
       } else {
         Mxfp8CpAsyncCg16Zero(&smem_b[buf][br][bc_swz], b);
       }
@@ -3816,14 +3856,8 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >=
     issue_stage(p, p);
   }
 
-  float acc[kNTiles][4];
-#pragma unroll
-  for (int nt = 0; nt < kNTiles; ++nt) {
-    acc[nt][0] = 0.0f;
-    acc[nt][1] = 0.0f;
-    acc[nt][2] = 0.0f;
-    acc[nt][3] = 0.0f;
-  }
+  constexpr int kMTiles = kBM / 16;
+  float acc[kMTiles][kNTiles][4]{};
 
   for (int s = 0; s < num_k_stages; ++s) {
     const int next_s = s + (kStages - 1);
@@ -3837,50 +3871,71 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >=
 
     const int buf = s % kStages;
 #pragma unroll
-    for (int kb = 0; kb < 4; ++kb) {
-      const int c0 = (2 * kb) ^ g;
-      const int c1 = ((2 * kb) + 1) ^ g;
-      const std::uint32_t a0 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g][c0])[l];
-      const std::uint32_t a1 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g + 8][c0])[l];
-      const std::uint32_t a2 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g][c1])[l];
-      const std::uint32_t a3 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g + 8][c1])[l];
+    for (int kb = 0; kb < BK / 16; ++kb) {
+      const int r = lane & 7;
+      const int part = lane >> 3;
+      const int br = warp * kNTiles * 8 + (part / 2 % kNTiles) * 8 + r;
+      const auto bp = static_cast<std::uint32_t>(
+          __cvta_generic_to_shared(&smem_b[buf][br][(2 * kb + (part & 1)) ^ r]));
+      std::uint32_t bv[2 * kNTiles];
+      if constexpr (kNTiles == 2) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(bv[0]), "=r"(bv[1]), "=r"(bv[2]), "=r"(bv[3])
+                     : "r"(bp)
+                     : "memory");
+      } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(bv[0]), "=r"(bv[1])
+                     : "r"(bp)
+                     : "memory");
+      }
 #pragma unroll
-      for (int nt = 0; nt < kNTiles; ++nt) {
-        const int br = (((warp * kNTiles) + nt) * 8) + g;
-        const std::uint32_t b0 = reinterpret_cast<const std::uint32_t*>(&smem_b[buf][br][c0])[l];
-        const std::uint32_t b1 = reinterpret_cast<const std::uint32_t*>(&smem_b[buf][br][c1])[l];
-        MmaBf16M16N8K16(acc[nt], a0, a1, a2, a3, b0, b1);
+      for (int mt = 0; mt < kMTiles; ++mt) {
+        const auto ap = static_cast<std::uint32_t>(__cvta_generic_to_shared(
+            &smem_a[buf][mt * 16 + (lane & 15)][(2 * kb + (part >> 1)) ^ r]));
+        std::uint32_t a0, a1, a2, a3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                     : "r"(ap)
+                     : "memory");
+#pragma unroll
+        for (int nt = 0; nt < kNTiles; ++nt) {
+          MmaBf16M16N8K16(acc[mt][nt], a0, a1, a2, a3, bv[2 * nt], bv[2 * nt + 1]);
+        }
       }
     }
 
     __syncthreads();
   }
 
-  const int r0 = g;
-  const int r8 = g + 8;
 #pragma unroll
-  for (int nt = 0; nt < kNTiles; ++nt) {
-    const int col = n0 + (((warp * kNTiles) + nt) * 8) + (l * 2);
-    if (col < n) {
-      if constexpr (kBf16Out) {
-        auto* out = static_cast<__nv_bfloat16*>(d);
-        if (r0 < m) {
-          *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r0) * n) + col) =
-              __float22bfloat162_rn(make_float2(acc[nt][0], acc[nt][1]));
-        }
-        if (r8 < m) {
-          *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r8) * n) + col) =
-              __float22bfloat162_rn(make_float2(acc[nt][2], acc[nt][3]));
-        }
-      } else {
-        auto* out = static_cast<float*>(d);
-        if (r0 < m) {
-          out[(static_cast<std::int64_t>(r0) * n) + col] = acc[nt][0];
-          out[(static_cast<std::int64_t>(r0) * n) + col + 1] = acc[nt][1];
-        }
-        if (r8 < m) {
-          out[(static_cast<std::int64_t>(r8) * n) + col] = acc[nt][2];
-          out[(static_cast<std::int64_t>(r8) * n) + col + 1] = acc[nt][3];
+  for (int mt = 0; mt < kMTiles; ++mt) {
+    const int r0 = mt * 16 + g;
+    const int r8 = r0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      const int col = n0 + (((warp * kNTiles) + nt) * 8) + (l * 2);
+      if (col < n) {
+        if constexpr (kBf16Out) {
+          auto* out = static_cast<__nv_bfloat16*>(d);
+          if (r0 < m) {
+            *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r0) * n) + col) =
+                __float22bfloat162_rn(make_float2(acc[mt][nt][0], acc[mt][nt][1]));
+          }
+          if (r8 < m) {
+            *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r8) * n) + col) =
+                __float22bfloat162_rn(make_float2(acc[mt][nt][2], acc[mt][nt][3]));
+          }
+        } else {
+          auto* out = static_cast<float*>(d);
+          if (r0 < m) {
+            out[(static_cast<std::int64_t>(r0) * n) + col] = acc[mt][nt][0];
+            out[(static_cast<std::int64_t>(r0) * n) + col + 1] = acc[mt][nt][1];
+          }
+          if (r8 < m) {
+            out[(static_cast<std::int64_t>(r8) * n) + col] = acc[mt][nt][2];
+            out[(static_cast<std::int64_t>(r8) * n) + col + 1] = acc[mt][nt][3];
+          }
         }
       }
     }
@@ -3888,68 +3943,119 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >=
   ggml_cuda_pdl_lc();
 #else
   (void)a;
-  (void)b;
-  (void)d;
+  (void)panels;
   (void)m;
-  (void)n;
+
   (void)k;
 #endif
 }
 
+bool CompactDevice(int id) {
+  const auto& dev = ggml_cuda_info().devices[id];
+  return (execution::FeaturesForArch(static_cast<std::uint32_t>(dev.cc / 10)) &
+          execution::kBf16Mma) != 0U;
+}
+
+std::expected<void, KernelFailure> LaunchCompact(LaunchContext& launch,
+                                                 std::span<ggml_tensor* const> nodes) {
+  const auto& dev = ggml_cuda_info().devices[launch.device()];
+  CompactPanels panels{};
+  int total = 0;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    panels.weight[i] = static_cast<const __nv_bfloat16*>(nodes[i]->src[0]->data);
+    panels.out[i] = nodes[i]->data;
+    panels.width[i] = static_cast<int>(nodes[i]->ne[0]);
+    total += panels.width[i] / 32;
+  }
+  const auto* x = nodes.front()->src[1];
+  const auto* a = x->data;
+  const int m = static_cast<int>(x->ne[1]), k = static_cast<int>(x->ne[0]);
+  const bool bf16 = nodes.front()->type == GGML_TYPE_BF16;
+  const bool f32 = x->type == GGML_TYPE_F32;
+  const bool grouped = nodes.size() > 1;
+  const int sms = dev.nsm;
+  const auto budget = dev.smpbo;
+  const auto default_budget = dev.smpb;
+  // Three panels at M32 and two at M64 both require the same opt-in capacity.
+  constexpr auto wide_bytes = 3U * (32U + 32U) * 256U * sizeof(__nv_bfloat16);
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    const auto run = [&]<int BM, int BN, int BK, int Stages, bool Out, bool In>() {
+      constexpr int bytes = Stages * (BM + BN) * BK * 2;
+      constexpr auto kernel = Bf16CompactMmaKernel<BM, BN, Stages, Out, In, BK>;
+      if (bytes > default_budget) {
+        static std::array<std::once_flag, GGML_CUDA_MAX_DEVICES> flags;
+        std::call_once(flags[static_cast<std::size_t>(ctx.device)], [] {
+          CUDA_CHECK(cudaFuncSetAttribute(Bf16CompactMmaKernel<BM, BN, Stages, Out, In, BK>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        });
+      }
+      const unsigned blocks =
+          static_cast<unsigned>(grouped ? total : 1 + (panels.width[0] - 1) / BN);
+      const ggml_cuda_kernel_launch_params params(dim3(blocks), dim3(BN == 16 ? 64 : 128), bytes,
+                                                  ctx.stream());
+      ggml_cuda_kernel_launch(kernel, params, a, panels, m, k);
+    };
+    const auto tile = [&]<int BM, int BN, int BK, int Stages>() {
+      if constexpr (BM == 16 && BK == 64) {
+        if (f32) return run.template operator()<BM, BN, BK, Stages, false, true>();
+      }
+      if (bf16) return run.template operator()<BM, BN, BK, Stages, true, false>();
+      run.template operator()<BM, BN, BK, Stages, false, false>();
+    };
+    if (!f32 && k % 256 == 0 && budget >= wide_bytes) {
+      if (m <= 16)
+        tile.template operator()<16, 32, 256, 3>();
+      else if (m <= 32)
+        tile.template operator()<32, 32, 256, 3>();
+      else
+        tile.template operator()<64, 32, 256, 2>();
+    } else if (!f32 && m >= 9 && k % 128 == 0) {
+      if (m <= 16)
+        tile.template operator()<16, 32, 128, 3>();
+      else if (m <= 32)
+        tile.template operator()<32, 32, 128, 3>();
+      else
+        tile.template operator()<64, 32, 128, 2>();
+    } else if (sms > 0 && (1 + (panels.width[0] - 1) / 64) >= sms)
+      tile.template operator()<16, 64, 64, 2>();
+    else if (sms > 0 && (1 + (panels.width[0] - 1) / 32) < sms)
+      tile.template operator()<16, 16, 64, 2>();
+    else
+      tile.template operator()<16, 32, 64, 2>();
+  });
+}
 }  // namespace
+
+std::expected<void, KernelFailure> RunCompactSiblings(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes) {
+  if (auto valid = CheckCompactSiblings(nodes); !valid) return valid;
+  if (CompactDevice(launch.device())) return LaunchCompact(launch, nodes);
+  for (auto* n : nodes)
+    if (auto r = RunGemmBf16(launch, n); !r) return r;
+  return {};
+}
 
 std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,
                                                                        ggml_tensor* node) {
-  const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc < 800) {
-    return std::nullopt;
-  }
+  if (!CompactDevice(launch.device())) return std::nullopt;
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* x = node->src[1];
   const int k = static_cast<int>(weights->ne[0]);
   const int n = static_cast<int>(weights->ne[1]);
   const int m = static_cast<int>(x->ne[1]);
-  if (m < 2 || m > 16 || n < 512 || n > 16384 || (n % 2) != 0 || k < 64 || (k % 64) != 0) {
+  if ((x->type == GGML_TYPE_F32 && (m > 16 || node->type == GGML_TYPE_BF16)) || m < 2 || m > 64 ||
+      n < 512 || (n % 2) != 0 || k < 64 || (k % 64) != 0) {
     return std::nullopt;
   }
   if ((reinterpret_cast<std::uintptr_t>(weights->data) & 15U) != 0U ||
       (reinterpret_cast<std::uintptr_t>(x->data) & 15U) != 0U) {
     return std::nullopt;
   }
-  const bool bf16_out = node->type == GGML_TYPE_BF16;
-  const int sms = device.nsm;
-  return launch.Run(
-      base::Bytes(0), [node, m, n, k, bf16_out, sms](ggml_backend_cuda_context& context) {
-        const auto* a = static_cast<const __nv_bfloat16*>(node->src[1]->data);
-        const auto* b = static_cast<const __nv_bfloat16*>(node->src[0]->data);
-        void* d = node->data;
-        cudaStream_t stream = context.stream();
-        const bool use_bn64 = sms > 0 && ((n + 63) / 64) >= sms;
-        const bool use_bn16 = !use_bn64 && sms > 0 && ((n + 31) / 32) < sms;
-        const int bn = use_bn64 ? 64 : (use_bn16 ? 16 : 32);
-        const unsigned threads = use_bn16 ? 64U : 128U;
-        const dim3 grid(static_cast<unsigned>((n + bn - 1) / bn));
-        const ggml_cuda_kernel_launch_params params(grid, dim3(threads), 0, stream);
-        if (use_bn64) {
-          if (bf16_out) {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 2, true>, params, a, b, d, m, n, k);
-          } else {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 2, false>, params, a, b, d, m, n, k);
-          }
-        } else if (use_bn16) {
-          if (bf16_out) {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<16, 3, true>, params, a, b, d, m, n, k);
-          } else {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<16, 3, false>, params, a, b, d, m, n, k);
-          }
-        } else {
-          if (bf16_out) {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<32, 3, true>, params, a, b, d, m, n, k);
-          } else {
-            ggml_cuda_kernel_launch(Bf16CompactMmaKernel<32, 3, false>, params, a, b, d, m, n, k);
-          }
-        }
-      });
+  if (m > 16 && k % 128 != 0) return std::nullopt;
+  if (m <= 16 && (x->type == GGML_TYPE_F32 || k % 128 != 0 || (m < 9 && k % 256 != 0)) &&
+      ggml_nbytes(weights) >= (128ULL << 20))
+    return std::nullopt;
+  return LaunchCompact(launch, std::span(&node, 1));
 }
 
 std::expected<void, KernelFailure> RunSelect(LaunchContext& launch, ggml_tensor* node) {
