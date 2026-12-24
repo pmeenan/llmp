@@ -289,7 +289,8 @@ bool RewritesLaterSystemCached(const Llm& model) {
 // NOLINTNEXTLINE(readability-function-size)
 std::expected<ChatPrompt, api::Error> PrepareChat(
     Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
-    config::MidConversationSystemPolicy mid_conversation_system_policy) {
+    config::MidConversationSystemPolicy mid_conversation_system_policy,
+    std::string* rendered_prompt) {
   if (request.structured_output.has_value() && request.stop != nullptr) {
     return std::unexpected(Failure(400,
                                    "stop cannot be combined with structured output constraints",
@@ -365,6 +366,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         api::MemoryRefusal(memory, storage + render.bytes, "rendering the conversation"));
   }
   chat::Conversation conversation;
+  conversation.continue_assistant = request.continue_assistant;
+  conversation.add_generation_prompt = !request.continue_assistant;
   conversation.messages.reserve(request.messages.size());
   for (const api::Message& message : request.messages) {
     chat::Role role = chat::Role::kUser;
@@ -839,7 +842,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
                              .reasoning = &result.reasoning,
                              .may_reason = &result.may_reason,
                              .prefix_boundary = &result.prefix_boundary,
-                             .media = conversation.media != nullptr ? &media_first : nullptr},
+                             .media = conversation.media != nullptr ? &media_first : nullptr,
+                             .rendered_prompt = rendered_prompt},
                             &failure);
   };
   auto rendered = render_chat();
@@ -1484,6 +1488,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     result.tools = std::move(owner);
   }
   if (auto spec = BuildGrammarSpec(request); spec.has_value()) {
+    if (request.continue_assistant)
+      return std::unexpected(Failure(400, "assistant continuation cannot use a grammar",
+                                     "incompatible_assistant_continuation",
+                                     request.structured_output ? "response_format" : "tools"));
     auto vocab = model.GrammarVocabulary();
     if (!vocab) {
       return std::unexpected(Failure(500, vocab.error().message, "grammar_error", {}));

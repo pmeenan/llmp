@@ -279,6 +279,10 @@ void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedM
     field('d', std::string_view(reinterpret_cast<const char*>(&detail), 1));
   };
   for (const Message& message : conversation.messages) {
+    // The open prefix belongs to the reply hashed at delivery.
+    if (conversation.continue_assistant && &message == &conversation.messages.back() &&
+        message.role == Role::kAssistant)
+      break;
     const bool reply = message.role == Role::kAssistant;
     std::array<std::uint8_t, 32> replied{};
     if (reply) {

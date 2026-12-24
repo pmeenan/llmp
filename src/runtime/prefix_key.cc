@@ -522,12 +522,14 @@ std::expected<ReplyDivergenceBoundary, std::string> DiscoverReplyDivergenceBound
   }
 
   chat::Conversation conv_a = completed_turn;
+  conv_a.continue_assistant = false;
   conv_a.messages.push_back(chat::Message{
       .role = chat::Role::kUser,
       .content = "__llmp_diff_marker_alpha__",
   });
 
   chat::Conversation conv_b = completed_turn;
+  conv_b.continue_assistant = false;
   conv_b.messages.push_back(chat::Message{
       .role = chat::Role::kUser,
       .content = "__llmp_diff_marker_beta__",

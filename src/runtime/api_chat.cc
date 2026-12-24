@@ -801,9 +801,10 @@ constexpr std::array<std::string_view, 36> kKnown = {"max_tokens",
                                                      "chat_template_kwargs",
                                                      "store"};
 
-std::expected<ChatRequest, Error> ParseRequest(std::string_view body, CompletionRequest* literal,
-                                               RequestMemory* memory,
-                                               std::string_view principal_scope = {}) {
+std::expected<ChatRequest, Error> ParseRequest(
+    std::string_view body, CompletionRequest* literal, RequestMemory* memory,
+    std::string_view principal_scope = {}, std::optional<CompletionRequest>* inspection = nullptr,
+    bool decode = false) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -831,11 +832,26 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   if (const auto model_field = root.find("model"); model_field && model_field->is_string()) {
     pdf_model_scope.emplace(model_field->string());
   }
+  if (inspection) {
+    inspection->reset();
+    if (decode || root.find("prompt")) {
+      literal = &inspection->emplace();
+      for (std::size_t i = 0; i < root.size(); ++i) {
+        auto key = root.key(i);
+        if (key != "model" &&
+            (decode ? key != "tokens" : key != "prompt" && key != "add_special_tokens"))
+          return Bad("unexpected inspection field", std::string(key));
+      }
+    } else if (root.find("tokens"))
+      return Bad("expected prompt or messages", "tokens");
+  }
   ChatRequest request;
   Ignored ignored(request.ignored);
   bool has_model = false;
   bool has_messages = false;
   bool has_prompt = false;
+  std::optional<bool> generation_prompt;
+  std::optional<bool> continue_final;
   std::optional<std::uint32_t> max_tokens;
   std::optional<std::uint32_t> max_completion_tokens;
   bool want_logprobs = false;
@@ -857,11 +873,19 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       }
       request.model = std::string(v.string());
       has_model = true;
-    } else if (literal != nullptr && key == "prompt") {
+    } else if (inspection && key == "add_special_tokens") {
+      if (!v.is_bool()) return Bad("add_special_tokens must be boolean", name);
+      if (literal)
+        literal->add_special_tokens = v.boolean();
+      else
+        request.add_special_tokens = v.boolean();
+    } else if (literal != nullptr && key == (decode ? "tokens" : "prompt")) {
+      if (inspection && !(decode ? v.is_array() : v.is_string()))
+        return Bad("expected a token array or a text prompt", name);
       has_prompt = true;
       if (v.is_string()) {
         literal->prompt = std::string(v.string());  // its bytes are the body's
-      } else if (v.is_array() && v.size() > 0) {
+      } else if (v.is_array() && (decode || v.size() > 0)) {
         // One value a token, bounded by the body; the model's context decides.
         literal->token_ids.reserve(v.size());
         for (std::size_t i = 0; i < v.size(); ++i) {
@@ -992,6 +1016,9 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
         return std::unexpected(std::move(flushed.error()));
       }
       has_messages = true;
+    } else if (key == "add_generation_prompt" || key == "continue_final_message") {
+      if (literal || !v.is_bool()) return Bad(name + " requires a boolean on a chat request", name);
+      (key == "add_generation_prompt" ? generation_prompt : continue_final) = v.boolean();
     } else if (std::ranges::find(kKnown, key) == kKnown.end()) {
       ignored.Add({}, key);  // unknown: ignored, its name counted
     } else if (v.is_null()) {
@@ -1354,6 +1381,7 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
     }
   }
   if (literal != nullptr && !has_prompt) {
+    if (decode) return Bad("tokens are required", "tokens");
     return Bad("prompt is required", "prompt");
   }
   if (literal == nullptr && !has_messages) {
@@ -1368,10 +1396,20 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
     return Bad("top_logprobs requires logprobs to be true", "top_logprobs");
   }
   if (want_logprobs) request.chat_logprobs = top_logprobs.value_or(0);
-  if (literal == nullptr && request.messages.back().role != Role::kUser &&
-      request.messages.back().role != Role::kTool) {
-    return Bad("the last message must be the user's or a tool result", "messages");
+  request.continue_assistant =
+      literal == nullptr && request.messages.back().role == Role::kAssistant;
+  if (continue_final && *continue_final != request.continue_assistant)
+    return Bad("continue_final_message must match the final assistant role",
+               "continue_final_message");
+  if (generation_prompt && *generation_prompt == request.continue_assistant)
+    return Bad("add_generation_prompt conflicts with the final role", "add_generation_prompt");
+  if (!request.continue_assistant && literal == nullptr &&
+      request.messages.back().role != Role::kUser && request.messages.back().role != Role::kTool) {
+    return Bad("expected a user, tool result or assistant prefix", "messages");
   }
+  if (request.continue_assistant && request.structured_output)
+    return Bad("assistant continuation cannot use structured output", "messages",
+               "incompatible_assistant_continuation");
   if (request.structured_output.has_value() && request.stop != nullptr) {
     return Bad("stop cannot be combined with structured output constraints", "stop",
                "incompatible_stop_with_structured_output");
@@ -1398,6 +1436,19 @@ DefaultModelScope::DefaultModelScope(std::string_view model) : prev_(g_default_m
 DefaultModelScope::~DefaultModelScope() { g_default_model = prev_; }
 
 std::string_view DefaultModelScope::Current() { return g_default_model; }
+
+std::expected<ChatRequest, Error> ParseInspectionRequest(std::string_view body, bool decode,
+                                                         std::optional<CompletionRequest>& raw,
+                                                         RequestMemory* memory,
+                                                         std::string_view principal_scope) {
+  auto parsed = ParseRequest(body, nullptr, memory, principal_scope, &raw, decode);
+  if (parsed && parsed->stream) return Bad("inspection cannot stream", "stream");
+  if (parsed && raw) {
+    raw->options.model = parsed->model;
+    raw->options.max_tokens = 0;
+  }
+  return parsed;
+}
 
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory,
                                                    std::string_view principal_scope) {

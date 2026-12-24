@@ -42,6 +42,11 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
                                                          std::uint32_t context,
                                                          std::size_t response_bytes,
                                                          RequestMemory* memory = nullptr);
+std::expected<std::string, Error> InspectPrompt(const tokenizer::Tokenizer& tokenizer,
+                                                std::uint32_t context, RequestMemory& memory,
+                                                const CompletionRequest* raw, bool decode,
+                                                std::span<const std::int32_t> ids,
+                                                std::string_view text, bool add_special_tokens);
 std::size_t TextCharacters(std::string_view text);
 
 // No borrowed vocabulary row survives Add. Offset tracks decoded Unicode

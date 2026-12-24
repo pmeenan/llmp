@@ -26,6 +26,7 @@
 
 #include "base/json.h"
 #include "base/surface_versions.h"
+#include "chat/media_intake.h"
 #include "grammar/compiler.h"
 #include "grammar/matcher.h"
 #include "grammar/tokenizer_adapter.h"
@@ -96,6 +97,59 @@ TEST(ResponsesApi, StatelessValidationRejectsStoreAndContinuations) {
     "model": "m", "input": "hello"
   })");
   ASSERT_TRUE(r_ok_omitted.has_value()) << r_ok_omitted.error().message;
+}
+
+TEST(ResponsesApi, ToolImagesRemainAdjacentToResultsAndKeepTheirFitOnReplay) {
+  const auto body = [](std::string_view image, std::string_view tail) {
+    return std::format(
+        R"({{"model":"m","input":[{{"role":"user","content":"look"}},{{"type":"function_call","call_id":"a","name":"read","arguments":"{{}}"}},{{"type":"function_call","call_id":"b","name":"read","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"a","output":[{{"type":"input_text","text":"caption"}},{}]}},{{"type":"function_call_output","call_id":"b","output":"ok"}}{}]}})",
+        image, tail);
+  };
+  const auto image = std::format(
+      R"({{"type":"input_image","image_url":{{"url":"{}","detail":"high"}}}})", kTinyPngDataUri);
+  chat::ValidatedMediaItem first;
+  for (auto tail :
+       {"", R"(,{"role":"assistant","content":"seen"},{"role":"user","content":"again"})"}) {
+    auto parsed = api::ParseResponsesRequest(body(image, tail));
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    ASSERT_GE(parsed->messages.size(), 5U);
+    EXPECT_EQ(parsed->messages[2].role, api::Role::kTool);
+    EXPECT_EQ(parsed->messages[3].role, api::Role::kTool);
+    EXPECT_EQ(parsed->messages[4].role, api::Role::kUser);
+    ASSERT_NE(parsed->messages[4].content.parts(), nullptr);
+    EXPECT_EQ(std::get<chat::ImagePart>(parsed->messages[4].content.parts()->at(0)).detail,
+              chat::ImageDetail::kHigh);
+    chat::Conversation c;
+    for (const auto& m : parsed->messages) {
+      const auto role = m.role == api::Role::kUser        ? chat::Role::kUser
+                        : m.role == api::Role::kAssistant ? chat::Role::kAssistant
+                                                          : chat::Role::kTool;
+      c.messages.push_back({role, m.content, m.reasoning, {}});
+    }
+    auto bounds = chat::DeriveMediaIntakeBounds(1ULL << 30, 8192);
+    auto items = chat::InspectAndValidateChatMedia(c, bounds);
+    ASSERT_TRUE(items) << items.error();
+    ASSERT_EQ(items->size(), 1U);
+    if (*tail == 0) {
+      first = items->front();
+      EXPECT_TRUE(first.latest_turn);
+    } else {
+      EXPECT_FALSE(items->front().latest_turn);
+      EXPECT_EQ(items->front().context,
+                chat::FitMemoKey(first.context, chat::ReplyDigest{}.Text("seen").Finish(),
+                                 first.ordinal, first.digest));
+    }
+    bounds.max_image_bytes = 1;
+    EXPECT_FALSE(chat::InspectAndValidateChatMedia(c, bounds));
+  }
+  for (auto invalid : {R"({"type":"input_image","image_url":"https://example.org/i.png"})",
+                       R"({"type":"input_image","image_url":"data:image/png;base64,!!!"})",
+                       R"({"type":"input_image","detail":"bad","image_url":"AA=="})",
+                       R"({"type":"input_image","text":"ignored"})"}) {
+    auto bad = api::ParseResponsesRequest(body(invalid, ""));
+    ASSERT_FALSE(bad);
+    EXPECT_EQ(bad.error().status, 400);
+  }
 }
 
 TEST(ResponsesApi, ParsesInstructionsToolsImagesAndFunctionHistory) {

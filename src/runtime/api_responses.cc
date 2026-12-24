@@ -575,6 +575,18 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                                         .content = chat::Content(std::string(v.string())),
                                         .reasoning = std::nullopt});
       } else if (v.is_array() && v.size() > 0) {
+        // Keep parallel results adjacent for tool-call association.
+        std::vector<chat::MessagePart> images;
+        const auto flush_images = [&]() -> std::expected<void, Error> {
+          if (images.empty()) return {};
+          if (memory && !charge.Add(*memory, sizeof(Message)))
+            return std::unexpected(MemoryRefusal(*memory, sizeof(Message), "tool result images"));
+          conv_messages.push_back(Message{.role = Role::kUser,
+                                          .content = chat::Content(std::move(images)),
+                                          .reasoning = std::nullopt});
+          images.clear();
+          return {};
+        };
         for (std::size_t i = 0; i < v.size(); ++i) {
           const json::Value item = v.at(i);
           const std::string at = std::format("input[{}]", i);
@@ -585,6 +597,9 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
           if (auto t = item.find("type"); t && !t->is_null()) {
             if (!t->is_string()) return Bad(at + ".type must be a string", "input");
             itype = t->string();
+          }
+          if (itype != "function_call_output") {
+            if (auto flushed = flush_images(); !flushed) return std::unexpected(flushed.error());
           }
           if (itype == "message") {
             auto role_val = item.find("role");
@@ -655,6 +670,24 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
             } else if (output->is_array()) {
               for (std::size_t j = 0; j < output->size(); ++j) {
                 const json::Value p = output->at(j);
+                if (p.is_object()) {
+                  if (auto type = p.find("type"); type) {
+                    const auto where = std::format("{}.output[{}]", at, j);
+                    if (!type->is_string()) return Bad(where + ".type must be a string", "input");
+                    if (type->string() == "input_image") {
+                      if (memory && !charge.Add(*memory, 2 * sizeof(chat::MessagePart)))
+                        return std::unexpected(
+                            MemoryRefusal(*memory, 2 * sizeof(chat::MessagePart), "tool images"));
+                      auto image = ParseInputImage(p, where, memory, charge);
+                      if (!image) return std::unexpected(std::move(image.error()));
+                      images.emplace_back(std::move(*image));
+                      continue;
+                    }
+                    if (type->string() != "input_text" && type->string() != "text" &&
+                        type->string() != "output_text")
+                      return Bad(where + ".type is unsupported", "input");
+                  }
+                }
                 auto pt = p.is_object() ? p.find("text") : std::nullopt;
                 if (!pt || !pt->is_string()) {
                   return Bad(std::format("{}.output[{}] must be a text object", at, j), "input");
@@ -662,7 +695,8 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                 out_text += pt->string();
               }
             } else {
-              return Bad(at + ".output must be a string or an array of text objects", "input");
+              return Bad(at + ".output must be a string or an array of text or image objects",
+                         "input");
             }
             pending_reasoning.reset();
             conv_messages.push_back(Message{
@@ -721,6 +755,7 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                        "unsupported_input_type");
           }
         }
+        if (auto flushed = flush_images(); !flushed) return std::unexpected(flushed.error());
       } else {
         return Bad("input must be a string or a nonempty array of items", "input");
       }

@@ -418,8 +418,9 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   }
   std::vector<std::string> endpoints;
   if (m.chat) {
-    endpoints = {"/v1/chat/completions", "/v1/responses", "/v1/messages",
-                 "/v1/messages/count_tokens", "/v1/completions"};
+    endpoints = {
+        "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
+        "/v1/completions",      "/tokenize",     "/detokenize"};
     if (m.fim) {
       endpoints.emplace_back("/v1/fim/completions");
       endpoints.emplace_back("/infill");
@@ -1329,7 +1330,12 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       R"json("ModelRef":{{"type":"string","default":"default","description":"Model ID, configured alias, or \"default\" (resolves to client.default_model or the first compatible installed model)."}},)json"
       R"json("ModelInfo":{{"type":"object","properties":{{"id":{{"type":"string"}},"object":{{"type":"string"}},"default":{{"type":"boolean"}},"aliases":{{"type":"array","items":{{"type":"string"}}}},"source_repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"max_slots":{{"type":"integer"}},"context_length":{{"type":["integer","null"]}},"capabilities":{{"type":"object"}},"supported_parameters":{{"type":"array","items":{{"type":"string"}}}}}}}},)json"
       R"json("ChatCompletionRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"stream":{{"type":"boolean"}},"max_tokens":{{"type":"integer"}},"temperature":{{"type":"number"}},"top_p":{{"type":"number"}},"tools":{{"type":"array","items":{{"type":"object"}}}},"response_format":{{"type":"object"}}}}}},)json"
-      R"json("ResponsesRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
+      R"json("FunctionCallOutput":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}},"call_id":{{"type":"string"}},"output":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"oneOf":[{{"type":"object","properties":{{"text":{{"type":"string"}},"type":{{"enum":["input_text","text","output_text"]}}}},"required":["text"]}},{{"type":"object","properties":{{"type":{{"const":"input_image"}},"image_url":{{"oneOf":[{{"type":"string"}},{{"type":"object","properties":{{"url":{{"type":"string"}},"detail":{{"enum":["auto","low","high"]}}}},"required":["url"]}}]}},"detail":{{"enum":["auto","low","high"]}}}},"required":["type","image_url"]}}]}}}}]}}}},"required":["type","call_id","output"]}},)json"
+      R"json("TokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"prompt":{{"type":"string"}},"add_special_tokens":{{"type":"boolean"}}}},"required":[],"oneOf":[{{"required":["messages"]}},{{"required":["prompt"]}}]}},)json"
+      R"json("DetokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}}}},"required":["tokens"]}},)json"
+      R"json("TokenizeResult":{{"type":"object","properties":{{"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}},"count":{{"type":"integer"}},"max_model_len":{{"type":"integer"}},"prompt":{{"type":"string"}},"tokenizer":{{"type":"object"}}}},"required":["tokens","count","max_model_len","prompt","tokenizer"]}},)json"
+      R"json("DetokenizeResult":{{"type":"object","properties":{{"prompt":{{"type":"string"}}}},"required":["prompt"]}},)json"
+      R"json("ResponsesRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
       R"json("MessagesRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
       R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
       R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
@@ -1399,6 +1405,16 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
                      sec_clause));
 
   // Inference routes
+  add_op(
+      first, "/tokenize",
+      std::format(
+          R"json({{"post":{{"summary":"Tokenize a prompt"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/TokenizeRequest"}}}}}}}},"responses":{{"200":{{"description":"Tokenize result","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/TokenizeResult"}}}}}}}},"400":{{"description":"Invalid input"}},"404":{{"description":"Unknown model"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/detokenize",
+      std::format(
+          R"json({{"post":{{"summary":"Detokenize a prompt"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/DetokenizeRequest"}}}}}}}},"responses":{{"200":{{"description":"Detokenize result","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/DetokenizeResult"}}}}}}}},"400":{{"description":"Invalid input"}},"404":{{"description":"Unknown model"}}}}}}}})json",
+          sec_clause));
   add_op(first, "/v1/chat/completions",
          std::format(R"json({{"post":{{"summary":"OpenAI Chat Completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ChatCompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion or SSE stream"}},"404":{{"description":"Model not found"}}}}}}}})json",
                      sec_clause));

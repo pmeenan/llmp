@@ -676,6 +676,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     endpoints.push_back("/v1/responses");
     endpoints.push_back("/v1/messages");
     endpoints.push_back("/v1/messages/count_tokens");
+    endpoints.push_back("/tokenize");
+    endpoints.push_back("/detokenize");
     endpoints.push_back("/v1/completions");
     if (model.fim) {
       endpoints.push_back("/v1/fim/completions");
@@ -922,7 +924,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   }
   static constexpr std::array<std::string_view, 4> kProtocols = {"openai", "anthropic",
                                                                  "ollama_discovery", "llmp"};
-  static constexpr std::array<std::string_view, 25> kRoutes = {
+  static constexpr std::array<std::string_view, 27> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -941,6 +943,8 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /v1/completions",
       "POST /v1/messages",
       "POST /v1/messages/count_tokens",
+      "POST /tokenize",
+      "POST /detokenize",
       "POST /v1/responses",
       "POST /v1/embeddings",
       "POST /v1/images/generations",

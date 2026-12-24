@@ -195,6 +195,8 @@ std::expected<Rendered, Error> RenderQwen(const Conversation& c, const Variant& 
         w.Text("\n");
         break;
       case Role::kAssistant: {
+        if (c.continue_assistant && i + 1 == c.messages.size())
+          w.Mark(BoundaryKind::kGenerationPrompt);
         const std::string_view reasoning = PythonStrip(
             m.reasoning_content ? std::string_view(*m.reasoning_content) : std::string_view());
         w.Special(kImStart);
@@ -206,6 +208,12 @@ std::expected<Rendered, Error> RenderQwen(const Conversation& c, const Variant& 
           w.Text("\n");
           w.Special(kThinkEnd);
           w.Text("\n\n");
+        }
+        if (c.continue_assistant && i + 1 == c.messages.size()) {
+          if (!m.content.text() || !m.tool_calls.empty())
+            return Fail(Rule::kInvalid, "expected assistant text", i);
+          w.Text(*m.content.text());
+          return w.Finish();
         }
         w.Text(content);
         for (std::size_t k = 0; k < m.tool_calls.size(); ++k) {

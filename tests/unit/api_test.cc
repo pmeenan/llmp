@@ -279,9 +279,29 @@ TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
                  {"role":"assistant","content":null,"refusal":"no"},
                  {"role":"user","content":"y"}]})"),
               HasSubstr("[messages[0].refusal]"));
-  EXPECT_THAT(ErrorOf(R"({"model":"m","messages":[{"role":"user","content":"a"},
-                                                  {"role":"assistant","content":"b"}]})"),
-              HasSubstr("the last message must be the user's"));
+  auto prefix = api::ParseChatRequest(
+      R"({"model":"m","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]})");
+  ASSERT_TRUE(prefix);
+  EXPECT_TRUE(prefix->continue_assistant);
+}
+
+TEST(ChatRequest, AssistantContinuationRejectsGrammarAndConflictingPromptFlags) {
+  const auto parse = [](std::string_view fields) {
+    return api::ParseChatRequest(
+        std::string(
+            R"({"model":"m","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}],)") +
+        std::string(fields) + "}");
+  };
+  EXPECT_TRUE(parse(R"("continue_final_message":true,"add_generation_prompt":false)"));
+  for (
+      auto fields :
+      {R"("continue_final_message":false)", R"("add_generation_prompt":true)",
+       R"("response_format":{"type":"json_object"})",
+       R"("response_format":{"type":"json_schema","json_schema":{"name":"obj","schema":{"type":"object"}}})"}) {
+    auto result = parse(fields);
+    ASSERT_FALSE(result) << fields;
+    EXPECT_EQ(result.error().status, 400);
+  }
 }
 
 // Unknown fields are ignored and their names (never their values) kept,
@@ -1742,7 +1762,7 @@ TEST(MessagesRequest, HandlesClaudeCodeDefaultFields) {
 }
 
 TEST(MessagesRequest, EnforcesRoleSequenceAndLastMessage) {
-  // Last message assistant is rejected
+  // The model renderer decides whether it can continue the prefix.
   const std::string last_asst = R"({
     "model": "m",
     "max_tokens": 10,
@@ -1751,9 +1771,9 @@ TEST(MessagesRequest, EnforcesRoleSequenceAndLastMessage) {
       {"role": "assistant", "content": "hello"}
     ]
   })";
-  auto err1 = api::ParseMessagesRequest(last_asst);
-  ASSERT_FALSE(err1.has_value());
-  EXPECT_EQ(err1.error().status, 400);
+  auto prefix = api::ParseMessagesRequest(last_asst);
+  ASSERT_TRUE(prefix);
+  EXPECT_TRUE(prefix->continue_assistant);
 
   // User turn with tool_use is rejected
   const std::string user_tool_use = R"({
@@ -3372,6 +3392,41 @@ class FakeBackend final : public api::Backend {
              .embedding = true}};
   }
   std::size_t PendingRegistrations() const override { return pending_registrations.load(); }
+  static std::expected<llmp::chat::Rendered, api::Error> Render(const api::ChatRequest& request) {
+    namespace chat = llmp::chat;
+    chat::Conversation c;
+    c.continue_assistant = request.continue_assistant;
+    c.add_generation_prompt = !c.continue_assistant;
+    for (const auto& m : request.messages)
+      c.messages.push_back({m.role == api::Role::kUser ? chat::Role::kUser : chat::Role::kAssistant,
+                            m.content,
+                            m.reasoning,
+                            {}});
+    auto rendered = request.model == "plain"
+                        ? chat::ChatTemplate::ForText("{{ messages[0].content }}", {})->Render(c)
+                        : chat::RenderGemma3(c);
+    if (!rendered) return api::detail::Bad(std::string(rendered.error().reason), "messages");
+    return std::move(*rendered);
+  }
+  std::expected<std::string, api::Error> InspectTokens(const api::ChatRequest& request,
+                                                       const api::CompletionRequest* raw,
+                                                       bool decode) override {
+    auto spec = LiteralVocabulary(true);
+    for (auto marker : {"<start_of_turn>", "<end_of_turn>"}) {
+      spec.tokens.emplace_back(marker);
+      spec.kinds.push_back(llmp::tokenizer::TokenKind::kControl);
+    }
+    auto tok = llmp::tokenizer::Tokenizer::Create(std::move(spec));
+    rt::RequestMemory inspection_memory(1 << 22);
+    if (raw) return api::InspectPrompt(*tok, 100, inspection_memory, raw, decode, {}, {}, false);
+    auto rendered = Render(request);
+    if (!rendered) return std::unexpected(rendered.error());
+    std::vector<std::int32_t> ids;
+    if (!tok->EncodeMarked(rendered->text, rendered->specials, {}, ids))
+      return api::detail::Bad("encoding failed");
+    return api::InspectPrompt(*tok, 100, inspection_memory, nullptr, false, ids, rendered->text,
+                              request.add_special_tokens);
+  }
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
     // Holds the parse thread (the bodies parsed off it wait behind) while set.
@@ -3393,12 +3448,18 @@ class FakeBackend final : public api::Backend {
   }
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
-    ++chat_calls;
-    const OpenRequest open(*this);
-    if (retention) return CompleteRetained(request, exchange);
     const std::string text = request.messages.back().content.parts() != nullptr
                                  ? std::string("parts")
                                  : request.messages.back().content.text().value_or("");
+    if (request.continue_assistant && text != "remember") {
+      auto rendered = Render(request);
+      if (!rendered) return std::unexpected(rendered.error());
+      if (exchange.Admit(admission)) (void)exchange.Content("continued");
+      return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = true};
+    }
+    ++chat_calls;
+    const OpenRequest open(*this);
+    if (retention) return CompleteRetained(request, exchange);
     if (text == "fail") {
       return std::unexpected(api::Error{.status = 400,
                                         .type = "invalid_request_error",
@@ -4659,6 +4720,113 @@ TEST_F(ServerTest, WaitForRetainsAnObservedTransientCondition) {
   EXPECT_EQ(observations, 1);
 }
 
+std::string RoutedPost(std::string_view path, std::string_view body) {
+  return std::format(
+      "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: "
+      "{}\r\n\r\n{}",
+      path, body.size(), body);
+}
+
+TEST(Inspection, RawAndChatUseInferenceParsingAndLiteralTokenIds) {
+  auto tokenizer = llmp::tokenizer::Tokenizer::Create(LiteralVocabulary(true));
+  ASSERT_TRUE(tokenizer);
+  rt::RequestMemory pool(1 << 22);
+  std::optional<api::CompletionRequest> raw;
+  for (auto special : {"true", "false"}) {
+    auto body =
+        std::format(R"({{"model":"m","prompt":"ü <bos>","add_special_tokens":{}}})", special);
+    auto request = api::ParseInspectionRequest(body, false, raw, &pool);
+    ASSERT_TRUE(request && raw);
+    auto inference = api::ParseCompletionRequest(body, &pool);
+    ASSERT_TRUE(inference);
+    auto expected = api::PrepareLiteralPrompt(*inference, *tokenizer, 100, pool.capacity(), &pool);
+    ASSERT_TRUE(expected);
+    auto result = api::InspectPrompt(*tokenizer, 100, pool, &*raw, false, {}, {}, false);
+    ASSERT_TRUE(result);
+    auto doc = json::Parse(*result);
+    ASSERT_TRUE(doc);
+    auto tokens = In(doc->root(), {"tokens"});
+    ASSERT_EQ(tokens.size(), expected->tokens.size());
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+      EXPECT_EQ(tokens.at(i).int64(), expected->tokens[i]);
+  }
+  constexpr auto chat_body = R"({"model":"m","messages":[{"role":"user","content":"hi"}]})";
+  auto chat_request = api::ParseInspectionRequest(chat_body, false, raw, &pool);
+  ASSERT_TRUE(chat_request && !raw);
+  EXPECT_FALSE(chat_request->continue_assistant);
+  EXPECT_FALSE(chat_request->add_special_tokens);
+  EXPECT_EQ(chat_request->messages.front().content.text(), "hi");
+}
+
+TEST_F(ServerTest, InspectionScreensHostAndBodyBeforeParsing) {
+  for (auto path : {"/tokenize", "/detokenize"}) {
+    EXPECT_THAT(Exchange(std::format("POST {} HTTP/1.1\r\nHost: evil.example\r\nContent-Type: "
+                                     "application/json\r\nContent-Length: 0\r\n\r\n",
+                                     path)),
+                StartsWith("HTTP/1.1 403 "));
+    EXPECT_THAT(Exchange(std::format("POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: "
+                                     "application/json\r\nContent-Length: {}\r\n\r\n",
+                                     path, api::ServerOptions{}.intake.max_body + 1)),
+                StartsWith("HTTP/1.1 413 "));
+  }
+}
+
+TEST_F(ServerTest, InspectionUsesLiteralBosPolicyAndRejectsInvalidTokens) {
+  auto raw = Exchange(RoutedPost("/tokenize", R"({"model":"alpha","prompt":"Hi"})"));
+  ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
+  EXPECT_THAT(raw, HasSubstr(R"("tokens":[256,72,105])"));
+  EXPECT_THAT(raw, HasSubstr(R"("count":3)"));
+  EXPECT_THAT(raw, HasSubstr(R"("max_model_len":100)"));
+  EXPECT_THAT(raw, HasSubstr(R"("bos_token_id":256)"));
+  EXPECT_THAT(Exchange(RoutedPost("/tokenize",
+                                  R"({"model":"alpha","prompt":"Hi","add_special_tokens":false})")),
+              HasSubstr(R"("tokens":[72,105])"));
+  EXPECT_EQ(BodyOf(Exchange(RoutedPost("/detokenize", R"({"model":"alpha","tokens":[72,105]})"))),
+            R"({"prompt":"Hi"})");
+  for (auto tokens : {"[-1]", "[1.2]", "[258]", "[999]", "true"}) {
+    EXPECT_THAT(Exchange(RoutedPost("/detokenize",
+                                    std::format(R"({{"model":"alpha","tokens":{}}})", tokens))),
+                StartsWith("HTTP/1.1 400"));
+  }
+  EXPECT_THAT(Exchange(RoutedPost("/tokenize", R"({"model":"missing","prompt":"abc"})")),
+              StartsWith("HTTP/1.1 404"));
+  EXPECT_THAT(
+      Exchange(RoutedPost("/tokenize", R"({"model":"alpha","prompt":"abc","messages":[]})")),
+      StartsWith("HTTP/1.1 400"));
+}
+
+TEST_F(ServerTest, ChatInspectionAndContinuation) {
+  constexpr auto body =
+      R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"B "}]})";
+  auto raw = Exchange(RoutedPost("/tokenize", body));
+  ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
+  EXPECT_THAT(
+      raw, HasSubstr(
+               R"("prompt":"<bos><start_of_turn>user\na<end_of_turn>\n<start_of_turn>model\nB ")"));
+  EXPECT_THAT(
+      raw,
+      HasSubstr(
+          R"("tokens":[256,259,117,115,101,114,10,97,260,10,259,109,111,100,101,108,10,66,32])"));
+  for (auto path : {"/v1/chat/completions", "/v1/messages"}) {
+    auto good = Exchange(RoutedPost(path, body));
+    EXPECT_THAT(good, StartsWith("HTTP/1.1 200")) << good;
+    EXPECT_THAT(good, HasSubstr("continued"));
+    std::string bad(body);
+    bad.replace(bad.find("alpha"), 5, "plain");
+    auto refused = Exchange(RoutedPost(path, bad));
+    EXPECT_THAT(refused, StartsWith("HTTP/1.1 400")) << refused;
+    EXPECT_THAT(refused, HasSubstr("cannot continue"));
+  }
+}
+
+TEST_F(ServerTest, ResponsesToolImageRequiresVision) {
+  auto raw = Exchange(RoutedPost(
+      "/v1/responses",
+      R"({"model":"plain","input":[{"type":"function_call","name":"read","arguments":"{}","call_id":"a"},{"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]})"));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(raw, HasSubstr("unsupported_content_type"));
+}
+
 TEST_F(ServerTest, AnswersAChatCompletion) {
   const std::string response = Exchange(Post(Chat("Hello world")));
   EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
@@ -4858,6 +5026,47 @@ TEST_F(ServerTest, ImageFitsAreRememberedUnderTheDeliveredReply) {
     EXPECT_NE(backend_.remembered_pool, nullptr);
     backend_.remembered.clear();
   }
+}
+
+TEST_F(ServerTest, AssistantContinuationFitIsRecalledOnFullReplyReplay) {
+  namespace chat = llmp::chat;
+  using llmp::runtime::FitMemo;
+  const auto png = llmp::model::EncodePng(std::vector<std::uint8_t>(3 * 64 * 64), 3, 64, 64);
+  ASSERT_TRUE(png);
+  chat::Conversation c;
+  c.messages.push_back({.role = chat::Role::kUser,
+                        .content = std::vector<chat::MessagePart>{chat::ImagePart{
+                            .media_type = "image/png",
+                            .source = "data:image/png;base64," + api::Base64Encode(*png)}}});
+  c.messages.push_back({.role = chat::Role::kAssistant, .content = "remember"});
+  c.continue_assistant = true;
+  const auto bounds = chat::DeriveMediaIntakeBounds(1ULL << 30, 8192);
+  auto items = chat::InspectAndValidateChatMedia(c, bounds);
+  ASSERT_TRUE(items);
+  ASSERT_EQ(items->size(), 1U);
+  const auto& image = items->front();
+  ASSERT_TRUE(image.latest_turn);
+  const auto body = BodyOf(Exchange(Post(
+      R"({"model":"alpha","messages":[{"role":"user","content":"look"},{"role":"assistant","content":"remember"}]})")));
+  ASSERT_THAT(body, HasSubstr("read"));
+  FitMemo memo;
+  const auto hour = std::chrono::hours(1);
+  {
+    const std::scoped_lock lock(backend_.remembered_mutex);
+    ASSERT_EQ(backend_.remembered.size(), 1U);
+    memo.Remember(
+        chat::FitMemoKey(image.context, backend_.remembered.front(), image.ordinal, image.digest),
+        {.most = 100, .scale = 0.5}, hour, nullptr);
+  }
+  c.continue_assistant = false;
+  c.messages.back().content = std::vector<chat::MessagePart>{
+      chat::TextPart{"rememberHello"}, chat::ToolUsePart{"a", "read", R"({"filePath":"a"})"}};
+  c.messages.push_back({.role = chat::Role::kUser, .content = "again"});
+  auto replay = chat::InspectAndValidateChatMedia(c, bounds);
+  ASSERT_TRUE(replay);
+  ASSERT_EQ(replay->size(), 1U);
+  EXPECT_FALSE(replay->front().latest_turn);
+  EXPECT_TRUE(memo.Recall(replay->front().context, hour));
 }
 
 TEST_F(ServerTest, AStopStringAfterAToolCallStillFinishesWithToolCalls) {
@@ -10863,6 +11072,13 @@ TEST_F(ServerTest, InferenceAuthAndCorsPreflight) {
   options.hosts.AddCorsOrigin("https://console.example");
   Start(options);
 
+  for (auto path : {"/tokenize", "/detokenize"}) {
+    EXPECT_THAT(Exchange(RoutedPost(path, "{}")), StartsWith("HTTP/1.1 401 "));
+    const auto options_request = std::format(
+        "OPTIONS {} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://console.example\r\n\r\n", path);
+    EXPECT_THAT(Exchange(options_request), StartsWith("HTTP/1.1 204 "));
+  }
+
   // Missing API key -> 401 with WWW-Authenticate: Bearer.
   const std::string no_auth = Exchange(Post(Chat("hi")));
   EXPECT_THAT(no_auth, StartsWith("HTTP/1.1 401 "));
@@ -13340,12 +13556,17 @@ TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
   EXPECT_EQ(root.find("openapi")->string(), "3.1.0");
   ASSERT_TRUE(root.find("paths")->is_object());
   const auto paths = *root.find("paths");
+  EXPECT_THAT(oa_body, HasSubstr("FunctionCallOutput"));
+  EXPECT_THAT(oa_body, HasSubstr("input_image"));
+  EXPECT_THAT(oa_body, HasSubstr("add_special_tokens"));
   for (const std::string_view required_path : {
            "/",
            "/llms.txt",
            "/v1/models",
            "/v1/models/{id}",
            "/v1/chat/completions",
+           "/tokenize",
+           "/detokenize",
            "/v1/responses",
            "/v1/messages",
            "/v1/messages/count_tokens",

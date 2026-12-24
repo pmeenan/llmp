@@ -1381,6 +1381,23 @@ std::expected<Rendered, Error> MaybeCloseUnconditionalThink(Rendered out,
 std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversation,
                                                     const std::optional<jinja::CivilTime>& now,
                                                     const std::function<bool()>* cancelled) const {
+  if (conversation.continue_assistant) {
+    // Only renderers with an explicit open-turn path can guarantee the
+    // prefix survives unchanged. Never fall back to a closed Jinja turn.
+    if (!native_ || !native_->supports_continuation || !conversation.template_variables.empty() ||
+        tekken_settings_)
+      return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                   .reason = "template cannot continue an assistant prefix"});
+    if (conversation.messages.empty() || conversation.messages.back().role != Role::kAssistant ||
+        conversation.add_generation_prompt)
+      return std::unexpected(
+          Error{.rule = Rule::kInvalid, .reason = "expected an open assistant turn"});
+    const auto& last = conversation.messages.back();
+    if (!last.tool_calls.empty() ||
+        (last.content.parts() == nullptr && (!last.content.text() || last.content.text()->empty())))
+      return std::unexpected(Error{.rule = Rule::kInvalid,
+                                   .reason = "assistant prefix requires text without tool calls"});
+  }
   const bool extract_gemma_native_calls = (tool_calls() == &GemmaToolCalls());
   if (HasStructuredContent(conversation, extract_gemma_native_calls)) {
     auto projected = ProjectContent(
@@ -1458,8 +1475,8 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
     // A case the native renderer does not implement is the template's to
     // render (or refuse), unless it reached the output bound, which the
     // interpreter shares.
-    if (rendered || rendered.error().rule != Rule::kUnsupported || rendered.error().bound ||
-        !program_) {
+    if (conversation.continue_assistant || rendered ||
+        rendered.error().rule != Rule::kUnsupported || rendered.error().bound || !program_) {
       return rendered;
     }
   }

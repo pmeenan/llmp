@@ -505,6 +505,11 @@ class Backend {
   // its record), and finds its record at Start by CooperativeBackend::
   // Request::arrival.
   virtual void Arrived(const std::shared_ptr<const Arrival>& arrival) { (void)arrival; }
+  virtual std::expected<std::string, Error> InspectTokens(const ChatRequest&,
+                                                          const CompletionRequest*, bool) {
+    return std::unexpected(
+        Error{.status = 501, .message = "token inspection unavailable", .param = {}, .code = {}});
+  }
   virtual std::expected<std::uint32_t, Error> CountTokens(const ChatRequest& request) {
     (void)request;
     return std::unexpected(Error{.status = 501,
@@ -882,6 +887,7 @@ enum class Route : std::uint8_t {
   kCompletion,
   kMessages,
   kCountTokens,
+  kInspect,
   kResponses,
   kSystemOne,
   kImageGeneration,

@@ -950,8 +950,10 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   if (!has_messages || conv_messages.empty()) {
     return Bad("messages is required", "messages");
   }
-  if (conv_messages.back().role != Role::kUser && conv_messages.back().role != Role::kTool) {
-    return Bad("the last message must be the user's or a tool result", "messages");
+  request.continue_assistant = conv_messages.back().role == Role::kAssistant;
+  if (!request.continue_assistant && conv_messages.back().role != Role::kUser &&
+      conv_messages.back().role != Role::kTool) {
+    return Bad("expected a user, tool result or assistant prefix", "messages");
   }
 
   request.messages.reserve((system_texts.empty() ? 0 : 1) + conv_messages.size());
@@ -969,6 +971,9 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
     request.messages.push_back(std::move(cm));
   }
 
+  if (request.continue_assistant && request.structured_output)
+    return Bad("assistant continuation cannot use structured output", "messages",
+               "incompatible_assistant_continuation");
   if (request.structured_output.has_value() && request.stop != nullptr) {
     return Bad("stop_sequences cannot be combined with structured output constraints",
                "stop_sequences", "incompatible_stop_with_structured_output");

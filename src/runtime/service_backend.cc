@@ -897,6 +897,25 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   return result;
 }
 
+std::expected<std::string, api::Error> NodeBackend::InspectTokens(const api::ChatRequest& request,
+                                                                  const api::CompletionRequest* raw,
+                                                                  bool decode) {
+  Served* m = server_.Find(ResolveModelName(request.model));
+  if (!m || !m->llm())
+    return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+  auto& model = static_cast<Llm&>(*m);
+  if (raw)
+    return api::InspectPrompt(model.tokenizer(), model.usable_context(), *memory_, raw, decode, {},
+                              {}, false);
+  DummyExchange dummy;
+  std::string text;
+  auto prompt = PrepareChat(model, request, dummy, *memory_,
+                            config_.client.mid_conversation_system_policy, &text);
+  if (!prompt) return std::unexpected(std::move(prompt.error()));
+  return api::InspectPrompt(model.tokenizer(), model.usable_context(), *memory_, nullptr, false,
+                            prompt->tokens(), text, request.add_special_tokens);
+}
+
 std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::ChatRequest& request) {
   // Thread-safety contract: `CountTokens` may run on the parse worker thread
   // concurrently with driver-thread model execution. `server_.Find()` inspects

@@ -915,8 +915,14 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         continue;
       }
       for (std::size_t i = 0; i < rendered->specials.size(); ++i) {
-        if (rendered->specials[i].offset == boundary.offset && span_tokens[i] < ids.size()) {
-          *stable_boundary = static_cast<std::uint32_t>(span_tokens[i]);
+        // Gemma can continue directly after a tool response with no new header.
+        // EncodeMarked emits exactly one token for each marked special.
+        const auto& special = rendered->specials[i];
+        const bool after =
+            conversation.continue_assistant && special.offset + special.length == boundary.offset;
+        const auto token = span_tokens[i] + (after ? 1U : 0U);
+        if ((special.offset == boundary.offset || after) && token < ids.size()) {
+          *stable_boundary = static_cast<std::uint32_t>(token);
           break;
         }
       }
@@ -1030,6 +1036,7 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
       }
     }
   }
+  if (options.rendered_prompt) *options.rendered_prompt = std::move(rendered->text);
   return ids;
 }
 

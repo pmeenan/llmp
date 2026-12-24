@@ -44,6 +44,62 @@ std::string TokenBytes(const tokenizer::Tokenizer& tokenizer, std::int32_t id) {
 
 }  // namespace
 
+std::expected<std::string, Error> InspectPrompt(const tokenizer::Tokenizer& tokenizer,
+                                                std::uint32_t context, RequestMemory& memory,
+                                                const CompletionRequest* raw, bool decode,
+                                                std::span<const std::int32_t> ids,
+                                                std::string_view text, bool add_special_tokens) {
+  MemoryCharge charge;
+  if (decode) {
+    if (!raw || raw->token_ids.size() > context)
+      return detail::Bad("expected tokens within the model context", "tokens");
+    std::uint64_t bytes = 0;
+    for (auto id : raw->token_ids) {
+      if (id < 0 || std::cmp_greater_equal(id, tokenizer.size()) ||
+          tokenizer.Kind(id) == tokenizer::TokenKind::kUnused)
+        return detail::Bad("token outside the model vocabulary", "tokens");
+      bytes += tokenizer.Piece(id, {.control_tokens = true}).size();
+    }
+    const auto need = 16 * bytes + 64;
+    if (!charge.Add(memory, need))
+      return std::unexpected(MemoryRefusal(memory, need, "detokenizing"));
+    std::string decoded;
+    if (!tokenizer.Decode(raw->token_ids, {.control_tokens = true, .remove_space_prefix = true},
+                          decoded))
+      return detail::Bad("invalid token sequence", "tokens");
+    return std::format(R"({{"prompt":{}}})",
+                       detail::Quoted(tokenizer::unicode::ReplaceInvalidUtf8(decoded)));
+  }
+  LiteralPrompt literal;
+  if (raw) {
+    auto prepared = PrepareLiteralPrompt(*raw, tokenizer, context, memory.capacity(), &memory);
+    if (!prepared) return std::unexpected(std::move(prepared.error()));
+    literal = std::move(*prepared);
+    ids = literal.tokens;
+    text = *raw->prompt;
+  }
+  const auto bos = tokenizer.bos();
+  const bool prepend = !raw && add_special_tokens && tokenizer.adds_bos() && bos &&
+                       (ids.empty() || ids.front() != *bos);
+  const auto count = ids.size() + static_cast<std::size_t>(prepend);
+  if (count > context) return detail::Bad("prompt exceeds context", "messages");
+  const auto need = 512 + 32 * count + 16 * text.size();
+  if (!charge.Add(memory, need))
+    return std::unexpected(MemoryRefusal(memory, need, "serializing tokens"));
+  const auto optional_id = [](auto id) { return id ? std::to_string(*id) : std::string("null"); };
+  std::string out = std::format(
+      R"({{"count":{},"max_model_len":{},"tokenizer":{{"vocab_size":{},"bos_token_id":{},"eos_token_id":{},"add_bos_token":{}}},"prompt":{},"tokens":[)",
+      count, context, tokenizer.size(), optional_id(bos), optional_id(tokenizer.eos()),
+      tokenizer.adds_bos(), detail::Quoted(text));
+  if (prepend) out += std::to_string(*bos);
+  for (auto id : ids) {
+    if (out.back() != '[') out += ',';
+    out += std::to_string(id);
+  }
+  out += "]}";
+  return out;
+}
+
 std::size_t TextCharacters(std::string_view text) {
   return static_cast<std::size_t>(
       std::ranges::count_if(text, [](unsigned char c) { return (c & 0xC0U) != 0x80U; }));

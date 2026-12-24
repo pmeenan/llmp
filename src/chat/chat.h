@@ -308,6 +308,7 @@ struct Conversation {
   std::vector<Message> messages;
   std::vector<base::json::Value> tools;  // each as the client sent it
   bool add_generation_prompt = true;
+  bool continue_assistant = false;  // Leave the final assistant text open, preserving whitespace.
   // Template options; absent means the template's own default.
   std::optional<bool> enable_thinking;
   std::optional<std::string> reasoning_effort;
@@ -456,6 +457,7 @@ struct Template {
   bool tool_association_name_only = false;
   std::expected<Rendered, Error> (*render_with_now)(
       const Conversation& conversation, const std::optional<jinja::CivilTime>& now) = nullptr;
+  bool supports_continuation = false;
 };
 
 // The native renderer for a template hash, or nullptr.

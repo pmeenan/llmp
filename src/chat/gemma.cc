@@ -757,6 +757,9 @@ std::expected<Rendered, Error> RenderGemma4Variant(const Conversation& c,
     }
     prev = Prev::kNone;
     const bool model = m.role == Role::kAssistant;
+    const bool continuing =
+        c.continue_assistant && i + 1 == messages.size() && m.role == Role::kAssistant;
+    if (continuing) w.Mark(BoundaryKind::kGenerationPrompt);
     if (!(model && prev_non_tool == Role::kAssistant)) {
       w.Special(kTurn);
       w.Text(model ? std::string_view("model") : RoleName(m.role));
@@ -848,6 +851,17 @@ std::expected<Rendered, Error> RenderGemma4Variant(const Conversation& c,
         prev = Prev::kToolResponse;
       }
     }
+    if (continuing) {
+      if (!m.content.text() || !m.tool_calls.empty())
+        return Fail(Rule::kInvalid, "expected assistant text", i);
+      if (!thinking && variant.empty_thought && !m.reasoning_content) {
+        w.Special(kChannel);
+        w.Text("thought\n");
+        w.Special(kChannelEnd);
+      }
+      w.Text(*m.content.text());
+      return w.Finish();
+    }
     std::string content;
     if (m.content.text()) {
       content =
@@ -926,6 +940,9 @@ std::expected<Rendered, Error> RenderGemma3(const Conversation& c) {
     if ((m.role == Role::kUser) != (index % 2 == 0)) {
       return Fail(Rule::kInvalid, "roles do not alternate user/assistant", i);
     }
+    const bool continuing =
+        c.continue_assistant && i + 1 == messages.size() && m.role == Role::kAssistant;
+    if (continuing) w.Mark(BoundaryKind::kGenerationPrompt);
     w.Special(kStartOfTurn);
     w.Text(m.role == Role::kAssistant ? std::string_view("model") : RoleName(m.role));
     w.Text("\n");
@@ -935,6 +952,12 @@ std::expected<Rendered, Error> RenderGemma3(const Conversation& c) {
     }
     if (!m.content.text()) {
       return Fail(Rule::kInvalid, "a message without content", i);
+    }
+    if (continuing) {
+      if (!m.content.text() || !m.tool_calls.empty())
+        return Fail(Rule::kInvalid, "expected assistant text", i);
+      w.Text(*m.content.text());
+      return w.Finish();
     }
     w.Text(PythonStrip(*m.content.text()));
     w.Special(kEndOfTurn);

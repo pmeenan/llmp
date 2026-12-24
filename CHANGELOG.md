@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds Responses tool-result images, assistant text continuation
+on native Qwen 3.8 and Gemma 3/4 chat templates, and prompt inspection via
+`POST /tokenize` and `POST /detokenize`.
+
 Model settings now list the requested device placement and whether it came
 from configuration or the automatic default.
 

@@ -184,7 +184,9 @@ struct StructuredOutputSpec {
 
 struct ChatRequest {
   std::string model;
-  std::vector<Message> messages;  // at least one, the last the user's
+  std::vector<Message> messages;  // chat history
+  bool continue_assistant = false;
+  bool add_special_tokens = false;  // /tokenize chat only
   std::optional<std::uint32_t> max_tokens;
   std::shared_ptr<const ToolOptions> tools = nullptr;
   // Each as sent; one not sent takes the model's default (Sampling).
@@ -435,6 +437,10 @@ class DefaultModelScope {
 // request it builds) and the stop matcher's building are charged to it
 // while they last, and a request that cannot fit is refused (413 past the
 // whole pool, else 503) before the work.
+std::expected<ChatRequest, Error> ParseInspectionRequest(std::string_view body, bool decode,
+                                                         std::optional<CompletionRequest>& raw,
+                                                         RequestMemory* memory,
+                                                         std::string_view principal_scope = {});
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body,
                                                    RequestMemory* memory = nullptr,
                                                    std::string_view principal_scope = {});

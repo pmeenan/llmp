@@ -530,6 +530,7 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
     case Route::kCompletion:
     case Route::kMessages:
     case Route::kCountTokens:
+    case Route::kInspect:
     case Route::kResponses:
     case Route::kGeminiGenerate:
     case Route::kGeminiGenerateImage:
@@ -565,6 +566,7 @@ std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route r
     case Route::kCompletion:
     case Route::kMessages:
     case Route::kCountTokens:
+    case Route::kInspect:
     case Route::kResponses:
     case Route::kGeminiGenerate:
     case Route::kGeminiGenerateImage:
@@ -2276,7 +2278,8 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       }
     }
   }
-  if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
+  if (request.path != "/tokenize" && request.path != "/detokenize" &&
+      request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
       request.path != "/v1/fim/completions" && request.path != "/infill" &&
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
       request.path != "/v1/responses" && request.path != "/v1/systemone" &&
@@ -2284,12 +2287,13 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
       request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
       request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
-    return refuse(Refusal(404,
-                          "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions, /v1/messages, /v1/responses, /v1/systemone, "
-                          "/v1/embeddings, /v1/images/generations, "
-                          "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
-                          "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
+    return refuse(Refusal(
+        404,
+        "no such route; this runtime serves /v1/chat/completions, "
+        "/tokenize, /detokenize, /v1/completions, /v1/messages, /v1/responses, /v1/systemone, "
+        "/v1/embeddings, /v1/images/generations, "
+        "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
+        "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
@@ -3184,6 +3188,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->connection = c.id;
   parse->channel = channel;
   parse->route = route;
+  parse->decode = request.path == "/detokenize";
   if (route == Route::kInfill) {
     for (const auto& m : models_) {
       if (m.chat && m.fim) {
@@ -3299,7 +3304,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // the request memory cannot take now, which waits there for it.
   // Route::kCountTokens always runs on the parse thread so tokenization
   // never blocks the HTTP I/O event loop.
-  if (route != Route::kCountTokens && route != Route::kGeminiCountTokens && !may_hold_pdf &&
+  if (route != Route::kInspect && route != Route::kCountTokens &&
+      route != Route::kGeminiCountTokens && !may_hold_pdf &&
       parse->body.size() < kParseOffThreadBytes && parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
     return;
@@ -3386,7 +3392,9 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
   std::deque<std::unique_ptr<Parse>> waiting;
   std::uint64_t seen = memory_->epoch();
   const auto run_count_tokens = [this, &parse_pulse](Parse& p) {
-    if ((p.route != Route::kCountTokens && p.route != Route::kGeminiCountTokens) || !p.parsed) {
+    if ((p.route != Route::kInspect && p.route != Route::kCountTokens &&
+         p.route != Route::kGeminiCountTokens) ||
+        !p.parsed) {
       return;
     }
     bool gone = false;
@@ -3421,12 +3429,19 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
     for (const Message& m : p.parsed->messages) {
       text += m.content.PayloadBytes() + (m.reasoning ? m.reasoning->size() : 0);
     }
-    if (model->render_bytes != 0 && text > model->render_bytes) {
+    if (p.literal && p.literal->prompt) text += p.literal->prompt->size();
+    if ((model->render_bytes != 0 && text > model->render_bytes) ||
+        (p.literal && model->context != 0 && p.literal->token_ids.size() > model->context)) {
       return;
     }
     p.count_tokens_started = Clock::now();
     parse_pulse.Clear();
     parse_pulse.Beat();
+    if (p.route == Route::kInspect) {
+      p.inspection = backend_.InspectTokens(*p.parsed, p.literal ? &*p.literal : nullptr, p.decode);
+      if (*p.inspection) p.inspection_charge.Force(*memory_, (**p.inspection).capacity());
+      return;
+    }
     p.count_tokens_result = backend_.CountTokens(*p.parsed);
   };
   const auto hand_back = [this](std::unique_ptr<Parse> parse) {
@@ -3709,6 +3724,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     return;
   }
   if (route == Route::kChatImage || route == Route::kGeminiGenerateImage) {
+    if (parsed->continue_assistant) {
+      Refuse(c, Refusal(400, "image generation cannot continue assistant text",
+                        "unsupported_content_type"));
+      return;
+    }
     // An image-generation model reads only the last user text prompt; media
     // parts cannot be honored, so they are refused before anything runs.
     for (const Message& m : parsed->messages) {
@@ -3851,17 +3871,32 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       const auto started = parse.count_tokens_started != Clock::time_point{}
                                ? parse.count_tokens_started
                                : Clock::now();
-      auto tokens =
-          parse.count_tokens_result ? *parse.count_tokens_result : backend_.CountTokens(*parsed);
-      if (!tokens) {
-        Refuse(c, tokens.error());
-        return;
+      std::string body;
+      std::string detail = "(token inspection)";
+      if (route == Route::kInspect) {
+        if (!parse.inspection) {
+          Refuse(c, Refusal(503, "inspection unavailable", "server_busy"));
+          return;
+        }
+        if (!*parse.inspection) {
+          Refuse(c, parse.inspection->error());
+          return;
+        }
+        body = std::move(**parse.inspection);
+      } else {
+        auto tokens =
+            parse.count_tokens_result ? *parse.count_tokens_result : backend_.CountTokens(*parsed);
+        if (!tokens) {
+          Refuse(c, tokens.error());
+          return;
+        }
+        detail = std::format("(count_tokens), {} tokens", *tokens);
+        body = route == Route::kGeminiCountTokens
+                   ? GeminiCountTokensJson(*tokens)
+                   : std::format(R"({{"input_tokens":{}}})", *tokens);
       }
-      std::string body = route == Route::kGeminiCountTokens
-                             ? GeminiCountTokensJson(*tokens)
-                             : std::format(R"({{"input_tokens":{}}})", *tokens);
-      MemoryCharge resp_charge;
-      if (memory_ != nullptr) {
+      MemoryCharge resp_charge = std::move(parse.inspection_charge);
+      if (memory_ != nullptr && route != Route::kInspect) {
         resp_charge.Force(*memory_, body.capacity());
       }
       {
@@ -3871,8 +3906,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         channel->response = std::move(resp_charge);
         channel->PutEnd();
       }
-      Log(std::format("request {}: {} 200 (count_tokens), {} tokens, {:.3f} s", channel->id,
-                      parsed->model, *tokens, server_detail::Seconds(Clock::now() - started)));
+      Log(std::format("request {}: {} 200 {}, {:.3f} s", channel->id, parsed->model, detail,
+                      server_detail::Seconds(Clock::now() - started)));
       Flush(c);
       return;
     }
@@ -3949,6 +3984,17 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.channel = channel;
         pending.route = route;
         pending.request = std::move(*parsed);
+        // Seed exactly once, before any stream yields or resumes.
+        if (pending.request.continue_assistant) {
+          const auto& prefix = pending.request.messages.back().content;
+          if (const auto* parts = prefix.parts()) {
+            for (const auto& part : *parts)
+              if (const auto* piece = std::get_if<chat::TextPart>(&part))
+                pending.reply.Text(piece->text);
+          } else if (prefix.text()) {
+            pending.reply.Text(*prefix.text());
+          }
+        }
         pending.literal = std::move(literal);
         pending.systemone = std::move(systemone);
         pending.embedding = std::move(embedding);

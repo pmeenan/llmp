@@ -89,6 +89,7 @@ llmpalooza requirements informed by the linked protocol references.
 | `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs, image-only PDFs on a model without images, and `file_id` refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
 | `POST /v1/responses` | Text input/history, instructions, function calls/results, JSON responses and SSE streaming; stateless full-history operation. `input_image` parts for models validated for images (D-101). |
 | `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Text/system content blocks, plain-text `document` blocks (DocIn-1: `text`, `base64` and `content` sources, framed as text; DocIn-2b: a `base64` `application/pdf` source, one framed `<document>` per page with text and, for a model that takes images, each page's drawing as an image after it (DocIn-2c; encrypted PDFs, image-only PDFs on a model without images and `url`/`file` sources refuse with `400`), tools/results, JSON responses and SSE streaming. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
+| `POST /tokenize`, `POST /detokenize` | Inspect chat or literal prompts and decode token IDs using the selected model. |
 | `POST /v1/messages/count_tokens` | From M3.5, with Messages. Count supported input using the selected model's actual tokenizer and prompt rendering, including system/tool overhead. No decode or weight residency is needed. Counts describe the local model, not Claude tokenization. |
 | Gemini API: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` | Added by D-101 for Gemini CLI and the google-genai SDKs. Text and tool turns, image `inlineData` in and out. Gemini CLI requires HTTPS off loopback. |
 | Fill-in-the-middle: `suffix` on `POST /v1/completions`, `POST /v1/fim/completions`, `POST /infill` | Added by D-101 for code-completion clients (Continue, Tabby, Twinny, llama.vscode, Zed). Only on models whose tokenizers carry FIM tokens; others refuse explicitly. |
@@ -123,6 +124,28 @@ travels in an extension header (D-045).
   OpenCode's `experimental.image_generate` integration targets
   `POST /v1/images/generations` (live client verification tracked in M3.11
   Step 7).
+
+### Prompt inspection and assistant continuation
+
+`POST /tokenize` takes a model and either a string `prompt` or Chat Completions
+`messages`. It returns the prompt bytes as a JSON string, `tokens`, `count`,
+`max_model_len` and `tokenizer` metadata (vocabulary size, BOS and EOS IDs,
+and BOS policy). Literal prompts use Completions encoding. Chat prompts use
+the inference renderer, including its marked control tokens and media fits.
+`add_special_tokens` defaults to true for literal prompts and false for chat.
+When enabled it applies the tokenizer's automatic BOS policy once.
+`POST /detokenize` takes `tokens` and returns `prompt`, including control
+tokens. Tokenizer normalization can change the original spelling.
+
+Chat Completions and Messages continue a final assistant text prefix on
+native Qwen 3.8 and Gemma 3/4 templates. The renderer preserves whitespace
+and leaves the turn open. Clients receive only the generated continuation.
+Qwen renders the prefix after a closed thinking block (empty when no
+reasoning is supplied), so generation continues in answer text. Chat
+Completions accepts explicit `continue_final_message` and
+`add_generation_prompt` only when they agree with the final role.
+Continuation with structured output or grammar constraints returns 400,
+as do templates without an open-turn renderer, including interpreter fallbacks.
 
 ### Chat Completions
 
@@ -167,6 +190,11 @@ entries override by name; the literal completions route refuses the field.
 See the [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
 
 ### Responses
+
+A `function_call_output.output` array accepts `input_text` and `input_image`.
+Images follow the group of parallel tool results in order. They use the
+same inline image validation, `detail`, context fitting and replay keys as
+user images. Remote URLs and images on text-only models are refused.
 
 Keep output item IDs distinct from `call_id`; associate each
 `function_call_output` with its call. Support function definitions and choices

@@ -191,7 +191,8 @@ api::Error ContextExceeded(std::uint32_t usable);
 std::expected<ChatPrompt, api::Error> PrepareChat(
     Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
     config::MidConversationSystemPolicy mid_conversation_system_policy =
-        config::MidConversationSystemPolicy::kRewrite);
+        config::MidConversationSystemPolicy::kRewrite,
+    std::string* rendered_prompt = nullptr);
 
 // The exact scalar chat decoder and reasoning-boundary rules, with stable
 // ownership so an options callback can borrow it across completed units.

@@ -354,6 +354,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<api::Completion, api::Error> Complete(const api::CompletionRequest& request,
                                                       api::Exchange& exchange) override;
 
+  std::expected<std::string, api::Error> InspectTokens(const api::ChatRequest&,
+                                                       const api::CompletionRequest*,
+                                                       bool) override;
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override;
 
   // Closes a lineage handle in the node's retention entries (D-148).

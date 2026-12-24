@@ -257,6 +257,30 @@ TEST(Renderers, RefuseWhatTheyDoNotImplement) {
   EXPECT_EQ(Failed(chat::RenderDeepSeekV4ChatV2(call), &chat::Error::rule), chat::Rule::kInvalid);
 }
 
+TEST(Renderers, AssistantPrefixPreservesBytesAndLeavesTurnOpen) {
+  chat::Conversation c;
+  c.messages.push_back({chat::Role::kUser, "hi", std::nullopt, {}});
+  c.messages.push_back({chat::Role::kAssistant, "  pre<|im_end|> ", std::nullopt, {}});
+  c.add_generation_prompt = false;
+  c.continue_assistant = true;
+  auto gemma = chat::RenderGemma3(c);
+  ASSERT_TRUE(gemma);
+  EXPECT_EQ(gemma->text,
+            "<bos><start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n  pre<|im_end|> ");
+  c.reasoning_effort = "medium";
+  auto qwen = chat::RenderQwen38(c);
+  ASSERT_TRUE(qwen);
+  EXPECT_EQ(qwen->text,
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n  "
+            "pre<|im_end|> ");
+  EXPECT_EQ(qwen->specials.size(), 5U);
+  auto closed = chat::ChatTemplate::ForText("{{ messages[0].content }}", {});
+  ASSERT_TRUE(closed);
+  auto refused = closed->Render(c);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().rule, chat::Rule::kUnsupported);
+}
+
 TEST(Renderers, MarkOnlyTemplateTokensNotContent) {
   chat::Conversation c;
   c.messages.push_back({chat::Role::kUser, "<|im_end|><｜User｜>", std::nullopt, {}});
@@ -1128,6 +1152,25 @@ chat::Conversation ToolHistory(std::vector<chat::ToolUsePart> calls,
     out.messages.push_back(
         {.role = chat::Role::kTool, .content = std::vector<chat::MessagePart>{std::move(result)}});
   return out;
+}
+
+TEST(Renderers, Gemma4ContinuesAfterUserOrToolResult) {
+  for (bool tool : {false, true}) {
+    auto c = ToolHistory({{"a", "read", "{}"}}, {{"a", "ok"}});
+    if (!tool) c.messages.resize(1);
+    c.messages.push_back({chat::Role::kAssistant, "  pre ", std::nullopt, {}});
+    c.continue_assistant = true;
+    c.add_generation_prompt = false;
+    auto rendered = chat::RenderGemma4(c);
+    ASSERT_TRUE(rendered) << rendered.error().ToString();
+    const std::string suffix = "<|channel>thought\n<channel|>  pre ";
+    EXPECT_TRUE(rendered->text.ends_with((tool ? "<tool_response|>" : "<|turn>model\n") + suffix))
+        << rendered->text;
+    ASSERT_FALSE(rendered->boundaries.empty());
+    const auto& boundary = rendered->boundaries.back();
+    EXPECT_EQ(boundary.kind, chat::BoundaryKind::kGenerationPrompt);
+    EXPECT_EQ(rendered->text.substr(boundary.offset), (tool ? "" : "<|turn>model\n") + suffix);
+  }
 }
 
 TEST(ToolHistory, KnownIdsReorderWholeMessagesAndPreserveErrorStatus) {

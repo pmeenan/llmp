@@ -2332,6 +2332,22 @@ class LlmTools : public LlmScores {
   }
 };
 
+TEST_F(LlmTools, AssistantContinuationHasStableBoundary) {
+  QwenChat();
+  llmp::chat::Conversation conversation;
+  conversation.messages = {{llmp::chat::Role::kUser, "hello", std::nullopt, {}},
+                           {llmp::chat::Role::kAssistant, "prefix", std::nullopt, {}}};
+  conversation.continue_assistant = true;
+  conversation.add_generation_prompt = false;
+  conversation.max_render_bytes = llm_->render_bytes();
+  std::uint32_t stable_boundary = 0;
+  auto ids =
+      llm_->RenderChat(conversation, &stable_boundary, {.max_tokens = llm_->usable_context()});
+  ASSERT_TRUE(ids) << ids.error();
+  EXPECT_GT(stable_boundary, 0U);
+  EXPECT_LT(stable_boundary, ids->size());
+}
+
 TEST_F(LlmTools, DevicePromptTokenRejectsChangedOutputConsumers) {
   auto constraint = Constraint();
   for (unsigned mode = 0; mode < 4; ++mode) {

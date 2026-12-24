@@ -246,7 +246,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 21> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 22> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -286,6 +286,15 @@ inline constexpr std::array<RouteDescriptor, 21> kRouteDescriptors = {{
     {.route = Route::kCountTokens,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kMessages,
+     .cooperative = false,
+     .needs_dispatcher_slot = false,
+     .requires_text_model = true,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kInspect,
+     .id_prefix = "chatcmpl-",
+     .stream_route = StreamRoute::kChatCompletions,
      .cooperative = false,
      .needs_dispatcher_slot = false,
      .requires_text_model = true,
@@ -455,6 +464,7 @@ constexpr const RouteDescriptor& DescribeRoute(Route route) {
 }
 
 inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
+  if (path == "/tokenize" || path == "/detokenize") return Route::kInspect;
   if (path == "/v1/chat/completions") return Route::kChat;
   if (path == "/v1/completions") return Route::kCompletion;
   if (path == "/v1/fim/completions") return Route::kFimCompletions;
@@ -920,6 +930,9 @@ struct Server::Parse {
   std::optional<AudioTranscriptionRequest> audio_transcription;
   std::optional<VideoJobRequest> video_job;
   std::optional<std::expected<std::uint32_t, Error>> count_tokens_result;
+  bool decode = false;
+  std::optional<std::expected<std::string, Error>> inspection;
+  MemoryCharge inspection_charge;
   Clock::time_point count_tokens_started;
   MemoryCharge request_charge;  // the parsed request's bytes
   SpeechInflightGuard speech_inflight;
@@ -1032,6 +1045,9 @@ struct Server::Parse {
         }
         break;
       }
+      case Route::kInspect:
+        parsed = ParseInspectionRequest(body, decode, literal, &memory, principal_scope);
+        break;
       case Route::kCompletion: {
         auto raw = ParseCompletionRequest(body, &memory);
         if (raw) {

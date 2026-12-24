@@ -625,6 +625,7 @@ struct ChatRenderOptions {
   // A vision model's images (Conversation::media): each image's first row
   // in the rendered tokens, in conversation order.
   std::vector<std::uint32_t>* media = nullptr;
+  std::string* rendered_prompt = nullptr;  // /tokenize, before tokenization normalization
 };
 enum class ChatRenderFailure : std::uint8_t { kOther, kTooLong, kCancelled, kMemory };
 
