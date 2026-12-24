@@ -420,9 +420,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<std::string, api::Error> Diagnose(
       std::string_view query, std::string_view body,
       std::span<const ModelPriority> priorities) override;
-  std::expected<std::string, api::Error> DiagnoseScoped(
-      std::string_view query, std::string_view body, std::span<const ModelPriority> priorities,
-      std::string_view principal_scope) override;
+  std::expected<std::string, api::Error> DiagnoseScoped(std::string_view query,
+                                                        std::string_view body,
+                                                        std::span<const ModelPriority> priorities,
+                                                        std::string_view principal_scope) override;
   // Explicit warm jobs (D-041, M6 W2; warm_jobs.h): their routes are
   // Diagnose's; the idle driver steps them (Server::Warm).
   std::optional<std::chrono::milliseconds> WarmDue() override;
@@ -494,6 +495,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   Status CheckCohort(std::span<api::CooperativeBackend::Work* const> work) const;
 
+  bool PairLost();
+  bool PairRefused(const std::string& reason);
   Status SelectCohort();
 
   // BP-19: coordinates in-flight shared-prefix leaders/followers inside
@@ -707,6 +710,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void PutSelection(Selection&& selection);
   struct Lane {
     Llm* model = nullptr;
+    std::uint16_t pair_session = 0;
     Selection selected{};         // its unit while overlapped lanes are selected
     double expected_seconds = 0;  // that unit's (NextUnit): the slowest runs outermost
     std::array<ChatWork*, Llm::kMaxBranches> cohort{};

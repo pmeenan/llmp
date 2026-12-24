@@ -178,8 +178,14 @@ struct ComponentHold {
   std::array<base::Sha256Digest, spec::kMaxStages> numerical_semantics{};
   std::vector<spec::Source> sources;  // by artifact: the target's, the drafter's
   std::vector<std::span<const components::BoundTensor>> tables;
-  std::vector<model::StateLayoutDerived> layouts;  // by stage
-  std::vector<model::Batching> batching;           // canonical component limits, by stage
+  std::vector<model::StateLayoutDerived> layouts;  // whole graph, by stage
+  std::map<std::size_t, model::StateLayoutDerived> local_layouts;
+  std::map<std::size_t, planner::Pipeline> pipelines;
+  const model::StateLayoutDerived& ResidentLayout(std::size_t stage) const {
+    auto it = local_layouts.find(stage);
+    return it == local_layouts.end() ? layouts.at(stage) : it->second;
+  }
+  std::vector<model::Batching> batching;  // canonical component limits, by stage
   std::vector<const model::StateLayoutDerived*> stages;
   std::vector<spec::SourceValue> drafter_values;
   std::shared_ptr<const std::vector<std::int32_t>> draft_head_ids;
@@ -213,6 +219,37 @@ Status PrepareComponentState(ComponentHold& hold, std::uint32_t context, std::ui
     if (!layout) return Error(layout.error());
     auto batching = components::StageBatching(hold.spec, stage);
     if (!batching) return Error(batching.error());
+    const auto& source =
+        hold.spec.stages[stage].artifact == 0 ? hold.prepared->target : hold.prepared->drafter;
+    if (source && source->partition()) {
+      const auto& partition = source->partition();
+      auto instances = components::InstancesOf(hold.spec, stage);
+      if (!instances) return Error(instances.error());
+      planner::Pipeline pipeline{.stages = {{0, 1}}, .first_layer = {0}};
+      // A stored PP cut is encoded by the component device lists. Infer
+      // the boundary, then validate every choice against the rebuilt plan.
+      for (std::uint32_t layer = 1; layer < instances->layers.size(); ++layer) {
+        const auto& row = instances->layers[layer];
+        if (row.empty()) continue;
+        auto found = std::ranges::find(partition->choices, row.front().index,
+                                       &ja::PartitionChoiceRecord::component);
+        if (found != partition->choices.end() && found->devices.size() == 1 &&
+            found->devices.front() == 1) {
+          pipeline = {.stages = {{0}, {1}}, .first_layer = {0, layer}};
+          break;
+        }
+      }
+      if (pipeline.stages.size() == 2) {
+        const auto& whole = *layout;
+        const auto cut = pipeline.first_layer.back();
+        auto local = components::StageLayout(hold.spec, stage, whole.context, whole.max_rows,
+                                             whole.span_rows, partition->rank ? cut : 0U,
+                                             partition->rank ? UINT32_MAX : cut);
+        if (!local) return Error(local.error());
+        hold.local_layouts.insert_or_assign(stage, std::move(*local));
+      }
+      hold.pipelines.emplace(stage, std::move(pipeline));
+    }
     hold.layouts.push_back(std::move(*layout));
     hold.batching.push_back(*batching);
   }
@@ -531,12 +568,13 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
       if (!model) return Error(model.error());
       // Reconstruct the entire assignment under one tie policy. Explicit
       // topologies and earlier imports can retain expert-first ties.
+      const auto& pipeline = hold.pipelines.at(stage);
       const auto reconstruct = [&](bool prefer_columns) {
         return planner::AssignPipeline(*model,
                                        {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
                                         .links = {{1, 0, 25e9, 2e-6}},
                                         .prefer_columns = prefer_columns},
-                                       {}, {.stages = {{0, 1}}, .first_layer = {0}});
+                                       {}, pipeline);
       };
       const auto matches = [&](const planner::Assignment& plan) {
         std::size_t count = plan.embedding.has_value() + plan.side.size() +
@@ -806,7 +844,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     const ComponentBuildOptions& options,
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& metadata, PreparedServing built) {
   auto* held = built.hold.get();
-  const auto& target = held->layouts.front();
+  const auto& target = held->ResidentLayout(0);
   const auto slots = built.policy.owners();
   const auto read_align = built.policy.read_align();
   const auto chunk = target.max_rows;
@@ -852,7 +890,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   parts.config.automatic_capture_phases &= ~(1U << static_cast<unsigned>(planner::Phase::kPrefill));
   if (speculate) {
     parts.config.slots.stages.push_back(
-        {.name = built.hold->spec.stages.at(1).name, .layout = built.hold->layouts.at(1)});
+        {.name = built.hold->spec.stages.at(1).name, .layout = built.hold->ResidentLayout(1)});
     if (!held->prepared->drafter) return Error("missing prepared drafter artifact");
     auto dweights = std::make_unique<engine::PagedWeights>();
     if (auto opened = dweights->Open(
@@ -1458,6 +1496,14 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
             PrepareComponentState(*hold, settings.context.value, configured_chunk, span_rows);
         !state)
       return Error(state.error());
+    if (speculate && hold->pipelines.contains(0) && hold->pipelines.at(0).stages.size() == 2 &&
+        std::ranges::any_of(hold->spec.stages, [&](const auto& stage) {
+          return std::ranges::any_of(stage.reads, [&](const auto& read) {
+            return read.kind == spec::ReadKind::kTap &&
+                   read.stage == hold->spec.stages.front().name;
+          });
+        }))
+      return Error("PP2 cannot supply target feature taps to a drafter");
     const model::StateLayoutDerived& target = hold->layouts.front();
     const auto caps = hold->batching.front();
     const std::uint32_t slots = std::clamp<std::uint32_t>(
@@ -1771,7 +1817,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       setup = std::move(*capped_measured);
     }
     std::uint64_t total_state_bytes = 0;
-    for (const auto& layout : hold->layouts) {
+    for (std::size_t stage = 0; stage < hold->layouts.size(); ++stage) {
+      const auto& layout = hold->ResidentLayout(stage);
       std::uint64_t stage_bytes = 0;
       if (__builtin_mul_overflow(static_cast<std::uint64_t>(slots), layout.bytes, &stage_bytes) ||
           __builtin_add_overflow(total_state_bytes, stage_bytes, &total_state_bytes)) {

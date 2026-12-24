@@ -71,6 +71,15 @@ bool ServingHooks::Join(const TransportOffer& offer) {
     if (!collective->Connect(std::as_bytes(std::span(transport)))) return false;
     seq_base_ = providers::MakeSeqBase(static_cast<std::uint16_t>(session_), 0);
   }
+  // Cooperative admission may claim branches before the activation unit.
+  // Bound those claims by the same inventory used to agree the swap.
+  for (const auto& [key, shard] : shards_) {
+    const auto it = peer_.find(key);
+    if (it != peer_.end())
+      shard.model->SetPairLimits(
+          std::min(shard.ready.available_kv_capacity, it->second.available_kv_capacity),
+          std::min(shard.ready.slots, it->second.slots));
+  }
   if (store) {
     for (auto id : store->entries()) {
       auto local = store->PairVote(id);
@@ -109,6 +118,7 @@ PrecheckReply ServingHooks::PrecheckActivate(const Precheck& p) {
 Status ServingHooks::Release() {
   if (active_) {
     auto& model = *active_->model;
+    model.InvalidatePairHistory();
     if (auto f = node_.FenceStream(model.paged().stream()); !f) return f;
     // The link can die between verify and its verdict. Roll back locally
     // while the shard is still leased, without another wire phase.
@@ -141,7 +151,6 @@ Status ServingHooks::Release() {
       "release paired shard");
   if (!listed) return listed;
   if (active_) {
-    active_->model->SetPairLimits(UINT32_MAX, UINT32_MAX);
     publish_(nullptr);
     active_ = nullptr;
     agreed_ = {};
@@ -829,6 +838,7 @@ bool ServingHooks::FenceAfterStop() {
   AbortCollective();
   if (!Release()) return false;
   if (collective && session_) collective->Disconnect();
+  for (const auto& item : shards_) item.second.model->SetPairLimits(UINT32_MAX, UINT32_MAX);
   session_ = 0;
   return true;
 }

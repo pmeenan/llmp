@@ -27,6 +27,7 @@ struct Hooks {
   virtual PhaseDone Execute(const PhaseBegin&, const Record&) = 0;
   // Unblock the peer if Go may have reached it before the control link failed.
   virtual void AbortCollective() {}
+  virtual bool Connected() const { return true; }
   virtual void StopIntakeAndDrain() = 0;
   virtual bool FenceAfterStop() { return true; }
 };

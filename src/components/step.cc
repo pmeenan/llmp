@@ -1142,13 +1142,15 @@ StageContracts(const spec::ModelSpec& spec, std::size_t stage) {
   return out;
 }
 
-std::expected<model::StateLayoutDerived, std::string> StageLayout(const spec::ModelSpec& spec,
-                                                                  std::size_t stage,
-                                                                  std::uint32_t context,
-                                                                  std::uint32_t max_rows,
-                                                                  std::uint32_t span_rows) {
+std::expected<model::StateLayoutDerived, std::string> StageLayout(
+    const spec::ModelSpec& spec, std::size_t stage, std::uint32_t context, std::uint32_t max_rows,
+    std::uint32_t span_rows, std::uint32_t first_layer, std::uint32_t end_layer) {
   auto contracts = StageContracts(spec, stage);
   if (!contracts) return std::unexpected(contracts.error());
+  if (first_layer >= end_layer) return Refused("empty pipeline layer range");
+  std::erase_if(*contracts, [&](const auto& entry) {
+    return entry.first < first_layer || entry.first >= end_layer;
+  });
   return model::ExtentLayout(*contracts, context, max_rows, model::kStateExtent, span_rows);
 }
 

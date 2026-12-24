@@ -542,6 +542,7 @@ struct Check {
   double tolerance = 0.0;
   bool traffic = true;  // the collectives held against the model
   Traffic extra{};      // layout-specific gathers absent from a shape-free fragment
+  std::optional<std::uint32_t> driver{};
 };
 
 // Runs `graph` whole and partitioned under `a` over the reference
@@ -565,7 +566,7 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
   ASSERT_TRUE(ran.has_value()) << ran.error().detail;
 
   // Partitioned.
-  auto parts = Partition(graph, a);
+  auto parts = Partition(graph, a, {}, check.driver);
   ASSERT_TRUE(parts.has_value()) << parts.error();
   std::vector<ref::Executor> execs;
   std::map<std::uint32_t, std::size_t> index;
@@ -601,7 +602,10 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
 
   const auto placed = [&](ir::TensorId t) -> const PlacedTensor* {
     for (const PlacedTensor& p : parts->outputs) {
-      if (p.source == t) return &p;
+      if (p.source == t) {
+        if (check.driver) EXPECT_EQ(p.device, *check.driver);
+        return &p;
+      }
     }
     return nullptr;
   };
@@ -680,7 +684,8 @@ std::map<std::string, std::vector<float>> Weights(const Tiny& t) {
 
 // A prefill step of two owners, then a greedy decode step of both, whole
 // and partitioned under `a`, state carried between them.
-void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify = false) {
+void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify = false,
+               bool route = false) {
   auto model = ModelOf(t.spec, 0, t.tensors);
   ASSERT_TRUE(model.has_value()) << model.error();
   const auto layout = components::StageLayout(t.spec, 0, kContext, kMaxRows);
@@ -692,6 +697,8 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify
       StepShape{.segments = {Seg(0, 5, 0, 1), Seg(1, 3, 0, 1)}},
       StepShape{.segments = {Seg(0, 1, 5, 1, true), Seg(1, 1, 3, 1, true)}}};
   if (verify) shapes.push_back({.phase = Phase::kVerify, .segments = {Seg(0, 3, 6, 3)}});
+  if (route)
+    shapes.push_back({.phase = Phase::kVerify, .segments = {Seg(0, 3, 6, 3), Seg(1, 3, 4, 3)}});
   for (std::size_t si = 0; si < shapes.size(); ++si) {
     SCOPED_TRACE(std::format("step {}", si));
     const StepShape& shape = shapes[si];
@@ -716,7 +723,11 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify
                 .rows = shape.rows(),
                 .outputs = shape.outputs(),
                 .tolerance = tolerance};
-    if (shape.phase == Phase::kVerify) {
+    if (route) {
+      check.driver = 0;
+      check.traffic = false;
+    }
+    if (verify && shape.phase == Phase::kVerify) {
       ASSERT_EQ(step->saves.size(), 4U);
       for (const auto& save : step->saves) check.saves.push_back(save.tensor);
       check.traffic = false;  // Verify exports additional commit buffers.
@@ -862,6 +873,23 @@ TEST(PartitionTest, AttentionMasksAndAlibiUnderAHeadSplit) {
     Equivalent(
         *g, leaves, a, *model,
         {.results = {out}, .rows = kRows, .outputs = kRows, .tolerance = 1e-5, .traffic = false});
+  }
+}
+
+TEST(PartitionTest, PipelineReturnsJoinedLogitsAndGreedyToDriver) {
+  const Tiny t = TinyGemma(false);
+  const auto a = TinyAssignment(t, 2, {.stages = {{0}, {1}}, .first_layer = {0, 3}});
+  ASSERT_TRUE(a.output);
+  EXPECT_EQ(a.output->devices, std::vector<std::uint32_t>{1});
+  TinySteps(t, a, 0.0, false, true);
+  auto whole = components::StageLayout(t.spec, 0, kContext, kMaxRows);
+  ASSERT_TRUE(whole);
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    auto local = components::StageLayout(t.spec, 0, kContext, kMaxRows, 0, rank * 3, rank * 3 + 3);
+    ASSERT_TRUE(local) << local.error();
+    EXPECT_EQ(local->items.size() * 2, whole->items.size());
+    EXPECT_LT(local->bytes, whole->bytes);
+    for (const auto& item : local->items) EXPECT_EQ(item.layer / 3, rank);
   }
 }
 
@@ -1097,6 +1125,45 @@ TEST(PartitionTest, ReplicatedInjectionAndCommitSavesBelongToBothRanks) {
     EXPECT_TRUE(std::ranges::contains(local->graph.outputs(), local->saves.front().tensor));
     EXPECT_TRUE(std::ranges::contains(local->graph.keep(), local->saves.front().rows));
     EXPECT_EQ(local->hidden, local->saves.front().tensor);
+    EXPECT_EQ(local->logits.valid(), device.device == 0);
+  }
+}
+
+TEST(PartitionTest, PipelineCommitSavesStayWithTheirLayer) {
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto input = b.Input(Format(Encoding::kF32, {16, 2}));
+  const auto rows = b.Input(Format(Encoding::kI64, {2}));
+  b.Keep(rows);
+  const auto first = b.Scale(input, 2.0F);
+  b.Output(first);
+  b.SetComponent(2);
+  const auto last = b.Scale(first, 3.0F);
+  b.Output(last);
+  const auto logits = b.Scale(last, 4.0F);
+  b.Output(logits);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  components::StepGraph step{
+      .graph = std::move(*graph),
+      .inputs = {},
+      .weights = {},
+      .state = {},
+      .logits = logits,
+      .saves = {{.component = 1, .what = "first", .tensor = first, .rows = rows},
+                {.layer = 1, .component = 2, .what = "last", .tensor = last, .rows = rows}}};
+  Assignment a{.topology = Uniform(2, kAmple), .stages = {{0}, {1}}, .stage_of_layer = {0, 1}};
+  a.per_layer = {{{.component = 1, .def = &moe::Def(), .devices = {0}}},
+                 {{.component = 2, .def = &moe::Def(), .devices = {1}}}};
+  auto parts = Partition(step.graph, a, step.saves, 0);
+  ASSERT_TRUE(parts) << parts.error();
+  ASSERT_EQ(parts->devices.size(), 2U);
+  for (auto& device : parts->devices) {
+    auto local = LocalStep(step, device, parts->outputs);
+    ASSERT_TRUE(local) << local.error();
+    ASSERT_EQ(local->saves.size(), 1U);
+    EXPECT_EQ(local->saves.front().layer, device.device);
+    EXPECT_TRUE(std::ranges::contains(local->graph.keep(), local->saves.front().rows));
     EXPECT_EQ(local->logits.valid(), device.device == 0);
   }
 }

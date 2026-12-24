@@ -4562,6 +4562,26 @@ serves HTTP and returns 503 while rendezvous is incomplete. Rank 1 runs the
 follower without a client listener. The driver coordinates activation before
 generation. The experimental RoCE path reconstructs the two-device
 assignment used by `--tp 2` and checks each placement against the artifact.
+The cooperative chat scheduler selects branches within the smaller slot
+count advertised at rendezvous. A single model owns the pair at a time.
+Compatible requests share homogeneous prefill, decode, draft or verify
+steps. A lost pair fences the model stream and fails the cohort with 503
+where HTTP headers have yet to be sent. Rank 0 remains available for a
+new rendezvous. A connected step or state refusal also returns 503 to
+affected requests. A new session invalidates live prefix reuse, so a
+continuation rebuilds its prompt unless both ranks confirm a spill.
+
+For two contiguous pipeline stages, the runtime infers the cut from
+component placements and validates the reconstructed assignment. Graph
+construction uses whole-model state contracts. Each rank allocates only
+the state of its own layers, preserving global layer numbers. The final
+stage returns outputs to rank 0 in the collective schedule. Recurrent
+commit saves stay on their owning stage. The importer on this base still
+creates a single stage for `--tp 2`. A PP2 cut must keep each shared-KV
+writer and its readers (YOCO) on the same stage. PP2 does not transfer
+target feature taps to drafters, so serving refuses a drafter that needs
+those taps even when its weights are replicated.
+
 Each plain prefill or decode phase carries token IDs, position and segment
 information, a digest of the collective schedule and a session-scoped wire
 counter. Only the output owner reads back logits or greedy token IDs.
@@ -4586,6 +4606,37 @@ and DeepSeek-V4.1 Flash with external Engram on this pair. The
 expert shards, graph replay, chunk sizes and paired speculative decoding.
 Paired serving disables history proposals even when a drafter is active.
 The replicated drafter and both target ranks use the same accepted prefix.
+
+**Cooperative two-Spark smoke (2026-12-24, W5E-2 on b59148f50).**
+The [W5A GLM shards](experiments/m4-wave5a.md) ran with four slots,
+context 9216, prefill chunk 256, speculation off and temperature zero.
+A barrier released one, two and four loopback chat requests in successive
+groups with the same prompt and a 24-token completion limit. All seven
+returned 200. Temporary instrumentation compared generated token IDs in
+memory with C1 and counted completed paired decode segments. All seven
+matched exactly. There were 23 steps at each width, 46 joined waves
+covering 138 decode units and two joined prefill steps. A second run closed
+the control link after a completed four-slot decode step. All four
+non-streaming requests returned HTTP 503 with `pair_unavailable`. Rank 0
+stayed up and, after restarting the follower, returned the same 24 IDs
+with HTTP 200. This checks batching and recovery, without qualifying
+quality or performance.
+
+With the [replicated DFlash2 drafter](experiments/m4-wave5d-roofline.md)
+and speculative waves, the same seven requests returned 200 and matched
+the speculative C1 token IDs. C1 completed six draft and six verify
+steps. C2 and C4 each completed seven draft, seven verify and one decode
+step at their respective widths. The target accepted 107 of 122 proposals.
+
+The PP2 check used Qwen2.5-0.5B-Instruct FP16 GGUF (9217f5db), context
+1024, prefill chunk 128 and four slots. A temporary fixture builder set
+the pipeline to devices `{{0}, {1}}` with first layers `{0, 12}` before
+assignment, retaining full weights on each device. Both ranks reported
+24 of 48 state items and 6 of 12 MiB per slot. The driver completed 23
+decode steps each at widths 1, 2 and 4. All seven chat responses returned
+200 and their 24-token ID digests matched the single-rank run at all
+three widths. This exercises live stage routing and state allocation.
+It does not establish weight storage savings.
 
 **Two-Spark smoke test (2026-12-24, W3C on 8b370e4ad).** With two RoCE
 rails, one slot, context 1024 and prefill chunks of 128, the chat route

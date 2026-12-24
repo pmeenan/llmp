@@ -10,6 +10,14 @@ std::uint64_t PositionsHash(const StepRecord& record);
 inline RegistrationRefusal Unavailable() {
   return {{503, "service_unavailable", "pair is not ready", "model", "pair_unavailable"}, 1};
 }
+// A cohort belongs to one transport session even when a replacement
+// follower already has the same shard active. Preserve completed responses.
+inline bool LoseCohort(std::uint16_t expected, std::uint16_t active, const auto& cohort) {
+  if (active && active == expected) return false;
+  for (auto* frame : cohort)
+    if (frame && !frame->terminal() && !frame->error) frame->error = Unavailable().error;
+  return true;
+}
 class ServingHooks : public Hooks {
  public:
   struct Shard {
@@ -45,6 +53,7 @@ class ServingHooks : public Hooks {
   Status CoordinateState(Conductor&, std::uint64_t&, engine::ModelRunner::StateAction,
                          std::span<const std::uint32_t>, std::uint32_t);
   void AbortCollective() override;
+  bool Connected() const override { return !collective || collective->Health().connected; }
   bool FenceAfterStop() override;
   const SwapCommit& agreed() const { return agreed_; }
   const SwapReady* Lookup(const Served&) const;

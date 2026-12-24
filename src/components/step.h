@@ -206,11 +206,10 @@ StageContracts(const spec::ModelSpec& spec, std::size_t stage);
 // A stage's state layout: model::ExtentLayout over model::kStateExtent,
 // as serving lays it out; `span_rows` the widest bidirectional span its
 // chunks carry (StateLayoutDerived::span_rows).
-std::expected<model::StateLayoutDerived, std::string> StageLayout(const spec::ModelSpec& spec,
-                                                                  std::size_t stage,
-                                                                  std::uint32_t context,
-                                                                  std::uint32_t max_rows,
-                                                                  std::uint32_t span_rows = 0);
+std::expected<model::StateLayoutDerived, std::string> StageLayout(
+    const spec::ModelSpec& spec, std::size_t stage, std::uint32_t context, std::uint32_t max_rows,
+    std::uint32_t span_rows = 0, std::uint32_t first_layer = 0,
+    std::uint32_t end_layer = UINT32_MAX);
 
 // The largest requested prompt chunk whose declared mask planes fit signed
 // int32 strides (RE-037), from this spec's actual state contracts and geometry.

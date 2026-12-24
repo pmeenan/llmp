@@ -15,7 +15,8 @@ struct ShardCase {
   std::vector<std::vector<float>> leaves;
   std::vector<float> logits;
   std::vector<std::int64_t> tokens;
-  static std::expected<ShardCase, std::string> Make(unsigned rows, unsigned seed) {
+  static std::expected<ShardCase, std::string> Make(unsigned rows, unsigned seed,
+                                                    bool pipeline = false) {
     ir::Builder b;
     b.SetComponent(1);
     auto matrix = [](unsigned k, unsigned n) {
@@ -23,8 +24,10 @@ struct ShardCase {
     };
     auto x = b.Input(matrix(8, rows));
     auto up = b.Weight(matrix(8, 16), {.component = 1, .role = 2});
-    auto down = b.Weight(matrix(16, 8), {.component = 1, .role = 3});
     auto h = b.Unary(b.MatMul(up, x), ir::UnaryFn::kRelu);
+    const auto second = static_cast<std::uint16_t>(pipeline ? 2 : 1);
+    b.SetComponent(second);
+    auto down = b.Weight(matrix(16, 8), {.component = second, .role = 3});
     auto y = b.MatMul(down, b.Mul(h, h));
     auto ids = b.Argmax(y);
     b.Output(y);
@@ -41,7 +44,15 @@ struct ShardCase {
                                      .split = components::SplitKind::kColumns,
                                      .option = 0,
                                      .devices = {0, 1}}});
-    auto partition = planner::Partition(*graph, assignment);
+    if (pipeline) {
+      assignment.stages = {{0}, {1}};
+      assignment.stage_of_layer = {0, 1};
+      assignment.per_layer = {
+          {{.component = 1, .def = &components::defs::FfnGlu(), .devices = {0}}},
+          {{.component = 2, .def = &components::defs::FfnGlu(), .devices = {1}}}};
+    }
+    auto partition =
+        planner::Partition(*graph, assignment, {}, pipeline ? std::optional{0U} : std::nullopt);
     if (!partition) return std::unexpected(partition.error());
     ShardCase result{std::move(*partition), {}, {}, {}};
     auto whole = kernels::reference::Executor::Create(*graph);

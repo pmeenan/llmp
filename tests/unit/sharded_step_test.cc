@@ -58,8 +58,8 @@ struct Rank {
     }
   }
 };
-void Execute(unsigned rows, bool fault) {
-  auto data = test_support::ShardCase::Make(rows, 123);
+void Execute(unsigned rows, bool fault, bool pipeline = false) {
+  auto data = test_support::ShardCase::Make(rows, 123, pipeline);
   ASSERT_TRUE(data) << data.error();
   ASSERT_EQ(data->parts.devices.size(), 2U);
   ASSERT_TRUE(kernels::RegisterKernelSet(kernels::FakeKernelSet()));
@@ -89,7 +89,7 @@ void Execute(unsigned rows, bool fault) {
       {reinterpret_cast<std::byte*>(&word), reinterpret_cast<std::uint64_t>(&word), sizeof(word)}));
   auto left = a.Offer(1), right = b.Offer(1);
   ASSERT_TRUE(left && right && a.Connect(*right) && b.Connect(*left));
-  if (fault) fabric.Inject({FaultKind::kFailRail, 1, 1});
+  if (fault) fabric.Inject({FaultKind::kFailRail, 1, pipeline ? rows * 4 + 1 : 1});
   Rank ranks[2];
   PhaseControl control{.seq_base = MakeSeqBase(1, 0), .phase_id = 7};
   for (unsigned i = 0; i < 2; ++i) {
@@ -126,7 +126,9 @@ void Execute(unsigned rows, bool fault) {
          .tensors = std::move(uses)});
     ASSERT_TRUE(program) << program.error();
     rank.program = std::move(*program);
-    ASSERT_EQ(rank.program->wire_ops(), rows * 2);
+    // Four floats per chunk. PP sends sixteen activations per row and
+    // returns eight logits and one I32 choice in separate transfers.
+    ASSERT_EQ(rank.program->wire_ops(), pipeline ? rows * 6 + (rows + 3) / 4 : rows * 2);
     ASSERT_FALSE(rank.program->Run(rank.launch, {}));
     rank.runs.SetLaunch(&rank.launch);
     rank.runs.SetStaging(rank.staging.data(), rank.staging.size());
@@ -152,6 +154,10 @@ void Execute(unsigned rows, bool fault) {
   if (!fault) {
     const auto& outputs = data->parts.outputs;
     ASSERT_EQ(outputs.size(), 2U);
+    if (pipeline) {
+      EXPECT_EQ(outputs[0].device, 0U);
+      EXPECT_EQ(outputs[1].device, 0U);
+    }
     EXPECT_EQ(ranks[outputs[0].device].tensors.at(outputs[0].local.v), data->logits);
     auto& ids = ranks[outputs[1].device].tensors.at(outputs[1].local.v);
     for (unsigned i = 0; i < rows; ++i)
@@ -307,6 +313,10 @@ TEST(ShardedStep, PrefillAndDecode) {
   Execute(5, false);
   Execute(1, false);
 }
+TEST(ShardedStep, PipelineReturnsLogitsAndGreedyOnFakeFabric) {
+  for (unsigned rows : {1U, 2U, 4U}) Execute(rows, false, true);
+}
+TEST(ShardedStep, PipelineReturnFailure) { Execute(4, true, true); }
 TEST(ShardedStep, StickyFailure) { Execute(5, true); }
 }  // namespace
 }  // namespace llmp

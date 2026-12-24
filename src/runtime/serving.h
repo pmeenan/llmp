@@ -1391,6 +1391,14 @@ class Llm : public Served {
     const auto capacity = std::min(context_, pair_context_.load());
     return capacity - std::min(capacity, context_margin_);
   }
+  // A replacement follower has no live KV. Keep only histories whose
+  // matching spill entries will be checked at rendezvous.
+  void InvalidatePairHistory() {
+    for (std::size_t i = 0; i < branch_count_; ++i) {
+      auto& b = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+      if (!b.store_entry_evicted_) b.needs_clear_ = true;
+    }
+  }
   void SetPairLimits(std::uint64_t context, std::uint32_t slots) {
     pair_context_.store(static_cast<std::uint32_t>(std::min<std::uint64_t>(context, UINT32_MAX)));
     pair_slots_.store(slots);

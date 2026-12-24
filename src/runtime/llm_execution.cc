@@ -1621,13 +1621,14 @@ void Llm::CatchUpPrompt(std::span<const en::PromptCatchUp> chunks) {
 
 Status Llm::SelectBranches(std::span<Branch* const> active) {
   if (auto built = Built(); !built) return built;
-  if (active.size() > slots_) return Error(std::format("too many {} conversation owners", name_));
+  if (active.size() > slots()) return Error(std::format("too many {} conversation owners", name_));
   std::array<std::uint32_t, en::kMaxRequestSlots> ids{};
   for (std::size_t i = 0; i < active.size(); ++i) {
     if (active[i] == nullptr || &active[i]->model() != this) {
       return Error(std::format("a conversation that is not {}'s", name_));
     }
     ids[i] = Slot(*active[i]);
+    if (ids[i] >= slots()) return Error("conversation exceeds the negotiated slot range");
   }
   auto selected = runner_->ApplyState(en::ModelRunner::StateAction::kSelect,
                                       std::span(ids).first(active.size()));
@@ -3199,7 +3200,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
 
 Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
   if (auto built = Built(); !built) return built;
-  if (prepared.empty() || prepared.size() > slots_ || prepared.size() > kMaxBranches) {
+  if (prepared.empty() || prepared.size() > slots() || prepared.size() > kMaxBranches) {
     return Error(std::format("{}'s generation wave exceeds its request slots", name_));
   }
   // A drafterless model's units speculate only where their history proposes

@@ -12,6 +12,7 @@ class Service {
   bool Follow(int stop_fd);
   Status Release();
   bool active() const { return ready() && root_ && root_->active(); }
+  std::uint16_t session() const { return transport_session_; }
   void Poll();
   void RequestReset() { *reset_ = true; }
   auto ResetCallback() const {

@@ -53,9 +53,14 @@ scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint6
 }  // namespace
 
 bool NodeBackend::Supports(const api::CooperativeBackend::Request& request) const {
+  if (config_.dev_pair.enabled && config_.dev_pair.backend != "rdma") return false;
+  // Literal prompt scoring uses a different phase and retains its
+  // existing paired refusal in NodeBackend::Complete.
+  if (config_.dev_pair.enabled && request.literal &&
+      (request.literal->prompt_logprobs || (request.literal->echo && request.literal->logprobs)))
+    return false;
   Served* model = server_.Find(request.options.model);
-  return !config_.dev_pair.enabled && model != nullptr && model->llm() &&
-         Llm::supports_generation_waves();
+  return model != nullptr && model->llm() && Llm::supports_generation_waves();
 }
 
 std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBackend::Start(
@@ -101,6 +106,11 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   } unclaimed(*this, *lane_);
   const auto claimed =
       std::ranges::count_if(lane_->cohort, [](const ChatWork* frame) { return frame != nullptr; });
+  // Let the previous session's members retire before admitting a new turn.
+  if (auto* service = server_.pair_service();
+      service && claimed &&
+      (lane_->pair_session != service->session() || !model.generation_cohort_usable()))
+    return std::unique_ptr<api::CooperativeBackend::Work>{};
   if (static_cast<std::size_t>(claimed) >= model.generation_wave_capacity() ||
       std::ranges::find(lane_->cohort, nullptr) == lane_->cohort.end()) {
     return std::unique_ptr<api::CooperativeBackend::Work>{};
@@ -393,12 +403,13 @@ bool NodeBackend::OtherLanePromptWaits(const Llm& model) const {
 NodeBackend::Lane* NodeBackend::LaneFor(Llm& model) {
   if (Lane* lane = FindLane(model); lane != nullptr) return lane;
   lanes_.push_back(Lane{.model = &model});
+  if (auto* service = server_.pair_service()) lanes_.back().pair_session = service->session();
   server_.BeginLane(model);
   return &lanes_.back();
 }
 
 bool NodeBackend::Concurrent(std::string_view model) const {
-  if (!server_.overlapped_lanes()) return false;
+  if (config_.dev_pair.enabled || !server_.overlapped_lanes()) return false;
   const auto& models = server_.models();
   const auto found =
       std::ranges::find_if(models, [&](const auto& m) { return m->name() == model; });
@@ -725,6 +736,7 @@ std::expected<void, std::string> NodeBackend::AdvanceOne(Lane& lane) {
   }
   // Another lane ran last: its model hands over at this completed unit,
   // without an activation when this lane's request is open (Server::RunLane).
+  if (device && PairLost()) return {};
   if (device && server_.resident() != lane_->model) {
     if (auto ran = server_.RunLane(*lane_->model); !ran) {
       Fail(std::format("switching to {}'s lane: {}", lane_->model->name(), ran.error()));
@@ -734,6 +746,7 @@ std::expected<void, std::string> NodeBackend::AdvanceOne(Lane& lane) {
   // `at` stays valid: a lane run beside this one (AdvanceOverlapped) only
   // reads split_.
   auto advanced = AdvanceLane(at->second);
+  if (device && PairLost()) return {};
   const auto ended = Clock::now();
   if (advanced) AccountUnit(at->second, swap, std::chrono::duration<double>(ended - began).count());
   return advanced;
@@ -1100,6 +1113,9 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::LaneUnit(
     expected +=
         static_cast<double>(prompt->branch.state_snapshot_bytes()) / kSwapFloorBytesPerSecond;
   }
+  // The pair protocol admits homogeneous phases. A mixed causal step
+  // needs per-segment authorizations that the follower cannot reconstruct.
+  if (config_.dev_pair.enabled) selected_decode_.clear();
   const auto room = lane_->model->generation_wave_capacity() > selected_prefill_count_
                         ? lane_->model->generation_wave_capacity() - selected_prefill_count_
                         : 0;
@@ -1137,6 +1153,10 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
   }
   if (selected_swap_) {
     selected_swap_ = false;
+    if (auto* service = server_.pair_service();
+        service && (lane_->native_touched || lane_->pair_session != service->session()) &&
+        PairLost())
+      return {};
     bool needed = false;
     for (auto* base : work) {
       auto& frame = static_cast<ChatWork&>(*base);
@@ -1162,6 +1182,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
       }
       return {};
     }
+    if (auto* service = server_.pair_service()) lane_->pair_session = service->session();
     // With other lanes running, its request opens now: the next lane's unit
     // must not find this one swapped out again (Server::OpenLane).
     if (lanes_.size() > 1) {
@@ -1224,15 +1245,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
     if (server_.node().TakeHangCancelled()) {
       return HangCohort("selecting the native chat cohort");
     }
-    if (config_.dev_pair.enabled && (!server_.pair_service() || !server_.pair_service()->active() ||
-                                     server_.resident() != lane_->model)) {
-      for (auto* frame : lane_->cohort)
-        if (frame && !frame->terminal()) frame->error = pair::Unavailable().error;
-      selected_prompt_ = nullptr;
-      selected_prefill_count_ = 0;
-      selected_decode_.clear();
-      return {};
-    }
+    if (PairRefused(selected.error())) return {};
     Fail("selecting the native chat cohort: " + selected.error());
     return selected;
   }
@@ -1290,13 +1303,14 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
       if (server_.node().TakeHangCancelled()) {
         return HangCohort("a prompt's unit");
       }
+      if (PairLost()) return {};
       std::string error = "the prompt could not be processed: " + advanced.error();
       if (frame.prompt_session->refused()) {
         frame.refusal = std::move(error);
         const std::array<ChatWork*, 1> refused = {&frame};
         WaitForCapacity(refused);
       } else {
-        frame.error = Failure(500, std::move(error));
+        frame.error = Failure(config_.dev_pair.enabled ? 503 : 500, std::move(error));
       }
       Rebalance();
       return {};  // own failure; Retire independently proves references
@@ -1409,6 +1423,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
     if (server_.node().TakeHangCancelled()) {
       return HangCohort("a generation wave");
     }
+    if (PairRefused(advanced.error())) return {};
     Fail("the native chat generation wave failed: " + advanced.error());
     return advanced;
   }
@@ -1492,7 +1507,8 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       }
     }
     if (auto finished = frame.prompt_session->Finish(); !finished && !frame.error) {
-      frame.error = Failure(500, "the prompt failed: " + finished.error());
+      frame.error =
+          Failure(config_.dev_pair.enabled ? 503 : 500, "the prompt failed: " + finished.error());
     }
   }
   if (frame.generation_session != nullptr) {
@@ -1509,14 +1525,21 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
             500, "the generation was refused by its grammar constraint: " + finished.error(),
             "grammar_output_invalid");
       } else {
-        frame.error = Failure(500, "the generation failed: " + finished.error());
+        frame.error = Failure(config_.dev_pair.enabled ? 503 : 500,
+                              "the generation failed: " + finished.error());
       }
     }
   }
   const auto peers =
       std::ranges::count_if(lane_->cohort, [](const ChatWork* peer) { return peer != nullptr; });
-  if (lane_->native_touched && lane_->hang_reset) {
-    // After a hang's cancellation (rung 2) the cohort may be faulted: a
+  const bool lost = lane_->native_touched && PairLost();
+  if (lost) frame.model.InvalidatePairHistory();
+  // A connected selection refusal can precede BeginRequest. In that case
+  // there is no request on which to queue the ordinary retirement job.
+  const bool no_request = config_.dev_pair.enabled && lane_->native_touched &&
+                          !server_.node().InRequest(frame.model.paged().stream());
+  if (lane_->native_touched && (lane_->hang_reset || lost || no_request)) {
+    // After pair loss or hang cancellation the cohort may be faulted. A
     // fence of the model's stream, not the cohort's retirement, proves
     // that nothing queued still borrows this owner's frame. A fence that
     // cannot be made, or a cancellation that never drained, leaves
@@ -1542,9 +1565,11 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
               .references_retired = false};
     }
     if (!retired.result) {
-      Fail("ending the native chat cohort: " + retired.result.error());
+      if (!config_.dev_pair.enabled)
+        Fail("ending the native chat cohort: " + retired.result.error());
       if (!frame.error) {
-        frame.error = Failure(500, "the native chat cohort failed during retirement");
+        frame.error = Failure(config_.dev_pair.enabled ? 503 : 500,
+                              "the native chat cohort failed during retirement");
       }
     }
   }
@@ -1629,6 +1654,11 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
     selected_prompt_ = nullptr;
     selected_prefill_count_ = 0;
     selected_decode_.clear();
+    if (!reset && config_.dev_pair.enabled && !model.generation_cohort_usable()) {
+      // The stream is fenced and every session has released its branch.
+      if (auto recovered = server_.RecoverModel(model); !recovered)
+        Fail("recovering the paired cohort: " + recovered.error());
+    }
     if (reset) {
       // The last member of a cohort whose work hung: the model is reset.
       (void)RecoverFromHang(model, std::format("the {} cohort's unit", model.name()));
@@ -1686,6 +1716,7 @@ Status NodeBackend::AdvancePrefillWave() {
                                                        std::span(callbacks).first(count), true);
   if (!advanced) {
     if (server_.node().TakeHangCancelled()) return HangCohort("a prompt wave");
+    if (PairRefused(advanced.error())) return {};
     Fail("the native chat prompt wave failed: " + advanced.error());
     return advanced;
   }
@@ -1746,7 +1777,7 @@ Status NodeBackend::AdvancePrefillWave() {
         frame.refusal = error;
         refused[refusals++] = &frame;
       } else {
-        frame.error = Failure(500, error);
+        frame.error = Failure(config_.dev_pair.enabled ? 503 : 500, error);
       }
     } else if (sessions[i]->done()) {
       if (auto begun = BeginChatGeneration(frame); !begun) return begun;
@@ -1797,8 +1828,9 @@ void NodeBackend::CoordinatePrefixLeaders(std::span<api::CooperativeBackend::Wor
                                           std::vector<bool>& held) {
   held.assign(work.size(), false);
   ServingRetention* retention = server_.retention_entries();
-  if (retention == nullptr || lane_ == nullptr || lane_->model == nullptr ||
-      !lane_->model->PrefixEntriesSupported() || server_.RetainedCap() == 0) {
+  if (config_.dev_pair.enabled || retention == nullptr || lane_ == nullptr ||
+      lane_->model == nullptr || !lane_->model->PrefixEntriesSupported() ||
+      server_.RetainedCap() == 0) {
     for (auto* base : work) {
       auto& f = static_cast<ChatWork&>(*base);
       f.prefix_leader_admitted = 0;
@@ -2065,6 +2097,29 @@ Status NodeBackend::CheckCohort(std::span<api::CooperativeBackend::Work* const> 
   return {};
 }
 
+bool NodeBackend::PairRefused(const std::string& reason) {
+  if (!config_.dev_pair.enabled) return false;
+  if (!PairLost()) {
+    for (auto* frame : lane_->cohort)
+      if (frame && frame->in_unit && !frame->error && !frame->cancelled)
+        frame->error = Failure(503, reason);
+  }
+  return true;
+}
+
+bool NodeBackend::PairLost() {
+  if (!config_.dev_pair.enabled) return false;
+  auto* service = server_.pair_service();
+  const bool active = service && service->active() && server_.resident() == lane_->model &&
+                      lane_->model->generation_cohort_usable();
+  if (!pair::LoseCohort(lane_->pair_session, active ? service->session() : 0, lane_->cohort))
+    return false;
+  selected_prompt_ = nullptr;
+  selected_prefill_count_ = 0;
+  selected_decode_.clear();
+  return true;
+}
+
 Status NodeBackend::SelectCohort() {
   std::array<Llm::Branch*, Llm::kMaxBranches> branches{};
   std::size_t count = 0;
@@ -2139,7 +2194,8 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
   // rows (including scoring settlement) retain the ordinary Finish contract.
   if (!frame.prompt_session->has_device_token()) {
     if (auto finished = frame.prompt_session->Finish(); !finished) {
-      frame.error = Failure(500, "the prompt failed: " + finished.error());
+      frame.error = Failure(frame.owner.config_.dev_pair.enabled ? 503 : 500,
+                            "the prompt failed: " + finished.error());
       return {};
     }
   }
@@ -2171,7 +2227,8 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
                                                         frame.generation)
                         : frame.prompt_session->BeginGeneration(frame.options, frame.generation);
   if (!generation) {
-    frame.error = Failure(500, "the generation could not start: " + generation.error());
+    frame.error = Failure(frame.owner.config_.dev_pair.enabled ? 503 : 500,
+                          "the generation could not start: " + generation.error());
     return {};
   }
   frame.resume = false;

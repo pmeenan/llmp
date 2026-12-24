@@ -252,6 +252,7 @@ class LlmFixture : public ::testing::Test {
           drafters, context_rows_, drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_,
           cell_bytes_, extent_layouts_, snapshot_contract_, drafter_cell_bytes_);
       ts::FakeSourceOptions o;
+      o.collective = collective_;
       if (drafters && recurrent_commit_) {
         stages.front() = StageStates(false, context_rows_, std::max(chunk_rows_, kVerifyRows),
                                      cell_bytes_, extent_layouts_, true)
@@ -259,7 +260,6 @@ class LlmFixture : public ::testing::Test {
         stages.front().layout.items[1].contract.rollback = md::Rollback::kCommit;
         o.commits = true;
         o.replicated_draft = replicated_draft_;
-        o.collective = collective_;
       }
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
@@ -570,16 +570,19 @@ class LlmFixture : public ::testing::Test {
     return t;
   }
 
-  void JoinedTurn(const std::array<std::vector<std::int32_t>, 2>& prompts,
-                  std::array<rt::Generation, 2>& outputs) {
-    Open({&BranchAt(0), &BranchAt(1)});
+  template <std::size_t N>
+  void JoinedTurn(const std::array<std::vector<std::int32_t>, N>& prompts,
+                  std::array<rt::Generation, N>& outputs, bool stagger = false) {
+    std::vector<rt::Llm::Branch*> branches;
+    for (std::size_t i = 0; i < N; ++i) branches.push_back(&BranchAt(i));
+    Open(std::move(branches));
     const auto finish = [](rt::Llm::GenerationSession* session) {
       if (!session) return;
       if (!session->done()) session->Cancel();
       (void)session->Finish();
       delete session;
     };
-    std::array<std::unique_ptr<rt::Llm::GenerationSession, decltype(finish)>, 2> sessions;
+    std::array<std::unique_ptr<rt::Llm::GenerationSession, decltype(finish)>, N> sessions;
     rt::GenerateOptions options;
     options.max_tokens = 16;
     options.keep_logits = true;
@@ -594,11 +597,20 @@ class LlmFixture : public ::testing::Test {
     for (unsigned step = 0; step < 32; ++step) {
       std::vector<rt::Llm::GenerationSession*> active;
       for (auto& session : sessions)
-        if (!session->done()) active.push_back(session.get());
+        if (session && !session->done()) active.push_back(session.get());
       if (active.empty()) break;
       ASSERT_TRUE(llm_->RunGenerationWave(active));
+      if (stagger && step + 1 < N) {
+        sessions[step]->Cancel();
+        EXPECT_TRUE(sessions[step]->Finish());
+        sessions[step].reset();
+        std::vector<rt::Llm::Branch*> remaining;
+        for (std::size_t i = step + 1; i < N; ++i) remaining.push_back(&BranchAt(i));
+        ASSERT_TRUE(llm_->SelectBranches(remaining));
+      }
     }
     for (auto& session : sessions) {
+      if (!session) continue;
       EXPECT_TRUE(session->done());
       if (!session->done()) session->Cancel();
       EXPECT_TRUE(session->Finish());

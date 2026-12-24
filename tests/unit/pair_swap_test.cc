@@ -9,6 +9,24 @@
 namespace llmp::runtime::pair {
 namespace {
 using namespace test_support::llm_fixture;
+TEST(PairSwap, SessionLossPreservesTerminalAndErroredFrames) {
+  struct Frame {
+    bool done = false;
+    std::optional<api::Error> error;
+    bool terminal() const { return done; }
+  };
+  for (std::uint16_t current : std::array<std::uint16_t, 2>{0, 4}) {
+    Frame done{true, {}}, active, failed{false, api::Error{}};
+    std::array<Frame*, 4> cohort{&done, nullptr, &active, &failed};
+    EXPECT_FALSE(LoseCohort(3, 3, cohort));
+    EXPECT_FALSE(active.error);
+    EXPECT_TRUE(LoseCohort(3, current, cohort));
+    EXPECT_FALSE(done.error);
+    EXPECT_EQ(failed.error->status, 400);
+    ASSERT_TRUE(active.error);
+    EXPECT_EQ(active.error->status, 503);
+  }
+}
 struct Inject final : ServingHooks {
   using ServingHooks::ServingHooks;
   std::atomic<unsigned> fault{};
@@ -46,6 +64,7 @@ struct Side : LlmFixture {
   void TestBody() override {}
   using LlmFixture::BranchAt;
   using LlmFixture::Close;
+  using LlmFixture::JoinedTurn;
   using LlmFixture::llm_;
   using LlmFixture::node_;
   using LlmFixture::Open;
@@ -60,8 +79,9 @@ struct Side : LlmFixture {
   std::unique_ptr<Inject> hooks;
   std::atomic<Served*> current{};
   catalog::Occupancy baseline;
-  void Init(unsigned rank, providers::fake::FakeFabric* fabric = nullptr,
-            bool speculative = false) {
+  void Init(unsigned rank, providers::fake::FakeFabric* fabric = nullptr, bool speculative = false,
+            unsigned width = 0) {
+    if (width) slot_count_ = width;
     entry_.name = "A";
     spec_ = base::Sha256().Update(std::string_view("pair")).Finish();
     roles_.spill =
@@ -77,7 +97,7 @@ struct Side : LlmFixture {
     }
     auto fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
     recurrent_commit_ = speculative;
-    collective_ = provider.get();
+    if (speculative || width) collective_ = provider.get();
     llm_ =
         std::make_unique<Llm>(*node_, entry_, Settings(speculative), roles_, 0, Build(speculative));
     auto other = entry_;
@@ -94,10 +114,11 @@ struct Side : LlmFixture {
     hooks = std::make_unique<Inject>(*node_, rank, [this](Served* m) { current = m; });
     hooks->collective = std::move(provider);
     for (auto* m : {llm_.get(), second.get()}) {
-      ASSERT_TRUE(hooks->Add(
-          {m,
-           {0, rank, m == llm_.get() ? "A" : "B", "assignment", std::to_string(rank), "layout",
-            "io", native_outputs_ ? m->context() : 512 - rank, rank == 1 ? 1U : 2U, 0}}));
+      ASSERT_TRUE(
+          hooks->Add({m,
+                      {0, rank, m == llm_.get() ? "A" : "B", "assignment", std::to_string(rank),
+                       "layout", "io", native_outputs_ ? m->context() : 512 - rank,
+                       width ? width : (rank == 1 ? 1U : 2U), 0}}));
     }
   }
   void Check() {
@@ -121,6 +142,144 @@ struct Side : LlmFixture {
     fs::remove_all(roles_.spill);
   }
 };
+template <std::size_t N>
+void Joined(bool speculative, bool stagger = false) {
+  providers::fake::FakeFabric fabric;
+  Side a, b;
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, speculative, N));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric, speculative, N));
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_TRUE(peer.Run(link.peer)); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t seq = 1;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  auto& runner = a.llm_->runner();
+  std::set<planner::Phase> joined;
+  runner.SetStepCoordinator([&](const en::StepRequest& request) {
+    auto result = a.hooks->RunStep(root, seq, request);
+    if (!result)
+      ADD_FAILURE() << result.error().what;
+    else if (request.shape.segments.size() == N)
+      joined.insert(request.shape.phase);
+    return result;
+  });
+  runner.SetStateCoordinator([&](auto action, auto ids, auto keep) {
+    return a.hooks->CoordinateState(root, seq, action, ids, keep);
+  });
+  std::array<std::vector<std::int32_t>, N> prompts;
+  std::array<Generation, N> outputs;
+  for (unsigned i = 0; i < N; ++i) prompts[i] = Prompt(32, static_cast<std::int32_t>(i) + 3);
+  a.JoinedTurn(prompts, outputs, stagger);
+  EXPECT_TRUE(joined.contains(speculative ? planner::Phase::kVerify : planner::Phase::kDecode));
+  if (speculative) EXPECT_TRUE(joined.contains(planner::Phase::kDraft));
+  for (unsigned i = 0; i < N; ++i) {
+    if (stagger && i + 1 < N) {
+      EXPECT_LT(outputs[i].tokens.size(), 16U);
+      EXPECT_EQ(outputs[i].tokens,
+                Chain(prompts[i], static_cast<unsigned>(outputs[i].tokens.size())));
+    } else
+      EXPECT_EQ(outputs[i].tokens, Chain(prompts[i], 16));
+    if (speculative) EXPECT_LT(outputs[i].accepted, outputs[i].drafted);
+    EXPECT_EQ(a.BranchAt(i).history(), b.BranchAt(i).history());
+    EXPECT_EQ(runner.slots().positions(i), b.llm_->runner().slots().positions(i));
+  }
+  runner.SetStepCoordinator({});
+  runner.SetStateCoordinator({});
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  a.Finish();
+  b.Finish();
+}
+template <std::size_t N>
+void JoinedVerify(bool disconnect = true) {
+  providers::fake::FakeFabric fabric;
+  Side a, b;
+  ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, true, N));
+  ASSERT_NO_FATAL_FAILURE(b.Init(1, &fabric, true, N));
+  Channel link;
+  Conductor root(*a.hooks, {"build", 1}, 5s);
+  Follower peer(*b.hooks, {"build", 2}, 5s);
+  std::jthread worker([&] { EXPECT_EQ(peer.Run(link.peer), !disconnect); });
+  EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  std::uint64_t seq = 1;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  auto& runner = a.llm_->runner();
+  runner.SetStepCoordinator(
+      [&](const en::StepRequest& request) { return a.hooks->RunStep(root, seq, request); });
+  runner.SetStateCoordinator([&](auto action, auto ids, auto keep) {
+    return a.hooks->CoordinateState(root, seq, action, ids, keep);
+  });
+  std::vector<Llm::Branch*> branches;
+  std::array<en::SegmentWork, N> work{};
+  const std::array<std::int32_t, 4> proposal{7, 11, 23, 36};
+  auto shape = Wide(0, pl::Phase::kVerify, 4, 256, 256, N);
+  for (unsigned i = 0; i < N; ++i) {
+    branches.push_back(&a.BranchAt(i));
+    shape.segments[i].past = 0;
+    work[i].tokens = proposal;
+  }
+  a.Open(branches);
+  auto verified = runner.RunStep({.shape = shape, .work = work, .advance = false, .ahead = {}});
+  EXPECT_TRUE(verified) << (verified ? "" : verified.error().what);
+  if (!disconnect) {
+    using enum en::ModelRunner::StateAction;
+    for (unsigned i = 0; i < N; ++i) {
+      const std::array<std::uint32_t, 1> id{i};
+      const auto keep = i + 1;
+      EXPECT_TRUE(runner.ApplyState(kAccept, id, keep));
+      EXPECT_TRUE(a.llm_->RecordFollowerTokens(i, 0, std::span(proposal).first(keep)));
+      EXPECT_EQ(a.BranchAt(i).history(), b.BranchAt(i).history());
+      EXPECT_EQ(runner.slots().positions(i), keep);
+      EXPECT_EQ(b.llm_->runner().slots().positions(i), keep);
+    }
+    a.Close();
+    runner.SetStepCoordinator({});
+    runner.SetStateCoordinator({});
+    EXPECT_TRUE(root.Shutdown());
+    worker.join();
+    a.Finish();
+    b.Finish();
+    return;
+  }
+  link.root.Close();
+  worker.join();
+  const std::array<std::uint32_t, 1> first{0};
+  EXPECT_FALSE(runner.ApplyState(en::ModelRunner::StateAction::kAccept, first, 2));
+  EXPECT_FALSE(root.pair_ready());
+  for (auto* side : {&a, &b}) {
+    EXPECT_FALSE(side->node_->InRequest(side->llm_->paged().stream()));
+    for (unsigned i = 0; i < N; ++i) EXPECT_FALSE(side->llm_->runner().slots().verify_pending(i));
+  }
+  Channel next;
+  Follower restarted(*b.hooks, {"build", 4}, 5s);
+  std::jthread replacement([&] { EXPECT_TRUE(restarted.Run(next.peer)); });
+  EXPECT_TRUE(root.Rendezvous(next.root, 5));
+  ++seq;
+  EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  std::array<std::vector<std::int32_t>, N> prompts;
+  std::array<Generation, N> outputs;
+  for (unsigned i = 0; i < N; ++i) prompts[i] = Prompt(32, static_cast<std::int32_t>(i) + 3);
+  a.JoinedTurn(prompts, outputs);
+  for (unsigned i = 0; i < N; ++i) EXPECT_EQ(outputs[i].tokens, Chain(prompts[i], 16));
+  runner.SetStepCoordinator({});
+  runner.SetStateCoordinator({});
+  EXPECT_TRUE(root.Shutdown());
+  replacement.join();
+  a.Finish();
+  b.Finish();
+}
+TEST(PairSwap, UnequalAcceptanceTwo) { JoinedVerify<2>(false); }
+TEST(PairSwap, UnequalAcceptanceFour) { JoinedVerify<4>(false); }
+TEST(PairSwap, LostJoinedVerifyTwo) { JoinedVerify<2>(); }
+TEST(PairSwap, LostJoinedVerifyFour) { JoinedVerify<4>(); }
+TEST(PairSwap, StaggeredCancellationTwo) { Joined<2>(false, true); }
+TEST(PairSwap, StaggeredCancellationFour) { Joined<4>(false, true); }
+TEST(PairSwap, JoinedPlainTwo) { Joined<2>(false); }
+TEST(PairSwap, JoinedPlainFour) { Joined<4>(false); }
+TEST(PairSwap, JoinedSpeculativeTwo) { Joined<2>(true); }
+TEST(PairSwap, JoinedSpeculativeFour) { Joined<4>(true); }
 TEST(PairSwap, SpeculativeTurnPublishesOnlyAcceptedHistory) {
   providers::fake::FakeFabric fabric;
   Side a, b;
@@ -129,7 +288,7 @@ TEST(PairSwap, SpeculativeTurnPublishesOnlyAcceptedHistory) {
   Channel link;
   Conductor root(*a.hooks, {"build", 1}, 5s);
   Follower peer(*b.hooks, {"build", 2}, 5s);
-  std::jthread worker([&] { EXPECT_TRUE(peer.Run(link.peer)); });
+  std::jthread worker([&] { EXPECT_FALSE(peer.Run(link.peer)); });
   EXPECT_TRUE(root.Rendezvous(link.root, 3));
   std::uint64_t seq = 1;
   EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
@@ -160,13 +319,30 @@ TEST(PairSwap, SpeculativeTurnPublishesOnlyAcceptedHistory) {
   EXPECT_EQ(resumed.out.tokens, Chain(next, 6));
   EXPECT_EQ(a.BranchAt(0).history(), b.BranchAt(0).history());
   EXPECT_EQ(runner.slots().positions(0), b.llm_->runner().slots().positions(0));
+  auto continuation = a.BranchAt(0).history();
+  continuation.push_back(23);
+  link.root.Close();
+  worker.join();
+  EXPECT_FALSE(root.Ping(++seq));
+  b.Finish();
+  Side fresh;
+  ASSERT_NO_FATAL_FAILURE(fresh.Init(1, &fabric, true));
+  Channel replacement;
+  Follower restarted(*fresh.hooks, {"build", 4}, 5s);
+  std::jthread rejoined([&] { EXPECT_TRUE(restarted.Run(replacement.peer)); });
+  EXPECT_TRUE(root.Rendezvous(replacement.root, 5));
+  EXPECT_TRUE(root.Swap({++seq, "A", "assignment", seq}));
+  auto rebuilt = a.Turn(0, continuation, 6);
+  EXPECT_EQ(rebuilt.reused, 0U);
+  EXPECT_EQ(rebuilt.out.tokens, Chain(continuation, 6));
+  EXPECT_EQ(a.BranchAt(0).history(), fresh.BranchAt(0).history());
   EXPECT_EQ(refusals, 0U);
   runner.SetStepCoordinator({});
   runner.SetStateCoordinator({});
   EXPECT_TRUE(root.Shutdown());
-  worker.join();
+  rejoined.join();
   a.Finish();
-  b.Finish();
+  fresh.Finish();
 }
 TEST(PairSwap, DraftUsesMarginAtContextLimit) {
   providers::fake::FakeFabric fabric;
@@ -494,6 +670,9 @@ TEST(PairSwap, LostPhaseReleasesBeforeReconnectAndUnload) {
   Follower peer(*b.hooks, {"build", 2}, 5s);
   std::jthread worker([&] { EXPECT_FALSE(peer.Run(link.peer)); });
   EXPECT_TRUE(root.Rendezvous(link.root, 3));
+  EXPECT_EQ(a.llm_->generation_wave_capacity(), 1U);
+  std::array<Llm::Branch*, 1> outside{&a.BranchAt(1)};
+  EXPECT_FALSE(a.llm_->SelectBranches(outside));
   for (auto* side : {&a, &b}) {
     auto health = side->hooks->collective->Health();
     EXPECT_TRUE(health.connected);

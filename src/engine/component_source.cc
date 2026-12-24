@@ -716,6 +716,11 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
   if (!step) return std::unexpected(step.error());
   std::vector<CommitBuffer> buffers;
   for (const components::CommitSave& save : step->saves) {
+    if (o_.assignment) {
+      const auto* placement = o_.assignment->Find(save.component);
+      if (!placement) return std::unexpected("unplaced commit buffer");
+      if (!std::ranges::contains(placement->devices, o_.collective->Facts().rank)) continue;
+    }
     const auto& tensor = step->graph.tensor(save.tensor);
     std::uint64_t bytes = sizeof(float);
     for (const std::uint64_t extent : tensor.shape().ne) bytes *= extent;
@@ -820,7 +825,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   std::vector<planner::CollectiveGroup> groups;
   std::vector<planner::ConstantValues> constants;
   if (o_.assignment) {
-    auto parts = planner::Partition(step->graph, *o_.assignment, step->saves);
+    const auto driver = o_.assignment->stages.size() > 1 ? std::optional{0U} : std::nullopt;
+    auto parts = planner::Partition(step->graph, *o_.assignment, step->saves, driver);
     if (!parts) return std::unexpected(parts.error());
     auto device = std::ranges::find(parts->devices, o_.collective->Facts().rank,
                                     &planner::DeviceGraph::device);

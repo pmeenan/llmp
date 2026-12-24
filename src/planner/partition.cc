@@ -1860,7 +1860,8 @@ class Partitioner {
         stateful_(g.tensor_count(), false),
         holders_(g.tensor_count()) {}
 
-  std::expected<Partitioned, std::string> Run(std::span<const components::CommitSave> saves);
+  std::expected<Partitioned, std::string> Run(std::span<const components::CommitSave> saves,
+                                              std::optional<std::uint32_t> output_device);
 
  private:
   struct Where {
@@ -3101,7 +3102,7 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
 }
 
 std::expected<Partitioned, std::string> Partitioner::Run(
-    std::span<const components::CommitSave> saves) {
+    std::span<const components::CommitSave> saves, std::optional<std::uint32_t> output_device) {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
     if (op == Op::kFused && node.key.fused != ir::FusedKind::kAddId &&
@@ -3152,17 +3153,20 @@ std::expected<Partitioned, std::string> Partitioner::Run(
   const auto home = [&](TensorId t) -> std::size_t {
     return placed_[t.v] ? placed_[t.v]->slots.front() : 0;
   };
-  // Every rank commits its own recurrent state. Keep full-width saved rows
-  // and their store indices live on each rank, including the non-logit owner.
-  if (!saves.empty() && a_.stages.size() != 1)
-    return Refused("commit saves require one pipeline stage");
+  if (output_device && !net_.Slot(*output_device)) return Refused("unknown output device");
   const auto publish = [&](TensorId t, bool keep) -> std::expected<void, std::string> {
-    const bool replicated = std::ranges::any_of(
-        saves, [&](const auto& save) { return (keep ? save.rows : save.tensor) == t; });
+    // Commit saves and their row indices stay with the stage that owns
+    // the state. Only client-visible outputs travel back to the driver.
+    std::set<std::uint32_t> owners;
+    for (const auto& save : saves) {
+      if ((keep ? save.rows : save.tensor) != t) continue;
+      const auto* placed = a_.Find(save.component);
+      if (!placed) return Refused("unplaced commit save");
+      owners.insert(placed->devices.begin(), placed->devices.end());
+    }
+    const auto destination = !keep && output_device ? *net_.Slot(*output_device) : home(t);
     for (std::size_t slot = 0; slot < net_.size(); ++slot) {
-      if (slot != home(t) &&
-          (!replicated || !std::ranges::contains(a_.stages.front(), net_.Id(slot))))
-        continue;
+      if (owners.empty() ? slot != destination : !owners.contains(net_.Id(slot))) continue;
       auto local = FullOn(t, slot);
       if (!local) return std::unexpected(local.error());
       if (keep)
@@ -3204,10 +3208,11 @@ std::expected<Partitioned, std::string> Partitioner::Run(
 
 std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
                                                   const Assignment& assignment,
-                                                  std::span<const components::CommitSave> saves) {
+                                                  std::span<const components::CommitSave> saves,
+                                                  std::optional<std::uint32_t> output_device) {
   if (auto v = Validate(assignment.topology); !v) return std::unexpected(v.error());
   Partitioner p(graph, assignment);
-  return p.Run(saves);
+  return p.Run(saves, output_device);
 }
 
 components::YocoRowLiveness ComputeStageYocoRowLiveness(

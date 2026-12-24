@@ -322,7 +322,8 @@ struct Partitioned {
 // assignment does not place, or a split that cannot pass (above).
 std::expected<Partitioned, std::string> Partition(
     const ir::Graph& graph, const Assignment& assignment,
-    std::span<const components::CommitSave> saves = {});
+    std::span<const components::CommitSave> saves = {},
+    std::optional<std::uint32_t> output_device = {});
 
 // Derives exact YOCO backward row-liveness from a stage's declared component
 // specs (attention.mqa `kv_source_layer`, `index_source_layer`,

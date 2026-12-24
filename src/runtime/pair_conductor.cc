@@ -192,6 +192,9 @@ bool Conductor::Phase(const PhaseBegin& p, std::vector<std::uint64_t>* dropped) 
   phase_ = p.phase_id;
   auto local = hooks_.Vote(p, *record);
   if (!local.ok || local.phase_id != phase_) {
+    // A transport failure may be visible to the collective before the
+    // control socket. A local refusal then never attempts a socket write.
+    if (!hooks_.Connected()) return Fence();
     if (dropped) *dropped = std::move(local.dropped);
     return false;
   }
@@ -200,6 +203,7 @@ bool Conductor::Phase(const PhaseBegin& p, std::vector<std::uint64_t>* dropped) 
   auto* vote = m ? std::get_if<PhaseVote>(&*m) : nullptr;
   if (!vote || vote->phase_id != phase_) return Fence();
   if (!vote->ok) {
+    if (!hooks_.Connected()) return Fence();
     if (dropped) *dropped = std::move(vote->dropped);
     return false;
   }

@@ -48,6 +48,10 @@ inline std::expected<components::StepGraph, std::string> LocalStep(
       !output(whole.features, local.features) || !output(whole.confidence, local.confidence))
     return std::unexpected("partition missing rank-local step output");
   for (const auto& save : whole.saves) {
+    if (std::ranges::none_of(outputs, [&](const auto& placed) {
+          return placed.source == save.tensor && placed.device == device.device;
+        }))
+      continue;
     auto& bound = local.saves.emplace_back(save);
     bound.tensor = {};
     bound.rows = {};
