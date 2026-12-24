@@ -362,7 +362,12 @@ pre-existing GPU & closeout test fixes (`build/cpu` 1,039 targets, `tools/tests`
 items (Muse BF16 tighter-CI / NVFP4 comparator / ViT-G/14 strict `0.995`
 cosine, upstream DSv4.1 reference qualification).
 
-## M4 — Two-Spark fast full swap  `pending`
+## M4 — Two-Spark fast full swap  `in progress`
+
+The [M4 record](m4-record.md) links the wave reports. See
+[Wave 6](experiments/m4-wave6-exit.md) for the exit checks. The live
+development pair uses RoCE. The NCCL-specific requirements below remain
+open, as do independent quality and interleaved speed qualification.
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
@@ -541,7 +546,7 @@ requantization from optimizations at unchanged quality.
 - [ ] **Baselines:** Mia's two-Spark configurations and TensorFold, run by
       us, measured as in M3. Refresh TensorFold at M4's entry and exit
       under [reference comparisons](reference-comparisons.md).
-- [ ] **Conductor, minimal** (pulled from M6a): one configured two-node
+- [x] **Conductor, minimal** (pulled from M6a): one configured two-node
       topology that loads both shards at once and runs each phase on both
       ranks. Discovery, enrollment, cluster trust and general placement
       stay in M6a. It is development-only (owner, 2026-09-28; D-087): it
@@ -664,7 +669,8 @@ requantization from optimizations at unchanged quality.
       and Ascend: at entry, either obtain teacher-forced references from it
       on such hardware or use it as read-only reference code beside Mia's
       configuration, and say which.
-- [ ] The minimal `/v1/chat/completions` serves the sharded models.
+- [x] The minimal `/v1/chat/completions` serves the sharded models
+      ([two-Spark EXL3 chat](experiments/m4-wave5a.md#chat-and-activation)).
 - [ ] **Multi-node partitioning and U9** (deferred from M3.6,
       [record](m36-record.md#deferred-items-from-the-reviews); note that the
       single-node per-model residency and shared-workspace lift moved to M6
@@ -685,6 +691,23 @@ requantization from optimizations at unchanged quality.
       `kSsmConv`, `kPool`, `kIndexScore`, `kHc*`, `kRoute`).
 
 **Exit criteria:**
+
+- [x] [Wave 6 TP2 swap table](experiments/m4-wave6-exit.md#swap-protocol)
+  for both orders at 0 and 8K (DeepSeek thinking disabled, no speculation,
+  one slot). Worst matched swap 11.382 s (with DeepSeek default thinking,
+  8K return missed reuse and took 28.939 s, exceeding the 20 s bound).
+- [x] [Four diagnostic-build load and pre-lease admission refusals](experiments/m4-wave6-exit.md#coordinated-readiness)
+  with rollback and successful immediate retry.
+- [ ] **Wave 7 — Prefill & decode `nsys` roofline profiling and optimization**
+  across C1, C2, and C4 for GLM-5.3 (EXL3 4bpw & NVFP4) and DeepSeek-V4.1
+  (EXL3 2.9bpw), including EXL3 FP16 shape-4 register-cap (166/170 → 255)
+  spill investigation and paired DFlash2 C2/C4 policy. Required before
+  closing M4.
+- [ ] Resolve the [DeepSeek default-thinking reuse miss (28.939 s, misses
+  20 s bound) and GLM seed variation](experiments/m4-wave6-exit.md#restore-and-controls).
+  The matched controls passed with DeepSeek thinking disabled. Broader
+  coordinated readiness, media, independent quality and D-142 gates remain
+  open.
 
 - **Swap time,** as in M3 across both nodes, with its owner-adjustable
   defaults:

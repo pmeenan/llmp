@@ -319,7 +319,21 @@ new pin or source change.
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | `approved` | **`qualified`** (`8/8 faster` `1.0595–2.8294×`, ABBA × 9) | Served (M3.5, on the shared engine) | paged-correct; D-142 ABBA × 9 vs `llama.cpp v1.0.0` (`track1-qkg-abba`, [track1-kimi-glm-q8-qualify](experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md)): `prefill_7936` `1.0595×` `[1.0345, 1.0851]`, `decode_7936` `2.8294×`, C1/C2/C4 dec `1.9334×`/`1.5232×`/`1.2040×` `[1.1205, 1.2937]`, wall `1.8548×`/`1.4711×`/`1.1795×`, all `faster`, `greedy_ok=true`, `cache_n_violations=0` |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | `approved` | **Both `qualified`** (4.5 bpw: `8 faster, 1 parity`, `n=4`; 4.0 bpw: `7 faster, 1 parity, 1 non-blocking unresolved wall`, `n=3` @ `5d7df2d1`) | Served (M3.5, on the shared engine) | paged-correct; 4.5 bpw D-142 ABBA × 4 vs `ExLlamaV3 v1.6.6` (`t1-q25-exl3-c36d65ef` @ `c36d65ef`, [track2ag-qwen25-05b-exl3-45-qualify](experiments/m35-perf-audit/track2ag-qwen25-05b-exl3-45-qualify.md)): `8k_c1_prefill` `1.0422×`, `8k_c1_decode` `1.1615×`, `1k_c1_decode` `1.2967×`, `1k_c2_decode` `1.1047×`, `1k_c4_decode` `1.0057×` `[0.9925, 1.0192]` LB `0.9959×` `parity`, walls `1.0354–1.2242×`, `greedy_ok=true`; 4.0 bpw M3.7 W6 D-142 ABBA × 3 vs `ExLlamaV3 v1.6.6` @ `5d7df2d1` ([report](experiments/m37-roofline/qwen25-05b-exl3-abba-qualify.md), `greedy_ok=true`): `8k_c1_prefill 1.0848×`, `8k_c1_decode 1.1223×`, `1k_c1/c2/c4_decode 1.3037×`/`1.1162×`/`1.0262×` [1sLB `0.9933×` `parity`], walls `1.0688–1.2280×` (`1k_c4_wall 0.9743×` `[0.9257, 1.0254]` non-blocking `unresolved`) |
 
-Nothing is distributed-correct: two-node execution is M4's.
+## Two-Spark development pair
+
+The [M4 development pair](runtime-serving.md#m4-development-pair) has live
+execution evidence. Distributed correctness, serving approval and D-142
+qualification remain separate gates. These results apply only to the pair.
+
+| Target | Artifact and placement evidence | Status |
+| --- | --- | --- |
+| GLM-5.3 Flash, Mia EXL3 v2 4 bpw `d07468e7` | Flexible G=2 `209ab549…`, TP2, EP2 and PP2 | [Live C1/C2/C4](experiments/m4-wave5e-roofline-media.md#paired-sweep), DFlash2 multi-owner policy open |
+| GLM-5.3 Flash, NVIDIA NVFP4 `da920bb0` | Flexible G=2 `6be97b22…`, TP2 and EP2 | [Live diagnostics](experiments/m4-wave5e-roofline-media.md#paired-artifacts-and-startup), no paired media qualification |
+| DeepSeek V4.1 Flash 1214, Mia EXL3 v3 2.9 bpw `deadcf39` | [Rank-specific TP2](experiments/m4-wave5d-roofline.md), external Engram from `1589ebaa` | [Flexible G=2 `1b5de67d…`](experiments/m4-wave6-exit.md), TP2 8K restore with thinking disabled, default reuse miss open |
+
+Amazon Ergo (`5700ec7d`), Inkling-2-Small (`885d78bf`) and Mistral 5 Flash
+(NemoChonk Flash preview, `bc99044e`) remain [M4 candidates](plan.md#m4--two-spark-fast-full-swap--in-progress).
+None has a two-Spark qualification here.
 
 ## Research candidates
 

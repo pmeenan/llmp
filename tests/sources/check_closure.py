@@ -16,9 +16,8 @@ and checks:
   inventory);
 - third-party outputs come only from those components' build directories;
 - everything else is llmpalooza's own source, this build tree or the SDK, never
-  another build directory; a native build may also use the host's glibc and
-  kernel headers (the declared platform packages), a cross build nothing
-  from the host at all;
+  another build directory; native builds may use the host's glibc, kernel
+  headers and optional system verbs interface. Cross builds use no host files.
 - a build-tree file is an output of a current build rule, an explicitly
   generated source declared by a current target in CMake's File API, or lies in a
   selected component's build directory; undeclared configure output and stale
@@ -57,7 +56,7 @@ import subprocess
 import sys
 
 # The host's declared platform packages (D-017, D-070): glibc and the kernel
-# UAPI headers. A native build may read these files and nothing else from the host.
+# UAPI headers. host_platform_files adds the optional system verbs interface.
 HOST_PLATFORM_PACKAGES = ("libc6", "libc6-dev", "linux-libc-dev")
 # Libraries a link may name with -l: glibc's and the static CUDA runtime's.
 PLATFORM_LIBRARIES = ("c", "m", "dl", "rt", "pthread", "cudart_static", "cudadevrt")
@@ -82,7 +81,16 @@ def host_platform_files() -> set[str]:
                           check=True).stdout.strip()
     out = subprocess.run(["dpkg-query", "-L", *(f"{p}:{arch}" for p in HOST_PLATFORM_PACKAGES)],
                          capture_output=True, text=True, check=True).stdout
-    return {line.strip() for line in out.splitlines() if line.startswith("/")}
+    files = {line.strip() for line in out.splitlines() if line.startswith("/")}
+    # The native RoCE provider optionally uses the system verbs interface
+    # (D-017). Keep hosts without rdma-core and all cross builds independent.
+    verbs = subprocess.run(["dpkg-query", "-L", f"libibverbs-dev:{arch}"],
+                           capture_output=True, text=True)
+    if verbs.returncode == 0:
+        files.update(path for path in verbs.stdout.splitlines()
+                     if path.startswith("/usr/include/infiniband/") or
+                     (path.startswith("/usr/lib/") and path.endswith("/libibverbs.so")))
+    return files
 
 
 def usr_merged(path: str) -> str:

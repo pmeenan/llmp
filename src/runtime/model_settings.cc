@@ -1046,6 +1046,12 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.drafter_mtp = facts.drafter_mtp;
   if (facts.composition && entry.Text("kv_cache_encoding"))
     return Error("KV cache encoding is not a composition setting");
+  if (auto mode = entry.Text("placement")) {
+    if (facts.composition || (*mode != "auto" && *mode != "single" && *mode != "tp2" &&
+                              *mode != "ep2" && *mode != "pp2" && *mode != "hybrid"))
+      return Error("invalid device placement");
+    s.placement = {*mode, SettingSource::kOverride, "explicit device placement"};
+  }
   if (auto mode = entry.Text("indexer_precision")) {
     if (facts.composition || (*mode != "f16" && *mode != "fp4"))
       return Error("invalid indexer precision");
@@ -1791,7 +1797,9 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       continue;
     }
     const std::string_view k = spec.key;
-    if (k == "indexer_precision") {
+    if (k == "placement") {
+      add(k, placement);
+    } else if (k == "indexer_precision") {
       add(k, indexer_precision);
     } else if (k == "kv_cache_encoding") {
       add(k, kv_cache_encoding);

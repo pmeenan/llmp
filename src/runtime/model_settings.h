@@ -411,6 +411,7 @@ struct ModelSettings {
   std::optional<base::Sha256Digest> bound_spec{};
 
   // Every LLM.
+  Setting<std::string> placement{"auto", SettingSource::kDerived, "automatic device placement"};
   Setting<std::string> indexer_precision{"f16", SettingSource::kDerived, "default index scoring"};
   Setting<std::string> kv_cache_encoding{"f16", SettingSource::kDerived,
                                          "dense-attention state default"};

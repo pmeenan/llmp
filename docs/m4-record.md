@@ -1,0 +1,58 @@
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# M4 record — Two-Spark fast full swap
+
+## Summary of outcomes
+
+M4 is in progress. The development pair runs GLM-5.3 Flash and DeepSeek
+V4.1 Flash over two GB10s. Rank 0 serves HTTP and coordinates the follower
+on a trusted direct link. [Configuration and limits](runtime-serving.md#m4-development-pair)
+apply only to this opt-in route. General cluster deployment remains in M6a.
+
+## Landed streams and evidence
+
+- **W0–1.** [Reference inventory](m4-references.md), [license audit](licensing.md)
+  and U9 component splits for tensor, expert and pipeline parallelism.
+  The initial rank imports preceded the [flexible artifact](artifact-format.md)
+  that can supply multiple placements from the same prepared cells.
+- **W2–3.** The collective provider, GPU lowering and communication pool
+  support paired steps over two RoCE rails. Both ranks vote before activation
+  and coordinate spill entries and recovery. [W5A](experiments/m4-wave5a.md)
+  exercised streamed chat and long prompts on real EXL3 shards.
+- **W4.** Added model mappings for GLM MTP and vision, DeepSeek DSpark,
+  vision, GGUF and DSML, plus indexer and projection optimizations.
+  FP4 index scoring remains opt-in.
+- **W5.** [Graph replay and speculation](experiments/m4-wave5d-roofline.md)
+  and [live placement, batching and media](experiments/m4-wave5e-roofline-media.md)
+  exercised paired execution. GLM EXL3 and NVIDIA NVFP4 ran from full G=2
+  imports. The earlier DeepSeek measurements used rank-specific artifacts.
+  The 5E sweep used a temporary reader for those shards.
+- **W6.** [Exit verification](experiments/m4-wave6-exit.md) verified the
+  flexible DeepSeek artifact on both hosts. The slowest swap in the
+  matched 0/8K table (thinking disabled, no speculation, one slot) took
+  11.382 s; with DeepSeek default thinking enabled, the 8K return missed
+  reuse (0 cached tokens) and took 28.939 s (exceeding the 20 s bound).
+  Both ranks restored matching state digests for both models and the
+  matched controls agreed on all 64 IDs. All four diagnostic-build
+  injected refusals rolled back and retried successfully. Each host
+  passed 6,169 CPU and 1,169 GPU cases after fixes, with five skips and
+  six disabled benchmarks (no `models` sweep run).
+
+## Carried forward
+
+Keep the [M4 gates](plan.md#m4--two-spark-fast-full-swap--in-progress) open wherever evidence is missing.
+**Wave 7 (`nsys` prefill + decode roofline profiling and optimization across
+C1, C2, and C4 for GLM-5.3 EXL3/NVFP4 and DeepSeek-V4.1 EXL3, including the
+EXL3 FP16 shape-4 166/170 → 255 register jump investigation)** is required
+before closing M4. Independent quality and interleaved D-142 qualification,
+DFlash2 policy at C2/C4, production paired media transfer and G4 video
+qualification also remain open. DeepSeek default thinking missed reuse
+(28.939 s, exceeding 20 s) and GLM seed generation varied across runs.
+Single-node media diagnostics do not qualify the pair. See the
+[model matrix](model-support.md#two-spark-development-pair) for candidates.
+
+**Owner note.** The Local Inference Lab checkpoint at `dec48abd` carries
+`LicenseRef-LIL-1.0`. Before publishing covered pages or distributing
+copies, follow the [recorded attribution and authorization conditions](licensing.md).
+The measured NVIDIA NVFP4 checkpoint is a separate source.

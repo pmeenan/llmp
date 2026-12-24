@@ -12,6 +12,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <memory>
 #include <span>
@@ -64,7 +65,9 @@ namespace ts = llmp::test;
 using Role = fmt::PartRole;
 using llmp::base::Bytes;
 constexpr std::uint32_t kWidth = 32, kHead = 64, kExperts = 4, kUsed = 2, kRows = 3, kContext = 256;
-constexpr std::uint64_t kMiB = 1ULL << 20, kDomain = 576 * kMiB, kMetadata = 384 * kMiB;
+// Leave 200 MiB of the unchanged 576 MiB domain for the node and execution.
+// The metadata inventory below must fit alongside both graph recordings.
+constexpr std::uint64_t kMiB = 1ULL << 20, kDomain = 576 * kMiB, kMetadata = 376 * kMiB;
 constexpr std::uint64_t kCompiler = 256 * kMiB, kOwner = 64 * kMiB;
 // Fixed two-component graph emitter, not global IR maxima. Its compiler,
 // temporary copies and native descriptors are prepaid before construction.
@@ -855,7 +858,10 @@ en::Status SetupFixture(const std::shared_ptr<Lifetime>& life, int malformed = 0
       activation + pool + 4 * node.StateCapacity() + limits.weight_reads +
               2 * (limits.program + limits.launches * en::kGraphNodeHostBytes) >
           limits.domain - fixed)
-    return Error("complete workspace/weights/state/recording budget");
+    return Error(
+        std::format("complete workspace/weights/state/recording budget: activation={} pool={} "
+                    "fixed={} state={}",
+                    activation, pool, fixed, node.StateCapacity()));
   if (auto r = node.MapWorkspace(activation, pool); !r) return r;
   std::array<ca::ExtentId, 16> pages{};
   auto count = life->weights->ExtentsTouching(life->weights->group_address(0), 4096, pages);

@@ -11,6 +11,13 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Model settings now list the requested device placement and whether it came
+from configuration or the automatic default.
+
+Documented [two-Spark verification](docs/experiments/m4-wave6-exit.md)
+for the opt-in development pair, including the distinction between flexible
+imports and the earlier rank-specific EXL3 results.
+
 Fixed flexible imports of packed projections with shared signs and paired
 startup when the pipeline comes from a runtime placement. Chat rendering
 now accounts for separators between images and text in its memory budget.

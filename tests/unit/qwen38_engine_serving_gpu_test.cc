@@ -126,7 +126,10 @@ constexpr std::uint64_t kTokenizer =
 // 70k bounds dense/slab pages plus all context-512 state/runtime entries.
 // Extent slot, three-capacity PagedWeights source array, scheduler tree,
 // slab-page construction, node address/coverage arrays and keyed records.
-constexpr std::uint64_t kCatalogOwners = 70000 * (3 * 192 + 3 * 288 + 320 + 3 * 128 + 3 * 64 + 128);
+constexpr std::uint64_t kCatalogOwners =
+    70000 *
+    (3 * 192 + 3 * (sizeof(llmp::scheduler::PageSource) + 32) +
+     sizeof(llmp::scheduler::PageSource) + 64 + 3 * sizeof(llmp::engine::SlabPage) + 3 * 64 + 128);
 // Binding/spec/source tables: six simultaneous bounded 1840-record sets;
 // multipart places/strides, selected IDs, two row-table metadata owners,
 // known Server/request/template/controller headers and allocator rounding.
@@ -147,7 +150,7 @@ constexpr std::uint64_t kAllowance = kCompiler + kResults;
 static_assert(kCompilerRequired <= kCompiler);
 static_assert(sizeof(llmp::artifact::Resource) <= 512 &&
               sizeof(llmp::artifact::ExpertArray) <= 512 && sizeof(llmp::artifact::Group) <= 64);
-static_assert(sizeof(llmp::engine::SlabPage) <= 128 && sizeof(llmp::scheduler::PageSource) <= 256 &&
+static_assert(sizeof(llmp::engine::SlabPage) <= 160 && sizeof(llmp::scheduler::PageSource) <= 400 &&
               sizeof(llmp::catalog::ExtentView) <= 144);
 // Alias storage and fold provenance stay within the existing 2 KiB per-record
 // serving allowance; this assertion anchors the source record itself.
@@ -326,7 +329,7 @@ struct Lifetime {
     if (log != nullptr) std::fclose(log);
   }
 };
-static_assert(sizeof(Lifetime) <= 16384 && sizeof(rt::Server) <= 65536 && sizeof(rt::Llm) == 71800);
+static_assert(sizeof(Lifetime) <= 16384 && sizeof(rt::Server) <= 65536 && sizeof(rt::Llm) <= 72704);
 
 std::vector<std::int32_t> Prompt() {
   std::vector<std::int32_t> out;

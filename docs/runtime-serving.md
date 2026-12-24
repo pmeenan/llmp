@@ -792,6 +792,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | --- | --- | --- | --- |
 | `context` | LLM | tokens, 512 to 2^32−1 | derived: the trained context (GGUF `<arch>.context_length`, `config.json` `max_position_embeddings`, or the original context times a rope scaling factor where that is longer) when below 262,144, within the runner's own ceiling; else fallback 262,144. An override past the ceiling is refused |
 | `speculation` | LLM | boolean | Defaults to true with a drafter. Without a drafter, derived false still allows qualified history copies. Explicit false or `--plain` disables both sources and reports a conflicting positive `history_rows` as ignored. |
+| `placement` | Artifact | `auto`, `single`, `tp2`, `ep2`, `pp2`, `hybrid` | The settings listing reports the requested policy, defaulting to `auto`. The planner resolves the actual placement at activation. |
 | `yoco_keep_rows` | LLM | positive row count | unset keeps exact YOCO prefill. A value opts into approximate truncation for eligible single-owner prompt suffixes. Outputs, taps and the following decode window take priority over the cap. |
 | `prefill_chunk` | LLM | rows, 1 to 262,144 | fallback: 4,096 (DeepSeek above 262,144 tokens of context: 2,048; Gemma 2 and 3: 128, their retired runners' rows); a qualified envelope's rule may name its own (Gemma 4's); then capped by the model at its context (below) |
 | `max_slots` | LLM | 1 to 16 | fallback: 4; an admitted envelope or calibration may choose fewer. Actual component/backend and paid capacity govern each step |
