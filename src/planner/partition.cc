@@ -1021,9 +1021,6 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
     remaining -= *minimum;
     for (const auto& w : info.weights) charged.insert(w.name);
   }
-  std::vector<double> suffix(best.ids.size() + 1, 0);
-  for (std::size_t i = best.ids.size(); i > 0; --i)
-    suffix[i - 1] = suffix[i] + options[i - 1].front().second;
   std::vector<std::uint8_t> chosen(best.ids.size());
   bool overflow = false;
   const auto visit = [&](auto&& self, std::size_t at, double cost) -> void {
@@ -1031,7 +1028,15 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
       overflow = true;
       return;
     }
-    if (!std::isfinite(cost + suffix[at]) || cost + suffix[at] >= best.cost) return;
+    if (!std::isfinite(cost) || cost >= best.cost) return;
+    // Accumulate in the same order as a leaf. A pre-summed suffix can round
+    // below the incumbent and force an exponential search of equal-cost MoE
+    // splits (or round above it and incorrectly prune a cheaper placement).
+    if (std::isfinite(best.cost)) {
+      double bound = cost;
+      for (auto i = at; i < options.size(); ++i) bound += options[i].front().second;
+      if (bound >= best.cost) return;
+    }
     if (at < best.ids.size()) {
       for (const auto& [choice, seconds] : options[at]) {
         chosen[at] = choice;
@@ -2333,7 +2338,11 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       const Lay& b = cur[1];
       const bool full_a = a.kind == LayKind::kFull;
       const bool full_b = b.kind == LayKind::kFull;
-      if (split(a, 1) && full_b) {
+      if (split(a, 1) && (full_b || (b.kind == LayKind::kSplit && b.dim >= 2))) {
+        // Grouped products can split the weight columns within each group
+        // while the input is distributed by group. Gather the input only:
+        // a rank-local weight cannot be read as the entire matrix.
+        r.want[1] = kFull;
         r.out = SplitAt(0, a.bands);
       } else if (split(a, 0) && (split(b, 0) || full_b)) {
         r.want[1] = SplitAt(0);
@@ -2566,9 +2575,10 @@ std::expected<std::vector<TensorId>, std::string> Partitioner::MakeFull(TensorId
       }
       out.push_back(joined);
     } else {
-      out.push_back(gather
-                        ? b.AllGather(w.local[r], desc.shape(), {.group = group, .dim = w.lay.dim})
-                        : b.AllReduce(w.local[r], {.group = group}));
+      auto source = w.local[r];
+      if (!ir::IsContiguous(b.tensor(source))) source = b.Cont(source);
+      out.push_back(gather ? b.AllGather(source, desc.shape(), {.group = group, .dim = w.lay.dim})
+                           : b.AllReduce(source, {.group = group}));
     }
     if (auto ok = Ok(w.slots[r], prod); !ok) return std::unexpected(ok.error());
   }
@@ -2743,10 +2753,16 @@ std::expected<std::pair<TensorId, TensorId>, std::string> Partitioner::ExpertMas
                                 "expert_ownership", std::as_bytes(std::span(values.ints)));
   values.local = table;
   constants_[slot].push_back(std::move(values));
-  const auto tokens = g_.tensor(ids).ne(1);
-  const auto rows =
-      b.Repeat(b.Reshape(table, ir::ShapeOf({1, experts, 1})), ir::ShapeOf({1, experts, tokens}));
-  const auto selected = b.GetRows(rows, *original);
+  // Gather all token slots from one ownership table, just as for LocalIds.
+  // Repeating it per token would require an I32 repeat and O(experts * tokens)
+  // scratch even though only the routed slots need masks.
+  const auto desc = b.tensor(*original);
+  const auto used = desc.ne(0);
+  const auto tokens = desc.ne(1);
+  const auto dense = ir::IsContiguous(desc) ? *original : b.Cont(*original);
+  const auto flat = b.Reshape(dense, ir::ShapeOf({used * tokens}));
+  const auto rows = b.Reshape(table, ir::ShapeOf({1, experts}));
+  const auto selected = b.Reshape(b.GetRows(rows, flat), ir::ShapeOf({1, used, tokens}));
   if (const auto& err = b.error()) return Refused(std::format("expert ownership: {}", err->detail));
   return std::pair{table, selected};
 }
@@ -2988,8 +3004,11 @@ std::expected<Partitioned, std::string> Partitioner::Run() {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
     if (op == Op::kFused && node.key.fused != ir::FusedKind::kAddId &&
-        node.key.fused != ir::FusedKind::kSsmScan && node.key.fused != ir::FusedKind::kMlaKvPrep) {
-      return Refused("a fused node: partition the primitive graph, before patterns");
+        node.key.fused != ir::FusedKind::kSsmScan && node.key.fused != ir::FusedKind::kMlaKvPrep &&
+        node.key.fused != ir::FusedKind::kIndexerSparseMask) {
+      return Refused(
+          std::format("a fused node ({}): partition the primitive graph, before patterns",
+                      ir::OpKeyName(node.key)));
     }
     if (IsCollective(op)) return Refused("a collective in the graph to partition");
     if (op == Op::kView) ++view_readers_[node.src[0].v];
@@ -3005,6 +3024,23 @@ std::expected<Partitioned, std::string> Partitioner::Run() {
   }
   for (const ir::Node& node : g_.nodes()) {
     if (IsLeaf(node.key.op) || node.nout == 0 || replicable_[node.out[0].v]) continue;
+    // Framework operations between components (for example, narrowing a
+    // residual stream) have no split contract. Run them whole on the input
+    // producer's group, gathering any partial inputs there.
+    if (node.component == components::kFrameworkComponent) {
+      const ComponentPlacement framework{.component = node.component};
+      Place inherited{.p = &framework};
+      for (auto src : node.sources()) {
+        if (src.valid() && placed_[src.v]) {
+          inherited.slots = placed_[src.v]->slots;
+          break;
+        }
+      }
+      if (inherited.slots.empty())
+        return Refused(std::format("{} lacks a framework producer", ir::OpKeyName(node.key)));
+      if (auto e = Emit(node, inherited); !e) return std::unexpected(e.error());
+      continue;
+    }
     auto place = PlaceOf(node.component);
     if (!place) return std::unexpected(place.error());
     if (auto e = Emit(node, **place); !e) return std::unexpected(e.error());

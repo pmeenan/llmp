@@ -479,8 +479,55 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
       auto facts = options.collective->Facts();
       if (partition->world_size != 2 || facts.world_size != 2 || facts.rank != partition->rank)
         return Error("incompatible paired stage or provider");
+      // Import pads each rank to the longest contiguous head range. Rebuild
+      // those planning coordinates without changing the stored hash function.
+      auto planning = hold.spec;
+      if (!source->external_tables().empty()) {
+        auto bytes = source->ReadMetadata(ja::kEngramMapFilename);
+        if (!bytes) return Error(bytes.error().ToString());
+        auto map = ja::ParseEngramMap(std::as_bytes(std::span(*bytes)));
+        if (!map) return Error(map.error().ToString());
+        for (auto& side : planning.stages[stage].side) {
+          auto& src = side.source;
+          if (src.kind != "side.ngram" || src.Find("offsets")) continue;
+          const auto* layer =
+              side.layers.size() == 1 ? map->FindLayer(side.layers.front()) : nullptr;
+          if (!layer || layer->hash_cols() == 0 || layer->hash_cols() % 2)
+            return Error("invalid paired Engram layer");
+          const auto count = layer->hash_cols() / 2;
+          const auto cut = layer->offsets[count];
+          const auto stride = std::max(cut, layer->rows - cut);
+          const auto first = facts.rank * count;
+          const auto base = layer->offsets[first];
+          const auto end = facts.rank ? layer->rows : cut;
+          for (const auto& weight : src.weights) {
+            if (weight.role != "table") continue;
+            auto res_index = source->FindResource(weight.tensor);
+            if (!res_index || !source->resources()[*res_index].is_external())
+              return Error("missing paired Engram resource");
+            const auto& ref =
+                source->external_tables()[*source->resources()[*res_index].external_table];
+            if (ref.first_head != first || ref.head_count != count || ref.first_row != base ||
+                ref.valid_rows != end - base || ref.rows != stride ||
+                ref.per_head_row_offsets.size() != count + 1)
+              return Error("Engram shard differs from hash head range");
+            for (std::size_t h = 0; h < count; ++h)
+              if (ref.per_head_row_offsets[h] != layer->offsets[first + h] - base)
+                return Error("Engram shard differs from hash head offsets");
+          }
+          std::vector<std::int64_t> offsets(layer->offsets.begin(), layer->offsets.end());
+          for (auto i = count; i < offsets.size(); ++i) offsets[i] += stride - cut;
+          src.params.push_back({"offsets", std::move(offsets)});
+          src.params.push_back(
+              {"vocab", std::vector<std::int64_t>(layer->primes.begin(), layer->primes.end())});
+          src.params.push_back(
+              {"multipliers",
+               std::vector<std::int64_t>(layer->multipliers.begin(), layer->multipliers.end())});
+          std::ranges::sort(src.params, {}, &spec::Param::name);
+        }
+      }
       auto model =
-          planner::ModelOf(hold.spec, static_cast<std::uint16_t>(stage), hold.tables.at(index));
+          planner::ModelOf(planning, static_cast<std::uint16_t>(stage), hold.tables.at(index));
       if (!model) return Error(model.error());
       // Reproduce the importer's --tp 2 traffic-only topology and require
       // every recorded placement to agree before using the local weights.
@@ -668,9 +715,14 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
             std::format("invalid {}: {}", artifact::kEngramMapFilename, parsed.error().ToString()));
       }
       auto shared_map = std::make_shared<const artifact::EngramMap>(std::move(*parsed));
-      external_side_rows = [shared_map](std::uint32_t layer_id,
-                                        std::span<const std::int32_t> history,
-                                        std::uint32_t position, std::span<std::int32_t> out) {
+      const auto rank = assignment ? std::optional(options.collective->Facts().rank) : std::nullopt;
+      external_side_rows = [shared_map, rank](
+                               std::uint32_t layer_id, std::span<const std::int32_t> history,
+                               std::uint32_t position,
+                               std::span<std::int32_t> out) -> std::expected<void, std::string> {
+        if (rank)
+          return artifact::ComputePairedEngramRows(*shared_map, layer_id, history, position, *rank,
+                                                   out);
         return artifact::ComputeEngramRowsForLayer(*shared_map, layer_id, history, position, out);
       };
     }

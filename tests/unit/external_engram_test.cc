@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "artifact/engram_map.h"
 #include "artifact/external_table.h"
 #include "artifact/identity.h"
 #include "artifact/json.h"
@@ -31,8 +32,10 @@
 #include "import/archive_input.h"
 #include "import/engram_token_map.h"
 #include "import/external_engram.h"
+#include "import/normalize.h"
 #include "import/reader.h"
 #include "providers/fake/fake_storage.h"
+#include "spec/mappings/dsv4.h"
 
 namespace {
 
@@ -250,6 +253,44 @@ TEST(ExternalEngramTest, TensorClassificationAndManifestValidation) {
   EXPECT_FALSE(llmp::import::ReadDeclaredExternalShardDigests(arch_ckpt, missing_set).has_value());
 }
 
+TEST(ExternalEngramTest, PairedRowsUseRealHeadBoundary) {
+  // The first half has 3 rows and the second has 5. Rank 1 starts at
+  // global row 3 even though the padded storage stride is 5.
+  llmp::artifact::EngramMap map{
+      .raw_vocab = 2,
+      .compressed_vocab = 2,
+      .order = 2,
+      .heads = 2,
+      .layers =
+          {{.layer_id = 1, .rows = 8, .multipliers = {3, 5}, .primes = {3, 5}, .offsets = {0, 3}}},
+      .lookup = {0, 1}};
+  const std::array<std::int32_t, 2> history{1, 1};
+  std::array<std::int32_t, 1> row{};
+  ASSERT_TRUE(llmp::artifact::ComputePairedEngramRows(map, 1, history, 1, 0, row));
+  EXPECT_EQ(row[0], 0);
+  ASSERT_TRUE(llmp::artifact::ComputePairedEngramRows(map, 1, history, 1, 1, row));
+  EXPECT_EQ(row[0], 1);
+}
+
+TEST(ExternalEngramTest, OnlyZeroCompressorApeMayBeIgnored) {
+  TempDir tmp("ape");
+  WriteText(tmp.path / "config.json", R"({"model_type":"deepseek_v41"})");
+  for (const auto prefix : {"", "language_model."}) {
+    const auto name = std::string(prefix) + "layers.1.attn.compressor.ape";
+    for (const auto last : {std::byte{}, std::byte{1}}) {
+      std::vector<std::byte> payload(4100);
+      payload.back() = last;
+      WriteBytes(tmp.path / "model.safetensors", MakeSafetensors({{name, "F32", {1025}, payload}}));
+      auto input = ReadCheckpoint(tmp.path);
+      ASSERT_TRUE(input) << input.error().ToString();
+      const auto checked = llmp::import::normalization_detail::CheckCompressorApe(
+          llmp::spec::mappings::Dsv41Mapping(), *input, 0);
+      EXPECT_EQ(checked.has_value(), last == std::byte{}) << name;
+      if (!checked) EXPECT_TRUE(checked.error().ToString().contains("nonzero compressor APE"));
+    }
+  }
+}
+
 TEST(ExternalEngramTest, TfqAndMiaAccountingAndRefusals) {
   TempDir tmp("accounting");
   const fs::path ext_dir = tmp.path / "base";
@@ -354,6 +395,51 @@ TEST(ExternalEngramTest, TfqAndMiaAccountingAndRefusals) {
   EXPECT_TRUE(mia_ckpt->FindTensor("layers.1.engram.embed.weight")->external_row_table);
   // Local q_weight stays bound to local file 0 (not external shard).
   EXPECT_EQ(mia_ckpt->FindTensor("layers.1.engram.q_weight")->extent.file, 0U);
+
+  // EXL3_SKIP_ENGRAM_COPY: neither index entries nor a sidecar manifest.
+  const auto omitted = tmp.path / "DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6";
+  WriteText(
+      omitted / "config.json",
+      R"({"model_type":"deepseek_v41","quantization_config":{"quant_method":"exl3"},"text_config":)" +
+          synth_cfg + "}");
+  WriteText(omitted / "tokenizer.json", synth_tok);
+  WriteBytes(omitted / "model.safetensors", local_mia);
+  WriteText(omitted / "model.safetensors.index.json", R"({"weight_map":{
+      "norm.weight":"model.safetensors",
+      "layers.1.engram.q_weight":"model.safetensors",
+      "layers.1.engram.k_weight":"model.safetensors",
+      "layers.14.engram.q_weight":"model.safetensors",
+      "layers.14.engram.k_weight":"model.safetensors"}})");
+  auto resolved = ReadCheckpoint(omitted, ReadOptions{.engram_path = ext_dir, .engram_pins = pins});
+  ASSERT_TRUE(resolved) << resolved.error().ToString();
+  EXPECT_EQ(resolved->tensors.size(), 9U);
+  EXPECT_NE(resolved->FindTensor("layers.14.engram.embed.weight"), nullptr);
+
+  auto unresolved = ReadCheckpoint(omitted);
+  ASSERT_TRUE(unresolved) << unresolved.error().ToString();
+  EXPECT_EQ(unresolved->tensors.size(), 5U);
+  EXPECT_EQ(unresolved->FindTensor("layers.1.engram.embed.weight"), nullptr);
+  // A digest alone selects a revision. Use a known empty directory so the
+  // resolver can prove it reached shard lookup without reading real weights.
+  const auto& known = llmp::import::kDsv41_1017EngramShards;
+  WriteText(omitted / "external_engram.sha256",
+            std::format("{}  {}\n{}  {}\n", known[0].sha256_hex, known[0].filename,
+                        known[1].sha256_hex, known[1].filename));
+  const auto empty = tmp.path / "empty";
+  fs::create_directory(empty);
+  auto identified = ReadCheckpoint(omitted, ReadOptions{.engram_path = empty});
+  ASSERT_FALSE(identified);
+  EXPECT_TRUE(
+      identified.error().ToString().contains("does not contain required external engram shard"));
+  const ReadOptions pinned{.engram_path = ext_dir, .engram_pins = pins};
+  WriteText(omitted / "external_engram.sha256",
+            std::format("{}  {}\n{}  {}\n", hex47, pins[0].filename, hex48, pins[1].filename));
+  EXPECT_TRUE(ReadCheckpoint(omitted, pinned));
+  WriteText(omitted / "external_engram.sha256",
+            std::format("{}  {}\n{}  {}\n", hex48, pins[0].filename, hex47, pins[1].filename));
+  auto conflict = ReadCheckpoint(omitted, pinned);
+  ASSERT_FALSE(conflict);
+  EXPECT_TRUE(conflict.error().ToString().contains("disagrees with trusted pin"));
 
   // 3. Automatic SHA-256 discovery via llmp-archive.json (no explicit --engram).
   const fs::path archive_root = tmp.path / "archive";

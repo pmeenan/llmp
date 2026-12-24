@@ -164,13 +164,18 @@ struct Model {
     return step;
   }
 };
-inline std::expected<Model, std::string> Make(bool greedy) {
+enum class Placement { kTensor, kExpert, kPipeline };
+inline std::expected<Model, std::string> Make(bool greedy, Placement placement = Placement::kTensor,
+                                              std::uint32_t rows = 2, std::uint32_t past = 0) {
   auto t = Transformer();
   const auto layout = components::StageLayout(t.spec, 0, kContext, kMaxRows);
   if (!layout) return std::unexpected(layout.error());
-  planner::StepShape shape{
-      .segments = {
-          {.slot = 0, .rows = 2, .past = 0, .read_cells = kRead, .outputs = 2, .greedy = greedy}}};
+  planner::StepShape shape{.segments = {{.slot = 0,
+                                         .rows = rows,
+                                         .past = past,
+                                         .read_cells = kRead,
+                                         .outputs = rows,
+                                         .greedy = greedy}}};
   auto step = components::BuildStep(t.spec, 0, shape, {.tensors = t.tensors, .state = &*layout},
                                     {.greedy_only = greedy});
   if (!step) return std::unexpected(step.error());
@@ -179,16 +184,21 @@ inline std::expected<Model, std::string> Make(bool greedy) {
   auto a = planner::AssignPipeline(
       *model, {.devices = {{0, 1ULL << 30}, {1, 1ULL << 30}}, .links = {{0, 1, 50e9, 1e-6}}},
       {.prefill_rows = 16, .decode_rows = 1, .decode_share = 0.5, .context = kContext, .slots = 1},
-      {.stages = {{0, 1}}, .first_layer = {0}});
+      placement == Placement::kPipeline
+          ? planner::Pipeline{.stages = {{0}, {1}}, .first_layer = {0, 1}}
+          : planner::Pipeline{.stages = {{0, 1}}, .first_layer = {0}});
   if (!a) return std::unexpected(a.error());
-  for (auto& layer : a->per_layer) {
-    layer[0].split = components::SplitKind::kHeads;
-    layer[0].option = 0;
-    layer[1].split = components::SplitKind::kColumns;
-    layer[1].option = 1;
+  if (placement != Placement::kPipeline) {
+    const bool expert = placement == Placement::kExpert;
+    for (auto& layer : a->per_layer) {
+      layer[0].split = components::SplitKind::kHeads;
+      layer[0].option = 0;
+      layer[1].split = expert ? components::SplitKind::kExperts : components::SplitKind::kColumns;
+      layer[1].option = expert ? 0 : 1;
+    }
+    a->output->option = 0;
+    a->output->split = components::SplitKind::kColumns;
   }
-  a->output->option = 0;
-  a->output->split = components::SplitKind::kColumns;
   auto parts = planner::Partition(step->graph, *a);
   if (!parts) return std::unexpected(parts.error());
   return Model{shape, std::move(*step), std::move(*parts)};

@@ -10,14 +10,15 @@ namespace llmp::planner {
 // Partition assigns new tensor IDs. Keep the semantic bindings of each
 // surviving leaf and resolve outputs from the placement map, never by order.
 inline std::expected<components::StepGraph, std::string> LocalStep(
-    const components::StepGraph& whole, DeviceGraph& device,
-    std::span<const PlacedTensor> outputs) {
+    const components::StepGraph& whole, DeviceGraph& device, std::span<const PlacedTensor> outputs,
+    bool local_side_rows = false) {
   if (!whole.saves.empty() || !whole.owner_products.empty())
     return std::unexpected("partition does not bind commit saves or owner products");
   components::StepGraph local{
       .graph = std::move(device.graph), .inputs = {}, .weights = {}, .state = {}};
   for (const auto& leaf : device.leaves) {
-    if (leaf.slice.row_offset) return std::unexpected("partition needs side row rebasing");
+    if (leaf.slice.row_offset && !local_side_rows)
+      return std::unexpected("partition needs side row rebasing");
     auto bind = [&](const auto& source, auto& dest) {
       for (const auto& binding : source) {
         if (binding.tensor != leaf.source) continue;

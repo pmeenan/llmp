@@ -29,6 +29,10 @@ development on a trusted direct link (unencrypted control protocol).
 Protocol v2 supports experimental two-rank RoCE text generation and
 coordinated conversation spill and restore for tensor-parallel artifacts.
 
+Fixed paired EXL3 execution for grouped attention and expert routing.
+DeepSeek-V4.1 EXL3 imports can resolve omitted external Engram tables from
+the pinned archive and serve each rank's hash heads on the development pair.
+
 Added optional `llmp import --tp N` or `--topology FILE` with `--rank all|R`
 for independently verifiable rank artifacts (minor CLI addition).
 

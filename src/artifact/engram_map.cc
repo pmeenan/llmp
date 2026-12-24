@@ -263,4 +263,23 @@ std::expected<void, std::string> ComputeEngramRowsForLayer(const EngramMap& map,
   return {};
 }
 
+std::expected<void, std::string> ComputePairedEngramRows(const EngramMap& map,
+                                                         std::uint32_t layer_id,
+                                                         std::span<const std::int32_t> history,
+                                                         std::uint32_t position, std::uint32_t rank,
+                                                         std::span<std::int32_t> out) {
+  const auto* layer = map.FindLayer(layer_id);
+  if (rank > 1 || !layer || layer->hash_cols() > kMaxEngramOrder * kMaxEngramHeads || out.empty() ||
+      layer->hash_cols() != 2 * out.size())
+    return std::unexpected("paired Engram row count differs from head slice");
+  std::array<std::int32_t, kMaxEngramOrder * kMaxEngramHeads> rows;
+  auto full = std::span(rows).first(layer->hash_cols());
+  auto ok = ComputeEngramRowsForLayer(map, layer_id, history, position, full);
+  if (!ok) return ok;
+  const auto first = rank * out.size();
+  const auto base = static_cast<std::int32_t>(layer->offsets[first]);
+  for (std::size_t i = 0; i < out.size(); ++i) out[i] = full[first + i] - base;
+  return {};
+}
+
 }  // namespace llmp::artifact

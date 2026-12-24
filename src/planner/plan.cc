@@ -65,6 +65,13 @@ std::string Describe(const ir::Graph& graph, NodeId id) {
   return text + ")";
 }
 
+// Communication: a collective, a send or a receive (the trait table's
+// reference path).
+bool Communicates(const ir::Node& n) {
+  const ir::OpTraits* traits = ir::Traits(n.key);
+  return traits != nullptr && traits->reference == ir::ReferencePath::kCollective;
+}
+
 // `graph` with the flagged nodes replaced by their decompositions, those
 // `drop` flags (if given) left out, and each of `repeats` (if given) left
 // out for the earlier node it names; `map` receives each old tensor's new
@@ -73,6 +80,22 @@ std::expected<ir::Graph, ir::VerifyError> ExpandNodes(
     const ir::Graph& graph, const std::vector<bool>& expand, std::vector<TensorId>& map,
     std::vector<NodeId>& from, const std::vector<bool>* drop = nullptr,
     const std::vector<NodeId>* repeats = nullptr) {
+  // Partitioning inserts byte views and reshapes as well as communication.
+  // Preserve packed storage only for their sources, including through aliases.
+  std::vector<bool> packed;
+  if (std::ranges::any_of(graph.nodes(), Communicates)) {
+    packed.resize(graph.tensor_count());
+    for (const auto& reader : graph.nodes()) {
+      if (!Communicates(reader) && reader.key.op != ir::Op::kView &&
+          reader.key.op != ir::Op::kReshape && reader.key.op != ir::Op::kBitCast)
+        continue;
+      for (auto id : reader.sources()) {
+        if (!id.valid()) continue;
+        packed[id.v] = true;
+        packed[graph.root(id).v] = true;
+      }
+    }
+  }
   ir::Builder b;
   map.assign(graph.tensor_count(), TensorId{});
   from.clear();
@@ -107,12 +130,19 @@ std::expected<ir::Graph, ir::VerifyError> ExpandNodes(
       }
       const ir::Outputs outs = ir::Decompose(b, node.key, node.params, sources, encodings);
       for (std::size_t k = 0; k < node.nout && k < outs.n; ++k) {
-        rc.Set(node.out.at(k), outs[k]);
+        // Primitive expansion may end in a strided view. Preserve the
+        // original output's contiguous layout for later byte-based readers.
+        auto value = outs[k];
+        if (!packed.empty() && packed[node.out.at(k).v] && !b.error() && value.valid() &&
+            ir::IsContiguous(graph.tensor(node.out.at(k))) && !ir::IsContiguous(b.tensor(value)))
+          value = b.Cont(value);
+        rc.Set(node.out.at(k), value);
       }
     }
     if (const auto& err = b.error()) {
       ir::VerifyError e = *err;
       e.node = i;
+      e.detail = std::format("{}: {}", ir::OpKeyName(node.key), e.detail);
       return std::unexpected(std::move(e));
     }
     from.resize(b.node_count(), NodeId{i});
@@ -197,13 +227,6 @@ std::expected<std::optional<ir::Graph>, ir::VerifyError> CompactRouteReaders(
   auto result = std::move(b).Finish();
   if (!result) return std::unexpected(result.error());
   return std::optional<ir::Graph>(std::move(*result));
-}
-
-// Communication: a collective, a send or a receive (the trait table's
-// reference path).
-bool Communicates(const ir::Node& n) {
-  const ir::OpTraits* traits = ir::Traits(n.key);
-  return traits != nullptr && traits->reference == ir::ReferencePath::kCollective;
 }
 
 // A node whose run matters beyond its outputs: a leaf, a write in place

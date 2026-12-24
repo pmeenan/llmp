@@ -78,7 +78,9 @@ int Rendezvous(unsigned rank) {
 }  // namespace
 int main(int argc, char** argv) {
   const bool sharded = argc == 3 && std::string_view(argv[2]) == "sharded";
-  const bool ggml_sharded = argc == 3 && std::string_view(argv[2]) == "ggml-sharded";
+  const std::string_view mode = argc == 3 ? argv[2] : "";
+  const bool measure = mode == "tp2" || mode == "ep2" || mode == "pp2";
+  const bool ggml_sharded = measure || (argc == 3 && std::string_view(argv[2]) == "ggml-sharded");
   CHECK_OK(argc == 2 || sharded || ggml_sharded);
   unsigned rank = argv[1][0] == '1' ? 1u : 0u;
   int fd = Rendezvous(rank);
@@ -184,7 +186,13 @@ int main(int argc, char** argv) {
     auto api = backend->Backend();
     auto launch = Get(backend->Launch({base + 32 * mib, Bytes(32 * mib)}));
     for (bool greedy : {false, true}) {
-      auto model = Get(fixture::Make(greedy));
+      using enum fixture::Placement;
+      const unsigned rows = measure ? (greedy ? 1U : fixture::kMaxRows) : 2U;
+      auto model = Get(fixture::Make(greedy,
+                                     mode == "pp2"   ? kPipeline
+                                     : mode == "ep2" ? kExpert
+                                                     : kTensor,
+                                     rows, measure && greedy ? 8U : 0U));
       auto local = model.Local(rank);
       const auto& part = model.parts.devices.at(rank);
       std::vector<std::vector<unsigned>> reference;
@@ -251,7 +259,8 @@ int main(int argc, char** argv) {
         }
         auto program = Get(api.lower(input));
         CHECK_OK(program->collective() == input.collective && program->AllowsStream(stream));
-        CHECK_OK(!partitioned || (program->wire_ops() >= 5 && !program->AllowsStream({})));
+        CHECK_OK(!partitioned ||
+                 (program->wire_ops() >= (mode == "pp2" ? 1U : 5U) && !program->AllowsStream({})));
         auto bound = program->Bind(*launch);
         if (!bound) fprintf(stderr, "bind: %s\n", bound.error().detail.c_str());
         CHECK_OK(bound && program->capturable());
@@ -260,9 +269,13 @@ int main(int argc, char** argv) {
                  (partitioned ? static_cast<std::size_t>(model.parts.outputs.front().device == rank)
                               : 1U));
         if (partitioned) sync();
-        for (unsigned pass = 0; pass < 4; ++pass) {
-          const std::array<std::int32_t, 2> tokens{static_cast<int>(pass + 3),
-                                                   static_cast<int>(pass + 9)};
+        std::vector<double> times;
+        auto start = Get(CreateTimingMark()), finish = Get(CreateTimingMark());
+        const unsigned passes = measure ? 110U : 4U;
+        for (unsigned pass = 0; pass < passes; ++pass) {
+          std::vector<std::int32_t> tokens(rows);
+          for (unsigned i = 0; i < rows; ++i)
+            tokens[i] = static_cast<int>((pass + 3 + 6 * i) % fixture::kVocab);
           next = 0;
           for (const auto& slot : program->inputs()) {
             if (slot.phase_control) {
@@ -307,16 +320,20 @@ int main(int argc, char** argv) {
             return program->Run(*launch, stream);
           };
           if (partitioned && pass == 1) graph = Get(launch->Capture(stream, submit));
+          if (measure && partitioned && pass >= 10) CHECK_OK(RecordTimingMark(start, stream).ok());
           auto ran = graph ? launch->Launch(stream, *graph) : submit();
           if (!ran) fprintf(stderr, "run: %s\n", ran.error().detail.c_str());
           CHECK_OK(ran);
           for (const auto& slot : program->outputs()) {
-            CHECK_OK(slot.bytes == (greedy ? 2 : 2 * fixture::kVocab) * 4);
+            CHECK_OK(slot.bytes == (greedy ? rows : rows * fixture::kVocab) * 4);
             CHECK_OK(CopyAsync(stream, dst, reinterpret_cast<void*>(slot.device_address),
                                slot.bytes, CopyKind::kDeviceToHost)
                          .ok());
           }
+          if (measure && partitioned && pass >= 10) CHECK_OK(RecordTimingMark(finish, stream).ok());
           wait();
+          if (measure && partitioned && pass >= 10)
+            times.push_back(Get(ElapsedMilliseconds(start, finish)) * 1000.0);
           CHECK_OK(link->Health().error == CollectiveError::kNone);
           if (!partitioned) {
             CHECK_OK(program->outputs().size() == 1);
@@ -336,12 +353,29 @@ int main(int argc, char** argv) {
               }
             }
           }
-          sync();
-          printf("GGML rank %u %s %s seq %lu wires %lu outputs %zu max-error %.8g passed\n", rank,
-                 greedy ? "greedy" : "logits", pass ? "replay" : "eager",
-                 SeqCounter(phase->seq_base), program->wire_ops(), program->outputs().size(),
-                 static_cast<double>(worst));
+          if (!measure) sync();
+          if (!measure)
+            printf("GGML rank %u %s %s seq %lu wires %lu outputs %zu max-error %.8g passed\n", rank,
+                   greedy ? "greedy" : "logits", pass ? "replay" : "eager",
+                   SeqCounter(phase->seq_base), program->wire_ops(), program->outputs().size(),
+                   static_cast<double>(worst));
           phase->seq_base = *AdvanceSeqBase(phase->seq_base, program->wire_ops());
+        }
+        DestroyTimingMark(start);
+        DestroyTimingMark(finish);
+        if (measure && partitioned) {
+          // A peer can submit late. Use the slower rank for each replay.
+          auto data = std::as_bytes(std::span(times));
+          auto peer = exchange({data.begin(), data.end()});
+          double total = 0;
+          for (std::size_t i = 0; i < times.size(); ++i) {
+            double remote;
+            std::memcpy(&remote, peer.data() + i * sizeof(double), sizeof(double));
+            total += std::max(remote, times[i]);
+          }
+          const double mean = total / static_cast<double>(times.size());
+          printf("%s rank %u rows %u wires %lu replay_us %.3f tokens/s %.2f\n", argv[2], rank, rows,
+                 program->wire_ops(), mean, rows * 1e6 / mean);
         }
       }
     }

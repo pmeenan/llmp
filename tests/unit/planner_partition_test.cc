@@ -539,6 +539,7 @@ struct Check {
   std::uint32_t outputs = 0;
   double tolerance = 0.0;
   bool traffic = true;  // the collectives held against the model
+  Traffic extra{};      // layout-specific gathers absent from a shape-free fragment
 };
 
 // Runs `graph` whole and partitioned under `a` over the reference
@@ -656,8 +657,9 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
   // The collectives carry what the model counts.
   if (!check.traffic) return;
   const Traffic modelled = ModelTraffic(model, a, check.rows, check.outputs);
-  EXPECT_EQ(parts->traffic.bytes, modelled.bytes);
-  EXPECT_NEAR(parts->traffic.seconds, modelled.seconds, 1e-12 + (1e-9 * modelled.seconds));
+  EXPECT_EQ(parts->traffic.bytes, modelled.bytes + check.extra.bytes);
+  EXPECT_NEAR(parts->traffic.seconds, modelled.seconds + check.extra.seconds,
+              1e-12 + (1e-9 * modelled.seconds));
 }
 
 // The tiny Gemma's weights, random and fixed by name.
@@ -934,6 +936,22 @@ void MoeStep(const Assignment& a, double tolerance, bool scaled = false) {
   Equivalent(
       graph->step.graph, leaves, a, model,
       {.results = {graph->stream_out}, .rows = shape.rows(), .outputs = 0, .tolerance = tolerance});
+}
+
+TEST(PartitionTest, ManyEqualCostExpertChoicesStayWithinSearchBound) {
+  auto model = moe::Model();
+  // Tied tensors keep both alternatives in the joint capacity search.
+  for (std::uint16_t layer = 1; layer < 64; ++layer) {
+    auto instance = moe::Instance();
+    instance.layer = layer;
+    instance.index = layer + 1;
+    model.instances.layers.push_back({instance});
+    model.roles.push_back(model.roles[1]);
+  }
+  auto a =
+      AssignPipeline(model, Uniform(2, kAmple, 25e9), {}, {.stages = {{0, 1}}, .first_layer = {0}});
+  ASSERT_TRUE(a.has_value()) << a.error();
+  for (const auto& layer : a->per_layer) EXPECT_EQ(layer[0].split, SplitKind::kExperts);
 }
 
 TEST(PartitionTest, ExpertParallelOverFourAndSixDevices) {
@@ -1799,6 +1817,27 @@ void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t
                                .split = def.splits[option].kind,
                                .option = option,
                                .devices = {0, 1}}}}};
+  Traffic extra{};
+  if (definition.kind == "attention.mqa") {
+    auto parts = Partition(*graph, a);
+    ASSERT_TRUE(parts) << parts.error();
+    for (const auto& device : parts->devices) {
+      for (const auto& leaf : device.leaves) {
+        const auto& desc = graph->tensor(leaf.source);
+        const auto* weight = std::get_if<ir::WeightRef>(&desc.binding);
+        if (weight && weight->role == *components::RoleIndex(def, "out_a")) {
+          EXPECT_EQ(leaf.slice.dim, 1);
+          EXPECT_EQ(leaf.slice.parts, 2U);
+          if (desc.shape().rank == 3) {
+            // Two 16 x 2 F32 all-gathers, one before the grouped
+            // product, one to join each group's column shards.
+            constexpr auto bytes = 16U * 2U * sizeof(float);
+            extra = {.bytes = 2 * bytes, .seconds = 2 * (2e-6 + bytes / 2 / 50e9)};
+          }
+        }
+      }
+    }
+  }
   if (definition.kind == "ffn.moe" && def.splits[option].kind == SplitKind::kColumns) {
     auto parts = Partition(*graph, a);
     ASSERT_TRUE(parts) << parts.error();
@@ -1818,7 +1857,12 @@ void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t
     }
   }
   Equivalent(*graph, leaves, a, m,
-             {.results = {out}, .rows = 2, .outputs = 2, .tolerance = 1e-5, .traffic = traffic});
+             {.results = {out},
+              .rows = 2,
+              .outputs = 2,
+              .tolerance = 1e-5,
+              .traffic = traffic,
+              .extra = extra});
 }
 
 TEST(PartitionTest, GluHalvesRequireBandedProjection) {
@@ -1881,7 +1925,8 @@ TEST(PartitionTest, MoeColumnsStackedAndBiased) {
 }
 
 TEST(PartitionTest, MqaAndDsaSingleKvHeadSplit) {
-  for (bool mqa : {false, true}) {
+  for (int variant : {0, 1, 2}) {
+    const bool mqa = variant != 0;
     const auto* def = components::Find(mqa ? "attention.mqa" : "attention.dsa", 1);
     ASSERT_NE(def, nullptr);
     ir::Builder b;
@@ -1899,7 +1944,8 @@ TEST(PartitionTest, MqaAndDsaSingleKvHeadSplit) {
     auto att = b.Attention(q, k, v, {}, mqa ? w("sinks", {4}) : ir::TensorId{},
                            {.scale = 0.5F, .sinks = mqa, .accumulate = ir::Accumulate::kF32});
     if (mqa) {
-      auto groups = b.Reshape(w("out_a", {8, 16}), ir::ShapeOf({8, 8, 2}));
+      auto groups = variant == 2 ? w("out_a", {8, 8, 2})
+                                 : b.Reshape(w("out_a", {8, 16}), ir::ShapeOf({8, 8, 2}));
       auto grouped = b.Permute(b.Reshape(att, ir::ShapeOf({8, 2, 2})), {0, 2, 1, 3});
       att = b.Cont(b.Permute(b.MatMul(groups, grouped), {0, 2, 1, 3}));
     }

@@ -837,8 +837,8 @@ constexpr std::array kDsv41Auxiliary{
 };
 
 constexpr std::array<std::string_view, 3> kDsv41IgnoredPrefixes{"vision.", "aligner.", "mtp."};
-constexpr std::array<std::string_view, 3> kDsv41IgnoredTensors{"image_start", "image_end",
-                                                               "image_newline"};
+constexpr std::array<std::string_view, 4> kDsv41IgnoredTensors{
+    "image_start", "image_end", "image_newline", "layers.{layer}.attn.compressor.ape"};
 
 constexpr std::array kDsv41Lists{
     ListRequirement{.key = "text_config.compress_ratios",

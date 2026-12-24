@@ -512,6 +512,13 @@ bool TailIgnored(const spec::Mapping& table, std::string_view name, std::uint32_
 }
 // The one matcher (source_mapping.h IgnoredTensor), on the name and on its
 // source-prefix-stripped spelling.
+bool MatchesIgnoredName(const spec::Mapping& table, std::string_view name,
+                        std::span<const std::string_view> prefixes, std::uint32_t layers) {
+  const auto stripped = spec::StripSourceTensorPrefix(table, name);
+  return import::IgnoredTensor(table.ignored_tensors, prefixes, name, layers) ||
+         (stripped != name && import::IgnoredTensor(table.ignored_tensors, {}, stripped, layers));
+}
+
 bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint32_t layers,
                    std::uint32_t trailing = 0, std::uint32_t layer_base = 0) {
   // NextN layers are disjoint from their trunk. Accept only canonical
@@ -533,10 +540,7 @@ bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint3
       }
     }
   }
-  const auto stripped = spec::StripSourceTensorPrefix(table, name);
-  return import::IgnoredTensor(table.ignored_tensors, table.ignored_tensor_prefixes, name,
-                               layers) ||
-         (stripped != name && import::IgnoredTensor(table.ignored_tensors, {}, stripped, layers));
+  return MatchesIgnoredName(table, name, table.ignored_tensor_prefixes, layers);
 }
 std::string Expand(ResolvedName n) {
   const auto at = n.pattern.find(spec::kLayerField);
@@ -1432,6 +1436,27 @@ static_assert(sizeof(void*) == 8);
 }  // namespace
 
 namespace normalization_detail {
+std::expected<void, Error> CheckCompressorApe(const spec::Mapping& table, const Checkpoint& input,
+                                              std::uint32_t ti) {
+  const auto& tensor = input.tensors.at(ti);
+  // Some no-APE checkpoints retain zero compressor position biases.
+  // Never discard learned values under the placeholder exemption.
+  if (tensor.name.ends_with(".compressor.ape") &&
+      MatchesIgnoredName(table, tensor.name, {}, kLayerLimit)) {
+    std::array<std::byte, 4096> buffer{};
+    for (std::uint64_t offset = 0; offset < tensor.extent.bytes;) {
+      auto bytes = std::span(buffer).first(
+          std::min<std::uint64_t>(buffer.size(), tensor.extent.bytes - offset));
+      if (auto read = input.Read(tensor.extent, offset, bytes); !read)
+        return std::unexpected(read.error());
+      if (std::ranges::any_of(bytes, [](auto v) { return v != std::byte{}; }))
+        return Bad("nonzero compressor APE in a no-APE mapping", ItemKind::kTensor, ti);
+      offset += bytes.size();
+    }
+  }
+  return {};
+}
+
 // NOLINTNEXTLINE(readability-function-size)
 std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::Mapping& t,
                                               NormalizeBoundOptions options) {
@@ -2856,6 +2881,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   }
   for (std::uint32_t ti = 0; ti < input.tensors.size(); ++ti) {
     const auto& tensor = input.tensors[ti];
+    if (auto checked = CheckCompressorApe(table, input, ti); !checked)
+      return std::unexpected(checked.error());
     const auto* rule = SemanticTensor(table, tensor.name);
     if (!rule) continue;
     const auto count = tensor.format.shape.rank == 1 ? tensor.format.shape.ne[0] : 0;

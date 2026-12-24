@@ -1429,6 +1429,49 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     if (!manifest_spec) return std::unexpected(manifest_spec.error());
     external_spec = std::move(*manifest_spec);
   }
+  const auto is_exl3 = [&] {
+    const auto q = config->document.root().find("quantization_config");
+    const auto m = q && q->is_object() ? q->find("quant_method") : std::nullopt;
+    return m && m->is_string() && m->string() == "exl3";
+  }();
+  // EXL3_SKIP_ENGRAM_COPY may omit both the table entries and the
+  // manifest. Require the full configured layer list and local projections,
+  // then use the same revision selection and pinned hashes as an index.
+  bool unresolved_tables = false;
+  if (!external_spec && is_exl3 && index) {
+    const auto text = config->document.root().find("text_config");
+    const auto layers = text && text->is_object() ? text->find("engram_layer_ids") : std::nullopt;
+    if (layers && layers->is_array() && layers->size() == kDsv41EngramShards.size()) {
+      std::map<std::string, std::string, std::less<>> tables;
+      for (std::size_t i = 0; i < layers->size(); ++i) {
+        const auto& pin = kDsv41EngramShards[i];
+        const auto prefix = std::format("layers.{}.engram.", pin.layer_id);
+        if (layers->at(i).int64() != pin.layer_id || !index->contains(prefix + "q_weight") ||
+            !index->contains(prefix + "k_weight") || index->contains(prefix + "embed.weight") ||
+            index->contains(prefix + "embed.scale"))
+          break;
+        tables.emplace(prefix + "embed.weight", pin.filename);
+        tables.emplace(prefix + "embed.scale", pin.filename);
+      }
+      if (tables.size() == 2 * layers->size()) {
+        std::set<std::string, std::less<>> filenames;
+        for (const auto& pin : kDsv41EngramShards) filenames.emplace(pin.filename);
+        auto digests = ReadDeclaredExternalShardDigests(*root, filenames);
+        if (!digests) return std::unexpected(digests.error());
+        const auto hint = root->filename().string();
+        // Omission alone does not identify a revision. Metadata and draft
+        // readers can proceed without tables, while target binding needs them.
+        if (!options.engram_pins.empty() || !digests->empty() || HasEngramRevisionHint(hint)) {
+          auto built = BuildExternalEngramSpecFromIndex(
+              tables, options.engram_pins, digests->empty() ? nullptr : &*digests, hint);
+          if (!built) return std::unexpected(built.error());
+          external_spec = std::move(*built);
+        } else {
+          unresolved_tables = true;
+        }
+      }
+    }
+  }
   if (external_spec) {
     // Refuse if any declared external tensor already exists locally (prevents
     // Mia's native/EXL3 Engram projections from colliding with external ones).
@@ -1503,7 +1546,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
                              .external = true,
                              .expected_sha256 = res.sha256});
     }
-  } else if (options.engram_path.has_value()) {
+  } else if (!unresolved_tables && options.engram_path.has_value()) {
     return Fail(Rule::kConfig,
                 "--engram was supplied, but this checkpoint does not use external Engram shards");
   }
@@ -1585,11 +1628,6 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   // every tensor in `mtp*.safetensors` must match an indexed `mtp.*` tensor
   // missing from the indexed shards, and no `ngram_embedding.safetensors`
   // tensor may collide with the index or another shard.
-  const auto is_exl3 = [&] {
-    const auto q = config->document.root().find("quantization_config");
-    const auto m = q && q->is_object() ? q->find("quant_method") : std::nullopt;
-    return m && m->is_string() && m->string() == "exl3";
-  }();
   std::size_t unindexed_sidecar_tensors = 0;
   if (is_exl3 && index) {
     // Track which indexed tensors were found in the indexed shards (excluding

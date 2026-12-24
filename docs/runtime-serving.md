@@ -4580,6 +4580,9 @@ releasing state. A restore requires both host integrity votes before
 either rank may copy its local state to the device. These mechanisms are
 experimental and do not establish model or performance qualification.
 
+The [W5A EXL3 measurements](experiments/m4-wave5a.md) cover GLM-5.3 Flash
+and DeepSeek-V4.1 Flash with external Engram on this pair.
+
 **Two-Spark smoke test (2026-12-24, W3C on 8b370e4ad).** With two RoCE
 rails, one slot, context 1024 and prefill chunks of 128, the chat route
 ran Qwen2.5-0.5B-Instruct FP16 GGUF (9217f5db), Qwen3-1.7B Q8_0 GGUF

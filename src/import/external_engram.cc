@@ -665,6 +665,11 @@ ReadDeclaredExternalShardDigests(const fs::path& checkpoint_dir,
   return out;
 }
 
+bool HasEngramRevisionHint(std::string_view source_hint) {
+  const auto repo = RepoNameHint(source_hint);
+  return repo.contains("1017") || repo.contains("1214");
+}
+
 std::expected<ExternalEngramSpec, Error> BuildExternalEngramSpecFromIndex(
     const std::map<std::string, std::string, std::less<>>& missing_entries,
     std::span<const ExternalShardPin> pins,

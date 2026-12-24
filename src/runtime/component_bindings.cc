@@ -160,11 +160,19 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
                 return row.weight == weight.ref && row.part == role;
               }))
             continue;
+          auto heads = weight.rows_per_token;
+          if (resource.is_external() && resource.slice) {
+            const auto& external = artifact.external_tables()[*resource.external_table];
+            if (!external.head_count ||
+                heads != std::uint64_t{external.head_count} * resource.slice->parts)
+              return Refuse("external row table has inconsistent head count");
+            heads = external.head_count;
+          }
           out.rows.push_back({.weight = weight.ref,
                               .resource = *index,
-                              .format = weight.format,
+                              .format = *resource.format,
                               .part = role,
-                              .rows_per_token = weight.rows_per_token});
+                              .rows_per_token = heads});
         }
         return {};
       });

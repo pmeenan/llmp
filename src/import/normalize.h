@@ -139,6 +139,8 @@ struct OwnedAuxiliaryNamespace {
 class NormalizedPlan;
 
 namespace normalization_detail {
+std::expected<void, Error> CheckCompressorApe(const spec::Mapping& table, const Checkpoint& input,
+                                              std::uint32_t ti);
 // Internal construction seam for compiled-table tests. The public entry selects
 // only FindImportMapping. The same validator and interpreter serve both.
 std::expected<NormalizationCost, Error> Bound(const Checkpoint& /*s*/, const spec::Mapping& /*t*/,

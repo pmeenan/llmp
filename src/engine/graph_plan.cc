@@ -258,19 +258,28 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> LowerComponent
       input.plan.policy_digest != planner::Digest(policy))
     return std::unexpected("the supplied plan differs from its source, graph, or policy");
   if (input.token) {
+    std::vector<std::uint32_t> token_inputs;
+    token_inputs.reserve(input.token->step.inputs.size());
+    for (const auto& item : input.token->step.inputs) token_inputs.push_back(item.tensor.v);
+    std::ranges::sort(token_inputs);
+    // Partition-generated routing tables are staged as constants, with their
+    // own values and bindings. Only caller-supplied inputs have StepInput ports.
+    const auto partition_constant = [&](ir::TensorId id) {
+      return input.collective && input.io.graph.tensor(id).role == ir::Role::kConstant &&
+             !std::ranges::binary_search(token_inputs, id.v);
+    };
+    const auto constants =
+        static_cast<std::size_t>(std::ranges::count_if(input.io.inputs, partition_constant));
     if (&input.token->step.graph != &input.io.graph ||
-        input.token->step.inputs.size() != input.io.inputs.size() ||
+        input.token->step.inputs.size() != input.io.inputs.size() - constants ||
         input.token->step.weights.size() != input.io.weights.size())
       return std::unexpected("token lowering metadata differs from the supplied graph interface");
     // Each port exactly once on each side, by sorted ids (linear after the
     // sort, not a count per port: a step has thousands of weights).
     // Production passes the step's own vectors, so the weights then only
     // need to be distinct.
-    std::vector<std::uint32_t> token_inputs;
-    token_inputs.reserve(input.token->step.inputs.size());
-    for (const auto& item : input.token->step.inputs) token_inputs.push_back(item.tensor.v);
-    std::ranges::sort(token_inputs);
     for (const auto tensor : input.io.inputs) {
+      if (partition_constant(tensor)) continue;
       const auto [first, last] = std::ranges::equal_range(token_inputs, tensor.v);
       if (last - first != 1)
         return std::unexpected("token input ports differ from the supplied typed graph interface");

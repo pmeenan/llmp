@@ -69,6 +69,14 @@ std::expected<void, std::string> ComputeEngramRowsForLayer(const EngramMap& map,
                                                            std::uint32_t position,
                                                            std::span<std::int32_t> out_rows);
 
+// Return local row IDs for one half of the hash heads. The real row
+// offset may differ from the padded storage stride.
+std::expected<void, std::string> ComputePairedEngramRows(const EngramMap& map,
+                                                         std::uint32_t layer_id,
+                                                         std::span<const std::int32_t> history,
+                                                         std::uint32_t position, std::uint32_t rank,
+                                                         std::span<std::int32_t> out);
+
 }  // namespace llmp::artifact
 
 #endif  // LLMP_ARTIFACT_ENGRAM_MAP_H_

@@ -825,7 +825,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     auto device = std::ranges::find(parts->devices, o_.collective->Facts().rank,
                                     &planner::DeviceGraph::device);
     if (device == parts->devices.end()) return std::unexpected("missing device graph");
-    step = planner::LocalStep(*step, *device, parts->outputs);
+    step = planner::LocalStep(*step, *device, parts->outputs,
+                              static_cast<bool>(o_.external_side_rows));
     if (!step) return std::unexpected(step.error());
     groups = std::move(parts->groups);
     constants = std::move(device->constants);

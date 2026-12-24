@@ -178,6 +178,9 @@ std::expected<std::map<std::string, base::Sha256Digest, std::less<>>, Error>
 ReadDeclaredExternalShardDigests(const std::filesystem::path& checkpoint_dir,
                                  const std::set<std::string, std::less<>>& shard_names);
 
+// Whether the repository name supplies revision evidence (including conflicting hints).
+bool HasEngramRevisionHint(std::string_view source_hint);
+
 // Builds an ExternalEngramSpec from missing `*.engram.*` entries in a
 // safetensors index. Refuses if any missing tensor is not an Engram tensor or
 // if revision identity is ambiguous/conflicting when `pins` is empty.

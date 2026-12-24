@@ -488,6 +488,25 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     if (!plan || ((*plan)->collective() && (*plan)->collective() != collective.get()) ||
         phase.schedule_digest != base::ToHex((*plan)->schedule_digest()))
       return std::unexpected("paired plan changed");
+    // Side-table lookups use the complete token prefix including this step.
+    // Keep the follower's committed branch untouched until execution succeeds.
+    std::vector<std::vector<std::int32_t>> histories;
+    if (rank_ && std::ranges::any_of((*plan)->inputs(), [](const auto& input) {
+          return input.kind == kernels::InputKind::kSideRows;
+        })) {
+      histories.resize(work.size());
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        const auto& segment = shape->segments[i];
+        auto branch = model.branch(segment.slot);
+        if (!branch) return std::unexpected("missing follower branch");
+        auto past = model.PairHistory(**branch);
+        if (past.size() < segment.past) return std::unexpected("short follower history");
+        auto& history = histories[i];
+        history.assign(past.begin(), past.begin() + segment.past);
+        history.insert(history.end(), work[i].tokens.begin(), work[i].tokens.end());
+        work[i].history = history;
+      }
+    }
     std::vector<engine::StepRequest::PartitionConstant> bindings;
     for (const auto& c : (*plan)->partition_constants()) bindings.push_back({c.tensor, c.bytes});
     request.partition_constants = bindings;
