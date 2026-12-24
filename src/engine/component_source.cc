@@ -855,7 +855,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
         if (!parts_of) return std::unexpected("invalid partition weight format");
         for (const auto& part : parts_of->parts())
           if (!o_.fits_weight(weight.ref, part))
-            return std::unexpected("partition weight exceeds bound resource");
+            return std::unexpected(std::format("partition weight exceeds bound resource: {}",
+                                               step->graph.name(weight.tensor)));
       }
     }
     groups = std::move(parts->groups);

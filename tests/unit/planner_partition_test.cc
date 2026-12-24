@@ -684,10 +684,12 @@ std::map<std::string, std::vector<float>> Weights(const Tiny& t) {
 // A prefill step of two owners, then a greedy decode step of both, whole
 // and partitioned under `a`, state carried between them.
 void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify = false,
-               bool route = false) {
+               bool route = false,
+               components::MlaPrefill prefill = components::MlaPrefill::kAbsorbed) {
   auto model = ModelOf(t.spec, 0, t.tensors);
   ASSERT_TRUE(model.has_value()) << model.error();
-  const auto layout = components::StageLayout(t.spec, 0, kContext, kMaxRows);
+  const auto layout = components::StageLayout(
+      t.spec, 0, kContext, prefill == components::MlaPrefill::kExpanded ? kContext : kMaxRows);
   ASSERT_TRUE(layout.has_value()) << layout.error();
   const auto weights = Weights(t);
   std::map<ir::StateRef, std::vector<float>> state;
@@ -695,13 +697,16 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify
   std::vector<StepShape> shapes{
       StepShape{.segments = {Seg(0, 5, 0, 1), Seg(1, 3, 0, 1)}},
       StepShape{.segments = {Seg(0, 1, 5, 1, true), Seg(1, 1, 3, 1, true)}}};
+  if (prefill == components::MlaPrefill::kExpanded)
+    shapes = {StepShape{.segments = {Seg(0, kContext, 0, 1)}}};
   if (verify) shapes.push_back({.phase = Phase::kVerify, .segments = {Seg(0, 3, 6, 3)}});
   if (route)
     shapes.push_back({.phase = Phase::kVerify, .segments = {Seg(0, 3, 6, 3), Seg(1, 3, 4, 3)}});
   for (std::size_t si = 0; si < shapes.size(); ++si) {
     SCOPED_TRACE(std::format("step {}", si));
     const StepShape& shape = shapes[si];
-    auto step = components::BuildStep(t.spec, 0, shape, {.tensors = t.tensors, .state = &*layout});
+    auto step = components::BuildStep(t.spec, 0, shape, {.tensors = t.tensors, .state = &*layout},
+                                      {.mla_prefill = prefill});
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<std::int32_t> tokens;
     for (std::uint32_t i = 0; i < shape.rows(); ++i) {
@@ -722,6 +727,8 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify
                 .rows = shape.rows(),
                 .outputs = shape.outputs(),
                 .tolerance = tolerance};
+    // The grouped TP2 case checks the additional query gather separately.
+    if (prefill == components::MlaPrefill::kExpanded) check.traffic = false;
     if (route) {
       check.driver = 0;
       check.traffic = false;
@@ -983,7 +990,7 @@ TEST(PartitionTest, ManyEqualCostExpertChoicesStayWithinSearchBound) {
   for (const auto& layer : a->per_layer) EXPECT_EQ(layer[0].split, SplitKind::kExperts);
 }
 
-TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) {
+void MixedWeightReaders(bool nested) {
   for (bool whole_first : {false, true}) {
     ir::Builder b;
     b.SetComponent(1);
@@ -991,7 +998,15 @@ TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) {
     auto x = b.Input(Format(Encoding::kF32, {16, 2}));
     for (bool whole : {whole_first, !whole_first}) {
       b.SetComponent(whole ? 2 : 1);
-      b.Output(b.MatMul(w, x));
+      auto weight = w;
+      auto input = x;
+      if (nested && !whole) {
+        const auto strides = b.tensor(w).nb;
+        weight = b.View(w, ir::ShapeOf({12, 8}), strides, 2 * sizeof(float));
+        weight = b.View(weight, ir::ShapeOf({8, 8}), strides, sizeof(float));
+        input = b.Input(Format(Encoding::kF32, {8, 2}));
+      }
+      b.Output(b.MatMul(weight, input));
     }
     auto graph = std::move(b).Finish();
     ASSERT_TRUE(graph) << graph.error().detail;
@@ -1032,7 +1047,8 @@ TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) {
           ++views;
           const auto& view = device.graph.tensor(node.src[0]);
           EXPECT_EQ(view.ne(1), 4U);
-          EXPECT_EQ(view.view_offset, device.device * 4U * 16U * sizeof(float));
+          EXPECT_EQ(view.view_offset,
+                    (device.device * 4U * 16U + (nested ? 3U : 0U)) * sizeof(float));
           EXPECT_EQ(device.graph.node(device.graph.producer(node.src[0])).key.op, ir::Op::kView);
         }
       EXPECT_EQ(weights, 1U);
@@ -1040,6 +1056,10 @@ TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) {
     }
   }
 }
+
+TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) { MixedWeightReaders(false); }
+
+TEST(PartitionTest, NestedWeightViewsReadTheirOwnRankHalf) { MixedWeightReaders(true); }
 
 TEST(PartitionTest, LocalKdaVerifyPreservesQkvBandsWithoutGather) {
   const auto& def = components::defs::AttentionKda();
@@ -3061,10 +3081,11 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
   }
 
   std::size_t checked = 0;
-  const auto verify_tp = [&checked](std::string_view label, std::uint32_t tp,
-                                    const spec::ComponentRef& comp,
-                                    std::vector<BoundTensor> layer_tensors,
-                                    std::vector<std::string> folds = {}, bool divides = true) {
+  const auto verify_tp = [&checked](
+                             std::string_view label, std::uint32_t tp,
+                             const spec::ComponentRef& comp, std::vector<BoundTensor> layer_tensors,
+                             std::vector<std::string> folds = {}, bool divides = true,
+                             components::MlaPrefill prefill = components::MlaPrefill::kAbsorbed) {
     SCOPED_TRACE(label);
     ++checked;
     spec::ModelSpec s;
@@ -3110,23 +3131,65 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
     EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kHeads);
 
-    const auto layout = components::StageLayout(s, 0, kContext, kMaxRows);
+    const bool expanded = prefill == components::MlaPrefill::kExpanded;
+    const auto layout = components::StageLayout(s, 0, kContext, expanded ? kContext : kMaxRows);
     ASSERT_TRUE(layout.has_value()) << layout.error();
-    const StepShape shape{.segments = {Seg(0, 4, 0, 1)}};
-    auto step = components::BuildStep(s, 0, shape, {.tensors = tensors, .state = &*layout});
+    const StepShape shape{.segments = {Seg(0, expanded ? kContext : 4, 0, 1)}};
+    auto step = components::BuildStep(s, 0, shape, {.tensors = tensors, .state = &*layout},
+                                      {.mla_prefill = prefill});
     ASSERT_TRUE(step.has_value()) << step.error();
     auto part = Partition(step->graph, *a);
     ASSERT_TRUE(part.has_value()) << part.error();
     ASSERT_EQ(part->devices.size(), tp);
 
+    if (expanded) {
+      // The placement model counts the output reduction. Partial groups
+      // also gather the full query once, one half per link on TP2.
+      const auto base = ModelTraffic(*model, *a, shape.rows(), shape.outputs());
+      const auto query = shape.rows() * 32U * 32U * sizeof(float);
+      const auto& link = a->topology.links.front();
+      EXPECT_EQ(part->traffic.bytes, base.bytes + query);
+      EXPECT_NEAR(
+          part->traffic.seconds,
+          base.seconds + link.latency_s + static_cast<double>(query) / (2 * link.bytes_per_s),
+          1e-12);
+    }
     const auto* def = components::Find(comp.kind, comp.version);
     ASSERT_NE(def, nullptr);
     const auto& split_opt = def->splits[a->per_layer[0][0].option];
 
-    for (const DeviceGraph& dg : part->devices) {
+    for (DeviceGraph& dg : part->devices) {
       for (const components::StepWeight& sw : step->weights) {
         if (sw.ref.component != 1) continue;
         const auto& rs = split_opt.weights[sw.ref.role];
+        if (def->roles[sw.ref.role].name == "kv_b" && split_opt.state.empty()) {
+          EXPECT_EQ(rs.dim, 0xFF);
+          EXPECT_EQ(rs.view_dim, 1);
+          auto leaf = std::ranges::find(dg.leaves, sw.tensor, &LeafBinding::source);
+          ASSERT_NE(leaf, dg.leaves.end());
+          EXPECT_EQ(leaf->slice.parts, 1U);
+          if (expanded) {
+            // Force partial groups. A fallback to absorbed MLA must fail this test.
+            unsigned groups = 0;
+            for (const auto& node : step->graph.nodes()) {
+              if (node.key.op != ir::Op::kView || node.src[0] != sw.tensor) continue;
+              const auto& rows = step->graph.tensor(node.out[0]);
+              if (rows.shape().rank == 2 && rows.ne(1) < step->graph.tensor(sw.tensor).ne(1))
+                ++groups;
+            }
+            EXPECT_GT(groups, 1U);
+            continue;
+          }
+          bool local_view = false;
+          for (const auto& node : dg.graph.nodes()) {
+            if (node.key.op != ir::Op::kView || node.src[0] != leaf->local) continue;
+            const auto& view = dg.graph.tensor(node.out[0]);
+            if (view.shape().rank != 2) continue;
+            EXPECT_EQ(view.nb, ir::NaturalStrides(view.format));
+            local_view = true;
+          }
+          EXPECT_TRUE(local_view);
+        }
         if (rs.dim == 0xFF) continue;
         bool found = false;
         for (const LeafBinding& lb : dg.leaves) {
@@ -3161,13 +3224,38 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
         if (n.key.op == ir::Op::kAllGather) ++all_gather;
       }
       EXPECT_EQ(all_reduce, 1U) << "device " << dg.device;
-      EXPECT_EQ(all_gather, 0U) << "device " << dg.device;
+      EXPECT_EQ(all_gather, expanded ? 1U : 0U) << "device " << dg.device;
+      if (expanded) {
+        auto slices = LocalSlices(*model, *a, dg.device);
+        ASSERT_TRUE(slices) << slices.error();
+        EXPECT_FALSE(slices->contains("blk.0.attn_kv_b.weight"));
+        // Mirror activation's fits_weight check against the assigned resources.
+        std::map<std::string, std::uint64_t> bound;
+        std::uint64_t charge = 0;
+        for (const auto& item : layout->items) charge += item.bytes;
+        for (const auto& tensor : tensors) {
+          const auto it = slices->find(tensor.name);
+          const auto parts = it == slices->end() ? 1U : it->second.bands;
+          bound[tensor.name] = ir::Elements(tensor.format.shape) * sizeof(float) / parts;
+          charge += bound.at(tensor.name);
+        }
+        EXPECT_EQ(a->memory.at(dg.device).second, charge);
+        auto local = LocalStep(*step, dg, part->outputs);
+        ASSERT_TRUE(local) << local.error();
+        for (const auto& weight : local->weights) {
+          auto extents = format::PartsOf(local->graph.tensor(weight.tensor).format);
+          ASSERT_TRUE(extents);
+          ASSERT_EQ(extents->parts().size(), 1U);
+          EXPECT_EQ(extents->parts().front().bytes, bound.at(weight.parts.front().first));
+        }
+      }
     }
 
     Tiny tiny{.spec = std::move(s), .tensors = std::move(tensors)};
     TinySteps(tiny, *a, 5e-3,
               comp.kind == "attention.kda" &&
-                  model->instances.layers.front().front().params.Flag("fused_qkv"));
+                  model->instances.layers.front().front().params.Flag("fused_qkv"),
+              false, prefill);
   };
   const auto verify_tp2 = [&](std::string_view label, const spec::ComponentRef& comp,
                               std::vector<BoundTensor> layer_tensors,
@@ -3230,6 +3318,36 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
           {.name = "blk.0.attn_v_b.weight", .format = Format(Encoding::kF32, {16, 16, 4})},
           {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
       });
+
+  // Merged KV-B also serves expanded prefill groups that span rank boundaries.
+  for (auto mode : {components::MlaPrefill::kAbsorbed, components::MlaPrefill::kExpanded}) {
+    SCOPED_TRACE(mode == components::MlaPrefill::kExpanded ? "grouped expanded" : "absorbed");
+    verify_tp(
+        "attention.mla (latent, merged TP2)", 2,
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(32)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("latent")), P("split_kv_b", ParamValue(false))},
+          {{"norm", "blk.0.attn_norm.weight"},
+           {"q_a", "blk.0.attn_q_a.weight"},
+           {"q_a_norm", "blk.0.attn_q_a_norm.weight"},
+           {"q_b", "blk.0.attn_q_b.weight"},
+           {"kv_a", "blk.0.attn_kv_a_mqa.weight"},
+           {"kv_a_norm", "blk.0.attn_kv_a_norm.weight"},
+           {"kv_b", "blk.0.attn_kv_b.weight"},
+           {"output", "blk.0.attn_output.weight"}}),
+        {
+            {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+            {.name = "blk.0.attn_q_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+            {.name = "blk.0.attn_q_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+            {.name = "blk.0.attn_q_b.weight", .format = Format(Encoding::kF32, {16, 1024})},
+            {.name = "blk.0.attn_kv_a_mqa.weight", .format = Format(Encoding::kF32, {64, 32})},
+            {.name = "blk.0.attn_kv_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+            {.name = "blk.0.attn_kv_b.weight", .format = Format(Encoding::kF32, {16, 1024})},
+            {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {512, 64})},
+        },
+        {}, true, mode);
+  }
 
   // 3. attention.kda
   verify_tp2("attention.kda",
@@ -3571,9 +3689,9 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
   }
 
-  // 8 single-TP2 cases, 4 GDN, and per ways (2, 4, 3): MLA 2 heads x 2
+  // 10 single-TP2 cases, 4 GDN, and per ways (2, 4, 3): MLA 2 heads x 2
   // caches, KDA 2 heads, Mamba2 2 heads.
-  EXPECT_EQ(checked, 8U + 4U + (3U * 8U));
+  EXPECT_EQ(checked, 10U + 4U + (3U * 8U));
 
   // F3: Verify that attention.dense with output_bias = true (gpt-oss) and ffn.glu with
   // gated = false / ungated = false (Phi-3 fused gate_up) are refused by multi-device TP Fits

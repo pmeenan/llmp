@@ -28,6 +28,11 @@ on native Qwen 3.8 and Gemma 3/4 chat templates, and prompt inspection via
 Model settings now list the requested device placement and whether it came
 from configuration or the automatic default.
 
+The development pair now keeps merged latent MLA KV-B weights whole on
+each rank and slices them for local heads. GLM-5.3 NVFP4 completes four
+concurrent 8K prompts with default MLA and 1,024-row chunks
+([Wave 7C measurements](docs/experiments/m4-wave7-roofline.md)).
+
 Documented [two-Spark verification](docs/experiments/m4-wave6-exit.md)
 for the opt-in development pair, including the distinction between flexible
 imports and the earlier rank-specific EXL3 results.

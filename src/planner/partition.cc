@@ -356,10 +356,17 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     if (!declared) return false;
   }
   for (const components::RoleSplit& rs : o.weights) {
-    if (rs.dim == kReplicatedRoleDim) continue;
+    if (rs.dim == kReplicatedRoleDim && rs.view_dim == kReplicatedRoleDim) continue;
     const WeightUse* w = WeightOf(info, rs.role);
     if (w == nullptr) continue;
     if (w->shared_stage) return false;
+    if (rs.view_dim != kReplicatedRoleDim) {
+      if (rs.dim != kReplicatedRoleDim || rs.stacked != 1 || w->format.stacked != 1 ||
+          !format::AddressUnitOf(w->format).has_value() ||
+          !format::SliceFormat(w->format, rs.view_dim, g))
+        return false;
+      continue;
+    }
     if (w->side_cut && rs.dim == 1 && g == 2) continue;
     if (rs.dim >= format::kMaxDims || w->format.shape.ne.at(rs.dim) % g != 0) return false;
     auto f = w->format;
@@ -2020,7 +2027,8 @@ class Partitioner {
   void Context(ir::Builder& b, const ir::Node& node) const;
   std::expected<void, std::string> Ok(std::size_t slot, const ir::Node& node) const;
 
-  Lay Current(TensorId src, const ir::Node& node, const Place& place) const;
+  const components::RoleSplit* WeightSplit(const ir::WeightRef& ref, const Place& place) const;
+  Lay Current(TensorId src, const Place& place) const;
   std::optional<Rule> RuleOf(const ir::Node& node, const std::array<Lay, ir::kMaxSources>& cur,
                              const Place& place) const;
 
@@ -2114,27 +2122,35 @@ std::expected<void, std::string> Partitioner::Ok(std::size_t slot, const ir::Nod
   return {};
 }
 
-Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place) const {
+const components::RoleSplit* Partitioner::WeightSplit(const ir::WeightRef& ref,
+                                                      const Place& place) const {
+  // A replicated drafter injects its own leaves into target steps. Component
+  // and state ordinals are local to their stage.
+  if (!place.option || ref.stage != a_.stage) return nullptr;
+  std::optional<std::uint16_t> role;
+  if (ref.component == place.p->component) {
+    role = ref.role;
+  } else {
+    for (const WeightAlias& alias : a_.aliases) {
+      if (alias.component == place.p->component && alias.leaf == ref) role = alias.role;
+    }
+  }
+  if (role) {
+    for (const auto& rs : place.option->weights)
+      if (rs.role == *role) return &rs;
+  }
+  return nullptr;
+}
+
+Lay Partitioner::Current(TensorId src, const Place& place) const {
   const ir::Node& prod = Producer(src);
   const ir::TensorDesc& t = g_.tensor(src);
   if (prod.key.op == Op::kWeight && place.option != nullptr) {
-    const auto& ref = std::get<ir::WeightRef>(t.binding);
-    // A replicated drafter injects its own leaves into target steps. Component
-    // and state ordinals are local to their stage.
-    if (ref.stage != a_.stage) return kFull;
-    std::optional<std::uint16_t> role;
-    if (ref.component == node.component) {
-      role = ref.role;
-    } else {
-      for (const WeightAlias& alias : a_.aliases) {
-        if (alias.component == node.component && alias.leaf == ref) role = alias.role;
-      }
-    }
-    if (role) {
-      for (const components::RoleSplit& rs : place.option->weights) {
-        if (rs.role == *role && rs.dim != kReplicatedRoleDim)
-          return SplitAt(rs.dim, rs.dim == 1 ? std::max(rs.stacked, t.format.stacked) : rs.stacked);
-      }
+    if (auto rs = WeightSplit(std::get<ir::WeightRef>(t.binding), place)) {
+      if (rs->view_dim != kReplicatedRoleDim) return SplitAt(rs->view_dim);
+      if (rs->dim != kReplicatedRoleDim)
+        return SplitAt(rs->dim,
+                       rs->dim == 1 ? std::max(rs->stacked, t.format.stacked) : rs->stacked);
     }
     return kFull;
   }
@@ -2439,7 +2455,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       }
       if (x.kind != LayKind::kSplit) return std::nullopt;
       const TensorId root = g_.root(node.src[0]);
-      const Lay rl = Current(root, node, place);
+      const Lay rl = Current(root, place);
       if (rl.kind != LayKind::kSplit) return std::nullopt;
       auto local = LocalView(g_.tensor(root), rl.dim, g, g_.tensor(node.out[0]));
       auto bands = rl.bands;
@@ -2668,11 +2684,21 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
       if (const auto s = slices_.find(key); s != slices_.end()) return s->second;
       const ir::TensorDesc whole = b.tensor(have.local);
       const format::Shape shape = LocalShape(whole.shape(), lay, parts);
+      if (!ir::UnitBytes(whole.format) || !ir::UnitElements(whole.format))
+        return Refused("weight slice has no addressable unit");
       std::uint64_t step = shape.ne.at(lay.dim);
       if (lay.dim == 0) step /= ir::UnitElements(whole.format);
       b.SetComponent(prod.component);
       b.SetJoined();
-      const TensorId v = b.View(have.local, shape, whole.nb, part * step * whole.nb.at(lay.dim));
+      // An outer-axis slice is packed. Its singleton outer strides must
+      // describe the local extent for kernels that validate every stride.
+      auto strides = whole.nb;
+      if (lay.dim + 1 == whole.shape().rank && whole.nb == ir::NaturalStrides(whole.format)) {
+        auto local = whole.format;
+        local.shape = shape;
+        strides = ir::NaturalStrides(local);
+      }
+      const TensorId v = b.View(have.local, shape, strides, part * step * whole.nb.at(lay.dim));
       if (auto ok = Ok(slot, prod); !ok) return std::unexpected(ok.error());
       slices_.emplace(key, v);
       return v;
@@ -2887,6 +2913,12 @@ std::expected<TensorId, std::string> Partitioner::Materialize(TensorId src, std:
   const auto parts = static_cast<std::uint32_t>(place.slots.size());
   const Op op = Producer(src).key.op;
   if (op == Op::kWeight || op == Op::kState) {
+    if (op == Op::kWeight && want.kind == LayKind::kSplit && place.option) {
+      const auto& ref = std::get<ir::WeightRef>(g_.tensor(src).binding);
+      if (auto rs = WeightSplit(ref, place); rs && rs->view_dim == want.dim) {
+        if (auto full = Leaf(src, slot, kFull, 1, 0); !full) return full;
+      }
+    }
     return Leaf(src, slot, want, parts, rank);
   }
   if (want.kind == LayKind::kFull) return FullOn(src, slot);
@@ -2970,7 +3002,7 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
   const auto g = static_cast<std::uint32_t>(place.slots.size());
   std::array<Lay, ir::kMaxSources> cur{};
   for (std::size_t i = 0; i < node.nsrc; ++i) {
-    if (node.src.at(i).valid()) cur.at(i) = Current(node.src.at(i), node, place);
+    if (node.src.at(i).valid()) cur.at(i) = Current(node.src.at(i), place);
   }
   if (node.key.op == Op::kGetRows && cur[0] == SplitAt(1) && place.p->side_heads &&
       Producer(node.src[1]).key.op == Op::kInput) {
@@ -3163,6 +3195,17 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
       ir::TensorDesc d = g_.tensor(o);
       if (rule && rule->desc) {
         d = *rule->desc;
+        // View offsets are relative to the storage root. LocalView assumes a
+        // compact rank-local root, but a replicated weight's slice starts
+        // inside the full backing.
+        if (node.key.op == Op::kView) {
+          const TensorId root = g_.root(node.src[0]);
+          if (Producer(root).key.op == Op::kWeight) {
+            auto slice = Materialize(root, slot, rank, place, Current(root, place));
+            if (!slice) return std::unexpected(slice.error());
+            d.view_offset += b_[slot].tensor(*slice).view_offset;
+          }
+        }
       } else if (rule) {
         d.format.shape = LocalShape(d.format.shape, rule->Out(i), g);
       }

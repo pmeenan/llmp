@@ -652,6 +652,15 @@ constexpr std::array kHeadRoles{
     RoleSplit{.role = kIdxGate, .dim = 0xFF},
     RoleSplit{.role = kIdxApe, .dim = 0xFF},
 };
+// Expanded prompt groups can read arbitrary head ranges of a merged KV-B.
+// Keep the complete matrix on each latent-cache rank across prompt and decode.
+constexpr auto kLatentHeadRoles = [] {
+  auto roles = kHeadRoles;
+  for (auto& role : roles) {
+    if (role.role == kKvB) role = {.role = kKvB, .dim = 0xFF, .view_dim = 1};
+  }
+  return roles;
+}();
 constexpr std::array kExpandedHeadState{StateSplit{.tensor = 0, .dim = 0},
                                         StateSplit{.tensor = 1, .dim = 0}};
 std::uint32_t ExpandedHeadUnits(const Instance& in) {
@@ -673,7 +682,7 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
                                          .collective = ir::Op::kAllReduce,
                                          .units = LatentHeadUnits,
                                          .bytes_per_step = StreamBytes,
-                                         .weights = kHeadRoles,
+                                         .weights = kLatentHeadRoles,
                                          .state = {}}};
 
 // attention.mla's expanded prompt form (StepContext::mla_prefill; slice

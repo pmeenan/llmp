@@ -702,7 +702,9 @@ requantization from optimizations at unchanged quality.
   across C1, C2, and C4 for GLM-5.3 (EXL3 4bpw & NVFP4) and DeepSeek-V4.1
   (EXL3 2.9bpw), including EXL3 FP16 shape-4 register-cap (166/170 → 255)
   spill investigation and paired DFlash2 C2/C4 policy. Required before
-  closing M4.
+  closing M4. [Wave 7C](experiments/m4-wave7-roofline.md) completed live
+  8K C1/C4 at chunk 1,024 for all three targets. DFlash2 lost at C2 and
+  varied at C4. Roofline review and qualification remain open.
 - [ ] Resolve the [DeepSeek default-thinking reuse miss (28.939 s, misses
   20 s bound) and GLM seed variation](experiments/m4-wave6-exit.md#restore-and-controls).
   The matched controls passed with DeepSeek thinking disabled. Broader

@@ -52,6 +52,13 @@ qualification also remain open. DeepSeek default thinking missed reuse
 Single-node media diagnostics do not qualify the pair. See the
 [model matrix](model-support.md#two-spark-development-pair) for candidates.
 
+[Wave 7C](experiments/m4-wave7-roofline.md) measured clean 8K C1/C4
+at 1,393/1,746 tok/s for GLM EXL3, 809/977 for GLM NVFP4 with default MLA
+and 964/1,179 for DeepSeek EXL3. DFlash2 improved C1 by 42% but lost at C2.
+DeepSeek C4 varied substantially between clean runs on the base and
+final builds, from 777 to 1,179 tok/s prefill and 44.82 to 80.05 tok/s
+decode. These single runs and the paired traces leave M4 open.
+
 **Owner note.** The Local Inference Lab checkpoint at `dec48abd` carries
 `LicenseRef-LIL-1.0`. Before publishing covered pages or distributing
 copies, follow the [recorded attribution and authorization conditions](licensing.md).

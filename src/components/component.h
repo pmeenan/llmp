@@ -293,6 +293,9 @@ struct RoleSplit {
   std::uint16_t role = 0;
   std::uint8_t dim = 0;
   std::uint8_t stacked = 1;
+  // A replicated weight (dim 0xff) may still supply rank-local views along
+  // this axis when only some of its consumers need the whole tensor.
+  std::uint8_t view_dim = 0xFF;
 };
 struct StateSplit {
   std::uint16_t tensor = 0;
