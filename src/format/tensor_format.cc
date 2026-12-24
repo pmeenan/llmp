@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -732,6 +733,51 @@ std::optional<std::uint64_t> FirstUndefinedScale(const ScaleBytes& where, std::u
       if (!DefinedScale(where.code, std::to_integer<std::uint8_t>(bytes[i]))) return i;
   }
   return std::nullopt;
+}
+
+std::optional<std::uint64_t> SliceQuantum(const TensorFormat& f, std::uint8_t dim) {
+  if (dim >= f.shape.rank || !Validate(f)) return {};
+  if (dim >= 2) return 1;
+  const auto& p = f.params;
+  switch (f.encoding) {
+    case Encoding::kExl3Trellis:
+      if (f.layout == Layout::kSplit) return dim == 0 ? p.group : 1;
+      [[fallthrough]];
+    case Encoding::kTfq6:
+      if (f.shape.ne[0] % 128 || (f.shape.ne[1] / f.stacked) % 128) return {};
+      return 128;
+    case Encoding::kAffine:
+      if (dim == 0 && f.layout == Layout::kPermutedSplit) return {};
+      if (dim == 0 && p.zero_point && !p.symmetric && p.bits < 8)
+        return std::uint64_t{p.group} * (8U / std::gcd(8U, p.bits));
+      return dim == 0 ? p.group : 1;
+    case Encoding::kFp8Scaled:
+      return dim == 0 ? p.block_cols : p.block_rows;
+    case Encoding::kFitqTrellis:
+      if (f.layout == Layout::kSplit) return dim == 0 ? 32 : 1;
+      return dim == 0 ? std::max<std::uint64_t>({16, p.rot_in, p.fitq_a8_block_size})
+                      : std::max<std::uint64_t>(16, p.rot_out);
+    default:
+      if (f.layout == Layout::kScaleAtoms)
+        return dim == 0 ? Info(f.encoding).block_elements * kScaleAtomBlocks : kScaleAtomRows;
+      if (dim == 1) return 1;
+      if (auto unit = AddressUnitOf(f)) return unit->elements;
+      return Info(f.encoding).block_elements;
+  }
+}
+
+std::optional<TensorFormat> SliceFormat(const TensorFormat& f, std::uint8_t dim,
+                                        std::uint32_t parts) {
+  if (!parts || dim >= f.shape.rank || !PartsOf(f)) return {};
+  if (parts == 1) return f;
+  auto q = SliceQuantum(f, dim);
+  if (!q || !*q) return {};
+  auto n = f.shape.ne.at(dim) / (dim == 1 ? f.stacked : 1);
+  if (n % parts || (n / parts) % *q) return {};
+  auto local = f;
+  local.shape.ne.at(dim) /= parts;
+  if (!PartsOf(local)) return {};
+  return local;
 }
 
 }  // namespace llmp::format

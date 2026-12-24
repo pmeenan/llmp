@@ -2736,10 +2736,11 @@ TEST(ComponentsTest, MoeFragmentMatchesItsReference) {
     if (p.name == "used") p.value = I(9);
   }
   EXPECT_FALSE(MakeInstance(bad, kFacts, Site::kLayer, 0, 2));
-  // Its split: experts whole per device (expert parallelism).
+  // Split whole experts or each expert’s hidden columns.
   const ComponentDef& def = *Find("ffn.moe", 1);
-  ASSERT_EQ(def.splits.size(), 1U);
+  ASSERT_EQ(def.splits.size(), 2U);
   EXPECT_EQ(def.splits[0].kind, SplitKind::kExperts);
+  EXPECT_EQ(def.splits[1].kind, SplitKind::kColumns);
   auto in = MakeInstance(Moe(true, true, true), kFacts, Site::kLayer, 0, 2);
   ASSERT_TRUE(in.has_value());
   EXPECT_EQ(def.splits[0].units(*in), 8U);

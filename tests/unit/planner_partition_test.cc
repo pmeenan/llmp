@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "components/component.h"
+#include "components/moe.h"
 #include "components/step.h"
 #include "families/gemma.h"
 #include "format/encoding.h"
@@ -477,7 +478,8 @@ std::vector<T> Part(std::span<const T> whole, const format::Shape& shape, const 
       for (std::uint64_t i1 = 0; i1 < local.ne[1]; ++i1) {
         for (std::uint64_t i0 = 0; i0 < local.ne[0]; ++i0) {
           std::array<std::uint64_t, 4> i{i0, i1, i2, i3};
-          i.at(slice.dim) += slice.part * local.ne.at(slice.dim);
+          const auto band = local.ne.at(slice.dim) / slice.stacked;
+          i.at(slice.dim) += (slice.part + (i.at(slice.dim) / band) * (slice.parts - 1)) * band;
           out.push_back(whole[Ix(shape, i[0], i[1], i[2], i[3])]);
         }
       }
@@ -495,7 +497,8 @@ void Unpart(std::span<const float> part, const format::Shape& shape, const Slice
       for (std::uint64_t i1 = 0; i1 < local.ne[1]; ++i1) {
         for (std::uint64_t i0 = 0; i0 < local.ne[0]; ++i0) {
           std::array<std::uint64_t, 4> i{i0, i1, i2, i3};
-          i.at(slice.dim) += slice.part * local.ne.at(slice.dim);
+          const auto band = local.ne.at(slice.dim) / slice.stacked;
+          i.at(slice.dim) += (slice.part + (i.at(slice.dim) / band) * (slice.parts - 1)) * band;
           const std::size_t at = Ix(shape, i[0], i[1], i[2], i[3]);
           whole.at(at) = part[k++];
           ++covered.at(at);
@@ -514,7 +517,8 @@ struct Leaves {
 void Bind(ref::Executor& e, ir::TensorId local, const Leaves& leaves, ir::TensorId source,
           const format::Shape& shape, const Slice& slice) {
   if (const auto at = leaves.ints.find(source.v); at != leaves.ints.end()) {
-    const auto v = Part<std::int64_t>(at->second, shape, slice);
+    auto v = Part<std::int64_t>(at->second, shape, slice);
+    for (auto& id : v) id -= static_cast<std::int64_t>(slice.row_offset);
     auto bound = e.BindInts(local, v);
     ASSERT_TRUE(bound.has_value()) << bound.error().detail;
     return;
@@ -528,8 +532,9 @@ void Bind(ref::Executor& e, ir::TensorId local, const Leaves& leaves, ir::Tensor
 
 struct Check {
   std::vector<ir::TensorId> results{};  // compared values
-  std::vector<ir::TensorId> tokens{};   // compared exactly (greedy)
-  std::vector<ir::TensorId> state{};    // state leaves, compared after the step
+  std::vector<ir::TensorId> saves{};
+  std::vector<ir::TensorId> tokens{};  // compared exactly (greedy)
+  std::vector<ir::TensorId> state{};   // state leaves, compared after the step
   std::uint32_t rows = 0;
   std::uint32_t outputs = 0;
   double tolerance = 0.0;
@@ -605,6 +610,15 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
     ASSERT_TRUE(got.has_value() && want.has_value());
     EXPECT_LE(Gap(*got, *want), check.tolerance) << graph.name(t);
   }
+  for (const auto t : check.saves) {
+    const auto* p = placed(t);
+    ASSERT_NE(p, nullptr);
+    const auto got = execs[index.at(p->device)].Values(p->local);
+    const auto want = whole->Values(t);
+    ASSERT_TRUE(got && want);
+    EXPECT_TRUE(std::ranges::equal(std::as_bytes(std::span(*got)), std::as_bytes(std::span(*want))))
+        << graph.name(t);
+  }
   for (const ir::TensorId t : check.tokens) {
     const PlacedTensor* p = placed(t);
     ASSERT_NE(p, nullptr);
@@ -662,7 +676,7 @@ std::map<std::string, std::vector<float>> Weights(const Tiny& t) {
 
 // A prefill step of two owners, then a greedy decode step of both, whole
 // and partitioned under `a`, state carried between them.
-void TinySteps(const Tiny& t, const Assignment& a, double tolerance) {
+void TinySteps(const Tiny& t, const Assignment& a, double tolerance, bool verify = false) {
   auto model = ModelOf(t.spec, 0, t.tensors);
   ASSERT_TRUE(model.has_value()) << model.error();
   const auto layout = components::StageLayout(t.spec, 0, kContext, kMaxRows);
@@ -670,9 +684,10 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance) {
   const auto weights = Weights(t);
   std::map<ir::StateRef, std::vector<float>> state;
   std::mt19937 rng(5);
-  const std::array<StepShape, 2> shapes{
+  std::vector<StepShape> shapes{
       StepShape{.segments = {Seg(0, 5, 0, 1), Seg(1, 3, 0, 1)}},
       StepShape{.segments = {Seg(0, 1, 5, 1, true), Seg(1, 1, 3, 1, true)}}};
+  if (verify) shapes.push_back({.phase = Phase::kVerify, .segments = {Seg(0, 3, 6, 3)}});
   for (std::size_t si = 0; si < shapes.size(); ++si) {
     SCOPED_TRACE(std::format("step {}", si));
     const StepShape& shape = shapes[si];
@@ -697,6 +712,11 @@ void TinySteps(const Tiny& t, const Assignment& a, double tolerance) {
                 .rows = shape.rows(),
                 .outputs = shape.outputs(),
                 .tolerance = tolerance};
+    if (shape.phase == Phase::kVerify) {
+      ASSERT_EQ(step->saves.size(), 4U);
+      for (const auto& save : step->saves) check.saves.push_back(save.tensor);
+      check.traffic = false;  // Verify exports additional commit buffers.
+    }
     if (step->greedy.valid()) check.tokens.push_back(step->greedy);
     for (const components::StepState& s : step->state) {
       const auto at = state.find(s.ref);
@@ -1445,6 +1465,51 @@ TEST(PartitionTest, TopologiesAndGraphsItCannotTakeAreRefused) {
   }
 }
 
+TEST(PartitionTest, EngramHashHeadSplit) {
+  auto t = TinyHcSide();
+  auto& stage = t.spec.stages[0];
+  stage.side[0].source = C(
+      "side.ngram",
+      {P("ngram", I(2)), P("heads_per_ngram", I(2)), P("row", I(2)), P("eos", I(0)),
+       P("multipliers", std::vector<std::int64_t>{3, 5}),
+       P("offsets", std::vector<std::int64_t>{0, 4}), P("vocab", std::vector<std::int64_t>{4, 4})},
+      {{"table", "side"}});
+  stage.layers.resize(1);
+  stage.side[0].layers = {0};
+  stage.layers[0].components = {
+      C("residual.engram", {P("input", N("ngram")), P("input_width", I(4)), P("eps", R(1e-6))},
+        {{"q_weight", "q"}, {"k_weight", "k"}, {"wkv", "kv"}})};
+  std::erase_if(t.tensors, [](const auto& t) { return t.name.starts_with("layer."); });
+  for (auto name : {"q", "k"})
+    t.tensors.push_back({.name = name, .format = Format(Encoding::kF32, {4, 2})});
+  t.tensors.push_back({.name = "kv", .format = Format(Encoding::kF32, {4, 12})});
+  spec::Canonicalize(t.spec);
+  auto model = ModelOf(t.spec, 0, t.tensors);
+  ASSERT_TRUE(model) << model.error();
+  auto a =
+      AssignPipeline(*model, Uniform(2, kAmple), Mix(), {.stages = {{0, 1}}, .first_layer = {0}});
+  ASSERT_TRUE(a) << a.error();
+  ASSERT_EQ(a->per_layer[0][0].split, SplitKind::kColumns);
+  ASSERT_EQ(a->side[0].split, SplitKind::kHeads);
+  const StepShape shape{.segments = {Seg(0, 2, 0, 2)}};
+  auto step = components::BuildStep(t.spec, 0, shape, {.tensors = t.tensors});
+  ASSERT_TRUE(step) << step.error();
+  Leaves leaves;
+  for (auto& input : step->inputs) {
+    if (input.kind == components::InputKind::kSideRows)
+      leaves.ints[input.tensor.v] = {1, 7, 3, 4};
+    else {
+      auto values = components::InputValues(input, shape, std::array<std::int32_t, 2>{1, 2});
+      ASSERT_TRUE(values) << values.error();
+      leaves.ints[input.tensor.v] = *values;
+    }
+  }
+  const auto weights = Weights(t);
+  for (auto& w : step->weights) leaves.floats[w.tensor.v] = weights.at(w.parts.front().first);
+  Equivalent(step->graph, leaves, *a, *model,
+             {.results = {step->logits}, .rows = 2, .outputs = 2, .tolerance = 1e-5});
+}
+
 TEST(PartitionTest, HyperConnectionsAndSideSourcesHavePlacementsAndPayTheirWeights) {
   const Tiny t = TinyHcSide();
   ASSERT_TRUE(components::ValidateSpec(t.spec, t.tensors));
@@ -1697,6 +1762,207 @@ TEST(PartitionTest, DeclaredAlgebraReducesPartialSumsAtTheCorrectBoundary) {
     leaves.floats[down.v] = std::vector<float>(kHidden * kWidth, 0.0625F);
     Equivalent(*graph, leaves, a, {}, {.results = {out}, .tolerance = 1e-5, .traffic = false});
   }
+}
+
+// Small primitive fragments use the registered roles and collective pricing.
+void CheckSplitFragment(const components::ComponentDef& definition, std::uint8_t option,
+                        ir::Builder b, ir::TensorId out, Leaves leaves = {}, bool traffic = true) {
+  b.Output(out);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  std::mt19937 rng(39);
+  std::uniform_real_distribution<float> rand(-0.25F, 0.25F);
+  for (const auto& node : graph->nodes()) {
+    if (node.key.op != ir::Op::kWeight && node.key.op != ir::Op::kInput) continue;
+    auto t = node.out[0];
+    if (leaves.ints.contains(t.v)) continue;
+    auto& values = leaves.floats[t.v];
+    values.resize(ir::Elements(graph->tensor(t).shape()));
+    for (auto& v : values) v = rand(rng);
+  }
+  auto def = definition;
+  // This graph is already built. No other component roles need binding.
+  def.state = nullptr;
+  def.shapes = [](const components::Instance&)
+      -> std::expected<std::vector<components::RoleShape>, std::string> {
+    return std::vector<components::RoleShape>{};
+  };
+  StageModel m;
+  m.roles.resize(1);
+  m.instances.layers.push_back({components::Instance{
+      .def = &def, .params = {}, .stage = {.width = 4}, .site = components::Site::kLayer}});
+  Assignment a{.topology = Uniform(2, kAmple),
+               .stages = {{0, 1}},
+               .stage_of_layer = {0},
+               .per_layer = {{{.component = 0,
+                               .def = &def,
+                               .split = def.splits[option].kind,
+                               .option = option,
+                               .devices = {0, 1}}}}};
+  if (definition.kind == "ffn.moe" && def.splits[option].kind == SplitKind::kColumns) {
+    auto parts = Partition(*graph, a);
+    ASSERT_TRUE(parts) << parts.error();
+    for (const auto& device : parts->devices) {
+      unsigned biases = 0, reductions = 0, sums = 0;
+      for (const auto& n : device.graph.nodes()) {
+        if (n.key == ir::Fused(ir::FusedKind::kAddId)) ++biases;
+        if (n.key.op == ir::Op::kExpertReduce) ++reductions;
+        if (n.key.op == ir::Op::kAllReduce) {
+          ++sums;
+          EXPECT_EQ(device.graph.tensor(n.src[0]).shape(), ir::ShapeOf({4, 2}));
+        }
+      }
+      EXPECT_EQ(biases, device.device == 0 ? 3U : 2U);
+      EXPECT_EQ(reductions, 1U);
+      EXPECT_EQ(sums, 1U);
+    }
+  }
+  Equivalent(*graph, leaves, a, m,
+             {.results = {out}, .rows = 2, .outputs = 2, .tolerance = 1e-5, .traffic = traffic});
+}
+
+TEST(PartitionTest, GluHalvesRequireBandedProjection) {
+  for (bool stacked : {false, true}) {
+    ir::Builder b;
+    b.SetComponent(0);
+    auto format = Format(Encoding::kF32, {4, 16});
+    format.stacked = stacked ? 2 : 1;
+    auto w = b.Weight(format, {.component = 0, .role = moe::kGate});
+    auto x = b.Input(Format(Encoding::kF32, {4, 2}));
+    auto out = b.Glu(b.MatMul(w, x), {}, {});
+    // The contiguous split must gather before GLU, the banded split after it.
+    CheckSplitFragment(moe::Def(), 1, std::move(b), out, {}, false);
+  }
+}
+
+TEST(PartitionTest, FortyMoeLayersFitFourDevices) {
+  auto model = moe::Model();
+  for (std::uint16_t layer = 1; layer < 40; ++layer) {
+    auto in = moe::Instance();
+    in.layer = layer;
+    in.index = static_cast<std::uint16_t>(layer + 1);
+    model.instances.layers.push_back({in});
+    auto roles = model.roles[1];
+    for (auto& role : roles) role.name += std::to_string(layer);
+    model.roles.push_back(std::move(roles));
+  }
+  const Pipeline pipeline{.stages = {{0, 1, 2, 3}}, .first_layer = {0}};
+  auto fit = AssignPipeline(model, Uniform(4, kAmple), Mix(), pipeline);
+  ASSERT_TRUE(fit) << fit.error();
+  const auto capacity = fit->memory.front().second;
+  EXPECT_FALSE(AssignPipeline(model, Uniform(4, capacity - 1), Mix(), pipeline));
+  auto assigned = Assign(model, Uniform(4, capacity), Mix());
+  ASSERT_TRUE(assigned) << assigned.error();
+  EXPECT_EQ(assigned->per_layer.size(), 40U);
+}
+
+TEST(PartitionTest, MoeColumnsStackedAndBiased) {
+  const auto* def = components::Find("ffn.moe", 1);
+  ASSERT_NE(def, nullptr);
+  for (std::uint8_t option : {std::uint8_t{0}, std::uint8_t{1}}) {
+    ir::Builder b;
+    b.SetComponent(0);
+    auto w = [&](std::string_view role, std::initializer_list<std::uint64_t> dims) {
+      return b.Weight(Format(Encoding::kF32, dims),
+                      {.component = 0, .role = *components::RoleIndex(*def, role)});
+    };
+    auto x = b.Input(Format(Encoding::kF32, {4, 2}));
+    auto ids = b.Input(Format(Encoding::kI32, {2, 2}));
+    auto weights = b.Input(Format(Encoding::kF32, {2, 2}));
+    auto out = components::moe::EmitExperts(
+        b, x, {.ids = ids, .weights = weights}, w("gate_up_experts", {4, 16, 4}), {},
+        w("down_experts", {8, 4, 4}), {}, {.width = 4, .hidden = 8, .stacked = true}, {}, {},
+        w("gate_experts_bias", {8, 4}), w("up_experts_bias", {8, 4}),
+        w("down_experts_bias", {4, 4}));
+    Leaves leaves;
+    leaves.ints[ids.v] = {0, 3, 2, 1};
+    CheckSplitFragment(*def, option, std::move(b), out, leaves);
+  }
+}
+
+TEST(PartitionTest, MqaAndDsaSingleKvHeadSplit) {
+  for (bool mqa : {false, true}) {
+    const auto* def = components::Find(mqa ? "attention.mqa" : "attention.dsa", 1);
+    ASSERT_NE(def, nullptr);
+    ir::Builder b;
+    b.SetComponent(0);
+    auto w = [&](std::string_view role, std::initializer_list<std::uint64_t> dims) {
+      return b.Weight(Format(Encoding::kF32, dims),
+                      {.component = 0, .role = *components::RoleIndex(*def, role)});
+    };
+    auto x = b.Input(Format(Encoding::kF32, {4, 2}));
+    auto q =
+        b.Permute(b.Reshape(b.MatMul(w(mqa ? "q_b" : "q", {4, 16}), x), ir::ShapeOf({4, 4, 2})),
+                  {0, 2, 1, 3});
+    auto k = b.Input(Format(Encoding::kF32, {4, 2, 1}));
+    auto v = b.Input(Format(Encoding::kF32, {4, 2, 1}));
+    auto att = b.Attention(q, k, v, {}, mqa ? w("sinks", {4}) : ir::TensorId{},
+                           {.scale = 0.5F, .sinks = mqa, .accumulate = ir::Accumulate::kF32});
+    if (mqa) {
+      auto groups = b.Reshape(w("out_a", {8, 16}), ir::ShapeOf({8, 8, 2}));
+      auto grouped = b.Permute(b.Reshape(att, ir::ShapeOf({8, 2, 2})), {0, 2, 1, 3});
+      att = b.Cont(b.Permute(b.MatMul(groups, grouped), {0, 2, 1, 3}));
+    }
+    auto out = b.MatMul(w(mqa ? "out_b" : "output", {16, 4}), b.Reshape(att, ir::ShapeOf({16, 2})));
+    CheckSplitFragment(*def, 0, std::move(b), out);
+  }
+}
+
+TEST(PartitionTest, MixedSplitAndReplicatedStage) {
+  const auto t = TinyGemma(false);
+  auto a = TinyAssignment(t, 2, {.stages = {{0, 1}}, .first_layer = {0}});
+  for (auto& layer : a.per_layer) {
+    layer[0].option = kWhole;
+    layer[0].split = SplitKind::kNone;
+    ASSERT_EQ(layer[1].split, SplitKind::kColumns);
+  }
+  TinySteps(t, a, kTpTolerance);
+}
+
+TEST(PartitionTest, PlanKeyPartitionDigest) {
+  auto a = TinyAssignment(TinyGemma(false), 2, {.stages = {{0, 1}}, .first_layer = {0}});
+  const auto key = PartitionDigest(a, 0);
+  EXPECT_NE(key, base::Sha256Digest{});
+  EXPECT_NE(key, PartitionDigest(a, 1));
+  a.modelled_seconds_per_step += 1;
+  EXPECT_EQ(key, PartitionDigest(a, 0));
+  a.per_layer[0][0].option = kWhole;
+  EXPECT_NE(key, PartitionDigest(a, 0));
+}
+
+TEST(PartitionTest, VocabParallelGreedyArgmax) {
+  const auto tiny = TinyGemma(false);
+  const auto a = TinyAssignment(tiny, 2, {.stages = {{0, 1}}, .first_layer = {0}}, true);
+  for (std::uint64_t vocab : {2U, 5U, 6U})
+    for (auto mode : {ir::ArgmaxNan::kIgnore, ir::ArgmaxNan::kFirstColumn}) {
+      ir::Builder b;
+      const auto c = a.output->component;
+      b.SetComponent(c);
+      const auto w =
+          b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({4, 6})), {.component = c, .role = 0});
+      const auto logits = b.Cont(b.Transpose(w));
+      const auto view = vocab < 6 ? b.View(logits, ir::ShapeOf({vocab, 4}), b.tensor(logits).nb, 0)
+                                  : b.View(logits, ir::ShapeOf({6, 3}), b.tensor(logits).nb, 24);
+      const auto id = b.Argmax(view, mode);
+      b.Output(id);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Leaves leaves;
+      const float nan = std::numeric_limits<float>::quiet_NaN();
+      leaves.floats[w.v] = {0, nan, 2, 0,   0, 2, 4, 1, 0, 3, 1, 2,
+                            0, 4,   4, nan, 0, 5, 0, 8, 0, 0, 0, 2};
+      auto parts = Partition(*graph, a);
+      ASSERT_TRUE(parts) << parts.error();
+      auto model = ModelOf(tiny.spec, 0, tiny.tensors);
+      ASSERT_TRUE(model);
+      auto head = a;
+      for (auto& layer : head.per_layer)
+        for (auto& p : layer) p.option = kWhole;
+      const auto rows = vocab < 6 ? 4U : 3U;
+      EXPECT_EQ(parts->traffic.bytes, ModelTraffic(*model, head, rows, rows, true).bytes);
+      EXPECT_EQ(parts->traffic.bytes, 16U * rows);
+      Equivalent(*graph, leaves, a, {}, {.tokens = {id}, .traffic = false});
+    }
 }
 
 TEST(PartitionTest, MakeFullDoesNotEmitDuplicateAllGather) {
@@ -2032,6 +2298,39 @@ TEST(PartitionTest, ExpertParallelCostKeepsEveryRoutedSlotOnEveryRank) {
   const double routed = 3.0 * 2 * kWidth * moe::kExpertHidden * 3 / 1e3;
   EXPECT_NEAR(*one->decode_execution_seconds, routed, 1e-12);
   EXPECT_NEAR(*experts->decode_execution_seconds, routed, 1e-12);
+  // Re-enable the column option. With identical bandwidth and a group
+  // constrained to two devices, TP halves each active expert's weight read.
+  definition.splits = moe::Def().splits;
+  for (auto& device : topology.devices) {
+    device.memory = kAmple;
+    device.performance->memory_bytes_per_s = 1e3;
+    for (auto& rate : device.performance->rates) rate.units_per_s = 1e30;
+  }
+  const auto tp =
+      AssignPipeline(model, topology, workload, {.stages = {{0, 1}}, .first_layer = {0}});
+  ASSERT_TRUE(tp) << tp.error();
+  EXPECT_EQ(tp->per_layer[0][0].split, SplitKind::kColumns);
+  // A column cut through a 16-channel input rotation excludes TP.
+  auto& down = model.roles[1][moe::kDown].format;
+  down = {.encoding = Encoding::kFitqTrellis,
+          .params = {.fitq_code = format::FitqCode::kFq4p5,
+                     .fitq_scale = format::AffineScale::kF32,
+                     .rot_in = 16,
+                     .rot_out = 1,
+                     .unit_bits = 0x3DFCE181U,
+                     .fitq_input_major = true},
+          .layout = format::Layout::kFitqTiles,
+          .shape = ir::ShapeOf({moe::kExpertHidden, kWidth, moe::kExperts})};
+  for (auto& device : topology.devices) {
+    auto& rates = device.performance->rates;
+    auto rate =
+        *std::ranges::find_if(rates, [](const auto& r) { return r.op.op == ir::Op::kMatMulId; });
+    rate.encoding = Encoding::kFitqTrellis;
+    rates.push_back(rate);
+  }
+  auto ep = AssignPipeline(model, topology, workload, {.stages = {{0, 1}}, .first_layer = {0}});
+  ASSERT_TRUE(ep) << ep.error();
+  EXPECT_EQ(ep->per_layer[0][0].split, SplitKind::kExperts);
 }
 
 TEST(PartitionTest, ExecutionSourceWorkIncludesFrameworkMasksAndActualNarrowing) {
@@ -2271,7 +2570,9 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
 
     Tiny tiny{.spec = std::move(s), .tensors = std::move(tensors)};
-    TinySteps(tiny, *a, 5e-3);
+    TinySteps(tiny, *a, 5e-3,
+              comp.kind == "attention.kda" &&
+                  model->instances.layers.front().front().params.Flag("fused_qkv"));
   };
   const auto verify_tp2 = [&](std::string_view label, const spec::ComponentRef& comp,
                               std::vector<BoundTensor> layer_tensors,
@@ -2365,6 +2666,40 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
                  {.name = "blk.0.ssm_q_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
                  {.name = "blk.0.ssm_k_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
                  {.name = "blk.0.ssm_v_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
+                 {.name = "blk.0.ssm_f_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+                 {.name = "blk.0.ssm_f_b.weight", .format = Format(Encoding::kF32, {16, 64})},
+                 {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_beta.weight", .format = Format(Encoding::kF32, {64, 4})},
+                 {.name = "blk.0.ssm_g_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+                 {.name = "blk.0.ssm_g_b.weight", .format = Format(Encoding::kF32, {16, 64})},
+                 {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {16})},
+                 {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
+             },
+             {"ssm.a_neg_exp"});
+
+  // 3. attention.kda
+  verify_tp2("KdaFusedQkvHeadSplit",
+             C("attention.kda",
+               {P("placement", N("pre")), P("output_gate", N("sigmoid")), P("eps", R(1e-6)),
+                P("fused_qkv", true), P("heads", I(4)), P("head_dim", I(16)), P("conv", I(4)),
+                P("f_rank", I(16)), P("g_rank", I(16)), P("a_log", ParamValue(false))},
+               {{"input_norm", "blk.0.attn_norm.weight"},
+                {"qkv", "qkv"},
+                {"conv", "conv"},
+                {"f_a", "blk.0.ssm_f_a.weight"},
+                {"f_b", "blk.0.ssm_f_b.weight"},
+                {"dt_bias", "blk.0.ssm_dt.bias"},
+                {"a", "blk.0.ssm_a"},
+                {"beta", "blk.0.ssm_beta.weight"},
+                {"g_a", "blk.0.ssm_g_a.weight"},
+                {"g_b", "blk.0.ssm_g_b.weight"},
+                {"norm", "blk.0.ssm_norm.weight"},
+                {"output", "blk.0.attn_output.weight"}}),
+             {
+                 {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+                 {.name = "qkv", .format = Format(Encoding::kF32, {64, 192})},
+                 {.name = "conv", .format = Format(Encoding::kF32, {4, 192})},
                  {.name = "blk.0.ssm_f_a.weight", .format = Format(Encoding::kF32, {64, 16})},
                  {.name = "blk.0.ssm_f_b.weight", .format = Format(Encoding::kF32, {16, 64})},
                  {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {64})},
@@ -2599,9 +2934,51 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
   }
 
-  // 5 single-TP2 cases, 4 GDN, and per ways (2, 4, 3): MLA 2 heads x 2
+  // Exercise the actual emitters, including cache updates and grouped output.
+  for (bool mqa : {false, true}) {
+    auto comp = mqa ? C("attention.mqa",
+                        {P("placement", N("pre")), P("cache", N("ring")), P("eps", R(1e-6)),
+                         P("head_dim", I(32)), P("heads", I(4)), P("o_groups", I(2)),
+                         P("o_rank", I(16)), P("q_rank", I(16)), P("rope_base", R(10000)),
+                         P("rope_dims", I(16)), P("window", I(64))},
+                        {})
+                    : C("attention.dsa",
+                        {P("eps", R(1e-5)), P("fp8_indexer", false), P("head_dim", I(32)),
+                         P("heads", I(4)), P("index_dim", I(32)), P("indexer_eps", R(1e-6)),
+                         P("indexer_heads", I(2)), P("kv_encoding", N("f16")), P("kv_heads", I(1)),
+                         P("sharing", N("full")), P("top_k", I(16))},
+                        {});
+    std::ranges::sort(comp.params, {}, &Param::name);
+    const auto* def = components::Find(comp.kind, 1);
+    ASSERT_NE(def, nullptr);
+    auto params = components::Params::Of(def->params, comp);
+    ASSERT_TRUE(params) << params.error();
+    components::Instance in{.def = def,
+                            .ref = &comp,
+                            .params = *params,
+                            .stage = {.width = 64, .context = kContext, .streams = 1}};
+    auto shapes = def->shapes(in);
+    ASSERT_TRUE(shapes) << shapes.error();
+    std::vector<BoundTensor> tensors;
+    for (const auto& role : *shapes) {
+      std::string name(def->roles[role.role].name);
+      comp.weights.push_back({.role = name, .tensor = name, .part = format::PartRole::kData});
+      tensors.push_back(
+          {.name = name, .format = ir::Dense(Encoding::kF32, {.ne = role.ne, .rank = role.rank})});
+    }
+    verify_tp2(comp.kind, comp, std::move(tensors));
+    if (!mqa) {
+      std::ranges::find(comp.params, "kv_encoding", &Param::name)->value = N("fp8_ds");
+      auto fp8 = components::Params::Of(def->params, comp);
+      ASSERT_TRUE(fp8) << fp8.error();
+      in.params = *fp8;
+      EXPECT_EQ(def->splits[0].units(in), 0U);
+    }
+  }
+
+  // 8 single-TP2 cases, 4 GDN, and per ways (2, 4, 3): MLA 2 heads x 2
   // caches, KDA 2 heads, Mamba2 2 heads.
-  EXPECT_EQ(checked, 5U + 4U + (3U * 8U));
+  EXPECT_EQ(checked, 8U + 4U + (3U * 8U));
 
   // F3: Verify that attention.dense with output_bias = true (gpt-oss) and ffn.glu with
   // gated = false / ungated = false (Phi-3 fused gate_up) are refused by multi-device TP Fits

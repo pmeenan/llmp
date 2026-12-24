@@ -24,6 +24,9 @@ LLMP_PRIMITIVE(kWeight, "weight", 0, 0, 0, Leaf, ValidateNone, kStructural, kWho
 LLMP_PRIMITIVE(kState, "state", 0, 0, 0, Leaf, ValidateNone, kStructural, kWhole, false,
                NoDecomposition, kDirect, 0, -1, -1)
 
+LLMP_PRIMITIVE(kBitCast, "bit_cast", 0, 1, 1, InferBitCast, ValidateNone, kStructural, kCustom,
+               false, NoDecomposition, kDirect, 0, -1, -1)
+
 LLMP_PRIMITIVE(kView, "view", 0, 1, 1, InferView, ValidateNone, kStructural, kView, false,
                NoDecomposition, kDirect, 0, -1, -1)
 
@@ -82,11 +85,11 @@ LLMP_PRIMITIVE(kCacheStore, "cache_store", 0, 3, 3, InferCacheStore, ValidateNon
                kCacheStore, false, NoDecomposition, kDirect, 1, -1, -1)
 
 // sparse attention's cell scores
-LLMP_PRIMITIVE(kIndexScore, "index_score", 0, 3, 4, InferIndexScore, ValidateNone, kFixed, kWhole,
+LLMP_PRIMITIVE(kIndexScore, "index_score", 0, 3, 4, InferIndexScore, ValidateNone, kFixed, kCustom,
                true, DecomposePrimitiveIndexScore, kDirect, 0, -1, -1)
 
 // compressed KV pooling
-LLMP_PRIMITIVE(kPool, "pool", sizeof(PoolParams), 1, 2, InferPool, ValidateNone, kFixed, kWhole,
+LLMP_PRIMITIVE(kPool, "pool", sizeof(PoolParams), 1, 2, InferPool, ValidateNone, kFixed, kCustom,
                true, DecomposePrimitivePool, kDirect, 0, -1, -1)
 // Norms and rotations.
 LLMP_PRIMITIVE(kRmsNorm, "rms_norm", sizeof(NormParams), 1, 1, InferNorm, ValidateNone, kFixed,
@@ -158,8 +161,8 @@ LLMP_PRIMITIVE(kTopK, "top_k", sizeof(TopKParams), 1, 1, InferTopK, ValidateNone
                kRowReduce, false, NoDecomposition, kDirect, 0, -1, -1)
 // Routing.
 // RouteParams: scores into selected experts and weights
-LLMP_PRIMITIVE(kRoute, "route", sizeof(RouteParams), 1, 4, InferRoute, ValidateNone, kFixed, kWhole,
-               true, DecomposePrimitiveRoute, kDirect, 0, -1, -1)
+LLMP_PRIMITIVE(kRoute, "route", sizeof(RouteParams), 1, 4, InferRoute, ValidateNone, kFixed,
+               kCustom, true, DecomposePrimitiveRoute, kDirect, 0, -1, -1)
 
 // the selected experts' outputs, weighted and summed
 LLMP_PRIMITIVE(kExpertReduce, "expert_reduce", 0, 2, 4, InferExpertReduce, ValidateNone, kFixed,
@@ -191,15 +194,15 @@ LLMP_PRIMITIVE(kPad, "pad", sizeof(PadParams), 1, 1, InferPad, ValidatePad, kFix
 // Hyper-connections: composite ops with a mandatory primitive
 // decomposition.
 // streams folded into one
-LLMP_PRIMITIVE(kHcPre, "hc_pre", sizeof(HcParams), 2, 2, InferHcPre, ValidateNone, kFixed, kWhole,
+LLMP_PRIMITIVE(kHcPre, "hc_pre", sizeof(HcParams), 2, 2, InferHcPre, ValidateNone, kFixed, kCustom,
                true, DecomposePrimitiveHcPre, kDirect, 0, -1, -1)
 
 // one output spread back over the streams
 LLMP_PRIMITIVE(kHcPost, "hc_post", sizeof(HcParams), 3, 4, InferHcPost, ValidateNone, kFixed,
-               kWhole, true, DecomposePrimitiveHcPost, kDirect, 0, -1, -1)
+               kCustom, true, DecomposePrimitiveHcPost, kDirect, 0, -1, -1)
 
 // HcParams: the mixing weights
-LLMP_PRIMITIVE(kHcMix, "hc_mix", sizeof(HcParams), 3, 3, InferHcMix, ValidateNone, kFixed, kWhole,
+LLMP_PRIMITIVE(kHcMix, "hc_mix", sizeof(HcParams), 3, 3, InferHcMix, ValidateNone, kFixed, kCustom,
                true, DecomposePrimitiveHcMix, kDirect, 0, -1, -1)
 // Sampling and collectives.
 LLMP_PRIMITIVE(kSample, "sample", sizeof(SampleParams), 1, 2, InferSample, ValidateNone, kFixed,
@@ -232,7 +235,7 @@ LLMP_PRIMITIVE(kSelectedMask, "selected_mask", sizeof(SelectedMaskParams), 2, 2,
                -1)
 
 LLMP_PRIMITIVE(kRoundedIndexScore, "rounded_index_score", sizeof(RoundedIndexScoreParams), 4, 4,
-               InferRoundedIndexScore, ValidateNone, kFixed, kWhole, true,
+               InferRoundedIndexScore, ValidateNone, kFixed, kCustom, true,
                DecomposePrimitiveRoundedIndexScore, kDirect, 0, -1, -1)
 
 LLMP_PRIMITIVE(kPrefixOverwrite, "prefix_overwrite", sizeof(PrefixOverwriteParams), 2, 2,

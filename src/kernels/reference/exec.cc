@@ -850,6 +850,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
     case Op::kInput:
     case Op::kWeight:
     case Op::kState:
+    case Op::kBitCast:
     case Op::kView:
     case Op::kReshape:
     case Op::kPermute:

@@ -155,7 +155,7 @@ struct PlanKey {
   base::Sha256Digest registry{};
   base::Sha256Digest backend{};
   bool capturable = false;
-  std::uint32_t partition = 0;
+  base::Sha256Digest partition = {};
   // Position-dependent graph dimensions supplied by the step source.
   // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::vector<std::uint64_t> parameters{};
@@ -180,7 +180,7 @@ inline std::size_t HashOf(const PlanKey& key) {
   digest(key.registry);
   digest(key.backend);
   mix(key.capturable);
-  mix(key.partition);
+  digest(key.partition);
   mix((std::uint64_t{key.shape.stage} << 32U) | (std::uint64_t{key.shape.row_invariant} << 16U) |
       static_cast<std::uint64_t>(key.shape.phase));
   mix(key.shape.read_align);

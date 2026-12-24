@@ -194,6 +194,61 @@ enum : std::uint16_t {
   kShortcutNorm,
 };
 
+constexpr std::array kHeadRoles{RoleSplit{.role = kQ, .dim = 1},
+                                RoleSplit{.role = kK, .dim = 0xFF},
+                                RoleSplit{.role = kV, .dim = 0xFF},
+                                RoleSplit{.role = kOutput, .dim = 0},
+                                RoleSplit{.role = kIdxQNormW, .dim = 0xFF},
+                                RoleSplit{.role = kIdxQNormB, .dim = 0xFF},
+                                RoleSplit{.role = kIdxQB, .dim = 0xFF},
+                                RoleSplit{.role = kIdxK, .dim = 0xFF},
+                                RoleSplit{.role = kIdxKNormW, .dim = 0xFF},
+                                RoleSplit{.role = kIdxKNormB, .dim = 0xFF},
+                                RoleSplit{.role = kIdxW, .dim = 0xFF},
+                                RoleSplit{.role = kInputNorm, .dim = 0xFF},
+                                RoleSplit{.role = kShortcutNorm, .dim = 0xFF}};
+constexpr std::array kKvRoles{RoleSplit{.role = kQ, .dim = 1},
+                              RoleSplit{.role = kK, .dim = 1},
+                              RoleSplit{.role = kV, .dim = 1},
+                              RoleSplit{.role = kOutput, .dim = 0},
+                              RoleSplit{.role = kIdxQNormW, .dim = 0xFF},
+                              RoleSplit{.role = kIdxQNormB, .dim = 0xFF},
+                              RoleSplit{.role = kIdxQB, .dim = 0xFF},
+                              RoleSplit{.role = kIdxK, .dim = 0xFF},
+                              RoleSplit{.role = kIdxKNormW, .dim = 0xFF},
+                              RoleSplit{.role = kIdxKNormB, .dim = 0xFF},
+                              RoleSplit{.role = kIdxW, .dim = 0xFF},
+                              RoleSplit{.role = kInputNorm, .dim = 0xFF},
+                              RoleSplit{.role = kShortcutNorm, .dim = 0xFF}};
+constexpr std::array kKvState{StateSplit{.tensor = 0, .dim = 2}, StateSplit{.tensor = 1, .dim = 2}};
+constexpr std::array kHeadOptions{
+    SplitOption{.kind = SplitKind::kHeads,
+                .collective = ir::Op::kAllReduce,
+                .units =
+                    [](const Instance& in) {
+                      // The default FP8 store and sparse MQA ops run whole.
+                      if (!in.params.Given("kv_encoding") ||
+                          in.params.Name("kv_encoding") == "fp8_ds" ||
+                          in.params.Int("kv_heads") != 1)
+                        return std::uint32_t{0};
+                      return static_cast<std::uint32_t>(in.params.Int("heads"));
+                    },
+                .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+                  return 4ULL * s.rows * s.instance->stage.width;
+                },
+                .weights = kHeadRoles,
+                .state = {}},
+    SplitOption{.kind = SplitKind::kHeads,
+                .collective = ir::Op::kAllReduce,
+                .units =
+                    [](const Instance& in) {
+                      return static_cast<std::uint32_t>(in.params.Int("kv_heads"));
+                    },
+                .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+                  return 4ULL * s.rows * s.instance->stage.width;
+                },
+                .weights = kKvRoles,
+                .state = kKvState}};
 constexpr std::array kDsaRoles{
     WeightRole{.name = "q"},
     WeightRole{.name = "k"},
@@ -802,6 +857,7 @@ const ComponentDef& AttentionDsa() {
       .shapes = DsaShapes,
       .state = DsaState,
       .max_state_tensors = 3,
+      .splits = kHeadOptions,
       .masks = DsaMasks,
       .emit = DsaEmit,
       .reference = DsaReference,

@@ -269,11 +269,11 @@ std::expected<StepPlan, PlanFailure> Plan(std::expected<ir::Graph, ir::VerifyErr
 
 // A plan's key: `spec` the model's bound digest (spec.h BoundDigest).
 PlanKey KeyOf(const base::Sha256Digest& spec = {}, const StepShape& shape = {},
-              const Policy& policy = {}, std::uint32_t partition = 0);
+              const Policy& policy = {}, base::Sha256Digest partition = {});
 
 PlanKey KeyOf(const base::Sha256Digest& spec, const StepShape& shape,
               const base::Sha256Digest& policy_digest,
-              const base::Sha256Digest& patterns_digest = {}, std::uint32_t partition = 0);
+              const base::Sha256Digest& patterns_digest = {}, base::Sha256Digest partition = {});
 
 }  // namespace llmp::planner
 

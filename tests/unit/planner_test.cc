@@ -6650,7 +6650,7 @@ TEST(PlannerKeyTest, KeysFollowWhatDecidesAPlan) {
   verify.row_invariant = true;
   EXPECT_NE(KeyOf(spec, verify, policy), key);
   EXPECT_NE(KeyOf(spec, shape, Disabling({"rms_norm_mul"})), key);
-  EXPECT_NE(KeyOf(spec, shape, policy, 1), key);
+  EXPECT_NE(KeyOf(spec, shape, policy, base::Sha256Digest{1}), key);
 }
 
 TEST(PlannerSelectionTest, RootAlignmentFactsOwnAnExactRootIdentitySeal) {

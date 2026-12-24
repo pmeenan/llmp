@@ -920,17 +920,50 @@ constexpr std::array kExpertRoles{
     RoleSplit{.role = kLatentOut, .dim = 0xFF},    RoleSplit{.role = kLatentNorm, .dim = 0xFF},
     RoleSplit{.role = kImageRouter, .dim = 0xFF},  RoleSplit{.role = kImageRouterBias, .dim = 0xFF},
     RoleSplit{.role = kRouterBiasVl, .dim = 0xFF}};
-constexpr std::array kSplits{SplitOption{
-    .kind = SplitKind::kExperts,
-    .collective = ir::Op::kAllReduce,
-    // Whole experts per device.
-    .units =
-        [](const Instance& in) { return static_cast<std::uint32_t>(in.params.Int("experts")); },
-    .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
-      return s.instance->stage.width * s.rows * 4;
-    },
-    .weights = kExpertRoles,
-    .state = {}}};
+constexpr auto kColumnRoles = [] {
+  auto roles = kExpertRoles;
+  for (auto& r : roles) {
+    switch (r.role) {
+      case kGate:
+      case kUp:
+      case kGateExperts:
+      case kUpExperts:
+      case kGateUpExperts:
+        r.dim = 1;
+        break;
+      case kDown:
+      case kDownExperts:
+      case kGateExpertsBias:
+      case kUpExpertsBias:
+        r.dim = 0;
+        break;
+      default:
+        r.dim = 0xFF;
+        break;
+    }
+    if (r.role == kGateUpExperts) r.stacked = 2;
+  }
+  return roles;
+}();
+constexpr std::array kSplits{
+    SplitOption{
+        .kind = SplitKind::kExperts,
+        .collective = ir::Op::kAllReduce,
+        // Whole experts per device.
+        .units =
+            [](const Instance& in) { return static_cast<std::uint32_t>(in.params.Int("experts")); },
+        .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+          return s.instance->stage.width * s.rows * 4;
+        },
+        .weights = kExpertRoles,
+        .state = {}},
+    SplitOption{.kind = SplitKind::kColumns,
+                .collective = ir::Op::kAllReduce,
+                .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+                  return 4ULL * s.instance->stage.width * s.rows;
+                },
+                .weights = kColumnRoles,
+                .state = {}}};
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};

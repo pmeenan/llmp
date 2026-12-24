@@ -143,6 +143,10 @@ ScaleBytes ScaleBytesOf(const TensorFormat& format, PartRole part);
 std::optional<std::uint64_t> FirstUndefinedScale(const ScaleBytes& where, std::uint64_t at,
                                                  std::span<const std::byte> bytes);
 
+std::optional<std::uint64_t> SliceQuantum(const TensorFormat& format, std::uint8_t dim);
+std::optional<TensorFormat> SliceFormat(const TensorFormat& format, std::uint8_t dim,
+                                        std::uint32_t parts);
+
 }  // namespace llmp::format
 
 #endif  // LLMP_FORMAT_TENSOR_FORMAT_H_

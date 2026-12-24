@@ -499,6 +499,16 @@ Out Leaf(const Ctx& c) {
   return One(t, false);
 }
 
+Out InferBitCast(const Ctx& c) {
+  const auto& a = *c.src(0);
+  auto f = a.format;
+  using format::Encoding;
+  LLMP_TRY(Want(f.encoding == Encoding::kF32 || f.encoding == Encoding::kI32, c,
+                "bit cast requires F32 or I32"));
+  f.encoding = f.encoding == Encoding::kF32 ? Encoding::kI32 : Encoding::kF32;
+  return One(ViewOf(c, 0, f, a.nb, a.view_offset), false);
+}
+
 Out InferView(const Ctx& c) {
   const TensorDesc* r = c.req(0);
   if (r == nullptr) {

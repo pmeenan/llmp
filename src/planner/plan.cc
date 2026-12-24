@@ -153,7 +153,8 @@ std::expected<std::optional<ir::Graph>, ir::VerifyError> CompactRouteReaders(
     }
   }
   const auto byte_layout = [](const ir::Node& node) {
-    return node.key == ir::Primitive(ir::Op::kView) ||
+    return node.key == ir::Primitive(ir::Op::kBitCast) ||
+           node.key == ir::Primitive(ir::Op::kView) ||
            node.key == ir::Primitive(ir::Op::kReshape) ||
            node.key == ir::Primitive(ir::Op::kPermute);
   };
@@ -1547,7 +1548,7 @@ void ReportPlan(const StepPlan& plan, const execution::Registry& registry,
 }
 
 PlanKey KeyOf(const base::Sha256Digest& spec, const StepShape& shape, const Policy& policy,
-              std::uint32_t partition) {
+              base::Sha256Digest partition) {
   return PlanKey{.spec = spec,
                  .shape = shape,
                  .patterns = PatternsDigest(policy),
@@ -1557,7 +1558,7 @@ PlanKey KeyOf(const base::Sha256Digest& spec, const StepShape& shape, const Poli
 
 PlanKey KeyOf(const base::Sha256Digest& spec, const StepShape& shape,
               const base::Sha256Digest& policy_digest, const base::Sha256Digest& patterns_digest,
-              std::uint32_t partition) {
+              base::Sha256Digest partition) {
   return PlanKey{.spec = spec,
                  .shape = shape,
                  .patterns = patterns_digest,

@@ -1516,9 +1516,8 @@ routed experts' `kMatMulId` products, GLU, each slot's expert scale
 gathered as the builders gather it (the scales' rows repeated a row each,
 then each row's selected ones: slice G2b) and the ordered
 `kExpertReduce`; the gated feed-forward product `ffn.glu` shares), and
-it splits by
-experts (EP; the partitioner does not yet pass a stacked array's halves,
-`kView` of an expert-local value). `embedding.projected` is the
+it splits by whole experts or by hidden columns. Column shards take the
+same range within both bands of a stacked gate/up projection. `embedding.projected` is the
 assistant's input: its target's token table's rows (a weight of another
 stage's artifact, `WeightBinding::stage`, with the target's `WeightRef`)
 beside a feature (a step input, `InputKind::kFeatures`, which the engine
@@ -4778,8 +4777,22 @@ encoding), and the bytes of the tensor that collective joins per step.
 The catalog declares attention by heads (Q, K, V by their rows, the output
 product by its columns, both caches by their heads, an all-reduce),
 `ffn.glu` by its hidden columns (an all-reduce) and `head.linear` by the
-vocabulary (the logits gathered). A future component declares only that
-table; the test suite's routed-expert block (`moe.test`, from the op set's
+vocabulary. When logits are outputs they are gathered once. A greedy-only
+F32 graph gathers one F32 value reinterpreted as I32 and one global ID per
+rank and output row. Only rank zero applies the first-column NaN rule
+locally. The final comparison visits candidates in rank order.
+`SliceFormat` checks each band's alignment against its encoding and layout.
+Single-KV attention can replicate KV while splitting query heads. DSA with
+`fp8_ds` KV stays replicated. Fused KDA slices each Q/K/V band and its
+convolution history in the same order. Verify saves gather each band
+separately before concatenating them. Column-sharded experts add the down
+bias on rank zero before reducing experts and summing across ranks.
+An Engram reader can consume the local hash heads directly. Its table rows
+must fit their rank's shard and the side ID binding subtracts the shard base.
+Without per-head offsets and sizes the lookup stays replicated.
+Partitioned plan keys include a SHA-256 digest of the placements and local
+device ID. Unpartitioned keys use the zero digest. For comparison, the test
+suite's routed-expert block (`moe.test`, from the op set's
 routing ops) declares experts placed whole, then columns inside each
 expert, and nothing else. The embedding has no split (a vocabulary split
 would need masked lookups and a reduction; nothing needs it while the
@@ -4816,12 +4829,9 @@ table fits each stage's devices whole).
 - **The choice** (`Assign`). A pipeline cuts the layers into contiguous
   ranges, each on a group of devices; the embedding, side sources and stream
   mixing run with the first range, the final norm and head with the last.
-  Within a stage of
-  several devices every layer component splits by its first option of
-  least modelled traffic that fits the group (a stage of several devices
-  exists only because its layers need splitting), and one without a fitting
-  option runs whole on each device; the embedding, final norm and head run
-  whole where that fits and split otherwise. The search is a dynamic
+  Traffic mode compares all fitting layer splits jointly under the stage's
+  capacity constraints. Components without fitting splits run whole on each
+  device. Execution mode also prices whole replicas alongside the splits. The search is a dynamic
   program over (next layer, previous group, devices used) with the stage's
   group and end as choices, exact over every pipeline and grouping under
   those per-component rules; devices that are twins in the topology (equal
@@ -4878,8 +4888,8 @@ table fits each stage's devices whole).
   group (attention or a softmax under ALiBi, whose slopes follow the
   global head, and a mask broadcast over heads that a part's heads would
   read differently, among them); a store into a split cache or an
-  expert-local value that cannot pass is refused, as are fused nodes
-  and collectives in the input. Inputs, constants and what is made from
+  expert-local value that cannot pass is refused, as are collectives and
+  fused nodes without partition rules in the input. Inputs, constants and what is made from
   them alone (masks, positions' views) are made on every device that reads
   them. Each device's leaves name the primitive graph's leaf and the slice
   they bind (part r of n along a dim); a part of a weight the device holds

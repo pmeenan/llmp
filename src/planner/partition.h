@@ -81,6 +81,7 @@
 #include <string>
 #include <vector>
 
+#include "base/sha256.h"
 #include "components/component.h"
 #include "components/step.h"
 #include "format/tensor_format.h"
@@ -192,6 +193,8 @@ struct ComponentPlacement {
   std::uint8_t option = kWhole;  // index into def->splits
   // Its first tensor in its layer's contract (ir::StateRef::tensor).
   std::uint16_t state_first = 0;
+  std::uint64_t side_heads = 0;
+  std::uint8_t state_bands = 1;
   std::vector<std::uint32_t> devices{};
 };
 
@@ -232,6 +235,8 @@ struct Assignment {
   const ComponentPlacement* Find(std::uint16_t component) const;
 };
 
+base::Sha256Digest PartitionDigest(const Assignment& assignment, std::uint32_t device_id);
+
 // A pipeline given: its stages' devices and each stage's first layer
 // (the first 0, ascending).
 struct Pipeline {
@@ -256,13 +261,17 @@ std::expected<Assignment, std::string> Assign(const spec::ModelSpec& spec,
 // The modelled traffic of an assignment's step of `rows` rows and
 // `outputs` output rows.
 Traffic ModelTraffic(const StageModel& model, const Assignment& assignment, std::uint32_t rows,
-                     std::uint32_t outputs);
+                     std::uint32_t outputs, bool greedy = false);
 
 // ---------------------------------------------------------------- partition
 
 // Which part of a leaf a device binds: part `part` of `parts` along `dim`
 // (parts 1: the whole leaf).
 struct Slice {
+  // Each band is sliced independently (gate/up or Q/K/V).
+  std::uint32_t stacked = 1;
+  // For side row IDs, remove this rank's table base at input binding.
+  std::uint64_t row_offset = 0;
   std::uint8_t dim = 0;
   std::uint32_t part = 0;
   std::uint32_t parts = 1;

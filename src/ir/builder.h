@@ -201,6 +201,7 @@ class Builder {
   // ---- reductions and selection
   TensorId SumRows(TensorId x);
   TensorId SoftMax(TensorId x, TensorId mask, TensorId sinks, const SoftMaxParams& params);
+  TensorId BitCast(TensorId a);
   TensorId Argmax(TensorId x, ArgmaxNan nan = ArgmaxNan::kIgnore);
   TensorId Argsort(TensorId x, bool descending);
   TensorId TopK(TensorId x, std::uint32_t k);

@@ -756,6 +756,11 @@ std::expected<void, std::string> MtpReference(RefIO& io) {
 }  // namespace
 
 const ComponentDef& SideNgram() {
+  static constexpr std::array roles{RoleSplit{.role = 0, .dim = 1}, RoleSplit{.role = 1, .dim = 1}};
+  static constexpr std::array splits{SplitOption{
+      .kind = SplitKind::kHeads,
+      .units = [](const Instance& in) { return static_cast<std::uint32_t>(NgramHeads(in)); },
+      .weights = roles}};
   static const ComponentDef def{
       .kind = "side.ngram",
       .version = 1,
@@ -765,6 +770,7 @@ const ComponentDef& SideNgram() {
       .params = kNgramParams,
       .roles = kNgramRoles,
       .shapes = NgramShapes,
+      .splits = splits,
 
       .emit = NgramEmit,
       .reference = NgramReference,
@@ -922,6 +928,16 @@ std::expected<void, std::string> EngramReference(RefIO& io) {
 }
 
 const ComponentDef& ResidualEngram() {
+  static constexpr std::array roles{RoleSplit{.role = kEngramQ, .dim = 0xFF},
+                                    RoleSplit{.role = kEngramK, .dim = 0xFF},
+                                    RoleSplit{.role = kEngramWkv, .dim = 0}};
+  static constexpr std::array splits{SplitOption{
+      .kind = SplitKind::kColumns,
+      .collective = ir::Op::kAllReduce,
+      .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+        return 4ULL * s.rows * s.instance->stage.width * (1ULL + s.instance->stage.streams);
+      },
+      .weights = roles}};
   static const ComponentDef def{
       .kind = "residual.engram",
       .version = 1,
@@ -929,6 +945,7 @@ const ComponentDef& ResidualEngram() {
       .params = kEngramParams,
       .roles = kEngramRoles,
       .shapes = EngramShapes,
+      .splits = splits,
       .emit = EngramEmit,
       .reference = EngramReference,
   };

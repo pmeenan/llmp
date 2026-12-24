@@ -255,23 +255,31 @@ model::StateContract State(const Instance& in) {
 }
 
 constexpr std::array kHeadRoles{
-    RoleSplit{.role = kQ, .dim = 1},           RoleSplit{.role = kK, .dim = 1},
-    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQConv, .dim = 1},
-    RoleSplit{.role = kKConv, .dim = 1},       RoleSplit{.role = kVConv, .dim = 1},
-    RoleSplit{.role = kFa, .dim = 0xFF},       RoleSplit{.role = kFb, .dim = 1},
-    RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
-    RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kGa, .dim = 0xFF},
-    RoleSplit{.role = kGb, .dim = 1},          RoleSplit{.role = kNorm, .dim = 0xFF},
-    RoleSplit{.role = kOutput, .dim = 0},      RoleSplit{.role = kInputNorm, .dim = 0xFF},
-    RoleSplit{.role = kPostNorm, .dim = 0xFF}, RoleSplit{.role = kQkv, .dim = 0xFF},
-    RoleSplit{.role = kConv, .dim = 0xFF},
+    RoleSplit{.role = kQ, .dim = 1},
+    RoleSplit{.role = kK, .dim = 1},
+    RoleSplit{.role = kV, .dim = 1},
+    RoleSplit{.role = kQConv, .dim = 1},
+    RoleSplit{.role = kKConv, .dim = 1},
+    RoleSplit{.role = kVConv, .dim = 1},
+    RoleSplit{.role = kFa, .dim = 0xFF},
+    RoleSplit{.role = kFb, .dim = 1},
+    RoleSplit{.role = kDtBias, .dim = 0},
+    RoleSplit{.role = kA, .dim = 0},
+    RoleSplit{.role = kBeta, .dim = 1},
+    RoleSplit{.role = kGa, .dim = 0xFF},
+    RoleSplit{.role = kGb, .dim = 1},
+    RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kOutput, .dim = 0},
+    RoleSplit{.role = kInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kQkv, .dim = 1, .stacked = 3},
+    RoleSplit{.role = kConv, .dim = 1, .stacked = 3},
 };
 constexpr std::uint32_t kConvState = 0;
 constexpr std::uint32_t kState = 1;
 constexpr std::array kHeadState{StateSplit{.tensor = kConvState, .dim = 0},
                                 StateSplit{.tensor = kState, .dim = 2}};
 std::uint32_t HeadUnits(const Instance& in) {
-  if (in.params.Flag("fused_qkv")) return 0;
   return static_cast<std::uint32_t>(in.params.Int("heads"));
 }
 std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }

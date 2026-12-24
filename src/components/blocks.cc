@@ -594,6 +594,7 @@ constexpr std::array kHeadSplits{
                 .collective = ir::Op::kAllGather,
                 .units = nullptr,
                 .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+                  if (s.greedy) return 8ULL * s.ways * s.outputs;
                   return s.weights.empty() ? 0 : s.weights[0].ne[1] * s.outputs * 4;
                 },
                 .weights = kVocabRoles,
@@ -1176,8 +1177,7 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   // A prefix of the weight's rows.
   ir::TensorId weight = f.Weight(kHeadWeight);
   const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
-  const bool decision_selected = f.step.segments().size() == 1 &&
-                                 f.step.segments()[0].decision &&
+  const bool decision_selected = f.step.segments().size() == 1 && f.step.segments()[0].decision &&
                                  f.step.segments()[0].label_count > 0;
   if (decision_selected) {
     if (prefix != 0) {

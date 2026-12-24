@@ -193,6 +193,27 @@ enum : std::uint16_t {
   kPostNorm,
 };
 constexpr std::array<Encoding, 3> kApe{Encoding::kF32, Encoding::kF16, Encoding::kBF16};
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kQa, .dim = 0xFF},      RoleSplit{.role = kQNorm, .dim = 0xFF},
+    RoleSplit{.role = kQb, .dim = 1},         RoleSplit{.role = kKv, .dim = 0xFF},
+    RoleSplit{.role = kKvNorm, .dim = 0xFF},  RoleSplit{.role = kSinks, .dim = 0},
+    RoleSplit{.role = kOutA, .dim = 1},       RoleSplit{.role = kOutB, .dim = 0},
+    RoleSplit{.role = kCompKv, .dim = 0xFF},  RoleSplit{.role = kCompGate, .dim = 0xFF},
+    RoleSplit{.role = kCompApe, .dim = 0xFF}, RoleSplit{.role = kCompNorm, .dim = 0xFF},
+    RoleSplit{.role = kIdxQ, .dim = 0xFF},    RoleSplit{.role = kIdxProj, .dim = 0xFF},
+    RoleSplit{.role = kIdxKv, .dim = 0xFF},   RoleSplit{.role = kIdxGate, .dim = 0xFF},
+    RoleSplit{.role = kIdxApe, .dim = 0xFF},  RoleSplit{.role = kIdxNorm, .dim = 0xFF},
+    RoleSplit{.role = kNorm, .dim = 0xFF},    RoleSplit{.role = kPostNorm, .dim = 0xFF}};
+constexpr std::array kHeadOptions{SplitOption{
+    .kind = SplitKind::kHeads,
+    .collective = ir::Op::kAllReduce,
+    .units =
+        [](const Instance& in) { return static_cast<std::uint32_t>(in.params.Int("o_groups")); },
+    .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
+      return 4ULL * s.rows * s.instance->stage.width;
+    },
+    .weights = kHeadRoles,
+    .state = {}}};
 constexpr std::array kRoles{
     WeightRole{.name = "q_a"},
     WeightRole{.name = "q_norm",
@@ -1673,6 +1694,7 @@ const ComponentDef& AttentionMqa() {
       .state = State,
       .max_state_tensors = 7,
 
+      .splits = kHeadOptions,
       .masks = Masks,
       .emit = Emit,
       .reference = Reference,

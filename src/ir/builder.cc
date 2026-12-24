@@ -436,6 +436,9 @@ TensorId Builder::SoftMax(TensorId x, TensorId mask, TensorId sinks, const SoftM
   return One(Primitive(Op::kSoftMax), B(params), std::array{x});
 }
 
+TensorId Builder::BitCast(TensorId a) {
+  return One(Primitive(Op::kBitCast), ParamBytes{}, std::array{a});
+}
 TensorId Builder::Argmax(TensorId x, ArgmaxNan nan) {
   return One(Primitive(Op::kArgmax), B(ArgmaxParams{.nan = nan}), std::array{x});
 }

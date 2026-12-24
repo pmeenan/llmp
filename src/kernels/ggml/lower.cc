@@ -2195,6 +2195,11 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
   }
   const auto ne = [&](std::size_t d) { return static_cast<std::int64_t>(out.ne(d)); };
   switch (n.key.op) {
+    case Op::kBitCast: {
+      auto* view = ggml_view_tensor(c_, s[0]);
+      view->type = out.format.encoding == Encoding::kI32 ? GGML_TYPE_I32 : GGML_TYPE_F32;
+      return view;
+    }
     case Op::kView: {
       // The IR's offset is from the root; GGML's from the viewed tensor.
       const ir::TensorDesc& a = graph.tensor(n.src[0]);

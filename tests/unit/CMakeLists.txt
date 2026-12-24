@@ -1105,7 +1105,7 @@ target_link_libraries(ggml_measured_ranks_test PRIVATE llmp_execution)
 llmp_gtest(ggml_measured_ranks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # Tensor formats (D-108): encodings, layouts and the size rule.
-add_executable(format_test format_test.cc)
+add_executable(format_test format_test.cc format_slice_test.cc)
 target_link_libraries(format_test PRIVATE llmp_format)
 llmp_gtest(format_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 

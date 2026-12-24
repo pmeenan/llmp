@@ -34,6 +34,7 @@
 // Structure (no arithmetic):
 //   kInput, kWeight, kState  a leaf: no sources; the tensor is bound from
 //       outside (an input or constant each step, a weight, a state tensor).
+//   kBitCast (a): reinterpret F32 as I32 or vice versa without copying.
 //   kView     (a): a view of a's bytes with its own shape, byte strides and
 //       offset (the output's TensorDesc): GGML's ggml_view_*.
 //   kReshape  (a): a contiguous a, viewed with another shape of the same

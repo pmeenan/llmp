@@ -25,6 +25,7 @@ enum class PartitionRule : std::uint8_t {
   kChannelNorm,
   kConcat,
   kCont,
+  kCustom,
   kDivide,
   kExpertReduce,
   kGetRows,

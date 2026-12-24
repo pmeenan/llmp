@@ -292,6 +292,7 @@ std::string_view SplitKindName(SplitKind kind);
 struct RoleSplit {
   std::uint16_t role = 0;
   std::uint8_t dim = 0;
+  std::uint8_t stacked = 1;
 };
 struct StateSplit {
   std::uint16_t tensor = 0;
@@ -309,6 +310,7 @@ struct SplitStep {
   std::uint32_t rows = 0;     // the step's rows
   std::uint32_t outputs = 0;  // the head's rows
   std::uint32_t ways = 1;
+  bool greedy = false;
 };
 
 // A way to split an instance across a group of `ways` devices, as data: the

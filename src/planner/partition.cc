@@ -199,8 +199,7 @@ std::expected<std::uint64_t, std::string> FormatBytes(const format::TensorFormat
 }
 
 format::TensorFormat Local(format::TensorFormat f, std::uint8_t dim, std::uint32_t parts) {
-  f.shape.ne.at(dim) /= parts;
-  return f;
+  return *format::SliceFormat(f, dim, parts);
 }
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -241,6 +240,7 @@ struct Info {
   // It runs after the step's narrowing (components::NarrowPoint), so with a
   // head it works on the step's output rows, not its rows.
   bool narrowed = false;
+  std::string_view side_name{};
   std::uint64_t side_bytes = 0;  // a side source's output bytes per row
   std::map<std::pair<std::uint32_t, std::uint8_t>, ComponentWork> work{};
 };
@@ -323,6 +323,22 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     const std::uint32_t u = o.units(*info.in);
     if (u == 0 || u % g != 0) return false;
   }
+  if (info.in->def->side_source && o.kind == SplitKind::kHeads) {
+    const auto& params = info.in->params;
+    const auto offsets = params.Ints("offsets");
+    const auto vocab = params.Ints("vocab");
+    const auto* table = WeightOf(info, 0);
+    if (!table || offsets.empty() || offsets.size() != vocab.size() || offsets.size() % g)
+      return false;
+    const auto rows = table->format.shape.ne[1] / g;
+    for (std::size_t h = 0; h < offsets.size(); ++h) {
+      auto rank = h / (offsets.size() / g);
+      if (static_cast<std::uint64_t>(offsets[h]) < rank * rows ||
+          static_cast<std::uint64_t>(offsets[h]) + static_cast<std::uint64_t>(vocab[h]) >
+              (rank + 1) * rows)
+        return false;
+    }
+  }
   for (const WeightUse& w : info.weights) {
     const bool declared = std::ranges::any_of(
         o.weights, [&](const components::RoleSplit& rs) { return rs.role == w.role; });
@@ -333,8 +349,12 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     const WeightUse* w = WeightOf(info, rs.role);
     if (w == nullptr) continue;
     if (rs.dim >= format::kMaxDims || w->format.shape.ne.at(rs.dim) % g != 0) return false;
-    const format::TensorFormat local = Local(w->format, rs.dim, g);
-    if (!format::Validate(local) || !format::PartsOf(local)) return false;
+    auto f = w->format;
+    if (rs.stacked > 1) {
+      if (f.stacked != 1 && f.stacked != rs.stacked) return false;
+      f.stacked = rs.stacked;
+    }
+    if (!format::SliceFormat(f, rs.dim, g)) return false;
   }
   return std::ranges::all_of(o.state, [&](const components::StateSplit& ss) {
     return ss.tensor < info.values.size() && (ss.dim == 0 || ss.dim == 2) &&
@@ -433,14 +453,15 @@ std::uint64_t BoundaryBytes(const StageModel& model, std::uint32_t first_layer, 
 
 // The modelled traffic of an option's collective over `group`.
 Traffic OptionTraffic(const Net& net, const Info& info, const SplitOption& o,
-                      std::span<const std::size_t> group, std::uint32_t rows,
-                      std::uint32_t outputs) {
+                      std::span<const std::size_t> group, std::uint32_t rows, std::uint32_t outputs,
+                      bool greedy = false) {
   if (o.bytes_per_step == nullptr) return {};
   const components::SplitStep step{.instance = info.in,
                                    .weights = info.shapes,
                                    .rows = info.narrowed && outputs > 0 ? outputs : rows,
                                    .outputs = outputs,
-                                   .ways = static_cast<std::uint32_t>(group.size())};
+                                   .ways = static_cast<std::uint32_t>(group.size()),
+                                   .greedy = greedy};
   return Collective(net, o.collective, group, o.bytes_per_step(step));
 }
 
@@ -484,25 +505,6 @@ double ComponentCost(const Net& net, const Workload& w, const Info& info, std::u
   return cost;
 }
 
-// A layer component's choice on a group: its first fitting option of least
-// cost, or whole.
-std::uint8_t LayerChoice(const Net& net, const Workload& w, const Info& info,
-                         std::span<const std::size_t> group) {
-  const auto g = static_cast<std::uint32_t>(group.size());
-  std::uint8_t best = kWhole;
-  double cost = kInf;
-  for (std::size_t i = 0; i < info.in->def->splits.size(); ++i) {
-    const SplitOption& o = info.in->def->splits[i];
-    if (!Fits(info, o, g)) continue;
-    const double c = ComponentCost(net, w, info, static_cast<std::uint8_t>(i), group);
-    if (c < cost) {
-      cost = c;
-      best = static_cast<std::uint8_t>(i);
-    }
-  }
-  return best;
-}
-
 const SplitOption* OptionOf(const Info& info, std::uint8_t choice) {
   return choice == kWhole ? nullptr : &info.in->def->splits[choice];
 }
@@ -541,6 +543,7 @@ std::expected<Infos, std::string> InfosOf(const StageModel& m, const Workload& w
   for (const Instance& in : s.side) {
     auto i = add(in, 0);
     if (!i) return std::unexpected(i.error());
+    if (m.source) out.all[*i].side_name = m.source->stages[m.stage].side[out.side.size()].name;
     out.side.push_back(*i);
   }
   if (s.mixing) {
@@ -623,9 +626,62 @@ ComponentPlacement PlacementOf(const Info& info, std::uint8_t choice, const Net&
       .split = choice == kWhole ? SplitKind::kNone : info.in->def->splits[choice].kind,
       .option = choice,
       .state_first = info.state_first,
+      .side_heads = info.in->def->side_count ? info.in->def->side_count(*info.in) : 0,
       .devices = {}};
+  if (choice != kWhole) {
+    const auto& option = info.in->def->splits[choice];
+    if (!option.state.empty())
+      for (auto rs : option.weights)
+        if (rs.stacked > 1 && WeightOf(info, rs.role)) p.state_bands = rs.stacked;
+  }
   for (const std::size_t s : group) p.devices.push_back(net.Id(s));
   return p;
+}
+
+// Uniform independent routing. Sum the tail probabilities of the busiest
+// rank, conditioning on the binomial count sent to each successive rank.
+// Once the mean fills the local expert set the capped maximum is known.
+double ActiveExperts(std::uint64_t slots, std::uint64_t local, std::uint32_t ways) {
+  if (ways == 1 || slots / ways >= local) return static_cast<double>(std::min(slots, local));
+  if (ways == 2) {
+    // Fold the binomial distribution about its mode. Relative weights
+    // avoid underflow from starting at probability 2^-slots.
+    const auto mode = (slots + 1) / 2;
+    double probability = 1;
+    double mass = 0;
+    double weighted = 0;
+    for (auto n = mode; n <= slots; ++n) {
+      const double p = n == slots - n ? probability : 2 * probability;
+      mass += p;
+      weighted += p * static_cast<double>(std::min(n, local));
+      probability *= static_cast<double>(slots - n) / static_cast<double>(n + 1);
+      if (probability == 0) break;
+    }
+    return weighted / mass;
+  }
+  const double mean = static_cast<double>(slots) / ways;
+  // For large prefills use the Gaussian maximum estimate to bound planning work.
+  if (slots > 64)
+    return std::min(static_cast<double>(local),
+                    mean + std::sqrt(2 * mean * (1 - 1.0 / ways) * std::log(ways)));
+  double expected = 0;
+  for (std::uint64_t cap = 0; cap < std::min(slots, local); ++cap) {
+    std::vector<double> cdf(slots + 1, 0);
+    std::fill_n(cdf.begin(), cap + 1, 1.0);
+    for (std::uint32_t ranks = 2; ranks <= ways; ++ranks) {
+      for (auto n = slots; n > cap; --n) {
+        double p = std::pow(1 - 1.0 / ranks, static_cast<double>(n));
+        double sum = 0;
+        for (std::uint64_t k = 0; k <= cap; ++k) {
+          sum += p * cdf[n - k];
+          p *= static_cast<double>(n - k) / static_cast<double>(k + 1) / (ranks - 1);
+        }
+        cdf[n] = sum;
+      }
+    }
+    expected += 1 - cdf[slots];
+  }
+  return expected;
 }
 
 // Derive work from actual primitive graphs. Source-backed models use BuildStep,
@@ -633,7 +689,8 @@ ComponentPlacement PlacementOf(const Info& info, std::uint8_t choice, const Net&
 // are charged with every consuming component: a conservative no-reuse bound,
 // rather than assuming physical fusion or cross-component sharing.
 std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
-                                                         std::uint16_t component) {
+                                                         std::uint16_t component,
+                                                         std::uint32_t expert_ways) {
   std::vector<bool> framework(graph.nodes().size(), false);
   const auto visit = [&](auto&& self, TensorId id) -> void {
     if (!id.valid()) return;
@@ -653,8 +710,8 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
     if (node.component != component && !framework[ni]) continue;
     const Op op = node.key.op;
     if (op == Op::kInput || op == Op::kWeight || op == Op::kState || op == Op::kView ||
-        op == Op::kReshape || op == Op::kPermute || op == Op::kAllReduce || op == Op::kAllGather ||
-        op == Op::kAllToAll || op == Op::kSend || op == Op::kRecv)
+        op == Op::kBitCast || op == Op::kReshape || op == Op::kPermute || op == Op::kAllReduce ||
+        op == Op::kAllGather || op == Op::kAllToAll || op == Op::kSend || op == Op::kRecv)
       continue;
     if (node.nout == 0) return Refused("execution work for an operation without output");
     WorkTerm term{.op = node.key,
@@ -697,10 +754,8 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
       if (op == Op::kMatMulId && si == 0) {
         const auto experts = tensor.ne(2);
         const auto& ids = graph.tensor(node.src[2]);
-        // Worst possible distinct local experts, with no balance assumption.
-        // EP executes every routed slot, including foreign slots mapped to its
-        // first expert. The local graph retains the full routed output shape.
-        reads *= static_cast<double>(std::min(experts, ir::Elements(ids.shape()))) /
+        // Column shards already carry only their fraction of each expert.
+        reads *= ActiveExperts(ir::Elements(ids.shape()), experts, expert_ways) /
                  static_cast<double>(experts);
       }
       term.bytes += reads;
@@ -826,8 +881,16 @@ std::expected<void, std::string> PrepareWork(const StageModel& model, Infos& inf
           }
           assignment.stages.push_back(group);
           for (const auto& placed : infos.all) {
-            auto p = PlacementOf(placed, placed.in->index == info.in->index ? choice : kWhole,
-                                 Net(assignment.topology), SortedSlots((1U << ways) - 1));
+            auto selected = placed.in->index == info.in->index ? choice : kWhole;
+            if (choice != kWhole && info.in->def->side_input &&
+                placed.in->site == components::Site::kSide && model.source &&
+                placed.side_name == info.in->def->side_input(*info.in)) {
+              for (std::size_t i = 0; i < placed.in->def->splits.size(); ++i)
+                if (Fits(placed, placed.in->def->splits[i], ways))
+                  selected = static_cast<std::uint8_t>(i);
+            }
+            auto p = PlacementOf(placed, selected, Net(assignment.topology),
+                                 SortedSlots((1U << ways) - 1));
             if (!model.source) p.state_first = 0;
             assignment.per_layer.push_back({std::move(p)});
           }
@@ -855,7 +918,10 @@ std::expected<void, std::string> PrepareWork(const StageModel& model, Infos& inf
           auto& work = info.work[{ways, choice}].phase[phase];
           work.resize(ways);
           for (const auto& device : partition->devices) {
-            auto terms = WorkOf(device.graph, info.in->index);
+            auto terms = WorkOf(
+                device.graph, info.in->index,
+                choice != kWhole && info.in->def->splits[choice].kind == SplitKind::kExperts ? ways
+                                                                                             : 1);
             if (!terms) return std::unexpected(terms.error());
             work[device.device] = std::move(*terms);
           }
@@ -909,21 +975,51 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
   best.ids.insert(best.ids.end(), extras.begin(), extras.end());
   const auto ways = static_cast<std::uint32_t>(group.size());
   std::vector<std::vector<std::pair<std::uint8_t, double>>> options;
+  // All ranks hold equal-sized shards. Charge shared weights only to their
+  // first user in the lower bound, retaining exact alias accounting at leaves.
+  std::map<std::string_view, std::size_t> uses;
+  for (auto id : best.ids)
+    for (const auto& w : infos.all[id].weights) ++uses[w.name];
+  std::set<std::string_view> charged;
+  std::uint64_t remaining = net.Memory(group.front());
+  for (auto slot : group) remaining = std::min(remaining, net.Memory(slot));
   for (auto id : best.ids) {
     const auto& info = infos.all[id];
     auto& choices = options.emplace_back();
-    if (!net.Execution() && layers.contains(id)) {
-      const auto choice = LayerChoice(net, workload, info, group);
+    // Traffic mode retains TP where possible. A replicated component can
+    // share the group with split components, and all feasible splits compete
+    // for capacity (EP and column shards need not have equal sizes).
+    for (std::size_t option = 0; option < info.in->def->splits.size(); ++option) {
+      if (!Fits(info, info.in->def->splits[option], ways)) continue;
+      const auto choice = static_cast<std::uint8_t>(option);
       choices.emplace_back(choice, ComponentCost(net, workload, info, choice, group));
-    } else {
-      choices.emplace_back(kWhole, ComponentCost(net, workload, info, kWhole, group));
-      for (std::size_t option = 0; option < info.in->def->splits.size(); ++option) {
-        if (!Fits(info, info.in->def->splits[option], ways)) continue;
-        const auto choice = static_cast<std::uint8_t>(option);
-        choices.emplace_back(choice, ComponentCost(net, workload, info, choice, group));
-      }
+    }
+    if (net.Execution() || choices.empty() || !layers.contains(id)) {
+      auto pos = info.in->def->side_source ? choices.end() : choices.begin();
+      choices.insert(pos, {kWhole, ComponentCost(net, workload, info, kWhole, group)});
     }
     std::ranges::stable_sort(choices, {}, &std::pair<std::uint8_t, double>::second);
+    const bool independent =
+        !info.in->def->side_source && !info.in->def->side_input &&
+        std::ranges::all_of(info.weights, [&](const auto& w) { return uses.at(w.name) == 1; });
+    std::optional<std::uint64_t> minimum;
+    std::erase_if(choices, [&](const auto& candidate) {
+      std::vector<Held> held;
+      std::uint64_t state = 0;
+      if (!Hold(info, OptionOf(info, candidate.first), ways, 0, workload.slots, held, state))
+        return true;
+      if (!independent)
+        std::erase_if(held, [&](const Held& h) { return charged.contains(h.name); });
+      const auto bytes = Total(held, state);
+      if (!bytes || *bytes > remaining) return true;
+      // Stable cost order makes any earlier, no-larger private choice dominate.
+      if (minimum && *minimum <= *bytes) return independent;
+      minimum = bytes;
+      return false;
+    });
+    if (!minimum) return best;
+    remaining -= *minimum;
+    for (const auto& w : info.weights) charged.insert(w.name);
   }
   std::vector<double> suffix(best.ids.size() + 1, 0);
   for (std::size_t i = best.ids.size(); i > 0; --i)
@@ -943,6 +1039,20 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
         if (overflow) return;
       }
       return;
+    }
+    // A local lookup is only useful when every consumer takes its shard.
+    // Otherwise keep the lookup replicated, including across pipeline cuts.
+    for (std::size_t i = 0; i < best.ids.size(); ++i) {
+      const auto& side = infos.all[best.ids[i]];
+      if (!side.in->def->side_source || chosen[i] == kWhole) continue;
+      for (std::size_t j = 0; j < infos.all.size(); ++j) {
+        const auto& reader = *infos.all[j].in;
+        if (!reader.def->side_input || reader.def->side_input(reader) != side.side_name) continue;
+        auto it = std::ranges::find(best.ids, j);
+        if (it == best.ids.end() ||
+            chosen[static_cast<std::size_t>(it - best.ids.begin())] == kWhole)
+          return;
+      }
     }
     std::vector<std::uint64_t> memory;
     for (std::uint32_t rank = 0; rank < ways; ++rank) {
@@ -971,7 +1081,61 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
 
 }  // namespace
 
-// ------------------------------------------------------------------ public
+base::Sha256Digest PartitionDigest(const Assignment& a, std::uint32_t device_id) {
+  base::Sha256 h;
+  h.Update("llmp.partition.v1");
+  auto put = [&](std::uint64_t x) { h.Update(std::format("{}/", x)); };
+  auto ids = [&](const auto& v) {
+    put(v.size());
+    for (auto id : v) put(id);
+  };
+  put(device_id);
+  put(a.stage);
+  put(a.stages.size());
+  for (const auto& stage : a.stages) ids(stage);
+  ids(a.stage_of_layer);
+  auto placement = [&](const ComponentPlacement& p) {
+    put(p.component);
+    put(static_cast<std::uint8_t>(p.split));
+    put(p.option);
+    put(p.state_first);
+    put(p.side_heads);
+    put(p.state_bands);
+    ids(p.devices);
+    if (p.def) {
+      put(p.def->kind.size());
+      h.Update(p.def->kind);
+      put(p.def->version);
+    }
+    h.Update("/");
+  };
+  auto optional = [&](const auto& p) {
+    put(p.has_value());
+    if (p) placement(*p);
+  };
+  auto list = [&](const auto& v) {
+    put(v.size());
+    for (const auto& p : v) placement(p);
+  };
+  optional(a.embedding);
+  list(a.side);
+  optional(a.mixing);
+  put(a.per_layer.size());
+  for (const auto& layer : a.per_layer) list(layer);
+  optional(a.final_norm);
+  optional(a.output);
+  put(a.aliases.size());
+  for (const auto& w : a.aliases) {
+    put(w.component);
+    put(w.role);
+    put(w.leaf.stage);
+    put(w.leaf.component);
+    put(w.leaf.role);
+    put(w.leaf.layer);
+    put(w.leaf.expert_array);
+  }
+  return h.Finish();
+}
 
 std::expected<void, std::string> Validate(const Topology& t) {
   if (t.devices.empty()) return Refused("a topology without devices");
@@ -1078,7 +1242,7 @@ std::expected<StageModel, std::string> ModelOf(const spec::ModelSpec& spec, std:
 }
 
 Traffic ModelTraffic(const StageModel& model, const Assignment& a, std::uint32_t rows,
-                     std::uint32_t outputs) {
+                     std::uint32_t outputs, bool greedy) {
   Traffic t;
   if (!Validate(a.topology)) return {.bytes = 0, .seconds = kInf};
   const Net net(a.topology);
@@ -1094,7 +1258,7 @@ Traffic ModelTraffic(const StageModel& model, const Assignment& a, std::uint32_t
     const ComponentPlacement* p = a.Find(info.in->index);
     if (p == nullptr || p->option == kWhole) continue;
     Add(t, OptionTraffic(net, info, info.in->def->splits[p->option], slots(p->devices), rows,
-                         outputs));
+                         outputs, greedy));
   }
   for (std::size_t s = 1; s < a.stages.size(); ++s) {
     const auto from = slots(a.stages[s - 1]);
@@ -1551,12 +1715,15 @@ enum class LayKind : std::uint8_t { kFull, kSplit, kPartial, kExperts };
 struct Lay {
   LayKind kind = LayKind::kFull;
   std::uint8_t dim = 0;
+  std::uint8_t bands = 1;     // Independently sharded bands along dim.
   std::uint32_t experts = 0;  // kExperts': the experts' count
   bool operator==(const Lay&) const = default;
 };
 constexpr Lay kFull{};
 constexpr Lay kPartial{.kind = LayKind::kPartial};
-Lay SplitAt(std::uint8_t dim) { return {.kind = LayKind::kSplit, .dim = dim}; }
+Lay SplitAt(std::uint8_t dim, std::uint8_t bands = 1) {
+  return {.kind = LayKind::kSplit, .dim = dim, .bands = bands};
+}
 
 bool IsCollective(Op op) {
   return op == Op::kAllReduce || op == Op::kAllGather || op == Op::kAllToAll || op == Op::kSend ||
@@ -1568,7 +1735,8 @@ std::uint64_t DenseBytes(const ir::TensorDesc& t) {
 
 format::Shape LocalShape(format::Shape shape, const Lay& lay, std::uint32_t g) {
   if (lay.kind == LayKind::kSplit) shape.ne.at(lay.dim) /= g;
-  return shape;
+  // A final group, head or expert axis can collapse to a singleton.
+  return ir::ShapeOf({shape.ne[0], shape.ne[1], shape.ne[2], shape.ne[3]});
 }
 
 // A view of a root split along `d` into `g` parts, on one part: its local
@@ -1613,7 +1781,7 @@ std::optional<std::pair<ir::TensorDesc, std::uint8_t>> LocalView(const ir::Tenso
   }
   if (inner >= s.at(*j)) return std::nullopt;
   ir::TensorDesc local = view;
-  local.format.shape.ne.at(*j) /= g;
+  local.format.shape = LocalShape(local.format.shape, SplitAt(static_cast<std::uint8_t>(*j)), g);
   for (std::size_t k = 0; k < format::kMaxDims; ++k) {
     const bool outer = s.at(k) >= span && s.at(k) % span == 0;
     local.nb.at(k) = (outer ? s.at(k) / g : s.at(k)) * el;
@@ -1684,6 +1852,7 @@ class Partitioner {
   };
   // NOLINTEND(readability-redundant-member-init)
   struct LeafAt {
+    std::size_t index = 0;
     TensorId local{};
     Lay lay{};
     std::uint32_t parts = 1;
@@ -1735,6 +1904,8 @@ class Partitioner {
       slices_;
   std::map<std::tuple<std::uint32_t, std::size_t, std::uint32_t, std::uint32_t>, TensorId> ids_;
   std::map<std::uint16_t, Place> places_;
+  std::set<std::uint32_t> bounded_choices_;
+  std::map<std::uint32_t, std::size_t> view_readers_;
   std::map<std::vector<std::size_t>, std::uint32_t> groups_;
   Traffic traffic_;
 };
@@ -1798,7 +1969,8 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
     }
     if (role) {
       for (const components::RoleSplit& rs : place.option->weights) {
-        if (rs.role == *role && rs.dim != kReplicatedRoleDim) return SplitAt(rs.dim);
+        if (rs.role == *role && rs.dim != kReplicatedRoleDim)
+          return SplitAt(rs.dim, rs.dim == 1 ? std::max(rs.stacked, t.format.stacked) : rs.stacked);
       }
     }
     return kFull;
@@ -1809,7 +1981,7 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
       for (const components::StateSplit& ss : place.option->state) {
         if (ss.tensor == ref.tensor - place.p->state_first) {
           const std::uint8_t dim = t.format.shape.ne.at(ss.dim) > 1 ? ss.dim : std::uint8_t{0};
-          return SplitAt(dim);
+          return SplitAt(dim, ss.tensor == 0 ? place.p->state_bands : 1);
         }
       }
     }
@@ -1826,6 +1998,14 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
                                         const Place& place) const {
   const auto g = static_cast<std::uint32_t>(place.slots.size());
   const auto* traits = ir::Traits(node.key);
+  if (node.key == ir::Fused(ir::FusedKind::kAddId) && cur[2] == kFull &&
+      ((cur[0] == kPartial && cur[1] == kFull) || (cur[0] == SplitAt(0) && cur[1] == SplitAt(0)) ||
+       (cur[0].kind == LayKind::kExperts && cur[1] == SplitAt(1)))) {
+    Rule r;
+    r.want = cur;
+    r.out = cur[0];
+    return r;
+  }
   if (!traits || traits->partition == ir::PartitionRule::kWhole) return std::nullopt;
   const auto rule = traits->partition;
   using ir::PartitionRule;
@@ -1886,19 +2066,21 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     if (a.kind == LayKind::kSplit) {
       const std::uint8_t d = a.dim;
       if (b.kind == LayKind::kSplit) {
-        if (b.dim != d) return std::nullopt;
+        if (b != a) return std::nullopt;
       } else if (shape(1).ne.at(d) == 1) {
         r.want[1] = kFull;
       } else if (shape(1).ne.at(d) == shape(0).ne.at(d)) {
-        r.want[1] = SplitAt(d);
+        if (a.bands != 1) return std::nullopt;
+        r.want[1] = a;
       } else {
         return std::nullopt;
       }
-      r.out = SplitAt(d);
+      r.out = a;
       return r;
     }
     // a whole, b split: a sliced alike where b does not broadcast.
     if (shape(0).ne.at(b.dim) != shape(1).ne.at(b.dim)) return std::nullopt;
+    if (b.bands != 1) return std::nullopt;
     r.want[0] = SplitAt(b.dim);
     r.out = SplitAt(b.dim);
     return r;
@@ -1912,14 +2094,18 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     return std::nullopt;
   }
   if (node.key.op == Op::kSsmConv) {
+    if (split(x, 2) && cur[1] == kFull) {
+      r.out = x;
+      return r;
+    }
     const bool sx_ok =
         split(cur[0], 1) || (cur[0].kind == LayKind::kFull && shape(0).ne[1] % g == 0);
     const bool w_ok =
         split(cur[1], 1) || (cur[1].kind == LayKind::kFull && shape(1).ne[1] % g == 0);
     if (sx_ok && w_ok && (split(cur[0], 1) || split(cur[1], 1))) {
-      r.want[0] = SplitAt(1);
-      r.want[1] = SplitAt(1);
-      r.out = SplitAt(0);
+      if (cur[0].bands != cur[1].bands) return std::nullopt;
+      r.want[0] = r.want[1] = SplitAt(1, x.bands);
+      r.out = SplitAt(0, x.bands);
       return r;
     }
     return std::nullopt;
@@ -1960,7 +2146,76 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     return r;
   }
   switch (rule) {
+    case PartitionRule::kCustom: {
+      const auto follow = [&](std::size_t i, Lay l) {
+        if (!present(i)) return true;
+        if (cur.at(i) != l && cur.at(i) != kFull) return false;
+        r.want.at(i) = l;
+        return true;
+      };
+      switch (node.key.op) {
+        case Op::kBitCast:
+          if (x.kind != LayKind::kSplit) return {};
+          r.out = x;
+          break;
+        case Op::kPool:
+          if (x.kind != LayKind::kSplit || g_.tensor(node.out[0]).ne(x.dim) % g || !follow(1, x))
+            return {};
+          r.out = x;
+          break;
+        case Op::kRoute:
+          if (!split(x, 1) || !follow(1, kFull) || !follow(2, kFull) || !follow(3, SplitAt(0)))
+            return {};
+          r.out = x;
+          r.out1 = x;
+          break;
+        case Op::kIndexScore:
+        case Op::kRoundedIndexScore:
+          if (split(x, 2) && follow(1, kFull) && follow(2, SplitAt(1)) &&
+              follow(3, SplitAt(node.key.op == Op::kIndexScore ? 1 : 0)))
+            r.out = SplitAt(1);
+          else if (split(x, 3) && follow(1, x) && follow(2, x) &&
+                   follow(3, present(3) && shape(3).ne[3] > 1 ? x : kFull))
+            r.out = x;
+          else if (split(x, 1) && !present(3) && follow(1, kFull) && follow(2, SplitAt(0)))
+            r.out = kPartial;
+          else
+            return {};
+          break;
+        case Op::kHcPre: {
+          bool weights = node.Params<ir::HcParams>().fold == ir::HcFold::kWeights;
+          if (split(x, 2) && follow(1, weights ? SplitAt(1) : x))
+            r.out = SplitAt(1);
+          else if (split(x, 0) && follow(1, weights ? kFull : x))
+            r.out = x;
+          else if (x == kPartial && weights && cur[1] == kFull)
+            r.out = x;
+          else
+            return {};
+          break;
+        }
+        case Op::kHcPost:
+          if (split(x, 0) && follow(1, x) && follow(2, kFull) && follow(3, kFull))
+            r.out = x;
+          else if (split(x, 1) && follow(1, SplitAt(2)) && follow(2, x) && follow(3, SplitAt(2)))
+            r.out = SplitAt(2);
+          else
+            return {};
+          break;
+        case Op::kHcMix:
+          if (!split(x, 1) || !follow(1, kFull) || !follow(2, kFull)) return {};
+          r.out = SplitAt(2);
+          break;
+        default:
+          return {};
+      }
+      return r;
+    }
     case PartitionRule::kGlu:
+      if (!present(1) && x == SplitAt(0, 2) && shape(0).ne[0] % (2 * g) == 0) {
+        r.out = SplitAt(0);
+        return r;
+      }
       if (present(1)) return binary();
       [[fallthrough]];
     case PartitionRule::kScale:
@@ -1979,7 +2234,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
         if (rule == PartitionRule::kCont && to.ne != shape(0).ne) {
           const auto e = ReshapedDim(shape(0), x.dim, to, g);
           if (!e) return std::nullopt;
-          r.out = SplitAt(*e);
+          r.out = SplitAt(*e, x.bands);
           return r;
         }
         r.out = x;
@@ -2006,6 +2261,14 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     case PartitionRule::kDivide:
       return binary();
     case PartitionRule::kView: {
+      // Both bands keep the same routing slots on an expert shard.
+      if (x.kind == LayKind::kExperts && g_.tensor(node.out[0]).ne(1) == shape(0).ne[1] &&
+          g_.tensor(node.out[0]).ne(2) == shape(0).ne[2]) {
+        r.out = x;
+        return r;
+      }
+      // Join a shared partial product before slicing multiple disjoint views.
+      if (x == kPartial && view_readers_.at(node.src[0].v) > 1) return std::nullopt;
       if (x.kind == LayKind::kFull || x.kind == LayKind::kPartial) {
         r.out = x;
         return r;
@@ -2015,8 +2278,19 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       const Lay rl = Current(root, node, place);
       if (rl.kind != LayKind::kSplit) return std::nullopt;
       auto local = LocalView(g_.tensor(root), rl.dim, g, g_.tensor(node.out[0]));
+      auto bands = rl.bands;
+      if (!local && rl.dim == 0 && bands > 1) {
+        // A view of one complete band consumes the band dimension.
+        auto band = g_.tensor(root);
+        if (band.ne(0) % bands) return std::nullopt;
+        band.format.shape.ne[0] /= bands;
+        const auto& v = g_.tensor(node.out[0]);
+        if (v.view_offset % (band.ne(0) * band.nb[0])) return std::nullopt;
+        local = LocalView(band, 0, g, v);
+        bands = 1;
+      }
       if (!local) return std::nullopt;
-      r.out = SplitAt(local->second);
+      r.out = SplitAt(local->second, bands);
       r.desc = local->first;
       return r;
     }
@@ -2026,16 +2300,20 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
         return r;
       }
       if (x.kind != LayKind::kSplit) return std::nullopt;
+      if (place.p->side_heads && split(x, 1) && Producer(node.src[0]).key.op == Op::kGetRows) {
+        r.out = SplitAt(0);
+        return r;
+      }
       const auto e = ReshapedDim(shape(0), x.dim, g_.tensor(node.out[0]).shape(), g);
       if (!e) return std::nullopt;
-      r.out = SplitAt(*e);
+      r.out = SplitAt(*e, x.bands);
       return r;
     }
     case PartitionRule::kPermute:
       if (x.kind == LayKind::kExperts) return std::nullopt;
       r.out = x;
       if (x.kind == LayKind::kSplit) {
-        r.out = SplitAt(node.Params<ir::PermuteParams>().axes.at(x.dim));
+        r.out = SplitAt(node.Params<ir::PermuteParams>().axes.at(x.dim), x.bands);
       }
       return r;
     case PartitionRule::kConcat: {
@@ -2056,7 +2334,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       const bool full_a = a.kind == LayKind::kFull;
       const bool full_b = b.kind == LayKind::kFull;
       if (split(a, 1) && full_b) {
-        r.out = SplitAt(0);
+        r.out = SplitAt(0, a.bands);
       } else if (split(a, 0) && (split(b, 0) || full_b)) {
         r.want[1] = SplitAt(0);
         r.out = kPartial;
@@ -2085,7 +2363,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
         }
         r.out = {.kind = LayKind::kExperts, .dim = 0, .experts = experts};
       } else if (split(as, 1) && b.kind == LayKind::kFull) {
-        r.out = SplitAt(0);
+        r.out = SplitAt(0, as.bands);
       } else if (split(as, 0) && (split(b, 0) || b.kind == LayKind::kFull)) {
         r.want[1] = SplitAt(0);
         r.out = kPartial;
@@ -2141,7 +2419,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
         r.want[3] = *m;
       }
       if (present(4)) {
-        if (cur[4].kind != LayKind::kFull) return std::nullopt;
+        if (cur[4] != kFull && !split(cur[4], 0)) return std::nullopt;
         r.want[4] = SplitAt(0);
       }
       r.out = SplitAt(1);
@@ -2204,7 +2482,7 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
   if (const auto at = leaf_.find({src.v, slot}); at != leaf_.end()) {
     const LeafAt& have = at->second;
     if (have.lay == lay && have.parts == parts && have.part == part) return have.local;
-    if (have.lay == kFull && split && prod.key.op == Op::kWeight) {
+    if (have.lay == kFull && split && lay.bands == 1 && prod.key.op == Op::kWeight) {
       // A part of a weight the device holds whole: a view of it.
       const auto key = std::tuple{src.v, slot, lay.dim, part, parts};
       if (const auto s = slices_.find(key); s != slices_.end()) return s->second;
@@ -2227,16 +2505,24 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
       return Refused(
           std::format("{} does not split {} ways along {}", g_.name(src), parts, lay.dim));
     }
-    r.format = Local(t.format, lay.dim, parts);
+    if (prod.key.op == Op::kWeight && lay.dim == 1) r.format.stacked = lay.bands;
+    auto local_format = format::SliceFormat(r.format, lay.dim, parts);
+    if (!local_format) return Refused("unaligned tensor slice");
+    r.format = *local_format;
+    r.format.shape = LocalShape(t.shape(), lay, parts);
   }
   b.SetComponent(prod.component);
   b.SetJoined();
   const TensorId local = b.Emit(prod.key, prod.params, {}, std::span(&r, 1), g_.name(src))[0];
   if (auto ok = Ok(slot, prod); !ok) return std::unexpected(ok.error());
-  leaf_.emplace(std::pair{src.v, slot},
-                LeafAt{.local = local, .lay = lay, .parts = parts, .part = part});
+  leaf_.emplace(
+      std::pair{src.v, slot},
+      LeafAt{
+          .index = leaves_[slot].size(), .local = local, .lay = lay, .parts = parts, .part = part});
   leaves_[slot].push_back(
-      {.local = local, .source = src, .slice = {.dim = lay.dim, .part = part, .parts = parts}});
+      {.local = local,
+       .source = src,
+       .slice = {.stacked = lay.bands, .dim = lay.dim, .part = part, .parts = parts}});
   return local;
 }
 
@@ -2263,12 +2549,32 @@ std::expected<std::vector<TensorId>, std::string> Partitioner::MakeFull(TensorId
     ir::Builder& b = b_[w.slots[r]];
     b.SetComponent(prod.component);
     b.SetJoined();
-    out.push_back(gather ? b.AllGather(w.local[r], desc.shape(), {.group = group, .dim = w.lay.dim})
-                         : b.AllReduce(w.local[r], {.group = group}));
+    if (gather && w.lay.bands > 1) {
+      // Rank-major gathering would interleave Q, K and V across ranks.
+      const auto dim = w.lay.dim;
+      const auto shard = b.tensor(w.local[r]);
+      auto local = shard.shape();
+      auto full = desc.shape();
+      if (local.ne.at(dim) % w.lay.bands) return Refused("incomplete local band");
+      local.ne.at(dim) /= w.lay.bands;
+      full.ne.at(dim) /= w.lay.bands;
+      TensorId joined{};
+      for (std::uint8_t i = 0; i < w.lay.bands; ++i) {
+        auto band = b.View(w.local[r], local, shard.nb, i * local.ne.at(dim) * shard.nb.at(dim));
+        auto all = b.AllGather(b.Cont(band), full, {.group = group, .dim = dim});
+        joined = i == 0 ? all : b.Concat(joined, all, dim);
+      }
+      out.push_back(joined);
+    } else {
+      out.push_back(gather
+                        ? b.AllGather(w.local[r], desc.shape(), {.group = group, .dim = w.lay.dim})
+                        : b.AllReduce(w.local[r], {.group = group}));
+    }
     if (auto ok = Ok(w.slots[r], prod); !ok) return std::unexpected(ok.error());
   }
-  Add(traffic_,
-      Collective(net_, gather ? Op::kAllGather : Op::kAllReduce, w.slots, DenseBytes(desc)));
+  for (std::uint8_t band = 0; band < w.lay.bands; ++band)
+    Add(traffic_, Collective(net_, gather ? Op::kAllGather : Op::kAllReduce, w.slots,
+                             DenseBytes(desc) / w.lay.bands));
   if (!gather) {
     // Reduced once: its later readers read the sums.
     w.lay = kFull;
@@ -2374,7 +2680,9 @@ std::expected<TensorId, std::string> Partitioner::Materialize(TensorId src, std:
                                                               const Place& place, const Lay& want) {
   const auto parts = static_cast<std::uint32_t>(place.slots.size());
   const Op op = Producer(src).key.op;
-  if (op == Op::kWeight || op == Op::kState) return Leaf(src, slot, want, parts, rank);
+  if (op == Op::kWeight || op == Op::kState) {
+    return Leaf(src, slot, want, parts, rank);
+  }
   if (want.kind == LayKind::kFull) return FullOn(src, slot);
   const auto& w = placed_[src.v];
   if (w && w->slots == place.slots && w->lay == want) return w->local[rank];
@@ -2449,7 +2757,102 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
   for (std::size_t i = 0; i < node.nsrc; ++i) {
     if (node.src.at(i).valid()) cur.at(i) = Current(node.src.at(i), node, place);
   }
-  bool whole = place.option == nullptr ||
+  if (node.key.op == Op::kGetRows && cur[0] == SplitAt(1) && place.p->side_heads &&
+      Producer(node.src[1]).key.op == Op::kInput) {
+    const auto heads = place.p->side_heads;
+    const auto count = g_.tensor(node.src[1]).ne(0);
+    if (heads % g || count % heads) return Refused("unaligned side lookup");
+    Where out{.slots = place.slots, .lay = SplitAt(1), .local = {}};
+    for (std::uint32_t rank = 0; rank < g; ++rank) {
+      const auto slot = place.slots[rank];
+      auto table = Leaf(node.src[0], slot, cur[0], g, rank);
+      if (!table) return std::unexpected(table.error());
+      auto ids = Leaf(node.src[1], slot, SplitAt(0), g, rank);
+      if (!ids) return std::unexpected(ids.error());
+      auto& slice = leaves_[slot].at(leaf_.at({node.src[1].v, slot}).index).slice;
+      slice.stacked = static_cast<std::uint32_t>(count / heads);
+      slice.row_offset = rank * b_[slot].tensor(*table).ne(1);
+      Context(b_[slot], node);
+      out.local.push_back(b_[slot].GetRows(*table, *ids));
+      if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());
+    }
+    placed_[node.out[0].v] = std::move(out);
+    return {};
+  }
+  // A bounded tokenizer view can end inside the last vocabulary shard.
+  // Keep this view virtual until its only reader picks the local candidate.
+  if (node.key.op == Op::kView && cur[0] == SplitAt(0) && g_.root(node.src[0]) == node.src[0] &&
+      !std::ranges::contains(g_.outputs(), node.out[0]) &&
+      !std::ranges::contains(g_.keep(), node.out[0])) {
+    const auto& src = g_.tensor(node.src[0]);
+    const auto& v = g_.tensor(node.out[0]);
+    if (src.format.encoding == format::Encoding::kF32 && v.ne(0) < src.ne(0) &&
+        v.ne(1) == src.ne(1) && v.view_offset == 0 && v.nb[0] == 4 && v.nb[1] == src.nb[1] &&
+        ir::IsContiguous(src) && !std::ranges::contains(g_.outputs(), node.src[0]) &&
+        std::ranges::all_of(g_.nodes(), [&](const auto& n) {
+          return n.key.op == Op::kArgmax || !std::ranges::contains(n.sources(), node.out[0]);
+        })) {
+      bounded_choices_.insert(node.out[0].v);
+      return {};
+    }
+  }
+  const bool bounded = node.key.op == Op::kArgmax && bounded_choices_.contains(node.src[0].v);
+  if (node.key.op == Op::kArgmax &&
+      (bounded || (cur[0] == SplitAt(0) &&
+                   g_.tensor(node.src[0]).format.encoding == format::Encoding::kF32)) &&
+      g > 1 && !std::ranges::contains(g_.outputs(), g_.root(node.src[0])) &&
+      !std::ranges::contains(g_.outputs(), node.src[0])) {
+    const auto choices = bounded ? Producer(node.src[0]).src[0] : node.src[0];
+    const auto stride = g_.tensor(choices).ne(0) / g;
+    const auto m = g_.tensor(node.src[0]).ne(1);
+    const auto nan = node.Params<ir::ArgmaxParams>().nan;
+    Where result{.slots = place.slots, .lay = kFull, .local = {}};
+    const auto group = GroupId(place.slots);
+    for (std::uint32_t rank = 0; rank < g; ++rank) {
+      const auto slot = place.slots[rank];
+      auto input = Materialize(choices, slot, rank, place, SplitAt(0));
+      if (!input) return std::unexpected(input.error());
+      auto& b = b_[slot];
+      Context(b, node);
+      const auto limit = g_.tensor(node.src[0]).ne(0);
+      const auto n = rank * stride < limit ? std::min(stride, limit - rank * stride) : 0;
+      // A shard entirely beyond the tokenizer has no candidate. NaN is
+      // ignored in all nonzero columns, including when all real values are -Inf.
+      auto x =
+          n == 0 ? b.Fill(ir::ShapeOf({1, m}), std::numeric_limits<float>::quiet_NaN()) : *input;
+      if (n && n < stride) x = b.View(x, ir::ShapeOf({n, m}), b.tensor(x).nb, 0);
+      if (!ir::IsContiguous(b.tensor(x))) x = b.Cont(x);
+      const auto width = std::max<std::uint64_t>(n, 1);
+      const auto id = b.Argmax(x, rank == 0 ? nan : ir::ArgmaxNan::kIgnore);
+      const auto pick = [&](TensorId data, TensorId indices, std::uint64_t width) {
+        return b.Reshape(b.GetRows(b.Reshape(data, ir::ShapeOf({1, width, m})),
+                                   b.Reshape(indices, ir::ShapeOf({1, m}))),
+                         ir::ShapeOf({1, m}));
+      };
+      const auto val = pick(x, id, width);
+      ConstantValues values{};
+      for (std::uint64_t i = 0; i < width; ++i)
+        values.ints.push_back(static_cast<std::int32_t>(rank * stride + i));
+      values.local = b.Constant(ir::Dense(format::Encoding::kI32, ir::ShapeOf({1, width})),
+                                "global_ids", std::as_bytes(std::span(values.ints)));
+      const auto global = b.GetRows(values.local, id);
+      constants_[slot].push_back(std::move(values));
+      auto packet = b.Concat(b.BitCast(val), global, 0);
+      auto gathered = b.AllGather(packet, ir::ShapeOf({2 * g, m}), {.group = group, .dim = 0});
+      auto pairs = b.Reshape(gathered, ir::ShapeOf({2, g, m}));
+      const auto field = [&](std::uint64_t offset) {
+        auto nb = b.tensor(pairs).nb;
+        return b.Cont(b.View(pairs, ir::ShapeOf({1, g, m}), nb, offset), ir::ShapeOf({g, m}));
+      };
+      auto winner = b.Argmax(b.BitCast(field(0)), nan);
+      result.local.push_back(b.Reshape(pick(field(4), winner, g), ir::ShapeOf({m})));
+      if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());
+    }
+    Add(traffic_, Collective(net_, Op::kAllGather, place.slots, 8ULL * g * m));
+    placed_[node.out[0].v] = std::move(result);
+    return {};
+  }
+  bool whole = place.option == nullptr || (node.key.op == Op::kArgmax && cur[0] == SplitAt(0)) ||
                std::ranges::all_of(std::span(cur).first(node.nsrc),
                                    [](const Lay& l) { return l.kind == LayKind::kFull; });
   std::optional<Rule> rule;
@@ -2476,12 +2879,21 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
     }
   }
   const bool experts_ids =
-      rule && rule->out.kind == LayKind::kExperts && node.key.op == Op::kMatMulId;
+      rule && rule->out.kind == LayKind::kExperts &&
+      (node.key.op == Op::kMatMulId || node.key == ir::Fused(ir::FusedKind::kAddId));
   const bool experts_mask =
       rule && node.key.op == Op::kExpertReduce && cur[0].kind == LayKind::kExperts;
   std::vector<std::vector<TensorId>> locals(node.nout);
   for (std::uint32_t rank = 0; rank < g; ++rank) {
     const std::size_t slot = place.slots[rank];
+    // The partial products sum across ranks. Include the expert bias exactly once.
+    if (rank != 0 && rule && rule->out == kPartial &&
+        node.key == ir::Fused(ir::FusedKind::kAddId)) {
+      auto product = Materialize(node.src[0], slot, rank, place, kPartial);
+      if (!product) return std::unexpected(product.error());
+      locals[0].push_back(*product);
+      continue;
+    }
     std::array<TensorId, ir::kMaxSources> sources{};
     for (std::size_t i = 0; i < node.nsrc; ++i) {
       const TensorId src = node.src.at(i);
@@ -2575,11 +2987,12 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
 std::expected<Partitioned, std::string> Partitioner::Run() {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
-    if (op == Op::kFused && node.key.fused != ir::FusedKind::kSsmScan &&
-        node.key.fused != ir::FusedKind::kMlaKvPrep) {
+    if (op == Op::kFused && node.key.fused != ir::FusedKind::kAddId &&
+        node.key.fused != ir::FusedKind::kSsmScan && node.key.fused != ir::FusedKind::kMlaKvPrep) {
       return Refused("a fused node: partition the primitive graph, before patterns");
     }
     if (IsCollective(op)) return Refused("a collective in the graph to partition");
+    if (op == Op::kView) ++view_readers_[node.src[0].v];
     bool rep = op == Op::kInput;
     if (!IsLeaf(op)) {
       rep = true;
