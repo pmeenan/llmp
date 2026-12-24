@@ -472,6 +472,25 @@ TEST(BandPageTest, UnalignedFullPageFitsBoundedLandingSlots) {
   }
   EXPECT_EQ(copied, page);
 }
+TEST_F(ImportWriterTest, WholeCellsPreserveCanonicalProjectionFormats) {
+  auto plan = Plan(true);
+  ASSERT_TRUE(plan);
+  auto result = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(result) << result.error().ToString();
+  auto whole = artifact::Artifact::Open(result->path);
+  ASSERT_TRUE(whole);
+  auto source = spec::SourceOf(*whole);
+  ASSERT_TRUE(source);
+  // Gate and up share an encoded matrix. The TP cut has two logical
+  // projections, but opening the whole artifact must undo that cut.
+  const auto& canonical = plan->canonical().tensors;
+  for (const auto& tensor : source->tensors) {
+    auto it = std::ranges::find(canonical, tensor.name, &spec::SourceTensor::name);
+    ASSERT_NE(it, canonical.end());
+    EXPECT_EQ(tensor.format, it->format) << tensor.name;
+  }
+}
+
 TEST_F(ImportWriterTest, CellsPruneAndDirectPublicationAgree) {
   auto plan = Plan(true);
   ASSERT_TRUE(plan);
@@ -523,6 +542,14 @@ TEST_F(ImportWriterTest, CellsPruneAndDirectPublicationAgree) {
   for (std::uint32_t rank = 0; rank < 2; ++rank) {
     auto view = planner::ActivateCells(whole->path, *original, *model, *tp, rank);
     ASSERT_TRUE(view) << view.error();
+    auto global = spec::BindingSourceOf(*view);
+    ASSERT_TRUE(global) << global.error();
+    for (const auto& tensor : global->tensors) {
+      const auto& canonical = plan->canonical().tensors;
+      auto it = std::ranges::find(canonical, tensor.name, &spec::SourceTensor::name);
+      ASSERT_NE(it, canonical.end());
+      EXPECT_EQ(tensor.format, it->format) << tensor.name;
+    }
     for (const auto& cell : view->cells())
       if (cell.band) EXPECT_EQ(view->Selected(cell.shards.front()), *cell.band == rank);
   }
@@ -1591,13 +1618,13 @@ TEST_F(ImportWriterTest, PairedTargetAndDrafterUseIndependentCellViews) {
     runtime::CellStage extra{second, auxiliary->path, &composed, &draft->canonical()};
     auto ok = runtime::ActivateStages(main, extra, "tp2", true, rank);
     ASSERT_TRUE(ok) << ok.error();
-    ASSERT_TRUE(main.view->partition() && extra.view->partition());
+    ASSERT_TRUE(main.view->partition());
     EXPECT_EQ(main.view->partition()->rank, rank);
-    EXPECT_EQ(extra.view->partition()->rank, rank);
+    EXPECT_EQ(extra.view, second);
     EXPECT_FALSE(first->partition());
     EXPECT_FALSE(second->partition());
     runtime::CellStage fresh{first, published->path, &target->spec(), &target->canonical()};
-    EXPECT_FALSE(runtime::ActivateStages(fresh, extra, "tp2", true, 1 - rank));
+    EXPECT_FALSE(runtime::ActivateStages(fresh, main, "tp2", true, 1 - rank));
   }
 }
 TEST_F(ImportWriterTest, TailOnlyQ4PageReservesAndZeroesRecycledBacking) {
@@ -3710,6 +3737,47 @@ class ImportDrafterWriterTest : public ImportWriterTest {
   }
 };
 
+TEST_F(ImportDrafterWriterTest, PairedDrafterBorrowsTargetEmbeddingAndHead) {
+  Write(dir_ / "source/model.gguf", Gguf(Tiny(false, true)));
+  auto input = ReadGguf(dir_ / "source/model.gguf");
+  ASSERT_TRUE(input);
+  auto target = Normalize(std::move(*input), kFunded);
+  ASSERT_TRUE(target);
+  auto published = WriteArtifact(*target, Options("target"));
+  ASSERT_TRUE(published);
+  auto draft = Drafter("qwen4exp-mtp", "safetensors", true);
+  ASSERT_TRUE(draft);
+  auto options = Options("draft");
+  options.options = std::string(kOptions);
+  auto auxiliary = WriteArtifact(*draft, options);
+  ASSERT_TRUE(auxiliary) << auxiliary.error().ToString();
+  auto a = artifact::Artifact::Open(published->path);
+  auto b = artifact::Artifact::Open(auxiliary->path);
+  ASSERT_TRUE(a && b);
+  auto first = std::make_shared<const artifact::Artifact>(std::move(*a));
+  auto second = std::make_shared<const artifact::Artifact>(std::move(*b));
+  auto composed = target->spec();
+  ASSERT_FALSE(first->cells().empty());
+  ASSERT_FALSE(second->cells().empty());
+  ASSERT_FALSE(second->FindResource("token_embd.weight"));
+  ASSERT_FALSE(second->FindResource("output.weight"));
+  auto& stage = composed.stages.emplace_back(draft->spec().stages.at(1));
+  stage.embedding = composed.stages.front().embedding;
+  stage.heads.output = composed.stages.front().heads.output;
+  stage.embedding->weights.at(0).stage = composed.stages.front().name;
+  stage.heads.output->weights.at(0).stage = composed.stages.front().name;
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    runtime::CellStage main{first, published->path, &composed, &target->canonical()};
+    runtime::CellStage extra{second, auxiliary->path, &composed, &draft->canonical()};
+    auto ok = runtime::ActivateStages(main, extra, "tp2", true, rank);
+    ASSERT_TRUE(ok) << ok.error();
+    ASSERT_TRUE(main.view->partition());
+    EXPECT_EQ(main.view->partition()->rank, rank);
+    EXPECT_EQ(extra.view, second);
+    EXPECT_FALSE(extra.view->partition());
+    EXPECT_FALSE(first->partition());
+  }
+}
 TEST_F(ImportDrafterWriterTest, GathersRowsAndWritesItsAuthenticatedTokenMap) {
   auto plan = Drafter();
   ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");

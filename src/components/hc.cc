@@ -318,7 +318,7 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
     const ir::TensorId first = stream(0);
     const ir::TensorId flat = b.Reshape(x, Shape({w * hc, rows}));
     const ir::TensorId mixes = b.MatMul(f.Weight(kMixFn), b.RmsNorm(flat, eps));
-    ir::TensorId pre = b.Add(b.Mul(mixes, f.Weight(kMixScale)), f.Weight(kMixBase));
+    ir::TensorId pre = b.Add(b.Mul(mixes, parameters.Get(kMixScale)), parameters.Get(kMixBase));
     pre = b.Scale(b.Unary(pre, ir::UnaryFn::kSigmoid), 1.0F, hc_eps);
     const ir::TensorDesc pd = Desc(b, pre);
     const format::Shape weight = Shape({1, rows});
@@ -338,8 +338,8 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
   const std::uint64_t rows = Desc(b, x).ne(2);
   const ir::TensorId flat = b.Reshape(x, Shape({w * hc, rows}));
   const ir::TensorId mixes = b.MatMul(f.Weight(kMixFn), b.RmsNorm(flat, eps));
-  const ir::TensorId scale = f.Weight(kMixScale);
-  const ir::TensorId base = f.Weight(kMixBase);
+  const ir::TensorId scale = parameters.Get(kMixScale);
+  const ir::TensorId base = parameters.Get(kMixBase);
   // The post weights and the combination (the carry, where its combine
   // runs), then the pre weights.
   ir::TensorId post{};

@@ -1434,7 +1434,11 @@ has a `slice` giving `band` 0, `bands` 2, `dim`, `stacked` and
 `global_shape`. The reader verifies both group sequences. The physical
 view is for verification. A whole view uses the format's stripe geometry
 to map a virtual group onto both files. Read `BandRuns` before interpreting
-a logical group offset as a physical file offset. Zero-width runs clear
+a logical group offset as a physical file offset. A cut along dimension 1
+can group an encoded matrix into several logical projections (such as
+Q, K and V). In this case `slice.stacked` describes the cut while
+`format.stacked` remains the encoding's count, including on uncut parts
+such as shared input signs. Zero-width runs clear
 readable padding, including pages containing only padding. Small replicated
 parts of a split expert group occur in both bands. A whole view reads one
 copy. Incompatible layouts and unsplittable groups stay whole.
@@ -1446,6 +1450,12 @@ full staging area and the selected copies. `import::PruneArtifact` uses
 the same publication path offline. The original index is byte-identical
 in every subset. The coverage mask changes the manifest's digest, stored
 in `content.sha256`. A mode requiring an absent cell fails before paging.
+
+Activation uses the composed spec when a drafter borrows target tensors.
+An independently planned reader needs the owner's full tensor, so a
+target split that would compact that tensor to one band is ineligible.
+For example, TP2 can split the feed-forward layers while replicating
+the output head read by a drafter.
 
 ## Model-parallel rank artifacts
 

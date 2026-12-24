@@ -28,6 +28,9 @@ inline std::expected<void, std::string> ActivateStages(CellStage& target, CellSt
         return std::unexpected("paired placement requires a collective");
       return view->RequireCells(std::string(view->cells().size(), '1'));
     }
+    // Drafters run whole on both ranks. Their borrowed bindings belong to
+    // the target and cannot be resolved against the drafter's tensors.
+    if (index != 0) return view->RequireCells(std::string(view->cells().size(), '1'));
     if (!stage.model || !stage.source || index >= stage.model->stages.size())
       return std::unexpected("missing cell stage model");
     auto model = planner::CellModelOf(*view, *stage.model, index, stage.source->tensors);

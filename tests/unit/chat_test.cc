@@ -1073,6 +1073,22 @@ TEST(StructuredContent, ProjectionChecksItsFundedStorageNotTheInterpreterBound) 
   EXPECT_TRUE(refused.error().bound);
 }
 
+TEST(StructuredContent, ProjectionFundsImageBlockSeparators) {
+  chat::Conversation c;
+  c.messages.push_back({.role = chat::Role::kUser,
+                        .content = std::vector<chat::MessagePart>{
+                            chat::ImagePart{"image/png", "data:,x"}, chat::TextPart{"describe"}}});
+  chat::Conversation::MediaRender render{
+      .begin = "<si>", .end = "<ei>", .rows = {1}, .block_separator = "\n\n"};
+  const auto without = chat::ProjectionStorageBytes(c);
+  c.media = &render;
+  c.max_projection_bytes = chat::ProjectionStorageBytes(c);
+  ASSERT_GT(c.max_projection_bytes, without);
+  EXPECT_TRUE(chat::ProjectContent(c, true, true));
+  --c.max_projection_bytes;
+  EXPECT_FALSE(chat::ProjectContent(c, true, true));
+}
+
 // A tool call's arguments are reparsed with the chat route's own limits
 // (bounded by their text, 64 deep), not the parser's defaults: arguments
 // past its default 64 MiB that intake accepted still project.

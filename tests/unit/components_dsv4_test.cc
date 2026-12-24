@@ -376,6 +376,27 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
       Vector(hw),    Vector(1), Vector(1),       Matrix(Encoding::kF32, hw, mixes),
       Vector(mixes), Vector(3), Vector(kHcWidth)};
   Compare(*mix, mf, {}, RowSteps(), kTolerance, kTolerance, {.inputs = {.residual = true}});
+  // Small BF16 mixing parameters must be converted before taking F32 views.
+  const auto check_arithmetic = [](const Instance& instance, const auto& formats,
+                                   const Step& step) {
+    auto built = BuildComponent(instance, step.shape, formats, {}, {.residual = true});
+    ASSERT_TRUE(built) << built.error();
+    const auto& graph = built->step.graph;
+    for (auto op : {ir::Op::kMul, ir::Op::kAdd}) {
+      bool found = false;
+      for (const auto& node : graph.nodes()) {
+        if (node.key != ir::Primitive(op)) continue;
+        found = true;
+        for (auto src : node.sources())
+          EXPECT_EQ(graph.tensor(src).format.encoding, Encoding::kF32);
+      }
+      EXPECT_TRUE(found);
+    }
+  };
+  auto bf16 = mf;
+  bf16[4].encoding = bf16[5].encoding = Encoding::kBF16;
+  check_arithmetic(*mix, bf16, RowSteps().front());
+  Compare(*mix, bf16, {}, RowSteps(), kTolerance, kTolerance, {.inputs = {.residual = true}});
   // The head's: the output rows' streams gathered, or every row's.
   const std::vector<format::TensorFormat> hf{
       Vector(hw),       Vector(1), Vector(1),       Matrix(Encoding::kF32, hw, kStreams),
@@ -392,6 +413,10 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
       }
     }
     Compare(*head, hf, {}, steps, kTolerance, kTolerance, {.inputs = {.residual = true}});
+    auto small = hf;
+    small[4].encoding = small[5].encoding = Encoding::kBF16;
+    check_arithmetic(*head, small, steps.front());
+    Compare(*head, small, {}, steps, kTolerance, kTolerance, {.inputs = {.residual = true}});
   }
   // Unweighted mean head (GLM-5.3-Flash: no fn/base/scale, mean across streams -> post_norm).
   {

@@ -1203,6 +1203,29 @@ TEST(PartitionTest, Exl3ExpertShardsSkipOnlyForeignProducts) {
   }
 }
 
+TEST(PartitionTest, TensorParallelKeepsBorrowedHeadWhole) {
+  auto t = TinyGemma(false);
+  auto topology = Uniform(2, kAmple);
+  auto resolve = [&]() -> std::expected<Assignment, std::string> {
+    auto model = ModelOf(t.spec, 0, t.tensors);
+    if (!model) return std::unexpected(model.error());
+    return ResolvePlacement(*model, topology, {.mode = "tp2"}, {});
+  };
+  auto plain = resolve();
+  ASSERT_TRUE(plain && plain->output);
+  EXPECT_EQ(plain->output->split, SplitKind::kColumns);
+  auto head = *t.spec.stages.front().heads.output;
+  head.weights.front().stage = "target";
+  spec::Stage draft{.name = "draft", .role = spec::StageRole::kDrafter, .artifact = 1};
+  draft.heads.output = std::move(head);
+  t.spec.stages.push_back(std::move(draft));
+  auto paired = resolve();
+  ASSERT_TRUE(paired && paired->output);
+  EXPECT_EQ(paired->output->option, kWhole);
+  EXPECT_NE(plain->placement_sha256, paired->placement_sha256);
+  EXPECT_EQ(paired->per_layer.front().back().split, SplitKind::kColumns);
+}
+
 TEST(PartitionTest, PlacementPinsAndDigestAreDeterministic) {
   auto model = moe::Model();
   auto topology = Uniform(2, kAmple);

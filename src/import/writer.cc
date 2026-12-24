@@ -2575,9 +2575,15 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         for (auto [i, s] : cuts) {
           auto& t = tensors[i];
           output.stripes[i] = SlicePartStripes(t.format, t.part, s.dim, 0, 2, s.stacked);
-          if (s.dim == 1) t.format.stacked = std::max(t.format.stacked, s.stacked);
-          output.slices[i] = SliceJson(t.format, s.dim, 0, 2);
-          t.format = *format::SliceFormat(t.format, s.dim, 2);
+          // The split can describe logical projections (e.g. KDA Q/K/V)
+          // beyond the stored format. Keep the canonical format on every
+          // part, including shared signs that have no physical cut.
+          auto projection = t.format;
+          if (s.dim == 1) projection.stacked = std::max(projection.stacked, s.stacked);
+          output.slices[i] = SliceJson(projection, s.dim, 0, 2);
+          auto sliced = format::SliceFormat(t.format, s.dim, 2);
+          if (!sliced) return Bad("unsupported cell slice", Rule::kUnsupported);
+          t.format = *sliced;
         }
         if (!cuts.empty()) {
           auto view = plan;

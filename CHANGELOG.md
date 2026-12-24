@@ -11,6 +11,13 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Fixed flexible imports of packed projections with shared signs and paired
+startup when the pipeline comes from a runtime placement. Chat rendering
+now accounts for separators between images and text in its memory budget.
+Hyper-connections convert BF16 mixing parameters before taking F32 views.
+TP placement keeps weights borrowed by another stage whole so a replicated
+drafter can use the target output head.
+
 Imports now use a flexible cell index. Use `--shard tp2|ep2|pp2|hybrid`
 with `--rank R|all` to publish subsets. Model aliases accept a `placement`
 setting. Expert pages can span multiple shards. External Engram head

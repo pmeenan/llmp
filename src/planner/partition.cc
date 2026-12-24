@@ -207,6 +207,7 @@ format::TensorFormat Local(format::TensorFormat f, std::uint8_t dim, std::uint32
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
 // designated-initializer expressions below.
 struct WeightUse {
+  bool shared_stage = false;
   std::uint64_t side_cut = 0;
   std::string name{};
   std::uint16_t role = 0;
@@ -358,6 +359,7 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     if (rs.dim == kReplicatedRoleDim) continue;
     const WeightUse* w = WeightOf(info, rs.role);
     if (w == nullptr) continue;
+    if (w->shared_stage) return false;
     if (w->side_cut && rs.dim == 1 && g == 2) continue;
     if (rs.dim >= format::kMaxDims || w->format.shape.ne.at(rs.dim) % g != 0) return false;
     auto f = w->format;
@@ -597,6 +599,22 @@ std::expected<Infos, std::string> InfosOf(const StageModel& m, const Workload& w
     }
     if (out.final_norm) out.all[*out.final_norm].narrowed = true;
     if (out.output) out.all[*out.output].narrowed = true;
+  }
+  // An independently planned stage (for example a replicated drafter)
+  // reads its borrowed tensors whole. A compact band in the owning
+  // stage cannot satisfy that read, even when both stages run on a rank.
+  if (m.source && m.source->stages.size() > 1 && m.stage < m.source->stages.size()) {
+    const auto& owner = m.source->stages[m.stage];
+    std::set<std::string_view> shared;
+    for (const auto& stage : m.source->stages) {
+      if (&stage == &owner) continue;
+      spec::EachComponent(stage, [&](const spec::ComponentRef& c, std::string_view) {
+        for (const auto& binding : c.weights)
+          if (!binding.stage.empty() && binding.stage == owner.name) shared.insert(binding.tensor);
+      });
+    }
+    for (auto& info : out.all)
+      for (auto& weight : info.weights) weight.shared_stage = shared.contains(weight.name);
   }
   std::map<std::string, format::TensorFormat> formats;
   for (const auto& info : out.all) {

@@ -165,7 +165,7 @@ struct ComponentHold {
   // Shared immutable preparation and per-build working storage outlive every
   // source/spec copy below, including failures and independently held runners.
   std::shared_ptr<const OpenedModelArtifacts> prepared;
-  std::shared_ptr<const ja::Artifact> active_drafter;
+  std::shared_ptr<const ja::Artifact> active_target, active_drafter;
   std::unique_ptr<StartupArtifactPayment> structure_payment;
   // Refund this build's charge only after its graph/binding/backend owners die.
   std::shared_ptr<ConstructionCharge> automatic_construction;
@@ -223,7 +223,7 @@ Status PrepareComponentState(ComponentHold& hold, std::uint32_t context, std::ui
     auto batching = components::StageBatching(hold.spec, stage);
     if (!batching) return Error(batching.error());
     const auto& source =
-        hold.spec.stages[stage].artifact == 0 ? hold.prepared->target : hold.prepared->drafter;
+        hold.spec.stages[stage].artifact == 0 ? hold.active_target : hold.active_drafter;
     if (source && source->partition()) {
       const auto& partition = source->partition();
       auto instances = components::InstancesOf(hold.spec, stage);
@@ -764,7 +764,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
         });
     if (needs_engram_map) {
       const auto& stage_art =
-          hold.spec.stages.at(stage).artifact == 0 ? hold.prepared->target : hold.prepared->drafter;
+          hold.spec.stages.at(stage).artifact == 0 ? hold.active_target : hold.active_drafter;
       if (!stage_art) return Error("artifact missing for external Engram token map");
       auto map_bytes = stage_art->ReadMetadata(artifact::kEngramMapFilename);
       if (!map_bytes) {
@@ -1139,15 +1139,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const auto* pre_admitted = &*prepared->target_admission;
     CellStage target_stage{.view = {prepared, &*prepared->target},
                            .path = store / id,
-                           .model = &pre_admitted->model,
+                           .model = settings.speculation.value && prepared->composition
+                                        ? &prepared->composition->model()
+                                        : &pre_admitted->model,
                            .source = &pre_admitted->source};
     CellStage draft_stage{};
     if (prepared->drafter && (settings.speculation.value || prepared->drafter->partition())) {
-      draft_stage = {
-          .view = {prepared, &*prepared->drafter},
-          .path = store / drafter_id,
-          .model = prepared->composition ? &prepared->composition->model() : nullptr,
-          .source = prepared->drafter_admission ? &prepared->drafter_admission->source : nullptr};
+      draft_stage.view = {prepared, &*prepared->drafter};
     }
     if (auto ok = ActivateStages(
             target_stage, draft_stage, options.placement, options.dev_pair,
@@ -1194,6 +1192,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     }
     auto hold = std::make_shared<ComponentHold>();
     hold->prepared = prepared;
+    hold->active_target = artifact;
     hold->active_drafter = active_drafter;
     hold->structure_payment = std::move(*structure_payment);
     hold->stored_payment = std::move(stored_payment);

@@ -432,15 +432,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
       conversation.reasoning_effort = std::string(derived);
     }
   }
-  // The projection a structured conversation needs, charged at its bound and
-  // checked against it (chat::ProjectContent).
-  MemoryCharge projected;
-  if (structured || chat::HasStructuredContent(conversation, /*extract_gemma_native_calls=*/true)) {
-    const std::uint64_t bound = chat::ProjectionStorageBytes(conversation);
-    if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
-      return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
-    conversation.max_projection_bytes = static_cast<std::size_t>(bound);
-  }
   bool has_later_system = false;
   for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
     if (conversation.messages[i].role == chat::Role::kSystem) {
@@ -817,6 +808,15 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     }
     conversation.validated_media = std::move(*validated);
     conversation.media = &media_render;
+  }
+  // Charge after system rewrites and media setup so the projected content
+  // includes the encoder's block separators.
+  MemoryCharge projected;
+  if (structured || chat::HasStructuredContent(conversation, /*extract_gemma_native_calls=*/true)) {
+    const std::uint64_t bound = chat::ProjectionStorageBytes(conversation);
+    if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
+      return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
+    conversation.max_projection_bytes = static_cast<std::size_t>(bound);
   }
   // Each check beats the driver's pulse (a long rendering or tokenization
   // is progress, not a hang), and stops it when a confirmed hang's rung 1

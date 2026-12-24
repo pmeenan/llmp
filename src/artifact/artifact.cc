@@ -1777,6 +1777,13 @@ class Opener {
       if (!n) return Pass(n);
       global.shape.ne.at(j) = *n;
     }
+    // A flexible cell can split a single encoded matrix as several
+    // projections. Validate the cut in that geometry, leaving the stored
+    // format intact for the whole view.
+    if (!artifact_.partition_ && *dim == 1 && global.stacked == 1) {
+      global.stacked = static_cast<std::uint8_t>(*stacked);
+      local.stacked = global.stacked;
+    }
     if (global.stacked != *stacked ||
         format::SliceFormat(global, static_cast<std::uint8_t>(*dim),
                             static_cast<std::uint32_t>(*parts)) != local)
@@ -2469,7 +2476,6 @@ class Opener {
           if (auto it = options_.local_slices.find(*m.name); it != options_.local_slices.end()) {
             auto cut = it->second;
             auto global = *m.format;
-            if (cut.dim == 1) global.stacked = std::max(cut.stacked, global.stacked);
             cut.global_shape = global.shape;
             if (groups[first].expert) {
               cut.global_shape.rank = 3;
