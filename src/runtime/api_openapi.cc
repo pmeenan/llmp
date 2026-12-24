@@ -416,16 +416,19 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   }
   std::vector<std::string> endpoints;
   if (m.chat) {
-    endpoints = {
-        "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
-        "/v1/completions",      "/tokenize",     "/detokenize"};
+    endpoints = {"/api/chat",       "/api/generate", "/v1/chat/completions",
+                 "/v1/responses",   "/v1/messages",  "/v1/messages/count_tokens",
+                 "/v1/completions", "/tokenize",     "/detokenize"};
     if (m.fim) {
       endpoints.emplace_back("/v1/fim/completions");
       endpoints.emplace_back("/infill");
     }
     if (m.transcription) endpoints.emplace_back("/v1/audio/transcriptions");
   }
-  if (m.embedding) endpoints.emplace_back("/v1/embeddings");
+  if (m.embedding) {
+    endpoints.emplace_back("/v1/embeddings");
+    endpoints.emplace_back("/api/embed");
+  }
   if (m.decision) endpoints.emplace_back("/v1/systemone");
   if (m.image) {
     endpoints.emplace_back("/v1/images/generations");
@@ -1187,6 +1190,8 @@ std::string RootDiscoveryJson(std::string_view base_url, std::string_view versio
       R"json("catalog":"/llmp/v1/catalog","archive":"/llmp/v1/archive",)json"
       R"json("mcp_server_card":"/.well-known/mcp/server-card.json","mcp":"/mcp",)json"
       R"json("chat_completions":"/v1/chat/completions","responses":"/v1/responses",)json"
+      R"json("ollama_chat":"/api/chat","ollama_generate":"/api/generate",)json"
+      R"json("ollama_embed":"/api/embed","ollama_ps":"/api/ps",)json"
       R"json("messages":"/v1/messages","embeddings":"/v1/embeddings","systemone":"/v1/systemone",)json"
       R"json("images_generations":"/v1/images/generations","audio_speech":"/v1/audio/speech",)json"
       R"json("audio_transcriptions":"/v1/audio/transcriptions","videos":"/v1/videos",)json"
@@ -1448,8 +1453,8 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   add_op(
       first, "/v1/responses",
       std::format(
-          R"json({{"post":{{"summary":"OpenAI Responses API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ResponsesRequest"}}}}}}}},"responses":{{"200":{{"description":"Response or SSE stream"}}}}}}}})json",
-          sec_clause));
+          R"json({{"get":{{"summary":"WebSocket response.create"{},"responses":{{"101":{{"description":"Responses events as text frames"}}}}}},"post":{{"summary":"OpenAI Responses API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ResponsesRequest"}}}}}}}},"responses":{{"200":{{"description":"Response or SSE stream"}}}}}}}})json",
+          sec_clause, sec_clause));
   add_op(
       first, "/v1/messages",
       std::format(
@@ -1546,6 +1551,18 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       first, "/v1beta/models/{model}:countTokens",
       std::format(
           R"json({{"post":{{"summary":"Gemini-compatible token counting"{},"parameters":[{{"name":"model","in":"path","required":true,"schema":{{"type":"string"}}}}],"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Token count"}}}}}}}})json",
+          sec_clause));
+  for (auto path : {"/api/chat", "/api/generate", "/api/embed"}) {
+    add_op(
+        first, path,
+        std::format(
+            R"json({{"post":{{"summary":"Ollama inference"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"JSON or streaming NDJSON for chat and generate"}}}}}}}})json",
+            sec_clause));
+  }
+  add_op(
+      first, "/api/ps",
+      std::format(
+          R"json({{"get":{{"summary":"Ollama active models"{},"responses":{{"200":{{"description":"Resident models"}}}}}}}})json",
           sec_clause));
   add_op(
       first, "/api/tags",

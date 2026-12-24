@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds persistent stateless Responses WebSockets and Ollama
+chat, generation, embedding and active-model routes.
+
 Inference v1 adds Chat Completions text predictions with token usage,
 indexed multi-choice responses and streams, and Pi and Hermes client presets.
 

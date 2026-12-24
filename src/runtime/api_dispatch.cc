@@ -308,6 +308,24 @@ void Server::ProcessNodeQueries() {
   std::vector<ModelPriority> priorities;
   for (NodeQuery& q : queries) {
     if (!q.answer->Claim()) continue;  // refused meanwhile: never run
+    if (q.query == "ollama-ps") {
+      PublishMetrics();
+      auto weights = backend_.ResidentWeights();
+      std::vector<ModelInfo> active;
+      for (const auto& model : models_) {
+        auto found = weights.find(model.name);
+        auto* row = options_.metrics ? options_.metrics->Find(model.name) : nullptr;
+        if (found == weights.end() && (!row || !row->resident)) continue;
+        active.push_back(model);
+        if (found != weights.end()) active.back().resident_weight_bytes = found->second;
+      }
+      std::erase_if(ollama_expiry_, [&](const auto& item) {
+        return item.second <= std::time(nullptr) ||
+               std::ranges::find(active, item.first, &ModelInfo::name) == active.end();
+      });
+      q.answer->Put(OllamaTagsJson(active, created_, &ollama_expiry_));
+      continue;
+    }
     if (q.query == "priority") {
       q.answer->Put(SetPriority(q.body));
       continue;
@@ -617,18 +635,28 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       int status = result ? 200 : result.error().status;
       std::string body;
       if (result) {
-        auto serialized =
-            EmbeddingJson(result->model.empty() ? member.embedding->model : result->model,
-                          *member.embedding, *result);
+        auto serialized = EmbeddingJson(member.embedding->ollama ? member.channel->requested_model
+                                        : result->model.empty()  ? member.embedding->model
+                                                                 : result->model,
+                                        *member.embedding, *result);
         if (serialized) {
           body = std::move(*serialized);
+          if (member.embedding->ollama) {
+            const auto parts = member.breakdown.Finish(member.channel->queued_at, Clock::now());
+            body.pop_back();
+            body += std::format(R"(,"total_duration":{:.0f},"load_duration":{:.0f}}})",
+                                parts.wall * 1e9, parts.paging * 1e9);
+          }
         } else {
           status = serialized.error().status;
-          body = ErrorJson(serialized.error());
+          body = member.embedding->ollama ? OllamaErrorJson(serialized.error().message)
+                                          : ErrorJson(serialized.error());
         }
       } else {
-        body = ErrorJson(result.error());
+        body = member.embedding->ollama ? OllamaErrorJson(result.error().message)
+                                        : ErrorJson(result.error());
       }
+      RecordKeepAlive(*member.channel, status);
       Respond(member, status, server_detail::kJson, std::move(body));
       Log(std::format("request {}: {} {} (embeddings, a batch of {}), {} vectors, {:.3f} s",
                       member.channel->id, member.embedding->model, status, members.size(),
@@ -1233,12 +1261,34 @@ void Server::CountYield() {
   if (options_.metrics != nullptr) ++options_.metrics->node().request_yields;
 }
 
+void Server::RecordKeepAlive(const Channel& channel, int status) {
+  if (status != 200 || !channel.keep_hint) return;
+  const auto seconds = *channel.keep_hint;
+  constexpr std::int64_t last = 253402300799LL;
+  const auto until =
+      seconds ? std::min(last, static_cast<std::int64_t>(std::time(nullptr)) + seconds) : 0;
+  if (until)
+    ollama_expiry_[channel.model] = until;
+  else
+    ollama_expiry_.erase(channel.model);
+  backend_.PreferResident(channel.model, until);
+}
+
 void Server::PublishMetrics() {
   if (options_.metrics == nullptr) return;
   metrics::Metrics& m = *options_.metrics;
   // The backend's values first: it registers the aliases it serves, so a
   // new alias's running request is tallied below.
   backend_.SampleMetrics(m);
+  if (!ollama_expiry_.empty()) {
+    const auto now = std::time(nullptr);
+    std::erase_if(ollama_expiry_, [&](const auto& item) {
+      auto* row = m.Find(item.first);
+      return item.second <= now ||
+             (!(row && row->resident) && std::ranges::find(m.node().active_pipelines, item.first) ==
+                                             m.node().active_pipelines.end());
+    });
+  }
   for (metrics::ModelSeries& series : m.models()) {
     series.requests_running = 0;
     series.requests_waiting = 0;
@@ -1334,6 +1384,7 @@ void Server::FinishResponse(Pending& pending, Stream& stream,
                             Clock::time_point started) {
   Channel& channel = *pending.channel;
   const int status = stream.End(result);
+  RecordKeepAlive(channel, status);
   bool stalled = false;
   std::optional<std::string> recovered;
   {

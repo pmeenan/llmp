@@ -3656,6 +3656,7 @@ class FakeBackend final : public api::Backend {
 
   std::expected<api::Completion, api::Error> Complete(const api::CompletionRequest& request,
                                                       api::Exchange& exchange) override {
+    literal_limit.store(request.options.max_tokens.value_or(0));
     ++literal_calls;
     if (std::ranges::any_of(request.token_ids, [](std::int32_t id) { return id >= 10; })) {
       return std::unexpected(api::Error{.status = 400,
@@ -4039,12 +4040,20 @@ class FakeBackend final : public api::Backend {
   // LLM aliases and writes its own values before each publication.
   void SampleMetrics(llmp::runtime::metrics::Metrics& metrics) override {
     metrics.Register("alpha");
+    metrics.Find("alpha")->resident = resident;
     ++metrics_samples;
+  }
+  std::atomic<bool> resident{false};
+  std::atomic<std::int64_t> preferred_until{0};
+  void PreferResident(std::string_view, std::int64_t until) override { preferred_until = until; }
+  std::map<std::string, std::uint64_t> ResidentWeights() override {
+    if (resident) return {{"alpha", 12345}};
+    return {};
   }
   std::atomic<std::uint64_t> metrics_samples{0};
   std::atomic<bool> poured{false};
   static constexpr int kPourPieces = 8192;
-  std::atomic<unsigned> literal_calls{0};
+  std::atomic<unsigned> literal_calls{0}, literal_limit{0};
   std::atomic<unsigned> chat_calls{0};
   std::atomic<unsigned> count_tokens_calls{0};
   std::atomic<std::thread::id> count_tokens_thread{};
@@ -4855,6 +4864,412 @@ TEST_F(ServerTest, ChatInspectionAndContinuation) {
     EXPECT_THAT(refused, StartsWith("HTTP/1.1 400")) << refused;
     EXPECT_THAT(refused, HasSubstr("cannot continue"));
   }
+}
+
+constexpr std::string_view kWsHandshake =
+    "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: "
+    "keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+    "dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+std::string ClientFrame(unsigned op, std::string_view text, bool final = true) {
+  std::string frame;
+  frame += static_cast<char>((final ? 128U : 0U) | op);
+  if (text.size() < 126)
+    frame += static_cast<char>(128U | text.size());
+  else {
+    frame += static_cast<char>(text.size() > 65535 ? 255 : 254);
+    for (int shift = text.size() > 65535 ? 56 : 8; shift >= 0; shift -= 8)
+      frame += static_cast<char>(text.size() >> shift);
+  }
+  frame += "mask";
+  for (std::size_t i = 0; i < text.size(); ++i) frame += static_cast<char>(text[i] ^ "mask"[i % 4]);
+  return frame;
+}
+std::string ReadFrame(int fd, unsigned op) {
+  auto read = [&](std::size_t n) {
+    std::string out(n, '\0');
+    if (n) EXPECT_EQ(::recv(fd, out.data(), n, MSG_WAITALL), static_cast<ssize_t>(n));
+    return out;
+  };
+  auto header = read(2);
+  EXPECT_EQ(static_cast<unsigned char>(header[0]), 128U | op);
+  std::size_t n = static_cast<unsigned char>(header[1]);
+  EXPECT_LT(n, 128U);
+  if (n == 126) {
+    auto ext = read(2);
+    n = static_cast<unsigned char>(ext[0]) * 256U + static_cast<unsigned char>(ext[1]);
+  }
+  return read(n);
+}
+
+TEST_F(ServerTest, WebSocketIdlePingsExpiryAndDrain) {
+  Stop();
+  api::ServerOptions opts;
+  opts.idle_timeout = std::chrono::milliseconds(300);
+  opts.request_inactivity = std::chrono::milliseconds(30);
+  Start(opts);
+  for (bool drain : {false, true}) {
+    const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+    std::string buf;
+    ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching"));
+    EXPECT_EQ(ReadFrame(fd, 9), "");
+    ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(10, "")));
+    EXPECT_EQ(ReadFrame(fd, 9), "");
+    if (drain) Stop();
+    EXPECT_EQ(ReadFrame(fd, 8), "\x03\xe9");
+    (void)::close(fd);
+  }
+}
+TEST_F(ServerTest, WebSocketVersionAndConnectionTokens) {
+  auto wrong = std::string(kWsHandshake);
+  wrong.replace(wrong.find("13"), 2, "12");
+  EXPECT_THAT(Exchange(wrong + "\r\n"), AllOf(StartsWith("HTTP/1.1 426 Upgrade Required"),
+                                              HasSubstr("Sec-WebSocket-Version: 13")));
+  EXPECT_THAT(Exchange("PUT /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              HasSubstr("Allow: GET, POST"));
+  auto multi = std::string(kWsHandshake);
+  multi.replace(multi.find(", Upgrade"), 9, "\r\nConnection: Upgrade");
+  const int fd = Connect(multi + "\r\n");
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching"));
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, "{}")));
+  EXPECT_THAT(ReadFrame(fd, 1),
+              AllOf(HasSubstr(R"("type":"invalid_request_error")"), HasSubstr(R"("code":")")));
+  (void)::close(fd);
+}
+TEST_F(ServerTest, WebSocketGrowthAndContinuationFlood) {
+  Stop();
+  constexpr std::uint64_t mib = 1 << 20;
+  backend_.memory = std::make_shared<rt::RequestMemory>(mib, 64 * mib);
+  backend_.granted = mib;
+  api::ServerOptions opts;
+  opts.intake.request_floor = mib;
+  opts.intake.request_capacity = 64 * mib;
+  opts.intake.max_body = mib + mib / 2;
+  opts.memory = backend_.memory;
+  opts.max_connections = 2;
+  Start(opts);
+  ASSERT_TRUE(WaitFor([&] { return backend_.memory->grows(); }));
+  const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching"));
+  std::string data = ClientFrame(1, std::string(opts.intake.max_body, ' '), false);
+  for (int i = 0; i < 30000; ++i) data += ClientFrame(0, "", false);
+  data += ClientFrame(9, "ok");
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, data));
+  EXPECT_THAT(Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200"));
+  EXPECT_EQ(ReadFrame(fd, 10), "ok");
+  EXPECT_GT(backend_.granted.load(), mib);
+  EXPECT_LE(backend_.memory->used(), opts.intake.max_body);
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(8, "\x03\xe8")));
+  EXPECT_EQ(ReadFrame(fd, 8), "\x03\xe8");
+  EXPECT_EQ(backend_.memory->used(), 0U);
+  (void)::close(fd);
+}
+TEST_F(ServerTest, WebSocketEvictionSendsGoingAway) {
+  Stop();
+  api::ServerOptions opts;
+  opts.max_connections = 1;
+  Start(opts);
+  const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching"));
+  EXPECT_THAT(Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200"));
+  EXPECT_EQ(ReadFrame(fd, 8), "\x03\xe9");
+  (void)::close(fd);
+}
+
+TEST_F(ServerTest, WebSocketResponsesPersistentTurns) {
+  const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching Protocols"));
+  EXPECT_THAT(buf, HasSubstr("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, "{}")));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr(R"("type":"error")"));
+  for (auto input : {"one", "two"}) {
+    const auto body =
+        std::format(R"({{"type":"response.create","model":"alpha","input":"{}"}})", input);
+    ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, body.substr(0, 4), false) +
+                                                      ClientFrame(9, "hello") +
+                                                      ClientFrame(0, body.substr(4))));
+    EXPECT_EQ(ReadFrame(fd, 10), "hello");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.created"));
+    bool delta = false, done = false;
+    for (int i = 0; i < 32 && !done; ++i) {
+      auto event = ReadFrame(fd, 1);
+      ASSERT_THAT(event, StartsWith("{")) << event;
+      delta |= event.contains("response.output_text.delta");
+      done = event.contains("response.completed");
+    }
+    EXPECT_TRUE(delta);
+    EXPECT_TRUE(done);
+  }
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(8, "\x03\xe8")));
+  EXPECT_EQ(ReadFrame(fd, 8), "\x03\xe8");
+  (void)::close(fd);
+}
+TEST_F(ServerTest, WebSocketRejectsMalformedUnauthorizedAndCrossOrigin) {
+  EXPECT_THAT(
+      Exchange("GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n"),
+      StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(std::string(kWsHandshake) + "Origin: https://evil.invalid\r\n\r\n"),
+              StartsWith("HTTP/1.1 403"));
+  Stop();
+  api::ServerOptions opts;
+  opts.api_keys = {"secret"};
+  Start(opts);
+  EXPECT_THAT(Exchange(std::string(kWsHandshake) + "\r\n"), StartsWith("HTTP/1.1 401"));
+  EXPECT_THAT(Exchange(PostPath("/api/chat", "{}")),
+              AllOf(StartsWith("HTTP/1.1 401"), HasSubstr(R"({"error":")")));
+}
+TEST_F(ServerTest, WebSocketFrameBoundsAndMask) {
+  for (bool oversized : {true, false}) {
+    const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+    std::string buf;
+    ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching Protocols"));
+    ASSERT_TRUE(llmp::runtime::http::WriteAll(
+        fd, oversized ? "\x81\xff\x7f\xff\xff\xff\xff\xff\xff\xff" : "\x81\x02{}"));
+    EXPECT_EQ(ReadFrame(fd, 8), oversized ? "\x03\xf1" : "\x03\xea");
+    (void)::close(fd);
+  }
+}
+TEST_F(ServerTest, WebSocketDisconnectCancelsAndReleases) {
+  const int fd = Connect(std::string(kWsHandshake) + "\r\n");
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching Protocols"));
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      fd, ClientFrame(1, R"({"type":"response.create","model":"alpha","input":"block"})")));
+  WaitStarted();
+  (void)::close(fd);
+  EXPECT_TRUE(
+      WaitFor([&] { return backend_.cancelled.load() && server_->request_memory().used() == 0; }));
+}
+TEST_F(ServerTest, WebSocketCloseCancelsPausedGeneration) {
+  Stop();
+  api::ServerOptions options;
+  options.intake.stream_buffer = std::size_t{64} << 10U;
+  Start(options);
+  backend_.release.store(false);
+  const int fd = Open(4096);
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, std::string(kWsHandshake) + "\r\n"));
+  std::string buf;
+  ASSERT_THAT(ReadUntil(fd, buf, "\r\n\r\n"), HasSubstr("101 Switching Protocols"));
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      fd, ClientFrame(1, R"({"type":"response.create","model":"alpha","input":"pour"})")));
+  ASSERT_TRUE(WaitFor([&] { return BackendHealth().phase == rt::Phase::kPaused; }));
+  EXPECT_FALSE(backend_.poured.load());
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(8, "")));
+  EXPECT_TRUE(WaitFor([&] { return backend_.cancelled.load(); }));
+  (void)::close(fd);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+
+TEST(OllamaWire, NormalizationIsChargedAndUsesChatParser) {
+  rt::RequestMemory pool(1024 * 1024);
+  {
+    rt::MemoryCharge charge;
+    auto input = api::NormalizeWire(
+        R"({"model":"alpha","prompt":"hi","keep_alive":"2m30s","format":{"type":"object"},"options":{"num_predict":13,"repeat_penalty":1.3,"seed":42,"top_k":3}})",
+        api::Ollama::kGenerate, pool, charge);
+    ASSERT_TRUE(input.has_value());
+    EXPECT_EQ(input->keep_seconds, 150);
+    EXPECT_GT(pool.used(), input->json.size());
+    auto parsed = api::ParseChatRequest(input->json, &pool);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    EXPECT_TRUE(parsed->stream);
+    EXPECT_EQ(parsed->seed, 42U);
+    EXPECT_EQ(parsed->top_k, 3U);
+    EXPECT_EQ(parsed->max_tokens, 13U);
+    EXPECT_DOUBLE_EQ(parsed->modifiers.repetition_penalty, 1.3);
+    ASSERT_TRUE(parsed->structured_output);
+    EXPECT_EQ(parsed->structured_output->kind, api::ResponseFormatKind::kJsonSchema);
+  }
+  EXPECT_EQ(pool.used(), 0U);
+  rt::RequestMemory tiny(64);
+  rt::MemoryCharge charge;
+  EXPECT_FALSE(api::NormalizeWire("{}", api::Ollama::kChat, tiny, charge));
+  EXPECT_EQ(tiny.used(), 0U);
+}
+
+TEST(OllamaWire, ImageChargeCountsBase64Once) {
+  const std::string body =
+      R"({"model":"vision","prompt":"hi","images":[")" + std::string(100000, 'A') + R"("]})";
+  rt::RequestMemory pool(json::ParseWorkingBytes(body) + body.size() + 4096);
+  rt::MemoryCharge charge;
+  auto wire = api::NormalizeWire(body, api::Ollama::kGenerate, pool, charge);
+  ASSERT_TRUE(wire.has_value());
+  EXPECT_LE(charge.bytes(), body.size() + 4096);
+}
+
+TEST(OllamaWire, ControlsToolsAndRawContext) {
+  rt::RequestMemory pool(kResponse);
+  rt::MemoryCharge charge;
+  auto wire = api::NormalizeWire(
+      R"({"model":"alpha","think":false,"options":{"min_p":0.2,"typical_p":0.9},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"function":{"name":"read","arguments":{}}}]},{"role":"tool","name":"read","tool_name":"read","content":"yes"}]})",
+      api::Ollama::kChat, pool, charge);
+  ASSERT_TRUE(wire.has_value());
+  auto chat = api::ParseChatRequest(wire->json, &pool);
+  ASSERT_TRUE(chat.has_value()) << chat.error().message << wire->json;
+  EXPECT_EQ(chat->enable_thinking, false);
+  EXPECT_DOUBLE_EQ(chat->min_p, 0.2);
+  EXPECT_DOUBLE_EQ(chat->modifiers.typical_p, 0.9);
+  auto tokenizer = llmp::tokenizer::Tokenizer::Create(LiteralVocabulary(true));
+  ASSERT_TRUE(tokenizer.has_value());
+  auto raw = api::ParseCompletionRequest(R"({"model":"alpha","prompt":"A"})", &pool, false);
+  ASSERT_TRUE(raw.has_value());
+  auto prompt = api::PrepareLiteralPrompt(*raw, *tokenizer, 128, kResponse);
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_EQ(prompt->max_tokens, 126U);
+}
+TEST_F(ServerTest, OllamaRawLimitsAliasesAndUnsupportedOptions) {
+  Stop();
+  api::ServerOptions opts;
+  opts.model_aliases = {{"fast", "alpha"}};
+  Start(opts);
+  for (auto options : {"{}", R"({"num_predict":-1})", R"({"num_predict":-2})"}) {
+    auto reply = Exchange(PostPath(
+        "/api/generate",
+        std::format(
+            R"({{"model":"fast","prompt":"hi","system":"","images":[],"raw":true,"stream":false,"options":{}}})",
+            options)));
+    ASSERT_THAT(reply, HasSubstr(R"("model":"fast")")) << reply;
+    EXPECT_EQ(backend_.literal_limit.load(), 0U);
+    for (auto field : {"total_duration", "load_duration", "prompt_eval_duration", "eval_duration"})
+      EXPECT_THAT(reply, HasSubstr(field));
+  }
+  EXPECT_THAT(Exchange(PostPath("/v1/completions", R"({"model":"alpha","prompt":"hi"})")),
+              StartsWith("HTTP/1.1 200"));
+  EXPECT_EQ(backend_.literal_limit.load(), 16U);
+  for (auto field : {R"("suffix":"x")", R"("template":"x")", R"("options":{"num_ctx":3})",
+                     R"("options":{"mirostat":1})", R"("logprobs":true)", R"("unknown":42)"})
+    EXPECT_THAT(Exchange(PostPath("/api/generate",
+                                  std::format(R"({{"model":"alpha","prompt":"hi",{}}})", field))),
+                StartsWith("HTTP/1.1 400"));
+  for (auto field : {R"("truncate":false)", R"("options":{"num_ctx":1})"})
+    EXPECT_THAT(
+        Exchange(PostPath("/api/embed",
+                          std::format(R"({{"model":"emb-gemma2","input":"hi",{}}})", field))),
+        StartsWith("HTTP/1.1 400"));
+  for (auto field : {R"("system":null,"raw":null)", R"("raw":true,"images":null,"system":null)",
+                     R"("system":"","think":"low")"})
+    EXPECT_THAT(Exchange(PostPath("/api/generate",
+                                  std::format(R"({{"model":"fast","prompt":"hi",{}}})", field))),
+                HasSubstr(R"("model":"fast")"));
+}
+TEST_F(ServerTest, OllamaHeadRefusals) {
+  for (auto path : {"/api/generate", "/api/chat", "/api/embed"}) {
+    for (auto size : {std::uint64_t{10}, api::ServerOptions{}.intake.max_body + 1}) {
+      auto reply =
+          Exchange(std::format("POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: "
+                               "text/plain\r\nContent-Length: {}\r\n\r\n",
+                               path, size));
+      EXPECT_THAT(BodyOf(reply), StartsWith(R"({"error":")")) << reply;
+    }
+  }
+}
+
+TEST_F(ServerTest, OllamaChatToolsAndVision) {
+  auto tools = Exchange(PostPath(
+      "/api/chat",
+      R"({"model":"alpha","messages":[{"role":"user","content":"remember"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"filePath":{"type":"string"}}}}}]})"));
+  EXPECT_THAT(tools, HasSubstr(R"("arguments":{"filePath":"a"})")) << tools;
+  auto images = R"("messages":[{"role":"user","content":"hi","images":["iVBORw0KGgo="]}])";
+  auto unsupported =
+      Exchange(PostPath("/api/chat", std::string(R"({"model":"plain",)") + images + "}"));
+  EXPECT_THAT(unsupported, StartsWith("HTTP/1.1 400")) << unsupported;
+  Stop();
+  api::ModelInfo model;
+  model.name = "vision";
+  model.vision = true;
+  model.context = 100;
+  backend_.custom_models = {model};
+  Start({});
+  auto supported = Exchange(
+      PostPath("/api/chat", std::string(R"({"model":"vision","stream":false,)") + images + "}"));
+  EXPECT_THAT(supported, HasSubstr(R"("content":"parts")")) << supported;
+}
+
+TEST_F(ServerTest, OllamaChatGenerateAndOptions) {
+  for (bool chat : {true, false}) {
+    std::string path = chat ? "/api/chat" : "/api/generate";
+    std::string request = chat ? R"({"model":"alpha","messages":[{"role":"user","content":"hi"}])"
+                               : R"({"model":"alpha","system":"help","prompt":"hi")";
+    auto stream = Exchange(PostPath(path, request + "}"));
+    EXPECT_THAT(stream, HasSubstr("application/x-ndjson")) << stream;
+    EXPECT_THAT(stream, HasSubstr(R"("done":false)"));
+    EXPECT_THAT(stream, HasSubstr(R"("done":true)"));
+    EXPECT_THAT(stream, Not(HasSubstr("data: ")));
+    auto single = Exchange(PostPath(
+        path,
+        request +
+            R"(,"stream":false,"keep_alive":"1h30m","options":{"temperature":0.5,"num_predict":5,"seed":1,"repeat_penalty":1.1,"top_k":4,"top_p":0.9,"stop":["abc"],"frequency_penalty":0.3,"presence_penalty":0.2}})"));
+    EXPECT_THAT(single, StartsWith("HTTP/1.1 200")) << single;
+    EXPECT_THAT(single, HasSubstr(chat ? "\"message\"" : "\"response\""));
+    EXPECT_THAT(single, HasSubstr("\"eval_count\""));
+    EXPECT_THAT(Exchange(PostPath(path, request + R"(,"keep_alive":-1})")),
+                StartsWith("HTTP/1.1 400"));
+    EXPECT_THAT(Exchange(PostPath(path, request + R"(,"keep_alive":0})")),
+                StartsWith("HTTP/1.1 200"));
+    EXPECT_THAT(Exchange(PostPath(path, request + R"(,"keep_alive":"later"})")),
+                StartsWith("HTTP/1.1 400"));
+  }
+  auto raw = Exchange(
+      PostPath("/api/generate", R"({"model":"alpha","prompt":"hi","raw":true,"stream":false})"));
+  EXPECT_THAT(raw, HasSubstr("\"response\"")) << raw;
+}
+TEST_F(ServerTest, OllamaImagesAndEmbeddings) {
+  for (auto images : {R"(["AA=="])", R"(["?"])", R"("bad")"}) {
+    auto reply = Exchange(PostPath(
+        "/api/generate", std::format(R"({{"model":"plain","prompt":"hi","images":{}}})", images)));
+    EXPECT_THAT(reply, StartsWith("HTTP/1.1 400")) << reply;
+  }
+  for (auto input : {R"("abc")", R"(["a","b"])"}) {
+    auto reply = Exchange(
+        PostPath("/api/embed", std::format(R"({{"model":"emb-gemma2","input":{}}})", input)));
+    EXPECT_THAT(reply, HasSubstr("\"embeddings\":[[")) << reply;
+    EXPECT_THAT(reply, HasSubstr("\"model\":\"emb-gemma2\""));
+    if (input[0] == '[') EXPECT_THAT(reply, HasSubstr("],["));
+  }
+  EXPECT_THAT(Exchange(PostPath("/api/embed", R"({"model":"alpha","input":"hi"})")),
+              StartsWith("HTTP/1.1 400"));
+}
+TEST_F(ServerTest, OllamaPsUsesPublishedResidency) {
+  Stop();
+  api::ServerOptions opts;
+  opts.metrics = &metrics_;
+  backend_.resident = true;
+  Start(opts);
+  auto result = Exchange(PostPath(
+      "/api/generate", R"({"model":"alpha","prompt":"hi","keep_alive":"5m","stream":false})"));
+  ASSERT_THAT(result, StartsWith("HTTP/1.1 200")) << result;
+  auto ps = Exchange("GET /api/ps HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(ps, HasSubstr("\"name\":\"alpha\"")) << ps;
+  EXPECT_THAT(ps, HasSubstr("\"expires_at\":\""));
+  EXPECT_THAT(ps, Not(HasSubstr("\"name\":\"plain\"")));
+  EXPECT_THAT(ps, HasSubstr("\"size_vram\":12345"));
+  auto hint = [&](int seconds) {
+    EXPECT_THAT(Exchange(PostPath(
+                    "/api/generate",
+                    std::format(R"({{"model":"alpha","prompt":"hi","keep_alive":{}}})", seconds))),
+                StartsWith("HTTP/1.1 200"));
+  };
+  auto list = [&] { return Exchange("GET /api/ps HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+  auto first = backend_.preferred_until.load();
+  hint(60);
+  EXPECT_LT(backend_.preferred_until.load(), first);
+  hint(0);
+  EXPECT_EQ(backend_.preferred_until.load(), 0);
+  EXPECT_THAT(list(), HasSubstr("\"expires_at\":null"));
+  hint(1);
+  ASSERT_TRUE(WaitFor([&] { return std::time(nullptr) >= backend_.preferred_until.load(); }));
+  EXPECT_THAT(list(), HasSubstr("\"expires_at\":null"));
+  hint(60);
+  backend_.resident = false;
+  EXPECT_THAT(list(), Not(HasSubstr("\"name\":\"alpha\"")));
+  backend_.resident = true;
+  EXPECT_THAT(list(), HasSubstr("\"expires_at\":null"));
 }
 
 TEST_F(ServerTest, ResponsesToolImageRequiresVision) {
@@ -11538,8 +11953,9 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   const std::string disc_body = BodyOf(disc);
   EXPECT_THAT(disc_body, HasSubstr(R"("object":"llmp.discovery")"));
   EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
-  EXPECT_THAT(disc_body,
-              HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
+  EXPECT_THAT(
+      disc_body,
+      HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","ollama","llmp"])"));
   EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
   for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz",
                             "POST /llmp/v1/continuations/close"}) {

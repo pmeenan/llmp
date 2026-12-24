@@ -1568,7 +1568,8 @@ std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, Reques
 }
 
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
-                                                               RequestMemory* memory) {
+                                                               RequestMemory* memory,
+                                                               bool legacy_default) {
   CompletionRequest literal;
   auto options = ParseRequest(body, &literal, memory);
   if (!options) {
@@ -1592,7 +1593,7 @@ std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view 
                  "return_tokens_as_token_ids");
     }
   }
-  if (!options->max_tokens) {
+  if (legacy_default && !options->max_tokens) {
     options->max_tokens = 16;  // legacy OpenAI completion default
   }
   literal.options = std::move(*options);

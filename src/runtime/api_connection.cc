@@ -26,6 +26,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1458,7 +1459,10 @@ bool Server::EvictIdle() {
   if (oldest == nullptr) {
     return false;
   }
-  Drop(*oldest);
+  if (oldest->ws)
+    CloseSocket(*oldest);
+  else
+    Drop(*oldest);
   return true;
 }
 
@@ -1533,31 +1537,36 @@ void Server::AcceptAll(std::size_t index) {
   }
 }
 
+void Server::CancelChannel(Connection& c) {
+  const std::scoped_lock lock(mutex_);
+  if (c.channel) {
+    c.channel->gone = true;
+    drained_.notify_all();  // a paused stream or coalescing speech batch no longer waits for it
+    c.channel->queued = false;
+    c.channel->parked = false;
+    std::erase_if(queue_, [&](const Pending& p) { return p.channel == c.channel; });
+    std::erase_if(parked_, [&](const Pending& p) { return p.channel == c.channel; });
+    Release(c.channel->body);
+    std::vector<std::byte>().swap(c.channel->raw_body);
+    c.channel->shared_raw_body.reset();
+    c.channel->response.Reset();
+    c.channel->shared_response.reset();
+    c.channel->out.Clear();
+    c.channel->unread.Reset();
+  }
+}
+
 void Server::Drop(Connection& c) {
   if (c.dead) {
     return;
   }
+  CancelChannel(c);
   c.head_reading.Reset();
   c.speech_inflight.Reset();
   c.systemone_inflight.Reset();
   c.coop_inflight.Reset();
   {
     const std::scoped_lock lock(mutex_);
-    if (c.channel) {
-      c.channel->gone = true;
-      drained_.notify_all();  // a paused stream or coalescing speech batch no longer waits for it
-      c.channel->queued = false;
-      c.channel->parked = false;
-      std::erase_if(queue_, [&](const Pending& p) { return p.channel == c.channel; });
-      std::erase_if(parked_, [&](const Pending& p) { return p.channel == c.channel; });
-      Release(c.channel->body);
-      std::vector<std::byte>().swap(c.channel->raw_body);
-      c.channel->shared_raw_body.reset();
-      c.channel->response.Reset();
-      c.channel->shared_response.reset();
-      c.channel->out.Clear();
-      c.channel->unread.Reset();
-    }
     Release(c.wbuf);
     c.wchunks.Clear();
     std::vector<std::byte>().swap(c.raw_wbuf);
@@ -1599,6 +1608,9 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
     c.close_after = true;
     auto channel = std::make_shared<Channel>();
     channel->connection = c.id;
+    if (c.request.path == "/api/chat") channel->ollama = Ollama::kChat;
+    if (c.request.path == "/api/generate") channel->ollama = Ollama::kGenerate;
+    if (c.request.path == "/api/embed") channel->ollama = Ollama::kEmbed;
     if (c.request.path == "/v1/messages" || c.request.path == "/v1/messages/count_tokens") {
       channel->encoder = StreamEncoder(StreamRoute::kMessages);
     } else if (c.request.path.starts_with("/v1beta/")) {
@@ -1648,6 +1660,15 @@ void Server::Flush(Connection& c) {
         c.shared_raw_wbuf.reset();
         c.woff = 0;
       }
+      if (c.ws && !c.ws->reply.empty()) {
+        c.wbuf.swap(c.ws->reply);
+        c.progress_at = Clock::now();
+        continue;
+      }
+      if (c.ws && c.ws->closing) {
+        Linger(c);
+        return;
+      }
       bool ended = false;
       bool gone = false;
       bool keep_alive = false;
@@ -1690,21 +1711,26 @@ void Server::Flush(Connection& c) {
       }
       if (c.wbuf_size() == 0) {
         if (c.channel && ended && c.state == Connection::State::kBusy) {
-          // The response is out.
           c.channel.reset();
           if (keep_alive && !c.close_after && !draining_) {
             c.state = Connection::State::kIdle;
-            Release(c.in);
-            c.body.Reset();  // a refused request's body, or one no route read
+            if (!c.ws) {
+              Release(c.in);
+              c.body.Reset();
+            }  // a refused request's body, or one no route read
             c.head_end = 0;
             c.request = {};
             c.idle_by = Clock::now() + options_.idle_timeout;
-            if (c.tls && c.tls->HasPending()) {
+            if (c.ws) c.ws->ping_sent = false;
+            if (!c.ws && c.tls && c.tls->HasPending()) {
               OnReadable(c);
               return;
             }
           } else {
-            Linger(c);
+            if (c.ws)
+              CloseSocket(c);
+            else
+              Linger(c);
             return;
           }
         }
@@ -1752,6 +1778,115 @@ void Server::Flush(Connection& c) {
     }
     Drop(c);  // the peer is gone
     return;
+  }
+}
+
+// Input runs on the I/O thread, including while a generation is paused. Only
+// message bytes grow beyond the fixed RFC header and control payload bounds.
+void Server::CloseSocket(Connection& c, unsigned code, std::string_view echo) {
+  auto& ws = *c.ws;
+  Release(c.in);
+  Release(ws.deferred);
+  c.body.Reset();
+  c.memory_wait = false;
+  std::string reason;
+  if (code) {
+    reason += static_cast<char>(code >> 8);
+    reason += static_cast<char>(code);
+  } else
+    reason = echo;
+  ws.reply = WebSocketFrame(8, reason);
+  ws.closing = true;
+  c.close_after = true;
+  c.state = Connection::State::kBusy;
+  CancelChannel(c);
+  c.channel.reset();
+  Flush(c);
+}
+void Server::SocketInput(Connection& c, std::string_view input) {
+  auto& ws = *c.ws;
+  auto close = [&](unsigned code, std::string_view echo = {}) { CloseSocket(c, code, echo); };
+  while (!input.empty() && !c.dead && !ws.closing) {
+    auto& h = ws.header;
+    auto byte = [&](std::size_t i) { return static_cast<unsigned char>(h[i]); };
+    while (h.size() < 2 && !input.empty()) {
+      h += input.front();
+      input.remove_prefix(1);
+    }
+    if (h.size() < 2) return;
+    const unsigned op = byte(0) & 15U;
+    const bool final = (byte(0) & 128U) != 0;
+    const unsigned len = byte(1) & 127U;
+    const bool control = op >= 8;
+    if ((byte(0) & 112U) != 0 || (byte(1) & 128U) == 0 || op > 10 || (op > 2 && op < 8) ||
+        (control && (!final || len > 125)) || (!control && ((op == 0) != ws.fragmented)))
+      return close(1002);
+    if (op == 2) return close(1003);
+    const std::size_t ext = len == 127 ? 8 : len == 126 ? 2 : 0;
+    while (h.size() < 2 + ext && !input.empty()) {
+      h += input.front();
+      input.remove_prefix(1);
+    }
+    if (h.size() < 2 + ext) return;
+    if (h.size() == 2 + ext) {
+      ws.length = ext ? 0 : len;
+      for (std::size_t i = 0; i < ext; ++i) ws.length = (ws.length << 8) | byte(i + 2);
+      if ((ext == 2 && ws.length < 126) || (ext == 8 && (ws.length <= 65535 || byte(2) >= 128)))
+        return close(1002);
+      if (!control && ws.length > options_.intake.max_body - c.in.size()) return close(1009);
+    }
+    while (h.size() < 6 + ext && !input.empty()) {
+      h += input.front();
+      input.remove_prefix(1);
+    }
+    if (h.size() < 6 + ext) return;
+    auto& payload = control ? ws.control : c.in;
+    const auto n = std::min(input.size(), ws.length - ws.received);
+    if (!control && n) {
+      // Retain only the unread tail of this one bounded read. The header,
+      // mask offset and previously unmasked payload stay intact across retries.
+      if (auto growth = GrowBody(c, n); growth != Growth::kOk) {
+        if (growth == Growth::kWait) ws.deferred.assign(input);
+        return;
+      }
+    }
+    for (char b : input.substr(0, n))
+      payload += static_cast<char>(b ^ h[2 + ext + (ws.received++ % 4)]);
+    input.remove_prefix(n);
+    if (ws.received != ws.length) return;
+    ws.received = 0;
+    ws.length = 0;
+    h.clear();
+    if (control) {
+      if (op == 8) {
+        if (payload.size() == 1) return close(1002);
+        if (payload.size() >= 2) {
+          const unsigned code = static_cast<unsigned char>(payload[0]) * 256U +
+                                static_cast<unsigned char>(payload[1]);
+          if (code < 1000 || code >= 5000 || (code >= 1015 && code < 3000) || code == 1004 ||
+              code == 1005 || code == 1006)
+            return close(1002);
+          if (base::json::FirstInvalidUtf8(std::string_view(payload).substr(2))) return close(1007);
+        }
+        return close(0, payload);
+      }
+      if (op == 9) {
+        // RFC 6455 permits coalescing outstanding pongs to the most recent.
+        ws.reply = WebSocketFrame(10, payload);
+        Flush(c);
+      }
+      payload.clear();
+      continue;
+    }
+    ws.fragmented = !final;
+    if (!final) continue;
+    if (base::json::FirstInvalidUtf8(payload)) return close(1007);
+    if (c.channel) return close(1008);
+    auto request = ws.request;
+    request.body_bytes = payload.size();
+    request.body.swap(payload);
+    c.coop_inflight = CoopInflightGuard(this);
+    OnRequest(c, std::move(request));
   }
 }
 
@@ -1821,6 +1956,27 @@ void Server::OnReadable(Connection& c) {
         return;
       }
       Drop(c);
+      return;
+    }
+    if (c.ws) {
+      if (c.ws->closing || c.memory_wait) return;
+      // Limit control traffic to at most one small read. Large data frames
+      // can still consume a full chunk without reading past their payload.
+      const auto remaining = c.ws->length - c.ws->received;
+      const auto budget = std::clamp<std::size_t>(remaining, 4096, chunk.size());
+      const ssize_t n = read_conn(chunk.data(), budget);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      if (n <= 0) {
+        Drop(c);
+        return;
+      }
+      c.last_active = ++activity_;
+      c.idle_by = Clock::now() + options_.idle_timeout;
+      c.ws->ping_sent = false;
+      // One read per level-triggered wake also bounds empty masked frames
+      // (at least six wire bytes each). Sweep handles buffered TLS records.
+      SocketInput(c, {chunk.data(), static_cast<std::size_t>(n)});
       return;
     }
     if (c.state == State::kBusy) {
@@ -1894,13 +2050,21 @@ void Server::OnReadable(Connection& c) {
       if (!*end) {
         continue;
       }
-      auto request = http::ParseHead(std::string_view(c.in).substr(0, **end), limits);
+      auto head_limits = limits;
+      head_limits.max_body_bytes = std::numeric_limits<std::size_t>::max();
+      auto request = http::ParseHead(std::string_view(c.in).substr(0, **end), head_limits);
       if (!request) {
         Refuse(c, Refusal(request.error().status, request.error().message));
         return;
       }
       c.head_end = **end;
       c.request = std::move(*request);
+      if (c.request.body_bytes > limits.max_body_bytes) {
+        Refuse(c, Refusal(413,
+                          std::format("the body is longer than {} bytes ([client] max_body_bytes)",
+                                      limits.max_body_bytes)));
+        return;
+      }
       c.state = State::kBody;
       // Its head's checks come first: a request the head refuses has none
       // of its body read or charged, and is not asked to continue. With its
@@ -1913,6 +2077,28 @@ void Server::OnReadable(Connection& c) {
         } else {
           BodyArrived(c);
         }
+        return;
+      }
+      if (c.request.path == "/v1/responses" && c.request.method == "GET") {
+        c.head_reading.Reset();
+        c.ws = std::make_unique<Connection::Socket>();
+        auto& req = c.ws->request;
+        req = std::move(c.request);
+        c.request = {};
+        c.wbuf =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
+            "Upgrade\r\nSec-WebSocket-Accept: " +
+            WebSocketAccept(*req.Find("sec-websocket-key")) + "\r\n\r\n";
+        req.method = "POST";
+        std::erase_if(req.headers, [](const auto& h) { return h.name == "content-type"; });
+        req.headers.push_back({"content-type", "application/json"});
+        c.state = State::kIdle;
+        c.idle_by = Clock::now() + options_.idle_timeout;
+        c.progress_at = Clock::now();
+        std::string initial;
+        initial.swap(c.in);
+        Flush(c);
+        if (!c.dead) SocketInput(c, std::string_view(initial).substr(c.head_end));
         return;
       }
       if (const auto route = server_detail::ClassifyPostRoute(c.request.path)) {
@@ -2126,7 +2312,7 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     return std::nullopt;
   }
   if (request.path == "/v1/models" || request.path.starts_with("/v1/models/") ||
-      request.path == "/api/tags") {
+      request.path == "/api/tags" || request.path == "/api/ps") {
     if (request.method != "GET") {
       return method_not_allowed("GET");
     }
@@ -2230,15 +2416,36 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       }
     }
   }
-  if (request.path != "/tokenize" && request.path != "/detokenize" &&
-      request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
-      request.path != "/v1/fim/completions" && request.path != "/infill" &&
-      request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
-      request.path != "/v1/responses" && request.path != "/v1/systemone" &&
-      request.path != "/v1/embeddings" && request.path != "/v1/images/generations" &&
-      request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
-      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
-      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
+  if (request.path == "/v1/responses" && request.method == "GET") {
+    const auto header = [&](std::string_view name) -> std::string_view {
+      if (CountHeader(request, name) != 1) return {};
+      return *request.Find(name);
+    };
+    if (request.Find("sec-websocket-version") && header("sec-websocket-version") != "13")
+      return refuse(Refusal(426, "unsupported WebSocket version"), {"Sec-WebSocket-Version: 13"});
+    if (request.http10 || request.body_bytes || !request.KeepAlive() ||
+        !std::ranges::any_of(request.headers,
+                             [](const auto& h) {
+                               return h.name == "connection" && HasHeaderToken(h.value, "upgrade");
+                             }) ||
+        LowerAscii(header("upgrade")) != "websocket" || header("sec-websocket-version") != "13" ||
+        WebSocketAccept(header("sec-websocket-key")).empty())
+      return refuse(Refusal(400, "invalid WebSocket upgrade"), {"Sec-WebSocket-Version: 13"});
+    if (auto control = ControlHeadersOf(request); !control)
+      return refuse(std::move(control.error()));
+    return std::nullopt;
+  }
+  if (request.path != "/api/chat" && request.path != "/api/generate" &&
+      request.path != "/api/embed" && request.path != "/tokenize" &&
+      request.path != "/detokenize" && request.path != "/v1/chat/completions" &&
+      request.path != "/v1/completions" && request.path != "/v1/fim/completions" &&
+      request.path != "/infill" && request.path != "/v1/messages" &&
+      request.path != "/v1/messages/count_tokens" && request.path != "/v1/responses" &&
+      request.path != "/v1/systemone" && request.path != "/v1/embeddings" &&
+      request.path != "/v1/images/generations" && request.path != "/v1/images/edits" &&
+      request.path != "/v1/audio/speech" && request.path != "/v1/audio/transcriptions" &&
+      request.path != "/sdapi/v1/txt2img" && request.path != "/sdapi/v1/img2img" &&
+      request.path != "/v1/videos") {
     return refuse(Refusal(
         404,
         "no such route; this runtime serves /v1/chat/completions, "
@@ -2248,7 +2455,7 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
         "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
   if (request.method != "POST") {
-    return method_not_allowed("POST");
+    return method_not_allowed(request.path == "/v1/responses" ? "GET, POST" : "POST");
   }
   if (auto control = ControlHeadersOf(request); !control) {
     return refuse(std::move(control.error()));
@@ -2284,6 +2491,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
   channel->connection = c.id;
   channel->id = RequestId();
   channel->created = static_cast<std::int64_t>(std::time(nullptr));
+  channel->websocket = c.ws != nullptr;
+  if (request.path == "/api/chat") channel->ollama = Ollama::kChat;
+  if (request.path == "/api/generate") channel->ollama = Ollama::kGenerate;
+  if (request.path == "/api/embed") channel->ollama = Ollama::kEmbed;
   channel->http10 = request.http10;
   channel->idle_timeout = std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout);
   channel->keep_alive = request.KeepAlive() && !c.close_after;
@@ -2549,6 +2760,12 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/api/version") {
     answer(OllamaVersionJson(base::GetBuildInfo().version));
+    return;
+  }
+  if (request.path == "/api/ps") {
+    SpawnControlWorker(c, channel, [this, channel](const std::stop_token&) {
+      SendControlReply(channel, AskNode("ollama-ps", ""));
+    });
     return;
   }
   if (request.path == "/api/tags") {
@@ -3480,14 +3697,19 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
 }
 
 Server::Growth Server::GrowBody(Connection& c, std::size_t more) {
-  const std::size_t whole = c.head_end + c.request.body_bytes;
+  const std::size_t whole = c.ws ? options_.intake.max_body : c.head_end + c.request.body_bytes;
   const std::size_t need = c.in.size() + more;
   std::size_t target = c.in.capacity();
   if (need > target) {
     target = std::min(whole, std::max({need, 2 * c.in.capacity(), kFirstBodyBytes}));
   }
   if (target > c.body.bytes() && !c.body.Add(*memory_, target - c.body.bytes())) {
-    if (target > memory_->capacity() || !memory_->grows()) {
+    if (target > memory_->capacity() || !memory_->grows() ||
+        (c.ws && c.memory_wait && memory_->denials() != c.wait_denials)) {
+      if (c.ws) {
+        CloseSocket(c, 1013);
+        return Growth::kRefused;
+      }
       c.memory_wait = false;  // refused: no longer waiting
       Refuse(c, MemoryRefusal(*memory_, target, "the request body"));
       return Growth::kRefused;
@@ -3502,7 +3724,14 @@ Server::Growth Server::GrowBody(Connection& c, std::size_t more) {
     return Growth::kWait;
   }
   if (target > c.in.capacity()) {
-    c.in.reserve(target);
+    if (c.ws && target < 2 * c.in.capacity()) {
+      // reserve on the old string may round the last step up to double.
+      std::string bounded;
+      bounded.reserve(target);
+      bounded.append(c.in);
+      c.in.swap(bounded);
+    } else
+      c.in.reserve(target);
     // The library may round an allocation up: charged as it is.
     if (c.in.capacity() > c.body.bytes()) {
       c.body.Force(*memory_, c.in.capacity() - c.body.bytes());
@@ -3588,6 +3817,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
                     base::Printable(name)));
   }
   {
+    if (channel->ollama != Ollama::kNone) channel->requested_model = parsed->model;
     std::string target_model = parsed->model;
     if (target_model == "default" && !parse.model_aliases.contains("default") &&
         std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
@@ -3621,14 +3851,18 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   }
   const auto model = std::ranges::find(models_, parsed->model, &ModelInfo::name);
   if (model == models_.end()) {
-    Error error = Refusal(404, "The model does not exist or is not configured on this node",
+    Error error = Refusal(404,
+                          channel->ollama != Ollama::kNone
+                              ? std::format("model '{}' not found", parsed->model)
+                              : "The model does not exist or is not configured on this node",
                           "model_not_found");
     error.param = "model";
     Refuse(c, error);
     return;
   }
   const Route route = [&] {
-    if (parse.route == Route::kChat && model->image) return Route::kChatImage;
+    if (channel->ollama == Ollama::kNone && parse.route == Route::kChat && model->image)
+      return Route::kChatImage;
     if ((parse.route == Route::kGeminiGenerate || parse.route == Route::kGeminiStreamGenerate) &&
         model->image) {
       return Route::kGeminiGenerateImage;
@@ -3805,6 +4039,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   // Copy the charged message trees before taking the shared I/O lock.
   std::vector<Pending> siblings(branch_charges.size());
   for (auto& sibling : siblings) sibling.request = *parsed;
+  channel->keep_hint = parse.keep_seconds;
   channel->model = parsed->model;
   if (model != models_.end() && !model->artifact_id.empty()) {
     channel->artifact_id = model->artifact_id;
@@ -4085,6 +4320,10 @@ void Server::OnEvent(Connection& c, std::uint32_t events) {
 }
 
 void Server::InputClosed(Connection& c) {
+  if (c.ws) {
+    Drop(c);
+    return;
+  }
   if (c.input_closed) {
     return;
   }
@@ -4201,10 +4440,41 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
     if (c.dead) {
       continue;
     }
+    if (c.ws && c.memory_wait) {
+      std::string tail;
+      tail.swap(c.ws->deferred);
+      c.idle_by = now + options_.idle_timeout;
+      SocketInput(c, tail);
+      c.memory_wait = !c.ws->deferred.empty();
+      if (c.memory_wait) {
+        soon(now + kMemoryRetry);
+        continue;
+      }
+      if (c.dead) continue;
+      Watch(c);
+    }
+    if (c.ws && !c.ws->closing && c.tls && c.tls->HasPending()) {
+      OnReadable(c);
+      if (c.dead) continue;
+      soon(now);
+      if (c.memory_wait) continue;
+    }
     switch (c.state) {
       case State::kIdle:
+        if (c.ws && !c.ws->ping_sent && now < c.idle_by) {
+          auto ping_at = c.idle_by - options_.idle_timeout / 2;
+          if (now >= ping_at) {
+            c.ws->ping_sent = true;
+            c.ws->reply = WebSocketFrame(9, {});
+            Flush(c);
+          } else
+            soon(ping_at);
+        }
         if (now >= c.idle_by) {
-          Drop(c);
+          if (c.ws)
+            CloseSocket(c);
+          else
+            Drop(c);
         } else {
           soon(c.idle_by);
         }
@@ -4396,7 +4666,9 @@ void Server::Loop() {
           }
           listeners_.clear();
           for (auto& [id, c] : connections_) {
-            if (c->state != Connection::State::kBusy) {
+            if (c->ws && c->state == Connection::State::kIdle)
+              CloseSocket(*c);
+            else if (c->state != Connection::State::kBusy) {
               Drop(*c);
             }
           }

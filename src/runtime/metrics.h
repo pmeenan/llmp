@@ -156,6 +156,8 @@ std::string_view MemoryPartName(MemoryPart part);
 
 // The node's series.
 struct NodeSeries {
+  // Active non-LLM pipelines have no token series. Published with the same snapshot.
+  std::vector<std::string> active_pipelines;
   std::string version;                   // llmp_build_info{version}
   std::uint64_t request_yields = 0;      // llmp_request_yields_total
   std::uint64_t swaps = 0;               // llmp_swaps_total

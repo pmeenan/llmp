@@ -187,6 +187,23 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
   }
   for (api::ModelInfo& info : models) {
     info.is_default = !chosen_default.empty() && info.name == chosen_default;
+    // Use the installed artifact's count when registration has supplied it.
+    // Never infer the parameter count from the alias or compressed byte size.
+    if (auto entry = server_.lifecycle().EntryOf(info.name); entry && entry->parameter_count) {
+      const auto count = entry->parameter_count;
+      if (count >= 1'000'000'000)
+        info.parameter_size = std::format("{:.3g}B", static_cast<double>(count) / 1e9);
+      else if (count >= 1'000'000)
+        info.parameter_size = std::format("{:.3g}M", static_cast<double>(count) / 1e6);
+      else
+        info.parameter_size = std::to_string(count);
+    }
+    auto quant = api::LookupCatalogFormatForModel(info.name);
+    if (quant.starts_with("gguf-"))
+      quant.remove_prefix(5);
+    else if (quant.starts_with("mlx-"))
+      quant.remove_prefix(4);
+    info.quantization = std::string(quant);
     for (const auto& [alias, target] : config_.client.aliases) {
       (void)target;
       if (ResolveModelName(alias) == info.name) {
@@ -669,7 +686,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
     return std::unexpected(prompt_tokens.error());
   }
   const auto& tokens = (*prompt_tokens)->values();
-  const auto max_tokens = controls.max_tokens.value_or(16);
+  const auto max_tokens = prompt->max_tokens;
   const bool score_prompt = request.prompt_logprobs || (request.echo && request.logprobs);
   api::Completion result;
   result.literal.prompt_text = std::move(prompt->text);
@@ -2792,12 +2809,24 @@ double NodeBackend::KvCacheUsage(const Llm& model) const {
   return std::min(1.0, static_cast<double>(held) / static_cast<double>(capacity));
 }
 
+std::map<std::string, std::uint64_t> NodeBackend::ResidentWeights() {
+  std::map<std::string, std::uint64_t> bytes;
+  for (const auto& row : server_.DescribeNode().models)
+    if (row.active) bytes.emplace(row.alias, row.weight_resident_bytes);
+  return bytes;
+}
+
 void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
   // The served LLMs never change after Start: registered in their order
   // the first time, then walked alongside them (no lookup per alias).
   std::size_t at = 0;
+  auto& pipelines = metrics.node().active_pipelines;
+  pipelines.clear();
   for (const auto& served : server_.models()) {
-    if (!served->llm()) continue;
+    if (!served->llm()) {
+      if (served->residency().active) pipelines.push_back(served->name());
+      continue;
+    }
     const auto& l = static_cast<const Llm&>(*served);
     std::span<metrics::ModelSeries> all = metrics.models();
     metrics::ModelSeries* found = at < all.size() && all[at].alias == l.name() ? &all[at] : nullptr;

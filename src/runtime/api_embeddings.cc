@@ -197,12 +197,14 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
   }
   std::string out;
   out.reserve(128 + (result.embeddings.size() * 256));
-  out += R"({"object":"list","data":[)";
+  out += request.ollama ? R"({"embeddings":[)" : R"({"object":"list","data":[)";
   for (std::size_t i = 0; i < result.embeddings.size(); ++i) {
     if (i > 0) out += ',';
-    out += R"({"object":"embedding","index":)";
-    out += std::to_string(i);
-    out += ",\"embedding\":";
+    if (!request.ollama) {
+      out += R"({"object":"embedding","index":)";
+      out += std::to_string(i);
+      out += ",\"embedding\":";
+    }
     if (request.encoding_format == EmbeddingFormat::kBase64) {
       out += Quoted(EncodeBase64Float32(result.embeddings[i]));
     } else {
@@ -213,10 +215,12 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
       }
       out += ']';
     }
-    out += '}';
+    if (!request.ollama) out += '}';
   }
   out += "],\"model\":";
   out += Quoted(model);
+  if (request.ollama)
+    return out + R"(,"prompt_eval_count":)" + std::to_string(result.prompt_tokens) + "}";
   out += R"(,"usage":{"prompt_tokens":)";
   out += std::to_string(result.prompt_tokens);
   out += ",\"total_tokens\":";

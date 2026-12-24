@@ -705,6 +705,11 @@ class Backend {
   // serve (a request, a release, a close or a node query). M6 P5's
   // deferred prewarm.
   virtual void WhileIdle(const std::function<bool()>& arrived) { (void)arrived; }
+  // Driver only. Take the catalog census on demand, never per token.
+  virtual std::map<std::string, std::uint64_t> ResidentWeights() { return {}; }
+  // Advisory weight preference only. Zero withdraws it. Backends without
+  // a preference policy retain their normal pressure-based reclaim order.
+  virtual void PreferResident(std::string_view, std::int64_t) {}
   // Before the server publishes its `/metrics` snapshot (on Run's thread,
   // between completed units and while idle): the backend writes its own
   // values into `metrics`' live series (runtime/metrics.h). Host-only and
@@ -1073,6 +1078,9 @@ class Server {
   void AcceptAll(std::size_t index);
   void OnEvent(Connection& c, std::uint32_t events);
   void OnReadable(Connection& c);
+  void CloseSocket(Connection& c, unsigned code = 1001, std::string_view echo = {});
+  void SocketInput(Connection& c, std::string_view input);
+  void CancelChannel(Connection& c);
   void OnRequest(Connection& c, http::Request request);
   // The checks a request's head decides (Host, Origin, route, method, media
   // type): the refusal, if any, before its body is read or charged.
@@ -1184,6 +1192,7 @@ class Server {
   // backend's values (Backend::SampleMetrics), then a new `/metrics`
   // snapshot (ServerOptions::metrics; nothing without one).
   void PublishMetrics();
+  void RecordKeepAlive(const Channel& channel, int status);
   // A request yielded its place (llmp_request_yields_total); the driver's.
   void CountYield();
   // Progress (with mutex_ held): the watchdog's beat; when the backend
@@ -1230,6 +1239,7 @@ class Server {
   // that holds a charge to it, so it outlives them.
   std::shared_ptr<RequestMemory> memory_;
   std::vector<ModelInfo> models_;
+  std::map<std::string, std::int64_t> ollama_expiry_;  // driver thread, advisory only
   std::int64_t created_ = 0;
   std::vector<http::Fd> listeners_;
   std::vector<bool> listener_tls_;

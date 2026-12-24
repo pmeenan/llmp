@@ -235,12 +235,42 @@ profile. Reject explicit `store: true`, non-boolean values, non-null
 empty ones, on later turns; encrypted reasoning continuity, if ever offered,
 uses llmpalooza's own opaque blobs and never a provider-shaped imitation.
 `prompt_cache_key` is an advisory retention hint (D-045). M5 does not promise
-hosted tools, background jobs, stored-response retrieval, remote compaction or
-WebSockets. Reject unsupported semantic requests explicitly. In particular, if
+hosted tools, background jobs, stored-response retrieval or remote compaction.
+Reject unsupported semantic requests explicitly. In particular, if
 a pinned Codex build requires compaction or a tool variant that cannot be
 disabled through supported configuration, that profile fails compatibility
 until implemented or D-040 is amended. Stateless wire operation still permits
 bounded internal prefix/continuation reuse (D-031).
+
+M4.1 also accepts a WebSocket upgrade at `GET /v1/responses`. Send one
+masked text message with `type: "response.create"` and the ordinary request
+fields per turn. Each Responses event is one JSON text frame. Wait for the
+terminal event before sending the next turn and supply full history each
+time. The HTTP body limit applies across fragments. Closing cancels active work.
+An idle socket gets a Ping halfway through the idle timeout. A Pong or other
+traffic renews the timeout. Idle expiry, eviction and drain send Close 1001.
+
+Ollama `POST /api/chat` and `POST /api/generate` stream NDJSON by default.
+Use `stream: false` for one JSON object. Both accept sampling `options`,
+`format` and base64 images on vision models. Chat accepts tools. Generate
+wraps the prompt and optional system message unless `raw: true` requests a
+literal text completion. With no `num_predict`, or with -1 or -2, generation
+can fill the remaining context. Literal mode rejects nonempty images and
+system messages, structured output, thinking controls and active penalty
+modifiers. Templated requests support boolean `think` and effort strings.
+Sampling options include `min_p`, `typical_p`, `repeat_penalty`, presence
+and frequency penalties. Unsupported fields such as `suffix`, `template`,
+`logprobs`, `num_ctx` and mirostat controls get HTTP 400.
+
+`POST /api/embed` accepts one input string or an array. It rejects
+`truncate: false` and nonempty options. Final generation records report
+nanoseconds for total wall time, paging, compute through the first token
+and later compute. Embeddings report total and paging time.
+
+`GET /api/ps` lists active models. The driver samples resident weight bytes
+(`size_vram`) from the catalog on demand. `size` is artifact weight bytes.
+The advisory `expires_at` is null without a current hint. Expiry and loss
+of residency clear it. See the D-045 advisory signals below.
 
 ### Messages
 
@@ -426,11 +456,13 @@ identify a conversation or grant retention (D-031):
 - `cache_control`, `prompt_cache_key` and OpenRouter's `session_id`, `user`
   and `metadata` (D-046): retention, affinity and attribution preferences,
   never authorization.
-- Ollama `keep_alive`: `0` releases the requester's own residency lease once
-  its request completes, which changes eligibility, not residency (D-007), and
-  never touches another consumer's lease or admitted work; a positive duration
-  is an advisory retention preference; a negative value asks for an indefinite
-  pin the budget cannot honor and is rejected explicitly.
+- A successful Ollama request with positive `keep_alive` replaces the
+  resolved model's advisory deadline, even if shorter. Zero withdraws the
+  preference. Omission leaves an existing deadline alone. Negative durations
+  are refused. The driver passes the deadline or withdrawal to backends
+  that support weight preferences. The native node currently uses its normal
+  reclaim order and reports the hint without pinning or forcing an unload.
+  Other consumers' leases and admitted work are unchanged.
 
 D-055's [retention policy](retention-policy.md) fixes how these signals act
 on retained state: breakpoints nominate shared-prefix boundaries only inside
@@ -591,7 +623,7 @@ Do not silently replay an uncertain execution when a client or node disconnects
    refused. Two checks wait for their scope: in M6, with D-041's close,
    `x-claude-code-context-compacted` (hint headers enabled in the pinned
    profile) releases the prior continuation while a shared prefix stays
-   reusable; in M10, with the Ollama profile, an Ollama-native client works
+   reusable; in M4.1, with the Ollama profile, an Ollama-native client works
    on loopback without a credential and its separate load-time bound holds.
 
 7. Verify D-047 storage validation: omitted/false `store` succeeds with full

@@ -37,13 +37,13 @@ alone does not establish that its startup and model-management flows work.
 | --- | --- |
 | `GET /api/tags` | Available-model catalog; maps to prepared, supported models, whether resident or not. Keep downloading/import-only entries in management, outside the selectable inference list. |
 | `POST /api/show` | Model metadata and capabilities; useful alongside a richer native description. Only expose truthful metadata; do not invent an Ollama Modelfile or raw-file digest for a repacked artifact. |
-| `GET /api/ps` | Running/loaded-model view. Partial residency and replicas do not have a clean one-row, one-expiry mapping. Defer this route until tested field meanings exist. |
+| `GET /api/ps` | Active models with catalog-resident weight bytes and nullable advisory expiry (M4.1). |
 | `POST /api/chat` | Good candidate: model selection, role-labelled history, tools and JSON/streaming output. |
 | `POST /api/generate` | Useful for simpler clients: prompt plus separate `system` and optional images. Raw/template/options variants need explicit support or rejection. |
 | Empty chat/generate request | Ollama preloads a model. A llmpalooza warm operation can prepare a supported execution configuration, subject to admission. Do not claim full residency if it only warmed metadata or some extents. |
-| `keep_alive` | Ollama model-residency duration: default 5 minutes, zero unloads, negative pins indefinitely. Not a conversation-end signal. D-045 maps it faithfully: `0` releases the requester's own residency lease after its request (eligibility, not eviction, D-007; other consumers and admitted work untouched), a positive duration is an advisory retention preference, and a negative value is rejected explicitly because the node budget cannot honor an indefinite pin. |
+| `keep_alive` | A positive duration replaces the model's advisory deadline after success. Zero clears it and a negative duration is refused. The native node may reclaim weights at any time under pressure. |
 | `POST /api/pull` | Registry download with resumable progress. Useful later, but success must also await llmpalooza validation/repacking and atomic publication of an executable artifact. |
-| `POST /api/embed` | Worth considering for retrieval workloads; requires a validated embedding model/output contract. Not supplied by merely wrapping chat inference. |
+| `POST /api/embed` | M4.1 maps a string or string array to the native embedding route on supported models. |
 | `GET /api/version`, `GET /` | Ollama's CLI and common clients probe these at startup: `/api/version` returns `{"version": ...}` and the root returns the `Ollama is running` text on `GET` and `HEAD` ([server source](https://github.com/ollama/ollama/blob/main/server/routes.go)). Served only with the profile enabled (D-045): `version` carries the Ollama release the profile was tested against, as an API compatibility level, alongside a `llmp` field with the real server version. Never report a release the profile was not tested against. |
 | Create/blob upload/copy/delete/push | Not in the recommended first subset. Mutation and registry semantics expand the surface substantially. |
 
@@ -66,7 +66,7 @@ useful than a blanket claim; see [introduction](https://docs.ollama.com/api/intr
 
 The difficult part is semantics, not routing. Common clients send a positive
 `keep_alive` by default, so the profile honors the D-045 mapping rather than
-rejecting the field: zero releases, positive durations are preferences, only
+rejecting the field: zero clears the hint, positive durations are preferences, only
 the indefinite pin is refused, and default residency may differ from Ollama.
 That is a documented partial compatibility profile, not full Ollama lifecycle
 compatibility. If a chosen client depends on preload/unload/pinning, it does

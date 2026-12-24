@@ -157,7 +157,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     rendered = ChatPrompt{.token_storage = std::move(*held),
                           .stable_boundary = 0,
                           .prefix_boundary = 0,
-                          .max_tokens = request.options.max_tokens.value_or(16),
+                          .max_tokens = prepared->max_tokens,
                           .reasoning = false,
                           .may_reason = false,
                           .tools = nullptr,

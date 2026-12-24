@@ -32,6 +32,7 @@ struct LiteralPrompt {
   std::vector<std::int32_t> tokens;
   std::string text;
   bool added_bos = false;
+  std::uint32_t max_tokens = 0;   // after tokenization, including any BOS
   std::uint64_t score_bytes = 0;  // what its score rows are charged, at most
 };
 // With `memory`, a text prompt's tokenization is charged to it while it

@@ -271,14 +271,18 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
         failed = true;
       } else {
         channel_.out.ReserveNext(static_cast<std::size_t>(out_bytes));
-        channel_.Encoded(
-            channel_.encoder.ToolStart(channel_.identity(), id, call.name, channel_.sink()));
-        if (!channel_.ended) {
+        if (channel_.ollama != Ollama::kNone)
+          channel_.OllamaChunk({}, {}, {&call, 1});
+        else {
           channel_.Encoded(
-              channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
-        }
-        if (!channel_.ended) {
-          channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
+              channel_.encoder.ToolStart(channel_.identity(), id, call.name, channel_.sink()));
+          if (!channel_.ended) {
+            channel_.Encoded(
+                channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
+          }
+          if (!channel_.ended) {
+            channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
+          }
         }
         tool_scratch.Reset();
         if (channel_.encoding_error) {
@@ -366,6 +370,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
   std::optional<std::expected<std::string, Error>> body;
   std::string content_type(kJson);
   MemoryCharge body_charge;
+  if (channel_.ollama != Ollama::kNone)
+    channel_.durations = pending_.breakdown.Finish(channel_.queued_at, Clock::now());
   if (!pending_.request.stream && result && !timed_out_ && !stopping_) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
     usage_.prediction = result->prediction;
@@ -430,8 +436,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       if (!funded)
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
-    } else if (!pending_.literal || pending_.route == Route::kFimCompletions ||
-               pending_.route == Route::kInfill) {
+    } else if (channel_.ollama != Ollama::kNone || !pending_.literal ||
+               pending_.route == Route::kFimCompletions || pending_.route == Route::kInfill) {
       const auto bound = CompletionJsonBytes(
           channel_.id, pending_.request.model, content_, reasoning_view, tool_calls_, {},
           pending_.request.chat_logprobs ? &scores_ : nullptr, reasoning_sig_view);
@@ -451,7 +457,12 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     }
     if (funded) {
-      if (pending_.audio_transcription) {
+      if (channel_.ollama != Ollama::kNone) {
+        body = std::expected<std::string, Error>(
+            OllamaReply(channel_.ollama == Ollama::kGenerate, channel_.requested_model,
+                        channel_.created, content_, reasoning_view.value_or(""), tool_calls_,
+                        finish, usage_, channel_.durations));
+      } else if (pending_.audio_transcription) {
         AudioTranscriptionResult transcript;
         transcript.text = TranscriptText(content_);
         transcript.language = pending_.audio_transcription->language.value_or("");

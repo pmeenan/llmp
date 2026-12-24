@@ -192,7 +192,12 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
           BadPrompt("a prompt token ID is outside the model vocabulary", "invalid_token_id"));
     }
   }
-  const auto max_tokens = request.options.max_tokens.value_or(16);
+  // Legacy callers set their default at intake. Raw Ollama requests
+  // without a limit can use all remaining context.
+  const auto max_tokens = request.options.max_tokens.value_or(
+      prompt.tokens.size() < context ? context - static_cast<std::uint32_t>(prompt.tokens.size())
+                                     : 0);
+  prompt.max_tokens = max_tokens;
   if (prompt.tokens.empty() || prompt.tokens.size() + std::uint64_t{max_tokens} > context) {
     return std::unexpected(
         BadPrompt("prompt and completion must fit the model context; an empty prompt needs an "

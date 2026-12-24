@@ -17,6 +17,7 @@
 #include "runtime/api_gemini.h"
 #include "runtime/api_responses.h"
 #include "runtime/api_server.h"
+#include "runtime/api_wire.h"
 #include "runtime/stream_encoder.h"
 namespace llmp::runtime::api {
 namespace server_detail {
@@ -471,6 +472,8 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/infill") return Route::kInfill;
   if (path == "/v1/messages") return Route::kMessages;
   if (path == "/v1/messages/count_tokens") return Route::kCountTokens;
+  if (path == "/api/embed") return Route::kEmbeddings;
+  if (path == "/api/chat" || path == "/api/generate") return Route::kChat;
   if (path == "/v1/responses") return Route::kResponses;
   if (path == "/v1/systemone") return Route::kSystemOne;
   if (path == "/v1/images/generations") return Route::kImageGeneration;
@@ -497,6 +500,18 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
 // socket) and the driver (which produces it). The first fields are fixed
 // when it is made; the rest are under Server::mutex_.
 struct Server::Channel {
+  bool websocket = false;
+  std::optional<std::int64_t> keep_hint;
+  std::string requested_model;
+  RequestBreakdown::Report durations;
+  Ollama ollama = Ollama::kNone;
+  void OllamaChunk(std::string_view text = {}, std::string_view reasoning = {},
+                   std::span<const chat::ToolUsePart> tools = {}, std::optional<Finish> finish = {},
+                   const Usage& usage = {}) {
+    PutBody(OllamaReply(ollama == Ollama::kGenerate, requested_model, created, text, reasoning,
+                        tools, finish, usage, durations) +
+            "\n");
+  }
   std::uint64_t connection = 0;  // the Connection's ID
   std::string id;                // the request's opaque ID
   std::string model;
@@ -564,6 +579,11 @@ struct Server::Channel {
   // Everything below: with Server::mutex_ held.
   void PutHead(int status, std::string_view type, std::optional<std::size_t> length,
                std::vector<std::string> extra = {}) {
+    if (websocket) {
+      head_sent = true;
+      last_out = Clock::now();
+      return;
+    }
     extra.push_back(std::format("llmp-inference-version: {}", surface::kInferenceVersion));
     if (!artifact_id.empty() && std::ranges::all_of(artifact_id, [](char c) {
           const auto b = static_cast<unsigned char>(c);
@@ -599,7 +619,15 @@ struct Server::Channel {
     if (data.empty()) {
       return;
     }
-    if (chunked) {
+    if (websocket) {
+      if (data.starts_with(":")) return;
+      const auto pos = data.find("data: ");
+      if (pos != std::string_view::npos && data.ends_with("\n\n"))
+        data = data.substr(pos + 6, data.size() - pos - 8);
+      // Keep the SSE encoder's event allocation as the sole scratch copy.
+      out.Append(WebSocketHeader(1, data.size()));
+      out.Append(data);
+    } else if (chunked) {
       out.AppendChunked(data);
     } else {
       out.Append(data);
@@ -627,18 +655,32 @@ struct Server::Channel {
   void PutStart(std::optional<Usage> usage = {}) {
     if (ended) return;
     if (!head_sent) {
-      PutHead(200, "text/event-stream", std::nullopt);
+      PutHead(200, ollama != Ollama::kNone ? "application/x-ndjson" : "text/event-stream",
+              std::nullopt);
     }
+    if (ollama != Ollama::kNone) return;
     Encoded(encoder.Start(identity(), std::move(usage), sink()));
   }
   void PutText(StreamText kind, std::string_view text, std::string_view scores = {}) {
     if (!ended) {
+      if (ollama != Ollama::kNone) {
+        if (kind == StreamText::kReasoning)
+          OllamaChunk({}, text);
+        else
+          OllamaChunk(text);
+        return;
+      }
       Encoded(encoder.Text(identity(), kind, text, sink(), scores));
     }
   }
   void PutFinish(Finish finish, const Usage& usage, bool include_usage,
                  std::optional<std::string_view> stop_sequence = std::nullopt) {
     if (!ended) {
+      if (ollama != Ollama::kNone) {
+        OllamaChunk({}, {}, {}, finish, usage);
+        PutEnd();
+        return;
+      }
       const auto stop = [&] {
         switch (finish) {
           case Finish::kStop:
@@ -658,12 +700,20 @@ struct Server::Channel {
       PutEnd();
     }
   }
-  void PutKeepalive() { encoder.Keepalive(sink()); }
+  void PutKeepalive() {
+    if (websocket) {
+      out.Append(WebSocketFrame(9, {}));
+      last_out = Clock::now();
+    } else if (ollama != Ollama::kNone)
+      last_out = Clock::now();  // NDJSON has no keepalive event.
+    else
+      encoder.Keepalive(sink());
+  }
   // A progress event (D-042): an SSE comment line, which every streaming
   // protocol's parsers skip, so clients that did not ask lose nothing.
   // `state` is a small JSON object without request content (D-014).
   void PutProgress(std::string state) {
-    if (ended || !head_sent || !stream) return;
+    if (ended || !head_sent || !stream || websocket || ollama != Ollama::kNone) return;
     PutBody(std::format(": llmp-progress {}\n\n", state));
     progress_sent = std::move(state);
   }
@@ -680,7 +730,13 @@ struct Server::Channel {
       return;
     }
     if (!head_sent) {
-      const std::string json = encoder.ErrorBody(error);
+      const std::string json =
+          websocket
+              ? R"({"type":"error","error":{"message":)" + detail::Quoted(error.message) +
+                    ",\"code\":" + detail::Quoted(error.code.empty() ? error.type : error.code) +
+                    ",\"type\":" + detail::Quoted(error.type) + "}}"
+          : ollama != Ollama::kNone ? OllamaErrorJson(error.message)
+                                    : encoder.ErrorBody(error);
       if (error.status == 429 || error.status == 503) {
         extra.push_back(std::format("Retry-After: {}", kRetryAfterSeconds));
         extra.emplace_back("x-should-retry: true");
@@ -688,7 +744,10 @@ struct Server::Channel {
       PutHead(error.status, server_detail::kJson, json.size(), std::move(extra));
       PutBody(json);
     } else if (stream) {
-      encoder.Fail(error, sink());
+      if (ollama != Ollama::kNone)
+        PutBody(OllamaErrorJson(error.message) + "\n");
+      else
+        encoder.Fail(error, sink());
     }
     encoder_charge.Reset();
     PutEnd();
@@ -855,6 +914,14 @@ struct Server::Connection {
   bool peer_loopback = false;
   State state = State::kIdle;
   std::string in;
+  struct Socket {
+    http::Request request;
+    std::string header, control, reply, deferred;
+    bool ping_sent = false;
+    std::size_t length = 0, received = 0;
+    bool fragmented = false, closing = false;
+  };
+  std::unique_ptr<Socket> ws;
   std::size_t head_end = 0;
   http::Request request;
   MemoryCharge body;  // `in`'s allocation while it holds a body (the request memory)
@@ -941,6 +1008,7 @@ struct Server::Parse {
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
+  std::optional<std::int64_t> keep_seconds;
   std::optional<CompletionRequest> literal;
   std::optional<SystemOneRequest> systemone;
   std::optional<EmbeddingRequest> embedding;
@@ -976,6 +1044,23 @@ struct Server::Parse {
     const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
     const chat::PdfImageScope pdf_image_scope(takes_images ? &takes_images : nullptr);
     const DefaultModelScope default_model_scope(client_default_model);
+    MemoryCharge normalization;
+    std::optional<WireRequest> wire;
+    if (channel->websocket || channel->ollama != Ollama::kNone) {
+      auto result = NormalizeWire(body, channel->ollama, memory, normalization);
+      if (!result) {
+        parsed = std::unexpected(result.error());
+        if (parsed.error().code == "request_memory_busy" && may_wait && memory.grows())
+          return false;
+        std::string().swap(body);
+        body_charge.Reset();
+        return true;
+      }
+      wire = std::move(*result);
+      if (wire->literal) route = Route::kCompletion;
+      keep_seconds = wire->keep_seconds;
+    }
+    const std::string_view input = wire ? std::string_view(wire->json) : std::string_view(body);
     const auto& desc = server_detail::DescribeRoute(route);
     switch (route) {
       case Route::kVideoJob: {
@@ -1053,9 +1138,10 @@ struct Server::Parse {
         break;
       }
       case Route::kEmbeddings: {
-        auto raw = ParseEmbeddingRequest(body, &memory);
+        auto raw = ParseEmbeddingRequest(input, &memory);
         if (raw) {
           embedding = std::move(*raw);
+          embedding->ollama = channel->ollama == Ollama::kEmbed;
           ChatRequest req;
           req.model = embedding->model;
           parsed = std::move(req);
@@ -1068,7 +1154,7 @@ struct Server::Parse {
         parsed = ParseInspectionRequest(body, decode, literal, &memory, principal_scope);
         break;
       case Route::kCompletion: {
-        auto raw = ParseCompletionRequest(body, &memory);
+        auto raw = ParseCompletionRequest(input, &memory, !wire);
         if (raw) {
           parsed = raw->options;
           literal = std::move(*raw);
@@ -1088,12 +1174,12 @@ struct Server::Parse {
         break;
       }
       case Route::kResponses: {
-        parsed = ParseResponsesRequest(body, &memory, principal_scope);
+        parsed = ParseResponsesRequest(input, &memory, principal_scope);
         break;
       }
       case Route::kChat:
       case Route::kChatImage: {
-        parsed = ParseChatRequest(body, &memory, principal_scope);
+        parsed = ParseChatRequest(input, &memory, principal_scope);
         break;
       }
       case Route::kGeminiGenerate:

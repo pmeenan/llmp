@@ -259,7 +259,7 @@ explicit triggers; confirmed scope does not imply runtime support.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Optional native Ollama API compatibility profile | confirmed | Owner approved 2026-09-22, D-041: listing/details and chat/generation, tested with a named client. Preload/unload and partial-residency mapping remain separate follow-ups; M10 |
+| Optional native Ollama API compatibility profile | confirmed | Owner approved 2026-09-22, D-041: listing/details, active models, chat/generation and `/api/embed` in M4.1. Named-client validation remains required. Preload/unload and partial-residency mapping remain separate follow-ups; M10 |
 | Ollama registry downloads and other model-management compatibility | deferred | Owner approved deferral 2026-09-22, D-041: revisit when a named client needs them; earliest after basic subset and relevant native management operation |
 | Machine-readable API and per-model capability discovery | confirmed | Owner approved 2026-09-22, D-041: schemas/features/model limits in M5, cluster availability in M6a; discovery does not reserve capacity |
 | Explicit final-turn flag and idempotent continuation close | confirmed | Owner approved 2026-09-22, D-041, M6: targeted conversation release with completion-safe cleanup and independent shared-prefix retention; D-055 fixes the semantics, D-148 the wire names (`llmp-continuation`, `llmp-retain`, `POST /llmp/v1/continuations/close`) |
@@ -345,7 +345,7 @@ clients generate images) are in
 | Speech recognition (`/v1/audio/transcriptions`) | confirmed | D-101, M3.5: on the audio carrier, for Open WebUI's and LibreChat's voice input |
 | Google Gemini API (`generateContent`, streaming, `countTokens`, models) | confirmed | D-101, M5: for Gemini CLI and the google-genai SDKs by base URL; HTTPS off loopback |
 | Fill-in-the-middle code completion (`suffix`, `/v1/fim/completions`, `/infill`) | confirmed | D-101, M5 (Ollama's `suffix` with the M10 profile): Continue, Tabby, Twinny, llama.vscode, Zed edit predictions; models with FIM tokens confirmed at entry |
-| Embedding and rerank client shapes (TEI `/embed` and `/rerank`, Cohere `/v2/embed`, Ollama `/api/embed`, Cohere and Jina rerank) | confirmed | D-101, M10 with the pooled outputs |
+| Embedding and rerank client shapes (TEI `/embed` and `/rerank`, Cohere `/v2/embed`, Ollama `/api/embed`, Cohere and Jina rerank) | confirmed | D-101, Ollama `/api/embed` in M4.1, remaining shapes in M10 with the pooled outputs |
 | Responses hosted `image_generation` tool; `/v1/images/variations` | rejected | Owner approved exclusion 2026-10-02, D-101: no client sends the tool to a custom provider; variations are retired upstream |
 
 ## Platforms

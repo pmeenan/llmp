@@ -420,6 +420,7 @@ struct SystemOneResult {
 enum class EmbeddingFormat : std::uint8_t { kFloat, kBase64 };
 
 struct EmbeddingRequest {
+  bool ollama = false;
   std::string model;
   std::vector<std::string> inputs;
   EmbeddingFormat encoding_format = EmbeddingFormat::kFloat;
@@ -481,7 +482,8 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body,
                                                        std::string_view principal_scope = {},
                                                        std::string_view session_id = {});
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
-                                                               RequestMemory* memory = nullptr);
+                                                               RequestMemory* memory = nullptr,
+                                                               bool legacy_default = true);
 std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view body,
                                                              RequestMemory* memory = nullptr);
 
@@ -1025,6 +1027,7 @@ struct ModelInfo {
   std::string quantization = {};          // e.g. "Q4_K_M", "BF16" when known
   std::vector<std::string> aliases = {};  // configured `[client.aliases]` targeting this model
   // NOLINTEND(readability-redundant-member-init)
+  std::uint64_t resident_weight_bytes = 0;
   std::uint64_t size_bytes = 0;             // artifact weight size in bytes (0: unknown)
   std::uint32_t max_completion_tokens = 0;  // 0: defaults to context for chat models
   std::uint32_t max_slots = 0;              // concurrent slots / batch capacity (0: unknown)
@@ -1051,7 +1054,8 @@ std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64
                                 std::optional<std::size_t> limit = std::nullopt);
 // Read-only Ollama discovery payloads (D-144, D-041/D-045).
 std::string OllamaVersionJson(std::string_view version);
-std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created);
+std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created,
+                           const std::map<std::string, std::int64_t>* expiry = nullptr);
 std::string OllamaShowJson(const ModelInfo& model);
 std::string OllamaErrorJson(std::string_view message);
 // Native D-041 machine-readable discovery document.

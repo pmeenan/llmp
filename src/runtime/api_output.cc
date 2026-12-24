@@ -20,6 +20,7 @@
 #include "base/json.h"
 #include "runtime/api.h"
 #include "runtime/api_openapi.h"
+#include "runtime/api_wire.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -705,6 +706,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   if (model.chat) {
     endpoints.push_back("/v1/chat/completions");
     endpoints.push_back("/v1/responses");
+    endpoints.push_back("/api/chat");
+    endpoints.push_back("/api/generate");
     endpoints.push_back("/v1/messages");
     endpoints.push_back("/v1/messages/count_tokens");
     endpoints.push_back("/tokenize");
@@ -718,7 +721,10 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       endpoints.push_back("/v1/audio/transcriptions");
     }
   }
-  if (model.embedding) endpoints.push_back("/v1/embeddings");
+  if (model.embedding) {
+    endpoints.push_back("/v1/embeddings");
+    endpoints.push_back("/api/embed");
+  }
   if (model.decision) endpoints.push_back("/v1/systemone");
   if (model.image) {
     endpoints.push_back("/v1/images/generations");
@@ -865,11 +871,41 @@ std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64
                      has_more ? "true" : "false", first_id, last_id);
 }
 
+std::string OllamaReply(bool generate, std::string_view model, std::int64_t created,
+                        std::string_view text, std::string_view reasoning,
+                        std::span<const chat::ToolUsePart> tools, std::optional<Finish> finish,
+                        const Usage& usage, const RequestBreakdown::Report& durations) {
+  std::string out =
+      R"({"model":)" + Quoted(model) + R"(,"created_at":)" + Quoted(FormatRfc3339(created));
+  out += generate ? R"(,"response":)" : R"(,"message":{"role":"assistant","content":)";
+  out += Quoted(text);
+  if (!reasoning.empty()) out += R"(,"thinking":)" + Quoted(reasoning);
+  if (!tools.empty()) {
+    out += R"(,"tool_calls":[)";
+    for (std::size_t i = 0; i < tools.size(); ++i) {
+      if (i) out += ",";
+      out += R"({"function":{"name":)" + Quoted(tools[i].name) + R"(,"arguments":)" +
+             tools[i].input_json + "}}";
+    }
+    out += "]";
+  }
+  if (!generate) out += "}";
+  if (!finish) return out + R"(,"done":false})";
+  return out + R"(,"done":true,"done_reason":)" +
+         Quoted(*finish == Finish::kLength ? "length" : "stop") + R"(,"prompt_eval_count":)" +
+         std::to_string(usage.prompt_tokens) + R"(,"eval_count":)" +
+         std::to_string(usage.completion_tokens) +
+         std::format(
+             R"(,"total_duration":{:.0f},"load_duration":{:.0f},"prompt_eval_duration":{:.0f},"eval_duration":{:.0f}}})",
+             durations.wall * 1e9, durations.paging * 1e9, durations.first_token * 1e9,
+             durations.compute * 1e9);
+}
 std::string OllamaVersionJson(std::string_view version) {
   return std::format(R"({{"version":{}}})", Quoted(version));
 }
 
-std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created,
+                           const std::map<std::string, std::int64_t>* expiry) {
   const std::string modified_at = FormatRfc3339(created);
   std::string items;
   for (std::size_t i = 0; i < models.size(); ++i) {
@@ -884,6 +920,14 @@ std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t cr
         Quoted(m.name), Quoted(m.name), Quoted(modified_at), m.size_bytes, Quoted(m.artifact_id),
         Quoted(m.format.empty() ? std::string_view("llmp") : std::string_view(m.format)),
         Quoted(m.architecture), families, Quoted(m.parameter_size), Quoted(m.quantization));
+    if (expiry) {
+      items.pop_back();
+      items += R"(,"size_vram":)" + std::to_string(m.resident_weight_bytes);
+      auto it = expiry->find(m.name);
+      items += R"(,"expires_at":)" +
+               (it == expiry->end() ? std::string("null") : Quoted(FormatRfc3339(it->second))) +
+               "}";
+    }
   }
   return std::format(R"({{"models":[{}]}})", items);
 }
@@ -955,9 +999,9 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
     any_decision |= m.decision;
     any_thinking |= m.thinking;
   }
-  static constexpr std::array<std::string_view, 4> kProtocols = {"openai", "anthropic",
-                                                                 "ollama_discovery", "llmp"};
-  static constexpr std::array<std::string_view, 27> kRoutes = {
+  static constexpr std::array<std::string_view, 5> kProtocols = {
+      "openai", "anthropic", "ollama_discovery", "ollama", "llmp"};
+  static constexpr std::array<std::string_view, 32> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -967,6 +1011,11 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "GET /metrics",
       "GET /api/version",
       "GET /api/tags",
+      "GET /api/ps",
+      "POST /api/chat",
+      "POST /api/generate",
+      "POST /api/embed",
+      "GET /v1/responses",
       "POST /api/show",
       "GET /llmp/v1/discovery",
       "POST /llmp/v1/continuations/close",
