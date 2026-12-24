@@ -39,6 +39,7 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
   std::vector<bool> covered(artifact.groups().size(), false);
   for (const auto& [layer, list] : layers) {
     const auto& first = arrays[list.front()];
+    if (!artifact.Selected(artifact.groups()[first.first_group].shard)) continue;
     bool heterogeneous = false;
     for (const auto index : list) {
       const auto& array = arrays[index];
@@ -138,6 +139,10 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
     }
   }
   for (std::size_t g = 0; g < out.places.size(); ++g) {
+    if (!artifact.Selected(artifact.groups()[g].shard)) {
+      out.places[g] = GroupPlace::kNone;
+      continue;
+    }
     if (artifact.groups()[g].kind != artifact::GroupKind::kExpert) continue;
     if (!covered[g]) return Error(std::format("expert group {} is in no slab", g));
     out.places[g] = GroupPlace::kNone;

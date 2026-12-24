@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// A v0 artifact's weights as extents on a paged node (paged_node.h), for
+// A prepared artifact's weights as extents on a paged node (paged_node.h), for
 // the model runners (model_runner.h;
 // docs/engine.md, docs/experiments/fast-swap/):
 //
@@ -15,14 +15,10 @@
 // - Each slab (a layer's routed experts at a uniform stride S, the resident
 //   expert layout, docs/artifact-format.md#executable-views) is laid out by
 //   LayOutSlab: an extent is a 2 MiB page of the slab's address range whose
-//   contents are the stored bytes of the (at most two) groups it overlaps,
-//   which are consecutive in the file, read as one 4 KiB-aligned range of
-//   up to 2 MiB + 8 KiB into a landing slot and copied into the page in
-//   pieces; the S - stored bytes between groups are never read by the
-//   kernels and are not written. The slab starts δ bytes into its first
-//   page (δ a multiple of its alignment) so that where the layer's groups
-//   change shard, a page boundary falls in the gap between two groups: no
-//   page needs two files.
+//   contents come from all groups it overlaps. Contiguous bytes in one
+//   shard share an aligned read when possible. Each range fits a landing
+//   slot. A page may take several ranges, leaving stride gaps untouched.
+//   The initial offset aligns the first shard change when the gap allows.
 // - A group placed on the host (DeepSeek's token table, whose rows the CPU
 //   dequantizes as llama.cpp looks them up) gets a region of one host VMM
 //   reservation, its chunks read there directly (D-034), not landed.
@@ -63,12 +59,12 @@ namespace llmp::engine {
 
 // ------------------------------------------------------------------ slabs
 
-// A page of a slab: its read and the (at most kSlabPieces) pieces copied
+// A bounded read of a slab page and the (at most kSlabPieces) pieces copied
 // from the slot into the page. Exposed for tests.
 inline constexpr std::size_t kSlabPieces = 4;  // at most kMaxDeviceCopies
 static_assert(kSlabPieces <= scheduler::kMaxDeviceCopies,
               "kSlabPieces must not exceed scheduler::kMaxDeviceCopies");
-struct SlabPage {
+struct SlabRead {
   std::uint32_t shard = 0;
   std::uint64_t file_offset = 0;  // 4 KiB-aligned
   std::uint64_t length = 0;       // 4 KiB-aligned
@@ -76,6 +72,9 @@ struct SlabPage {
   std::array<std::uint64_t, kSlabPieces> page_offset{};  // within the page
   std::array<std::uint64_t, kSlabPieces> bytes{};
   std::size_t pieces = 0;
+};
+struct SlabPage : SlabRead {
+  std::vector<SlabRead> additional{};
 };
 // The most a page's read can take: a page's bytes, and 4 KiB before and
 // after for alignment. The node's slot size for a model with slabs.
@@ -85,7 +84,7 @@ inline constexpr std::uint64_t kSlabSlotBytes = kPagedExtent + (std::uint64_t{8}
 // `shard[e]`, `file[e]`, each `stored` bytes), its stride and the slab's
 // offset δ in its first page, a multiple of `alignment` (a power of two,
 // 16 to 4,096). Computes δ and the pages; refused if the groups are not
-// consecutive in each shard, change shard more than once, or a stride is
+// consecutive in each shard, or a stride is
 // below the stored bytes.
 struct SlabLayout {
   std::uint64_t stride = 0;  // uniform stride, or 0 when variable
@@ -248,6 +247,7 @@ class PagedWeights {
     std::uint64_t address = 0;
     std::uint32_t group = 0;
     std::uint32_t shard = 0;
+    std::vector<std::uint32_t> additional_shards{};
     bool host = false;
     WeightGroupKey group_key{};
     scheduler::PageSource source;
@@ -269,9 +269,8 @@ class PagedWeights {
   std::uint64_t slab_padding_ = 0;
 };
 
-// The artifact's content digest (D-138) as the catalog's content key takes
-// it: the bytes, not the stable ID, so extents of a replaced artifact's
-// earlier content never stand for its new content.
+// Bind content and index digests to the whole or rank-local representation.
+// A rank band and the corresponding whole tensor cannot share backing.
 std::array<std::uint8_t, 32> ArtifactKey(const artifact::Artifact& artifact);
 
 }  // namespace llmp::engine

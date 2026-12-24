@@ -29,6 +29,9 @@
 #include "cli/cli.h"
 #include "components/step.h"
 #include "dsv4_gguf_normalization_fixture.h"
+#include "engine/band_page.h"
+#include "engine/paged_node.h"
+#include "engine/paged_weights.h"
 #include "expected_error.h"
 #include "format/tensor_format.h"
 #include "image_family.h"
@@ -46,10 +49,12 @@
 #include "import/writer.h"
 #include "import_fixtures.h"
 #include "part_publication_fixture.h"
+#include "planner/cell_placement.h"
 #include "planner/partition.h"
 #include "qwen2_exl3_normalization_fixture.h"
 #include "qwen2_gguf_normalization_fixture.h"
 #include "qwen38_gguf_normalization_fixture.h"
+#include "runtime/cell_activation.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_settings.h"
 #include "spec/stage_recipe.h"
@@ -235,7 +240,7 @@ std::vector<std::byte> Gguf(const Checkpoint& s) {
   }
   file.resize((file.size() + 31) / 32 * 32);
   const auto begin = file.size();
-  base::Check(s.files[0].bytes < (1U << 20U), "test payload ceiling");
+  base::Check(s.files[0].bytes < (64U << 20U), "test payload ceiling");
   file.resize(begin + static_cast<std::size_t>(s.files[0].bytes));
   for (std::size_t i = begin; i < file.size(); ++i) file[i] = static_cast<std::byte>(i % 251);
   return file;
@@ -367,6 +372,35 @@ TEST_F(ImportWriterTest, MoEWithUnequalExternalEngramHeads) {
   planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
                              .links = {{0, 1, 25e9, 2e-6}}};
   auto options = Options();
+  {
+    auto whole = WriteArtifact(plan, options);
+    ASSERT_TRUE(whole) << whole.error().ToString();
+    auto opened = artifact::Artifact::Open(whole->path);
+    ASSERT_TRUE(opened) << opened.error().ToString();
+    ASSERT_EQ(opened->external_tables().size(), 1U);
+    const auto& ref = opened->external_tables().front();
+    ASSERT_EQ(ref.segments.size(), 2U);
+    EXPECT_EQ(ref.file_sha256, checkpoint.files[1].parsed.sha256);
+    EXPECT_EQ(ref.segments[1].first_row, 3U);
+    EXPECT_EQ(ref.segments[1].offsets, (std::vector<std::uint64_t>{0, 5}));
+    EXPECT_EQ(ref.rows, 8U);
+    auto model = planner::CellModelOf(*opened, plan.spec, 0, tensors);
+    ASSERT_TRUE(model);
+    auto tp = planner::ResolvePlacement(*model, topology, {.mode = "tp2"}, opened->index_digest());
+    ASSERT_TRUE(tp) << tp.error();
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      auto view = planner::ActivateCells(whole->path, *opened, *model, *tp, rank);
+      ASSERT_TRUE(view) << view.error();
+      const auto& local = view->external_tables().front();
+      ASSERT_EQ(local.segments.size(), 1U);
+      const auto& segment = ref.segments[rank];
+      EXPECT_EQ(local.segments.front(), segment);
+      EXPECT_EQ(local.rows, segment.valid_rows);
+      EXPECT_EQ(local.row_data_offset,
+                ref.row_data_offset + segment.first_row * ref.data_row_bytes);
+      EXPECT_EQ(local.scale_offset, ref.scale_offset + segment.first_row * ref.scale_row_bytes);
+    }
+  }
   options.topology = &topology;
   std::vector<WriteResult> results;
   options.results = &results;
@@ -409,17 +443,152 @@ TEST_F(ImportWriterTest, MoEWithUnequalExternalEngramHeads) {
     ASSERT_TRUE(opened) << opened.error().ToString();
     ASSERT_EQ(opened->external_tables().size(), 1U);
     auto& ref = opened->external_tables().front();
-    EXPECT_EQ(ref.head_count, 1U);
-    EXPECT_EQ(ref.first_head, rank);
-    EXPECT_EQ(ref.first_row, rank * 3);
+    ASSERT_EQ(ref.segments.size(), 1U);
+    EXPECT_EQ(ref.segments.front().sha256, ref.file_sha256);
+    EXPECT_EQ(ref.segments.front().head_count, 1U);
+    EXPECT_EQ(ref.segments.front().first_head, rank);
+    EXPECT_EQ(ref.segments.front().first_row, rank * 3);
     EXPECT_EQ(ref.rows, 5U);
-    EXPECT_EQ(ref.valid_rows, rank ? 5U : 3U);
-    EXPECT_EQ(ref.per_head_row_offsets, (std::vector<std::uint64_t>{0, rank ? 5U : 3U}));
+    EXPECT_EQ(ref.segments.front().valid_rows, rank ? 5U : 3U);
+    EXPECT_EQ(ref.segments.front().offsets, (std::vector<std::uint64_t>{0, rank ? 5U : 3U}));
     std::vector roots{options.store};
     auto verified =
         artifact::VerifyArtifactDeep(results[rank].path, {.external_table_roots = roots});
     ASSERT_TRUE(verified) << verified.error().ToString();
   }
+}
+TEST(BandPageTest, UnalignedFullPageFitsBoundedLandingSlots) {
+  constexpr auto page = artifact::kChunkBytes;
+  const artifact::BandRun run{256, 0, page, page, 0, page};
+  engine::BandPage band;
+  band.Append(std::span(&run, 1), 0, 0);
+  ASSERT_EQ(band.reads.size(), 2U);
+  std::uint64_t copied = 0;
+  for (const auto& read : band.reads) {
+    EXPECT_LE(read.read.length, page);
+    EXPECT_EQ(read.pieces[0].destination, copied);
+    EXPECT_EQ(read.read.offset + read.pieces[0].slot_offset, 256 + copied);
+    copied += read.pieces[0].length.value();
+  }
+  EXPECT_EQ(copied, page);
+}
+TEST_F(ImportWriterTest, CellsPruneAndDirectPublicationAgree) {
+  auto plan = Plan(true);
+  ASSERT_TRUE(plan);
+  auto whole = WriteArtifact(*plan, Options("flex"));
+  ASSERT_TRUE(whole) << whole.error().ToString();
+  auto original = artifact::Artifact::Open(whole->path);
+  ASSERT_TRUE(original);
+  ASSERT_FALSE(original->cells().empty());
+  ASSERT_TRUE(
+      std::ranges::any_of(original->cells(), [](const auto& cell) { return cell.band == 1; }));
+  planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                             .links = {{1, 0, 25e9, 2e-6}}};
+  auto options = Options("direct");
+  options.topology = &topology;
+  options.placement = "ep2";
+  options.rank = 1;
+  auto direct = WriteArtifact(*plan, options);
+  ASSERT_TRUE(direct) << direct.error().ToString();
+  options.store = dir_ / "offline";
+  auto offline = PruneArtifact(whole->path, options);
+  ASSERT_TRUE(offline) << offline.error().ToString();
+  EXPECT_EQ(offline->content, direct->content);
+  auto pruned = artifact::Artifact::Open(offline->path);
+  ASSERT_TRUE(pruned) << pruned.error().ToString();
+  EXPECT_EQ(original->index_digest(), pruned->index_digest());
+  ASSERT_TRUE(pruned->RequireCells(pruned->coverage()));
+  auto missing = pruned->RequireCells(original->coverage());
+  ASSERT_FALSE(missing);
+  auto absent = pruned->coverage().find('0');
+  EXPECT_TRUE(missing.error().contains(pruned->cells()[absent].Name()));
+  EXPECT_TRUE(missing.error().contains(pruned->shards()[absent].path));
+  for (std::size_t i = 0; i < pruned->cells().size(); ++i) {
+    const auto& path = pruned->shards()[i].path;
+    EXPECT_EQ(std::filesystem::exists(offline->path / path), pruned->Covered(i));
+    EXPECT_EQ(std::filesystem::exists(direct->path / path), pruned->Covered(i));
+  }
+  auto model = planner::ModelOf(plan->spec(), 0, plan->canonical().tensors);
+  ASSERT_TRUE(model);
+  auto assignment =
+      planner::ResolvePlacement(*model, topology, {.mode = "ep2"}, original->index_digest());
+  ASSERT_TRUE(assignment);
+  auto local = planner::ActivateCells(offline->path, *pruned, *model, *assignment, 1);
+  ASSERT_TRUE(local) << local.error();
+  auto wrong = planner::ActivateCells(offline->path, *pruned, *model, *assignment, 0);
+  ASSERT_FALSE(wrong);
+  EXPECT_TRUE(wrong.error().contains("missing cell"));
+  auto tp = planner::ResolvePlacement(*model, topology, {.mode = "tp2"}, original->index_digest());
+  ASSERT_TRUE(tp);
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    auto view = planner::ActivateCells(whole->path, *original, *model, *tp, rank);
+    ASSERT_TRUE(view) << view.error();
+    for (const auto& cell : view->cells())
+      if (cell.band) EXPECT_EQ(view->Selected(cell.shards.front()), *cell.band == rank);
+  }
+  auto reversed = *assignment;
+  std::ranges::reverse(reversed.stages.front());
+  for (auto& layer : reversed.per_layer)
+    for (auto& component : layer) std::ranges::reverse(component.devices);
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    auto ep = planner::ActivateCells(whole->path, *original, *model, reversed, rank);
+    ASSERT_TRUE(ep) << ep.error();
+    for (const auto& a : ep->expert_arrays()) EXPECT_EQ(a.first_expert, rank * a.count);
+  }
+  auto replicated = *tp;
+  for (auto& layer : replicated.per_layer)
+    for (auto& component : layer) {
+      component.option = planner::kWhole;
+      component.split = components::SplitKind::kNone;
+    }
+  auto full = planner::ActivateCells(whole->path, *original, *model, replicated, 1);
+  ASSERT_TRUE(full) << full.error();
+  for (const auto& cell : full->cells())
+    if (cell.expert_half) EXPECT_TRUE(full->Selected(cell.shards.front()));
+  for (const std::string mode : {"tp2", "pp2", "hybrid"}) {
+    SCOPED_TRACE(mode);
+    auto resolved =
+        planner::ResolvePlacement(*model, topology, {.mode = mode}, original->index_digest());
+    ASSERT_TRUE(resolved) << resolved.error();
+    options.placement = mode;
+    options.store = dir_ / mode;
+    options.rank.reset();
+    std::vector<WriteResult> results;
+    options.results = &results;
+    auto subset = WriteArtifact(*plan, options);
+    ASSERT_TRUE(subset) << subset.error().ToString();
+    ASSERT_EQ(results.size(), 2U);
+    std::vector<artifact::ArtifactPartition> activated;
+    for (std::uint32_t rank = 0; rank < 2; ++rank) {
+      auto installed = artifact::Artifact::Open(results[rank].path);
+      ASSERT_TRUE(installed) << installed.error().ToString();
+      EXPECT_EQ(installed->index_digest(), original->index_digest());
+      auto view = planner::ActivateCells(results[rank].path, *installed, *model, *resolved, rank);
+      ASSERT_TRUE(view) << view.error();
+      ASSERT_TRUE(view->partition());
+      activated.push_back(*view->partition());
+      for (const auto& a : view->expert_arrays()) {
+        if (!view->Selected(view->groups()[a.first_group].shard)) continue;
+        if (mode == "tp2") {
+          ASSERT_TRUE(a.slice);
+          EXPECT_EQ(a.slice->band, rank);
+          EXPECT_TRUE(view->BandRuns(a.first_group).empty());
+        } else if (mode == "pp2") {
+          EXPECT_FALSE(a.slice);
+          EXPECT_FALSE(view->BandRuns(a.first_group).empty());
+        }
+      }
+    }
+    EXPECT_TRUE(artifact::CheckPairAgreement(activated[0], activated[1]));
+    auto changed = original->index_digest();
+    changed[0] ^= 1;
+    auto mismatch = planner::ResolvePlacement(*model, topology, {.mode = mode}, changed);
+    ASSERT_TRUE(mismatch);
+    activated[1].assignment_sha256 = base::ToHex(*mismatch->placement_sha256);
+    EXPECT_FALSE(artifact::CheckPairAgreement(activated[0], activated[1]));
+  }
+  auto verified = artifact::VerifyArtifactDeep(offline->path);
+  ASSERT_TRUE(verified) << verified.error().ToString();
 }
 TEST_F(ImportWriterTest, RankArtifactsAreIndependentlyVerifiable) {
   auto plan = Plan(true);
@@ -904,7 +1073,10 @@ TEST_F(ImportWriterTest, ADeclaredSourceRelayoutPublishesTheTransposedF32Table) 
     EXPECT_EQ(published->format, out->format);
     std::string bytes;
     {
-      std::ifstream in(written->path / "data/00000.safetensors", std::ios::binary);
+      auto resource = opened->FindResource("blk.0.attn_output.weight");
+      ASSERT_TRUE(resource);
+      const auto& group = opened->groups()[opened->resources()[*resource].group];
+      std::ifstream in(written->path / opened->shards()[group.shard].path, std::ios::binary);
       bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     // out[c * 8 + r] = source (r, c), or (7 - r, c), each widened exactly.
@@ -1350,6 +1522,203 @@ TEST_F(ImportWriterTest, ConvertedNormReceiptsPreserveSourceBytesAndStoredSpec) 
   EXPECT_EQ(artifact->sources()[0].bytes.value(), plan->source().files[0].bytes);
 }
 
+// Replay the exact aligned reads and rectangular copies against the
+// independent source bytes, including the final partial page.
+void ReadPlaced(const artifact::Artifact& artifact, const std::filesystem::path& path,
+                const artifact::Placement& place, std::span<std::byte> result) {
+  const auto& group = artifact.groups()[place.group];
+  auto runs = artifact.BandRuns(place.group);
+  if (runs.empty()) {
+    const auto& shard = artifact.shards()[group.shard];
+    auto file = OpenCheckpointFile(path / shard.path, 0);
+    ASSERT_TRUE(file);
+    ASSERT_TRUE(ReadExactly(file->fd.get(),
+                            shard.data_offset.value() + group.offset.value() + place.offset.value(),
+                            result, 0));
+    return;
+  }
+  std::vector<std::byte> whole(group.stored.value());
+  for (std::uint64_t offset = 0; offset < whole.size(); offset += artifact::kChunkBytes) {
+    engine::BandPage page;
+    page.Append(runs, 0, offset);
+    for (std::size_t i = 0; i < page.reads.size(); ++i) {
+      auto file = OpenCheckpointFile(path / artifact.shards()[page.shards[i]].path, 0);
+      ASSERT_TRUE(file);
+      const auto& read = page.reads[i];
+      std::vector<std::byte> data(read.read.length);
+      ASSERT_TRUE(ReadExactly(file->fd.get(), read.read.offset, data, 0));
+      for (std::size_t j = 0; j < read.piece_count; ++j) {
+        const auto& piece = read.pieces.at(j);
+        if (piece.zero) {
+          std::memset(whole.data() + piece.destination, 0, piece.length.value());
+          continue;
+        }
+        const auto width = piece.width ? piece.width : piece.length.value();
+        for (std::uint64_t row = 0; row < (piece.height ? piece.height : 1); ++row) {
+          const auto to = piece.destination + row * piece.dst_pitch;
+          const auto from = piece.slot_offset + row * piece.src_pitch;
+          ASSERT_LE(from + width, data.size());
+          ASSERT_LE(to + width, whole.size());
+          std::memcpy(whole.data() + to, data.data() + from, width);
+        }
+      }
+    }
+  }
+  ASSERT_LE(place.offset.value() + result.size(), whole.size());
+  std::memcpy(result.data(), whole.data() + place.offset.value(), result.size());
+}
+TEST_F(ImportWriterTest, PairedTargetAndDrafterUseIndependentCellViews) {
+  auto target = Plan(true);
+  ASSERT_TRUE(target);
+  auto published = WriteArtifact(*target, Options("target"));
+  ASSERT_TRUE(published);
+  auto draft = Plan();
+  ASSERT_TRUE(draft);
+  auto auxiliary = WriteArtifact(*draft, Options("draft"));
+  ASSERT_TRUE(auxiliary);
+  auto a = artifact::Artifact::Open(published->path);
+  auto b = artifact::Artifact::Open(auxiliary->path);
+  ASSERT_TRUE(a && b);
+  auto first = std::make_shared<const artifact::Artifact>(std::move(*a));
+  auto second = std::make_shared<const artifact::Artifact>(std::move(*b));
+  auto composed = target->spec();
+  auto& stage = composed.stages.emplace_back(draft->spec().stages.front());
+  stage.name = "draft";
+  stage.role = spec::StageRole::kDrafter;
+  stage.artifact = 1;
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    runtime::CellStage main{first, published->path, &target->spec(), &target->canonical()};
+    runtime::CellStage extra{second, auxiliary->path, &composed, &draft->canonical()};
+    auto ok = runtime::ActivateStages(main, extra, "tp2", true, rank);
+    ASSERT_TRUE(ok) << ok.error();
+    ASSERT_TRUE(main.view->partition() && extra.view->partition());
+    EXPECT_EQ(main.view->partition()->rank, rank);
+    EXPECT_EQ(extra.view->partition()->rank, rank);
+    EXPECT_FALSE(first->partition());
+    EXPECT_FALSE(second->partition());
+    runtime::CellStage fresh{first, published->path, &target->spec(), &target->canonical()};
+    EXPECT_FALSE(runtime::ActivateStages(fresh, extra, "tp2", true, 1 - rank));
+  }
+}
+TEST_F(ImportWriterTest, TailOnlyQ4PageReservesAndZeroesRecycledBacking) {
+  auto tiny = Tiny();
+  Value(tiny, "gemma2.embedding_length", std::int64_t{32});
+  tiny.files.front().bytes = 0;
+  for (auto& t : tiny.tensors) {
+    if (t.name == "token_embd.weight") {
+      t.dims = {32, 233016};
+      t.format.encoding = Encoding::kQ4_0;
+      t.format.layout = format::Layout::kGgmlBlocks;
+    } else if (t.name.ends_with("attn_output.weight") || t.name.ends_with("ffn_down.weight")) {
+      t.dims[1] = 32;
+    } else
+      t.dims[0] = 32;
+    t.format.shape = *format::ShapeOf(t.dims);
+    t.extent.offset = (tiny.files.front().bytes + 31) / 32 * 32;
+    t.extent.bytes = (*format::PartsOf(t.format))[0].bytes;
+    tiny.files.front().bytes = t.extent.offset + t.extent.bytes;
+  }
+  Write(dir_ / "source/model.gguf", Gguf(tiny));
+  auto input = ReadGguf(dir_ / "source/model.gguf");
+  ASSERT_TRUE(input) << input.error().ToString();
+  auto plan = Normalize(std::move(*input), kFunded);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto result = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(result) << result.error().ToString();
+  auto whole = artifact::Artifact::Open(result->path);
+  ASSERT_TRUE(whole);
+  artifact::ArtifactPartition part;
+  part.base_model_id = whole->id();
+  part.rank = 1;
+  part.world_size = 2;
+  engine::PagedWeights weights;
+  auto opened = weights.Open(
+      result->path, {.expected_id = whole->id(),
+                     .selected = std::string(whole->coverage()),
+                     .activation = part,
+                     .local_slices = {{"token_embd.weight", {.dim = 1, .band = 1, .bands = 2}}}});
+  ASSERT_TRUE(opened) << opened.error();
+  const auto& a = weights.artifact();
+  auto idx = a.FindResource("token_embd.weight");
+  ASSERT_TRUE(idx);
+  const auto& r = a.resources()[*idx];
+  constexpr auto page = artifact::kChunkBytes;
+  ASSERT_LT(r.bytes.value(), page);
+  ASSERT_GT(r.readable.value(), page);
+  engine::PagedNode node({.slots = 2, .slot_bytes = page});
+  ASSERT_TRUE(node.Open());
+  std::vector<engine::GroupPlace> places(a.groups().size(), engine::GroupPlace::kNone);
+  places[r.group] = engine::GroupPlace::kDevice;
+  auto reserved = weights.Reserve(node, places, {});
+  ASSERT_TRUE(reserved) << reserved.error();
+  std::vector<std::byte> backing(2 * page, std::byte{0xa5});
+  for (auto offset : {std::uint64_t{0}, page}) {
+    engine::BandPage band;
+    band.Append(a.BandRuns(r.group), 0, offset);
+    scheduler::PageSource source{};
+    std::uint32_t shard = 0;
+    std::vector<std::uint32_t> extra;
+    ASSERT_TRUE(band.Seal(source, shard, extra));
+    EXPECT_EQ(source.zero, offset == page);
+    if (source.zero) std::memset(backing.data() + source.destination, 0, source.read.length);
+    for (const auto& read : band.reads)
+      for (std::size_t j = 0; j < read.piece_count; ++j) {
+        const auto& piece = read.pieces[j];
+        if (piece.zero) std::memset(backing.data() + piece.destination, 0, piece.length.value());
+      }
+  }
+  EXPECT_TRUE(std::ranges::all_of(
+      std::span(backing).subspan(r.bytes.value(), r.readable.value() - r.bytes.value()),
+      [](auto b) { return b == std::byte{}; }));
+  EXPECT_TRUE(weights.Release(node.memory()));
+  EXPECT_TRUE(node.TearDown({}));
+}
+TEST_F(ImportWriterTest, UntiedHeadRankOneLogits) {
+  auto tiny = Tiny(false, true);
+  auto bytes = Gguf(tiny);
+  auto offset =
+      bytes.size() - tiny.files[0].bytes + std::ranges::find_if(tiny.tensors, [](const auto& t) {
+                                             return t.name == "output.weight";
+                                           })->extent.offset;
+  for (unsigned i = 0; i < 80; ++i) {
+    float value = static_cast<float>(i);
+    std::memcpy(bytes.data() + offset + 4 * i, &value, 4);
+  }
+  Write(dir_ / "source/model.gguf", bytes);
+  auto input = ReadGguf(dir_ / "source/model.gguf");
+  ASSERT_TRUE(input);
+  auto plan = Normalize(std::move(*input), kFunded);
+  ASSERT_TRUE(plan);
+  auto result = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(result) << result.error().ToString();
+  auto whole = artifact::Artifact::Open(result->path);
+  ASSERT_TRUE(whole);
+  auto model = planner::ModelOf(plan->spec(), 0, plan->canonical().tensors);
+  ASSERT_TRUE(model);
+  planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                             .links = {{1, 0, 25e9, 2e-6}},
+                             .prefer_columns = true};
+  auto tp = planner::ResolvePlacement(*model, topology, {.mode = "tp2"}, whole->index_digest());
+  ASSERT_TRUE(tp) << tp.error();
+  auto view = planner::ActivateCells(result->path, *whole, *model, *tp, 1);
+  ASSERT_TRUE(view) << view.error();
+  auto index = view->FindResource("output.weight");
+  ASSERT_TRUE(index);
+  ASSERT_TRUE(view->resources()[*index].slice);
+  ASSERT_EQ(view->resources()[*index].slice->dim, 1U);
+  std::array<float, 80> global{};
+  std::array<float, 40> local{};
+  ReadPlaced(*whole, result->path, *whole->ResourcePlacement(*index),
+             std::as_writable_bytes(std::span(global)));
+  ReadPlaced(*view, result->path, *view->ResourcePlacement(*index),
+             std::as_writable_bytes(std::span(local)));
+  auto logit = [](auto& weights, unsigned row) {
+    float sum = 0;
+    for (unsigned i = 0; i < 8; ++i) sum += weights[row * 8 + i] * static_cast<float>(i + 1);
+    return sum;
+  };
+  for (unsigned i = 0; i < 5; ++i) EXPECT_EQ(logit(local, i), logit(global, i + 5));
+}
 TEST_F(ImportWriterTest, DeterministicPublicationAndEveryPayloadByte) {
   for (const bool moe : {false, true}) {
     auto plan = Plan(moe);
@@ -1378,14 +1747,8 @@ TEST_F(ImportWriterTest, DeterministicPublicationAndEveryPayloadByte) {
       const auto i = static_cast<std::size_t>(tensor - tensors.begin());
       std::vector<std::byte> expected(static_cast<std::size_t>(place.bytes.value()));
       ASSERT_TRUE(plan->source().Read(plan->routes()[i].extent, source_delta, expected));
-      const auto& group = artifact->groups()[place.group];
-      const auto& shard = artifact->shards()[group.shard];
-      auto file = OpenCheckpointFile(first->path / shard.path, 0);
-      ASSERT_TRUE(file);
       std::vector<std::byte> actual(expected.size());
-      ASSERT_TRUE(ReadExactly(
-          file->fd.get(), shard.data_offset.value() + group.offset.value() + place.offset.value(),
-          actual, 0));
+      ASSERT_NO_FATAL_FAILURE(ReadPlaced(*artifact, first->path, place, actual));
       EXPECT_EQ(expected, actual);
       verified += actual.size();
     };
@@ -1984,18 +2347,20 @@ class ImportPartWriterTest : public ImportWriterTest {
   // `poison`: an undefined block scale (format::ScaleCode) written into
   // one scale byte of every source part of that encoding.
   std::expected<PartCase, Error> Parts(
-      std::optional<std::pair<Encoding, std::uint8_t>> poison = std::nullopt) {
+      std::optional<std::pair<Encoding, std::uint8_t>> poison = std::nullopt,
+      std::optional<Encoding> expert = {}) {
+    const std::int64_t width = expert ? 256 : 32;
     auto tiny = TinyGemma4(true);
     auto old_tensors = std::move(tiny.tensors);
     tiny.tensors.clear();
     tiny.files[0].bytes = 0;
     for (const auto key : {"embedding_length", "expert_feed_forward_length"})
-      Value(tiny, "gemma4." + std::string(key), std::int64_t{32});
-    Value(tiny, "gemma4.feed_forward_length", std::int64_t{64});
+      Value(tiny, "gemma4." + std::string(key), width);
+    Value(tiny, "gemma4.feed_forward_length", width * 2);
     for (const auto key :
          {"attention.key_length", "attention.value_length", "attention.key_length_swa",
           "attention.value_length_swa", "rope.dimension_count", "rope.dimension_count_swa"})
-      Value(tiny, "gemma4." + std::string(key), std::int64_t{16});
+      Value(tiny, "gemma4." + std::string(key), width / 2);
     for (const auto& old : old_tensors) {
       auto dims = old.dims;
       for (std::size_t d = 0; d < dims.size(); ++d) {
@@ -2004,13 +2369,13 @@ class ImportPartWriterTest : public ImportWriterTest {
                                   old.name.ends_with("ffn_down_exps.scale");
         if (expert_count) continue;
         if (dims[d] == 8)
-          dims[d] = 32;
+          dims[d] = static_cast<std::uint64_t>(width);
         else if (dims[d] == 16)
-          dims[d] = 64;
+          dims[d] = static_cast<std::uint64_t>(width * 2);
         else if (dims[d] == 4)
-          dims[d] = 16;
+          dims[d] = static_cast<std::uint64_t>(width / 2);
         else if (old.name == "rope_freqs.weight")
-          dims[d] = 8;
+          dims[d] = static_cast<std::uint64_t>(width / 4);
       }
       auto format = old.format;
       format.shape = *format::ShapeOf(dims);
@@ -2076,35 +2441,38 @@ class ImportPartWriterTest : public ImportWriterTest {
     auto logical = normalized->canonical().tensors;
     // A genuine GDN fragment governs the permutation receipt. The surrounding
     // Gemma-style expert fixture still exercises stacking/gather/scatter paths.
-    spec::ComponentRef gdn{.kind = "attention.gdn",
-                           .version = 1,
-                           .params = {{"a_log", true},
-                                      {"conv", std::int64_t{2}},
-                                      {"eps", 1e-6},
-                                      {"head_dim", std::int64_t{8}},
-                                      {"k_heads", std::int64_t{2}},
-                                      {"v_heads", std::int64_t{4}}}};
-    const auto add_gdn = [&](std::string role, std::initializer_list<std::uint64_t> shape) {
-      const auto name = "gdn." + role;
-      logical.push_back(
-          {.name = name,
-           .format = {.encoding = Encoding::kF32,
-                      .shape = *format::ShapeOf(std::span(shape.begin(), shape.size()))}});
-      gdn.weights.push_back({.role = std::move(role), .tensor = name});
-    };
-    add_gdn("qkv", {32, 64});
-    add_gdn("gate", {32, 32});
-    add_gdn("alpha", {32, 4});
-    add_gdn("beta", {32, 4});
-    add_gdn("a", {4});
-    add_gdn("dt_bias", {4});
-    add_gdn("conv", {2, 64});
-    add_gdn("norm", {8});
-    add_gdn("output", {32, 32});
-    spec.stages[0].layers[0].components.push_back(std::move(gdn));
-    const auto query = std::ranges::find(logical, "gdn.gate", &spec::SourceTensor::name);
-    if (query == logical.end()) return std::unexpected(Error{.reason = "missing fixture query"});
-    std::rotate(logical.begin(), query, query + 1);
+    if (!expert) {
+      spec::ComponentRef gdn{.kind = "attention.gdn",
+                             .version = 1,
+                             .params = {{"a_log", true},
+                                        {"conv", std::int64_t{2}},
+                                        {"eps", 1e-6},
+                                        {"head_dim", std::int64_t{8}},
+                                        {"k_heads", std::int64_t{2}},
+                                        {"v_heads", std::int64_t{4}}}};
+      const auto add_gdn = [&](std::string role, std::initializer_list<std::uint64_t> shape) {
+        const auto name = "gdn." + role;
+        logical.push_back(
+            {.name = name,
+             .format = {.encoding = Encoding::kF32,
+                        .shape = *format::ShapeOf(std::span(shape.begin(), shape.size()))}});
+        gdn.weights.push_back({.role = std::move(role), .tensor = name});
+      };
+      add_gdn("qkv", {32, 64});
+      add_gdn("gate", {32, 32});
+      add_gdn("alpha", {32, 4});
+      add_gdn("beta", {32, 4});
+      add_gdn("a", {4});
+      add_gdn("dt_bias", {4});
+      add_gdn("conv", {2, 64});
+      add_gdn("norm", {8});
+      add_gdn("output", {32, 32});
+      spec.stages[0].layers[0].components.push_back(std::move(gdn));
+      const auto query = std::ranges::find(logical, "gdn.gate", &spec::SourceTensor::name);
+      if (query == logical.end()) return std::unexpected(Error{.reason = "missing fixture query"});
+      std::rotate(logical.begin(), query, query + 1);
+    } else
+      folds.clear();
     for (const auto& old : logical) {
       auto format = old.format;
       const bool permute = old.name.starts_with("gdn.") && old.name != "gdn.norm";
@@ -2120,7 +2488,23 @@ class ImportPartWriterTest : public ImportWriterTest {
       if (quant_experts || quant_dense) {
         format.encoding = Encoding::kNvfp4;
         format.layout = format::Layout::kSplit;
-        format.params = {.tensor_scale = quant_dense};
+        format.params = {.tensor_scale = quant_dense || expert.has_value()};
+        if (quant_experts && expert) format.stacked = 2;
+        if (quant_experts && expert == Encoding::kFitqTrellis) {
+          format.encoding = *expert;
+          format.layout = format::Layout::kFitqTiles;
+          format.params = {.fitq_code = format::FitqCode::kFq4p5,
+                           .fitq_scale = format::AffineScale::kF32,
+                           .rot_in = 128,
+                           .rot_out = 128,
+                           .unit_bits = 0x3DFCE181U,
+                           .fitq_input_major = true};
+        }
+        if (quant_experts && expert == Encoding::kExl3Trellis) {
+          format.encoding = *expert;
+          format.layout = format::Layout::kExl3Tiles;
+          format.params = {.k_bits = 4, .codebook = format::Codebook::k3Inst};
+        }
       }
       if (quant_mx) {
         format.encoding = Encoding::kMxfp8;
@@ -2151,7 +2535,7 @@ class ImportPartWriterTest : public ImportWriterTest {
                                         ? PartAssemblyKind::kSharedTensorScale
                                         : PartAssemblyKind::kCopy};
         auto& wanted = expected[name];
-        if (quant_experts) {
+        if (quant_experts && !expert) {
           member.kind = PartAssemblyKind::kMatrices;
           auto slice = format;
           slice.shape.rank = 2;
@@ -2223,7 +2607,7 @@ class ImportPartWriterTest : public ImportWriterTest {
       component.weights = std::move(weights);
     };
     for (auto& stage : spec.stages) {
-      stage.folds.push_back("gdn.value_heads_tiled");
+      if (!expert) stage.folds.push_back("gdn.value_heads_tiled");
       if (stage.embedding) rebind(*stage.embedding);
       if (stage.stream.mixing) rebind(*stage.stream.mixing);
       for (auto& side : stage.side) rebind(side.source);
@@ -2264,6 +2648,55 @@ class ImportPartWriterTest : public ImportWriterTest {
   }
 };
 
+TEST_F(ImportPartWriterTest, ExpertBandsReplicateSmallPartsAndPruneHalf) {
+  for (auto encoding : {Encoding::kNvfp4, Encoding::kExl3Trellis, Encoding::kFitqTrellis}) {
+    SCOPED_TRACE(static_cast<int>(encoding));
+    auto fixture = Parts({}, encoding);
+    ASSERT_TRUE(fixture) << fixture.error().ToString();
+    auto result = WriteArtifact(fixture->plan, Options());
+    ASSERT_TRUE(result) << result.error().ToString();
+    auto opened = artifact::Artifact::Open(result->path);
+    ASSERT_TRUE(opened) << opened.error().ToString();
+    bool replicated = false;
+    for (std::uint32_t i = 0; i < opened->expert_arrays().size(); ++i) {
+      const auto& a = opened->expert_arrays()[i];
+      if (a.format->encoding != encoding) continue;
+      replicated |=
+          a.part == format::PartRole::kTensorScale || a.part == format::PartRole::kInputSigns;
+      for (unsigned e = 0; e < a.count; ++e) {
+        auto place = opened->SlicePlacement(i, e);
+        ASSERT_TRUE(place);
+        ASSERT_FALSE(opened->BandRuns(place->group).empty()) << a.name;
+        std::vector<std::byte> actual(a.slice_bytes.value());
+        ReadPlaced(*opened, result->path, *place, actual);
+        EXPECT_TRUE(std::ranges::equal(
+            actual,
+            std::span(fixture->expected.at(a.name)).subspan(e * actual.size(), actual.size())));
+      }
+    }
+    EXPECT_TRUE(replicated);
+    planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                               .links = {{1, 0, 25e9, 2e-6}}};
+    auto options = Options("pruned");
+    options.topology = &topology;
+    options.rank = 1;
+    options.placement = "tp2";
+    auto subset = PruneArtifact(result->path, options);
+    ASSERT_TRUE(subset) << subset.error().ToString();
+    auto local = artifact::Artifact::Open(subset->path);
+    ASSERT_TRUE(local);
+    std::uint64_t all = 0, kept = 0;
+    for (std::size_t i = 0; i < local->cells().size(); ++i) {
+      const auto& cell = local->cells()[i];
+      if (!cell.expert_half || cell.layer != 0) continue;
+      auto bytes = local->shards()[i].data_bytes.value();
+      all += bytes;
+      if (local->Covered(i)) kept += bytes;
+    }
+    EXPECT_GT(all, 0U);
+    EXPECT_EQ(kept * 2, all);
+  }
+}
 TEST_F(ImportPartWriterTest, PermutationMultipartAndWholeExpertScatterAreExact) {
   auto fixture = Parts();
   ASSERT_TRUE(fixture) << test_support::Failed(fixture, &Error::ToString).value_or("");
@@ -2283,14 +2716,8 @@ TEST_F(ImportPartWriterTest, PermutationMultipartAndWholeExpertScatterAreExact) 
   std::size_t total = 0;
   const auto compare = [&](std::string_view name, std::uint64_t offset,
                            const artifact::Placement& place) {
-    const auto& group = opened->groups()[place.group];
-    const auto& shard = opened->shards()[group.shard];
-    auto file = OpenCheckpointFile(result->path / shard.path, 0);
-    ASSERT_TRUE(file);
     std::vector<std::byte> actual(static_cast<std::size_t>(place.bytes.value()));
-    ASSERT_TRUE(ReadExactly(file->fd.get(),
-                            shard.data_offset.value() + group.offset.value() + place.offset.value(),
-                            actual, 0));
+    ASSERT_NO_FATAL_FAILURE(ReadPlaced(*opened, result->path, place, actual));
     const auto& expected = fixture->expected.at(std::string(name));
     ASSERT_LE(offset + actual.size(), expected.size());
     EXPECT_TRUE(std::ranges::equal(
@@ -3601,7 +4028,8 @@ TEST_F(ImportWriterTest, PublishedFileAndChunkDigestsAreThoseOfTheWrittenBytes) 
     ASSERT_TRUE(plan);
     auto written = WriteArtifact(*plan, Options(moe ? "moe" : "dense"));
     ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
-    auto opened = artifact::Artifact::Open(written->path, {.expected_id = written->id});
+    auto opened =
+        artifact::Artifact::Open(written->path, {.expected_id = written->id, .physical = true});
     ASSERT_TRUE(opened);
     const auto read = [](const std::filesystem::path& path) {
       std::ifstream file(path, std::ios::binary);

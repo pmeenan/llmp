@@ -207,6 +207,7 @@ format::TensorFormat Local(format::TensorFormat f, std::uint8_t dim, std::uint32
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
 // designated-initializer expressions below.
 struct WeightUse {
+  std::uint64_t side_cut = 0;
   std::string name{};
   std::uint16_t role = 0;
   format::TensorFormat format{};
@@ -268,7 +269,11 @@ std::expected<Info, std::string> InfoOf(const StageModel& m, const Instance& in,
     auto bytes = FormatBytes(t.format);
     if (!bytes) return std::unexpected(bytes.error());
     info.shapes[r.role] = t.format.shape;
-    info.weights.push_back({.name = t.name, .role = r.role, .format = t.format, .bytes = *bytes});
+    info.weights.push_back({.side_cut = t.side_cut,
+                            .name = t.name,
+                            .role = r.role,
+                            .format = t.format,
+                            .bytes = *bytes});
   }
   if (in.def->side_source) {
     if (!in.def->row_local) return Refused("a side source must be row-local for partitioning");
@@ -329,15 +334,19 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     const auto offsets = params.Ints("offsets");
     const auto vocab = params.Ints("vocab");
     const auto* table = WeightOf(info, 0);
-    if (!table || offsets.empty() || offsets.size() != vocab.size() || offsets.size() % g)
-      return false;
-    const auto rows = table->format.shape.ne[1] / g;
-    for (std::size_t h = 0; h < offsets.size(); ++h) {
-      auto rank = h / (offsets.size() / g);
-      if (static_cast<std::uint64_t>(offsets[h]) < rank * rows ||
-          static_cast<std::uint64_t>(offsets[h]) + static_cast<std::uint64_t>(vocab[h]) >
-              (rank + 1) * rows)
+    if (table && table->side_cut) {
+      if (g != 2 || table->side_cut >= table->format.shape.ne[1]) return false;
+    } else {
+      if (!table || offsets.empty() || offsets.size() != vocab.size() || offsets.size() % g)
         return false;
+      const auto rows = table->format.shape.ne[1] / g;
+      for (std::size_t h = 0; h < offsets.size(); ++h) {
+        auto rank = h / (offsets.size() / g);
+        if (static_cast<std::uint64_t>(offsets[h]) < rank * rows ||
+            static_cast<std::uint64_t>(offsets[h]) + static_cast<std::uint64_t>(vocab[h]) >
+                (rank + 1) * rows)
+          return false;
+      }
     }
   }
   for (const WeightUse& w : info.weights) {
@@ -349,6 +358,7 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     if (rs.dim == kReplicatedRoleDim) continue;
     const WeightUse* w = WeightOf(info, rs.role);
     if (w == nullptr) continue;
+    if (w->side_cut && rs.dim == 1 && g == 2) continue;
     if (rs.dim >= format::kMaxDims || w->format.shape.ne.at(rs.dim) % g != 0) return false;
     auto f = w->format;
     if (rs.stacked > 1) {
@@ -388,7 +398,10 @@ bool Hold(const Info& info, const SplitOption* o, std::uint32_t g, std::uint32_t
       held.push_back({.name = w.name, .bytes = w.bytes});
       continue;
     }
-    const auto bytes = FormatBytes(Local(w.format, *dim, g));
+    auto local = w.side_cut ? w.format : Local(w.format, *dim, g);
+    if (w.side_cut && *dim == 1)
+      local.shape.ne[1] = rank ? w.format.shape.ne[1] - w.side_cut : w.side_cut;
+    const auto bytes = FormatBytes(local);
     if (!bytes) return false;
     held.push_back({.name = w.name, .dim = *dim, .parts = g, .part = rank, .bytes = *bytes});
   }
@@ -631,6 +644,8 @@ ComponentPlacement PlacementOf(const Info& info, std::uint8_t choice, const Net&
       .devices = {}};
   if (choice != kWhole) {
     const auto& option = info.in->def->splits[choice];
+    if (option.kind == SplitKind::kHeads && WeightOf(info, 0))
+      p.side_cut = WeightOf(info, 0)->side_cut;
     if (!option.state.empty())
       for (auto rs : option.weights)
         if (rs.stacked > 1 && WeightOf(info, rs.role)) p.state_bands = rs.stacked;
@@ -977,7 +992,8 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
                                                     const Infos& infos,
                                                     std::span<const std::size_t> group,
                                                     std::uint32_t begin, std::uint32_t end,
-                                                    std::uint64_t& work) {
+                                                    std::uint64_t& work,
+                                                    const PlacementSpec* spec = nullptr) {
   RangeChoice best;
   std::set<std::size_t> layers;
   for (auto layer = begin; layer < end; ++layer) {
@@ -1018,6 +1034,30 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
     if (net.Execution() || choices.empty() || !layers.contains(id)) {
       auto pos = info.in->def->side_source ? choices.end() : choices.begin();
       choices.insert(pos, {kWhole, ComponentCost(net, workload, info, kWhole, group)});
+    }
+    if (spec) {
+      std::optional<std::uint8_t> pin;
+      for (const auto& p : spec->pins) {
+        if (!layers.contains(id) || p.kind != info.in->def->kind || info.in->layer < p.begin ||
+            info.in->layer >= p.end)
+          continue;
+        if (pin && *pin != p.option) return Refused("conflicting placement pins");
+        pin = p.option;
+      }
+      if (pin) {
+        if (*pin == kWhole)
+          choices = {{kWhole, ComponentCost(net, workload, info, kWhole, group)}};
+        else
+          std::erase_if(choices, [&](const auto& c) { return c.first != *pin; });
+        if (choices.empty()) return Refused("infeasible placement pin");
+      } else if (spec->mode == "tp2" || spec->mode == "ep2") {
+        const auto wanted = spec->mode == "tp2" ? SplitKind::kColumns : SplitKind::kExperts;
+        const auto matches = [&](const auto& c) {
+          return c.first != kWhole && info.in->def->splits[c.first].kind == wanted;
+        };
+        if (std::ranges::any_of(choices, matches))
+          std::erase_if(choices, [&](const auto& c) { return !matches(c); });
+      }
     }
     std::ranges::stable_sort(choices, {}, &std::pair<std::uint8_t, double>::second);
     const bool independent =
@@ -1110,6 +1150,7 @@ std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Worklo
 base::Sha256Digest PartitionDigest(const Assignment& a, std::uint32_t device_id) {
   base::Sha256 h;
   h.Update("llmp.partition.v1");
+  if (a.placement_sha256) h.Update(base::ToHex(*a.placement_sha256));
   auto put = [&](std::uint64_t x) { h.Update(std::format("{}/", x)); };
   auto ids = [&](const auto& v) {
     put(v.size());
@@ -1126,6 +1167,10 @@ base::Sha256Digest PartitionDigest(const Assignment& a, std::uint32_t device_id)
     put(p.option);
     put(p.state_first);
     put(p.side_heads);
+    if (p.side_cut) {
+      h.Update("cut/");
+      put(p.side_cut);
+    }
     put(p.state_bands);
     ids(p.devices);
     if (p.def) {
@@ -1315,10 +1360,11 @@ Traffic ModelTraffic(const StageModel& model, const Assignment& a, std::uint32_t
   return t;
 }
 
-std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
-                                                      const Topology& topology,
-                                                      const Workload& workload,
-                                                      const Pipeline& pipeline) {
+static std::expected<Assignment, std::string> PlanPipeline(const StageModel& model,
+                                                           const Topology& topology,
+                                                           const Workload& workload,
+                                                           const Pipeline& pipeline,
+                                                           const PlacementSpec* spec) {
   if (auto v = Validate(topology); !v) return std::unexpected(v.error());
   if (!std::isfinite(workload.decode_share) || workload.decode_share < 0.0 ||
       workload.decode_share > 1.0) {
@@ -1359,7 +1405,7 @@ std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
   for (std::size_t s = 0; s < stages; ++s) {
     const auto begin = pipeline.first_layer[s];
     const auto end = s + 1 < stages ? pipeline.first_layer[s + 1] : layers;
-    auto range = ChooseRange(net, workload, *infos, groups[s], begin, end, work);
+    auto range = ChooseRange(net, workload, *infos, groups[s], begin, end, work, spec);
     if (!range) return std::unexpected(range.error());
     if (!std::isfinite(range->cost)) return Refused("no component choices fit the devices' memory");
     for (auto layer = begin; layer < end; ++layer) {
@@ -1702,6 +1748,60 @@ class Search {
 
 }  // namespace
 
+std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
+                                                      const Topology& topology,
+                                                      const Workload& workload,
+                                                      const Pipeline& pipeline) {
+  return PlanPipeline(model, topology, workload, pipeline, nullptr);
+}
+
+std::expected<Assignment, std::string> ResolvePlacement(const StageModel& model, Topology topology,
+                                                        const PlacementSpec& spec,
+                                                        const base::Sha256Digest& index) {
+  const auto& mode = spec.mode;
+  if (mode != "auto" && mode != "single" && mode != "tp2" && mode != "ep2" && mode != "pp2" &&
+      mode != "hybrid")
+    return Refused("unknown placement");
+  if (topology.devices.empty() ||
+      (mode != "auto" && mode != "single" && topology.devices.size() != 2))
+    return Refused("incompatible placement device count");
+  Pipeline pipeline = spec.pipeline;
+  const auto layers = static_cast<std::uint32_t>(model.instances.layers.size());
+  if (pipeline.stages.empty()) {
+    if (!pipeline.first_layer.empty()) return Refused("placement cut without devices");
+    pipeline = {{{topology.devices.front().id}}, {0}};
+    if (mode == "pp2") {
+      pipeline.stages.push_back({topology.devices[1].id});
+      pipeline.first_layer.push_back(layers / 2);
+    } else if (mode != "single") {
+      for (std::size_t i = 1; i < topology.devices.size(); ++i)
+        pipeline.stages[0].push_back(topology.devices[i].id);
+    }
+  }
+  if ((mode == "single" && (pipeline.stages.size() != 1 || pipeline.stages[0].size() != 1)) ||
+      (mode == "pp2" && pipeline.stages.size() != 2) ||
+      ((mode == "tp2" || mode == "ep2") &&
+       (pipeline.stages.size() != 1 || pipeline.stages[0].size() != 2)))
+    return Refused("incompatible placement pipeline");
+  for (const auto& p : spec.pins) {
+    if (p.begin >= p.end || p.end > layers) return Refused("invalid placement pin range");
+    bool found = false;
+    for (auto i = p.begin; i < p.end; ++i)
+      for (const auto& in : model.instances.layers[i])
+        if (in.def && in.def->kind == p.kind) found = true;
+    if (!found) return Refused("unknown pinned component");
+  }
+  auto result = PlanPipeline(model, topology, {}, pipeline, &spec);
+  if (!result) return result;
+  base::Sha256 hash;
+  hash.Update("llmp.placement.v1/").Update(base::ToHex(index)).Update(mode);
+  for (const auto& p : spec.pins)
+    hash.Update(std::format("/{}/{}:{}/{}/{}", p.kind.size(), p.kind, p.begin, p.end, p.option));
+  hash.Update(base::ToHex(PartitionDigest(*result, 0)));
+  result->placement_sha256 = hash.Finish();
+  return result;
+}
+
 std::expected<Assignment, std::string> Assign(const StageModel& model, const Topology& topology,
                                               const Workload& workload) {
   if (auto v = Validate(topology); !v) return std::unexpected(v.error());
@@ -1901,7 +2001,8 @@ class Partitioner {
                                                    std::uint32_t rank, const Place& place,
                                                    const Lay& want);
   std::expected<TensorId, std::string> Leaf(TensorId src, std::size_t slot, const Lay& want,
-                                            std::uint32_t parts, std::uint32_t part);
+                                            std::uint32_t parts, std::uint32_t part,
+                                            std::uint64_t side_cut = 0);
   std::expected<TensorId, std::string> FullOn(TensorId t, std::size_t slot);
   std::expected<std::vector<TensorId>, std::string> MakeFull(TensorId t);
   std::expected<TensorId, std::string> SliceOf(TensorId t, std::size_t slot, Lay lay,
@@ -2508,7 +2609,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
 
 std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t slot,
                                                        const Lay& want, std::uint32_t parts,
-                                                       std::uint32_t part) {
+                                                       std::uint32_t part, std::uint64_t side_cut) {
   const ir::Node& prod = Producer(src);
   const ir::TensorDesc& t = g_.tensor(src);
   const bool split = want.kind == LayKind::kSplit && parts > 1;
@@ -2539,7 +2640,11 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
     return Refused(std::format("device {} needs {} in two forms", net_.Id(slot), g_.name(src)));
   }
   ir::TensorDesc r = t;
-  if (split) {
+  if (split && side_cut) {
+    if (parts != 2 || lay.dim != 1 || side_cut >= t.ne(1))
+      return Refused("invalid external row cut");
+    r.format.shape.ne[1] = part ? t.ne(1) - side_cut : side_cut;
+  } else if (split) {
     if (t.shape().ne.at(lay.dim) % parts != 0) {
       return Refused(
           std::format("{} does not split {} ways along {}", g_.name(src), parts, lay.dim));
@@ -2827,13 +2932,14 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
     Where out{.slots = place.slots, .lay = SplitAt(1), .local = {}};
     for (std::uint32_t rank = 0; rank < g; ++rank) {
       const auto slot = place.slots[rank];
-      auto table = Leaf(node.src[0], slot, cur[0], g, rank);
+      auto table = Leaf(node.src[0], slot, cur[0], g, rank, place.p->side_cut);
       if (!table) return std::unexpected(table.error());
       auto ids = Leaf(node.src[1], slot, SplitAt(0), g, rank);
       if (!ids) return std::unexpected(ids.error());
       auto& slice = leaves_[slot].at(leaf_.at({node.src[1].v, slot}).index).slice;
       slice.stacked = static_cast<std::uint32_t>(count / heads);
-      slice.row_offset = rank * b_[slot].tensor(*table).ne(1);
+      slice.row_offset =
+          rank * (place.p->side_cut ? place.p->side_cut : b_[slot].tensor(*table).ne(1));
       Context(b_[slot], node);
       out.local.push_back(b_[slot].GetRows(*table, *ids));
       if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());

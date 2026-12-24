@@ -1203,6 +1203,27 @@ TEST(PartitionTest, Exl3ExpertShardsSkipOnlyForeignProducts) {
   }
 }
 
+TEST(PartitionTest, PlacementPinsAndDigestAreDeterministic) {
+  auto model = moe::Model();
+  auto topology = Uniform(2, kAmple);
+  PlacementSpec spec{.mode = "hybrid", .pins = {{"moe.test", 0, 1, 1}}};
+  auto a = ResolvePlacement(model, topology, spec, {});
+  auto b = ResolvePlacement(model, topology, spec, {});
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kColumns);
+  EXPECT_EQ(a->placement_sha256, b->placement_sha256);
+  EXPECT_NE(PartitionDigest(*a, 0), PartitionDigest(*b, 1));
+  auto c = ResolvePlacement(model, topology, spec, {1});
+  ASSERT_TRUE(c);
+  EXPECT_NE(a->placement_sha256, c->placement_sha256);
+  spec.pins.push_back({"moe.test", 0, 1, 0});
+  EXPECT_FALSE(ResolvePlacement(model, topology, spec, {}));
+  auto ep = ResolvePlacement(model, topology, {.mode = "ep2"}, {});
+  ASSERT_TRUE(ep);
+  EXPECT_EQ(ep->per_layer[0][0].split, SplitKind::kExperts);
+}
+
 TEST(PartitionTest, TensorPreferenceBreaksEqualTrafficExpertTieWithoutRenumbering) {
   auto topology = Uniform(2, kAmple);
   topology.prefer_columns = true;

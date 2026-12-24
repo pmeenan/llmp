@@ -82,13 +82,19 @@ std::expected<OpenedExternalTable, Error> TryOpenDirect(const std::filesystem::p
 
 std::expected<void, Error> ValidateExternalTableRef(const ExternalTableRef& ref,
                                                     std::uint64_t item) {
-  if (ref.head_count || ref.first_head || ref.first_row || ref.valid_rows ||
-      !ref.per_head_row_offsets.empty()) {
-    auto& offsets = ref.per_head_row_offsets;
-    if (!ref.head_count || ref.first_head > UINT32_MAX - ref.head_count ||
-        ref.first_row > UINT64_MAX - ref.valid_rows || !ref.valid_rows ||
-        ref.valid_rows > ref.rows || offsets.size() != std::uint64_t{ref.head_count} + 1 ||
-        offsets.front() != 0 || offsets.back() != ref.valid_rows ||
+  std::uint64_t total = 0, head = 0, row = 0;
+  for (const auto& segment : ref.segments) {
+    if ((total && (head != segment.first_head || row != segment.first_row)) ||
+        segment.valid_rows > ref.rows - total || segment.sha256 != ref.file_sha256)
+      return Fail(Rule::kBounds, "inconsistent external segment", item);
+    total += segment.valid_rows;
+    head = std::uint64_t{segment.first_head} + segment.head_count;
+    row = segment.first_row + segment.valid_rows;
+    auto& offsets = segment.offsets;
+    if (!segment.head_count || segment.first_head > UINT32_MAX - segment.head_count ||
+        segment.first_row > UINT64_MAX - segment.valid_rows || !segment.valid_rows ||
+        segment.valid_rows > ref.rows || offsets.size() != std::uint64_t{segment.head_count} + 1 ||
+        offsets.front() != 0 || offsets.back() != segment.valid_rows ||
         std::ranges::adjacent_find(offsets, std::greater_equal<>()) != offsets.end())
       return Fail(Rule::kBounds, "invalid external head boundaries", item);
   }

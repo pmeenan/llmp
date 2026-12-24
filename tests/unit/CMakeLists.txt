@@ -462,7 +462,7 @@ if(LLMP_CUDA)
   add_executable(cuda_pagein_test cuda_pagein_test.cc)
   target_include_directories(cuda_pagein_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(cuda_pagein_test PRIVATE llmp_scheduler llmp_cuda_device_memory)
+  target_link_libraries(cuda_pagein_test PRIVATE llmp_format llmp_scheduler llmp_cuda_device_memory)
   llmp_gpu_gtest(cuda_pagein_test
                    DISCRETE "*/CudaPageIn.LandedLoadsReachDeviceVmmAndReloadIdentically/*"
                             "*/CudaPageIn.CancellingWithLoadsInFlightDrainsThem/*"
@@ -2781,7 +2781,7 @@ target_link_libraries(image_reuse_test PRIVATE llmp_cli llmp_import llmp_compone
 llmp_gtest(image_reuse_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(import_writer_test import_writer_test.cc)
-target_link_libraries(import_writer_test PRIVATE llmp_cli llmp_runtime llmp_import llmp_components llmp_spec llmp_artifact llmp_base
+target_link_libraries(import_writer_test PRIVATE llmp_engine_core llmp_fake_device_backend llmp_cli llmp_runtime llmp_import llmp_components llmp_spec llmp_artifact llmp_base
                                           llmp_test_artifact_writer)
 llmp_gtest(import_writer_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 

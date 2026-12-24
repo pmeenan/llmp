@@ -80,15 +80,40 @@ void Scheduler::SetSource(catalog::ExtentId extent, const providers::ReadSpec& s
 
 std::expected<void, WorkError> Scheduler::SetSource(catalog::ExtentId extent,
                                                     const PageSource& source) {
+  const auto valid = [&](const auto& range) {
+    if (range.piece_count > kMaxDeviceCopies || range.read.kind != providers::IoKind::kRead ||
+        range.read.length == 0 || range.read.length > settings_.landing.slot_bytes.value() ||
+        (range.file.valid() && !files_.Known(range.file)))
+      return false;
+    for (std::size_t i = 0; i < range.piece_count; ++i) {
+      const auto& p = range.pieces.at(i);
+      if (!p.destination || !p.length.value() || p.slot_offset >= range.read.length) return false;
+      if (p.zero) {
+        if (p.width || p.height || p.src_pitch || p.dst_pitch || p.slot_offset ||
+            p.length.value() > UINT64_MAX - p.destination)
+          return false;
+        continue;
+      }
+      const auto available = range.read.length - p.slot_offset;
+      if (!p.width) {
+        if (p.height || p.src_pitch || p.dst_pitch || p.length.value() > available) return false;
+      } else if (!p.height || p.width > available || p.width > p.src_pitch ||
+                 p.width > p.dst_pitch || p.height - 1 > (available - p.width) / p.src_pitch ||
+                 p.width * p.height != p.length.value() || p.width > UINT64_MAX - p.destination ||
+                 p.height - 1 > (UINT64_MAX - p.destination - p.width) / p.dst_pitch)
+        return false;
+    }
+    return true;
+  };
+  if ((source.piece_count && !valid(source)) ||
+      (source.additional && (!source.piece_count || source.additional->empty() ||
+                             !std::ranges::all_of(*source.additional, [&](const auto& r) {
+                               return r.piece_count && valid(r);
+                             }))))
+    return std::unexpected(WorkError::kInvalid);
   // Pieces: only landed, never for write-back, each inside the read.
   bool pieces_valid = source.piece_count <= kMaxDeviceCopies &&
                       (source.piece_count == 0 || (source.landed && !source.write_back));
-  for (std::size_t i = 0; pieces_valid && i < source.piece_count; ++i) {
-    const LandedPiece& piece = source.pieces.at(i);
-    pieces_valid = piece.length > Bytes() && piece.destination != 0 &&
-                   piece.slot_offset <= source.read.length &&
-                   piece.length.value() <= source.read.length - piece.slot_offset;
-  }
   if (source.read.length == 0 || source.read.kind != providers::IoKind::kRead || !pieces_valid ||
       (source.landed &&
        (slots_.empty() || (source.piece_count == 0 && source.destination == 0) ||
@@ -157,16 +182,20 @@ bool SamePlace(const PageSource& a, const PageSource& b) {
   if (!a.landed) {
     return a.read.memory == b.read.memory;
   }
-  if (a.destination != b.destination || a.piece_count != b.piece_count) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.piece_count && i < kMaxDeviceCopies; ++i) {
-    if (a.pieces.at(i).destination != b.pieces.at(i).destination ||
-        a.pieces.at(i).length != b.pieces.at(i).length) {
-      return false;
+  const auto same = [](const auto& left, const auto& right) {
+    if (left.piece_count != right.piece_count || left.piece_count > kMaxDeviceCopies) return false;
+    for (std::size_t i = 0; i < left.piece_count; ++i) {
+      const auto& x = left.pieces.at(i);
+      const auto& y = right.pieces.at(i);
+      if (x.destination != y.destination || x.length != y.length || x.width != y.width ||
+          x.zero != y.zero || x.height != y.height || x.dst_pitch != y.dst_pitch)
+        return false;
     }
-  }
-  return true;
+    return true;
+  };
+  if (a.destination != b.destination || !same(a, b)) return false;
+  if (a.additional == b.additional) return true;
+  return a.additional && b.additional && std::ranges::equal(*a.additional, *b.additional, same);
 }
 
 std::expected<void, WorkError> Scheduler::PinPlaces(std::span<const catalog::ExtentId> extents) {
@@ -402,6 +431,8 @@ std::expected<Readiness, WorkError> Scheduler::MaterializeGroup(
     }
     members.push_back(extent);
     const bool copy_published =
+        (!load->second.source.additional ||
+         load->second.next_read == load->second.source.additional->size()) &&
         load->second.stage == Stage::kCopying && load->second.operation.valid();
     if (!copy_published) {
       pending_copy.push_back(extent);
@@ -782,7 +813,7 @@ bool Scheduler::OpenStage(catalog::ExtentId extent, Load& load) {
         const std::uint64_t slot = settings_.landing.slots.at(load.slot.value_or(0));
         spec.memory = reinterpret_cast<std::byte*>(slot);  // NOLINT(performance-no-int-to-ptr)
       }
-      // One read per load, published in the order loads get slots: a
+      // Initial reads are published in the order loads get slots: a
       // closure's extent order, which is file order when the extents were
       // registered in file order, as an artifact's chunks are. With
       // coalescing on (off by default), the storage lane's reader joins
@@ -821,13 +852,19 @@ bool Scheduler::OpenStage(catalog::ExtentId extent, Load& load) {
         for (std::size_t i = 0; i < source.piece_count; ++i) {
           const LandedPiece& piece = source.pieces.at(i);
           work.copies.at(i) = DeviceCopy{.destination = piece.destination,
-                                         .source = slot + piece.slot_offset,
-                                         .size = piece.length};
+                                         .source = piece.zero ? 0 : slot + piece.slot_offset,
+                                         .size = piece.length,
+                                         .zero = piece.zero,
+                                         .width = piece.width,
+                                         .src_pitch = piece.src_pitch,
+                                         .dst_pitch = piece.dst_pitch,
+                                         .height = piece.height};
         }
         work.count = source.piece_count;
       }
       operation.route = CopyRoute();
-      AttachGroupEvent(extent, work);
+      if (!source.additional || load.next_read == source.additional->size())
+        AttachGroupEvent(extent, work);
       operation.device = DeviceCommand{.operation = operation.id, .work = work};
       break;
     }
@@ -846,7 +883,7 @@ void Scheduler::OnStage(catalog::ExtentId extent, Outcome outcome, std::uint64_t
   base::Check(found != loads_.end(), "a page-in stage lost its load");
   Load& load = found->second;
   load.operation = OperationId{};
-  const bool succeeded = outcome == Outcome::kSucceeded;
+  bool succeeded = outcome == Outcome::kSucceeded;
   switch (load.stage) {
     case Stage::kMapping:
       // Known outcomes only: a mapping that failed changed nothing (kept
@@ -916,6 +953,19 @@ void Scheduler::OnStage(catalog::ExtentId extent, Outcome outcome, std::uint64_t
       return;
     }
     case Stage::kCopying: {
+      if (succeeded && load.source.additional && load.next_read < load.source.additional->size()) {
+        if (!load.cancelling) {
+          const auto& next = load.source.additional->at(load.next_read++);
+          load.source.read = next.read;
+          load.source.file = next.file;
+          load.source.pieces = next.pieces;
+          load.source.piece_count = next.piece_count;
+          load.stage = Stage::kReading;
+          if (!OpenStage(extent, load)) blocked_.push_back(extent);
+          return;
+        }
+        succeeded = false;
+      }
       // The copy's fence has completed (or it never started): the slot is
       // free, and the extent holds the whole range only if it succeeded. A
       // zeroing load never had one.

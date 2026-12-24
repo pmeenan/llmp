@@ -32,18 +32,20 @@ TEST_F(ArtifactPartitionTest, UnequalHeadRangesHaveUniformZeroPaddedRows) {
     std::array<std::uint64_t, 3> subheads{0, 2, 4};
     EXPECT_FALSE(WriteSlicedExternalEngramTable(
         *local, artifact::SharedExternalTablePath(dir_, local->file_sha256), dir_, subheads, 0, 2));
-    EXPECT_EQ(local->first_head, rank * 2);
+    ASSERT_EQ(local->segments.size(), 1U);
+    const auto& segment = local->segments.front();
+    EXPECT_EQ(segment.first_head, rank * 2);
     EXPECT_EQ(local->rows, 6U);
-    EXPECT_EQ(local->valid_rows, rank ? 6U : 4U);
-    EXPECT_EQ(local->per_head_row_offsets,
+    EXPECT_EQ(segment.valid_rows, rank ? 6U : 4U);
+    EXPECT_EQ(segment.offsets,
               (rank ? std::vector<std::uint64_t>{0, 2, 6} : std::vector<std::uint64_t>{0, 1, 4}));
     std::ifstream file(artifact::SharedExternalTablePath(dir_, local->file_sha256),
                        std::ios::binary);
     std::string bytes(std::istreambuf_iterator<char>(file), {});
-    EXPECT_EQ(bytes, data.substr(rank * 128, local->valid_rows * 32) +
-                         std::string((6 - local->valid_rows) * 32, '\0') +
-                         data.substr(320 + rank * 4, local->valid_rows) +
-                         std::string(6 - local->valid_rows, '\0'));
+    EXPECT_EQ(bytes, data.substr(rank * 128, segment.valid_rows * 32) +
+                         std::string((6 - segment.valid_rows) * 32, '\0') +
+                         data.substr(320 + rank * 4, segment.valid_rows) +
+                         std::string(6 - segment.valid_rows, '\0'));
   }
   // Even corruption outside the requested rank must prevent publication.
   data.back() ^= 1;

@@ -166,6 +166,7 @@ struct Traffic {
 struct RoleTensor {
   std::string name{};
   format::TensorFormat format{};
+  std::uint64_t side_cut = 0;  // External paired table, first row on rank 1.
 };
 // A stage's components and their bound weights (by ordinal, then role).
 // It points into the spec it was made from (components::Instance::ref).
@@ -197,6 +198,7 @@ struct ComponentPlacement {
   // Its first tensor in its layer's contract (ir::StateRef::tensor).
   std::uint16_t state_first = 0;
   std::uint64_t side_heads = 0;
+  std::uint64_t side_cut = 0;
   std::uint8_t state_bands = 1;
   std::vector<std::uint32_t> devices{};
 };
@@ -210,6 +212,7 @@ struct WeightAlias {
 };
 
 struct Assignment {
+  std::optional<base::Sha256Digest> placement_sha256{};
   Topology topology{};
   std::uint16_t stage = 0;
   // The pipeline stages' devices (ids, rank order), and each layer's stage.
@@ -246,6 +249,22 @@ struct Pipeline {
   std::vector<std::vector<std::uint32_t>> stages{};
   std::vector<std::uint32_t> first_layer{};
 };
+
+// A pin applies to a half-open range of layers. Option numbers are stable
+// indices in the component definition, including kWhole for replication.
+struct PlacementPin {
+  std::string kind;
+  std::uint32_t begin = 0, end = 0;
+  std::uint8_t option = kWhole;
+};
+struct PlacementSpec {
+  std::string mode = "auto";
+  Pipeline pipeline{};
+  std::vector<PlacementPin> pins{};
+};
+std::expected<Assignment, std::string> ResolvePlacement(const StageModel& model, Topology topology,
+                                                        const PlacementSpec& spec,
+                                                        const base::Sha256Digest& index);
 
 // The pipeline's assignment under the rules above, or why it is not one
 // (memory, a group's ring without a link, devices unknown or repeated).

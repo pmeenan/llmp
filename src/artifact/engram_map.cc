@@ -263,6 +263,23 @@ std::expected<void, std::string> ComputeEngramRowsForLayer(const EngramMap& map,
   return {};
 }
 
+std::expected<EngramPartition, std::string> RebaseEngramHeads(std::span<const std::uint64_t> rows,
+                                                              std::size_t ways) {
+  if (!ways || rows.size() < 2 || (rows.size() - 1) % ways || rows.front() != 0)
+    return std::unexpected("invalid Engram head partition");
+  EngramPartition result;
+  const auto count = (rows.size() - 1) / ways;
+  for (std::size_t i = 1; i < rows.size(); ++i) {
+    if (rows[i] <= rows[i - 1]) return std::unexpected("non-increasing Engram rows");
+    if (i % count == 0) result.stride = std::max(result.stride, rows[i] - rows[i - count]);
+  }
+  if (result.stride > INT32_MAX / ways) return std::unexpected("Engram row overflow");
+  for (std::size_t i = 0; i + 1 < rows.size(); ++i)
+    result.offsets.push_back(static_cast<std::int64_t>((i / count) * result.stride +
+                                                       (rows[i] - rows[i / count * count])));
+  return result;
+}
+
 std::expected<void, std::string> ComputePairedEngramRows(const EngramMap& map,
                                                          std::uint32_t layer_id,
                                                          std::span<const std::int32_t> history,

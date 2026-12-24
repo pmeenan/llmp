@@ -106,9 +106,10 @@ bool ServingHooks::MatchesShard(const SwapReady& r) {
 PrecheckReply ServingHooks::PrecheckActivate(const Precheck& p) {
   Key key{p.base_model_id, p.assignment_sha256};
   auto it = shards_.find(key);
-  if (pending_ || it == shards_.end() || !peer_.contains(key) ||
-      peer_.at(key).graph_io_schema_hash != it->second.ready.graph_io_schema_hash)
-    return {p.txn_id, false, 0, "missing or incompatible shard"};
+  if (pending_ || it == shards_.end() || !peer_.contains(key))
+    return {p.txn_id, false, 0, "missing shard or incompatible placement"};
+  if (peer_.at(key).graph_io_schema_hash != it->second.ready.graph_io_schema_hash)
+    return {p.txn_id, false, 0, "incompatible index or graph schema"};
   const auto& s = it->second;
   if (!s.ready.slots || !s.ready.available_kv_capacity ||
       s.model->pool_needed() > node_.budget().value())

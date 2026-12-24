@@ -11,6 +11,11 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Imports now use a flexible cell index. Use `--shard tp2|ep2|pp2|hybrid`
+with `--rank R|all` to publish subsets. Model aliases accept a `placement`
+setting. Expert pages can span multiple shards. External Engram head
+ranges use `segments`. Re-import older sliced rank artifacts.
+
 New `--tp` imports prefer column shards when MoE splits tie on traffic.
 The experimental pair can also load the earlier expert-first assignments.
 EXL3 routed matrix products now support CUDA graph replay.

@@ -39,6 +39,27 @@ one Spark and on two.
 
 ---
 
+## D-153: Separate physical bands from execution placement (2026-12-24, status: proposed)
+
+A single prepared index should describe two contiguous bands of each
+cuttable part. Duplicate small replicated expert parts in both bands. Group the bands by layer
+and expert half so TP and EP can omit different files. The manifest records
+local coverage. A placement may activate only when its complete cell set is
+present. Hash the placement schema tag, index digest, mode, ordered pins and
+resolved partition digest for device 0. Planning uses static topology
+capacities. Paired serving supplies unlimited planning capacities and
+checks actual memory at admission.
+
+Reassemble whole tensors at page-in, keeping the kernel layout unchanged.
+A page can span several reads but becomes resident only after the last
+copy fence. Distinguish whole and rank-local extents even when they come
+from the same checkpoint. Keep 2 MiB as the preferred read size based on
+the Spark comparison in artifact-format.md.
+
+Default import and `--shard` use the same v2 index. Offline pruning links
+covered files (copying when necessary) and preserves every receipt so a peer can compare the index
+digest before activation. Explicit `--tp` retains its rank-local publisher.
+
 ## D-152: M3.11 public CLI, config, HTTPS `/mcp` parity, and release surface  (2026-12-21, status: accepted — M3.11 beta)
 
 **Decision.** Standardize the single-node `0.x-beta` public surface across

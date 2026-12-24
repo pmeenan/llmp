@@ -5,7 +5,7 @@
 // in addition to Artifact::Open's structural checks, verifies every chunk's
 // SHA-256 against chunk_sha256(), every shard's full-file SHA-256, zero-padding
 // bytes between tensors, over-read pads and group/shard tails, every kept
-// metadata file's SHA-256, and the absence of symlinks, hardlinks (by default)
+// metadata file's SHA-256, and the absence of symlinks, hardlinks (by default outside v2 cells)
 // and unexpected files inside the artifact directory.
 
 #ifndef LLMP_ARTIFACT_VERIFY_H_
@@ -26,7 +26,8 @@ namespace llmp::artifact {
 struct VerifyOptions {
   OpenOptions open{};
   // Refuse hard-linked files (st_nlink > 1) inside the artifact directory.
-  bool reject_hardlinks = true;
+  // Cell publication shares immutable files by default.
+  std::optional<bool> reject_hardlinks{};
   // Optional search roots for verifying content-addressed `external_tables`.
   // When empty, external tables are reported in `external_tables_unverified`
   // rather than silently treated as verified.

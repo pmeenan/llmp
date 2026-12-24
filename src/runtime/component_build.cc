@@ -35,6 +35,7 @@
 #include "execution/registry.h"
 #include "format/tensor_format.h"
 #include "ir/infer.h"
+#include "planner/cell_placement.h"
 #include "planner/construction.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
@@ -42,6 +43,7 @@
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
 #include "runtime/calibration.h"
+#include "runtime/cell_activation.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_bindings.h"
 #include "runtime/kernel_autotune.h"
@@ -163,6 +165,7 @@ struct ComponentHold {
   // Shared immutable preparation and per-build working storage outlive every
   // source/spec copy below, including failures and independently held runners.
   std::shared_ptr<const OpenedModelArtifacts> prepared;
+  std::shared_ptr<const ja::Artifact> active_drafter;
   std::unique_ptr<StartupArtifactPayment> structure_payment;
   // Refund this build's charge only after its graph/binding/backend owners die.
   std::shared_ptr<ConstructionCharge> automatic_construction;
@@ -533,7 +536,11 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
             return Error("invalid paired Engram layer");
           const auto count = layer->hash_cols() / 2;
           const auto cut = layer->offsets[count];
-          const auto stride = std::max(cut, layer->rows - cut);
+          std::vector<std::uint64_t> boundaries(layer->offsets.begin(), layer->offsets.end());
+          boundaries.push_back(layer->rows);
+          auto rebased = ja::RebaseEngramHeads(boundaries, 2);
+          if (!rebased) return Error(rebased.error());
+          const auto stride = rebased->stride;
           const auto first = facts.rank * count;
           const auto base = layer->offsets[first];
           const auto end = facts.rank ? layer->rows : cut;
@@ -544,17 +551,19 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
               return Error("missing paired Engram resource");
             const auto& ref =
                 source->external_tables()[*source->resources()[*res_index].external_table];
-            if (ref.first_head != first || ref.head_count != count || ref.first_row != base ||
-                ref.valid_rows != end - base || ref.rows != stride ||
-                ref.per_head_row_offsets.size() != count + 1)
+            if (ref.segments.size() != 1 || ref.segments.front().first_head != first ||
+                ref.segments.front().head_count != count ||
+                ref.segments.front().first_row != base ||
+                ref.segments.front().valid_rows != end - base ||
+                ref.rows != (source->cells().empty() ? stride : end - base) ||
+                ref.segments.front().offsets.size() != count + 1)
               return Error("Engram shard differs from hash head range");
             for (std::size_t h = 0; h < count; ++h)
-              if (ref.per_head_row_offsets[h] != layer->offsets[first + h] - base)
+              if (ref.segments.front().offsets[h] != layer->offsets[first + h] - base)
                 return Error("Engram shard differs from hash head offsets");
           }
-          std::vector<std::int64_t> offsets(layer->offsets.begin(), layer->offsets.end());
-          for (auto i = count; i < offsets.size(); ++i) offsets[i] += stride - cut;
-          src.params.push_back({"offsets", std::move(offsets)});
+          if (!source->cells().empty()) continue;
+          src.params.push_back({"offsets", std::move(rebased->offsets)});
           src.params.push_back(
               {"vocab", std::vector<std::int64_t>(layer->primes.begin(), layer->primes.end())});
           src.params.push_back(
@@ -563,24 +572,29 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
           std::ranges::sort(src.params, {}, &spec::Param::name);
         }
       }
-      auto model =
-          planner::ModelOf(planning, static_cast<std::uint16_t>(stage), hold.tables.at(index));
+      auto model = planner::CellModelOf(*source, planning, static_cast<std::uint16_t>(stage),
+                                        hold.tables.at(index));
       if (!model) return Error(model.error());
       // Reconstruct the entire assignment under one tie policy. Explicit
       // topologies and earlier imports can retain expert-first ties.
       const auto& pipeline = hold.pipelines.at(stage);
       const auto reconstruct = [&](bool prefer_columns) {
-        return planner::AssignPipeline(*model,
-                                       {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
-                                        .links = {{1, 0, 25e9, 2e-6}},
-                                        .prefer_columns = prefer_columns},
-                                       {}, pipeline);
+        return planner::ResolvePlacement(*model,
+                                         {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                                          .links = {{1, 0, 25e9, 2e-6}},
+                                          .prefer_columns = prefer_columns},
+                                         {.mode = options.placement, .pipeline = pipeline},
+                                         source->index_digest());
       };
       const auto matches = [&](const planner::Assignment& plan) {
         std::size_t count = plan.embedding.has_value() + plan.side.size() +
                             plan.mixing.has_value() + plan.final_norm.has_value() +
                             plan.output.has_value();
         for (const auto& layer : plan.per_layer) count += layer.size();
+        if (!source->cells().empty() &&
+            (!plan.placement_sha256 ||
+             base::ToHex(*plan.placement_sha256) != partition->assignment_sha256))
+          return false;
         if (count != partition->choices.size()) return false;
         for (const auto& choice : partition->choices) {
           const auto* placed = plan.Find(choice.component);
@@ -891,12 +905,9 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   if (speculate) {
     parts.config.slots.stages.push_back(
         {.name = built.hold->spec.stages.at(1).name, .layout = built.hold->ResidentLayout(1)});
-    if (!held->prepared->drafter) return Error("missing prepared drafter artifact");
+    if (!held->active_drafter) return Error("missing prepared drafter artifact");
     auto dweights = std::make_unique<engine::PagedWeights>();
-    if (auto opened = dweights->Open(
-            std::shared_ptr<const ja::Artifact>(held->prepared, &*held->prepared->drafter),
-            store / drafter_id);
-        !opened)
+    if (auto opened = dweights->Open(held->active_drafter, store / drafter_id); !opened)
       return Error(opened.error());
     drafter_paged = dweights.get();
     parts.config.weights.push_back({.weights = std::move(dweights),
@@ -985,6 +996,11 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
       .tools = recipe.chat_tools,
       .stops = std::vector<std::string>(recipe.chat_stops.begin(), recipe.chat_stops.end()),
       .default_thinking = recipe.default_thinking};
+  if (!built.target_artifact->cells().empty() && built.target_artifact->partition()) {
+    const auto& part = *built.target_artifact->partition();
+    parts.config.slots.spec =
+        base::Sha256().Update(base::ToHex(built.bound)).Update(part.assignment_sha256).Finish();
+  }
   parts.target_artifact = std::move(built.target_artifact);
   parts.keep = std::move(built.hold);
   return parts;
@@ -994,6 +1010,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
 
 LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config::ModelEntry& entry,
                            int index, ComponentBuildOptions options) {
+  options.placement = entry.Text("placement").value_or("auto");
   auto preparation = std::make_shared<ComponentPreparation>();
   preparation->caller_prepared = options.prepared != nullptr;
   preparation->model = std::move(options.prepared);
@@ -1104,26 +1121,43 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         preparation->prepared_draft_vocab = settings.draft_vocab.value;
       }
     }
-    if ((prepared->target && prepared->target->partition().has_value() && !options.dev_pair) ||
-        (prepared->drafter && prepared->drafter->partition() &&
-         (!options.dev_pair || !prepared->target || !prepared->target->partition() ||
-          prepared->drafter->partition()->rank != prepared->target->partition()->rank ||
-          prepared->drafter->partition()->world_size != 2)))
-      return Error("partitioned artifacts require a dev_pair target");
+    if (prepared->target && prepared->target->cells().empty() && options.placement != "auto" &&
+        (prepared->target->partition().has_value() == (options.placement == "single")))
+      return Error("requested placement differs from installed artifact");
     if (!prepared->payment || !prepared->target ||
-        (prepared->target->partition() ? prepared->target->content_digest()
-                                       : prepared->target->id()) != id ||
+        (prepared->target->id() != id &&
+         (!(prepared->target->partition() || !prepared->target->cells().empty()) ||
+          prepared->target->content_digest() != id)) ||
         !prepared->target_admission ||
         (!drafter_id.empty() &&
          (!prepared->drafter ||
-          (prepared->drafter->partition() ? prepared->drafter->content_digest()
-                                          : prepared->drafter->id()) != drafter_id ||
+          (prepared->drafter->id() != drafter_id &&
+           (!(prepared->drafter->partition() || !prepared->drafter->cells().empty()) ||
+            prepared->drafter->content_digest() != drafter_id)) ||
           !prepared->drafter_admission)))
       return Error("prepared model differs from its configured artifacts/admissions");
-    const auto artifact = std::shared_ptr<const ja::Artifact>(prepared, &*prepared->target);
     const auto* pre_admitted = &*prepared->target_admission;
+    CellStage target_stage{.view = {prepared, &*prepared->target},
+                           .path = store / id,
+                           .model = &pre_admitted->model,
+                           .source = &pre_admitted->source};
+    CellStage draft_stage{};
+    if (prepared->drafter && (settings.speculation.value || prepared->drafter->partition())) {
+      draft_stage = {
+          .view = {prepared, &*prepared->drafter},
+          .path = store / drafter_id,
+          .model = prepared->composition ? &prepared->composition->model() : nullptr,
+          .source = prepared->drafter_admission ? &prepared->drafter_admission->source : nullptr};
+    }
+    if (auto ok = ActivateStages(
+            target_stage, draft_stage, options.placement, options.dev_pair,
+            options.collective ? std::optional(options.collective->Facts().rank) : std::nullopt);
+        !ok)
+      return Error(ok.error());
+    auto artifact = std::move(target_stage.view);
+    auto active_drafter = std::move(draft_stage.view);
     auto structure_bytes = StartupStructureBytes(
-        *artifact, settings.speculation.value && prepared->drafter ? &*prepared->drafter : nullptr);
+        *artifact, settings.speculation.value ? active_drafter.get() : nullptr);
     if (!structure_bytes) return Error(structure_bytes.error());
     auto structure_cap = metadata_cap();
     if (!structure_cap) return Error(structure_cap.error());
@@ -1160,6 +1194,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     }
     auto hold = std::make_shared<ComponentHold>();
     hold->prepared = prepared;
+    hold->active_drafter = active_drafter;
     hold->structure_payment = std::move(*structure_payment);
     hold->stored_payment = std::move(stored_payment);
     std::optional<StoredComponentBindings> stored_bindings;
@@ -1223,7 +1258,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const ja::Artifact* drafter = nullptr;
     const spec::Mapping* drafter_mapping = nullptr;
     if (speculate) {
-      drafter = &*prepared->drafter;
+      drafter = active_drafter.get();
       drafter_mapping = ComposedDrafterMapping(*drafter);
       if (!prepared->composition)
         return Error("prepared model has no admitted drafter composition");

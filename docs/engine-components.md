@@ -4775,6 +4775,24 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
 
 ## Partitioning
 
+`planner::ResolvePlacement` accepts a `PlacementSpec` with an optional
+pipeline and component option pins for half-open layer ranges. It filters
+the feasible choices before the joint capacity search. A conflicting pin
+or an unavailable option fails resolution. The resolver uses the supplied topology's static
+capacities. Paired serving supplies unlimited capacities for planning and
+checks memory separately at admission. The placement hash includes the
+placement schema tag, index digest, mode, ordered pins and partition
+digest for device 0. Capacities enter only through the resulting assignment. The partition cache additionally distinguishes device IDs.
+
+A model alias accepts `placement` values `auto` (default), `single`, `tp2`,
+`ep2`, `pp2` and `hybrid`. For cell artifacts the planner derives the
+required mask from stage membership, topology rank and expert
+ownership. Activation checks coverage before opening the rank view. A
+whole expert uses both bands with page-relative 2D copies. A column split
+selects its own band. The pair's assignment key carries the placement hash.
+The graph schema and paired spill namespace include both that hash and the
+index digest. Rank-local `--tp` artifacts still check the recorded choices.
+
 Tensor, pipeline and expert parallelism with any number of splits, mixed
 (TP=2 × PP=2 and so on), over a configured or discovered topology (D-019,
 D-107). Each component declares its split options and their per-step

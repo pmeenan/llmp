@@ -44,6 +44,8 @@
 #include "base/wake.h"
 #include "catalog/catalog.h"
 #include "checked.h"
+#include "engine/band_page.h"
+#include "format/part_slicer.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
@@ -287,7 +289,7 @@ class CudaPageIn : public ::testing::TestWithParam<bool> {
     ASSERT_GE(fd_, 0);
     file_.resize(kExtent * kExtents);
     for (std::uint64_t i = 0; i < file_.size(); ++i) {
-      file_[i] = static_cast<std::byte>((i * 29) + (i >> 21) + 3);
+      file_[i] = static_cast<std::byte>((i * 29) + (i / 509) + (i >> 21) + 3);
     }
     auto* staging = static_cast<std::byte*>(
         std::aligned_alloc(4096, file_.size()));  // NOLINT(cppcoreguidelines-no-malloc)
@@ -527,6 +529,56 @@ class CudaPageIn : public ::testing::TestWithParam<bool> {
 
 // Loads land in the zone and reach device VMM intact; eviction releases
 // every backing, and reloads, in place and relocated, restore the bytes.
+TEST_P(CudaPageIn, GatherTwoReadsBeforePublishing) {
+  constexpr auto half = kExtent / 2;
+  std::array<llmp::engine::BandPage, 2> pages;
+  for (std::size_t i = 0; i < 2; ++i) {
+    const std::uint64_t width = i ? 8192 : 512;
+    const llmp::format::TensorFormat format{
+        .encoding = llmp::format::Encoding::kF16,
+        .layout = llmp::format::Layout::kDense,
+        .shape = {.ne = {width, half / width, 1, 1}, .rank = 2}};
+    for (std::uint32_t b = 0; b < 2; ++b) {
+      auto bytes =
+          llmp::format::SlicePartBytes(format, llmp::format::PartRole::kData,
+                                       std::span(file_).subspan(i * kExtent, kExtent), 0, b, 2);
+      ASSERT_TRUE(bytes);
+      ASSERT_GE(bytes->size(), half);
+      auto* aligned = static_cast<std::byte*>(
+          std::aligned_alloc(4096, half));  // NOLINT(cppcoreguidelines-no-malloc)
+      ASSERT_NE(aligned, nullptr);
+      std::memcpy(aligned, bytes->data(), half);
+      const auto pos = i * kExtent + b * half;
+      const auto wrote = ::pwrite(fd_, aligned, half, static_cast<off_t>(pos));
+      std::free(aligned);  // NOLINT(cppcoreguidelines-no-malloc)
+      ASSERT_EQ(wrote, static_cast<ssize_t>(half));
+      const llmp::artifact::BandRun run{pos, b * width, width, half, b};
+      pages[i].Append(std::span(&run, 1), addresses_[i], addresses_[i]);
+    }
+  }
+  Owner(70, [&] {
+    for (std::size_t i = 0; i < 2; ++i) {
+      PageSource source{.read = {.fd = -1, .offset = 0, .memory = nullptr, .length = 0},
+                        .landed = true,
+                        .backing = BackingPlace{.reservation = places_.at(0),
+                                                .offset = Bytes(i * kExtent),
+                                                .size = Bytes(kExtent),
+                                                .allocation_class = ClassOf(BackingKind::kDevice)}};
+      for (auto& read : pages[i].reads) read.read.fd = fd_;
+      std::uint32_t primary = 0;
+      std::vector<std::uint32_t> extra;
+      EXPECT_TRUE(pages[i].Seal(source, primary, extra));
+      EXPECT_EQ(primary, 0U);
+      EXPECT_EQ(extra, (std::vector<std::uint32_t>{1}));
+      EXPECT_TRUE(scheduler_->SetSource(extents_[i], source));
+    }
+    return true;
+  });
+  Signals signals;
+  ASSERT_EQ(Load(71, true, signals), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_EQ(signals.mismatches.load(), 0);
+}
+
 TEST_P(CudaPageIn, LandedLoadsReachDeviceVmmAndReloadIdentically) {
   Signals first;
   ASSERT_EQ(Load(1, true, first), static_cast<int>(TaskOutcome::kSucceeded));

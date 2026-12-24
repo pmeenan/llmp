@@ -47,11 +47,29 @@
 #include "base/check.h"
 #include "base/sha256.h"
 #include "format/layout.h"
+#include "format/part_slicer.h"
 #include "format/tensor_format.h"
 #include "platform/direct_io.h"
 #include "platform/files.h"
 
 namespace llmp::artifact {
+std::string CellRecord::Name() const {
+  std::string name = layer ? "layer." + std::to_string(*layer) + "." : "";
+  name += kind;
+  if (band) name += ".b" + std::to_string(*band);
+  if (expert_half) name += ".e" + std::to_string(*expert_half);
+  return name;
+}
+std::expected<void, std::string> Artifact::RequireCells(std::string_view mask) const {
+  if (mask.size() != coverage_.size() || mask.find_first_not_of("01") != std::string_view::npos)
+    return std::unexpected("invalid cell closure");
+  for (std::size_t i = 0; i < mask.size(); ++i)
+    if (mask[i] == '1' && !Covered(i))
+      return std::unexpected("missing cell " + cells_[i].Name() + " shard " + std::to_string(i) +
+                             " (" + layout_.shards[i].path + ")");
+  return {};
+}
+
 std::expected<void, Error> CheckPairAgreement(const ArtifactPartition& a,
                                               const ArtifactPartition& b) {
   if (!schema::IsHex(a.base_model_id) || !schema::IsHex(a.assignment_sha256) ||
@@ -270,6 +288,40 @@ class Opener {
       }
     }
     Finish();
+    if (!options_.activation && (!options_.selected.empty() || !options_.local_slices.empty()))
+      return Fail(Rule::kSchema, "cell selection requires a resolved assignment");
+    if (!options_.physical && !artifact_.cells_.empty()) {
+      if (auto ok = Project(); !ok) return std::unexpected(ok.error());
+    }
+    if (options_.activation) {
+      if (options_.physical || artifact_.partition_ || artifact_.cells_.empty() ||
+          !artifact_.RequireCells(options_.selected) || options_.activation->world_size != 2 ||
+          options_.activation->rank >= 2 || options_.activation->base_model_id != artifact_.id_)
+        return Fail(Rule::kSchema, "invalid activation");
+      artifact_.partition_ = std::move(options_.activation);
+      artifact_.selected_ = std::move(options_.selected);
+      for (auto& a : artifact_.expert_arrays_) {
+        auto selected = [&](std::uint32_t e) {
+          return artifact_.Selected(artifact_.layout_.groups[a.first_group + e].shard);
+        };
+        auto first = std::uint32_t{0};
+        while (first < a.count && !selected(first)) ++first;
+        if (first == a.count) continue;
+        auto end = first;
+        while (end < a.count && selected(end)) ++end;
+        if (end - first == a.count) continue;
+        if (end - first != a.count / 2 || first != artifact_.partition_->rank * (a.count / 2) ||
+            a.count % 2 || a.slice)
+          return Fail(Rule::kSchema, "invalid expert ownership");
+        a.first_group += first;
+        a.first_expert = first;
+        a.count = end - first;
+        if (!a.slices.empty()) {
+          a.slices.erase(a.slices.begin(), a.slices.begin() + first);
+          a.slices.resize(a.count);
+        }
+      }
+    }
     return std::move(artifact_);
   }
 
@@ -447,7 +499,9 @@ class Opener {
         }
       }
     }
-    if (artifact_.partition_ && !options_.expected_id) {
+    if ((artifact_.partition_ ||
+         (manifest_.root().find("coverage") && artifact_.id_ == ContentDigestHex(m))) &&
+        !options_.expected_id) {
       if (artifact_.id_ != ContentDigestHex(m))
         return Fail(Rule::kIdentity, "rank directory digest");
       artifact_.id_ = *StableId(m);
@@ -498,7 +552,7 @@ class Opener {
     if (auto ok = schema::Object(m,
                                  {"format", "format_version", "experimental", "layout", "model",
                                   "source", "transformations", "importer", "files"},
-                                 {"partition"}, "manifest keys");
+                                 {"partition", "coverage"}, "manifest keys");
         !ok) {
       return ok;
     }
@@ -517,7 +571,17 @@ class Opener {
     if (auto ok = CheckImporter(schema::Get(m, "importer")); !ok) {
       return ok;
     }
-    return CheckFiles(schema::Get(m, "files"));
+    if (auto ok = CheckFiles(schema::Get(m, "files")); !ok) return ok;
+    if (auto mask = m.find("coverage")) {
+      if (m.find("partition") || !mask->is_string() || mask->string().empty() ||
+          mask->string().find_first_not_of("01") != std::string_view::npos ||
+          std::cmp_not_equal(
+              mask->string().size(),
+              std::ranges::count(artifact_.files_, FileRole::kShard, &ListedFile::role)))
+        return Fail(Rule::kSchema, "invalid cell coverage");
+      artifact_.coverage_ = mask->string();
+    }
+    return {};
   }
 
   // v1's importer: what made the artifact (importer_schema.h), with the
@@ -837,7 +901,13 @@ class Opener {
   Step CheckFileSet() {
     std::vector<std::string> listed;
     listed.reserve(artifact_.files_.size() + 1);
+    std::size_t shard = 0;
+    auto absent = [&](const ListedFile& f) {
+      return f.role == FileRole::kShard && !artifact_.coverage_.empty() &&
+             artifact_.coverage_[shard++] == '0';
+    };
     for (const ListedFile& f : artifact_.files_) {
+      if (absent(f)) continue;
       listed.push_back(f.path);
     }
     listed.emplace_back("manifest.json");
@@ -846,9 +916,11 @@ class Opener {
     if (listed != present_) {
       return Fail(Rule::kFileSet, "files present and listed differ");
     }
+    shard = 0;
     // Sizes first: nothing below trusts a declared length.
     for (std::size_t i = 0; i < artifact_.files_.size(); ++i) {
       const ListedFile& f = artifact_.files_[i];
+      if (absent(f)) continue;
       // Through the directories the walk opened, never re-resolving a path.
       int dir = artifact_.root_.get();
       std::string_view name = f.path;
@@ -949,6 +1021,7 @@ class Opener {
     if (Sha256Of(index_bytes_) != file->sha256) {
       return Fail(Rule::kHash, "index.json differs from its manifest digest");
     }
+    artifact_.index_digest_ = file->sha256;
     auto parsed = json::Parse(index_bytes_);
     if (!parsed) {
       return Pass(parsed);
@@ -966,12 +1039,13 @@ class Opener {
             index,
             {"format", "format_version", "file_alignment", "chunk_bytes", "member_alignment",
              "shards", "groups", "resources", "expert_arrays", "chunk_sha256"},
-            {"external_tables"}, "index keys");
+            {"external_tables", "cells", "mirrors"}, "index keys");
         !ok) {
       return ok;
     }
     if (!schema::IsString(schema::Get(index, "format"), kIndexFormatV1) ||
-        !schema::IsInt(schema::Get(index, "format_version"), 1) ||
+        index.find("cells").has_value() != !artifact_.coverage_.empty() ||
+        !schema::IsInt(schema::Get(index, "format_version"), artifact_.coverage_.empty() ? 1 : 2) ||
         !schema::IsInt(schema::Get(index, "file_alignment"),
                        static_cast<std::int64_t>(kFileAlignment)) ||
         !schema::IsInt(schema::Get(index, "chunk_bytes"), static_cast<std::int64_t>(kChunkBytes)) ||
@@ -979,10 +1053,10 @@ class Opener {
                        static_cast<std::int64_t>(kMemberAlignment))) {
       return Fail(Rule::kUnsupportedVersion, "index header differs from the profile");
     }
-    for (auto step :
-         {&Opener::CheckShardList, &Opener::CheckGroups, &Opener::CheckChunkHashes,
-          &Opener::CheckExternalTables, &Opener::CheckResources, &Opener::CheckExpertArrays,
-          &Opener::CheckBindings, &Opener::CheckPlacement, &Opener::CheckTransformationsMatch}) {
+    for (auto step : {&Opener::CheckShardList, &Opener::CheckGroups, &Opener::CheckCells,
+                      &Opener::CheckChunkHashes, &Opener::CheckExternalTables,
+                      &Opener::CheckResources, &Opener::CheckExpertArrays, &Opener::CheckBindings,
+                      &Opener::CheckPlacement, &Opener::CheckTransformationsMatch}) {
       if (auto ok = (this->*step)(); !ok) {
         return ok;
       }
@@ -1005,8 +1079,7 @@ class Opener {
               {"name", "shard_filename", "file_bytes", "file_sha256", "rows", "row_data_offset",
                "row_data_bytes", "data_encoding", "data_row_bytes", "scale_offset", "scale_bytes",
                "scale_encoding", "scale_row_bytes", "block_size"},
-              {"first_head", "head_count", "first_row", "valid_rows", "per_head_row_offsets"},
-              "external_table keys", i);
+              {"segments"}, "external_table keys", i);
           !ok) {
         return ok;
       }
@@ -1071,27 +1144,39 @@ class Opener {
           .scale_row_bytes = *scale_row_bytes,
           .block_size = static_cast<std::uint32_t>(*block_size),
       };
-      if (t.find("head_count") || t.find("first_head") || t.find("first_row") ||
-          t.find("valid_rows") || t.find("per_head_row_offsets")) {
-        if (!artifact_.partition_ || !t.find("head_count") || !t.find("first_head") ||
-            !t.find("first_row") || !t.find("valid_rows") || !t.find("per_head_row_offsets"))
-          return Fail(Rule::kSchema, "incomplete head slice");
-        auto first = schema::Int(*t.find("first_head"), 0, UINT32_MAX, "first_head"),
-             count = schema::Int(*t.find("head_count"), 1, UINT32_MAX, "head_count"),
-             row = schema::Int(*t.find("first_row"), 0, schema::kMaxInt, "first_row"),
-             valid = schema::Int(*t.find("valid_rows"), 1, schema::kMaxInt, "valid_rows");
-        auto offsets = *t.find("per_head_row_offsets");
-        if (!first || !count || !row || !valid || !offsets.is_array() ||
-            offsets.size() != *count + 1 || *first != *count * artifact_.partition_->rank)
-          return Fail(Rule::kSchema, "head slice");
-        ref.first_head = static_cast<std::uint32_t>(*first);
-        ref.head_count = static_cast<std::uint32_t>(*count);
-        ref.first_row = *row;
-        ref.valid_rows = *valid;
-        for (std::size_t j = 0; j < offsets.size(); ++j) {
-          auto n = schema::Int(offsets.at(j), 0, schema::kMaxInt, "head offset");
-          if (!n) return Pass(n);
-          ref.per_head_row_offsets.push_back(*n);
+      if (auto list = t.find("segments")) {
+        if (!list->is_array() || list->size() == 0 || list->size() > kMaxEntries)
+          return Fail(Rule::kSchema, "invalid external segments", i);
+        for (std::size_t k = 0; k < list->size(); ++k) {
+          auto segment = list->at(k);
+          if (auto ok = schema::Object(
+                  segment,
+                  {"first_head", "head_count", "first_row", "valid_rows", "sha256", "offsets"}, {},
+                  "external segment keys", i);
+              !ok)
+            return ok;
+          auto digest =
+              schema::Str(schema::Get(segment, "sha256"), schema::IsHex, "segment.sha256", i);
+          if (!digest) return Pass(digest);
+          auto& range = ref.segments.emplace_back();
+          range.sha256 = schema::DigestFromHex(*digest).value_or(Digest{});
+          auto first = schema::Int(*segment.find("first_head"), 0, UINT32_MAX, "first_head"),
+               count = schema::Int(*segment.find("head_count"), 1, UINT32_MAX, "head_count"),
+               row = schema::Int(*segment.find("first_row"), 0, schema::kMaxInt, "first_row"),
+               valid = schema::Int(*segment.find("valid_rows"), 1, schema::kMaxInt, "valid_rows");
+          auto offsets = *segment.find("offsets");
+          if (!first || !count || !row || !valid || !offsets.is_array() ||
+              offsets.size() != *count + 1)
+            return Fail(Rule::kSchema, "head slice");
+          range.first_head = static_cast<std::uint32_t>(*first);
+          range.head_count = static_cast<std::uint32_t>(*count);
+          range.first_row = *row;
+          range.valid_rows = *valid;
+          for (std::size_t j = 0; j < offsets.size(); ++j) {
+            auto n = schema::Int(offsets.at(j), 0, schema::kMaxInt, "head offset");
+            if (!n) return Pass(n);
+            range.offsets.push_back(*n);
+          }
         }
       }
       if (auto ok = ValidateExternalTableRef(ref, i); !ok) {
@@ -1227,7 +1312,8 @@ class Opener {
           return Pass(n);
         }
         group.expert = static_cast<std::uint32_t>(*n);
-        if (!expert_seen_.emplace(group.layer.value_or(0), *n).second) {
+        if (artifact_.coverage_.empty() &&
+            !expert_seen_.emplace(group.layer.value_or(0), *n).second) {
           return Fail(Rule::kExpertArray, "duplicate expert group", gid);
         }
       } else if (expert.kind() != json::Kind::kNull) {
@@ -1286,6 +1372,95 @@ class Opener {
     return {};
   }
 
+  Step CheckCells() {
+    if (artifact_.coverage_.empty()) {
+      if (index_.root().find("mirrors")) return Fail(Rule::kSchema, "mirrors require cells");
+      return {};
+    }
+    auto entries = schema::Get(index_.root(), "cells");
+    if (!entries.is_array() || entries.size() != artifact_.layout_.shards.size())
+      return Fail(Rule::kSchema, "cell count");
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      auto entry = entries.at(i);
+      if (!schema::Object(entry, {"kind", "layer", "band", "expert_half", "shards"}, {}, "cell"))
+        return Fail(Rule::kSchema, "cell fields", i);
+      auto shards = schema::Get(entry, "shards");
+      auto kind = schema::Get(entry, "kind");
+      if (!shards.is_array() || shards.size() != 1 ||
+          !schema::IsInt(shards.at(0), static_cast<std::int64_t>(i)) || !kind.is_string() ||
+          (kind.string() != "shared" && kind.string() != "dense" && kind.string() != "moe"))
+        return Fail(Rule::kSchema, "cell identity", i);
+      auto& cell = artifact_.cells_.emplace_back();
+      cell.shards.push_back(static_cast<std::uint32_t>(i));
+      cell.kind = kind.string();
+      auto field = [&](std::string_view key, std::optional<std::uint32_t>& value,
+                       std::int64_t limit) {
+        auto v = schema::Get(entry, key);
+        if (v.kind() == json::Kind::kNull) return true;
+        auto n = schema::Int(v, 0, limit, key);
+        if (!n) return false;
+        value = static_cast<std::uint32_t>(*n);
+        return true;
+      };
+      if (!field("layer", cell.layer, kMaxLayer) || !field("band", cell.band, 1) ||
+          !field("expert_half", cell.expert_half, 1) ||
+          (cell.kind == "shared" && (cell.band || cell.expert_half)) ||
+          (cell.kind == "dense" && (!cell.band || cell.expert_half)) ||
+          (cell.kind == "moe" && !cell.expert_half))
+        return Fail(Rule::kSchema, "cell bounds", i);
+    }
+    auto mirrors = index_.root().find("mirrors");
+    if (!mirrors || !mirrors->is_array() || mirrors->size() > entries.size() / 2)
+      return Fail(Rule::kSchema, "invalid mirror cells");
+    std::map<std::uint32_t, std::uint32_t> peers;
+    for (std::size_t i = 0; i < mirrors->size(); ++i) {
+      auto pair = mirrors->at(i);
+      if (!pair.is_array() || pair.size() != 2) return Fail(Rule::kSchema, "invalid cell pair");
+      auto a =
+          schema::Int(pair.at(0), 0, static_cast<std::int64_t>(entries.size() - 1), "first band");
+      auto b =
+          schema::Int(pair.at(1), 0, static_cast<std::int64_t>(entries.size() - 1), "second band");
+      if (!a || !b || *a >= *b ||
+          !peers.emplace(static_cast<std::uint32_t>(*a), static_cast<std::uint32_t>(*b)).second)
+        return Fail(Rule::kSchema, "invalid mirror order");
+      const auto& first = artifact_.cells_[*a];
+      const auto& second = artifact_.cells_[*b];
+      if (first.band != 0 || second.band != 1 || first.kind != second.kind ||
+          first.layer != second.layer || first.expert_half != second.expert_half)
+        return Fail(Rule::kSchema, "mismatched mirror");
+    }
+    const auto& groups = artifact_.layout_.groups;
+    auto& mapping = artifact_.mirror_groups_;
+    if (!peers.empty()) mapping.resize(groups.size(), UINT32_MAX);
+    std::size_t next = 0;
+    while (next < groups.size() && artifact_.cells_[groups[next].shard].band != 1) ++next;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+      const auto& group = groups[i];
+      const auto& cell = artifact_.cells_[group.shard];
+      if (cell.band && !cell.layer) return Fail(Rule::kSchema, "band outside layer", i);
+      if (cell.band == 1) {
+        if (mapping.empty() || mapping[i] == UINT32_MAX)
+          return Fail(Rule::kSchema, "orphan mirror");
+        continue;
+      }
+      if (group.expert && !expert_seen_.emplace(group.layer.value_or(0), *group.expert).second)
+        return Fail(Rule::kExpertArray, "duplicate expert group", i);
+      if (cell.band == 0) {
+        if (!peers.contains(group.shard) || next >= groups.size())
+          return Fail(Rule::kSchema, "missing mirror");
+        const auto& peer = groups[next];
+        if (peer.shard != peers.at(group.shard) || group.expert != peer.expert ||
+            group.layer != peer.layer || group.offset != peer.offset || group.used != peer.used ||
+            group.stored != peer.stored || group.kind != peer.kind)
+          return Fail(Rule::kSchema, "mirror geometry", i);
+        mapping[i] = static_cast<std::uint32_t>(next);
+        mapping[next++] = static_cast<std::uint32_t>(i);
+      }
+      if (cell.layer != group.layer || (cell.kind == "moe") != group.expert.has_value())
+        return Fail(Rule::kSchema, "cell group mismatch", group.shard);
+    }
+    return {};
+  }
   Step CheckChunkHashes() {
     const json::Value hashes = schema::Get(index_.root(), "chunk_sha256");
     if (auto ok = schema::List(hashes, 0, "chunk_sha256"); !ok) {
@@ -1561,9 +1736,10 @@ class Opener {
     if (auto ok = ReadSlice(r, d->format, out.slice); !ok) return ok;
     if (out.is_external()) {
       const auto& table = artifact_.external_tables_[*out.external_table];
-      if (out.slice.has_value() != (table.head_count != 0) ||
-          (out.slice && (out.slice->dim != 1 || out.slice->stacked != 1 ||
-                         table.first_head != std::uint64_t{table.head_count} * out.slice->part)))
+      if (out.slice &&
+          (table.segments.size() != 1 || out.slice->dim != 1 || out.slice->stacked != 1 ||
+           table.segments.front().first_head !=
+               std::uint64_t{table.segments.front().head_count} * out.slice->band))
         return Fail(Rule::kRepr, "external resource slice disagrees with table heads", i);
     }
     artifact_.resources_.push_back(std::move(out));
@@ -1580,19 +1756,20 @@ class Opener {
                  std::optional<TensorSliceRecord>& result) {
     auto s = entry.find("slice");
     if (!s) return {};
-    if (!artifact_.partition_ ||
-        !schema::Object(*s, {"dim", "part", "parts", "stacked", "global_shape"}, {}, "slice"))
+    if ((!artifact_.partition_ && artifact_.coverage_.empty()) ||
+        !schema::Object(*s, {"dim", "band", "bands", "stacked", "global_shape"}, {}, "slice"))
       return Fail(Rule::kSchema, "invalid slice");
     auto number = [&](std::string_view key, int lo, std::int64_t hi) {
       return schema::Int(schema::Get(*s, key), lo, hi, key);
     };
-    auto dim = number("dim", 0, 3), part = number("part", 0, UINT32_MAX),
-         parts = number("parts", 2, artifact_.partition_->world_size),
+    auto dim = number("dim", 0, 3), part = number("band", 0, UINT32_MAX),
+         parts = number("bands", 2, artifact_.partition_ ? artifact_.partition_->world_size : 2),
          stacked = number("stacked", 1, 255);
     auto shape = schema::Get(*s, "global_shape");
-    if (!dim || !part || !parts || !stacked || *part != artifact_.partition_->rank ||
-        *parts != artifact_.partition_->world_size || !shape.is_array() ||
-        shape.size() != local.shape.rank)
+    if (!dim || !part || !parts || !stacked || *part >= *parts ||
+        (artifact_.partition_ &&
+         (*part != artifact_.partition_->rank || *parts != artifact_.partition_->world_size)) ||
+        !shape.is_array() || shape.size() != local.shape.rank)
       return Fail(Rule::kSchema, "slice bounds");
     auto global = local;
     for (std::size_t j = 0; j < shape.size(); ++j) {
@@ -1825,7 +2002,7 @@ class Opener {
         if (out.slice->global_shape.ne[2] > artifact_.model_.expert_count)
           return Fail(Rule::kExpertArray, "global expert count");
         out.global_expert_count = static_cast<std::uint32_t>(out.slice->global_shape.ne[2]);
-        out.first_expert = out.slice->part * out.count;
+        out.first_expert = out.slice->band * out.count;
       }
       if (artifact_.partition_ || a.find("first_expert") || a.find("global_expert_count")) {
         if (!artifact_.partition_ || !a.find("first_expert") || !a.find("global_expert_count") ||
@@ -1902,6 +2079,18 @@ class Opener {
   // Aligned, non-overlapping readable ranges inside each group, the last
   // ending at used_bytes.
   Step CheckPlacement() {
+    const auto& mapping = artifact_.mirror_groups_;
+    if (!mapping.empty()) {
+      const auto count = spans_.size();
+      for (std::size_t i = 0; i < count; ++i) {
+        auto peer = mapping[spans_[i].group];
+        if (peer == UINT32_MAX) continue;
+        if (peer <= spans_[i].group) return Fail(Rule::kSchema, "resource in mirror");
+        auto copy = spans_[i];
+        copy.group = peer;
+        spans_.push_back(std::move(copy));
+      }
+    }
     std::ranges::sort(spans_, SpanLess);
     const auto& groups = artifact_.layout_.groups;
     std::size_t s = 0;
@@ -2148,6 +2337,12 @@ class Opener {
         return Fail(Rule::kContainer, "the data offset is not the canonical one", i);
       }
       const ListedFile* file = FindFile(s.path);
+      if (!artifact_.Covered(i)) {
+        if (base::Sha256().Update(*expected).Finish() != s.header_sha256)
+          return Fail(Rule::kHash, "absent cell header digest", i);
+        artifact_.shard_bytes_.push_back(file->bytes.value());
+        continue;
+      }
       struct stat status{};
       auto fd = OpenRegular(data_.get(), s.path.c_str() + 5, status, i);
       if (!fd) {
@@ -2178,6 +2373,238 @@ class Opener {
     return {};
   }
 
+  Step Project() {
+    auto& groups = artifact_.layout_.groups;
+    auto& peers = artifact_.mirror_groups_;
+    const auto& mask = options_.selected;
+    if (!mask.empty() && !artifact_.RequireCells(mask))
+      return Fail(Rule::kFileSet, "missing selected cells");
+    std::size_t count = 0;
+    while (count < groups.size() && artifact_.cells_[groups[count].shard].band != 1) ++count;
+    artifact_.band_runs_.resize(count);
+    struct MemberView {
+      Bytes *offset, *bytes, *readable;
+      format::TensorFormat* format;
+      format::PartRole role;
+      std::optional<TensorSliceRecord>* slice;
+      std::uint32_t count;
+      const std::string* name;
+      bool mixed;
+    };
+    std::map<std::uint32_t, std::vector<MemberView>> members;
+    for (std::size_t i = 0; i < artifact_.external_tables_.size(); ++i) {
+      auto& table = artifact_.external_tables_[i];
+      std::optional<TensorSliceRecord> request;
+      for (auto& r : artifact_.resources_) {
+        if (r.external_table != i) continue;
+        auto it = options_.local_slices.find(r.name);
+        if (it == options_.local_slices.end()) continue;
+        if (request && *request != it->second)
+          return Fail(Rule::kRepr, "inconsistent external cuts");
+        request = it->second;
+      }
+      if (!request) continue;
+      if (request->dim != 1 || request->stacked != 1 || request->bands != 2 || request->band >= 2 ||
+          table.segments.size() != 2 || table.segments.front().first_row != 0 ||
+          table.segments.front().first_head != 0 ||
+          table.segments[0].head_count != table.segments[1].head_count ||
+          table.segments.back().first_row + table.segments.back().valid_rows != table.rows)
+        return Fail(Rule::kRepr, "invalid paired external segments");
+      auto segment = table.segments[request->band];
+      table.row_data_offset += segment.first_row * table.data_row_bytes;
+      table.scale_offset += segment.first_row * table.scale_row_bytes;
+      table.rows = segment.valid_rows;
+      table.row_data_bytes = table.rows * table.data_row_bytes;
+      table.scale_bytes = table.rows * table.scale_row_bytes;
+      table.segments = {segment};
+      for (auto& r : artifact_.resources_) {
+        if (r.external_table != i) continue;
+        if (!options_.local_slices.contains(r.name) || !r.rows || !r.format)
+          return Fail(Rule::kRepr, "missing external cut");
+        r.slice = request;
+        r.slice->global_shape = r.format->shape;
+        r.format->shape.ne[1] = table.rows;
+        r.bytes = r.readable =
+            Bytes(r.external_part == ExternalTablePart::kScales ? table.scale_bytes
+                                                                : table.row_data_bytes);
+      }
+    }
+    for (auto& r : artifact_.resources_)
+      if (!r.is_external())
+        members[r.group].push_back(
+            {&r.offset, &r.bytes, &r.readable, &*r.format, r.part, &r.slice, 1, &r.name, false});
+    for (auto& a : artifact_.expert_arrays_)
+      members[a.first_group].push_back({&a.group_offset, &a.slice_bytes, &a.readable, &*a.format,
+                                        a.part, &a.slice, a.count, &a.name, a.is_heterogeneous()});
+    auto tail = [&](std::uint32_t id, std::uint64_t dest, std::uint64_t size,
+                    std::uint64_t readable) {
+      if (readable > size)
+        artifact_.band_runs_[id].push_back({.destination = dest + size, .bytes = readable - size});
+    };
+    std::vector<std::uint64_t> cursors(artifact_.cells_.size());
+    for (auto& [first, list] : members) {
+      const auto n = list.front().count;
+      if (groups[first].expert) {
+        for (std::uint32_t e = 0; e < n; ++e) {
+          const auto& c = artifact_.cells_[groups[first + e].shard];
+          if (c.expert_half != (e >= n / 2 ? 1U : 0U) ||
+              c.band != artifact_.cells_[groups[first].shard].band)
+            return Fail(Rule::kExpertArray, "inconsistent expert cell", first + e);
+        }
+      }
+      if (first >= count || n > count - first) return Fail(Rule::kBounds, "virtual group");
+      const auto other = peers.empty() ? UINT32_MAX : peers[first];
+      if (other == UINT32_MAX) {
+        for (auto& m : list)
+          if (*m.slice) return Fail(Rule::kSchema, "slice lacks mirror");
+        if (!std::ranges::any_of(
+                list, [&](const auto& m) { return options_.local_slices.contains(*m.name); }))
+          continue;
+        std::ranges::sort(list, {}, [](auto& m) { return m.offset->value(); });
+        std::uint64_t used = 0;
+        for (auto& m : list) {
+          if (m.mixed || m.count != n) return Fail(Rule::kRepr, "mixed local slice geometry");
+          auto width = m.bytes->value(), period = width, skip = std::uint64_t{0};
+          auto size = width, readable = m.readable->value();
+          if (auto it = options_.local_slices.find(*m.name); it != options_.local_slices.end()) {
+            auto cut = it->second;
+            auto global = *m.format;
+            if (cut.dim == 1) global.stacked = std::max(cut.stacked, global.stacked);
+            cut.global_shape = global.shape;
+            if (groups[first].expert) {
+              cut.global_shape.rank = 3;
+              cut.global_shape.ne[2] = n;
+            }
+            auto stripe =
+                format::SlicePartStripes(global, m.role, cut.dim, cut.band, 2, cut.stacked);
+            auto local = format::SliceFormat(global, cut.dim, 2);
+            if (!stripe || !local || !stripe->width || !stripe->period ||
+                stripe->bytes != m.bytes->value() || stripe->bytes % stripe->period ||
+                (stripe->source_stride && (stripe->source_stride % stripe->period ||
+                                           stripe->local_stride * 2 != stripe->source_stride)))
+              return Fail(Rule::kRepr, "unsupported local stripe");
+            width = stripe->width;
+            period = stripe->period;
+            skip = stripe->skip;
+            size = stripe->bytes / period * width;
+            readable = stripe->readable;
+            *m.slice = cut;
+            *m.format = *local;
+          }
+          auto dest = AlignUp(used, kMemberAlignment);
+          for (std::uint32_t e = 0; e < n; ++e) {
+            const auto& physical = groups[first + e];
+            const auto& shard = artifact_.layout_.shards[physical.shard];
+            artifact_.band_runs_[first + e].push_back(
+                {shard.data_offset.value() + physical.offset.value() + m.offset->value() + skip,
+                 dest, width, size, physical.shard, period});
+            tail(first + e, dest, size, readable);
+          }
+          used = dest + readable;
+          *m.offset = Bytes(dest);
+          *m.bytes = Bytes(size);
+          *m.readable = Bytes(readable);
+        }
+        for (std::uint32_t e = 0; e < n; ++e) {
+          auto& group = groups[first + e];
+          group.offset = Bytes(cursors[group.shard]);
+          group.used = Bytes(used);
+          group.stored = Bytes(AlignUp(used, kFileAlignment));
+          cursors[group.shard] += group.stored.value();
+          group.chunks = static_cast<std::uint32_t>(Chunks(group.stored.value()));
+        }
+        continue;
+      }
+      const auto& g = groups[first];
+      const auto& mirror = groups[other];
+      bool one = !mask.empty() && mask[g.shard] != mask[mirror.shard];
+      const bool second = one && mask[mirror.shard] == '1';
+      std::ranges::sort(list, {}, [](auto& m) { return m.offset->value(); });
+      std::uint64_t used = 0;
+      for (auto& m : list) {
+        if (!*m.slice || (*m.slice)->band != 0 || (*m.slice)->bands != 2 || (*m.slice)->dim > 1 ||
+            m.count != n)
+          return Fail(Rule::kSchema, "invalid band member");
+        auto f = *m.format;
+        auto slice = **m.slice;
+        f.shape = slice.global_shape;
+        if (g.expert) {
+          f.shape.rank = 2;
+          f.shape.ne[2] = 1;
+        }
+        auto stripe = format::SlicePartStripes(f, m.role, slice.dim, 0, 2, slice.stacked);
+        auto parts = format::PartsOf(f);
+        auto part = parts ? parts->Find(m.role) : std::nullopt;
+        const bool replicated = stripe && stripe->period == stripe->width;
+        const unsigned copies = replicated ? 1 : 2;
+        if (!stripe || !part || !stripe->width || stripe->period != copies * stripe->width ||
+            part->bytes != copies * m.bytes->value() || m.bytes->value() % stripe->width)
+          return Fail(Rule::kRepr, "unsupported cell stripes");
+        const auto dest = AlignUp(used, kMemberAlignment);
+        auto requested = options_.local_slices.find(*m.name);
+        if (one || requested != options_.local_slices.end()) {
+          if (requested == options_.local_slices.end() || requested->second.dim != slice.dim ||
+              requested->second.stacked != slice.stacked || requested->second.band > 1 ||
+              (one && requested->second.band != (second ? 1U : 0U)))
+            return Fail(Rule::kRepr, "placement disagrees with cell axis");
+          (*m.slice)->band = requested->second.band;
+          if (one) continue;
+          // A different member needs both files. This part still consumes
+          // only its own compact band in the local group.
+          for (std::uint32_t e = 0; e < n; ++e) {
+            auto id = first + e;
+            if (peers[id] == UINT32_MAX) return Fail(Rule::kBounds, "missing band group");
+            const auto& physical = groups[requested->second.band ? peers[id] : id];
+            const auto& shard = artifact_.layout_.shards[physical.shard];
+            artifact_.band_runs_[id].push_back(
+                {shard.data_offset.value() + physical.offset.value() + m.offset->value(), dest,
+                 m.bytes->value(), m.bytes->value(), physical.shard, m.bytes->value()});
+            tail(id, dest, m.bytes->value(), m.readable->value());
+          }
+          used = dest + m.readable->value();
+          *m.offset = Bytes(dest);
+          continue;
+        }
+        if (part->readable > schema::kMaxInt - dest)
+          return Fail(Rule::kBounds, "virtual extent overflow");
+        for (std::uint32_t e = 0; e < n; ++e) {
+          auto id = first + e;
+          if (peers[id] == UINT32_MAX) return Fail(Rule::kBounds, "missing expert mirror");
+          for (unsigned b = 0; b < copies; ++b) {
+            const auto& physical = groups[b ? peers[id] : id];
+            const auto& shard = artifact_.layout_.shards[physical.shard];
+            artifact_.band_runs_[id].push_back(
+                {shard.data_offset.value() + physical.offset.value() + m.offset->value(),
+                 dest + b * stripe->width, stripe->width, m.bytes->value(), physical.shard,
+                 replicated ? stripe->width : 0});
+          }
+          tail(id, dest, part->bytes, part->readable);
+        }
+        used = dest + part->readable;
+        *m.offset = Bytes(dest);
+        *m.bytes = Bytes(part->bytes);
+        *m.readable = Bytes(part->readable);
+        *m.format = f;
+        m.slice->reset();
+      }
+      for (std::uint32_t e = 0; e < n; ++e) {
+        auto id = first + e;
+        if (peers[id] == UINT32_MAX) return Fail(Rule::kBounds, "missing band group");
+        auto& group = groups[id];
+        if (one) {
+          if (second) group = groups[peers[id]];
+          continue;
+        }
+        group.offset = Bytes(cursors[group.shard]);
+        group.used = Bytes(used);
+        group.stored = Bytes(AlignUp(used, kFileAlignment));
+        cursors[group.shard] += group.stored.value();
+        group.chunks = static_cast<std::uint32_t>(Chunks(group.stored.value()));
+      }
+    }
+    groups.resize(count);
+    return {};
+  }
   void Finish() {
     auto& roles = artifact_.roles_;
     for (std::uint32_t i = 0; i < artifact_.resources_.size(); ++i) {
@@ -2354,7 +2781,7 @@ std::expected<std::vector<ChunkKey>, Error> Artifact::RowChunks(
 }
 
 std::expected<FileDescriptor, Error> Artifact::OpenShardForDirectRead(std::uint32_t shard) const {
-  if (shard >= layout_.shards.size()) {
+  if (!Covered(shard)) {
     return Fail(Rule::kBounds, "no such shard", shard);
   }
   FileDescriptor data(

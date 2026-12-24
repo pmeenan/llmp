@@ -315,7 +315,18 @@ struct LandedPiece {
   std::uint64_t slot_offset = 0;
   std::uint64_t destination = 0;
   Bytes length;
+  std::uint64_t width = 0, src_pitch = 0, dst_pitch = 0, height = 0;
+  bool zero = false;
   bool operator==(const LandedPiece&) const = default;
+};
+
+// Additional reads share the first read's landing slot and backing. Each
+// starts after the preceding copy fence. Only the final copy can publish.
+struct LandedRead {
+  providers::ReadSpec read;
+  FileId file{};
+  std::array<LandedPiece, kMaxDeviceCopies> pieces{};
+  std::size_t piece_count = 0;
 };
 
 // Where a nonresident extent's contents come from, and how they arrive.
@@ -341,6 +352,7 @@ struct PageSource {
   std::uint64_t destination = 0;
   std::array<LandedPiece, kMaxDeviceCopies> pieces{};
   std::size_t piece_count = 0;
+  std::shared_ptr<const std::vector<LandedRead>> additional{};
   // Managed backing; without it the backing stays mapped at the
   // destination for as long as the source is registered.
   std::optional<BackingPlace> backing;
@@ -790,6 +802,7 @@ class Scheduler {
     std::shared_ptr<EvictionReceipt> receipt;
     catalog::Ticket ticket;
     PageSource source;
+    std::size_t next_read = 0;
     Stage stage = Stage::kQueued;
     OperationId operation;  // the stage's, while one is open
     std::optional<std::size_t> slot;

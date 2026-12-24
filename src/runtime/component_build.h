@@ -41,6 +41,7 @@ namespace llmp::runtime {
 // arithmetic): the target stage's planning policy, in its canonical text
 // (planner/policy.h), in place of its mapping's default.
 struct ComponentBuildOptions {
+  std::string placement = "auto";
   bool dev_pair = false;
   providers::CollectiveProvider* collective = nullptr;
   std::optional<std::string> target_policy{};  // NOLINT(readability-redundant-member-init)

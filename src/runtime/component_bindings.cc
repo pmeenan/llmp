@@ -163,10 +163,15 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
           auto heads = weight.rows_per_token;
           if (resource.is_external() && resource.slice) {
             const auto& external = artifact.external_tables()[*resource.external_table];
-            if (!external.head_count ||
-                heads != std::uint64_t{external.head_count} * resource.slice->parts)
+            if (external.segments.size() != 1 ||
+                external.segments.front().first_head !=
+                    resource.slice->band * external.segments.front().head_count ||
+                (!artifact.cells().empty() &&
+                 external.segments.front().valid_rows != external.rows) ||
+                heads !=
+                    std::uint64_t{external.segments.front().head_count} * resource.slice->bands)
               return Refuse("external row table has inconsistent head count");
-            heads = external.head_count;
+            heads = external.segments.front().head_count;
           }
           out.rows.push_back({.weight = weight.ref,
                               .resource = *index,

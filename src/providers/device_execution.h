@@ -72,6 +72,20 @@ class DeviceExecution {
   // with access), after everything queued on the stream before it.
   virtual std::expected<void, Failure> Copy(StreamId stream, std::uint64_t destination,
                                             std::uint64_t source, Bytes size) = 0;
+  // A pitched copy is one operation. A partial submission must never be
+  // reported as a known refusal (the landing slot may still be in use).
+  virtual std::expected<void, Failure> Gather(StreamId stream, std::uint64_t dst, std::uint64_t src,
+                                              std::uint64_t width, std::uint64_t sp,
+                                              std::uint64_t dp, std::uint64_t height) {
+    for (std::uint64_t row = 0; row < height; ++row) {
+      auto ok = Copy(stream, dst + row * dp, src + row * sp, Bytes(width));
+      if (!ok) {
+        if (row) ok.error().error = ProviderError::kUnknown;
+        return ok;
+      }
+    }
+    return {};
+  }
   // Queues zeroing `size` bytes at a device address (backing mapped with
   // access), after everything queued on the stream before it; like Copy,
   // it is work the stream must be fenced after.

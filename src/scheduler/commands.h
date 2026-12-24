@@ -106,6 +106,7 @@ struct DeviceCopy {
   std::uint64_t source = 0;
   Bytes size;
   bool zero = false;
+  std::uint64_t width = 0, src_pitch = 0, dst_pitch = 0, height = 0;
 };
 inline constexpr std::size_t kMaxDeviceCopies = 4;
 struct DeviceWork {

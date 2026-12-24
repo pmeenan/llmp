@@ -112,6 +112,7 @@ struct WriteOptions {
   // Optional publication grant callback invoked immediately before rename.
   PublishGrantHook publish_grant{};
   const planner::Topology* topology = nullptr;
+  std::string placement = "auto";
   std::optional<std::uint32_t> rank{};
   std::vector<WriteResult>* results = nullptr;
 };
@@ -130,6 +131,9 @@ struct WriteResult {
   bool previous_in_use = false;
 };
 // NOLINTEND(readability-redundant-member-init)
+// Publish a placement subset without reopening the source checkpoint.
+std::expected<WriteResult, Error> PruneArtifact(const std::filesystem::path& source,
+                                                const WriteOptions& options);
 // Writes a privately owned normalized plan. Sources remain open one at a time,
 // payload working space is bounded, expert arrays become contiguous slices,
 // and a failed stream leaves no published artifact. After the streams, one

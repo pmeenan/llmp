@@ -1356,8 +1356,10 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
     }
     for (std::size_t i = 0; i < w.count; ++i) {
       const DeviceCopy& c = w.copies.at(i);
-      const auto copied = c.zero ? execution_.Zero(stream_id, c.destination, c.size)
-                                 : execution_.Copy(stream_id, c.destination, c.source, c.size);
+      const auto copied = c.zero    ? execution_.Zero(stream_id, c.destination, c.size)
+                          : c.width ? execution_.Gather(stream_id, c.destination, c.source, c.width,
+                                                        c.src_pitch, c.dst_pitch, c.height)
+                                    : execution_.Copy(stream_id, c.destination, c.source, c.size);
       if (copied) {
         op.queued = true;
         op.bytes += c.size.value();

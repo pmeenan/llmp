@@ -4,7 +4,6 @@
 #include "engine/paged_weights.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstddef>
 #include <expected>
 #include <format>
@@ -17,6 +16,7 @@
 
 #include "artifact/error.h"
 #include "artifact/layout.h"
+#include "engine/band_page.h"
 #include "engine/support.h"
 
 namespace llmp::engine {
@@ -71,7 +71,7 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
                                stored[e], strides[e]));
     }
   }
-  // Consecutive in the file within a shard, changing shard at most once.
+  // Consecutive in the file within a shard, try to align the first shard boundary.
   std::optional<std::size_t> change;
   for (std::size_t e = 1; e < n; ++e) {
     if (shard[e] == shard[e - 1]) {
@@ -79,9 +79,7 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
         return Error(
             std::format("expert {}'s group does not follow expert {}'s in the file", e, e - 1));
       }
-    } else if (change) {
-      return Error("the slab's groups change shard more than once");
-    } else {
+    } else if (!change) {
       change = e;
     }
   }
@@ -103,10 +101,7 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
     const std::uint64_t at = rel[*change] % kExtent;
     const std::uint64_t r = (kExtent - at) % kExtent;
     const std::uint64_t delta = Round(r, alignment);
-    if (delta - r > gap) {
-      return Error("the gap between groups is too small to align a shard change with a page");
-    }
-    out.delta = delta % kExtent;
+    if (delta - r <= gap) out.delta = delta % kExtent;
   }
   out.offsets.resize(n);
   for (std::size_t e = 0; e < n; ++e) {
@@ -124,9 +119,27 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
   for (std::uint64_t p = 0; p < pages; ++p) {
     const std::uint64_t lo = p * kExtent;
     const std::uint64_t hi = lo + kExtent;
-    SlabPage page;
+    SlabPage result;
+    SlabRead page;
     std::uint64_t first = 0;  // the first piece's file position
     std::uint64_t last = 0;   // the last piece's file end
+    auto finish = [&]() {
+      page.file_offset = first / kFileAlignment * kFileAlignment;
+      page.length = Round(last, kFileAlignment) - page.file_offset;
+      if (page.length > kSlabSlotBytes) {
+        return false;
+      }
+      for (std::size_t i = 0; i < page.pieces; ++i) {
+        page.slot_offset.at(i) -= page.file_offset;
+      }
+
+      if (!result.pieces)
+        static_cast<SlabRead&>(result) = page;
+      else
+        result.additional.push_back(page);
+      page = {};
+      return true;
+    };
     while (cursor < n && out.offsets[cursor] + stored[cursor] <= lo) {
       ++cursor;
     }
@@ -139,11 +152,13 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
       }
       const std::uint64_t position = file[e] + (piece_lo - start);
       const std::uint64_t len = piece_hi - piece_lo;
-      if (page.pieces == 0) {
+      if (page.pieces &&
+          (shard[e] != page.shard || position != last || page.pieces == kSlabPieces)) {
+        if (!finish()) return Error("slab read exceeds landing slot");
+      }
+      if (!page.pieces) {
         page.shard = shard[e];
         first = position;
-      } else if (shard[e] != page.shard || position != last) {
-        return Error(std::format("page {} needs bytes that are not one range of one file", p));
       }
       // Coalesce contiguous pieces (when there is no VMM gap between consecutive experts).
       if (page.pieces > 0 &&
@@ -152,9 +167,6 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
         page.bytes.at(page.pieces - 1) += len;
         last = position + len;
         continue;
-      }
-      if (page.pieces == kSlabPieces) {
-        return Error(std::format("page {} needs more than {} pieces", p, kSlabPieces));
       }
       page.page_offset.at(page.pieces) = piece_lo - lo;
       page.bytes.at(page.pieces) = len;
@@ -165,15 +177,8 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
     if (page.pieces == 0) {
       return Error(std::format("page {} holds no group's bytes", p));
     }
-    page.file_offset = first / kFileAlignment * kFileAlignment;
-    page.length = Round(last, kFileAlignment) - page.file_offset;
-    if (page.length > kSlabSlotBytes) {
-      return Error(std::format("page {}'s read is longer than a slot", p));
-    }
-    for (std::size_t i = 0; i < page.pieces; ++i) {
-      page.slot_offset.at(i) -= page.file_offset;
-    }
-    out.pages.push_back(page);
+    if (!finish()) return Error("slab read exceeds landing slot");
+    out.pages.push_back(std::move(result));
   }
   return out;
 }
@@ -195,12 +200,15 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
 // ------------------------------------------------------------------ weights
 
 std::array<std::uint8_t, 32> ArtifactKey(const artifact::Artifact& artifact) {
-  std::array<std::uint8_t, 32> id{};
-  const std::string& hex = artifact.content_digest();
-  for (std::size_t i = 0; i < id.size() && (2 * i) + 1 < hex.size(); ++i) {
-    (void)std::from_chars(hex.data() + (2 * i), hex.data() + (2 * i) + 2, id.at(i), 16);
-  }
-  return id;
+  base::Sha256 hash;
+  hash.Update("llmp.weight.v2/")
+      .Update(artifact.content_digest())
+      .Update(base::ToHex(artifact.index_digest()));
+  if (const auto& part = artifact.partition()) {
+    hash.Update("/band/").Update(part->assignment_sha256).Update(std::format("/{}", part->rank));
+  } else
+    hash.Update("/whole");
+  return hash.Finish();
 }
 
 PagedWeights::Status PagedWeights::Open(const std::filesystem::path& path,
@@ -239,6 +247,21 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
   const auto groups = artifact.groups();
   if (place.size() != groups.size()) {
     return Error("a place per group");
+  }
+  std::string required(artifact.cells().size(), '0');
+  if (!required.empty()) {
+    for (std::size_t g = 0; g < groups.size(); ++g)
+      if (place[g] != GroupPlace::kNone) required[groups[g].shard] = '1';
+    for (const auto& slab : slabs) {
+      if (std::uint64_t{slab.first_group} + slab.count > groups.size())
+        return Error("invalid slab closure");
+      for (std::size_t i = 0; i < slab.count; ++i)
+        required[groups[slab.first_group + i].shard] = '1';
+    }
+    for (std::size_t g = 0; g < groups.size(); ++g)
+      if (required[groups[g].shard] == '1')
+        for (const auto& run : artifact.BandRuns(g)) required[run.shard] = '1';
+    if (auto ok = artifact.RequireCells(required); !ok) return Error(ok.error());
   }
   // Each slab's layout, and which slab each of its groups is in.
   std::vector<SlabLayout> layouts(slabs.size());
@@ -390,11 +413,41 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
                               .destination = base + offset + page.page_offset.at(i),
                               .length = Bytes(page.bytes.at(i))};
         }
-        read_bytes_ += page.length;
+        std::vector<std::uint32_t> shards;
+        auto primary = page.shard;
+        if (!artifact.BandRuns(slabs[s].first_group).empty()) {
+          BandPage band;
+          auto lo = std::uint64_t{p} * kExtent;
+          auto e = std::ranges::upper_bound(slab.offsets, lo);
+          if (e != slab.offsets.begin()) --e;
+          for (; e != slab.offsets.end() && *e < lo + kExtent; ++e) {
+            auto id = slabs[s].first_group + static_cast<std::uint32_t>(e - slab.offsets.begin());
+            band.Append(artifact.BandRuns(id), base + slab_region[s] + *e, base + offset);
+          }
+          if (!band.Seal(source, primary, shards)) return Error("empty banded slab page");
+          read_bytes_ += band.transferred;
+        } else if (!page.additional.empty()) {
+          auto extra = std::make_shared<std::vector<sc::LandedRead>>();
+          for (const auto& part : page.additional) {
+            auto& read = extra->emplace_back();
+            read.read = {
+                .fd = -1, .offset = part.file_offset, .memory = nullptr, .length = part.length};
+            read.piece_count = part.pieces;
+            for (std::size_t i = 0; i < part.pieces; ++i)
+              read.pieces.at(i) = {.slot_offset = part.slot_offset.at(i),
+                                   .destination = base + offset + part.page_offset.at(i),
+                                   .length = Bytes(part.bytes.at(i))};
+            shards.push_back(part.shard);
+            read_bytes_ += part.length;
+          }
+          source.additional = std::move(extra);
+        }
+        if (artifact.BandRuns(slabs[s].first_group).empty()) read_bytes_ += page.length;
         extents_.push_back(*extent);
         sources_.push_back({.address = base + offset,
                             .group = slabs[s].first_group,
-                            .shard = page.shard,
+                            .shard = primary,
+                            .additional_shards = std::move(shards),
                             .host = false,
                             .group_key = GroupKeyFor(groups[slabs[s].first_group]),
                             .source = source});
@@ -431,11 +484,21 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
                                .offset = Bytes(offset),
                                .size = Bytes(kExtent),
                                .allocation_class = host ? node.host_class() : node.device_class()}};
-      read_bytes_ += range->length.value();
+      auto primary = range->shard;
+      std::vector<std::uint32_t> extra;
+      if (auto runs = artifact.BandRuns(g); !runs.empty()) {
+        if (host) return Error("banded group needs device landing");
+        BandPage band;
+        band.Append(runs, base + region[g], address);
+        if (!band.Seal(source, primary, extra)) return Error("empty banded page");
+        read_bytes_ += band.transferred;
+      } else
+        read_bytes_ += range->length.value();
       extents_.push_back(*extent);
       sources_.push_back({.address = address,
                           .group = g,
-                          .shard = range->shard,
+                          .shard = primary,
+                          .additional_shards = std::move(extra),
                           .host = host,
                           .group_key = GroupKeyFor(groups[g]),
                           .source = source});
@@ -454,6 +517,10 @@ PagedWeights::Status PagedWeights::Register(PagedNode& node, int owner) {
   files_.clear();
   const std::size_t shards = opened() ? artifact_->shards().size() : 0;
   for (std::uint32_t s = 0; s < shards; ++s) {
+    if (!artifact_->Covered(s) || !artifact_->Selected(s)) {
+      files_.emplace_back();
+      continue;
+    }
     auto file = node.AddWeightFile(
         owner, [weights = artifact_, s, path = path_]() -> std::expected<int, std::string> {
           auto fd = weights->OpenShardForDirectRead(s);
@@ -478,6 +545,13 @@ PagedWeights::Status PagedWeights::Register(PagedNode& node, int owner) {
           [&]() -> Status {
             for (std::size_t i = 0; i < extents_.size(); ++i) {
               sources_[i].source.file = files_.at(sources_[i].shard);
+              if (auto& source = sources_[i]; source.source.additional) {
+                auto reads =
+                    std::make_shared<std::vector<sc::LandedRead>>(*source.source.additional);
+                for (std::size_t j = 0; j < reads->size(); ++j)
+                  reads->at(j).file = files_.at(source.additional_shards.at(j));
+                source.source.additional = std::move(reads);
+              }
               auto set = node.scheduler().SetSource(extents_[i], sources_[i].source);
               if (!set) {
                 return Error(std::format("a weight's source: {}", sc::ToString(set.error())));
@@ -673,14 +747,27 @@ std::vector<PagedWeights::Range> PagedWeights::Unwritten() const {
       }
       continue;
     }
-    // Pieces ascend within the page (LayOutSlab).
+    // Compact bands alternate destination rows. Reads are in file order,
+    // so collect and merge the actual byte ranges before finding holes.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::uint64_t at = start;
-    for (std::size_t i = 0; i < s.source.piece_count; ++i) {
-      const sc::LandedPiece& piece = s.source.pieces.at(i);
-      if (piece.destination > at) {
-        out.push_back({.address = at, .bytes = piece.destination - at, .slab = true});
+    auto visit = [&](const auto& read) {
+      for (std::size_t i = 0; i < read.piece_count; ++i) {
+        const sc::LandedPiece& piece = read.pieces.at(i);
+        const auto width = piece.width ? piece.width : piece.length.value();
+        for (std::uint64_t row = 0; row < (piece.height ? piece.height : 1); ++row) {
+          auto dest = piece.destination + row * piece.dst_pitch;
+          writes.emplace_back(dest, dest + width);
+        }
       }
-      at = std::max(at, piece.destination + piece.length.value());
+    };
+    visit(s.source);
+    if (s.source.additional)
+      for (const auto& r : *s.source.additional) visit(r);
+    std::ranges::sort(writes);
+    for (auto [lo, hi] : writes) {
+      if (lo > at) out.push_back({.address = at, .bytes = lo - at, .slab = true});
+      at = std::max(at, hi);
     }
     if (at < end) {
       out.push_back({.address = at, .bytes = end - at, .slab = true});

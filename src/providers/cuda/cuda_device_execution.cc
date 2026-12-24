@@ -21,6 +21,8 @@
 #include "providers/device_runtime.h"
 
 namespace llmp::providers::cuda {
+bool LaunchGather(CUstream stream, std::uint64_t dst, std::uint64_t src, std::uint64_t width,
+                  std::uint64_t sp, std::uint64_t dp, std::uint64_t height);
 namespace {
 
 std::unexpected<Failure> Invalid(const char* detail) {
@@ -163,6 +165,17 @@ class CudaDeviceExecution final : public DeviceExecution {
     return {};
   }
 
+  std::expected<void, Failure> Gather(StreamId stream, std::uint64_t dst, std::uint64_t src,
+                                      std::uint64_t width, std::uint64_t sp, std::uint64_t dp,
+                                      std::uint64_t height) override {
+    auto handle = Queue(stream);
+    if (!handle) return std::unexpected(handle.error());
+    if (auto current = Current(); !current) return current;
+    if (!LaunchGather(*handle, dst, src, width, sp, dp, height))
+      return std::unexpected(
+          Failure{.error = ProviderError::kUnknown, .detail = "landing gather launch failed"});
+    return {};
+  }
   std::expected<void, Failure> Zero(StreamId stream, std::uint64_t destination,
                                     Bytes size) override {
     auto handle = Queue(stream);

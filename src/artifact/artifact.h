@@ -63,6 +63,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -98,12 +99,36 @@ struct ArtifactPartition : IdentityPartition {
 };
 std::expected<void, Error> CheckPairAgreement(const ArtifactPartition& a,
                                               const ArtifactPartition& b);
+// A compact run of bytes in one physical shard. A whole projection
+// interleaves its width-byte rows at a destination pitch of twice width.
+// A nonzero source_pitch selects compact output from a G=1 input.
+struct BandRun {
+  // A zero width denotes a zero fill of bytes at destination, with no file read.
+  std::uint64_t file = 0, destination = 0, width = 0, bytes = 0;
+  std::uint32_t shard = 0;
+  // When set, compact a stripe from a whole G=1 part instead.
+  std::uint64_t source_pitch = 0;
+};
+struct CellRecord {
+  std::optional<std::uint32_t> layer{};
+  std::string kind{};
+  std::optional<std::uint32_t> band{}, expert_half{};
+  std::vector<std::uint32_t> shards{};
+  std::string Name() const;
+};
 struct TensorSliceRecord {
   std::uint8_t dim = 0;
-  std::uint32_t part = 0, parts = 1;
+  std::uint32_t band = 0, bands = 1;
   std::uint8_t stacked = 1;
   format::Shape global_shape{};
   bool operator==(const TensorSliceRecord&) const = default;
+};
+struct ExternalTableSegment {
+  std::uint32_t first_head = 0, head_count = 0;
+  std::uint64_t first_row = 0, valid_rows = 0;
+  Digest sha256{};
+  std::vector<std::uint64_t> offsets{};
+  bool operator==(const ExternalTableSegment&) const = default;
 };
 struct ExternalTableRef {
   std::string name;            // logical stem, e.g. "layers.1.engram.embed"
@@ -121,9 +146,7 @@ struct ExternalTableRef {
   std::uint64_t scale_row_bytes = 0;
   std::uint32_t block_size = 32;
 
-  std::uint32_t first_head = 0, head_count = 0;
-  std::uint64_t first_row = 0, valid_rows = 0;
-  std::vector<std::uint64_t> per_head_row_offsets{};
+  std::vector<ExternalTableSegment> segments{};
   bool operator==(const ExternalTableRef&) const = default;
 };
 
@@ -314,6 +337,12 @@ struct OpenOptions {
   // content.sha256 records: what a caller holding it from elsewhere (an
   // import's own write, D-054's authenticated session) requires.
   std::optional<std::string> expected_content{};
+  // Verification needs the on-disk groups, including mirror shards.
+  // Serving projects those groups into the selected local or whole view.
+  bool physical = false;
+  std::string selected{};
+  std::optional<ArtifactPartition> activation{};
+  std::map<std::string, TensorSliceRecord> local_slices{};
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -337,6 +366,7 @@ class Artifact {
   const std::string& base_model_id() const { return partition_ ? partition_->base_model_id : id_; }
   const std::string& id() const { return id_; }
   // The content digest (hex; artifact/identity.h): the artifact's version.
+  const Digest& index_digest() const { return index_digest_; }
   const std::string& content_digest() const { return content_; }
   // v1.
   std::uint32_t format_version() const { return format_version_; }
@@ -344,6 +374,19 @@ class Artifact {
   const Converter& converter() const { return converter_; }
   std::span<const Source> sources() const { return sources_; }
   std::span<const ListedFile> files() const { return files_; }
+  std::span<const BandRun> BandRuns(std::size_t group) const {
+    if (group >= band_runs_.size()) return {};
+    return band_runs_[group];
+  }
+  std::span<const CellRecord> cells() const { return cells_; }
+  std::string_view coverage() const { return coverage_; }
+  bool Selected(std::size_t shard) const {
+    return selected_.empty() || (shard < selected_.size() && selected_[shard] == '1');
+  }
+  bool Covered(std::size_t shard) const {
+    return shard < layout_.shards.size() && (coverage_.empty() || coverage_[shard] == '1');
+  }
+  std::expected<void, std::string> RequireCells(std::string_view mask) const;
   const Layout& layout() const { return layout_; }
   std::span<const Shard> shards() const { return layout_.shards; }
   std::span<const Group> groups() const { return layout_.groups; }
@@ -414,6 +457,11 @@ class Artifact {
   std::optional<ArtifactPartition> partition_{};
   std::string id_;
   std::string content_;
+  Digest index_digest_{};
+  std::vector<CellRecord> cells_{};
+  std::vector<std::vector<BandRun>> band_runs_{};
+  std::vector<std::uint32_t> mirror_groups_{};
+  std::string coverage_{}, selected_{};
   std::uint32_t format_version_ = 1;
   Model model_;
   Converter converter_;

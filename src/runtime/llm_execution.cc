@@ -130,10 +130,14 @@ Status Llm::Setup() {
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
   const bool paired = parts->target_artifact && parts->target_artifact->partition().has_value();
+  if (paired && !parts->target_artifact->cells().empty()) {
+    cell_partition_ = *parts->target_artifact->partition();
+    cell_index_ = base::ToHex(parts->target_artifact->index_digest());
+  }
   const bool matches_target =
       parts->target_artifact && entry_.artifact &&
-      (parts->target_artifact->partition() ? parts->target_artifact->content_digest()
-                                           : parts->target_artifact->id()) == *entry_.artifact;
+      (parts->target_artifact->id() == *entry_.artifact ||
+       (paired && parts->target_artifact->content_digest() == *entry_.artifact));
   if (matches_target) artifact_content_ = parts->target_artifact->content_digest();
   turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
   side_steps_ = turnless_ && parts->side_steps;

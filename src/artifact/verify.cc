@@ -192,9 +192,12 @@ bool CheckPaddingZero(std::span<const std::byte> piece, std::uint64_t piece_star
 
 std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::path& root,
                                                       const VerifyOptions& options) {
-  auto opened = Artifact::Open(root, options.open);
+  auto physical = options.open;
+  physical.physical = true;
+  auto opened = Artifact::Open(root, physical);
   if (!opened) return Pass(opened);
   const Artifact& artifact = *opened;
+  const bool reject_links = options.reject_hardlinks.value_or(artifact.cells().empty());
 
   // Reuse the directory descriptor pinned by Artifact::Open so the tree cannot
   // be swapped between structural validation and deep verification (TOCTOU).
@@ -206,7 +209,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
   // Re-walk the tree to enforce hardlink rejection and exact file set.
   std::size_t budget = kMaxDirectoryEntries;
   std::vector<std::string> present;
-  auto top_dirs = ScanDir(root_fd, "", options.reject_hardlinks, budget, present);
+  auto top_dirs = ScanDir(root_fd, "", reject_links, budget, present);
   if (!top_dirs) return Pass(top_dirs);
 
   FileDescriptor data_dir;
@@ -220,7 +223,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
     if (!fd.valid()) {
       return Fail(Rule::kFileType, "unreadable directory");
     }
-    auto nested = ScanDir(fd.get(), d + "/", options.reject_hardlinks, budget, present);
+    auto nested = ScanDir(fd.get(), d + "/", reject_links, budget, present);
     if (!nested) return Pass(nested);
     if (!nested->empty()) {
       return Fail(Rule::kFileSet, "an unexpected directory");
@@ -231,7 +234,9 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
 
   std::vector<std::string> expected_files = {"content.sha256", "manifest.json"};
   expected_files.reserve(expected_files.size() + artifact.files().size());
+  std::size_t shard_index = 0;
   for (const ListedFile& f : artifact.files()) {
+    if (f.role == FileRole::kShard && !artifact.Covered(shard_index++)) continue;
     expected_files.push_back(f.path);
   }
   std::ranges::sort(expected_files);
@@ -254,7 +259,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
       return Fail(Rule::kFileSet, "kept metadata directory is missing", i);
     }
     struct stat st{};
-    auto fd = OpenRegular(meta_dir.get(), f.path.c_str() + 5, options.reject_hardlinks, st, i);
+    auto fd = OpenRegular(meta_dir.get(), f.path.c_str() + 5, reject_links, st, i);
     if (!fd) return Pass(fd);
     if (std::cmp_not_equal(st.st_size, f.bytes.value())) {
       return Fail(Rule::kFileSize, "kept metadata size differs from the manifest", i);
@@ -294,6 +299,10 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
       group_spans[gid].push_back({.start = off, .end = off + a.slice_bytes_at(e).value()});
     }
   }
+  for (std::size_t i = 0; i < artifact.mirror_groups_.size(); ++i) {
+    auto peer = artifact.mirror_groups_[i];
+    if (peer < i) group_spans[i] = group_spans[peer];
+  }
   for (auto& spans : group_spans) {
     std::ranges::sort(spans, {}, &DataSpan::start);
   }
@@ -302,6 +311,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
   const auto shards = artifact.shards();
   const auto chunk_hashes = artifact.chunk_sha256();
   for (std::uint32_t s_idx = 0; s_idx < shards.size(); ++s_idx) {
+    if (!artifact.Covered(s_idx)) continue;
     const Shard& shard = shards[s_idx];
     const auto listed = std::ranges::find_if(artifact.files(), [&shard](const ListedFile& f) {
       return f.role == FileRole::kShard && f.path == shard.path;
@@ -310,8 +320,7 @@ std::expected<VerifyReport, Error> VerifyArtifactDeep(const std::filesystem::pat
       return Fail(Rule::kFileSet, "shard missing from manifest or data directory", s_idx);
     }
     struct stat st{};
-    auto fd =
-        OpenRegular(data_dir.get(), shard.path.c_str() + 5, options.reject_hardlinks, st, s_idx);
+    auto fd = OpenRegular(data_dir.get(), shard.path.c_str() + 5, reject_links, st, s_idx);
     if (!fd) return Pass(fd);
     const std::uint64_t expected_size = shard.data_offset.value() + shard.data_bytes.value();
     if (std::cmp_not_equal(st.st_size, listed->bytes.value()) ||

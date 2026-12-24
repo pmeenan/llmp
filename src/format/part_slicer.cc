@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#include "import/part_slicer.h"
+#include "format/part_slicer.h"
 
 #include <algorithm>
 #include <cstring>
-namespace llmp::import {
+namespace llmp::format {
 std::optional<PartStripes> SlicePartStripes(const format::TensorFormat& global,
                                             format::PartRole role, std::uint8_t dim,
                                             std::uint32_t rank, std::uint32_t ways,
@@ -98,4 +98,4 @@ std::optional<std::vector<std::byte>> SlicePartBytes(const format::TensorFormat&
     return {};
   return out;
 }
-}  // namespace llmp::import
+}  // namespace llmp::format

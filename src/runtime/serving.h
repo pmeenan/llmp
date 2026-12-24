@@ -1407,6 +1407,11 @@ class Llm : public Served {
   // `branch`'s state holds in its slot (0 unbuilt).
   std::uint32_t slots() const { return std::min(slots_, pair_slots_.load()); }
   std::uint32_t StatePositions(const Branch& branch) const;
+  const std::optional<artifact::IdentityPartition>& cell_partition() const {
+    return cell_partition_;
+  }
+  const std::string& cell_index() const { return cell_index_; }
+  std::string placement() const { return entry_.Text("placement").value_or("auto"); }
   const auto& paired_drafter() const { return entry_.drafter; }
   bool speculative() const { return speculate_; }
   // Speculating with drafters: a decode unit then costs a verify's rows, and
@@ -2876,6 +2881,8 @@ class Llm : public Served {
   Status Spill(Branch& branch, bool set_aside, bool try_store = false, bool may_delete = true);
 
   std::filesystem::path checkpoint_directory_;
+  std::optional<artifact::IdentityPartition> cell_partition_;
+  std::string cell_index_;
   std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;

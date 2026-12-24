@@ -61,13 +61,19 @@ Status Service::Open() {
             return result;
           });
     }
-    auto summary = ShallowCheckArtifact(server_.roles_.installed / m.artifact_content());
-    if (!summary || !summary->partition || summary->partition->rank != config_.rank ||
-        summary->partition->world_size != 2)
+    auto partition = m.cell_partition();
+    if (!partition) {
+      auto summary = ShallowCheckArtifact(server_.roles_.installed / m.artifact_content());
+      if (summary) partition = summary->partition;
+    }
+    if (!partition || partition->rank != config_.rank || partition->world_size != 2)
       return std::unexpected("missing or mismatched rank artifact");
-    auto& p = *summary->partition;
+    const auto& p = *partition;
     std::string composition = std::format("spec={}:rows={}:stages={}", m.speculative(),
                                           m.drafter_verify_rows(), m.runner().slots().stages());
+    composition += ":placement:" + m.placement();
+    if (!m.cell_index().empty())
+      composition += ":index:" + m.cell_index() + ":placement_sha256:" + p.assignment_sha256;
     if (m.speculative() || m.paired_drafter())
       composition += std::format(":depth={}:vocab={}:exact={}", m.settings().draft_rows.value,
                                  m.settings().draft_vocab.value, m.settings().exact_verify.value);

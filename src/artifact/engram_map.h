@@ -69,6 +69,15 @@ std::expected<void, std::string> ComputeEngramRowsForLayer(const EngramMap& map,
                                                            std::uint32_t position,
                                                            std::span<std::int32_t> out_rows);
 
+// Head boundaries include the terminal row. Planning uses equal strides,
+// while lookup subtracts the actual first row of each range.
+struct EngramPartition {
+  std::uint64_t stride = 0;
+  std::vector<std::int64_t> offsets{};
+};
+std::expected<EngramPartition, std::string> RebaseEngramHeads(
+    std::span<const std::uint64_t> boundaries, std::size_t ways);
+
 // Return local row IDs for one half of the hash heads. The real row
 // offset may differ from the padded storage stride.
 std::expected<void, std::string> ComputePairedEngramRows(const EngramMap& map,

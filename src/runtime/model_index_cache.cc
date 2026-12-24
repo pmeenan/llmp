@@ -508,7 +508,12 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
   const auto stable_id = artifact::StableId(m);
   const auto partition = artifact::ReadIdentityPartition(m);
   const std::string content_hex = artifact::ContentDigestHex(m);
-  if (!stable_id || (partition ? content_hex : *stable_id) != want_id) {
+  auto coverage = m.find("coverage");
+  if (coverage && (partition || !coverage->is_string() || coverage->string().empty() ||
+                   coverage->string().find_first_not_of("01") != std::string_view::npos))
+    return std::unexpected("invalid cell coverage");
+  if (!stable_id ||
+      (partition || (coverage && want_id == content_hex) ? content_hex : *stable_id) != want_id) {
     return std::unexpected("artifact directory name does not match manifest identity digest");
   }
   if (content_read->content != artifact::ContentRecord(content_hex)) {
@@ -540,6 +545,7 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
   std::uint32_t shard_count = 0;
   std::uint64_t total_shard_bytes = 0;
   bool has_index = false;
+  std::size_t cell = 0;
   for (std::size_t i = 0; i < files_val->size(); ++i) {
     const auto f = files_val->at(i);
     if (!f.is_object()) return std::unexpected("manifest.json file entry is not an object");
@@ -551,6 +557,12 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
       return std::unexpected("manifest.json file entry missing required fields");
     }
     const std::string path_str(fpath->string());
+    if (coverage && frole->string() == "shard") {
+      if (cell >= coverage->string().size() ||
+          path_str != std::format("data/{:05}.safetensors", cell))
+        return std::unexpected("invalid cell shard");
+      if (coverage->string()[cell++] == '0') continue;
+    }
     const auto listed_bytes = static_cast<std::uint64_t>(*fbytes->integer());
     if (!expected_files.insert(path_str).second) {
       return std::unexpected(std::format("duplicate file '{}' in manifest.json", path_str));
@@ -575,6 +587,8 @@ std::expected<ShallowArtifactSummary, std::string> ShallowCheckArtifact(
       }
     }
   }
+  if (coverage && coverage->string().size() != cell)
+    return std::unexpected("invalid coverage length");
   if (!has_index) {
     return std::unexpected("manifest.json lists no index.json");
   }

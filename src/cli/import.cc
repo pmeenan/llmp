@@ -629,7 +629,8 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
           "                   [--transcode q4_k|q4_0|q4_1] [--target TARGET_ID]\n"
           "                   [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
-          "                   [--tp N | --topology FILE] [--rank all|R]\n"
+          "                   [--tp N | --shard tp2|ep2|pp2|hybrid | --topology FILE] [--rank "
+          "all|R]\n"
           "                   [--engram DIR]\n"
           "  --engram DIR      resolve external Engram shards (DeepSeek-V4.1 shards 47/48)\n"
           "                    from DIR instead of searching archived/staged checkpoints\n"
@@ -665,6 +666,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::optional<planner::Topology> topology;
   std::optional<std::uint32_t> rank;
   bool rank_seen = false;
+  std::string placement = "auto";
   std::filesystem::path engram_dir;
   std::string_view component;
   std::string_view target_id;
@@ -727,6 +729,13 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
+    } else if (args[i] == "--shard" && !topology) {
+      placement = args[i + 1];
+      if (placement != "tp2" && placement != "ep2" && placement != "pp2" && placement != "hybrid")
+        return usage();
+      topology = planner::Topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                                   .links = {{1, 0, 25e9, 2e-6}},
+                                   .prefer_columns = placement != "ep2"};
     } else if (args[i] == "--topology" && !topology) {
       auto parsed = ImportTopology(args[i + 1]);
       if (!parsed)
@@ -1070,6 +1079,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                                                .options = plan.options(),
                                                .variant = std::string(variant),
                                                .topology = topology ? &*topology : nullptr,
+                                               .placement = placement,
                                                .rank = rank,
                                                .results = &results});
     if (!result) return Failure(err, result.error());

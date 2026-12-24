@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "artifact/composition.h"
+#include "artifact/engram_map.h"
 #include "artifact/external_table.h"
 #include "artifact/format_json.h"
 #include "artifact/identity.h"
@@ -43,6 +44,7 @@
 #include "import/route.h"
 #include "import/space_check.h"
 #include "import/stream.h"
+#include "planner/cell_placement.h"
 #include "planner/partition.h"
 #include "platform/files.h"
 #include "platform/job.h"
@@ -478,6 +480,7 @@ struct Group {
 };
 struct Shard {
   std::string path{}, header{};
+  artifact::CellRecord cell{};
   std::uint64_t bytes = 0;
 };
 // Borrowed only from private owned normalization products. This type and its
@@ -581,6 +584,8 @@ struct Layout {
   std::uint64_t metadata_bytes = 0;
   std::vector<Group> groups{};
   std::vector<Shard> shards{};
+  std::map<std::uint32_t, std::uint32_t> mirrors{};
+  std::map<std::uint32_t, components::RoleSplit> cuts{};
   // All route cursors borrow this stable allocation; destruction retires the
   // cursors first. Serial source callbacks share it without payload retention.
   std::vector<std::byte> workspace{};
@@ -1036,7 +1041,9 @@ void SharedInputOrders(const PublicationView& plan,
     }
   }
 }
-std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t funding) {
+std::expected<Layout, Error> Place(
+    const PublicationView& plan, std::uint64_t funding,
+    const std::map<std::uint32_t, components::RoleSplit>& cuts = {}) {
   const auto& tensors = plan.canonical().tensors;
   if (tensors.empty() || tensors.size() > artifact::kMaxEntries ||
       plan.source().tensors.size() > kMaxTensors || plan.source().files.empty() ||
@@ -1472,11 +1479,23 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       if (g.stored > kMaxOutput - total)
         return Bad("artifact output exceeds its byte cap", Rule::kBounds);
       total += g.stored;
-      if (out.shards.empty() ||
+      const auto half = expert
+                            ? std::optional<std::uint32_t>(*expert >= layer_experts / 2 ? 1U : 0U)
+                            : std::nullopt;
+      const auto band =
+          cuts.contains(members.front()) ? std::optional<std::uint32_t>(0) : std::nullopt;
+      if (out.shards.empty() || out.shards.back().cell.layer != g.layer ||
+          out.shards.back().cell.band != band || out.shards.back().cell.expert_half != half ||
           (out.shards.back().bytes && out.shards.back().bytes + g.stored > kShardTarget)) {
         if (out.shards.size() >= 99999) return Bad("too many artifact shards", Rule::kBounds);
         out.shards.push_back({.path = std::format("data/{:05}.safetensors", out.shards.size())});
       }
+      out.shards.back().cell = {.layer = g.layer,
+                                .kind = expert ? "moe"
+                                        : band ? "dense"
+                                               : "shared",
+                                .band = band,
+                                .expert_half = half};
       g.shard = static_cast<std::uint32_t>(out.shards.size() - 1);
       g.offset = out.shards.back().bytes;
       out.shards.back().bytes += g.stored;
@@ -1491,6 +1510,10 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     // tensor scale): each part its own group, since a row-paged part owns
     // its group alone (engine/model_runner.h RowTable). One-part tables and
     // every other kind keep one group.
+    std::vector<std::uint32_t> cut;
+    for (auto i : dense)
+      if (cuts.contains(i)) cut.push_back(i);
+    std::erase_if(dense, [&](auto i) { return cuts.contains(i); });
     if (key.order == 0 && dense.size() > 1 && std::ranges::any_of(dense, [&](auto i) {
           return tensors[i].part != format::PartRole::kData;
         })) {
@@ -1499,6 +1522,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     } else if (auto ok = add(dense, std::nullopt); !ok) {
       return std::unexpected(ok.error());
     }
+    if (auto ok = add(cut, std::nullopt); !ok) return std::unexpected(ok.error());
     if (!experts.empty())
       for (std::uint32_t e = 0; e < layer_experts; ++e)
         if (auto ok = add(experts, e); !ok) return std::unexpected(ok.error());
@@ -1588,6 +1612,28 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   if (next != out.destinations.size()) return Bad("publication extra destination", Rule::kConfig);
   if (!plan.rank_source)
     if (auto ok = Transfers(plan, out); !ok) return std::unexpected(ok.error());
+  out.cuts = cuts;
+  const auto count = out.groups.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    auto group = out.groups[i];
+    if (!out.shards[group.shard].cell.band) continue;
+    auto [it, added] =
+        out.mirrors.emplace(group.shard, static_cast<std::uint32_t>(out.shards.size()));
+    if (added) {
+      if (out.shards.size() >= 99999) return Bad("too many cells", Rule::kBounds);
+      auto mirror = out.shards[group.shard];
+      mirror.cell.band = 1;
+      mirror.path = std::format("data/{:05}.safetensors", it->second);
+      out.shards.push_back(std::move(mirror));
+    }
+    group.shard = it->second;
+    group.first_chunk = next_chunk;
+    next_chunk += (group.stored + artifact::kChunkBytes - 1) / artifact::kChunkBytes;
+    group.members.clear();
+    out.groups.push_back(std::move(group));
+  }
+  if (out.groups.size() > artifact::kMaxEntries || next_chunk > artifact::kMaxIndexBytes / 128)
+    return Bad("cell metadata exceeds index cap", Rule::kBounds);
   return out;
 }
 std::string FileJson(std::string_view path, std::string_view role, std::uint64_t bytes,
@@ -1712,8 +1758,8 @@ std::string SliceJson(const format::TensorFormat& f, std::uint8_t dim, std::uint
   std::vector<std::string> shape;
   for (std::uint8_t i = 0; i < f.shape.rank; ++i) shape.push_back(N(f.shape.ne.at(i)));
   return O({{"dim", N(dim)},
-            {"part", N(rank)},
-            {"parts", N(ways)},
+            {"band", N(rank)},
+            {"bands", N(ways)},
             {"stacked", N(f.stacked)},
             {"global_shape", A(shape)}});
 }
@@ -1774,16 +1820,16 @@ std::expected<void, Error> PrepareHeadSplits(const PublicationView& plan, const 
     if (!starts || !sizes || starts->empty() || starts->size() != sizes->size() ||
         starts->size() % ways)
       return Bad("external head count cannot split evenly", Rule::kConfig);
-    auto count = starts->size() / ways;
     std::vector<std::uint64_t> rows{0};
-    std::uint64_t longest = 0;
     for (std::size_t i = 0; i < starts->size(); ++i) {
       if ((*starts)[i] < 0 || static_cast<std::uint64_t>((*starts)[i]) != rows.back() ||
           (*sizes)[i] <= 0 || (*sizes)[i] > INT32_MAX)
         return Bad("noncontiguous external head ranges", Rule::kConfig);
       rows.push_back(rows.back() + static_cast<std::uint64_t>((*sizes)[i]));
-      if ((i + 1) % count == 0) longest = std::max(longest, rows.back() - rows[i + 1 - count]);
     }
+    auto rebased = artifact::RebaseEngramHeads(rows, ways);
+    if (!rebased) return Bad("invalid Engram head ranges", Rule::kBounds);
+    const auto longest = rebased->stride;
     for (auto i : indices) {
       auto& t = tensors[i];
       if (rows.back() > t.format.shape.ne[1] || longest * ways > INT32_MAX)
@@ -1792,14 +1838,13 @@ std::expected<void, Error> PrepareHeadSplits(const PublicationView& plan, const 
       t.format.shape.ne[1] = longest * ways;
       result.padded_rows.emplace(t.name, longest * ways);
     }
-    for (std::size_t i = 0; i < starts->size(); ++i)
-      (*starts)[i] =
-          static_cast<std::int64_t>((i / count) * longest + rows[i] - rows[i / count * count]);
+    *starts = std::move(rebased->offsets);
   }
   return {};
 }
 std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layout& global,
-                                         const planner::Topology& topology) {
+                                         const planner::Topology& topology,
+                                         const std::string& placement, bool physical = false) {
   if (plan.spec().stages.size() != 1 || topology.devices.size() < 2 || !planner::Validate(topology))
     return Bad("invalid parallel stage", Rule::kConfig);
   auto spec = plan.spec();
@@ -1816,7 +1861,8 @@ std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layo
     pipeline.stages.front().push_back(d.id);
     devices.push_back(N(d.id));
   }
-  auto assignment = planner::AssignPipeline(*model, topology, {}, pipeline);
+  auto assignment =
+      planner::ResolvePlacement(*model, topology, {.mode = placement, .pipeline = pipeline}, {});
   if (!assignment)
     return std::unexpected(Error{.rule = Rule::kUnsupported,
                                  .reason = "parallel assignment failed",
@@ -1837,9 +1883,11 @@ std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layo
           if (r.role == *role) split = r;
       }
       auto [it, added] = result.splits.emplace(b.tensor, split);
-      if (!added && (it->second.dim != split.dim || it->second.stacked != split.stacked))
-        return false;
-      if (result.heads.contains(b.tensor) && split.dim != 1) return false;
+      if (!added && (it->second.dim != split.dim || it->second.stacked != split.stacked)) {
+        if (!physical) return false;
+        it->second = {.dim = 255};
+      }
+      if (!physical && result.heads.contains(b.tensor) && split.dim != 1) return false;
     }
     return true;
   };
@@ -1865,6 +1913,7 @@ std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layo
 // The route may deliver partial rows or visit tiles out of order.
 std::expected<void, Error> Scatter(RankOutput& output, const Layout& layout, std::uint32_t tensor,
                                    std::uint64_t at, std::span<const std::byte> payload) {
+  std::uint32_t band = 0;
   auto first = layout.first_destination[tensor], last = layout.first_destination[tensor + 1];
   auto targets = std::span(layout.destinations).subspan(first, last - first);
   auto emit = [&](std::uint64_t destination,
@@ -1874,11 +1923,12 @@ std::expected<void, Error> Scatter(RankOutput& output, const Layout& layout, std
       if (found == targets.end() || destination < found->begin || destination >= found->end)
         return Bad("publication scatter outside destination", Rule::kBounds);
       auto count = std::min<std::uint64_t>(piece.size(), found->end - destination);
-      auto& shard = layout.shards[found->shard];
-      if (output.shard != found->shard) {
+      auto shard_index = band ? layout.mirrors.at(found->shard) : found->shard;
+      auto& shard = layout.shards[shard_index];
+      if (output.shard != shard_index) {
         output.fd = FD(::open((output.cleanup.path / shard.path).c_str(), O_RDWR | O_CLOEXEC));
         if (!output.fd.valid()) return Bad("cannot reopen a staging shard");
-        output.shard = found->shard;
+        output.shard = shard_index;
       }
       if (auto ok = Write(output.fd.get(),
                           shard.header.size() + found->output + destination - found->begin,
@@ -1891,6 +1941,17 @@ std::expected<void, Error> Scatter(RankOutput& output, const Layout& layout, std
     }
     return {};
   };
+  if (auto it = layout.cuts.find(tensor); it != layout.cuts.end()) {
+    auto stripe = *output.stripes[tensor];
+    for (; band < 2; ++band) {
+      stripe.skip = stripe.period == stripe.width ? 0 : band * stripe.width;
+      if (!stripe.Visit(at, payload, [&](std::uint64_t offset, std::span<const std::byte> bytes) {
+            return emit(offset, bytes).has_value();
+          }))
+        return Bad("cannot scatter cell stripe");
+    }
+    return {};
+  }
   if (output.stripes.empty() || !output.stripes[tensor]) return emit(at, payload);
   std::expected<void, Error> status;
   if (!output.stripes[tensor]->Visit(at, payload,
@@ -1903,9 +1964,102 @@ std::expected<void, Error> Scatter(RankOutput& output, const Layout& layout, std
   return status;
 }
 
+std::expected<WriteResult, Error> PublishCells(const fs::path& source,
+                                               const artifact::Artifact& artifact,
+                                               const WriteOptions& options, std::string manifest) {
+  if (!options.topology || options.topology->devices.size() != 2 ||
+      (options.rank && *options.rank >= 2) || artifact.cells().empty() ||
+      artifact.coverage().contains('0'))
+    return Bad("invalid prune request", Rule::kConfig);
+  auto spec = spec::StoredSpec(artifact);
+  auto tensors = spec::SourceOf(artifact);
+  if (!spec || !tensors || spec->stages.size() != 1)
+    return Bad("invalid placement source", Rule::kConfig);
+  auto model = planner::CellModelOf(artifact, *spec, 0, tensors->tensors);
+  if (!model) return Bad("invalid placement model", Rule::kConfig);
+  auto assignment = planner::ResolvePlacement(*model, *options.topology,
+                                              {.mode = options.placement}, artifact.index_digest());
+  if (!assignment)
+    return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                 .reason = "placement refused",
+                                 .detail = ErrorDetail(assignment.error())});
+  WriteResult result;
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    if (options.rank && *options.rank != rank) continue;
+    auto closure =
+        planner::CellClosure(artifact, *model, *assignment, options.topology->devices[rank].id);
+    if (!closure) return Bad("invalid cell closure", Rule::kConfig);
+    const auto& mask = *closure;
+    auto doc = artifact::json::Parse(manifest, true);
+    if (!doc || artifact::ContentDigestHex(doc->root()) != artifact.content_digest())
+      return Bad("changed cell manifest", Rule::kConfig);
+    std::map<std::string, std::string> fields;
+    for (std::size_t j = 0; j < doc->root().size(); ++j) {
+      std::string entry;
+      artifact::json::Serialize(doc->root().member(j), entry);
+      fields.emplace(doc->root().key(j), std::move(entry));
+    }
+    fields["coverage"] = Q(mask);
+    const auto body = O(fields) + "\n";
+    auto parsed = artifact::json::Parse(body, true);
+    if (!parsed || !parsed->canonical()) return Bad("invalid coverage manifest", Rule::kConfig);
+    auto content = artifact::ContentDigestHex(parsed->root());
+    auto staging = options.store / ".staging";
+    std::array<std::byte, 32> random{};
+    if (!platform::FillRandom(random)) return Bad("cannot generate staging name");
+    auto job = staging / ("job-" + base::ToHex(base::Sha256().Update(random).Finish()));
+    if (::mkdir(job.c_str(), 0700) != 0) return Bad("cannot stage cell subset");
+    Cleanup cleanup(job);
+    for (auto dir : {"data", "meta"})
+      if (::mkdir((job / dir).c_str(), 0700) != 0) return Bad("cannot stage cell files");
+    std::size_t shard = 0;
+    for (const auto& file : artifact.files()) {
+      if (file.role == artifact::FileRole::kShard && mask[shard++] == '0') continue;
+      auto input = OpenCheckpointFile(source / file.path, 0);
+      if (!input) return Bad("cannot open cell file");
+      const bool linked = ::link((source / file.path).c_str(), (job / file.path).c_str()) == 0;
+      auto output = linked ? std::expected<FD, Error>(FD{}) : Create(job / file.path);
+      if (!output) return Bad("cannot open cell file");
+      std::vector<std::byte> buffer(
+          std::min<std::uint64_t>(file.bytes.value(), artifact::kChunkBytes));
+      base::Sha256 hash;
+      for (std::uint64_t at = 0; at < file.bytes.value();) {
+        auto chunk = std::span(buffer).first(
+            std::min<std::uint64_t>(buffer.size(), file.bytes.value() - at));
+        if (!ReadExactly(input->fd.get(), at, chunk, 0) ||
+            (!linked && !Write(output->get(), at, chunk)))
+          return Bad("cannot copy cell file");
+        hash.Update(chunk);
+        at += chunk.size();
+      }
+      if (hash.Finish() != file.sha256 || (!linked && ::fsync(output->get()) != 0))
+        return Bad("cell digest or sync failed");
+    }
+    if (!Save(job / "manifest.json", body) ||
+        !Save(job / artifact::kContentRecord, artifact::ContentRecord(content)))
+      return Bad("cannot seal cell subset");
+    auto same = [&](const fs::path& path) {
+      return artifact::Artifact::Open(path,
+                                      {.expected_id = artifact.id(), .expected_content = content})
+          .has_value();
+    };
+    if (!same(job)) return Bad("invalid staged cell subset", Rule::kConfig);
+    for (const auto& directory : {job / "data", job / "meta", job})
+      if (!Sync(directory)) return Bad("cannot sync cell subset");
+    auto published = PublishStaged(options.store, staging, cleanup, content, content, same,
+                                   "artifact", options.publish_grant);
+    if (!published) return std::unexpected(published.error());
+    result = *published;
+    result.id = artifact.id();
+    if (options.results) options.results->push_back(result);
+  }
+  return result;
+}
+
 std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const WriteOptions& options,
-                                           RankOutput& output, const Layout* layout,
-                                           const Layout& global, const RankPlan& ranks,
+                                           const WriteOptions& requested, RankOutput& output,
+                                           const Layout* layout, const Layout& global,
+                                           const RankPlan& ranks,
                                            std::map<std::string, std::string> files,
                                            const std::map<std::string, std::string>& sources) {
   auto& cleanup = output.cleanup;
@@ -1965,7 +2119,7 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
                                              {"readable_bytes", N(m.readable)},
                                              {"roles", A(roles)}};
         if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
-        if (options.topology && !output.slices[m.tensor].empty())
+        if (!output.slices.empty() && !output.slices[m.tensor].empty())
           r.emplace("slice", output.slices[m.tensor]);
         resources.push_back(O(r));
       } else if (*m.expert == 0) {
@@ -2017,6 +2171,8 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
                         N(total == layer_experts ? 0 : output.rank * layer_experts));
           if (!output.slices[m.tensor].empty()) entry.emplace("slice", output.slices[m.tensor]);
         }
+        if (!options.topology && layout->cuts.contains(m.tensor))
+          entry.emplace("slice", output.slices[m.tensor]);
         if (heterogeneous && slice_refs.size() == layer_experts && !unique_formats.empty()) {
           std::vector<std::string> fmt_list;
           fmt_list.reserve(unique_formats.size());
@@ -2101,14 +2257,19 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
         {"scale_row_bytes", N(ref.scale_row_bytes)},
         {"shard_filename", Q(ref.shard_filename)},
     };
-    if (ref.head_count) {
-      std::vector<std::string> offsets;
-      for (auto v : ref.per_head_row_offsets) offsets.push_back(N(v));
-      table.emplace("first_head", N(ref.first_head));
-      table.emplace("head_count", N(ref.head_count));
-      table.emplace("first_row", N(ref.first_row));
-      table.emplace("valid_rows", N(ref.valid_rows));
-      table.emplace("per_head_row_offsets", A(offsets));
+    if (!ref.segments.empty()) {
+      std::vector<std::string> segments;
+      for (const auto& segment : ref.segments) {
+        std::vector<std::string> offsets;
+        for (auto v : segment.offsets) offsets.push_back(N(v));
+        segments.push_back(O({{"first_head", N(segment.first_head)},
+                              {"head_count", N(segment.head_count)},
+                              {"first_row", N(segment.first_row)},
+                              {"valid_rows", N(segment.valid_rows)},
+                              {"sha256", Q(base::ToHex(segment.sha256))},
+                              {"offsets", A(offsets)}}));
+      }
+      table.emplace("segments", A(segments));
     }
     external_tables_json.push_back(O(table));
   }
@@ -2124,6 +2285,22 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
       {"resources", A(resources)},
       {"shards", A(shards)},
   };
+  if (!options.topology) {
+    std::vector<std::string> cells;
+    for (const auto& shard : layout->shards) {
+      const auto& cell = shard.cell;
+      cells.push_back(O({{"layer", cell.layer ? N(*cell.layer) : "null"},
+                         {"kind", Q(cell.kind)},
+                         {"band", cell.band ? N(*cell.band) : "null"},
+                         {"expert_half", cell.expert_half ? N(*cell.expert_half) : "null"},
+                         {"shards", A({N(cells.size())})}}));
+    }
+    std::vector<std::string> mirrors;
+    for (auto [a, b] : layout->mirrors) mirrors.push_back(A({N(a), N(b)}));
+    index_fields.emplace("mirrors", A(mirrors));
+    index_fields["format_version"] = "2";
+    index_fields.emplace("cells", A(cells));
+  }
   if (!external_tables_json.empty()) {
     index_fields.emplace("external_tables", A(external_tables_json));
   }
@@ -2225,6 +2402,7 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
                                    {"rank", N(output.rank)},
                                    {"world_size", N(options.topology->devices.size())}}));
   }
+  if (!options.topology) fields.emplace("coverage", Q(std::string(layout->shards.size(), '1')));
   const auto manifest = O(fields) + "\n";
   if (manifest.size() > artifact::kMaxManifestBytes)
     return Bad("artifact manifest exceeds its cap", Rule::kBounds);
@@ -2265,6 +2443,7 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
   for (const auto& directory : {job / "data", job / "meta", job}) {
     if (auto ok = Sync(directory); !ok) return std::unexpected(ok.error());
   }
+  if (requested.placement != "auto") return PublishCells(job, *opened, requested, manifest);
   // An existing artifact of this ID and content: its manifest lists exactly
   // the file and chunk digests this import computed from the bytes it just
   // wrote, so its payload is not re-read (deep verification is
@@ -2281,7 +2460,12 @@ std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const Wr
   return published;
 }
 std::expected<WriteResult, Error> Publish(const PublicationView& plan,
-                                          const WriteOptions& options) {
+                                          const WriteOptions& requested) {
+  auto options = requested;
+  if (requested.placement != "auto") {
+    if (!requested.topology) return Bad("missing placement topology", Rule::kConfig);
+    options.topology = nullptr;
+  }
   const auto& source = plan.source();
   if (options.store.empty() || !SafeName(options.build) ||
       (!options.expected.empty() && options.expected.size() != source.files.size()))
@@ -2303,16 +2487,44 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   RankPlan ranks;
   std::uint32_t world = 1;
   if (options.topology) {
-    auto assigned = PlanRanks(plan, *layout, *options.topology);
+    auto assigned = PlanRanks(plan, *layout, *options.topology, options.placement);
     if (!assigned) return std::unexpected(assigned.error());
     ranks = std::move(*assigned);
     world = static_cast<std::uint32_t>(options.topology->devices.size());
+  } else if (!layout->external_tables.empty() && plan.spec().stages.size() == 1) {
+    // Whole tables stay in the original content-addressed shard. Segment
+    // offsets are relative to their real first row, never to planning padding.
+    auto spec = plan.spec();
+    auto tensors = plan.canonical().tensors;
+    RankPlan heads;
+    if (auto ok = PrepareHeadSplits(plan, *layout, 1, spec, tensors, heads); !ok)
+      return std::unexpected(ok.error());
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const auto& binding = layout->external_resources[i];
+      if (!binding || binding->part != artifact::ExternalTablePart::kData) continue;
+      auto it = heads.heads.find(tensors[i].name);
+      if (it == heads.heads.end()) continue;
+      auto& ref = layout->external_tables.at(binding->table_index);
+      const auto& rows = it->second;
+      const auto count = rows.size() - 1;
+      const auto width = count % 2 ? count : count / 2;
+      for (std::size_t first = 0; first < count; first += width) {
+        auto& segment = ref.segments.emplace_back();
+        segment.first_head = static_cast<std::uint32_t>(first);
+        segment.head_count = static_cast<std::uint32_t>(width);
+        segment.first_row = rows[first];
+        segment.valid_rows = rows[first + width] - rows[first];
+        segment.sha256 = ref.file_sha256;
+        for (auto h = first; h <= first + width; ++h)
+          segment.offsets.push_back(rows[h] - rows[first]);
+      }
+    }
   }
-  if (options.rank && (!options.topology || *options.rank >= world))
+  if (options.rank && options.placement == "auto" && (!options.topology || *options.rank >= world))
     return Bad("invalid rank", Rule::kConfig);
   std::uint64_t required = 0, max_slice = 0;
   for (std::uint32_t r = 0; r < world; ++r) {
-    if (options.rank && r != *options.rank) continue;
+    if (options.topology && options.rank && r != *options.rank) continue;
     std::array<std::byte, 32> random{};
     if (!platform::FillRandom(random)) return Bad("cannot generate a private staging name");
     const auto job = staging / ("job-" + base::ToHex(base::Sha256().Update(random).Finish()));
@@ -2322,6 +2534,65 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     for (auto& directory : {job / "data", job / "meta"})
       if (auto ok = CreateImportDirectory(directory, false); !ok)
         return std::unexpected(ok.error());
+    // Select file geometry once, independently of the requested subset.
+    // Stripe only groups with a representable inverse in the shared format.
+    if (!options.topology && plan.spec().stages.size() == 1) {
+      auto tp = PlanRanks(plan, *layout,
+                          {.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                           .links = {{1, 0, 25e9, 2e-6}},
+                           .prefer_columns = true},
+                          "tp2", true);
+      if (tp) {
+        std::map<std::uint32_t, components::RoleSplit> cuts;
+        auto local = plan.canonical();
+        auto& tensors = local.tensors;
+        output.slices.resize(tensors.size());
+        output.stripes.resize(tensors.size());
+        for (const auto& group : layout->groups) {
+          if (!group.layer || group.expert.value_or(0) != 0) continue;
+          std::map<std::uint32_t, components::RoleSplit> candidates;
+          for (const auto& m : group.members) {
+            const auto& t = tensors[m.tensor];
+            auto split = tp->splits.find(t.name);
+            if (split == tp->splits.end() || split->second.dim > 1 ||
+                !layout->aliases[m.tensor].empty() ||
+                t.format.layout == format::Layout::kRowInterleaved ||
+                t.format.layout == format::Layout::kPermutedSplit ||
+                (plan.parts && m.tensor < plan.bindings.size() &&
+                 !plan.parts->outputs()[plan.bindings[m.tensor].output].slice_formats.empty()))
+              continue;
+            auto s = split->second;
+            auto stripe = SlicePartStripes(t.format, t.part, s.dim, 0, 2, s.stacked);
+            if (!stripe || !stripe->width || (!group.expert && stripe->width == stripe->period) ||
+                (stripe->source_stride && (stripe->source_stride % stripe->period ||
+                                           stripe->local_stride * 2 != stripe->source_stride)))
+              continue;
+            candidates.emplace(m.tensor, s);
+          }
+          if (group.expert && candidates.size() != group.members.size()) continue;
+          cuts.merge(candidates);
+        }
+        for (auto [i, s] : cuts) {
+          auto& t = tensors[i];
+          output.stripes[i] = SlicePartStripes(t.format, t.part, s.dim, 0, 2, s.stacked);
+          if (s.dim == 1) t.format.stacked = std::max(t.format.stacked, s.stacked);
+          output.slices[i] = SliceJson(t.format, s.dim, 0, 2);
+          t.format = *format::SliceFormat(t.format, s.dim, 2);
+        }
+        if (!cuts.empty()) {
+          auto view = plan;
+          view.rank_source = &local;
+          auto physical = Place(view, options.metadata_bytes, cuts);
+          if (!physical) return std::unexpected(physical.error());
+          physical->external_tables = layout->external_tables;
+          physical->folds = layout->folds;
+          physical->relayouts = layout->relayouts;
+          physical->transcodes = layout->transcodes;
+          physical->source_folds = layout->source_folds;
+          output.local = std::move(*physical);
+        }
+      }
+    }
     if (options.topology) {
       output.canonical = plan.canonical();
       auto& tensors = output.canonical.tensors;
@@ -2361,7 +2632,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         if (row == output.local.external_resources.end())
           return Bad("unbound external table", Rule::kConfig);
         const auto index = static_cast<std::size_t>(row - output.local.external_resources.begin());
-        if (output.stripes[index] && !ref.head_count) {
+        if (output.stripes[index] && ref.segments.empty()) {
           std::uint64_t stride = 0, bytes = 0;
           if (__builtin_add_overflow(ref.data_row_bytes, ref.scale_row_bytes, &stride) ||
               __builtin_mul_overflow(tensors[index].format.shape.ne[1], stride, &bytes))
@@ -2370,7 +2641,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         }
       }
     }
-    for (auto& shard : (options.topology ? output.local : *layout).shards)
+    for (auto& shard :
+         ((options.topology || !output.local.cuts.empty()) ? output.local : *layout).shards)
       if (__builtin_add_overflow(required, shard.header.size(), &required) ||
           __builtin_add_overflow(required, shard.bytes, &required))
         return Bad("partition shard size overflow", Rule::kBounds);
@@ -2395,7 +2667,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         auto binding = output.local.external_resources[i];
         if (!binding || !output.stripes[i]) continue;
         auto& ref = output.local.external_tables[binding->table_index];
-        if (!ref.head_count) {
+        if (ref.segments.empty()) {
           auto heads = ranks.heads.find(tensors[i].name);
           auto file = std::ranges::find(source.files, ref.shard_filename, &SourceFile::name);
           if (heads == ranks.heads.end() || file == source.files.end())
@@ -2421,7 +2693,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
           return Bad("external head rows disagree with assignment", Rule::kConfig);
       }
     }
-    for (auto& shard : (options.topology ? output.local : *layout).shards) {
+    for (auto& shard :
+         ((options.topology || !output.local.cuts.empty()) ? output.local : *layout).shards) {
       auto file = Create(output.cleanup.path / shard.path);
       if (!file) return std::unexpected(file.error());
       if (auto ok = Write(file->get(), 0, std::as_bytes(std::span(shard.header))); !ok)
@@ -2571,7 +2844,10 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                         if (offset > UINT64_MAX - c.destination)
                           return Bad("publication scatter offset overflow", Rule::kBounds);
                         for (auto& rank : outputs)
-                          if (auto ok = Scatter(rank, options.topology ? rank.local : *layout,
+                          if (auto ok = Scatter(rank,
+                                                (options.topology || !rank.local.cuts.empty())
+                                                    ? rank.local
+                                                    : *layout,
                                                 c.tensor, c.destination + offset, payload);
                               !ok)
                             return ok;
@@ -2633,7 +2909,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   for (const auto& gen : plan.generated) {
     for (auto& rank : outputs)
       if (auto ok =
-              Scatter(rank, options.topology ? rank.local : *layout, gen.tensor, 0, gen.bytes);
+              Scatter(rank, (options.topology || !rank.local.cuts.empty()) ? rank.local : *layout,
+                      gen.tensor, 0, gen.bytes);
           !ok)
         return std::unexpected(ok.error());
   }
@@ -2642,8 +2919,9 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     rank.fd = FD();
     auto view = plan;
     if (options.topology) view.rank_source = &rank.canonical;
-    auto sealed = SealRank(view, options, rank, options.topology ? &rank.local : &*layout, *layout,
-                           ranks, files, sources);
+    auto sealed = SealRank(view, options, requested, rank,
+                           (options.topology || !rank.local.cuts.empty()) ? &rank.local : &*layout,
+                           *layout, ranks, files, sources);
     // Each rank publishes independently. Once visible (even on a later
     // directory sync error), its tables must survive a subsequent failure.
     if (rank.cleanup.path.empty())
@@ -2652,13 +2930,25 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                    artifact::SharedExternalTablePath(options.store, ref.file_sha256));
     if (!sealed) return std::unexpected(sealed.error());
     result = *sealed;
-    if (options.results) options.results->push_back(result);
+    if (options.results && options.placement == "auto") options.results->push_back(result);
   }
   return result;
 }
 
 }  // namespace
 
+std::expected<WriteResult, Error> PruneArtifact(const fs::path& source,
+                                                const WriteOptions& options) {
+  auto held = HeldLock(options.store, options.lock);
+  if (!held) return std::unexpected(held.error());
+  auto artifact = artifact::Artifact::Open(source);
+  if (!artifact) return Bad("invalid flexible artifact", Rule::kConfig);
+  auto input = OpenCheckpointFile(source / "manifest.json", 0);
+  if (!input) return std::unexpected(input.error());
+  auto manifest = ReadDocument(*input, artifact::kMaxManifestBytes, 0);
+  if (!manifest) return std::unexpected(manifest.error());
+  return PublishCells(source, *artifact, options, *manifest);
+}
 std::expected<StoreLock, Error> StoreLock::Acquire(const fs::path& store) {
   if (store.empty()) return Bad("invalid import store", Rule::kConfig);
   std::error_code error;

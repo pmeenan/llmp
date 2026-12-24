@@ -44,7 +44,7 @@ target_link_libraries(llmp_cuda_probe PUBLIC llmp_cuda_facts llmp_cuda_driver
 # The device-memory and device-execution providers over the driver API
 # (cuda_device_memory.h, cuda_device_execution.h), sharing their error
 # mapping (cuda_errors.h).
-add_library(llmp_cuda_device_memory STATIC cuda_device_memory.cc cuda_device_execution.cc cuda_errors.cc)
+add_library(llmp_cuda_device_memory STATIC cuda_device_memory.cc cuda_device_execution.cc cuda_errors.cc landed_gather.cu)
 target_include_directories(llmp_cuda_device_memory SYSTEM PRIVATE
                            "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
 target_link_libraries(llmp_cuda_device_memory PUBLIC llmp_device_memory llmp_cuda_driver

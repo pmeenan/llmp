@@ -1396,6 +1396,57 @@ scales, of the same format; the stage's fold `norm.plus_one` covers the
 importer's record, which names the norm the stage binds, so
 `spec::StoredSpec` accepts it.
 
+## Reads spanning multiple ranges
+
+A 2 MiB device page can draw on several aligned reads, including reads of
+different shard files. Each command describes up to four copies. Each copy
+is either linear or describes a rectangle by byte width, source and destination
+pitches and row count. A load retains its slot until the copy fence allows
+reuse. A short read invalidates the entire page. Only the final copy can
+signal a waiting group. Page data in the catalog is keyed by the artifact
+content, verified index digest and whole or rank-local representation.
+
+On 2026-12-24 on spark-b, a functional probe read a 256 MiB file four
+times per arm with synchronous direct I/O. The 1, 2, 2, 1 MiB arms
+measured 7.694, 9.282, 9.488 and 8.147 GB/s respectively. A separate
+device-memory gather probe copied 256 MiB into alternating stripes for
+32 iterations after warmup. Payload throughput was 111.998 GB/s at
+512 bytes and 114.301 GB/s at 8192 bytes. These are functional-job
+observations, without exclusive timing or end-to-end qualification.
+
+## Flexible cell index (v2)
+
+The default writer keeps the v1 manifest envelope and writes a v2 index.
+Each entry of `cells` has `layer`, `kind` (`shared`, `dense` or `moe`),
+`band`, `expert_half` and `shards`. Nullable coordinates are absent from
+the cell name. A cell owns one shard in index order. Expert groups split
+at the layer's midpoint and keep 4 KiB alignment. The manifest's
+`coverage` string has one bit per cell in the same order. All file
+receipts remain in the manifest, including those for uncovered cells.
+Opening and deep verification require exactly the covered files. The
+publisher hardlinks immutable files where possible and copies otherwise.
+Deep verification permits those links by default for cell artifacts.
+
+The first band owns the resource or array descriptor. `mirrors` pairs its
+shard number with the second band's shard number. Both have identical
+member geometry, with independent file and chunk digests. Each cut member
+has a `slice` giving `band` 0, `bands` 2, `dim`, `stacked` and
+`global_shape`. The reader verifies both group sequences. The physical
+view is for verification. A whole view uses the format's stripe geometry
+to map a virtual group onto both files. Read `BandRuns` before interpreting
+a logical group offset as a physical file offset. Zero-width runs clear
+readable padding, including pages containing only padding. Small replicated
+parts of a split expert group occur in both bands. A whole view reads one
+copy. Incompatible layouts and unsplittable groups stay whole.
+
+`llmp import SOURCE --store STORE --shard tp2|ep2|pp2|hybrid --rank R|all`
+stages the full data set to compute every receipt and publishes the selected
+files under each subset's content digest. Allow scratch space for both the
+full staging area and the selected copies. `import::PruneArtifact` uses
+the same publication path offline. The original index is byte-identical
+in every subset. The coverage mask changes the manifest's digest, stored
+in `content.sha256`. A mode requiring an absent cell fails before paging.
+
 ## Model-parallel rank artifacts
 
 For a single text stage, `llmp import SOURCE --store STORE --tp 2 --rank all`
@@ -1434,7 +1485,7 @@ The optional manifest `partition` object contains the following fields.
   distinct ranks.
 
 A split resource or expert array carries a `slice` (TensorSliceRecord) with
-`dim`, `part`, `parts`, `stacked` and `global_shape` in innermost-first order.
+`dim`, `band`, `bands`, `stacked` and `global_shape` in innermost-first order.
 The stored format is local. Opening recomputes the local shape with
 `SliceFormat`. Each band of a stacked output contributes its own contiguous
 rank stripe. Row-interleaved codes and scales can only split along whole
@@ -1444,15 +1495,16 @@ zero-filled. Heterogeneous expert arrays cannot carry a uniform `slice`.
 Expert arrays
 also give `first_expert` and `global_expert_count` and use local group numbers.
 
-For a hash-head split, `external_tables[]` records `first_head`, `head_count`,
-`first_row`, `valid_rows` and `per_head_row_offsets`. The offsets are local,
-strictly increasing from zero to the exclusive end `valid_rows`. Data and
+The optional `external_tables[].segments[]` records `first_head`, `head_count`,
+`first_row`, `valid_rows`, `sha256` of the backing shard and `offsets`.
+A whole table can describe both head ranges in the original shared object
+without copying or padding it. Each segment's offsets are local,
+strictly increasing from zero to the exclusive end `valid_rows`. In a rank-local slice, data and
 scale rows each have zero padding through the group's longest row count.
 For these tables `global_shape` describes the padded, uniformly divisible
 planning shape. The original row ranges come from the side component's
 offsets and vocabulary sizes or the authenticated Engram token map.
-Both resource parts carry a dimension-1 slice exactly when the table has
-head metadata. Import verifies the entire source shard against its recorded
+Both parts of a rank-local table carry a dimension-1 slice. Import verifies the entire source shard against its recorded
 SHA-256 while extracting the rank's rows.
 The slice has its own size and SHA-256 under `STORE/shared-tables/`.
 The original checkpoint shard name remains provenance. When moving a rank,

@@ -35,6 +35,8 @@ void RoundTrip(Encoding encoding, Layout layout, EncodingParams params = {},
   for (std::uint8_t dim = 0; dim < 2; ++dim) {
     auto local = SliceFormat(f, dim, 2);
     ASSERT_TRUE(local);
+    std::vector<std::vector<std::byte>> stitched;
+    for (const auto& part : storage) stitched.emplace_back(part.size());
     for (std::uint32_t rank = 0; rank < 2; ++rank) {
       std::vector<std::vector<std::byte>> buffers;
       std::vector<PartView> sliced;
@@ -44,6 +46,18 @@ void RoundTrip(Encoding encoding, Layout layout, EncodingParams params = {},
         auto extent = PartsOf(*local)->Find(view.role);
         ASSERT_EQ(bytes->size(), extent->readable);
         for (auto j = extent->bytes; j < extent->readable; ++j) ASSERT_EQ((*bytes)[j], std::byte{});
+        auto stripes = SlicePartStripes(f, view.role, dim, rank, 2, bands);
+        ASSERT_TRUE(stripes);
+        auto& dst = stitched[sliced.size()];
+        const auto stride = stripes->source_stride ? stripes->source_stride : stripes->bytes;
+        for (std::size_t matrix = 0; matrix < stripes->bytes / stride; ++matrix)
+          for (std::size_t row = 0; row < stride / stripes->period; ++row) {
+            auto from = matrix * stripes->local_stride + row * stripes->width;
+            auto to = matrix * stride + row * stripes->period + stripes->skip;
+            ASSERT_LE(from + stripes->width, bytes->size());
+            ASSERT_LE(to + stripes->width, dst.size());
+            std::memcpy(dst.data() + to, bytes->data() + from, stripes->width);
+          }
         bytes->resize(extent->bytes);
         sliced.push_back({view.role, buffers.emplace_back(std::move(*bytes))});
       }
@@ -55,6 +69,7 @@ void RoundTrip(Encoding encoding, Layout layout, EncodingParams params = {},
         ASSERT_EQ((*decoded)[i], (*whole)[index]) << i << " dimension " << +dim;
       }
     }
+    EXPECT_EQ(stitched, storage);
   }
 }
 TEST(PartSlicerTest, RowInterleavedOnlySplitsWholeRows) {
@@ -164,6 +179,23 @@ TEST(PartSlicerTest, TiledExpertPlanes) {
                 (std::vector<std::byte>(data.begin() + static_cast<std::ptrdiff_t>(part.bytes / 2),
                                         data.end())));
       for (std::uint8_t dim = 0; dim < 2; ++dim) {
+        std::vector<std::byte> stitched(part.bytes);
+        for (std::uint32_t band = 0; band < 2; ++band) {
+          auto stripe = SlicePartStripes(f, part.role, dim, band, 2);
+          ASSERT_TRUE(stripe);
+          auto local_bytes = SlicePartBytes(f, part.role, data, dim, band, 2);
+          ASSERT_TRUE(local_bytes);
+          const auto stride = stripe->source_stride ? stripe->source_stride : stripe->bytes;
+          for (std::size_t m = 0; m < stripe->bytes / stride; ++m)
+            for (std::size_t row = 0; row < stride / stripe->period; ++row) {
+              auto from = m * stripe->local_stride + row * stripe->width;
+              auto to = m * stride + row * stripe->period + stripe->skip;
+              ASSERT_LE(from + stripe->width, local_bytes->size());
+              ASSERT_LE(to + stripe->width, stitched.size());
+              std::memcpy(stitched.data() + to, local_bytes->data() + from, stripe->width);
+            }
+        }
+        EXPECT_EQ(stitched, data);
         auto cut = SlicePartBytes(f, part.role, data, dim, 1, 2);
         ASSERT_TRUE(cut);
         auto local = SliceFormat(f, dim, 2);

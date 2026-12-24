@@ -4120,6 +4120,44 @@ TEST_P(CopyLaneTest, ACopyLaneLandsPageInsWhileTheDeviceLaneIsHeld) {
 // A landed read may land in pieces, each copied to its own destination
 // (an expert slab's page); pieces are refused for write-back and beyond
 // the read.
+TEST_P(PageInTest, FailedSecondReadCannotPublishHalfAnExtent) {
+  Build();
+  constexpr auto half = kSize / 2;
+  PageSource source = Source(0, weights_);
+  source.read.length = half;
+  source.piece_count = 1;
+  source.pieces[0] = {.destination = source.destination, .length = Bytes(half)};
+  auto next = std::make_shared<std::vector<llmp::scheduler::LandedRead>>(1);
+  auto& second = next->front();
+  second.read = source.read;
+  second.read.offset = half;
+  second.piece_count = 1;
+  second.pieces[0] = {.destination = source.destination + half, .length = Bytes(half)};
+  source.additional = next;
+  auto& p = second.pieces[0];
+  p.width = 512;
+  p.height = half / 512;
+  p.src_pitch = 513;
+  p.dst_pitch = 512;
+  EXPECT_EQ(Failed(scheduler_->SetSource(extents_[0], source)), WorkError::kInvalid);
+  p.src_pitch = 512;
+  ASSERT_TRUE(scheduler_->SetSource(extents_[0], source));
+  storage_.ScriptNext({.submission = Submission::kAccepted, .result = half, .hold = false});
+  storage_.ScriptNext({.submission = Submission::kAccepted, .result = 0, .hold = false});
+  LoadProgram::Report failed;
+  ASSERT_TRUE(scheduler_->Start(1, Load(failed, Of({0}))));
+  Settle();
+  EXPECT_EQ(failed.outcome, TaskOutcome::kFailed);
+  EXPECT_EQ(View(extents_[0]).state, ExtentState::kNonresident);
+  EXPECT_EQ(memory_.backings(), baseline_);
+  EXPECT_EQ(scheduler_->slots_busy(), 0U);
+  LoadProgram::Report retry;
+  ASSERT_TRUE(scheduler_->Start(2, Load(retry, Of({0}))));
+  Settle();
+  EXPECT_EQ(retry.outcome, TaskOutcome::kSucceeded);
+  EXPECT_TRUE(Loaded(0, weights_));
+}
+
 TEST_P(PageInTest, ALandedReadLandsInPieces) {
   Build();
   const std::uint64_t half = kSize / 2;

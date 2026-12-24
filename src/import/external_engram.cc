@@ -919,22 +919,23 @@ std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
     const artifact::ExternalTableRef& global, const std::filesystem::path& source,
     const std::filesystem::path& store, std::span<const std::uint64_t> boundaries,
     std::uint32_t rank, std::uint32_t ways, std::vector<std::filesystem::path>* created) {
-  if (rank >= ways || ways < 2 || global.head_count != 0 || !global.per_head_row_offsets.empty() ||
+  if (rank >= ways || ways < 2 || !global.segments.empty() ||
       !artifact::ValidateExternalTableRef(global) || boundaries.size() < 2 ||
       (boundaries.size() - 1) % ways || boundaries.size() - 1 > UINT32_MAX ||
       boundaries.front() != 0 || boundaries.back() > global.rows ||
       std::ranges::adjacent_find(boundaries, std::greater_equal<>()) != boundaries.end())
     return Fail(Rule::kConfig, "invalid external head partition");
   auto ref = global;
-  ref.head_count = static_cast<std::uint32_t>((boundaries.size() - 1) / ways);
-  ref.first_head = rank * ref.head_count;
-  ref.first_row = boundaries[ref.first_head];
-  ref.valid_rows = boundaries[ref.first_head + ref.head_count] - ref.first_row;
+  auto& segment = ref.segments.emplace_back();
+  segment.head_count = static_cast<std::uint32_t>((boundaries.size() - 1) / ways);
+  segment.first_head = rank * segment.head_count;
+  segment.first_row = boundaries[segment.first_head];
+  segment.valid_rows = boundaries[segment.first_head + segment.head_count] - segment.first_row;
   ref.rows = 0;
-  for (std::size_t i = 0; i + ref.head_count < boundaries.size(); i += ref.head_count)
-    ref.rows = std::max(ref.rows, boundaries[i + ref.head_count] - boundaries[i]);
-  for (auto row : boundaries.subspan(ref.first_head, ref.head_count + 1))
-    ref.per_head_row_offsets.push_back(row - ref.first_row);
+  for (std::size_t i = 0; i + segment.head_count < boundaries.size(); i += segment.head_count)
+    ref.rows = std::max(ref.rows, boundaries[i + segment.head_count] - boundaries[i]);
+  for (auto row : boundaries.subspan(segment.first_head, segment.head_count + 1))
+    segment.offsets.push_back(row - segment.first_row);
   ref.row_data_offset = 0;
   ref.row_data_bytes = ref.rows * ref.data_row_bytes;
   ref.scale_offset = ref.row_data_bytes;
@@ -985,9 +986,9 @@ std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
     return true;
   };
   auto copy = [&](std::uint64_t offset, std::uint64_t stride) {
-    auto start = offset + ref.first_row * stride;
-    if (!consume(start, false) || !consume(start + ref.valid_rows * stride, true)) return false;
-    auto padding = (ref.rows - ref.valid_rows) * stride;
+    auto start = offset + segment.first_row * stride;
+    if (!consume(start, false) || !consume(start + segment.valid_rows * stride, true)) return false;
+    auto padding = (ref.rows - segment.valid_rows) * stride;
     std::fill_n(buffer.begin(), std::min<std::uint64_t>(padding, buffer.size()), std::byte{});
     while (padding) {
       auto n = std::min<std::uint64_t>(padding, buffer.size());
@@ -1015,6 +1016,7 @@ std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
   };
   if (!sync(file.get())) return Fail(Rule::kIo, "cannot sync external slice file");
   ref.file_sha256 = hash.Finish();
+  segment.sha256 = ref.file_sha256;
   auto path = artifact::SharedExternalTablePath(store, ref.file_sha256);
   // The import lock serializes this check with publication and rollback.
   struct stat existing{};
