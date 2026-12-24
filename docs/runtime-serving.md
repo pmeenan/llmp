@@ -4516,3 +4516,44 @@ from `[client] api_keys` / `api_key_file`, and updates CORS origins,
   queue and the conversations then resident (those wholly on disk are
   kept, D-105). Conversations are kept only by the same build; an upgrade
   starts cold.
+
+## M4 development pair
+
+The optional `[dev_pair]` table is development-only and disabled by default
+(D-087). Use only on a trusted direct Spark-to-Spark link or loopback. The
+TCP control channel is **unencrypted and unauthenticated**. Checking the
+source IP guards against misconfiguration. This is outside the supported
+deployment surface and separate from M6a cluster protocol v1.
+
+```toml
+[dev_pair]
+enabled = true
+rank = 0
+world_size = 2
+listen = "192.0.2.1:8120"
+peer = "192.0.2.2:8120"
+rails = ["rocep1s0f1", "roceP2p1s0f1"]
+backend = "rdma"
+ready_timeout_seconds = 30
+```
+
+Replace both example addresses with direct-link IPs. Rank 1 exchanges
+`listen` and `peer` and sets `rank = 1`. Both require explicit IPs and
+ports. Link-local IPv6 addresses require an interface scope and are unsupported.
+Rank 0 listens and checks the peer IP. Rank 1 binds its local IP
+with an ephemeral source port and connects to its peer. The data backend
+defaults to `rdma`, with `fake` for testing. Rails default to an empty list.
+The two ranks default to world size 2 and the omitted rank defaults to 0.
+
+The control library exposes hooks for serving integration. Config parsing
+alone starts no listener. `llmp-dev-pair/0` frames have a big-endian 32-bit
+payload length, a one-byte variant tag and at most 4 MiB including that tag.
+The readiness timer measures inactivity per rank. Only advancing byte counts
+extend preparation. Each rank checks the assignment's shard-specific digests
+and the conductor compares the common graph schema and takes both capacity
+minima. An unacknowledged abort blocks reuse until the acknowledgment arrives
+or a new peer incarnation completes rendezvous. A rank reporting held bytes
+remains blocked across a restart of its peer. A refused precheck preserves
+the outgoing model until preparation begins. Keep the transport alive
+through shutdown or replacement. Phase votes are preflight only. The follower
+echoes Go before executing, and rank 0 waits for that echo before submitting.

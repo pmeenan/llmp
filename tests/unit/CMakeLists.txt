@@ -2949,8 +2949,16 @@ add_executable(part_slicer_test part_slicer_test.cc)
 target_link_libraries(part_slicer_test PRIVATE llmp_import llmp_reference_kernels)
 llmp_gtest(part_slicer_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+<<<<<<< ours
 add_executable(sharded_step_test sharded_step_test.cc)
 target_include_directories(sharded_step_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(sharded_step_test PRIVATE llmp_engine_core llmp_fake_device_backend
   llmp_fake_providers llmp_reference_kernels)
 llmp_gtest(sharded_step_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit)
+=======
+foreach(target IN ITEMS pair_protocol_test pair_conductor_test)
+  add_executable(${target} ${target}.cc)
+  target_link_libraries(${target} PRIVATE llmp_pair)
+  llmp_gtest(${target} TEST_PREFIX unit. PROPERTIES LABELS unit)
+endforeach()
+>>>>>>> theirs

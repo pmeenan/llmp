@@ -553,7 +553,20 @@ struct HubConfig {
   std::string endpoint{kDefaultHubEndpoint};
 };
 
+// Development only (D-087). The direct link is trusted and unencrypted.
+struct DevPair {
+  bool enabled = false;
+  std::uint32_t rank = 0;
+  std::uint32_t world_size = 2;
+  std::string listen;
+  std::string peer;
+  std::vector<std::string> rails;
+  std::string backend = "rdma";
+  std::uint32_t ready_timeout_seconds = 30;
+};
+
 struct NodeConfig {
+  DevPair dev_pair;
   std::optional<Membership> membership;
   // Where and how the service listens for the chat route.
   ClientConfig client;

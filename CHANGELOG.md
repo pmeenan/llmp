@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Added the optional, disabled-by-default `[dev_pair]` configuration for M4
+development on a trusted direct link (unencrypted control protocol).
+
 Added optional `llmp import --tp N` or `--topology FILE` with `--rank all|R`
 for independently verifiable rank artifacts (minor CLI addition).
 

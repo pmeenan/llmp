@@ -245,6 +245,7 @@ enum class Kind : std::uint8_t {
   kManagementBind,                     // [management] bind
   kManagementPort,                     // [management] port
   kManagementAllowedHosts,             // [management] allowed_hosts
+  kDevPair,                            // [dev_pair] development-only control
   kHubEndpoint,                        // [hub] endpoint
 };
 
@@ -416,9 +417,7 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"tailscale", "https_port"}, .kind = Kind::kTailscaleHttpsPort, .member = false},
       {.path = {"tailscale", "service"}, .kind = Kind::kTailscaleService, .member = false},
       {.path = {"service", "auto_update"}, .kind = Kind::kServiceAutoUpdate, .member = false},
-      {.path = {"service", "update_channel"},
-       .kind = Kind::kServiceUpdateChannel,
-       .member = false},
+      {.path = {"service", "update_channel"}, .kind = Kind::kServiceUpdateChannel, .member = false},
       {.path = {"management", "bind"}, .kind = Kind::kManagementBind, .member = false},
       {.path = {"management", "port"}, .kind = Kind::kManagementPort, .member = false},
       {.path = {"management", "auth_token_file"}, .kind = Kind::kAbsolutePath, .member = false},
@@ -426,6 +425,14 @@ const std::vector<KeySpec>& Schema() {
        .kind = Kind::kManagementAllowedHosts,
        .member = false},
       {.path = {"hub", "token_file"}, .kind = Kind::kAbsolutePath, .member = false},
+      {.path = {"dev_pair", "enabled"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "rank"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "world_size"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "listen"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "peer"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "rails"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "backend"}, .kind = Kind::kDevPair, .member = false},
+      {.path = {"dev_pair", "ready_timeout_seconds"}, .kind = Kind::kDevPair, .member = false},
       {.path = {"hub", "endpoint"}, .kind = Kind::kHubEndpoint, .member = false},
   };
   return schema;
@@ -474,9 +481,7 @@ bool IsTailscaleServiceName(std::string_view name) {
   if (name.empty() || name.size() > 63) {
     return false;
   }
-  const auto is_alnum = [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-  };
+  const auto is_alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
   if (!is_alnum(name.front())) {
     return false;
   }
@@ -815,6 +820,8 @@ class Validator {
         return "an integer port";
       case Kind::kManagementAllowedHosts:
         return "an array of host name strings";
+      case Kind::kDevPair:
+        return "a dev_pair setting";
       case Kind::kHubEndpoint:
         return "an http:// or https:// URL";
     }
@@ -1273,8 +1280,7 @@ class Validator {
       case Kind::kTailscaleService: {
         const auto* text = node.as_string();
         if (text == nullptr || !IsTailscaleServiceName(text->get())) {
-          out_.At(leaf,
-                  std::format("{} must match [a-z0-9][a-z0-9-]{{0,62}}", key));
+          out_.At(leaf, std::format("{} must match [a-z0-9][a-z0-9-]{{0,62}}", key));
         } else {
           tailscale_service_ = text->get();
         }
@@ -1317,6 +1323,69 @@ class Validator {
         if (auto hosts = ParseAllowedHosts(leaf, key)) {
           management_allowed_hosts_ = std::move(*hosts);
         }
+        break;
+      }
+      case Kind::kDevPair: {
+        const auto& name = leaf.path.back();
+        if (name == "enabled") {
+          if (auto* b = node.as_boolean()) {
+            pair_.enabled = b->get();
+            break;
+          }
+        } else if (name == "rails") {
+          if (auto* a = node.as_array()) {
+            for (const auto& item : *a) {
+              auto* t = item.as_string();
+              if (!t || t->get().empty() || base::Printable(t->get()) != t->get() ||
+                  std::ranges::find(pair_.rails, t->get()) != pair_.rails.end())
+                out_.At(leaf, "dev_pair.rails requires distinct nonempty interface names");
+              else
+                pair_.rails.push_back(t->get());
+            }
+            break;
+          }
+        } else if (name == "backend" || name == "listen" || name == "peer") {
+          if (auto* t = node.as_string()) {
+            const auto& value = t->get();
+            if (name == "backend") {
+              if (value == "rdma" || value == "fake") {
+                pair_.backend = value;
+                break;
+              }
+            } else {
+              auto bind = ParseBindEntry(value);
+              if (bind && bind->kind == BindEntry::Kind::kAddress && bind->endpoint.port != 0 &&
+                  bind->endpoint.address != "::" && bind->endpoint.address != "0.0.0.0") {
+                in6_addr six{};
+                if (bind->endpoint.ipv6 &&
+                    ::inet_pton(AF_INET6, bind->endpoint.address.c_str(), &six) == 1 &&
+                    IN6_IS_ADDR_LINKLOCAL(&six)) {
+                  out_.At(leaf,
+                          "dev_pair does not support link-local IPv6 addresses because they "
+                          "require an interface scope");
+                  break;
+                }
+                (name == "listen" ? pair_.listen : pair_.peer) = value;
+                break;
+              }
+            }
+          }
+        } else if (auto* n = node.as_integer(); n && n->get() >= 0 && n->get() <= kU32) {
+          auto value = static_cast<std::uint32_t>(n->get());
+          if (name == "rank" && value <= 1) {
+            pair_.rank = value;
+            break;
+          }
+          if (name == "world_size" && value == 2) {
+            pair_.world_size = value;
+            break;
+          }
+          if (name == "ready_timeout_seconds" && value > 0) {
+            pair_.ready_timeout_seconds = value;
+            break;
+          }
+        }
+        out_.At(leaf, std::format("invalid value for {}", key));
         break;
       }
       case Kind::kHubEndpoint: {
@@ -1941,6 +2010,14 @@ class Validator {
 
   NodeConfig Build() {
     NodeConfig config;
+    if (pair_.enabled) {
+      if (pair_.listen.empty() || pair_.peer.empty())
+        out_.Document("dev_pair requires listen and peer with explicit IP addresses and ports");
+      else if (ParseBindEntry(pair_.listen)->endpoint.ipv6 !=
+               ParseBindEntry(pair_.peer)->endpoint.ipv6)
+        out_.Document("dev_pair.listen and dev_pair.peer must use the same address family");
+    }
+    config.dev_pair = std::move(pair_);
     if (member_) {
       Membership membership;
       const auto require = [&](const KeyPath& path) {
@@ -1986,9 +2063,9 @@ class Validator {
       for (const auto& [alias, target] : config.client.aliases) {
         (void)target;
         if (model_names.contains(alias)) {
-          KeyProblem({"client", "aliases", alias},
-                     std::format("client.aliases.{} collides with configured [models.{}]", alias,
-                                 alias));
+          KeyProblem(
+              {"client", "aliases", alias},
+              std::format("client.aliases.{} collides with configured [models.{}]", alias, alias));
         }
       }
       for (const auto& [alias, target] : config.client.aliases) {
@@ -1996,8 +2073,7 @@ class Validator {
         std::set<std::string, std::less<>> visiting;
         std::string_view cur = alias;
         for (auto it = config.client.aliases.find(std::string(cur));
-             it != config.client.aliases.end();
-             it = config.client.aliases.find(std::string(cur))) {
+             it != config.client.aliases.end(); it = config.client.aliases.find(std::string(cur))) {
           if (!visiting.insert(std::string(cur)).second) {
             KeyProblem({"client", "aliases", alias},
                        std::format("client.aliases.{} forms an alias cycle", alias));
@@ -2326,6 +2402,7 @@ class Validator {
   std::optional<std::vector<TlsCertificateConfig>> tls_certificates_;
   TailscaleMode tailscale_mode_ = TailscaleMode::kOff;
   std::optional<std::uint16_t> tailscale_https_port_;
+  DevPair pair_;
   std::string tailscale_service_;
   std::optional<bool> service_auto_update_;
   UpdateChannel service_update_channel_ = UpdateChannel::kBeta;

@@ -1923,8 +1923,7 @@ update_channel = "stable"
       Parsed("schema_version = 2\n[client]\naliases = { fast = \"m1\", chat = \"m2\" }\n");
   EXPECT_EQ(inline_aliases.client.aliases.at("fast"), "m1");
   EXPECT_EQ(inline_aliases.client.aliases.at("chat"), "m2");
-  const NodeConfig dotted_alias =
-      Parsed("schema_version = 2\nclient.aliases.fast = \"m1\"\n");
+  const NodeConfig dotted_alias = Parsed("schema_version = 2\nclient.aliases.fast = \"m1\"\n");
   EXPECT_EQ(dotted_alias.client.aliases.at("fast"), "m1");
 
   // Enum helpers.
@@ -1996,16 +1995,16 @@ TEST(ConfigEditTest, RoundTripSetGetShowUnsetResetAndRedaction) {
 
   // Set typed values on a missing file (created atomically).
   ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "client.port", "9001", anchor).has_value());
-  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "service.auto_update", "false", anchor).has_value());
   ASSERT_TRUE(
-      llmp::config::SetConfigValue(cfg, "memory.pressure_stall_percent", "7.5", anchor)
-          .has_value());
+      llmp::config::SetConfigValue(cfg, "service.auto_update", "false", anchor).has_value());
+  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "memory.pressure_stall_percent", "7.5", anchor)
+                  .has_value());
   ASSERT_TRUE(
       llmp::config::SetConfigValue(cfg, "client.default_model", "fast", anchor).has_value());
   ASSERT_TRUE(
       llmp::config::SetConfigValue(cfg, "client.aliases.fast", "qwen4-35b", anchor).has_value());
-  ASSERT_TRUE(llmp::config::SetConfigValue(cfg, "client.bind", R"(["loopback"])", anchor)
-                  .has_value());
+  ASSERT_TRUE(
+      llmp::config::SetConfigValue(cfg, "client.bind", R"(["loopback"])", anchor).has_value());
   ASSERT_TRUE(
       llmp::config::SetConfigValue(cfg, "models.qwen4-35b.artifact", std::string(64, 'a'), anchor)
           .has_value());
@@ -2019,9 +2018,9 @@ TEST(ConfigEditTest, RoundTripSetGetShowUnsetResetAndRedaction) {
   EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.port", false, anchor).value_or(""), "9001");
   EXPECT_EQ(llmp::config::GetConfigValue(cfg, "service.auto_update", false, anchor).value_or(""),
             "false");
-  EXPECT_EQ(
-      llmp::config::GetConfigValue(cfg, "memory.pressure_stall_percent", false, anchor).value_or(""),
-      "7.5");
+  EXPECT_EQ(llmp::config::GetConfigValue(cfg, "memory.pressure_stall_percent", false, anchor)
+                .value_or(""),
+            "7.5");
   EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.aliases.fast", false, anchor).value_or(""),
             R"("qwen4-35b")");
   EXPECT_EQ(llmp::config::GetConfigValue(cfg, "client.port", true, anchor).value_or(""), "9001\n");
@@ -2054,8 +2053,7 @@ TEST(ConfigEditTest, RoundTripSetGetShowUnsetResetAndRedaction) {
   EXPECT_THAT(parsed->client.api_keys, ElementsAre("llmp_inf_supersecret123"));
 
   // Unset removes key and prunes empty parent sub-tables.
-  ASSERT_TRUE(
-      llmp::config::UnsetConfigValue(cfg, "client.aliases.fast", anchor).has_value());
+  ASSERT_TRUE(llmp::config::UnsetConfigValue(cfg, "client.aliases.fast", anchor).has_value());
   EXPECT_FALSE(llmp::config::GetConfigValue(cfg, "client.aliases.fast", false, anchor).has_value());
   EXPECT_THAT(ReadWholeFile(cfg), Not(HasSubstr("[client.aliases]")));
   EXPECT_FALSE(llmp::config::UnsetConfigValue(cfg, "schema_version", anchor).has_value());
@@ -2074,8 +2072,8 @@ TEST(ConfigEditTest, RoundTripSetGetShowUnsetResetAndRedaction) {
   EXPECT_EQ(st.st_mode & 0777, 0640U);
 
   // Reset replaces cleanly with minimal default config.
-  ASSERT_TRUE(llmp::config::ResetConfig(cfg, llmp::config::kMinimalDefaultConfig, anchor)
-                  .has_value());
+  ASSERT_TRUE(
+      llmp::config::ResetConfig(cfg, llmp::config::kMinimalDefaultConfig, anchor).has_value());
   EXPECT_EQ(ReadWholeFile(cfg), "schema_version = 2\n");
   ASSERT_EQ(::stat(cfg.c_str(), &st), 0);
   EXPECT_EQ(st.st_mode & 0777, 0640U);
@@ -2115,8 +2113,8 @@ TEST(ApiKeysTest, CreateLoadMatchListAndRevoke) {
   const fs::path keys_file = tree / "api_keys.txt";
 
   // Create inference and admin keys on a new file -> mode 0600.
-  const auto inf = llmp::config::CreateApiKey(keys_file, llmp::config::KeyRole::kInference,
-                                              "laptop client");
+  const auto inf =
+      llmp::config::CreateApiKey(keys_file, llmp::config::KeyRole::kInference, "laptop client");
   ASSERT_TRUE(inf.has_value()) << inf.error();
   EXPECT_TRUE(inf->secret.starts_with("llmp_inf_"));
   EXPECT_EQ(inf->secret.size(), 9U + 43U);  // prefix + 256-bit base64url (unpadded)
@@ -2166,8 +2164,8 @@ TEST(ApiKeysTest, CreateLoadMatchListAndRevoke) {
   EXPECT_FALSE(llmp::config::MatchApiKey(*loaded, "wrong-secret").has_value());
   EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kAdmin,
                                           llmp::config::KeyRole::kInference));
-  EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kAdmin,
-                                          llmp::config::KeyRole::kAdmin));
+  EXPECT_TRUE(
+      llmp::config::RoleSatisfies(llmp::config::KeyRole::kAdmin, llmp::config::KeyRole::kAdmin));
   EXPECT_TRUE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kInference,
                                           llmp::config::KeyRole::kInference));
   EXPECT_FALSE(llmp::config::RoleSatisfies(llmp::config::KeyRole::kInference,
@@ -2242,9 +2240,9 @@ TEST(ConfigEditTest, ResetValidatesDropInsAndNewApiKeysFileIs0600) {
   tree.Write("llmp.d/10-port.toml", "schema_version = 2\n[client]\nport = 8222\n");
   const std::string before = ReadWholeFile(main_cfg);
   // Resetting main to re-introduce client.port conflicts with drop-in 10-port.toml.
-  EXPECT_FALSE(llmp::config::ResetConfig(main_cfg, "schema_version = 2\n[client]\nport = 8114\n",
-                                         anchor)
-                   .has_value());
+  EXPECT_FALSE(
+      llmp::config::ResetConfig(main_cfg, "schema_version = 2\n[client]\nport = 8114\n", anchor)
+          .has_value());
   EXPECT_EQ(ReadWholeFile(main_cfg), before);
 
   // Creating a new config file containing client.api_keys sets mode 0600.
@@ -2256,3 +2254,25 @@ TEST(ConfigEditTest, ResetValidatesDropInsAndNewApiKeysFileIs0600) {
 }
 
 }  // namespace
+
+TEST(NodeConfigTest, DevPair) {
+  const std::string prefix = "schema_version = 2\n[dev_pair]\n";
+  EXPECT_FALSE(Parsed(prefix).dev_pair.enabled);
+  const auto pair = Parsed(prefix + R"(enabled=true
+rank=1
+listen="127.0.0.1:1234"
+peer="127.0.0.1:1235"
+rails=["a","b"]
+backend="fake")")
+                        .dev_pair;
+  EXPECT_TRUE(pair.enabled);
+  EXPECT_EQ(pair.rank, 1U);
+  EXPECT_EQ(pair.world_size, 2U);
+  EXPECT_EQ(pair.ready_timeout_seconds, 30U);
+  EXPECT_EQ(pair.rails.size(), 2U);
+  for (auto bad : {"enabled=true", "enabled=1", "rank=2", "rank=-1", "world_size=3",
+                   "listen='0.0.0.0:42'", "listen='[::]:42'", "listen='[fe80::1]:42'",
+                   "peer='[febf::1]:42'", "peer='loopback'", "peer='127.0.0.1'", "backend='tcp'",
+                   "rails=[1]", "ready_timeout_seconds=0", "unknown=true"})
+    EXPECT_FALSE(Failures(prefix + bad).empty()) << bad;
+}
