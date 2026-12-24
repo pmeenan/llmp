@@ -59,12 +59,18 @@ On 2026-12-23 the owner inserted M4.5 after M4 to systematically falsify and
 explore order-of-magnitude prefill and decode optimizations (ordered from best
 impact-to-complexity and broadest prompt-type generality down to narrower or
 research-horizon bets) before M6a–M10.
-On 2026-12-24 the owner inserted M4.1 between M4 and M4.5 to close remaining
-agentic-client API gaps (`pi`, `hermes`, tool-result images on Responses,
-penalties, assistant prefill, persistent WebSockets for `/v1/responses`,
-`/v1/rerank`) and add empirically gated fast-mode support (`service_tier` /
-`speed` and automatic fast aliases only where measured tradeoffs yield
-substantial speedups with minimal quality impact).
+On 2026-12-24 the owner inserted M4.1 between M4 and M4.5 to turn llmpalooza
+into a universal local AI backend — closing agentic-client gaps (`pi`,
+`hermes`, tool-result images on Responses, penalties, assistant prefill,
+persistent WebSockets for `/v1/responses`, Predicted Outputs, `n > 1`,
+`logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI +
+ComfyUI bridge, mDNS), pulling forward high-ROI universal-backend scope from
+M9.5/M10 (full Ollama inference, `/tokenize`, `regex`/`choice`/GBNF grammars,
+rerankers & multimodal embeddings, streaming TTS/STT with timestamps & audio
+codecs, OpenAI Realtime `WS /v1/realtime` + optional Wyoming adapter), and
+adding empirically gated fast-mode support (`service_tier` / `speed` and
+automatic fast aliases only where measured tradeoffs yield substantial speedups
+with minimal quality impact).
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -83,14 +89,14 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) `kQualified`, plus standalone single-node CLI beta (`llmp init`/`config`/`model`/`service`/`chat`/`bench`/`top`/`run`/`mcp`/`skill`), Tailscale HTTPS & `local_ca`, signed `apt` repo, `.tar.gz` + `install.sh`, multi-arch OCI images, and tag-triggered GitHub Actions release verified on published `v0.2.0-beta.1`; `done` (2026-12-23, `b5919a1f3`), see the [record](m311-record.md) | M6 |
 | Pre-M4 Single-Spark frontier models & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` (TFQ-Micro 1.15/1.00bpw & Mia EXL3 1.55bpw + external Engram), `Mistral 5 Nano` (NemoChonk-95B MXFP4/MXFP8 + Pixtral + MTP), `Muse Glimmer 1.5 30B` (GGUF `Q4_K`+DFlash-2 `kQualified`, INT4 `fractional_q4`, BF16 0 slower cells), `Nemotron Cascade-3` & `Nemotron-3-Nano` (4/4 `kQualified`: BF16/FP8/NVFP4), and FITQ 1.0 & 2.0 trellis quantization (5/5 archived checkpoints + GB10 roofline); `done` (2026-12-23, `c3c9113dc`), see the [record](prem4-record.md) | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
-| M4.1 Agentic API completeness & fast-mode support | Close remaining agentic-client API gaps (`pi`, `hermes`, `function_call_output` images on `/v1/responses`, sampling penalties, assistant prefill, persistent WebSockets for `/v1/responses`, `POST /v1/rerank`, `client-config` presets) and add empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; only exposing fast mode/aliases where quantization or runtime tradeoffs yield substantial measured speedups with minimal quality impact) | M4 |
+| M4.1 Universal backend API, model support & fast mode | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; no-op and no alias where tradeoffs do not yield meaningful gains) | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
 | M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
 | M9 Performance | D-036's benefit target on a library larger than memory; the remaining speculative and diffusion decoding | M7; M8 before exit |
-| M9.5 Universal modalities & 3D generation | Remaining non-beta modalities split from M3.10 (D-144; FITQ moved forward to Pre-M4, 2026-12-22): Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` + NF4 + dynamic LoRA), 3D/4D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `grog3d`, Hunyuan3D, `apple/FLiTo`, `facebook/ActionMeshV2`), dense vision (SAM 2/3, depth, detection, pose), SVG/OCR, diarization/VAD, `ColQwen2`/`ColPali` MaxSim, talking-head & world-model video, `LLaDA`/`Dream` diffusion LLMs, matting, music/SFX & stems, duplex voice WebSocket, extended codecs/containers, and time-series/tabular/VLA/molecular | M3.11 (independent of two-Spark track; required before M10 GA) |
-| M10 Product and release | Dashboard, remaining API scope (full Ollama chat/generate profile, MCP management, embeddings/rerankers), GA hardening of OCI/apt distribution, first tagged 0.x GA release | M9, M9.5 |
+| M9.5 Universal modalities & 3D generation | Remaining non-beta modalities split from M3.10 (D-144; FITQ moved to Pre-M4 on 2026-12-22; audio codecs, OpenAI Realtime voice/VAD, rerankers & multimodal embeddings pulled forward to M4.1 on 2026-12-24): Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` + NF4 + dynamic LoRA), 3D/4D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `grog3d`, Hunyuan3D, `apple/FLiTo`, `facebook/ActionMeshV2`), dense vision (SAM 2/3, depth, detection, pose), SVG/OCR, diarization, talking-head & world-model video, `LLaDA`/`Dream` diffusion LLMs, matting, music/SFX & stems, extended image/3D containers, and time-series/tabular/VLA/molecular | M3.11 (independent of two-Spark track; required before M10 GA) |
+| M10 Product and release | Dashboard, remaining API scope (MCP management, application permissions, session/hint extensions; Ollama inference, tokenization, and embeddings/rerankers pulled forward to M4.1), GA hardening of OCI/apt distribution, first tagged 0.x GA release | M9, M9.5 |
 
 How to read the milestones below:
 
@@ -693,39 +699,56 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M4.1 — Agentic API completeness & fast-mode support  `pending`
+## M4.1 — Universal backend API, model support & fast-mode support  `pending`
 
 Inserted between M4 and M4.5 (owner, 2026-12-24) to close the remaining
-protocol and endpoint gaps for agentic clients (`pi`, `hermes`, and existing
-clients) and to explore and ship empirically gated **fast-mode** support
-across clients, platforms, and model families.
+protocol, endpoint, and model-support gaps needed to operate as a universal
+local AI backend across agentic, coding, voice, RAG, desktop-chat, creative,
+and evaluation clients — pulling forward high-ROI items from M9.5, M10, and
+the deferred backlog — and to explore and ship empirically gated **fast-mode**
+support across clients, platforms, and model families.
 
-### Part A — Agentic client gaps & API additions
+### Part A — Agentic, coding & evaluation client completeness
 
 - [ ] **Tool-result images on `/v1/responses`:** accept `input_image` parts
       inside `function_call_output.output[]` (matching `/v1/chat/completions`
       `deferred_tool_images` and `/v1/messages` `tool_result` image blocks),
       with the same media validation, server-side fitting, and `FitMemo`
       conversation continuity.
-- [ ] **Sampling penalties:** implement `presence_penalty`,
-      `frequency_penalty`, and `repetition_penalty` on `/v1/chat/completions`
-      (and `/v1/responses` / `/v1/messages` where defined by the protocol)
-      instead of refusing non-default values with `400`, with device-side
-      penalty application and parity tests.
-- [ ] **Assistant prefill / continuation turns:** lift the strict
-      `user`/`tool`-only final-message check on `/v1/chat/completions` and
-      `/v1/messages` when the model's chat template supports trailing
-      assistant continuation, while explicitly refusing templates that cannot
-      render it truthfully.
 - [ ] **Persistent WebSockets for `/v1/responses`:** add WebSocket upgrade and
       framed turn streaming on `/v1/responses` for low-overhead multi-turn
       agent loops, preserving stateless wire semantics (D-047), auth/CORS/Host
       guards (D-045), backpressure, and completion-safe cancellation on
       disconnect.
-- [ ] **Reranking endpoint (`POST /v1/rerank`):** implement local reranker
-      serving (Cohere/vLLM-compatible `/v1/rerank` request/response shape),
-      `/v1/models` capability advertisement, and CLI/MCP exposure for agent
-      memory and retrieval pipelines.
+- [ ] **OpenAI Predicted Outputs (`prediction` on `/v1/chat/completions`):**
+      accept `prediction: { type: "content", content: "..." }` (used by Cursor,
+      Cline, Aider, Zed for fast file edits) and feed the predicted text
+      directly into M3.9's history-copy speculative verifier, with exact
+      verification and usage reporting (`accepted_prediction_tokens` /
+      `rejected_prediction_tokens`).
+- [ ] **Sampling penalties, `logit_bias`, `n > 1`, and creative samplers:**
+      - Implement `presence_penalty`, `frequency_penalty`, and
+        `repetition_penalty` on `/v1/chat/completions` (and `/v1/responses` /
+        `/v1/messages` where defined) instead of refusing non-default values
+        with `400`.
+      - Implement `logit_bias` and `n > 1` (multi-candidate generation for
+        `pass@k` evaluations and creative-UI rerolls) with shared-prefix
+        batching across the `n` branches.
+      - Evaluate and support common local-client creative samplers
+        (`typical_p`, `dry_multiplier`) used by SillyTavern-class frontends.
+- [ ] **Assistant prefill / continuation turns:** lift the strict
+      `user`/`tool`-only final-message check on `/v1/chat/completions` and
+      `/v1/messages` when the model's chat template supports trailing
+      assistant continuation, while explicitly refusing templates that cannot
+      render it truthfully.
+- [ ] **Tokenization & prompt inspection (pulled from M10, D-043/D-044):**
+      add vLLM-compatible `POST /tokenize`, `POST /detokenize`, tokenizer
+      metadata, and prompt rendering matching inference byte for byte and ID
+      for ID.
+- [ ] **Regex, choice & grammar constrained output (pulled from Deferred,
+      D-043):** extend `structured_outputs` beyond `json`/`json_object` to
+      support `regex`, `choice` (enum), and CFG/GBNF `grammar` via xgrammar
+      for Outlines, DSPy, Instructor, and Guidance-style clients.
 - [ ] **Client-config presets & live acceptance for `pi` and `hermes`:** add
       `pi` (`~/.pi/agent/models.json` with verified `compat` flags including
       `supportsStore: false`) and `hermes` (`~/.hermes/config.yaml` with
@@ -733,7 +756,75 @@ across clients, platforms, and model families.
       `GET /llmp/v1/client-config`, and verify end-to-end tool loops,
       streaming, and multimodal turns against pinned `pi` and `hermes` builds.
 
-### Part B — Fast-mode support
+### Part B — Universal local ecosystem: Ollama, RAG, files, batches, guardrails & creative bridges
+
+- [ ] **Full Ollama inference subset (pulled from M10, D-041/D-045):**
+      implement `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, and
+      `GET /api/ps` (residency view), with `keep_alive` lease mapping and
+      Ollama `images` support on validated vision models; verify against
+      unmodified Ollama-native clients (Open WebUI, Home Assistant, Obsidian,
+      Raycast, Zed).
+- [ ] **Cross-encoder rerankers & multimodal embeddings (pulled from
+      M9.5/M10, D-042/D-044/D-101):**
+      - Add native model support and D-142 qualification for validated local
+        cross-encoder rerankers (e.g. `BAAI/bge-reranker-v2-m3`,
+        `Qwen3-Reranker`) and multimodal image+text embedding models (CLIP /
+        SigLIP for Immich-class smart search; `ColQwen2` / `ColPali`
+        multi-vector MaxSim for visual RAG).
+      - Serve `POST /v1/rerank` plus client-native shapes: Hugging Face TEI
+        `/embed` & `/rerank`, Cohere `/v2/embed` & `/v2/rerank`, Jina rerank,
+        multimodal `/v1/embeddings`, `/v1/models` capability discovery, and
+        CLI/MCP parity.
+- [ ] **Files API (`/v1/files`) & `file_id` references:** implement
+      `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`,
+      `GET /v1/files/{id}/content`, and `DELETE /v1/files/{id}` with bounded
+      local storage/retention, and accept `file_id` across Chat Completions,
+      Responses, Messages, and Batches (reusing decoded media / `FitMemo`
+      across turns instead of re-sending base64 payloads).
+- [ ] **Batch API (`/v1/batches`, pulled from Deferred, D-042):** implement
+      OpenAI-compatible `POST/GET /v1/batches` and cancel endpoints over
+      `/v1/files` JSONL inputs/outputs, scheduled as `background`-class work
+      so interactive requests preempt batches cleanly (D-069).
+- [ ] **Moderation / guardrail models (`POST /v1/moderations`):** add native
+      model support for validated local safety/guardrail models (e.g.
+      ShieldGemma, Llama Guard, Nemotron Safety) behind OpenAI's
+      `/v1/moderations` endpoint and `/v1/models` capability discovery.
+- [ ] **Extended A1111/SDAPI endpoints, ComfyUI bridge & LAN discovery:**
+      - Add `/sdapi/v1/samplers`, `/sdapi/v1/schedulers`, `/sdapi/v1/progress`,
+        `/sdapi/v1/interrupt`, and `/sdapi/v1/interrogate` for Krita AI
+        Diffusion and SillyTavern compatibility.
+      - Provide a thin ComfyUI custom-node bridge client (separate from the
+        native runtime, D-005) calling llmpalooza's HTTP endpoints so ComfyUI
+        workflows can offload heavy DiT/VLM/LLM stages without duplicating
+        VRAM.
+      - Add optional mDNS / Bonjour service advertisement (`_llmp._tcp` /
+        `_openai._tcp`) for zero-config discovery by LAN desktop and mobile
+        clients.
+
+### Part C — Voice & real-time audio (pulled from M9.5)
+
+- [ ] **Audio codecs & streaming TTS (`POST /v1/audio/speech`):** add native
+      encoding/decoding for `mp3`, `opus`, `flac`, `ogg`, and `m4a` (pulled
+      from M9.5 bucket 2), implement chunked streaming audio output
+      (`stream: true`) for low time-to-first-audio, and support playback
+      `speed` (`0.25–4.0`) across served TTS models.
+- [ ] **STT timestamps, streaming & translation (`/v1/audio/transcriptions`,
+      `/v1/audio/translations`):** implement `timestamp_granularities`
+      (`word` and `segment`), real multi-cue `srt`/`vtt` generation,
+      `stream: true` incremental transcription, and `POST /v1/audio/translations`
+      across served ASR models.
+- [ ] **OpenAI Realtime API (`WS /v1/realtime`) & optional Wyoming adapter:**
+      - Implement OpenAI's duplex `WS /v1/realtime` protocol (streaming audio
+        in/out, server VAD via native `Silero VAD` pulled from M9.5, barge-in
+        cancellation, and tool calling), backed by both composed
+        ASR→LLM→TTS pipelines and native speech-to-speech models (e.g.
+        Qwen-Omni Talker / Moshi where imported and qualified) for LiveKit,
+        Pipecat, and Open WebUI Voice.
+      - Provide an optional separate-process Wyoming protocol adapter
+        (`llmp-wyoming`, D-005) bridging Home Assistant Assist STT/TTS/VAD
+        directly to llmpalooza.
+
+### Part D — Fast-mode support
 
 Goal: allow callers to opt into a faster execution profile without manually
 managing separate model slugs when the protocol supports it, while keeping
@@ -779,10 +870,12 @@ model.
 
 **Exit criteria:**
 
-- Every Part A route and parameter (`function_call_output` images on
-  `/v1/responses`, penalties, assistant prefill, WebSocket `/v1/responses`,
-  `POST /v1/rerank`, and `pi`/`hermes` `client-config`) passes unit, protocol,
-  and live client acceptance checks without regressing existing clients.
+- Every Part A–C route, parameter, transport, and new model family
+  (rerankers, multimodal embeddings, moderation/guardrail models, Silero VAD /
+  realtime speech) passes unit, protocol-schema, numerical-parity (against
+  pinned references), and live client acceptance checks (`pi`, `hermes`,
+  Ollama-native client, voice/realtime client, and existing clients) without
+  regressing existing routes.
 - Fast-mode exploration matrix is recorded across target GPUs and
   representative model architectures/formats with predeclared speedup and
   quality bounds: eligible models deliver verified speedups via native
@@ -1636,9 +1729,10 @@ D-002/D-009).
   - **Interactive / causal-chunk video world models:** `Matrix-Game` / `HY-World` — causal / block-causal KV-cached streaming video diffusion over WebSocket conditioned on live per-chunk action/camera inputs.
   - **Open masked / block-diffusion LLMs:** `LLaDA` / `Dream` — bidirectional non-causal iterative parallel unmasking, confidence-guided remasking, and block-diffusion KV caching on concrete open weights (exercising D-068's diffusion-decoding path).
   - **High-res foreground matting & alpha extraction:** `BiRefNet` / `RMBG-2.0` — multi-scale high-resolution matting decoders producing 4-channel RGBA / alpha-matte outputs (paired with bucket 2's alpha-channel image/video containers).
-- [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
+- [ ] **2. Extended input/output formats & transports:** WebP/AVIF/16-bit PNG/EXR/alpha-video containers, and `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs. *(Audio codecs MP3/Opus/FLAC/OGG/M4A and WebSocket bidirectional streaming for Responses/Realtime pulled forward to M4.1 on 2026-12-24.)*
 - [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
 - *(Moved to Pre-M4 on 2026-12-22: FITQ `Morrowmake/fitq` audit, native import, and decode kernels.)*
+- *(Moved to M4.1 on 2026-12-24: audio codecs MP3/Opus/FLAC/OGG/M4A, OpenAI Realtime `WS /v1/realtime` + Silero VAD + speech-to-speech voice support, cross-encoder rerankers, and multimodal / `ColQwen2`/`ColPali` MaxSim embeddings.)*
 
 **Exit criteria:**
 
@@ -1677,23 +1771,7 @@ bounds, declared before native evaluation.
       ID and release, client warm hints, and D-046's `session_id`, `user`
       and `metadata` hints. M5's front door already accepts them as
       advisory preferences, and M6 records `session_id` for release lookup.
-- [ ] **Ollama subset (remaining inference routes)** (D-041, D-045): read-only
-      discovery (`GET /api/tags`, `POST /api/show`, `GET /api/version`, `GET /`)
-      already landed in M5 (D-144); here add `/api/chat` and `/api/generate`
-      with the `keep_alive` mapping, tested with a named Ollama-native client
-      including its load-time bound.
-- [ ] **Tokenization and diagnostics** (D-043, D-044): vLLM-compatible
-      tokenize, detokenize, tokenizer information and prompt rendering; raw
-      Completions with standard log-probabilities and bounded token
-      diagnostics.
-- [ ] **Pooled outputs** (D-042, D-044): embeddings and reranking on
-      validated models named at entry, in the shapes their clients send
-      (D-101): OpenAI's `/v1/embeddings`, Hugging Face TEI's `/embed` and
-      `/rerank`, Cohere's `/v2/embed` and `/v2/rerank`, Jina's rerank,
-      and Ollama's `/api/embed`.
-- [ ] **File inputs** (D-042): text resources. Images, video and audio
-      files moved to M3.5 and M4 with their families (D-101); here the
-      Ollama profile carries `images` for the models validated there.
+- *(Moved to M4.1 on 2026-12-24: full Ollama inference subset `/api/chat`, `/api/generate`, `/api/embed`, `/api/ps` + vision `images`, vLLM-compatible tokenization/prompt rendering, and pooled outputs / reranking across OpenAI, TEI, Cohere, Jina, and Ollama shapes.)*
 - [ ] **Packaging (GA promotion & OCI)** (D-027): promote the signed Debian/Ubuntu
       `apt` repository (`arm64` + `amd64`, shipped for beta in M3.11) to GA with
       optional copyleft modules in the default install + build-time opt-out
@@ -1734,14 +1812,14 @@ dependency-group scoring, optimistic MoE) live in features.md.
 
 | Item | Earliest work / revisit trigger | Scope |
 | --- | --- | --- |
-| Quality/performance modes: KV-cache and output-head compression (FP8 caches, TurboQuant and other algorithms; a quantized output head) and FP8 linears for Qwen-Image's DiT | After M3's speed work; earliest when long contexts or several resident conversations press on memory, or to shrink swap spill | [Per-model options with long-context quality checks](features.md#compute-backends-and-execution) (owner, 2026-09-28)  Exposed as model-mode aliases and the image endpoint's `quality` (owner, 2026-09-28) |
+| Quality/performance modes: KV-cache and output-head compression (FP8 caches, TurboQuant and other algorithms; a quantized output head) and FP8 linears for Qwen-Image's DiT | Pulled forward into M4.1 (2026-12-24) as empirically gated fast-mode exploration | [Per-model options with long-context quality checks](features.md#compute-backends-and-execution) (owner, 2026-09-28) |
 | Load/temperature-aware GPU operating policy | Earliest M9 evaluation, or earlier diagnosis if reproducible throttling or unexplained shutdowns occur | [Proposed telemetry and optional adaptive clock ceiling](features.md#load--and-temperature-aware-operating-policy-proposal); measure stock/fixed/adaptive policies first, no assumed fault or automatic host changes |
 | Ollama registry and other management compatibility | After the basic subset and relevant native management operation, when a named client needs them | Deferred D-041 candidate; lifecycle mapping needs separate proof |
-| Regex/grammar constrained output | After validated JSON/schema support, when a concrete client requires it | D-043 deferral; no automatic milestone delivery |
+| Regex/grammar constrained output | Pulled forward into M4.1 (2026-12-24) | D-043 (`structured_outputs.regex`, `choice`, CFG/GBNF `grammar`) |
 | LoRA adapters | Earliest M9 planning after validated base-model execution, when a concrete adapter workload needs them | D-044 deferral; no automatic delivery |
 | Classification/reward/generic pooling APIs | Earliest M9 planning after validated base-model execution, when a concrete model/task workload needs them | D-044 deferral; not implied by embedding/reranking support. Decision models over the Jev API are the exception, in M3.5 (D-101) |
-| Live audio/video input | Earliest M9 planning after initial file-input evidence, when a concrete workload establishes streaming/synchronization requirements | Deferred D-042 candidate; not an automatic M9 deliverable |
-| Batch/background inference jobs | Earliest M9 planning after validated request scheduling, when a concrete workload justifies scheduling/storage needs | Deferred D-042 candidate; ordinary background request priority is already confirmed |
+| Live audio/video input | Live audio pulled forward into M4.1 (`WS /v1/realtime`, 2026-12-24); live video remains earliest M9/M9.5 | Deferred D-042 candidate |
+| Batch/background inference jobs | Pulled forward into M4.1 (2026-12-24) as `/v1/batches` | D-042, scheduled on llmpalooza's `background` request class |
 | Automatic membership changes | After M6a, when configured enrollment and explicit restart cannot reasonably serve membership churn | Candidate mechanism under D-023/D-038; bootstrap discovery and path refresh for enrolled nodes are already M6a scope |
 | Conductor election | After M6a, when conductor failover becomes an explicit requirement; first define fencing and in-flight request handling | Candidate mechanism under D-023; one configured conductor initially |
 | Automatic replica placement and balancing | After M6a, when measured overlapping demand on a small model causes waiting while another node has sufficient headroom | Confirmed D-023 scope with deferred delivery; preserve affinity and include duplicated weights/state in budgets |
