@@ -59,6 +59,12 @@ On 2026-12-23 the owner inserted M4.5 after M4 to systematically falsify and
 explore order-of-magnitude prefill and decode optimizations (ordered from best
 impact-to-complexity and broadest prompt-type generality down to narrower or
 research-horizon bets) before M6a–M10.
+On 2026-12-24 the owner inserted M4.1 between M4 and M4.5 to close remaining
+agentic-client API gaps (`pi`, `hermes`, tool-result images on Responses,
+penalties, assistant prefill, persistent WebSockets for `/v1/responses`,
+`/v1/rerank`) and add empirically gated fast-mode support (`service_tier` /
+`speed` and automatic fast aliases only where measured tradeoffs yield
+substantial speedups with minimal quality impact).
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -77,6 +83,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) `kQualified`, plus standalone single-node CLI beta (`llmp init`/`config`/`model`/`service`/`chat`/`bench`/`top`/`run`/`mcp`/`skill`), Tailscale HTTPS & `local_ca`, signed `apt` repo, `.tar.gz` + `install.sh`, multi-arch OCI images, and tag-triggered GitHub Actions release verified on published `v0.2.0-beta.1`; `done` (2026-12-23, `b5919a1f3`), see the [record](m311-record.md) | M6 |
 | Pre-M4 Single-Spark frontier models & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` (TFQ-Micro 1.15/1.00bpw & Mia EXL3 1.55bpw + external Engram), `Mistral 5 Nano` (NemoChonk-95B MXFP4/MXFP8 + Pixtral + MTP), `Muse Glimmer 1.5 30B` (GGUF `Q4_K`+DFlash-2 `kQualified`, INT4 `fractional_q4`, BF16 0 slower cells), `Nemotron Cascade-3` & `Nemotron-3-Nano` (4/4 `kQualified`: BF16/FP8/NVFP4), and FITQ 1.0 & 2.0 trellis quantization (5/5 archived checkpoints + GB10 roofline); `done` (2026-12-23, `c3c9113dc`), see the [record](prem4-record.md) | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
+| M4.1 Agentic API completeness & fast-mode support | Close remaining agentic-client API gaps (`pi`, `hermes`, `function_call_output` images on `/v1/responses`, sampling penalties, assistant prefill, persistent WebSockets for `/v1/responses`, `POST /v1/rerank`, `client-config` presets) and add empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; only exposing fast mode/aliases where quantization or runtime tradeoffs yield substantial measured speedups with minimal quality impact) | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
@@ -685,6 +692,104 @@ requantization from optimizations at unchanged quality.
   succeeds.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
+
+## M4.1 — Agentic API completeness & fast-mode support  `pending`
+
+Inserted between M4 and M4.5 (owner, 2026-12-24) to close the remaining
+protocol and endpoint gaps for agentic clients (`pi`, `hermes`, and existing
+clients) and to explore and ship empirically gated **fast-mode** support
+across clients, platforms, and model families.
+
+### Part A — Agentic client gaps & API additions
+
+- [ ] **Tool-result images on `/v1/responses`:** accept `input_image` parts
+      inside `function_call_output.output[]` (matching `/v1/chat/completions`
+      `deferred_tool_images` and `/v1/messages` `tool_result` image blocks),
+      with the same media validation, server-side fitting, and `FitMemo`
+      conversation continuity.
+- [ ] **Sampling penalties:** implement `presence_penalty`,
+      `frequency_penalty`, and `repetition_penalty` on `/v1/chat/completions`
+      (and `/v1/responses` / `/v1/messages` where defined by the protocol)
+      instead of refusing non-default values with `400`, with device-side
+      penalty application and parity tests.
+- [ ] **Assistant prefill / continuation turns:** lift the strict
+      `user`/`tool`-only final-message check on `/v1/chat/completions` and
+      `/v1/messages` when the model's chat template supports trailing
+      assistant continuation, while explicitly refusing templates that cannot
+      render it truthfully.
+- [ ] **Persistent WebSockets for `/v1/responses`:** add WebSocket upgrade and
+      framed turn streaming on `/v1/responses` for low-overhead multi-turn
+      agent loops, preserving stateless wire semantics (D-047), auth/CORS/Host
+      guards (D-045), backpressure, and completion-safe cancellation on
+      disconnect.
+- [ ] **Reranking endpoint (`POST /v1/rerank`):** implement local reranker
+      serving (Cohere/vLLM-compatible `/v1/rerank` request/response shape),
+      `/v1/models` capability advertisement, and CLI/MCP exposure for agent
+      memory and retrieval pipelines.
+- [ ] **Client-config presets & live acceptance for `pi` and `hermes`:** add
+      `pi` (`~/.pi/agent/models.json` with verified `compat` flags including
+      `supportsStore: false`) and `hermes` (`~/.hermes/config.yaml` with
+      `context_length` and optional vision/embeddings/audio/rerank wiring) to
+      `GET /llmp/v1/client-config`, and verify end-to-end tool loops,
+      streaming, and multimodal turns against pinned `pi` and `hermes` builds.
+
+### Part B — Fast-mode support
+
+Goal: allow callers to opt into a faster execution profile without manually
+managing separate model slugs when the protocol supports it, while keeping
+fast-mode activation strictly evidence-backed per platform, architecture, and
+model.
+
+- [ ] **Client & protocol surface exploration:** audit every supported client
+      and wire protocol (`OpenAI` Chat Completions & Responses
+      `service_tier: "fast"` / `"priority"`, `Anthropic` Messages
+      `speed: "fast"` + `fast-mode-2026-02-01` beta header, Gemini, Ollama,
+      `pi`, `hermes`, Claude Code, Codex, OpenCode, Cursor).
+  - Honor the native request parameter (`service_tier` on OpenAI routes,
+    `speed` on Anthropic Messages) wherever the client and protocol support
+    it, and echo the active tier truthfully (`service_tier`, `usage.speed`,
+    and `llmp` response metadata).
+  - For clients or protocols that cannot pass a speed/tier parameter,
+    automatically expose a companion fast model alias (e.g. `<model>-fast`)
+    in discovery and routing — **only** for models that have a verified fast
+    profile on the current platform.
+- [ ] **Quantization & runtime-setting exploration (no thinking changes):**
+      fast mode **must never alter thinking/reasoning parameters**
+      (`enable_thinking`, `reasoning_effort`, `thinking_budget_tokens` remain
+      strictly under the caller's and model's normal control). Instead,
+      systematically explore quantization changes and runtime settings that
+      can yield a **substantial measured speedup with minimal (non-zero,
+      bounded) quality impact** across platforms (`sm_121a` GB10, `sm_86`,
+      `sm_89`), model architectures, and weight formats — for example:
+  - Runtime KV-cache quantization (`q8_0`, `fp8`, `q4_0`) and lower-precision
+    attention/activation compute paths (e.g. FP8 attention, W4A8/MXFP4
+    activation quantization where lossless defaults use BF16/FP16).
+  - Speculative decoding or drafter/verification settings and any
+    architecture-specific fast-path knobs (such as MoE routing/expert
+    precision or vision `detail` / video sampling defaults where applicable)
+    that deliver material wall-clock gains without altering thinking.
+  - Pairing with a faster calibrated quantization variant when configured.
+- [ ] **Evidence-gated eligibility (no-op & no-alias rule):** declare minimum
+      speedup and maximum quality-delta thresholds before measurement. For any
+      platform, GPU architecture, or model where no explored tradeoff yields a
+      meaningful gain inside the quality bound, fast mode **must not change
+      the defaults** (requests asking for fast run the standard defaults
+      unchanged) and **no automatic fast model alias is exposed** in
+      `/v1/models` or client discovery.
+
+**Exit criteria:**
+
+- Every Part A route and parameter (`function_call_output` images on
+  `/v1/responses`, penalties, assistant prefill, WebSocket `/v1/responses`,
+  `POST /v1/rerank`, and `pi`/`hermes` `client-config`) passes unit, protocol,
+  and live client acceptance checks without regressing existing clients.
+- Fast-mode exploration matrix is recorded across target GPUs and
+  representative model architectures/formats with predeclared speedup and
+  quality bounds: eligible models deliver verified speedups via native
+  `service_tier`/`speed` and automatic aliases (where clients lack native
+  support) with zero modification to thinking parameters; ineligible
+  platforms/architectures/models keep unchanged defaults and advertise no fast
+  alias.
 
 ## M4.5 — Order-of-magnitude prefill & decode exploration  `pending`
 
