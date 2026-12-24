@@ -73,10 +73,14 @@ automatic fast aliases only where measured tradeoffs yield substantial speedups
 with minimal quality impact).
 On 2026-12-24 the owner also inserted M4.2 between M4.1 and M4.5 to add full
 native support, quality verification, D-142 qualification, and hardware-roofline
-optimization for Tencent's `Hy4.1-flash` family (starting with archived
-`tencent/Hy4.1-flash-INT4@511b3709`, 220B total / 11.3B active text + 0.43B ViT
-+ 63.5B Engram + 0.85B DFly2.1 drafter) across single-Spark (`O_DIRECT`
-external Engram) and two-Spark (M4 TP2/EP2) deployments.
+optimization for two new frontier architectures: Tencent's `Hy4.1-flash`
+(`tencent/Hy4.1-flash-INT4@511b3709`, 220B total / 11.3B active text + 0.43B
+ViT + 63.5B Engram + 0.85B DFly2.1 drafter, across single-Spark `O_DIRECT`
+external Engram and two-Spark M4 TP2/EP2 deployments) and NVIDIA's looped
+hybrid GDP reasoning model `Nemotron-Labs-Dory2.0-4B`
+(`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@d6a003a0`, 4B looped GDP+GQA with
+Elastic Latent Recurrence, `per_loop`/`last_loop` KV caching, and `loop_draft`
+self-speculative decoding).
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -96,7 +100,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | Pre-M4 Single-Spark frontier models & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` (TFQ-Micro 1.15/1.00bpw & Mia EXL3 1.55bpw + external Engram), `Mistral 5 Nano` (NemoChonk-95B MXFP4/MXFP8 + Pixtral + MTP), `Muse Glimmer 1.5 30B` (GGUF `Q4_K`+DFlash-2 `kQualified`, INT4 `fractional_q4`, BF16 0 slower cells), `Nemotron Cascade-3` & `Nemotron-3-Nano` (4/4 `kQualified`: BF16/FP8/NVFP4), and FITQ 1.0 & 2.0 trellis quantization (5/5 archived checkpoints + GB10 roofline); `done` (2026-12-23, `c3c9113dc`), see the [record](prem4-record.md) | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M4.1 Universal backend API, model support & fast mode | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; no-op and no alias where tradeoffs do not yield meaningful gains) | M4 |
-| M4.2 Hy4.1-flash support & roofline optimization | Full native support, quality verification, D-142 qualification, and hardware-roofline optimization for `tencent/Hy4.1-flash` (starting with archived `tencent/Hy4.1-flash-INT4@511b3709`, 220B total / 11.3B active multimodal MoE + 63.5B Engram + SigLIP2-adapted ViT + 0.85B DFly2.1 KV/Index-Share drafter): shared components for iHC, hybrid DSA (IndexPool) + SWA gated MLA with interleaved MRoPE & learnable sink, LatentMoE (512E/16 active), mixed-precision `compressed-tensors` W4A8 INT4 MoE + block-FP8 attention, `O_DIRECT` external & resident/sharded Engram, image/video ViT, DFly2.1 speculative decoding, `hy_v4` reasoning/tool parsing, single-Spark & two-Spark execution, and GB10/`sm_86`/`sm_89` roofline optimization | M4 |
+| M4.2 Hy4.1-flash & Nemotron Dory 2.0 support & roofline optimization | Full native support, quality verification, D-142 qualification, and GB10/`sm_86`/`sm_89` hardware-roofline optimization for `tencent/Hy4.1-flash` (`Hy4.1-flash-INT4@511b3709`: 220B/11.3B active multimodal MoE + 63.5B Engram + SigLIP2-adapted ViT + 0.85B DFly2.1 KV/Index-Share drafter; iHC, hybrid DSA IndexPool + SWA gated MLA, LatentMoE 512E/16-active, mixed W4A8 INT4 + block-FP8, single-Spark `O_DIRECT` Engram & two-Spark TP2/EP2) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B` (`Dory2.0-4B-BF16@d6a003a0`: 4B Elastic Latent Recurrence looped hybrid GDP + GQA, 14+24×`1..4`+14 layers, loop conditioning & input mixing, per-request loop count, `per_loop`/`last_loop` KV caching, and `loop_draft` self-speculative decoding) | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
@@ -891,33 +895,47 @@ model.
   platforms/architectures/models keep unchanged defaults and advertise no fast
   alias.
 
-## M4.2 — Hy4.1-flash support and roofline optimization  `pending`
+## M4.2 — Hy4.1-flash & Nemotron Dory 2.0 support and roofline optimization  `pending`
 
 Inserted between M4.1 and M4.5 (owner, 2026-12-24) to add full native support,
 independent numerical verification, D-142 performance qualification, and
-hardware-roofline optimization for Tencent's `Hy4.1-flash` multimodal MoE
-family (`HYV4FlashForConditionalGeneration` / `hy_v4_flash`, 220B total /
-11.3B active text + 0.43B ViT + 63.5B Engram + 0.85B DFly2.1 drafter, 1M
-context, `vocab_size: 120,832`), starting with the archived
-[`tencent/Hy4.1-flash-INT4`](https://huggingface.co/tencent/Hy4.1-flash-INT4)
-checkpoint (`@511b3709fccd1889fbc2f5abb8b957fbdbaf1872`, `215.40 GB` across 132
-safetensors shards: `~126.7 GB` in the 4 Engram lookup-table shards +
-`~88.7 GB` backbone, ViT, and DFly2.1 drafter) while keeping all components
-general across other quant formats (e.g. `AngelSlim/Hy4.1-flash-GGUF`,
-unquantized/FP8 `tencent/Hy4.1-flash`; AGENTS.md rule 11).
+hardware-roofline optimization for two new frontier model families:
 
-**Entry:** M4 exit (single-Spark execution with `O_DIRECT` external Engram on
-NVMe fits `~88.7 GB` backbone on one 128 GB DGX Spark; two-Spark M4 TP2/EP2
-sharding supports full-resident or external-Engram deployment with maximum 1M
-KV headroom). Record `Tencent Hy License, Version 1.0` (`license: other`,
-Apache-2.0 derived with Section 10 MaaS commercial terms) for information
-(D-087; never blocking). Pin the official reference containers
-(`vllm/vllm-openai:hy41-flash`, `lmsysorg/sglang:hy4.1-flash` multi-arch
-x86/Arm) and `transformers` PR `#50903` for exact layer-by-layer and end-to-end
-oracles.
+1. **Tencent `Hy4.1-flash`** (`HYV4FlashForConditionalGeneration` / `hy_v4_flash`,
+   220B total / 11.3B active text + 0.43B ViT + 63.5B Engram + 0.85B DFly2.1
+   drafter, 1M context, `vocab_size: 120,832`), starting with archived
+   [`tencent/Hy4.1-flash-INT4`](https://huggingface.co/tencent/Hy4.1-flash-INT4)
+   (`@511b3709fccd1889fbc2f5abb8b957fbdbaf1872`, `215.40 GB` across 132
+   safetensors shards: `~126.7 GB` in the 4 single-tensor Engram lookup-table
+   shards + `~88.7 GB` backbone, ViT, and DFly2.1 drafter), while keeping all
+   components general across other quant formats (e.g.
+   `AngelSlim/Hy4.1-flash-GGUF`, unquantized/FP8 `tencent/Hy4.1-flash`;
+   AGENTS.md rule 11).
+2. **NVIDIA `Nemotron-Labs-Dory2.0-4B`** (`Dory2ForCausalLM` / `dory2`, 4B
+   looped hybrid Gated DeltaProduct (GDP) + GQA model trained with Elastic
+   Latent Recurrence, [arXiv:2610.12582](https://arxiv.org/abs/2610.12582),
+   256K context, `vocab_size: 131,072`), starting with archived
+   [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)
+   (`@d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be`, `8.25 GB` BF16), while keeping
+   all components general across its companion quant formats
+   (`NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` ~3.5 GB mixed NVFP4+MXFP8 and
+   `NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`; AGENTS.md rule 11).
+
+**Entry:** M4 exit (`Hy4.1-flash-INT4` runs both single-Spark with `O_DIRECT`
+external Engram on NVMe and two-Spark M4 TP2/EP2; `Dory2.0-4B-BF16` runs on a
+single Spark and discrete GPUs `sm_86`/`sm_89`). Record licenses for
+information (D-087; never blocking): `Tencent Hy License, Version 1.0`
+(`license: other`, Apache-2.0 derived with Section 10 MaaS terms) and
+`OpenMDW-1.1` (`license: other`). Pin the official reference engines:
+`vllm/vllm-openai:hy41-flash`, `lmsysorg/sglang:hy4.1-flash` (multi-arch
+x86/Arm), and `transformers` PR `#50903` for Hy4.1-flash; vLLM
+`vllm-project/vllm#69214` (`fladhak/vllm@dory2-rebase-20261103`) and llama.cpp
+`ggml-org/llama.cpp#32766` (`shan18/llama.cpp@c7a2009584`) for Dory2.0.
 
 **Scope (all pieces land as shared components, formats, and capability-gated
-kernels — never Hy4.1-only code, D-107):**
+kernels — never per-model code, D-107):**
+
+### Part A — Hy4.1-flash (`hy_v4_flash`)
 
 - [ ] **Declarative mapping, native importer & mixed-precision
       `compressed-tensors` format (`hy_v4_flash`):**
@@ -1000,6 +1018,66 @@ kernels — never Hy4.1-only code, D-107):**
         both plain and with DFly2.1 enabled), and register in
         `src/runtime/approvals.cc` and [model-support.md](model-support.md).
 
+### Part B — Nemotron Dory 2.0 (`dory2`)
+
+- [ ] **Declarative mapping & native importer (`dory2` / `Dory2ForCausalLM`):**
+      - Add declarative `dory2` mapping (`src/spec/mappings/`) and native v1
+        importer support for `Dory2ForCausalLM` (52 physical layers:
+        `n_input_layers: 14`, `n_recurrent_layers: 24`, `n_output_layers: 14`;
+        `hidden_size: 3072`, `intermediate_size: 12288`, `relu2` MLP,
+        `vocab_size: 131,072`, `max_position_embeddings: 262,144`), supporting
+        BF16 safetensors (`Dory2.0-4B-BF16@d6a003a0`) as well as companion
+        NVFP4+MXFP8 and GGUF checkpoints without weight widening (D-108/D-109).
+- [ ] **Shared looped / Elastic Latent Recurrence execution & components:**
+      - **Looped graph execution & loop conditioning:** add a general recurrent
+        loop-stage primitive in the shared graph IR (`n_recurrent_loops ∈
+        {1, 2, 3, 4}`, default `2` or configured per model, overridable per
+        request via `num_loops` / `vllm_xargs.num_loops`), with per-layer
+        `loop_conditioning` (`gamma_head`, `beta_head`, `gate_head`, rank-256
+        `up_proj`/`down_proj`/`adapter_gate`) and `loop_input_mixing`.
+      - **Hybrid GDP + GQA layers:** reuse and generalize the shared Gated
+        DeltaProduct (`linear_attention`: `96` V heads × `32`, `8` K heads ×
+        `64`, `conv_kernel_dim: 4`, `num_householder: 3`) and GQA
+        (`full_attention`: `24Q/8KV`, `head_dim: 128`, 6 layers) + `relu2` MLP
+        components.
+      - **Recurrent KV & state cache modes (`per_loop` and `last_loop`):**
+        support both exact `per_loop` KV/GDP state (separate state per loop
+        iteration) and memory-saving `last_loop` KV caching (single shared
+        KV/state buffer per recurrent attention layer overwritten each loop so
+        KV footprint stays at 1-loop size for any loop count), with prefix-cache
+        keys scoped by loop count and compatible with VMM extent aliasing
+        (D-146).
+- [ ] **Self-speculative decoding (`loop_draft`):**
+      - Generalize the shared speculation skeleton for single-checkpoint
+        **loop self-speculation**: draft `K` tokens at a lower loop count
+        (`draft_loops < n_recurrent_loops`, e.g. `draft_loops: 1`, `K = 3`) and
+        verify at the target loop count in a single multi-row pass, supporting
+        both `per_loop` and `last_loop` KV modes and prefix caching, and
+        integrating cleanly with `AdaptiveDraftController` and M3.9 hybrid
+        history-copy speculation.
+- [ ] **Chat template, reasoning & tool calling:**
+      - Wire `chat_template.jinja`, `nemotron_v3` reasoning (`enable_thinking`,
+        default on), and `qwen3_coder` tool-call parsing across all front-door
+        protocols.
+- [ ] **Hardware-roofline optimization & D-142 qualification (GB10 `sm_121a`,
+      `sm_86`, `sm_89`):**
+      - Profile prefill, `C=1/2/4` decode, `loop_draft` self-speculative
+        verify, recurrent loop conditioning + rank-256 adapter fusion, GDP
+        `num_householder: 3` recurrence, and `last_loop` vs `per_loop` KV
+        overhead against measured GPU bandwidth and Tensor-Core ceilings.
+      - Push shared kernels toward hardware-roofline limits (capability-gated
+        via `execution::Feature` / `DeviceCapabilities`): fused
+        `loop_conditioning` FiLM (`gamma`/`beta`/`gate`) + rank-256 adapter
+        epilogue, zero-copy CUDA graph capture across all `1..4` loop
+        iterations (reusing weights in L2 across loops on small/medium batches),
+        and fused GDP `num_householder: 3` state update.
+      - Qualify under D-142 (`>= 1.000×` prefill and decode separately in
+        interleaved ABBA with `tools/parity_gate.py --equiv-bound 0.01`)
+        against the fastest applicable reference (vLLM `#69214` / llama.cpp
+        `#32766`, at `num_loops = 1, 2, 4`, both plain and with `loop_draft`
+        self-speculation), and register in `src/runtime/approvals.cc` and
+        [model-support.md](model-support.md).
+
 **Exit criteria:**
 
 - `tencent/Hy4.1-flash-INT4@511b3709` imports natively without weight widening,
@@ -1008,11 +1086,17 @@ kernels — never Hy4.1-only code, D-107):**
   `hy_v4` reasoning & tool-call round trips) against pinned
   `transformers` / `vLLM` / `SGLang` references, and runs on both single Spark
   (`O_DIRECT` external Engram) and two Sparks (M4 TP2/EP2).
+- `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@d6a003a0` imports natively
+  without weight widening, passes independent numerical parity (at
+  `num_loops ∈ {1, 2, 3, 4}`, both `per_loop` and `last_loop` KV modes,
+  `loop_draft` exact verification, and `nemotron_v3`/`qwen3_coder` reasoning &
+  tool-call round trips) against pinned vLLM `#69214` / llama.cpp `#32766`
+  references on GB10 and discrete GPUs (`sm_86`/`sm_89`).
 - Interleaved ABBA D-142 qualification (`>= 1.000×` on prefill and decode
-  separately, both plain and with DFly2.1 speculative decoding, at `C=1/2/4`
-  and long context) passes against the fastest applicable official reference
-  with hardware-roofline utilization recorded in
-  [optimization-inventory.md](optimization-inventory.md) and
+  separately, both plain and speculative — DFly2.1 for Hy4.1-flash,
+  `loop_draft` for Dory 2.0 — at `C=1/2/4` and long context) passes against the
+  fastest applicable official references with hardware-roofline utilization
+  recorded in [optimization-inventory.md](optimization-inventory.md) and
   [model-support.md](model-support.md).
 - All optimizations land in shared components and capability-gated kernels
   (`smoke.boundaries` clean, `0` PDL violations, no regressions on existing
