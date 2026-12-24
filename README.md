@@ -1,27 +1,30 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Llmpalooza
+# LLMpalooza
 
 ![LLMpalooza - Every model, every quant, all the time](docs/assets/llmpalooza-social-1280x640.png)
 
-If you run local models on a workstation or an NVIDIA DGX Spark (or two), you hit the same wall pretty quickly: your model library is way bigger than GPU memory, and you don't just run one model anymore. Between coding agents, subagents, vision, speech, image generation, and whatever new frontier model dropped this week, you're constantly switching. Most inference servers handle that by tearing down the whole model, throwing away your KV cache, and making you wait for a cold reload and a full prompt recompute every time you bounce back.
+If you run local models on a workstation or an NVIDIA DGX Spark (or two), you hit the same wall pretty quickly: your model library is way bigger than GPU memory, and you don't just run one model anymore. Between coding agents, subagents, vision, speech, image generation, and whatever new frontier model dropped this week, you're constantly switching. Even within one coding session it can be incredibly useful to use different models for planning, execution, review, asset generation, etc.
 
-Llmpalooza (`llmp` for short, formerly jitLLM) is a native C++23 / CUDA inference runtime built around a different premise: the runtime owns GPU memory, storage, and scheduling across ALL of your models at once. Instead of running five different servers and manually juggling ports and VRAM, you run one daemon that tracks every managed allocation in a node-wide catalog, evicts only what it has to when memory fills up, spills reusable conversation state to SSD within your budget, and pages weights and state back on demand from prepared, hashed artifacts.
+LLMpalooza (`llmp` for short) is a native C++23 / CUDA inference runtime built around a different premise: the runtime owns GPU memory, storage, and scheduling across ALL of your models at once. Instead of running five different servers and manually juggling ports and VRAM, you run one daemon that exposes all of the models at the same time and it manages loading them and paging them out as needed.
 
-Right now, llmpalooza is at `0.x-beta` (`v0.2.0-beta.1` shipped as the first single-node CLI beta). Single-Spark serving, concurrent multi-model execution, partial eviction and KV spill/restore, hybrid speculative decoding, and a large fleet of single-node frontier models are all working today. Two-Spark sharded serving (M4) is actively in progress, with universal local backend APIs and multi-node placement up next.
+Right now, LLMpalooza is at `0.x-beta` (`v0.2.0-beta.1` shipped as the first single-node CLI beta). Single-Spark serving, concurrent multi-model execution, partial eviction and KV spill/restore, hybrid speculative decoding, and a large fleet of single-node frontier models are all working today. Two-Spark sharded serving (M4) is actively in progress, with universal local backend APIs and multi-node placement up next.
 
 ## What makes it different?
 
-* **One memory manager across every model.** Llmpalooza uses explicit CUDA VMM instead of letting each model grab a giant static slab of VRAM. When a second model needs room, it reclaims the least valuable extents across models instead of unloading an entire model by default, and spills conversation state to SSD so switching from model A to model B and back doesn't throw away your context. Even a full cold swap of a large LLM on a single DGX Spark lands under 10 seconds (9.85 s worst-case in our M3 swap gate).
-* **One engine, every quant format, no Python in the hot path.** Every model runs on the same shared component engine over our own graph IR, with kernels pulled from GGML, ExLlamaV3, and our own CUDA code. Kernel selection is driven by queried hardware capabilities rather than hardcoded GPU whitelists. Weights stay in their source encoding (GGUF, NVFP4, MXFP4/MXFP8, FP8, EXL3, FITQ 1.0/2.0, MLX, BF16) and decode on-chip.
-* **Speed is measured, not assumed.** Support is earned per checkpoint, not per family name. Every qualified model is benchmarked head-to-head against the fastest reference engine for its format (llama.cpp, vLLM, SGLang, ExLlamaV3, TensorFold) in interleaved ABBA runs, and we require matching or beating the reference on prefill and decode separately (no hiding a slow prefill behind a fast decode). On GB10, our shared decode kernels regularly hit 90-98% of the hardware's measured memory-bandwidth ceiling.
-* **Hybrid speculative decoding built for real agent workloads.** Neural drafters (MTP, DFlash/DFlash2, EAGLE, DSpark) are paired with adaptive history-copy speculation per slot. On repetitive coding edits and tool-calling loops, history matching kicks in automatically (even across conversations within the same caller scope) without hurting throughput on plain prose.
-* **Untrusted checkpoints and local-first defaults.** The native importer hashes and validates checkpoints on import without ever executing checkpoint Python code. Inference binds to loopback and Tailscale by default, TLS works out of the box via Tailscale HTTPS or a local CA, API keys are optional and role-scoped, and prompts/KV aren't logged by default.
+* **FAST model swapping automatically (sub-10 second).** It will manage the memory and loaded models automatically based on incoming requests. It will load models on-demand and page-out the weights to make room for new models as needed (or keep multiple loaded in parallel if there is enough space). It will also page out the caches to disk if needed but prioritizes minimizing writes to SSD and discards "cheap" memory first when making space for a new model.
+* **EVERY model and quant.** The architecture is designed to separate out the underlying architecture components and support every model or quant that exists (as fast as any other engine). If you find one that isn't supported yet, please file an issue or open a PR.
+* **EVERY input and output type.** Whatever the models support, llmp also supports. Images, audio, documents, 3D models, realtime speech, etc. It also has built-in PDF parsing and media format conversion support so every format should be supported with no preprocessing needed.
+* **EVERY client API.** If you find a client that isn't supported, let us know. It includes HTTP endpoints for every known client with compatibility for all of the coding harnesses and agents as well as compatibility with Ollama, vLLM, etc. It also includes MCP support, skills and direct CLI support so it can expose model capabilities that a client may not have a standard API for (generating images is a great example).
+* **FAST inference.** Loading models quickly wouldn't be of much use if it gave up all of that performance in actual execution speed. LLMpalooza uses a mix of custom kernels and existing kernels to meet or beat the performance of the fastest engine for any given model (often significantly faster, and sometimes multiple times faster, than llama.cpp or vLLM). The engine is optimized to the hardware limits (GPU memory bandwidth for decode and compute for prefill) and includes all of the optimizations to avoid work where possible.
+* **All of the latest advancements.** LLMpalooza adopts all of the latest research and optimizations (as well as several of its own) to improve inference performance. This includes the usual drafters but adds automatic draft width tuning at runtime, its own automatic history-based drafting (making coding sessions MUCH faster) and carrying the caches across conversations so the prefix and history caches can benefit every session, including new ones.
+
+Right now it is limited to NVIDIA hardware on Linux (including WSL) but the architecture is designed to allow for the platform and back-ends to be pluggable and support for Windows and Mac (including Apple silicon) is coming soon as well as Intel GPUs and eventually, AMD and other platforms.
 
 ## Quickstart
 
-Llmpalooza runs on Linux (`arm64` for DGX Spark, `amd64` for discrete NVIDIA GPUs). You only need the NVIDIA driver (`libcuda.so.1`, 580+ recommended on DGX Spark) - no system CUDA Toolkit is required.
+LLMpalooza runs on Linux (`arm64` for DGX Spark, `amd64` for discrete NVIDIA GPUs). You only need the NVIDIA driver (`libcuda.so.1`, 580+ recommended on DGX Spark) - no system CUDA Toolkit is required.
 
 ### 1. Install
 
@@ -65,7 +68,7 @@ There's also `llmp describe --json` (self-describing CLI manifest and exit codes
 
 ## One front door for your clients
 
-Standard clients (**OpenCode**, **Claude Code**, **Codex**, **Gemini CLI**, **Antigravity**, **Cursor**, and standard OpenAI/Anthropic/Gemini/Ollama SDKs) talk to one HTTPS endpoint with no llmpalooza-specific patches:
+Standard clients (**OpenCode**, **Claude Code**, **Codex**, **Gemini CLI**, **Antigravity**, **Cursor**, and standard OpenAI/Anthropic/Gemini/Ollama SDKs) talk to one HTTPS endpoint with no LLMpalooza-specific patches:
 
 * **OpenAI APIs:** Chat Completions (`/v1/chat/completions`), Responses (`/v1/responses`), literal Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Images (`/v1/images/*`), Audio (`/v1/audio/*`), and Video (`/v1/videos`).
 * **Anthropic Messages:** `/v1/messages` and `/v1/messages/count_tokens`, with automatic `claude-local-<id>` discovery aliasing for Claude Code.
@@ -127,6 +130,6 @@ See [docs/install.md#5-build-from-source](docs/install.md#5-build-from-source) a
 
 ## License
 
-Llmpalooza's original code is [Apache-2.0](LICENSE) (see [NOTICE](NOTICE) and [LICENSES/](LICENSES/)). Core dependencies are permissive or MPL-2.0, and optional copyleft modules can be disabled at build time (`--modules ''`, verified on every release). The full dependency and notice audit is in [docs/licensing.md](docs/licensing.md).
+LLMpalooza's original code is [Apache-2.0](LICENSE) (see [NOTICE](NOTICE) and [LICENSES/](LICENSES/)). Core dependencies are permissive or MPL-2.0, and optional copyleft modules can be disabled at build time (`--modules ''`, verified on every release). The full dependency and notice audit is in [docs/licensing.md](docs/licensing.md).
 
 If you try it on a Spark or a discrete NVIDIA box and hit a bug, a missing client quirk, or a model that should be faster than it is, please file an issue (and PRs are welcome).
