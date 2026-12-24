@@ -346,7 +346,7 @@ once.
 
 **Entry:** Pre-M4 exit (`M3.8 → M3.9 → M3.10 → M5 → M6 → M3.11 → Pre-M4 → M4`; pushed
 behind the single-Spark beta on 2026-12-09, D-144). By entry, model-parallel artifact partitioning is
-decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
+decided ([artifact-format.md](artifact-format.md#model-parallel-rank-artifacts); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning
 choice the planner costs for every MoE it places (moved ahead of entry by

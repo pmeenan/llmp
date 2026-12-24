@@ -738,6 +738,8 @@ std::optional<std::uint64_t> FirstUndefinedScale(const ScaleBytes& where, std::u
 std::optional<std::uint64_t> SliceQuantum(const TensorFormat& f, std::uint8_t dim) {
   if (dim >= f.shape.rank || !Validate(f)) return {};
   if (dim >= 2) return 1;
+  // A K cut would need separate stripes for the codes and scales in each row.
+  if (dim == 0 && f.layout == Layout::kRowInterleaved) return std::nullopt;
   const auto& p = f.params;
   switch (f.encoding) {
     case Encoding::kExl3Trellis:
@@ -754,7 +756,8 @@ std::optional<std::uint64_t> SliceQuantum(const TensorFormat& f, std::uint8_t di
     case Encoding::kFp8Scaled:
       return dim == 0 ? p.block_cols : p.block_rows;
     case Encoding::kFitqTrellis:
-      if (f.layout == Layout::kSplit) return dim == 0 ? 32 : 1;
+      // A packed row restarts the circular trellis every 256 values.
+      if (f.layout == Layout::kSplit) return dim == 0 ? 256 : 1;
       return dim == 0 ? std::max<std::uint64_t>({16, p.rot_in, p.fitq_a8_block_size})
                       : std::max<std::uint64_t>(16, p.rot_out);
     default:

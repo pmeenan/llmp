@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Added optional `llmp import --tp N` or `--topology FILE` with `--rank all|R`
+for independently verifiable rank artifacts (minor CLI addition).
+
 **Pre-M4 B6, Muse Glimmer 1.5 BF16 roofline & joined prefill (2026-12-23).**
 Retiled compact BF16 MMA through `M = 64` with horizontal sibling projections,
 multi-row grouped `D = 128` owner attention (`ratio = 16`, `rows <= 16`),

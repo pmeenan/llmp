@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -42,6 +43,7 @@
 #include "import/reader.h"
 #include "import/readers/safetensors.h"
 #include "import/writer.h"
+#include "planner/partition.h"
 #include "spec/mapping.h"
 #include "spec/mappings/clef.h"
 #include "spec/names.h"
@@ -60,6 +62,55 @@ int Failure(std::FILE* err, const import::Error& error) {
   return kExitFailure;
 }
 
+std::expected<planner::Topology, std::string> ImportTopology(std::string_view path) {
+  std::ifstream file(std::string(path), std::ios::binary);
+  std::string text(1U << 20U, '\0');
+  if (!file) return std::unexpected("cannot open topology file");
+  file.read(text.data(), static_cast<std::streamsize>(text.size()));
+  if (file.bad()) return std::unexpected("cannot read topology file");
+  if (!file.eof()) return std::unexpected("topology file must be smaller than 1 MiB");
+  text.resize(static_cast<std::size_t>(file.gcount()));
+  auto doc = artifact::json::Parse(text, true);
+  if (!doc) return std::unexpected(doc.error().ToString());
+  auto root = doc->root();
+  namespace schema = artifact::schema;
+  if (auto ok = schema::Object(root, {"devices", "links"}, {}, "topology"); !ok)
+    return std::unexpected(ok.error().ToString());
+  auto devices = schema::Get(root, "devices"), links = schema::Get(root, "links");
+  if (!schema::List(devices, 2, "devices") || devices.size() > planner::kMaxDevices ||
+      !schema::List(links, 1, "links"))
+    return std::unexpected(
+        std::format("expected 2 to {} devices and at least one link", planner::kMaxDevices));
+  planner::Topology topology;
+  for (std::size_t i = 0; i < devices.size(); ++i) {
+    auto d = devices.at(i);
+    if (auto ok = schema::Object(d, {"id", "memory"}, {}, "device"); !ok)
+      return std::unexpected(ok.error().ToString());
+    auto id = schema::Int(schema::Get(d, "id"), 0, UINT32_MAX, "id"),
+         memory = schema::Int(schema::Get(d, "memory"), 1, schema::kMaxInt, "memory");
+    if (!id) return std::unexpected(std::format("device[{}] {}", i, id.error().ToString()));
+    if (!memory) return std::unexpected(std::format("device[{}] {}", i, memory.error().ToString()));
+    topology.devices.push_back({static_cast<std::uint32_t>(*id), *memory});
+  }
+  for (std::size_t i = 0; i < links.size(); ++i) {
+    auto l = links.at(i);
+    if (auto ok = schema::Object(l, {"a", "b", "bytes_per_s", "latency_ns"}, {}, "link"); !ok)
+      return std::unexpected(ok.error().ToString());
+    auto a = schema::Int(schema::Get(l, "a"), 0, UINT32_MAX, "a"),
+         b = schema::Int(schema::Get(l, "b"), 0, UINT32_MAX, "b"),
+         bw = schema::Int(schema::Get(l, "bytes_per_s"), 1, schema::kMaxInt, "bytes_per_s"),
+         lat = schema::Int(schema::Get(l, "latency_ns"), 0, schema::kMaxInt, "latency_ns");
+    if (!a) return std::unexpected(std::format("link[{}] {}", i, a.error().ToString()));
+    if (!b) return std::unexpected(std::format("link[{}] {}", i, b.error().ToString()));
+    if (!bw) return std::unexpected(std::format("link[{}] {}", i, bw.error().ToString()));
+    if (!lat) return std::unexpected(std::format("link[{}] {}", i, lat.error().ToString()));
+    topology.links.push_back({static_cast<std::uint32_t>(*a), static_cast<std::uint32_t>(*b),
+                              static_cast<double>(*bw), static_cast<double>(*lat) * 1e-9});
+  }
+  if (auto valid = planner::Validate(topology); !valid) return std::unexpected(valid.error());
+  return topology;
+}
+
 // What a publication did, first word of its result line; a replacement of
 // an earlier import of the same identity (D-138) is reported on stderr.
 std::string Outcome(const import::WriteResult& result, std::FILE* err) {
@@ -70,6 +121,9 @@ std::string Outcome(const import::WriteResult& result, std::FILE* err) {
                                ? "; a process still holds the earlier one, which the next "
                                  "import into this store removes"
                                : ""));
+  if (result.path.filename() != result.id)
+    return std::format("{} {} {}\n", result.reused ? "verified" : "published", result.id,
+                       result.content);
   return std::format("{} {}\n", result.reused ? "verified" : "published", result.id);
 }
 
@@ -575,6 +629,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
           "                   [--transcode q4_k|q4_0|q4_1] [--target TARGET_ID]\n"
           "                   [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
+          "                   [--tp N | --topology FILE] [--rank all|R]\n"
           "                   [--engram DIR]\n"
           "  --engram DIR      resolve external Engram shards (DeepSeek-V4.1 shards 47/48)\n"
           "                    from DIR instead of searching archived/staged checkpoints\n"
@@ -607,6 +662,9 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::filesystem::path source(args[0]);
   std::filesystem::path store;
   std::filesystem::path draft_head;
+  std::optional<planner::Topology> topology;
+  std::optional<std::uint32_t> rank;
+  bool rank_seen = false;
   std::filesystem::path engram_dir;
   std::string_view component;
   std::string_view target_id;
@@ -669,6 +727,32 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
+    } else if (args[i] == "--topology" && !topology) {
+      auto parsed = ImportTopology(args[i + 1]);
+      if (!parsed)
+        return Failure(err,
+                       {.rule = import::Rule::kConfig,
+                        .reason = std::format("--topology {}: {}", args[i + 1], parsed.error())});
+      topology = std::move(*parsed);
+    } else if ((args[i] == "--tp" && !topology) || (args[i] == "--rank" && !rank_seen)) {
+      auto value = args[i + 1];
+      std::uint32_t n = 0;
+      auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+      if (args[i] == "--rank" && value == "all")
+        rank_seen = true;
+      else if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+        return usage();
+      else if (args[i] == "--rank") {
+        rank_seen = true;
+        rank = n;
+      } else {
+        if (n < 2 || n > planner::kMaxDevices) return usage();
+        topology.emplace();
+        for (std::uint32_t a = 0; a < n; ++a) {
+          topology->devices.push_back({a, UINT64_MAX});
+          for (std::uint32_t b = 0; b < a; ++b) topology->links.push_back({a, b, 25e9, 2e-6});
+        }
+      }
     } else if (args[i] == "--engram" && engram_dir.empty()) {
       engram_dir = args[i + 1];
     } else if (args[i] == "--transcode" && !transcode.has_value()) {
@@ -686,6 +770,11 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     }
     i += 2;
   }
+  if ((rank_seen && !topology) ||
+      (topology && ((rank && *rank >= topology->devices.size()) || !target_id.empty() ||
+                    !component.empty() || !decision_backbone.empty() || !speech_codec.empty() ||
+                    !draft_head.empty() || !reuse.empty())))
+    return usage();
   const import::ScopedLinkPolicy link_scope(strict_links ? import::LinkPolicy::kStrictNoLinks
                                                          : import::LinkPolicy::kFollowRegular);
   if (!speech_codec.empty()) {
@@ -899,6 +988,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     }
     return {};
   };
+  if (topology && (!input->components.empty() || inkling_dspark_sidecar)) return usage();
   if (auto warned = warn_skipped(*input); !warned) return Failure(err, warned.error());
   for (const auto& child : input->components)
     if (auto warned = warn_skipped(child); !warned) return Failure(err, warned.error());
@@ -970,15 +1060,22 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       if (rule.allow_unstated_extra && labels && labels->size() > plan.cost().layers)
         warn(canonical, "trailing unimported layer labels retained as source provenance");
     }
+    std::vector<import::WriteResult> results;
     auto result = import::WriteArtifact(plan, {.store = store,
                                                .lock = held_lock(),
                                                .build = build,
                                                .expected = expected,
                                                .metadata_bytes = metadata - used,
                                                .options = plan.options(),
-                                               .variant = std::string(variant)});
+                                               .variant = std::string(variant),
+                                               .topology = topology ? &*topology : nullptr,
+                                               .rank = rank,
+                                               .results = &results});
     if (!result) return Failure(err, result.error());
-    return finish(*result, checkpoint, false, false);
+    for (auto& published : results) {
+      if (auto code = finish(published, checkpoint, false, false); code != kExitOk) return code;
+    }
+    return kExitOk;
   };
   const auto funded = [&](const import::NormalizationCost& bound) {
     return bound.metadata_bytes <= metadata;
@@ -1089,17 +1186,17 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   }
   if (target && (input->container == "safetensors" || input->container == "mlx")) return usage();
   if (input->container == "safetensors" && input->architecture == "whisper") {
-    if (target || !reuse.empty() || transcode.has_value()) return usage();
+    if (topology || target || !reuse.empty() || transcode.has_value()) return usage();
     return ImportWhisper(source, store, metadata, variant, *archive, *input, strict_links,
                          no_archive_event, out, err, captured_id);
   }
   if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
-    if (target || !reuse.empty() || transcode.has_value()) return usage();
+    if (topology || target || !reuse.empty() || transcode.has_value()) return usage();
     return ImportKokoro(source, store, metadata, variant, *archive, *input, strict_links,
                         no_archive_event, out, err, captured_id);
   }
   if (allow_auto_compose && input->container == "safetensors" && input->architecture == "breeze") {
-    if (target || !reuse.empty() || transcode.has_value()) return usage();
+    if (topology || target || !reuse.empty() || transcode.has_value()) return usage();
     const std::filesystem::path codec_dir =
         speech_codec.empty() ? (source / "audio_tokenizer") : speech_codec;
     if (speech_codec.empty() && !import::ResolvesInside(source, codec_dir)) {
@@ -1116,7 +1213,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                         out, err, captured_id);
   }
   if (import::IsImagePipeline(*input)) {
-    if (target || transcode.has_value()) return usage();
+    if (topology || target || transcode.has_value()) return usage();
     for (const auto& [role, id] : reuse) {
       (void)id;
       if (std::ranges::none_of(input->components,
@@ -1210,7 +1307,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (!reuse.empty()) return usage();
   if (const auto* mapping = import::FindImportMapping(input->container, input->architecture);
       mapping && mapping->stage_recipe != nullptr) {
-    if (target || transcode.has_value()) return usage();
+    if (topology || target || transcode.has_value()) return usage();
     if (auto locked = take_lock(); !locked) return Failure(err, locked.error());
     auto bound = import::NormalizationBound(*input);
     if (!bound) return Failure(err, bound.error());

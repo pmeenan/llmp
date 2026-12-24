@@ -20,6 +20,7 @@
 #include <variant>
 
 #include "artifact/identity.h"
+#include "artifact/verify.h"
 #include "artifact_writer.h"
 #include "base/check.h"
 #include "base/json.h"
@@ -44,6 +45,7 @@
 #include "import/writer.h"
 #include "import_fixtures.h"
 #include "part_publication_fixture.h"
+#include "planner/partition.h"
 #include "qwen2_exl3_normalization_fixture.h"
 #include "qwen2_gguf_normalization_fixture.h"
 #include "qwen38_gguf_normalization_fixture.h"
@@ -293,6 +295,162 @@ class ImportWriterTest : public fixtures::ScratchTest {
     EXPECT_FALSE(std::filesystem::exists(destination));
   }
 };
+TEST_F(ImportWriterTest, MoEWithUnequalExternalEngramHeads) {
+  auto base = Plan(true);
+  ASSERT_TRUE(base);
+  Checkpoint checkpoint{
+      .container = "safetensors",
+      .architecture = "gemma4",
+      .files = {
+          {.name = "model.safetensors"},
+          {.name = "table.safetensors", .path = dir_ / "table.safetensors", .external = true}}};
+  ComponentPlan plan{
+      .checkpoint = checkpoint, .canonical = base->canonical(), .spec = base->spec()};
+  auto& stage = plan.spec.stages.front();
+  using V = std::vector<std::int64_t>;
+  stage.side.push_back(
+      {.name = "hash",
+       .source = {.kind = "side.ngram",
+                  .params = {{"eos", std::int64_t{0}},
+                             {"heads_per_ngram", std::int64_t{2}},
+                             {"multipliers", V{1, 3}},
+                             {"ngram", std::int64_t{2}},
+                             {"offsets", V{0, 3}},
+                             {"row", std::int64_t{32}},
+                             {"vocab", V{3, 5}}},
+                  .weights = {{"table", "table.weight", format::PartRole::kCodes},
+                              {"table", "table.scale", format::PartRole::kBlockScales}}},
+       .layers = {0}});
+  stage.layers[0].components.push_back(
+      {.kind = "residual.engram",
+       .params = {{"eps", 1e-6}, {"input", std::string("hash")}, {"input_width", std::int64_t{64}}},
+       .weights = {{"k_weight", "hash.k"}, {"q_weight", "hash.q"}, {"wkv", "hash.wkv"}}});
+  auto& tensors = plan.canonical.tensors;
+  for (auto name : {"hash.k", "hash.q"})
+    tensors.push_back({.name = name, .format = {.shape = {.ne = {8, 1, 1, 1}, .rank = 2}}});
+  tensors.push_back({.name = "hash.wkv", .format = {.shape = {.ne = {64, 16, 1, 1}, .rank = 2}}});
+  format::TensorFormat table{.encoding = Encoding::kMxfp8,
+                             .layout = format::Layout::kSplit,
+                             .shape = {.ne = {32, 8, 1, 1}, .rank = 2}};
+  tensors.push_back({"table.weight", table, format::PartRole::kCodes});
+  tensors.push_back({"table.scale", table, format::PartRole::kBlockScales});
+  auto valid = components::ValidateSpec(plan.spec, tensors, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(valid) << valid.error();
+  for (auto& t : tensors) {
+    bool ext = t.name.starts_with("table.");
+    auto& file = checkpoint.files[ext ? 1 : 0];
+    auto size = format::PartsOf(t.format)->Find(t.part)->bytes;
+    Extent extent{ext ? 1U : 0U, file.bytes, size};
+    file.bytes += size;
+    file.embedded_bytes.resize(file.bytes, std::byte{1});
+    plan.routes.push_back({static_cast<std::uint32_t>(checkpoint.tensors.size()), extent});
+    checkpoint.tensors.push_back(
+        {.name = t.name,
+         .format = t.format,
+         .part = t.part,
+         .experts = t.experts,
+         .extent = extent,
+         .dtype = t.part == format::PartRole::kCodes ? "F8_E4M3" : "F8_E8M0",
+         .dims = {8, size / 8},
+         .external_row_table = ext});
+  }
+  for (auto& file : checkpoint.files) {
+    file.parsed = {.bytes = file.bytes,
+                   .sha256 = base::Sha256().Update(file.embedded_bytes).Finish()};
+    file.expected_sha256 = file.parsed.sha256;
+    if (file.external) {
+      Write(file.path, file.embedded_bytes);
+      file.embedded_bytes.clear();
+    }
+  }
+  planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                             .links = {{0, 1, 25e9, 2e-6}}};
+  auto options = Options();
+  options.topology = &topology;
+  std::vector<WriteResult> results;
+  options.results = &results;
+  auto result = WriteArtifact(plan, options);
+  ASSERT_TRUE(result) << result.error().ToString();
+  ASSERT_EQ(results.size(), 2U);
+  for (std::size_t rank = 0; rank < 2; ++rank) {
+    auto opened = artifact::Artifact::Open(results[rank].path);
+    ASSERT_TRUE(opened) << opened.error().ToString();
+    ASSERT_EQ(opened->external_tables().size(), 1U);
+    auto& ref = opened->external_tables().front();
+    EXPECT_EQ(ref.head_count, 1U);
+    EXPECT_EQ(ref.first_head, rank);
+    EXPECT_EQ(ref.first_row, rank * 3);
+    EXPECT_EQ(ref.rows, 5U);
+    EXPECT_EQ(ref.valid_rows, rank ? 5U : 3U);
+    EXPECT_EQ(ref.per_head_row_offsets, (std::vector<std::uint64_t>{0, rank ? 5U : 3U}));
+    std::vector roots{options.store};
+    auto verified =
+        artifact::VerifyArtifactDeep(results[rank].path, {.external_table_roots = roots});
+    ASSERT_TRUE(verified) << verified.error().ToString();
+  }
+}
+TEST_F(ImportWriterTest, RankArtifactsAreIndependentlyVerifiable) {
+  auto plan = Plan(true);
+  ASSERT_TRUE(plan);
+  auto whole = WriteArtifact(*plan, Options("base"));
+  ASSERT_TRUE(whole) << whole.error().ToString();
+  auto source = (dir_ / "source/model.gguf").string(), store = (dir_ / "store").string();
+  std::array<std::string_view, 8> args{"import", source, "--store", store,
+                                       "--tp",   "2",    "--rank",  "all"};
+  ASSERT_EQ(cli::Run(args, stdout, stderr), cli::kExitOk);
+  std::vector<artifact::ArtifactPartition> parts;
+  std::set<std::string> ids, contents;
+  std::size_t slices = 0;
+  for (auto& entry : std::filesystem::directory_iterator(store)) {
+    if (entry.path().filename() == ".staging") continue;
+    auto opened = artifact::Artifact::Open(entry.path());
+    ASSERT_TRUE(opened) << opened.error().ToString();
+    ASSERT_TRUE(opened->partition());
+    parts.push_back(*opened->partition());
+    EXPECT_EQ(opened->base_model_id(), whole->id);
+    ids.insert(opened->id());
+    contents.insert(entry.path().filename().string());
+    for (auto& array : opened->expert_arrays())
+      if (array.slice) ++slices;
+    auto verified = artifact::VerifyArtifactDeep(entry.path());
+    ASSERT_TRUE(verified) << verified.error().ToString();
+  }
+  ASSERT_EQ(parts.size(), 2U);
+  EXPECT_EQ(ids.size(), 2U);
+  EXPECT_EQ(contents.size(), 2U);
+  EXPECT_GT(slices, 0U);
+  EXPECT_TRUE(artifact::CheckPairAgreement(parts[0], parts[1]));
+  EXPECT_FALSE(artifact::CheckPairAgreement(parts[0], parts[0]));
+  auto other = parts[1];
+  other.assignment_sha256 = std::string(64, 'a');
+  EXPECT_FALSE(artifact::CheckPairAgreement(parts[0], other));
+  other = parts[1];
+  other.base_model_id = std::string(64, 'a');
+  EXPECT_FALSE(artifact::CheckPairAgreement(parts[0], other));
+  auto single = (dir_ / "single").string();
+  args[3] = single;
+  args[7] = "1";
+  ASSERT_EQ(cli::Run(args, stdout, stderr), cli::kExitOk);
+  std::size_t found = 0;
+  for (auto& entry : std::filesystem::directory_iterator(single)) {
+    if (entry.path().filename() == ".staging") continue;
+    ASSERT_TRUE(contents.contains(entry.path().filename().string()));
+    ASSERT_TRUE(artifact::VerifyArtifactDeep(entry.path()));
+    ++found;
+  }
+  EXPECT_EQ(found, 1U);
+  auto path = (dir_ / "topology.json").string();
+  Write(
+      path,
+      R"({"devices":[{"id":0,"memory":1000000000},{"id":1,"memory":1000000000}],"links":[{"a":0,"b":1,"bytes_per_s":25000000000,"latency_ns":2000}]})");
+  args[4] = "--topology";
+  args[5] = path;
+  ASSERT_EQ(cli::Run(args, stdout, stderr), cli::kExitOk);
+  args[7] = "2";
+  EXPECT_EQ(cli::Run(args, stdout, stderr), cli::kExitUsage);
+  std::array<std::string_view, 2> verify{"verify", single};
+  EXPECT_EQ(cli::Run(verify, stdout, stderr), cli::kExitOk);
+}
 // compressed-tensors' weight_shape companions are semantic sources: checked
 // against the weight the reader assembled and published with their receipt
 // (F11: the archived RedHatAI Llama 3.3 W4A16 failed publication coverage).

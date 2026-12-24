@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -81,6 +82,16 @@ std::expected<OpenedExternalTable, Error> TryOpenDirect(const std::filesystem::p
 
 std::expected<void, Error> ValidateExternalTableRef(const ExternalTableRef& ref,
                                                     std::uint64_t item) {
+  if (ref.head_count || ref.first_head || ref.first_row || ref.valid_rows ||
+      !ref.per_head_row_offsets.empty()) {
+    auto& offsets = ref.per_head_row_offsets;
+    if (!ref.head_count || ref.first_head > UINT32_MAX - ref.head_count ||
+        ref.first_row > UINT64_MAX - ref.valid_rows || !ref.valid_rows ||
+        ref.valid_rows > ref.rows || offsets.size() != std::uint64_t{ref.head_count} + 1 ||
+        offsets.front() != 0 || offsets.back() != ref.valid_rows ||
+        std::ranges::adjacent_find(offsets, std::greater_equal<>()) != offsets.end())
+      return Fail(Rule::kBounds, "invalid external head boundaries", item);
+  }
   if (!schema::IsName(ref.name)) {
     return Fail(Rule::kSchema, "external table name is invalid", item);
   }

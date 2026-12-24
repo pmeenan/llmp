@@ -1396,6 +1396,67 @@ scales, of the same format; the stage's fold `norm.plus_one` covers the
 importer's record, which names the norm the stage binds, so
 `spec::StoredSpec` accepts it.
 
+## Model-parallel rank artifacts
+
+For a single text stage, `llmp import SOURCE --store STORE --tp 2 --rank all`
+places the stage on both devices and publishes one directory per rank at
+`STORE/<content_digest>`. Select `--rank R` to produce only zero-based rank R.
+The default is all ranks. Each result line prints the publication status,
+rank identity and content digest, in rank order. Each output has its own shard headers, chunk hashes,
+index, spec, metadata and content record. The importer streams the checkpoint
+once and scatters each transformed run into its local destinations. A selected
+rank opens and verifies independently of peer directories.
+
+`--tp N` requests a single group of N devices numbered from zero, with a
+symmetric RoCE cost model (25 GB/s, 2 µs per link, no memory constraint).
+These are planning assumptions. Supply `--topology FILE` instead for a
+JSON object with `devices` in rank order (integer `id` and `memory` in bytes)
+and undirected `links` (integer `a`, `b`, `bytes_per_s` and `latency_ns`).
+The planner chooses component splits and replication within that group.
+
+The optional manifest `partition` object contains the following fields.
+
+- `base_model_id` is the unchanged single-node identity digest, including
+  the model's global expert count. Without a partition the artifact ID is
+  this digest and the identity document stays byte-for-byte unchanged.
+- `assignment` records the ordered device IDs, the planner digest `plan`
+  (device discriminator zero) and `choices` ordered by component ordinal.
+  Each choice records `component`, split `option` (255 for whole) and ordered
+  `devices`. `assignment_sha256` hashes this canonical JSON object without a
+  trailing newline.
+- `rank` and `world_size` are unsigned 32-bit integers with
+  `0 <= rank < world_size` and at least two ranks. The rank identity document
+  is the canonical object containing both digests and both integers with a
+  final newline. Peers must agree on both digests and world size and have
+  distinct ranks.
+
+A split resource or expert array carries a `slice` (TensorSliceRecord) with
+`dim`, `part`, `parts`, `stacked` and `global_shape` in innermost-first order.
+The stored format is local. Opening recomputes the local shape with
+`SliceFormat`. Each band of a stacked output contributes its own contiguous
+rank stripe. Row-interleaved codes and scales can only split along whole
+rows or outer dimensions. A split FITQ packed row must keep complete
+256-value rings on each rank. GGML readable tails are independently
+zero-filled. Heterogeneous expert arrays cannot carry a uniform `slice`.
+Expert arrays
+also give `first_expert` and `global_expert_count` and use local group numbers.
+
+For a hash-head split, `external_tables[]` records `first_head`, `head_count`,
+`first_row`, `valid_rows` and `per_head_row_offsets`. The offsets are local,
+strictly increasing from zero to the exclusive end `valid_rows`. Data and
+scale rows each have zero padding through the group's longest row count.
+For these tables `global_shape` describes the padded, uniformly divisible
+planning shape. The original row ranges come from the side component's
+offsets and vocabulary sizes or the authenticated Engram token map.
+Both resource parts carry a dimension-1 slice exactly when the table has
+head metadata. Import verifies the entire source shard against its recorded
+SHA-256 while extracting the rank's rows.
+The slice has its own size and SHA-256 under `STORE/shared-tables/`.
+The original checkpoint shard name remains provenance. When moving a rank,
+copy its referenced shared objects alongside the artifact directory.
+The writer rejects a split across a heterogeneous expert array whose
+members carry different physical formats.
+
 ## Deliberately open
 
 - **Backing strategy (M2, D-035 comparison).** Independent 2 MiB handles
@@ -1456,10 +1517,6 @@ importer's record, which names the norm the stage binds, so
   list as `llmp import SOURCE --store DIRECTORY --target TARGET_ID --component mtp --draft-head IDS`
   ([above](#native-writer)), its drafter in source encodings (its experts
   relaid out) and without a spec of its own.
-- **Model-parallel sharding** (TP/EP partitioning, one artifact per rank or
-  sliced at load) is deferred with a deadline of M4 entry, where each node
-  holds its own shard on disk. It depends on M4's sharding design, and v0
-  artifacts are whole-model. File shards are not model shards.
 - **Backing reuse beyond a chunk.** A 2 MiB handle holding a chunk
   shorter than 2 MiB has bytes that reloads never write. They may host
   other data only under the general suballocation rules (architecture.md):

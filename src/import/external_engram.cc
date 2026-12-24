@@ -910,4 +910,111 @@ std::expected<void, Error> ValidateExternalShardTensors(
   return {};
 }
 
+std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
+    const artifact::ExternalTableRef& global, const std::filesystem::path& source,
+    const std::filesystem::path& store, std::span<const std::uint64_t> boundaries,
+    std::uint32_t rank, std::uint32_t ways) {
+  if (rank >= ways || ways < 2 || global.head_count != 0 || !global.per_head_row_offsets.empty() ||
+      !artifact::ValidateExternalTableRef(global) || boundaries.size() < 2 ||
+      (boundaries.size() - 1) % ways || boundaries.size() - 1 > UINT32_MAX ||
+      boundaries.front() != 0 || boundaries.back() > global.rows ||
+      std::ranges::adjacent_find(boundaries, std::greater_equal<>()) != boundaries.end())
+    return Fail(Rule::kConfig, "invalid external head partition");
+  auto ref = global;
+  ref.head_count = static_cast<std::uint32_t>((boundaries.size() - 1) / ways);
+  ref.first_head = rank * ref.head_count;
+  ref.first_row = boundaries[ref.first_head];
+  ref.valid_rows = boundaries[ref.first_head + ref.head_count] - ref.first_row;
+  ref.rows = 0;
+  for (std::size_t i = 0; i + ref.head_count < boundaries.size(); i += ref.head_count)
+    ref.rows = std::max(ref.rows, boundaries[i + ref.head_count] - boundaries[i]);
+  for (auto row : boundaries.subspan(ref.first_head, ref.head_count + 1))
+    ref.per_head_row_offsets.push_back(row - ref.first_row);
+  ref.row_data_offset = 0;
+  ref.row_data_bytes = ref.rows * ref.data_row_bytes;
+  ref.scale_offset = ref.row_data_bytes;
+  ref.scale_bytes = ref.rows * ref.scale_row_bytes;
+  ref.file_bytes = artifact::Bytes(ref.row_data_bytes + ref.scale_bytes);
+  auto directory = store / artifact::kSharedTablesDir;
+  auto staging = store / ".staging";
+  for (const auto& dir : {directory, staging})
+    if (auto ok = CreateImportDirectory(dir, true); !ok) return std::unexpected(ok.error());
+  artifact::FileDescriptor input(::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  struct stat status{};
+  if (!input.valid() || ::fstat(input.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+      status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) != global.file_bytes.value())
+    return Fail(Rule::kIo, "cannot open regular external shard of expected size");
+  auto temp = (staging / "slice-XXXXXX").string();
+  artifact::FileDescriptor file(::mkstemp(temp.data()));
+  if (!file.valid()) return Fail(Rule::kIo, "cannot create external slice");
+  struct Remove {
+    const std::string& name;
+    ~Remove() { ::unlink(name.c_str()); }
+  } remove{temp};
+  std::vector<std::byte> buffer(1U << 20U);
+  // Hash the same buffers we copy, including all gaps and unselected rows
+  // in the source digest. A second read could see different bytes.
+  base::Sha256 source_hash, hash;
+  std::uint64_t cursor = 0;
+  auto emit = [&](std::span<const std::byte> bytes) {
+    hash.Update(bytes);
+    while (!bytes.empty()) {
+      auto n = ::write(file.get(), bytes.data(), bytes.size());
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      bytes = bytes.subspan(static_cast<std::size_t>(n));
+    }
+    return true;
+  };
+  auto consume = [&](std::uint64_t end, bool keep) {
+    while (cursor < end) {
+      auto want = std::min<std::uint64_t>(buffer.size(), end - cursor);
+      auto n = ::pread(input.get(), buffer.data(), want, static_cast<off_t>(cursor));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      auto bytes = std::span(buffer).first(static_cast<std::size_t>(n));
+      source_hash.Update(bytes);
+      if (keep && !emit(bytes)) return false;
+      cursor += bytes.size();
+    }
+    return true;
+  };
+  auto copy = [&](std::uint64_t offset, std::uint64_t stride) {
+    auto start = offset + ref.first_row * stride;
+    if (!consume(start, false) || !consume(start + ref.valid_rows * stride, true)) return false;
+    auto padding = (ref.rows - ref.valid_rows) * stride;
+    std::fill_n(buffer.begin(), std::min<std::uint64_t>(padding, buffer.size()), std::byte{});
+    while (padding) {
+      auto n = std::min<std::uint64_t>(padding, buffer.size());
+      if (!emit(std::span(buffer).first(n))) return false;
+      padding -= n;
+    }
+    return true;
+  };
+  const bool scales_first = global.scale_offset < global.row_data_offset;
+  if (scales_first) {
+    ref.scale_offset = 0;
+    ref.row_data_offset = ref.scale_bytes;
+  }
+  if ((scales_first && !copy(global.scale_offset, ref.scale_row_bytes)) ||
+      !copy(global.row_data_offset, ref.data_row_bytes) ||
+      (!scales_first && !copy(global.scale_offset, ref.scale_row_bytes)) ||
+      !consume(global.file_bytes.value(), false))
+    return Fail(Rule::kIo, "cannot copy external table slice");
+  if (source_hash.Finish() != global.file_sha256)
+    return Fail(Rule::kContainer, "external engram shard SHA-256 mismatch");
+  auto sync = [](int fd) {
+    while (::fsync(fd) != 0)
+      if (errno != EINTR) return false;
+    return true;
+  };
+  if (!sync(file.get())) return Fail(Rule::kIo, "cannot sync external slice file");
+  ref.file_sha256 = hash.Finish();
+  auto path = artifact::SharedExternalTablePath(store, ref.file_sha256);
+  if (::rename(temp.c_str(), path.c_str()) != 0)
+    return Fail(Rule::kIo, "cannot publish external table slice");
+  artifact::FileDescriptor dir(::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+  if (!dir.valid() || !sync(dir.get())) return Fail(Rule::kIo, "cannot sync external table slice");
+  return ref;
+}
 }  // namespace llmp::import

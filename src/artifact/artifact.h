@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "artifact/error.h"
+#include "artifact/identity.h"
 #include "artifact/layout.h"
 #include "base/bytes.h"
 #include "format/encoding.h"
@@ -87,6 +88,23 @@ struct RowGeometry {
 
 // A validated reference to one immutable external paired row table (e.g.
 // DeepSeek-V4.1's `layers.{1,14}.engram.embed` backed by a shared shard).
+struct PartitionChoiceRecord {
+  std::uint16_t component = 0;
+  std::uint8_t option = 0;
+  std::vector<std::uint32_t> devices{};
+};
+struct ArtifactPartition : IdentityPartition {
+  std::vector<PartitionChoiceRecord> choices{};
+};
+std::expected<void, Error> CheckPairAgreement(const ArtifactPartition& a,
+                                              const ArtifactPartition& b);
+struct TensorSliceRecord {
+  std::uint8_t dim = 0;
+  std::uint32_t part = 0, parts = 1;
+  std::uint8_t stacked = 1;
+  format::Shape global_shape{};
+  bool operator==(const TensorSliceRecord&) const = default;
+};
 struct ExternalTableRef {
   std::string name;            // logical stem, e.g. "layers.1.engram.embed"
   std::string shard_filename;  // plain filename, e.g. "model-00047-of-00048.safetensors"
@@ -103,6 +121,9 @@ struct ExternalTableRef {
   std::uint64_t scale_row_bytes = 0;
   std::uint32_t block_size = 32;
 
+  std::uint32_t first_head = 0, head_count = 0;
+  std::uint64_t first_row = 0, valid_rows = 0;
+  std::vector<std::uint64_t> per_head_row_offsets{};
   bool operator==(const ExternalTableRef&) const = default;
 };
 
@@ -201,6 +222,7 @@ struct Resource {
   // with no shard group or copied payload in `data/NNNNN.safetensors`.
   std::optional<std::uint32_t> external_table{};
   ExternalTablePart external_part = ExternalTablePart::kNone;
+  std::optional<TensorSliceRecord> slice{};
   bool is_external() const noexcept { return external_table.has_value(); }
 };
 
@@ -231,6 +253,8 @@ struct ExpertArray {
   // Empty when homogeneous; length `count` when experts have mixed widths/formats.
   std::vector<ExpertSlice> slices{};
 
+  std::uint32_t first_expert = 0, global_expert_count = 0;
+  std::optional<TensorSliceRecord> slice{};
   bool is_heterogeneous() const { return !slices.empty(); }
   Bytes slice_offset(std::uint32_t e) const {
     return slices.empty() ? group_offset : slices[e].group_offset;
@@ -309,6 +333,8 @@ class Artifact {
   Artifact& operator=(Artifact&&) noexcept = default;
   ~Artifact() = default;
 
+  const std::optional<ArtifactPartition>& partition() const { return partition_; }
+  const std::string& base_model_id() const { return partition_ ? partition_->base_model_id : id_; }
   const std::string& id() const { return id_; }
   // The content digest (hex; artifact/identity.h): the artifact's version.
   const std::string& content_digest() const { return content_; }
@@ -385,6 +411,7 @@ class Artifact {
   Artifact() = default;
 
   FileDescriptor root_;
+  std::optional<ArtifactPartition> partition_{};
   std::string id_;
   std::string content_;
   std::uint32_t format_version_ = 1;

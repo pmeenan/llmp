@@ -41,6 +41,11 @@ inline constexpr std::string_view kContentRecord = "content.sha256";
 
 // Whether a source file name is a weight file (it holds tensors): the
 // identity's sources. Kept metadata (configs, tokenizers, templates) is not.
+struct IdentityPartition {
+  std::string base_model_id{}, assignment_sha256{};
+  std::uint32_t rank = 0, world_size = 0;
+};
+std::optional<IdentityPartition> ReadIdentityPartition(json::Value manifest);
 bool IsWeightSourceName(std::string_view name);
 
 // The canonical identity document of a manifest (artifact or composition),

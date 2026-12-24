@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
+#include <deque>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -35,10 +36,14 @@
 #include "components/step.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "import/engram_token_map.h"
+#include "import/external_engram.h"
 #include "import/indexed_parts.h"
+#include "import/part_slicer.h"
 #include "import/route.h"
 #include "import/space_check.h"
 #include "import/stream.h"
+#include "planner/partition.h"
 #include "platform/files.h"
 #include "platform/job.h"
 #include "platform/lock_file.h"
@@ -499,7 +504,8 @@ struct PublicationView {
   std::uint16_t mapping_version = 0;
   // NOLINTEND(readability-redundant-member-init)
   const Checkpoint& source() const { return checkpoint; }
-  const spec::Source& canonical() const { return canonical_source; }
+  const spec::Source* rank_source = nullptr;
+  const spec::Source& canonical() const { return rank_source ? *rank_source : canonical_source; }
   const spec::ModelSpec& spec() const { return model_spec; }
   std::size_t members() const {
     if (copy) return copy->routes().size();
@@ -1085,7 +1091,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       (tensors.size() * sizeof(spec::SourceTensor)) + tensor_name_bytes;
   if (funding < bound) return Bad("artifact metadata has not been funded", Rule::kBounds);
   const bool is_drafter = IsSecondStageArtifact(plan.spec());
-  if (!ValidatePublicationSpec(plan.spec(), tensors))
+  if (!plan.rank_source && !ValidatePublicationSpec(plan.spec(), tensors))
     return Bad("publication spec does not bind canonical tensors", Rule::kConfig);
   std::map<std::string, GroupKey, std::less<>> owners;
   // Each stage layer's bound tensors, sorted (filled for the stage bound).
@@ -1580,7 +1586,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   }
   out.first_destination.back() = next;
   if (next != out.destinations.size()) return Bad("publication extra destination", Rule::kConfig);
-  if (auto ok = Transfers(plan, out); !ok) return std::unexpected(ok.error());
+  if (!plan.rank_source)
+    if (auto ok = Transfers(plan, out); !ok) return std::unexpected(ok.error());
   return out;
 }
 std::string FileJson(std::string_view path, std::string_view role, std::uint64_t bytes,
@@ -1688,6 +1695,591 @@ std::expected<ShardDigests, Error> HashShards(const fs::path& job, const Layout&
   return out;
 }
 
+struct RankOutput {
+  Cleanup cleanup;
+  std::uint32_t rank;
+  spec::Source canonical{};
+  Layout local{};
+  std::vector<std::optional<PartStripes>> stripes{};
+  std::vector<std::string> slices{};
+  FD fd{};
+  std::optional<std::uint32_t> shard{};
+  RankOutput(fs::path path, std::uint32_t r) : cleanup(std::move(path)), rank(r) {}
+};
+
+std::string SliceJson(const format::TensorFormat& f, std::uint8_t dim, std::uint32_t rank,
+                      std::uint32_t ways) {
+  std::vector<std::string> shape;
+  for (std::uint8_t i = 0; i < f.shape.rank; ++i) shape.push_back(N(f.shape.ne.at(i)));
+  return O({{"dim", N(dim)},
+            {"part", N(rank)},
+            {"parts", N(ways)},
+            {"stacked", N(f.stacked)},
+            {"global_shape", A(shape)}});
+}
+
+struct RankPlan {
+  std::string assignment{};
+  std::map<std::string, std::uint64_t> padded_rows{};
+  std::map<std::string, components::RoleSplit> splits{};
+  std::map<std::string, std::vector<std::uint64_t>> heads{};
+};
+// Bind the planner to uniform rank-sized row intervals. The packed hash map
+// and source rows stay in global order, including unequal prime buckets.
+std::expected<void, Error> PrepareHeadSplits(const PublicationView& plan, const Layout& global,
+                                             std::size_t ways, spec::ModelSpec& spec,
+                                             std::vector<spec::SourceTensor>& tensors,
+                                             RankPlan& result) {
+  if (global.external_tables.empty()) return {};
+  auto map_file = std::ranges::find(plan.source().files, "engram-token-map.bin", &SourceFile::name);
+  std::optional<EngramTokenMap> map;
+  if (map_file != plan.source().files.end()) {
+    EngramMapExpectations expect{.packed_sha256 = map_file->expected_sha256};
+    auto parsed = map_file->embedded_bytes.empty()
+                      ? ReadEngramTokenMap(map_file->path, expect)
+                      : ParseEngramTokenMap(map_file->embedded_bytes, expect);
+    if (!parsed) return std::unexpected(parsed.error());
+    map = std::move(*parsed);
+  }
+  for (auto& side : spec.stages.front().side) {
+    auto& c = side.source;
+    if (c.kind != "side.ngram") continue;
+    std::vector<std::size_t> indices;
+    for (auto& b : c.weights) {
+      if (b.role != "table") continue;
+      auto it = std::ranges::find(tensors, b.tensor, &spec::SourceTensor::name);
+      if (it == tensors.end()) return Bad("unbound side table", Rule::kConfig);
+      auto index = static_cast<std::size_t>(it - tensors.begin());
+      if (global.external_resources[index]) indices.push_back(index);
+    }
+    if (indices.empty()) continue;
+    if (!c.Find("offsets") && map && side.layers.size() == 1) {
+      auto layer = std::ranges::find(map->layers, side.layers.front(), &EngramLayerMap::layer_id);
+      if (layer == map->layers.end())
+        return Bad("missing layer in external token map", Rule::kConfig);
+      c.params.push_back({"multipliers", std::vector<std::int64_t>(layer->multipliers.begin(),
+                                                                   layer->multipliers.end())});
+      c.params.push_back(
+          {"offsets", std::vector<std::int64_t>(layer->offsets.begin(), layer->offsets.end())});
+      c.params.push_back(
+          {"vocab", std::vector<std::int64_t>(layer->primes.begin(), layer->primes.end())});
+      std::ranges::sort(c.params, {}, &spec::Param::name);
+    }
+    auto offsets = std::ranges::find(c.params, "offsets", &spec::Param::name);
+    auto vocab = std::ranges::find(c.params, "vocab", &spec::Param::name);
+    if (offsets == c.params.end() || vocab == c.params.end())
+      return Bad("external head partition needs the hash map", Rule::kConfig);
+    auto* starts = std::get_if<std::vector<std::int64_t>>(&offsets->value);
+    auto* sizes = std::get_if<std::vector<std::int64_t>>(&vocab->value);
+    if (!starts || !sizes || starts->empty() || starts->size() != sizes->size() ||
+        starts->size() % ways)
+      return Bad("external head count cannot split evenly", Rule::kConfig);
+    auto count = starts->size() / ways;
+    std::vector<std::uint64_t> rows{0};
+    std::uint64_t longest = 0;
+    for (std::size_t i = 0; i < starts->size(); ++i) {
+      if ((*starts)[i] < 0 || static_cast<std::uint64_t>((*starts)[i]) != rows.back() ||
+          (*sizes)[i] <= 0 || (*sizes)[i] > INT32_MAX)
+        return Bad("noncontiguous external head ranges", Rule::kConfig);
+      rows.push_back(rows.back() + static_cast<std::uint64_t>((*sizes)[i]));
+      if ((i + 1) % count == 0) longest = std::max(longest, rows.back() - rows[i + 1 - count]);
+    }
+    for (auto i : indices) {
+      auto& t = tensors[i];
+      if (rows.back() > t.format.shape.ne[1] || longest * ways > INT32_MAX)
+        return Bad("external head bounds", Rule::kBounds);
+      result.heads.emplace(t.name, rows);
+      t.format.shape.ne[1] = longest * ways;
+      result.padded_rows.emplace(t.name, longest * ways);
+    }
+    for (std::size_t i = 0; i < starts->size(); ++i)
+      (*starts)[i] =
+          static_cast<std::int64_t>((i / count) * longest + rows[i] - rows[i / count * count]);
+  }
+  return {};
+}
+std::expected<RankPlan, Error> PlanRanks(const PublicationView& plan, const Layout& global,
+                                         const planner::Topology& topology) {
+  if (plan.spec().stages.size() != 1 || topology.devices.size() < 2 || !planner::Validate(topology))
+    return Bad("invalid parallel stage", Rule::kConfig);
+  auto spec = plan.spec();
+  auto tensors = plan.canonical().tensors;
+  RankPlan result;
+  if (auto ok = PrepareHeadSplits(plan, global, topology.devices.size(), spec, tensors, result);
+      !ok)
+    return std::unexpected(ok.error());
+  auto model = planner::ModelOf(spec, 0, tensors);
+  if (!model) return Bad("invalid parallel model", Rule::kConfig);
+  planner::Pipeline pipeline{.stages = {{}}, .first_layer = {0}};
+  std::vector<std::string> devices, choices;
+  for (auto& d : topology.devices) {
+    pipeline.stages.front().push_back(d.id);
+    devices.push_back(N(d.id));
+  }
+  auto assignment = planner::AssignPipeline(*model, topology, {}, pipeline);
+  if (!assignment)
+    return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                 .reason = "parallel assignment failed",
+                                 .detail = ErrorDetail(assignment.error())});
+  auto add = [&](const components::Instance& in) {
+    auto* p = assignment->Find(in.index);
+    if (!p) return false;
+    std::vector<std::string> ids;
+    for (auto id : p->devices) ids.push_back(N(id));
+    choices.push_back(
+        O({{"component", N(in.index)}, {"option", N(p->option)}, {"devices", A(ids)}}));
+    for (auto& b : in.ref->weights) {
+      auto role = components::RoleIndex(*in.def, b.role);
+      if (!role) return false;
+      components::RoleSplit split{.dim = 255};
+      if (p->option != planner::kWhole) {
+        for (auto r : in.def->splits[p->option].weights)
+          if (r.role == *role) split = r;
+      }
+      auto [it, added] = result.splits.emplace(b.tensor, split);
+      if (!added && (it->second.dim != split.dim || it->second.stacked != split.stacked))
+        return false;
+      if (result.heads.contains(b.tensor) && split.dim != 1) return false;
+    }
+    return true;
+  };
+  auto& instances = model->instances;
+  std::map<std::uint16_t, const components::Instance*> ordered;
+  auto take = [&](auto& in) { ordered.emplace(in.index, &in); };
+  if (instances.embedding) take(*instances.embedding);
+  for (auto& in : instances.side) take(in);
+  if (instances.mixing) take(*instances.mixing);
+  for (auto& layer : instances.layers)
+    for (auto& in : layer) take(in);
+  if (instances.final_norm) take(*instances.final_norm);
+  if (instances.output) take(*instances.output);
+  for (auto& [index, in] : ordered)
+    if (!add(*in)) return Bad("inconsistent partition bindings", Rule::kUnsupported);
+  result.assignment = O({{"choices", A(choices)},
+                         {"devices", A(devices)},
+                         {"plan", Q(base::ToHex(planner::PartitionDigest(*assignment, 0)))}});
+  return result;
+}
+
+// Intersect a transformed source run with the destination rank's stripes.
+// The route may deliver partial rows or visit tiles out of order.
+std::expected<void, Error> Scatter(RankOutput& output, const Layout& layout, std::uint32_t tensor,
+                                   std::uint64_t at, std::span<const std::byte> payload) {
+  auto first = layout.first_destination[tensor], last = layout.first_destination[tensor + 1];
+  auto targets = std::span(layout.destinations).subspan(first, last - first);
+  auto emit = [&](std::uint64_t destination,
+                  std::span<const std::byte> piece) -> std::expected<void, Error> {
+    auto found = std::ranges::upper_bound(targets, destination, {}, &Destination::end);
+    while (!piece.empty()) {
+      if (found == targets.end() || destination < found->begin || destination >= found->end)
+        return Bad("publication scatter outside destination", Rule::kBounds);
+      auto count = std::min<std::uint64_t>(piece.size(), found->end - destination);
+      auto& shard = layout.shards[found->shard];
+      if (output.shard != found->shard) {
+        output.fd = FD(::open((output.cleanup.path / shard.path).c_str(), O_RDWR | O_CLOEXEC));
+        if (!output.fd.valid()) return Bad("cannot reopen a staging shard");
+        output.shard = found->shard;
+      }
+      if (auto ok = Write(output.fd.get(),
+                          shard.header.size() + found->output + destination - found->begin,
+                          piece.first(count));
+          !ok)
+        return ok;
+      piece = piece.subspan(count);
+      destination += count;
+      ++found;
+    }
+    return {};
+  };
+  if (output.stripes.empty() || !output.stripes[tensor]) return emit(at, payload);
+  std::expected<void, Error> status;
+  if (!output.stripes[tensor]->Visit(at, payload,
+                                     [&](std::uint64_t offset, std::span<const std::byte> piece) {
+                                       status = emit(offset, piece);
+                                       return status.has_value();
+                                     }) &&
+      status)
+    return Bad("parallel source range", Rule::kBounds);
+  return status;
+}
+
+std::expected<WriteResult, Error> SealRank(const PublicationView& plan, const WriteOptions& options,
+                                           RankOutput& output, const Layout* layout,
+                                           const Layout& global, const RankPlan& ranks,
+                                           std::map<std::string, std::string> files,
+                                           const std::map<std::string, std::string>& sources) {
+  auto& cleanup = output.cleanup;
+  const auto& job = cleanup.path;
+  const auto& source = plan.source();
+  auto staging = options.store / ".staging";
+  std::vector<std::string> chunks;
+  std::vector<std::string> groups;
+  std::vector<std::string> resources;
+  std::vector<std::string> arrays;
+  std::vector<std::string> shards;
+  std::vector<std::string> transformations;
+  auto digests = HashShards(job, *layout);
+  if (!digests) return std::unexpected(digests.error());
+  for (std::size_t s = 0; s < layout->shards.size(); ++s) {
+    const auto& shard = layout->shards[s];
+    const auto size = shard.header.size() + shard.bytes;
+    files.emplace(shard.path, FileJson(shard.path, "shard", size, base::ToHex(digests->files[s])));
+    shards.push_back(O({{"data_bytes", N(shard.bytes)},
+                        {"data_offset", N(shard.header.size())},
+                        {"header_sha256", Q(Hex(shard.header))},
+                        {"path", Q(shard.path)}}));
+  }
+  chunks.reserve(digests->chunks.size());
+  for (const auto& digest : digests->chunks) chunks.push_back(Q(base::ToHex(digest)));
+  for (std::size_t gi = 0; gi < layout->groups.size(); ++gi) {
+    const auto& g = layout->groups[gi];
+    groups.push_back(O({{"expert", g.expert ? N(*g.expert) : "null"},
+                        {"first_chunk", N(g.first_chunk)},
+                        {"kind", Q(g.kind)},
+                        {"layer", g.layer ? N(*g.layer) : "null"},
+                        {"offset", N(g.offset)},
+                        {"shard", N(g.shard)},
+                        {"stored_bytes", N(g.stored)},
+                        {"used_bytes", N(g.used)}}));
+    for (const auto& m : g.members) {
+      const auto& tensor = plan.canonical().tensors[m.tensor];
+      std::string format;
+      artifact::AppendFormatJson(m.format, format);
+      if (!m.expert) {
+        std::vector<std::string> roles{Q(tensor.name)};
+        for (const auto a : layout->aliases[m.tensor]) {
+          const auto& alias = plan.canonical().tensors[a].name;
+          roles.push_back(Q(alias));
+          transformations.push_back(
+              O({{"kind", Q("dedupe-identical")},
+                 {"resource", Q(tensor.name)},
+                 {"role", Q(alias)},
+                 {"sha256", Q(base::ToHex(layout->alias_sha256[m.tensor]))}}));
+        }
+        std::map<std::string, std::string> r{{"bytes", N(m.bytes)},
+                                             {"format", format},
+                                             {"group", N(gi)},
+                                             {"name", Q(tensor.name)},
+                                             {"offset", N(m.offset)},
+                                             {"part", Q(format::PartRoleName(tensor.part))},
+                                             {"readable_bytes", N(m.readable)},
+                                             {"roles", A(roles)}};
+        if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
+        if (options.topology && !output.slices[m.tensor].empty())
+          r.emplace("slice", output.slices[m.tensor]);
+        resources.push_back(O(r));
+      } else if (*m.expert == 0) {
+        if (!g.layer) return Bad("expert array group has no layer");
+        const auto layer_experts = tensor.format.shape.ne[2];
+        // Detect heterogeneous per-expert slices (mixed bit-widths/formats without widening).
+        std::map<std::string, std::size_t> unique_formats;
+        struct SliceRef {
+          std::string fmt_json;
+          std::uint64_t offset = 0;
+          std::uint64_t bytes = 0;
+          std::uint64_t readable = 0;
+        };
+        std::vector<SliceRef> slice_refs;
+        slice_refs.reserve(static_cast<std::size_t>(layer_experts));
+        bool heterogeneous = false;
+        for (std::uint64_t e = 0; e < layer_experts; ++e) {
+          if (gi + e >= layout->groups.size()) break;
+          const auto& ge = layout->groups[gi + e];
+          const auto found = std::ranges::find_if(ge.members, [&](const Member& cand) {
+            return cand.tensor == m.tensor && cand.expert == static_cast<std::uint32_t>(e);
+          });
+          if (found == ge.members.end()) break;
+          std::string fj;
+          artifact::AppendFormatJson(found->format, fj);
+          unique_formats.try_emplace(fj, 0);
+          if (found->format != m.format || found->offset != m.offset || found->bytes != m.bytes ||
+              found->readable != m.readable) {
+            heterogeneous = true;
+          }
+          slice_refs.push_back(SliceRef{.fmt_json = std::move(fj),
+                                        .offset = found->offset,
+                                        .bytes = found->bytes,
+                                        .readable = found->readable});
+        }
+        std::map<std::string, std::string> entry{{"count", N(layer_experts)},
+                                                 {"first_group", N(gi)},
+                                                 {"format", format},
+                                                 {"group_offset", N(m.offset)},
+                                                 {"layer", N(*g.layer)},
+                                                 {"name", Q(tensor.name)},
+                                                 {"part", Q(format::PartRoleName(tensor.part))},
+                                                 {"readable_bytes", N(m.readable)},
+                                                 {"slice_bytes", N(m.bytes)}};
+        if (options.topology) {
+          auto total = plan.canonical_source.tensors[m.tensor].format.shape.ne[2];
+          entry.emplace("global_expert_count", N(total));
+          entry.emplace("first_expert",
+                        N(total == layer_experts ? 0 : output.rank * layer_experts));
+          if (!output.slices[m.tensor].empty()) entry.emplace("slice", output.slices[m.tensor]);
+        }
+        if (heterogeneous && slice_refs.size() == layer_experts && !unique_formats.empty()) {
+          std::vector<std::string> fmt_list;
+          fmt_list.reserve(unique_formats.size());
+          std::size_t fidx = 0;
+          for (auto& [fj, idx] : unique_formats) {
+            idx = fidx++;
+            fmt_list.push_back(fj);
+          }
+          std::vector<std::string> sl_list;
+          sl_list.reserve(slice_refs.size());
+          for (const auto& sr : slice_refs) {
+            sl_list.push_back(O({{"format", N(unique_formats[sr.fmt_json])},
+                                 {"group_offset", N(sr.offset)},
+                                 {"readable_bytes", N(sr.readable)},
+                                 {"slice_bytes", N(sr.bytes)}}));
+          }
+          entry.emplace("slice_formats", A(fmt_list));
+          entry.emplace("slices", A(sl_list));
+        }
+        arrays.push_back(O(entry));
+        transformations.push_back(O({{"count", N(layer_experts)},
+                                     {"kind", Q("expert-slice")},
+                                     {"tensor", Q(tensor.name)}}));
+      }
+    }
+  }
+  // Emit shard-less `external_tables`-backed resources after shard resources,
+  // ordered strictly by `(external_table, external_part)`.
+  std::vector<std::uint32_t> ext_order;
+  for (std::uint32_t ti = 0; ti < layout->external_resources.size(); ++ti) {
+    if (layout->external_resources[ti].has_value()) ext_order.push_back(ti);
+  }
+  std::ranges::sort(ext_order, [&](std::uint32_t a, std::uint32_t b) {
+    const auto& ea = *layout->external_resources[a];
+    const auto& eb = *layout->external_resources[b];
+    return std::pair(ea.table_index, static_cast<std::uint8_t>(ea.part)) <
+           std::pair(eb.table_index, static_cast<std::uint8_t>(eb.part));
+  });
+  for (const std::uint32_t ti : ext_order) {
+    const auto& ext_bind = *layout->external_resources[ti];
+    const auto& ext_ref = layout->external_tables[ext_bind.table_index];
+    const auto& tensor = plan.canonical().tensors[ti];
+    const bool is_scale = ext_bind.part == artifact::ExternalTablePart::kScales;
+    const std::uint64_t ext_bytes = is_scale ? ext_ref.scale_bytes : ext_ref.row_data_bytes;
+    std::string format;
+    artifact::AppendFormatJson(tensor.format, format);
+    std::vector<std::string> roles{Q(tensor.name)};
+    std::map<std::string, std::string> external{{"access", Q("rows")},
+                                                {"bytes", N(ext_bytes)},
+                                                {"external_part", Q(is_scale ? "scales" : "data")},
+                                                {"external_table", Q(ext_ref.name)},
+                                                {"format", format},
+                                                {"group", "null"},
+                                                {"name", Q(tensor.name)},
+                                                {"offset", "0"},
+                                                {"part", Q(format::PartRoleName(tensor.part))},
+                                                {"readable_bytes", N(ext_bytes)},
+                                                {"roles", A(roles)}};
+    if (options.topology && !output.slices[ti].empty())
+      external.emplace("slice", output.slices[ti]);
+    resources.push_back(O(external));
+  }
+  // Emit optional `external_tables` references for huge external paired
+  // row tables (`embed.weight` F8_E4M3 + `embed.scale` F8_E8M0) so their
+  // 189 GiB payload stays content-addressed and shared without duplication.
+  std::vector<std::string> external_tables_json;
+  external_tables_json.reserve(layout->external_tables.size());
+  for (const auto& ref : layout->external_tables) {
+    std::map<std::string, std::string> table{
+        {"block_size", N(ref.block_size)},
+        {"data_encoding", Q(format::Info(ref.data_encoding).name)},
+        {"data_row_bytes", N(ref.data_row_bytes)},
+        {"file_bytes", N(ref.file_bytes.value())},
+        {"file_sha256", Q(base::ToHex(ref.file_sha256))},
+        {"name", Q(ref.name)},
+        {"row_data_bytes", N(ref.row_data_bytes)},
+        {"row_data_offset", N(ref.row_data_offset)},
+        {"rows", N(ref.rows)},
+        {"scale_bytes", N(ref.scale_bytes)},
+        {"scale_encoding", Q(format::Info(ref.scale_encoding).name)},
+        {"scale_offset", N(ref.scale_offset)},
+        {"scale_row_bytes", N(ref.scale_row_bytes)},
+        {"shard_filename", Q(ref.shard_filename)},
+    };
+    if (ref.head_count) {
+      std::vector<std::string> offsets;
+      for (auto v : ref.per_head_row_offsets) offsets.push_back(N(v));
+      table.emplace("first_head", N(ref.first_head));
+      table.emplace("head_count", N(ref.head_count));
+      table.emplace("first_row", N(ref.first_row));
+      table.emplace("valid_rows", N(ref.valid_rows));
+      table.emplace("per_head_row_offsets", A(offsets));
+    }
+    external_tables_json.push_back(O(table));
+  }
+  std::map<std::string, std::string> index_fields{
+      {"chunk_bytes", N(artifact::kChunkBytes)},
+      {"chunk_sha256", A(chunks)},
+      {"expert_arrays", A(arrays)},
+      {"file_alignment", N(artifact::kFileAlignment)},
+      {"format", Q("llmp-index")},
+      {"format_version", "1"},
+      {"groups", A(groups)},
+      {"member_alignment", N(artifact::kMemberAlignment)},
+      {"resources", A(resources)},
+      {"shards", A(shards)},
+  };
+  if (!external_tables_json.empty()) {
+    index_fields.emplace("external_tables", A(external_tables_json));
+  }
+  const std::string index = O(index_fields) + '\n';
+  const bool is_drafter = IsSecondStageArtifact(plan.spec());
+  // Component selection changes the artifact's execution role. Keep the raw
+  // checkpoint identity in its authenticated source/config receipts, while the
+  // drafter manifest names the selected mapping rather than its parent model.
+  const std::string_view architecture =
+      is_drafter ? plan.canonical().architecture : source.architecture;
+  const auto spec = spec::ToJson(plan.spec());
+  if (spec.size() > artifact::kMaxSpecBytes)
+    return Bad("an artifact document exceeds its cap", Rule::kBounds);
+  if (auto ok = Save(job / "spec.json", spec); !ok) return std::unexpected(ok.error());
+  files.emplace("spec.json", FileJson("spec.json", "spec", spec.size(), Hex(spec)));
+  if (index.size() > artifact::kMaxIndexBytes)
+    return Bad("an artifact document exceeds its cap", Rule::kBounds);
+  if (auto ok = Save(job / "index.json", index); !ok) return std::unexpected(ok.error());
+  files.emplace("index.json", FileJson("index.json", "index", index.size(), Hex(index)));
+  std::vector<std::string> file_list;
+  std::vector<std::string> source_list;
+  file_list.reserve(files.size());
+  source_list.reserve(sources.size());
+  for (const auto& [path, json] : files) file_list.push_back(json);
+  for (const auto& [path, json] : sources) source_list.push_back(json);
+  // Only reached after all source streams, semantic receipts and whole route
+  // cursors completed. Source folds attest prior conversion, never new native work.
+  for (const auto& fold : layout->folds) {
+    std::vector<std::string> names;
+    names.reserve(fold.tensors.size());
+    for (const auto& name : fold.tensors) names.push_back(Q(name));
+    transformations.push_back(
+        O({{"kind", Q("fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
+  }
+  for (const auto& fold : layout->source_folds) {
+    std::vector<std::string> names;
+    names.reserve(fold.tensors.size());
+    for (const auto& name : fold.tensors) names.push_back(Q(name));
+    transformations.push_back(
+        O({{"kind", Q("source-fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
+  }
+  for (const auto& relayout : layout->relayouts) {
+    std::vector<std::string> names;
+    names.reserve(relayout.tensors.size());
+    for (const auto& name : relayout.tensors) names.push_back(Q(name));
+    transformations.push_back(O({{"kind", Q("relayout")},
+                                 {"from", Q(format::Info(relayout.from).name)},
+                                 {"tensors", A(names)}}));
+  }
+  for (const auto& transcode : layout->transcodes) {
+    std::vector<std::string> names;
+    names.reserve(transcode.tensors.size());
+    for (const auto& name : transcode.tensors) names.push_back(Q(name));
+    transformations.push_back(O({{"from", Q(format::Info(transcode.from).name)},
+                                 {"kind", Q("transcode")},
+                                 {"tensors", A(names)},
+                                 {"to", Q(format::Info(transcode.to).name)}}));
+  }
+  std::ranges::sort(transformations);
+  std::map<std::string, std::string> importer{{"build", Q(options.build)},
+                                              {"name", Q("llmp-import")},
+                                              {"options_sha256", Q(Hex(options.options))},
+                                              {"version", Q("1")}};
+  if (!plan.mapping_architecture.empty() && plan.mapping_version != 0) {
+    importer.emplace("mapping_architecture", Q(plan.mapping_architecture));
+    importer.emplace("mapping_version", N(plan.mapping_version));
+  }
+  if (!options.variant.empty()) {
+    if (!artifact::schema::IsName(options.variant))
+      return Bad("an import variant tag is not a plain name", Rule::kConfig);
+    importer.emplace("variant", Q(options.variant));
+  }
+  std::map<std::string, std::string> fields{
+      {"experimental", "true"},
+      {"files", A(file_list)},
+      {"format", Q("llmp-artifact")},
+      {"format_version", "1"},
+      {"importer", O(importer)},
+      {"layout", O({{"byte_order", Q("little")},
+                    {"chunk_bytes", N(artifact::kChunkBytes)},
+                    {"container", Q("safetensors")},
+                    {"file_alignment", N(artifact::kFileAlignment)},
+                    {"member_alignment", N(artifact::kMemberAlignment)},
+                    {"profile", Q("spark")},
+                    {"profile_version", "1"}})},
+      {"model", O({{"architecture", Q(architecture)},
+                   {"container", Q(source.container)},
+                   {"expert_count", N(global.experts)}})},
+      {"source", A(source_list)},
+      {"transformations", A(transformations)}};
+  if (options.topology) {
+    auto m = artifact::json::Parse(O(fields) + "\n", true);
+    if (!m) return Bad("invalid base identity");
+    auto id = artifact::StableId(m->root());
+    if (!id) return Bad("missing base identity");
+    fields.emplace("partition", O({{"assignment", ranks.assignment},
+                                   {"assignment_sha256", Q(Hex(ranks.assignment))},
+                                   {"base_model_id", Q(*id)},
+                                   {"rank", N(output.rank)},
+                                   {"world_size", N(options.topology->devices.size())}}));
+  }
+  const auto manifest = O(fields) + "\n";
+  if (manifest.size() > artifact::kMaxManifestBytes)
+    return Bad("artifact manifest exceeds its cap", Rule::kBounds);
+  if (auto ok = Save(job / "manifest.json", manifest); !ok) return std::unexpected(ok.error());
+  const auto identity = artifact::json::Parse(manifest, true);
+  if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
+  const auto stable = artifact::StableId(identity->root());
+  if (!stable) return Bad("the manifest has no identity", Rule::kConfig);
+  const std::string& id = *stable;
+  const std::string content = artifact::ContentDigestHex(identity->root());
+  if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
+      !ok)
+    return std::unexpected(ok.error());
+  auto opened = artifact::Artifact::Open(job, {.expected_id = id, .expected_content = content});
+  if (!opened)
+    return std::unexpected(Error{.rule = Rule::kConfig,
+                                 .reason = "the produced artifact failed structural verification",
+                                 .detail = ErrorDetail(opened.error().ToString())});
+  auto stored = spec::StoredSpec(*opened);
+  if (!stored || *stored != plan.spec())
+    return Bad("the produced artifact has an invalid embedded spec", Rule::kConfig);
+  auto stored_source = spec::SourceOf(*opened);
+  if (stored_source && options.topology) {
+    // The embedded spec is global. Validate each stored part against the local
+    // plan before restoring its global format for component binding checks.
+    std::map<std::string_view, std::size_t> indices;
+    for (std::size_t i = 0; i < plan.canonical().tensors.size(); ++i)
+      indices.emplace(plan.canonical().tensors[i].name, i);
+    for (auto& t : stored_source->tensors) {
+      auto it = indices.find(t.name);
+      if (it == indices.end() || plan.canonical().tensors[it->second].format != t.format)
+        return Bad("stored rank format disagrees with placement", Rule::kConfig);
+      t.format = plan.canonical_source.tensors[it->second].format;
+    }
+  }
+  if (!stored_source || !ValidatePublicationSpec(*stored, stored_source->tensors))
+    return Bad("the produced artifact does not bind its embedded spec", Rule::kConfig);
+  for (const auto& directory : {job / "data", job / "meta", job}) {
+    if (auto ok = Sync(directory); !ok) return std::unexpected(ok.error());
+  }
+  // An existing artifact of this ID and content: its manifest lists exactly
+  // the file and chunk digests this import computed from the bytes it just
+  // wrote, so its payload is not re-read (deep verification is
+  // install-time work, D-054). Structural opening checks its listed files'
+  // sizes, its shard headers byte for byte and its documents (spec.json
+  // included, by the digest the content digest covers).
+  const auto same = [&](const fs::path& existing) {
+    return artifact::Artifact::Open(existing, {.expected_id = id, .expected_content = content})
+        .has_value();
+  };
+  auto published = PublishStaged(options.store, staging, cleanup, options.topology ? content : id,
+                                 content, same, "artifact", options.publish_grant);
+  if (published) published->id = id;
+  return published;
+}
 std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                                           const WriteOptions& options) {
   const auto& source = plan.source();
@@ -1706,32 +2298,112 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::error_code error;
   auto held = HeldLock(options.store, options.lock);
   if (!held) return std::unexpected(held.error());
-  if (options.check_free_space) {
-    std::uint64_t required_bytes = 0;
-    for (const auto& shard : layout->shards) {
-      required_bytes += shard.header.size() + shard.bytes;
-    }
-    if (auto space = CheckImportSpace(options.store, required_bytes, options.space_reserve_bytes);
-        !space) {
-      return std::unexpected(space.error());
-    }
+  const auto staging = options.store / ".staging";
+  std::deque<RankOutput> outputs;
+  RankPlan ranks;
+  std::uint32_t world = 1;
+  if (options.topology) {
+    auto assigned = PlanRanks(plan, *layout, *options.topology);
+    if (!assigned) return std::unexpected(assigned.error());
+    ranks = std::move(*assigned);
+    world = static_cast<std::uint32_t>(options.topology->devices.size());
   }
-  const fs::path staging = options.store / ".staging";
-  std::array<std::byte, 32> random{};
-  if (!platform::FillRandom(random)) return Bad("cannot generate a private staging name");
-  const fs::path job = staging / ("job-" + base::ToHex(base::Sha256().Update(random).Finish()));
-  if (::mkdir(job.c_str(), 0700) != 0) return Bad("cannot create private staging directory");
-  Cleanup cleanup{job};
-  if (::chmod(job.c_str(), 0700) != 0) return Bad("cannot protect staging directory");
-  for (const auto& directory : {job / "data", job / "meta"})
-    if (auto ok = CreateImportDirectory(directory, false); !ok) return std::unexpected(ok.error());
-  for (const auto& shard : layout->shards) {
-    auto file = Create(job / shard.path);
-    if (!file) return std::unexpected(file.error());
-    if (auto ok = Write(file->get(), 0, std::as_bytes(std::span(shard.header))); !ok)
+  if (options.rank && (!options.topology || *options.rank >= world))
+    return Bad("invalid rank", Rule::kConfig);
+  std::uint64_t required = 0;
+  for (std::uint32_t r = 0; r < world; ++r) {
+    if (options.rank && r != *options.rank) continue;
+    std::array<std::byte, 32> random{};
+    if (!platform::FillRandom(random)) return Bad("cannot generate a private staging name");
+    const auto job = staging / ("job-" + base::ToHex(base::Sha256().Update(random).Finish()));
+    if (::mkdir(job.c_str(), 0700) != 0) return Bad("cannot create private staging directory");
+    auto& output = outputs.emplace_back(job, r);
+    if (::chmod(job.c_str(), 0700) != 0) return Bad("cannot protect staging directory");
+    for (auto& directory : {job / "data", job / "meta"})
+      if (auto ok = CreateImportDirectory(directory, false); !ok)
+        return std::unexpected(ok.error());
+    if (options.topology) {
+      output.canonical = plan.canonical();
+      auto& tensors = output.canonical.tensors;
+      output.stripes.resize(tensors.size());
+      output.slices.resize(tensors.size());
+      for (std::size_t i = 0; i < tensors.size(); ++i) {
+        auto& t = tensors[i];
+        auto found = ranks.splits.find(t.name);
+        if (found == ranks.splits.end() || found->second.dim == 255) continue;
+        if (plan.parts && i < plan.bindings.size() &&
+            !plan.parts->outputs()[plan.bindings[i].output].slice_formats.empty())
+          return Bad("mixed per-expert formats need independent split geometry",
+                     Rule::kUnsupported);
+        auto split = found->second;
+        if (auto row = ranks.padded_rows.find(t.name); row != ranks.padded_rows.end())
+          t.format.shape.ne[1] = row->second;
+        auto stripes = SlicePartStripes(t.format, t.part, split.dim, r, world, split.stacked);
+        if (!stripes) return Bad("unsupported part slice", Rule::kUnsupported);
+        output.stripes[i] = *stripes;
+        if (split.dim == 1) t.format.stacked = std::max(t.format.stacked, split.stacked);
+        output.slices[i] = SliceJson(t.format, split.dim, r, world);
+        t.format = *format::SliceFormat(t.format, split.dim, world);
+      }
+      auto local = plan;
+      local.rank_source = &output.canonical;
+      auto placed = Place(local, options.metadata_bytes);
+      if (!placed) return std::unexpected(placed.error());
+      output.local = std::move(*placed);
+      output.local.folds = layout->folds;
+      output.local.source_folds = layout->source_folds;
+      output.local.relayouts = layout->relayouts;
+      output.local.transcodes = layout->transcodes;
+      for (auto& ref : output.local.external_tables) {
+        auto row = std::ranges::find_if(output.local.external_resources, [&](const auto& binding) {
+          return binding && &output.local.external_tables[binding->table_index] == &ref;
+        });
+        if (row == output.local.external_resources.end())
+          return Bad("unbound external table", Rule::kConfig);
+        auto rows = tensors[static_cast<std::size_t>(row - output.local.external_resources.begin())]
+                        .format.shape.ne[1];
+        std::uint64_t bytes = 0;
+        if (__builtin_mul_overflow(rows, ref.data_row_bytes + ref.scale_row_bytes, &bytes) ||
+            __builtin_add_overflow(required, bytes, &required))
+          return Bad("external table size overflow", Rule::kBounds);
+      }
+    }
+    for (auto& shard : (options.topology ? output.local : *layout).shards)
+      required += shard.header.size() + shard.bytes;
+  }
+  if (options.check_free_space)
+    if (auto ok = CheckImportSpace(options.store, required, options.space_reserve_bytes); !ok)
       return std::unexpected(ok.error());
-    if (::ftruncate(file->get(), static_cast<off_t>(shard.header.size() + shard.bytes)) != 0)
-      return Bad("cannot size a staging shard");
+  for (auto& output : outputs) {
+    if (options.topology) {
+      auto& tensors = output.canonical.tensors;
+      auto r = output.rank;
+      for (std::size_t i = 0; i < tensors.size(); ++i) {
+        auto binding = output.local.external_resources[i];
+        if (!binding || !output.stripes[i]) continue;
+        auto& ref = output.local.external_tables[binding->table_index];
+        if (!ref.head_count) {
+          auto heads = ranks.heads.find(tensors[i].name);
+          auto file = std::ranges::find(source.files, ref.shard_filename, &SourceFile::name);
+          if (heads == ranks.heads.end() || file == source.files.end())
+            return Bad("missing external head boundaries", Rule::kConfig);
+          auto sliced = WriteSlicedExternalEngramTable(ref, file->path, options.store,
+                                                       heads->second, r, world);
+          if (!sliced) return std::unexpected(sliced.error());
+          ref = std::move(*sliced);
+        }
+        if (tensors[i].format.shape.ne[1] != ref.rows)
+          return Bad("external head rows disagree with assignment", Rule::kConfig);
+      }
+    }
+    for (auto& shard : (options.topology ? output.local : *layout).shards) {
+      auto file = Create(output.cleanup.path / shard.path);
+      if (!file) return std::unexpected(file.error());
+      if (auto ok = Write(file->get(), 0, std::as_bytes(std::span(shard.header))); !ok)
+        return std::unexpected(ok.error());
+      if (::ftruncate(file->get(), static_cast<off_t>(shard.header.size() + shard.bytes)) != 0)
+        return Bad("cannot size a staging shard");
+    }
   }
   std::map<std::string, std::string> files;
   std::map<std::string, std::string> sources;
@@ -1740,8 +2412,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::size_t next_semantic = 0;
   std::optional<std::size_t> active_cursor;
   std::vector<FD> scale_fds(source.files.size());
-  FD output;
-  std::optional<std::uint32_t> output_shard;
+
   for (std::size_t f = 0; f < source.files.size(); ++f) {
     const auto& input = source.files[f];
     const std::size_t gguf_ext =
@@ -1874,35 +2545,11 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                           std::span<const std::byte> payload) -> std::expected<void, Error> {
                         if (offset > UINT64_MAX - c.destination)
                           return Bad("publication scatter offset overflow", Rule::kBounds);
-                        auto destination = c.destination + offset;
-                        const auto first_target = layout->first_destination[c.tensor];
-                        const auto last_target = layout->first_destination[c.tensor + 1];
-                        auto targets = std::span(layout->destinations)
-                                           .subspan(first_target, last_target - first_target);
-                        auto found =
-                            std::ranges::upper_bound(targets, destination, {}, &Destination::end);
-                        while (!payload.empty()) {
-                          if (found == targets.end() || destination < found->begin ||
-                              destination >= found->end)
-                            return Bad("publication scatter outside destination", Rule::kBounds);
-                          const auto count = static_cast<std::size_t>(
-                              std::min<std::uint64_t>(payload.size(), found->end - destination));
-                          if (!output_shard || *output_shard != found->shard) {
-                            output = FD(::open((job / layout->shards[found->shard].path).c_str(),
-                                               O_RDWR | O_CLOEXEC));
-                            if (!output.valid()) return Bad("cannot reopen a staging shard");
-                            output_shard = found->shard;
-                          }
-                          if (auto ok = Write(output.get(),
-                                              layout->shards[found->shard].header.size() +
-                                                  found->output + destination - found->begin,
-                                              payload.first(count));
+                        for (auto& rank : outputs)
+                          if (auto ok = Scatter(rank, options.topology ? rank.local : *layout,
+                                                c.tensor, c.destination + offset, payload);
                               !ok)
                             return ok;
-                          destination += count;
-                          payload = payload.subspan(count);
-                          ++found;
-                        }
                         return std::expected<void, Error>{};
                       });
                   !ok)
@@ -1940,11 +2587,13 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         return Bad("kept metadata total exceeds artifact cap", Rule::kBounds);
       kept_bytes += metadata.size();
       const std::string path = "meta/" + name;
-      if (auto ok = Save(job / path, metadata); !ok) return std::unexpected(ok.error());
+      for (auto& rank : outputs)
+        if (auto ok = Save(rank.cleanup.path / path, metadata); !ok)
+          return std::unexpected(ok.error());
       files.emplace(path, FileJson(path, "source-metadata", metadata.size(), Hex(metadata)));
     }
   }
-  output = FD();
+
   for (const auto& copy : layout->copies)
     if (!copy.route || !copy.route->Finish())
       return Bad("a source stream left an output range unwritten");
@@ -1957,345 +2606,26 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   // against its parsed receipt: the derived bytes are the authenticated
   // content's.
   for (const auto& gen : plan.generated) {
-    std::uint64_t written = 0;
-    for (auto d = layout->first_destination[gen.tensor];
-         d < layout->first_destination[gen.tensor + 1]; ++d) {
-      const auto& target = layout->destinations[d];
-      if (target.begin != written || target.end > gen.bytes.size())
-        return Bad("generated part destination gap", Rule::kConfig);
-      FD file(::open((job / layout->shards[target.shard].path).c_str(), O_RDWR | O_CLOEXEC));
-      if (!file.valid()) return Bad("cannot reopen a staging shard");
-      const auto bytes = std::span<const std::byte>(gen.bytes).subspan(
-          static_cast<std::size_t>(target.begin),
-          static_cast<std::size_t>(target.end - target.begin));
+    for (auto& rank : outputs)
       if (auto ok =
-              Write(file.get(), layout->shards[target.shard].header.size() + target.output, bytes);
+              Scatter(rank, options.topology ? rank.local : *layout, gen.tensor, 0, gen.bytes);
           !ok)
         return std::unexpected(ok.error());
-      written = target.end;
-    }
-    if (written != gen.bytes.size()) return Bad("generated part left unwritten", Rule::kConfig);
   }
-
-  std::vector<std::string> chunks;
-  std::vector<std::string> groups;
-  std::vector<std::string> resources;
-  std::vector<std::string> arrays;
-  std::vector<std::string> shards;
-  std::vector<std::string> transformations;
-  auto digests = HashShards(job, *layout);
-  if (!digests) return std::unexpected(digests.error());
-  for (std::size_t s = 0; s < layout->shards.size(); ++s) {
-    const auto& shard = layout->shards[s];
-    const auto size = shard.header.size() + shard.bytes;
-    files.emplace(shard.path, FileJson(shard.path, "shard", size, base::ToHex(digests->files[s])));
-    shards.push_back(O({{"data_bytes", N(shard.bytes)},
-                        {"data_offset", N(shard.header.size())},
-                        {"header_sha256", Q(Hex(shard.header))},
-                        {"path", Q(shard.path)}}));
+  WriteResult result;
+  for (auto& rank : outputs) {
+    rank.fd = FD();
+    auto view = plan;
+    if (options.topology) view.rank_source = &rank.canonical;
+    auto sealed = SealRank(view, options, rank, options.topology ? &rank.local : &*layout, *layout,
+                           ranks, files, sources);
+    if (!sealed) return std::unexpected(sealed.error());
+    result = *sealed;
+    if (options.results) options.results->push_back(result);
   }
-  chunks.reserve(digests->chunks.size());
-  for (const auto& digest : digests->chunks) chunks.push_back(Q(base::ToHex(digest)));
-  for (std::size_t gi = 0; gi < layout->groups.size(); ++gi) {
-    const auto& g = layout->groups[gi];
-    groups.push_back(O({{"expert", g.expert ? N(*g.expert) : "null"},
-                        {"first_chunk", N(g.first_chunk)},
-                        {"kind", Q(g.kind)},
-                        {"layer", g.layer ? N(*g.layer) : "null"},
-                        {"offset", N(g.offset)},
-                        {"shard", N(g.shard)},
-                        {"stored_bytes", N(g.stored)},
-                        {"used_bytes", N(g.used)}}));
-    for (const auto& m : g.members) {
-      const auto& tensor = plan.canonical().tensors[m.tensor];
-      std::string format;
-      artifact::AppendFormatJson(m.format, format);
-      if (!m.expert) {
-        std::vector<std::string> roles{Q(tensor.name)};
-        for (const auto a : layout->aliases[m.tensor]) {
-          const auto& alias = plan.canonical().tensors[a].name;
-          roles.push_back(Q(alias));
-          transformations.push_back(
-              O({{"kind", Q("dedupe-identical")},
-                 {"resource", Q(tensor.name)},
-                 {"role", Q(alias)},
-                 {"sha256", Q(base::ToHex(layout->alias_sha256[m.tensor]))}}));
-        }
-        std::map<std::string, std::string> r{{"bytes", N(m.bytes)},
-                                             {"format", format},
-                                             {"group", N(gi)},
-                                             {"name", Q(tensor.name)},
-                                             {"offset", N(m.offset)},
-                                             {"part", Q(format::PartRoleName(tensor.part))},
-                                             {"readable_bytes", N(m.readable)},
-                                             {"roles", A(roles)}};
-        if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
-        resources.push_back(O(r));
-      } else if (*m.expert == 0) {
-        if (!g.layer) return Bad("expert array group has no layer");
-        const auto layer_experts = tensor.format.shape.ne[2];
-        // Detect heterogeneous per-expert slices (mixed bit-widths/formats without widening).
-        std::map<std::string, std::size_t> unique_formats;
-        struct SliceRef {
-          std::string fmt_json;
-          std::uint64_t offset = 0;
-          std::uint64_t bytes = 0;
-          std::uint64_t readable = 0;
-        };
-        std::vector<SliceRef> slice_refs;
-        slice_refs.reserve(static_cast<std::size_t>(layer_experts));
-        bool heterogeneous = false;
-        for (std::uint64_t e = 0; e < layer_experts; ++e) {
-          if (gi + e >= layout->groups.size()) break;
-          const auto& ge = layout->groups[gi + e];
-          const auto found = std::ranges::find_if(ge.members, [&](const Member& cand) {
-            return cand.tensor == m.tensor && cand.expert == static_cast<std::uint32_t>(e);
-          });
-          if (found == ge.members.end()) break;
-          std::string fj;
-          artifact::AppendFormatJson(found->format, fj);
-          unique_formats.try_emplace(fj, 0);
-          if (found->format != m.format || found->offset != m.offset || found->bytes != m.bytes ||
-              found->readable != m.readable) {
-            heterogeneous = true;
-          }
-          slice_refs.push_back(SliceRef{.fmt_json = std::move(fj),
-                                        .offset = found->offset,
-                                        .bytes = found->bytes,
-                                        .readable = found->readable});
-        }
-        std::map<std::string, std::string> entry{{"count", N(layer_experts)},
-                                                 {"first_group", N(gi)},
-                                                 {"format", format},
-                                                 {"group_offset", N(m.offset)},
-                                                 {"layer", N(*g.layer)},
-                                                 {"name", Q(tensor.name)},
-                                                 {"part", Q(format::PartRoleName(tensor.part))},
-                                                 {"readable_bytes", N(m.readable)},
-                                                 {"slice_bytes", N(m.bytes)}};
-        if (heterogeneous && slice_refs.size() == layer_experts && !unique_formats.empty()) {
-          std::vector<std::string> fmt_list;
-          fmt_list.reserve(unique_formats.size());
-          std::size_t fidx = 0;
-          for (auto& [fj, idx] : unique_formats) {
-            idx = fidx++;
-            fmt_list.push_back(fj);
-          }
-          std::vector<std::string> sl_list;
-          sl_list.reserve(slice_refs.size());
-          for (const auto& sr : slice_refs) {
-            sl_list.push_back(O({{"format", N(unique_formats[sr.fmt_json])},
-                                 {"group_offset", N(sr.offset)},
-                                 {"readable_bytes", N(sr.readable)},
-                                 {"slice_bytes", N(sr.bytes)}}));
-          }
-          entry.emplace("slice_formats", A(fmt_list));
-          entry.emplace("slices", A(sl_list));
-        }
-        arrays.push_back(O(entry));
-        transformations.push_back(O({{"count", N(layer_experts)},
-                                     {"kind", Q("expert-slice")},
-                                     {"tensor", Q(tensor.name)}}));
-      }
-    }
-  }
-  // Emit shard-less `external_tables`-backed resources after shard resources,
-  // ordered strictly by `(external_table, external_part)`.
-  std::vector<std::uint32_t> ext_order;
-  for (std::uint32_t ti = 0; ti < layout->external_resources.size(); ++ti) {
-    if (layout->external_resources[ti].has_value()) ext_order.push_back(ti);
-  }
-  std::ranges::sort(ext_order, [&](std::uint32_t a, std::uint32_t b) {
-    const auto& ea = *layout->external_resources[a];
-    const auto& eb = *layout->external_resources[b];
-    return std::pair(ea.table_index, static_cast<std::uint8_t>(ea.part)) <
-           std::pair(eb.table_index, static_cast<std::uint8_t>(eb.part));
-  });
-  for (const std::uint32_t ti : ext_order) {
-    const auto& ext_bind = *layout->external_resources[ti];
-    const auto& ext_ref = layout->external_tables[ext_bind.table_index];
-    const auto& tensor = plan.canonical().tensors[ti];
-    const bool is_scale = ext_bind.part == artifact::ExternalTablePart::kScales;
-    const std::uint64_t ext_bytes = is_scale ? ext_ref.scale_bytes : ext_ref.row_data_bytes;
-    std::string format;
-    artifact::AppendFormatJson(tensor.format, format);
-    std::vector<std::string> roles{Q(tensor.name)};
-    resources.push_back(O({{"access", Q("rows")},
-                           {"bytes", N(ext_bytes)},
-                           {"external_part", Q(is_scale ? "scales" : "data")},
-                           {"external_table", Q(ext_ref.name)},
-                           {"format", format},
-                           {"group", "null"},
-                           {"name", Q(tensor.name)},
-                           {"offset", "0"},
-                           {"part", Q(format::PartRoleName(tensor.part))},
-                           {"readable_bytes", N(ext_bytes)},
-                           {"roles", A(roles)}}));
-  }
-  // Emit optional `external_tables` references for huge external paired
-  // row tables (`embed.weight` F8_E4M3 + `embed.scale` F8_E8M0) so their
-  // 189 GiB payload stays content-addressed and shared without duplication.
-  std::vector<std::string> external_tables_json;
-  external_tables_json.reserve(layout->external_tables.size());
-  for (const auto& ref : layout->external_tables) {
-    external_tables_json.push_back(O({
-        {"block_size", N(ref.block_size)},
-        {"data_encoding", Q(format::Info(ref.data_encoding).name)},
-        {"data_row_bytes", N(ref.data_row_bytes)},
-        {"file_bytes", N(ref.file_bytes.value())},
-        {"file_sha256", Q(base::ToHex(ref.file_sha256))},
-        {"name", Q(ref.name)},
-        {"row_data_bytes", N(ref.row_data_bytes)},
-        {"row_data_offset", N(ref.row_data_offset)},
-        {"rows", N(ref.rows)},
-        {"scale_bytes", N(ref.scale_bytes)},
-        {"scale_encoding", Q(format::Info(ref.scale_encoding).name)},
-        {"scale_offset", N(ref.scale_offset)},
-        {"scale_row_bytes", N(ref.scale_row_bytes)},
-        {"shard_filename", Q(ref.shard_filename)},
-    }));
-  }
-  std::map<std::string, std::string> index_fields{
-      {"chunk_bytes", N(artifact::kChunkBytes)},
-      {"chunk_sha256", A(chunks)},
-      {"expert_arrays", A(arrays)},
-      {"file_alignment", N(artifact::kFileAlignment)},
-      {"format", Q("llmp-index")},
-      {"format_version", "1"},
-      {"groups", A(groups)},
-      {"member_alignment", N(artifact::kMemberAlignment)},
-      {"resources", A(resources)},
-      {"shards", A(shards)},
-  };
-  if (!external_tables_json.empty()) {
-    index_fields.emplace("external_tables", A(external_tables_json));
-  }
-  const std::string index = O(index_fields) + '\n';
-  const bool is_drafter = IsSecondStageArtifact(plan.spec());
-  // Component selection changes the artifact's execution role. Keep the raw
-  // checkpoint identity in its authenticated source/config receipts, while the
-  // drafter manifest names the selected mapping rather than its parent model.
-  const std::string_view architecture =
-      is_drafter ? plan.canonical().architecture : source.architecture;
-  const auto spec = spec::ToJson(plan.spec());
-  if (spec.size() > artifact::kMaxSpecBytes)
-    return Bad("an artifact document exceeds its cap", Rule::kBounds);
-  if (auto ok = Save(job / "spec.json", spec); !ok) return std::unexpected(ok.error());
-  files.emplace("spec.json", FileJson("spec.json", "spec", spec.size(), Hex(spec)));
-  if (index.size() > artifact::kMaxIndexBytes)
-    return Bad("an artifact document exceeds its cap", Rule::kBounds);
-  if (auto ok = Save(job / "index.json", index); !ok) return std::unexpected(ok.error());
-  files.emplace("index.json", FileJson("index.json", "index", index.size(), Hex(index)));
-  std::vector<std::string> file_list;
-  std::vector<std::string> source_list;
-  file_list.reserve(files.size());
-  source_list.reserve(sources.size());
-  for (const auto& [path, json] : files) file_list.push_back(json);
-  for (const auto& [path, json] : sources) source_list.push_back(json);
-  // Only reached after all source streams, semantic receipts and whole route
-  // cursors completed. Source folds attest prior conversion, never new native work.
-  for (const auto& fold : layout->folds) {
-    std::vector<std::string> names;
-    names.reserve(fold.tensors.size());
-    for (const auto& name : fold.tensors) names.push_back(Q(name));
-    transformations.push_back(
-        O({{"kind", Q("fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
-  }
-  for (const auto& fold : layout->source_folds) {
-    std::vector<std::string> names;
-    names.reserve(fold.tensors.size());
-    for (const auto& name : fold.tensors) names.push_back(Q(name));
-    transformations.push_back(
-        O({{"kind", Q("source-fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
-  }
-  for (const auto& relayout : layout->relayouts) {
-    std::vector<std::string> names;
-    names.reserve(relayout.tensors.size());
-    for (const auto& name : relayout.tensors) names.push_back(Q(name));
-    transformations.push_back(O({{"kind", Q("relayout")},
-                                 {"from", Q(format::Info(relayout.from).name)},
-                                 {"tensors", A(names)}}));
-  }
-  for (const auto& transcode : layout->transcodes) {
-    std::vector<std::string> names;
-    names.reserve(transcode.tensors.size());
-    for (const auto& name : transcode.tensors) names.push_back(Q(name));
-    transformations.push_back(O({{"from", Q(format::Info(transcode.from).name)},
-                                 {"kind", Q("transcode")},
-                                 {"tensors", A(names)},
-                                 {"to", Q(format::Info(transcode.to).name)}}));
-  }
-  std::ranges::sort(transformations);
-  std::map<std::string, std::string> importer{{"build", Q(options.build)},
-                                              {"name", Q("llmp-import")},
-                                              {"options_sha256", Q(Hex(options.options))},
-                                              {"version", Q("1")}};
-  if (!plan.mapping_architecture.empty() && plan.mapping_version != 0) {
-    importer.emplace("mapping_architecture", Q(plan.mapping_architecture));
-    importer.emplace("mapping_version", N(plan.mapping_version));
-  }
-  if (!options.variant.empty()) {
-    if (!artifact::schema::IsName(options.variant))
-      return Bad("an import variant tag is not a plain name", Rule::kConfig);
-    importer.emplace("variant", Q(options.variant));
-  }
-  const auto manifest = O({{"experimental", "true"},
-                           {"files", A(file_list)},
-                           {"format", Q("llmp-artifact")},
-                           {"format_version", "1"},
-                           {"importer", O(importer)},
-                           {"layout", O({{"byte_order", Q("little")},
-                                         {"chunk_bytes", N(artifact::kChunkBytes)},
-                                         {"container", Q("safetensors")},
-                                         {"file_alignment", N(artifact::kFileAlignment)},
-                                         {"member_alignment", N(artifact::kMemberAlignment)},
-                                         {"profile", Q("spark")},
-                                         {"profile_version", "1"}})},
-                           {"model", O({{"architecture", Q(architecture)},
-                                        {"container", Q(source.container)},
-                                        {"expert_count", N(layout->experts)}})},
-                           {"source", A(source_list)},
-                           {"transformations", A(transformations)}}) +
-                        '\n';
-  if (manifest.size() > artifact::kMaxManifestBytes)
-    return Bad("artifact manifest exceeds its cap", Rule::kBounds);
-  if (auto ok = Save(job / "manifest.json", manifest); !ok) return std::unexpected(ok.error());
-  const auto identity = artifact::json::Parse(manifest, true);
-  if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
-  const auto stable = artifact::StableId(identity->root());
-  if (!stable) return Bad("the manifest has no identity", Rule::kConfig);
-  const std::string& id = *stable;
-  const std::string content = artifact::ContentDigestHex(identity->root());
-  if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
-      !ok)
-    return std::unexpected(ok.error());
-  auto opened = artifact::Artifact::Open(job, {.expected_id = id, .expected_content = content});
-  if (!opened)
-    return std::unexpected(Error{.rule = Rule::kConfig,
-                                 .reason = "the produced artifact failed structural verification",
-                                 .detail = ErrorDetail(opened.error().ToString())});
-  auto stored = spec::StoredSpec(*opened);
-  if (!stored || *stored != plan.spec())
-    return Bad("the produced artifact has an invalid embedded spec", Rule::kConfig);
-  auto stored_source = spec::SourceOf(*opened);
-  if (!stored_source || !ValidatePublicationSpec(*stored, stored_source->tensors))
-    return Bad("the produced artifact does not bind its embedded spec", Rule::kConfig);
-  for (const auto& directory : {job / "data", job / "meta", job}) {
-    if (auto ok = Sync(directory); !ok) return std::unexpected(ok.error());
-  }
-  // An existing artifact of this ID and content: its manifest lists exactly
-  // the file and chunk digests this import computed from the bytes it just
-  // wrote, so its payload is not re-read (deep verification is
-  // install-time work, D-054). Structural opening checks its listed files'
-  // sizes, its shard headers byte for byte and its documents (spec.json
-  // included, by the digest the content digest covers).
-  const auto same = [&](const fs::path& existing) {
-    return artifact::Artifact::Open(existing, {.expected_id = id, .expected_content = content})
-        .has_value();
-  };
-  return PublishStaged(options.store, staging, cleanup, id, content, same, "artifact",
-                       options.publish_grant);
+  return result;
 }
+
 }  // namespace
 
 std::expected<StoreLock, Error> StoreLock::Acquire(const fs::path& store) {

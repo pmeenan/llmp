@@ -52,6 +52,15 @@
 #include "platform/files.h"
 
 namespace llmp::artifact {
+std::expected<void, Error> CheckPairAgreement(const ArtifactPartition& a,
+                                              const ArtifactPartition& b) {
+  if (!schema::IsHex(a.base_model_id) || !schema::IsHex(a.assignment_sha256) ||
+      a.base_model_id != b.base_model_id || a.assignment_sha256 != b.assignment_sha256 ||
+      a.world_size != b.world_size || a.rank >= a.world_size || b.rank >= b.world_size ||
+      a.rank == b.rank)
+    return std::unexpected(Error{.rule = Rule::kIdentity, .reason = "partition mismatch"});
+  return {};
+}
 
 FileDescriptor& FileDescriptor::operator=(FileDescriptor&& other) noexcept {
   if (this != &other) {
@@ -396,6 +405,53 @@ class Opener {
       }
       return {};
     }
+    if (m.find("partition")) {
+      auto identity = ReadIdentityPartition(m);
+      if (!identity) return Fail(Rule::kIdentity, "invalid partition identity");
+      auto& p = artifact_.partition_.emplace();
+      static_cast<IdentityPartition&>(p) = *identity;
+      auto assignment = schema::Get(schema::Get(m, "partition"), "assignment");
+      if (!schema::Object(assignment, {"choices", "devices", "plan"}, {}, "assignment"))
+        return Fail(Rule::kSchema, "invalid assignment");
+      auto choices = schema::Get(assignment, "choices"),
+           devices = schema::Get(assignment, "devices");
+      if (!schema::List(choices, 1, "choices") || !schema::List(devices, 2, "devices") ||
+          devices.size() != p.world_size ||
+          !schema::Str(schema::Get(assignment, "plan"), schema::IsHex, "plan"))
+        return Fail(Rule::kSchema, "partition topology");
+      std::set<std::uint32_t> ids;
+      for (std::size_t j = 0; j < devices.size(); ++j) {
+        auto id = schema::Int(devices.at(j), 0, UINT32_MAX, "device");
+        if (!id || !ids.insert(static_cast<std::uint32_t>(*id)).second)
+          return Fail(Rule::kSchema, "partition device");
+      }
+      for (std::size_t j = 0; j < choices.size(); ++j) {
+        auto c = choices.at(j);
+        if (!schema::Object(c, {"component", "option", "devices"}, {}, "choice"))
+          return Fail(Rule::kSchema, "partition choice");
+        auto component = schema::Int(schema::Get(c, "component"), 0, UINT16_MAX, "component"),
+             option = schema::Int(schema::Get(c, "option"), 0, UINT8_MAX, "option");
+        auto list = schema::Get(c, "devices");
+        if (!component || !option || !schema::List(list, 1, "devices") ||
+            (!p.choices.empty() && p.choices.back().component >= *component))
+          return Fail(Rule::kSchema, "partition choice");
+        auto& choice = p.choices.emplace_back();
+        choice.component = static_cast<std::uint16_t>(*component);
+        choice.option = static_cast<std::uint8_t>(*option);
+        for (std::size_t k = 0; k < list.size(); ++k) {
+          auto id = schema::Int(list.at(k), 0, UINT32_MAX, "device");
+          if (!id || !ids.contains(static_cast<std::uint32_t>(*id)) ||
+              std::ranges::contains(choice.devices, *id))
+            return Fail(Rule::kSchema, "partition choice device");
+          choice.devices.push_back(static_cast<std::uint32_t>(*id));
+        }
+      }
+    }
+    if (artifact_.partition_ && !options_.expected_id) {
+      if (artifact_.id_ != ContentDigestHex(m))
+        return Fail(Rule::kIdentity, "rank directory digest");
+      artifact_.id_ = *StableId(m);
+    }
     if (artifact_.id_ != StableId(m)) {
       return Fail(Rule::kIdentity, "the artifact name is not its identity's digest");
     }
@@ -442,7 +498,7 @@ class Opener {
     if (auto ok = schema::Object(m,
                                  {"format", "format_version", "experimental", "layout", "model",
                                   "source", "transformations", "importer", "files"},
-                                 {}, "manifest keys");
+                                 {"partition"}, "manifest keys");
         !ok) {
       return ok;
     }
@@ -949,7 +1005,8 @@ class Opener {
               {"name", "shard_filename", "file_bytes", "file_sha256", "rows", "row_data_offset",
                "row_data_bytes", "data_encoding", "data_row_bytes", "scale_offset", "scale_bytes",
                "scale_encoding", "scale_row_bytes", "block_size"},
-              {}, "external_table keys", i);
+              {"first_head", "head_count", "first_row", "valid_rows", "per_head_row_offsets"},
+              "external_table keys", i);
           !ok) {
         return ok;
       }
@@ -1014,6 +1071,29 @@ class Opener {
           .scale_row_bytes = *scale_row_bytes,
           .block_size = static_cast<std::uint32_t>(*block_size),
       };
+      if (t.find("head_count") || t.find("first_head") || t.find("first_row") ||
+          t.find("valid_rows") || t.find("per_head_row_offsets")) {
+        if (!artifact_.partition_ || !t.find("head_count") || !t.find("first_head") ||
+            !t.find("first_row") || !t.find("valid_rows") || !t.find("per_head_row_offsets"))
+          return Fail(Rule::kSchema, "incomplete head slice");
+        auto first = schema::Int(*t.find("first_head"), 0, UINT32_MAX, "first_head"),
+             count = schema::Int(*t.find("head_count"), 1, UINT32_MAX, "head_count"),
+             row = schema::Int(*t.find("first_row"), 0, schema::kMaxInt, "first_row"),
+             valid = schema::Int(*t.find("valid_rows"), 1, schema::kMaxInt, "valid_rows");
+        auto offsets = *t.find("per_head_row_offsets");
+        if (!first || !count || !row || !valid || !offsets.is_array() ||
+            offsets.size() != *count + 1 || *first != *count * artifact_.partition_->rank)
+          return Fail(Rule::kSchema, "head slice");
+        ref.first_head = static_cast<std::uint32_t>(*first);
+        ref.head_count = static_cast<std::uint32_t>(*count);
+        ref.first_row = *row;
+        ref.valid_rows = *valid;
+        for (std::size_t j = 0; j < offsets.size(); ++j) {
+          auto n = schema::Int(offsets.at(j), 0, schema::kMaxInt, "head offset");
+          if (!n) return Pass(n);
+          ref.per_head_row_offsets.push_back(*n);
+        }
+      }
       if (auto ok = ValidateExternalTableRef(ref, i); !ok) {
         return ok;
       }
@@ -1280,7 +1360,7 @@ class Opener {
   Step CheckResource(json::Value r, std::size_t i) {
     if (auto ok = schema::Object(
             r, {"name", "group", "offset", "bytes", "readable_bytes", "roles", "format", "part"},
-            {"access", "external_table", "external_part"}, "resource keys", i);
+            {"access", "external_table", "external_part", "slice"}, "resource keys", i);
         !ok) {
       return ok;
     }
@@ -1478,6 +1558,14 @@ class Opener {
     }
     out.format = d->format;
     out.part = d->part;
+    if (auto ok = ReadSlice(r, d->format, out.slice); !ok) return ok;
+    if (out.is_external()) {
+      const auto& table = artifact_.external_tables_[*out.external_table];
+      if (out.slice.has_value() != (table.head_count != 0) ||
+          (out.slice && (out.slice->dim != 1 || out.slice->stacked != 1 ||
+                         table.first_head != std::uint64_t{table.head_count} * out.slice->part)))
+        return Fail(Rule::kRepr, "external resource slice disagrees with table heads", i);
+    }
     artifact_.resources_.push_back(std::move(out));
     return {};
   }
@@ -1488,15 +1576,49 @@ class Opener {
     return std::unexpected(failed.error());
   }
 
+  Step ReadSlice(json::Value entry, format::TensorFormat local,
+                 std::optional<TensorSliceRecord>& result) {
+    auto s = entry.find("slice");
+    if (!s) return {};
+    if (!artifact_.partition_ ||
+        !schema::Object(*s, {"dim", "part", "parts", "stacked", "global_shape"}, {}, "slice"))
+      return Fail(Rule::kSchema, "invalid slice");
+    auto number = [&](std::string_view key, int lo, std::int64_t hi) {
+      return schema::Int(schema::Get(*s, key), lo, hi, key);
+    };
+    auto dim = number("dim", 0, 3), part = number("part", 0, UINT32_MAX),
+         parts = number("parts", 2, artifact_.partition_->world_size),
+         stacked = number("stacked", 1, 255);
+    auto shape = schema::Get(*s, "global_shape");
+    if (!dim || !part || !parts || !stacked || *part != artifact_.partition_->rank ||
+        *parts != artifact_.partition_->world_size || !shape.is_array() ||
+        shape.size() != local.shape.rank)
+      return Fail(Rule::kSchema, "slice bounds");
+    auto global = local;
+    for (std::size_t j = 0; j < shape.size(); ++j) {
+      auto n = schema::Int(shape.at(j), 1, schema::kMaxInt, "global_shape");
+      if (!n) return Pass(n);
+      global.shape.ne.at(j) = *n;
+    }
+    if (global.stacked != *stacked ||
+        format::SliceFormat(global, static_cast<std::uint8_t>(*dim),
+                            static_cast<std::uint32_t>(*parts)) != local)
+      return Fail(Rule::kRepr, "slice geometry");
+    result = TensorSliceRecord{static_cast<std::uint8_t>(*dim), static_cast<std::uint32_t>(*part),
+                               static_cast<std::uint32_t>(*parts), global.stacked, global.shape};
+    return {};
+  }
   Step CheckExpertArrays() {
     const json::Value arrays = schema::Get(index_.root(), "expert_arrays");
     const auto& groups = artifact_.layout_.groups;
     for (std::size_t i = 0; i < arrays.size(); ++i) {
       const json::Value a = arrays.at(i);
-      if (auto ok = schema::Object(a,
-                                   {"name", "layer", "count", "first_group", "group_offset",
-                                    "slice_bytes", "readable_bytes", "format", "part"},
-                                   {"slice_formats", "slices"}, "expert array keys", i);
+      if (auto ok = schema::Object(
+              a,
+              {"name", "layer", "count", "first_group", "group_offset", "slice_bytes",
+               "readable_bytes", "format", "part"},
+              {"slice_formats", "slices", "slice", "first_expert", "global_expert_count"},
+              "expert array keys", i);
           !ok) {
         return ok;
       }
@@ -1692,6 +1814,25 @@ class Opener {
           return Fail(Rule::kCanonical, "expert array top-level summary disagrees with slice 0", i);
         }
       }
+      auto local = d->format;
+      local.shape.rank = 3;
+      local.shape.ne[2] = out.count;
+      if (auto ok = ReadSlice(a, local, out.slice); !ok) return ok;
+      out.global_expert_count = out.count;
+      if (out.slice && !out.slices.empty())
+        return Fail(Rule::kRepr, "heterogeneous expert array has a uniform slice", i);
+      if (out.slice && out.slice->dim == 2) {
+        if (out.slice->global_shape.ne[2] > artifact_.model_.expert_count)
+          return Fail(Rule::kExpertArray, "global expert count");
+        out.global_expert_count = static_cast<std::uint32_t>(out.slice->global_shape.ne[2]);
+        out.first_expert = out.slice->part * out.count;
+      }
+      if (artifact_.partition_ || a.find("first_expert") || a.find("global_expert_count")) {
+        if (!artifact_.partition_ || !a.find("first_expert") || !a.find("global_expert_count") ||
+            !schema::IsInt(*a.find("first_expert"), out.first_expert) ||
+            !schema::IsInt(*a.find("global_expert_count"), out.global_expert_count))
+          return Fail(Rule::kExpertArray, "expert partition");
+      }
       auto& layer_arrays = arrays_by_layer_[*layer];
       layer_arrays.emplace_back(*first, *count);
       out.group_offset = Bytes(*group_offset);
@@ -1716,7 +1857,7 @@ class Opener {
     }
     if (!out.empty()) {
       std::uint32_t max_count = 0;
-      for (const ExpertArray& a : out) max_count = std::max(max_count, a.count);
+      for (const ExpertArray& a : out) max_count = std::max(max_count, a.global_expert_count);
       if (max_count != artifact_.model_.expert_count) {
         return Fail(Rule::kExpertArray, "max expert array count differs from model.expert_count");
       }

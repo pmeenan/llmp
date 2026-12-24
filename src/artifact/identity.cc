@@ -143,6 +143,26 @@ std::optional<std::string> CompositionIdentity(json::Value m) {
 
 }  // namespace
 
+std::optional<IdentityPartition> ReadIdentityPartition(json::Value m) {
+  auto p = m.find("partition");
+  if (!p || !schema::Object(
+                *p, {"assignment_sha256", "base_model_id", "rank", "world_size", "assignment"}, {},
+                "partition"))
+    return {};
+  auto base_id = Text(p->find("base_model_id")), digest = Text(p->find("assignment_sha256"));
+  auto rank = schema::Int(schema::Get(*p, "rank"), 0, UINT32_MAX, "rank");
+  auto world = schema::Int(schema::Get(*p, "world_size"), 2, UINT32_MAX, "world_size");
+  auto doc = ArtifactIdentity(m);
+  std::string assignment;
+  json::Serialize(schema::Get(*p, "assignment"), assignment);
+  if (!doc || !base_id || !digest || !rank || !world || *rank >= *world ||
+      *base_id != base::ToHex(base::Sha256().Update(*doc).Finish()) ||
+      *digest != base::ToHex(base::Sha256().Update(assignment).Finish()))
+    return {};
+  return IdentityPartition{std::string(*base_id), std::string(*digest),
+                           static_cast<std::uint32_t>(*rank), static_cast<std::uint32_t>(*world)};
+}
+
 bool IsWeightSourceName(std::string_view name) {
   constexpr std::array<std::string_view, 12> kExtensions = {
       ".safetensors", ".gguf", ".gguf_file", ".bin",  ".pt",    ".pth",
@@ -154,7 +174,19 @@ bool IsWeightSourceName(std::string_view name) {
 std::optional<std::string> IdentityDocument(json::Value manifest) {
   if (!manifest.is_object()) return std::nullopt;
   const auto format = Text(manifest.find("format"));
-  if (format == "llmp-artifact") return ArtifactIdentity(manifest);
+  if (format == "llmp-artifact") {
+    if (!manifest.find("partition")) return ArtifactIdentity(manifest);
+    auto p = ReadIdentityPartition(manifest);
+    if (!p) return {};
+    std::string out = "{";
+    Quoted(out, "assignment_sha256", p->assignment_sha256, true);
+    Quoted(out, "base_model_id", p->base_model_id);
+    Member(out, "rank");
+    out += std::to_string(p->rank);
+    Member(out, "world_size");
+    out += std::to_string(p->world_size);
+    return out + "}\n";
+  }
   if (format == "llmp-composition") return CompositionIdentity(manifest);
   return std::nullopt;
 }

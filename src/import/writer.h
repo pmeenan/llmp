@@ -21,6 +21,9 @@
 #include "import/space_check.h"
 #include "platform/lock_file.h"
 
+namespace llmp::planner {
+struct Topology;
+}
 namespace llmp::import {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ComponentPlan {
@@ -86,6 +89,7 @@ struct CompositionWriteOptions {
   // Optional publication grant callback invoked immediately before rename.
   PublishGrantHook publish_grant{};
 };
+struct WriteResult;
 struct WriteOptions {
   std::filesystem::path store{};
   // The lock the caller holds on `store`; null: publication takes it.
@@ -107,6 +111,9 @@ struct WriteOptions {
   std::uint64_t space_reserve_bytes = kDefaultSpaceReserveBytes;
   // Optional publication grant callback invoked immediately before rename.
   PublishGrantHook publish_grant{};
+  const planner::Topology* topology = nullptr;
+  std::optional<std::uint32_t> rank{};
+  std::vector<WriteResult>* results = nullptr;
 };
 struct WriteResult {
   // The stable ID (artifact/identity.h) and the content digest (hex).

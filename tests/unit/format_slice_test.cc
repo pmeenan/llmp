@@ -25,7 +25,7 @@ TEST(FormatSliceTest, EncodingQuanta) {
         {.k_bits = 4, .codebook = Codebook::kMul1, .group = 64}, 64, 1);
   check(Encoding::kFitqTrellis, Layout::kSplit,
         {.fitq_code = FitqCode::kFq4p5, .fitq_scale = AffineScale::kF16, .unit_bits = 0x3DFCE181U},
-        32, 1);
+        256, 1);
   check(Encoding::kFitqTrellis, Layout::kFitqTiles,
         {.fitq_code = FitqCode::kFq4p5,
          .fitq_scale = AffineScale::kF32,

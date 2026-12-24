@@ -48,11 +48,16 @@
 #include <string_view>
 #include <vector>
 
+#include "artifact/external_table.h"
 #include "base/sha256.h"
 #include "import/error.h"
 #include "import/files.h"
 
 namespace llmp::import {
+std::expected<artifact::ExternalTableRef, Error> WriteSlicedExternalEngramTable(
+    const artifact::ExternalTableRef& global, const std::filesystem::path& source,
+    const std::filesystem::path& store, std::span<const std::uint64_t> boundaries,
+    std::uint32_t rank, std::uint32_t ways);
 
 // Pinned trusted identity for one external Engram shard.
 struct ExternalShardPin {
