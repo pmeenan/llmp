@@ -721,13 +721,14 @@ Status Llm::RestoreState(void* host) { return default_branch_.RestoreState(host)
 
 std::expected<EncodedText, std::string> Llm::EncodeText(std::string_view text,
                                                         RequestMemory* memory,
-                                                        std::uint64_t* needed) const {
+                                                        std::uint64_t* needed,
+                                                        bool add_special) const {
   MemoryCharge work_charge;
   EncodedText encoded;
   auto& ids = encoded.tokens;
-  const auto output = tokenizer_->OutputTokensBound(text.size(), true);
+  const auto output = tokenizer_->OutputTokensBound(text.size(), add_special);
   const tokenizer::EncodeOptions options{.special = tokenizer::SpecialTokens::kUserDefinedOnly,
-                                         .add_bos_eos = true,
+                                         .add_bos_eos = add_special,
                                          .max_bytes = text.size(),
                                          .max_tokens = static_cast<std::size_t>(output)};
   std::uint64_t capacity = 0;
@@ -755,7 +756,7 @@ std::expected<EncodedText, std::string> Llm::EncodeText(std::string_view text,
   if (auto r = tokenizer_->Encode(text, options, ids); !r) {
     return Error(r.error().ToString());
   }
-  if (tokenizer_->bos() && (ids.empty() || ids.front() != *tokenizer_->bos())) {
+  if (add_special && tokenizer_->bos() && (ids.empty() || ids.front() != *tokenizer_->bos())) {
     ids.insert(ids.begin(), *tokenizer_->bos());  // BOS first, as the references fed it
   }
   return encoded;

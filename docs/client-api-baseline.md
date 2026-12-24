@@ -95,7 +95,7 @@ llmpalooza requirements informed by the linked protocol references.
 | Fill-in-the-middle: `suffix` on `POST /v1/completions`, `POST /v1/fim/completions`, `POST /infill` | Added by D-101 for code-completion clients (Continue, Tabby, Twinny, llama.vscode, Zed). Only on models whose tokenizers carry FIM tokens; others refuse explicitly. |
 | Remote MCP (`GET`/`POST`/`DELETE /mcp`) & `GET /.well-known/mcp/server-card.json` | Added in M3.11 (D-152): separate-process Streamable HTTP MCP adapter (`llmp-mcp`, D-005) behind the front-door `/mcp` reverse proxy (strips client-supplied `X-Llmp-Auth-Scope` and injects verified `anonymous`/`inference`/`admin` scope). Exposes live-capability `initialize` instructions, `llmp://models`, `llmp://status`, and `llmp://guide` resources, 21 default tools (`list_models`, `get_model_info`, `list_archive`, `get_archive_info`, `list_media_models`, `ask_model`, `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, `get_video_status`, `cancel_video`, `decide`, `embed`, `get_artifact`, `warm_model`, `release_model`, `close_continuation`, `install_model`, `import_status`) plus admin-only `remove_model` when `X-Llmp-Auth-Scope: admin`. Also available locally over stdio via `llmp mcp`. Server card advertises `protocolVersion: "2025-11-25"`, `streamable-http` transport, auth schemes, and capabilities. |
 | `GET /llmp/v1/skill.md` (alias `/.well-known/llmp-skill.md`) | Added in M3.11 (D-152): serves a live-configured `SKILL.md` (YAML frontmatter + concise `curl` recipes for `/v1/*` and `/llmp/v1/*`, pre-filled with the request's base URL and `$LLMP_API_KEY` env-var placeholder — never raw secrets) for zero-MCP agent integration. |
-| `GET /llmp/v1/client-config?client=<name>` | Added in M3.11 (D-152): returns ready-to-run CLI commands and config snippets (`opencode`, `claude-code`, `codex`, `gemini`, `antigravity`, `cursor`, `openai`, `ollama`, `env`) without embedding raw secrets. |
+| `GET /llmp/v1/client-config?client=<name>` | Added in M3.11 (D-152): returns ready-to-run CLI commands and config snippets (`opencode`, `claude-code`, `codex`, `gemini`, `antigravity`, `cursor`, `openai`, `ollama`, `env`, `pi`, `hermes`) without embedding raw secrets. |
 
 Token counting follows the [Messages count contract](https://platform.claude.com/docs/en/api/messages/count_tokens).
 Its inclusion is our usability choice; Claude Code can estimate when absent.
@@ -605,3 +605,33 @@ Do not silently replay an uncertain execution when a client or node disconnects
 Provenance: written and reviewed 2026-09-22 on the x86-64 workstation from
 live documentation; no runtime, client or Spark test was possible because no
 endpoint exists. Handoff and review notes travel with the commit (workflow.md).
+
+### Chat candidates and predicted output (M4.1 A3)
+
+Chat Completions accepts integer `n` from 1 through 16, further limited by
+the model's advertised slot count when known. Siblings enter the common
+cohort with seeds offset by choice index. They can reuse identical prompt
+tokens. For `n > 1`, sharing prefill work requires eligible concurrent text
+prompts, prefix support, enabled retention with available capacity, and a
+common prefix of at least 256 tokens or the configured minimum, whichever
+is larger. Otherwise siblings may prefill independently.
+Non-streaming choices are ordered by index. SSE choices can interleave and
+share a single final usage event when requested and one `[DONE]`. Usage
+counts the prompt once and sums generated tokens.
+
+A `prediction` of type `content` takes a string or an array of text parts
+concatenated without separators, up to 1 MiB. Tokenization adds no BOS or
+EOS. The history proposer can offer these IDs when history verification is
+active. Ordinary target decoding remains available otherwise. Each choice
+counts predicted IDs equal to committed IDs at the same output position as
+accepted and all other predicted IDs, including any unused tail, as rejected.
+The two counts appear under `usage.completion_tokens_details`.
+
+Save the `config` object returned by `GET /llmp/v1/client-config?client=pi`
+as `~/.pi/agent/models.json`. It uses Pi's OpenAI Completions provider,
+disables storage and developer-role messages, and advertises reasoning,
+vision and context per chat alias. For `client=hermes`, merge the object into
+`~/.hermes/config.yaml` (JSON is valid YAML). The custom provider lists chat
+contexts. Vision, embedding, speech, transcription and rerank settings
+depend on the advertised model roles. Rerank needs a serving registration.
+Live client loops and optional provider support still need acceptance tests.

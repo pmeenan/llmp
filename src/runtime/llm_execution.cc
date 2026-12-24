@@ -1792,6 +1792,12 @@ en::HistoryProposal Llm::HistoryProposalsMatch(Branch& branch,
                                                std::size_t want, std::size_t min_match_own,
                                                std::size_t min_match_cross) {
   en::HistoryProposal result;
+  // Only propose. The usual history-copy verifier still judges every token.
+  if (auto tokens = branch.prediction_.lock()) {
+    result = en::PredictedContinuation(*tokens, branch.prediction_start_, history, drafted, want,
+                                       logit_width_, excluded_history_tokens_, min_match_own);
+    if (!result.tokens.empty()) return result;
+  }
   if (want == 0 || (history.empty() && drafted.empty())) return result;
   const auto started = std::chrono::steady_clock::now();
 

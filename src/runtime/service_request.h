@@ -80,6 +80,15 @@ struct ChatOutputMemory {
 };
 
 struct ChatPrompt {
+  std::shared_ptr<const api::PromptTokens> prediction = nullptr;
+  api::PredictionUsage PredictionCounts(std::span<const std::int32_t> generated) const {
+    return prediction ? api::VerifyPrediction(prediction->values(), generated)
+                      : api::PredictionUsage{};
+  }
+  std::shared_ptr<const std::vector<std::int32_t>> PredictionTokens() const {
+    if (!prediction) return {};
+    return {prediction, &prediction->values()};
+  }
   std::shared_ptr<const api::PromptTokens> token_storage;
   const std::vector<std::int32_t>& tokens() const { return token_storage->values(); }
   std::uint32_t stable_boundary = 0;

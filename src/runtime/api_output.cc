@@ -33,11 +33,19 @@ std::string_view FinishName(Finish finish) {
 }
 
 std::string UsageJson(const Usage& u) {
-  return std::format(R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},)"
-                     R"("prompt_tokens_details":{{"cached_tokens":{},"cache_write_tokens":{}}}}})",
-                     u.prompt_tokens, u.completion_tokens,
-                     std::uint64_t{u.prompt_tokens} + std::uint64_t{u.completion_tokens},
-                     u.cached_tokens, u.cache_write_tokens);
+  auto out =
+      std::format(R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},)"
+                  R"("prompt_tokens_details":{{"cached_tokens":{},"cache_write_tokens":{}}}}})",
+                  u.prompt_tokens, u.completion_tokens,
+                  std::uint64_t{u.prompt_tokens} + std::uint64_t{u.completion_tokens},
+                  u.cached_tokens, u.cache_write_tokens);
+  if (u.prediction.accepted || u.prediction.rejected) {
+    out.pop_back();
+    out += std::format(
+        R"(,"completion_tokens_details":{{"accepted_prediction_tokens":{},"rejected_prediction_tokens":{}}}}})",
+        u.prediction.accepted, u.prediction.rejected);
+  }
+  return out;
 }
 
 void AppendBytes(std::string_view raw, std::string& out) {
@@ -148,13 +156,27 @@ std::optional<std::size_t> CompletionJsonBytes(
   return bytes;
 }
 
+std::string ChoicesJson(std::string_view id, std::int64_t created, std::string_view model,
+                        std::span<const std::string> choices, const Usage& usage) {
+  auto out =
+      std::format(R"({{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[)",
+                  Quoted(id), created, Quoted(model));
+  for (const auto& choice : choices) {
+    if (&choice != &choices.front()) out += ',';
+    out += choice;
+  }
+  out += R"(],"usage":)" + UsageJson(usage) + "}";
+  AppendLlmp(out, usage.llmp);
+  return out;
+}
 std::string CompletionJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::string_view content, std::optional<std::string_view> reasoning,
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls,
                            std::span<const std::string> images,
                            const std::vector<TokenLogprob>* logprobs,
-                           std::optional<std::string_view> reasoning_signature) {
+                           std::optional<std::string_view> reasoning_signature,
+                           std::optional<std::uint32_t> choice_only) {
   const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images, logprobs,
                                          reasoning_signature);
   if (!bound) {
@@ -163,11 +185,15 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   }
   std::string out;
   out.reserve(*bound + usage.llmp.size() + 16);
-  out = "{\"id\":";
-  json::AppendQuoted(id, out);
-  out += std::format(R"(,"object":"chat.completion","created":{},"model":)", created);
-  json::AppendQuoted(model, out);
-  out += R"(,"choices":[{"index":0,"message":{"role":"assistant","content":)";
+  if (!choice_only) {
+    out = "{\"id\":";
+    json::AppendQuoted(id, out);
+    out += std::format(R"(,"object":"chat.completion","created":{},"model":)", created);
+    json::AppendQuoted(model, out);
+    out += R"(,"choices":[)";
+  }
+  out += R"({"index":)" + std::to_string(choice_only.value_or(0)) +
+         R"(,"message":{"role":"assistant","content":)";
   // A reply of tool calls alone has no content (null, as OpenAI sends it);
   // the fixed allowance in CompletionJsonBytes covers the two extra bytes.
   if (content.empty() && !calls.empty())
@@ -221,7 +247,9 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   }
   out += R"(,"finish_reason":")";
   out += FinishName(finish);
-  out += R"("}],"usage":)";
+  out += R"("})";
+  if (choice_only) return out;
+  out += R"(],"usage":)";
   out += UsageJson(usage);
   out += '}';
   AppendLlmp(out, usage.llmp);
@@ -493,7 +521,8 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
 }
 
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
-                      Delta delta, std::string_view text, Finish finish, std::string_view scores) {
+                      Delta delta, std::string_view text, Finish finish, std::string_view scores,
+                      std::uint32_t choice) {
   std::string body;
   switch (delta) {
     case Delta::kRole:
@@ -514,8 +543,8 @@ std::string ChunkJson(std::string_view id, std::int64_t created, std::string_vie
                                    : "{\"content\":[" + std::string(scores) + "],\"refusal\":null}";
   return std::format(
       R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
-      R"("index":0,"delta":{},"logprobs":{},"finish_reason":{}}}]}})",
-      Quoted(id), created, Quoted(model), body, logprobs,
+      R"("index":{},"delta":{},"logprobs":{},"finish_reason":{}}}]}})",
+      Quoted(id), created, Quoted(model), choice, body, logprobs,
       delta == Delta::kFinish ? Quoted(FinishName(finish)) : std::string("null"));
 }
 
@@ -636,7 +665,9 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
 
   std::vector<std::string_view> supported_params;
   if (model.chat) {
-    supported_params = {"max_tokens",
+    supported_params = {"n",
+                        "prediction",
+                        "max_tokens",
                         "max_completion_tokens",
                         "temperature",
                         "top_p",
@@ -705,11 +736,12 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     alias_views.push_back(a);
   }
 
-  std::string_view effective_repo =
-      !model.source_repo.empty() ? std::string_view(model.source_repo)
-                                 : std::string_view(model.hugging_face_id);
-  std::string effective_hf_url =
-      !model.huggingface_url.empty() ? model.huggingface_url : HuggingFaceUrlForRepo(effective_repo);
+  std::string_view effective_repo = !model.source_repo.empty()
+                                        ? std::string_view(model.source_repo)
+                                        : std::string_view(model.hugging_face_id);
+  std::string effective_hf_url = !model.huggingface_url.empty()
+                                     ? model.huggingface_url
+                                     : HuggingFaceUrlForRepo(effective_repo);
 
   std::vector<std::string_view> decision_layouts;
   if (model.decision) {
@@ -748,7 +780,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
       tokenizer_json, instruct_json, JsonStringArray(inputs), JsonStringArray(outputs),
-      (model.chat || model.speech) ? "true" : "false", (model.chat && model.tools) ? "true" : "false",
+      (model.chat || model.speech) ? "true" : "false",
+      (model.chat && model.tools) ? "true" : "false",
       (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
       model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
       JsonStringArray(decision_layouts), JsonStringArray(endpoints), context_json, max_comp_json,
@@ -1001,7 +1034,7 @@ std::string_view FirstChatModelName(std::span<const ModelInfo> models) {
 
 bool IsChatOnlyModel(const ModelInfo& model) {
   return model.chat && !model.image && !model.video && !model.speech && !model.transcription &&
-         !model.embedding && !model.decision;
+         !model.embedding && !model.rerank && !model.decision;
 }
 
 bool NeedsClaudeLocalAlias(std::string_view model_id) {
@@ -1035,8 +1068,7 @@ std::vector<ModelInfo> ClaudeAliasModels(std::span<const ModelInfo> models) {
     ModelInfo copy = m;
     if (NeedsClaudeLocalAlias(copy.name)) {
       const std::string real_name = copy.name;
-      const std::string real_display =
-          copy.display_name.empty() ? real_name : copy.display_name;
+      const std::string real_display = copy.display_name.empty() ? real_name : copy.display_name;
       copy.name = std::string(kClaudeLocalAliasPrefix) + real_name;
       copy.display_name = std::format("{} (local llmp: {})", real_display, real_name);
     }
@@ -1116,7 +1148,8 @@ std::string SkillMarkdown(std::string_view base_url, std::string_view version,
       "  {}/v1/images/generations\n"
       "curl -sS -X POST -H \"Authorization: Bearer $LLMP_API_KEY\" \\\n"
       "  -H \"Content-Type: application/json\" \\\n"
-      "  -d '{{\"model\":\"<image-model>\",\"prompt\":\"brighten sky\",\"image\":\"data:image/png;base64,...\"}}' \\\n"
+      "  -d '{{\"model\":\"<image-model>\",\"prompt\":\"brighten "
+      "sky\",\"image\":\"data:image/png;base64,...\"}}' \\\n"
       "  {}/v1/images/edits\n"
       "```\n\n"
       "### Audio (Speech & Transcriptions)\n"
@@ -1170,12 +1203,65 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
   const std::string_view model_name = chat_model.empty() ? "default" : chat_model;
   std::string cli_cmd;
   std::string config_json;
-  const std::string api_key_expr = auth_required ? "$LLMP_API_KEY" : "";
-  const std::string auth_placeholder = auth_required ? "env:LLMP_API_KEY" : "";
+  std::string config_path;
 
-  if (client == "opencode") {
-    cli_cmd = std::format(
-        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" opencode", base_url);
+  if (client == "pi" || client == "hermes") {
+    config_path = client == "pi" ? R"(,"config_path":"~/.pi/agent/models.json")"
+                                 : R"(,"config_path":"~/.hermes/config.yaml")";
+    const auto endpoint = Quoted(std::format("{}/v1", base_url));
+    const auto credential = auth_required ? R"("key_env":"LLMP_API_KEY")" : R"("api_key":"local")";
+    std::string entries;
+    std::string optional;
+    std::uint32_t context = 0;
+    bool vision = false, embedding = false, speech = false, transcription = false, rerank = false;
+    for (const auto& m : models) {
+      const auto id = Quoted(m.name);
+      if (IsChatOnlyModel(m)) {
+        if (m.name == model_name) context = m.context;
+        if (!entries.empty()) entries += ',';
+        if (client == "pi") {
+          entries += std::format(
+              R"({{"id":{},"name":{},"contextWindow":{},"maxTokens":{},"reasoning":{},"input":{},"compat":{{"supportsStore":false,"supportsDeveloperRole":false,"supportsUsageInStreaming":true,"supportsReasoningEffort":{}}}}})",
+              id, Quoted(m.display_name.empty() ? m.name : m.display_name), m.context,
+              m.max_completion_tokens ? m.max_completion_tokens : m.context, m.thinking,
+              m.vision ? R"(["text","image"])" : R"(["text"])", m.thinking);
+        } else
+          entries += std::format(R"({}:{{"context_length":{}}})", id, m.context);
+        if (m.vision && !vision) {
+          optional += std::format(
+              R"(,"auxiliary":{{"vision":{{"provider":"custom","base_url":{},"model":{},{}}}}})",
+              endpoint, id, credential);
+          vision = true;
+        }
+      }
+      const auto wire = [&](bool enabled, bool& seen, std::string_view key) {
+        if (enabled && !seen) {
+          optional +=
+              std::format(R"(,"{}":{{"provider":"openai","openai":{{"base_url":{},"model":{}}}}})",
+                          key, endpoint, id);
+          seen = true;
+        }
+      };
+      wire(m.speech, speech, "tts");
+      wire(m.transcription, transcription, "stt");
+      wire(m.embedding, embedding, "embeddings");
+      wire(m.rerank, rerank, "rerank");
+    }
+    if (client == "pi") {
+      cli_cmd = "pi --provider llmp";
+      config_json = std::format(
+          R"({{"providers":{{"llmp":{{"baseUrl":{},"api":"openai-completions","apiKey":{},"models":[{}]}}}}}})",
+          endpoint, Quoted(auth_required ? "$LLMP_API_KEY" : "local"), entries);
+    } else {
+      cli_cmd = "hermes";
+      config_json = std::format(
+          R"({{"model":{{"provider":"custom","default":{},"base_url":{},"context_length":{},{}}},"custom_providers":[{{"name":"llmp","base_url":{},{}, "models":{{{}}}}}]{} }})",
+          Quoted(model_name), endpoint, context, credential, endpoint, credential, entries,
+          optional);
+    }
+  } else if (client == "opencode") {
+    cli_cmd = std::format("OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" opencode",
+                          base_url);
     config_json = std::format(
         R"({{"provider":{{"llmp":{{"npm":"@ai-sdk/openai-compatible","options":{{"baseURL":{},"apiKey":"{{env:LLMP_API_KEY}}"}}}}}}}})",
         Quoted(std::format("{}/v1", base_url)));
@@ -1191,9 +1277,9 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
         R"({{"env":{{"ANTHROPIC_BASE_URL":{},"ANTHROPIC_AUTH_TOKEN":"$LLMP_API_KEY","ANTHROPIC_MODEL":{}}}}})",
         Quoted(base_url), Quoted(claude_model));
   } else if (client == "codex") {
-    cli_cmd = std::format(
-        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" codex --model {}", base_url,
-        model_name);
+    cli_cmd =
+        std::format("OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" codex --model {}",
+                    base_url, model_name);
     config_json = std::format(
         R"({{"model_provider":"llmp","model":{},"model_providers":{{"llmp":{{"name":"llmpalooza","base_url":{},"env_key":"LLMP_API_KEY","wire_api":"responses"}}}}}})",
         Quoted(model_name), Quoted(std::format("{}/v1", base_url)));
@@ -1205,25 +1291,24 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
         R"({{"env":{{"GOOGLE_GEMINI_BASE_URL":{},"GEMINI_API_KEY":"$LLMP_API_KEY"}},"model":{}}})",
         Quoted(base_url), Quoted(model_name));
   } else if (client == "antigravity") {
-    cli_cmd = std::format(
-        "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" agy", base_url);
-    config_json = std::format(
-        R"({{"endpoint":{},"mcp_url":{},"auth_env":"LLMP_API_KEY","model":{}}})",
-        Quoted(std::format("{}/v1", base_url)), Quoted(std::format("{}/mcp", base_url)),
-        Quoted(model_name));
+    cli_cmd =
+        std::format("OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" agy", base_url);
+    config_json =
+        std::format(R"({{"endpoint":{},"mcp_url":{},"auth_env":"LLMP_API_KEY","model":{}}})",
+                    Quoted(std::format("{}/v1", base_url)), Quoted(std::format("{}/mcp", base_url)),
+                    Quoted(model_name));
   } else if (client == "cursor") {
     cli_cmd = std::format("Configure OpenAI Base URL: {}/v1 (API Key: $LLMP_API_KEY)", base_url);
-    config_json = std::format(
-        R"({{"openai_base_url":{},"api_key_env":"LLMP_API_KEY","model":{}}})",
-        Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
+    config_json = std::format(R"({{"openai_base_url":{},"api_key_env":"LLMP_API_KEY","model":{}}})",
+                              Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
   } else if (client == "openai") {
     cli_cmd = std::format(
         "OPENAI_BASE_URL={}/v1 OPENAI_API_KEY=\"${{LLMP_API_KEY}}\" curl -sS {}/v1/models "
         "-H \"Authorization: Bearer $LLMP_API_KEY\"",
         base_url, base_url);
-    config_json = std::format(
-        R"({{"base_url":{},"api_key_env":"LLMP_API_KEY","default_model":{}}})",
-        Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
+    config_json =
+        std::format(R"({{"base_url":{},"api_key_env":"LLMP_API_KEY","default_model":{}}})",
+                    Quoted(std::format("{}/v1", base_url)), Quoted(model_name));
   } else if (client == "ollama") {
     cli_cmd = std::format("OLLAMA_HOST={} ollama list", base_url);
     config_json = std::format(R"({{"host":{},"model":{}}})", Quoted(base_url), Quoted(model_name));
@@ -1237,21 +1322,18 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
         Quoted(base_url), Quoted(std::format("{}/v1", base_url)), Quoted(base_url),
         auth_required ? "true" : "false");
   } else {
-    return std::unexpected(Error{
-        .status = 400,
-        .type = "invalid_request_error",
-        .message = "unknown client; expected one of: opencode, claude-code, codex, gemini, "
-                   "antigravity, cursor, openai, ollama, env",
-        .param = "client",
-        .code = "invalid_client"});
+    return std::unexpected(
+        Error{.status = 400,
+              .type = "invalid_request_error",
+              .message = "unknown client; expected one of: opencode, claude-code, codex, gemini, "
+                         "antigravity, cursor, openai, ollama, env, pi, hermes",
+              .param = "client",
+              .code = "invalid_client"});
   }
-  (void)api_key_expr;
   return std::format(
-      R"({{"client":{},"base_url":{},"auth_required":{},"auth_env":{},"model":{},"cli_command":{},"config":{}}})",
-      Quoted(client), Quoted(base_url), auth_required ? "true" : "false",
-      Quoted(auth_placeholder.empty() ? std::string_view("LLMP_API_KEY")
-                                      : std::string_view("LLMP_API_KEY")),
-      Quoted(model_name), Quoted(cli_cmd), config_json);
+      R"({{"client":{},"base_url":{},"auth_required":{},"auth_env":{},"model":{},"cli_command":{}{},"config":{}}})",
+      Quoted(client), Quoted(base_url), auth_required ? "true" : "false", Quoted("LLMP_API_KEY"),
+      Quoted(model_name), Quoted(cli_cmd), config_path, config_json);
 }
 
 }  // namespace llmp::runtime::api

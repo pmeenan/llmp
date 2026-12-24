@@ -68,7 +68,7 @@ bool Server::Stream::Admit(const Admission& admission) {
                                           floors_, admission.swap_bytes, admission.prompt_tokens,
                                           admission.max_tokens);
   }
-  if (admission.continuation && !admission.continuation->empty() &&
+  if (pending_.request.choice == 0 && admission.continuation && !admission.continuation->empty() &&
       std::ranges::all_of(*admission.continuation, [](char c) {
         const auto b = static_cast<unsigned char>(c);
         return b >= 0x21 && b <= 0x7E;  // a header value's visible characters
@@ -87,6 +87,7 @@ bool Server::Stream::Admit(const Admission& admission) {
         // Send SSE headers and the initial protocol start event (role delta
         // chunk for Chat Completions) immediately on admission (D-045,
         // client-api-baseline.md).
+        channel_.SelectChoice(pending_.request.choice);
         channel_.PutStart();
       }
       if (const std::uint64_t retained = channel_.encoder.RetainedBytes();
@@ -216,6 +217,7 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
     {
       std::unique_lock<std::mutex> lock(server_.mutex_);
       if (channel_.gone || channel_.stalled || channel_.ended) return false;
+      channel_.SelectChoice(pending_.request.choice);
       channel_.PutStart();
       if (channel_.ended) return false;
       MemoryCharge tool_scratch;
@@ -353,7 +355,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     if (channel_.encoding_error) {
       return channel_.encoding_error->status;
     }
-    if (channel_.stalled || channel_.gone) {
+    if (channel_.stalled || channel_.gone || channel_.ended) {
       return channel_.stalled ? 504 : 499;
     }
   }
@@ -366,6 +368,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
   MemoryCharge body_charge;
   if (!pending_.request.stream && result && !timed_out_ && !stopping_) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
+    usage_.prediction = result->prediction;
     usage_.completion_tokens = result->completion_tokens;
     usage_.cached_tokens = result->cached_tokens;
     usage_.cache_write_tokens = result->cache_write_tokens;
@@ -488,7 +491,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::expected<std::string, Error>(CompletionJson(
             channel_.id, channel_.created, pending_.request.model, content_, reasoning_view, finish,
             usage_, tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr,
-            reasoning_sig_view));
+            reasoning_sig_view,
+            channel_.candidates ? std::optional(pending_.request.choice) : std::nullopt));
       }
     }
     std::string().swap(content_);
@@ -530,8 +534,40 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     }
     if (live) result->remember_fits(reply_.Finish(), server_.memory_);
   }
+  // The single driver retires siblings in any order. Keep each paid choice
+  // until the final envelope, counting prompt work only once.
+  if (auto* group = channel_.candidates.get(); group && result) {
+    auto& total = group->total;
+    if (pending_.request.choice == 0) {
+      total.prompt_tokens = usage_.prompt_tokens;
+      total.cached_tokens = result->cached_tokens;
+      total.cache_write_tokens = result->cache_write_tokens;
+      total.llmp = result->media_fit;
+    }
+    total.completion_tokens += result->completion_tokens;
+    total.prediction.accepted += result->prediction.accepted;
+    total.prediction.rejected += result->prediction.rejected;
+    if (!pending_.request.stream && body && *body) {
+      group->choices[pending_.request.choice] = std::move(**body);
+      group->charges[pending_.request.choice] = std::move(body_charge);
+      if (group->finished + 1 == group->choices.size()) {
+        std::uint64_t bytes =
+            2048 + channel_.id.size() + 6 * channel_.model.size() + total.llmp.size();
+        for (auto& choice : group->choices) bytes += choice.size() + 1;
+        if (!body_charge.Add(*server_.memory_, 2 * bytes))
+          body = std::unexpected(Refusal(503, "insufficient memory for choices"));
+        else
+          **body =
+              ChoicesJson(channel_.id, channel_.created, channel_.model, group->choices, total);
+        group->choices.clear();
+        group->charges.clear();
+      }
+    }
+  }
   {
     std::unique_lock<std::mutex> lock(server_.mutex_);
+    if (channel_.ended && channel_.candidates) return 499;
+    if (channel_.candidates) ++channel_.candidates->finished;
     if (channel_.stalled || channel_.gone) {
       // The watchdog answered it (a 504), or the client closed the
       // request or stopped reading (499, logged only).
@@ -559,6 +595,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           }
         }
       }
+      usage_.prediction = result->prediction;
       usage_.completion_tokens = result->completion_tokens;
       usage_.cached_tokens = result->cached_tokens;
       usage_.cache_write_tokens = result->cache_write_tokens;
@@ -581,6 +618,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       } else {
         const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
         if (pending_.request.stream) {
+          channel_.SelectChoice(pending_.request.choice);
           channel_.PutStart();
           const auto maximum = std::numeric_limits<std::uint64_t>::max();
           MemoryCharge finish_scratch;
@@ -642,8 +680,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
                                           finish == Finish::kStop && stop_seq_view.has_value())
                                              ? Finish::kStopSequence
                                              : finish;
-            channel_.PutFinish(stream_finish, usage_, pending_.request.include_usage,
-                               stop_seq_view);
+            channel_.PutFinish(stream_finish,
+                               channel_.candidates ? channel_.candidates->total : usage_,
+                               pending_.request.include_usage, stop_seq_view);
             finish_scratch.Reset();
             channel_.encoder_charge.Reset();
             if (const std::uint64_t held = channel_.out.capacity();
@@ -664,6 +703,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           channel_.encoder_charge.Reset();
           status = error.status;
         } else {
+          if (channel_.candidates && !channel_.identity().last_choice) return 200;
           channel_.PutHead(200, content_type, (*body)->size());
           channel_.response = std::move(body_charge);
           channel_.body = std::move(**body);
@@ -710,6 +750,7 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
       (out.reasoning.empty() && out.content.empty() && out.scores.empty())) {
     return false;
   }
+  channel_.SelectChoice(pending_.request.choice);
   channel_.PutStart();
   const auto maximum = std::numeric_limits<std::uint64_t>::max();
   const auto sat_add = [&](std::uint64_t a, std::uint64_t b) {

@@ -853,7 +853,8 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
 }
 
 // The fields this route knows, whose null means their default.
-constexpr std::array<std::string_view, 36> kKnown = {"max_tokens",
+constexpr std::array<std::string_view, 37> kKnown = {"prediction",
+                                                     "max_tokens",
                                                      "max_completion_tokens",
                                                      "temperature",
                                                      "top_p",
@@ -1193,9 +1194,34 @@ std::expected<ChatRequest, Error> ParseRequest(
         }  // include_obfuscation: none is sent on this route
       }
     } else if (key == "n") {
-      if (!NumberIs(v, 1)) {
-        return Bad("n must be 1: this route returns one choice", name);
-      }
+      const auto count = v.int64();
+      if (!v.is_integer() || !count || *count < 1 || *count > (literal ? 1 : kMaxCandidates))
+        return Bad("n is outside the supported candidate range", name);
+      request.candidates = static_cast<std::uint32_t>(*count);
+    } else if (key == "prediction") {
+      if (literal || !v.is_object()) return Bad("expected a content prediction", name);
+      auto type = v.find("type");
+      auto content = v.find("content");
+      if (!type || !type->is_string() || type->string() != "content" || !content)
+        return Bad("prediction requires type content and text", name);
+      constexpr std::size_t limit = 1U << 20;
+      std::string text;
+      if (content->is_string() && content->string().size() <= limit)
+        text = content->string();
+      else if (content->is_array() && content->size()) {
+        for (std::size_t i = 0; i < content->size(); ++i) {
+          const auto part = content->at(i);
+          if (!part.is_object()) return Bad("expected prediction text part", name);
+          auto kind = part.find("type");
+          auto value = part.find("text");
+          if (!kind || !kind->is_string() || kind->string() != "text" || !value ||
+              !value->is_string() || value->string().size() > limit - text.size())
+            return Bad("prediction requires text parts totaling at most 1 MiB", name);
+          text += value->string();
+        }
+      } else
+        return Bad("prediction requires text of at most 1 MiB", name);
+      request.prediction = std::make_shared<const std::string>(std::move(text));
     } else if (key == "logprobs") {
       if (!v.is_bool()) return Bad("logprobs must be a boolean", name);
       want_logprobs = v.boolean();

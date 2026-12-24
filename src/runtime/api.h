@@ -12,9 +12,9 @@
 // What a request may hold. `model`, `messages` (system, developer, user and
 // assistant text; a string or an array of text parts), `max_tokens` or
 // `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
-// `seed`, `stop`, `stream` and `stream_options.include_usage` are honored.
+// `n`, `prediction`, `seed`, `stop`, `stream` and `stream_options.include_usage` are honored.
 // Fields this route knows but does not implement are accepted only at the
-// value that means "off" (n = 1, no audio) and refused otherwise, since ignoring them
+// value that means "off" (no audio) and refused otherwise, since ignoring them
 // would silently answer a different question; OpenRouter's `transforms` and
 // `plugins` are always refused (D-046). A documented set of metadata is
 // ignored (user, metadata, prompt_cache_key, safety_identifier,
@@ -184,7 +184,34 @@ struct StructuredOutputSpec {
   bool strict = true;
 };
 
+inline constexpr std::uint32_t kMaxCandidates = 16;
+struct PredictionUsage {
+  std::uint64_t accepted = 0;
+  std::uint64_t rejected = 0;
+};
+inline PredictionUsage VerifyPrediction(std::span<const std::int32_t> prediction,
+                                        std::span<const std::int32_t> generated) {
+  PredictionUsage counts{.rejected = prediction.size()};
+  for (std::size_t i = 0; i < prediction.size() && i < generated.size(); ++i) {
+    if (prediction[i] == generated[i]) {
+      ++counts.accepted;
+      --counts.rejected;
+    }
+  }
+  return counts;
+}
+
+class PromptTokens;
+// Owned by sibling requests, accessed only by the backend driver.
+struct CandidatePrefix {
+  std::shared_ptr<const PromptTokens> tokens;
+  std::shared_ptr<const PromptTokens> prediction;
+};
 struct ChatRequest {
+  std::shared_ptr<CandidatePrefix> prefix = nullptr;
+  std::uint32_t candidates = 1;
+  std::uint32_t choice = 0;
+  std::shared_ptr<const std::string> prediction = nullptr;
   std::string model;
   std::vector<Message> messages;  // chat history
   execution::SamplingModifiers modifiers = {};
@@ -297,6 +324,7 @@ struct CompletionRequest {
 };
 
 struct Usage {
+  PredictionUsage prediction = {};
   std::uint32_t prompt_tokens = 0;
   std::uint32_t completion_tokens = 0;
   std::uint32_t cached_tokens = 0;       // the prompt's tokens the conversation state already held
@@ -931,7 +959,10 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            std::span<const chat::ToolUsePart> calls = {},
                            std::span<const std::string> images = {},
                            const std::vector<TokenLogprob>* logprobs = nullptr,
-                           std::optional<std::string_view> reasoning_signature = std::nullopt);
+                           std::optional<std::string_view> reasoning_signature = std::nullopt,
+                           std::optional<std::uint32_t> choice_only = {});
+std::string ChoicesJson(std::string_view id, std::int64_t created, std::string_view model,
+                        std::span<const std::string> choices, const Usage& usage);
 // Anthropic Messages non-streaming envelope.
 std::optional<std::size_t> MessageJsonBytes(
     std::string_view id, std::string_view model, std::string_view content,
@@ -960,7 +991,7 @@ enum class Delta : std::uint8_t { kRole, kReasoning, kContent, kFinish };
 // AppendChatLogprobEntries makes them (T6a-4); empty: `"logprobs":null`.
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                       Delta delta, std::string_view text, Finish finish = Finish::kStop,
-                      std::string_view scores = {});
+                      std::string_view scores = {}, std::uint32_t choice = 0);
 // OpenRouter format delta.images chunk.
 std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::span<const std::string> images);
@@ -1006,11 +1037,12 @@ struct ModelInfo {
   bool transcription = false;  // true: an audio transcription pipeline
   bool video = false;          // true: a video generation pipeline
   bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
-  bool embedding = false;      // true: an embedding (/v1/embeddings) pipeline
-  bool vision = false;         // true: multimodal vision input supported
-  bool tools = true;           // true: tool calling supported on chat route
-  bool thinking = false;       // true: reasoning/thinking supported on chat route
-  bool fim = false;            // true: tokenizer carries FIM special tokens (D-101)
+  bool rerank = false;
+  bool embedding = false;  // true: an embedding (/v1/embeddings) pipeline
+  bool vision = false;     // true: multimodal vision input supported
+  bool tools = true;       // true: tool calling supported on chat route
+  bool thinking = false;   // true: reasoning/thinking supported on chat route
+  bool fim = false;        // true: tokenizer carries FIM special tokens (D-101)
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);

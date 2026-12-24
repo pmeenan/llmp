@@ -484,6 +484,25 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     }
   }
   ChatPrompt result;
+  if (request.prefix && request.prefix->prediction)
+    result.prediction = request.prefix->prediction;
+  else if (request.prediction) {
+    std::uint64_t needed = 0;
+    auto encoded = model.EncodeText(*request.prediction, &memory, &needed, false);
+    if (!encoded && needed)
+      return std::unexpected(api::MemoryRefusal(memory, needed, "tokenizing the prediction"));
+    if (!encoded)
+      return std::unexpected(api::Error{.status = 400,
+                                        .type = "invalid_request_error",
+                                        .message = encoded.error(),
+                                        .param = "prediction",
+                                        .code = "prediction_encoding"});
+    encoded->charge.Reset();
+    auto held = api::PromptTokens::Hold(std::move(encoded->tokens), memory);
+    if (!held) return std::unexpected(held.error());
+    result.prediction = std::move(*held);
+    if (request.prefix) request.prefix->prediction = result.prediction;
+  }
   // A vision LLM's images (D-129): validated and bounded from their headers
   // before the rendering, which places each one's rows (its encoder's rows
   // an image) between the encoder's wrap tokens.
@@ -1332,11 +1351,18 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
   // media model's rows hold each item's key (Llm::MediaKey), and a model
   // without a media renderer refuses media at rendering, above. No caller
   // identity enters it: shared prefixes are node-wide (D-055, 2026-11-13).
-  auto held = api::PromptTokens::Hold(std::move(*rendered), memory);
-  if (!held) {
-    return std::unexpected(held.error());
+  // Media fitting or a template's dynamic values can change tokens. Share
+  // only identical renderings, keeping tools and grammar state branch-local.
+  if (request.prefix && request.prefix->tokens && request.prefix->tokens->values() == *rendered) {
+    result.token_storage = request.prefix->tokens;
+  } else {
+    auto held = api::PromptTokens::Hold(std::move(*rendered), memory);
+    if (!held) {
+      return std::unexpected(held.error());
+    }
+    result.token_storage = std::move(*held);
+    if (request.prefix) request.prefix->tokens = result.token_storage;
   }
-  result.token_storage = std::move(*held);
   const auto prompt = static_cast<std::uint32_t>(result.tokens().size());
   std::uint64_t total_media_tokens = 0;
   for (const auto& item : result.validated_media) {

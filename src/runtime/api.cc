@@ -240,6 +240,7 @@ std::expected<void, Error> AppendDocumentParts(std::vector<chat::DocumentPart> p
 std::uint64_t RequestBytes(const ChatRequest& request) {
   // ToolOptions owns its separate prepaid charge across all request copies.
   std::uint64_t bytes = sizeof(ChatRequest) + request.model.capacity();
+  if (request.prediction) bytes += request.prediction->capacity();
   bytes += request.modifiers.bias.capacity() * sizeof(request.modifiers.bias.front());
   bytes += request.messages.capacity() * sizeof(Message);
   for (const Message& m : request.messages) {

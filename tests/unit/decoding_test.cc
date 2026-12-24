@@ -3714,6 +3714,49 @@ TEST(ChainedGreedyDraftTest, AdaptiveEmaRampsBeyondK5AndPausesOnMismatch) {
   EXPECT_EQ(paused.outcomes[0].kept, 1U);
 }
 
+TEST(ChainedGreedyDraftTest, PredictionRealignsAfterInsertion) {
+  const std::array prediction{10, 11, 12, 13, 14, 15};
+  const std::array history{42, 10, 99, 11, 12, 13};
+  const auto result = en::PredictedContinuation(prediction, 1, history, {}, 2, 1024, {}, 3);
+  EXPECT_EQ(result.match_len, 3U);
+  EXPECT_EQ(result.tokens, (std::vector<std::int32_t>{14, 15}));
+  EXPECT_TRUE(en::PredictedContinuation(prediction, 1, history, {}, 2, 1024, {}, 4).tokens.empty());
+}
+
+TEST(ChainedGreedyDraftTest, PredictedContinuationRejectsWrongTokenAndKeepsTargetCorrection) {
+  ChainedHarness h;
+  h.Init(1U, true, 64, 9U);
+  en::DecodingPolicy policy;
+  policy.history_propose = [&](std::uint32_t, std::span<const std::int32_t> history,
+                               std::uint32_t want) {
+    const std::array<std::int32_t, 5> prediction{h.history[0].back(), 101, 102, 999, 104};
+    return en::PredictedContinuation(prediction, 16, history, {}, want, 1024, {}, 1).tokens;
+  };
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    en::Verdict verdict;
+    verdict.keep = 1;
+    verdict.tokens.push_back(101);
+    for (std::size_t i = 1; i < verified.size() && verified[i] == verdict.tokens.back(); ++i) {
+      ++verdict.keep;
+      verdict.tokens.push_back(101 + static_cast<std::int32_t>(i));
+    }
+    return verdict;
+  };
+  auto dec = en::DecodingOrchestrator::Make(
+      *h.runner, *h.composer, {.kind = en::DecodingMode::Kind::kSpeculative, .history_depth = 4},
+      std::move(policy));
+  ASSERT_TRUE(dec) << dec.error();
+  h.Prefill(std::array<std::uint32_t, 1>{16}, *dec, false);
+  const en::DecodeWork work{.slot = 0, .history = h.history[0], .left = 100, .greedy = true};
+  const auto report = dec->Step(std::span(&work, 1));
+  const auto& out = report.outcomes[0];
+  ASSERT_FALSE(out.refusal) << out.refusal->what;
+  EXPECT_EQ(out.proposed, (std::vector<std::int32_t>{101, 102, 999}));
+  EXPECT_EQ(out.tokens, (std::vector<std::int32_t>{101, 102, 103}));
+  EXPECT_EQ(out.kept, 3U);
+}
+
 TEST(ChainedGreedyDraftTest, AdaptiveHistoryRowsLosslessAndGatesOnAcceptance) {
   ChainedHarness hist_h;
   ChainedHarness plain_h;

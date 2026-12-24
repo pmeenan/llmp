@@ -62,6 +62,7 @@
 #ifndef LLMP_ENGINE_DECODING_H_
 #define LLMP_ENGINE_DECODING_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,7 @@
 #include "engine/run_stats.h"
 #include "engine/wave_composer.h"
 #include "execution/draft_schedule.h"
+#include "execution/history_drafts.h"
 
 namespace llmp::engine {
 
@@ -303,6 +305,48 @@ struct HistoryProposal {
   std::size_t match_len = 0;
   execution::ProposalSource source = execution::ProposalSource::kHistoryCopy;
 };
+
+// A predicted continuation starts immediately after the prompt. The
+// history includes the current anchor. Never offer excluded media IDs or
+// IDs outside the target head. Only the target's verdict can commit them.
+inline HistoryProposal PredictedContinuation(
+    std::span<const std::int32_t> prediction, std::size_t prompt,
+    std::span<const std::int32_t> history, std::span<const std::int32_t> drafted, std::size_t want,
+    std::size_t vocab, std::span<const std::int32_t> excluded, std::size_t min_match) {
+  HistoryProposal result;
+  if (history.size() < prompt || want == 0 || prediction.empty()) return result;
+  const auto generated = history.subspan(prompt);
+  const auto position = generated.size() + drafted.size();
+  const auto limit = std::min(position, execution::HistoryIndex::kMaxSuffixMatch);
+  if (limit < min_match || limit == 0) return result;
+  // Prefer the original alignment on ties. After an edit, look for the
+  // longest recent suffix that still has a continuation in the prediction.
+  std::size_t offset = 0;
+  const auto consider = [&](std::size_t end) {
+    std::size_t matched = 0;
+    while (matched < limit && matched < end) {
+      const auto j = position - matched - 1;
+      const auto id = j < generated.size() ? generated[j] : drafted[j - generated.size()];
+      if (prediction[end - matched - 1] != id) break;
+      ++matched;
+    }
+    if (matched > result.match_len) {
+      result.match_len = matched;
+      offset = end;
+    }
+  };
+  if (position < prediction.size()) consider(position);
+  for (std::size_t end = min_match; end < prediction.size() && result.match_len < limit; ++end)
+    consider(end);
+  if (result.match_len < min_match || offset == 0) return {};
+  for (const auto id : prediction.subspan(offset)) {
+    if (result.tokens.size() == want || id < 0 || static_cast<std::size_t>(id) >= vocab ||
+        std::ranges::binary_search(excluded, id))
+      break;
+    result.tokens.push_back(id);
+  }
+  return result;
+}
 
 struct DecodingPolicy {
   // A drafter step's proposals from its segment's own outputs: at most

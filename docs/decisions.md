@@ -39,6 +39,14 @@ one Spark and on two.
 
 ---
 
+## D-154: Chat candidate and prediction accounting (2026-12-24, status: proposed)
+
+M4.1 A3 keeps a single request identity across indexed Chat Completions
+choices. Charge prompt usage once and completion usage per choice. Compare
+predicted IDs against final generated IDs at matching positions regardless
+of verifier availability so switching decoding policies preserves accounting.
+See [the API baseline](client-api-baseline.md#chat-candidates-and-predicted-output-m41-a3).
+
 ## D-153: Separate physical bands from execution placement (2026-12-24, status: proposed)
 
 A single prepared index should describe two contiguous bands of each

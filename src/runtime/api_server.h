@@ -266,6 +266,7 @@ using RememberFits = std::function<void(const std::array<std::uint8_t, 32>& repl
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
 // includers.
 struct Completion {
+  PredictionUsage prediction = {};
   std::uint32_t completion_tokens = 0;   // generated, a stop token included
   std::uint32_t cached_tokens = 0;       // the prompt's tokens the state already held
   std::uint32_t cache_write_tokens = 0;  // prompt tokens newly written to prefix/continuation cache
@@ -1172,7 +1173,7 @@ class Server {
   // (ServerOptions::yield_after).
   bool YieldDueLocked(const Channel& channel, Clock::time_point now) const;
   // With mutex_ held: a parked request whose client read is queued again.
-  void UnparkLocked(const Channel& channel);
+  void UnparkLocked(Channel& channel);
   // After a large request's memory is freed: the C library's free heap
   // back to the system.
   void TrimIfOwed();
@@ -1279,6 +1280,7 @@ class Server {
   // phase): only its streams' progress events say `loading` (M6 P4). Under
   // mutex_.
   std::string loading_model_;
+  void RemoveRunning(const std::shared_ptr<Channel>& channel);
   std::vector<std::shared_ptr<Channel>> running_;  // bounded, driver-owned active requests
   // Requests that yielded their place while their clients do not read:
   // queued again once their clients take their output (Flush), so they are

@@ -240,7 +240,7 @@ TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
   EXPECT_THAT(ErrorOf(WithField(R"("transforms":["middle-out"])")), HasSubstr("[transforms]"));
   EXPECT_THAT(ErrorOf(WithField(R"("transforms":null)")), HasSubstr("[transforms]"));
   EXPECT_THAT(ErrorOf(WithField(R"("plugins":[])")), HasSubstr("[plugins]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("n":2)")), HasSubstr("[n]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("n":17)")), HasSubstr("[n]"));
   // Chat logprobs (T6a-4): honored, in OpenAI's range, never alone.
   EXPECT_THAT(ErrorOf(WithField(R"("top_logprobs":2)")), HasSubstr("[top_logprobs]"));
   EXPECT_THAT(ErrorOf(WithField(R"("logprobs":false,"top_logprobs":2)")),
@@ -3603,7 +3603,15 @@ class FakeBackend final : public api::Backend {
     const std::size_t half = text.size() / 2;
     exchange.Generated();
     const bool go = exchange.Content(text.substr(0, half)) && exchange.Content(text.substr(half));
-    return api::Completion{.completion_tokens = go ? 4U : 3U, .cached_tokens = 2, .stopped = go};
+    api::PredictionUsage counts;
+    if (request.prediction) {
+      const std::vector<std::int32_t> proposed(request.prediction->begin(),
+                                               request.prediction->end());
+      const std::vector<std::int32_t> actual(text.begin(), text.end());
+      counts = api::VerifyPrediction(proposed, actual);
+    }
+    return api::Completion{
+        .prediction = counts, .completion_tokens = go ? 4U : 3U, .cached_tokens = 2, .stopped = go};
   }
 
   // A request that yielded its place continues pouring where it stopped.
@@ -4221,6 +4229,12 @@ class FakeCooperative final : public api::CooperativeBackend {
         request.options.messages.back().content.text().value() == "later") {
       later_after_serial.store(serial_calls != nullptr && serial_calls->load() != 0);
     }
+    if (request.options.candidates > 1) {
+      EXPECT_TRUE(request.options.prefix);
+      EXPECT_EQ(request.options.seed, 42U + request.options.choice);
+      if (!prefix) prefix = request.options.prefix;
+      EXPECT_EQ(prefix, request.options.prefix);
+    }
     auto work = std::make_unique<Job>(*this, request, exchange);
     // With the release machine, a fresh chat is admitted as the node's
     // backend admits it: from its arrival's record when it was tracked.
@@ -4392,6 +4406,7 @@ class FakeCooperative final : public api::CooperativeBackend {
     return {.result = std::move(result), .references_retired = true};
   }
 
+  std::shared_ptr<api::CandidatePrefix> prefix;
   std::atomic<unsigned> started{0}, advances{0}, peak{0}, polls{0}, live{0};
   std::atomic<unsigned> paused_units{0}, paused_skips{0}, yielded{0}, resumed{0};
   std::atomic<unsigned> first_resume_serial_calls{0};
@@ -4850,6 +4865,152 @@ TEST_F(ServerTest, ResponsesToolImageRequiresVision) {
   EXPECT_THAT(raw, HasSubstr("unsupported_content_type"));
 }
 
+TEST_F(ServerTest, PredictionUsageAndValidation) {
+  for (auto field : {R"(,"n":0)", R"(,"n":17)", R"(,"n":1.5)",
+                     R"(,"prediction":{"type":"audio","content":"bad"})",
+                     R"(,"prediction":{"type":"content","content":[{"type":"image","url":"bad"}]})",
+                     R"(,"prediction":{"type":"content","content":[{"type":"text"}]})",
+                     R"(,"prediction":{"type":"content","content":12})"}) {
+    EXPECT_THAT(Exchange(Post(Chat("abcd", field))), StartsWith("HTTP/1.1 400 ")) << field;
+  }
+  auto response = Exchange(Post(Chat(
+      "abcd",
+      R"(,"prediction":{"type":"content","content":[{"type":"text","text":"ab"},{"type":"text","text":"Xd!"}]})")));
+  auto doc = json::Parse(BodyOf(response));
+  ASSERT_TRUE(doc) << response;
+  auto root = doc->root();
+  EXPECT_EQ(In(In(root, {"choices"}).at(0), {"message", "content"}).string(), "abcd");
+  auto usage = In(root, {"usage", "completion_tokens_details"});
+  EXPECT_EQ(In(usage, {"accepted_prediction_tokens"}).int64(), 3);
+  EXPECT_EQ(In(usage, {"rejected_prediction_tokens"}).int64(), 2);
+  response = Exchange(Post(Chat(
+      "abcd",
+      R"(,"stream":true,"stream_options":{"include_usage":true},"prediction":{"type":"content","content":"abcd"})")));
+  EXPECT_THAT(response, HasSubstr(R"("accepted_prediction_tokens":4)"));
+  EXPECT_THAT(response, HasSubstr(R"("rejected_prediction_tokens":0)"));
+}
+TEST_F(ServerTest, CandidateChoices) {
+  for (int n : {2, 3}) {
+    auto response = Exchange(Post(Chat(
+        "abcd", std::format(R"(,"n":{},"prediction":{{"type":"content","content":"ab"}})", n))));
+    auto doc = json::Parse(BodyOf(response));
+    ASSERT_TRUE(doc) << response;
+    auto root = doc->root();
+    const auto choices = In(root, {"choices"});
+    ASSERT_EQ(choices.size(), static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i)
+      EXPECT_EQ(In(choices.at(static_cast<std::size_t>(i)), {"index"}).int64(), i);
+    EXPECT_EQ(In(root, {"usage", "prompt_tokens"}).int64(), 10);
+    EXPECT_EQ(In(root, {"usage", "completion_tokens"}).int64(), 4 * n);
+    EXPECT_EQ(
+        In(root, {"usage", "completion_tokens_details", "accepted_prediction_tokens"}).int64(),
+        2 * n);
+  }
+}
+TEST_F(ServerTest, CandidateCohortStreams) {
+  for (int n : {2, 3}) {
+    StartCooperative();
+    auto response = Exchange(Post(Chat(
+        "abcd",
+        std::format(
+            R"(,"n":{},"temperature":1,"seed":42,"stream":true,"stream_options":{{"include_usage":true}})",
+            n))));
+    EXPECT_EQ(cooperative_->peak.load(), static_cast<unsigned>(n)) << response;
+    for (int i = 0; i < n; ++i)
+      EXPECT_THAT(response, HasSubstr(std::format(R"("index":{},"delta":)", i)));
+    EXPECT_THAT(response, HasSubstr(std::format(R"("completion_tokens":{})", 4 * n)));
+    EXPECT_THAT(response, HasSubstr("[DONE]"));
+    EXPECT_EQ(response.find("[DONE]"), response.rfind("[DONE]"));
+  }
+}
+TEST_F(ServerTest, AdmittedCandidatesShareTheQueueDeadline) {
+  api::ServerOptions options;
+  options.queue_wait = std::chrono::milliseconds(100);
+  StartCooperative(options);
+  cooperative_->capacity.store(1);
+  const auto response = Exchange(Post(Chat("long", R"(,"n":2,"seed":42,"max_tokens":30)")));
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200 "));
+  EXPECT_THAT(response, HasSubstr(R"("index":1)"));
+  EXPECT_GT(cooperative_->capacity_deferrals.load(), 0U);
+}
+
+TEST_F(ServerTest, PausedCandidatesResumeOrDisconnectTogether) {
+  for (bool disconnect : {false, true}) {
+    api::ServerOptions options;
+    options.metrics = &metrics_;
+    options.intake.stream_buffer = std::size_t{64} << 10U;
+    options.yield_after = std::chrono::milliseconds(100);
+    StartCooperative(options);
+    cooperative_->capacity.store(2);
+    const int slow = Open(4096);
+    ASSERT_TRUE(llmp::runtime::http::WriteAll(
+        slow, Post(Chat("pour", R"(,"n":2,"seed":42,"stream":true,"max_tokens":400)"))));
+    ASSERT_TRUE(WaitFor([&] { return cooperative_->paused_units.load() != 0; }));
+    EXPECT_THAT(Exchange(Post(Chat("short"))), StartsWith("HTTP/1.1 200 "));
+    ASSERT_EQ(cooperative_->yielded.load(), 2U);
+    const auto waiting = [&](int count) {
+      return Exchange("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          .contains(std::format(R"(vllm:num_requests_waiting{{model_name="alpha"}} {}.0)", count));
+    };
+    ASSERT_TRUE(WaitFor([&] { return waiting(2); }));
+    if (!disconnect) {
+      std::string streamed;
+      ReadUntil(slow, streamed, "data: [DONE]\n\n");
+      EXPECT_THAT(streamed, HasSubstr("data: [DONE]"));
+      EXPECT_EQ(ContentBytes(streamed), std::size_t{2} * 400 * 8192);
+    }
+    (void)::close(slow);
+    ASSERT_TRUE(WaitFor([&] { return waiting(0); }));
+  }
+}
+
+TEST(ApiJson, AgentPresets) {
+  std::vector<api::ModelInfo> models = {{.name = "one",
+                                         .chat = true,
+                                         .context = 8192,
+                                         .render_bytes = 0,
+                                         .display_name = {},
+                                         .description = {},
+                                         .vision = true,
+                                         .thinking = true},
+                                        {.name = "embed",
+                                         .chat = false,
+                                         .context = 512,
+                                         .render_bytes = 0,
+                                         .display_name = {},
+                                         .description = {},
+                                         .embedding = true}};
+  for (auto client : {"pi", "hermes"}) {
+    auto result = api::ClientConfigJson(client, "http://localhost:8080", models, true);
+    ASSERT_TRUE(result);
+    auto doc = json::Parse(*result);
+    ASSERT_TRUE(doc) << *result;
+    auto config = In(doc->root(), {"config"});
+    if (std::string_view(client) == "pi") {
+      EXPECT_EQ(In(doc->root(), {"config_path"}).string(), "~/.pi/agent/models.json");
+      auto provider = In(config, {"providers", "llmp"});
+      EXPECT_EQ(In(provider, {"apiKey"}).string(), "$LLMP_API_KEY");
+      EXPECT_EQ(In(provider, {"baseUrl"}).string(), "http://localhost:8080/v1");
+      auto entries = In(provider, {"models"});
+      ASSERT_EQ(entries.size(), 1U);
+      auto model = entries.at(0);
+      EXPECT_EQ(In(model, {"id"}).string(), "one");
+      EXPECT_EQ(In(model, {"contextWindow"}).int64(), 8192);
+      EXPECT_EQ(In(model, {"input"}).at(1).string(), "image");
+      EXPECT_TRUE(In(model, {"reasoning"}).boolean());
+      EXPECT_FALSE(In(model, {"compat", "supportsStore"}).boolean());
+    } else {
+      EXPECT_EQ(In(doc->root(), {"config_path"}).string(), "~/.hermes/config.yaml");
+      EXPECT_EQ(In(config, {"model", "key_env"}).string(), "LLMP_API_KEY");
+      EXPECT_EQ(In(config, {"model", "default"}).string(), "one");
+      EXPECT_EQ(In(config, {"model", "context_length"}).int64(), 8192);
+      EXPECT_EQ(In(config, {"model", "base_url"}).string(), "http://localhost:8080/v1");
+      EXPECT_EQ(In(config, {"auxiliary", "vision", "model"}).string(), "one");
+      EXPECT_EQ(In(config, {"embeddings", "openai", "model"}).string(), "embed");
+      EXPECT_FALSE(config.find("rerank"));
+    }
+  }
+}
 TEST_F(ServerTest, AnswersAChatCompletion) {
   const std::string response = Exchange(Post(Chat("Hello world")));
   EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
@@ -5687,7 +5848,7 @@ TEST_F(ServerTest, KeepsAConnectionAlive) {
   EXPECT_TRUE(stream.ends_with("data: [DONE]\n\n")) << stream;
   EXPECT_THAT(send("GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\n\r\n"),
               AllOf(StartsWith("HTTP/1.1 404 "), HasSubstr("Connection: keep-alive")));
-  EXPECT_THAT(send(Post(Chat("x", R"(,"n":3)"))), StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(send(Post(Chat("x", R"(,"n":17)"))), StartsWith("HTTP/1.1 400 "));
   EXPECT_THAT(send("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"),
               StartsWith("HTTP/1.1 200 "));
   EXPECT_THAT(send(Post(Chat("Three"))), HasSubstr("Three"));
@@ -12929,9 +13090,9 @@ TEST_F(ServerTest, FrontDoorWellKnownSkillConfigControlAndAdminDelete) {
     EXPECT_EQ(md.find(adm_secret), std::string::npos);
   }
 
-  // 4. /llmp/v1/client-config?client=<name> for all 9 clients (never leak secrets)
+  // 4. /llmp/v1/client-config?client=<name> for all clients (never leak secrets)
   for (const std::string_view client : {"opencode", "claude-code", "codex", "gemini", "antigravity",
-                                        "cursor", "openai", "ollama", "env"}) {
+                                        "cursor", "openai", "ollama", "env", "pi", "hermes"}) {
     const std::string resp = get(std::format("/llmp/v1/client-config?client={}", client), inf_hdr);
     EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n")) << client;
     EXPECT_EQ(resp.find(inf_secret), std::string::npos) << client;

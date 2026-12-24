@@ -37,6 +37,8 @@ struct StreamIdentity {
   std::int64_t created = 0;
   std::string_view principal_scope = {};
   std::string_view session_id = {};
+  std::uint32_t choice = 0;
+  bool last_choice = true;
 };
 
 class StreamEncoder {

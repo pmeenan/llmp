@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds Chat Completions text predictions with token usage,
+indexed multi-choice responses and streams, and Pi and Hermes client presets.
+
+
 Inference v1 adds generated-token penalties, logit bias, typical and DRY
 sampling, and regex, choice and GBNF constraints to Chat Completions and Responses.
 

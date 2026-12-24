@@ -508,7 +508,24 @@ struct Server::Channel {
   // D-148): the `llmp-continuation` header of every head sent after it.
   std::string continuation;
   std::int64_t created = 0;
-  bool stream = false;    // SSE
+  bool stream = false;  // SSE
+  struct Candidates {
+    std::vector<StreamEncoder> encoders;
+    std::vector<std::string> choices;
+    std::vector<MemoryCharge> charges;
+    std::uint32_t selected = 0;
+    std::uint32_t finished = 0;
+    bool started = false;  // First dispatch ends the queue deadline for every sibling.
+    Usage total{};
+  };
+  std::unique_ptr<Candidates> candidates;
+  void SelectChoice(std::uint32_t index) {
+    if (!candidates || candidates->selected == index) return;
+    auto& group = *candidates;
+    std::swap(encoder, group.encoders[group.selected]);
+    std::swap(encoder, group.encoders[index]);
+    group.selected = index;
+  }
   StreamEncoder encoder;  // selected by the route before admission
   std::optional<Error> encoding_error;
   bool http10 = false;
@@ -594,7 +611,9 @@ struct Server::Channel {
             .model = model,
             .created = created,
             .principal_scope = principal_scope,
-            .session_id = session_id};
+            .session_id = session_id,
+            .choice = candidates ? candidates->selected : 0,
+            .last_choice = !candidates || candidates->finished == candidates->encoders.size()};
   }
   StreamEncoder::Sink sink() {
     return [this](std::string_view event) { PutBody(event); };
@@ -635,7 +654,7 @@ struct Server::Channel {
       }();
       Encoded(encoder.End(identity(), stop, usage, include_usage, sink(), stop_sequence));
     }
-    if (!ended) {
+    if (!ended && identity().last_choice) {
       PutEnd();
     }
   }

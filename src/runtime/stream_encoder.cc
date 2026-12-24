@@ -130,7 +130,10 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
     return {};
   }
   if (route_ == StreamRoute::kChatCompletions) {
-    Event({}, ChunkJson(identity.id, identity.created, identity.model, Delta::kRole, {}), sink);
+    Event({},
+          ChunkJson(identity.id, identity.created, identity.model, Delta::kRole, {}, Finish::kStop,
+                    {}, identity.choice),
+          sink);
   } else if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kGemini ||
              route_ == StreamRoute::kInfill) {
     // Gemini, /v1/completions, and /infill emit no empty role chunk on start.
@@ -412,7 +415,7 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
       Event({},
             ChunkJson(identity.id, identity.created, identity.model,
                       kind == StreamText::kContent ? Delta::kContent : Delta::kReasoning, text,
-                      Finish::kStop, scores),
+                      Finish::kStop, scores, identity.choice),
             sink);
     }
     return {};
@@ -576,9 +579,10 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
 
 std::string StreamEncoder::ToolDelta(const StreamIdentity& identity, std::string_view delta) const {
   return std::format(R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
-                     R"("choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":{},{}}}]}},)"
+                     R"("choices":[{{"index":{},"delta":{{"tool_calls":[{{"index":{},{}}}]}},)"
                      R"("logprobs":null,"finish_reason":null}}]}})",
-                     Quote(identity.id), identity.created, Quote(identity.model), index_, delta);
+                     Quote(identity.id), identity.created, Quote(identity.model), identity.choice,
+                     index_, delta);
 }
 
 StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, std::string_view id,
@@ -774,19 +778,21 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
       // `llmp` object rides it as it rides every other finish chunk.
       std::string finish = std::format(
           R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
-          R"("choices":[{{"index":0,"delta":{{}},"logprobs":null,"finish_reason":"tool_calls"}}]}})",
-          Quote(identity.id), identity.created, Quote(identity.model));
+          R"("choices":[{{"index":{},"delta":{{}},"logprobs":null,"finish_reason":"tool_calls"}}]}})",
+          Quote(identity.id), identity.created, Quote(identity.model), identity.choice);
       AppendLlmp(finish, usage.llmp);
       Event({}, finish, sink);
     } else {
       std::string finish = ChunkJson(
           identity.id, identity.created, identity.model, Delta::kFinish, {},
           (stop == StreamStop::kStop || stop == StreamStop::kStopSequence) ? Finish::kStop
-                                                                           : Finish::kLength);
+                                                                           : Finish::kLength,
+          {}, identity.choice);
       // The `llmp` object rides the finish chunk (P3a-3c's image fit).
       AppendLlmp(finish, usage.llmp);
       Event({}, finish, sink);
     }
+    if (!identity.last_choice) return {};
     if (include_usage) {
       Event({}, UsageChunkJson(identity.id, identity.created, identity.model, usage), sink);
     }

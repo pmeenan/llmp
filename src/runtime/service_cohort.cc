@@ -284,6 +284,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // Its lookup before any unit can change a branch's state (D-055: a
   // queued request pinned nothing), or a resumption's record from its one
   // admission; every later refusal drops it.
+  frame->branch.SetPrediction(frame->rendered.PredictionTokens(), frame->rendered.tokens().size());
   AdmitRetention(*frame, resume, request.arrival);
   if (resume != nullptr) {
     // Its state rebuilt to the history it yielded at (restored, reused or
@@ -1634,6 +1635,7 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
   const std::uint32_t cache_write =
       (frame.literal == nullptr && prompt_len > final_cached) ? (prompt_len - final_cached) : 0;
   api::Completion result{
+      .prediction = frame.rendered.PredictionCounts(frame.generation.tokens),
       .completion_tokens = static_cast<std::uint32_t>(frame.generation.tokens.size()),
       .cached_tokens = final_cached,
       .cache_write_tokens = cache_write,

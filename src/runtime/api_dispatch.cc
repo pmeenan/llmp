@@ -258,7 +258,7 @@ void Server::ProcessPendingCloses() {
 }
 
 std::expected<std::string, Error> Server::AskNode(std::string_view query, std::string_view body,
-                                                   std::string_view principal_scope) {
+                                                  std::string_view principal_scope) {
   auto answer = std::make_shared<NodeAnswer>();
   answer->mutation = query == "priority" || query == "memory" || query == "warm" ||
                      query == "unload" ||
@@ -410,7 +410,7 @@ void Server::Respond(Pending& pending, int status, std::string_view content_type
   {
     const std::scoped_lock lock(mutex_);
     blocked_ = false;
-    std::erase(running_, pending.channel);
+    RemoveRunning(pending.channel);
     channel.PutHead(status, content_type, body.size());
     channel.body = std::move(body);
     channel.response = std::move(resp_charge);
@@ -433,7 +433,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     if (dispatching_ > 0) {
       --dispatching_;
     }
-    gone = channel.gone;
+    gone = channel.gone || channel.ended;
     if (!gone) {
       running_.push_back(pending.channel);
       // Whatever is queued now waits for this request alone: a paused
@@ -868,7 +868,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       {
         const std::scoped_lock lock(mutex_);
         blocked_ = false;
-        std::erase(running_, pending.channel);
+        RemoveRunning(pending.channel);
       }
       Log(std::format("request {}: video job was deleted or expired before start",
                       pending.video_job_id));
@@ -880,7 +880,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       {
         const std::scoped_lock lock(mutex_);
         blocked_ = false;
-        std::erase(running_, pending.channel);
+        RemoveRunning(pending.channel);
       }
       Log(std::format("request {}: video job was deleted before execution", pending.video_job_id));
       Progress(Phase::kIdle, 0);
@@ -892,7 +892,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     {
       const std::scoped_lock lock(mutex_);
       blocked_ = false;
-      std::erase(running_, pending.channel);
+      RemoveRunning(pending.channel);
     }
     const std::size_t video_bytes = result.has_value() ? result->size() : 0;
     // The request is done with: dropping it here lets its charge fund the
@@ -1198,7 +1198,7 @@ void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> 
   std::string line;
   {
     const std::scoped_lock lock(mutex_);
-    std::erase(running_, pending.channel);
+    RemoveRunning(pending.channel);
     recovered = BeatLocked(Phase::kFinishing, 0);
     Channel& channel = *pending.channel;
     if (channel.gone || channel.stalled) {
@@ -1263,20 +1263,19 @@ void Server::PublishMetrics() {
   m.Publish();
 }
 
-void Server::UnparkLocked(const Channel& channel) {
-  if (!channel.parked) {
-    return;
+void Server::UnparkLocked(Channel& channel) {
+  if (!channel.parked) return;
+  for (auto it = parked_.begin(); it != parked_.end();) {
+    if (it->channel.get() != &channel) {
+      ++it;
+      continue;
+    }
+    queue_.push_back(std::move(*it));
+    it = parked_.erase(it);
+    ++enqueued_;
   }
-  const auto at =
-      std::ranges::find_if(parked_, [&](const Pending& p) { return p.channel.get() == &channel; });
-  if (at == parked_.end()) {
-    return;
-  }
-  at->channel->parked = false;
-  at->channel->queued = true;
-  queue_.push_back(std::move(*at));
-  parked_.erase(at);
-  ++enqueued_;
+  channel.parked = false;
+  channel.queued = true;
   ready_.Signal();
 }
 
@@ -1325,6 +1324,11 @@ bool Server::AwaitReaders(const std::function<bool()>& paused, int wake_fd,
   return !stopped;
 }
 
+// Each choice adds one active entry for its shared connection.
+void Server::RemoveRunning(const std::shared_ptr<Channel>& channel) {
+  if (auto it = std::ranges::find(running_, channel); it != running_.end()) running_.erase(it);
+}
+
 void Server::FinishResponse(Pending& pending, Stream& stream,
                             const std::expected<Completion, Error>& result,
                             Clock::time_point started) {
@@ -1335,7 +1339,7 @@ void Server::FinishResponse(Pending& pending, Stream& stream,
   {
     const std::scoped_lock lock(mutex_);
     stalled = channel.stalled;
-    std::erase(running_, pending.channel);
+    RemoveRunning(pending.channel);
     // The backend returned: progress, and what follows the response.
     recovered = BeatLocked(Phase::kFinishing, 0);
   }
@@ -1493,7 +1497,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       if (dispatching_ > 0) {
         --dispatching_;
       }
-      gone = frame->pending.channel->gone;
+      gone = frame->pending.channel->gone || frame->pending.channel->ended;
       if (!gone) {
         running_.push_back(frame->pending.channel);
       }
@@ -1519,7 +1523,7 @@ std::expected<void, std::string> Server::ServeCooperative(
     if (!*created) {
       const std::scoped_lock lock(mutex_);
       ++dispatching_;
-      std::erase(running_, frame->pending.channel);
+      RemoveRunning(frame->pending.channel);
       return false;
     }
     frame->pending.breakdown.TakenUp(frame->pending.channel->queued_at, taken);
@@ -1567,7 +1571,7 @@ std::expected<void, std::string> Server::ServeCooperative(
           frame->pending.resume = std::move(retired.result->yielded);
           {
             const std::scoped_lock lock(mutex_);
-            std::erase(running_, frame->pending.channel);
+            RemoveRunning(frame->pending.channel);
             frame->pending.channel->queued = true;
             suspended_.push_back(frame->pending.channel.get());
           }
@@ -1666,6 +1670,7 @@ std::expected<void, std::string> Server::ServeCooperative(
     std::optional<Clock::time_point> coalesce_deadline;
     for (;;) {
       std::optional<Pending> pending;
+      bool first_candidate = false;
       {
         std::unique_lock lock(mutex_);
         if (stopping_) {
@@ -1712,6 +1717,10 @@ std::expected<void, std::string> Server::ServeCooperative(
         pending.emplace(std::move(queue_.front()));
         queue_.pop_front();
         pending->channel->queued = false;
+        // Protect siblings while Start runs outside the lock. A deferral
+        // without any prior admission restores the original deadline.
+        if (auto& group = pending->channel->candidates)
+          first_candidate = !std::exchange(group->started, true);
         ++dispatching_;
       }
       ++attempts;
@@ -1724,6 +1733,8 @@ std::expected<void, std::string> Server::ServeCooperative(
         if (dispatching_ > 0) {
           --dispatching_;
         }
+        if (first_candidate) frame->pending.channel->candidates->started = false;
+        if (frame->pending.channel->gone || frame->pending.channel->ended) continue;
         frame->pending.channel->queued = true;
         queue_.push_front(std::move(frame->pending));
         policy.Deferred();
@@ -1875,6 +1886,7 @@ std::expected<void, std::string> Server::ServeCooperative(
         const auto at = queue_.begin() + static_cast<std::ptrdiff_t>(*seen.other);
         replacement.emplace(std::move(*at));
         replacement->channel->queued = false;
+        if (auto& group = replacement->channel->candidates) group->started = true;
         queue_.erase(at);
         ++dispatching_;
       }
@@ -2010,6 +2022,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         }
         next.emplace(std::move(queue_.front()));
         next->channel->queued = false;
+        if (auto& group = next->channel->candidates) group->started = true;
         queue_.pop_front();
         ++dispatching_;
       }

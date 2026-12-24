@@ -333,6 +333,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   // made, or a resumption's parked one; its handle goes out with its
   // admission. Every return that neither retires nor parks it drops it.
   Llm::Branch& branch = l.default_branch();
+  branch.SetPrediction(rendered.PredictionTokens(), prompt);
   const bool output_only = max_tokens == 0 || (resume != nullptr && resume->generation.stopped);
   struct Retained {
     Retained(NodeBackend& owner, Llm& model, Llm::Branch& branch)
@@ -634,7 +635,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   retire(!hung && output.done() && (!continues || exchange.Stopped()), nullptr);
   const std::uint32_t final_cached = resume != nullptr ? resume->reused : reused;
   const std::uint32_t cache_write = prompt > final_cached ? prompt - final_cached : 0;
-  return api::Completion{.completion_tokens = static_cast<std::uint32_t>(generation.tokens.size()),
+  return api::Completion{.prediction = rendered.PredictionCounts(generation.tokens),
+                         .completion_tokens = static_cast<std::uint32_t>(generation.tokens.size()),
                          .cached_tokens = final_cached,
                          .cache_write_tokens = cache_write,
                          .stopped = generation.stopped,

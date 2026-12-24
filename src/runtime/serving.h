@@ -749,6 +749,11 @@ class Llm : public Served {
     Branch& operator=(Branch&&) = delete;
     ~Branch();
 
+    void SetPrediction(const std::shared_ptr<const std::vector<std::int32_t>>& tokens,
+                       std::size_t prompt) {
+      prediction_ = tokens;
+      prediction_start_ = prompt;
+    }
     const Llm& model() const { return model_; }
     const std::vector<std::int32_t>& history() const { return history_; }
     bool HasRetainedState() const { return !history_.empty(); }
@@ -942,6 +947,8 @@ class Llm : public Served {
     // spill, checkpoint or kept record; dropped wherever the history is
     // released or replaced (Llm::DropHistoryIndex), and charged to the token
     // pool beside the history.
+    std::weak_ptr<const std::vector<std::int32_t>> prediction_;
+    std::size_t prediction_start_ = 0;
     execution::HistoryIndex history_index_;
     MemoryCharge history_index_charge_;
     // A possibly run failed step invalidates this branch until native clear.
@@ -1510,7 +1517,8 @@ class Llm : public Served {
   // refusal, *needed gives the complete working+output requirement.
   std::expected<EncodedText, std::string> EncodeText(std::string_view text,
                                                      RequestMemory* memory = nullptr,
-                                                     std::uint64_t* needed = nullptr) const;
+                                                     std::uint64_t* needed = nullptr,
+                                                     bool add_special = true) const;
   // A conversation of `messages` messages holding `message_bytes` renders
   // to at most min(render_bytes(), 4 × message_bytes + kRenderBytesPerMessage
   // × messages + 1 MiB); an interpreted rendering's values hold at most
