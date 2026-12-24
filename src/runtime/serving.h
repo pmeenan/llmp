@@ -572,6 +572,7 @@ struct GenerateOptions {
   std::optional<execution::SamplingParams> sampling;
   std::uint64_t seed = 0;
   std::shared_ptr<chat::ToolSampling> tool_sampling = nullptr;
+  const execution::SamplingModifiers* modifiers = nullptr;  // paid request owner
   std::shared_ptr<GrammarConstraint> grammar_constraint = nullptr;
   // Called with each step's new tokens (the first call with the token from
   // the prefill's logits), a stop token left out; returning false ends
@@ -1019,7 +1020,9 @@ class Llm : public Served {
     std::vector<engine::LiveState::Range> saved_ranges_;
     bool saved_valid_ = false;
     std::optional<execution::SamplingParams> sampling_;
-    chat::ToolSampling* tool_sampling_ = nullptr;      // active session's paid request owner
+    chat::ToolSampling* tool_sampling_ = nullptr;  // active session's paid request owner
+    const execution::SamplingModifiers* modifiers_ = nullptr;
+    bool HostOnly() const { return grammar_constraint_ || modifiers_; }
     GrammarConstraint* grammar_constraint_ = nullptr;  // active session's grammar matcher
     std::vector<float> constrained_logits_;
     std::vector<std::int32_t> lazy_ids_;  // the tokens a lazy top-k choice compacted
@@ -2978,7 +2981,7 @@ class Llm : public Served {
   // even when it proposes nothing, since a wave may promote it to verify its
   // anchor (filled).
   bool FillsVerifyFor(const Branch& branch) const {
-    return speculate_ && history_only_ && slots_ > 1 && branch.grammar_constraint_ == nullptr &&
+    return speculate_ && history_only_ && slots_ > 1 && !branch.HostOnly() &&
            (!sampling(branch) || samples_on_device());
   }
   // Funds `branch`'s history index for `tokens` tokens: `granted` within the

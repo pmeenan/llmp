@@ -2873,11 +2873,10 @@ parts; assistant calls and tool/function results), `max_tokens` or
 `max_completion_tokens` (default: the rest of the context), `temperature`
 (default 1, OpenAI's; 0 is greedy), `top_p`, `top_k` (0 or −1: off),
 `min_p`, `seed` (default: random), `stop` (matched in the answer, not in
-the reasoning), `stream`, `stream_options.include_usage`. Known fields
-that would change the answer are accepted only at their "off" value, and
-otherwise refused with a 400 naming them: `n` 1, `presence_penalty` and
-`frequency_penalty` 0, `repetition_penalty` 1, `response_format` text, `logit_bias`
-empty, `modalities` ["text"], `audio` null, `store` false; OpenRouter's
+the reasoning), `stream`, `stream_options.include_usage`. Chat supports presence,
+frequency and repetition penalties, `logit_bias`, `typical_p`, DRY and
+structured output constraints. Requests require `n` 1, `modalities` ["text"],
+`audio` null and `store` false. OpenRouter's
 `transforms` and `plugins` are refused whatever their value (D-046).
 `logprobs` and `top_logprobs` are honored ([below](#chat-logprobs)).
 Known metadata is ignored: `user`, `safety_identifier`,

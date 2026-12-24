@@ -675,6 +675,145 @@ TEST(ConstrainedOutput, ParsesAllProtocolSpellingsAndRefusesUnsupportedSchemas) 
   EXPECT_EQ(bad_tool.error().code, "unsupported_schema");
 }
 
+TEST(ConstrainedOutput, ResponsesSkipsNullAndReportsFormatConflicts) {
+  for (auto obj : {R"({})", R"({"choice":null})", R"({"choice":null,"regex":"a"})"}) {
+    auto req = api::ParseResponsesRequest(
+        std::format(R"({{"model":"m","input":"x","structured_outputs":{}}})", obj));
+    ASSERT_TRUE(req);
+    EXPECT_EQ(req->structured_output.has_value(), std::string_view(obj).contains("regex"));
+  }
+  for (auto obj :
+       {R"({"type":"regex","regex":"a","choice":["b"]})", R"({"type":"regex","regex":"["})"}) {
+    auto req = api::ParseResponsesRequest(
+        std::format(R"({{"model":"m","input":"x","text":{{"format":{}}}}})", obj));
+    ASSERT_FALSE(req);
+    EXPECT_EQ(req.error().status, 400);
+    EXPECT_EQ(req.error().param, "text.format");
+  }
+}
+
+TEST(ConstrainedOutput, BoundedCompilationAndRegexStepping) {
+  using Clock = std::chrono::steady_clock;
+  grammar::RawVocabularySpec vspec;
+  vspec.tokens = {"<eos>", "a", "b", ".", "1", " "};
+  vspec.stop_token_ids = {0};
+  auto vocab = grammar::VocabularyAdapter::FromRaw(vspec);
+  ASSERT_TRUE(vocab);
+  std::string optionals;
+  for (int i = 0; i < 400; ++i) optionals += "a?";
+  for (std::string pattern : {optionals, std::string(R"((\w+\s?)+\.)"), std::string(R"([\w.-]+)"),
+                              std::string(R"([\d])"), std::string(R"(\S)"), std::string("(a|)")}) {
+    SCOPED_TRACE(pattern);
+    auto start = Clock::now();
+    auto compiled = SharedGrammarCompiler().Compile(
+        *vocab, {.kind = grammar::GrammarKind::kRegex, .schema_json = pattern});
+    ASSERT_TRUE(compiled) << compiled.error().message;
+    EXPECT_LT(Clock::now() - start, std::chrono::seconds(1));
+    if (pattern != R"((\w+\s?)+\.)") continue;
+    auto constraint = GrammarConstraint::Create(*compiled, {});
+    ASSERT_TRUE(constraint);
+    start = Clock::now();
+    std::vector<float> row(vspec.tokens.size());
+    for (int i = 0; i < 400; ++i) {
+      row.assign(row.size(), 1);
+      ASSERT_TRUE(constraint->MaskLogits(row));
+      ASSERT_TRUE(std::isfinite(row[1]));
+      ASSERT_TRUE(constraint->AcceptToken(1));
+    }
+    ASSERT_TRUE(constraint->AcceptToken(3));
+    ASSERT_TRUE(constraint->AcceptToken(0));
+    EXPECT_LT(Clock::now() - start, std::chrono::seconds(1));
+  }
+}
+
+TEST(ConstrainedOutput, RejectsExpansionBeforeCompilation) {
+  std::string optionals = "root ::= ";
+  for (int i = 0; i < 8192; ++i) optionals += R"("a"? )";
+  std::string chain = "root ::= r1\n";
+  for (int i = 1; i < 254; ++i) chain += std::format("r{} ::= r{}?\n", i, i + 1);
+  chain += R"(r254 ::= "a"?)";
+  for (const auto& source : {optionals, chain, std::string(R"(root ::= ("x"{64}){64})"),
+                             std::string(R"(root ::= [^\x00-\U0010ffff])")}) {
+    std::string body = R"({"model":"m","input":"x","structured_outputs":{"grammar":)";
+    base::json::AppendQuoted(source, body);
+    const auto start = std::chrono::steady_clock::now();
+    auto req = api::ParseResponsesRequest(body + "}}");
+    ASSERT_FALSE(req);
+    EXPECT_EQ(req.error().status, 400);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+  }
+  EXPECT_TRUE(grammar::CheckedEbnf("root ::=\n (\"a\" |\n \"b\"\n )", false));
+}
+
+TEST(ConstrainedOutput, TextLanguagesMaskAndRollback) {
+  grammar::RawVocabularySpec vspec;
+  vspec.tokens = {"<eos>", "a", "b", "c", ".", "1"};
+  vspec.stop_token_ids = {0};
+  auto vocab = grammar::VocabularyAdapter::FromRaw(vspec);
+  ASSERT_TRUE(vocab);
+  for (auto field : {R"("regex":"^a[b-c]{1}$")", R"("choice":["ab","ac","a."])",
+                     R"("grammar":"root ::= \"a\" tail\ntail ::= \"b\" | \"c\"")"}) {
+    auto req = api::ParseChatRequest(std::format(
+        R"({{"model":"m","messages":[{{"role":"user","content":"x"}}],"structured_outputs":{{{}}}}})",
+        field));
+    ASSERT_TRUE(req) << field;
+    auto spec = BuildGrammarSpec(*req);
+    ASSERT_TRUE(spec);
+    auto compiled = SharedGrammarCompiler().CompileAsync(*vocab, *spec).Wait();
+    ASSERT_TRUE(compiled) << compiled.error().message;
+    auto constraint = GrammarConstraint::Create(*compiled, {});
+    ASSERT_TRUE(constraint);
+    std::vector<float> row(vspec.tokens.size(), 1);
+    EXPECT_TRUE(constraint->MaskLogits(row));
+    EXPECT_TRUE(std::isfinite(row[1]));
+    EXPECT_FALSE(std::isfinite(row[2]));
+    ASSERT_TRUE(constraint->AcceptToken(1));
+    row.assign(row.size(), 1);
+    EXPECT_TRUE(constraint->MaskLogits(row));
+    EXPECT_TRUE(std::isfinite(row[2]));
+    EXPECT_FALSE(std::isfinite(row[5]));
+    EXPECT_EQ(std::isfinite(row[4]), std::string_view(field).starts_with("\"choice"));
+    ASSERT_TRUE(constraint->AcceptToken(2));
+    ASSERT_TRUE(constraint->Rollback(1));
+    ASSERT_TRUE(constraint->AcceptToken(3));
+    ASSERT_TRUE(constraint->AcceptToken(0));
+  }
+  auto response = api::ParseResponsesRequest(
+      R"({"model":"m","input":"x","presence_penalty":1,"text":{"format":{"type":"regex","regex":"\\d+"}}})");
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(response->modifiers.active());
+  EXPECT_TRUE(BuildGrammarSpec(*response));
+}
+
+TEST(ConstrainedOutput, RejectsContinuationConflictsAndOversizedLanguages) {
+  auto continuation = api::ParseChatRequest(
+      R"({"model":"m","messages":[{"role":"user","content":"x"},{"role":"assistant","content":"a"}],"structured_outputs":{"regex":"a+"}})");
+  ASSERT_FALSE(continuation);
+  EXPECT_EQ(continuation.error().status, 400);
+  EXPECT_EQ(continuation.error().code, "incompatible_assistant_continuation");
+  auto conflict = api::ParseResponsesRequest(
+      R"({"model":"m","input":"x","structured_outputs":{"choice":["a"]},"text":{"format":{"type":"json_object"}}})");
+  ASSERT_FALSE(conflict);
+  EXPECT_EQ(conflict.error().status, 400);
+  EXPECT_FALSE(grammar::CheckedEbnf(std::string(4097, 'a'), true));
+  EXPECT_FALSE(grammar::CheckedEbnf(std::string(262145, 'a'), false));
+  EXPECT_TRUE(grammar::CheckedEbnf(R"(root ::= "a" root | "")", false));
+}
+
+TEST(ConstrainedOutput, InvalidTextLanguagesFailBeforeCompilation) {
+  for (auto field : {R"("regex":"[")", R"("regex":"[z-a]")", R"("regex":"a{5,2}")",
+                     R"("regex":"*a")", R"("choice":[])", R"("choice":[1])", R"("grammar":"bad")",
+                     R"("grammar":"root ::= missing")", R"("grammar":"root ::= root")",
+                     R"("grammar":"root ::= Token\nToken ::= \"a\"")", R"("grammar":"root ::= (")",
+                     R"("grammar":"root ::= \"x\"","choice":["x"])"}) {
+    auto req = api::ParseChatRequest(std::format(
+        R"({{"model":"m","messages":[{{"role":"user","content":"x"}}],"structured_outputs":{{{}}}}})",
+        field));
+    ASSERT_FALSE(req) << field;
+    EXPECT_EQ(req.error().status, 400);
+  }
+}
+
 TEST(ConstrainedOutput, TriggerSequenceLeavesReasoningFreeThenEnforcesJsonSchema) {
   // Build a small raw vocabulary with ASCII chars + <think>, </think>, <eos>.
   grammar::RawVocabularySpec vspec;

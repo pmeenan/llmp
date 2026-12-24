@@ -8,6 +8,7 @@
 # - Trigger-sequence matcher, compact bitmask buffer, and logit masking
 add_library(llmp_grammar STATIC
   compiler.cc
+  checked_ebnf.cc
   matcher.cc
   schema_validator.cc
   tokenizer_adapter.cc

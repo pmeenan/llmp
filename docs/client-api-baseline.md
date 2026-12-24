@@ -149,6 +149,23 @@ as do templates without an open-turn renderer, including interpreter fallbacks.
 
 ### Chat Completions
 
+Chat Completions and Responses accept `presence_penalty` and `frequency_penalty`
+in [−2, 2], positive `repetition_penalty` (default 1), and `logit_bias` with up
+to 65,536 distinct decimal vocabulary IDs and values in [−100, 100]. Creative
+controls include `typical_p` in (0, 1] and nonnegative `dry_multiplier`
+(defaults 1 and 0). See [sampling](tokenizer.md#sampling) for ordering.
+
+Both routes accept one of `structured_outputs.regex` (full match, 4 KiB),
+`choice` (1–8,192 literal strings), or `grammar` (GBNF with a `root` rule,
+allowing continuation after `::=`, after `|` and within groups). Responses
+also accepts these as `text.format.type` with a same-named value. Both syntaxes
+support character classes, groups, alternation and repetition. Regex supports
+outer anchors and `\d`, `\s`, `\w` and their complements. Unsupported constructs,
+including lookaround, return 400.
+Group and rule depth are bounded at 32. The parser charges up to 1,024
+expanded terms including repetition and rule inlining, except for flat
+literal choices. GBNF allows 256 KiB, 256 rules and 64 variable quantifiers.
+
 Preserve system/developer/user roles, ordered history, tool-call IDs and
 tool-result links. Keep system instructions separate through normalization and
 model-template rendering; include role/template identity in cache matching.

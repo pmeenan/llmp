@@ -260,9 +260,8 @@ TEST_F(LlmRender, RenderChatDiscoversMessagePrefixAndReplyDivergenceUnderMemoryC
   // Compare with options.memory == nullptr baseline.
   std::uint32_t base_stable = 0;
   std::uint32_t base_prefix = 0;
-  auto base_ids =
-      model.RenderChat(conv, &base_stable,
-                       {.max_tokens = model.usable_context(), .prefix_boundary = &base_prefix});
+  auto base_ids = model.RenderChat(
+      conv, &base_stable, {.max_tokens = model.usable_context(), .prefix_boundary = &base_prefix});
   ASSERT_TRUE(base_ids.has_value()) << base_ids.error();
   ASSERT_GT(base_prefix, 0U);
   ASSERT_LT(base_prefix, base_ids->size());
@@ -272,10 +271,9 @@ TEST_F(LlmRender, RenderChatDiscoversMessagePrefixAndReplyDivergenceUnderMemoryC
   rt::RequestMemory ample(std::uint64_t{64} << 20U);
   std::uint32_t mem_stable = 0;
   std::uint32_t mem_prefix = 0;
-  auto mem_ids = model.RenderChat(conv, &mem_stable,
-                                  {.max_tokens = model.usable_context(),
-                                   .memory = &ample,
-                                   .prefix_boundary = &mem_prefix});
+  auto mem_ids = model.RenderChat(
+      conv, &mem_stable,
+      {.max_tokens = model.usable_context(), .memory = &ample, .prefix_boundary = &mem_prefix});
   ASSERT_TRUE(mem_ids.has_value()) << mem_ids.error();
   EXPECT_EQ(*mem_ids, *base_ids);
   EXPECT_EQ(mem_prefix, base_prefix);
@@ -303,10 +301,9 @@ TEST_F(LlmRender, RenderChatDiscoversMessagePrefixAndReplyDivergenceUnderMemoryC
   EXPECT_LT(uo_base_prefix, uo_base_ids->size());
 
   std::uint32_t uo_mem_prefix = 0;
-  auto uo_mem_ids = model.RenderChat(user_only, nullptr,
-                                     {.max_tokens = model.usable_context(),
-                                      .memory = &ample,
-                                      .prefix_boundary = &uo_mem_prefix});
+  auto uo_mem_ids = model.RenderChat(
+      user_only, nullptr,
+      {.max_tokens = model.usable_context(), .memory = &ample, .prefix_boundary = &uo_mem_prefix});
   ASSERT_TRUE(uo_mem_ids.has_value()) << uo_mem_ids.error();
   EXPECT_EQ(*uo_mem_ids, *uo_base_ids);
   EXPECT_EQ(uo_mem_prefix, 0U);
@@ -331,9 +328,8 @@ TEST_F(LlmRender, RenderChatDiscoversMessagePrefixAndReplyDivergenceUnderMemoryC
   ASSERT_LT(base_div_stable, base_div_ids->size());
 
   std::uint32_t mem_div_stable = 0;
-  auto mem_div_ids =
-      model.RenderChat(assistant_end, &mem_div_stable,
-                       {.max_tokens = model.usable_context(), .memory = &ample});
+  auto mem_div_ids = model.RenderChat(assistant_end, &mem_div_stable,
+                                      {.max_tokens = model.usable_context(), .memory = &ample});
   ASSERT_TRUE(mem_div_ids.has_value()) << mem_div_ids.error();
   EXPECT_EQ(*mem_div_ids, *base_div_ids);
   EXPECT_EQ(mem_div_stable, base_div_stable);
@@ -408,6 +404,30 @@ TEST(LlmReclaim, RoomForAsksTheReclaimOnlyForTheShortfall) {
   EXPECT_FALSE(rt::RoomFor(100, 60, reclaim(39)));
   EXPECT_TRUE(rt::RoomFor(100, std::nullopt, reclaim(0)));
   EXPECT_TRUE(rt::RoomFor(0, 0, reclaim(0)));
+}
+
+TEST_F(LlmScores, ModifiersForceHostForGreedyAndSampledSteps) {
+  device_sampling_ = true;
+  StartScores();
+  auto& branch = BranchAt(0);
+  for (bool sampled : {false, true}) {
+    ASSERT_TRUE(branch.Clear());
+    std::vector<float> last;
+    ASSERT_TRUE(branch.Prefill(Prompt(1, 3), last));
+    rt::GenerateOptions options;
+    options.max_tokens = 2;
+    options.stop = false;
+    llmp::execution::SamplingModifiers m{.bias = {{1, 100}}};
+    options.modifiers = &m;
+    if (sampled) options.sampling = llmp::execution::SamplingParams{.temperature = 0.5F};
+    rt::Generation out;
+    auto session = branch.BeginGeneration(last, options, out);
+    ASSERT_TRUE(session);
+    const std::array<rt::Llm::GenerationSession*, 1> one{session->get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(one));
+    ASSERT_TRUE((*session)->Finish());
+    EXPECT_THAT(out.tokens, ElementsAre(1, 1));
+  }
 }
 
 TEST_F(LlmScores, RowFreeGreedyEligibilityAndRequestedScoresUseTheActualDispatch) {
@@ -3370,6 +3390,36 @@ TEST_F(LlmTools, OutputMemoryFollowsAcceptedBatchesAndSurvivesPlainContinuation)
     ASSERT_TRUE(resumed.Finish());
   }
   EXPECT_EQ(memory.used(), 0U);
+}
+
+TEST_F(LlmTools, ModifierOnlyRequestFundsOneLogitRow) {
+  QwenChat();
+  rt::RequestMemory memory(32 * 1024 * 1024);
+  ToolExchange exchange;
+  auto request = rt::api::ParseChatRequest(
+      R"({"model":"m","messages":[{"role":"user","content":"read"}]})", &memory);
+  ASSERT_TRUE(request);
+  auto plain = rt::service_detail::PrepareChat(*llm_, *request, exchange, memory);
+  ASSERT_TRUE(plain);
+  request->modifiers.typical_p = 0.5;
+  auto modified = rt::service_detail::PrepareChat(*llm_, *request, exchange, memory);
+  ASSERT_TRUE(modified);
+  EXPECT_EQ(modified->output_charge->bytes(),
+            plain->output_charge->bytes() + llm_->tokenizer().size() * sizeof(float));
+}
+
+TEST_F(LlmTools, BiasRejectsIdsBeyondSelectedVocabulary) {
+  QwenChat();
+  rt::RequestMemory memory(32 * 1024 * 1024);
+  ToolExchange exchange;
+  auto request = rt::api::ParseChatRequest(R"({"model":"m","logit_bias":{"2147483647":1},
+    "messages":[{"role":"user","content":"read"}]})",
+                                           &memory);
+  ASSERT_TRUE(request);
+  auto prepared = rt::service_detail::PrepareChat(*llm_, *request, exchange, memory);
+  ASSERT_FALSE(prepared);
+  EXPECT_EQ(prepared.error().status, 400);
+  EXPECT_EQ(prepared.error().param, "logit_bias");
 }
 
 TEST_F(LlmTools, OutputGrowthFundsOldAndNewCapacityBeforeReplacingUnreadTokens) {

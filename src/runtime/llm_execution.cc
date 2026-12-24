@@ -1842,7 +1842,7 @@ std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
 // its verify is drawn on the device (SampSpec: a host verdict reads back
 // every row); SampledSpeculation::kPlain decodes every sampled owner plain.
 bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, bool need_logits) {
-  if (branch.grammar_constraint_ != nullptr) return false;
+  if (branch.HostOnly()) return false;
   if (!speculate_ || drafter_pending_) return false;
   if (sampling(branch) && sampled_spec_ == SampledSpeculation::kPlain) return false;
   if (!history_only_) {
@@ -2732,9 +2732,9 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                     (!has_in_place_state || units.size() == 1) && unit.step.left > 1 &&
                     std::uint64_t{unit.step.position} + 2 <= context_ && !unit.step.forced &&
                     !unit.step.need_logits && unit.step.device_top == 0 &&
-                    unit.branch->tool_sampling_ == nullptr &&
-                    unit.branch->grammar_constraint_ == nullptr && !PaddedHead() &&
-                    unit.branch->rotary_.empty() && !speculative_ && vocab_bound != 0;
+                    unit.branch->tool_sampling_ == nullptr && !unit.branch->HostOnly() &&
+                    !PaddedHead() && unit.branch->rotary_.empty() && !speculative_ &&
+                    vocab_bound != 0;
     if (can_pipe && unit.session->options_.stop) {
       unit_stops[i].reserve(stops_.size() + unit.session->options_.extra_stops.size());
       for (const std::int32_t tok : stops_) unit_stops[i].push_back(tok);
@@ -3211,12 +3211,12 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
   // something (SpeculatesFrom). In a wave of both kinds the others verify
   // their anchor alone beside the proposing ones, as a drafter model's unit
   // with no room for a draft does: one wave, not a plain one and a verify.
-  // Grammar-constrained units always decode via plain 1-token host-logit steps
+  // Host-only units always decode via plain 1-token host-logit steps
   // (never speculative verify); when mixed with speculative peers in a cohort,
   // split them off to RunPlain so neither path blocks or faults the other.
   if (std::ranges::any_of(prepared, [](const auto& unit) { return unit.step.speculative; }) &&
       std::ranges::any_of(prepared, [](const auto& unit) {
-        return unit.branch != nullptr && unit.branch->grammar_constraint_ != nullptr;
+        return unit.branch != nullptr && unit.branch->HostOnly();
       })) {
     std::array<PreparedGeneration, kMaxBranches> grammar_units{};
     std::array<PreparedGeneration, kMaxBranches> ordinary{};
@@ -3225,7 +3225,7 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     std::size_t ng = 0;
     std::size_t no = 0;
     for (std::size_t i = 0; i < prepared.size(); ++i) {
-      if (prepared[i].branch != nullptr && prepared[i].branch->grammar_constraint_ != nullptr) {
+      if (prepared[i].branch != nullptr && prepared[i].branch->HostOnly()) {
         gi[ng] = i;
         grammar_units[ng++] = std::move(prepared[i]);
       } else {

@@ -307,8 +307,8 @@ Kept Distribution(std::span<const float> logits, const SamplingParams& p, const 
     // select the exact same nucleus prefix and every kept weight strictly
     // exceeds `tail_cap`, return directly; otherwise fall back to the full scan.
     constexpr double kPrefilterNats = 24.0;
-    const float x_cut = static_cast<float>(
-        static_cast<double>(scan.max) - (kPrefilterNats * static_cast<double>(p.temperature)));
+    const float x_cut = static_cast<float>(static_cast<double>(scan.max) -
+                                           (kPrefilterNats * static_cast<double>(p.temperature)));
     const std::size_t sparse_cap = std::max<std::size_t>(1024U, logits.size() / 8U);
     const double p_d = static_cast<double>(p.top_p);
     const double floor_d = static_cast<double>(floor);
@@ -340,9 +340,8 @@ Kept Distribution(std::span<const float> logits, const SamplingParams& p, const 
     }
     if (!overflowed && !scratch.empty()) {
       const double tail_cap =
-          tail_count == 0U
-              ? 0.0
-              : std::min(1.0, static_cast<double>(weight(tail_max_x)) * (1.0 + 1e-5));
+          tail_count == 0U ? 0.0
+                           : std::min(1.0, static_cast<double>(weight(tail_max_x)) * (1.0 + 1e-5));
       const double real_tail_max =
           ((tail_cap >= floor_d) ? (static_cast<double>(tail_count) * tail_cap) : 0.0) +
           (static_cast<double>(tail_count) * 0x1.0p-52 * prefix_total) + (1e-12 * prefix_total);
@@ -376,10 +375,10 @@ Kept Distribution(std::span<const float> logits, const SamplingParams& p, const 
             }
           }
           const auto end = scratch.begin() + static_cast<std::ptrdiff_t>(count);
-          const auto boundary = std::partition(scratch.begin(), end, [last_hi](
-                                                                       const SamplingCandidate& c) {
-            return Bucket(static_cast<float>(c.value)) < last_hi;
-          });
+          const auto boundary =
+              std::partition(scratch.begin(), end, [last_hi](const SamplingCandidate& c) {
+                return Bucket(static_cast<float>(c.value)) < last_hi;
+              });
           double base_kept = 0.0;
           bool strictly_above_tail = true;
           for (auto it = scratch.begin(); it != boundary; ++it) {
@@ -495,6 +494,65 @@ std::int32_t Draw(const std::vector<SamplingCandidate>& scratch, Kept kept, doub
 
 }  // namespace
 
+void ModifyLogits(std::span<float> logits, const SamplingModifiers& m,
+                  std::span<const std::int32_t> generated,
+                  std::vector<SamplingCandidate>& scratch) {
+  if (!generated.empty() && (m.presence_penalty != 0 || m.frequency_penalty != 0 ||
+                             m.repetition_penalty != 1 || m.dry_multiplier > 0)) {
+    // Reuse paid candidate storage for occurrence counts and longest repeated suffixes.
+    scratch.assign(logits.size(), {0, 0});
+    for (auto id : generated) {
+      if (id >= 0 && std::cmp_less(id, logits.size()))
+        ++scratch[static_cast<std::size_t>(id)].value;
+    }
+    if (m.dry_multiplier > 0) {
+      auto window = generated;
+      if (m.dry_penalty_last_n && window.size() > m.dry_penalty_last_n)
+        window = window.last(m.dry_penalty_last_n);
+      // Z lengths on the reversed window give all overlap lengths in one
+      // pass. Use the second half of the sampler's 2*vocabulary scratch as
+      // a bounded cache. Beyond it, recompute uncached matches exactly.
+      const auto size = window.size();
+      const auto cache = std::min(size, logits.size());
+      scratch.resize(logits.size() + cache);
+      auto z = std::span(scratch).last(cache);
+      std::size_t left = 0, right = 0;
+      for (std::size_t offset = 1; offset < size; ++offset) {
+        const auto i = size - offset;
+        if (i < m.dry_allowed_length) break;
+        std::size_t length = 0;
+        if (offset < right && offset - left < cache)
+          length = std::min(right - offset, static_cast<std::size_t>(z[offset - left].value));
+        while (length < i && window[i - 1 - length] == window[size - 1 - length]) ++length;
+        if (offset < cache) z[offset].value = static_cast<double>(length);
+        if (offset + length > right) {
+          left = offset;
+          right = offset + length;
+        }
+        const auto id = window[i];
+        if (length < m.dry_allowed_length || id < 0 || std::cmp_greater_equal(id, logits.size()))
+          continue;
+        auto& longest = scratch[static_cast<std::size_t>(id)].id;
+        if (std::cmp_greater(length, longest)) longest = static_cast<std::int32_t>(length);
+      }
+    }
+    constexpr double limit = std::numeric_limits<float>::max();
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      if (!std::isfinite(logits[i]) || scratch[i].value == 0) continue;
+      double value = logits[i];
+      value = value < 0 ? value * m.repetition_penalty : value / m.repetition_penalty;
+      value = std::clamp(value, -limit, limit) - m.presence_penalty -
+              m.frequency_penalty * scratch[i].value;
+      if (m.dry_multiplier > 0 && scratch[i].id > 0)
+        value -= m.dry_multiplier *
+                 std::pow(m.dry_base, static_cast<double>(scratch[i].id) - m.dry_allowed_length);
+      logits[i] = static_cast<float>(std::clamp(value, -limit, limit));
+    }
+  }
+  for (auto [id, bias] : m.bias)
+    if (id >= 0 && std::cmp_less(id, logits.size())) logits[static_cast<std::size_t>(id)] += bias;
+}
+
 void Ranked(std::span<const float> logits, std::size_t count, std::vector<SamplingCandidate>& out) {
   out.clear();
   if (count == 0) return;
@@ -504,8 +562,9 @@ void Ranked(std::span<const float> logits, std::size_t count, std::vector<Sampli
 
 std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
                                                   const SamplingParams& p, const SamplingKey& key,
-                                                  std::vector<SamplingCandidate>& scratch) {
-  if (!ParamsValid(p)) {
+                                                  std::vector<SamplingCandidate>& scratch,
+                                                  double typical_p) {
+  if (!ParamsValid(p) || !(typical_p > 0 && typical_p <= 1)) {
     return std::unexpected(SamplingError::kInvalidParams);
   }
   if (p.temperature == 0 || p.top_k == 1) {
@@ -515,7 +574,43 @@ std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
   if (!scan) {
     return std::unexpected(scan.error());
   }
-  const Kept kept = Distribution(logits, p, *scan, scratch);
+  Kept kept = Distribution(logits, p, *scan, scratch);
+  if (typical_p < 1) {
+    // The normalizer cancels in the distance to expected surprisal.
+    // Keep weights intact. The second paid row holds key/index pairs,
+    // then the selected candidates in reverse draw order.
+    scratch.resize(2 * kept.keep);
+    auto candidates = std::span(scratch).first(kept.keep);
+    auto keys = std::span(scratch).last(kept.keep);
+    double mean = 0;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const double w = candidates[i].value;
+      keys[i] = {w > 0 ? std::log(w) : -std::numeric_limits<double>::infinity(),
+                 static_cast<std::int32_t>(i)};
+      if (w > 0) mean += w * keys[i].value;
+    }
+    mean /= kept.total;
+    for (auto& item : keys) item.value = std::abs(item.value - mean);
+    auto candidate = [&](SamplingCandidate item) {
+      return candidates[static_cast<std::size_t>(item.id)];
+    };
+    auto later = [&](SamplingCandidate a, SamplingCandidate b) {
+      return a.value == b.value ? candidate(a).id > candidate(b).id : a.value > b.value;
+    };
+    std::ranges::make_heap(keys, later);
+    const double target = typical_p * kept.total;
+    kept = {};
+    auto end = keys.end();
+    while (end != keys.begin()) {
+      std::pop_heap(keys.begin(), end, later);
+      --end;
+      *end = candidate(*end);
+      kept.total += end->value;
+      ++kept.keep;
+      if (kept.total >= target) break;
+    }
+    std::reverse_copy(end, keys.end(), candidates.begin());
+  }
   return Draw(scratch, kept, UniformAt(key), -1);
 }
 

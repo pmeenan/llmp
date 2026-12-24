@@ -2142,7 +2142,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
           PromptTargetRows(frame.options.max_tokens, frame.generation.tokens.size(), frame.resume),
           (frame.options.sampling && frame.options.sampling->temperature > 0) ||
               frame.options.tool_sampling != nullptr ||
-              frame.options.grammar_constraint != nullptr);
+              frame.options.grammar_constraint != nullptr || frame.options.modifiers != nullptr);
     }
     return begun;
   };

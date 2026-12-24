@@ -64,11 +64,11 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
   if (last.empty() && !resume && !chosen) {
     return Error(std::format("{} has no prefill's logits to generate from", name_));
   }
-  if (chosen &&
-      (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
-       options.grammar_constraint || (options.sampling && options.sampling->temperature > 0) ||
-       !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
-       std::cmp_greater_equal(*chosen, logit_width_)))
+  if (chosen && (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
+                 options.grammar_constraint || options.modifiers ||
+                 (options.sampling && options.sampling->temperature > 0) ||
+                 !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
+                 std::cmp_greater_equal(*chosen, logit_width_)))
     return Error("the prompt token does not satisfy the generation output contract");
   // R5b3: an entry snapshot this turn wants is this generation's to owe,
   // a fresh one's only (a resumption's state is past its input's end).
@@ -166,6 +166,7 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
   }
   branch_.sampling_.reset();
   branch_.tool_sampling_ = options_.tool_sampling.get();
+  branch_.modifiers_ = options_.modifiers;
   branch_.grammar_constraint_ = options_.grammar_constraint.get();
   if (options_.sampling && options_.sampling->temperature > 0) {
     branch_.sampling_ = options_.sampling;
@@ -273,14 +274,13 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     }
   }
   const bool need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits) ||
-                           !options_.teacher.empty() ||
-                           static_cast<bool>(options_.grammar_constraint);
+                           !options_.teacher.empty() || branch_.HostOnly();
   // Rows asked for only to be scored may be scored on the device instead
   // (T6a-3): plain steps and device-sampled verifies, with no kept rows or
   // teacher. A tool constraint may plan another token than the drawn one:
   // host rows.
   const bool device_scores = options_.on_logits && options_.on_scores && !options_.keep_logits &&
-                             !options_.tool_sampling && !options_.grammar_constraint &&
+                             !options_.tool_sampling && !branch_.HostOnly() &&
                              options_.teacher.empty() && certain_rows_ == 0 &&
                              options_.score_top <= execution::kSampleTopMost;
   const bool speculative = options_.teacher.empty() &&
@@ -361,7 +361,7 @@ bool Llm::ToolsUnrestricted(const chat::ToolSampling* mask) {
 }
 
 bool Llm::ToolsUnrestricted(const Branch& branch) {
-  return branch.grammar_constraint_ == nullptr && ToolsUnrestricted(branch.tool_sampling_);
+  return !branch.HostOnly() && ToolsUnrestricted(branch.tool_sampling_);
 }
 
 bool Llm::GreedyWithoutRows(const PreparedGeneration& unit) {
@@ -386,7 +386,7 @@ bool Llm::DeviceChooses(const chat::ToolSampling* mask) const {
 }
 
 bool Llm::DeviceChooses(const Branch& branch) const {
-  return branch.grammar_constraint_ == nullptr && DeviceChooses(branch.tool_sampling_);
+  return !branch.HostOnly() && DeviceChooses(branch.tool_sampling_);
 }
 
 Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
@@ -424,7 +424,7 @@ Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
 }
 
 Llm::DecodeOutputMode Llm::DecodeOutputFor(const GenerateOptions& options) const {
-  if (options.grammar_constraint != nullptr) {
+  if (options.grammar_constraint || options.modifiers) {
     return DecodeOutputMode{};
   }
   const bool sampled = options.sampling && options.sampling->temperature > 0;
@@ -910,6 +910,7 @@ void Llm::GenerationSession::Close() {
   branch_.generation_session_ = nullptr;
   branch_.sampling_.reset();
   branch_.tool_sampling_ = nullptr;
+  branch_.modifiers_ = nullptr;
   branch_.grammar_constraint_ = nullptr;
   std::vector<float>().swap(branch_.constrained_logits_);
   model_.RetireSamplingScratchFor(branch_);

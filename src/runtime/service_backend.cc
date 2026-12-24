@@ -373,6 +373,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
                           .seed = 0,
                           .on_tokens = {},
                           .principal_scope = request.principal_scope};
+  if (request.modifiers.active()) options.modifiers = &request.modifiers;
   if (resume != nullptr) {
     options.sampling = resume->sampling;
     options.seed = resume->seed;

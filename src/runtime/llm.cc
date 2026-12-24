@@ -1195,7 +1195,7 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
   // chosen and carry no probability (RE-050).
   row = execution::VocabularyRow(row, tokenizer_ ? tokenizer_->size() : 0);
   if (auto* mask = constraint ? constraint : branch.tool_sampling_;
-      mask && !mask->Identity() && branch.grammar_constraint_ == nullptr) {
+      mask && !mask->Identity() && !branch.HostOnly()) {
     auto lazy = LazyChoice(branch, row, *mask, position);
     if (!lazy) return std::unexpected(lazy.error());
     if (*lazy) return **lazy;
@@ -1203,6 +1203,28 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
   auto constrained = ConstrainedRow(branch, row, constraint);
   if (!constrained) return std::unexpected(constrained.error());
   row = *constrained;
+  if (branch.modifiers_) {
+    if (auto prepared = PrepareSamplingScratchFor(branch, row.size()); !prepared)
+      return std::unexpected(prepared.error());
+    if (auto valid = execution::ValidateLogits(row); !valid)
+      return Error(std::string(execution::SamplingErrorName(valid.error())));
+    if (row.data() != branch.constrained_logits_.data())
+      branch.constrained_logits_.assign(row.begin(), row.end());
+    // Before Begin commits its first draw, out_ can still hold the previous
+    // request. A forced tool span is already known but not yet published.
+    auto& session = *branch.generation_session_;
+    auto& tokens = session.out_.tokens;
+    const auto committed = tokens.size();
+    if (constraint && branch.tool_sampling_) {
+      auto known = branch.tool_sampling_->certain().first(session.certain_rows_);
+      tokens.insert(tokens.end(), known.begin(), known.end());
+    }
+    execution::ModifyLogits(branch.constrained_logits_, *branch.modifiers_,
+                            std::span(tokens).subspan(session.initialized_ ? 0U : committed),
+                            branch.scratch_);
+    tokens.resize(committed);
+    row = branch.constrained_logits_;
+  }
   if (!branch.sampling_) {
     auto chosen = execution::Greedy(row);
     if (!chosen) return Error(std::string(execution::SamplingErrorName(chosen.error())));
@@ -1210,9 +1232,9 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
   }
   if (auto prepared = PrepareSamplingScratchFor(branch, row.size()); !prepared)
     return std::unexpected(prepared.error());
-  auto token =
-      execution::Sample(row, *branch.sampling_,
-                        {.seed = branch.seed_, .stream = 0, .position = position}, branch.scratch_);
+  auto token = execution::Sample(
+      row, *branch.sampling_, {.seed = branch.seed_, .stream = 0, .position = position},
+      branch.scratch_, branch.modifiers_ ? branch.modifiers_->typical_p : 1);
   if (!token) {
     return Error(std::format("sampling: {}", execution::SamplingErrorName(token.error())));
   }
@@ -1228,7 +1250,7 @@ std::expected<bool, std::string> Llm::Keep(
   // probability, so it is refused and replaced).
   row = execution::VocabularyRow(row, tokenizer_ ? tokenizer_->size() : 0);
   if (auto* mask = constraint ? constraint : branch.tool_sampling_;
-      mask && !mask->Identity() && branch.grammar_constraint_ == nullptr) {
+      mask && !mask->Identity() && !branch.HostOnly()) {
     if (auto valid = execution::ValidateLogits(row); !valid)
       return Error(std::string(execution::SamplingErrorName(valid.error())));
     if (!branch.sampling_) {

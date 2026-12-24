@@ -294,7 +294,7 @@ void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
   device_first_ = !resume_ && !scoring_ && !hidden_ && model_.device_greedy_ &&
                   !model_.PaddedHead() && options.max_tokens != 0 && !options.keep_logits &&
                   !options.on_logits && !options.tool_sampling && !options.grammar_constraint &&
-                  (!options.sampling || !(options.sampling->temperature > 0));
+                  !options.modifiers && (!options.sampling || !(options.sampling->temperature > 0));
   continuation_output_ = model_.DecodeOutputFor(options);
 }
 
@@ -768,13 +768,13 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
          !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_)));
     checkpoint_pending_ = model_.turn_checkpoint_capture_ && stable_boundary_ != 0 &&
                           stable_boundary_ >= branch_.history_.size();
-    scoped_snapshot_pending_ = !scoring_ && scoped_snapshot_.has_value() &&
-                               scoped_snapshot_->request_id != 0 &&
-                               stable_boundary_ > prefix_boundary_ &&
-                               stable_boundary_ >= scoped_snapshot_->min_tokens &&
-                               stable_boundary_ >= branch_.history_.size();
+    scoped_snapshot_pending_ =
+        !scoring_ && scoped_snapshot_.has_value() && scoped_snapshot_->request_id != 0 &&
+        stable_boundary_ > prefix_boundary_ && stable_boundary_ >= scoped_snapshot_->min_tokens &&
+        stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
-    if (prefix_split_ && prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
+    if (prefix_split_ && prefix_checkpoint_pending_ &&
+        branch_.history_.size() == prefix_boundary_) {
       bool handled = false;
       if (prefix_entry_pending_) {
         handled = model_.CapturePrefixEntry(branch_, prefix_entry_->request_id, prefix_boundary_);
@@ -800,8 +800,8 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
     if (stable_split_ && (scoped_snapshot_pending_ || checkpoint_pending_) &&
         branch_.history_.size() == stable_boundary_) {
       if (scoped_snapshot_pending_) {
-        std::ignore = model_.CaptureScopedSnapshot(branch_, scoped_snapshot_->request_id,
-                                                   stable_boundary_);
+        std::ignore =
+            model_.CaptureScopedSnapshot(branch_, scoped_snapshot_->request_id, stable_boundary_);
         scoped_snapshot_pending_ = false;
       }
       if (checkpoint_pending_ && model_.turn_checkpoint_capture_ && model_.turn_checkpoints_ &&

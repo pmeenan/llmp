@@ -50,6 +50,19 @@ struct SamplingParams {
   float min_p = 0.0F;        // [0, 1]; 0: off
 };
 
+// Request-local host modifiers. Counts are derived from the committed prefix,
+// so trimming or resuming a branch needs no parallel cursor or undo log.
+struct SamplingModifiers {
+  double presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1;
+  double typical_p = 1, dry_multiplier = 0, dry_base = 1.75;
+  std::uint32_t dry_allowed_length = 2, dry_penalty_last_n = 0;
+  std::vector<std::pair<std::int32_t, float>> bias = {};
+  bool active() const {
+    return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1 ||
+           typical_p != 1 || dry_multiplier != 0 || !bias.empty();
+  }
+};
+
 struct SamplingKey {
   std::uint64_t seed = 0;
   std::uint64_t stream = 0;    // e.g. the request's sequence
@@ -113,10 +126,14 @@ struct SamplingCandidate {
   double value;
   std::int32_t id;
 };
+void ModifyLogits(std::span<float> logits, const SamplingModifiers& modifiers,
+                  std::span<const std::int32_t> generated, std::vector<SamplingCandidate>& scratch);
+
 std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
                                                   const SamplingParams& params,
                                                   const SamplingKey& key,
-                                                  std::vector<SamplingCandidate>& scratch);
+                                                  std::vector<SamplingCandidate>& scratch,
+                                                  double typical_p = 1);
 
 // The `count` highest finite logits, ranked as top-k ranks them (more
 // likely first, ties to the lower ID), into `out`, each valued by its logit

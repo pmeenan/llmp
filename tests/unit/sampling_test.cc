@@ -37,6 +37,66 @@ using ex::SummarizeTripwireRows;
 using ex::TripwireBounds;
 using llmp::test_support::Failed;
 
+TEST(SamplingModifiers, PenaltiesBiasAndTrimmedDrafts) {
+  ex::SamplingModifiers m{.presence_penalty = 0.5,
+                          .frequency_penalty = 0.25,
+                          .repetition_penalty = 2,
+                          .bias = {{2, 5}}};
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<std::int32_t> tokens{0, 0, 1, 2, 2};
+  const auto apply = [&] {
+    std::array row{4.F, -2.F, 0.F, -std::numeric_limits<float>::infinity()};
+    ex::ModifyLogits(row, m, tokens, scratch);
+    return row;
+  };
+  EXPECT_EQ(apply()[2], 4.F);
+  const auto verdict =
+      ex::VerifyDraft(std::array{0.F, 1.F, 0.F}, tokens[3], {.temperature = 0}, {}, scratch);
+  ASSERT_TRUE(verdict);
+  ASSERT_FALSE(verdict->accepted);
+  tokens.resize(3);
+  auto row = apply();
+  EXPECT_EQ(row[0], 1.F);
+  EXPECT_EQ(row[1], -4.75F);
+  EXPECT_EQ(row[2], 5.F);
+  EXPECT_TRUE(std::isinf(row[3]));
+  EXPECT_EQ(ex::Greedy(row), 2);
+}
+
+TEST(SamplingModifiers, DryUsesLongestSuffixAndWindow) {
+  ex::SamplingModifiers m{.dry_multiplier = 2};
+  std::vector<ex::SamplingCandidate> scratch;
+  const std::array tokens{0, 1, 2, 3, 1, 2, 3, 0, 1, 2};
+  std::array<float, 4> row{};
+  ex::ModifyLogits(row, m, tokens, scratch);
+  EXPECT_EQ(row[3], -3.5F);
+  m.dry_penalty_last_n = 5;
+  row.fill(0);
+  ex::ModifyLogits(row, m, tokens, scratch);
+  EXPECT_EQ(row[3], 0);
+}
+
+TEST(SamplingModifiers, BiasAndTypicalSkipHistoryScratch) {
+  std::array row{1.F, 2.F};
+  std::vector<ex::SamplingCandidate> scratch;
+  ex::SamplingModifiers m;
+  m.typical_p = 0.8;
+  m.bias.emplace_back(1, 3.F);
+  ex::ModifyLogits(row, m, std::array<std::int32_t, 1>{1}, scratch);
+  EXPECT_TRUE(scratch.empty());
+  EXPECT_EQ(row[1], 5.F);
+}
+
+TEST(SamplingModifiers, TypicalKeepsClosestSurprisal) {
+  // H=1.280 nats, closest to -log(.3), not the modal .4.
+  const std::array row{std::log(.4F), std::log(.3F), std::log(.2F), std::log(.1F)};
+  std::vector<ex::SamplingCandidate> scratch;
+  for (unsigned seed = 0; seed < 16; ++seed)
+    EXPECT_EQ(ex::Sample(row, {}, {.seed = seed}, scratch, 0.25), 1);
+  EXPECT_FALSE(ex::Sample(row, {}, {}, scratch, 0));
+  EXPECT_FALSE(ex::Sample(row, {}, {}, scratch, std::numeric_limits<double>::quiet_NaN()));
+}
+
 // Random123's published known-answer vectors for Philox4x32-10 (its
 // tests/kat_vectors).
 TEST(Philox, KnownAnswers) {

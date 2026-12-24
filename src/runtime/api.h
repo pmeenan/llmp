@@ -14,8 +14,7 @@
 // `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 // `seed`, `stop`, `stream` and `stream_options.include_usage` are honored.
 // Fields this route knows but does not implement are accepted only at the
-// value that means "off" (n = 1, zero penalties, no logprobs, no tools,
-// text responses, no audio) and refused otherwise, since ignoring them
+// value that means "off" (n = 1, no audio) and refused otherwise, since ignoring them
 // would silently answer a different question; OpenRouter's `transforms` and
 // `plugins` are always refused (D-046). A documented set of metadata is
 // ignored (user, metadata, prompt_cache_key, safety_identifier,
@@ -49,6 +48,7 @@
 #include "chat/fim.h"
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
+#include "execution/sampling.h"
 #include "runtime/intake_limits.h"
 #include "runtime/reasoning_sig.h"
 #include "runtime/retain_mode.h"
@@ -171,6 +171,8 @@ enum class ResponseFormatKind : std::uint8_t {
   kText = 0,
   kJsonObject,
   kJsonSchema,
+  kEbnf,
+  kRegex,
 };
 
 struct StructuredOutputSpec {
@@ -185,6 +187,7 @@ struct StructuredOutputSpec {
 struct ChatRequest {
   std::string model;
   std::vector<Message> messages;  // chat history
+  execution::SamplingModifiers modifiers = {};
   bool continue_assistant = false;
   bool add_special_tokens = false;  // /tokenize chat only
   std::optional<std::uint32_t> max_tokens;
@@ -246,7 +249,7 @@ struct ChatRequest {
   // OpenAI Responses `reasoning.summary` ("auto", "concise", "detailed").
   std::optional<std::string> reasoning_summary;
   // Structured output constraint (response_format / structured_outputs / output_config.format /
-  // Responses text.format), validated upfront against grammar::ValidateJsonSchema.
+  // Responses text.format), validated before compilation.
   std::optional<StructuredOutputSpec> structured_output;
   // The unknown fields' names, each once, at most kMaxIgnoredPerRequest:
   // "x" at the top, "messages[].x", "messages[].content[].x",
@@ -979,16 +982,16 @@ struct ModelInfo {
   // includers.
   std::string display_name = {};
   std::string description = {};
-  std::string artifact_id = {};      // immutable 64-hex artifact/composition ID (D-045/D-062)
-  std::string architecture = {};     // e.g. "qwen3", "llama"
-  std::string tokenizer = {};        // e.g. "BPE", "SentencePiece"
-  std::string instruct_type = {};    // chat template family if known
-  std::string hugging_face_id = {};  // upstream HF repo ID when known (D-046)
-  std::string source_repo = {};      // upstream `<org>/<repo>` slug (M3.11)
-  std::string huggingface_url = {};  // direct https://huggingface.co/<org>/<repo> URL (M3.11)
-  std::string format = {};           // artifact container/format (e.g. "llmp", "gguf")
-  std::string parameter_size = {};   // e.g. "8B" when known
-  std::string quantization = {};     // e.g. "Q4_K_M", "BF16" when known
+  std::string artifact_id = {};           // immutable 64-hex artifact/composition ID (D-045/D-062)
+  std::string architecture = {};          // e.g. "qwen3", "llama"
+  std::string tokenizer = {};             // e.g. "BPE", "SentencePiece"
+  std::string instruct_type = {};         // chat template family if known
+  std::string hugging_face_id = {};       // upstream HF repo ID when known (D-046)
+  std::string source_repo = {};           // upstream `<org>/<repo>` slug (M3.11)
+  std::string huggingface_url = {};       // direct https://huggingface.co/<org>/<repo> URL (M3.11)
+  std::string format = {};                // artifact container/format (e.g. "llmp", "gguf")
+  std::string parameter_size = {};        // e.g. "8B" when known
+  std::string quantization = {};          // e.g. "Q4_K_M", "BF16" when known
   std::vector<std::string> aliases = {};  // configured `[client.aliases]` targeting this model
   // NOLINTEND(readability-redundant-member-init)
   std::uint64_t size_bytes = 0;             // artifact weight size in bytes (0: unknown)
@@ -1139,6 +1142,11 @@ struct ReleaseReport {
 };
 
 namespace detail {
+bool ModifierField(std::string_view key);
+std::expected<void, Error> ParseModifier(ChatRequest& request, std::string_view key,
+                                         const base::json::Value& value);
+std::expected<StructuredOutputSpec, Error> ParseConstraint(std::string_view kind,
+                                                           const base::json::Value& value);
 
 inline constexpr std::uint64_t kNameIndexEntryBytes = 64;
 

@@ -911,6 +911,19 @@ the chosen renderer, and the Gemma renderers against their templates on
 
 ## Sampling
 
+Host modifiers use only committed generated IDs, including the current
+anchor. A trim or resume therefore changes the counts with the token span.
+For each seen token multiply negative logits by the repetition penalty and
+divide nonnegative logits by it, then subtract presence plus frequency times
+count. DRY subtracts `dry_multiplier * dry_base^(length - dry_allowed_length)`
+for the longest repeated suffix preceding each candidate, starting at the
+allowed length (default 2, minimum 1). The base defaults to 1.75 (minimum 1).
+`dry_penalty_last_n` defaults to 0 for the generated context, or selects its
+last N tokens. Add logit bias last, preserving masks. After top-p, typical
+sampling retains the shortest prefix by distance from expected surprisal
+whose mass reaches `typical_p`, breaking ties by token ID. Modified requests
+use ordinary host steps, including the first token and mixed cohorts.
+
 `Greedy` takes the highest logit, the lowest ID among equals. `Sample`
 applies temperature (0 is greedy), top-k, softmax, min-p and top-p in that
 order and draws with one uniform number from Philox4x32-10 keyed by the

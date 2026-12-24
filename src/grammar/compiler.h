@@ -30,11 +30,15 @@ enum class GrammarKind : std::uint8_t {
   kJsonObject,
   kJsonSchema,
   kStrictToolArguments,
+  kEbnf,
+  kRegex,
 };
+
+std::optional<std::string> CheckedEbnf(std::string_view source, bool regex);
 
 struct GrammarSpec {
   GrammarKind kind = GrammarKind::kJsonObject;
-  // Required for kJsonSchema and kStrictToolArguments; ignored for kJsonObject.
+  // Schema JSON, regex source or normalized EBNF. Ignored for kJsonObject.
   std::string schema_json;
   // Strict mode disallows extra properties/items; always enforced for
   // kStrictToolArguments.

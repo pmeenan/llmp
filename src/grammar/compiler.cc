@@ -25,6 +25,7 @@
 #include <variant>
 #include <vector>
 
+#include "base/json.h"
 #include "grammar/internal.h"
 #include "grammar/schema_validator.h"
 
@@ -388,6 +389,21 @@ struct GrammarCompiler::Impl {
                                                                  mem);
     }
 
+    if (job.key.kind == GrammarKind::kEbnf || job.key.kind == GrammarKind::kRegex) {
+      // CompileRegex in the pinned version lowers to recursive productions.
+      // The Regex macro instead constructs a single automaton.
+      std::string macro;
+      if (job.key.kind == GrammarKind::kRegex) {
+        macro = "root ::= Regex(";
+        base::json::AppendQuoted(*job.key.canonical_schema, macro);
+        macro += ")";
+      }
+      auto compiled = xg_compiler.CompileGrammar(
+          xgrammar::Grammar::FromEBNF(macro.empty() ? *job.key.canonical_schema : macro));
+      const auto mem = std::max<std::size_t>(1, compiled.MemorySizeBytes());
+      return std::make_shared<const CompiledGrammarHandle::Impl>(std::move(compiled), job.vocab,
+                                                                 mem);
+    }
     const std::string xg_schema = PrepareSchemaForXGrammar(job.key.canonical_schema_view());
     auto maybe_grammar = xgrammar::Grammar::TryFromJSONSchema(
         xg_schema, job.key.any_whitespace, /*indent=*/std::nullopt,
@@ -505,6 +521,16 @@ CompileHandle GrammarCompiler::CompileAsync(const VocabularyAdapter& vocab,
   key.strict_mode = (spec.kind == GrammarKind::kStrictToolArguments) ? true : spec.strict_mode;
   key.any_whitespace = spec.any_whitespace;
 
+  if (spec.kind == GrammarKind::kEbnf || spec.kind == GrammarKind::kRegex) {
+    auto checked = CheckedEbnf(spec.schema_json, spec.kind == GrammarKind::kRegex);
+    if (!checked || checked->size() > impl_->config.schema_limits.max_bytes) {
+      state->result =
+          std::unexpected(Error{.code = ErrorCode::kInvalidArgument, .message = "invalid grammar"});
+      state->ready = true;
+      return CompileHandle(std::move(state));
+    }
+    key.canonical_schema = std::make_shared<const std::string>(std::move(*checked));
+  }
   if (spec.kind == GrammarKind::kJsonSchema || spec.kind == GrammarKind::kStrictToolArguments) {
     auto validated = ValidateJsonSchema(spec.schema_json, impl_->config.schema_limits);
     if (!validated) {

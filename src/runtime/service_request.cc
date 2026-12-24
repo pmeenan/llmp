@@ -291,6 +291,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
     config::MidConversationSystemPolicy mid_conversation_system_policy,
     std::string* rendered_prompt) {
+  if (std::ranges::any_of(request.modifiers.bias, [&](auto entry) {
+        return !execution::InVocabulary(entry.first, model.tokenizer().size());
+      }))
+    return std::unexpected(
+        Failure(400, "token ID outside the model vocabulary", "invalid_logit_bias", "logit_bias"));
   if (request.structured_output.has_value() && request.stop != nullptr) {
     return std::unexpected(Failure(400,
                                    "stop cannot be combined with structured output constraints",
@@ -1376,7 +1381,12 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
   // Output batches and decoder carry survive accepted-and-paused callbacks,
   // independently of whether this request declares tools.
   MemoryCharge output_charge;
-  const std::uint64_t output_bytes = sizeof(ChatOutput::State) + sizeof(ChatOutputMemory) + 128 +
+  // Tool planning already funds the same constrained_logits_ row.
+  const auto modifier_bytes = !tools && request.modifiers.active()
+                                  ? std::uint64_t{model.tokenizer().size()} * sizeof(float)
+                                  : 0;
+  const std::uint64_t output_bytes = modifier_bytes + sizeof(ChatOutput::State) +
+                                     sizeof(ChatOutputMemory) + 128 +
                                      (model.tokenizer().longest_token_bytes() * 4);
   if (!output_charge.Add(memory, output_bytes))
     return std::unexpected(

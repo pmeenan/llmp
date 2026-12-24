@@ -411,8 +411,19 @@ std::expected<std::optional<StructuredOutputSpec>, Error> ParseTextFormat(
       return Bad("text.format.type must be a string", "text.format");
     }
     const std::string_view ftype = type->string();
+    for (auto field : {"regex", "choice", "grammar", "schema", "json", "json_object"}) {
+      auto member = val.find(field);
+      if (member && !member->is_null() && field != (ftype == "json_schema" ? "schema" : ftype))
+        return Bad("conflicting constraints", "text.format");
+    }
     if (ftype == "text") {
       spec.reset();
+    } else if (ftype == "regex" || ftype == "choice" || ftype == "grammar") {
+      auto field = val.find(ftype);
+      if (!field) return Bad("missing constraint", "text.format");
+      auto parsed = detail::ParseConstraint(ftype, *field);
+      if (!parsed) return Bad(parsed.error().message, "text.format");
+      spec = std::move(*parsed);
     } else if (ftype == "json_object") {
       spec = StructuredOutputSpec{.kind = ResponseFormatKind::kJsonObject};
     } else if (ftype == "json_schema") {
@@ -765,6 +776,20 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         if (!n) return std::unexpected(n.error());
         request.max_tokens = *n;
       }
+    } else if (detail::ModifierField(key)) {
+      auto result = detail::ParseModifier(request, key, v);
+      if (!result) return std::unexpected(result.error());
+    } else if (key == "structured_outputs" && !v.is_null()) {
+      if (!v.is_object()) return Bad("invalid structured outputs", name);
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        if (v.member(i).is_null()) continue;
+        const auto kind = v.key(i);
+        if (request.structured_output || (kind != "regex" && kind != "choice" && kind != "grammar"))
+          return Bad("invalid or conflicting structured outputs", name);
+        auto parsed = detail::ParseConstraint(kind, v.member(i));
+        if (!parsed) return std::unexpected(parsed.error());
+        request.structured_output = std::move(*parsed);
+      }
     } else if (key == "temperature") {
       if (!v.is_null()) {
         const std::optional<double> t = v.is_number() ? v.float64() : std::nullopt;
@@ -834,7 +859,8 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
       if (!v.is_null()) {
         auto fmt = ParseTextFormat(v, ignored);
         if (!fmt) return std::unexpected(std::move(fmt.error()));
-        request.structured_output = std::move(*fmt);
+        if (*fmt && request.structured_output) return Bad("conflicting structured outputs", name);
+        if (*fmt) request.structured_output = std::move(*fmt);
       }
     } else if (key == "stream") {
       if (!v.is_null()) {

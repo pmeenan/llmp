@@ -144,6 +144,12 @@ bool ValidateStrictToolArguments(const grammar::CompiledGrammarHandle& compiled,
 std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& request) {
   if (request.structured_output) {
     const auto& so = *request.structured_output;
+    if (so.kind == api::ResponseFormatKind::kRegex)
+      return grammar::GrammarSpec{.kind = grammar::GrammarKind::kRegex,
+                                  .schema_json = so.canonical_schema_json};
+    if (so.kind == api::ResponseFormatKind::kEbnf)
+      return grammar::GrammarSpec{.kind = grammar::GrammarKind::kEbnf,
+                                  .schema_json = so.canonical_schema_json};
     if (so.kind == api::ResponseFormatKind::kJsonObject) {
       return grammar::GrammarSpec{.kind = grammar::GrammarKind::kJsonObject,
                                   .schema_json = {},

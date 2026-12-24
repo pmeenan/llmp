@@ -12,7 +12,6 @@
 // headers, and the progress watchdog and scaled deadlines (watchdog.h).
 
 #include "runtime/api.h"
-#include "runtime/api_openapi.h"
 
 #include <arpa/inet.h>
 #include <gmock/gmock.h>
@@ -66,6 +65,7 @@
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
+#include "runtime/api_openapi.h"
 #include "runtime/api_server.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/binding.h"
@@ -136,6 +136,25 @@ std::string WithField(std::string_view field) {
 // One literal response's most in the parsing and admission tests (the
 // server's is its request memory's capacity).
 constexpr std::size_t kResponse = std::size_t{64} << 20U;
+
+TEST(ChatRequest, ModifiersValidateEveryField) {
+  auto req = Parse(WithField(
+      R"("presence_penalty":-2,"frequency_penalty":2,"repetition_penalty":0.5,"logit_bias":{"1":100,"0":-100},"typical_p":0.6,"dry_multiplier":1,"dry_base":2,"dry_allowed_length":3,"dry_penalty_last_n":8)"));
+  ASSERT_TRUE(req);
+  EXPECT_TRUE(req->modifiers.active());
+  EXPECT_EQ(req->modifiers.bias.size(), 2U);
+  EXPECT_EQ(req->modifiers.typical_p, 0.6);
+  for (auto field :
+       {R"("frequency_penalty":-2.01)", R"("typical_p":0)", R"("typical_p":1.01)",
+        R"("dry_multiplier":-1)", R"("dry_base":0)", R"("dry_allowed_length":2.1)",
+        R"("dry_penalty_last_n":-1)", R"("logit_bias":{"-1":1})", R"("logit_bias":{"2x":1})",
+        R"("logit_bias":{"2147483648":1})", R"("logit_bias":{"1":1,"01":2})",
+        R"("logit_bias":{"1":-101})", R"("logit_bias":{"1":1e999})"}) {
+    auto bad = Parse(WithField(field));
+    ASSERT_FALSE(bad) << field;
+    EXPECT_EQ(bad.error().status, 400);
+  }
+}
 
 TEST(ChatRequest, ReadsTheHonoredFields) {
   auto minimal = Parse(kMinimal);
@@ -233,13 +252,13 @@ TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
   EXPECT_THAT(ErrorOf(WithField(R"("logprobs":true,"top_logprobs":1.5)")),
               HasSubstr("[top_logprobs]"));
   EXPECT_THAT(ErrorOf(WithField(R"("logprobs":1)")), HasSubstr("[logprobs]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("presence_penalty":0.5)")), HasSubstr("[presence_penalty]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("repetition_penalty":1.1)")), HasSubstr("[repetition_penalty]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("presence_penalty":2.5)")), HasSubstr("[presence_penalty]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("repetition_penalty":0)")), HasSubstr("[repetition_penalty]"));
   EXPECT_THAT(ErrorOf(WithField(R"("tools":[{"type":"function"}])")), HasSubstr("[tools]"));
   EXPECT_THAT(ErrorOf(WithField(R"("tool_choice":"required")")), HasSubstr("[tool_choice]"));
   EXPECT_THAT(ErrorOf(WithField(R"("response_format":{"type":"xml"})")),
               HasSubstr("[response_format]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("logit_bias":{"1":2})")), HasSubstr("[logit_bias]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logit_bias":{"1":101})")), HasSubstr("[logit_bias]"));
   EXPECT_THAT(ErrorOf(WithField(R"("modalities":["text","audio"])")), HasSubstr("[modalities]"));
   EXPECT_THAT(ErrorOf(WithField(R"("audio":{"voice":"x"})")), HasSubstr("[audio]"));
   EXPECT_THAT(ErrorOf(WithField(R"("store":true)")), HasSubstr("[store]"));
@@ -540,6 +559,10 @@ TEST(ChatRequest, ReadsLogprobs) {
             std::optional<std::uint32_t>(20));
   EXPECT_EQ(Parse(WithField(R"("logprobs":true,"top_logprobs":null)"))->chat_logprobs,
             std::optional<std::uint32_t>(0));
+  EXPECT_TRUE(api::ParseCompletionRequest(
+      R"({"model":"m","prompt":"x","typical_p":1,"dry_multiplier":0})"));
+  EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","typical_p":0.5})"));
+  EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","dry_multiplier":1})"));
   // The literal route's top_logprobs: only the no-op zero.
   EXPECT_TRUE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","top_logprobs":0})"));
   EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","top_logprobs":1})"));
@@ -11371,8 +11394,7 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   const std::string root_head =
       Exchange("HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   EXPECT_THAT(root_head, StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_THAT(root_head,
-              HasSubstr(std::format("Content-Length: {}\r\n", BodyOf(root_get).size())));
+  EXPECT_THAT(root_head, HasSubstr(std::format("Content-Length: {}\r\n", BodyOf(root_get).size())));
   EXPECT_TRUE(BodyOf(root_head).empty());
 
   const std::string ver = Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -12861,10 +12883,10 @@ TEST_F(ServerTest, FrontDoorWellKnownSkillConfigControlAndAdminDelete) {
         std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", path, port_, extra));
   };
   const auto post = [&](std::string_view path, std::string_view body, std::string_view extra = "") {
-    return Exchange(std::format(
-        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
-        "Content-Length: {}\r\n{}\r\n{}",
-        path, port_, body.size(), extra, body));
+    return Exchange(
+        std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+                    "Content-Length: {}\r\n{}\r\n{}",
+                    path, port_, body.size(), extra, body));
   };
   const auto del = [&](std::string_view path, std::string_view extra = "") {
     return Exchange(
@@ -12910,8 +12932,7 @@ TEST_F(ServerTest, FrontDoorWellKnownSkillConfigControlAndAdminDelete) {
   // 4. /llmp/v1/client-config?client=<name> for all 9 clients (never leak secrets)
   for (const std::string_view client : {"opencode", "claude-code", "codex", "gemini", "antigravity",
                                         "cursor", "openai", "ollama", "env"}) {
-    const std::string resp =
-        get(std::format("/llmp/v1/client-config?client={}", client), inf_hdr);
+    const std::string resp = get(std::format("/llmp/v1/client-config?client={}", client), inf_hdr);
     EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n")) << client;
     EXPECT_EQ(resp.find(inf_secret), std::string::npos) << client;
     EXPECT_EQ(resp.find(adm_secret), std::string::npos) << client;
@@ -12972,9 +12993,10 @@ TEST_F(ServerTest, FrontDoorWellKnownSkillConfigControlAndAdminDelete) {
 
 TEST_F(ServerTest, DeleteModelRejectsAnonymousEvenWhenNoKeysConfigured) {
   const std::string art_id(64, 'b');
-  EXPECT_THAT(Exchange(std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-                                   art_id, port_)),
-              StartsWith("HTTP/1.1 403 "));
+  EXPECT_THAT(
+      Exchange(std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                           art_id, port_)),
+      StartsWith("HTTP/1.1 403 "));
 }
 
 TEST_F(ServerTest, McpReverseProxyForwardsToLoopbackUpstream) {
@@ -13018,10 +13040,10 @@ TEST_F(ServerTest, McpReverseProxyForwardsToLoopbackUpstream) {
   Stop();
   Start(std::move(opts));
   const std::string body = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
-  const std::string resp = Exchange(std::format(
-      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
-      "Content-Length: {}\r\n\r\n{}",
-      port_, body.size(), body));
+  const std::string resp = Exchange(
+      std::format("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+                  "Content-Length: {}\r\n\r\n{}",
+                  port_, body.size(), body));
   EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_NE(resp.find(R"("ok":true)"), std::string::npos);
   EXPECT_NE(resp.find("s-42"), std::string::npos);
@@ -13106,21 +13128,21 @@ TEST_F(ServerTest, ClientAwareModelsFilteringAndClaudeLocalAliasing) {
   // Transparent resolution on POST /v1/messages/count_tokens.
   const std::string ct_body =
       R"({"model":"claude-local-qwen3-8b","messages":[{"role":"user","content":"hello"}]})";
-  const std::string ct_resp = Exchange(std::format(
-      "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-      "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
-      "Content-Length: {}\r\n\r\n{}",
-      port_, ct_body.size(), ct_body));
+  const std::string ct_resp =
+      Exchange(std::format("POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                           "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
+                           "Content-Length: {}\r\n\r\n{}",
+                           port_, ct_body.size(), ct_body));
   EXPECT_THAT(ct_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
 
   // Transparent resolution on POST /v1/messages.
   const std::string msg_body =
       R"({"model":"claude-local-qwen3-8b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})";
-  const std::string msg_resp = Exchange(std::format(
-      "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-      "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
-      "Content-Length: {}\r\n\r\n{}",
-      port_, msg_body.size(), msg_body));
+  const std::string msg_resp =
+      Exchange(std::format("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                           "anthropic-version: 2023-06-01\r\nContent-Type: application/json\r\n"
+                           "Content-Length: {}\r\n\r\n{}",
+                           port_, msg_body.size(), msg_body));
   EXPECT_THAT(msg_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
 }
 
@@ -13139,10 +13161,10 @@ TEST_F(ServerTest, InstallRejectsPrivilegedOverridesAndReleaseGuardsWholeNode) {
   Start(std::move(opts));
 
   const auto post = [&](std::string_view path, std::string_view body, std::string_view extra = "") {
-    return Exchange(std::format(
-        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
-        "Content-Length: {}\r\n{}\r\n{}",
-        path, port_, body.size(), extra, body));
+    return Exchange(
+        std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+                    "Content-Length: {}\r\n{}\r\n{}",
+                    path, port_, body.size(), extra, body));
   };
   const std::string inf_hdr = std::format("Authorization: Bearer {}\r\n", inf_secret);
   const std::string adm_hdr = std::format("Authorization: Bearer {}\r\n", adm_secret);
@@ -13158,10 +13180,9 @@ TEST_F(ServerTest, InstallRejectsPrivilegedOverridesAndReleaseGuardsWholeNode) {
   }
   EXPECT_FALSE(install_called);
   // Allowed fields succeed.
-  EXPECT_THAT(
-      post("/llmp/v1/models/install",
-           R"({"repo":"org/model","quant":"q4_k_m","conflict_key":"ck1"})", inf_hdr),
-      StartsWith("HTTP/1.1 202 "));
+  EXPECT_THAT(post("/llmp/v1/models/install",
+                   R"({"repo":"org/model","quant":"q4_k_m","conflict_key":"ck1"})", inf_hdr),
+              StartsWith("HTTP/1.1 202 "));
   EXPECT_TRUE(install_called);
 
   // Whole-node release: unauthenticated fails with 401 when auth is configured,
@@ -13185,15 +13206,15 @@ TEST_F(ServerTest, DefaultModelAndConfiguredAliasesResolveAtApiLayer) {
   Start(std::move(opts));
 
   const auto post_chat = [&](std::string_view body) {
-    return Exchange(std::format(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-        port_, body.size(), body));
+    return Exchange(
+        std::format("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    port_, body.size(), body));
   };
 
   // Alias chain resolves on GET /v1/models/{alias}.
-  const std::string get_alias = Exchange(
-      std::format("GET /v1/models/fast HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  const std::string get_alias =
+      Exchange(std::format("GET /v1/models/fast HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
   EXPECT_THAT(get_alias, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_NE(get_alias.find("qwen3-8b"), std::string::npos);
 
@@ -13203,8 +13224,7 @@ TEST_F(ServerTest, DefaultModelAndConfiguredAliasesResolveAtApiLayer) {
   EXPECT_THAT(aliased, StartsWith("HTTP/1.1 200 OK\r\n"));
 
   // Omitted model uses default_model -> resolves alias chain.
-  const std::string defaulted =
-      post_chat(R"({"messages":[{"role":"user","content":"hi"}]})");
+  const std::string defaulted = post_chat(R"({"messages":[{"role":"user","content":"hi"}]})");
   EXPECT_THAT(defaulted, StartsWith("HTTP/1.1 200 OK\r\n"));
 }
 
@@ -13293,24 +13313,22 @@ TEST_F(ServerTest, McpProxyDecodesChunkedStripsSpoofedScopeAndRejectsTraversal) 
   Start(std::move(opts));
 
   // Traversal rejected with 400.
-  EXPECT_THAT(Exchange(std::format(
-                  "POST /mcp/../secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
-                  port_)),
+  EXPECT_THAT(Exchange(std::format("POST /mcp/../secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                   "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
+                                   port_)),
               StartsWith("HTTP/1.1 400 "));
-  EXPECT_THAT(Exchange(std::format(
-                  "POST /mcp/%2e%2e/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-                  "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
-                  port_)),
+  EXPECT_THAT(Exchange(std::format("POST /mcp/%2e%2e/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                   "Authorization: Bearer sk-inf-mcp\r\nContent-Length: 0\r\n\r\n",
+                                   port_)),
               StartsWith("HTTP/1.1 400 "));
 
   // Spoofed X-Llmp-Auth-Scope: admin is stripped; verified inference injected;
   // Content-Length: 0 sent on empty POST; chunked upstream decoded cleanly.
-  const std::string resp = Exchange(std::format(
-      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-      "Authorization: Bearer sk-inf-mcp\r\n"
-      "X-Llmp-Auth-Scope: admin\r\nContent-Length: 0\r\n\r\n",
-      port_));
+  const std::string resp =
+      Exchange(std::format("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                           "Authorization: Bearer sk-inf-mcp\r\n"
+                           "X-Llmp-Auth-Scope: admin\r\nContent-Length: 0\r\n\r\n",
+                           port_));
   EXPECT_THAT(resp, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_EQ(BodyOf(resp), R"({"jsonrpc":"2.0","result":{"chunked":true}})");
   {
@@ -13325,10 +13343,10 @@ TEST_F(ServerTest, McpProxyDecodesChunkedStripsSpoofedScopeAndRejectsTraversal) 
     const std::scoped_lock lk(seen_mu);
     send_truncated = true;
   }
-  const std::string trunc_resp = Exchange(std::format(
-      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
-      "Authorization: Bearer sk-adm-mcp\r\nContent-Length: 0\r\n\r\n",
-      port_));
+  const std::string trunc_resp =
+      Exchange(std::format("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                           "Authorization: Bearer sk-adm-mcp\r\nContent-Length: 0\r\n\r\n",
+                           port_));
   EXPECT_THAT(trunc_resp, StartsWith("HTTP/1.1 502 "));
   mock_mcp.request_stop();
 }
@@ -13353,8 +13371,7 @@ TEST(WarmJobs, IsolatesConversationHandlesAcrossPrincipalsAndWarmsBoth) {
           .read = chunk_bytes > 0,
       };
     }
-    std::expected<bool, std::string> WarmConversation(std::string_view,
-                                                      std::string_view handle,
+    std::expected<bool, std::string> WarmConversation(std::string_view, std::string_view handle,
                                                       std::string_view scope) override {
       warmed.emplace_back(std::string(scope), std::string(handle));
       return true;
@@ -13438,10 +13455,12 @@ TEST_F(ServerTest, RootDiscoveryNegotiationAndNoSecretLeak) {
               HasSubstr("Content-Type: text/markdown; charset=utf-8\r\n"));
 
   // RFC 9110 Accept negotiation: explicit q=0 overrides less-specific wildcard.
-  EXPECT_EQ(api::NegotiateRootFormat("/", "application/*;q=1, application/json;q=0, text/html;q=0.5"),
-            api::RootFormat::kHtml);
-  EXPECT_EQ(api::NegotiateRootFormat("/", "application/json;q=0, application/*;q=1, text/html;q=0.5"),
-            api::RootFormat::kHtml);
+  EXPECT_EQ(
+      api::NegotiateRootFormat("/", "application/*;q=1, application/json;q=0, text/html;q=0.5"),
+      api::RootFormat::kHtml);
+  EXPECT_EQ(
+      api::NegotiateRootFormat("/", "application/json;q=0, application/*;q=1, text/html;q=0.5"),
+      api::RootFormat::kHtml);
   EXPECT_THAT(get("/", "Accept: application/*;q=1, application/json;q=0, text/html;q=0.5\r\n"),
               HasSubstr("Content-Type: text/html; charset=utf-8\r\n"));
 
@@ -13510,10 +13529,10 @@ TEST_F(ServerTest, RootDiscoveryNegotiationAndNoSecretLeak) {
   EXPECT_EQ(llms_auth_body.find("Models installed:"), std::string::npos);
 
   // HEAD / returns empty body with matching content type.
-  const std::string head_json = Exchange(std::format(
-      "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n"
-      "Connection: close\r\n\r\n",
-      port_));
+  const std::string head_json =
+      Exchange(std::format("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n"
+                           "Connection: close\r\n\r\n",
+                           port_));
   EXPECT_THAT(head_json, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(head_json, HasSubstr("Content-Type: application/json\r\n"));
   EXPECT_TRUE(BodyOf(head_json).empty());
@@ -13556,6 +13575,13 @@ TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
   EXPECT_EQ(root.find("openapi")->string(), "3.1.0");
   ASSERT_TRUE(root.find("paths")->is_object());
   const auto paths = *root.find("paths");
+  const auto schemas = *root.find("components")->find("schemas");
+  const auto controls = *schemas.find("GenerationControls")->find("properties");
+  EXPECT_TRUE(controls.find("logit_bias").has_value());
+  EXPECT_TRUE(controls.find("typical_p").has_value());
+  EXPECT_TRUE(controls.find("dry_multiplier").has_value());
+  for (auto key : {"regex", "grammar", "choice"})
+    EXPECT_TRUE(controls.find("structured_outputs")->find("properties")->find(key).has_value());
   EXPECT_THAT(oa_body, HasSubstr("FunctionCallOutput"));
   EXPECT_THAT(oa_body, HasSubstr("input_image"));
   EXPECT_THAT(oa_body, HasSubstr("add_special_tokens"));
@@ -13742,8 +13768,8 @@ TEST_F(ServerTest, EnrichedModelsAndModelByIdMetadata) {
   ASSERT_TRUE(chat_obj.find("supported_parameters")->is_array());
 
   // GET /v1/models/default resolves to the configured default model.
-  const std::string def_resp = Exchange(
-      std::format("GET /v1/models/default HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
+  const std::string def_resp =
+      Exchange(std::format("GET /v1/models/default HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port_));
   EXPECT_THAT(def_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
   auto def_doc = llmp::base::json::Parse(BodyOf(def_resp), {.max_depth = 32});
   ASSERT_TRUE(def_doc.has_value());
@@ -13753,10 +13779,10 @@ TEST_F(ServerTest, EnrichedModelsAndModelByIdMetadata) {
 
 TEST_F(ServerTest, DefaultModelResolvesConfiguredAndFallsBackPerRoute) {
   const auto post = [&](std::string_view path, std::string_view body) {
-    return Exchange(std::format(
-        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
-        "Content-Length: {}\r\n\r\n{}",
-        path, port_, body.size(), body));
+    return Exchange(
+        std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+                    "Content-Length: {}\r\n\r\n{}",
+                    path, port_, body.size(), body));
   };
 
   // Case 1: client.default_model configured (chasing alias chain).
@@ -13775,17 +13801,18 @@ TEST_F(ServerTest, DefaultModelResolvesConfiguredAndFallsBackPerRoute) {
               StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(post("/v1/responses", R"({"model":"default","input":"hi"})"),
               StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_THAT(post("/v1/messages",
-                   R"({"model":"default","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})"),
-              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(
+      post("/v1/messages",
+           R"({"model":"default","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})"),
+      StartsWith("HTTP/1.1 200 OK\r\n"));
   // Incompatible default_model (chat-a) falls back to the first compatible model per route.
   EXPECT_THAT(post("/v1/embeddings", R"({"model":"default","input":["hello"]})"),
               StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"),
-              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"), StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(
-      post("/v1/systemone",
-           R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
+      post(
+          "/v1/systemone",
+          R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
       StartsWith("HTTP/1.1 200 OK\r\n"));
 
   // Case 2: client.default_model UNSET -> falls back to first compatible model per route.
@@ -13804,8 +13831,9 @@ TEST_F(ServerTest, DefaultModelResolvesConfiguredAndFallsBackPerRoute) {
   EXPECT_THAT(post("/v1/embeddings", R"({"model":"default","input":["hello"]})"),
               StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(
-      post("/v1/systemone",
-           R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
+      post(
+          "/v1/systemone",
+          R"({"model":"default","state":"sky is blue","questions":[{"id":"q1","type":"noul","prompt":"blue?"}]})"),
       StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(post("/v1/images/generations", R"({"model":"default","prompt":"a lighthouse"})"),
               StartsWith("HTTP/1.1 200 OK\r\n"));
@@ -13815,8 +13843,7 @@ TEST_F(ServerTest, DefaultModelResolvesConfiguredAndFallsBackPerRoute) {
   EXPECT_THAT(post("/v1/videos", R"({"model":"default","prompt":"waves"})"),
               StartsWith("HTTP/1.1 404 "));
   // Omitted model also falls back cleanly to compatible model when unset.
-  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"),
-              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(post("/v1/embeddings", R"({"input":["hello"]})"), StartsWith("HTTP/1.1 200 OK\r\n"));
 }
 
 TEST_F(ServerTest, InventoryCatalogDetailAndArchiveDiscovery) {
@@ -13905,7 +13932,8 @@ TEST_F(ServerTest, InventoryCatalogDetailAndArchiveDiscovery) {
   EXPECT_EQ(inv_data->at(2).find("artifact_id")->string(), art_b);
   EXPECT_FALSE(inv_data->at(2).find("capabilities").has_value());
 
-  // GET /llmp/v1/models/{id}: default, alias, URL-encoded id, exact artifact, unique prefix, ambiguous prefix.
+  // GET /llmp/v1/models/{id}: default, alias, URL-encoded id, exact artifact, unique prefix,
+  // ambiguous prefix.
   {
     const std::string def_resp = get("/llmp/v1/models/default", auth);
     EXPECT_THAT(def_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
@@ -13999,7 +14027,8 @@ TEST_F(ServerTest, InventoryCatalogDetailAndArchiveDiscovery) {
       EXPECT_TRUE(item.find("imported")->boolean());
       ASSERT_EQ(item.find("active_aliases")->size(), 1U);
       EXPECT_EQ(item.find("active_aliases")->at(0).string(), "qwen4-35b-a3b-q4_k_m");
-      ASSERT_EQ(item.find("artifact_ids")->size(), 2U);  // both art_a (by sha256+bytes) and art_active!
+      ASSERT_EQ(item.find("artifact_ids")->size(),
+                2U);  // both art_a (by sha256+bytes) and art_active!
     } else if (repo == "org1/ModelA") {
       saw_match = true;
       EXPECT_TRUE(item.find("imported")->boolean());

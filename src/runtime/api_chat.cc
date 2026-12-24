@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,12 +20,100 @@
 #include "base/json.h"
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
+#include "grammar/compiler.h"
 #include "grammar/schema_validator.h"
 #include "runtime/api.h"
 #include "runtime/pdf_extract.h"
 #include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
+namespace detail {
+bool ModifierField(std::string_view key) {
+  return key == "presence_penalty" || key == "frequency_penalty" || key == "repetition_penalty" ||
+         key == "logit_bias" || key == "typical_p" || key == "dry_multiplier" ||
+         key == "dry_base" || key == "dry_allowed_length" || key == "dry_penalty_last_n";
+}
+std::expected<void, Error> ParseModifier(ChatRequest& request, std::string_view key,
+                                         const base::json::Value& v) {
+  auto& m = request.modifiers;
+  const std::string name(key);
+  auto invalid = [&] { return Bad("invalid " + name + " value", name); };
+  if (v.is_null()) return {};
+  if (key == "logit_bias") {
+    if (!v.is_object() || v.size() > 65536) return invalid();
+    m.bias.reserve(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      auto id = v.key(i);
+      std::uint32_t token = 0;
+      auto [end, ec] = std::from_chars(id.data(), id.data() + id.size(), token);
+      auto b = v.member(i);
+      auto bias = b.is_number() ? b.float64() : std::nullopt;
+      if (ec != std::errc{} || end != id.data() + id.size() || token > INT32_MAX || !bias ||
+          !std::isfinite(*bias) || std::abs(*bias) > 100)
+        return invalid();
+      m.bias.emplace_back(static_cast<std::int32_t>(token), static_cast<float>(*bias));
+    }
+    std::ranges::sort(m.bias);
+    if (std::ranges::adjacent_find(m.bias, {}, &decltype(m.bias)::value_type::first) !=
+        m.bias.end())
+      return invalid();
+    return {};
+  }
+  auto x = v.is_number() ? v.float64() : std::nullopt;
+  if (!x || !std::isfinite(*x)) return invalid();
+  if (key == "presence_penalty" || key == "frequency_penalty") {
+    if (std::abs(*x) > 2) return invalid();
+    (key == "presence_penalty" ? m.presence_penalty : m.frequency_penalty) = *x;
+  } else if (key == "repetition_penalty") {
+    if (*x <= 0) return invalid();
+    m.repetition_penalty = *x;
+  } else if (key == "typical_p") {
+    if (*x <= 0 || *x > 1) return invalid();
+    m.typical_p = *x;
+  } else if (key == "dry_multiplier") {
+    if (*x < 0) return invalid();
+    m.dry_multiplier = *x;
+  } else if (key == "dry_base") {
+    if (*x < 1) return invalid();
+    m.dry_base = *x;
+  } else {
+    auto n = v.int64();
+    if (!n || *n < 0 || *n > INT32_MAX || (key == "dry_allowed_length" && *n == 0))
+      return invalid();
+    (key == "dry_allowed_length" ? m.dry_allowed_length : m.dry_penalty_last_n) =
+        static_cast<std::uint32_t>(*n);
+  }
+  return {};
+}
+
+std::expected<StructuredOutputSpec, Error> ParseConstraint(std::string_view kind,
+                                                           const base::json::Value& v) {
+  auto invalid = [&] {
+    return Bad("invalid or unsupported " + std::string(kind) + " constraint",
+               "structured_outputs." + std::string(kind));
+  };
+  std::string source;
+  if (kind == "choice") {
+    if (!v.is_array() || !v.size() || v.size() > 8192) return invalid();
+    source = "root ::= ";
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (!v.at(i).is_string() || v.at(i).string().size() > grammar::SchemaLimits{}.max_bytes)
+        return invalid();
+      if (i) source += " | ";
+      base::json::AppendValue(v.at(i), source);
+      if (source.size() > grammar::SchemaLimits{}.max_bytes) return invalid();
+    }
+  } else {
+    if (!v.is_string() || v.string().size() > grammar::SchemaLimits{}.max_bytes) return invalid();
+    source = v.string();
+  }
+  auto ebnf = grammar::CheckedEbnf(source, kind == "regex");
+  if (!ebnf) return invalid();
+  return StructuredOutputSpec{
+      .kind = kind == "regex" ? ResponseFormatKind::kRegex : ResponseFormatKind::kEbnf,
+      .canonical_schema_json = std::move(*ebnf)};
+}
+}  // namespace detail
 namespace {
 
 namespace json = base::json;
@@ -1019,6 +1108,10 @@ std::expected<ChatRequest, Error> ParseRequest(
     } else if (key == "add_generation_prompt" || key == "continue_final_message") {
       if (literal || !v.is_bool()) return Bad(name + " requires a boolean on a chat request", name);
       (key == "add_generation_prompt" ? generation_prompt : continue_final) = v.boolean();
+    } else if (detail::ModifierField(key)) {
+      auto result = detail::ParseModifier(request, key, v);
+      if (!result) return std::unexpected(result.error());
+      if (literal && request.modifiers.active()) return Bad("unsupported literal sampler", name);
     } else if (std::ranges::find(kKnown, key) == kKnown.end()) {
       ignored.Add({}, key);  // unknown: ignored, its name counted
     } else if (v.is_null()) {
@@ -1102,16 +1195,6 @@ std::expected<ChatRequest, Error> ParseRequest(
     } else if (key == "n") {
       if (!NumberIs(v, 1)) {
         return Bad("n must be 1: this route returns one choice", name);
-      }
-    } else if (key == "presence_penalty" || key == "frequency_penalty") {
-      if (!NumberIs(v, 0)) {
-        return Bad(std::format("{} is not supported by this route yet; only 0 is accepted", key),
-                   name);
-      }
-    } else if (key == "repetition_penalty") {
-      if (!NumberIs(v, 1)) {
-        return Bad("repetition_penalty is not supported by this route yet; only 1 is accepted",
-                   name);
       }
     } else if (key == "logprobs") {
       if (!v.is_bool()) return Bad("logprobs must be a boolean", name);
@@ -1203,7 +1286,14 @@ std::expected<ChatRequest, Error> ParseRequest(
         const std::string_view skey = v.key(j);
         const json::Value sval = v.member(j);
         if (sval.is_null()) continue;
-        if (skey == "json") {
+        if (skey == "regex" || skey == "choice" || skey == "grammar") {
+          if (has_response_format_constraint || has_structured_outputs_constraint)
+            return Bad("conflicting structured outputs", name);
+          auto parsed = detail::ParseConstraint(skey, sval);
+          if (!parsed) return std::unexpected(parsed.error());
+          request.structured_output = std::move(*parsed);
+          has_structured_outputs_constraint = true;
+        } else if (skey == "json") {
           if (has_response_format_constraint || has_structured_outputs_constraint) {
             return Bad("structured_outputs conflicts with another structured output setting",
                        "structured_outputs.json");
@@ -1309,10 +1399,6 @@ std::expected<ChatRequest, Error> ParseRequest(
         return Bad("enable_thinking must be a boolean", name);
       }
       request.enable_thinking = v.boolean();
-    } else if (key == "logit_bias") {
-      if (!v.is_object() || v.size() != 0) {
-        return Bad("logit_bias is not supported by this route yet", name);
-      }
     } else if (key == "modalities") {
       if (!v.is_array() || v.size() != 1 || !v.at(0).is_string() || v.at(0).string() != "text") {
         return Bad("modalities must be [\"text\"]", name);

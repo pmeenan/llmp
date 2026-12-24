@@ -88,6 +88,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       if (this->rendered.tools) options.tool_sampling = this->rendered.tools->sampling;
       if (this->rendered.grammar) options.grammar_constraint = this->rendered.grammar;
       if (this->literal == nullptr) options.extra_stops = model.ChatStops();
+      if (request.modifiers.active()) options.modifiers = &request.modifiers;
       options.sampling = SamplingOf(request, model);
       if (options.sampling) {
         options.seed = request.seed.value_or(RandomSeed());

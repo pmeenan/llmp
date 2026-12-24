@@ -30,8 +30,8 @@ namespace fs = std::filesystem;
 namespace json = base::json;
 using detail::Quoted;
 
-constexpr std::uint64_t kMaxArtifactManifestBytes = std::uint64_t{1} << 20U;   // 1 MiB
-constexpr std::uint64_t kMaxArchiveManifestBytes = std::uint64_t{16} << 20U;   // 16 MiB
+constexpr std::uint64_t kMaxArtifactManifestBytes = std::uint64_t{1} << 20U;  // 1 MiB
+constexpr std::uint64_t kMaxArchiveManifestBytes = std::uint64_t{16} << 20U;  // 16 MiB
 constexpr std::size_t kMaxScannedEntries = 4096;
 
 struct CatalogEntry {
@@ -376,9 +376,7 @@ const CatalogEntry* FindCatalogEntry(std::string_view model_name) {
   return nullptr;
 }
 
-bool IsValidRepoSlug(std::string_view repo) {
-  return !HuggingFaceUrlForRepo(repo).empty();
-}
+bool IsValidRepoSlug(std::string_view repo) { return !HuggingFaceUrlForRepo(repo).empty(); }
 
 bool IsValidCommitOrTag(std::string_view commit) {
   if (commit.empty() || commit.size() > 128) return false;
@@ -441,11 +439,10 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   return std::format(
       R"({{"modalities":{{"input":{},"output":{}}},"streaming":{},"tools":{},"reasoning":{},)"
       R"("json_schema":{},"vision":{},"audio":{},"fim":{},"endpoints":{}}})",
-      JsonStringArray(inputs), JsonStringArray(outputs),
-      (m.chat || m.speech) ? "true" : "false", (m.chat && m.tools) ? "true" : "false",
-      (m.chat && m.thinking) ? "true" : "false", m.chat ? "true" : "false",
-      m.vision ? "true" : "false", m.audio ? "true" : "false", m.fim ? "true" : "false",
-      JsonStringArray(endpoints));
+      JsonStringArray(inputs), JsonStringArray(outputs), (m.chat || m.speech) ? "true" : "false",
+      (m.chat && m.tools) ? "true" : "false", (m.chat && m.thinking) ? "true" : "false",
+      m.chat ? "true" : "false", m.vision ? "true" : "false", m.audio ? "true" : "false",
+      m.fim ? "true" : "false", JsonStringArray(endpoints));
 }
 
 std::string CatalogCapabilitiesJson(std::string_view modality) {
@@ -455,8 +452,7 @@ std::string CatalogCapabilitiesJson(std::string_view modality) {
   const auto split_plus = [](std::string_view side, std::vector<std::string>& out) {
     while (!side.empty()) {
       const std::size_t plus = side.find('+');
-      const std::string_view part =
-          plus == std::string_view::npos ? side : side.substr(0, plus);
+      const std::string_view part = plus == std::string_view::npos ? side : side.substr(0, plus);
       if (!part.empty()) out.emplace_back(part);
       if (plus == std::string_view::npos) break;
       side.remove_prefix(plus + 1);
@@ -527,7 +523,8 @@ std::vector<ImportedArtifact> ScanImportedStore(const fs::path& store_dir) {
     }
     const std::string name = ent.path().filename().string();
     if (!IsHex64(name)) continue;
-    const auto text = ReadBoundedRegularFile(ent.path() / "manifest.json", kMaxArtifactManifestBytes);
+    const auto text =
+        ReadBoundedRegularFile(ent.path() / "manifest.json", kMaxArtifactManifestBytes);
     if (!text) continue;
     const auto doc = json::Parse(*text, {.max_depth = 32});
     if (!doc || !doc->root().is_object()) continue;
@@ -615,8 +612,8 @@ struct ArchiveVariantEntry {
 };
 
 struct ArchiveItem {
-  std::string id;      // <org>/<repo>@<commit>
-  std::string repo;    // <org>/<repo>
+  std::string id;    // <org>/<repo>@<commit>
+  std::string repo;  // <org>/<repo>
   std::string commit;
   std::string updated;
   std::uint64_t total_bytes = 0;
@@ -685,8 +682,8 @@ void CrossReferenceArchiveItem(ArchiveItem& item, std::span<const ModelInfo> act
     }
   }
   for (const ModelInfo& m : active_models) {
-    const std::string_view repo =
-        !m.source_repo.empty() ? std::string_view(m.source_repo) : std::string_view(m.hugging_face_id);
+    const std::string_view repo = !m.source_repo.empty() ? std::string_view(m.source_repo)
+                                                         : std::string_view(m.hugging_face_id);
     if (!repo.empty() && EqualIgnoreCase(repo, item.repo)) {
       item.active_aliases.push_back(m.name);
       if (!m.artifact_id.empty() &&
@@ -737,8 +734,7 @@ std::optional<ArchiveItem> LoadArchiveDir(const fs::path& dir, std::string_view 
   if (const auto r = root.find("repo"); r && r->is_string() && IsValidRepoSlug(r->string())) {
     item.repo = std::string(r->string());
   }
-  if (const auto c = root.find("commit");
-      c && c->is_string() && IsValidCommitOrTag(c->string())) {
+  if (const auto c = root.find("commit"); c && c->is_string() && IsValidCommitOrTag(c->string())) {
     item.commit = std::string(c->string());
   }
   item.id = std::format("{}@{}", item.repo, item.commit);
@@ -790,8 +786,7 @@ std::optional<ArchiveItem> LoadArchiveDir(const fs::path& dir, std::string_view 
       const std::string low_path = LowerAscii(fe.path);
       if (low_path.ends_with(".gguf")) fmt_set.insert("gguf");
       if (low_path.ends_with(".safetensors")) fmt_set.insert("safetensors");
-      if (include_details ||
-          (fe.present && IsNonTrivialSourceFile(fe.path, fe.size, fe.sha256))) {
+      if (include_details || (fe.present && IsNonTrivialSourceFile(fe.path, fe.size, fe.sha256))) {
         item.files.push_back(std::move(fe));
       }
     }
@@ -809,8 +804,10 @@ std::optional<ArchiveItem> LoadArchiveDir(const fs::path& dir, std::string_view 
         ve.bytes = *b->uint64();
       }
       if (const auto pr = v.find("present"); pr) {
-        if (pr->is_bool()) ve.present = pr->boolean() ? "true" : "false";
-        else if (pr->is_string()) ve.present = std::string(pr->string());
+        if (pr->is_bool())
+          ve.present = pr->boolean() ? "true" : "false";
+        else if (pr->is_string())
+          ve.present = std::string(pr->string());
       }
       if (const auto det = v.find("detected"); det && det->is_object()) {
         if (const auto cont = det->find("container"); cont && cont->is_string()) {
@@ -842,8 +839,8 @@ std::vector<ArchiveItem> ScanArchiveDir(const fs::path& archive_dir,
        org_it.increment(ec)) {
     const fs::directory_entry& org_ent = *org_it;
     std::error_code org_entry_ec;
-    if (org_ent.is_symlink(org_entry_ec) || org_entry_ec ||
-        !org_ent.is_directory(org_entry_ec) || org_entry_ec) {
+    if (org_ent.is_symlink(org_entry_ec) || org_entry_ec || !org_ent.is_directory(org_entry_ec) ||
+        org_entry_ec) {
       continue;
     }
     const std::string org = org_ent.path().filename().string();
@@ -894,9 +891,9 @@ std::optional<ArchiveItem> FindArchiveItemDirect(const fs::path& archive_dir,
     std::error_code exact_ec;
     const fs::file_status exact_st = fs::symlink_status(exact, exact_ec);
     if (!exact_ec && !fs::is_symlink(exact_st) && fs::is_directory(exact_st)) {
-      if (auto item = LoadArchiveDir(exact, org, repo_name, commit_part, /*include_details=*/true)) {
-        if (EqualIgnoreCase(item->repo, repo_part) &&
-            EqualIgnoreCase(item->commit, commit_part)) {
+      if (auto item =
+              LoadArchiveDir(exact, org, repo_name, commit_part, /*include_details=*/true)) {
+        if (EqualIgnoreCase(item->repo, repo_part) && EqualIgnoreCase(item->commit, commit_part)) {
           CrossReferenceArchiveItem(*item, active_models, imported);
           return item;
         }
@@ -908,8 +905,7 @@ std::optional<ArchiveItem> FindArchiveItemDirect(const fs::path& archive_dir,
   const std::string prefix = std::string(repo_name) + "@";
   std::size_t scanned = 0;
   fs::directory_iterator it(org_dir, ec);
-  for (; !ec && it != fs::directory_iterator{} && scanned < kMaxScannedEntries;
-       it.increment(ec)) {
+  for (; !ec && it != fs::directory_iterator{} && scanned < kMaxScannedEntries; it.increment(ec)) {
     ++scanned;
     const fs::directory_entry& ent = *it;
     std::error_code entry_ec;
@@ -946,8 +942,9 @@ std::string RenderArchiveItemJson(const ArchiveItem& item, bool include_details)
       R"({{"id":{},"repo":{},"commit":{},"huggingface_url":{},"total_bytes":{},"files_count":{},)"
       R"("formats":{},"imported":{},"artifact_ids":{},"active_aliases":{})",
       Quoted(item.id), Quoted(item.repo), Quoted(item.commit), Quoted(hf_url), item.total_bytes,
-      item.files_count, JsonStringArray(item.formats), !item.artifact_ids.empty() ? "true" : "false",
-      JsonStringArray(item.artifact_ids), JsonStringArray(item.active_aliases));
+      item.files_count, JsonStringArray(item.formats),
+      !item.artifact_ids.empty() ? "true" : "false", JsonStringArray(item.artifact_ids),
+      JsonStringArray(item.active_aliases));
   if (!item.updated.empty()) {
     out += ",\"updated\":" + Quoted(item.updated);
   }
@@ -962,10 +959,10 @@ std::string RenderArchiveItemJson(const ArchiveItem& item, bool include_details)
     for (std::size_t i = 0; i < item.variants.size(); ++i) {
       if (i != 0) out += ',';
       const ArchiveVariantEntry& v = item.variants[i];
-      out += std::format(
-          R"({{"id":{},"role":{},"container":{},"scheme":{},"present":{},"bytes":{}}})",
-          Quoted(v.id), Quoted(v.role), Quoted(v.container), Quoted(v.scheme), Quoted(v.present),
-          v.bytes);
+      out +=
+          std::format(R"({{"id":{},"role":{},"container":{},"scheme":{},"present":{},"bytes":{}}})",
+                      Quoted(v.id), Quoted(v.role), Quoted(v.container), Quoted(v.scheme),
+                      Quoted(v.present), v.bytes);
     }
     out += "],\"files\":[";
     for (std::size_t i = 0; i < item.files.size(); ++i) {
@@ -984,23 +981,23 @@ std::string RenderArchiveItemJson(const ArchiveItem& item, bool include_details)
 std::string RenderLlmpModelEntryJson(const ModelInfo& m, bool is_active,
                                      std::uint64_t override_bytes = 0,
                                      bool include_capabilities = true) {
-  const std::string_view repo =
-      !m.source_repo.empty() ? std::string_view(m.source_repo) : std::string_view(m.hugging_face_id);
+  const std::string_view repo = !m.source_repo.empty() ? std::string_view(m.source_repo)
+                                                       : std::string_view(m.hugging_face_id);
   const std::string hf_url =
       !m.huggingface_url.empty() ? m.huggingface_url : HuggingFaceUrlForRepo(repo);
   const std::uint64_t bytes = override_bytes > 0 ? override_bytes : m.size_bytes;
-  std::string out = std::format(
-      R"({{"id":{},"alias":{},"artifact_id":{},"status":{},"configured":{},)"
-      R"("family":{},"format":{},"source_repo":{},"huggingface_url":{},"bytes":{},)"
-      R"("default":{},"aliases":{})",
-      Quoted(is_active ? m.name : m.artifact_id),
-      is_active ? Quoted(m.name) : std::string("null"), Quoted(m.artifact_id),
-      is_active ? R"("active")" : R"("imported")", is_active ? "true" : "false",
-      m.architecture.empty() ? std::string("null") : Quoted(m.architecture),
-      m.format.empty() ? std::string("null") : Quoted(m.format),
-      repo.empty() ? std::string("null") : Quoted(repo),
-      hf_url.empty() ? std::string("null") : Quoted(hf_url), bytes,
-      m.is_default ? "true" : "false", JsonStringArray(m.aliases));
+  std::string out =
+      std::format(R"({{"id":{},"alias":{},"artifact_id":{},"status":{},"configured":{},)"
+                  R"("family":{},"format":{},"source_repo":{},"huggingface_url":{},"bytes":{},)"
+                  R"("default":{},"aliases":{})",
+                  Quoted(is_active ? m.name : m.artifact_id),
+                  is_active ? Quoted(m.name) : std::string("null"), Quoted(m.artifact_id),
+                  is_active ? R"("active")" : R"("imported")", is_active ? "true" : "false",
+                  m.architecture.empty() ? std::string("null") : Quoted(m.architecture),
+                  m.format.empty() ? std::string("null") : Quoted(m.format),
+                  repo.empty() ? std::string("null") : Quoted(repo),
+                  hf_url.empty() ? std::string("null") : Quoted(hf_url), bytes,
+                  m.is_default ? "true" : "false", JsonStringArray(m.aliases));
   if (include_capabilities) {
     out += ",\"capabilities\":" + ModelCapabilitiesJson(m);
   }
@@ -1244,8 +1241,9 @@ std::string RootDiscoveryMarkdown(std::string_view base_url, std::string_view ve
                                   std::span<const ModelInfo> models) {
   std::string out = std::format("# llmpalooza {}\n\nLive server: `{}`\n\n", version, base_url);
   if (auth_required) {
-    out += "Authentication: Bearer token required — `export LLMP_API_KEY=<your-key>` and pass "
-           "`-H \"Authorization: Bearer $LLMP_API_KEY\"`.\n";
+    out +=
+        "Authentication: Bearer token required — `export LLMP_API_KEY=<your-key>` and pass "
+        "`-H \"Authorization: Bearer $LLMP_API_KEY\"`.\n";
   } else {
     out += "Authentication: optional (no API key required on this listener).\n\n";
     out += std::format("Installed models: {} | Default model: `{}`\n", models.size(),
@@ -1320,33 +1318,35 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   std::string out;
   out.reserve(20480);
   const std::string sec_clause = auth_required ? R"json(,"security":[{"bearerAuth":[]}])json" : "";
-  out += std::format(
-      R"json({{"openapi":"3.1.0","info":{{"title":"llmpalooza API","version":{},)json"
-      R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") on any inference route to use client.default_model or automatically fall back to the first installed model compatible with that route."}},)json"
-      R"json("servers":[{{"url":{}}}],)json"
-      R"json("components":{{"securitySchemes":{{"bearerAuth":{{"type":"http","scheme":"bearer"}}}},)json"
-      R"json("schemas":{{)json"
-      R"json("ErrorResponse":{{"type":"object","properties":{{"error":{{"type":"object","properties":{{"message":{{"type":"string"}},"type":{{"type":"string"}},"param":{{"type":["string","null"]}},"code":{{"type":["string","null"]}}}}}}}}}},)json"
-      R"json("ModelRef":{{"type":"string","default":"default","description":"Model ID, configured alias, or \"default\" (resolves to client.default_model or the first compatible installed model)."}},)json"
-      R"json("ModelInfo":{{"type":"object","properties":{{"id":{{"type":"string"}},"object":{{"type":"string"}},"default":{{"type":"boolean"}},"aliases":{{"type":"array","items":{{"type":"string"}}}},"source_repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"max_slots":{{"type":"integer"}},"context_length":{{"type":["integer","null"]}},"capabilities":{{"type":"object"}},"supported_parameters":{{"type":"array","items":{{"type":"string"}}}}}}}},)json"
-      R"json("ChatCompletionRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"stream":{{"type":"boolean"}},"max_tokens":{{"type":"integer"}},"temperature":{{"type":"number"}},"top_p":{{"type":"number"}},"tools":{{"type":"array","items":{{"type":"object"}}}},"response_format":{{"type":"object"}}}}}},)json"
-      R"json("FunctionCallOutput":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}},"call_id":{{"type":"string"}},"output":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"oneOf":[{{"type":"object","properties":{{"text":{{"type":"string"}},"type":{{"enum":["input_text","text","output_text"]}}}},"required":["text"]}},{{"type":"object","properties":{{"type":{{"const":"input_image"}},"image_url":{{"oneOf":[{{"type":"string"}},{{"type":"object","properties":{{"url":{{"type":"string"}},"detail":{{"enum":["auto","low","high"]}}}},"required":["url"]}}]}},"detail":{{"enum":["auto","low","high"]}}}},"required":["type","image_url"]}}]}}}}]}}}},"required":["type","call_id","output"]}},)json"
-      R"json("TokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"prompt":{{"type":"string"}},"add_special_tokens":{{"type":"boolean"}}}},"required":[],"oneOf":[{{"required":["messages"]}},{{"required":["prompt"]}}]}},)json"
-      R"json("DetokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}}}},"required":["tokens"]}},)json"
-      R"json("TokenizeResult":{{"type":"object","properties":{{"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}},"count":{{"type":"integer"}},"max_model_len":{{"type":"integer"}},"prompt":{{"type":"string"}},"tokenizer":{{"type":"object"}}}},"required":["tokens","count","max_model_len","prompt","tokenizer"]}},)json"
-      R"json("DetokenizeResult":{{"type":"object","properties":{{"prompt":{{"type":"string"}}}},"required":["prompt"]}},)json"
-      R"json("ResponsesRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
-      R"json("MessagesRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
-      R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
-      R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
-      R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
-      R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
-      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"type":"string"}}}}}},)json"
-      R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
-      R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
-      R"json(}}}},)json"
-      R"json("paths":{{)json",
-      Quoted(version), Quoted(base_url));
+  out +=
+      std::format(
+          R"json({{"openapi":"3.1.0","info":{{"title":"llmpalooza API","version":{},)json"
+          R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") on any inference route to use client.default_model or automatically fall back to the first installed model compatible with that route."}},)json"
+          R"json("servers":[{{"url":{}}}],)json"
+          R"json("components":{{"securitySchemes":{{"bearerAuth":{{"type":"http","scheme":"bearer"}}}},)json"
+          R"json("schemas":{{)json"
+          R"json("ErrorResponse":{{"type":"object","properties":{{"error":{{"type":"object","properties":{{"message":{{"type":"string"}},"type":{{"type":"string"}},"param":{{"type":["string","null"]}},"code":{{"type":["string","null"]}}}}}}}}}},)json"
+          R"json("ModelRef":{{"type":"string","default":"default","description":"Model ID, configured alias, or \"default\" (resolves to client.default_model or the first compatible installed model)."}},)json"
+          R"json("ModelInfo":{{"type":"object","properties":{{"id":{{"type":"string"}},"object":{{"type":"string"}},"default":{{"type":"boolean"}},"aliases":{{"type":"array","items":{{"type":"string"}}}},"source_repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"max_slots":{{"type":"integer"}},"context_length":{{"type":["integer","null"]}},"capabilities":{{"type":"object"}},"supported_parameters":{{"type":"array","items":{{"type":"string"}}}}}}}},)json"
+          R"json("GenerationControls":{{"type":"object","properties":{{"presence_penalty":{{"type":"number","minimum":-2,"maximum":2}},"frequency_penalty":{{"type":"number","minimum":-2,"maximum":2}},"repetition_penalty":{{"type":"number","exclusiveMinimum":0}},"typical_p":{{"type":"number","exclusiveMinimum":0,"maximum":1}},"dry_multiplier":{{"type":"number","minimum":0}},"dry_base":{{"type":"number","minimum":1}},"dry_allowed_length":{{"type":"integer","minimum":1}},"dry_penalty_last_n":{{"type":"integer","minimum":0}},"logit_bias":{{"type":"object","maxProperties":65536,"propertyNames":{{"pattern":"^[0-9]+$"}},"additionalProperties":{{"type":"number","minimum":-100,"maximum":100}}}},"structured_outputs":{{"type":"object","properties":{{"regex":{{"type":"string"}},"choice":{{"type":"array","minItems":1,"items":{{"type":"string"}}}},"grammar":{{"type":"string"}}}}}}}}}},)json"
+          R"json("ChatCompletionRequest":{{"allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"stream":{{"type":"boolean"}},"max_tokens":{{"type":"integer"}},"temperature":{{"type":"number"}},"top_p":{{"type":"number"}},"tools":{{"type":"array","items":{{"type":"object"}}}},"response_format":{{"type":"object"}}}}}},)json"
+          R"json("FunctionCallOutput":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}},"call_id":{{"type":"string"}},"output":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"oneOf":[{{"type":"object","properties":{{"text":{{"type":"string"}},"type":{{"enum":["input_text","text","output_text"]}}}},"required":["text"]}},{{"type":"object","properties":{{"type":{{"const":"input_image"}},"image_url":{{"oneOf":[{{"type":"string"}},{{"type":"object","properties":{{"url":{{"type":"string"}},"detail":{{"enum":["auto","low","high"]}}}},"required":["url"]}}]}},"detail":{{"enum":["auto","low","high"]}}}},"required":["type","image_url"]}}]}}}}]}}}},"required":["type","call_id","output"]}},)json"
+          R"json("TokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"prompt":{{"type":"string"}},"add_special_tokens":{{"type":"boolean"}}}},"required":[],"oneOf":[{{"required":["messages"]}},{{"required":["prompt"]}}]}},)json"
+          R"json("DetokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}}}},"required":["tokens"]}},)json"
+          R"json("TokenizeResult":{{"type":"object","properties":{{"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}},"count":{{"type":"integer"}},"max_model_len":{{"type":"integer"}},"prompt":{{"type":"string"}},"tokenizer":{{"type":"object"}}}},"required":["tokens","count","max_model_len","prompt","tokenizer"]}},)json"
+          R"json("DetokenizeResult":{{"type":"object","properties":{{"prompt":{{"type":"string"}}}},"required":["prompt"]}},)json"
+          R"json("ResponsesRequest":{{"allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
+          R"json("MessagesRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
+          R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
+          R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
+          R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
+          R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
+          R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"type":"string"}}}}}},)json"
+          R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
+          R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
+          R"json(}}}},)json"
+          R"json("paths":{{)json",
+          Quoted(version), Quoted(base_url));
 
   const auto add_op = [&](bool& first_path, std::string_view path, std::string_view body) {
     if (!first_path) out += ',';
@@ -1358,51 +1358,77 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   bool first = true;
 
   // Public discovery & probes
-  add_op(first, "/",
-         R"json({"get":{"summary":"Root discovery (Markdown, JSON, or HTML via Accept/?format=)","parameters":[{"name":"format","in":"query","schema":{"type":"string","enum":["markdown","json","html"]}}],"responses":{"200":{"description":"Discovery document"}}},"head":{"summary":"Root discovery headers","responses":{"200":{"description":"OK"}}}})json");
-  add_op(first, "/llms.txt",
-         R"json({"get":{"summary":"Agent llms.txt discovery index","responses":{"200":{"description":"Markdown index"}}},"head":{"summary":"llms.txt headers","responses":{"200":{"description":"OK"}}}})json");
-  add_op(first, "/llmp/v1/openapi.json",
-         R"json({"get":{"summary":"OpenAPI 3.1.0 schema","responses":{"200":{"description":"OpenAPI JSON"}}}})json");
-  add_op(first, "/llmp/v1/skill.md",
-         R"json({"get":{"summary":"Live curl recipes and skill guide","responses":{"200":{"description":"Markdown guide"}}}})json");
-  add_op(first, "/.well-known/mcp/server-card.json",
-         R"json({"get":{"summary":"MCP server discovery card","responses":{"200":{"description":"Server card JSON"}}}})json");
-  add_op(first, "/.well-known/llmp-ca.pem",
-         R"json({"get":{"summary":"Public local CA certificate (PEM)","responses":{"200":{"description":"PEM certificate"},"404":{"description":"Not active"}}},"head":{"summary":"CA cert headers","responses":{"200":{"description":"OK"}}}})json");
-  add_op(first, "/healthz",
-         R"json({"get":{"summary":"Liveness probe","responses":{"200":{"description":"OK"}}},"head":{"summary":"Liveness headers","responses":{"200":{"description":"OK"}}}})json");
-  add_op(first, "/readyz",
-         R"json({"get":{"summary":"Readiness probe","responses":{"200":{"description":"Ready"},"503":{"description":"Not ready"}}},"head":{"summary":"Readiness headers","responses":{"200":{"description":"Ready"}}}})json");
-  add_op(first, "/metrics",
-         std::format(R"json({{"get":{{"summary":"Prometheus metrics"{},"responses":{{"200":{{"description":"Metrics text"}}}}}}}})json",
-                     sec_clause));
+  add_op(
+      first, "/",
+      R"json({"get":{"summary":"Root discovery (Markdown, JSON, or HTML via Accept/?format=)","parameters":[{"name":"format","in":"query","schema":{"type":"string","enum":["markdown","json","html"]}}],"responses":{"200":{"description":"Discovery document"}}},"head":{"summary":"Root discovery headers","responses":{"200":{"description":"OK"}}}})json");
+  add_op(
+      first, "/llms.txt",
+      R"json({"get":{"summary":"Agent llms.txt discovery index","responses":{"200":{"description":"Markdown index"}}},"head":{"summary":"llms.txt headers","responses":{"200":{"description":"OK"}}}})json");
+  add_op(
+      first, "/llmp/v1/openapi.json",
+      R"json({"get":{"summary":"OpenAPI 3.1.0 schema","responses":{"200":{"description":"OpenAPI JSON"}}}})json");
+  add_op(
+      first, "/llmp/v1/skill.md",
+      R"json({"get":{"summary":"Live curl recipes and skill guide","responses":{"200":{"description":"Markdown guide"}}}})json");
+  add_op(
+      first, "/.well-known/mcp/server-card.json",
+      R"json({"get":{"summary":"MCP server discovery card","responses":{"200":{"description":"Server card JSON"}}}})json");
+  add_op(
+      first, "/.well-known/llmp-ca.pem",
+      R"json({"get":{"summary":"Public local CA certificate (PEM)","responses":{"200":{"description":"PEM certificate"},"404":{"description":"Not active"}}},"head":{"summary":"CA cert headers","responses":{"200":{"description":"OK"}}}})json");
+  add_op(
+      first, "/healthz",
+      R"json({"get":{"summary":"Liveness probe","responses":{"200":{"description":"OK"}}},"head":{"summary":"Liveness headers","responses":{"200":{"description":"OK"}}}})json");
+  add_op(
+      first, "/readyz",
+      R"json({"get":{"summary":"Readiness probe","responses":{"200":{"description":"Ready"},"503":{"description":"Not ready"}}},"head":{"summary":"Readiness headers","responses":{"200":{"description":"Ready"}}}})json");
+  add_op(
+      first, "/metrics",
+      std::format(
+          R"json({{"get":{{"summary":"Prometheus metrics"{},"responses":{{"200":{{"description":"Metrics text"}}}}}}}})json",
+          sec_clause));
 
   // Models, inventory, catalog & archive
-  add_op(first, "/v1/models",
-         std::format(R"json({{"get":{{"summary":"List active served models with capabilities"{},"parameters":[{{"name":"limit","in":"query","schema":{{"type":"integer","minimum":1,"maximum":1000}}}},{{"name":"filter","in":"query","schema":{{"type":"string","enum":["chat"]}}}}],"responses":{{"200":{{"description":"Model list","content":{{"application/json":{{"schema":{{"type":"object","properties":{{"object":{{"type":"string"}},"data":{{"type":"array","items":{{"$ref":"#/components/schemas/ModelInfo"}}}}}}}}}}}}}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/models/{id}",
-         std::format(R"json({{"get":{{"summary":"Get active model metadata (supports id=default)"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Model metadata","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ModelInfo"}}}}}}}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/models",
-         std::format(R"json({{"get":{{"summary":"List all active and imported models"{},"responses":{{"200":{{"description":"Active and imported model inventory"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/models/{id}",
-         std::format(R"json({{"get":{{"summary":"Get active or imported model by alias or artifact ID/prefix"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Model details"}},"404":{{"description":"Not found"}},"409":{{"description":"Ambiguous prefix"}}}}}},"delete":{{"summary":"Delete installed artifact (admin key required)","security":[{{"bearerAuth":[]}}],"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Deleted"}},"403":{{"description":"Admin key required"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/catalog",
-         std::format(R"json({{"get":{{"summary":"Curated model catalog with live installed/archived status"{},"responses":{{"200":{{"description":"Catalog","content":{{"application/json":{{"schema":{{"type":"object","properties":{{"object":{{"type":"string"}},"data":{{"type":"array","items":{{"$ref":"#/components/schemas/CatalogEntry"}}}}}}}}}}}}}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/catalog/{id}",
-         std::format(R"json({{"get":{{"summary":"Get curated catalog entry details"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Catalog entry"}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/archive",
-         std::format(R"json({{"get":{{"summary":"List archived Hugging Face checkpoints available to import"{},"parameters":[{{"name":"repo","in":"query","schema":{{"type":"string"}},"description":"Optional <org>/<repo> or <org>/<repo>@<commit> selector for detailed view"}}],"responses":{{"200":{{"description":"Archive listing or detail"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/archive/{repo}",
-         std::format(R"json({{"get":{{"summary":"Get archived checkpoint details, variants, and files"{},"parameters":[{{"name":"repo","in":"path","required":true,"schema":{{"type":"string"}},"description":"<org>/<repo> or <org>/<repo>@<commit>"}}],"responses":{{"200":{{"description":"Archive entry details"}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause));
+  add_op(
+      first, "/v1/models",
+      std::format(
+          R"json({{"get":{{"summary":"List active served models with capabilities"{},"parameters":[{{"name":"limit","in":"query","schema":{{"type":"integer","minimum":1,"maximum":1000}}}},{{"name":"filter","in":"query","schema":{{"type":"string","enum":["chat"]}}}}],"responses":{{"200":{{"description":"Model list","content":{{"application/json":{{"schema":{{"type":"object","properties":{{"object":{{"type":"string"}},"data":{{"type":"array","items":{{"$ref":"#/components/schemas/ModelInfo"}}}}}}}}}}}}}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/models/{id}",
+      std::format(
+          R"json({{"get":{{"summary":"Get active model metadata (supports id=default)"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Model metadata","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ModelInfo"}}}}}}}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/models",
+      std::format(
+          R"json({{"get":{{"summary":"List all active and imported models"{},"responses":{{"200":{{"description":"Active and imported model inventory"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/models/{id}",
+      std::format(
+          R"json({{"get":{{"summary":"Get active or imported model by alias or artifact ID/prefix"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Model details"}},"404":{{"description":"Not found"}},"409":{{"description":"Ambiguous prefix"}}}}}},"delete":{{"summary":"Delete installed artifact (admin key required)","security":[{{"bearerAuth":[]}}],"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Deleted"}},"403":{{"description":"Admin key required"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/catalog",
+      std::format(
+          R"json({{"get":{{"summary":"Curated model catalog with live installed/archived status"{},"responses":{{"200":{{"description":"Catalog","content":{{"application/json":{{"schema":{{"type":"object","properties":{{"object":{{"type":"string"}},"data":{{"type":"array","items":{{"$ref":"#/components/schemas/CatalogEntry"}}}}}}}}}}}}}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/catalog/{id}",
+      std::format(
+          R"json({{"get":{{"summary":"Get curated catalog entry details"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Catalog entry"}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/archive",
+      std::format(
+          R"json({{"get":{{"summary":"List archived Hugging Face checkpoints available to import"{},"parameters":[{{"name":"repo","in":"query","schema":{{"type":"string"}},"description":"Optional <org>/<repo> or <org>/<repo>@<commit> selector for detailed view"}}],"responses":{{"200":{{"description":"Archive listing or detail"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/archive/{repo}",
+      std::format(
+          R"json({{"get":{{"summary":"Get archived checkpoint details, variants, and files"{},"parameters":[{{"name":"repo","in":"path","required":true,"schema":{{"type":"string"}},"description":"<org>/<repo> or <org>/<repo>@<commit>"}}],"responses":{{"200":{{"description":"Archive entry details"}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause));
 
   // Inference routes
   add_op(
@@ -1415,113 +1441,181 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       std::format(
           R"json({{"post":{{"summary":"Detokenize a prompt"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/DetokenizeRequest"}}}}}}}},"responses":{{"200":{{"description":"Detokenize result","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/DetokenizeResult"}}}}}}}},"400":{{"description":"Invalid input"}},"404":{{"description":"Unknown model"}}}}}}}})json",
           sec_clause));
-  add_op(first, "/v1/chat/completions",
-         std::format(R"json({{"post":{{"summary":"OpenAI Chat Completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ChatCompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion or SSE stream"}},"404":{{"description":"Model not found"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/responses",
-         std::format(R"json({{"post":{{"summary":"OpenAI Responses API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ResponsesRequest"}}}}}}}},"responses":{{"200":{{"description":"Response or SSE stream"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/messages",
-         std::format(R"json({{"post":{{"summary":"Anthropic Messages API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/MessagesRequest"}}}}}}}},"responses":{{"200":{{"description":"Message or SSE stream"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/messages/count_tokens",
-         std::format(R"json({{"post":{{"summary":"Count prompt tokens for Anthropic Messages"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/MessagesRequest"}}}}}}}},"responses":{{"200":{{"description":"Token count"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/completions",
-         std::format(R"json({{"post":{{"summary":"Literal text completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/fim/completions",
-         std::format(R"json({{"post":{{"summary":"Fill-in-the-middle code completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"FIM completion"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/infill",
-         std::format(R"json({{"post":{{"summary":"llama.cpp-compatible infill endpoint"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Infill completion"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/embeddings",
-         std::format(R"json({{"post":{{"summary":"Text embeddings"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/EmbeddingRequest"}}}}}}}},"responses":{{"200":{{"description":"Embeddings"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/systemone",
-         std::format(R"json({{"post":{{"summary":"SystemOne schema decision API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/SystemOneRequest"}}}}}}}},"responses":{{"200":{{"description":"Decision answers"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/images/generations",
-         std::format(R"json({{"post":{{"summary":"Generate images"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ImageGenerationRequest"}}}}}}}},"responses":{{"200":{{"description":"Generated images"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/images/edits",
-         std::format(R"json({{"post":{{"summary":"Edit images"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ImageGenerationRequest"}}}}}}}},"responses":{{"200":{{"description":"Edited images"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/sdapi/v1/txt2img",
-         std::format(R"json({{"post":{{"summary":"Automatic1111-compatible text-to-image generation"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Generated images"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/sdapi/v1/img2img",
-         std::format(R"json({{"post":{{"summary":"Automatic1111-compatible image-to-image generation"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Edited images"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/audio/speech",
-         std::format(R"json({{"post":{{"summary":"Text-to-speech synthesis"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/AudioSpeechRequest"}}}}}}}},"responses":{{"200":{{"description":"Audio waveform"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/audio/transcriptions",
-         std::format(R"json({{"post":{{"summary":"Speech-to-text transcription"{},"requestBody":{{"required":true,"content":{{"multipart/form-data":{{"schema":{{"type":"object"}}}},"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Transcript"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/videos",
-         std::format(R"json({{"post":{{"summary":"Submit asynchronous video generation job"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/VideoJobRequest"}}}}}}}},"responses":{{"200":{{"description":"Video job status"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1/videos/{id}",
-         std::format(R"json({{"get":{{"summary":"Get video job status"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Status"}},"404":{{"description":"Not found"}}}}}},"delete":{{"summary":"Delete or cancel video job"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Deleted"}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause, sec_clause));
-  add_op(first, "/v1/videos/{id}/content",
-         std::format(R"json({{"get":{{"summary":"Download completed video MP4"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"video/mp4"}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause));
+  add_op(
+      first, "/v1/chat/completions",
+      std::format(
+          R"json({{"post":{{"summary":"OpenAI Chat Completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ChatCompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion or SSE stream"}},"404":{{"description":"Model not found"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/responses",
+      std::format(
+          R"json({{"post":{{"summary":"OpenAI Responses API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ResponsesRequest"}}}}}}}},"responses":{{"200":{{"description":"Response or SSE stream"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/messages",
+      std::format(
+          R"json({{"post":{{"summary":"Anthropic Messages API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/MessagesRequest"}}}}}}}},"responses":{{"200":{{"description":"Message or SSE stream"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/messages/count_tokens",
+      std::format(
+          R"json({{"post":{{"summary":"Count prompt tokens for Anthropic Messages"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/MessagesRequest"}}}}}}}},"responses":{{"200":{{"description":"Token count"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/completions",
+      std::format(
+          R"json({{"post":{{"summary":"Literal text completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/fim/completions",
+      std::format(
+          R"json({{"post":{{"summary":"Fill-in-the-middle code completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"FIM completion"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/infill",
+      std::format(
+          R"json({{"post":{{"summary":"llama.cpp-compatible infill endpoint"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Infill completion"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/embeddings",
+      std::format(
+          R"json({{"post":{{"summary":"Text embeddings"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/EmbeddingRequest"}}}}}}}},"responses":{{"200":{{"description":"Embeddings"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/systemone",
+      std::format(
+          R"json({{"post":{{"summary":"SystemOne schema decision API"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/SystemOneRequest"}}}}}}}},"responses":{{"200":{{"description":"Decision answers"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/images/generations",
+      std::format(
+          R"json({{"post":{{"summary":"Generate images"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ImageGenerationRequest"}}}}}}}},"responses":{{"200":{{"description":"Generated images"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/images/edits",
+      std::format(
+          R"json({{"post":{{"summary":"Edit images"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ImageGenerationRequest"}}}}}}}},"responses":{{"200":{{"description":"Edited images"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/sdapi/v1/txt2img",
+      std::format(
+          R"json({{"post":{{"summary":"Automatic1111-compatible text-to-image generation"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Generated images"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/sdapi/v1/img2img",
+      std::format(
+          R"json({{"post":{{"summary":"Automatic1111-compatible image-to-image generation"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Edited images"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/audio/speech",
+      std::format(
+          R"json({{"post":{{"summary":"Text-to-speech synthesis"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/AudioSpeechRequest"}}}}}}}},"responses":{{"200":{{"description":"Audio waveform"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/audio/transcriptions",
+      std::format(
+          R"json({{"post":{{"summary":"Speech-to-text transcription"{},"requestBody":{{"required":true,"content":{{"multipart/form-data":{{"schema":{{"type":"object"}}}},"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Transcript"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/videos",
+      std::format(
+          R"json({{"post":{{"summary":"Submit asynchronous video generation job"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/VideoJobRequest"}}}}}}}},"responses":{{"200":{{"description":"Video job status"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/videos/{id}",
+      std::format(
+          R"json({{"get":{{"summary":"Get video job status"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Status"}},"404":{{"description":"Not found"}}}}}},"delete":{{"summary":"Delete or cancel video job"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Deleted"}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause, sec_clause));
+  add_op(
+      first, "/v1/videos/{id}/content",
+      std::format(
+          R"json({{"get":{{"summary":"Download completed video MP4"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"video/mp4"}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause));
 
   // Gemini & Ollama compatibility
-  add_op(first, "/v1beta/models",
-         std::format(R"json({{"get":{{"summary":"Gemini-compatible model list"{},"responses":{{"200":{{"description":"Models"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1beta/models/{model}:generateContent",
-         std::format(R"json({{"post":{{"summary":"Gemini-compatible content generation"{},"parameters":[{{"name":"model","in":"path","required":true,"schema":{{"type":"string"}}}}],"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Generated content"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/v1beta/models/{model}:countTokens",
-         std::format(R"json({{"post":{{"summary":"Gemini-compatible token counting"{},"parameters":[{{"name":"model","in":"path","required":true,"schema":{{"type":"string"}}}}],"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Token count"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/api/tags",
-         std::format(R"json({{"get":{{"summary":"Ollama-compatible installed tags"{},"responses":{{"200":{{"description":"Tags"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/api/show",
-         std::format(R"json({{"post":{{"summary":"Ollama-compatible model details"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Model details"}},"404":{{"description":"Not found"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/api/version",
-         R"json({"get":{"summary":"Ollama-compatible version","responses":{"200":{"description":"Version"}}}})json");
+  add_op(
+      first, "/v1beta/models",
+      std::format(
+          R"json({{"get":{{"summary":"Gemini-compatible model list"{},"responses":{{"200":{{"description":"Models"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1beta/models/{model}:generateContent",
+      std::format(
+          R"json({{"post":{{"summary":"Gemini-compatible content generation"{},"parameters":[{{"name":"model","in":"path","required":true,"schema":{{"type":"string"}}}}],"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Generated content"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1beta/models/{model}:countTokens",
+      std::format(
+          R"json({{"post":{{"summary":"Gemini-compatible token counting"{},"parameters":[{{"name":"model","in":"path","required":true,"schema":{{"type":"string"}}}}],"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Token count"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/api/tags",
+      std::format(
+          R"json({{"get":{{"summary":"Ollama-compatible installed tags"{},"responses":{{"200":{{"description":"Tags"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/api/show",
+      std::format(
+          R"json({{"post":{{"summary":"Ollama-compatible model details"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Model details"}},"404":{{"description":"Not found"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/api/version",
+      R"json({"get":{"summary":"Ollama-compatible version","responses":{"200":{"description":"Version"}}}})json");
 
   // Control & jobs
-  add_op(first, "/llmp/v1/discovery",
-         R"json({"get":{"summary":"Machine-readable runtime limits and capabilities","responses":{"200":{"description":"Discovery JSON"}}}})json");
-  add_op(first, "/llmp/v1/status",
-         std::format(R"json({{"get":{{"summary":"Live node memory and residency status"{},"responses":{{"200":{{"description":"Status"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/warm",
-         std::format(R"json({{"post":{{"summary":"Warm model weights and optional state"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"202":{{"description":"Warm queued"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/release",
-         std::format(R"json({{"post":{{"summary":"Release model, continuation handle, or whole node"{},"requestBody":{{"required":false,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Released"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/continuations/close",
-         std::format(R"json({{"post":{{"summary":"Close and release a conversation continuation handle"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object","required":["handle"],"properties":{{"handle":{{"type":"string"}}}}}}}}}}}},"responses":{{"200":{{"description":"Closed"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/memory/release",
-         std::format(R"json({{"post":{{"summary":"Release working set memory (loopback only)"{},"responses":{{"200":{{"description":"Released"}},"409":{{"description":"Node busy"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/models/install",
-         std::format(R"json({{"post":{{"summary":"Submit async model install job"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object","required":["repo"],"properties":{{"repo":{{"type":"string"}},"quant":{{"type":"string"}},"conflict_key":{{"type":"string"}}}}}}}}}}}},"responses":{{"202":{{"description":"Job queued"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/jobs",
-         std::format(R"json({{"get":{{"summary":"List background jobs"{},"responses":{{"200":{{"description":"Job list"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/jobs/{id}",
-         std::format(R"json({{"get":{{"summary":"Get background job status"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Job status"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/llmp/v1/client-config",
-         std::format(R"json({{"get":{{"summary":"Generate client setup snippet"{},"parameters":[{{"name":"client","in":"query","required":true,"schema":{{"type":"string","enum":["opencode","claude-code","codex","gemini","antigravity","cursor","openai","ollama","env"]}}}}],"responses":{{"200":{{"description":"Config snippet"}}}}}}}})json",
-                     sec_clause));
-  add_op(first, "/mcp",
-         std::format(R"json({{"get":{{"summary":"Streamable HTTP MCP SSE stream"{},"responses":{{"200":{{"description":"SSE stream"}},"503":{{"description":"MCP unavailable"}}}}}},"post":{{"summary":"Streamable HTTP MCP JSON-RPC"{},"responses":{{"200":{{"description":"JSON-RPC response"}},"503":{{"description":"MCP unavailable"}}}}}},"delete":{{"summary":"Close MCP session"{},"responses":{{"200":{{"description":"Closed"}},"503":{{"description":"MCP unavailable"}}}}}}}})json",
-                     sec_clause, sec_clause, sec_clause));
+  add_op(
+      first, "/llmp/v1/discovery",
+      R"json({"get":{"summary":"Machine-readable runtime limits and capabilities","responses":{"200":{"description":"Discovery JSON"}}}})json");
+  add_op(
+      first, "/llmp/v1/status",
+      std::format(
+          R"json({{"get":{{"summary":"Live node memory and residency status"{},"responses":{{"200":{{"description":"Status"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/warm",
+      std::format(
+          R"json({{"post":{{"summary":"Warm model weights and optional state"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"202":{{"description":"Warm queued"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/release",
+      std::format(
+          R"json({{"post":{{"summary":"Release model, continuation handle, or whole node"{},"requestBody":{{"required":false,"content":{{"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Released"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/continuations/close",
+      std::format(
+          R"json({{"post":{{"summary":"Close and release a conversation continuation handle"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object","required":["handle"],"properties":{{"handle":{{"type":"string"}}}}}}}}}}}},"responses":{{"200":{{"description":"Closed"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/memory/release",
+      std::format(
+          R"json({{"post":{{"summary":"Release working set memory (loopback only)"{},"responses":{{"200":{{"description":"Released"}},"409":{{"description":"Node busy"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/models/install",
+      std::format(
+          R"json({{"post":{{"summary":"Submit async model install job"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"type":"object","required":["repo"],"properties":{{"repo":{{"type":"string"}},"quant":{{"type":"string"}},"conflict_key":{{"type":"string"}}}}}}}}}}}},"responses":{{"202":{{"description":"Job queued"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/jobs",
+      std::format(
+          R"json({{"get":{{"summary":"List background jobs"{},"responses":{{"200":{{"description":"Job list"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/jobs/{id}",
+      std::format(
+          R"json({{"get":{{"summary":"Get background job status"{},"parameters":[{{"name":"id","in":"path","required":true,"schema":{{"type":"string"}}}}],"responses":{{"200":{{"description":"Job status"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/llmp/v1/client-config",
+      std::format(
+          R"json({{"get":{{"summary":"Generate client setup snippet"{},"parameters":[{{"name":"client","in":"query","required":true,"schema":{{"type":"string","enum":["opencode","claude-code","codex","gemini","antigravity","cursor","openai","ollama","env"]}}}}],"responses":{{"200":{{"description":"Config snippet"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/mcp",
+      std::format(
+          R"json({{"get":{{"summary":"Streamable HTTP MCP SSE stream"{},"responses":{{"200":{{"description":"SSE stream"}},"503":{{"description":"MCP unavailable"}}}}}},"post":{{"summary":"Streamable HTTP MCP JSON-RPC"{},"responses":{{"200":{{"description":"JSON-RPC response"}},"503":{{"description":"MCP unavailable"}}}}}},"delete":{{"summary":"Close MCP session"{},"responses":{{"200":{{"description":"Closed"}},"503":{{"description":"MCP unavailable"}}}}}}}})json",
+          sec_clause, sec_clause, sec_clause));
 
   out += "}}";
   return out;
