@@ -2942,17 +2942,15 @@ add_executable(fake_collective_test fake_collective_test.cc)
 target_link_libraries(fake_collective_test PRIVATE llmp_fake_providers)
 llmp_gtest(fake_collective_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-<<<<<<< ours
 add_executable(artifact_partition_test artifact_partition_test.cc)
 target_link_libraries(artifact_partition_test PRIVATE llmp_import llmp_test_artifact_writer)
 llmp_gtest(artifact_partition_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(part_slicer_test part_slicer_test.cc)
 target_link_libraries(part_slicer_test PRIVATE llmp_import llmp_reference_kernels)
 llmp_gtest(part_slicer_test TEST_PREFIX unit. PROPERTIES LABELS unit)
-=======
+
 add_executable(sharded_step_test sharded_step_test.cc)
 target_include_directories(sharded_step_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(sharded_step_test PRIVATE llmp_engine_core llmp_fake_device_backend
   llmp_fake_providers llmp_reference_kernels)
 llmp_gtest(sharded_step_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit)
->>>>>>> theirs
