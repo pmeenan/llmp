@@ -4,6 +4,7 @@
 #ifndef LLMP_EXECUTION_DRAFT_SCHEDULE_H_
 #define LLMP_EXECUTION_DRAFT_SCHEDULE_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -186,16 +187,12 @@ class VerifyWidthSelector {
 
   static constexpr std::uint32_t MoeBlockCap(std::uint32_t width, std::size_t band) noexcept {
     if (width <= 1U) return band >= 2U ? 3U : 5U;
-    if (width == 2U) return 3U;
-    if (width == 3U) return 2U;
-    return 3U;
+    // C4 prewarms up to four rows per owner including the anchor (M=16).
+    return width == 3U ? 2U : 3U;
   }
 
   static constexpr std::uint32_t MoeColdStartCap(std::uint32_t width, std::size_t band) noexcept {
-    if (width <= 1U) return band >= 2U ? 3U : 4U;
-    if (width == 2U) return 3U;
-    if (width == 3U) return 2U;
-    return 3U;
+    return std::min(4U, MoeBlockCap(width, band));
   }
 
   LinearCost CostModel(std::uint32_t wave_width, std::size_t context_band) const noexcept;
@@ -211,6 +208,12 @@ class VerifyWidthSelector {
   // EMA timings with CostModel fallback.
   std::vector<double> WaveRowCosts(std::uint32_t wave_width, std::size_t context_band,
                                    std::uint32_t max_rows_per_slot) const;
+
+  // Uniform, prewarmed admission. Multi-owner waves need a fit at their own
+  // width. An empty result leaves the caller's confidence floor in effect.
+  std::vector<std::uint32_t> AdmitMoeConfidence(std::span<const std::span<const float>> confidences,
+                                                std::uint32_t wave_width, std::size_t context_band,
+                                                float min_confidence) const;
 
   bool IsHopeless(std::span<const AcceptanceProfile* const> profiles, std::uint32_t current,
                   std::uint32_t wider, std::uint32_t wave_width,

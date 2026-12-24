@@ -1434,7 +1434,9 @@ Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
     if (slots_ >= 4U) {
       for (const std::uint32_t b : std::views::reverse(buckets)) {
         if (b > compact_cap) continue;
-        add_draft_bucket(3U, b, en::ModelRunner::PrewarmItem::Capture::kNone);
+        add_draft_bucket(3U, b,
+                         moe_block_drafter ? en::ModelRunner::PrewarmItem::Capture::kFull
+                                           : en::ModelRunner::PrewarmItem::Capture::kNone);
       }
     }
   }
@@ -2162,12 +2164,13 @@ en::DecodingPolicy Llm::Policy() {
   // unit with fewer confidences than proposals (history-copy fill, or a
   // cascade beside a drafter without a confidence head) leaves the whole
   // wave as drafted.
-  policy.admit = [this](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep) {
+  policy.admit = [this](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep,
+                        std::uint32_t wave_width, std::size_t wave_band) {
     const std::size_t width = slots.size();
     const std::vector<double>* costs = width < budget_costs_.size() && !budget_costs_[width].empty()
                                            ? &budget_costs_[width]
                                            : nullptr;
-    const bool live_moe_budget = width == 1U && costs == nullptr && speculative_ &&
+    const bool live_moe_budget = width >= 1U && costs == nullptr && speculative_ &&
                                  speculative_->verify_width().is_moe() &&
                                  speculative_->mode().drafters.size() == 1U &&
                                  speculative_->mode().drafters[0].adaptive_verify;
@@ -2178,38 +2181,16 @@ en::DecodingPolicy Llm::Policy() {
       if (c.size() < keep[i]) return;
       confs[i] = std::span<const float>(c).first(keep[i]);
     }
-    std::vector<std::uint32_t> admitted(width);
+    std::vector<std::uint32_t> admitted;
     if (costs != nullptr) {
       admitted = execution::ChooseWaveConfidenceBudgets(confs, *costs, min_draft_confidence_);
     } else if (live_moe_budget) {
-      std::uint32_t max_past = 0U;
-      std::uint32_t max_keep = 0U;
-      for (std::size_t i = 0; i < width; ++i) {
-        if (runner_) max_past = std::max(max_past, runner_->slots().positions(slots[i]));
-        max_keep = std::max(max_keep, keep[i]);
-      }
-      const auto& selector = speculative_->verify_width();
-      const std::size_t band = execution::VerifyWidthSelector::ContextBand(max_past);
-      const std::vector<double> live_costs =
-          selector.WaveRowCosts(static_cast<std::uint32_t>(width), band, max_keep);
-      if (live_costs.empty()) return;
-      // Snap to prewarmed kVerify buckets so confidence trimming never
-      // triggers an unprewarmed plan lower mid-decode. On MoE parallel block
-      // drafters, cap allowed verify buckets to MoeBlockCap(width, band)
-      // ({0..4} short C1, {0..3} 8K C1 & C2, {0..2} C3/C4).
-      const auto& mode = speculative_->mode();
-      const bool block_drafter = mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
-      const std::uint32_t moe_cap =
-          execution::VerifyWidthSelector::MoeBlockCap(static_cast<std::uint32_t>(width), band);
-      std::vector<std::uint32_t> allowed_buckets;
-      allowed_buckets.reserve(selector.buckets().size());
-      for (const std::uint32_t b : selector.buckets()) {
-        if (block_drafter && b > moe_cap) continue;
-        allowed_buckets.push_back(b);
-      }
-      admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,
-                                                               min_draft_confidence_);
-    } else {
+      admitted = speculative_->verify_width().AdmitMoeConfidence(confs, wave_width, wave_band,
+                                                                 min_draft_confidence_);
+    }
+    if (admitted.empty()) {
+      if (min_draft_confidence_ <= 0.0f) return;
+      admitted.resize(width);
       for (std::size_t i = 0; i < width; ++i)
         admitted[i] = execution::AdmitDraftsByConfidence(confs[i], min_draft_confidence_);
     }
@@ -3091,7 +3072,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool any_history_chained = false;
+    bool any_history = false;
     std::uint32_t max_verified_rows = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
@@ -3105,27 +3086,23 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
-      if (out.history_chained > 0U) {
-        any_history_chained = true;
+      if (out.history_proposed || out.history_chained > 0U) {
+        any_history = true;
       }
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       max_past = std::max(max_past, units[i].step.position);
     }
-    const bool autoregressive_drafter =
-        !drafter_specs_.empty() &&
-        drafter_specs_[0].shape == en::DrafterSpec::Shape::kAutoregressive;
     if (all_ok && step_ms >= 0.5 && max_verified_rows >= 2U) {
       // Never observe bucket 0 (1-row anchor-only kVerify) here: bucket 0 must
       // come exclusively from RunPlain (Phase::kDecode) so plain vs verify
       // comparisons reflect real decode latency and plain baseline probes fire.
       // Observe multi-row waves using max_verified_rows - 1 so multi-slot
-      // VerifyWidthSelector never starves total_pos_obs at 0, except for
-      // autoregressive drafters when history chaining inflated verified_rows
-      // without running extra drafter passes.
+      // VerifyWidthSelector never starves total_pos_obs at 0, excluding mixed
+      // waves whose draft and verify compositions differ.
       if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
+      } else if (track_adaptive_verify && !any_history) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past,
                                         max_verified_rows - 1U, step_ms);
       }
@@ -4618,7 +4595,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool any_history_chained = false;
+    bool any_history = false;
     std::uint32_t max_verified_rows = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
@@ -4633,20 +4610,17 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
-      if (out.history_chained > 0U) {
-        any_history_chained = true;
+      if (out.history_proposed || out.history_chained > 0U) {
+        any_history = true;
       }
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       max_past = std::max(max_past, unit.step.position);
     }
-    const bool autoregressive_drafter =
-        !drafter_specs_.empty() &&
-        drafter_specs_[0].shape == en::DrafterSpec::Shape::kAutoregressive;
     if (all_ok && step_ms >= 0.5 && max_verified_rows >= 2U) {
       if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
+      } else if (track_adaptive_verify && !any_history) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                         max_verified_rows - 1U, step_ms);
       }

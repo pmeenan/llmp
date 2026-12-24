@@ -1677,7 +1677,7 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     EXPECT_FALSE(s4_2.cold_start);
     EXPECT_EQ(s4_2.width, 0U);
 
-    // Post-cold-start EffectiveCap across all MoE regimes when !flat_calibrated:
+    // Post-cold-start EffectiveCap across all MoE regimes:
     // 1. C1 short (band <= 1): hard-capped to b <= 5 even on high acceptance.
     AcceptanceProfile hot_c1;
     for (int i = 0; i < 8; ++i) hot_c1.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
@@ -1735,8 +1735,7 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     EXPECT_LE(sel_c4.Choose(c4_hot, 256U, max_depth).width, 3U);
     EXPECT_GT(sel_c4.Choose(c4_hot, 256U, max_depth).width, 0U);
 
-    // 5. Flat-slope calibrated MoE (c1 / c0 < 0.08, e.g. small-expert MoE or
-    // high-BW GPU) unlocks EffectiveCap above 2 even on moderate acceptance.
+    // 5. Even flat costs cannot select a C4 shape outside the prewarm table.
     VerifyWidthSelector flat_c4(max_depth, /*autoregressive=*/false, /*is_moe=*/true);
     flat_c4.ObserveCost(4U, 0U, 0U, 69.0);
     flat_c4.ObserveCost(4U, 0U, 1U, 80.0);
@@ -1745,7 +1744,8 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     const auto flat_cost = flat_c4.CostModel(4U, 0U);
     ASSERT_TRUE(flat_cost.calibrated);
     ASSERT_LT(flat_cost.c1 / flat_cost.c0, 0.08);
-    EXPECT_GT(flat_c4.Choose(c4_mod, 256U, max_depth).width, 3U);
+    EXPECT_EQ(flat_c4.Choose(c4_mod, 256U, max_depth).width,
+              VerifyWidthSelector::MoeBlockCap(4U, 0U));
   }
 }
 
@@ -1755,16 +1755,14 @@ TEST(VerifyWidthSelectorTest, BestBucketUsesDirectObservedTimingsOverOlsOnNonLin
   using llmp::execution::VerifyWidthSelector;
 
   VerifyWidthSelector sel(7U, /*autoregressive=*/false, /*is_moe=*/true);
-  // Plain C4 = 69 ms. Non-linear MoE timings across GEMV->GEMM / MoeCoop:
-  // w=1 (M=8, GEMV) is slower than w=3 (M=16) and w=7 (M=32, MoeCoop)!
+  // A flat fit favors the longest prefix. Direct timings instead favor
+  // b=2 within the prewarmed C4 range, even with an attractive stale b=7.
   sel.ObserveCost(4U, 0U, 0U, 69.0);
   sel.ObserveCost(4U, 0U, 1U, 110.0);
-  sel.ObserveCost(4U, 0U, 3U, 78.0);
-  sel.ObserveCost(4U, 0U, 7U, 75.0);
+  sel.ObserveCost(4U, 0U, 2U, 75.0);
+  sel.ObserveCost(4U, 0U, 3U, 100.0);
+  sel.ObserveCost(4U, 0U, 7U, 70.0);
 
-  // Moderate acceptance (~2.5 tokens/step at w=7) where flat-slope calibration
-  // unlocks C4 MoE cap and w=7 @ 75ms beats plain @ 69ms and w=3 @ 78ms,
-  // whereas OLS would flatten/distort the cost curve.
   std::array<AcceptanceProfile, 4> profs{};
   for (auto& p : profs) {
     for (int i = 0; i < 8; ++i) {
@@ -1774,10 +1772,9 @@ TEST(VerifyWidthSelectorTest, BestBucketUsesDirectObservedTimingsOverOlsOnNonLin
   const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
   const auto choice = sel.Choose(c4, 256U, 7U);
   EXPECT_FALSE(choice.cold_start);
-  EXPECT_EQ(choice.width, 7U);
+  EXPECT_EQ(choice.width, 2U);
 
-  // When w=3 is observed faster than w=7 AND w=4 is unobserved (uses OLS),
-  // direct observed w=3 wins over OLS-distorted alternatives.
+  // A directly observed faster b=3 beats the fitted b=2.
   VerifyWidthSelector sel2(7U, /*autoregressive=*/false, /*is_moe=*/true);
   sel2.ObserveCost(4U, 0U, 0U, 69.0);
   sel2.ObserveCost(4U, 0U, 1U, 120.0);
@@ -1869,6 +1866,13 @@ TEST(VerifyWidthSelectorTest, WaveRowCostsReflectsLiveObservedMoeTimings) {
   EXPECT_NEAR(c1_costs[5], 110.0, 1e-6);
   EXPECT_NEAR(c1_costs[7], 130.0, 1e-6);
 
+  // Uncalibrated widths must leave the configured confidence floor alone.
+  const std::array<float, 3> low{0.99F, 0.01F, 0.01F};
+  const std::array<std::span<const float>, 2> wave{low, low};
+  EXPECT_TRUE(sel.AdmitMoeConfidence(wave, 2U, 0U, 0.0F).empty());
+  // A solo neural owner beside a history hit needs C2 calibration too.
+  const auto mixed = std::span(wave).first(1);
+  EXPECT_TRUE(sel.AdmitMoeConfidence(mixed, 2U, 0U, 0.0F).empty());
   // C2: total draft rows = 2 * b, interpolated for odd total rows.
   sel.ObserveCost(2U, 0U, 1U, 60.0);
   sel.ObserveCost(2U, 0U, 2U, 72.0);
@@ -1879,6 +1883,13 @@ TEST(VerifyWidthSelectorTest, WaveRowCostsReflectsLiveObservedMoeTimings) {
   EXPECT_NEAR(c2_costs[3], 66.0, 1e-6);
   EXPECT_NEAR(c2_costs[4], 72.0, 1e-6);
   EXPECT_NEAR(c2_costs[6], 88.0, 1e-6);
+  // At 20% confidence the interpolated one-row cost would buy a draft,
+  // but the actual C2 verify pays for two rows and should decline it.
+  const std::array<float, 1> marginal{0.20F};
+  const std::array<std::span<const float>, 1> one{marginal};
+  EXPECT_EQ(sel.AdmitMoeConfidence(one, 2U, 0U, 0.0F), (std::vector<std::uint32_t>{0U}));
+  EXPECT_EQ(sel.AdmitMoeConfidence(mixed, 2U, 0U, 0.0F), (std::vector<std::uint32_t>{1U}));
+  EXPECT_EQ(sel.AdmitMoeConfidence(wave, 2U, 0U, 0.0F), (std::vector<std::uint32_t>{1U, 1U}));
 }
 
 TEST(VerifyWidthSelectorTest, PlainFallbackHysteresisHoldsNarrowSpeculationOnNoise) {

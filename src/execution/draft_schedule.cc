@@ -301,7 +301,9 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     double c1 = b_prior_c1;
     bool calibrated = false;
 
-    if (n_pos >= kMinOlsWidths) {
+    const bool two_widths =
+        is_moe_ && !autoregressive_ && std::min(max_depth_, MoeBlockCap(c, b)) == 2U;
+    if (n_pos >= (two_widths ? 2U : kMinOlsWidths)) {
       const double mean_w = sum_w / static_cast<double>(n_pos);
       const double mean_y = sum_y / static_cast<double>(n_pos);
       double s_ww = 0.0;
@@ -437,6 +439,27 @@ std::vector<double> VerifyWidthSelector::WaveRowCosts(std::uint32_t wave_width,
   return BudgetCostsByTotalRows(points);
 }
 
+std::vector<std::uint32_t> VerifyWidthSelector::AdmitMoeConfidence(
+    std::span<const std::span<const float>> confidences, std::uint32_t width,
+    std::size_t context_band, float min_confidence) const {
+  if (!is_moe_ || confidences.empty() || confidences.size() > width || width > kMaxWaveWidth)
+    return {};
+  if (width > 1U && !CostModel(width, context_band).calibrated) return {};
+  std::uint32_t cap =
+      autoregressive_ ? max_depth_ : std::min(max_depth_, MoeBlockCap(width, context_band));
+  for (const auto rows : confidences) cap = std::min(cap, static_cast<std::uint32_t>(rows.size()));
+  auto costs = WaveRowCosts(width, context_band, cap);
+  if (costs.empty()) return {};
+  // The optimizer indexes by neural rows. Each uniform bucket actually
+  // verifies all owners, including those supplied by history.
+  if (confidences.size() < width) {
+    for (std::size_t b = 1; b <= cap; ++b) costs[b * confidences.size()] = costs[b * width];
+  }
+  const auto allowed = buckets().first(
+      static_cast<std::size_t>(std::ranges::upper_bound(buckets(), cap) - buckets().begin()));
+  return ChooseSnappedWaveConfidenceBudgets(confidences, costs, allowed, min_confidence);
+}
+
 bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> profiles,
                                      std::uint32_t current, std::uint32_t wider,
                                      std::uint32_t wave_width,
@@ -465,11 +488,7 @@ std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfil
                                                 std::uint32_t max_allowed_width) const noexcept {
   std::uint32_t cap = std::min(max_depth_, max_allowed_width);
   if (is_moe_ && !autoregressive_) {
-    const LinearCost cost = CostModel(wave_width, context_band);
-    const bool flat_calibrated = cost.calibrated && cost.c0 > 0.0 && (cost.c1 / cost.c0) < 0.08;
-    if (!flat_calibrated) {
-      cap = std::min(cap, MoeBlockCap(wave_width, context_band));
-    }
+    cap = std::min(cap, MoeBlockCap(wave_width, context_band));
   }
   const std::uint32_t compact_cap = compact_wave_cap();
   if (wave_width >= 4U && cap > compact_cap) {
@@ -654,6 +673,16 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, band, max_allowed_width);
   std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
+
+  // A high-acceptance wave can stay at the ceiling indefinitely. Sample
+  // missing positive widths before handing admission to the confidence fit.
+  if (is_moe_ && !autoregressive_ && wave_width > 1U && best_w > 0U &&
+      !CostModel(wave_width, band).calibrated) {
+    for (const auto w : buckets_) {
+      if (w > cap) break;
+      if (w && !cell.timings[w].count) return Selection{.width = w, .probing = true};
+    }
+  }
 
   // Intermediate-bucket exploration before plain fallback: when cold-start
   // jumped to a wide bucket (e.g. w=4 at C1 or w=7 at C4) leaving all narrower

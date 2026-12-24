@@ -205,8 +205,8 @@ struct DecodingMode {
   // AdaptiveDraftController (EMA acceptance rate over [0 .. history_depth]).
   bool adaptive_history = true;
   // Hybrid mode (!drafters.empty() && history_depth > 0): minimum history
-  // proposal length required on every live slot in a wave to opportunistically
-  // preempt the GPU drafter pass and verify history proposals directly.
+  // proposal length for a slot to replace neural drafts with history. A
+  // partial wave also needs a profitable calibrated residual drafter pass.
   // Zero uses the default: clamp(drafter_max_rows / 2 + 1, 4, history_depth)
   // for block or wide (>= 5) drafters, and max(drafter_max_rows + 1, 4) for
   // narrow autoregressive drafters.
@@ -328,7 +328,9 @@ struct DecodingPolicy {
   // its first keep[i] proposals (a prefix: a draft is admitted on what came
   // before it only). A unit cut this way teaches no adaptive depth. Unset:
   // every proposal is verified.
-  std::function<void(std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep)> admit;
+  std::function<void(std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep,
+                     std::uint32_t wave_width, std::size_t wave_band)>
+      admit;
   // Optional notification when the orchestrator truncates a slot's neural
   // drafter proposals before verification (e.g. adaptive verify-width trim or
   // prefix-rollback tail splice) so policy-owned proposal metadata stays aligned.
