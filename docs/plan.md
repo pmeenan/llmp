@@ -71,6 +71,12 @@ codecs, OpenAI Realtime `WS /v1/realtime` + optional Wyoming adapter), and
 adding empirically gated fast-mode support (`service_tier` / `speed` and
 automatic fast aliases only where measured tradeoffs yield substantial speedups
 with minimal quality impact).
+On 2026-12-24 the owner also inserted M4.2 between M4.1 and M4.5 to add full
+native support, quality verification, D-142 qualification, and hardware-roofline
+optimization for Tencent's `Hy4.1-flash` family (starting with archived
+`tencent/Hy4.1-flash-INT4@511b3709`, 220B total / 11.3B active text + 0.43B ViT
++ 63.5B Engram + 0.85B DFly2.1 drafter) across single-Spark (`O_DIRECT`
+external Engram) and two-Spark (M4 TP2/EP2) deployments.
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -90,6 +96,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | Pre-M4 Single-Spark frontier models & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` (TFQ-Micro 1.15/1.00bpw & Mia EXL3 1.55bpw + external Engram), `Mistral 5 Nano` (NemoChonk-95B MXFP4/MXFP8 + Pixtral + MTP), `Muse Glimmer 1.5 30B` (GGUF `Q4_K`+DFlash-2 `kQualified`, INT4 `fractional_q4`, BF16 0 slower cells), `Nemotron Cascade-3` & `Nemotron-3-Nano` (4/4 `kQualified`: BF16/FP8/NVFP4), and FITQ 1.0 & 2.0 trellis quantization (5/5 archived checkpoints + GB10 roofline); `done` (2026-12-23, `c3c9113dc`), see the [record](prem4-record.md) | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M4.1 Universal backend API, model support & fast mode | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; no-op and no alias where tradeoffs do not yield meaningful gains) | M4 |
+| M4.2 Hy4.1-flash support & roofline optimization | Full native support, quality verification, D-142 qualification, and hardware-roofline optimization for `tencent/Hy4.1-flash` (starting with archived `tencent/Hy4.1-flash-INT4@511b3709`, 220B total / 11.3B active multimodal MoE + 63.5B Engram + SigLIP2-adapted ViT + 0.85B DFly2.1 KV/Index-Share drafter): shared components for iHC, hybrid DSA (IndexPool) + SWA gated MLA with interleaved MRoPE & learnable sink, LatentMoE (512E/16 active), mixed-precision `compressed-tensors` W4A8 INT4 MoE + block-FP8 attention, `O_DIRECT` external & resident/sharded Engram, image/video ViT, DFly2.1 speculative decoding, `hy_v4` reasoning/tool parsing, single-Spark & two-Spark execution, and GB10/`sm_86`/`sm_89` roofline optimization | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
@@ -883,6 +890,133 @@ model.
   support) with zero modification to thinking parameters; ineligible
   platforms/architectures/models keep unchanged defaults and advertise no fast
   alias.
+
+## M4.2 — Hy4.1-flash support and roofline optimization  `pending`
+
+Inserted between M4.1 and M4.5 (owner, 2026-12-24) to add full native support,
+independent numerical verification, D-142 performance qualification, and
+hardware-roofline optimization for Tencent's `Hy4.1-flash` multimodal MoE
+family (`HYV4FlashForConditionalGeneration` / `hy_v4_flash`, 220B total /
+11.3B active text + 0.43B ViT + 63.5B Engram + 0.85B DFly2.1 drafter, 1M
+context, `vocab_size: 120,832`), starting with the archived
+[`tencent/Hy4.1-flash-INT4`](https://huggingface.co/tencent/Hy4.1-flash-INT4)
+checkpoint (`@511b3709fccd1889fbc2f5abb8b957fbdbaf1872`, `215.40 GB` across 132
+safetensors shards: `~126.7 GB` in the 4 Engram lookup-table shards +
+`~88.7 GB` backbone, ViT, and DFly2.1 drafter) while keeping all components
+general across other quant formats (e.g. `AngelSlim/Hy4.1-flash-GGUF`,
+unquantized/FP8 `tencent/Hy4.1-flash`; AGENTS.md rule 11).
+
+**Entry:** M4 exit (single-Spark execution with `O_DIRECT` external Engram on
+NVMe fits `~88.7 GB` backbone on one 128 GB DGX Spark; two-Spark M4 TP2/EP2
+sharding supports full-resident or external-Engram deployment with maximum 1M
+KV headroom). Record `Tencent Hy License, Version 1.0` (`license: other`,
+Apache-2.0 derived with Section 10 MaaS commercial terms) for information
+(D-087; never blocking). Pin the official reference containers
+(`vllm/vllm-openai:hy41-flash`, `lmsysorg/sglang:hy4.1-flash` multi-arch
+x86/Arm) and `transformers` PR `#50903` for exact layer-by-layer and end-to-end
+oracles.
+
+**Scope (all pieces land as shared components, formats, and capability-gated
+kernels — never Hy4.1-only code, D-107):**
+
+- [ ] **Declarative mapping, native importer & mixed-precision
+      `compressed-tensors` format (`hy_v4_flash`):**
+      - Add declarative `hy_v4_flash` / `HYV4FlashForConditionalGeneration`
+        mapping (`src/spec/mappings/`) and native v1 importer normalization
+        without widening bulk weights (D-108/D-109).
+      - Support the checkpoint's mixed-precision `compressed-tensors` scheme in
+        the shared format layer: `moe_int4` W4A8 (`pack-quantized` symmetric
+        INT4 `group_size: 128` weights + dynamic per-token FP8 activations),
+        `linear_fp8` W8A8 (`[128, 128]` block-FP8 weights + dynamic
+        `group_size: 128` FP8 activations on `q_b_proj`/`o_proj`/`linear_gate`
+        for layers 1..41), BF16 layer 0 / `lm_head` / `vit.*`, and DFly2.1's
+        `draft_fp8_block_dfly` + private block-FP8 LM head + INT4 `dfly_lc_proj`
+        logit-correction tensors.
+      - Support both single-Spark external `O_DIRECT` Engram artifacts (reusing
+        Pre-M4's external Engram layout so the `~88.7 GB` backbone runs on one
+        Spark) and M4 two-Spark TP2/EP2 rank-sharded artifacts.
+- [ ] **Shared backbone components (42 layers, `hidden_size: 3072`, 1 dense +
+      41 LatentMoE):**
+      - **Identity Hyper-Connections (`iHC`):** parameterize the shared
+        hyper-connection component for `enable_ihc`, `hc_mult: 4`,
+        `hc_magnitude: 2.0`, and `sandwich_norm: true`.
+      - **Hybrid Gated MLA Attention (`2× DSA → 10× (3× SWA → DSA)`):** extend
+        shared MLA with elementwise `gated_mla`, `qk_norm`, `learnable_sink`,
+        interleaved MRoPE (`mrope_section: [12, 10, 10]`), 512-token SWA
+        (`window_size: [511, 0]`, 64 heads, RoPE base `10K`), and DSA
+        `IndexPool` compressed group-level indexer (`compress_ratio: 4`,
+        `group_topk: 512`, `candidate_topk: 2048`, gated key pooling, 16 heads
+        × `head_dim: 128`, `skip_fine_select: true`, 32 heads, RoPE base `10M`).
+      - **LatentMoE:** extend the shared MoE component for latent-space routed
+        experts (`512` routed experts, `top_k: 16`, `1` shared expert,
+        `routed_expert_hidden_size: 1536`, latent dim `1536`, `swiglu_limit:
+        10.0`, sigmoid router with `e_score_correction_bias`, `norm_topk_prob`,
+        `routed_scaling_factor: 3.998`).
+      - **Engram N-gram Embeddings (63.5B params across backbone layers 1, 11,
+        21, 31 / config `engram_layer_ids: [2, 12, 22, 32]`):** generalize the
+        shared Engram component for bigram + trigram multi-head prime-vocab
+        hashing (`8` heads × `96` dim = `768` per order, `~10.3M` prime vocab
+        per head) with both zero-VRAM `O_DIRECT` SSD row-paging (single-Spark)
+        and resident/sharded GPU lookup (two-Spark).
+- [ ] **Vision encoder (`vit`, 0.43B) & multimodal preprocessing:**
+      - Support the 27-layer SigLIP2-So400m-adapted ViT (`hidden_size: 1152`,
+        `intermediate_size: 4304`, 16 heads, `patch_size: 16`, 2D RoPE,
+        `spatial_merge_size: 2`, `rmsnorm_mlp_adapter` projector, dynamic
+        resolution up to `2048` / `4096` tokens) and `HYV4FlashProcessor` image
+        + video tokenization (including timestamp tokens and `image_newline`),
+        verified against `transformers` PR `#50903`.
+- [ ] **Built-in DFly2.1 speculative drafter (0.85B, 5 dense layers):**
+      - Generalize the shared drafter/speculation skeleton for **KV Share** and
+        **Index Share** directly reusing target sparse-attention KV cache and
+        top-2048 sparse indices from layers `[25, 29, 33, 37, 41]` (zero extra
+        drafter KV memory, constant cost at long context), `fuse012` MTP
+        fusion, `dfly_block_size: 8` (`num_speculative_tokens: 7`), private
+        block-FP8 LM head, 7-slot INT4 logit-correction head (`rank: 128`), and
+        confidence head, integrated with `AdaptiveDraftController` and M3.9
+        hybrid history-copy speculation.
+- [ ] **Chat template, reasoning & tool calling:**
+      - Support `chat_template.jinja`, `reasoning_effort` (`"high"` default /
+        `"no_think"`), and native `hy_v4` reasoning and tool-call parsing across
+        all front-door protocols (OpenAI Chat/Responses, Anthropic Messages,
+        Gemini, Ollama).
+- [ ] **Hardware-roofline optimization (GB10 `sm_121a` + discrete `sm_86` /
+      `sm_89`):**
+      - Profile every hot phase (prefill, `C=1/2/4` decode, DFly2.1 multi-row
+        verify, DSA IndexPool, SWA MLA, LatentMoE W4A8 INT4 512E/16-active
+        GEMV/GEMM, block-FP8 W8A8 attention linears, iHC residual fusion,
+        `O_DIRECT` Engram prefetch/overlap, ViT prefill) against GB10's
+        measured `235 GB/s` read bandwidth and Tensor-Core compute ceilings.
+      - Push shared kernels toward hardware-roofline limits in one sweep
+        (capability-gated via `execution::Feature` / `DeviceCapabilities`, never
+        architecture/SKU whitelists): fused W4A8 INT4 LatentMoE dequant+MMA and
+        grouped decode GEMV, fused IndexPool gated key pooling + top-k
+        selection, zero-copy DFly2.1 KV/Index-Share verify + logit-correction
+        epilogue, fused iHC + sandwich-norm kernels, and overlapped async
+        Engram `io_uring` lookup hidden behind preceding layer compute.
+      - Qualify under D-142 (`>= 1.000×` prefill and decode separately in
+        interleaved ABBA with `tools/parity_gate.py --equiv-bound 0.01`)
+        against the fastest applicable official reference
+        (`vllm/vllm-openai:hy41-flash` and/or `lmsysorg/sglang:hy4.1-flash`,
+        both plain and with DFly2.1 enabled), and register in
+        `src/runtime/approvals.cc` and [model-support.md](model-support.md).
+
+**Exit criteria:**
+
+- `tencent/Hy4.1-flash-INT4@511b3709` imports natively without weight widening,
+  passes independent numerical parity (text logits/PPL, ViT embeddings &
+  image/video prompts, Engram lookup parity, DFly2.1 exact verification,
+  `hy_v4` reasoning & tool-call round trips) against pinned
+  `transformers` / `vLLM` / `SGLang` references, and runs on both single Spark
+  (`O_DIRECT` external Engram) and two Sparks (M4 TP2/EP2).
+- Interleaved ABBA D-142 qualification (`>= 1.000×` on prefill and decode
+  separately, both plain and with DFly2.1 speculative decoding, at `C=1/2/4`
+  and long context) passes against the fastest applicable official reference
+  with hardware-roofline utilization recorded in
+  [optimization-inventory.md](optimization-inventory.md) and
+  [model-support.md](model-support.md).
+- All optimizations land in shared components and capability-gated kernels
+  (`smoke.boundaries` clean, `0` PDL violations, no regressions on existing
+  qualified models).
 
 ## M4.5 — Order-of-magnitude prefill & decode exploration  `pending`
 
