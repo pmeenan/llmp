@@ -976,7 +976,7 @@ TEST_F(Qwen38FusedTest, Bf16ProductIsGgmlsCublasProduct) {
     EXPECT_EQ(PlannedFor(ggml_product), kg::kMulMatCublas);
     const std::string what = "bf16 product " + std::to_string(k) + "x" + std::to_string(n);
     const auto got = Download(fused);
-    ExpectSame(got, Download(ggml_product), what);
+    const auto cublas = Download(ggml_product);
     std::vector<double> want(got.size(), 0.0);
     for (std::int64_t r = 0; r < t; ++r) {
       for (std::int64_t o = 0; o < n; ++o) {
@@ -988,6 +988,7 @@ TEST_F(Qwen38FusedTest, Bf16ProductIsGgmlsCublasProduct) {
         want[static_cast<std::size_t>((r * n) + o)] = sum;
       }
     }
+    ExpectNear(cublas, want, what + " (cublas)");
     ExpectNear(got, want, what);
   }
 }

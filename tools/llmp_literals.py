@@ -75,6 +75,10 @@ GRANDFATHERED: dict[tuple[str, str], str] = {
      "e585f204375e942480d34e937c103cd6bfb12bdc73ffea5c708af936cf811dcb"):
         "diffusers FlowMatchEulerDiscreteScheduler sigmas as Python printed them; "
         "no committed generator yet",
+    ("tests/unit/tfq6_format_test.cc",
+     "ed97bb642a8ee026ebe1f35a4cb200c6d314c256d15a9d6875a89b729f71f072"):
+        "Normative TFQ6 tile format vectors from TensorFold c1b50a18c "
+        "zig/src/core/tfq6_format.zig",
 }
 
 

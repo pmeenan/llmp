@@ -481,7 +481,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       return Invalid();
   for (const auto& p : m.params)
     if ((p.per_layer && p.type != spec::ValueType::kInt &&
-         (!table.extended_components || p.type != spec::ValueType::kReal)) ||
+         (!table.extended_components ||
+          (p.type != spec::ValueType::kReal && p.type != spec::ValueType::kString))) ||
         (!table.extended_components && p.type == spec::ValueType::kInts))
       return Invalid();
   for (const auto& r : m.tensors)

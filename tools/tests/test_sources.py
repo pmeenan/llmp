@@ -128,7 +128,8 @@ class ExllamaV3Component(unittest.TestCase):
     UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k{b}_cb2{suf}.cu"
               for b in range(1, 9) for suf in ("", "_m32", "_m64")]
     # Llmpalooza's grouped MoE launcher (patch 0011) and prompt MoE units (patch 0025).
-    UNITS += ["llmp/llmp_exl3_moe_fused.cu", "llmp/llmp_exl3_prompt_moe.cu"]
+    UNITS += ["llmp/llmp_exl3_moe_fused.cu", "llmp/llmp_exl3_prompt_moe.cu",
+              "llmp/llmp_exl3_prompt_moe_mixed.cu"]
     UNITS += [f"llmp/llmp_exl3_prompt_moe_{rate}.cu"
               for rate in ("k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "h1", "h2", "h3")]
     # Kept sources the instance unit includes rather than compiles on their own.
@@ -411,7 +412,7 @@ class ExllamaV3Component(unittest.TestCase):
                          "add_kernel_hhh", "exl3_gemm_kernel_2cta", "exl3_mgemm_kernel_2cta",
                          "exl3_moe_coop_a_fused_kernel", "exl3_gemv_128_pdl_kernel",
                          "exl3_gemv_128_pdl_rot_kernel"} <= kernels, kernels)
-        self.assertEqual(len(kernels), 39, sorted(kernels))
+        self.assertEqual(len(kernels), 41, sorted(kernels))
         contract = (REPO / self.CONTRACT).read_text()
         for kernel in kernels:
             self.assertRegex(contract, rf"\b{kernel}\b")

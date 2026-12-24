@@ -97,8 +97,10 @@
 // The fused MoE kernels:
 // - Decode (quant/exl3_moe_coop_kernel.cuh, patch 0009 on):
 //   exl3_moe_coop_rot_kernel, exl3_moe_coop_a_kernel,
-//   exl3_moe_coop_a_fused_kernel (gate and up in one pass, patch 0020 on) and
-//   exl3_moe_coop_b_kernel, ordinary launches of 128, 256 or MOE_COOP_THREADS
+//   exl3_moe_coop_a_fused_kernel (gate and up in one pass, patch 0020 on),
+//   exl3_moe_coop_b_kernel, exl3_moe_coop_a_mixed_cb2_kernel and
+//   exl3_moe_coop_b_mixed_cb2_kernel (mixed-K2 mul1 codebook, patch 0038/0039),
+//   ordinary launches of 128, 256 or MOE_COOP_THREADS
 //   (512) threads as the instance table says (llmp/llmp_exl3_moe.cu, ported
 //   from exl3_moe_coop_launch), with programmatic stream serialization when
 //   the device has it and the A and B kernels' dynamic shared memory opted

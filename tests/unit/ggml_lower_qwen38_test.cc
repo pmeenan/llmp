@@ -589,16 +589,16 @@ void ExpectSaveRowsLive(const Lowered& l) {
 
 class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 
-// Every case's logical and physical activation layouts, as the lowering
-// placed them before F16 made placement faster (PlacementDigest).
+// Every case's logical and physical activation layouts, updated for Pre-M4 B6
+// BF16 sibling-product fusion and retiled BF16 MMA lowering (PlacementDigest).
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "50aa7eea91f7c556303a7ed0fdef2b22de6b50f96a089bd97b6b30ace3319f7c";
+      return "659df744a960c0344d02fe13c31c8fd0ab581c6efa65440f8422483f2beb8775";
     case fx::Form::kGgmlExperts:
-      return "473caed35ba0ee96bf05db4b33216584f173a36d0e097c8838b29892f2bc9ff9";
+      return "3141c5d15598e992a3015b46535ac380981de17578bcddbd55bd38849389755e";
     case fx::Form::kGguf:
-      return "c33de2fe5479c8d508c36778447ed7cca6e64176468cf337765d3f04c381d59a";
+      return "e2f0dd41617f23d4ec64d36dc6c46a31273a9ace9f3aac4c0508685b268f6286";
   }
   return "";
 }

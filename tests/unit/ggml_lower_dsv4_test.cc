@@ -738,12 +738,11 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
 }
 
 // Each test's lowered steps' logical and physical activation layouts
-// (PlacementDigest). Updated for BP-07a when DeepSeek V4 CSA compressor
-// position rings expanded from 8 to 32 cells (matching mla.cc's ring sizing).
+// (PlacementDigest). Updated for Pre-M4 B6/E7 BF16 MMA & lowering changes.
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "78c8315764d51bb3cec43feffa9cbfc44979c802765d6f58e4eced42aa71f2be";
+    "ccdb58e053facc4256051f27f249847f3ad160a0d984f3300924c0319fb8668c";
 constexpr std::string_view kFrozenLocalFormPlacements =
-    "6e449e4d8fd0293784c53d5d186dd81d72e86c858906d5bd7d164a7018873fc9";
+    "67c4568f2cbf1b3246d7469fecf6f001c28a186c7ad9001042bb413c9ca7c07e";
 
 TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
   Fixture f;

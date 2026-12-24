@@ -1110,9 +1110,13 @@ TEST(GgmlSpatialTest, ActualTextEncoderUsesTypedIdsNeoxAndGqaWithoutTokenMetadat
     EXPECT_EQ(lowered->outputs[0].bytes, 25ULL * 4096 * 4);
     std::size_t rotations = 0, products = 0, bf16_products = 0, softmax = 0, rows = 0;
     for (const auto& step : lowered->plan.steps) {
-      // The weights' products from BF16 inputs (bf16_inputs, bf16_glu).
-      bf16_products +=
-          step.implementation == "llmp.gemm.bf16" || step.implementation == kg::kGemmBf16LtName;
+      // The weights' products from BF16 inputs (bf16_inputs, bf16_glu,
+      // bf16_sibling_products).
+      if (step.implementation == "llmp.gemm.bf16" || step.implementation == kg::kGemmBf16LtName) {
+        bf16_products += 1;
+      } else if (step.implementation == kg::kGemmBf16SiblingsMmaName) {
+        bf16_products += step.nodes.size();
+      }
       rotations += step.implementation == "ggml.rope.neox";
       if (step.implementation == kg::kNormRopeSectionsName) {
         // The QK norms and their whole-head NEOX rotations, one section.

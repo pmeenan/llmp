@@ -1616,7 +1616,7 @@ TEST(StateContractTest, BlockEncodedCellsAreWholeBlocksAndRangesStartAtBlocks) {
   EXPECT_FALSE(md::CellBytes(Encoding::kQ8_0, 48).has_value());  // not whole blocks
   EXPECT_FALSE(md::CellBytes(Encoding::kQ8_0, 0).has_value());
   EXPECT_FALSE(md::CellBytes(Encoding::kQ4_K, 256).has_value());  // not a state encoding
-  EXPECT_FALSE(md::CellBytes(Encoding::kNvfp4, 256).has_value());
+  EXPECT_EQ(md::CellBytes(Encoding::kNvfp4, 256).value_or(0), 256U / 16 * 9);
 
   for (const Encoding encoding : {Encoding::kQ8_0, Encoding::kQ4_0}) {
     const std::uint64_t block = encoding == Encoding::kQ8_0 ? 34 : 18;
