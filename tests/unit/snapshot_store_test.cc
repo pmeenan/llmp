@@ -438,7 +438,7 @@ TEST_F(SnapshotStoreTest, PhysicallyReleasedAllocationWithFailedBookkeepingNever
         // Grow metadata without inventing a mutable execution layout.
         (void)Access::Prepare(*store, issuer, {}, std::string(original_capacity, 'x'));
       },
-      "freed pinned staging must leave the catalog");
+      "freed pinned region must leave the catalog");
 }
 
 TEST_F(SnapshotStoreTest,

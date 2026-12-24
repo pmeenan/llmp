@@ -438,6 +438,9 @@ def main() -> int:
             if (os.path.isdir(real) or any(within(real, d) for d in component_outputs)
                     or os.path.relpath(real, build) in rules or os.path.relpath(path, build) in rules):
                 return
+            if (real == path and os.path.basename(path) in ("cmake_pch.hxx", "cmake_pch.hxx.cxx")
+                    and os.path.relpath(os.path.join(os.path.dirname(path), "cmake_pch.hxx.pch"), build) in rules):
+                return
             if path in configured and real == path and path not in classifying:
                 classifying.add(path)
                 for origin in configured[path]:
@@ -589,7 +592,7 @@ def main() -> int:
             continue  # C has no exceptions to turn off
         if "output" in entry:
             output = os.path.join(entry.get("directory", str(args.build_dir)), entry["output"])
-            if os.path.isfile(output):  # EXCLUDE_FROM_ALL objects nothing needed are never built
+            if os.path.isfile(output) and not output.endswith(".pch"):  # EXCLUDE_FROM_ALL objects nothing needed are never built; .pch is an AST, not an ELF object
                 objects.append(output)
         command = entry.get("command", "")
         tokens = shlex.split(command) if command else entry.get("arguments", [])
