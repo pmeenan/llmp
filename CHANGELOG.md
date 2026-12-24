@@ -42,7 +42,8 @@ The experimental pair can also load the earlier expert-first assignments.
 EXL3 routed matrix products now support CUDA graph replay.
 
 The experimental `dev_pair` protocol now coordinates speculative drafts,
-verification and rollback. Both ranks must use `llmp-dev-pair/3`.
+verification and rollback. Both ranks lower steps concurrently and compare
+schedules before execution. Both ranks must use `llmp-dev-pair/4`.
 
 Added experimental per-alias `indexer_precision = "fp4"` for sparse index
 scoring. The default remains `"f16"`.

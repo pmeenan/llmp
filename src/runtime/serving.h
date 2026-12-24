@@ -1107,6 +1107,7 @@ class Llm : public Served {
   void set_layer_swap(engine::LayerSwapContext* ctx) noexcept;
   std::span<const engine::PagedWeights* const> weight_sets() const noexcept;
   void DropPlans() override;
+  Status PrewarmPaired(const std::function<bool()>& stop);
   Status Prewarm(const std::function<bool()>& stop = {}, bool* stopped = nullptr) override;
   // D-102's rung 2: the lifecycle's recovery (its untouched spilled slots
   // kept, the rest discarded, their records removed first), the discarded

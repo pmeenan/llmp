@@ -252,6 +252,13 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
         tune.op ? static_cast<int>(tune.op->fused) : -1, tune.heads, tune.kv_heads, tune.kv_len,
         tune.experts, tune.active_experts, tune.glu_kind ? static_cast<int>(*tune.glu_kind) : -1));
   }
+  // A primitive commit consumes whole rows. Use the local layout only
+  // when every keep count takes the fused, runtime-keep commit path.
+  if (source->o_.assignment && source->o_.max_verify_rows && source->o_.max_verify_rows <= 16 &&
+      source->StageFacts(source->o_.stage).runtime_keep_commit) {
+    source->local_kda_saves_ = true;
+    facts.Update("local-kda-saves");
+  }
   key.backend = facts.Finish();
   if (source->o_.assignment) {
     if (!source->o_.collective) return std::unexpected("missing partition provider");
@@ -724,6 +731,13 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
     const auto& tensor = step->graph.tensor(save.tensor);
     std::uint64_t bytes = sizeof(float);
     for (const std::uint64_t extent : tensor.shape().ne) bytes *= extent;
+    if (local_kda_saves_) {
+      const auto* placement = o_.assignment->Find(save.component);
+      if (planner::LocalKdaSaves(*placement)) {
+        if (tensor.ne(0) % placement->devices.size()) return std::unexpected("unaligned head save");
+        bytes /= placement->devices.size();
+      }
+    }
     if (bytes % rows != 0) return std::unexpected("a commit save is not row-shaped");
     buffers.push_back({.layer = save.layer,
                        .component = save.component,
@@ -826,7 +840,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   std::vector<planner::ConstantValues> constants;
   if (o_.assignment) {
     const auto driver = o_.assignment->stages.size() > 1 ? std::optional{0U} : std::nullopt;
-    auto parts = planner::Partition(step->graph, *o_.assignment, step->saves, driver);
+    auto parts =
+        planner::Partition(step->graph, *o_.assignment, step->saves, driver, local_kda_saves_);
     if (!parts) return std::unexpected(parts.error());
     auto device = std::ranges::find(parts->devices, o_.collective->Facts().rank,
                                     &planner::DeviceGraph::device);
@@ -834,6 +849,15 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     step = planner::LocalStep(*step, *device, parts->outputs,
                               static_cast<bool>(o_.external_side_rows));
     if (!step) return std::unexpected(step.error());
+    if (o_.fits_weight) {
+      for (const auto& weight : step->weights) {
+        auto parts_of = format::PartsOf(step->graph.tensor(weight.tensor).format);
+        if (!parts_of) return std::unexpected("invalid partition weight format");
+        for (const auto& part : parts_of->parts())
+          if (!o_.fits_weight(weight.ref, part))
+            return std::unexpected("partition weight exceeds bound resource");
+      }
+    }
     groups = std::move(parts->groups);
     constants = std::move(device->constants);
   }

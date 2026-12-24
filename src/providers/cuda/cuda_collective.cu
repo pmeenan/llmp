@@ -5,8 +5,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-
 #include "providers/cuda/cuda_collective.h"
 namespace llmp::providers {
 namespace {
@@ -19,7 +17,7 @@ __device__ uint64_t Now() {
   return n;
 }
 __device__ bool Fail(CollectiveRing* h, Error e) {
-  atomicCAS(&h->gpu_error, 0u, static_cast<unsigned>(e));
+  atomicCAS_system(&h->gpu_error, 0u, static_cast<unsigned>(e));
   return false;
 }
 __device__ unsigned LoadError(uint32_t* ptr) {
@@ -100,12 +98,11 @@ __device__ void Reduce(uint64_t dst, uint64_t a, uint64_t b, Element el, uint64_
     memcpy(reinterpret_cast<void*>(dst + j), &sum, width);
   }
 }
-template <bool Stage>
-__global__ void Process(Work w) {
+__device__ void ProcessTile(Work w, bool stage) {
   auto* phase = reinterpret_cast<const PhaseControl*>(w.call.phase);
   uint64_t seq = phase->seq_base + w.ordinal;
   __shared__ bool ready;
-  if (!threadIdx.x) ready = w.Ready(Stage, seq, phase->timeout_ns);
+  if (!threadIdx.x) ready = w.Ready(stage, seq, phase->timeout_ns);
   __syncthreads();
   if (!ready) return;
   auto& slot = w.h->slots[seq % 4];
@@ -113,7 +110,7 @@ __global__ void Process(Work w) {
   auto rx = tx + 4 * w.stride;
   auto in = w.call.input + w.offset, out = w.call.output + w.offset;
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if constexpr (Stage) {
+  if (stage) {
 #pragma unroll 4
     for (; uint64_t{i} * 16 < w.bytes; i += blockDim.x * gridDim.x) Copy(tx, in, w.bytes, i);
     __syncthreads();
@@ -165,10 +162,34 @@ __global__ void Process(Work w) {
       }
   }
 }
+__global__ void Process(Work w, bool stage) { ProcessTile(w, stage); }
+// One block owns the ring cursor. A block barrier retires every reader
+// before reusing an RX slot, including on devices without cooperative launch.
+__global__ void Process(Work w, ChunkPlan plan) {
+  const auto fill = plan.chunks < plan.depth ? plan.chunks : plan.depth;
+  uint64_t staged = 0, consumed = 0;
+  while (consumed < plan.chunks) {
+    const bool stage = staged < plan.chunks && staged - consumed < fill;
+    const auto chunk = stage ? staged++ : consumed++;
+    w.ordinal = w.call.ordinal + chunk;
+    w.offset = chunk * plan.chunk_bytes;
+    auto left = plan.bytes - w.offset;
+    w.bytes = left < plan.chunk_bytes ? left : plan.chunk_bytes;
+    if (stage && w.call.op == Op::kBroadcast && w.rank != w.call.root) w.bytes = 0;
+    ProcessTile(w, stage);
+    __syncthreads();
+  }
+}
 }  // namespace
 bool LaunchCollective(NativeStream stream, CollectiveCall c, ChunkPlan plan, uint64_t pool,
                       unsigned rank, uint64_t stride) {
   if (cudaGetLastError() != cudaSuccess) return false;
+  auto s = static_cast<cudaStream_t>(stream.handle);
+  if (plan.bytes <= 128 * 1024) {
+    Work w{{reinterpret_cast<CollectiveRing*>(pool), c, 0, 0, plan.bytes, stride, c.ordinal, rank}};
+    Process<<<1, 256, 0, s>>>(w, plan);
+    return cudaGetLastError() == cudaSuccess;
+  }
   for (uint64_t i = 0; i < 2 * plan.chunks; ++i) {
     auto step = plan.Step(i);
     auto chunk = plan.At(step.chunk);
@@ -179,11 +200,7 @@ bool LaunchCollective(NativeStream stream, CollectiveCall c, ChunkPlan plan, uin
     // Limit contention on the mapped control page. The grid-stride loops
     // cover the entire chunk even when many more tiles fit.
     grid = std::min(grid, step.start ? 8u : 16u);
-    auto s = static_cast<cudaStream_t>(stream.handle);
-    if (step.start)
-      Process<true><<<grid, 256, 0, s>>>(w);
-    else
-      Process<false><<<grid, 256, 0, s>>>(w);
+    Process<<<grid, 256, 0, s>>>(w, step.start);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;

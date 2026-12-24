@@ -522,6 +522,14 @@ if(LLMP_CUDA)
   # device, its facts, copies and fills, timing marks and recorded work. It
   # links the paging kernels, whose CUDA units bring the CUDA runtime's
   # static library to the link, as the engine's kernels do.
+  if(TARGET llmp_roce)
+    add_executable(cuda_collective_test cuda_collective_test.cc)
+    target_include_directories(cuda_collective_test SYSTEM PRIVATE
+                               "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+    target_link_libraries(cuda_collective_test PRIVATE llmp_roce llmp_paging_kernels)
+    llmp_gpu_gtest(cuda_collective_test DISCRETE ALL)
+  endif()
+
   add_executable(device_runtime_test device_runtime_test.cc)
   target_include_directories(device_runtime_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")

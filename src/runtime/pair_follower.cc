@@ -4,6 +4,7 @@
 #include "runtime/pair_follower.h"
 
 #include <algorithm>
+#include <cstdio>
 namespace llmp::runtime::pair {
 bool Follower::Release(const SwapAbort& abort) {
   if (pending_) {
@@ -23,7 +24,7 @@ bool Follower::Prepare(const PrepareSwap& p) {
   auto end = End();
   std::uint64_t loaded = 0;
   while (Clock::now() < end) {
-    auto result = hooks_.Prepare(p);
+    auto result = hooks_.Prepare(p, end);
     if (Clock::now() >= end) break;
     if (auto* r = std::get_if<SwapReady>(&result)) {
       if (!ValidReady(*r, p, 1, session_, hooks_)) break;
@@ -108,8 +109,14 @@ bool Follower::Handle(const Message& m) {
     return link_->Send(vote, End());
   }
   if (auto* go = std::get_if<PhaseGo>(&m)) {
-    if (!begin_ || go->phase_id != phase_ || !link_->Send(*go, End())) return false;
-    auto done = hooks_.Execute(*begin_, *record_);
+    if (!begin_ || go->phase_id != phase_) return false;
+    if (go->cancel) {
+      record_.reset();
+      begin_.reset();
+      return hooks_.CancelVote();
+    }
+    auto done = hooks_.ExecuteReady(*begin_, *record_, [&] { return link_->Send(*go, End()); });
+    if (!done.ok) std::fprintf(stderr, "paired follower failed: %s\n", done.error.c_str());
     if (auto* state = std::get_if<StateRecord>(&*record_);
         state && state->verb == Verb::kReleaseModel)
       active_ = false;

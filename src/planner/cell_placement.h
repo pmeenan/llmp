@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <set>
 #include <string>
 
 #include "artifact/artifact.h"
@@ -38,6 +39,7 @@ inline std::expected<StageModel, std::string> CellModelOf(
 inline std::expected<std::map<std::string, artifact::TensorSliceRecord>, std::string> LocalSlices(
     const StageModel& model, const Assignment& assignment, std::uint32_t device_id) {
   std::map<std::string, artifact::TensorSliceRecord> local;
+  std::set<std::string> whole;
   const auto& devices = assignment.topology.devices;
   auto member = std::ranges::find_if(devices, [&](const auto& d) { return d.id == device_id; });
   if (member == devices.end()) return std::unexpected("unknown topology device");
@@ -55,14 +57,20 @@ inline std::expected<std::map<std::string, artifact::TensorSliceRecord>, std::st
     const auto& in = *instance;
     auto p = assignment.Find(in.index);
     if (!p) return std::unexpected("missing component placement");
-    if (p->option == kWhole || !std::ranges::contains(p->devices, device_id)) continue;
+    if (!std::ranges::contains(p->devices, device_id)) continue;
+    if (p->option == kWhole) {
+      for (const auto& weight : in.ref->weights) whole.insert(weight.tensor);
+      continue;
+    }
     if (p->devices.size() != 2 || p->option >= in.def->splits.size())
       return std::unexpected("invalid component placement");
     for (const auto& weight : in.ref->weights) {
       auto role = components::RoleIndex(*in.def, weight.role);
       if (!role) return std::unexpected("missing placement role");
+      bool sliced = false;
       for (auto split : in.def->splits[p->option].weights) {
         if (split.role != *role || split.dim == 0xff) continue;
+        sliced = true;
         if (split.dim > 2 ||
             (split.dim == 2 && weight.experts && p->split != components::SplitKind::kExperts))
           return std::unexpected("unsupported split axis for " + weight.tensor);
@@ -72,8 +80,11 @@ inline std::expected<std::map<std::string, artifact::TensorSliceRecord>, std::st
         if (!added && it->second != request)
           return std::unexpected("incompatible shared tensor cuts");
       }
+      if (!sliced) whole.insert(weight.tensor);
     }
   }
+  // A shared leaf uses a view for its split readers, in either reader order.
+  for (const auto& name : whole) local.erase(name);
   return local;
 }
 

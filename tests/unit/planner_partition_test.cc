@@ -45,6 +45,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/reference/exec.h"
+#include "planner/cell_placement.h"
 #include "planner/local_step.h"
 #include "planner/partition.h"
 #include "planner/step_shape.h"
@@ -982,7 +983,230 @@ TEST(PartitionTest, ManyEqualCostExpertChoicesStayWithinSearchBound) {
   for (const auto& layer : a->per_layer) EXPECT_EQ(layer[0].split, SplitKind::kExperts);
 }
 
-TEST(PartitionTest, PrimitiveKdaCommitMatchesWholeForEveryKeptPrefix) {
+TEST(PartitionTest, MixedWeightReadersUseOneWholeLeafInEitherOrder) {
+  for (bool whole_first : {false, true}) {
+    ir::Builder b;
+    b.SetComponent(1);
+    auto w = b.Weight(Format(Encoding::kF32, {16, 8}), {.component = 1, .role = moe::kGate});
+    auto x = b.Input(Format(Encoding::kF32, {16, 2}));
+    for (bool whole : {whole_first, !whole_first}) {
+      b.SetComponent(whole ? 2 : 1);
+      b.Output(b.MatMul(w, x));
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    Assignment assignment{
+        .topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+    assignment.per_layer.push_back(
+        {ComponentPlacement{.component = 1,
+                            .def = &moe::Def(),
+                            .split = SplitKind::kColumns,
+                            .option = 1,
+                            .devices = {0, 1}},
+         ComponentPlacement{.component = 2, .def = &moe::Def(), .devices = {0, 1}}});
+    auto ref = C("moe.test", {}, {{"gate", "shared"}});
+    auto split = moe::Instance(), full = split;
+    split.ref = full.ref = &ref;
+    full.index = 2;
+    StageModel model;
+    model.instances.layers = {{split, full}};
+    if (whole_first) std::ranges::reverse(model.instances.layers.front());
+    auto parts = Partition(*graph, assignment);
+    ASSERT_TRUE(parts) << parts.error();
+    ASSERT_EQ(parts->devices.size(), 2U);
+    for (const auto& device : parts->devices) {
+      auto slices = LocalSlices(model, assignment, device.device);
+      ASSERT_TRUE(slices) << slices.error();
+      EXPECT_FALSE(slices->contains("shared"));
+      unsigned weights = 0, views = 0;
+      for (const auto& leaf : device.leaves)
+        if (leaf.source == w) {
+          ++weights;
+          EXPECT_EQ(leaf.slice.parts, 1U);
+          EXPECT_EQ(device.graph.tensor(leaf.local).ne(1), 8U);
+          EXPECT_EQ(ir::StorageBytes(device.graph.tensor(leaf.local)).value(),
+                    16 * 8 * sizeof(float));
+        }
+      for (const auto& node : device.graph.nodes())
+        if (node.key.op == ir::Op::kMatMul && node.component == 1) {
+          ++views;
+          const auto& view = device.graph.tensor(node.src[0]);
+          EXPECT_EQ(view.ne(1), 4U);
+          EXPECT_EQ(view.view_offset, device.device * 4U * 16U * sizeof(float));
+          EXPECT_EQ(device.graph.node(device.graph.producer(node.src[0])).key.op, ir::Op::kView);
+        }
+      EXPECT_EQ(weights, 1U);
+      EXPECT_EQ(views, 1U);
+    }
+  }
+}
+
+TEST(PartitionTest, LocalKdaVerifyPreservesQkvBandsWithoutGather) {
+  const auto& def = components::defs::AttentionKda();
+  const auto role = std::ranges::find(def.roles, "qkv", &components::WeightRole::name);
+  ASSERT_NE(role, def.roles.end());
+  ir::Builder b;
+  b.SetComponent(1);
+  auto w = b.Weight(Format(Encoding::kF32, {16, 24}),
+                    {.component = 1, .role = static_cast<std::uint16_t>(role - def.roles.begin())});
+  auto x = b.Input(Format(Encoding::kF32, {16, 3}));
+  auto rows = b.Input(Format(Encoding::kI64, {3}));
+  auto save = b.MatMul(w, x);
+  b.Output(save);
+  b.Keep(rows);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+  assignment.per_layer.push_back({ComponentPlacement{.component = 1,
+                                                     .def = &def,
+                                                     .split = SplitKind::kHeads,
+                                                     .option = 0,
+                                                     .state_bands = 3,
+                                                     .devices = {0, 1}}});
+  const std::array saves{
+      components::CommitSave{.component = 1, .what = "qkv", .tensor = save, .rows = rows}};
+  auto parts = Partition(*graph, assignment, saves, {}, true);
+  ASSERT_TRUE(parts) << parts.error();
+  EXPECT_TRUE(parts->groups.empty());
+  ASSERT_EQ(parts->outputs.size(), 2U);
+  for (const auto& out : parts->outputs) {
+    const auto& device = parts->devices.at(out.device);
+    EXPECT_EQ(device.graph.tensor(out.local).ne(0), 12U);
+    EXPECT_EQ(device.graph.tensor(out.local).ne(1), 3U);
+    for (const auto& leaf : device.leaves)
+      if (leaf.source == w) EXPECT_EQ(leaf.slice.stacked, 3U);
+  }
+}
+
+// Interpret the fused commit operands on CPU. The reference executor supports
+// the primitive recurrence, but has no fused owners kernels.
+void CheckFusedKda(const Assignment& assignment, unsigned keep,
+                   const std::array<std::vector<float>, 6>& data,
+                   const std::array<std::vector<float>, 2>& expected) {
+  constexpr unsigned rows = 16;
+  const auto& def = components::defs::AttentionKda();
+  ir::Builder v, c;
+  v.SetComponent(1);
+  c.SetComponent(1);
+  const auto ids = v.Input(Format(Encoding::kI64, {rows}));
+  const auto x = v.Input(Format(Encoding::kF32, {rows, rows}));
+  const auto positions = c.Input(Format(Encoding::kI32, {rows}));
+  const auto history = c.State(Format(Encoding::kF32, {72, 1}), {.tensor = 0});
+  const auto state = c.State(Format(Encoding::kF32, {16, 1}), {.tensor = 1});
+  std::array<ir::TensorId, 4> inputs;
+  std::vector<components::CommitSave> saves;
+  Leaves values;
+  values.ints[ids.v].resize(rows);
+  values.floats[x.v].resize(rows * rows);
+  for (unsigned i = 0; i < rows; ++i) {
+    values.ints[ids.v][i] = i;
+    values.floats[x.v][i * rows + i] = 1;
+  }
+  // Project an identity input to reproduce each saved row exactly. Poison
+  // the rejected suffix so reading even one extra row changes the result.
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto width = std::array{24U, 24U, 8U, 4U}[i];
+    auto role = components::RoleIndex(def, std::array{"qkv", "conv", "g_b", "beta"}[i]);
+    ASSERT_TRUE(role);
+    auto weight = v.Weight(Format(Encoding::kF32, {rows, width}), {.component = 1, .role = *role});
+    auto& w = values.floats[weight.v];
+    w.resize(rows * width, 7.F);
+    for (unsigned r = 0; r < keep; ++r)
+      for (unsigned j = 0; j < width; ++j) w[j * rows + r] = data[i + 2][r * width + j];
+    auto save = v.MatMul(weight, x);
+    v.Output(save);
+    saves.push_back({.component = 1,
+                     .what = std::array{"qkv", "conv", "gate", "beta"}[i],
+                     .tensor = save,
+                     .rows = ids});
+    inputs[i] = c.Input(Format(Encoding::kF32, {width, rows}));
+  }
+  v.Keep(ids);
+  c.Fused(ir::FusedKind::kGdnOwnersCommitHist, std::array{positions, history, inputs[0]},
+          ir::GdnOwnersCommitHistParams{.owners = 1, .max_rows = rows, .taps = 3});
+  c.Fused(ir::FusedKind::kGdnOwnersCommitStep,
+          std::array{positions, state, inputs[1], inputs[2], inputs[3]},
+          ir::GdnOwnersCommitStepParams{.owners = 1, .k_heads = 4, .head = 2, .max_rows = rows});
+  auto verify = std::move(v).Finish(), commit = std::move(c).Finish();
+  ASSERT_TRUE(verify && commit);
+  auto vp = Partition(*verify, assignment, saves, {}, true);
+  auto cp = Partition(*commit, assignment, {}, {}, true);
+  ASSERT_TRUE(vp) << vp.error();
+  ASSERT_TRUE(cp) << cp.error();
+  ASSERT_TRUE(vp->groups.empty() && cp->groups.empty());
+  ASSERT_EQ(cp->devices.size(), 2U);
+  for (const auto& d : cp->devices) {
+    const auto& producer = vp->devices.at(d.device);
+    auto exec = ref::Executor::Create(producer.graph);
+    ASSERT_TRUE(exec);
+    for (const auto& leaf : producer.leaves)
+      Bind(*exec, leaf.local, values, leaf.source, verify->tensor(leaf.source).shape(), leaf.slice);
+    ASSERT_TRUE(exec->Run());
+    std::map<ir::TensorId, std::vector<float>> local;
+    std::map<ir::TensorId, std::vector<float>> want;
+    for (const auto& leaf : d.leaves) {
+      if (leaf.source == positions) {
+        local[leaf.local] = {static_cast<float>(keep)};
+      } else if (leaf.source == history || leaf.source == state) {
+        const auto index = leaf.source == history ? 0U : 1U;
+        const auto shape = commit->tensor(leaf.source).shape();
+        local[leaf.local] = Part<float>(data[index], shape, leaf.slice);
+        want[leaf.local] = Part<float>(expected[index], shape, leaf.slice);
+      } else {
+        auto i = std::ranges::find(inputs, leaf.source);
+        ASSERT_NE(i, inputs.end());
+        auto output = saves.at(static_cast<std::size_t>(i - inputs.begin())).tensor;
+        auto placed = std::ranges::find_if(
+            vp->outputs, [&](const auto& p) { return p.device == d.device && p.source == output; });
+        ASSERT_NE(placed, vp->outputs.end());
+        auto saved = exec->Values(placed->local);
+        ASSERT_TRUE(saved);
+        ASSERT_EQ(saved->size(), ir::Elements(d.graph.tensor(leaf.local).shape()));
+        local[leaf.local] = std::move(*saved);
+      }
+    }
+    unsigned commits = 0;
+    for (const auto& n : d.graph.nodes()) {
+      if (n.key.op != ir::Op::kFused) continue;
+      ++commits;
+      const auto count = static_cast<unsigned>(local.at(n.src[0]).front());
+      auto& out = local.at(n.src[1]);
+      const auto& src = local.at(n.src[2]);
+      if (n.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist)) {
+        const auto taps = n.Params<ir::GdnOwnersCommitHistParams>().taps;
+        const auto channels = out.size() / taps;
+        for (unsigned j = 0; j < channels; ++j)
+          for (unsigned t = 0; t < taps; ++t)
+            out[j * taps + t] = t + count < taps ? out[j * taps + t + count]
+                                                 : src[(t + count - taps) * channels + j];
+      } else {
+        ASSERT_EQ(n.key, ir::Fused(ir::FusedKind::kGdnOwnersCommitStep));
+        auto p = n.Params<ir::GdnOwnersCommitStepParams>();
+        const auto& gate = local.at(n.src[3]);
+        const auto& beta = local.at(n.src[4]);
+        const auto width = p.k_heads * p.head;
+        for (unsigned t = 0; t < count; ++t)
+          for (unsigned h = 0; h < p.k_heads; ++h)
+            for (unsigned j = 0; j < p.head; ++j) {
+              auto base = (h * p.head + j) * p.head;
+              auto key = (3 * t + 1) * width + h * p.head;
+              double dot = 0;
+              for (unsigned k = 0; k < p.head; ++k) {
+                out.at(base + k) *= std::exp(gate.at(t * width + h * p.head + k));
+                dot += out[base + k] * src.at(key + k);
+              }
+              double delta = beta.at(t * p.k_heads + h) * (src.at(key + width + j) - dot);
+              for (unsigned k = 0; k < p.head; ++k)
+                out[base + k] += static_cast<float>(delta * src[key + k]);
+            }
+      }
+      EXPECT_LE(Gap(out, want.at(n.src[1])), 1e-6);
+    }
+    EXPECT_EQ(commits, 2U);
+  }
+}
+
+TEST(PartitionTest, PrimitiveAndFusedKdaCommitMatchWholeForEveryKeptPrefix) {
   Assignment assignment{.topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
   assignment.per_layer.push_back({ComponentPlacement{.component = 1,
                                                      .def = &components::defs::AttentionKda(),
@@ -1026,8 +1250,14 @@ TEST(PartitionTest, PrimitiveKdaCommitMatchesWholeForEveryKeptPrefix) {
         data[j] = (t == gate ? -1.F : 1.F) * static_cast<float>(j + 1) / 1024.F;
     }
     // Equivalent reassembles each rank's state from its banded leaf slices.
-    ASSERT_NO_FATAL_FAILURE(
-        Equivalent(*graph, leaves, assignment, {}, {.state = {history, state}, .traffic = false}));
+    std::map<std::uint32_t, std::vector<float>> after;
+    ASSERT_NO_FATAL_FAILURE(Equivalent(*graph, leaves, assignment, {},
+                                       {.state = {history, state}, .traffic = false}, &after));
+    const auto& f = leaves.floats;
+    CheckFusedKda(
+        assignment, static_cast<unsigned>(keep),
+        {f.at(history.v), f.at(state.v), f.at(qkv.v), f.at(conv.v), f.at(gate.v), f.at(beta.v)},
+        {after.at(history.v), after.at(state.v)});
   }
 }
 
@@ -1082,6 +1312,18 @@ TEST(PartitionTest, CommitSlicesEachSavedQkvBandForTheLocalHeads) {
       EXPECT_EQ(band.view_offset, device.device * 256U * sizeof(float));
     }
     EXPECT_EQ(commits, 2U);
+  }
+  auto sharded = Partition(*graph, assignment, {}, {}, true);
+  ASSERT_TRUE(sharded) << sharded.error();
+  ASSERT_EQ(sharded->devices.size(), 2U);
+  for (const auto& device : sharded->devices) {
+    EXPECT_TRUE(sharded->groups.empty());
+    for (auto& leaf : device.leaves) {
+      if (leaf.source == qkv || leaf.source == conv || leaf.source == gate || leaf.source == beta) {
+        EXPECT_EQ(leaf.slice.parts, 2U);
+        EXPECT_EQ(device.graph.tensor(leaf.local).ne(0), graph->tensor(leaf.source).ne(0) / 2);
+      }
+    }
   }
 }
 

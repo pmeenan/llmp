@@ -15,7 +15,7 @@ struct Fields {
                    v.slot_ids, v.seed, v.temperature, v.top_p, v.top_k, v.pair_entry_ids,
                    v.positions_hash, v.segment_rows, v.segment_outputs, v.read_cells, v.flags,
                    v.read_align, v.row_invariant, v.history_digest, v.stage, v.advance, v.txn_id,
-                   v.feature_kind, v.feature_position, v.history_sizes, v.history_tokens);
+                   v.feature_kind, v.feature_position, v.history_sizes, v.history_tokens, v.ahead);
     if constexpr (std::is_same_v<T, StateRecord>)
       return codec(v.verb, v.slot_ids, v.pair_entry_ids, v.positions_hash, v.rows, v.offset,
                    v.tap_rows, v.txn_id, v.keep);

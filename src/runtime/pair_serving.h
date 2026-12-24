@@ -33,16 +33,20 @@ class ServingHooks : public Hooks {
   Bytes Offer(std::uint64_t session) override;
   bool Join(const TransportOffer&) override;
   PrecheckReply Check(const Precheck& p) override { return PrecheckActivate(p); }
-  Preparation Prepare(const PrepareSwap& p) override { return PrepareActivate(p); }
+  Preparation Prepare(const PrepareSwap& p, Deadline end) override {
+    return PrepareActivate(p, end);
+  }
   void Commit(const SwapCommit& c) override { CommitActivate(c); }
   SwapAbortAck Abort(const SwapAbort& a) override { return AbortActivate(a); }
   PrecheckReply PrecheckActivate(const Precheck&);
-  Preparation PrepareActivate(const PrepareSwap&);
+  Preparation PrepareActivate(const PrepareSwap&, Deadline);
+  bool CancelVote() override { return CloseDecode().has_value(); }
   void CommitActivate(const SwapCommit&);
   SwapAbortAck AbortActivate(const SwapAbort&);
   bool MatchesShard(const SwapReady&) override;
   std::span<std::byte> verification_slot{};
   PhaseVote Vote(const PhaseBegin&, const Record&) override;
+  PhaseDone ExecuteReady(const PhaseBegin&, const Record&, const std::function<bool()>&) override;
   PhaseDone Execute(const PhaseBegin&, const Record&) override;
   // Rank zero orders the same terminal action on both sides even on a local miss.
   bool CoordinateEntry(Conductor&, std::uint64_t& sequence, Verb, const PairEntry&);
@@ -92,7 +96,17 @@ class ServingHooks : public Hooks {
   const engine::StepRequest* local_request_ = nullptr;
   std::optional<engine::ModelRunner::StepResult> local_result_;
   std::expected<planner::StepShape, std::string> Shape(const StepRecord&) const;
-  PhaseDone ExecuteStep(const PhaseBegin&, const StepRecord&);
+  PhaseDone ExecuteStep(const PhaseBegin&, const StepRecord&, const std::function<bool()>&);
+  Status CloseDecode();
+  bool decode_open_ = false;
+  std::string voted_schedule_;
+  struct Prefix {
+    engine::HostPayment charge;
+    std::vector<std::int32_t> tokens;
+    base::Sha256 hash;
+  };
+  std::map<std::uint32_t, Prefix> prefixes_;
+  std::optional<std::string> HistoryDigest(Llm&, const planner::StepShape&);
 };
 }  // namespace llmp::runtime::pair
 #endif

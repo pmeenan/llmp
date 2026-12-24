@@ -100,6 +100,9 @@ struct ComponentSourceOptions {
   std::uint16_t stage = 0;
   components::Bindings bindings{};
   std::shared_ptr<const planner::Assignment> assignment{};
+  // Actual activated storage, independent of the global spec used to partition.
+  std::function<bool(const ir::WeightRef&, const format::PartExtent&)> fits_weight{};
+  std::uint32_t max_verify_rows = 0;
   providers::CollectiveProvider* collective = nullptr;
   // The spec bound to its artifacts (spec.h BoundDigest).
   base::Sha256Digest bound_digest{};
@@ -213,6 +216,7 @@ class ComponentStepSource final : public StepSource {
       std::span<ComponentStepSource* const> stages);
   std::shared_ptr<ExecutionState> execution_;
   ComponentSourceOptions o_;
+  bool local_kda_saves_ = false;
   const kernels::StepBackend& Backend() const {
     return o_.backend.owner ? o_.backend.owner->backend() : o_.backend;
   }

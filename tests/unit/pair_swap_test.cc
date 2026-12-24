@@ -30,11 +30,19 @@ TEST(PairSwap, SessionLossPreservesTerminalAndErroredFrames) {
 struct Inject final : ServingHooks {
   using ServingHooks::ServingHooks;
   std::atomic<unsigned> fault{};
+  std::atomic<bool> predicted{};
   PhaseVote Vote(const PhaseBegin& p, const Record& r) override {
+    if (fault == 5 && std::holds_alternative<StepRecord>(r)) {
+      fault = 0;
+      auto wrong = p;
+      ++wrong.seq_base;
+      return ServingHooks::Vote(wrong, r);
+    }
     if (fault == 3 && std::holds_alternative<StepRecord>(r)) {
       fault = 0;
       return {p.phase_id, false, "injected pre-Go refusal"};
     }
+    if (auto* s = std::get_if<StepRecord>(&r); s && !s->ahead.empty()) predicted = true;
     return ServingHooks::Vote(p, r);
   }
   PhaseDone Execute(const PhaseBegin& p, const Record& r) override {
@@ -75,6 +83,7 @@ struct Side : LlmFixture {
     cell_bytes_ = 8192;
     extent_layouts_ = true;
   }
+  ts::FakeStepSource* first_source = nullptr;
   std::unique_ptr<Llm> second;
   std::unique_ptr<Inject> hooks;
   std::atomic<Served*> current{};
@@ -103,9 +112,11 @@ struct Side : LlmFixture {
     auto other = entry_;
     other.name = "B";
     second = std::make_unique<Llm>(*node_, other, Settings(false), roles_, 1, Build(false));
-    ASSERT_TRUE(llm_->Setup() && second->Setup());
-    ASSERT_TRUE(
-        node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+    ASSERT_TRUE(llm_->Setup());
+    first_source = source_;
+    ASSERT_TRUE(second->Setup());
+    ASSERT_TRUE(node_->MapWorkspace(llm_->activations_needed(),
+                                    std::max(llm_->pool_needed(), kExtent), 16 * kExtent));
     ASSERT_TRUE(node_->Start(base::Bytes(fixed + 128 * kExtent)));
     ASSERT_TRUE(llm_->Register() && second->Register());
     node_->Run();
@@ -143,7 +154,7 @@ struct Side : LlmFixture {
   }
 };
 template <std::size_t N>
-void Joined(bool speculative, bool stagger = false) {
+void Joined(bool speculative, bool stagger = false, bool grow = false) {
   providers::fake::FakeFabric fabric;
   Side a, b;
   ASSERT_NO_FATAL_FAILURE(a.Init(0, &fabric, speculative, N));
@@ -155,6 +166,8 @@ void Joined(bool speculative, bool stagger = false) {
   EXPECT_TRUE(root.Rendezvous(link.root, 3));
   std::uint64_t seq = 1;
   EXPECT_TRUE(root.Swap({seq, "A", "assignment", seq}));
+  const auto before = b.llm_->runner().activation_bytes();
+  if (grow) b.first_source->options().extra_activation_bytes = 2 * kExtent;
   auto& runner = a.llm_->runner();
   std::set<planner::Phase> joined;
   runner.SetStepCoordinator([&](const en::StepRequest& request) {
@@ -170,8 +183,13 @@ void Joined(bool speculative, bool stagger = false) {
   });
   std::array<std::vector<std::int32_t>, N> prompts;
   std::array<Generation, N> outputs;
-  for (unsigned i = 0; i < N; ++i) prompts[i] = Prompt(32, static_cast<std::int32_t>(i) + 3);
+  for (unsigned i = 0; i < N; ++i)
+    prompts[i] = Prompt(grow ? 96 : 32, static_cast<std::int32_t>(i) + 3);
   a.JoinedTurn(prompts, outputs, stagger);
+  if (grow) {
+    EXPECT_GT(b.llm_->runner().activation_bytes(), before);
+    EXPECT_TRUE(b.hooks->predicted);
+  }
   EXPECT_TRUE(joined.contains(speculative ? planner::Phase::kVerify : planner::Phase::kDecode));
   if (speculative) EXPECT_TRUE(joined.contains(planner::Phase::kDraft));
   for (unsigned i = 0; i < N; ++i) {
@@ -277,6 +295,7 @@ TEST(PairSwap, LostJoinedVerifyFour) { JoinedVerify<4>(); }
 TEST(PairSwap, StaggeredCancellationTwo) { Joined<2>(false, true); }
 TEST(PairSwap, StaggeredCancellationFour) { Joined<4>(false, true); }
 TEST(PairSwap, JoinedPlainTwo) { Joined<2>(false); }
+TEST(PairSwap, FollowerVoteGrowsActivationWorkspace) { Joined<4>(false, false, true); }
 TEST(PairSwap, JoinedPlainFour) { Joined<4>(false); }
 TEST(PairSwap, JoinedSpeculativeTwo) { Joined<2>(true); }
 TEST(PairSwap, JoinedSpeculativeFour) { Joined<4>(true); }
@@ -449,6 +468,31 @@ void ExerciseVerifyFailure(bool lose_link) {
       EXPECT_EQ(unsupported.error().what, "unsupported paired inputs");
       EXPECT_EQ(seq, before);
     }
+    // Fail after opening the follower request, then cancel a successful
+    // follower vote by refusing on the conductor. Ping orders the cleanup.
+    auto holdings = [&] {
+      catalog::Occupancy live;
+      EXPECT_TRUE(b.node_->Call(
+          [&]() -> Status {
+            live = b.node_->catalog().OccupancyOf(b.node_->domain());
+            return b.node_->catalog().CheckInvariants();
+          },
+          "decode vote holdings"));
+      return live.held;
+    };
+    const auto held = holdings();
+    for (bool cancel : {false, true}) {
+      if (cancel)
+        a.hooks->fault = 3;
+      else
+        b.hooks->fault = 5;
+      auto failed = run(a, pl::Phase::kDecode, seed);
+      ASSERT_FALSE(failed);
+      EXPECT_TRUE(failed.error().clean);
+      ASSERT_TRUE(root.Ping(seq));
+      EXPECT_FALSE(b.node_->InRequest(b.llm_->paged().stream()));
+      EXPECT_EQ(holdings(), held);
+    }
     ASSERT_TRUE(run(a, pl::Phase::kDecode, seed));
     ASSERT_TRUE(run(control, pl::Phase::kDecode, seed));
     ASSERT_TRUE(a.llm_->RecordFollowerTokens(0, 0, seed));
@@ -612,6 +656,16 @@ TEST(PairSwap, LiveHistoryOnlyAndRefusedSpill) {
   step.positions_hash = PositionsHash(step);
   EXPECT_EQ(b.hooks->Vote({2, 0, "schedule", step.positions_hash, {}}, step).error,
             "rank token history differs");
+  // Prefix extension, rewind and subsequent re-extension must match a
+  // fresh SHA. Stop at the transaction check before entering a request.
+  for (unsigned n : {0U, 1U, 63U, 64U, 7U, 65U}) {
+    auto tokens = std::span(b.BranchAt(0).history()).first(n);
+    step.history_digest = base::ToHex(base::Sha256().Update(std::as_bytes(tokens)).Finish());
+    step.positions = {n};
+    step.positions_hash = PositionsHash(step);
+    EXPECT_EQ(b.hooks->Vote({2, 0, "schedule", step.positions_hash, {}}, step).error,
+              "invalid paired transaction or history");
+  }
   history.push_back(7);
   EXPECT_EQ(a.Turn(0, history, 2).reused, history.size() - 1);
   b.Turn(0, history, 2);

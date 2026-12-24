@@ -116,11 +116,22 @@ PrecheckReply ServingHooks::PrecheckActivate(const Precheck& p) {
     return {p.txn_id, false, 0, "no rank capacity"};
   return {p.txn_id, true, s.ready.available_kv_capacity, {}};
 }
+Status ServingHooks::CloseDecode() {
+  if (!decode_open_) return {};
+  const auto stream = active_->model->paged().stream();
+  if (node_.InRequest(stream)) {
+    if (auto closed = node_.EndRequest(stream); !closed) return closed;
+  }
+  decode_open_ = false;
+  return {};
+}
 Status ServingHooks::Release() {
+  prefixes_.clear();
   if (active_) {
     auto& model = *active_->model;
-    model.InvalidatePairHistory();
     if (auto f = node_.FenceStream(model.paged().stream()); !f) return f;
+    decode_open_ = false;
+    model.InvalidatePairHistory();
     // The link can die between verify and its verdict. Roll back locally
     // while the shard is still leased, without another wire phase.
     auto& runner = model.runner();
@@ -162,7 +173,7 @@ Status ServingHooks::Release() {
   if (resident.empty()) return {};
   return node_.Evict(std::move(resident));
 }
-Preparation ServingHooks::PrepareActivate(const PrepareSwap& p) {
+Preparation ServingHooks::PrepareActivate(const PrepareSwap& p, Deadline end) {
   auto& s = shards_.at({p.base_model_id, p.assignment_sha256});
   auto& m = *s.model;
   const auto& closure = m.activation_closure();
@@ -203,6 +214,15 @@ Preparation ServingHooks::PrepareActivate(const PrepareSwap& p) {
   if (auto held = Admit(closure); !held) return SwapAbort{p.txn_id, held.error()};
   if (auto r = m.AfterLoad(); !r) return SwapAbort{p.txn_id, r.error()};
   if (auto r = m.CheckPlaces(); !r) return SwapAbort{p.txn_id, r.error()};
+  // Spend at most half the remaining inactivity window on optional plans.
+  const auto now = Clock::now();
+  if (collective && now < end) {
+    const auto until = now + (end - now) / 2;
+    auto warmed = node_.WithRequest(m.paged().stream(), m.request_closure(), "paired warmup", [&] {
+      return m.PrewarmPaired([&] { return Clock::now() >= until; });
+    });
+    if (!warmed) std::fprintf(stderr, "skipped paired warmup: %s\n", warmed.error().c_str());
+  }
   auto ready = s.ready;
   ready.txn_id = p.txn_id;
   return ready;
@@ -268,8 +288,8 @@ SwapAbortAck ServingHooks::AbortActivate(const SwapAbort& a) {
   }
   return ack;
 }
-namespace {
-std::optional<std::string> HistoryDigest(Llm& model, const planner::StepShape& shape) {
+std::optional<std::string> ServingHooks::HistoryDigest(Llm& model,
+                                                       const planner::StepShape& shape) {
   base::Sha256 hash;
   for (const auto& segment : shape.segments) {
     auto branch = model.branch(segment.slot);
@@ -277,11 +297,34 @@ std::optional<std::string> HistoryDigest(Llm& model, const planner::StepShape& s
     auto tokens = model.PairHistory(**branch);
     auto prefix = shape.stage ? model.runner().slots().positions(segment.slot) : segment.past;
     if (tokens.size() < prefix) return {};
-    hash.Update(std::as_bytes(tokens.first(prefix)));
+    tokens = tokens.first(prefix);
+    auto& cached = prefixes_[segment.slot];
+    // A branch may have been replaced even at the same cursor. Compare
+    // retained bytes before extending the SHA state (also catches rewinds).
+    if (!std::ranges::starts_with(tokens, cached.tokens)) {
+      cached.hash = {};
+      cached.tokens.clear();
+    }
+    auto incremental = cached.hash;
+    incremental.Update(std::as_bytes(tokens.subspan(cached.tokens.size())));
+    if (tokens.size() > cached.tokens.capacity()) {
+      const auto capacity = std::max(tokens.size(), 2 * cached.tokens.capacity());
+      if (auto paid = node_.PrepayHost(capacity * sizeof(std::int32_t))) {
+        cached.tokens.reserve(capacity);
+        cached.charge = std::move(*paid);
+      }
+    }
+    if (tokens.size() <= cached.tokens.capacity()) {
+      cached.tokens.insert(cached.tokens.end(), tokens.subspan(cached.tokens.size()).begin(),
+                           tokens.end());
+      cached.hash = incremental;
+    }
+    const auto digest = incremental.Finish();
+    if (shape.segments.size() == 1) return base::ToHex(digest);
+    hash.Update(std::as_bytes(std::span(&prefix, 1))).Update(std::as_bytes(std::span(digest)));
   }
   return base::ToHex(hash.Finish());
 }
-}  // namespace
 std::uint64_t PositionsHash(const StepRecord& record) {
   auto digest = base::Sha256()
                     .Update(record.history_digest)
@@ -409,18 +452,41 @@ engine::ModelRunner::StepResult ServingHooks::RunStep(Conductor& root, std::uint
       record.positions.push_back(s.past + j);
     }
   }
+  if (shape.phase == planner::Phase::kPrefill && request.ahead.build) {
+    for (const auto& next : request.ahead.shapes()) {
+      if (!next || next->stage ||
+          (next->phase != planner::Phase::kPrefill && next->phase != planner::Phase::kVerify))
+        continue;
+      record.ahead = {next->read_align, (next->row_invariant ? 1U : 0U) |
+                                            (next->phase == planner::Phase::kVerify ? 2U : 0U)};
+      for (const auto& s : next->segments) {
+        if (s.sampled || s.hidden || s.embeds || s.spans || s.packed || s.decision ||
+            s.origin_phase) {
+          record.ahead.clear();
+          break;
+        }
+        record.ahead.insert(
+            record.ahead.end(),
+            {s.slot, s.past, s.rows, s.outputs, s.read_cells,
+             (std::uint32_t{s.group} << 2) | (s.greedy ? 2U : 0U) | (s.want_head ? 1U : 0U)});
+      }
+      break;
+    }
+  }
   auto history = HistoryDigest(*active_->model, shape);
   if (!history) return std::unexpected(engine::StepRefusal{"paired history unavailable"});
   record.history_digest = std::move(*history);
   record.positions_hash = PositionsHash(record);
   auto bytes = EncodeRecord(record);
+  if (!record.ahead.empty() && (!bytes || bytes->size() + 128 > kMaxPayload)) {
+    record.ahead.clear();
+    bytes = EncodeRecord(record);
+  }
   if (!bytes) return std::unexpected(engine::StepRefusal{"cannot encode paired step"});
-  auto plan = active_->model->runner().CollectivePlan(shape);
-  if (!plan) return std::unexpected(engine::StepRefusal{plan.error()});
   local_request_ = &request;
   local_result_.reset();
-  bool ok = root.Phase({++sequence, seq_base_, base::ToHex((*plan)->schedule_digest()),
-                        record.positions_hash, std::move(*bytes)});
+  bool ok =
+      root.Phase({++sequence, seq_base_, "paired step", record.positions_hash, std::move(*bytes)});
   local_request_ = nullptr;
   auto result = std::exchange(local_result_, std::nullopt);
   if (!ok || !result || !*result || !collective->Health().connected)
@@ -429,7 +495,13 @@ engine::ModelRunner::StepResult ServingHooks::RunStep(Conductor& root, std::uint
   return std::move(*result);
 }
 
-PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& record) {
+PhaseDone ServingHooks::ExecuteReady(const PhaseBegin& phase, const Record& record,
+                                     const std::function<bool()>& ready) {
+  if (auto* step = std::get_if<StepRecord>(&record)) return ExecuteStep(phase, *step, ready);
+  return Hooks::ExecuteReady(phase, record, ready);
+}
+PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& record,
+                                    const std::function<bool()>& ready) {
   auto shape = Shape(record);
   if (!shape || (!rank_ && !local_request_)) return {phase.phase_id, false, 0, "lost paired step"};
   auto& model = *active_->model;
@@ -491,12 +563,48 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     } else
       request = *local_request_;
     request.pipeline = {};
+    // Only lower here. Capture and state growth require the actual phase's
+    // bindings and transaction. A prediction can always be discarded.
     request.ahead = {};
+    const auto hint = std::span(record.ahead);
+    if (record.phase == planner::Phase::kPrefill && hint.size() >= 8 &&
+        (hint.size() - 2) % 6 == 0 && (hint.size() - 2) / 6 <= agreed_.agreed_slots && hint[0] &&
+        hint[0] % 256 == 0 && hint[1] <= 3) {
+      std::optional<planner::StepShape> next{planner::StepShape{
+          .phase = (hint[1] & 2U) ? planner::Phase::kVerify : planner::Phase::kPrefill,
+          .segments = {},
+          .row_invariant = (hint[1] & 1U) != 0,
+          .read_align = hint[0]}};
+      std::uint64_t rows = 0;
+      for (std::size_t i = 2; i < hint.size(); i += 6) {
+        rows += hint[i + 2];
+        if (hint[i] >= agreed_.agreed_slots || (i > 2 && hint[i] <= hint[i - 6]) || !hint[i + 2] ||
+            rows > UINT32_MAX || hint[i + 3] > hint[i + 2] ||
+            std::uint64_t{hint[i + 1]} + hint[i + 2] > agreed_.agreed_kv_capacity ||
+            hint[i + 4] > runner.slots().context(0) || hint[i + 5] > 1023) {
+          next.reset();
+          break;
+        }
+        next->segments.push_back({.slot = static_cast<std::uint8_t>(hint[i]),
+                                  .rows = hint[i + 2],
+                                  .past = hint[i + 1],
+                                  .read_cells = hint[i + 4],
+                                  .outputs = hint[i + 3],
+                                  .group = static_cast<std::uint8_t>(hint[i + 5] >> 2),
+                                  .want_head = bool(hint[i + 5] & 1U),
+                                  .greedy = bool(hint[i + 5] & 2U)});
+      }
+      if (next) {
+        if (auto prediction = runner.Predict(std::span(&next, 1), 1))
+          request.ahead = std::move(*prediction);
+      }
+    }
+
     providers::PhaseControl control{.seq_base = phase.seq_base, .phase_id = phase.phase_id};
 
     auto plan = runner.CollectivePlan(*shape);
     if (!plan || ((*plan)->collective() && (*plan)->collective() != collective.get()) ||
-        phase.schedule_digest != base::ToHex((*plan)->schedule_digest()))
+        voted_schedule_ != base::ToHex((*plan)->schedule_digest()))
       return std::unexpected("paired plan changed");
     // Side-table lookups use the complete token prefix including this step.
     // Keep the follower's committed branch untouched until execution succeeds.
@@ -520,6 +628,7 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     for (const auto& c : (*plan)->partition_constants()) bindings.push_back({c.tensor, c.bytes});
     request.partition_constants = bindings;
     request.collective_phase = (*plan)->collective() ? &control : nullptr;
+    if (!ready()) return std::unexpected("failed Go echo");
     auto result = runner.RunCoordinatedStep(request);
     if (!result) return std::unexpected(result.error().what);
     if (!collective->Health().connected) return std::unexpected("collective disconnected");
@@ -543,8 +652,9 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     return {};
   };
   auto status =
-      rank_ ? node_.WithRequest(model.paged().stream(), model.request_closure(), "paired step", run)
-            : run();
+      rank_ && !decode_open_
+          ? node_.WithRequest(model.paged().stream(), model.request_closure(), "paired step", run)
+          : run();
   if (!status) AbortCollective();
   return {phase.phase_id, status.has_value(), record.positions_hash,
           status ? std::string{} : status.error()};
@@ -643,7 +753,12 @@ Status ServingHooks::ExecuteState(const StateRecord& state) {
 }
 
 PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
-  if (auto* step = std::get_if<StepRecord>(&record)) {
+  auto* step = std::get_if<StepRecord>(&record);
+  const bool decode = step && step->phase == planner::Phase::kDecode;
+  if (!decode) {
+    if (auto closed = CloseDecode(); !closed) return {phase.phase_id, false, closed.error()};
+  }
+  if (step) {
     auto shape = Shape(*step);
     if (!shape) return {phase.phase_id, false, shape.error()};
     auto& runner = active_->model->runner();
@@ -657,12 +772,40 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
           (!step->stage && (segment.past || !rank_ || !step->advance) &&
            runner.slots().positions(segment.slot) != segment.past))
         return {phase.phase_id, false, "rank state position differs"};
-    auto plan = runner.CollectivePlan(*shape);
-    if (!plan || ((*plan)->collective() && (*plan)->collective() != collective.get()) ||
-        phase.seq_base != seq_base_ || !providers::AdvanceSeqBase(seq_base_, (*plan)->wire_ops()) ||
-        phase.schedule_digest != base::ToHex((*plan)->schedule_digest()))
-      return {phase.phase_id, false, "rank collective schedule differs"};
-    return {phase.phase_id, true, {}};
+    auto& model = *active_->model;
+    auto prepare = [&]() -> Status {
+      if (decode) {
+        for (const auto& s : shape->segments) {
+          if (auto backed = runner.slots().ReserveStateThrough(
+                  s.slot, std::max(s.past + s.rows, s.read_cells), shape->read_align);
+              !backed)
+            return backed;
+        }
+      }
+      auto plan = runner.CollectivePlan(*shape);
+      if (!plan) return std::unexpected(plan.error());
+      voted_schedule_ = base::ToHex((*plan)->schedule_digest());
+      if (((*plan)->collective() && (*plan)->collective() != collective.get()) ||
+          phase.seq_base != seq_base_ ||
+          !providers::AdvanceSeqBase(seq_base_, (*plan)->wire_ops()) ||
+          (phase.schedule_digest != "paired step" && phase.schedule_digest != voted_schedule_))
+        return std::unexpected("rank collective schedule differs");
+      return {};
+    };
+    const auto stream = model.paged().stream();
+    if (rank_ && decode && !decode_open_) {
+      auto opened = node_.BeginRequest(stream, model.request_closure(), "paired decode");
+      if (!opened) return {phase.phase_id, false, opened.error()};
+      decode_open_ = true;
+    }
+    auto prepared = rank_ && !decode_open_
+                        ? node_.WithRequest(stream, model.request_closure(), "paired vote", prepare)
+                        : prepare();
+    if (!prepared) {
+      if (auto closed = CloseDecode(); !closed) return {phase.phase_id, false, closed.error()};
+      return {phase.phase_id, false, prepared.error()};
+    }
+    return {phase.phase_id, true, {}, {}, voted_schedule_};
   }
   const auto* state = std::get_if<StateRecord>(&record);
   if (state && StateVerb(state->verb)) {
@@ -739,7 +882,8 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
 }
 
 PhaseDone ServingHooks::Execute(const PhaseBegin& phase, const Record& record) {
-  if (auto* step = std::get_if<StepRecord>(&record)) return ExecuteStep(phase, *step);
+  if (auto* step = std::get_if<StepRecord>(&record))
+    return ExecuteStep(phase, *step, [] { return true; });
   const auto& state = std::get<StateRecord>(record);
   if (StateVerb(state.verb)) {
     auto status = ExecuteState(state);

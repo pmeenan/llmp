@@ -4582,9 +4582,23 @@ writer and its readers (YOCO) on the same stage. PP2 does not transfer
 target feature taps to drafters, so serving refuses a drafter that needs
 those taps even when its weights are replicated.
 
-Each plain prefill or decode phase carries token IDs, position and segment
-information, a digest of the collective schedule and a session-scoped wire
-counter. Only the output owner reads back logits or greedy token IDs.
+Rank 0 sends token IDs, positions, segment information and a session-scoped
+wire counter before lowering the step. Both ranks lower concurrently and
+vote with the digest of their collective schedule. A mismatch cancels the
+phase before submission. A prefill may also carry a prediction for lowering
+the next chunk during execution. The follower echoes Go after preparing
+its request and bindings. A control reader on rank 0 aborts a waiting GPU
+collective if the follower fails. Consecutive decode steps reuse the follower
+request until a state operation, another phase kind or teardown. Each rank
+backs the active decode slots through the declared reads before voting.
+The completion timeout starts when local execution finishes. A refused or
+cancelled decode vote closes the follower request. Paired warmup is optional
+and checks the remaining preparation budget between plans.
+The RoCE provider uses one CUDA launch through 128 KiB. Larger collectives
+use separate multi-block launches for staging and consumption.
+Head-sharded KDA with fused runtime-keep commits keeps the local QKV bands
+and head rows on each rank through verify and commit.
+Only the output owner reads back logits or greedy token IDs.
 Rank 0 releases its result after a matching follower completion and a
 healthy link check. Readiness compares the drafter identity and composition.
 A draft runs on both ranks, with a local plan for replicated weights.
@@ -4656,10 +4670,13 @@ succeeded in the same session. On every abort both ranks checked catalog
 invariants, unchanged occupancy by class, zero held bytes and no remaining
 activation lease or scheduler hold.
 
-The control protocol uses the following framing. `llmp-dev-pair/3` frames have a big-endian 32-bit
+The control protocol uses the following framing. `llmp-dev-pair/4` frames have a big-endian 32-bit
 payload length, a one-byte variant tag and at most 4 MiB including that tag.
 Paired steps verify the SHA-256 digest of each batch's ordered token histories
 through the submitted cursors (the committed target cursor during drafts).
+Each rank extends a cached SHA-256 state after checking the retained prefix.
+A single slot uses its prefix digest directly. Joined steps hash the ordered
+pairs of 32-bit prefix length and binary prefix digest.
 Only live continuations and coordinated restores
 can reuse state. Regeneration and other prefix hits prefill from the start.
 Prompt scoring returns HTTP 400 before activation. A refused phase returns

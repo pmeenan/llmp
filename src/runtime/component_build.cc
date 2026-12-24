@@ -501,6 +501,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     ComponentHold& hold, const ComponentBuildOptions& options, const spec::PolicyRule& composition,
     bool forced, bool speculate, const spec::Mapping* drafter_mapping,
     const base::Sha256Digest& bound, std::uint32_t slots, std::uint32_t context,
+    std::uint32_t verify_rows,
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
     const ja::Artifact& artifact, const ja::Artifact* drafter, bool fp4_indexer,
     const Setting<std::string>& fp4_activation_encoding,
@@ -797,6 +798,19 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                       .stages = hold.stages,
                       .artifacts = hold.tables},
          .assignment = assignments.at(stage),
+         .fits_weight =
+             [&hold](const ir::WeightRef& ref, const format::PartExtent& part) {
+               auto it = hold.place.find({ref, part.role});
+               if (it == hold.place.end()) return false;
+               const auto& p = it->second;
+               const auto& owner = p.artifact == 0 ? hold.active_target : hold.active_drafter;
+               if (!owner) return false;
+               if (!p.array) return part.bytes <= owner->resources()[p.index].bytes.value();
+               const auto& array = owner->expert_arrays()[p.index];
+               if (!array.count || part.bytes % array.count) return false;
+               return part.bytes / array.count <= array.slice_bytes.value();
+             },
+         .max_verify_rows = verify_rows,
          .collective = assignments.at(stage) ? options.collective : nullptr,
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
@@ -2063,7 +2077,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
 
     auto sealed = SealComponentSources(
         *hold, options, composition, forced, speculate, drafter_mapping, *bound, slots, context,
-        execution_domain, *artifact, drafter ? &*drafter : nullptr,
+        verify_rows, execution_domain, *artifact, drafter ? &*drafter : nullptr,
         settings.indexer_precision.value == "fp4", settings.fp4_activation_encoding,
         settings.fp8_activation_encoding, settings.yoco_keep_rows.value, stored_bindings->rows);
     if (!sealed) return Error(sealed.error());

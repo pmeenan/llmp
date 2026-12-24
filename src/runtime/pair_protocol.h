@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 namespace llmp::runtime::pair {
-inline constexpr char kProtocol[] = "llmp-dev-pair/3";
+inline constexpr char kProtocol[] = "llmp-dev-pair/4";
 inline constexpr std::size_t kMaxPayload = 4U << 20;
 using Bytes = std::vector<std::uint8_t>;
 struct Hello {
@@ -105,10 +105,12 @@ struct PhaseVote {
   bool ok{};
   std::string error{};
   std::vector<std::uint64_t> dropped{};
+  std::string schedule_digest{};
   bool operator==(const PhaseVote&) const = default;
 };
 struct PhaseGo {
   std::uint64_t phase_id{};
+  bool cancel{};
   bool operator==(const PhaseGo&) const = default;
 };
 struct PhaseDone {

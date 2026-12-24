@@ -13,6 +13,10 @@ struct Rank final : Hooks {
   bool fence_ok = true;
   bool FenceAfterStop() override { return fence_ok; }
   bool drained = false, leak = false, collective_aborted = false;
+  std::binary_semaphore wake{0};
+  bool wait_for_abort = false, fail_step = false;
+  Timeout delay{};
+  std::string schedule = "schedule";
   Fault fault = Fault::kNone;
   SwapCommit capacity;
   Bytes Offer(std::uint64_t id) override {
@@ -25,7 +29,7 @@ struct Rank final : Hooks {
   PrecheckReply Check(const Precheck& p) override {
     return {p.txn_id, p.base_model_id != "refused", 100, {}};
   }
-  Preparation Prepare(const PrepareSwap& p) override {
+  Preparation Prepare(const PrepareSwap& p, Deadline) override {
     held = 42;
     if (p.txn_id == 1) {
       if (fault == Fault::kLoad || fault == Fault::kMemory)
@@ -62,13 +66,19 @@ struct Rank final : Hooks {
     return {a.txn_id, std::exchange(held, 0), {0}};
   }
   PhaseVote Vote(const PhaseBegin& p, const Record&) override {
-    return {p.phase_id, fault != Fault::kVote, {}};
+    return {p.phase_id, fault != Fault::kVote, {}, {}, schedule};
   }
   PhaseDone Execute(const PhaseBegin& p, const Record&) override {
     ++executions;
+    std::this_thread::sleep_for(delay);
+    if (wait_for_abort) EXPECT_TRUE(wake.try_acquire_for(1s));
+    if (fail_step) return {p.phase_id, false, 0, "injected execution failure"};
     return {p.phase_id, true, 12, {}};
   }
-  void AbortCollective() override { collective_aborted = true; }
+  void AbortCollective() override {
+    if (!collective_aborted) wake.release();
+    collective_aborted = true;
+  }
   void StopIntakeAndDrain() override { drained = true; }
 };
 PrepareSwap Request(std::uint64_t id) { return {id, "model", "assignment", id}; }
@@ -339,6 +349,61 @@ TEST(PairConductor, PrecheckAndOversizePreserveOutgoingPhase) {
   worker.join();
   EXPECT_EQ(a.executions, 1);
   EXPECT_EQ(b.executions, 1);
+}
+TEST(PairConductor, LongLocalExecutionDoesNotConsumeCompletionTimeout) {
+  Channel ch;
+  Rank a(0), b(1);
+  a.delay = 150ms;
+  b.delay = 175ms;
+  Follower follower(b, {"build", 2}, 1s);
+  std::jthread worker([&] { EXPECT_TRUE(follower.Run(ch.peer)); });
+  Conductor root(a, {"build", 1}, 100ms);
+  ASSERT_TRUE(root.Rendezvous(ch.root, 1));
+  ASSERT_TRUE(root.Swap(Request(1)));
+  auto step = Step();
+  step.schedule_digest = "paired step";
+  EXPECT_TRUE(root.Phase(step));
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  EXPECT_FALSE(a.collective_aborted);
+}
+TEST(PairConductor, ParallelScheduleMismatchCancelsWithoutSubmission) {
+  Channel ch;
+  Rank a(0), b(1);
+  b.schedule = "different";
+  Follower follower(b, {"build", 2}, 2s);
+  std::jthread worker([&] { EXPECT_TRUE(follower.Run(ch.peer)); });
+  Conductor root(a, {"build", 1}, 2s);
+  ASSERT_TRUE(root.Rendezvous(ch.root, 1));
+  ASSERT_TRUE(root.Swap(Request(1)));
+  auto step = Step();
+  step.schedule_digest = "paired step";
+  EXPECT_FALSE(root.Phase(step));
+  EXPECT_TRUE(root.Ping(3));
+  EXPECT_TRUE(root.Shutdown());
+  worker.join();
+  EXPECT_EQ(a.executions, 0);
+  EXPECT_EQ(b.executions, 0);
+}
+TEST(PairConductor, FailedFollowerWakesExecutingRootAndReportsError) {
+  Channel ch;
+  Rank a(0), b(1);
+  a.wait_for_abort = true;
+  b.fail_step = true;
+  Follower follower(b, {"build", 2}, 2s);
+  std::jthread worker([&] { EXPECT_FALSE(follower.Run(ch.peer)); });
+  Conductor root(a, {"build", 1}, 2s);
+  ASSERT_TRUE(root.Rendezvous(ch.root, 1));
+  ASSERT_TRUE(root.Swap(Request(1)));
+  auto step = Step();
+  step.schedule_digest = "paired step";
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(root.Phase(step));
+  worker.join();
+  auto errors = testing::internal::GetCapturedStderr();
+  EXPECT_NE(errors.find("injected execution failure"), std::string::npos);
+  EXPECT_EQ(a.executions, 1);
+  EXPECT_TRUE(a.collective_aborted);
 }
 TEST(PairConductor, LostEchoAbortsCollective) {
   Channel ch;

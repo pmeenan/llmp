@@ -99,7 +99,7 @@ Status Service::Open() {
     }
     auto schema = base::ToHex(
         base::Sha256()
-            .Update(std::format("step-record/3:{}:{}:{}:{}", composition, m.architecture(),
+            .Update(std::format("step-record/4:{}:{}:{}:{}", composition, m.architecture(),
                                 m.logit_width(), m.choice_vocabulary()))
             .Finish());
     if (!hooks_.Add({&m,

@@ -491,6 +491,58 @@ TEST_F(ImportWriterTest, WholeCellsPreserveCanonicalProjectionFormats) {
   }
 }
 
+TEST_F(ImportWriterTest, MixedReadersActivateBothWeightBands) {
+  auto plan = Plan(true);
+  ASSERT_TRUE(plan);
+  auto whole = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(whole);
+  auto original = artifact::Artifact::Open(whole->path);
+  ASSERT_TRUE(original);
+  auto model = planner::ModelOf(plan->spec(), 0, plan->canonical().tensors);
+  ASSERT_TRUE(model);
+  planner::Topology topology{.devices = {{0, UINT64_MAX}, {1, UINT64_MAX}},
+                             .links = {{0, 1, 25e9, 2e-6}}};
+  auto tp = planner::ResolvePlacement(*model, topology, {.mode = "tp2"}, original->index_digest());
+  ASSERT_TRUE(tp);
+  auto cuts = planner::LocalSlices(*model, *tp, 0);
+  ASSERT_TRUE(cuts);
+  // Tie a second layer's dense projection to its split counterpart.
+  const auto& first = model->instances.layers.front();
+  const auto split = std::ranges::find_if(first, [&](const auto& in) {
+    return std::ranges::any_of(in.ref->weights, [&](const auto& w) {
+      auto id = original->FindResource(w.tensor);
+      if (!id || !cuts->contains(w.tensor)) return false;
+      auto group = original->resources()[*id].group;
+      return original->cells()[original->groups()[group].shard].band.has_value();
+    });
+  });
+  ASSERT_NE(split, first.end());
+  const auto index = static_cast<std::size_t>(split - first.begin());
+  auto& reader = model->instances.layers.at(1).at(index);
+  ASSERT_EQ(reader.def, split->def);
+  reader.ref = split->ref;
+  auto& placement = tp->per_layer.at(1).at(index);
+  ASSERT_EQ(placement.component, reader.index);
+  placement.option = planner::kWhole;
+  placement.split = components::SplitKind::kNone;
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    auto view = planner::ActivateCells(whole->path, *original, *model, *tp, rank);
+    ASSERT_TRUE(view) << view.error();
+    unsigned checked = 0;
+    for (const auto& w : split->ref->weights) {
+      auto full = original->FindResource(w.tensor);
+      if (!full || !cuts->contains(w.tensor)) continue;
+      auto id = view->FindResource(w.tensor);
+      ASSERT_TRUE(id);
+      const auto& loaded = view->resources()[*id];
+      EXPECT_FALSE(loaded.slice);
+      EXPECT_EQ(loaded.bytes, original->resources()[*full].bytes);
+      ++checked;
+    }
+    EXPECT_GT(checked, 0U);
+  }
+}
+
 TEST_F(ImportWriterTest, CellsPruneAndDirectPublicationAgree) {
   auto plan = Plan(true);
   ASSERT_TRUE(plan);

@@ -4,6 +4,7 @@
 #include "runtime/pair_conductor.h"
 
 #include <algorithm>
+#include <cstdio>
 namespace llmp::runtime::pair {
 bool Released(const SwapAbortAck& ack, std::uint64_t txn) {
   return ack.txn_id == txn &&
@@ -135,7 +136,7 @@ bool Conductor::Swap(const PrepareSwap& p) {
     if ((!a && Clock::now() >= local_end) || (!b && Clock::now() >= peer_end))
       return Abort("no progress");
     if (!a) {
-      auto result = hooks_.Prepare(p);
+      auto result = hooks_.Prepare(p, local_end);
       if (Clock::now() >= local_end) return Abort("local timeout");
       if (auto* error = std::get_if<SwapAbort>(&result)) return Abort(error->reason);
       if (auto* progress = std::get_if<SwapProgress>(&result);
@@ -190,18 +191,29 @@ bool Conductor::Phase(const PhaseBegin& p, std::vector<std::uint64_t>* dropped) 
   auto record = DecodeRecord(p.step_record_bytes);
   if (!record || !ValidRecord(p, *record)) return false;
   phase_ = p.phase_id;
+  const bool parallel =
+      std::holds_alternative<StepRecord>(*record) && p.schedule_digest == "paired step";
+  if (parallel && !link_->Send(p, End())) return Fence();
   auto local = hooks_.Vote(p, *record);
-  if (!local.ok || local.phase_id != phase_) {
+  if (!parallel && (!local.ok || local.phase_id != phase_)) {
     // A transport failure may be visible to the collective before the
     // control socket. A local refusal then never attempts a socket write.
     if (!hooks_.Connected()) return Fence();
     if (dropped) *dropped = std::move(local.dropped);
     return false;
   }
-  if (!link_->Send(p, End())) return Fence();
+  if (!parallel && !link_->Send(p, End())) return Fence();
   auto m = Next(End());
   auto* vote = m ? std::get_if<PhaseVote>(&*m) : nullptr;
   if (!vote || vote->phase_id != phase_) return Fence();
+  if (parallel &&
+      (!local.ok || local.phase_id != phase_ || !vote->ok || local.schedule_digest.empty() ||
+       local.schedule_digest != vote->schedule_digest)) {
+    std::fprintf(stderr, "paired vote failed (root %s, follower %s)\n", local.error.c_str(),
+                 vote->error.c_str());
+    if (vote->ok && !link_->Send(PhaseGo{phase_, true}, End())) return Fence();
+    return hooks_.Connected() ? false : Fence();
+  }
   if (!vote->ok) {
     if (!hooks_.Connected()) return Fence();
     if (dropped) *dropped = std::move(vote->dropped);
@@ -214,10 +226,45 @@ bool Conductor::Phase(const PhaseBegin& p, std::vector<std::uint64_t>* dropped) 
   if (!link_->Send(PhaseGo{phase_}, End())) return abort_phase();
   // The echo proves the follower received Go before local submission.
   m = Next(End());
-  if (!m || *m != Message{PhaseGo{phase_}}) return abort_phase();
+  if (!m || *m != Message{PhaseGo{phase_}}) {
+    if (auto* failed = m ? std::get_if<PhaseDone>(&*m) : nullptr)
+      std::fprintf(stderr, "paired follower setup failed: %s\n", failed->error.c_str());
+    return abort_phase();
+  }
+  if (parallel) {
+    if (!reader_.joinable())
+      reader_ = std::jthread([this](std::stop_token stop) {
+        for (;;) {
+          receive_.acquire();
+          if (stop.stop_requested()) return;
+          // Read failures must wake a blocked collective immediately. An
+          // idle socket is normal while both ranks are still computing.
+          completion_.reset();
+          for (;;) {
+            auto end = completion_end_.load();
+            if (Clock::now() >= end) break;
+            if (!link_->Readable(std::min(end, Clock::now() + Timeout(1)))) continue;
+            completion_ = Next(std::min(completion_end_.load(), End()));
+            break;
+          }
+          auto* done = completion_ ? std::get_if<PhaseDone>(&*completion_) : nullptr;
+          if (!done || !done->ok || done->phase_id != phase_) hooks_.AbortCollective();
+          received_.release();
+        }
+      });
+    completion_end_.store(Deadline::max());
+    receive_.release();
+  }
   auto result = hooks_.Execute(p, *record);
-  m = Next(End());
+  if (parallel) {
+    completion_end_.store(End());
+    received_.acquire();
+    m = std::move(completion_);
+  } else
+    m = Next(End());
   auto* done = m ? std::get_if<PhaseDone>(&*m) : nullptr;
+  if (!result.ok) std::fprintf(stderr, "paired root failed: %s\n", result.error.c_str());
+  if (done && !done->ok) std::fprintf(stderr, "paired follower failed: %s\n", done->error.c_str());
   if (!result.ok || result.phase_id != phase_ || !done || !done->ok || done->phase_id != phase_ ||
       done->positions_hash != result.positions_hash)
     return abort_phase();

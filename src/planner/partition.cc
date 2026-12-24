@@ -1970,8 +1970,11 @@ struct Rule {
 
 class Partitioner {
  public:
-  Partitioner(const ir::Graph& g, const Assignment& a)
-      : g_(g),
+  using Promotions = std::set<std::pair<std::uint32_t, std::size_t>>;
+  Partitioner(const ir::Graph& g, const Assignment& a, Promotions& promote, bool local_kda_saves)
+      : promote_(promote),
+        local_kda_saves_(local_kda_saves),
+        g_(g),
         a_(a),
         net_(a.topology),
         b_(net_.size()),
@@ -1986,6 +1989,8 @@ class Partitioner {
                                               std::optional<std::uint32_t> output_device);
 
  private:
+  Promotions& promote_;
+  bool local_kda_saves_;
   struct Where {
     std::vector<std::size_t> slots;
     Lay lay{};
@@ -2001,6 +2006,7 @@ class Partitioner {
   };
   // NOLINTEND(readability-redundant-member-init)
   struct LeafAt {
+    bool external = false;
     std::size_t index = 0;
     TensorId local{};
     Lay lay{};
@@ -2477,6 +2483,14 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     case PartitionRule::kConcat: {
       const std::uint8_t c = node.Params<ir::ConcatParams>().dim;
       const Lay& s = cur[0].kind == LayKind::kSplit ? cur[0] : cur[1];
+      // Consecutive equal-width bands of a head-sharded save concatenate
+      // locally. The output retains the band count for any later gather.
+      if (local_kda_saves_ && LocalKdaSaves(*place.p) && c == 0 && split(cur[0], 0) &&
+          split(cur[1], 0) && cur[0].bands + cur[1].bands <= 3 &&
+          shape(0).ne[0] * cur[1].bands == shape(1).ne[0] * cur[0].bands) {
+        r.out = SplitAt(0, static_cast<std::uint8_t>(cur[0].bands + cur[1].bands));
+        return r;
+      }
       if (s.kind != LayKind::kSplit || s.dim == c) return std::nullopt;
       for (std::size_t i = 0; i < 2; ++i) {
         if (cur.at(i) != s && cur.at(i).kind != LayKind::kFull) return std::nullopt;
@@ -2641,10 +2655,14 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
     part = 0;
   }
   ir::Builder& b = b_[slot];
-  if (const auto at = leaf_.find({src.v, slot}); at != leaf_.end()) {
+  const auto identity = std::pair{src.v, slot};
+  if (split && promote_.contains(identity) && !leaf_.contains(identity)) {
+    if (auto full = Leaf(src, slot, kFull, 1, 0); !full) return full;
+  }
+  if (const auto at = leaf_.find(identity); at != leaf_.end()) {
     const LeafAt& have = at->second;
     if (have.lay == lay && have.parts == parts && have.part == part) return have.local;
-    if (have.lay == kFull && split && lay.bands == 1 && prod.key.op == Op::kWeight) {
+    if (have.lay == kFull && split && !side_cut && lay.bands == 1 && prod.key.op == Op::kWeight) {
       // A part of a weight the device holds whole: a view of it.
       const auto key = std::tuple{src.v, slot, lay.dim, part, parts, lay.bands};
       if (const auto s = slices_.find(key); s != slices_.end()) return s->second;
@@ -2659,7 +2677,13 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
       slices_.emplace(key, v);
       return v;
     }
-    return Refused(std::format("device {} needs {} in two forms", net_.Id(slot), g_.name(src)));
+    if (split || prod.key.op != Op::kWeight || have.lay.kind != LayKind::kSplit ||
+        have.lay.bands != 1 || have.external)
+      return Refused(std::format("device {} needs {} in two forms", net_.Id(slot), g_.name(src)));
+    // Discover all such weights in one pass. Already emitted readers have
+    // baked in the slice strides, so rebuild them from views on the next pass.
+    promote_.insert(identity);
+    leaf_.erase(at);
   }
   ir::TensorDesc r = t;
   if (split && side_cut) {
@@ -2681,10 +2705,12 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
   b.SetJoined();
   const TensorId local = b.Emit(prod.key, prod.params, {}, std::span(&r, 1), g_.name(src))[0];
   if (auto ok = Ok(slot, prod); !ok) return std::unexpected(ok.error());
-  leaf_.emplace(
-      std::pair{src.v, slot},
-      LeafAt{
-          .index = leaves_[slot].size(), .local = local, .lay = lay, .parts = parts, .part = part});
+  leaf_.emplace(std::pair{src.v, slot}, LeafAt{.external = side_cut != 0,
+                                               .index = leaves_[slot].size(),
+                                               .local = local,
+                                               .lay = lay,
+                                               .parts = parts,
+                                               .part = part});
   leaves_[slot].push_back(
       {.local = local,
        .source = src,
@@ -3049,6 +3075,8 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
   if (!whole) rule = RuleOf(node, cur, place);
   const bool commit_hist = node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist);
   const bool commit_step = node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitStep);
+  const bool local_commit =
+      !whole && (commit_hist || commit_step) && local_kda_saves_ && LocalKdaSaves(*place.p);
   if (!whole && (commit_hist || commit_step)) {
     // Commit saves are full rows. Each head shard updates only its local
     // state, taking the same rank's slice within each Q, K and V band.
@@ -3114,7 +3142,10 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
       const TensorId src = node.src.at(i);
       if (!src.valid()) continue;
       std::expected<TensorId, std::string> s;
-      if (rule) {
+      if (local_commit && i && (i - 1) % (commit_hist ? 2U : 4U)) {
+        if (Producer(src).key.op != Op::kInput) return Refused("commit save must be an input");
+        s = Leaf(src, slot, SplitAt(0, (i - 1) % (commit_hist ? 2U : 4U) == 1 ? 3 : 1), g, rank);
+      } else if (rule) {
         s = Materialize(src, slot, rank, place, rule->want.at(i));
       } else if (node.key.op == Op::kView) {
         // Its description is its root's: the root whole (a source's whole
@@ -3194,7 +3225,7 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
       const std::size_t stride = commit_hist ? 2 : 4;
       for (std::size_t i = 1; i < nsrc; ++i) {
         const auto field = (i - 1) % stride;
-        if (field == 0) continue;
+        if (field == 0 || local_commit) continue;
         const auto input = sources.at(i);
         const auto desc = b.tensor(input);
         const auto bands = field == 1 ? 3U : 1U;
@@ -3286,16 +3317,29 @@ std::expected<Partitioned, std::string> Partitioner::Run(
     // Commit saves and their row indices stay with the stage that owns
     // the state. Only client-visible outputs travel back to the driver.
     std::set<std::uint32_t> owners;
+    const components::CommitSave* local_save = nullptr;
     for (const auto& save : saves) {
       if ((keep ? save.rows : save.tensor) != t) continue;
       const auto* placed = a_.Find(save.component);
       if (!placed) return Refused("unplaced commit save");
+      if (!keep && local_kda_saves_ && LocalKdaSaves(*placed)) local_save = &save;
       owners.insert(placed->devices.begin(), placed->devices.end());
     }
     const auto destination = !keep && output_device ? *net_.Slot(*output_device) : home(t);
     for (std::size_t slot = 0; slot < net_.size(); ++slot) {
       if (owners.empty() ? slot != destination : !owners.contains(net_.Id(slot))) continue;
-      auto local = FullOn(t, slot);
+      auto materialize = [&]() -> std::expected<TensorId, std::string> {
+        if (!local_save) return FullOn(t, slot);
+        auto placement = PlaceOf(local_save->component);
+        if (!placement) return std::unexpected(placement.error());
+        const auto& slots = (*placement)->slots;
+        auto at = std::ranges::find(slots, slot);
+        if (at == slots.end()) return Refused("commit save on non-owner");
+        const auto bands = local_save->what == "qkv" || local_save->what == "conv" ? 3 : 1;
+        return Materialize(t, slot, static_cast<std::uint32_t>(at - slots.begin()), **placement,
+                           SplitAt(0, static_cast<std::uint8_t>(bands)));
+      };
+      auto local = materialize();
       if (!local) return std::unexpected(local.error());
       if (keep)
         b_[slot].Keep(*local);
@@ -3334,13 +3378,25 @@ std::expected<Partitioned, std::string> Partitioner::Run(
 
 }  // namespace
 
+bool LocalKdaSaves(const ComponentPlacement& placement) {
+  return placement.def && placement.def->kind == "attention.kda" &&
+         placement.split == components::SplitKind::kHeads && placement.option != kWhole &&
+         placement.state_bands == 3 && placement.devices.size() > 1;
+}
+
 std::expected<Partitioned, std::string> Partition(const ir::Graph& graph,
                                                   const Assignment& assignment,
                                                   std::span<const components::CommitSave> saves,
-                                                  std::optional<std::uint32_t> output_device) {
+                                                  std::optional<std::uint32_t> output_device,
+                                                  bool local_kda_saves) {
   if (auto v = Validate(assignment.topology); !v) return std::unexpected(v.error());
-  Partitioner p(graph, assignment);
-  return p.Run(saves, output_device);
+  Partitioner::Promotions promote;
+  for (;;) {
+    const auto before = promote.size();
+    Partitioner p(graph, assignment, promote, local_kda_saves);
+    auto result = p.Run(saves, output_device);
+    if (promote.size() == before) return result;
+  }
 }
 
 components::YocoRowLiveness ComputeStageYocoRowLiveness(

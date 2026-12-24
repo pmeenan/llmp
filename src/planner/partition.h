@@ -336,13 +336,17 @@ struct Partitioned {
 };
 // NOLINTEND(readability-redundant-member-init)
 
+// When the stage uses fused runtime-keep commits, these components bind
+// rank-local rows on both sides of the verify/commit boundary.
+bool LocalKdaSaves(const ComponentPlacement& placement);
+
 // The primitive graph's per-device graphs under `assignment`; refused for
 // a fused node or a collective in it, a node of a component the
 // assignment does not place, or a split that cannot pass (above).
 std::expected<Partitioned, std::string> Partition(
     const ir::Graph& graph, const Assignment& assignment,
     std::span<const components::CommitSave> saves = {},
-    std::optional<std::uint32_t> output_device = {});
+    std::optional<std::uint32_t> output_device = {}, bool local_kda_saves = false);
 
 // Derives exact YOCO backward row-liveness from a stage's declared component
 // specs (attention.mqa `kv_source_layer`, `index_source_layer`,

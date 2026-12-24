@@ -51,12 +51,16 @@ struct StepRecord {
   std::vector<std::uint32_t> segment_rows{}, segment_outputs{}, read_cells{}, flags{};
   std::uint32_t read_align = 256;
   bool row_invariant = false;
-  // SHA-256 over the ordered token prefixes through each segment's past.
+  // SHA-256 of the prefix for one slot. For joined steps hash each
+  // ordered (prefix length, prefix SHA-256) pair.
   std::string history_digest{};
   std::uint16_t stage{};
   bool advance = true;
   std::uint64_t txn_id{};
   std::vector<std::uint32_t> feature_kind{}, feature_position{}, history_sizes{}, history_tokens{};
+  // Optional next shape. Header (alignment, flags: row invariant 1, verify 2),
+  // followed by (slot, past, rows, outputs, read cells, flags) per owner.
+  std::vector<std::uint32_t> ahead{};
   bool operator==(const StepRecord&) const = default;
 };
 struct StateRecord {

@@ -513,6 +513,40 @@ void Llm::DropPlans() {
   if (runner_) runner_->DropPlans();
 }
 
+Status Llm::PrewarmPaired(const std::function<bool()>& stop) {
+  if (!runner_ || !composer_) return {};
+  std::vector<en::ModelRunner::PrewarmItem> items;
+  auto add = [&](planner::Phase phase, std::uint32_t width, std::uint32_t rows) {
+    if (!rows || rows > context_) return;
+    std::vector<en::PendingWork> work;
+    for (std::uint32_t i = 0; i < width; ++i)
+      work.push_back({.slot = i,
+                      .phase = phase,
+                      .past = 0,
+                      .rows = rows,
+                      .outputs = phase == planner::Phase::kVerify ? rows : 1U,
+                      .want_head = true,
+                      .greedy = device_greedy_,
+                      .row_invariant =
+                          phase == planner::Phase::kVerify && speculative_->mode().row_invariant});
+    auto composed = composer_->Compose(work);
+    if (composed.refused.empty() && composed.steps.size() == 1)
+      items.push_back({.shape = std::move(composed.steps.front().shape)});
+  };
+  // Measure the actual joined shape under a request. PrewarmHotPlans skips
+  // shapes without headroom and never captures an unbound collective.
+  add(planner::Phase::kPrefill, 1, prefill_.chunk_rows);
+  if (slots() > 1) add(planner::Phase::kPrefill, slots(), prefill_.chunk_rows);
+  if (speculative_) {
+    for (std::uint32_t width = 1; width <= slots() && !stop(); ++width)
+      for (auto rows = runner_->max_verify_rows(); rows > 1 && !stop(); --rows)
+        add(planner::Phase::kVerify, width, rows);
+  }
+  auto report = runner_->PrewarmHotPlans(items, stop);
+  if (!report) return std::unexpected(report.error());
+  return {};
+}
+
 Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
   if (stopped != nullptr) *stopped = false;
   if (!runner_ || !composer_) {
