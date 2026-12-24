@@ -3,8 +3,6 @@
 
 # LLMpalooza
 
-![LLMpalooza - Every model, every quant, all the time](docs/assets/llmpalooza-social-1280x640.png)
-
 If you run local models on a workstation or an NVIDIA DGX Spark (or two), you hit the same wall pretty quickly: your model library is way bigger than GPU memory, and you don't just run one model anymore. Between coding agents, subagents, vision, speech, image generation, and whatever new frontier model dropped this week, you're constantly switching. Even within one coding session it can be incredibly useful to use different models for planning, execution, review, asset generation, etc.
 
 LLMpalooza (`llmp` for short) is a native C++23 / CUDA inference runtime built around a different premise: the runtime owns GPU memory, storage, and scheduling across ALL of your models at once. Instead of running five different servers and manually juggling ports and VRAM, you run one daemon that exposes all of the models at the same time and it manages loading them and paging them out as needed.
