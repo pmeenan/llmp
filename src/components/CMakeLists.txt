@@ -14,3 +14,4 @@ add_library(llmp_components STATIC numerics.cc params.cc catalog.cc step.cc stat
 target_include_directories(llmp_components PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_components PUBLIC llmp_spec llmp_ir llmp_model llmp_format llmp_base
                                       PRIVATE llmp_sampling llmp_warnings)
+llmp_add_std_pch(llmp_components)

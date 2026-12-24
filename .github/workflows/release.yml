@@ -185,7 +185,7 @@ jobs:
 
       - name: Build .deb and relocatable tarball
         env:
-          LLMP_BUILD_JOBS: "3"
+          LLMP_BUILD_JOBS: "4"
         run: |
           python3 tools/build package --preset "${{ matrix.preset }}" --format both
 
@@ -306,7 +306,7 @@ jobs:
 
       - name: Verify copyleft-disabled core package
         env:
-          LLMP_BUILD_JOBS: "3"
+          LLMP_BUILD_JOBS: "4"
         run: |
           python3 tools/build package --preset native --modules '' --format deb
           sdk_root="$(tools/setup-toolchain --print-root 2>/dev/null || true)"

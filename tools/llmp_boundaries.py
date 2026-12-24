@@ -118,7 +118,13 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
         5, "Numerical-evidence minimum-arch provenance validation"),
     # Temporary ratchet entries (to be migrated to DeviceCapabilities/Feature):
     "src/kernels/decode/decode_affine.cu": (
-        17, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
+        1, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
+    "src/kernels/decode/decode_affine_bf16.cu": (
+        7, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature (split from decode_affine.cu)"),
+    "src/kernels/decode/decode_affine_pipe.cu": (
+        1, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature (split from decode_affine.cu)"),
+    "src/kernels/decode/decode_affine_zp_frac.cu": (
+        8, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature (split from decode_affine.cu)"),
     "src/kernels/decode/implementations.cc": (
         5, "Wave 34A: migrate q.arch checks to DeviceCapabilities/Feature"),
     "src/kernels/decode/sm86_kernels.cu": (
@@ -536,18 +542,27 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x7543: "__byte_perm selector inserting byte 3 into IEEE-754 2^23 magic exponent",
     },
     "src/kernels/decode/decode_affine.cu": {
+        0x8888: "packed 4-bit symmetric zero-point nibble pattern (four 8s)",
+        254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
+        0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
+    },
+    "src/kernels/decode/decode_affine_common.cuh": {
         0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
         0x43004300: "BF16 pair of 128.0 (the magic exponent a 4-bit code is ORed into)",
+        0x000F000F: "4-bit code mask in each half of a pair",
+        0x7FFF: "IEEE-754 BF16 magnitude mask (clears sign bit)",
+        0x3880: "IEEE-754 BF16 normal lower bound for exact F16 conversion (2^-14)",
+        0x4580: "IEEE-754 BF16 upper bound so 8 * scale stays within finite F16",
+    },
+    "src/kernels/decode/decode_affine_pipe.cu": {
+        0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
+        0x000F000F: "4-bit code mask in each half of a pair",
+    },
+    "src/kernels/decode/decode_affine_zp_frac.cu": {
         0x000F000F: "4-bit code mask in each half of a pair",
         0x0F0F0F0F: "4-bit packed nibble bitmask for fractional_q4 W4A8 dp4a unpack",
         0x78787878: "four-byte +120 addend for borrow-free (q - 8) int8 mapping in m16n8k32 INT8 MMA",
         0x80808080: "four-byte sign-bit XOR mask completing borrow-free (q - 8) int8 mapping in m16n8k32 INT8 MMA",
-        0x7FFF: "IEEE-754 BF16 magnitude mask (clears sign bit)",
-        0x3880: "IEEE-754 BF16 normal lower bound for exact F16 conversion (2^-14)",
-        0x4580: "IEEE-754 BF16 upper bound so 8 * scale stays within finite F16",
-        0x8888: "packed 4-bit symmetric zero-point nibble pattern (four 8s)",
-        254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
-        0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
     },
     "src/kernels/ggml/fattn_vec_quant.cu": {
         0x6400: "IEEE-754 F16 1024.0 magic constant for 4-bit nibble-to-F16 decode",

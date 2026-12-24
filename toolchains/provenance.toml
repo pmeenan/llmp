@@ -203,7 +203,7 @@ packages = ["gcc", "g++", "make", "m4", "binutils", "binutils-aarch64-linux-gnu"
 category = "tool"
 license = "GPL-3.0-or-later"
 ships = false
-enters = "Nothing: they build the GCC 16.2 runtimes from source, whose own compiler then compiles the runtime libraries. On a Spark, binutils' GNU ld links the spark-native preset (D-032)."
+enters = "Nothing: they build the GCC 16.2 runtimes from source, whose own compiler then compiles the runtime libraries."
 notices = []
 
 [units.host-media-build-tools]

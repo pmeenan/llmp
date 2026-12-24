@@ -32,6 +32,7 @@ target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp
                                             llmp_tls llmp_tokenizer
                       PRIVATE llmp_build_info llmp_report llmp_device_probe llmp_model
                               llmp_json llmp_sampling llmp_spec llmp_components llmp_planner llmp_scheduler llmp_warnings)
+llmp_add_std_pch(llmp_runtime)
 
 # An LLM's conversations over the engine core (serving.h's Llm, llm.cc) and
 # the one serving adapter per pipeline kind over the shared runner
@@ -43,6 +44,7 @@ target_include_directories(llmp_runtime_llm PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp_sampling
                                                 llmp_chat llmp_tokenizer llmp_spec llmp_components
                       PRIVATE llmp_base llmp_json llmp_platform llmp_warnings)
+llmp_add_std_pch(llmp_runtime_llm)
 
 # The serving commands themselves (serving.h, D-096): the configured models
 # on the engine's paged node, in CUDA builds; elsewhere a refusal.
@@ -55,6 +57,7 @@ if(LLMP_CUDA)
                                                       llmp_sampling
                         PRIVATE llmp_base llmp_build_info llmp_management llmp_platform
                                 llmp_warnings)
+  llmp_add_std_pch(llmp_runtime_serving)
 else()
   add_library(llmp_runtime_serving STATIC serving_none.cc)
   target_link_libraries(llmp_runtime_serving PUBLIC llmp_runtime PRIVATE llmp_warnings)

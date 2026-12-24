@@ -10547,6 +10547,11 @@ Together they cut Gemma3's cold state growth over a 131K traversal from
 
 ## D-032: Validated LLVM 22.1.8 / CUDA 13.4.2 toolchain with C++23 throughout  (2026-09-21, status: accepted; implements D-011/D-012 pins; libstdc++ development files amended by D-059, then replaced by D-060's statically linked GCC 16.2 runtime; the Spark sysroot snapshot replaced by D-070's package-built sysroot; the CUDA pin amended by D-131)
 
+*2026-12-23 follow-up:* `spark-native` (`cmake/toolchains/aarch64-linux-gnu-native.cmake`)
+now links with the pinned arm64 SDK's `lld` (`-fuse-ld=lld`) instead of the
+host's GNU `ld.bfd`, matching `native` and `cross` for multi-threaded fatbin
+linking (5–10× faster links and lower RSS on DGX Spark).
+
 *2026-09-22 follow-up:* the [smoke manifest](experiments/toolchain-smoke/artifacts.json)
 now includes matching `libclang-rt-22-dev` packages for amd64 and arm64.
 Clang ASan/UBSan passed the CPU-only async-model suite natively on the

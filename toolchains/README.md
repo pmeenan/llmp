@@ -37,9 +37,8 @@ verifies the SDK and reports its identity; `mise run doctor --deep` also checks
 every SDK file against its recorded digest. `--dry-run` previews setup (or
 `--prune`) without changing files, and setup exits early when the SDK already exists.
 The build's toolchain files ([cmake/toolchains/](../cmake/toolchains/)) use
-the SDK that `LLMP_SDK` names, and refuse one whose receipt doesn't match
-the checkout's inputs. The native Spark profile also uses the host's
-declared GNU linker.
+the SDK that `LLMP_SDK` names (including `lld`), and refuse one whose receipt
+doesn't match the checkout's inputs.
 
 ## Layout
 

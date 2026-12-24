@@ -9,7 +9,9 @@
 # builds only. Device code takes the format geometry from operand.h's
 # local copies, which decode_test checks against the format layer.
 if(LLMP_CUDA)
-  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_dense.cu decode_fitq_gemv.cu
+  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_affine_bf16.cu
+                                         decode_affine_grouped.cu decode_affine_pipe.cu
+                                         decode_affine_zp_frac.cu decode_dense.cu decode_fitq_gemv.cu
                                          decode_fitq_mma.cu decode_fitq_moe.cu decode_fitq_rot.cu
                                          decode_fitq_rows.cu decode_fp8_moe.cu decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_q8_0.cu decode_nvfp4.cu
                                          decode_mxfp8.cu decode_mixed.cu dequant_gemm.cc products.cc
@@ -84,7 +86,9 @@ if(LLMP_CUDA)
   # And llmpalooza's own code in the module: every file in this directory,
   # hashed at build time into a generated source (module_digest.cmake). A
   # file added here without being listed fails the next configure.
-  set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_fitq.h decode_fitq_gemv.cu decode_fitq_math.cuh decode_fitq_mma.cu decode_fitq_moe.cu decode_fitq_rot.cu decode_fitq_rows.cu decode_fp8_moe.cu decode_fp8_moe.h decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
+  set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_affine_bf16.cu
+                   decode_affine_common.cuh decode_affine_grouped.cu decode_affine_pipe.cu
+                   decode_affine_zp_frac.cu decode_dense.cu decode_fitq.h decode_fitq_gemv.cu decode_fitq_math.cuh decode_fitq_mma.cu decode_fitq_moe.cu decode_fitq_rot.cu decode_fitq_rows.cu decode_fp8_moe.cu decode_fp8_moe.h decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
                    decode_q8_0.cu decoders.cuh dequant_gemm.cc fp4_gemm.cu fp4_gemm.h fp4_quant.cu fp8_gemm.cu fp8_gemm.h fp8_glu.cu ../device/cuda_smem_cache.cuh ../device/device_features.cuh ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
                    i16_products.h i16_products.cu module_digest.cmake nvfp4_w4a8.cu nvfp4_w4a8.h nvfp4_w4a8_fp4.cu nvfp4_w4a8_fp4.h ../device/nvfp4_quantize.cuh operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_fp8_rows.cc selected_fp8_rows.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h selected_tfq6.cc selected_tfq6.h sm86_kernels.cu sm86_kernels.h templates.cuh tfq6_common.cuh tfq6_moe.h tfq6_moe.cu)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

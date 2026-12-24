@@ -200,7 +200,7 @@ into a quantizing store) and `kv_quant_store.cu` (set-rows.cu's
 MMA flash attention and `launch_fattn`, `fattn_mma_q16.cuh` with
 `fattn_mma_d512_q16.cu`, their copy of the compact MMQ kernel,
 `mul_mat_q_glu.cu`, the HC post and RMS arithmetic in
-`hc_norm.cu`, and `llmp_fused.cu`, whose `GdnColumnsKernel` is written from
+`hc_norm.cu`, and `llmp_fused_gdn.cu` (split from `llmp_fused.cu`), whose `GdnColumnsKernel` is written from
 llama.cpp v0.9.0's `gated_delta_net_cuda` (its lane segmentation and
 per-column order, slice D3a; tagged in D3a-f)), and the ports of llama.cpp's DeepSeek V4
 graph and compressor plan (`src/kernels/ggml/dsv4_graph.cc`, deleted in
@@ -452,7 +452,7 @@ Three constraints follow:
   archives would owe GPL and LGPL source, and `cmake-gui` statically links
   LGPL-3.0 Qt.
 - **Release packages come from the `cross` profile.** `spark-native` links
-  the Spark's own, unpinned `libc6-dev` and GNU linker.
+  against the Spark's own, unpinned `libc6-dev`.
 - **CUB or Thrust included directly is incorporated implementation**, not
   platform. Their licenses are permissive, so D-091 admits them (CUB by
   the owner's name), but `cccl`'s record must first name what is included

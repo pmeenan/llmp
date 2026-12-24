@@ -62,7 +62,8 @@ class Presets(unittest.TestCase):
         configure = {p["name"] for p in PRESETS["configurePresets"]}
         tests = {p["name"]: p for p in PRESETS["testPresets"]}
         self.assertEqual(set(build.configure_presets()),
-                         {"native", "cpu", "cross", "spark-native", "cpu-asan", "cross-asan", "cross-tsan"})
+                         {"native", "native-local", "cpu", "cross", "spark-native", "spark-local",
+                          "cpu-asan", "cross-asan", "cross-tsan"})
         self.assertLessEqual(set(build.DEFAULT_PRESET.values()), configure)
         for preset, remote in build.REMOTE_TEST_PRESET.items():
             self.assertIn(preset, configure)
@@ -109,7 +110,8 @@ class Presets(unittest.TestCase):
         # test build) included, check libstdc++'s preconditions; only the package's build (cross) does not.
         visible = {p["name"] for p in PRESETS["configurePresets"] if not p.get("hidden")}
         on = {n for n in visible if cache_variable(n, "LLMP_LIBSTDCXX_ASSERTIONS") == "ON"}
-        self.assertEqual(on, {"native", "cpu", "spark-native", "cpu-asan", "cross-asan", "cross-tsan"})
+        self.assertEqual(on, {"native", "native-local", "cpu", "spark-native", "spark-local",
+                              "cpu-asan", "cross-asan", "cross-tsan"})
         self.assertEqual(visible - on, {"cross"})
         for name in visible - on:
             self.assertIsNone(cache_variable(name, "LLMP_LIBSTDCXX_ASSERTIONS"), name)
@@ -133,7 +135,7 @@ class Presets(unittest.TestCase):
 
         self.assertEqual({n for n in tests if not tests[n].get("hidden") and not excludes_gpu(n)},
                          {"cross-remote", "cross-asan-remote", "cross-tsan-remote", "spark-native",
-                          "native-gpu"})
+                          "spark-local", "native-gpu", "native-local-gpu"})
         # native-gpu runs only the discrete GPU's tests, with the host's
         # driver rather than the stub (D-082).
         gpu = tests["native-gpu"]
@@ -392,16 +394,60 @@ class HostLimits(unittest.TestCase):
             with self.subTest(preset=preset):
                 configure, command, env = self.build(preset=preset)
                 self.assertIn("-DLLMP_CUDA_THREADS=1", configure)
-                self.assertEqual(command[-2:], ["--parallel", "6"])
+                self.assertEqual(command[-2:], ["--parallel", "8"])
                 self.assertEqual(env["TMPDIR"], str(self.home / "llmp-scratch" / "tmp"))
                 self.assertTrue(pathlib.Path(env["TMPDIR"]).is_dir())
 
-    def test_spark_keeps_the_tools_defaults(self):
+    def test_spark_defaults(self):
         with mock.patch.object(build, "host_ram_gib", return_value=128.0):
             configure, command, env = self.build(arch="aarch64", preset="spark-native")
-        self.assertNotIn("-DLLMP_CUDA_THREADS=1", configure)
+        self.assertIn("-DLLMP_CUDA_THREADS=2", configure)
         self.assertNotIn("--parallel", command)
         self.assertNotIn("TMPDIR", env)
+
+    def test_local_dev_presets_refused_for_package(self):
+        sdk = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="x86_64")
+        for preset in ("native-local", "spark-local"):
+            with self.assertRaisesRegex(build.SdkError, "GPU-agnostic"):
+                build.package_preset(sdk, preset, None)
+
+    def test_remote_ccache_is_opt_in_and_propagates_overrides_and_disable(self):
+        configure, _, _ = self.build(preset="cpu")
+        self.assertFalse([arg for arg in configure if arg.startswith("-DLLMP_COMPILER_CACHE_REMOTE=")])
+        configure, _, _ = self.build(preset="cpu", LLMP_COMPILER_CACHE_REMOTE="file:///mnt/llm/llmp-ccache")
+        self.assertIn("-DLLMP_COMPILER_CACHE_REMOTE=file:///mnt/llm/llmp-ccache", configure)
+        configure, _, _ = self.build(preset="cpu", LLMP_COMPILER_CACHE_REMOTE="")
+        self.assertIn("-DLLMP_COMPILER_CACHE_REMOTE=", configure)
+
+    def test_package_configure_forces_universal_cuda_and_disables_remote_cache(self):
+        sdk = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="x86_64")
+        calls = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+                                          "LLMP_COMPILER_CACHE_REMOTE": "file:///mnt/llm/llmp-ccache"},
+                             clear=True), \
+                mock.patch.object(build, "build_dir", return_value=self.out), \
+                mock.patch.object(build, "run", side_effect=lambda cmd, env: calls.append([str(c) for c in cmd])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            build.configure_build(sdk, "native", fresh=False, locked=True, for_package=True)
+        configure = calls[0]
+        self.assertIn("-DLLMP_CUDA_ARCHITECTURES=", configure)
+        self.assertIn("-DLLMP_CUDA_PTX=AUTO", configure)
+        self.assertIn("-DLLMP_COMPILER_CACHE_REMOTE=", configure)
+
+    def test_legacy_relwithdebinfo_cache_migrates_once_to_line_tables(self):
+        self.out.mkdir(exist_ok=True)
+        (self.out / "CMakeCache.txt").write_text(
+            "CMAKE_C_FLAGS_RELWITHDEBINFO:STRING=-O2 -g -DNDEBUG\n"
+            "CMAKE_CXX_FLAGS_RELWITHDEBINFO:STRING=-O2 -g -DNDEBUG\n"
+            "CMAKE_CUDA_FLAGS_RELWITHDEBINFO:STRING=-O2 -g -DNDEBUG\n"
+        )
+        configure, _, _ = self.build(preset="native")
+        self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO:STRING=-O2 -gline-tables-only -DNDEBUG", configure)
+        self.assertIn("-DCMAKE_CUDA_FLAGS_RELWITHDEBINFO:STRING=-O2 -Xcompiler=-gline-tables-only -lineinfo -DNDEBUG",
+                      configure)
+        # Second configure does not re-pass the migration flags.
+        configure2, _, _ = self.build(preset="native")
+        self.assertFalse([a for a in configure2 if a.startswith("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO")])
 
     def test_low_ram_arm64_limits_cuda(self):
         with mock.patch.object(build, "host_ram_gib", return_value=16.0):
@@ -414,7 +460,7 @@ class HostLimits(unittest.TestCase):
         for preset in ("cpu", "cpu-asan"):
             configure, command, env = self.build(preset=preset)
             self.assertNotIn("-DLLMP_CUDA_THREADS=1", configure)
-            self.assertEqual(command[-2:], ["--parallel", "6"])
+            self.assertEqual(command[-2:], ["--parallel", "8"])
             self.assertNotIn("TMPDIR", env)
 
     def test_a_set_tmpdir_is_kept(self):
@@ -503,7 +549,7 @@ class TestDriverEnvironment(unittest.TestCase):
     def test_local_tests_run_the_hosts_job_count(self):
         with mock.patch.dict(os.environ, {"LLMP_BUILD_JOBS": ""}):
             calls, _ = self.run_driver()
-        self.assertEqual(calls[-1].args[0][3:5], ["--parallel", 6])
+        self.assertEqual(calls[-1].args[0][3:5], ["--parallel", 8])
         with mock.patch.dict(os.environ, {"LLMP_BUILD_JOBS": "3"}):
             calls, _ = self.run_driver()
         self.assertEqual(calls[-1].args[0][3:5], ["--parallel", 3])

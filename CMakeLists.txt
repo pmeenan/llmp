@@ -54,6 +54,23 @@ set(BUILD_SHARED_LIBS OFF)
 # (D-066).
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>")
 
+# Precompiled C++ standard-library headers for large C++-only libraries.
+# Only immutable standard headers are listed so project header edits never
+# invalidate the PCH; -Xclang -fno-pch-timestamp makes Clang .pch output
+# deterministic across fresh configures/worktrees so ccache hits consumers
+# (with CCACHE_SLOPPINESS=pch_defines,time_macros in sdk.cmake).
+option(LLMP_PCH "Use C++ precompiled headers for common standard library headers" ON)
+function(llmp_add_std_pch target)
+  if(LLMP_PCH)
+    target_compile_options(${target} PRIVATE
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>>:-Xclang;-fno-pch-timestamp>")
+    target_precompile_headers(${target} PRIVATE
+      <algorithm> <array> <cstddef> <cstdint> <expected> <filesystem>
+      <format> <functional> <map> <memory> <optional> <span>
+      <string> <string_view> <unordered_map> <utility> <variant> <vector>)
+  endif()
+endfunction()
+
 # libstdc++'s precondition checks (D-083): `error()` on a std::expected that
 # holds a value, `*` on an empty optional, an index out of range and the
 # like end the process instead of reading whatever is there. The test and

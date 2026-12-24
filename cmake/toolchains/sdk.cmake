@@ -12,8 +12,9 @@
 #   LLMP_SYSROOT        cross builds only: the sysroot, relative to the SDK
 #   LLMP_CUDA_ARCHITECTURES
 #                         optional override: semicolon-separated NVIDIA compute
-#                         capabilities without the dot (e.g. `86` or `121`) for
-#                         fast local iteration; defaults to the universal
+#                         capabilities without the dot (e.g. `86` or `121`), or
+#                         `native` (auto-detected Ampere+ GPUs via nvidia-smi)
+#                         for fast local iteration; defaults to the universal
 #                         GPU-agnostic set (D-143) on both x86-64 and AArch64
 #   LLMP_CUDA_PTX         AUTO (default: ON for universal builds, OFF for narrow
 #                         dev builds), ON or OFF: append forward-compatible
@@ -23,9 +24,17 @@
 #   LLMP_CUDA_THREADS     nvcc `--threads` count for parallel multi-architecture
 #                         compilation (default `0`, meaning all available CPU
 #                         cores; set `1` or empty to disable)
+#   LLMP_FULL_DEBUG_INFO  OFF (default): RelWithDebInfo emits line tables only
+#                         (`-gline-tables-only` for C/C++/CUDA host, `-lineinfo`
+#                         for CUDA device) for faster builds and smaller objects.
+#                         ON: keep CMake's full `-g` DWARF debug info. Applies
+#                         on a fresh configure (`--fresh`).
+#   LLMP_COMPILER_CACHE_REMOTE
+#                         optional opt-in ccache remote storage spec
+#                         (CCACHE_REMOTE_STORAGE); default empty.
 #
-# Compilers and build tools come from the SDK that `mise run setup` provisions;
-# Spark-native also uses the host's declared GNU linker. LLMP_SDK names the
+# Compilers, linkers (LLD) and build tools come from the SDK that `mise run
+# setup` provisions. LLMP_SDK names the
 # SDK root, as a cache entry or environment variable (`mise run build` passes
 # it), and the SDK's receipt must match this checkout's toolchain inputs. LLMP_CUDA
 # (default ON) selects CUDA; with it OFF, nothing here refers to the SDK's
@@ -39,9 +48,10 @@ cmake_path(GET _llmp_cmake_dir PARENT_PATH LLMP_SOURCE_ROOT)
 # CMake re-reads the toolchain file in every try_compile project; these carry
 # the settings there.
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES LLMP_SDK LLMP_CUDA LLMP_TOOLCHAIN_DIR
-     LLMP_CUDA_ARCHITECTURES LLMP_CUDA_PTX LLMP_CUDA_DISCRETE_ARCHITECTURES
-     LLMP_CUDA_THREADS LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE
-     LLMP_COMPILER_CACHE_DIR LLMP_COMPILER_CACHE_SIZE)
+     LLMP_CUDA_ARCHITECTURES _LLMP_RESOLVED_NATIVE_CUDA_ARCHS LLMP_CUDA_PTX
+     LLMP_CUDA_DISCRETE_ARCHITECTURES LLMP_CUDA_THREADS LLMP_HOST_TOOLCHAIN_DIR
+     LLMP_COMPILER_CACHE LLMP_COMPILER_CACHE_DIR LLMP_COMPILER_CACHE_SIZE
+     LLMP_COMPILER_CACHE_REMOTE LLMP_FULL_DEBUG_INFO)
 
 # The SDK -----------------------------------------------------------------------
 
@@ -146,6 +156,29 @@ set(_llmp_target_flags "-march=${LLMP_TARGET_MARCH} ${_llmp_gcc_flag}")
 set(CMAKE_C_FLAGS_INIT "${_llmp_target_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_llmp_target_flags}")
 set(CMAKE_ASM_FLAGS_INIT "${_llmp_target_flags}")
+# RelWithDebInfo defaults to line tables only (`-gline-tables-only` on the host,
+# `-lineinfo` on CUDA device code) instead of full `-g`, cutting compile/link
+# time and DWARF size while preserving symbolicated stack traces and profiler
+# source attribution. Set -DLLMP_FULL_DEBUG_INFO=ON on a fresh configure to
+# restore CMake's full `-g`.
+#
+# Seed the cached CMAKE_*_FLAGS_RELWITHDEBINFO variables directly rather than
+# *_INIT: CMake's Compiler/GNU.cmake (included by Compiler/Clang.cmake) and
+# Compiler/NVIDIA.cmake unconditionally string(APPEND ... " -O2 -g -DNDEBUG")
+# to *_INIT after the toolchain file runs, so `-g` would follow and override
+# `-gline-tables-only`. Non-FORCE CACHE STRING lets explicit command-line
+# -DCMAKE_*_FLAGS_RELWITHDEBINFO overrides win.
+if(NOT DEFINED LLMP_FULL_DEBUG_INFO)
+  set(LLMP_FULL_DEBUG_INFO OFF CACHE BOOL
+      "Emit full DWARF debug info (-g) in RelWithDebInfo instead of line tables (-gline-tables-only / -lineinfo); takes effect on a fresh configure")
+endif()
+if(NOT LLMP_FULL_DEBUG_INFO)
+  set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O2 -gline-tables-only -DNDEBUG" CACHE STRING
+      "Flags used by the C compiler during RELWITHDEBINFO builds.")
+  set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -gline-tables-only -DNDEBUG" CACHE STRING
+      "Flags used by the CXX compiler during RELWITHDEBINFO builds.")
+  mark_as_advanced(CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+endif()
 # The SDK's GCC runtime has only static archives, so every link, CMake's own
 # checks included, takes the runtime statically (D-060).
 list(APPEND LLMP_LINK_FLAGS -static-libstdc++ -static-libgcc)
@@ -195,6 +228,15 @@ if(_llmp_cache_home AND NOT LLMP_COMPILER_CACHE_DIR)
   set(LLMP_COMPILER_CACHE_DIR "${_llmp_cache_home}/ccache" CACHE PATH "The host's compiler cache (ccache's cache_dir)")
 endif()
 set(LLMP_COMPILER_CACHE_SIZE "50G" CACHE STRING "The compiler cache's bound (ccache's max_size); ccache evicts least recently used entries past it")
+if(NOT DEFINED LLMP_COMPILER_CACHE_REMOTE)
+  if(DEFINED ENV{LLMP_COMPILER_CACHE_REMOTE} AND NOT "$ENV{LLMP_COMPILER_CACHE_REMOTE}" STREQUAL "")
+    set(_llmp_cache_remote_default "$ENV{LLMP_COMPILER_CACHE_REMOTE}")
+  else()
+    set(_llmp_cache_remote_default "")
+  endif()
+  set(LLMP_COMPILER_CACHE_REMOTE "${_llmp_cache_remote_default}" CACHE STRING
+      "Optional ccache remote storage spec (CCACHE_REMOTE_STORAGE), e.g. file:///mnt/llm/llmp-ccache|layout=subdirs")
+endif()
 # Host-wide generated tools, content-addressed so every tree with the same
 # bytes names the same path (try_compile projects get the main project's).
 if(NOT DEFINED LLMP_HOST_TOOLCHAIN_DIR)
@@ -248,7 +290,8 @@ if(LLMP_COMPILER_CACHE)
         "CCACHE_MAXSIZE=${LLMP_COMPILER_CACHE_SIZE}" "CCACHE_BASEDIR=${LLMP_SOURCE_ROOT}"
         "CCACHE_NOHASHDIR=1"
         "CCACHE_COMPILERCHECK=content" "CCACHE_NAMESPACE=llmp-${LLMP_SDK_IDENTITY}"
-        "CCACHE_SLOPPINESS=" "CCACHE_REMOTE_STORAGE=")
+        "CCACHE_SLOPPINESS=pch_defines,time_macros"
+        "CCACHE_REMOTE_STORAGE=${LLMP_COMPILER_CACHE_REMOTE}")
       _llmp_sh_quote(_llmp_quoted "${_llmp_setting}")
       string(APPEND _llmp_cache_settings " ${_llmp_quoted}")
     endforeach()
@@ -278,7 +321,18 @@ done
 exec env@_llmp_cache_settings@ "$ccache" "$@"
 ]=] _llmp_launcher @ONLY)
     _llmp_write_script("${LLMP_COMPILER_LAUNCHER}" "${_llmp_launcher}")
-    message(STATUS "Compiler cache: ${LLMP_COMPILER_CACHE_DIR} (at most ${LLMP_COMPILER_CACHE_SIZE})")
+    if(LLMP_COMPILER_CACHE_REMOTE)
+      # Restrict launcher permissions when remote storage is configured so any
+      # embedded credentials (e.g. HTTP/Redis auth) are not world-readable.
+      file(CHMOD "${LLMP_COMPILER_LAUNCHER}" FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+      string(REGEX REPLACE "([a-zA-Z0-9+.-]+://)[^/@|]+@" "\\1<redacted>@"
+             _llmp_remote_display "${LLMP_COMPILER_CACHE_REMOTE}")
+      string(REGEX REPLACE "(bearer-token=)[^| ]+" "\\1<redacted>"
+             _llmp_remote_display "${_llmp_remote_display}")
+      message(STATUS "Compiler cache: ${LLMP_COMPILER_CACHE_DIR} (at most ${LLMP_COMPILER_CACHE_SIZE}, remote ${_llmp_remote_display})")
+    else()
+      message(STATUS "Compiler cache: ${LLMP_COMPILER_CACHE_DIR} (at most ${LLMP_COMPILER_CACHE_SIZE})")
+    endif()
   endif()
 endif()
 
@@ -299,6 +353,11 @@ if(LLMP_CUDA)
     message(FATAL_ERROR "The SDK lacks CUDA for ${LLMP_CUDA_TARGET_DIR}; remove ${LLMP_SDK} and run `mise run setup`.")
   endif()
   set(CMAKE_CUDA_FLAGS_INIT "--target-directory ${LLMP_CUDA_TARGET_DIR}")
+  if(NOT LLMP_FULL_DEBUG_INFO)
+    set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O2 -Xcompiler=-gline-tables-only -lineinfo -DNDEBUG" CACHE STRING
+        "Flags used by the CUDA compiler during RELWITHDEBINFO builds.")
+    mark_as_advanced(CMAKE_CUDA_FLAGS_RELWITHDEBINFO)
+  endif()
   # Fat binary compression (D-140): `size` shrinks the embedded cubins (runtime
   # 552 -> 373 MB) with no measured steady-state, swap or startup cost under
   # lazy module loading; empty keeps nvcc's own default.
@@ -329,7 +388,39 @@ if(LLMP_CUDA)
   set(_llmp_default_cuda_architectures 80 86 89 90 100 120 121)
   set(_llmp_narrow_cuda_build OFF)
   if(DEFINED LLMP_CUDA_ARCHITECTURES AND NOT LLMP_CUDA_ARCHITECTURES STREQUAL "")
-    set(_llmp_requested_archs ${LLMP_CUDA_ARCHITECTURES})
+    string(TOLOWER "${LLMP_CUDA_ARCHITECTURES}" _llmp_archs_lower)
+    if(_llmp_archs_lower STREQUAL "native")
+      if(DEFINED _LLMP_RESOLVED_NATIVE_CUDA_ARCHS AND NOT _LLMP_RESOLVED_NATIVE_CUDA_ARCHS STREQUAL "")
+        set(_llmp_requested_archs ${_LLMP_RESOLVED_NATIVE_CUDA_ARCHS})
+      else()
+        execute_process(
+          COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+          OUTPUT_VARIABLE _llmp_nvidia_smi_out
+          ERROR_QUIET
+          RESULT_VARIABLE _llmp_nvidia_smi_rc
+          OUTPUT_STRIP_TRAILING_WHITESPACE)
+        set(_llmp_requested_archs "")
+        if(_llmp_nvidia_smi_rc EQUAL 0 AND NOT _llmp_nvidia_smi_out STREQUAL "")
+          string(REPLACE "\n" ";" _llmp_cap_lines "${_llmp_nvidia_smi_out}")
+          foreach(_llmp_cap IN LISTS _llmp_cap_lines)
+            string(STRIP "${_llmp_cap}" _llmp_cap)
+            string(REPLACE "." "" _llmp_cap_num "${_llmp_cap}")
+            if(_llmp_cap_num MATCHES "^[1-9][0-9]+$" AND _llmp_cap_num GREATER_EQUAL 80)
+              list(APPEND _llmp_requested_archs "${_llmp_cap_num}")
+            endif()
+          endforeach()
+        endif()
+        if(NOT _llmp_requested_archs)
+          message(FATAL_ERROR "LLMP_CUDA_ARCHITECTURES=native could not detect an Ampere+ (>= sm_80) "
+                              "NVIDIA GPU via nvidia-smi; pass explicit compute capabilities like -DLLMP_CUDA_ARCHITECTURES=86.")
+        endif()
+        list(REMOVE_DUPLICATES _llmp_requested_archs)
+        set(_LLMP_RESOLVED_NATIVE_CUDA_ARCHS "${_llmp_requested_archs}" CACHE INTERNAL
+            "Resolved Ampere+ compute capabilities for LLMP_CUDA_ARCHITECTURES=native")
+      endif()
+    else()
+      set(_llmp_requested_archs ${LLMP_CUDA_ARCHITECTURES})
+    endif()
     set(_llmp_narrow_cuda_build ON)
   elseif(DEFINED LLMP_CUDA_DISCRETE_ARCHITECTURES AND NOT LLMP_CUDA_DISCRETE_ARCHITECTURES STREQUAL "")
     set(_llmp_requested_archs 121 ${LLMP_CUDA_DISCRETE_ARCHITECTURES})

@@ -6,6 +6,7 @@ add_library(llmp_cli STATIC auth.cc bench_cmd.cc catalog.cc chat_cmd.cc cli.cc c
 target_include_directories(llmp_cli PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_cli PUBLIC llmp_build_info llmp_report llmp_json
                       PRIVATE llmp_client_docs llmp_mcp_lib llmp_import llmp_install llmp_management llmp_config llmp_tls llmp_curl llmp_platform llmp_device_probe llmp_warnings)
+llmp_add_std_pch(llmp_cli)
 
 add_executable(llmp main.cc)
 target_link_libraries(llmp PRIVATE llmp_cli llmp_warnings)

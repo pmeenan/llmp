@@ -140,7 +140,7 @@ and license/provenance obligations stay binding. (D-121)
 | `mise.toml`, `mise.lock` | Tasks (`setup`, `prepare`, `doctor`, `build`, `test`, `deploy`) and pinned Python (D-070) |
 | `toolchains/` | SDK manifest, locks, host prerequisites, provenance (D-049, D-070, D-071) |
 | `third_party/` | Source lock → `build/sources/` (D-017, D-057); `patches/` (D-077) |
-| `CMakeLists.txt`, `CMakePresets.json`, `cmake/` | Presets `native` (GPU-agnostic CUDA; test preset `native-gpu`), `cpu`, `cross`, `spark-native`; optional narrow `-DLLMP_CUDA_ARCHITECTURES=...`; outputs in `build/<preset>/` (D-062, D-082, D-143) |
+| `CMakeLists.txt`, `CMakePresets.json`, `cmake/` | Presets `native` (GPU-agnostic CUDA; test preset `native-gpu`), `native-local`, `cpu`, `cross`, `spark-native`, `spark-local`; optional narrow `-DLLMP_CUDA_ARCHITECTURES=...`; outputs in `build/<preset>/` (D-062, D-082, D-143) |
 | `src/` | One directory per [layer](docs/architecture.md#layers-and-dependency-rules) module |
 | `packaging/` | systemd, sysusers/tmpfiles, maintainer scripts, example config, CPack (D-063, D-074) |
 | `.clang-format`, `.clang-tidy`, `.clangd` | Style and lint (D-059) |
@@ -250,8 +250,9 @@ review → commit loop, the heavy path, the ground rules in brief.
    builds, CPU and qemu tests, every GPU test their GPUs can run, lint, tool
    tests; on the workstation under `hostlock shared`, which yields to
    measurements, one build at a time (no memory admission there) with at
-   most 6 compile processes (`CMAKE_BUILD_PARALLEL_LEVEL=6`,
-   `-DLLMP_CUDA_THREADS=1`; RE-095, owner 2026-12-17). GB10,
+   most 8 compile processes (`CMAKE_BUILD_PARALLEL_LEVEL=8`,
+   `-DLLMP_CUDA_THREADS=1`; RE-095, owner 2026-12-17 at 6, raised to 8 on
+   2026-12-23 after `-gline-tables-only` and monolithic `.cu` splits). GB10,
    large staged models, GB10 timing and each slice's final checks (rule 10)
    stay on the Sparks, via `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)

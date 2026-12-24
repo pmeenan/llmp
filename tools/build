@@ -19,9 +19,9 @@ into build/<PRESET>.
 skipped except on a Spark, and cross-built tests run under qemu-user. With
 --host, a cross build (`cross`, `cross-asan` or `cross-tsan`) is deployed to
 HOST and its tests, GPU tests included, run there over SSH; `cross-tsan`
-runs only that way. With --gpu, a native build (`native`) runs only its
+runs only that way. With --gpu, a native build (`native` or `native-local`) runs only its
 `gpu-discrete` tests, one at a time, on this host's discrete GPU with its
-driver (test preset `native-gpu`, D-082); nothing runs them by default, and
+driver (test preset `native-gpu` / `native-local-gpu`, D-082); nothing runs them by default, and
 on a shared host they belong under its lock for GPU work. With --no-build,
 nothing is configured or built: CTest runs on what build/<PRESET> already
 holds (stale or not), which is what jobs running side by side on one tree
@@ -47,11 +47,12 @@ a source override set in the build directory's cache is honored.
 
 Parallelism is LLMP_BUILD_JOBS if set, for the build and for local tests.
 Without it, a host that is not a Spark (x86-64: the workstation, `wsl`) builds
-and tests with 6 jobs (or the build with CMAKE_BUILD_PARALLEL_LEVEL, if set), a
-CUDA preset's nvcc runs one thread per unit (LLMP_CUDA_THREADS=1, set once per
-build directory; a later `cmake -DLLMP_CUDA_THREADS=N build/<preset>` stays) and
-an unset TMPDIR becomes ~/llmp-scratch/tmp (RE-095). A Spark keeps Ninja's and
-nvcc's defaults.
+and tests with 8 jobs (or the build with CMAKE_BUILD_PARALLEL_LEVEL, if set), a
+CUDA preset's nvcc runs one thread per unit on x86-64 / low-RAM hosts or two
+on 128 GiB Sparks (LLMP_CUDA_THREADS, set once per build directory; a later
+`cmake -DLLMP_CUDA_THREADS=N build/<preset>` stays), and an unset TMPDIR
+becomes ~/llmp-scratch/tmp on x86-64 / low-RAM hosts (RE-095). A Spark keeps
+Ninja's default parallelism.
 """
 
 import sys
@@ -85,12 +86,23 @@ REMOTE_TEST_PRESET = {"cross": "cross-remote", "cross-asan": "cross-asan-remote"
 DEPLOY_EXCLUDES = ("CMakeFiles/", "*.o", "*.a", "/.ninja_*", "/build.ninja", "/CMakeCache.txt",
                    "/compile_commands.json", "/Testing/", "/toolchain/", "/cuda-stub/", "/package/")
 # Compile processes (and local CTest jobs) by host architecture; a host not
-# listed, a Spark, keeps Ninja's default. The workstation's limit is RE-095's.
-HOST_BUILD_JOBS = {"x86_64": 6}
+# listed, a Spark, keeps Ninja's default. The workstation's limit is RE-095's
+# (raised from 6 to 8 after -gline-tables-only and monolithic .cu splits).
+HOST_BUILD_JOBS = {"x86_64": 8}
+# Per-nvcc multi-arch compile threads by host architecture: 1 on x86-64 (and
+# any host below LOW_RAM_CUDA_LIMIT_GIB) to stay inside cgroup/RAM caps; 2 on
+# 20-core 128 GiB Sparks to avoid 22x8 thread oversubscription on universal
+# builds while keeping single-file incremental rebuilds fast.
+HOST_CUDA_THREADS = {"x86_64": 1, "aarch64": 2}
 LOW_RAM_CUDA_LIMIT_GIB = 64.0
 # In a build directory: the host's LLMP_CUDA_THREADS default has been applied
 # once, so whatever its cache holds from then on is kept.
 CUDA_THREADS_MARKER = ".llmp-cuda-threads"
+# In a build directory: legacy -O2 -g -DNDEBUG RelWithDebInfo flags have been
+# migrated once to -gline-tables-only / -lineinfo (unless LLMP_FULL_DEBUG_INFO=ON).
+DEBUG_INFO_MARKER = ".llmp-debug-info"
+# Narrow dev presets that cannot be packaged for release (D-143).
+LOCAL_DEV_PRESETS = frozenset(("native-local", "spark-local"))
 # Parallel remote tests share one SSH connection; sshd allows 10 sessions on it by default.
 REMOTE_TEST_JOBS = 8
 
@@ -160,8 +172,15 @@ def cuda_preset(preset: str) -> bool:
     return True  # sdk.cmake's default
 
 
-def cuda_threads_args(preset: str, fresh: bool) -> list[str]:
-    """-DLLMP_CUDA_THREADS=1 for a new cache, and once for one that still holds sdk.cmake's 0."""
+def cuda_threads_default(sdk: sdklib.Sdk, ram: float | None) -> int:
+    """Default LLMP_CUDA_THREADS for this host."""
+    if ram is not None and ram < LOW_RAM_CUDA_LIMIT_GIB:
+        return 1
+    return HOST_CUDA_THREADS.get(sdk.arch, 1)
+
+
+def cuda_threads_args(preset: str, fresh: bool, threads: int = 1) -> list[str]:
+    """-DLLMP_CUDA_THREADS=<threads> for a new cache, and once for one that still holds sdk.cmake's 0."""
     directory = build_dir(preset)
     try:
         cache = "" if fresh else (directory / "CMakeCache.txt").read_text()
@@ -173,7 +192,45 @@ def cuda_threads_args(preset: str, fresh: bool) -> list[str]:
         value = re.search(r"^LLMP_CUDA_THREADS:[^=\n]*=(.*)$", cache, re.M)
         if value and value.group(1) != "0":
             return []
-    return ["-DLLMP_CUDA_THREADS=1"]
+    return [f"-DLLMP_CUDA_THREADS={threads}"]
+
+
+def debug_info_migration_args(preset: str, fresh: bool, is_cuda: bool) -> list[str]:
+    """Migrate legacy -O2 -g -DNDEBUG RelWithDebInfo caches once to -gline-tables-only / -lineinfo."""
+    if fresh:
+        return []
+    directory = build_dir(preset)
+    if (directory / DEBUG_INFO_MARKER).exists():
+        return []
+    try:
+        cache = (directory / "CMakeCache.txt").read_text()
+    except OSError:
+        return []
+    full = re.search(r"^LLMP_FULL_DEBUG_INFO:[^=\n]*=(.*)$", cache, re.M)
+    if full and full.group(1).upper() in ("ON", "TRUE", "YES", "1"):
+        return []
+    args = []
+    for var, target in (
+        ("CMAKE_C_FLAGS_RELWITHDEBINFO", "-O2 -gline-tables-only -DNDEBUG"),
+        ("CMAKE_CXX_FLAGS_RELWITHDEBINFO", "-O2 -gline-tables-only -DNDEBUG"),
+    ):
+        m = re.search(rf"^{var}:[^=\n]*=(.*)$", cache, re.M)
+        if m and m.group(1).strip() == "-O2 -g -DNDEBUG":
+            args.append(f"-D{var}:STRING={target}")
+    if is_cuda:
+        m = re.search(r"^CMAKE_CUDA_FLAGS_RELWITHDEBINFO:[^=\n]*=(.*)$", cache, re.M)
+        if m and m.group(1).strip() == "-O2 -g -DNDEBUG":
+            args.append("-DCMAKE_CUDA_FLAGS_RELWITHDEBINFO:STRING=-O2 -Xcompiler=-gline-tables-only -lineinfo -DNDEBUG")
+    return args
+
+
+def remote_ccache_args(env: dict, for_package: bool = False) -> list[str]:
+    """Forward opt-in LLMP_COMPILER_CACHE_REMOTE (including empty to disable); always off for packages."""
+    if for_package:
+        return ["-DLLMP_COMPILER_CACHE_REMOTE="]
+    if "LLMP_COMPILER_CACHE_REMOTE" in env:
+        return [f"-DLLMP_COMPILER_CACHE_REMOTE={env['LLMP_COMPILER_CACHE_REMOTE']}"]
+    return []
 
 
 def scratch_env(env: dict) -> dict:
@@ -245,19 +302,29 @@ def host_ram_gib() -> float | None:
 
 
 def configure_build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
-                    modules: str = "default") -> tuple[dict, bool]:
+                    modules: str = "default", for_package: bool = False) -> tuple[dict, bool]:
     cmake = sdk.root / "bin" / "cmake"
     env = sdk_env(sdk)
     ram = host_ram_gib()
-    limited_cuda = (sdk.arch in HOST_BUILD_JOBS or (ram is not None and ram < LOW_RAM_CUDA_LIMIT_GIB)) and cuda_preset(preset)
+    is_cuda = cuda_preset(preset)
+    limited_cuda = (sdk.arch in HOST_BUILD_JOBS or (ram is not None and ram < LOW_RAM_CUDA_LIMIT_GIB)) and is_cuda
     if limited_cuda:
         env = scratch_env(env)
+    threads = cuda_threads_default(sdk, ram) if is_cuda else None
+    remote_cache = remote_ccache_args(env, for_package=for_package)
+    package_cuda = ["-DLLMP_CUDA_ARCHITECTURES=", "-DLLMP_CUDA_PTX=AUTO"] if (for_package and is_cuda) else []
 
     def configure(fresh: bool) -> None:
-        extra = cuda_threads_args(preset, fresh) if limited_cuda else []
+        extra = (
+            (cuda_threads_args(preset, fresh, threads) if threads is not None else [])
+            + debug_info_migration_args(preset, fresh, is_cuda)
+            + remote_cache
+            + package_cuda
+        )
         run([cmake, *configure_args(sdk, preset, fresh, locked, modules), *extra], env)
-        if limited_cuda:
-            build_dir(preset).mkdir(parents=True, exist_ok=True)
+        build_dir(preset).mkdir(parents=True, exist_ok=True)
+        (build_dir(preset) / DEBUG_INFO_MARKER).touch()
+        if threads is not None:
             (build_dir(preset) / CUDA_THREADS_MARKER).touch()
 
     previous = configured_sdk(preset)
@@ -337,6 +404,9 @@ def package_preset(sdk: sdklib.Sdk, preset: str | None, arch: str | None) -> str
     if preset and arch:
         raise SdkError("pass either --preset or --arch to `package`, not both")
     if preset:
+        if preset in LOCAL_DEV_PRESETS:
+            raise SdkError(f"{preset} is a single-GPU local dev preset; release packages must be "
+                           "GPU-agnostic (D-143), so use native, cross or spark-native")
         return preset
     if arch == "amd64":
         return "native"
@@ -348,7 +418,7 @@ def package_preset(sdk: sdklib.Sdk, preset: str | None, arch: str | None) -> str
 def package(sdk: sdklib.Sdk, fresh: bool, preset: str = "cross", modules: str = "default",
             fmt: str = "both") -> list[pathlib.Path]:
     """Builds a release preset --locked and writes .deb, relocatable .tar.gz, and SHA256SUMS.txt."""
-    env, _ = configure_build(sdk, preset, fresh, locked=True, modules=modules)
+    env, _ = configure_build(sdk, preset, fresh, locked=True, modules=modules, for_package=True)
     try:
         targets = [pathlib.PurePosixPath(built).name for built, _ in packagelib.build_executables(build_dir(preset))]
     except packagelib.PackageError as e:
@@ -617,7 +687,7 @@ def main() -> int:
         local_tests = test_presets()
         for preset in presets:
             if args.gpu and f"{preset}-gpu" not in local_tests:
-                parser.error(f"{preset} has no discrete GPU tests; --gpu runs native's")
+                parser.error(f"{preset} has no discrete GPU tests; --gpu runs native's or native-local's")
             if preset not in local_tests:
                 parser.error(f"{preset}'s tests run only on a Spark: add --host HOST")
 
