@@ -519,6 +519,8 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
                      std::uint64_t{seg.first_row} * wd.nb[1]);
           const std::uint16_t islot = d.idx_state_slot();
           if (d.fp8_indexer) {
+            if (f.step.index_score.query == ir::QueryRounding::kFp4)
+              return std::unexpected("FP4 scoring requires F16 index keys");
             best = b.Fused(
                 ir::FusedKind::kDsaIndexerSelectFp8,
                 std::array{b.Cont(iq), b.Cont(iw), f.State(s, islot), ensure_seg_pos()},
@@ -539,7 +541,7 @@ std::expected<FragmentOut, std::string> DsaEmit(Fragment& f) {
             const ir::TensorDesc ikd = Desc(b, ik);
             const ir::TensorId ik_view = b.View(ik, Shape({d.idim, 1, read, 1}),
                                                 {ikd.nb[0], ikd.nb[2], ikd.nb[2], ikd.nb[3]}, 0);
-            const ir::TensorId score = b.IndexScore(iq, ik_view, iw, idx_mask);
+            const ir::TensorId score = b.IndexScore(iq, ik_view, iw, idx_mask, f.step.index_score);
             best = b.Cont(b.TopK(score, static_cast<std::uint32_t>(top)));
           }
           f.step.PublishSharedIndex(s, "dsa", best, read, d.top_k, seg.rows, f.instance.layer);

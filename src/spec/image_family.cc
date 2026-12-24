@@ -489,6 +489,8 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
       rule->text.back() != '\n')
     return Refused("a serving rule's planning policy of printable lines");
   // Canonical policy text opens with max_decode_rows (planner::ParsePolicy).
+  if (rule->text.contains("\nproduct fp4_indexer\n"))
+    return Refused("FP4 index scoring requires an alias opt-in");
   if (rule->text.contains("\nproduct fp4_activations\n"))
     return Refused("a serving rule enabling the lossy FP4 activations (D-130)");
   if (rule->text.contains("\nproduct declared_fp8_inputs\n"))

@@ -128,6 +128,21 @@ TEST(ModelSettings, LossyCacheChoiceRequiresMatchingFactsAndIsNotCalibrated) {
   facts.target_spec = llmp::base::Sha256Digest{};
   const auto baseline = ResolveSettings(entry, facts, nullptr, false);
   ASSERT_TRUE(baseline);
+  EXPECT_EQ(baseline->indexer_precision.value, "f16");
+  entry.overrides["indexer_precision"] = std::string("fp4");
+  const auto dense = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(dense);
+  EXPECT_THAT(dense->indexer_precision.basis, testing::StartsWith("no effect"));
+  facts.has_sparse_indexer = true;
+  const auto sparse = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(sparse);
+  EXPECT_EQ(sparse->indexer_precision.basis, "explicit index scoring precision");
+  EXPECT_EQ(sparse->indexer_precision.value, "fp4");
+  EXPECT_EQ(sparse->indexer_precision.source, SettingSource::kOverride);
+  EXPECT_TRUE(std::ranges::any_of(sparse->Lines(), [](const auto& l) {
+    return l.key == "indexer_precision" && l.value == "\"fp4\"";
+  }));
+  entry.overrides.erase("indexer_precision");
   EXPECT_EQ(baseline->kv_cache_encoding.value, "f16");
   entry.overrides["kv_cache_encoding"] = std::string("q8_0");
   EXPECT_FALSE(ResolveSettings(entry, facts, nullptr, false));

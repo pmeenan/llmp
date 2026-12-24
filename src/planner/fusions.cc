@@ -5025,6 +5025,8 @@ std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, NodeId anc
     return std::nullopt;
   }
   const ir::Node& isn = c.node(is);
+  if (isn.Params<ir::RoundedIndexScoreParams>().query != ir::QueryRounding::kF16)
+    return std::nullopt;
   const NodeId f1 = Made(c, isn.src[2]);
   const NodeId rb = Made(c, isn.src[3]);
   const NodeId scb = Is(c, rb, Op::kReshape) ? Made(c, c.node(rb).src[0]) : NodeId{};

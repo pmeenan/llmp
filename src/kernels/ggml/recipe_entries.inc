@@ -2463,6 +2463,15 @@ LLMP_GGML_RECIPE("llmp.visible_top_k", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  ([](ConstNodes n) { return CheckVisibleTopK(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunVisibleTopK(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.fp4_index_score", llmp::ir::Primitive(llmp::ir::Op::kIndexScore),
+                 "E2M1 Q and K with UE8M0 per 32, BF16 weights and logits", 1,
+                 ([](ConstNodes n) { return CheckFp4IndexScore(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunFp4IndexScore(launch, n[0]); }))
+LLMP_GGML_RECIPE("llmp.fp4_rounded_index_score",
+                 llmp::ir::Primitive(llmp::ir::Op::kRoundedIndexScore),
+                 "E2M1 Q and K with UE8M0 per 32, BF16 weights and logits", 1,
+                 ([](ConstNodes n) { return CheckFp4IndexScore(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunFp4IndexScore(launch, n[0]); }))
 LLMP_GGML_RECIPE("llmp.rounded_index_score", llmp::ir::Primitive(llmp::ir::Op::kIndexScore),
                  "one full-output literal -Inf fill, then unchanged LidScoreKernel<R>; "
                  "original 128MiB group boundaries, R1/2/4, 256/1024-key blocks; "

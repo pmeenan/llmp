@@ -44,6 +44,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/reference/exec.h"
+#include "kernels/reference/index_fp4.h"
 #include "model/host_mask.h"
 #include "model/state_contract.h"
 #include "past_dependence.h"
@@ -66,6 +67,60 @@ using format::Encoding;
 using spec::ComponentRef;
 using spec::Param;
 using spec::ParamValue;
+
+TEST(IndexScoreTest, PacksE2M1PairsWithEvenTiesAndPerGroupExponent) {
+  std::array<double, 32> x{.25, .75, 1.25, 1.75, -2.5, -3.5, 5, 6};
+  auto p = ref::IndexFp4Block::Pack(x);
+  EXPECT_EQ(p.scale, 127);
+  EXPECT_EQ(p.codes[0], 0x20);
+  EXPECT_EQ(p.codes[1], 0x42);
+  EXPECT_EQ(p.codes[2], 0xec);
+  EXPECT_EQ(p.codes[3], 0x76);
+  x[7] = 6.01;
+  EXPECT_EQ(ref::IndexFp4Block::Pack(x).scale, 128);
+  x.fill(0);
+  EXPECT_EQ(ref::IndexFp4Block::Pack(x).Value(0), 0);
+}
+
+TEST(IndexScoreTest, Fp4RoundsBothOperandsAndPreservesMaskedTails) {
+  EXPECT_EQ(StepOptions{}.indexer_precision, ir::QueryRounding::kF16);
+  ir::Builder b;
+  auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 1, 1})));
+  auto k = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({64, 1, 2})));
+  // 1.0116 rounds to 1.0078125 in BF16. Without weight rounding the
+  // logit would round up to 33.5 instead of 33.25.
+  auto w = b.Fill(ir::ShapeOf({1}), 1.0116F);
+  auto counts = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+  auto mask = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({2})));
+  const ir::RoundedIndexScoreParams fp4{.query = ir::QueryRounding::kFp4};
+  const auto normal = b.IndexScore(q, k, w, mask);
+  const auto masked = b.IndexScore(q, k, w, mask, fp4);
+  const auto rounded = b.RoundedIndexScore(q, k, w, counts, fp4);
+  for (auto t : {normal, masked, rounded}) b.Output(t);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  auto exec = ref::Executor::Create(*graph);
+  ASSERT_TRUE(exec);
+  std::vector<float> query(64, 1.04F), keys(128, 1.04F);
+  for (unsigned i = 32; i < 64; ++i) {
+    query[i] = .125F;
+    keys[i] = .25F;
+  }
+  ASSERT_TRUE(exec->BindValues(q, query));
+  ASSERT_TRUE(exec->BindValues(k, keys));
+  ASSERT_TRUE(exec->BindValues(mask, std::array{0.F, -std::numeric_limits<float>::infinity()}));
+  ASSERT_TRUE(exec->BindInts(counts, std::array<std::int64_t, 1>{1}));
+  ASSERT_TRUE(exec->Run());
+  auto baseline = exec->Values(normal);
+  ASSERT_TRUE(baseline);
+  for (auto t : {masked, rounded}) {
+    auto result = exec->Values(t);
+    ASSERT_TRUE(result);
+    EXPECT_EQ((*result)[0], 33.25);
+    EXPECT_NEAR((*result)[0], (*baseline)[0], .1 * (*baseline)[0]);
+    EXPECT_EQ((*result)[1], -std::numeric_limits<float>::infinity());
+  }
+}
 
 TEST(InputValueSinkTest, TypedCapacityAndNarrowingRefuseWithoutWideningOrLosingPadding) {
   InputValueSink count;

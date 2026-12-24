@@ -311,11 +311,12 @@ TensorId Builder::CacheStore(TensorId cache, TensorId src, TensorId idx) {
   return One(Primitive(Op::kCacheStore), ParamBytes{}, std::array{cache, src, idx});
 }
 
-TensorId Builder::IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask) {
+TensorId Builder::IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask,
+                             const RoundedIndexScoreParams& params) {
   if (mask.valid()) {
-    return One(Primitive(Op::kIndexScore), ParamBytes{}, std::array{q, k, w, mask});
+    return One(Primitive(Op::kIndexScore), B(params), std::array{q, k, w, mask});
   }
-  return One(Primitive(Op::kIndexScore), ParamBytes{}, std::array{q, k, w});
+  return One(Primitive(Op::kIndexScore), B(params), std::array{q, k, w});
 }
 
 TensorId Builder::RoundedIndexScore(TensorId q, TensorId k, TensorId w, TensorId counts,

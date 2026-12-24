@@ -3766,7 +3766,28 @@ bool AcceptsConvert(const ex::CapabilityQuery& q) {
   return !__builtin_add_overflow(source.view_offset, extent, &end);
 }
 
+bool AcceptsFp4IndexScore(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::RoundedIndexScoreParams>(q);
+  const auto* x = Operand(q, 0);
+  if (!Built(q) || !(q.features & ex::kHwFp4) || !p || p->query != ir::QueryRounding::kFp4 ||
+      p->reserved != std::array<std::uint8_t, 3>{} || !x || x->ne[0] % 32 ||
+      x->ne[0] > kFp4IndexMaxChannels)
+    return false;
+  for (std::uint8_t i = 0; i < 4; ++i) {
+    const auto* operand = Operand(q, i);
+    if (!operand) return false;
+    if (!operand->memory) continue;
+    const auto& m = *operand->memory;
+    const auto unit = operand->encoding == Encoding::kF16 ? 2U : 4U;
+    if (m.nb[0] != unit || m.nb[1] % unit || m.nb[2] % unit || m.nb[3] % unit ||
+        m.view_offset % unit || m.root_alignment < unit || m.root_alignment % unit)
+      return false;
+  }
+  return true;
+}
 bool AcceptsIndexScore(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::RoundedIndexScoreParams>(q);
+  if (p && p->query != ir::QueryRounding::kF16) return false;
   const auto* query = Operand(q, 0);
   const auto* keys = Operand(q, 1);
   return Built(q) && Has(q, 3) && query != nullptr && keys != nullptr && query->ne[0] == 128 &&
@@ -8866,6 +8887,12 @@ const std::array kEntries = {
     Entry{"ggml.sum_rows", Cap(P(Op::kSumRows), kF32In, &AcceptsAny, true), kBuilt},
     Entry{"ggml.soft_max", Cap(P(Op::kSoftMax), {}, &AcceptsAny, true), kBuilt},
     Entry{"ggml.argsort.bitonic", Cap(P(Op::kArgsort), kF32In, &AcceptsAny, true), kBuilt},
+    Entry{"llmp.fp4_index_score",
+          Cap(P(Op::kIndexScore), kIndexScoreRules, &AcceptsFp4IndexScore, true),
+          "; FP4 Q/K per 32, BF16 logits"},
+    Entry{"llmp.fp4_rounded_index_score",
+          Cap(P(Op::kRoundedIndexScore), kRoundedIndexScoreRules, &AcceptsFp4IndexScore, false),
+          "; FP4 Q/K per 32, BF16 logits with visible counts"},
     Entry{kLightningIndexerName,
           Cap(P(Op::kIndexScore), kIndexScoreRules, &AcceptsIndexScore, true),
           "; selectable for the build's SASS architectures: D 128, 32 or 64 indexer heads"},

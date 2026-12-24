@@ -4027,7 +4027,12 @@ Outputs DecomposePrimitiveHcPost(D& d, const ParamBytes& params) {
 Outputs DecomposePrimitiveHcMix(D& d, const ParamBytes& params) {
   return HcMix(d, Get<HcParams>(params));
 }
-Outputs DecomposePrimitiveIndexScore(D& d, const ParamBytes& /*params*/) { return IndexScore(d); }
+Outputs DecomposePrimitiveIndexScore(D& d, const ParamBytes& params) {
+  if (!d.check(Get<RoundedIndexScoreParams>(params).query == QueryRounding::kF16,
+               GraphError::kParams, "FP4 requires native index scoring"))
+    return {};
+  return IndexScore(d);
+}
 Outputs DecomposePrimitiveRoundedIndexScore(D& d, const ParamBytes& params) {
   return RoundedIndexScore(d, Get<RoundedIndexScoreParams>(params));
 }

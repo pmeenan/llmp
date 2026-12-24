@@ -462,7 +462,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     bool forced, bool speculate, const spec::Mapping* drafter_mapping,
     const base::Sha256Digest& bound, std::uint32_t slots, std::uint32_t context,
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
-    const ja::Artifact& artifact, const ja::Artifact* drafter,
+    const ja::Artifact& artifact, const ja::Artifact* drafter, bool fp4_indexer,
     const Setting<std::string>& fp4_activation_encoding,
     const Setting<std::string>& fp8_activation_encoding, std::uint32_t yoco_keep_rows,
     std::span<const engine::RunnerConfig::RowTable> paged_rows) {
@@ -598,6 +598,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     }
     const auto artifact_index = hold.spec.stages[stage].artifact;
     const auto& admitted_artifact = artifact_index == 0 ? artifact : *drafter;
+    stage_policy->products.fp4_indexer = fp4_indexer;
     // FP4 weights' activations (D-130 as amended by G6a, Fp4Activations and
     // Mxfp8Activations): MXFP4 weights' at MXFP8 and NVFP4 weights' at Q8_1
     // unless the alias chooses "q8_1" or the lossy FP4 packing; no mapping
@@ -1790,6 +1791,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
               {.context = context, .slots = slots}, /*active_stage=*/0, dev_facts,
               hold->backend->Backend().ConstructionFunding());
           if (numerical) {
+            stage0_policy.products.fp4_indexer = settings.indexer_precision.value == "fp4";
             if (Fp4Activations(settings.fp4_activation_encoding,
                                hold->spec.stages[0].role == spec::StageRole::kDrafter,
                                HoldsFp4Weights(*artifact), fp4_device)) {
@@ -1903,8 +1905,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto sealed = SealComponentSources(
         *hold, options, composition, forced, speculate, drafter_mapping, *bound, slots, context,
         execution_domain, *artifact, drafter ? &*drafter : nullptr,
-        settings.fp4_activation_encoding, settings.fp8_activation_encoding,
-        settings.yoco_keep_rows.value, stored_bindings->rows);
+        settings.indexer_precision.value == "fp4", settings.fp4_activation_encoding,
+        settings.fp8_activation_encoding, settings.yoco_keep_rows.value, stored_bindings->rows);
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;

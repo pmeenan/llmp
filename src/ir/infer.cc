@@ -1112,7 +1112,8 @@ Out InferCacheStore(const Ctx& c) {
 Out InferRoundedIndexScore(const Ctx& c) {
   const auto p = c.params<RoundedIndexScoreParams>();
   LLMP_TRY(Zero(c, 1, 3));
-  if (p.query != QueryRounding::kF16) return Fail(GraphError::kParams, c, "F16 query rounding");
+  if (p.query != QueryRounding::kF16 && (p.query != QueryRounding::kFp4 || c.src(0)->ne(0) % 32))
+    return Fail(GraphError::kParams, c, "index score precision or FP4 group width");
   const TensorDesc& q = *c.src(0);
   const TensorDesc& k = *c.src(1);
   const TensorDesc& w = *c.src(2);
@@ -1137,6 +1138,10 @@ Out InferPrefixOverwrite(const Ctx& c) {
 }
 
 Out InferIndexScore(const Ctx& c) {
+  const auto p = c.params<RoundedIndexScoreParams>();
+  LLMP_TRY(Zero(c, 1, 3));
+  if (p.query != QueryRounding::kF16 && (p.query != QueryRounding::kFp4 || c.src(0)->ne(0) % 32))
+    return Fail(GraphError::kParams, c, "index score precision or FP4 group width");
   for (std::size_t i = 0; i < 4; ++i) {
     LLMP_TRY(FloatSrc(c, i));
   }

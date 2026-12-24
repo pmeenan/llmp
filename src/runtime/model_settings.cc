@@ -673,6 +673,14 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
   facts.vocabulary = *vocabulary;
   for (const spec::Layer& layer : target_stage.layers) {
     for (const spec::ComponentRef& component : layer.components) {
+      if (component.kind == "attention.dsa") {
+        const auto* sharing = component.Find("sharing");
+        facts.has_sparse_indexer |=
+            !sharing || sharing->value == spec::ParamValue{std::string("full")};
+      } else if (component.kind == "attention.mla" || component.kind == "attention.mqa") {
+        const auto* indexer = component.Find("indexer");
+        facts.has_sparse_indexer |= indexer && indexer->value == spec::ParamValue{true};
+      }
       if (component.kind != "attention.dense") continue;
       if (const spec::Param* key = component.Find("key_dim"))
         if (const auto* value = std::get_if<std::int64_t>(&key->value); value && *value > 0)
@@ -1038,6 +1046,14 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.drafter_mtp = facts.drafter_mtp;
   if (facts.composition && entry.Text("kv_cache_encoding"))
     return Error("KV cache encoding is not a composition setting");
+  if (auto mode = entry.Text("indexer_precision")) {
+    if (facts.composition || (*mode != "f16" && *mode != "fp4"))
+      return Error("invalid indexer precision");
+    s.indexer_precision = {*mode, SettingSource::kOverride,
+                           *mode == "fp4" && !facts.has_sparse_indexer
+                               ? "no effect: no supported sparse indexer"
+                               : "explicit index scoring precision"};
+  }
   const auto kv = entry.Text("kv_cache_encoding").value_or("f16");
   const auto kv_enc = components::KvCacheEncodingOf(kv);
   if (!kv_enc || kv != facts.kv_cache_encoding)
@@ -1775,7 +1791,9 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       continue;
     }
     const std::string_view k = spec.key;
-    if (k == "kv_cache_encoding") {
+    if (k == "indexer_precision") {
+      add(k, indexer_precision);
+    } else if (k == "kv_cache_encoding") {
       add(k, kv_cache_encoding);
     } else if (k == "recurrent_state_encoding") {
       add(k, recurrent_state_encoding);

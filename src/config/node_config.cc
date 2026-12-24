@@ -2413,6 +2413,7 @@ class Validator {
 };
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};
+constexpr std::array<std::string_view, 2> kIndexerPrecisions = {"f16", "fp4"};
 constexpr std::array<std::string_view, 6> kKvCacheEncodings = {"f16",  "q8_0", "q4_0",
                                                                "q4_1", "fp8",  "nvfp4"};
 constexpr std::array<std::string_view, 3> kRecurrentStateEncodings = {"f32", "f16", "q16_0"};
@@ -2466,6 +2467,10 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .unit = " tokens",
      .summary = "tokens of conversation state"},
     {.key = "speculation", .type = ModelKeyType::kBool, .summary = "decode with the drafter"},
+    {.key = "indexer_precision",
+     .type = ModelKeyType::kChoice,
+     .choices = kIndexerPrecisions,
+     .summary = "Sparse index scoring (f16 default, lossy fp4 with BF16 logits opt-in)"},
     {.key = "kv_cache_encoding",
      .type = ModelKeyType::kChoice,
      .choices = kKvCacheEncodings,

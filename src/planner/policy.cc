@@ -68,6 +68,7 @@ constexpr std::array kProducts{
     ProductEntry{"declared_fp8_inputs", &ProductPolicy::declared_fp8_inputs, false},
     ProductEntry{"dense_pair", &ProductPolicy::dense_pair, true},
     ProductEntry{"fp4_activations", &ProductPolicy::fp4_activations, false},
+    ProductEntry{"fp4_indexer", &ProductPolicy::fp4_indexer, false},
     ProductEntry{"mxfp8_activations", &ProductPolicy::mxfp8_activations, false},
     ProductEntry{"nvfp4_int8_activations", &ProductPolicy::nvfp4_int8_activations, false},
     ProductEntry{"pair_experts", &ProductPolicy::pair_experts, true},

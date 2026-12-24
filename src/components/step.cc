@@ -2480,6 +2480,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   ctx.EnableOwnerProducts(options.owner_products);
   ctx.SetWindowedSpans(options.windowed_spans);
   ctx.SetPagedEmbedding(options.paged_embedding);
+  ctx.index_score.query = options.indexer_precision;
   ctx.SetMlaPrefill(options.mla_prefill, options.device_arch);
   if (options.rounded_indexer ||
       (options.rounded_index_mask && has_indexer && bindings.state != nullptr)) {

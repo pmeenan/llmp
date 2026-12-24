@@ -669,6 +669,12 @@ NLL and `nvfp4` `+0.00009` NLL; needle recall `3/3` at 32K and 128K for `f16`,
 both `q4_1` (`151.8s`) and `nvfp4` (`149.5s`). Both are opt-in and lossy by
 design.
 
+`[models.NAME] indexer_precision` defaults to `"f16"`. The experimental
+`"fp4"` mode rounds sparse index queries and keys to E2M1 with one UE8M0
+scale per 32 channels and uses BF16 head weights and logits. It retains the
+F16 index cache and requires hardware FP4 capability for CUDA scoring.
+Qualification against F16 remains open for each model (D-085).
+
 `[models.NAME] fp4_activation_encoding` chooses how the products of FP4
 weights (MXFP4 and NVFP4 in GGML block layouts) that GGML's tile kernel
 (`ggml.mul_mat*.mmq`) runs on a Blackwell GPU pack their activations

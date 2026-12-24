@@ -800,19 +800,22 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   ir::InferenceScope inference(o_.compiler ? o_.compiler->inference_cache() : nullptr, memo_bytes);
   // The narrowed final layer is the policy's (planner/pattern.h
   // narrow_final).
-  auto step = shape.phase == planner::Phase::kCommit
-                  ? components::BuildCommit(*o_.spec, o_.stage, shape, o_.bindings)
-                  : components::BuildStep(
-                        *o_.spec, o_.stage, shape, o_.bindings,
-                        {.narrow = !planner::Disabled(policy_, "narrow_final"),
-                         .yoco_keep_rows = o_.yoco_keep_rows,
-                         .vocabulary = o_.vocabulary,
-                         .windowed_spans = o_.windowed_spans,
-                         .paged_embedding = o_.paged_embedding,
-                         .rounded_indexer = !planner::Disabled(policy_, "rounded_indexer"),
-                         .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask"),
-                         .mla_prefill = MlaPrefillOf(policy_),
-                         .device_arch = Backend().device.arch});
+  auto step =
+      shape.phase == planner::Phase::kCommit
+          ? components::BuildCommit(*o_.spec, o_.stage, shape, o_.bindings)
+          : components::BuildStep(
+                *o_.spec, o_.stage, shape, o_.bindings,
+                {.narrow = !planner::Disabled(policy_, "narrow_final"),
+                 .yoco_keep_rows = o_.yoco_keep_rows,
+                 .vocabulary = o_.vocabulary,
+                 .windowed_spans = o_.windowed_spans,
+                 .paged_embedding = o_.paged_embedding,
+                 .indexer_precision = policy_.products.fp4_indexer ? ir::QueryRounding::kFp4
+                                                                   : ir::QueryRounding::kF16,
+                 .rounded_indexer = !planner::Disabled(policy_, "rounded_indexer"),
+                 .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask"),
+                 .mla_prefill = MlaPrefillOf(policy_),
+                 .device_arch = Backend().device.arch});
   if (!step) return std::unexpected(std::move(step.error()));
   std::vector<planner::CollectiveGroup> groups;
   std::vector<planner::ConstantValues> constants;

@@ -204,6 +204,7 @@ constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv")
 constinit std::array kTagDynamicConv = std::to_array("llmp.dynamic_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
+constinit std::array kTagFp4IndexScore = std::to_array("llmp.fp4_index_score");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
@@ -417,6 +418,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagBf16Siblings.data(), LlmpOp::kBf16Siblings},
       {kTagMxfp8Siblings.data(), LlmpOp::kMxfp8Siblings},
+      {kTagFp4IndexScore.data(), LlmpOp::kFp4IndexScore},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
       {kTagDsv4SparseMask.data(), LlmpOp::kDsv4SparseMask},
@@ -8359,6 +8361,37 @@ std::expected<void, KernelFailure> CheckDsv4SparseMask(const ggml_tensor* node) 
   return {};
 }
 
+ggml_tensor* Fp4IndexScore(ggml_context* c, ggml_tensor* q, ggml_tensor* k, ggml_tensor* w,
+                           ggml_tensor* m) {
+  return Custom(c, GGML_TYPE_F32, {k->ne[2], q->ne[2], 1, q->ne[3]}, {q, k, w, m},
+                kTagFp4IndexScore.data());
+}
+std::expected<void, KernelFailure> CheckFp4IndexScore(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kFp4IndexScore, 4); !checked) return checked;
+  const auto *q = node->src[0], *k = node->src[1], *w = node->src[2], *m = node->src[3];
+  const std::initializer_list<const ggml_tensor*> all{q, k, w, m, node};
+  if (AnyEmpty(all) || !AllSane(all) || !AllCurrent(all) || q->type != GGML_TYPE_F32 ||
+      k->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+      !Aligned(node, sizeof(float)) || !ggml_is_contiguous(node) || q->ne[0] % 32 ||
+      q->ne[0] > kFp4IndexMaxChannels || k->ne[0] != q->ne[0] || k->ne[1] != 1 ||
+      k->ne[3] != q->ne[3] || w->ne[0] != q->ne[1] || w->ne[1] != q->ne[2] || w->ne[2] != 1 ||
+      w->ne[3] != q->ne[3] || node->ne[0] != k->ne[2] || node->ne[1] != q->ne[2] ||
+      node->ne[2] != 1 || node->ne[3] != q->ne[3])
+    return Rejected("FP4 index operands");
+  if (m->type == GGML_TYPE_I32) {
+    if (q->ne[3] != 1 || m->ne[0] != q->ne[2] || ggml_nelements(m) != q->ne[2])
+      return Rejected("FP4 visible counts");
+  } else if (m->type != GGML_TYPE_F16 || m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] ||
+             m->ne[2] != 1 || q->ne[3] % m->ne[3])
+    return Rejected("FP4 index mask");
+  for (auto* t : {q, k, w, m}) {
+    const auto unit = ggml_type_size(t->type);
+    if (t->nb[0] != unit || !Aligned(t, unit) || t->nb[1] % unit || t->nb[2] % unit ||
+        t->nb[3] % unit || !Disjoint(node, t, false))
+      return Rejected("FP4 index alignment or overlap");
+  }
+  return {};
+}
 ggml_tensor* RoundedIndexScore(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
                                ggml_tensor* w, ggml_tensor* counts) {
   return Custom(context, GGML_TYPE_F32, {k->ne[2], q->ne[2], 1, 1}, {q, k, w, counts},

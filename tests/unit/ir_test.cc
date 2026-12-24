@@ -635,7 +635,7 @@ TEST(IrTest, RoundedIndexScoreAndPrefixOverwriteHaveStrictTypedContracts) {
     const auto n =
         x.Input(Dense(bad == 5 ? Encoding::kI64 : Encoding::kI32, ShapeOf({bad == 6 ? 2U : 3U})));
     RoundedIndexScoreParams params;
-    if (bad == 8) params.query = static_cast<QueryRounding>(1);
+    if (bad == 8) params.query = static_cast<QueryRounding>(2);
     if (bad == 9) params.reserved[0] = 1;
     x.RoundedIndexScore(query, keys, weights, n, params);
     EXPECT_FALSE(std::move(x).Finish()) << bad;

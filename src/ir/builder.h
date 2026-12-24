@@ -168,7 +168,8 @@ class Builder {
   // cell_pos I32 [C]) as F32 [C, R, H] (op.h kRelativeBias).
   TensorId RelativeBias(TensorId table, TensorId q_pos, TensorId cell_pos);
   TensorId CacheStore(TensorId cache, TensorId src, TensorId idx);
-  TensorId IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask);
+  TensorId IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask,
+                      const RoundedIndexScoreParams& params = {});
   TensorId RoundedIndexScore(TensorId q, TensorId k, TensorId w, TensorId counts,
                              const RoundedIndexScoreParams& params = {});
   TensorId PrefixOverwrite(TensorId values, TensorId counts, const PrefixOverwriteParams& params);

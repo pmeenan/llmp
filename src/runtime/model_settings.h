@@ -121,6 +121,7 @@ struct ArtifactFacts {
   // components, ascending (empty where it has none): the verify kernel
   // classes `history_rows` is qualified for.
   std::vector<std::uint32_t> attention_head_dims;
+  bool has_sparse_indexer = false;
   // Whether the target has components whose multi-row verify is not yet
   // qualified (off by default: post-X3 kv_layer and side.per_layer passed
   // llmp_verify_equiv_check on Gemma-4-E4B-it across widths {2, 4, 8, 16}).
@@ -410,6 +411,7 @@ struct ModelSettings {
   std::optional<base::Sha256Digest> bound_spec{};
 
   // Every LLM.
+  Setting<std::string> indexer_precision{"f16", SettingSource::kDerived, "default index scoring"};
   Setting<std::string> kv_cache_encoding{"f16", SettingSource::kDerived,
                                          "dense-attention state default"};
   // The recurrent (Gated DeltaNet) state's encoding: "default" (each

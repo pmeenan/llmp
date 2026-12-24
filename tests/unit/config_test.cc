@@ -1065,6 +1065,20 @@ decode_floor_tok_s = 5
 
 // A model's request slots (docs/runtime-serving.md#request-slots): absent,
 // the model's own default; configured, 1 to 16, and only on an artifact.
+TEST(NodeConfigTest, IndexerPrecisionIsExplicit) {
+  const auto config = [](std::string_view v) {
+    return std::format(
+        "schema_version = 2\n[models.test]\nartifact = \"{}\"\nindexer_precision = \"{}\"\n",
+        std::string(64, 'a'), v);
+  };
+  for (auto v : {"f16", "fp4"}) {
+    const auto parsed = Parsed(config(v));
+    ASSERT_EQ(parsed.models.size(), 1U);
+    EXPECT_EQ(parsed.models.front().Text("indexer_precision"), v);
+  }
+  EXPECT_FALSE(Failures(config("fp8")).empty());
+}
+
 TEST(NodeConfigTest, ReadsExplicitCacheEncodingWithoutChoosingLossyByDefault) {
   const auto config =
       Parsed(std::format(R"(schema_version = 2

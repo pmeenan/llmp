@@ -193,7 +193,7 @@ functions, declared as data where the mapping language can express them.
 
 **What DeepInfer does:** it scores the indexer with Q and K in e2m1, a UE8M0 scale per 32 values, and BF16 logits. It has no other mode (`index_attn.py`, `tilelang_ops/cache_common.py`).
 
-**llmpalooza today:** we score in F16 with F32 accumulation (`src/kernels/ggml/dsv4_sparse.cu`). The inventory keeps ds4's FP4 indexer as a different precision contract that needs same-quality evidence (T82).
+**llmpalooza today:** F16 scoring with F32 accumulation remains the default. The experimental [per-alias FP4 mode](runtime-serving.md) in `src/kernels/ggml/mqa_sparse.cu` quantizes Q in registers and shares each decoded FP4 key across the block's rows and heads. CUDA `-use_fast_math` enables flush-to-zero (FTZ) for F32 subnormals. Tiny query values or intermediate results can therefore become zero where the FP64 reference preserves them. It still needs same-quality evidence per model (T82).
 
 **What's new for V4.1:**
 - These are DeepSeek's own production numerics: DeepInfer has no other indexer precision.

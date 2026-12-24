@@ -1064,7 +1064,7 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
   const ir::TensorId w_seg = b.View(idx_w, w_sh, ViewStrides(wd.nb[0], wd.nb[1], 0, w_sh),
                                     (std::uint64_t{seg.first_row} + row_offset) * wd.nb[1]);
 
-  const ir::TensorId scores = b.IndexScore(q_seg, keys, w_seg, gmask);
+  const ir::TensorId scores = b.IndexScore(q_seg, keys, w_seg, gmask, f.step.index_score);
   const std::uint64_t top_groups = std::min(read_groups, d.index_topk / ratio);
   const ir::TensorId best = b.Cont(b.TopK(scores, static_cast<std::uint32_t>(top_groups)));
 

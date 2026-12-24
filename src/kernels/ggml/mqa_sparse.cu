@@ -23,8 +23,11 @@
 //                      rows' part -inf but at the selected keys (CSA) or
 //                      below the row's visible count (HCA).
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -715,7 +718,94 @@ __global__ void FillScoreBits(std::uint32_t* output, std::int64_t elements) {
   if (i < elements) output[i] = 0xff800000U;
 }
 
+// One warp owns a logit. Quantize in registers, leaving the resident
+// F16 cache unchanged. Every lane participates in each 32-channel scale.
+struct IndexView {
+  const char* data;
+  std::int64_t n0, n1, n2, n3;
+  std::size_t b1, b2, b3;
+  template <typename T>
+  __device__ T Read(std::int64_t x, std::int64_t y = 0, std::int64_t z = 0,
+                    std::int64_t s = 0) const {
+    return reinterpret_cast<const T*>(data + y * b1 + z * b2 + s * b3)[x];
+  }
+};
+
+__device__ float IndexFp4(float x) {
+  float peak = isfinite(x) ? fabsf(x) : 0.F;
+  for (int i = 16; i; i >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, i));
+  if (peak == 0.F || !isfinite(x)) return 0.F;
+  int e;
+  const float fraction = frexpf(peak, &e);
+  const int scale = max(-127, e - (fraction > .75F ? 2 : 3));
+  const auto code = __nv_cvt_float_to_fp4(ldexpf(x, -scale), __NV_E2M1, cudaRoundNearest);
+  return ldexpf(__half2float(__half(__nv_cvt_fp4_to_halfraw(code, __NV_E2M1))), scale);
+}
+
+__global__ void Fp4Scores(IndexView q, IndexView k, IndexView w, IndexView mask, bool counts,
+                          float* out, std::int64_t total) {
+  // Each CTA owns one key and up to eight query rows. All warps
+  // participate in both barriers, including masked and partial tiles.
+  extern __shared__ float key[];
+  const int lane = threadIdx.x % 32;
+  const int rows = blockDim.x / 32;
+  const auto tiles = (q.n2 + rows - 1) / rows;
+  for (std::int64_t tile = blockIdx.x; tile < total; tile += gridDim.x) {
+    const auto cell = tile % k.n2, row = tile / k.n2 % tiles * rows + threadIdx.x / 32,
+               s = tile / k.n2 / tiles;
+    for (std::int64_t d = threadIdx.x; d < q.n0; d += blockDim.x)
+      key[d] = IndexFp4(__half2float(k.Read<half>(d, 0, cell, s)));
+    __syncthreads();
+    if (row < q.n2) {
+      const auto i = (s * q.n2 + row) * k.n2 + cell;
+      const float bias = counts ? (cell < mask.Read<int>(row) ? 0.F : -CUDART_INF_F)
+                                : __half2float(mask.Read<half>(cell, row, 0, s % mask.n3));
+      if (bias == -CUDART_INF_F) {
+        if (!lane) out[i] = bias;
+      } else {
+        float score = 0;
+        for (std::int64_t h = 0; h < q.n1; ++h) {
+          float dot = 0;
+          for (std::int64_t d = lane; d < q.n0; d += 32) {
+            const float a = IndexFp4(q.Read<float>(d, h, row, s));
+            dot += a * key[d];
+          }
+          for (int j = 16; j; j >>= 1) dot += __shfl_down_sync(0xffffffff, dot, j);
+          if (!lane)
+            score += fmaxf(dot, 0.F) *
+                     __bfloat162float(__float2bfloat16_rn(w.Read<float>(h, row, 0, s)));
+        }
+        if (!lane) out[i] = __bfloat162float(__float2bfloat16_rn(score + bias));
+      }
+    }
+    __syncthreads();
+  }
+}
 }  // namespace
+
+std::expected<void, KernelFailure> RunFp4IndexScore(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckFp4IndexScore(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto view = [](const ggml_tensor* t) {
+      return IndexView{static_cast<const char*>(t->data),
+                       t->ne[0],
+                       t->ne[1],
+                       t->ne[2],
+                       t->ne[3],
+                       t->nb[1],
+                       t->nb[2],
+                       t->nb[3]};
+    };
+    const auto rows = std::min<std::int64_t>(8, node->ne[1]);
+    const auto n = node->ne[0] * ((node->ne[1] + rows - 1) / rows) * node->ne[3];
+    const auto blocks = static_cast<unsigned>(std::min<std::int64_t>(65535, n));
+    const auto bytes = static_cast<std::size_t>(node->src[0]->ne[0]) * sizeof(float);
+    Fp4Scores<<<blocks, static_cast<unsigned>(rows * 32), bytes, context.stream()>>>(
+        view(node->src[0]), view(node->src[1]), view(node->src[2]), view(node->src[3]),
+        node->src[3]->type == GGML_TYPE_I32, static_cast<float*>(node->data), n);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
 
 std::expected<std::uint64_t, KernelFailure> PlanDsv4LidTopK(const LaunchContext& /*launch*/,
                                                             const ggml_tensor* node) {

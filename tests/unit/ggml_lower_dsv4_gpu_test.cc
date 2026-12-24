@@ -2919,6 +2919,91 @@ TEST_F(GgmlLowerDsv4Gpu, PrefixOverwriteCopiesBitsAcrossPitchedRepeatedViewsAndS
         }
 }
 
+TEST_F(GgmlLowerDsv4Gpu, Fp4IndexScoresMatchReferenceAcrossPartialTiles) {
+  // Exercise the conversion kernel directly, independently of the planner's
+  // hardware FP4 gate. Nine rows leave a partial second CTA for each key.
+  constexpr int dim = 128, heads = 5, rows = 9, cells = 4;
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  auto query = Values(dim * heads * rows, 1.7F);
+  auto keys = Values(dim * cells, 0.9F);
+  const std::vector<float> weights(heads * rows, 0.321F);
+  std::fill_n(query.begin(), 32, 0.F);
+  std::fill_n(keys.begin(), 32, 0.F);
+  query[32] = keys[33] = inf;
+  query[33] = keys[32] = std::numeric_limits<float>::quiet_NaN();
+  std::vector<std::int64_t> visible(rows);
+  std::vector<float> mask(rows * cells);
+  for (std::size_t r = 0; r < rows; ++r) {
+    const auto count = (r + 1) % (cells + 1);
+    visible[r] = static_cast<std::int64_t>(count);
+    for (std::size_t c = 0; c < cells; ++c) mask[r * cells + c] = c < count ? 0.25F : -inf;
+  }
+  const auto halves = [](const std::vector<float>& values) {
+    std::vector<ggml_fp16_t> result(values.size());
+    ggml_fp32_to_fp16_row(values.data(), result.data(), static_cast<std::int64_t>(values.size()));
+    return result;
+  };
+  for (bool rounded : {false, true}) {
+    SCOPED_TRACE(rounded);
+    ir::Builder b;
+    const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({dim, heads, rows})));
+    const auto k = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({dim, 1, cells})));
+    const auto w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({heads, rows})));
+    const auto m = b.Input(rounded ? ir::Dense(Encoding::kI32, ir::ShapeOf({rows}))
+                                   : ir::Dense(Encoding::kF16, ir::ShapeOf({cells, rows})));
+    const ir::RoundedIndexScoreParams fp4{.query = ir::QueryRounding::kFp4};
+    const auto scores =
+        rounded ? b.RoundedIndexScore(q, k, w, m, fp4) : b.IndexScore(q, k, w, m, fp4);
+    b.Output(scores);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto reference = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(reference);
+    ASSERT_TRUE(reference->BindValues(q, query));
+    ASSERT_TRUE(reference->BindValues(k, keys));
+    ASSERT_TRUE(reference->BindValues(w, weights));
+    ASSERT_TRUE(rounded ? reference->BindInts(m, visible) : reference->BindValues(m, mask));
+    ASSERT_TRUE(reference->Run());
+    const auto expected = reference->Values(scores);
+    ASSERT_TRUE(expected);
+
+    auto* ctx = Context();
+    auto* gpu_q = Place(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, rows));
+    auto* gpu_k = Place(ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dim, 1, cells));
+    auto* gpu_w = Place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, heads, rows));
+    auto* gpu_m = Place(rounded ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows)
+                                : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, cells, rows));
+    auto* output = Place(kg::Fp4IndexScore(ctx, gpu_q, gpu_k, gpu_w, gpu_m));
+    Upload(gpu_q, query);
+    Upload(gpu_k, halves(keys));
+    Upload(gpu_w, weights);
+    if (rounded)
+      Upload(gpu_m, std::vector<std::int32_t>(visible.begin(), visible.end()));
+    else
+      Upload(gpu_m, halves(mask));
+    const auto run = kg::RunFp4IndexScore(*launch, output);
+    ASSERT_TRUE(run) << run.error().detail;
+    const auto actual = Read(output);
+    ASSERT_EQ(actual.size(), expected->size());
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+      SCOPED_TRACE(i);
+      if (i % cells >= static_cast<std::size_t>(visible[i / cells])) {
+        EXPECT_EQ(actual[i], -inf);
+        EXPECT_EQ((*expected)[i], -inf);
+        continue;
+      }
+      // Nonnegative logits permit ordered BF16 bit comparison. F32 and
+      // reference FP64 sums can straddle one rounding boundary.
+      ASSERT_TRUE(std::isfinite(actual[i]));
+      ASSERT_TRUE(std::isfinite((*expected)[i]));
+      const auto bits = std::bit_cast<std::uint32_t>(actual[i]);
+      EXPECT_EQ(bits & 0xffffU, 0U);
+      const auto want = std::bit_cast<std::uint32_t>((*expected)[i]);
+      EXPECT_LE(std::max(bits, want) - std::min(bits, want), 1U << 16);
+    }
+  }
+}
+
 TEST_F(GgmlLowerDsv4Gpu, RoundedIndexScoreExecutesPortableFallbackWithLiteralNonfiniteTails) {
   // The primitive matrix product borrows an explicitly owned cuBLAS handle.
   // It outlives this context and all graphs, and retires before the stream.

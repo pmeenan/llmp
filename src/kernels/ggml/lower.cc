@@ -2617,10 +2617,14 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           c_, s[0],
           n.Params<ir::ArgsortParams>().descending ? GGML_SORT_ORDER_DESC : GGML_SORT_ORDER_ASC);
     case Op::kIndexScore:
+      if (n.Params<ir::RoundedIndexScoreParams>().query == ir::QueryRounding::kFp4)
+        return Fp4IndexScore(c_, s[0], s[1], s[2], s[3]);
       return ggml_lightning_indexer(c_, s[0], s[1], s[2], s[3]);
     case Op::kVisibleTopK:
       return VisibleTopK(c_, s[0], s[1], n.Params<ir::TopKParams>().k);
     case Op::kRoundedIndexScore:
+      if (n.Params<ir::RoundedIndexScoreParams>().query == ir::QueryRounding::kFp4)
+        return Fp4IndexScore(c_, s[0], s[1], s[2], s[3]);
       return RoundedIndexScore(c_, s[0], s[1], s[2], s[3]);
     case Op::kPrefixOverwrite:
       return PrefixOverwrite(c_, s[0], s[1], n.Params<ir::PrefixOverwriteParams>().fill_bits);
@@ -13779,6 +13783,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kDsv4SparseMask:
             valid = CheckDsv4SparseMask(node);
+            break;
+          case LlmpOp::kFp4IndexScore:
+            valid = CheckFp4IndexScore(node);
             break;
           case LlmpOp::kRoundedIndexScore:
             valid = CheckRoundedIndexScore(node);

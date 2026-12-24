@@ -543,6 +543,7 @@ class StepContext {
   // one-row decode step at its position computes it, over the same cells.
   bool row_invariant() const { return row_invariant_; }
   void SetRowInvariant(bool invariant) { row_invariant_ = invariant; }
+  ir::RoundedIndexScoreParams index_score{};
   // Real logical context, excluding padded/dummy compressed cells; zero
   // keeps the ordinary indexer. BuildStep validates this bounded option.
   void SetRoundedIndexerContext(std::uint32_t context) { rounded_indexer_context_ = context; }
@@ -903,6 +904,7 @@ struct StepOptions {
   bool paged_embedding = false;
   // Internal compiler experiment, not execution qualification.
   bool owner_products = false;
+  ir::QueryRounding indexer_precision = ir::QueryRounding::kF16;
   bool rounded_indexer = false;
   bool rounded_index_mask = false;
   // attention.mla's prompt form (MlaPrefill) and the device architecture

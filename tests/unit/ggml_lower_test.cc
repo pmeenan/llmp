@@ -4072,6 +4072,48 @@ TEST(GgmlLowerTest, CapabilitiesRouteAsUpstream) {
   }
 }
 
+TEST(GgmlLowerTest, Fp4IndexScoringRequiresHardwareAndPreservesEncoding) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  for (bool rounded : {false, true}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 32, 1})));
+    auto k = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({128, 1, 32})));
+    auto w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({32})));
+    const ir::RoundedIndexScoreParams fp4{.query = ir::QueryRounding::kFp4};
+    if (rounded)
+      b.Output(
+          b.RoundedIndexScore(q, k, w, b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1}))), fp4));
+    else
+      b.Output(b.IndexScore(q, k, w, b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({32}))), fp4));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+    const std::vector staged(step.graph.inputs().begin(), step.graph.inputs().end());
+    for (auto input : staged)
+      step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+    const pl::StepShape shape{.segments = {{.rows = 1, .outputs = 1}}};
+    auto facts = Gb10();
+    facts.features = ex::kF16Mma;
+    auto plan_with = [&](std::uint64_t alignment) {
+      return pl::Plan(step.graph.Clone(), registry, facts, {},
+                      {.staged = staged,
+                       .written = kg::WrittenBytes,
+                       .shape = &shape,
+                       .activation_alignment = alignment});
+    };
+    EXPECT_FALSE(plan_with(256));
+    facts.features |= ex::kHwFp4;
+    EXPECT_FALSE(plan_with(2));
+    auto plan = plan_with(256);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    auto lowered = kg::LowerStep({*plan, step, shape, {}, 256}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    EXPECT_EQ(kg::LlmpOpOf(lowered->nodes.back()), kg::LlmpOp::kFp4IndexScore);
+  }
+}
 TEST(GgmlLowerTest, StructuralRegistryIncludesOnlyDeclaredConcreteRecipeContracts) {
   const auto entries = kg::PlanningImplementations();
   const auto registry = ex::Registry::Create(entries);

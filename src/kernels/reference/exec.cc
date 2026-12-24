@@ -35,6 +35,7 @@
 #include "ir/op.h"
 #include "ir/verify.h"
 #include "kernels/reference/decode.h"
+#include "kernels/reference/index_fp4.h"
 
 namespace llmp::kernels::reference {
 
@@ -67,6 +68,13 @@ using ir::TensorDesc;
 using ir::TensorId;
 using Ne = std::array<std::uint64_t, format::kMaxDims>;
 using Vec = std::vector<double>;
+void RoundIndexFp4(Vec& v) {
+  for (std::size_t i = 0; i < v.size(); i += 32) {
+    const auto packed = IndexFp4Block::Pack(std::span(v).subspan(i).first<32>());
+    for (std::size_t j = 0; j < 32; ++j) v[i + j] = packed.Value(j);
+  }
+}
+double IndexBf16(double x) { return Bf16ToF32(F32ToBf16(static_cast<float>(x))); }
 
 std::unexpected<ExecFailure> Fail(ExecError e, std::string detail, std::uint32_t node = 0) {
   return std::unexpected(ExecFailure{.error = e, .node = node, .detail = std::move(detail)});
@@ -1328,8 +1336,14 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const Ne& wn = ne(2);
       Vec result(Count(out_ne()), -std::numeric_limits<double>::infinity());
       // Independent wider formula, not the graph decomposition or a model of
-      // one device's MMA schedule. Half rounding is an explicit input rule.
-      for (double& value : q) value = F16ToF32(F32ToF16(static_cast<float>(value)));
+      // one device's MMA schedule. Operand rounding is explicit.
+      const bool fp4 = node.Params<ir::RoundedIndexScoreParams>().query == ir::QueryRounding::kFp4;
+      if (fp4) {
+        RoundIndexFp4(q);
+        RoundIndexFp4(*k_loaded);
+        for (auto& weight : *w_loaded) weight = IndexBf16(weight);
+      } else
+        for (double& value : q) value = F16ToF32(F32ToF16(static_cast<float>(value)));
       for (std::uint64_t row = 0; row < qn[2]; ++row) {
         const auto visible = static_cast<std::uint64_t>(
             std::clamp((*counts)[row], std::int64_t{0}, static_cast<std::int64_t>(kn[2])));
@@ -1341,7 +1355,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               dot += q[Ix(qn, channel, head, row, 0)] * k[Ix(kn, channel, 0, cell, 0)];
             score += (dot > 0 ? dot : 0.0) * w[Ix(wn, head, row, 0, 0)];
           }
-          result[(row * kn[2]) + cell] = score;
+          result[(row * kn[2]) + cell] = fp4 ? IndexBf16(score) : score;
         }
       }
       return Store(out, result);
@@ -1400,6 +1414,12 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       LLMP_LOAD(q, node.src[0]);
       LLMP_LOAD(k, node.src[1]);
       LLMP_LOAD(w, node.src[2]);
+      const bool fp4 = node.Params<ir::RoundedIndexScoreParams>().query == ir::QueryRounding::kFp4;
+      if (fp4) {
+        RoundIndexFp4(*q_loaded);
+        RoundIndexFp4(*k_loaded);
+        for (auto& weight : *w_loaded) weight = IndexBf16(weight);
+      }
       Vec mask;
       if (has(3)) {
         LLMP_LOAD(m, node.src[3]);
@@ -1423,9 +1443,10 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               score += (dot > 0.0 ? dot : 0.0) * w[Ix(wn, h, t, 0, s)];  // NaN to 0, as relu
             }
             if (!mask.empty()) {
-              score += mask[Ix(mn, c, t, 0, s % mn[3])];
+              const auto bias = mask[Ix(mn, c, t, 0, s % mn[3])];
+              score = fp4 && bias == -std::numeric_limits<double>::infinity() ? bias : score + bias;
             }
-            r[Ix(on, c, t, 0, s)] = score;
+            r[Ix(on, c, t, 0, s)] = fp4 ? IndexBf16(score) : score;
           }
         }
       }

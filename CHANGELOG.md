@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Added experimental per-alias `indexer_precision = "fp4"` for sparse index
+scoring. The default remains `"f16"`.
+
 Added import mappings for GLM-5.3 Flash NextN and vision, DeepSeek-V4.1
 EXL3 vision, the DeepSeek 1214 GGUF backbone, projector and DSpark drafter,
 and parsing for the 1214 DSML tool template.

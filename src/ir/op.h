@@ -122,6 +122,9 @@
 //       I32 or I64): the output is a view of cache with src's rows stored
 //       at rows idx[r, j % I1, k % I2] of matrix (j, k), in cache's encoding
 //       (ggml_set_rows).
+//   Both index scores use RoundedIndexScoreParams. The FP4 mode quantizes
+//   Q/K in groups of 32, rounds head weights and final scores to BF16,
+//   and preserves masked -Inf. The following describes the default mode.
 //   kIndexScore (q [D, H, T, S], k [D, 1, C, S], w [H, T, 1, S], mask? [C,
 //       T, 1, M3]): [C, T, 1, S] = Σ_h w[h, t] · max(q_h · k_c, 0) + mask
 //       (ggml_lightning_indexer, DeepSeek V4's lightning indexer).
@@ -438,7 +441,9 @@ std::string OpKeyName(OpKey key);
 // The largest parameter block: BlockPoolParams (8 + RopeParams).
 inline constexpr std::size_t kMaxParamBytes = 80;
 
-enum class QueryRounding : std::uint8_t { kF16 };
+// Shared by both index scores. FP4 rounds both operands in groups of 32
+// and returns BF16 logits widened exactly into the F32 selection interface.
+enum class QueryRounding : std::uint8_t { kF16, kFp4 };
 struct RoundedIndexScoreParams {
   QueryRounding query = QueryRounding::kF16;
   std::array<std::uint8_t, 3> reserved{};

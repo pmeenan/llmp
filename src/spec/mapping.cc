@@ -2895,6 +2895,8 @@ Status ValidateMapping(const Mapping& m) {
     // fp4_activation_encoding setting enables them (AGENTS.md rule 11, D-130).
     // Policy text is canonical (planner::ParsePolicy refuses any other), and
     // canonical text opens with max_decode_rows, so the choice is a later line.
+    if (p.text.contains("\nproduct fp4_indexer\n"))
+      return Refuse(where, "FP4 index scoring requires an alias opt-in");
     if (p.text.contains("\nproduct fp4_activations\n")) {
       return Refuse(where, "a policy enabling the lossy FP4 activations");
     }

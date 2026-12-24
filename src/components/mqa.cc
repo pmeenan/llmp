@@ -990,7 +990,7 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
     auto counts =
         f_.step.VisibleCells(s, cells, read, f_.step.rounded_indexer_context() / d_.ratio);
     if (!counts) return std::unexpected(counts.error());
-    auto score = filter(b_.RoundedIndexScore(q, keys, weights, *counts));
+    auto score = filter(b_.RoundedIndexScore(q, keys, weights, *counts, f_.step.index_score));
     if (!score) return std::unexpected(score.error());
     best = b_.VisibleTopK(*score, *counts, static_cast<std::uint32_t>(top));
     if (f_.publish_index_ids) {
@@ -1000,7 +1000,7 @@ std::expected<ir::TensorId, std::string> Emitter::Selection(std::size_t s, ir::T
                                   {.raw_cells = static_cast<std::uint32_t>(Desc(b_, raw).ne(0)),
                                    .cells = static_cast<std::uint32_t>(read)}));
   }
-  auto score = filter(b_.IndexScore(q, keys, weights, mask));
+  auto score = filter(b_.IndexScore(q, keys, weights, mask, f_.step.index_score));
   if (!score) return std::unexpected(score.error());
   best = b_.Cont(b_.TopK(*score, static_cast<std::uint32_t>(top)));
   if (f_.publish_index_ids) {

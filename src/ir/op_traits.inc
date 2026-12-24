@@ -85,8 +85,9 @@ LLMP_PRIMITIVE(kCacheStore, "cache_store", 0, 3, 3, InferCacheStore, ValidateNon
                kCacheStore, false, NoDecomposition, kDirect, 1, -1, -1)
 
 // sparse attention's cell scores
-LLMP_PRIMITIVE(kIndexScore, "index_score", 0, 3, 4, InferIndexScore, ValidateNone, kFixed, kCustom,
-               true, DecomposePrimitiveIndexScore, kDirect, 0, -1, -1)
+LLMP_PRIMITIVE(kIndexScore, "index_score", sizeof(RoundedIndexScoreParams), 3, 4, InferIndexScore,
+               ValidateNone, kFixed, kCustom, true, DecomposePrimitiveIndexScore, kDirect, 0, -1,
+               -1)
 
 // compressed KV pooling
 LLMP_PRIMITIVE(kPool, "pool", sizeof(PoolParams), 1, 2, InferPool, ValidateNone, kFixed, kCustom,

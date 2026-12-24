@@ -672,15 +672,15 @@ TEST(ComponentsDsv4Test, Csa2NoApeMatchesReferenceAndRefusesCrossLayerConsumer) 
   auto ref = consumer->def->reference(io);
   EXPECT_FALSE(ref.has_value());
 
-  // Candidate pre-filter must refuse loudly (never silently ignore) when
-  // compressed_read exceeds candidate_topk_blocks * candidate_block_size.
+  // Once the candidate filter is active, its source must publish the
+  // selected blocks for later layers. This standalone call has no publisher.
   auto cand_limited = MakeInstance(
       Mqa("ring", 2,
           {P("overlap", B(false)), P("indexer", B(true)), P("indexer_heads", I(kIndexHeads)),
            P("index_dim", I(kIndexDim)), P("top_k", I(3)), P("q_post_norm", B(false)),
            P("indexer_hadamard", B(false)), P("no_ape", B(true)), P("kv_source_layer", I(2)),
-           P("index_source_layer", I(2)), P("candidate_topk_blocks", I(1)),
-           P("candidate_block_size", I(2))}),
+           P("index_source_layer", I(2)), P("candidate_source_layer", I(2)),
+           P("candidate_topk_blocks", I(1)), P("candidate_block_size", I(2))}),
       kFacts, Site::kLayer, 2, 1);
   ASSERT_TRUE(cand_limited.has_value()) << cand_limited.error();
   RefIO cand_io;
@@ -702,7 +702,7 @@ TEST(ComponentsDsv4Test, Csa2NoApeMatchesReferenceAndRefusesCrossLayerConsumer) 
   const auto cand_ref = cand_limited->def->reference(cand_io);
   EXPECT_FALSE(cand_ref.has_value());
   if (!cand_ref.has_value()) {
-    EXPECT_NE(cand_ref.error().find("candidate pre-filter"), std::string::npos);
+    EXPECT_NE(cand_ref.error().find("missing CSA2 candidate publisher"), std::string::npos);
   }
 }
 
@@ -1435,6 +1435,22 @@ TEST(ComponentsDsv4Test, RoundedIndexerUsesCompletedCountsAndOneFullSelectedMask
     return std::ranges::count_if(graph.nodes(),
                                  [op](const auto& n) { return n.key == ir::Primitive(op); });
   };
+  for (bool use_counts : {false, true}) {
+    const auto op = use_counts ? ir::Op::kRoundedIndexScore : ir::Op::kIndexScore;
+    const auto& baseline = use_counts ? rounded->graph : ordinary->graph;
+    auto low =
+        BuildStep(*spec, 0, shape, bindings,
+                  {.indexer_precision = ir::QueryRounding::kFp4, .rounded_indexer = use_counts});
+    ASSERT_TRUE(low) << low.error();
+    EXPECT_NE(low->graph.Digest(), baseline.Digest());
+    ASSERT_EQ(count(low->graph, op), 1);
+    for (const auto& node : low->graph.nodes())
+      if (node.key == ir::Primitive(op))
+        EXPECT_EQ(node.Params<ir::RoundedIndexScoreParams>().query, ir::QueryRounding::kFp4);
+    for (const auto& node : baseline.nodes())
+      if (node.key == ir::Primitive(op))
+        EXPECT_EQ(node.Params<ir::RoundedIndexScoreParams>().query, ir::QueryRounding::kF16);
+  }
   EXPECT_EQ(count(ordinary->graph, ir::Op::kIndexScore), 1);
   EXPECT_EQ(count(ordinary->graph, ir::Op::kRoundedIndexScore), 0);
   EXPECT_EQ(count(rounded->graph, ir::Op::kIndexScore), 0);

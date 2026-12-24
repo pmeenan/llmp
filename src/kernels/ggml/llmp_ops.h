@@ -191,6 +191,7 @@ enum class LlmpOp : std::uint8_t {
   kGdpRecurrenceF32,
   kSelect,
   kBf16Siblings,
+  kFp4IndexScore,
   kRoundedIndexScore,
   kSpatialChannelNorm,
   kGroupNorm,
@@ -245,6 +246,12 @@ enum class LlmpOp : std::uint8_t {
 };
 
 class LaunchContext;
+
+// One decoded key per CTA within CUDA's non-opt-in shared memory limit.
+inline constexpr int kFp4IndexMaxChannels = 48 * 1024 / sizeof(float);
+ggml_tensor* Fp4IndexScore(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*, ggml_tensor*);
+std::expected<void, KernelFailure> CheckFp4IndexScore(const ggml_tensor*);
+std::expected<void, KernelFailure> RunFp4IndexScore(LaunchContext&, ggml_tensor*);
 
 // Explicit rounded-query score with the original Lid native producer.
 // Q F32[128,64,T], K F16[128,1,C], W F32[64,T], counts I32[T].
