@@ -74,6 +74,10 @@ class FakeDeviceExecution final : public DeviceExecution {
   // fake's streams; or, while that stream records, appends it to the
   // recording. Refused (kInvalid) if no live fake stream has that handle.
   static std::expected<void, Failure> Launch(NativeStream stream, HostWork work);
+  // Retry under the execution lock until ready. The predicate must never
+  // block or re-enter execution. Predicate steps cannot be recorded.
+  using Predicate = std::move_only_function<bool()>;
+  static std::expected<void, Failure> LaunchWhen(NativeStream stream, Predicate ready);
   // From here until EndRecording, what is queued on the stream (Launch,
   // Copy, Zero) is recorded instead of run; Wait and Record are refused
   // meanwhile. Refused if it is already recording.
@@ -129,12 +133,20 @@ class FakeDeviceExecution final : public DeviceExecution {
 
  private:
   struct Queued {
-    enum class Kind : std::uint8_t { kCopy, kZero, kWait, kFence, kHost } kind = Kind::kCopy;
+    enum class Kind : std::uint8_t {
+      kCopy,
+      kZero,
+      kWait,
+      kFence,
+      kHost,
+      kPredicate
+    } kind = Kind::kCopy;
     std::uint64_t destination = 0;
     std::uint64_t source = 0;
     Bytes size;
     FenceId fence;
     HostWork work;  // kHost
+    Predicate ready = {};
   };
   struct Stream {
     StreamPriority priority = StreamPriority::kDefault;

@@ -2933,3 +2933,11 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(kernel_autotune_gpu_test DISCRETE ALL
                    TIMING "KernelAutotuneGpuTest.RealStreamEventTimingPicksFasterFillWithinBudget")
 endif()
+
+add_executable(collective_schedule_test collective_schedule_test.cc)
+target_link_libraries(collective_schedule_test PRIVATE llmp_collective)
+llmp_gtest(collective_schedule_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(fake_collective_test fake_collective_test.cc)
+target_link_libraries(fake_collective_test PRIVATE llmp_fake_providers)
+llmp_gtest(fake_collective_test TEST_PREFIX unit. PROPERTIES LABELS unit)

@@ -56,6 +56,24 @@ class Check(unittest.TestCase):
             path.write_text(text)
         return boundaries.check(self.root, sorted(files))[1]
 
+    def test_rdma_only_in_its_provider(self):
+        verbs = '#include <infiniband/verbs.h>\nibv_qp* qp; ibv_post_send(qp);\n'
+        self.assertEqual(self.check({"src/providers/rdma/link.cc": verbs}), [])
+        for path in ("engine/a.cc", "planner/b.h", "providers/cuda/c.cuh", "providers/collective.h"):
+            problems = self.check({"src/" + path: verbs})
+            self.assertEqual(len(problems), 3, problems)
+            for problem, word in zip(problems, ("infiniband/verbs.h", "ibv_qp", "ibv_post_send")):
+                self.assertIn(word, problem)
+
+    def test_rdma_paths_symbols_and_libraries(self):
+        for snippet in ('#include </usr/include/infiniband/verbs.h>', '#include <rdma/verbs.h>',
+                        '#include "providers/rdma/link.h"', 'IBV_SEND_SIGNALED', 'mlx5dv_context',
+                        'rdma_connect(id)', 'dlopen("libibverbs.so.1", flags)',
+                        '::dlopen ( "/usr/lib/librdmacm.so", flags)'):
+            with self.subTest(snippet=snippet):
+                self.assertEqual(self.check({"src/providers/rdma/link.cc": snippet}), [])
+                self.assertEqual(len(self.check({"src/engine/link.cc": snippet})), 1)
+
     def test_linux_code_belongs_to_the_platform_and_the_linux_providers(self):
         linux = ('#include <sys/epoll.h>\n#include <linux/fs.h>\n'
                  'int f() { return ::epoll_create1(EPOLL_CLOEXEC) + O_DIRECT + ::getrandom(0, 0, 0); }\n'

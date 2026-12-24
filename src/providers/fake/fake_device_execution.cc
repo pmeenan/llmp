@@ -137,6 +137,25 @@ std::expected<void, Failure> FakeDeviceExecution::Launch(NativeStream stream, Ho
   return owner->execution->Enqueue(owner->stream, std::move(work));
 }
 
+std::expected<void, Failure> FakeDeviceExecution::LaunchWhen(NativeStream stream, Predicate ready) {
+  const auto owner = OwnerOf(stream);
+  if (!owner || !ready) {
+    return Invalid("invalid predicate or fake stream");
+  }
+  auto& execution = *owner->execution;
+  const std::scoped_lock lock(execution.mutex_);
+  Stream* found = execution.streams_.Find(owner->stream);
+  if (!found || found->recording) {
+    return Invalid("predicate requires a live, non-recording stream");
+  }
+  found->unfenced = true;
+  Queued step{};
+  step.kind = Queued::Kind::kPredicate;
+  step.ready = std::move(ready);
+  found->steps.push_back(std::move(step));
+  return {};
+}
+
 std::expected<void, Failure> FakeDeviceExecution::BeginRecording(NativeStream stream) {
   const auto owner = OwnerOf(stream);
   if (!owner) {
@@ -389,6 +408,11 @@ bool FakeDeviceExecution::StepLocked(StreamId stream) {
     }
     case Queued::Kind::kFence:
       fences_.Find(step.fence)->complete = true;
+      break;
+    case Queued::Kind::kPredicate:
+      if (!step.ready()) {
+        return false;
+      }
       break;
     case Queued::Kind::kHost:
       step.work();

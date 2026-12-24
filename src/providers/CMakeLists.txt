@@ -30,11 +30,15 @@ add_library(llmp_storage STATIC uring_storage.cc direct_reader.cc)
 target_include_directories(llmp_storage PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_storage PUBLIC llmp_base llmp_platform PRIVATE llmp_warnings)
 
+add_library(llmp_collective STATIC collective_schedule.cc)
+target_include_directories(llmp_collective PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(llmp_collective PUBLIC llmp_base PRIVATE llmp_warnings)
+
 # The deterministic fakes every build has (fake/).
 add_library(llmp_fake_providers STATIC fake/fake_device_memory.cc fake/fake_device_execution.cc
-                                           fake/fake_storage.cc)
+                                           fake/fake_storage.cc fake/fake_collective.cc)
 target_include_directories(llmp_fake_providers PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_fake_providers PUBLIC llmp_device_memory llmp_storage
+target_link_libraries(llmp_fake_providers PUBLIC llmp_device_memory llmp_storage llmp_collective
                       PRIVATE llmp_platform llmp_warnings)
 
 # The device runtime over the fakes (fake/fake_device_runtime.h), in every

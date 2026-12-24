@@ -14,6 +14,7 @@ check fails when:
   getrandom, accept4, SOCK_CLOEXEC and the other Linux-only spellings in
   LINUX_WORDS, raw system calls, a path under /proc or /sys, or an include
   of the io_uring ring or its provider;
+- RDMA includes, symbols or dynamic library loads appear outside src/providers/rdma/;
 - CUDA appears outside src/providers/cuda/, the kernel sources, their
   shared device code (src/kernels/device/) and the composition root
   (src/kernels/compose/) (CUDA_HOMES; never in src/kernels/common/):
@@ -69,6 +70,7 @@ SCOPE = "src/"
 
 LINUX = "linux"
 CUDA = "cuda"
+RDMA = "rdma"
 KERNEL = "kernel"
 SOURCE = "source"
 USED_CONSTANT = "used-constant"
@@ -889,6 +891,8 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
             continue
         if LINUX_HEADERS.search(header) or header in LINUX_INCLUDES:
             add(LINUX, offset, f"includes {header}, which is Linux-specific")
+        if "infiniband/" in header or "rdma/" in header:
+            add(RDMA, offset, f"includes {header}, which belongs in providers/rdma/")
         if CUDA_HEADERS.search(header) or header.startswith(CUDA_INCLUDES):
             add(CUDA, offset, f"includes {header}, which is CUDA's")
         if KERNEL_HEADERS.search(header):
@@ -900,6 +904,12 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
         add(LINUX, m.start(), f"uses {m.group(0)}, which is Linux-specific")
     for m in LINUX_PATHS.finditer(strings):
         add(LINUX, m.start(), f"names /{m.group(2)}/, which is Linux's")
+    for m in re.finditer(r"\b(?:ibv_|IBV_|mlx5dv_|rdma_)\w+", code):
+        add(RDMA, m.start(), f"uses {m.group(0)}, which belongs in providers/rdma/")
+    for m in re.finditer(r"\bdlopen\s*\(", code):
+        library = re.match(r'\s*"[^"]*?(libibverbs|librdmacm)[^"]*"', plain[m.end():])
+        if library:
+            add(RDMA, m.start(), f"loads {library[1]}, which belongs in providers/rdma/")
     for m in CUDA_WORDS.finditer(code):
         add(CUDA, m.start(), f"uses {m.group(0).rstrip('( ')}, which is CUDA's")
     strict = name.startswith(STRICT_HOMES)
@@ -1111,6 +1121,8 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
 def home(rule: str, name: str) -> bool:
     if rule in (FAMILY, DIMENSION, ARCH_GATING):
         return False
+    if rule == RDMA:
+        return name.startswith("src/providers/rdma/")
     if rule == KERNEL:
         return name.startswith(KERNEL_HOMES)
     if rule == SOURCE:
