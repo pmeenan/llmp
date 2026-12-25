@@ -195,6 +195,10 @@ class VerifyWidthSelector {
     return std::min(4U, MoeBlockCap(width, band));
   }
 
+  // Share 16 verify rows, including anchors, only during adaptive startup.
+  std::uint32_t JoinedDepth(std::uint32_t depth, std::size_t owners,
+                            std::size_t band) const noexcept;
+
   LinearCost CostModel(std::uint32_t wave_width, std::size_t context_band) const noexcept;
 
   double VerifyCost(std::uint32_t width, std::uint32_t wave_width,

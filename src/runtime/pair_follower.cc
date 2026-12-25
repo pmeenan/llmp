@@ -99,12 +99,14 @@ bool Follower::Handle(const Message& m) {
     phase_ = p->phase_id;
     auto record = DecodeRecord(p->step_record_bytes);
     if (!record || !ValidRecord(*p, *record))
-      return link_->Send(PhaseVote{phase_, false, "invalid record"}, End());
+      return hooks_.CancelVote() && link_->Send(PhaseVote{phase_, false, "invalid record"}, End());
     auto vote = hooks_.Vote(*p, *record);
     if (vote.phase_id != phase_) return false;
     if (vote.ok) {
       begin_ = *p;
       record_ = std::move(record);
+    } else if (!hooks_.CancelVote()) {
+      return false;
     }
     return link_->Send(vote, End());
   }

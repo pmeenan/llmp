@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
 #include <utility>
 #include <vector>
@@ -45,7 +46,7 @@ class Runtime final : public SelectedLaunch {
       : SelectedLaunch(source, stream) {}
   bool faulted() const override { return failed; }
   bool capturable() const override { return true; }
-  bool failed = false;
+  std::atomic<bool> failed{false};
 };
 class Bound final : public BoundSelectedCall {
  public:

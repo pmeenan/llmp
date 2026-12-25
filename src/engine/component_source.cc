@@ -11,6 +11,7 @@
 
 #include "base/check.h"
 #include "engine/graph_plan.h"
+#include "engine/paged_node.h"
 #include "format/tensor_format.h"
 #include "ir/graph.h"
 #include "ir/infer.h"
@@ -109,7 +110,9 @@ Status SharedCompilerAllowance::Reserve(catalog::Catalog& catalog, catalog::Doma
 }
 std::expected<SharedCompilerAllowance::Use, std::string> SharedCompilerAllowance::Acquire(
     std::uint64_t bytes) {
-  if (thread_ != std::this_thread::get_id())
+  // DirectStep never compiles while its joined worker owns the inference
+  // cache. Admission remains driver-only and Use still dies on its creator.
+  if (thread_ != std::this_thread::get_id() && thread_ != PagedNode::compiler_driver_)
     return std::unexpected("compiler use belongs to its serving driver");
   if (bytes == 0 || !owner_ || !owner_->Charge(bytes))
     return std::unexpected("compiler construction exceeds its shared payment");

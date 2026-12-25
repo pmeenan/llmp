@@ -3416,7 +3416,11 @@ void StepTransaction::Queue(Frame& frame) {
         }
         return sc::JobResult::kQueued;
       },
-      "a model step", runner_.stream_, active_meanwhile, &job_report);
+      "a model step", runner_.stream_, active_meanwhile, &job_report,
+      // Only pure host lowering can run alongside submission. Cache insertion,
+      // retirement and row prefetch still need the normal post-launch hook.
+      frame.funded && shape.phase == pl::Phase::kPrefill && !has_pending_cache_insert &&
+          !has_retired_graphs && runner_.row_tables_.empty());
   if (has_pending_cache_insert) {
     if (posted && failure.empty()) {
       drain_ple_cache_inserts();
@@ -3756,11 +3760,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
         const TapRows held = runner_.HeldTapRows(seg.slot, stage);
         const bool seg_verify = verify || seg.origin_phase == pl::Phase::kVerify;
         runner_.previous_tap_rows_[at] = seg_verify ? held : TapRows{};
-        runner_.tap_rows_[at] = {.first = seg.past,
-                                 .count = seg.rows,
-                                 .preceding = std::uint64_t{held.first} + held.count == seg.past
-                                                  ? std::min(held.count, tap->contract.row_carry)
-                                                  : 0};
+        runner_.tap_rows_[at] = {
+            .first = seg.past,
+            .count = seg.rows,
+            .preceding = shape.phase != pl::Phase::kDecode &&
+                                 std::uint64_t{held.first} + held.count == seg.past
+                             ? std::min(held.count, tap->contract.row_carry)
+                             : 0};
       }
     }
   }

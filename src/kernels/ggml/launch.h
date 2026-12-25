@@ -342,7 +342,9 @@ class LaunchContext {
   std::uint32_t active_ = 0;
   std::uint64_t lane_scratch_ = 0;
   void* stream_event_ = nullptr;  // cudaEvent_t: the stream's, for LaneWait
-  bool faulted_ = false;
+  // Declaration::Ready can check this during lookahead lowering while
+  // the driver submits the current program.
+  std::atomic<bool> faulted_{false};
   bool capturing_ = false;
   std::int64_t capture_started_ = 0;  // steady_clock ticks, while capturing
   std::uint64_t lane_delay_cycles_ = 0;

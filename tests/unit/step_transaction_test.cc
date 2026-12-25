@@ -7,9 +7,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +31,38 @@ namespace {
 namespace en = llmp::engine;
 namespace sc = llmp::scheduler;
 namespace pr = llmp::providers;
+
+TEST(StepTransactionTest, LookaheadLowersOnWorkerWhileDriverSubmits) {
+  en::PagedNode node({.compute_streams = 1, .slots = 1, .slot_bytes = en::kPagedExtent});
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 16 * en::kPagedExtent)));
+  node.Run();
+  ASSERT_TRUE(node.BeginRequest(0, {}, "lookahead"));
+  const auto driver = std::this_thread::get_id();
+  std::thread::id compiler, submitter;
+  std::promise<void> lowering;
+  auto started = lowering.get_future();
+  const auto posted = node.Job(
+      {},
+      [&](pr::NativeStream) {
+        submitter = std::this_thread::get_id();
+        EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        return sc::JobResult::kQueued;
+      },
+      "prefill", 0,
+      [&] {
+        compiler = std::this_thread::get_id();
+        lowering.set_value();
+      },
+      nullptr, true);
+  EXPECT_TRUE(posted);
+  EXPECT_EQ(submitter, driver);
+  EXPECT_NE(compiler, driver);
+  EXPECT_NE(compiler, std::thread::id{});
+  ASSERT_TRUE(node.EndRequest(0));
+  ASSERT_TRUE(node.TearDown({}));
+}
 
 TEST(StepTransactionTest, JobRetirementIsIndependentOfCallbackSuccessOnEveryDispatchPath) {
   for (const bool direct : {false, true}) {
@@ -844,7 +878,9 @@ TEST(StepTransactionTest, AStepHookRunsAnotherStreamsStepsBeforeTheWait) {
       const en::PagedNode::ScopedStepOverlap own(node, [&] { order.emplace_back("nested hook"); });
       EXPECT_TRUE(node.Job({}, job(second.data(), 2, "second"), "the second step", 1));
       order.emplace_back("second done");
-      EXPECT_TRUE(node.Job({}, job(second.data(), 3, "second again"), "the second step", 1));
+      // The outer hook is still active even though the inner hook was consumed.
+      EXPECT_TRUE(node.Job(
+          {}, job(second.data(), 3, "second again"), "nested prefill", 1, [] {}, nullptr, true));
     });
     EXPECT_TRUE(node.Job({}, job(first.data(), 1, "first"), "the first step", 0));
     order.emplace_back("first done");

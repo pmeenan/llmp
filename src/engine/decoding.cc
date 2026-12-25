@@ -731,6 +731,8 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
     max_allowed = std::max(max_allowed, depth);
   }
   if (profiles.empty()) return false;
+  max_allowed = verify_width_.JoinedDepth(max_allowed, live_units,
+                                          execution::VerifyWidthSelector::ContextBand(max_past));
   if (spec.shape == DrafterSpec::Shape::kBlock) {
     max_allowed =
         BlockWaveDepthCap(mode_, verify_width_, max_allowed, static_cast<std::uint32_t>(live_units),
@@ -1344,6 +1346,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (u.live) wave_max_past = std::max(wave_max_past, u.positions);
   }
   const std::size_t wave_band = execution::VerifyWidthSelector::ContextBand(wave_max_past);
+  if (drafters == 1 && mode_.drafters[0].adaptive_verify && live_units > 1) {
+    for (Unit& u : units) {
+      if (!u.live) continue;
+      u.depth[0] = verify_width_.JoinedDepth(u.depth[0], live_units, wave_band);
+      if (u.full_depth) u.full_depth = u.depth[0];
+    }
+  }
   const bool has_block = std::ranges::any_of(
       mode_.drafters, [](const DrafterSpec& d) { return d.shape == DrafterSpec::Shape::kBlock; });
   // A split still verifies all owners. Bound both graph shapes when pricing

@@ -364,7 +364,8 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     return life->server->SelectRequestBranches(*model, std::span(branches).first(profile().slots));
   }
 
-  rt::Status Start() {
+  rt::Status Start(std::uint32_t chunk = 4096) {
+    if (chunk != 4096) life->config.models.front().overrides["prefill_chunk"] = std::int64_t{chunk};
     life->roles.installed = life->native_store;
     life->config.models.front().artifact = life->native_id;
     life->server =
@@ -375,7 +376,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
       return std::unexpected("published artifact did not use the common Llm");
     if (model->logit_width() != profile().vocab ||
         model->choice_vocabulary() != profile().choices ||
-        model->settings().prefill_chunk.value != 4096U ||
+        model->settings().prefill_chunk.value != chunk ||
         model->settings().context.value != static_cast<std::uint64_t>(Context()) ||
         model->settings().max_slots.value != profile().slots)
       return std::unexpected("published artifact did not receive kDefaultServingRecipe settings");
@@ -676,6 +677,31 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     return {};
   }
 };
+
+class DenseLookaheadGpu : public DenseDecoderServingGpu {};
+TEST_P(DenseLookaheadGpu, MultiChunkPrefillLowersDuringDriverSubmission) {
+  const auto started = Start(128);
+  ASSERT_TRUE(started) << started.error();
+  auto& node = life->server->node();
+  const auto before = node.submission_lookaheads();
+  const auto built = Engine().runner().lookahead_stats().built;
+  const auto prompt = Tokens(0, 301);
+  auto begun = Branch(0).BeginPrompt(prompt);
+  ASSERT_TRUE(begun) << begun.error();
+  auto& session = life->sessions[0];
+  session = std::move(*begun);
+  while (!session->done()) {
+    const auto run = session->Advance();
+    ASSERT_TRUE(run) << run.error();
+  }
+  EXPECT_EQ(Engine().runner().slots().positions(0), prompt.size());
+  EXPECT_TRUE(Finite(session->last(), profile().vocab));
+  EXPECT_GT(node.submission_lookaheads(), before);
+  EXPECT_GT(Engine().runner().lookahead_stats().built, built);
+  EXPECT_TRUE(FinishSessions());
+}
+INSTANTIATE_TEST_SUITE_P(Formats, DenseLookaheadGpu, ::testing::Values(5U),
+                         [](const auto& info) { return kProfiles[info.param].name; });
 
 class DensePromptPublicationGpu : public DenseDecoderServingGpu {};
 TEST_P(DensePromptPublicationGpu, PromptDeviceTokenPreservesStateAndContinuation) {

@@ -429,6 +429,19 @@ TEST(PrefillLookaheadGroupTest, OrderedCacheTransferProtectsTheFirstFromTheSecon
   EXPECT_EQ(ledger.charged, 0U);
 }
 
+TEST(PlanCacheTest, DetectsColdReplacementAtConstantSize) {
+  Ledger ledger;
+  Cache cache(&ledger.account);
+  cache.Add(1, Plan(1), 100);
+  const auto mark = cache.installations();
+  ASSERT_NE(cache.Find(1), nullptr);
+  EXPECT_EQ(cache.installations(), mark);
+  cache.Clear();
+  cache.Add(2, Plan(2), 100);
+  EXPECT_EQ(cache.size(), 1U);
+  EXPECT_GT(cache.installations(), mark);
+}
+
 TEST(PlanCacheTest, KeepsEveryShapeAndChargesWhatEachHolds) {
   Ledger ledger;
   Cache cache(&ledger.account);

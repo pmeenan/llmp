@@ -60,6 +60,7 @@
 #include <vector>
 
 #include "config/node_config.h"
+#include "engine/run_stats.h"
 #include "execution/adaptive_wave_mode.h"
 #include "runtime/model_settings.h"
 
@@ -259,6 +260,15 @@ class CalibrationSamples {
   bool fresh_ = false;  // a sample since the last Take
   bool held_ = false;   // Hold
 };
+
+// Compare before and after a wave. Only steady execution belongs in cost
+// samples, including probes at shapes whose graphs may have been reclaimed.
+using WaveCostMark = std::array<std::uint64_t, 6>;
+inline WaveCostMark MarkWaveCost(const engine::GraphStats& stats, bool graphs,
+                                 std::uint64_t installations, std::uint64_t overlap) {
+  return {stats.captured, stats.refused, stats.recordings, graphs ? stats.eager : 0U,
+          installations,  overlap};
+}
 
 // Any speculative model's bounded first-use wave-cost measurement (widths 1
 // to 8; the speed policy's costs, execution/adaptive_wave_mode.h). Keep the

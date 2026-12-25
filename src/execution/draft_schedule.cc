@@ -246,6 +246,20 @@ std::size_t VerifyWidthSelector::ContextBand(std::uint32_t past_positions) noexc
   return 3U;
 }
 
+std::uint32_t VerifyWidthSelector::JoinedDepth(std::uint32_t depth, std::size_t owners,
+                                               std::size_t band) const noexcept {
+  if (owners < 2 || full_block()) return depth;
+  if (owners > 8) return 0;  // No room for one proposal per anchor.
+  const auto wave = static_cast<std::uint32_t>(owners);
+  if (CostModel(wave, band).calibrated) return depth;
+  // Even a single narrow width can finish startup. Waiting for the OLS
+  // fit here would prevent wider probes from ever collecting its samples.
+  const auto& cell = costs_[WaveIndex(wave)][std::min(band, kContextBands - 1)];
+  std::uint64_t samples = 0;
+  for (const auto& timing : cell.timings) samples += timing.count;
+  return samples >= kColdStartSteps ? depth : std::min(depth, 16U / wave - 1U);
+}
+
 VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     std::uint32_t wave_width, std::size_t context_band) const noexcept {
   const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);

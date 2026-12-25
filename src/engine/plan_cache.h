@@ -147,6 +147,7 @@ class BasicPlanCache final : public PlanCacheBase {
     entry->host_bytes = host_bytes;
     entry->nodes = nodes;
     entry->seconds = seconds;
+    ++installations_;
     entry->serial = NextPlanUse();
     entry->used = NextPlanUse();
     entry->stamp = memory::StampUse();
@@ -208,6 +209,8 @@ class BasicPlanCache final : public PlanCacheBase {
       f(*e);
     }
   }
+  // A replacement under memory pressure can leave size() unchanged.
+  std::uint64_t installations() const { return installations_; }
   std::size_t size() const override { return entries_.size(); }
   // The host bytes its plans hold, as counted at Add.
   std::uint64_t host_bytes() const override {
@@ -549,6 +552,7 @@ class BasicPlanCache final : public PlanCacheBase {
   PlanAccount* account_ = nullptr;
   std::function<bool()> before_charge_refuse_;
   const void* pinned_shared_owner_ = nullptr;
+  std::uint64_t installations_ = 0;
   std::vector<std::unique_ptr<Entry>> entries_;
   std::unordered_multimap<std::size_t, Entry*> index_;  // by the key's hash
 };

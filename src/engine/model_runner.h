@@ -173,7 +173,7 @@ class StepSource : public ShapeExecutionFacts {
     return std::vector<CommitBuffer>{};
   }
   // A program for `shape` at `addresses`. Host-only: it may run on the
-  // driver while the device runs the current step (a lookahead), so it
+  // driver or its joined worker during submission (a lookahead), so it
   // never calls the node, the launch or the device; the runner binds it
   // (StepProgram::Bind) after. A measuring build (addresses.measuring())
   // only reports what it needs. The program serves every step with an equal

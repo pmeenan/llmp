@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -781,7 +782,7 @@ class Runtime final : public SelectedLaunch {
       : SelectedLaunch(owner, stream), blas(blas) {}
   bool faulted() const override { return failed; }
   bool capturable() const override { return true; }
-  bool failed = false;
+  std::atomic<bool> failed{false};
   void* blas;  // the step program's cuBLAS handle on the stream, or null
 };
 

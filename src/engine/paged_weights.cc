@@ -18,6 +18,7 @@
 #include "artifact/layout.h"
 #include "engine/band_page.h"
 #include "engine/support.h"
+#include "platform/direct_io.h"
 
 namespace llmp::engine {
 
@@ -534,6 +535,9 @@ PagedWeights::Status PagedWeights::Register(PagedNode& node, int owner) {
                                   shard.data_offset.value() + shard.data_bytes.value())
                     : std::string()));
           }
+          // Direct reads bypass the page cache. Release clean import/validation
+          // pages once at shard open, before VMM growth competes for RAM (RE-057).
+          platform::ReleaseCachedPages(fd->get());
           return fd->release();
         });
     if (!file) {

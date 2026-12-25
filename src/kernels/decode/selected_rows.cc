@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <format>
@@ -274,7 +275,7 @@ class Runtime final : public SelectedLaunch {
   // RunRows only queues its existing kernel; IDs and part slots remain stable
   // allocations whose contents ModelRunner stages before capture or replay.
   bool capturable() const override { return true; }
-  bool failed = false;
+  std::atomic<bool> failed{false};
 };
 class BoundCall final : public BoundSelectedCall {
  public:

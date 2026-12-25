@@ -32,6 +32,9 @@
 
 namespace llmp::platform {
 
+// Best effort for cold, clean pages of a file now read through direct I/O.
+void ReleaseCachedPages(int fd);
+
 // The largest direct-I/O alignment the storage roles may require: D-056
 // aligns artifact data to 4 KiB.
 inline constexpr std::uint32_t kDirectIoAlignment = 4096;

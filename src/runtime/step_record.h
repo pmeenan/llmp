@@ -58,7 +58,8 @@ struct StepRecord {
   bool advance = true;
   std::uint64_t txn_id{};
   std::vector<std::uint32_t> feature_kind{}, feature_position{}, history_sizes{}, history_tokens{};
-  // Optional next shape. Header (alignment, flags: row invariant 1, verify 2),
+  // Up to two predictions. Each starts with alignment, flags (row invariant 1,
+  // verify 2, decode 4) and segment count,
   // followed by (slot, past, rows, outputs, read cells, flags) per owner.
   std::vector<std::uint32_t> ahead{};
   bool operator==(const StepRecord&) const = default;

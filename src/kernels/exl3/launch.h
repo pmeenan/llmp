@@ -53,6 +53,7 @@
 #ifndef LLMP_KERNELS_EXL3_LAUNCH_H_
 #define LLMP_KERNELS_EXL3_LAUNCH_H_
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -241,8 +242,8 @@ class LaunchContext {
   // a failed zeroing faults the context (it may have queued work).
   std::expected<void, KernelFailure> Initialize();
   // Threading contract (XM3c): a context is created, launched, initialized
-  // and asked about capture on one thread, its device driver's; faulted_ and
-  // needs_zero_ are plain fields that only that thread writes. Begin and
+  // and asked about capture on its device driver's thread. Only the driver
+  // writes faulted_, which lookahead lowering may read. Begin and
   // Initialize refuse on another thread, and a capture query answers no.
   bool on_owner_thread() const { return owner_thread_ == std::this_thread::get_id(); }
 
@@ -268,7 +269,7 @@ class LaunchContext {
   std::uint32_t arch_ = 0U;
   std::uint32_t features_ = 0U;
   bool fp8_prompt_moe_compiled_ = false;
-  bool faulted_ = false;
+  std::atomic<bool> faulted_{false};
   bool needs_zero_ = false;
   std::thread::id owner_thread_ = std::this_thread::get_id();
   std::map<const void*, int> coresident_;

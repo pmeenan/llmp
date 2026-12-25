@@ -297,11 +297,9 @@ class AdaptiveWaveMode {
   }
 
   // A probe wave's measured time in plain waves at its width (its seconds
-  // over a steady plain wave's), called after its Observe; only a steady
-  // short-context probe is charged, or one that planned or captured a
-  // graph at a shape known to have draft-verify graphs (a catch-up shape
-  // each probe builds); elsewhere graphs are warm-up (ProbeReady).
-  // A width's first kChargePairs pairs
+  // over a steady plain wave's), called after its Observe; charged for
+  // steady short-context probes and known-shape probes (e.g. drafter catch-up
+  // after a long plain run). A width's first kChargePairs pairs
   // with both waves charged set its probe charge, their largest: what a
   // probe costs beyond cost[width] (a drafter's catch-up over a long plain
   // run can cost a probe several waves, and grows with the run, which the
@@ -483,10 +481,7 @@ class AdaptiveWaveMode {
            std::ranges::none_of(t.known[width],
                                 [](const KnownShape& k) { return k.runs >= kWarmRuns; });
   }
-  // Whether the run's plain shape has draft-verify graphs (Shaped). A
-  // probe at a known shape that still plans or captures (a drafter's
-  // catch-up shape new to each plain run) pays that every probe: its
-  // charge, not warm-up.
+  // Whether the run's plain shape has seen draft-verify graphs (Shaped).
   bool ShapeKnown(std::uint32_t width, std::uint64_t members, bool sampling = false) const {
     if (width < 1 || width > kMaxWidth) {
       return false;

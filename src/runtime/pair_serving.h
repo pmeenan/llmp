@@ -97,6 +97,7 @@ class ServingHooks : public Hooks {
   std::optional<engine::ModelRunner::StepResult> local_result_;
   std::expected<planner::StepShape, std::string> Shape(const StepRecord&) const;
   PhaseDone ExecuteStep(const PhaseBegin&, const StepRecord&, const std::function<bool()>&);
+  PhaseVote PrepareVote(const PhaseBegin&, const Record&);
   Status CloseDecode();
   bool decode_open_ = false;
   std::string voted_schedule_;

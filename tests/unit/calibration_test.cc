@@ -933,6 +933,23 @@ TEST(Calibration, MeasuresFirstUses) {
 
 using WaveMode = llmp::execution::AdaptiveWaveMode;
 using WaveChoice = WaveMode::Mode;
+TEST(Calibration, WaveCostExcludesColdPlansAndGraphCapturesEvenAtKnownShapes) {
+  llmp::engine::GraphStats stats;
+  const auto mark = [&] { return llmp::runtime::MarkWaveCost(stats, true, 3, 0); };
+  const auto before = mark();
+  ++stats.replayed;
+  EXPECT_EQ(mark(), before);
+  EXPECT_NE(llmp::runtime::MarkWaveCost(stats, true, 4, 0), before);
+  ++stats.recordings;
+  EXPECT_NE(mark(), before);
+  const auto recorded = mark();
+  ++stats.captured;
+  EXPECT_NE(mark(), recorded);
+  const auto captured = mark();
+  ++stats.refused;
+  EXPECT_NE(mark(), captured);
+}
+
 using WaveExploration = llmp::runtime::WaveCostExploration;
 
 // The form exploration runs at its `wave`th wave when every wave is timed:

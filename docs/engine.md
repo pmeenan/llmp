@@ -145,6 +145,14 @@ joined problems).
 All LLM architectures on `ModelRunner` use the shared prefill lookahead
 lifecycle (`prefill_lookahead.h`, `prefill.h`, `step_ahead.h`), governed by
 each architecture mapping's `PolicyRule` (`prefill_lookahead`, `capture_ahead`).
+For funded prefill lookahead, the driver submits the current chunk
+while a worker lowers future plans under the prepaid compiler allowance.
+The worker joins before the step returns, including on launch failure.
+Nested overlap hooks, row-table work and graph retirement retain their
+usual submission order. Installation waits for successful completion.
+Paired prefill sends up to two target predictions, including the first
+decode or verify when available. Each rank validates the predictions and
+votes on the actual plan before execution.
 `StepRuns::CaptureAhead` records an eligible future step program without
 executing it; a prompt unit requests it only for a full next chunk (a shape
 that recurs; a remainder or a few-row tail ran once and its recording only

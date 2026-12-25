@@ -534,24 +534,26 @@ class ChunkFeatureTest : public AnchoredDrafterTest {
  protected:
   bool ChunkTap() const override { return true; }
   std::expected<en::StepReport, en::StepRefusal> Target(std::uint32_t slot, std::uint32_t rows,
-                                                        bool verify = false) {
+                                                        bool verify = false, bool decode = false) {
     const auto past = runner_->slots().positions(slot);
     std::vector<std::int32_t> tokens;
     for (std::uint32_t r = 0; r < rows; ++r)
       tokens.push_back(Truth(past + r) + 1000 * static_cast<std::int32_t>(slot));
     const std::array<en::SegmentWork, 1> work{{{.tokens = tokens}}};
-    return runner_->RunStep({.shape = {.stage = 0,
-                                       .phase = verify ? pl::Phase::kVerify : pl::Phase::kPrefill,
-                                       .segments = {{.slot = static_cast<std::uint8_t>(slot),
-                                                     .rows = rows,
-                                                     .past = past,
-                                                     .read_cells = 256,
-                                                     .outputs = rows,
-                                                     .want_head = true}},
-                                       .read_align = 256},
-                             .work = work,
-                             .advance = !verify,
-                             .ahead = {}});
+    return runner_->RunStep(
+        {.shape = {.stage = 0,
+                   .phase = verify ? pl::Phase::kVerify
+                                   : (decode ? pl::Phase::kDecode : pl::Phase::kPrefill),
+                   .segments = {{.slot = static_cast<std::uint8_t>(slot),
+                                 .rows = rows,
+                                 .past = past,
+                                 .read_cells = 256,
+                                 .outputs = rows,
+                                 .want_head = true}},
+                   .read_align = 256},
+         .work = work,
+         .advance = !verify,
+         .ahead = {}});
   }
   std::expected<en::StepReport, en::StepRefusal> Draft(std::uint32_t slot, std::uint32_t first,
                                                        std::uint32_t rows) {
@@ -583,6 +585,14 @@ class ChunkFeatureTest : public AnchoredDrafterTest {
       EXPECT_EQ(values[r].tap, Truth(first + r) + 1000 * static_cast<std::int32_t>(slot));
   }
 };
+
+TEST_F(ChunkFeatureTest, PlainDecodeSkipsPriorCarryAndKeepsTheProbeAnchor) {
+  ASSERT_TRUE(Target(0, 4));
+  ASSERT_TRUE(Target(0, 1, false, true));
+  EXPECT_EQ(runner_->OldestTapFeature(0, kAssistant), 4U);
+  EXPECT_FALSE(Draft(0, 3, 1));
+  ExpectFeatures(0, 4, 1);
+}
 
 TEST_F(ChunkFeatureTest, CatchupReadsCommittedChunkRowsAndPreviousTailAcrossAcceptAndDiscard) {
   ASSERT_TRUE(Target(0, 4));

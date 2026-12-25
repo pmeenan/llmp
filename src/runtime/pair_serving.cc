@@ -453,24 +453,31 @@ engine::ModelRunner::StepResult ServingHooks::RunStep(Conductor& root, std::uint
     }
   }
   if (shape.phase == planner::Phase::kPrefill && request.ahead.build) {
+    std::uint32_t sent = 0;
     for (const auto& next : request.ahead.shapes()) {
-      if (!next || next->stage ||
-          (next->phase != planner::Phase::kPrefill && next->phase != planner::Phase::kVerify))
+      if (sent == std::min(request.ahead.build, 2U)) break;
+      if (!next || next->stage || next->segments.empty() ||
+          (next->phase != planner::Phase::kPrefill && next->phase != planner::Phase::kVerify &&
+           next->phase != planner::Phase::kDecode))
         continue;
-      record.ahead = {next->read_align, (next->row_invariant ? 1U : 0U) |
-                                            (next->phase == planner::Phase::kVerify ? 2U : 0U)};
+      if (std::ranges::any_of(next->segments, [](const auto& s) {
+            return s.sampled || s.hidden || s.embeds || s.spans || s.packed || s.decision ||
+                   s.origin_phase.has_value();
+          }))
+        continue;
+      record.ahead.insert(
+          record.ahead.end(),
+          {next->read_align,
+           (next->row_invariant ? 1U : 0U) | (next->phase == planner::Phase::kVerify ? 2U : 0U) |
+               (next->phase == planner::Phase::kDecode ? 4U : 0U),
+           static_cast<std::uint32_t>(next->segments.size())});
       for (const auto& s : next->segments) {
-        if (s.sampled || s.hidden || s.embeds || s.spans || s.packed || s.decision ||
-            s.origin_phase) {
-          record.ahead.clear();
-          break;
-        }
         record.ahead.insert(
             record.ahead.end(),
             {s.slot, s.past, s.rows, s.outputs, s.read_cells,
              (std::uint32_t{s.group} << 2) | (s.greedy ? 2U : 0U) | (s.want_head ? 1U : 0U)});
       }
-      break;
+      ++sent;
     }
   }
   auto history = HistoryDigest(*active_->model, shape);
@@ -503,6 +510,7 @@ PhaseDone ServingHooks::ExecuteReady(const PhaseBegin& phase, const Record& reco
 PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& record,
                                     const std::function<bool()>& ready) {
   auto shape = Shape(record);
+  if (decode_open_ && !node_.InRequest(active_->model->paged().stream())) decode_open_ = false;
   if (!shape || (!rank_ && !local_request_)) return {phase.phase_id, false, 0, "lost paired step"};
   auto& model = *active_->model;
   auto& runner = model.runner();
@@ -566,19 +574,25 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
     // Only lower here. Capture and state growth require the actual phase's
     // bindings and transaction. A prediction can always be discarded.
     request.ahead = {};
-    const auto hint = std::span(record.ahead);
-    if (record.phase == planner::Phase::kPrefill && hint.size() >= 8 &&
-        (hint.size() - 2) % 6 == 0 && (hint.size() - 2) / 6 <= agreed_.agreed_slots && hint[0] &&
-        hint[0] % 256 == 0 && hint[1] <= 3) {
+    auto remaining = std::span(record.ahead);
+    std::array<std::optional<planner::StepShape>, 2> predictions;
+    std::uint32_t count = 0;
+    while (record.phase == planner::Phase::kPrefill && count < predictions.size() &&
+           remaining.size() >= 3 && remaining[0] && remaining[0] % 256 == 0 && remaining[1] <= 5 &&
+           remaining[2] && remaining[2] <= agreed_.agreed_slots &&
+           remaining[2] <= (remaining.size() - 3) / 6) {
+      const auto hint = remaining.first(3 + 6 * remaining[2]);
+      remaining = remaining.subspan(hint.size());
+      using enum planner::Phase;
       std::optional<planner::StepShape> next{planner::StepShape{
-          .phase = (hint[1] & 2U) ? planner::Phase::kVerify : planner::Phase::kPrefill,
+          .phase = (hint[1] & 4U) ? kDecode : ((hint[1] & 2U) ? kVerify : kPrefill),
           .segments = {},
           .row_invariant = (hint[1] & 1U) != 0,
           .read_align = hint[0]}};
       std::uint64_t rows = 0;
-      for (std::size_t i = 2; i < hint.size(); i += 6) {
+      for (std::size_t i = 3; i < hint.size(); i += 6) {
         rows += hint[i + 2];
-        if (hint[i] >= agreed_.agreed_slots || (i > 2 && hint[i] <= hint[i - 6]) || !hint[i + 2] ||
+        if (hint[i] >= agreed_.agreed_slots || (i > 3 && hint[i] <= hint[i - 6]) || !hint[i + 2] ||
             rows > UINT32_MAX || hint[i + 3] > hint[i + 2] ||
             std::uint64_t{hint[i + 1]} + hint[i + 2] > agreed_.agreed_kv_capacity ||
             hint[i + 4] > runner.slots().context(0) || hint[i + 5] > 1023) {
@@ -594,10 +608,12 @@ PhaseDone ServingHooks::ExecuteStep(const PhaseBegin& phase, const StepRecord& r
                                   .want_head = bool(hint[i + 5] & 1U),
                                   .greedy = bool(hint[i + 5] & 2U)});
       }
-      if (next) {
-        if (auto prediction = runner.Predict(std::span(&next, 1), 1))
-          request.ahead = std::move(*prediction);
-      }
+      if (!next) break;
+      predictions[count++] = std::move(next);
+    }
+    if (count && remaining.empty()) {
+      if (auto prediction = runner.Predict(std::span(predictions).first(count), count))
+        request.ahead = std::move(*prediction);
     }
 
     providers::PhaseControl control{.seq_base = phase.seq_base, .phase_id = phase.phase_id};
@@ -709,6 +725,7 @@ Status ServingHooks::CoordinateState(Conductor& root, std::uint64_t& sequence,
   return {};
 }
 Status ServingHooks::ExecuteState(const StateRecord& state) {
+  if (decode_open_ && !node_.InRequest(active_->model->paged().stream())) decode_open_ = false;
   auto& model = *active_->model;
   auto& runner = model.runner();
   auto& slots = runner.slots();
@@ -747,15 +764,27 @@ Status ServingHooks::ExecuteState(const StateRecord& state) {
     }
     return {};
   };
-  return rank_ ? node_.WithRequest(model.paged().stream(), model.request_closure(),
-                                   "paired verdict", run)
-               : run();
+  return rank_ && !decode_open_ ? node_.WithRequest(model.paged().stream(), model.request_closure(),
+                                                    "paired verdict", run)
+                                : run();
 }
 
 PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
+  auto vote = PrepareVote(phase, record);
+  if (!vote.ok) {
+    if (auto closed = CloseDecode(); !closed) vote.error = closed.error();
+  }
+  return vote;
+}
+
+PhaseVote ServingHooks::PrepareVote(const PhaseBegin& phase, const Record& record) {
+  if (decode_open_ && !node_.InRequest(active_->model->paged().stream())) decode_open_ = false;
   auto* step = std::get_if<StepRecord>(&record);
-  const bool decode = step && step->phase == planner::Phase::kDecode;
-  if (!decode) {
+  const auto* state = std::get_if<StateRecord>(&record);
+  using enum planner::Phase;
+  const bool persistent = step && (step->phase == kDecode || step->phase == kVerify ||
+                                   step->phase == kDraft || step->phase == kCommit);
+  if (!persistent && !(state && StateVerb(state->verb))) {
     if (auto closed = CloseDecode(); !closed) return {phase.phase_id, false, closed.error()};
   }
   if (step) {
@@ -774,7 +803,7 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
         return {phase.phase_id, false, "rank state position differs"};
     auto& model = *active_->model;
     auto prepare = [&]() -> Status {
-      if (decode) {
+      if (step->phase == kDecode || step->phase == kVerify) {
         for (const auto& s : shape->segments) {
           if (auto backed = runner.slots().ReserveStateThrough(
                   s.slot, std::max(s.past + s.rows, s.read_cells), shape->read_align);
@@ -793,7 +822,7 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
       return {};
     };
     const auto stream = model.paged().stream();
-    if (rank_ && decode && !decode_open_) {
+    if (rank_ && persistent && !decode_open_) {
       auto opened = node_.BeginRequest(stream, model.request_closure(), "paired decode");
       if (!opened) return {phase.phase_id, false, opened.error()};
       decode_open_ = true;
@@ -801,13 +830,9 @@ PhaseVote ServingHooks::Vote(const PhaseBegin& phase, const Record& record) {
     auto prepared = rank_ && !decode_open_
                         ? node_.WithRequest(stream, model.request_closure(), "paired vote", prepare)
                         : prepare();
-    if (!prepared) {
-      if (auto closed = CloseDecode(); !closed) return {phase.phase_id, false, closed.error()};
-      return {phase.phase_id, false, prepared.error()};
-    }
+    if (!prepared) return {phase.phase_id, false, prepared.error()};
     return {phase.phase_id, true, {}, {}, voted_schedule_};
   }
-  const auto* state = std::get_if<StateRecord>(&record);
   if (state && StateVerb(state->verb)) {
     if (!active_ || !collective || !collective->Health().connected || phase.seq_base != seq_base_ ||
         phase.schedule_digest != "paired state" || state->slot_ids.empty() ||

@@ -2808,14 +2808,12 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                                   std::ranges::all_of(work, [](const en::DecodeWork& w) {
                                     return w.certain.empty() && w.score.empty();
                                   });
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
+  const auto steady_mark = [this]() -> WaveCostMark {
     if (!runner_) return {};
-    const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
-            runner_->graphs() ? g.eager : 0U};
+    return MarkWaveCost(runner_->graph_stats(), runner_->graphs(), runner_->plans().installations(),
+                        OverlapMark());
   };
-  const auto plain_steady_before =
-      track_plain_bucket ? steady_mark() : std::array<std::uint64_t, 4>{};
+  const auto plain_steady_before = track_plain_bucket ? steady_mark() : WaveCostMark{};
   const auto plain_started = track_plain_bucket ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   // Overlap CPU xgrammar next-token bitmask generation with the GPU forward pass
@@ -3100,14 +3098,12 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   const bool track_verify_cost =
       (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
       !units.empty();
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
+  const auto steady_mark = [this]() -> WaveCostMark {
     if (!runner_) return {};
-    const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
-            runner_->graphs() ? g.eager : 0U};
+    return MarkWaveCost(runner_->graph_stats(), runner_->graphs(), runner_->plans().installations(),
+                        OverlapMark());
   };
-  const auto verify_steady_before =
-      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 4>{};
+  const auto verify_steady_before = track_verify_cost ? steady_mark() : WaveCostMark{};
   const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(work);
@@ -3461,16 +3457,10 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     // short context, and not a turn's first speculative wave after plain
     // ones (WaveCostExploration::Timeable).
     const auto steady = [this] {
-      const en::GraphStats& g = runner_->graph_stats();
-      return std::array<std::uint64_t, 4>{g.captured + g.refused, g.recordings + OverlapMark(),
-                                          runner_->plans().size(),
-                                          runner_->graphs() ? g.eager : 0U};
+      return MarkWaveCost(runner_->graph_stats(), runner_->graphs(),
+                          runner_->plans().installations(), OverlapMark());
     };
     const auto before = steady();
-    // Whether another model's step ran beside this wave (M6 P4c): its host
-    // time then holds that work, so no cost is charged from it, not even a
-    // known shape's probe (which the steady mark alone does not gate).
-    const std::uint64_t overlap_before = OverlapMark();
     // The plans this wave uses (Shaped): those used from here on.
     const std::uint64_t plan_mark = wave_mode_ ? en::NextPlanUse() : 0;
     const auto started = std::chrono::steady_clock::now();
@@ -3565,9 +3555,8 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       }
     } else {
       const bool probe = wave_mode_ && !last && wave_mode_->probing(width, sampled);
-      // A probe at a shape with draft-verify graphs that still planned or
-      // captured pays that each probe (a catch-up shape): its charge.
       const bool probe_known = probe && wave_mode_->ShapeKnown(width, members, sampled);
+      const auto overlap_before = OverlapMark();
       const std::uint64_t complete_before = complete_waves_;
       RunSpeculative(prepared);
       // The service's own greedy average, recorded for the next one
@@ -3591,10 +3580,8 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
         }
       }
       if (wave_mode_) wave_mode_->Shaped(width, mode, PlansUsedSince(plan_mark), members, sampled);
-      // Only a short-context, all-OK probe is charged, as plain's time is
-      // measured (a long context is not the probe's cost), and one that
-      // planned or captured a graph only at a shape known to have its
-      // graphs (otherwise warm-up, AdaptiveWaveMode::ProbeReady).
+      // Charge catch-up at known shapes even if the drafter had to plan.
+      // Only steady waves feed the cost estimate above.
       if (probe && (steady_wave || probe_known) && OverlapMark() == overlap_before &&
           width <= execution::AdaptiveWaveMode::kMaxWidth &&
           at < CalibrationSamples::kShortContext &&
@@ -4256,14 +4243,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
 
   if (!any_speculative || plain) {
     const bool track_plain_cost = plain && prompts.empty() && !generations.empty() && speculative_;
-    const auto plain_steady_mark = [this]() -> std::array<std::uint64_t, 4> {
+    const auto plain_steady_mark = [this]() -> WaveCostMark {
       if (!runner_) return {};
-      const en::GraphStats& g = runner_->graph_stats();
-      return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
-              runner_->graphs() ? g.eager : 0U};
+      return MarkWaveCost(runner_->graph_stats(), runner_->graphs(),
+                          runner_->plans().installations(), OverlapMark());
     };
-    const auto plain_steady_before =
-        track_plain_cost ? plain_steady_mark() : std::array<std::uint64_t, 4>{};
+    const auto plain_steady_before = track_plain_cost ? plain_steady_mark() : WaveCostMark{};
     const auto plain_started = track_plain_cost ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
     std::array<PreparedPrefill, kMaxBranches> storage{};
@@ -4623,14 +4608,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   const bool track_verify_cost =
       (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
       prompts.empty() && !spec_work.empty() && spec_indices.size() == generations.size();
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
+  const auto steady_mark = [this]() -> WaveCostMark {
     if (!runner_) return {};
-    const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
-            runner_->graphs() ? g.eager : 0U};
+    return MarkWaveCost(runner_->graph_stats(), runner_->graphs(), runner_->plans().installations(),
+                        OverlapMark());
   };
-  const auto verify_steady_before =
-      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 4>{};
+  const auto verify_steady_before = track_verify_cost ? steady_mark() : WaveCostMark{};
   const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);

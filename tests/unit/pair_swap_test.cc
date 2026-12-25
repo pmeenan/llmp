@@ -30,7 +30,7 @@ TEST(PairSwap, SessionLossPreservesTerminalAndErroredFrames) {
 struct Inject final : ServingHooks {
   using ServingHooks::ServingHooks;
   std::atomic<unsigned> fault{};
-  std::atomic<bool> predicted{};
+  std::atomic<bool> predicted_pair{}, predicted_decode{};
   PhaseVote Vote(const PhaseBegin& p, const Record& r) override {
     if (fault == 5 && std::holds_alternative<StepRecord>(r)) {
       fault = 0;
@@ -42,7 +42,14 @@ struct Inject final : ServingHooks {
       fault = 0;
       return {p.phase_id, false, "injected pre-Go refusal"};
     }
-    if (auto* s = std::get_if<StepRecord>(&r); s && !s->ahead.empty()) predicted = true;
+    if (auto* s = std::get_if<StepRecord>(&r); s && !s->ahead.empty()) {
+      auto hints = std::span(s->ahead);
+      while (hints.size() >= 3 && hints[2] <= (hints.size() - 3) / 6) {
+        if (hints[1] & 4U) predicted_decode = true;
+        hints = hints.subspan(3 + 6 * hints[2]);
+        if (!hints.empty()) predicted_pair = true;
+      }
+    }
     return ServingHooks::Vote(p, r);
   }
   PhaseDone Execute(const PhaseBegin& p, const Record& r) override {
@@ -184,11 +191,28 @@ void Joined(bool speculative, bool stagger = false, bool grow = false) {
   std::array<std::vector<std::int32_t>, N> prompts;
   std::array<Generation, N> outputs;
   for (unsigned i = 0; i < N; ++i)
-    prompts[i] = Prompt(grow ? 96 : 32, static_cast<std::int32_t>(i) + 3);
+    prompts[i] = Prompt(grow ? 160 : 32, static_cast<std::int32_t>(i) + 3);
   a.JoinedTurn(prompts, outputs, stagger);
   if (grow) {
     EXPECT_GT(b.llm_->runner().activation_bytes(), before);
-    EXPECT_TRUE(b.hooks->predicted);
+    EXPECT_TRUE(b.hooks->predicted_pair);
+    // PreparePrompt has no generation budget. Give a continuation session
+    // an explicit budget to exercise the first decode prediction.
+    a.Open({&a.BranchAt(0)});
+    auto continuation = a.BranchAt(0).history();
+    std::vector<std::int32_t> tokens(continuation.begin(), continuation.end());
+    tokens.push_back(outputs[0].tokens.back());
+    auto prompt = a.BranchAt(0).BeginPrompt(tokens);
+    EXPECT_TRUE(prompt);
+    if (prompt) {
+      (*prompt)->SetContinuationRows(3, false);
+      while (!(*prompt)->done()) {
+        if (!(*prompt)->Advance()) break;
+      }
+      EXPECT_TRUE((*prompt)->Finish());
+    }
+    a.Close();
+    EXPECT_TRUE(b.hooks->predicted_decode);
   }
   EXPECT_TRUE(joined.contains(speculative ? planner::Phase::kVerify : planner::Phase::kDecode));
   if (speculative) EXPECT_TRUE(joined.contains(planner::Phase::kDraft));
@@ -246,7 +270,9 @@ void JoinedVerify(bool disconnect = true) {
     for (unsigned i = 0; i < N; ++i) {
       const std::array<std::uint32_t, 1> id{i};
       const auto keep = i + 1;
+      EXPECT_TRUE(b.node_->InRequest(b.llm_->paged().stream()));
       EXPECT_TRUE(runner.ApplyState(kAccept, id, keep));
+      EXPECT_TRUE(b.node_->InRequest(b.llm_->paged().stream()));
       EXPECT_TRUE(a.llm_->RecordFollowerTokens(i, 0, std::span(proposal).first(keep)));
       EXPECT_EQ(a.BranchAt(i).history(), b.BranchAt(i).history());
       EXPECT_EQ(runner.slots().positions(i), keep);
@@ -500,6 +526,7 @@ void ExerciseVerifyFailure(bool lose_link) {
     auto refused = run(a, pl::Phase::kVerify, proposal);
     ASSERT_FALSE(refused);
     EXPECT_TRUE(refused.error().clean);
+    EXPECT_FALSE(b.node_->InRequest(b.llm_->paged().stream()));
     EXPECT_TRUE(root.pair_ready() && root.active());
     for (auto* side : {&a, &b}) EXPECT_FALSE(side->llm_->runner().slots().verify_pending(0));
     for (std::uint32_t keep = 0; !lose_link && keep <= proposal.size(); ++keep) {
@@ -507,6 +534,7 @@ void ExerciseVerifyFailure(bool lose_link) {
       auto past = runner.slots().positions(0);
       auto draft = run(a, pl::Phase::kDraft, proposal);
       ASSERT_TRUE(draft) << draft.error().what;
+      EXPECT_TRUE(b.node_->InRequest(b.llm_->paged().stream()));
       auto verify = run(a, pl::Phase::kVerify, proposal);
       ASSERT_TRUE(verify) << verify.error().what;
       for (auto* side : {&a, &b}) {

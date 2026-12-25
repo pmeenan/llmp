@@ -27,7 +27,7 @@ PagedNode::OpenRequest::~OpenRequest() {
 
 Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::string_view what,
                       std::uint32_t stream, const std::function<void()>& meanwhile,
-                      JobReport* report) {
+                      JobReport* report, bool overlap_submission) {
   if (report) *report = {};
   if (supplemental_) return Error("a supplemental operation has not proven retirement");
   if (job_active_) return Error("a device job cannot recursively dispatch another job");
@@ -49,7 +49,8 @@ Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::s
     ~ActiveJob() { active = false; }
   } active{job_active_};
   if (const auto open = requests_.find(stream); open != requests_.end()) {
-    return Step(stream, *open->second, closure, std::move(job), what, meanwhile, report);
+    return Step(stream, *open->second, closure, std::move(job), what, meanwhile, report,
+                overlap_submission);
   }
   // A fence over nothing (TearDown's) pages nothing in.
   if (auto files = closure.extents.empty() ? Status{} : SyncWeightFiles(); !files) {
@@ -1144,7 +1145,8 @@ Status PagedNode::ApplyRequestReplacement(OpenRequest& open, catalog::Closure& n
 
 Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::Closure& closure,
                        sc::DeviceJob job, std::string_view what,
-                       const std::function<void()>& meanwhile, JobReport* report) {
+                       const std::function<void()>& meanwhile, JobReport* report,
+                       bool overlap_submission) {
   // Admission refusal is independent of draining a request at its end. Keep
   // the complete request/lease owner when its original work is unproven.
   if (open.loading_channel != nullptr) {
@@ -1179,6 +1181,18 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
     return Error(std::format("{}: its closure is not within {}'s", what, open.what));
   }
   if (settings_.direct_steps) {
+    // Launch contexts belong to the driver. Only independent, prepaid host
+    // lowering may overlap submission. Join even on a failed launch before
+    // the caller can inspect the future or release its frame.
+    if (overlap_submission && meanwhile && threaded() && !step_overlap_ &&
+        overlap_fences_.empty()) {
+      ++submission_lookaheads_;
+      std::jthread compiler([driver = std::this_thread::get_id(), &meanwhile] {
+        compiler_driver_ = driver;
+        meanwhile();
+      });
+      return DirectStep(stream, open, std::move(job), what, {}, report);
+    }
     return DirectStep(stream, open, std::move(job), what, meanwhile, report);
   }
   Timing timing;

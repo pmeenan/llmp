@@ -1129,9 +1129,11 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // lane, or, for a direct step, once that has queued the work, beside the
   // device's run of it. It may not call the node, inspect run state,
   // dispatch GPU work or change the closure. Inline lanes skip it.
+  // With overlap_submission, meanwhile must also be safe on a worker
+  // during driver submission. It joins before Job returns.
   Status Job(const catalog::Closure& closure, scheduler::DeviceJob job, std::string_view what,
              std::uint32_t stream, const std::function<void()>& meanwhile = {},
-             JobReport* report = nullptr);
+             JobReport* report = nullptr, bool overlap_submission = false);
   // Explicit dependency-discovery continuation. The request's original lease
   // stays held while the scheduler materializes and leases `selected` for this
   // job. Complete payload/source ownership and admitted metadata are mandatory;
@@ -1219,6 +1221,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // how many have so far.
   bool direct() const { return settings_.direct_steps; }
   std::uint64_t direct_steps() const { return direct_steps_; }
+  // Direct submissions that started a host lowering worker.
+  std::uint64_t submission_lookaheads() const { return submission_lookaheads_; }
 
   // A direct job submitted onto an open request whose completion fence has not
   // yet been awaited. Used for 1-step-ahead pipelined graph submission so the
@@ -1506,7 +1510,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
             const Timing& timing, std::optional<double> device_ms = std::nullopt);
   Status Step(std::uint32_t stream, OpenRequest& open, const catalog::Closure& closure,
               scheduler::DeviceJob job, std::string_view what,
-              const std::function<void()>& meanwhile, JobReport* report);
+              const std::function<void()>& meanwhile, JobReport* report, bool overlap_submission);
   // Step's direct form (NodeSettings::direct_steps).
   Status DirectStep(std::uint32_t stream, OpenRequest& open, scheduler::DeviceJob job,
                     std::string_view what, const std::function<void()>& meanwhile,
@@ -1702,6 +1706,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::string zone_buffer_registration_error_;
   bool hang_cancelled_ = false;   // TakeHangCancelled
   std::vector<StepTimes> times_;  // by compute stream
+  friend class SharedCompilerAllowance;
+  // A freshly created worker borrows only this driver's compiler until join.
+  inline static thread_local std::thread::id compiler_driver_{};
+  std::uint64_t submission_lookaheads_ = 0;
   std::uint64_t direct_steps_ = 0;
   bool job_active_ = false;  // no acquisition/reclaimer callback from a job's meanwhile hook
   std::function<void()> step_overlap_;

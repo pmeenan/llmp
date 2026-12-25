@@ -7019,6 +7019,41 @@ TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
   }
 }
 
+TEST(JoinedDepthTest, ColdEnvelopeAllowsCalibrationAndLiftsForMeasuredWidths) {
+  using Selector = llmp::execution::VerifyWidthSelector;
+  for (std::uint32_t owners = 3; owners <= 8; ++owners) {
+    Selector selector(7);
+    EXPECT_EQ(selector.JoinedDepth(7, owners, 0), 16U / owners - 1U);
+    for (std::uint64_t i = 0; i < Selector::kColdStartSteps; ++i)
+      selector.ObserveCost(owners, 0, 1, 1.1);
+    EXPECT_FALSE(selector.CostModel(owners, 0).calibrated);
+    EXPECT_EQ(selector.JoinedDepth(7, owners, 0), 7U);
+    selector.ObserveCost(owners, 0, 2, 1.2);
+    selector.ObserveCost(owners, 0, 3, 1.3);
+    EXPECT_TRUE(selector.CostModel(owners, 0).calibrated);
+    EXPECT_EQ(selector.JoinedDepth(7, owners, 0), 7U);
+  }
+  EXPECT_EQ(Selector(7).JoinedDepth(7, 9, 0), 0U);
+  Selector measured(7);
+  for (std::uint32_t w = 1; w <= 3; ++w) measured.ObserveCost(4, 0, w, 1.0 + 0.1 * w);
+  ASSERT_TRUE(measured.CostModel(4, 0).calibrated);
+  EXPECT_EQ(measured.JoinedDepth(7, 4, 0), 7U);
+}
+
+TEST_F(DecodingTest4, FixedJoinedBlockKeepsConfiguredDepth) {
+  auto block = Block(7);
+  block.draft_before_limit = true;
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}}, Policy());
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+  const auto report = Unit(o, {0, 1, 2, 3});
+  for (const auto& out : report.outcomes) {
+    ASSERT_FALSE(out.refusal.has_value()) << out.refusal->what;
+    EXPECT_EQ(out.proposed.size(), 7U);
+    EXPECT_EQ(out.verified_rows, 8U);
+  }
+}
+
 TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   en::DrafterSpec block = Block(7);
   block.anchor_row = true;

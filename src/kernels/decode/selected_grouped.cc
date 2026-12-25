@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -308,7 +309,7 @@ class Runtime final : public SelectedLaunch {
   bool capturable(const SelectedCall& call) const override {
     return !failed && call.owner() == owner() && call.route().has_value();
   }
-  bool failed = false;
+  std::atomic<bool> failed{false};
 };
 class BoundCall final : public BoundSelectedCall {
  public:
@@ -874,7 +875,7 @@ class ResidentRuntime final : public SelectedLaunch {
   bool HasNonFp8SlotConsumer(const void* buf) const {
     return std::ranges::find(non_fp8_slot_consumers_, buf) != non_fp8_slot_consumers_.end();
   }
-  bool failed = false;
+  std::atomic<bool> failed{false};
   mutable CachedRoute cached_route{};
   mutable PendingFp8Sorted pending_fp8_sorted{};
 

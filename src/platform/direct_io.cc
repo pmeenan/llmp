@@ -27,6 +27,11 @@
 #include "platform/files.h"
 
 namespace llmp::platform {
+
+void ReleaseCachedPages(int fd) {
+  if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+}
+
 namespace {
 
 // Filesystem magic numbers (statfs(2), linux/magic.h).

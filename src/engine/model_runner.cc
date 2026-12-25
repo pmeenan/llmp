@@ -1419,7 +1419,9 @@ std::expected<std::vector<RunCopy>, std::string> ModelRunner::TapCarries(
 }
 
 Status ModelRunner::EmitTapCarries(const pl::StepShape& shape, CopySink& copies) const {
-  if (shape.stage != 0) return {};
+  // A plain decode only needs the new anchor for a future probe. Do not
+  // save the previous chunk's tail or advertise it at publication.
+  if (shape.stage != 0 || shape.phase == pl::Phase::kDecode) return {};
   for (const pl::Segment& seg : shape.segments) {
     for (std::size_t stage = 1; stage < slots_.stages(); ++stage) {
       const auto* tap = model::FeatureTap(slots_.layout(stage));
