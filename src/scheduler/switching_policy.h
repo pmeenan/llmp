@@ -13,7 +13,7 @@
 namespace llmp::scheduler {
 
 // Ordered by scheduling precedence. Ordinary foreground work is interactive.
-enum class RequestClass : std::uint8_t { kBackground, kInteractive, kPriority };
+enum class RequestClass : std::uint8_t { kBackground, kInteractive, kPriority, kRealtime };
 
 // The switching policies (D-069; docs/runtime-serving.md, "Switching
 // policies"): when running work pauses, at a completed boundary, for work

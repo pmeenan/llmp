@@ -2183,7 +2183,7 @@ std::optional<RegistrationRefusal> Server::CheckRegistrationReady(std::string_vi
 
 bool Server::DropIdleModelDetail(std::string_view name) {
   Served* m = Find(name);
-  if (m == nullptr || m->residency().active) {
+  if (m == nullptr || m->residency().active || RealtimeModels().contains(m->name())) {
     return false;
   }
   m->DropPlans();
@@ -2505,8 +2505,13 @@ void Server::Maintain() {
   }
   if (policy_.idle_release && !HasActiveTurnWork()) {
     const auto idle_limit = std::chrono::seconds(config_.memory.idle_release_seconds.value);
-    if (now >= last_activity_ + idle_limit && (resident() != nullptr || AnyResidentState())) {
-      [[maybe_unused]] const auto released = ReleaseWorkingSet("idle timeout");
+    if (now >= last_activity_ + idle_limit) {
+      const auto realtime = RealtimeModels();
+      if (std::ranges::any_of(active_,
+                              [&](const Served* m) { return !realtime.contains(m->name()); }) ||
+          AnyResidentState(realtime) || !std::ranges::includes(realtime, idle_kept_)) {
+        if (ReleaseWorkingSet("idle timeout", realtime)) idle_kept_ = realtime;
+      }
     }
   }
   // Pressure from outside the runtime: other processes share the node's
@@ -2530,6 +2535,21 @@ void Server::Maintain() {
       const std::size_t keep = kept > handles ? kept - static_cast<std::size_t>(handles) : 0;
       freed += std::uint64_t{node_.DrainPool(keep)} * kExtent;
       pool_pressed_ = true;
+    }
+    if (freed < trim.needed && policy_.release_under_pressure && !HasActiveTurnWork()) {
+      const auto realtime = RealtimeModels();
+      if (!realtime.empty() && std::ranges::any_of(active_, [&](const Served* m) {
+            return !realtime.contains(m->name());
+          })) {
+        // Exhaust ordinary victims, including the idle active floor, before
+        // reclaiming connected weights. Further pressure can still take both.
+        freed += Reclaim(trim.needed - freed, true, trim.why, nullptr, std::nullopt, true, nullptr,
+                         0, {}, nullptr, true, false, /*ordinary_only=*/true);
+        if (freed < trim.needed) {
+          if (auto rel = ReleaseWorkingSet("memory pressure", realtime))
+            freed += rel->reclaimed_bytes;
+        }
+      }
     }
     if (freed < trim.needed) {
       freed += Reclaim(trim.needed - freed, true, trim.why, nullptr, std::nullopt, true);

@@ -1048,6 +1048,7 @@ std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
 ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
   ChatRequest chat;
   chat.model = request.model;
+  chat.tier = request.tier;
   // OpenAI's transcription temperature defaults to 0 (greedy).
   chat.temperature = request.temperature;
   chat.sent = ChatRequest::kSentTemperature;

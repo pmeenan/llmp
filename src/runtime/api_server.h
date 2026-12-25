@@ -442,6 +442,12 @@ class Backend {
   Backend& operator=(Backend&&) = delete;
   virtual ~Backend() = default;
 
+  // Called on the socket thread, concurrent with inference. Publish only,
+  // without waiting for the driver or touching its model objects.
+  // Overrides take ownership of the snapshot.
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
+  virtual void SetRealtimePinnedModels(std::vector<std::string> /*models*/) {}
+
   // The models, once, when the server is made.
   virtual std::vector<ModelInfo> Models() const = 0;
   // Optional model lifecycle readiness check (M5-10): returns a structured
@@ -1146,6 +1152,8 @@ class Server {
   void AcceptAll(std::size_t index);
   void OnEvent(Connection& c, std::uint32_t events);
   void OnReadable(Connection& c);
+  void UpdateRealtimeModels(Connection& c, bool connected);
+  std::map<std::string, std::size_t> realtime_clients_;  // socket thread only
   void CloseSocket(Connection& c, unsigned code = 1001, std::string_view echo = {});
   void RealtimeInput(Connection& c, std::string_view input, bool automatic = false,
                      bool replay = false);

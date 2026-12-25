@@ -8,7 +8,8 @@
 // reclaimer drops a plan or a graph, spills an idle conversation), between
 // completed units, and never anything a unit in flight uses.
 //
-// The rule is GreedyDual-Size over expected costs per byte: each
+// Connected Realtime models come last. Within each group the rule
+// is GreedyDual-Size over expected costs per byte: each
 // candidate's priority is H = L + c × p, where c is its kind's measured
 // cost to restore a GiB freed, p the chance it is used again, and L the
 // inflation value (ReclaimInflation) when the candidate was last used.
@@ -131,6 +132,8 @@ struct ReclaimCandidate {
   // Optional shared state-block group credits (R5b2f2): one entry per
   // distinct holder set sharing resident unleased blocks with this candidate.
   std::vector<SharedBlockRef> shared_blocks{};
+  // Connected session preference only. Never excludes a required victim.
+  bool realtime_protected = false;
 };
 
 // Sets a candidate's inflation and staleness from its owner's stamp, now.
@@ -157,6 +160,11 @@ double ReclaimPriority(const ReclaimCandidate& candidate,
 // Every candidate's index, in reclaim order (above). Deterministic: ties
 // break by kind, the running model's last, last use, owner, then id.
 std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidates);
+
+// Spill whole files within the budget, crediting only the bytes each frees.
+std::vector<std::size_t> SelectSpills(std::span<const ReclaimCandidate> candidates,
+                                      std::span<const std::uint64_t> files, std::uint64_t needed,
+                                      const std::function<bool(std::uint64_t)>& fits);
 
 // A candidate's chance of reuse: halved per kReuseHalfLifeReclaims
 // reclaims and per kReuseHalfLifeSeconds idle since its last use.

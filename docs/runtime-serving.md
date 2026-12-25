@@ -1222,6 +1222,17 @@ planning policy and `LLMP_DIAGNOSTIC_DRAFTER_POLICY` (D3a-h) the drafter
 stage's, each as canonical policy text (`planner/policy.h`), for matched
 diagnostic arms such as an unqualified `candidate_numerics` proposal.
 
+**Connected Realtime sessions.** Each open Realtime socket contributes
+its resolved chat model, transcription model and, when audio output is
+enabled, speech model. A session update replaces its contribution. The
+last disconnect removes the preference. The shared-mode idle timeout
+retains those weights, plans and conversation state. Other models release normally.
+A connection causes no eager load or residency lease. Reclaim considers
+eligible memory from other models first, then connected models if needed
+to satisfy the grant. Optional graph capture and deferred drafter loads
+cannot evict connected models. Explicit unload, manual working-set release
+and release under memory pressure still apply.
+
 **The reclaim order** (`Server::Reclaim`, `memory/reclaim.h`; D-055 as
 amended 2026-10-02). Whatever can give memory back goes through one
 order: captured graphs, plans, and idle conversations' state (a branch
@@ -2809,9 +2820,11 @@ before.
   for the [switching policy](#switching-policies), winning over Claude
   Code's `x-claude-code-request-class` hint. It sets the class alone
   (`background` keeps its continuation; `llmp-retain` decides that).
+  Realtime connections ignore `llmp-request-class: background`.
 - **`[models.NAME] max_request_class`** (`"interactive"`, the default, or
-  `"background"`): the default allows all three classes.
-  `"background"` caps every request, including priority.
+  `"background"`): the default allows all classes.
+  `"background"` caps HTTP requests, including priority. Internal Realtime
+  turns retain their class.
 - **`llmp-max-queue-wait: <seconds>`** (1 to 2,592,000): the client's own
   bound on its wait for its turn, a stream's included. A request still
   waiting when it runs out, never yet started, is refused: before its head
@@ -3389,8 +3402,10 @@ so every waiting model is reached within 2n turns; a turn the policy would
 not end, the starvation bound does. Initial swap time is excluded from that turn. The
 30-second fallback is a scheduling policy, not a measured throughput knee
 or a request deadline. A full set of slots is still checked for a pending
-other model; same-model newcomers wait for a slot without preempting a
-running response.
+other model. Compatible same-model newcomers wait for a slot. An
+incompatible head, including a Realtime turn on the same model, becomes
+the substitute when it outranks the running cohort or reaches the
+starvation bound. It runs before the paused continuations resume.
 
 Prompt and generation sessions retire through the normal native fences,
 including a verify's owed restore. Their original response buffers,
@@ -3426,7 +3441,8 @@ each class. Held continuations precede fresh requests for their model.
 After a positive starvation bound elapses in the queue, waiters take
 precedence across classes, oldest first, including at substitute selection.
 Continuations age from the time they were set aside.
-`priority` and `scale` precede interactive requests (the default).
+Realtime transcription, chat and speech run above `priority` and `scale`,
+which precede interactive requests (the default).
 `flex`, auxiliary work and batches are background, as are requests
 [marked or capped to background](#request-control). Batches wait for
 live cohorts to drain until the starvation bound. A cohort uses its highest member class.

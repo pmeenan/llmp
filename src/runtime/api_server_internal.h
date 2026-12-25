@@ -570,7 +570,8 @@ struct RealtimeSession {
   std::vector<std::string> deferred;
   MemoryCharge deferred_charge;
   std::optional<std::size_t> pending_create;
-  bool beta = false, background = false;
+  bool beta = false;
+  std::set<std::string> pinned_models;
   RetainMode retain = RetainMode::kRetain;
   std::string History() const;
   std::string SessionEvent(std::string_view type) const;

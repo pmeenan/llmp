@@ -1569,7 +1569,8 @@ struct SuspendedModels {
 // Freeze the class at enqueue. Keepalives can publish a stream's tier before
 // the driver selects it, and later ceiling changes apply to new requests.
 void Server::AdmitTierLocked(Pending& pending) const {
-  if (pending.channel->batch || options_.background_models.contains(pending.request.model))
+  if (pending.request.tier != ServiceTier::kRealtime &&
+      (pending.channel->batch || options_.background_models.contains(pending.request.model)))
     pending.request.tier = ServiceTier::kBackground;
   pending.channel->tier = pending.request.tier;
   if (pending.literal) pending.literal->options.tier = pending.request.tier;
@@ -1644,6 +1645,14 @@ std::expected<void, std::string> Server::ServeCooperative(
     if (seen.other) {
       const auto& waiter = queue_[*seen.other];
       seen.other_since = waiter.set_aside.value_or(waiter.channel->queued_at);
+    }
+    if (!queue_.empty()) {
+      const auto& head = queue_.front();
+      const auto running = suspended.empty()
+                               ? running_class()
+                               : class_of(*std::ranges::max_element(suspended, {}, class_of));
+      policy.ConsiderHead(seen, class_of(head), running,
+                          head.set_aside.value_or(head.channel->queued_at), Clock::now());
     }
     return seen;
   };
@@ -2036,11 +2045,8 @@ std::expected<void, std::string> Server::ServeCooperative(
     std::optional<Pending> replacement;
     {
       const std::scoped_lock lock(mutex_);
-      // The other model's request may have left while native retirement
-      // waited. A fresh same-model request must wait for the originals'
-      // held slots, rather than falling back to a serial clear of one; the
-      // substitute is the first request for a model none of them is, wherever
-      // it waits.
+      // Recheck after retirement. An urgent incompatible head runs here,
+      // before Restore puts the held continuations ahead of fresh peers.
       const auto seen = look_as(SuspendedModels<Pending>{.suspended = &suspended});
       const auto end = policy.Decide(
           {.point = Policy::Point::kEnd, .queue = seen, .stopped = stopping_ || !fatal.empty()});
@@ -2264,6 +2270,11 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
   WakeIo();
   stop_.Signal();
   io_.join();
+  // An event-loop error can bypass the normal per-socket shutdown.
+  if (!realtime_clients_.empty()) {
+    realtime_clients_.clear();
+    backend_.SetRealtimePinnedModels({});
+  }
   parser_.request_stop();
   parser_.join();
   for (std::jthread& worker : pdf_parsers_) {

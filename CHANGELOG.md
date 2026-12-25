@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- Inference v1 schedules Realtime turns ahead of HTTP priority work and
+  favors keeping connected sessions’ models in memory (minor release).
+
 - Inference v1 Realtime supports optional Silero v5.1.2 server VAD,
   automatic speech commits and barge-in via `LLMP_VAD_MODEL`.
 - Inference v1 adds compressed file input for transcription, translation and

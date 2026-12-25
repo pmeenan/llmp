@@ -67,6 +67,10 @@ std::string_view NodeBackend::ResolveModelName(std::string_view requested) const
   return current;
 }
 
+void NodeBackend::SetRealtimePinnedModels(std::vector<std::string> models) {
+  server_.SetRealtimePinnedModels(std::move(models));
+}
+
 std::vector<api::ModelInfo> NodeBackend::Models() const {
   std::vector<api::ModelInfo> models;
   const std::string_view effective_default = ResolveModelName("");

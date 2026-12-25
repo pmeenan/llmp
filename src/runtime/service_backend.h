@@ -336,6 +336,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   static double WaitedSeconds(const api::CooperativeBackend::Work& work);
   static double HeldSeconds(const std::shared_ptr<api::CooperativeBackend::Prepared>& prepared);
 
+  void SetRealtimePinnedModels(std::vector<std::string> models) override;
   std::vector<api::ModelInfo> Models() const override;
   std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const override;
   std::size_t PendingRegistrations() const override;

@@ -43,21 +43,22 @@ namespace llmp::scheduler {
 // Turns. A turn ends (its members pause at their next completed unit) when
 // the switching rules (switching_policy.h, D-069) say so for what waits: a
 // primary's waiter is the first request for another model, anywhere in the
-// queue, not only at its head; a substitute's is the original cohort it was
-// paused for. The rules compare the cohort's highest member class with the waiter's, the turn's
-// useful resident work (from its start or its swap's end) with the quantum and the minimum run, and
-// the waiter's wait (counted on the same clock) with the starvation bound. A cohort pauses as a
-// unit: one with a member at its pause cap ends its turn only at the starvation bound (which wins
-// under every setting). A pending working-set release changes neither turns nor admission (the
-// starvation bound comes first, D-102): it waits at most until the quantum's end (useful work, as
-// for another model), where the node is still busy and it is answered so (Action::release_busy); a
-// cohort that ends sooner leaves the release to the executor's idle point. Admission follows
-// effective priority. An incompatible or other-model head stops refills, a compatible head behind
-// which another model waits is still admitted. The primary cohort's model alternates with
-// substitutes: for equal tiers without aging, when each turn ends at its quantum, with n other
-// models waiting, the primary runs every other turn and each other model at least one turn in 2n,
-// so every waiting model is reached within 2n turns (Restore's rotation); under the other rules the
-// starvation bound ends a turn that would not.
+// queue. A substitute normally yields to the originals. An incompatible
+// head of higher class or at the starvation bound can interrupt either. The rules compare the
+// cohort's highest member class with the waiter's, the turn's useful resident work (from its start
+// or its swap's end) with the quantum and the minimum run, and the waiter's wait (counted on the
+// same clock) with the starvation bound. A cohort pauses as a unit: one with a member at its pause
+// cap ends its turn only at the starvation bound (which wins under every setting). A pending
+// working-set release changes neither turns nor admission (the starvation bound comes first,
+// D-102): it waits at most until the quantum's end (useful work, as for another model), where the
+// node is still busy and it is answered so (Action::release_busy); a cohort that ends sooner leaves
+// the release to the executor's idle point. Admission follows effective priority. An incompatible
+// or other-model head stops refills, a compatible head behind which another model waits is still
+// admitted. The primary cohort's model alternates with substitutes: for equal tiers without aging,
+// when each turn ends at its quantum, with n other models waiting, the primary runs every other
+// turn and each other model at least one turn in 2n, so every waiting model is reached within 2n
+// turns (Restore's rotation); under the other rules the starvation bound ends a turn that would
+// not.
 class CohortPolicy {
  public:
   using Clock = std::chrono::steady_clock;
@@ -72,7 +73,7 @@ class CohortPolicy {
   // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers.
   struct Queue {
     Head head = Head::kEmpty;
-    // The first request for another model, anywhere in the queue: a turn
+    // The first other model or an urgent incompatible head: a turn
     // ends for it, and it is the substitute a primary runs; and its class.
     std::optional<std::size_t> other{};
     RequestClass other_class = RequestClass::kInteractive;
@@ -164,6 +165,10 @@ class CohortPolicy {
     return seen;
   }
 
+  // An incompatible head may take a turn before held owners resume.
+  void ConsiderHead(Queue& queue, RequestClass tier, RequestClass running, Clock::time_point since,
+                    Clock::time_point now);
+
   // Keep the returning primary in front. Elsewhere a held owner inherits
   // the place of its earliest fresh peer if sorting would put it behind.
   template <typename Range, typename Key, typename Held, typename Tier, typename Since>
@@ -250,6 +255,7 @@ class CohortPolicy {
   Clock::time_point IntoTurn(Clock::duration d) const;
 
   std::optional<Clock::time_point> queued_since_;
+  std::optional<Clock::time_point> incompatible_due_;
   Rules rules_;
   Clock::time_point turn_since_;
   Role role_;

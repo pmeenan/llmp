@@ -3329,6 +3329,18 @@ struct FakeRetention {
 
 class FakeBackend final : public api::Backend {
  public:
+  std::atomic<api::ServiceTier> asr_tier{api::ServiceTier::kInteractive},
+      speech_tier{api::ServiceTier::kInteractive};
+  std::mutex pins_mutex;
+  std::vector<std::string> pins;
+  void SetRealtimePinnedModels(std::vector<std::string> models) override {
+    const std::scoped_lock lock(pins_mutex);
+    pins = std::move(models);
+  }
+  std::vector<std::string> Pins() {
+    const std::scoped_lock lock(pins_mutex);
+    return pins;
+  }
   std::atomic<bool> saw_partial{false}, saw_no_retain{false};
   std::vector<api::ServiceTier> tiers;
   std::atomic<bool> saw_background{false}, recalled{false};
@@ -4010,6 +4022,7 @@ class FakeBackend final : public api::Backend {
     while (hold_transcribe.load() && !release_transcribe.load() && exchange.Continue())
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     translated.store(request.translate);
+    asr_tier = request.tier;
     ++transcribe_audio_calls;
     last_transcription_duration = request.duration_seconds;
     if (request.model == "fail") {
@@ -4107,6 +4120,7 @@ class FakeBackend final : public api::Backend {
 
   std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
       const api::AudioSpeechRequest& request, api::Exchange& exchange) override {
+    speech_tier = request.tier;
     ++synthesize_speech_calls;
     if (request.input.starts_with("rt-") && request.voice != "af_heart")
       return std::unexpected(api::Error{.status = 400,
@@ -5184,6 +5198,57 @@ std::string RealtimeResponse(int fd, std::string_view modalities = R"(["text"])"
                        std::string(modalities) + "}}");
   return RealtimeRead(fd);
 }
+TEST_F(ServerTest, RealtimeConnectionsShareModelsUntilLastClose) {
+  const int first = Connect(RealtimeHandshake("tiny"));
+  RealtimeOpen(first);
+  EXPECT_THAT(backend_.Pins(), ::testing::ElementsAre("alpha", "tiny", "whisper"));
+  const int second = Connect(RealtimeHandshake("plain"));
+  RealtimeOpen(second);
+  EXPECT_THAT(backend_.Pins(), ::testing::ElementsAre("alpha", "plain", "tiny", "whisper"));
+  (void)::close(first);
+  ASSERT_TRUE(WaitFor([&] { return backend_.Pins().size() == 3; }));
+  EXPECT_THAT(backend_.Pins(), ::testing::ElementsAre("alpha", "plain", "whisper"));
+  RealtimeSend(second, R"({"type":"session.update","session":{"modalities":["text"]}})");
+  EXPECT_THAT(ReadFrame(second, 1), HasSubstr("session.updated"));
+  EXPECT_THAT(backend_.Pins(), ::testing::ElementsAre("plain", "whisper"));
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(second, ClientFrame(8, "")));
+  EXPECT_TRUE(WaitFor([&] { return backend_.Pins().empty(); }));
+  (void)::close(second);
+  const int last = Connect(RealtimeHandshake());
+  RealtimeOpen(last);
+  Stop();
+  EXPECT_TRUE(backend_.Pins().empty());
+  (void)::close(last);
+}
+
+TEST_F(ServerTest, RealtimeBeatsQueuedPriorityDespiteBackgroundCeiling) {
+  Stop();
+  api::ServerOptions options;
+  options.background_models = {"tiny"};
+  backend_.release = false;
+  Start(options);
+  const int first = Connect(Post(Chat("block")));
+  ASSERT_TRUE(WaitFor([&] { return backend_.started.load(); }));
+  const int priority = Connect(Post(Chat("hi", R"(,"service_tier":"priority")")));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().queued == 1; }));
+  const int live = Connect(RealtimeHandshake("tiny"));
+  RealtimeOpen(live);
+  RealtimeUser(live, "hello");
+  RealtimeSend(live, R"({"type":"response.create","response":{"modalities":["text"]}})");
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().queued == 2; }));
+  backend_.release = true;
+  EXPECT_THAT(RealtimeRead(live), HasSubstr("response.done"));
+  for (int fd : {first, priority}) {
+    std::string pending;
+    EXPECT_THAT(ReadResponse(fd, pending), StartsWith("HTTP/1.1 200"));
+    (void)::close(fd);
+  }
+  (void)::close(live);
+  Stop();
+  using enum api::ServiceTier;
+  EXPECT_THAT(backend_.tiers, ::testing::ElementsAre(kInteractive, kRealtime, kPriority));
+}
+
 TEST_F(ServerTest, RealtimeSessionAndText) {
   EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr("GET /v1/realtime"));
   EXPECT_THAT(Get("/openapi.json"), HasSubstr("/v1/realtime"));
@@ -5537,6 +5602,8 @@ TEST_F(ServerTest, RealtimeComposedAudio) {
                     HasSubstr("response.output_audio.done"), HasSubstr("response.done")));
   EXPECT_EQ(backend_.synthesize_speech_calls.load(), 1);
   EXPECT_EQ(backend_.transcribe_audio_calls.load(), 1);
+  EXPECT_EQ(backend_.asr_tier.load(), api::ServiceTier::kRealtime);
+  EXPECT_EQ(backend_.speech_tier.load(), api::ServiceTier::kRealtime);
   (void)::close(fd);
 }
 TEST_F(ServerTest, ConfiguredAliasReplaysSignedReasoning) {
@@ -5590,6 +5657,7 @@ TEST_F(ServerTest, RealtimeAbsentAudioAndAlias) {
   Start(options);
   int fd = Connect(RealtimeHandshake("%61lias"));
   RealtimeOpen(fd);
+  EXPECT_THAT(backend_.Pins(), ::testing::ElementsAre("alpha"));
   RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":"AAAAAA=="})");
   RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
   EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("audio_transcription_unavailable"));
@@ -5677,7 +5745,7 @@ TEST_F(ServerTest, RealtimeBetaHistoryAndControls) {
   EXPECT_THAT(events,
               AllOf(HasSubstr("response.audio.delta"), HasSubstr("response.audio_transcript.done"),
                     Not(HasSubstr("response.output_audio"))));
-  EXPECT_TRUE(backend_.saw_background.load());
+  EXPECT_FALSE(backend_.saw_background.load());
   EXPECT_TRUE(backend_.saw_no_retain.load());
   auto start = events.find("item_");
   ASSERT_NE(start, std::string::npos);
@@ -8606,7 +8674,7 @@ TEST_F(ServerTest, OpenAiServiceTierReportsAdmissionForEveryEnvelope) {
           send(R"(,"service_tier":null)"),
           AllOf(StartsWith("HTTP/1.1 200"),
                 HasSubstr(capped ? R"("service_tier":"flex")" : R"("service_tier":"default")")));
-      for (auto invalid : {R"("fast")", R"("other")", "false", "123"})
+      for (const auto* invalid : {R"("realtime")", R"("fast")", R"("other")", "false", "123"})
         EXPECT_THAT(send(std::string(R"(,"service_tier":)") + invalid), StartsWith("HTTP/1.1 400"));
     }
   }
@@ -8703,6 +8771,42 @@ TEST(ChatRequest, ToolResultImagePreservesDetail) {
   ASSERT_FALSE(parts->empty());
   ASSERT_TRUE(std::holds_alternative<llmp::chat::ImagePart>(parts->front()));
   EXPECT_EQ(std::get<llmp::chat::ImagePart>(parts->front()).detail, llmp::chat::ImageDetail::kLow);
+}
+
+TEST_F(ServerTest, RealtimePausesRunningHttpPriorityBeforeTheQuantum) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::seconds(30)};
+  StartCooperative(options);
+  const int live = Connect(RealtimeHandshake("tiny"));
+  RealtimeOpen(live);
+  RealtimeUser(live, "hello");
+  const int priority =
+      Connect(Post(Chat("long", R"(,"max_tokens":300,"service_tier":"priority")")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(RealtimeResponse(live), HasSubstr("response.done"));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(priority, pending), HasSubstr(R"("completion_tokens":300)"));
+  (void)::close(priority);
+  (void)::close(live);
+}
+
+TEST_F(ServerTest, RealtimePausesSameModelFlexBeforeTheQuantum) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::seconds(30)};
+  StartCooperative(options);
+  const int live = Connect(RealtimeHandshake("alpha"));
+  RealtimeOpen(live);
+  RealtimeUser(live, "hello");
+  const int flex = Connect(Post(Chat("long", R"(,"max_tokens":300,"service_tier":"flex")")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(RealtimeResponse(live), HasSubstr("response.done"));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  EXPECT_LT(cooperative_->advances.load(), 300U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(flex, pending), HasSubstr(R"("completion_tokens":300)"));
+  (void)::close(flex);
+  (void)::close(live);
 }
 
 TEST_F(ServerTest, PriorityPausesInteractiveBeforeTheQuantum) {

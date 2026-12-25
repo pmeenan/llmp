@@ -342,6 +342,35 @@ void Server::ProcessVad(Connection& c) {
   }
 }
 
+void Server::UpdateRealtimeModels(Connection& c, bool connected) {
+  if (!c.ws || !c.ws->realtime) return;
+  auto& rt = *c.ws->realtime;
+  std::set<std::string> next;
+  if (connected && !c.ws->closing) {
+    next.insert(ResolveRealtimeModel(rt.model));
+    if (!rt.asr.empty()) next.insert(rt.asr);
+    if (rt.settings.Audio() && !rt.tts.empty()) next.insert(rt.tts);
+    // Per-response audio can override the session modalities. Keep the
+    // in-flight model too if aliases change before the turn drains.
+    if (c.channel && c.channel->realtime) {
+      next.insert(c.channel->model);
+      const auto& tts = c.channel->realtime->tts;
+      if (!tts.empty()) next.insert(tts);
+    }
+  }
+  if (next == rt.pinned_models) return;
+  for (const auto& name : rt.pinned_models) {
+    auto it = realtime_clients_.find(name);
+    if (--it->second == 0) realtime_clients_.erase(it);
+  }
+  rt.pinned_models = std::move(next);
+  for (const auto& name : rt.pinned_models) ++realtime_clients_[name];
+  std::vector<std::string> models;
+  models.reserve(realtime_clients_.size());
+  for (const auto& entry : realtime_clients_) models.push_back(entry.first);
+  backend_.SetRealtimePinnedModels(std::move(models));
+}
+
 void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic, bool replay) {
   auto& rt = *c.ws->realtime;
   auto emit = [&](const std::string& event) {
@@ -530,6 +559,7 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
     }
     if (settings.vad.has_value() != rt.settings.vad.has_value()) rt.ResetVad();
     rt.settings = std::move(settings);
+    UpdateRealtimeModels(c, true);
     rt.settings_charge = std::move(charge);
     emit(rt.SessionEvent("session.updated"));
     return;
@@ -679,6 +709,8 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
     }
     auto& req = turn.transcription.emplace();
     req.model = rt.asr;
+    p.request.model = rt.asr;
+    req.tier = ServiceTier::kRealtime;
     req.principal_scope = rt.principal;
     if (rt.settings.input_format != "pcm16") {
       std::string_view expected = rt.settings.input_format;
@@ -781,7 +813,7 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
     return;
   }
   p.request.retain = rt.retain;
-  if (rt.background) p.request.tier = ServiceTier::kBackground;
+  p.request.tier = ServiceTier::kRealtime;
   p.request.stream = true;
   // Speech boundary events precede the corresponding commit, even when
   // the transcription driver completes before the next socket write.
@@ -808,6 +840,7 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
         (!options_.max_queued || queue_.size() < *options_.max_queued)) {
       c.channel = ch;
       c.state = Connection::State::kBusy;
+      UpdateRealtimeModels(c, true);  // Publish only after admission, before the driver wakes.
       AdmitTierLocked(p);
       queue_.push_back(std::move(p));
       ++enqueued_;
@@ -910,6 +943,7 @@ class RealtimeExchange final : public Exchange {
       req.input = text;
       req.voice = turn.voice;
       req.model = turn.tts;
+      req.tier = ServiceTier::kRealtime;
       req.response_format = "pcm";
       auto pcm = backend.SynthesizeSpeech(req, *this);
       if (!pcm) {

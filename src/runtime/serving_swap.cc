@@ -972,9 +972,12 @@ Status Server::ActivateFiles(const Served& m) {
   const std::size_t reserve = options_.diagnostic_weight_file_reserve.value_or(
       static_cast<std::size_t>(own > taken + 1 ? own - taken : 1));
   std::vector<const Served*> closable;
+  const auto realtime = RealtimeModels();
   for (const Served* other : active_)
     if (other != &m && !Runs(*other) && node_.open_weight_files(index(other)) != 0)
       closable.push_back(other);
+  std::ranges::stable_partition(
+      closable, [&](const Served* model) { return !realtime.contains(model->name()); });
   const auto close_next = [&]() {
     if (closable.empty()) return false;
     std::ignore = node_.SetActive(index(closable.front()), false);
@@ -999,7 +1002,7 @@ Status Server::ActivateFiles(const Served& m) {
   return {};
 }
 
-void Server::DeactivateIdleModels() {
+void Server::DeactivateIdleModels(const std::set<std::string>& keep_detail) {
   for (std::size_t i = 0; i < models_.size(); ++i) {
     if (!models_[i]->residency().active) {
       // Never refused: a file a read still uses closes at a later sync.
@@ -1007,7 +1010,8 @@ void Server::DeactivateIdleModels() {
       // Release any revocable lifecycle detail F reservation for idle models
       // (M5-10) once weight files are deactivated.
       lifecycle_.SetResidentChunks(models_[i]->name(), false);
-      (void)lifecycle_.DropIdleDetail(models_[i]->name());
+      if (!keep_detail.contains(models_[i]->name()))
+        (void)lifecycle_.DropIdleDetail(models_[i]->name());
     }
   }
 }
@@ -1628,10 +1632,16 @@ struct Server::Activation {
       room = *free;
     else
       return false;
+    const auto realtime = server.RealtimeModels();
+    const bool ordinary_active = std::ranges::any_of(server.active_, [&](const Served* other) {
+      return other != &m && !realtime.contains(other->name());
+    });
     if (reloading_bytes > room) {
       std::vector<catalog::ExtentId> idle;
       for (const auto& other : server.models_) {
-        if (other.get() == &m || other->residency().active) continue;
+        if (other.get() == &m || other->residency().active ||
+            (ordinary_active && realtime.contains(other->name())))
+          continue;
         const auto weights = other->weights();
         idle.insert(idle.end(), weights.begin(), weights.end());
       }
@@ -1666,6 +1676,14 @@ struct Server::Activation {
       }
       for (const auto extent : other->state()) server.activation_protect_.push_back(extent);
       for (const auto extent : other->kept_state()) server.activation_protect_.push_back(extent);
+    }
+    if (ordinary_active) {
+      for (const auto& other : server.models_) {
+        if (other->residency().active || !realtime.contains(other->name())) continue;
+        const auto weights = other->weights();
+        server.activation_protect_.insert(server.activation_protect_.end(), weights.begin(),
+                                          weights.end());
+      }
     }
     const Status made = server.MakeRoomForSwap(m, {}, &pending);
     server.activation_protect_.resize(mark);

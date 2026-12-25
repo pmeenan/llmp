@@ -49,24 +49,16 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
                              model.settings().recompute_ms_per_token.value / 1000.0
                        : (static_cast<double>(sizes.writes) / o.rates.spill_rate) +
                              (static_cast<double>(sizes.restores) / o.rates.restore_rate),
-           .running = true});
+           .running = true,
+           .realtime_protected = o.connected_realtime});
       memory::SetUse(candidates.back(), model.LastStamp(**b));
       of.push_back({.model = &model, .branch = *b});
       files.push_back(sizes.file);
     }
   }
   std::vector<RoomVictim> chosen;
-  std::uint64_t covered = 0;
-  std::uint64_t filed = 0;
-  for (const std::size_t i : memory::ReclaimOrder(candidates)) {
-    if (covered >= needed) break;
-    const auto& c = candidates[i];
-    if (!fits(filed + files[i])) continue;
+  for (const auto i : memory::SelectSpills(candidates, files, needed, fits))
     chosen.push_back(of[i]);
-    covered += c.bytes;
-    filed += files[i];
-  }
-  if (covered < needed) chosen.clear();
   return chosen;
 }
 
@@ -79,8 +71,7 @@ std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint
   return chosen;
 }
 
-std::optional<std::uint64_t> CatalogOccupancyOf(engine::PagedNode& node,
-                                                 catalog::DomainId domain) {
+std::optional<std::uint64_t> CatalogOccupancyOf(engine::PagedNode& node, catalog::DomainId domain) {
   std::optional<std::uint64_t> total;
   if (!node.Call(
           [&]() -> Status {

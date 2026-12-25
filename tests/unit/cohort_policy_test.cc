@@ -84,6 +84,55 @@ void Order(std::deque<Waiting>& queue, std::chrono::seconds now) {
       [](const Waiting& w) { return kStart + w.arrival; });
 }
 
+TEST(CohortPolicy, IncompatibleHeadWakesAtStarvationAndRunsBeforeRestore) {
+  CohortPolicy policy({.starvation_bound = 60s}, kStart);
+  policy.UnitCompleted(kStart, Unit::kProgress);
+  auto queue = Q(Head::kIncompatible);
+  const auto look = [&](auto now) {
+    policy.ConsiderHead(queue, RequestClass::kBackground, RequestClass::kInteractive, kStart, now);
+    return queue;
+  };
+  EXPECT_FALSE(Decide(policy, {.queue = look(kStart)}).yield_for_switch);
+  EXPECT_EQ(Decide(policy, {.point = Point::kWait}).wake, kStart + 60s);
+  EXPECT_TRUE(Decide(policy, {.queue = look(kStart + 60s), .at = 60s}).yield_for_switch);
+  policy.ContinuationRetired();
+  EXPECT_TRUE(Decide(policy, {.point = Point::kEnd, .queue = queue}).run_substitute);
+  EXPECT_EQ(queue.other, 0U);
+}
+
+TEST(CohortPolicy, SerialRealtimeHeadInterruptsALowerClassSubstitute) {
+  using enum RequestClass;
+  CohortPolicy policy(kTurns, kStart, Role::kSubstitute, kBackground);
+  policy.UnitCompleted(kStart, Unit::kProgress);
+  auto queue = Q(Head::kIncompatible, 1);
+  policy.ConsiderHead(queue, kRealtime, kPriority, kStart, kStart);
+  EXPECT_TRUE(Decide(policy, {.queue = queue, .running = kPriority}).yield_for_switch);
+  EXPECT_EQ(queue.other, 0U);
+  policy.ContinuationRetired();
+  EXPECT_TRUE(Decide(policy, {.point = Point::kEnd, .queue = queue}).run_substitute);
+}
+
+TEST(CohortPolicy, RealtimePrecedesPriorityWithinSwitchingGuards) {
+  using enum RequestClass;
+  std::deque<Waiting> queue{{"bg", kBackground},
+                            {"ia", kInteractive},
+                            {"urgent", kPriority},
+                            {"live", kRealtime, false, 1s}};
+  Order(queue, 2s);
+  EXPECT_EQ(queue.front().tier, kRealtime);
+  Order(queue, 60s);
+  EXPECT_NE(queue.front().tier, kRealtime);
+  queue = {{"urgent", kPriority}, {"live", kBackground, true}, {"live", kRealtime}};
+  Order(queue, 2s);
+  EXPECT_TRUE(queue.front().held);
+  EXPECT_EQ(queue[1].tier, kRealtime);
+  const CohortPolicy::Rules rules{.quantum = 30s, .minimum_run = 5s, .starvation_bound = 60s};
+  for (auto lower : {kBackground, kInteractive, kPriority}) {
+    EXPECT_EQ(rules.PauseAt(lower, kRealtime, 1s), 5s);
+    EXPECT_EQ(rules.PauseAt(kRealtime, lower, 1s), 61s);
+  }
+}
+
 TEST(CohortPolicy, HeldSubstitutePrecedesFreshPriorityPeer) {
   using enum RequestClass;
   std::deque<Waiting> queue{{"alpha", kInteractive}, {"tiny", kPriority}};

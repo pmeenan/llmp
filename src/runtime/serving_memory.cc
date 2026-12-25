@@ -712,6 +712,7 @@ struct Server::Reclamation {
   }
   std::optional<memory::ReclaimKind> below_kind;
   bool partial;
+  bool ordinary_only = false;
   const Llm::Branch* spare;
   std::uint64_t token_incoming;
   PendingWeightEvictions* pending;
@@ -1528,7 +1529,14 @@ struct Server::Reclamation {
         weight_views.clear();
       }
     }
-    std::ranges::sort(histories, [](const HistoryVictim& a, const HistoryVictim& b) {
+    // Token histories share charges. Group ordinary histories first, and
+    // treat a group crossing the boundary as protected.
+    const auto realtime = server.RealtimeModels();
+    std::vector<bool> connected;
+    connected.reserve(server.models_.size());
+    for (const auto& model : server.models_) connected.push_back(realtime.contains(model->name()));
+    std::ranges::sort(histories, [&](const HistoryVictim& a, const HistoryVictim& b) {
+      if (connected[a.owner] != connected[b.owner]) return !connected[a.owner];
       return a.model->LastUsed(*a.branch) < b.model->LastUsed(*b.branch);
     });
     std::vector<std::uint64_t> capacities;
@@ -1556,7 +1564,8 @@ struct Server::Reclamation {
                             .last_use = static_cast<std::uint64_t>(
                                 oldest.model->LastUsed(*oldest.branch).time_since_epoch().count()),
                             .restore_seconds = seconds,
-                            .running = group_running});
+                            .running = group_running,
+                            .realtime_protected = connected[histories[group.end - 1].owner]});
       memory::SetUse(candidates.back(), oldest.model->LastStamp(*oldest.branch));
       first = group.end;
     }
@@ -1604,6 +1613,11 @@ struct Server::Reclamation {
       AddEntryCandidates(candidates);
       AddSharedBlockGroups(candidates);
     }
+    if (!realtime.empty()) {
+      for (auto& c : candidates) c.realtime_protected = c.realtime_protected || connected[c.owner];
+    }
+    if (ordinary_only)
+      std::erase_if(candidates, [](const auto& c) { return c.realtime_protected; });
     cost = memory::KindCosts(candidates);
     if (below_kind) {
       // What the charge would cost to restore a GiB: its kind's measured
@@ -2021,8 +2035,8 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                               const Served* running, std::optional<memory::ReclaimKind> below_kind,
                               bool partial, const Llm::Branch* spare, std::uint64_t token_incoming,
                               std::span<const catalog::ExtentId> protect,
-                              PendingWeightEvictions* pending, bool allow_weights,
-                              bool host_domain) {
+                              PendingWeightEvictions* pending, bool allow_weights, bool host_domain,
+                              bool ordinary_only) {
   if (reclaiming_ || !started_ || torn_down_ || needed == 0) {
     return 0;
   }
@@ -2046,6 +2060,7 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .running = running != nullptr ? running : resident(),
                       .below_kind = below_kind,
                       .partial = partial,
+                      .ordinary_only = ordinary_only,
                       .spare = spare,
                       .token_incoming = token_incoming,
                       .pending = pending,
@@ -2322,8 +2337,9 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
       mib(seen.evicting.value())));
 }
 
-bool Server::AnyResidentState() {
+bool Server::AnyResidentState(const std::set<std::string>& keep) {
   for (const auto& m : models_) {
+    if (keep.contains(m->name())) continue;
     if (m->llm() && !m->residency().written_back) {
       auto& l = static_cast<Llm&>(*m);
       for (std::size_t i = 0; i < l.branches(); ++i) {
@@ -2444,6 +2460,7 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   // Every active model's idle conversations (co-resident placements, M6
   // P4), each priced at the rates the reclaim order prices its spill at:
   // its measured ones once a GiB has moved, else the GB10's.
+  const auto realtime = RealtimeModels();
   std::vector<RoomOwner> owners;
   for (std::uint32_t i = 0; i < models_.size(); ++i) {
     if (!models_[i]->residency().active || !models_[i]->llm()) continue;
@@ -2464,7 +2481,10 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
       rates.spill_rate = static_cast<double>(s.spilled_bytes) / s.spill_seconds;
     if (s.restored_bytes >= kEnough && s.restore_seconds > 0)
       rates.restore_rate = static_cast<double>(s.restored_bytes) / s.restore_seconds;
-    owners.push_back({.model = &model, .owner = i, .rates = rates});
+    owners.push_back({.model = &model,
+                      .owner = i,
+                      .rates = rates,
+                      .connected_realtime = realtime.contains(model.name())});
   }
   const auto past = [over](std::uint64_t made) { return made > over ? made - over : 0; };
   // Unpublished entry snapshots (R5b3) go when the idle conversations
@@ -2552,7 +2572,8 @@ bool Server::HasActiveTurnWork() const {
   return false;
 }
 
-std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::string_view reason) {
+std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(
+    std::string_view reason, const std::set<std::string>& keep_models) {
   if (HasActiveTurnWork()) {
     return std::unexpected("busy");
   }
@@ -2576,25 +2597,24 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   // not pooled again.
   (void)node_.DrainPool(0);
   pool_released_ = true;
-  // The bookkeeping follows what was released however far it got: every
-  // model's weights are evicted from here on, so none is resident any more
-  // whatever fails below (the next activation loads one whole), and the
-  // idle models' files close on every return.
+  // Keep connected placements active so their state stays visible to reclaim.
+  // Close released models' files on every return.
   struct Settle {
-    explicit Settle(Server& s) : server(s) {}
+    Settle(Server& s, const std::set<std::string>& names) : server(s), keep(names) {}
     Settle(const Settle&) = delete;
     Settle& operator=(const Settle&) = delete;
     Settle(Settle&&) = delete;
     Settle& operator=(Settle&&) = delete;
     Server& server;
-    ~Settle() { server.DeactivateIdleModels(); }
-  } settle{*this};
+    const std::set<std::string>& keep;
+    ~Settle() { server.DeactivateIdleModels(keep); }
+  } settle{*this, keep_models};
   for (const auto& m : models_) {
-    m->DropPlans();
+    if (!keep_models.contains(m->name())) m->DropPlans();
   }
   std::vector<std::pair<Llm*, Llm::Branch*>> branches;
   for (const auto& m : models_) {
-    if (!m->llm() || m->residency().written_back) continue;
+    if (keep_models.contains(m->name()) || !m->llm() || m->residency().written_back) continue;
     auto& l = static_cast<Llm&>(*m);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       auto b = l.branch(i);
@@ -2621,7 +2641,8 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   // Every model that goes out (ReleaseReport::evicted_models): the running
   // one, then any other whose state or weights were resident.
   std::set<const Served*> went;
-  for (const Served* active : active_) went.insert(active);
+  for (const Served* active : active_)
+    if (!keep_models.contains(active->name())) went.insert(active);
   for (const auto& [l, branch] : branches) {
     const std::uint64_t held = l->ResidentStateBytes(*branch);
     if (held == 0) continue;
@@ -2651,18 +2672,22 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
       return std::unexpected(std::format("releasing state of {}: {}", l->name(), released.error()));
     }
   }
-  if (const Served* active = resident(); active != nullptr) {
+  if (const Served* active = resident(); went.contains(active)) {
     report.evicted_model = active->name();
     report.evicted_models.push_back(active->name());
   }
-  if (pair_service_) {
+  if (pair_service_ && (resident() == nullptr || !keep_models.contains(resident()->name()))) {
     if (auto r = pair_service_->Release(); !r) return std::unexpected(r.error());
   }
+  const auto active_before = active_;
   SetResident(nullptr);
+  for (Served* active : active_before)
+    if (keep_models.contains(active->name())) AddResident(*active);
   for (const auto& m : models_) {
     // Each model's state bookkeeping follows its own eviction at once, so
     // a failure further on leaves the ones before it consistent.
     std::uint64_t moved = 0;
+    if (keep_models.contains(m->name())) continue;
     const auto evicted = EvictPaged(*m, true, &moved);
     if ((moved != 0 || went.contains(m.get())) && m->name() != report.evicted_model)
       report.evicted_models.push_back(m->name());
@@ -2679,7 +2704,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     }
   }
 
-  if (node_.workspace_pageable()) {
+  if (active_.empty() && node_.workspace_pageable()) {
     std::vector<catalog::ExtentId> workspace_to_evict;
     if (auto r = node_.Call(
             [&]() -> Status {

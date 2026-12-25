@@ -43,7 +43,26 @@ const char* Name(std::optional<CohortPolicy::Point> point) {
 
 }  // namespace
 
+void CohortPolicy::ConsiderHead(Queue& queue, RequestClass tier, RequestClass running,
+                                Clock::time_point since, Clock::time_point now) {
+  incompatible_due_.reset();
+  if (queue.head != Head::kIncompatible) return;
+  if (tier <= running) {
+    const auto bound = rules_.starvation_bound;
+    if (!bound || *bound <= Clock::duration::zero() || since > Clock::time_point::max() - *bound)
+      return;
+    if (now < since + *bound) {
+      incompatible_due_ = since + *bound;
+      return;
+    }
+  }
+  queue.other = 0;
+  queue.other_class = tier;
+  queue.other_since = since;
+}
+
 void CohortPolicy::See(const Queue& queue, Clock::time_point now) {
+  if (queue.head != Head::kIncompatible) incompatible_due_.reset();
   other_model_ = queue.other.has_value();
   if (role_ == Role::kPrimary) {
     waiting_ = queue.other_class;
@@ -54,7 +73,11 @@ void CohortPolicy::See(const Queue& queue, Clock::time_point now) {
       waiter_since_ = now;
     }
   } else {
-    waiting_ = originals_;  // waiting since the substitute began
+    // A serial same-model head can interrupt a substitute too. The
+    // original cohort still waits from the start of the substitute.
+    const bool urgent = queue.head == Head::kIncompatible && queue.other == 0;
+    waiting_ = urgent ? std::max(originals_, queue.other_class) : originals_;
+    queued_since_ = urgent ? queue.other_since : std::nullopt;
   }
 }
 
@@ -143,16 +166,18 @@ std::expected<CohortPolicy::Action, std::string> CohortPolicy::Decide(const View
                  due && starved && *attempted_ < *starved) {
         action.wake = *starved;
       }
+      if (progressed_ && incompatible_due_) action.wake = std::min(action.wake, *incompatible_due_);
       if (progressed_ && release_ && rules_.quantum) {
         action.wake = std::min(action.wake, IntoTurn(*rules_.quantum));
       }
       break;
     }
     case Point::kEnd:
-      // At most one substitute call: a substitute returns its continuations
-      // to its caller instead of nesting another turn.
-      action.run_substitute =
-          role_ == Role::kPrimary && suspended_ && !view.stopped && view.queue.other.has_value();
+      // A substitute may only service the incompatible serial head here.
+      // Never nest another cooperative turn beneath it.
+      action.run_substitute = suspended_ && !view.stopped && view.queue.other.has_value() &&
+                              (role_ == Role::kPrimary ||
+                               (view.queue.head == Head::kIncompatible && view.queue.other == 0));
       break;
   }
   return action;

@@ -401,6 +401,38 @@ std::vector<ReclaimCandidate> Measured() {
   };
 }
 
+TEST(ReclaimOrder, ConnectedWeightsAreLastEvenWhenCheaperAndSmaller) {
+  const std::vector<ReclaimCandidate> candidates{
+      {.kind = ReclaimKind::kIdleWeights, .owner = 1, .bytes = 1, .realtime_protected = true},
+      {.kind = ReclaimKind::kIdleState, .bytes = 100, .restore_seconds = 5},
+      {.kind = ReclaimKind::kIdleWeights, .bytes = 10, .restore_seconds = 1}};
+  EXPECT_THAT(ReclaimOrder(candidates), ElementsAre(1U, 2U, 0U));
+  EXPECT_THAT(SelectReclaim(candidates, 1).victims, ElementsAre(2U));
+  EXPECT_THAT(SelectReclaim(candidates, 110).victims, ElementsAre(1U, 2U));
+  const auto fallback = SelectReclaim(candidates, 111);
+  EXPECT_TRUE(fallback.sufficient);
+  EXPECT_THAT(fallback.victims, ElementsAre(1U, 2U, 0U));
+  EXPECT_FALSE(SelectReclaim(candidates, 112).sufficient);
+}
+
+TEST(ReclaimOrder, OptionalWorkLeavesConnectedWeightsAlone) {
+  const std::vector<ReclaimCandidate> candidates{
+      {.kind = ReclaimKind::kIdleWeights, .bytes = 100, .realtime_protected = true}};
+  EXPECT_TRUE(SelectReclaim(candidates, 1, 1.0).victims.empty());
+  EXPECT_TRUE(SelectReclaim(candidates, 1).sufficient);
+}
+
+TEST(ReclaimOrder, RetryWithoutOrdinarySpillWhenItBlocksAdmission) {
+  const std::vector<ReclaimCandidate> candidates{
+      {.kind = ReclaimKind::kIdleState, .bytes = 10},
+      {.kind = ReclaimKind::kIdleState, .bytes = 100, .realtime_protected = true}};
+  const std::array<std::uint64_t, 2> files{10, 100};
+  const auto fits = [](std::uint64_t bytes) { return bytes <= 100; };
+  EXPECT_THAT(SelectSpills(candidates, files, 10, fits), ElementsAre(0U));
+  EXPECT_THAT(SelectSpills(candidates, files, 100, fits), ElementsAre(1U));
+  EXPECT_TRUE(SelectSpills(candidates, files, 101, fits).empty());
+}
+
 TEST(ReclaimOrder, KindsGoByTheirMeasuredCostToRestoreAByte) {
   const auto candidates = Measured();
   const auto cost = KindCosts(candidates);

@@ -56,6 +56,12 @@ the effective class, including when the operator caps a model to background.
 | omitted, `null`, `auto`, `default` | Interactive | `default` |
 | `flex`, or any tier capped to background | Background | `flex` |
 
+Only `WS /v1/realtime` gets the internal Realtime class. Its transcription,
+chat and speech turns precede HTTP priority work even on a background-capped
+model. Held continuations and starvation protection still apply. Sending
+`"service_tier":"realtime"` over HTTP returns 400. The server favors keeping
+the session's models resident while connected, subject to memory pressure.
+
 User image and video parts accept `detail` on the part or inside the URL
 object, including with `file_id`. Chat uses `image_url` and `video_url`.
 Responses uses `input_image` and `input_video`. Values are `auto` (the default for omitted or null detail),

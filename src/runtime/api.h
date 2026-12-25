@@ -70,6 +70,7 @@ struct ServerVadSettings {
 using ServiceTier = scheduler::RequestClass;
 
 constexpr std::string_view TierName(ServiceTier tier) {
+  if (tier == ServiceTier::kRealtime) return "realtime";
   if (tier == ServiceTier::kPriority) return "priority";
   return tier == ServiceTier::kBackground ? "flex" : "default";
 }
@@ -622,6 +623,7 @@ struct ImageGenerationResult {
 
 struct AudioSpeechRequest {
   std::string model;
+  ServiceTier tier = ServiceTier::kInteractive;
   std::string input;
   std::string voice = "alloy";
   std::optional<std::string> instructions;
@@ -838,6 +840,7 @@ std::string_view SpeechFormatsJson();
 
 struct AudioTranscriptionRequest {
   std::string model;
+  ServiceTier tier = ServiceTier::kInteractive;
   // The uploaded clip, shared with the chat turn that transcribes it
   // (TranscriptionChat): never copied or re-encoded.
   std::shared_ptr<const std::vector<std::uint8_t>> audio = nullptr;

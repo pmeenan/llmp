@@ -193,13 +193,14 @@ std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidat
       order.push_back(i);
     }
   }
-  using Key =
-      std::tuple<double, std::size_t, bool, bool, std::uint64_t, std::uint32_t, std::uint64_t>;
+  using Key = std::tuple<bool, double, std::size_t, bool, bool, std::uint64_t, std::uint32_t,
+                         std::uint64_t>;
   std::vector<Key> keys;
   keys.reserve(candidates.size());
   for (const ReclaimCandidate& c : candidates) {
-    keys.emplace_back(ReclaimPriority(c, cost), static_cast<std::size_t>(c.kind), c.running,
-                      !c.drafter, c.last_use, c.owner, c.id);
+    keys.emplace_back(c.realtime_protected, ReclaimPriority(c, cost),
+                      static_cast<std::size_t>(c.kind), c.running, !c.drafter, c.last_use, c.owner,
+                      c.id);
   }
   const auto key = [&](std::size_t i) -> const Key& { return keys[i]; };
   std::ranges::sort(order, [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
@@ -318,6 +319,7 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     if (cur_bytes / 8 > left && !candidates[order[p]].stale) {
       for (std::size_t q = p + 1; q < order.size(); ++q) {
         const ReclaimCandidate& alt = candidates[order[q]];
+        if (alt.realtime_protected != candidates[order[p]].realtime_protected) break;
         if (!taken[q] && alt.kind != candidates[order[p]].kind) {
           const std::uint64_t alt_bytes = effective_bytes(alt);
           if (alt_bytes >= left && alt_bytes < cur_bytes &&
@@ -336,8 +338,8 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     const std::size_t i = order[at];
     const ReclaimCandidate& c = candidates[i];
     const double priority = ReclaimPriority(c, cost);
-    if (!(priority < below)) {
-      break;  // the rest cost as much to restore as what is charged, or more
+    if ((c.realtime_protected && std::isfinite(below)) || !(priority < below)) {
+      continue;
     }
     const std::uint64_t b = effective_bytes(c);
     double seconds = std::max(c.restore_seconds, 0.0);
@@ -423,6 +425,35 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
 
 }  // namespace
 
+std::vector<std::size_t> SelectSpills(std::span<const ReclaimCandidate> candidates,
+                                      std::span<const std::uint64_t> files, std::uint64_t needed,
+                                      const std::function<bool(std::uint64_t)>& fits) {
+  auto order = ReclaimOrder(candidates);
+  const auto select = [&] {
+    std::vector<std::size_t> chosen;
+    std::uint64_t filed = 0;
+    auto remaining = needed;
+    for (const auto i : order) {
+      if (remaining == 0) break;
+      if (files[i] > std::numeric_limits<std::uint64_t>::max() - filed || !fits(filed + files[i]))
+        continue;
+      chosen.push_back(i);
+      remaining -= std::min(remaining, candidates[i].bytes);
+      filed += files[i];
+    }
+    if (remaining != 0) chosen.clear();
+    return chosen;
+  };
+  auto chosen = select();
+  // An ordinary prefix can consume the space needed for a larger spill.
+  if (chosen.empty() && !order.empty() && !candidates[order.front()].realtime_protected &&
+      candidates[order.back()].realtime_protected) {
+    std::ranges::stable_partition(order, [&](auto i) { return candidates[i].realtime_protected; });
+    return select();
+  }
+  return chosen;
+}
+
 ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uint64_t needed,
                           double below) {
   const std::array<double, kReclaimKinds> cost = KindCosts(candidates);
@@ -431,8 +462,13 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
   for (const ReclaimCandidate& c : candidates) {
     if (c.kind == ReclaimKind::kGraph && !c.held) graph_by_handle.try_emplace({c.owner, c.id}, &c);
   }
+  // Optimize cost among ordinary victims first. If they are insufficient,
+  // retain their entire prefix when extending into the connected models.
+  const auto ordinary = std::span(order).first(static_cast<std::size_t>(
+      std::ranges::find_if(order, [&](auto i) { return candidates[i].realtime_protected; }) -
+      order.begin()));
   unsigned present = 0;
-  for (const std::size_t i : order) {
+  for (const std::size_t i : ordinary) {
     present |= 1U << static_cast<unsigned>(candidates[i].kind);
   }
   // The order over every kind, and over each smaller set of the kinds
@@ -445,15 +481,20 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
   // may give way to a later, smaller one of its kind that fits (an old
   // large conversation for a newer small one).
   double best_expected = 0;
-  ReclaimPlan best = SelectFrom(candidates, order, needed, below, cost, present, false,
+  ReclaimPlan best = SelectFrom(candidates, ordinary, needed, below, cost, present, false,
                                 best_expected, graph_by_handle);
+  if (!best.sufficient && ordinary.size() != order.size()) {
+    for (const auto i : order) present |= 1U << static_cast<unsigned>(candidates[i].kind);
+    return SelectFrom(candidates, order, needed, below, cost, present, false, best_expected,
+                      graph_by_handle);
+  }
   for (unsigned kinds = present; kinds != 0; kinds = (kinds - 1) & present) {
     for (const bool skip_large : {false, true}) {
       if (kinds == present && !skip_large) {
         continue;
       }
       double expected = 0;
-      ReclaimPlan plan = SelectFrom(candidates, order, needed, below, cost, kinds, skip_large,
+      ReclaimPlan plan = SelectFrom(candidates, ordinary, needed, below, cost, kinds, skip_large,
                                     expected, graph_by_handle);
       if (plan.sufficient && (!best.sufficient || expected < best_expected)) {
         best = std::move(plan);

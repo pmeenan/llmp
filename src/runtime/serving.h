@@ -59,6 +59,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -3297,6 +3298,7 @@ struct RoomOwner {
   Llm* model = nullptr;
   std::uint32_t owner = 0;
   IdleStateRates rates;
+  bool connected_realtime = false;
 };
 // A room ask's victim: one model's idle conversation.
 struct RoomVictim {
@@ -3441,6 +3443,15 @@ class Server {
   Status TearDown();
 
   Served* Find(std::string_view name);
+  void SetRealtimePinnedModels(std::vector<std::string> models) {
+    std::set<std::string> next(models.begin(), models.end());
+    const std::scoped_lock lock(realtime_mutex_);
+    realtime_models_.swap(next);
+  }
+  std::set<std::string> RealtimeModels() const {
+    const std::scoped_lock lock(realtime_mutex_);
+    return realtime_models_;
+  }
   std::span<const std::unique_ptr<Served>> models() const { return models_; }
   // The model that runs: the one last activated (its record active), or
   // none. Others may be active beside it (active_models()).
@@ -3572,7 +3583,7 @@ class Server {
                         std::uint64_t token_incoming = 0,
                         std::span<const catalog::ExtentId> protect = {},
                         PendingWeightEvictions* pending = nullptr, bool allow_weights = true,
-                        bool host_domain = false);
+                        bool host_domain = false, bool ordinary_only = false);
   // Whether the resident model has `needed` bytes of the budget for another
   // request slot's state (docs/runtime-serving.md#request-slots): free now,
   // or freed through the reclaim order (Reclaim with idle state, all of it
@@ -3658,7 +3669,8 @@ class Server {
   // weights while it does not run). DeactivateIdleModels marks every model
   // but the active ones inactive, closing its files once no read uses them.
   Status ActivateFiles(const Served& m);
-  void DeactivateIdleModels();
+  void DeactivateIdleModels() { DeactivateIdleModels(RealtimeModels()); }
+  void DeactivateIdleModels(const std::set<std::string>& keep_detail);
   Status RecordWeightUse(Served& m);
   // Evicts resident kept zeroed state backing (Model::kept_state) until
   // `needed` bytes are freed, other models' before `last`'s: no contents,
@@ -3967,7 +3979,7 @@ class Server {
                               std::uint64_t lineage);
 
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
-      std::string_view reason = "manual");
+      std::string_view reason = "manual", const std::set<std::string>& keep_models = {});
   bool HasActiveTurnWork() const;
   // Shared mode's budget floor (SharedBudgetFloor): the fixed memory and the
   // largest footprint, and the state the requests hold now (HeldStateBytes:
@@ -4010,7 +4022,7 @@ class Server {
   // a reclaim: a shared-mode shrink waits for its end.
   bool HasActiveNonStateWork() const;
   void TouchActivity() noexcept { last_activity_ = Clock::now(); }
-  bool AnyResidentState();
+  bool AnyResidentState(const std::set<std::string>& keep = {});
   const ServingOptions& serving_options() const { return options_; }
 
  private:
@@ -4131,6 +4143,8 @@ class Server {
   std::unique_ptr<InFlightSwap, InFlightSwapDeleter> in_flight_swap_;
   std::size_t last_swap_slices_run_ = 0;
   bool fail_after_commit_for_test_ = false;
+  mutable std::mutex realtime_mutex_;
+  std::set<std::string> realtime_models_;
   std::vector<std::unique_ptr<Served>> models_;
   // The records' active set and the resident model among it, written only
   // through SetResident, AddResident and Deactivate.
@@ -4192,6 +4206,7 @@ class Server {
   // The last activation's eviction receipt, once sealed: its releases may
   // still be in flight when the next swap sizes its room.
   std::weak_ptr<scheduler::EvictionReceipt> release_tail_;
+  std::set<std::string> idle_kept_;  // revisit weights after the last socket closes
   Clock::time_point last_activity_{Clock::now()};
   std::uint64_t host_inputs_ = 0;
   std::uint64_t plans_ = 0;  // plan_floor_bytes()

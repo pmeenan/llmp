@@ -983,6 +983,11 @@ void Server::ApplyPendingDynamicOptions() {
   if (next->model_aliases) {
     options_.model_aliases = std::move(*next->model_aliases);
   }
+  if (next->default_model || next->model_aliases) {
+    for (auto& entry : connections_) {
+      if (!entry.second->dead) UpdateRealtimeModels(*entry.second, true);
+    }
+  }
   bool loopback_only = true;
   for (const config::ClientEndpoint& ep : options_.bind) {
     if (ep.address != "127.0.0.1" && ep.address != "::1") {
@@ -1606,6 +1611,7 @@ void Server::Drop(Connection& c) {
   if (c.dead) {
     return;
   }
+  UpdateRealtimeModels(c, false);
   CancelChannel(c);
   c.head_reading.Reset();
   c.speech_inflight.Reset();
@@ -1792,6 +1798,7 @@ void Server::Flush(Connection& c) {
             bool failed_asr = turn->transcription && turn->history.empty();
             if (failed_asr) rt.auto_create = false;
             c.channel.reset();
+            UpdateRealtimeModels(c, true);
             if (!draining_ && !c.close_after &&
                 (rt.auto_create || !rt.deferred.empty() || !rt.segments.empty())) {
               auto deferred = std::exchange(rt.deferred, {});
@@ -1883,6 +1890,7 @@ void Server::Flush(Connection& c) {
 // Input runs on the I/O thread, including while a generation is paused. Only
 // message bytes grow beyond the fixed RFC header and control payload bounds.
 void Server::CloseSocket(Connection& c, unsigned code, std::string_view echo) {
+  UpdateRealtimeModels(c, false);
   auto& ws = *c.ws;
   Release(c.in);
   Release(ws.deferred);
@@ -2205,7 +2213,6 @@ void Server::OnReadable(Connection& c) {
           rt.beta = Protocol(req, "openai-beta.realtime-v1", true).has_value();
           auto control = ControlHeadersOf(req);
           rt.retain = control->retain.value_or(RetainMode::kRetain);
-          rt.background = control->background.value_or(false);
           rt.model = UrlDecodeBasic(*QueryParam(req.target, "model"));
           if (rt.model == "default" && options_.default_model.empty() &&
               !options_.model_aliases.contains("default") &&
@@ -2221,6 +2228,7 @@ void Server::OnReadable(Connection& c) {
             rt.settings.modalities = R"(["text","audio"])";
             break;
           }
+          UpdateRealtimeModels(c, true);
           c.wbuf += WebSocketFrame(1, rt.SessionEvent("session.created"));
           req = {};  // No credential or upgrade headers in retained session state.
         } else {
